@@ -1,0 +1,607 @@
+//! The decision for one tool call.
+
+use std::path::{Path, PathBuf};
+
+use fusor_config::PermissionSettings;
+use fusor_protocol::Decision;
+use serde_json::Value;
+
+use crate::denied::denied_class;
+use crate::paths::{
+    expand_home, forms, glob_may_hit_secret, is_protected_path, is_secret_path, normalize, resolve,
+};
+use crate::readonly::is_read_only;
+use crate::rule::{Rule, RuleKind, parse_rule};
+use crate::shell::{SimpleCommand, Strip, basename, is_dynamic, split_commands, strip_wrappers};
+
+/// Prefixed to the reason when an unattended run turns an Ask into a Deny.
+pub const UNATTENDED_PREFIX: &str = "no one can approve this in an unattended run; do not retry: ";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionMode {
+    Default,
+    AcceptEdits,
+    Plan,
+    /// Behaves as `Default` in M0.
+    Auto,
+    DontAsk,
+    BypassPermissions,
+}
+
+impl PermissionMode {
+    /// Parses a mode name, ignoring ASCII case but not whitespace. `manual` is `default`.
+    pub fn parse(s: &str) -> Option<Self> {
+        let modes = [
+            ("default", Self::Default),
+            ("manual", Self::Default),
+            ("acceptedits", Self::AcceptEdits),
+            ("plan", Self::Plan),
+            ("auto", Self::Auto),
+            ("dontask", Self::DontAsk),
+            ("bypasspermissions", Self::BypassPermissions),
+        ];
+        modes
+            .into_iter()
+            .find(|(name, _)| s.eq_ignore_ascii_case(name))
+            .map(|(_, m)| m)
+    }
+
+    /// The mode a setting names, or `Default` when it is unset or not a mode.
+    pub fn from_setting(s: Option<&str>) -> Self {
+        s.and_then(Self::parse).unwrap_or(Self::Default)
+    }
+}
+
+/// Rules, mode and the paths the policy needs. Rules that do not parse are dropped.
+#[derive(Debug, Clone)]
+pub struct Policy {
+    pub deny: Vec<Rule>,
+    pub ask: Vec<Rule>,
+    pub allow: Vec<Rule>,
+    pub mode: PermissionMode,
+    pub unattended: bool,
+    pub project_root: PathBuf,
+    pub home: PathBuf,
+    /// The resolved `ConfigPaths.fusor_dir`, so `FUSOR_HOME` moves the trust file with it.
+    pub fusor_dir: PathBuf,
+}
+
+impl Policy {
+    pub fn from_settings(
+        p: &PermissionSettings,
+        mode: PermissionMode,
+        unattended: bool,
+        project_root: &Path,
+        home: &Path,
+        fusor_dir: &Path,
+    ) -> Self {
+        let parse = |rules: &[(String, fusor_config::RuleOrigin)]| {
+            rules
+                .iter()
+                .filter_map(|(text, origin)| parse_rule(text, origin.clone()).ok())
+                .collect()
+        };
+        Self {
+            deny: parse(&p.deny),
+            ask: parse(&p.ask),
+            allow: parse(&p.allow),
+            mode,
+            unattended,
+            project_root: project_root.to_path_buf(),
+            home: home.to_path_buf(),
+            fusor_dir: fusor_dir.to_path_buf(),
+        }
+    }
+
+    fn rules(&self, kind: RuleKind) -> &[Rule] {
+        match kind {
+            RuleKind::Allow => &self.allow,
+            RuleKind::Ask => &self.ask,
+            RuleKind::Deny => &self.deny,
+        }
+    }
+}
+
+/// A policy with its anchor paths resolved once per call, in both their written and
+/// symlink-resolved forms.
+struct Ctx<'a> {
+    p: &'a Policy,
+    homes: Vec<PathBuf>,
+    fusor_dirs: Vec<PathBuf>,
+    roots: Vec<PathBuf>,
+}
+
+impl<'a> Ctx<'a> {
+    fn new(p: &'a Policy) -> Self {
+        Self {
+            p,
+            homes: forms(&p.home),
+            fusor_dirs: forms(&p.fusor_dir),
+            roots: forms(&p.project_root),
+        }
+    }
+
+    fn is_secret(&self, path: &Path) -> bool {
+        forms(path).iter().any(|f| {
+            self.homes
+                .iter()
+                .any(|h| self.fusor_dirs.iter().any(|d| is_secret_path(f, h, d)))
+        })
+    }
+
+    fn glob_is_secret(&self, pattern: &Path) -> bool {
+        self.homes.iter().any(|h| {
+            self.fusor_dirs
+                .iter()
+                .any(|d| glob_may_hit_secret(pattern, h, d))
+        })
+    }
+
+    fn is_protected(&self, path: &Path) -> bool {
+        forms(path).iter().any(|f| {
+            self.roots
+                .iter()
+                .any(|r| self.fusor_dirs.iter().any(|d| is_protected_path(f, r, d)))
+        })
+    }
+
+    fn inside_root(&self, path: &Path) -> bool {
+        forms(path)
+            .iter()
+            .all(|f| self.roots.iter().any(|r| f.starts_with(r)))
+    }
+}
+
+/// A tool call to decide on. `cwd` is the session's working directory at the call.
+#[derive(Debug, Clone, Copy)]
+pub struct ToolCall<'a> {
+    pub tool: &'a str,
+    pub input: &'a Value,
+    pub cwd: &'a Path,
+}
+
+/// How strongly an Ask holds against the mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AskKind {
+    /// Bypass turns it into Allow.
+    Plain,
+    /// A protected path: bypass turns it into Allow only when someone is there.
+    Protected,
+    /// The Denied class, an explicit ask rule, or a command the policy cannot read: no
+    /// mode turns it into Allow.
+    Sticky,
+}
+
+enum Outcome {
+    Allow,
+    Ask(AskKind, String),
+    Deny(String),
+}
+
+/// Decides a tool call: Allow, Ask or Deny. When the policy is unattended, every Ask
+/// becomes a Deny whose reason starts with [`UNATTENDED_PREFIX`].
+pub fn evaluate(p: &Policy, call: &ToolCall) -> Decision {
+    let cx = Ctx::new(p);
+    let outcome = match call.tool {
+        "Bash" => bash(&cx, call),
+        "Read" | "Glob" | "Grep" | "LSP" => read(&cx, call),
+        "Edit" | "Write" | "NotebookEdit" => edit(&cx, call),
+        _ => other(p, call),
+    };
+    let (kind, reason) = match outcome {
+        Outcome::Allow => return Decision::Allow,
+        Outcome::Deny(reason) => return Decision::Deny { reason },
+        Outcome::Ask(kind, reason) => (kind, reason),
+    };
+    match p.mode {
+        PermissionMode::DontAsk => {
+            return Decision::Deny {
+                reason: format!("dontAsk mode denies what would need approval: {reason}"),
+            };
+        }
+        PermissionMode::BypassPermissions
+            if kind == AskKind::Plain || (kind == AskKind::Protected && !p.unattended) =>
+        {
+            return Decision::Allow;
+        }
+        _ => {}
+    }
+    if p.unattended {
+        Decision::Deny {
+            reason: format!("{UNATTENDED_PREFIX}{reason}"),
+        }
+    } else {
+        Decision::Ask { reason }
+    }
+}
+
+fn show(c: &SimpleCommand) -> String {
+    let mut s = c.argv.join(" ");
+    if s.is_empty() {
+        s = c
+            .assignments
+            .iter()
+            .map(|(n, v)| format!("{n}={v}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    if s.chars().count() > 80 {
+        s = s.chars().take(77).collect::<String>() + "...";
+    }
+    s
+}
+
+fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
+    let p = cx.p;
+    let plan = p.mode == PermissionMode::Plan;
+    let Some(command) = call.input.get("command").and_then(Value::as_str) else {
+        return Outcome::Ask(AskKind::Plain, "the Bash call has no command string".into());
+    };
+    // 1. A command that cannot be parsed needs a person.
+    let cmds = match split_commands(command) {
+        Ok(cmds) => cmds,
+        Err(e) if plan => {
+            return Outcome::Deny(format!(
+                "plan mode runs only read-only commands, and this one cannot be parsed: {e}"
+            ));
+        }
+        Err(e) => {
+            return Outcome::Ask(
+                AskKind::Sticky,
+                format!("the command cannot be parsed safely: {e}"),
+            );
+        }
+    };
+
+    // 3. Secret paths in any word or redirect target.
+    let cwds = possible_cwds(&cmds, call.cwd, &p.home);
+    for c in &cmds {
+        let words = c
+            .argv
+            .iter()
+            .chain(c.assignments.iter().map(|(_, v)| v))
+            .chain(
+                c.redirects
+                    .iter()
+                    .filter(|r| !r.op.starts_with("<<"))
+                    .map(|r| &r.target),
+            );
+        for w in words {
+            if word_names_secret(cx, w, &cwds) {
+                return Outcome::Deny(format!(
+                    "`{}` touches a secret path ({w}); this is never allowed",
+                    show(c)
+                ));
+            }
+        }
+    }
+
+    // 4. Deny rules, on the command and on redirect targets.
+    for c in &cmds {
+        if let Some(r) = p.deny.iter().find(|r| r.matches_command(c, RuleKind::Deny)) {
+            return Outcome::Deny(format!(
+                "`{}` matches the deny rule {}",
+                show(c),
+                rule_text(r)
+            ));
+        }
+        let targets = c.redirects.iter().flat_map(|r| {
+            [(r.input_file(), "Read"), (r.output_file(), "Edit")]
+                .into_iter()
+                .filter_map(|(t, tool)| Some((t?, tool)))
+        });
+        for (target, tool) in targets {
+            for path in resolve(target, call.cwd, &p.home) {
+                if let Some(r) = path_rule(p, RuleKind::Deny, tool, &path, call.cwd) {
+                    return Outcome::Deny(format!(
+                        "the redirect to {target} matches the deny rule {}",
+                        rule_text(r)
+                    ));
+                }
+            }
+        }
+    }
+
+    // 2. The Denied class, and command names only known at run time, which could be in it.
+    let mut asks: Vec<(AskKind, String)> = Vec::new();
+    for c in &cmds {
+        if let Some(class) = denied_class(c) {
+            asks.push((
+                AskKind::Sticky,
+                format!("`{}` is in the Denied class ({class})", show(c)),
+            ));
+        } else if strip_wrappers(&c.argv, Strip::All)
+            .first()
+            .is_some_and(|n| is_dynamic(n))
+        {
+            asks.push((
+                AskKind::Sticky,
+                format!("`{}` names its command only at run time", show(c)),
+            ));
+        }
+    }
+
+    if plan && let Some(c) = cmds.iter().find(|c| !is_read_only(c)) {
+        return Outcome::Deny(format!(
+            "plan mode runs only read-only commands; `{}` is not one",
+            show(c)
+        ));
+    }
+
+    // 5. Ask rules.
+    for c in &cmds {
+        if let Some(r) = p.ask.iter().find(|r| r.matches_command(c, RuleKind::Ask)) {
+            asks.push((
+                AskKind::Sticky,
+                format!("`{}` matches the ask rule {}", show(c), rule_text(r)),
+            ));
+        }
+    }
+
+    // Writes to protected paths ask, as Edit does.
+    for c in &cmds {
+        for target in c.redirects.iter().filter_map(|r| r.output_file()) {
+            if resolve(target, call.cwd, &p.home)
+                .iter()
+                .any(|path| cx.is_protected(path))
+            {
+                asks.push((
+                    AskKind::Protected,
+                    format!("`{}` writes to the protected path {target}", show(c)),
+                ));
+            }
+        }
+    }
+
+    // 6. Every command allowed by a rule or read-only.
+    if let Some(c) = cmds.iter().find(|c| {
+        !is_read_only(c)
+            && !p
+                .allow
+                .iter()
+                .any(|r| r.matches_command(c, RuleKind::Allow))
+    }) {
+        asks.push((
+            AskKind::Plain,
+            format!(
+                "`{}` is not read-only and no allow rule matches it",
+                show(c)
+            ),
+        ));
+    }
+
+    match asks.into_iter().max_by_key(|(kind, _)| *kind) {
+        Some((kind, reason)) => Outcome::Ask(kind, reason),
+        None => Outcome::Allow,
+    }
+}
+
+/// The directories relative words could resolve against: the call's cwd and every
+/// directory a `cd` or `pushd` in the command moves to. A target known only at run time
+/// adds home and `/`.
+fn possible_cwds(cmds: &[SimpleCommand], cwd: &Path, home: &Path) -> Vec<PathBuf> {
+    let mut out = vec![normalize(cwd)];
+    for c in cmds {
+        let argv = strip_wrappers(&c.argv, Strip::All);
+        let Some((name, args)) = argv.split_first() else {
+            continue;
+        };
+        if !matches!(basename(name).as_str(), "cd" | "pushd") {
+            continue;
+        }
+        match args.iter().find(|a| !a.starts_with('-')) {
+            Some(t) if !is_dynamic(t) && t != "-" => out.extend(resolve(t, cwd, home)),
+            Some(_) => out.extend([normalize(home), PathBuf::from("/")]),
+            None => out.push(normalize(home)),
+        }
+    }
+    out.dedup();
+    out
+}
+
+/// Whether a shell word may name a secret path, read as a path from each possible cwd,
+/// with home expanded, and including the part after an `=` (`--key=~/.ssh/id`).
+fn word_names_secret(cx: &Ctx, word: &str, cwds: &[PathBuf]) -> bool {
+    let mut candidates = vec![word.to_owned()];
+    if let Some((_, after)) = word.split_once('=') {
+        candidates.push(after.to_owned());
+    }
+    // A word that substitutes its directory (`$(cmd)/.ssh/id_rsa`) could start at home or
+    // at the Fusor directory, so each static tail after a `/` is tried from both.
+    if word.contains(['$', '`']) {
+        for (i, _) in word.match_indices('/') {
+            let tail = &word[i + 1..];
+            if tail.contains(['$', '`']) {
+                continue;
+            }
+            let bases = [&cx.p.home, &cx.p.fusor_dir];
+            if bases
+                .iter()
+                .any(|b| word_names_secret(cx, tail, &[normalize(b)]))
+            {
+                return true;
+            }
+        }
+    }
+    for candidate in candidates {
+        let expanded = expand_home(&candidate, &cx.p.home).unwrap_or(candidate);
+        if expanded.is_empty() {
+            continue;
+        }
+        let globbed = expanded.contains(['*', '?', '[']);
+        for cwd in cwds {
+            let path = normalize(&cwd.join(&expanded));
+            let hit = if globbed {
+                cx.glob_is_secret(&path)
+            } else {
+                cx.is_secret(&path)
+            };
+            if hit {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn rule_text(r: &Rule) -> String {
+    match &r.spec {
+        Some(spec) => format!("{}({spec})", r.tool),
+        None => r.tool.clone(),
+    }
+}
+
+/// The first rule of `kind` that names `tool` and matches `path`.
+fn path_rule<'p>(
+    p: &'p Policy,
+    kind: RuleKind,
+    tool: &str,
+    path: &Path,
+    cwd: &Path,
+) -> Option<&'p Rule> {
+    let cwd = normalize(cwd);
+    p.rules(kind).iter().find(|r| {
+        let names = r.names_tool(tool, kind)
+            // A Read deny or ask also covers Edit and Write; an Edit allow implies Read.
+            || (kind != RuleKind::Allow && r.tool == "Read" && matches!(tool, "Edit" | "Write"))
+            || (kind == RuleKind::Allow && r.tool == "Edit" && matches!(tool, "Read" | "Glob" | "Grep" | "LSP"));
+        names && forms(path).iter().any(|f| r.matches_path(f, &cwd, &p.home, kind))
+    })
+}
+
+/// The paths a file tool's input names, or why it names none.
+fn input_paths(
+    p: &Policy,
+    call: &ToolCall,
+    field: &str,
+    required: bool,
+) -> Result<Vec<PathBuf>, String> {
+    match call.input.get(field) {
+        Some(Value::String(s)) if !s.is_empty() => Ok(resolve(s, call.cwd, &p.home)),
+        None if !required => Ok(vec![normalize(call.cwd)]),
+        _ => Err(format!("the {} call has no usable `{field}`", call.tool)),
+    }
+}
+
+fn read(cx: &Ctx, call: &ToolCall) -> Outcome {
+    let p = cx.p;
+    let (field, required) = match call.tool {
+        "Read" => ("file_path", true),
+        "LSP" => ("file_path", false),
+        _ => ("path", false),
+    };
+    let paths = match input_paths(p, call, field, required) {
+        Ok(paths) => paths,
+        Err(e) => return Outcome::Ask(AskKind::Plain, e),
+    };
+    if let Some(path) = paths.iter().find(|path| cx.is_secret(path)) {
+        return Outcome::Deny(format!(
+            "{} is a secret path; this is never allowed",
+            path.display()
+        ));
+    }
+    for path in &paths {
+        if let Some(r) = path_rule(p, RuleKind::Deny, call.tool, path, call.cwd) {
+            return Outcome::Deny(format!(
+                "{} matches the deny rule {}",
+                path.display(),
+                rule_text(r)
+            ));
+        }
+    }
+    for path in &paths {
+        if let Some(r) = path_rule(p, RuleKind::Ask, call.tool, path, call.cwd) {
+            return Outcome::Ask(
+                AskKind::Sticky,
+                format!("{} matches the ask rule {}", path.display(), rule_text(r)),
+            );
+        }
+    }
+    Outcome::Allow
+}
+
+fn edit(cx: &Ctx, call: &ToolCall) -> Outcome {
+    let p = cx.p;
+    let field = if call.tool == "NotebookEdit" {
+        "notebook_path"
+    } else {
+        "file_path"
+    };
+    let paths = match input_paths(p, call, field, true) {
+        Ok(paths) => paths,
+        Err(e) => return Outcome::Ask(AskKind::Plain, e),
+    };
+    if let Some(path) = paths.iter().find(|path| cx.is_secret(path)) {
+        return Outcome::Deny(format!(
+            "{} is a secret path; this is never allowed",
+            path.display()
+        ));
+    }
+    for path in &paths {
+        if let Some(r) = path_rule(p, RuleKind::Deny, call.tool, path, call.cwd) {
+            return Outcome::Deny(format!(
+                "{} matches the deny rule {}",
+                path.display(),
+                rule_text(r)
+            ));
+        }
+    }
+    if p.mode == PermissionMode::Plan {
+        return Outcome::Deny("plan mode does not change files".into());
+    }
+    for path in &paths {
+        if let Some(r) = path_rule(p, RuleKind::Ask, call.tool, path, call.cwd) {
+            return Outcome::Ask(
+                AskKind::Sticky,
+                format!("{} matches the ask rule {}", path.display(), rule_text(r)),
+            );
+        }
+    }
+    if let Some(path) = paths.iter().find(|path| cx.is_protected(path)) {
+        return Outcome::Ask(
+            AskKind::Protected,
+            format!("{} is a protected path", path.display()),
+        );
+    }
+    if paths
+        .iter()
+        .all(|path| path_rule(p, RuleKind::Allow, call.tool, path, call.cwd).is_some())
+    {
+        return Outcome::Allow;
+    }
+    if p.mode == PermissionMode::AcceptEdits && paths.iter().all(|path| cx.inside_root(path)) {
+        return Outcome::Allow;
+    }
+    Outcome::Ask(
+        AskKind::Plain,
+        format!("{} changes {}", call.tool, paths[0].display()),
+    )
+}
+
+fn other(p: &Policy, call: &ToolCall) -> Outcome {
+    let find = |kind| {
+        p.rules(kind)
+            .iter()
+            .find(|r| r.names_tool(call.tool, kind) && r.matches_other(call.input, kind))
+    };
+    if let Some(r) = find(RuleKind::Deny) {
+        return Outcome::Deny(format!(
+            "{} matches the deny rule {}",
+            call.tool,
+            rule_text(r)
+        ));
+    }
+    if let Some(r) = find(RuleKind::Ask) {
+        return Outcome::Ask(
+            AskKind::Sticky,
+            format!("{} matches the ask rule {}", call.tool, rule_text(r)),
+        );
+    }
+    if find(RuleKind::Allow).is_some() {
+        return Outcome::Allow;
+    }
+    Outcome::Ask(
+        AskKind::Plain,
+        format!("no allow rule covers {}", call.tool),
+    )
+}

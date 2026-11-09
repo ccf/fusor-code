@@ -1,0 +1,296 @@
+//! Permission rules in Claude Code format: `Tool` or `Tool(specifier)`.
+
+use std::fmt;
+use std::path::Path;
+
+use fusor_config::RuleOrigin;
+use globset::GlobBuilder;
+use serde_json::Value;
+
+use crate::readonly::{is_dangerous_assignment, is_hazardous};
+use crate::shell::{SimpleCommand, Strip, basename, strip_wrappers};
+
+/// A parsed permission rule. `spec` is `None` for a bare tool name, and `Bash(*)` parses
+/// as bare `Bash`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rule {
+    pub tool: String,
+    pub spec: Option<String>,
+    pub origin: RuleOrigin,
+}
+
+/// Which list a rule came from. Matching differs: allow rules match narrowly, deny and
+/// ask rules broadly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleKind {
+    Allow,
+    Ask,
+    Deny,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleError {
+    pub rule: String,
+    pub reason: &'static str,
+}
+
+impl fmt::Display for RuleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "permission rule {:?}: {}", self.rule, self.reason)
+    }
+}
+
+impl std::error::Error for RuleError {}
+
+pub fn parse_rule(s: &str, origin: RuleOrigin) -> Result<Rule, RuleError> {
+    let err = |reason| RuleError {
+        rule: s.to_owned(),
+        reason,
+    };
+    let (tool, spec) = match s.split_once('(') {
+        None => (s, None),
+        Some((tool, rest)) => {
+            let spec = rest
+                .strip_suffix(')')
+                .ok_or_else(|| err("a specifier must end with `)`"))?;
+            if spec.is_empty() {
+                return Err(err("the specifier is empty"));
+            }
+            (tool, Some(spec))
+        }
+    };
+    if tool.is_empty() {
+        return Err(err("the tool name is empty"));
+    }
+    if !tool
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '*'))
+    {
+        return Err(err("the tool name has characters a tool name cannot have"));
+    }
+    let spec = spec
+        .filter(|s| !(tool == "Bash" && *s == "*"))
+        .map(str::to_owned);
+    Ok(Rule {
+        tool: tool.to_owned(),
+        spec,
+        origin,
+    })
+}
+
+/// The tools a rule name covers besides itself.
+fn family(rule_tool: &str) -> &'static [&'static str] {
+    match rule_tool {
+        "Read" => &["Read", "Glob", "Grep", "LSP"],
+        "Edit" => &["Edit", "Write", "NotebookEdit"],
+        _ => &[],
+    }
+}
+
+impl Rule {
+    /// Whether the rule's name covers `tool`. Deny and ask rules accept globs such as
+    /// `mcp__*`; allow rules accept only the `mcp__<server>__*` form.
+    pub(crate) fn names_tool(&self, tool: &str, kind: RuleKind) -> bool {
+        let name = self.tool.as_str();
+        if name == tool || family(name).contains(&tool) {
+            return true;
+        }
+        if let Some(server) = name.strip_prefix("mcp__")
+            && !server.contains("__")
+            && !server.contains('*')
+            && tool.starts_with(&format!("{name}__"))
+        {
+            return true;
+        }
+        if !name.contains('*') {
+            return false;
+        }
+        match kind {
+            RuleKind::Allow => name.strip_suffix('*').is_some_and(|p| {
+                p.starts_with("mcp__")
+                    && p.ends_with("__")
+                    && p.len() > 7
+                    && !p.contains('*')
+                    && tool.starts_with(p)
+            }),
+            _ => wildcard_match(name, tool),
+        }
+    }
+
+    /// Whether this `Bash` rule matches one simple command. Allow rules see past the safe
+    /// wrappers only, never approve a dangerous assignment, and as prefix rules never
+    /// approve `find -exec` and the like. Deny and ask rules also see past `env`, `sudo`
+    /// and full paths, and ignore assignments.
+    pub fn matches_command(&self, c: &SimpleCommand, kind: RuleKind) -> bool {
+        if !self.names_tool("Bash", kind) {
+            return false;
+        }
+        match kind {
+            RuleKind::Allow => {
+                if c.assignments
+                    .iter()
+                    .any(|(n, _)| is_dangerous_assignment(n))
+                {
+                    return false;
+                }
+                let argv = strip_wrappers(&c.argv, Strip::Safe);
+                let is_prefix = self.spec.as_ref().is_none_or(|s| s.contains('*'));
+                if is_prefix && is_hazardous(argv) {
+                    return false;
+                }
+                self.spec
+                    .as_ref()
+                    .is_none_or(|s| bash_pattern_matches(s, &argv.join(" ")))
+            }
+            RuleKind::Ask | RuleKind::Deny => {
+                let Some(spec) = &self.spec else { return true };
+                let stripped = strip_wrappers(&c.argv, Strip::All);
+                [&c.argv[..], stripped].iter().any(|argv| {
+                    let text = argv.join(" ");
+                    if bash_pattern_matches(spec, &text) {
+                        return true;
+                    }
+                    let Some((first, rest)) = argv.split_first() else {
+                        return false;
+                    };
+                    let mut based = vec![basename(first)];
+                    based.extend(rest.iter().cloned());
+                    bash_pattern_matches(spec, &based.join(" "))
+                })
+            }
+        }
+    }
+
+    /// Whether this `Read` or `Edit` rule matches `path` (absolute and normalized). The
+    /// specifier is gitignore-style: `//abs`, `~/home`, `/` from the rule's `base_dir`,
+    /// otherwise from `cwd`. A pattern without an inner slash matches at any depth, and so
+    /// does a single-segment `dir/**` in deny and ask rules.
+    pub(crate) fn matches_path(
+        &self,
+        path: &Path,
+        cwd: &Path,
+        home: &Path,
+        kind: RuleKind,
+    ) -> bool {
+        let Some(spec) = &self.spec else { return true };
+        if !matches!(self.tool.as_str(), "Read" | "Edit") {
+            // Write(path), Glob(path) and Grep(path) are accepted but never match.
+            return false;
+        }
+        if spec.starts_with('!') {
+            // Negation only narrows a deny or ask list; on its own it matches nothing.
+            return false;
+        }
+        let (anchor, pattern, relative) = if let Some(rest) = spec.strip_prefix("//") {
+            (Path::new("/"), rest, false)
+        } else if spec == "~" {
+            (home, "", false)
+        } else if let Some(rest) = spec.strip_prefix("~/") {
+            (home, rest, false)
+        } else if let Some(rest) = spec.strip_prefix('/') {
+            (self.origin.base_dir.as_path(), rest, false)
+        } else if let Some(rest) = spec.strip_prefix("./") {
+            (cwd, rest, false)
+        } else {
+            (cwd, spec.as_str(), true)
+        };
+        let pattern = pattern.trim_end_matches('/');
+        let Ok(rel) = path.strip_prefix(crate::paths::normalize(anchor)) else {
+            return false;
+        };
+        if pattern.is_empty() {
+            return true;
+        }
+        let single_dir = pattern
+            .strip_suffix("/**")
+            .is_some_and(|d| !d.contains('/') && !d.is_empty());
+        let any_depth =
+            relative && (!pattern.contains('/') || (kind != RuleKind::Allow && single_dir));
+        let full = if any_depth {
+            format!("**/{pattern}")
+        } else {
+            pattern.to_owned()
+        };
+        let glob = GlobBuilder::new(&full)
+            .literal_separator(true)
+            .case_insensitive(kind != RuleKind::Allow)
+            .backslash_escape(true)
+            .build();
+        let Ok(glob) = glob else {
+            // An unreadable pattern blocks in deny and ask lists and approves nothing.
+            return kind != RuleKind::Allow;
+        };
+        let matcher = glob.compile_matcher();
+        // As in gitignore, a pattern that matches a directory covers everything below it.
+        rel.ancestors()
+            .filter(|a| !a.as_os_str().is_empty())
+            .any(|a| matcher.is_match(a))
+    }
+
+    /// Whether this rule matches a call to a tool without path or command specifiers.
+    /// `Tool(param:value)` compares a top-level scalar; an omitted parameter never matches.
+    /// Allow rules take no specifier there; any other specifier blocks in deny and ask.
+    pub(crate) fn matches_other(&self, input: &Value, kind: RuleKind) -> bool {
+        let Some(spec) = &self.spec else { return true };
+        if kind == RuleKind::Allow {
+            return false;
+        }
+        let Some((param, pattern)) = spec.split_once(':') else {
+            return true;
+        };
+        let is_ident = param
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && param.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !is_ident {
+            return true;
+        }
+        let value = match input.get(param) {
+            Some(Value::String(s)) => s.clone(),
+            Some(v @ (Value::Number(_) | Value::Bool(_))) => v.to_string(),
+            _ => return false,
+        };
+        wildcard_match(pattern, &value)
+    }
+}
+
+/// Bash rule matching: `*` matches any text, spaces included; a trailing ` *` that is the
+/// only wildcard also matches the bare command; a trailing `:*` is a trailing ` *`.
+fn bash_pattern_matches(spec: &str, text: &str) -> bool {
+    let spec = match spec.strip_suffix(":*") {
+        Some(head) => format!("{head} *"),
+        None => spec.to_owned(),
+    };
+    if spec.matches('*').count() == 1
+        && let Some(head) = spec.strip_suffix(" *")
+        && text == head
+    {
+        return true;
+    }
+    wildcard_match(&spec, text)
+}
+
+/// `*` matches any run of characters; everything else is literal.
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == '*' {
+            star = Some((pi, ti));
+            pi += 1;
+        } else if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some((sp, st)) = star {
+            pi = sp + 1;
+            ti = st + 1;
+            star = Some((sp, st + 1));
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&c| c == '*')
+}

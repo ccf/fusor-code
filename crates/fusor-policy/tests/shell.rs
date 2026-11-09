@@ -1,0 +1,340 @@
+//! Shell splitting, the read-only set and the Denied class.
+
+use std::path::Path;
+
+use fusor_policy::{SimpleCommand, denied_class, is_read_only, is_secret_path, split_commands};
+
+fn split(cmd: &str) -> Vec<SimpleCommand> {
+    split_commands(cmd).unwrap_or_else(|e| panic!("{cmd:?} should parse: {e}"))
+}
+
+fn argvs(cmd: &str) -> Vec<Vec<String>> {
+    split(cmd).into_iter().map(|c| c.argv).collect()
+}
+
+fn one(cmd: &str) -> SimpleCommand {
+    let mut cmds = split(cmd);
+    assert_eq!(cmds.len(), 1, "{cmd:?}");
+    cmds.remove(0)
+}
+
+#[test]
+fn splits_on_every_separator() {
+    assert_eq!(
+        argvs("a 1 && b 2 || c; d | e |& f & g\nh"),
+        [
+            vec!["a", "1"],
+            vec!["b", "2"],
+            vec!["c"],
+            vec!["d"],
+            vec!["e"],
+            vec!["f"],
+            vec!["g"],
+            vec!["h"]
+        ]
+    );
+}
+
+#[test]
+fn descends_into_subshells_substitutions_and_bodies() {
+    let got = argvs(
+        "echo $(rm -rf x) `id`; (rm a); { b; }; if c; then d; fi; for i in 1; do e; done; \
+         while f; do g; done; case x in y) h;; esac; fn() { k; }; ! m; echo \"$(n)\"",
+    );
+    let names: Vec<&str> = got
+        .iter()
+        .filter_map(|a| a.first())
+        .map(String::as_str)
+        .collect();
+    for want in [
+        "echo", "rm", "id", "b", "c", "d", "e", "f", "g", "h", "k", "m", "n",
+    ] {
+        assert!(names.contains(&want), "{want} missing from {names:?}");
+    }
+}
+
+#[test]
+fn words_are_unquoted() {
+    assert_eq!(
+        one(r#"echo "a b" 'c d' e\ f g"h"'i'"#).argv,
+        ["echo", "a b", "c d", "e f", "ghi"]
+    );
+    assert_eq!(one(r#"echo "a\"b\$c""#).argv, ["echo", "a\"b$c"]);
+}
+
+#[test]
+fn assignments_and_redirects_are_recorded() {
+    let c = one("A=1 B='x y' make -j > out 2>&1 < in");
+    assert_eq!(c.argv, ["make", "-j"]);
+    assert_eq!(
+        c.assignments,
+        [("A".into(), "1".into()), ("B".into(), "x y".into())]
+    );
+    let targets: Vec<(&str, &str)> = c
+        .redirects
+        .iter()
+        .map(|r| (r.op.as_str(), r.target.as_str()))
+        .collect();
+    assert_eq!(targets, [(">", "out"), (">&", "1"), ("<", "in")]);
+    // A redirect on a compound statement applies to every command inside it.
+    for c in split("{ a; b; } > out") {
+        assert_eq!(c.redirects.len(), 1, "{:?}", c.argv);
+    }
+    // Bare and declared assignments become commands too.
+    let cmds = split("PATH=/tmp; export X=1");
+    assert_eq!(cmds[0].argv, Vec::<String>::new());
+    assert_eq!(cmds[0].assignments, [("PATH".into(), "/tmp".into())]);
+    assert_eq!(cmds[1].argv[0], "export");
+    assert_eq!(cmds[1].assignments, [("X".into(), "1".into())]);
+}
+
+#[test]
+fn heredoc_bodies_are_data_but_substitutions_in_them_run() {
+    let c = split("cat <<'EOF'\n$(rm x)\nEOF");
+    assert_eq!(c.len(), 1, "a quoted heredoc body is data");
+    assert_eq!(c[0].redirects[0].op, "<<");
+    let names: Vec<String> = split("cat <<EOF\nhi $(rm x)\nEOF")
+        .into_iter()
+        .map(|c| c.argv[0].clone())
+        .collect();
+    assert!(names.contains(&"rm".to_string()), "{names:?}");
+}
+
+#[test]
+fn nested_shells_and_eval_are_split() {
+    let names: Vec<String> = split("bash -c 'git push origin' && eval \"rm x\"")
+        .into_iter()
+        .map(|c| c.argv[0].clone())
+        .collect();
+    for want in ["bash", "git", "eval", "rm"] {
+        assert!(
+            names.contains(&want.to_string()),
+            "{want} missing from {names:?}"
+        );
+    }
+}
+
+#[test]
+fn dangling_operator_is_unparseable() {
+    for cmd in [
+        "npm test &&",
+        "npm test ||",
+        "ls |",
+        "a; ;",
+        "diff <(ls) b",
+        "ls >(cat)",
+        "echo 'unterminated",
+        "if true; then",
+    ] {
+        assert!(
+            split_commands(cmd).is_err(),
+            "{cmd:?} should be unparseable"
+        );
+    }
+}
+
+#[test]
+fn code_text_in_quotes_with_arithmetic_is_unparseable() {
+    // The literal text becomes code once arithmetic evaluates `$x`.
+    assert!(split_commands("x='a[$(rm -rf ~)]'; echo $((x))").is_err());
+    assert!(split_commands("x='$(id)'; echo ${x@P}").is_err());
+    // Either on its own is fine.
+    assert!(split_commands("echo '$(id)'").is_ok());
+    assert!(split_commands("echo $((1+2))").is_ok());
+}
+
+#[test]
+fn read_only_set() {
+    for cmd in [
+        "git status",
+        "git diff HEAD~1",
+        "git log --oneline -5",
+        "git branch",
+        "git branch -a -v",
+        "git branch --list 'feat*'",
+        "git remote -v",
+        "ls -la",
+        "rg foo src",
+        "grep -n foo a.txt",
+        "find . -name '*.rs'",
+        "fd -e rs",
+        "cat a 2>/dev/null",
+        "cat a 2>&1",
+        "env",
+        "jq . a.json",
+        "LC_ALL=C sort a",
+        "echo hi > /dev/null",
+        "wc -l < a",
+        "[ -f a ]",
+    ] {
+        let cmds = split(cmd);
+        assert!(cmds.iter().all(is_read_only), "{cmd:?} should be read-only");
+    }
+    for cmd in [
+        "rg --pre x foo",
+        "cat a > b",
+        "cat a >> b",
+        "echo hi &> b",
+        "git push",
+        "git branch new",
+        "git branch -D x",
+        "git remote add o u",
+        "git -C /tmp/other status",
+        "git -c core.pager=x log",
+        "git diff --output=f",
+        "git diff --ext-diff",
+        "git grep -O foo",
+        "env FOO=1 ls",
+        "env ls",
+        "find . -delete",
+        "find . -exec rm {} ;",
+        "fd -x rm",
+        "fd -HX rm",
+        "sort -o out a",
+        "sort --compress-program=sh a",
+        "uniq a b",
+        "tree -o out",
+        "printf -v x %s y",
+        "test -v x",
+        "date -s now",
+        "PATH=/tmp ls",
+        "GIT_DIR=/x git status",
+        "make",
+        "cd /",
+        "$X a",
+        "rg --hostname-bin x foo",
+        "grep -rn foo .",
+        "grep -R foo .",
+        "grep --recursive foo .",
+        "grep -d recurse foo .",
+        "rg -uu foo",
+        "rg -. foo",
+        "rg --hidden foo",
+        "diff -r a b",
+        "diff --recursive a b",
+    ] {
+        let cmds = split(cmd);
+        assert!(
+            !cmds.iter().all(is_read_only),
+            "{cmd:?} should not be read-only"
+        );
+    }
+}
+
+#[test]
+fn denied_class_members() {
+    for (cmd, class) in [
+        ("git push", "git push"),
+        ("git push --force origin main", "git push"),
+        ("git -C x push", "git push"),
+        ("/usr/bin/git push", "git push"),
+        ("git -c alias.p=push p", "git push"),
+        ("git reset --hard HEAD~1", "force operation"),
+        ("git clean -fdx", "force operation"),
+        ("git clean --force", "force operation"),
+        ("git checkout -f main", "force operation"),
+        ("git branch -D x", "force operation"),
+        ("git branch --delete --force x", "force operation"),
+        ("npm publish", "deploy tool"),
+        ("pnpm publish --access public", "deploy tool"),
+        ("yarn publish", "deploy tool"),
+        ("cargo publish", "deploy tool"),
+        ("twine upload dist/*", "deploy tool"),
+        ("docker push img", "deploy tool"),
+        ("kubectl -n prod apply -f x.yaml", "deploy tool"),
+        ("kubectl delete pod x", "deploy tool"),
+        ("kubectl replace -f x", "deploy tool"),
+        ("helm install x y", "deploy tool"),
+        ("helm upgrade x y", "deploy tool"),
+        ("helm uninstall x", "deploy tool"),
+        ("terraform apply", "deploy tool"),
+        ("terraform -chdir=x destroy", "deploy tool"),
+        ("gh release create v1", "deploy tool"),
+        ("fly deploy", "deploy tool"),
+        ("flyctl deploy", "deploy tool"),
+        ("vercel --prod", "deploy tool"),
+        ("vercel deploy", "deploy tool"),
+        ("netlify deploy --prod", "deploy tool"),
+        ("wrangler deploy", "deploy tool"),
+        ("wrangler publish", "deploy tool"),
+        ("npx wrangler deploy", "deploy tool"),
+        ("sudo git push", "git push"),
+        ("timeout 5 git push", "git push"),
+        ("xargs -n1 git push", "git push"),
+        ("env -i A=1 git push", "git push"),
+    ] {
+        assert_eq!(denied_class(&one(cmd)), Some(class), "{cmd:?}");
+    }
+    for cmd in [
+        "git status",
+        "git commit -m 'push it'",
+        "git log --grep=push",
+        "git reset HEAD~1",
+        "git clean -n",
+        "git checkout main",
+        "git branch -d x",
+        "npm test",
+        "cargo build",
+        "docker build .",
+        "kubectl get pods",
+        "helm list",
+        "terraform plan",
+        "gh release list",
+        "vercel dev",
+        "wrangler dev",
+        "git -C",
+        "git -c",
+    ] {
+        assert_eq!(denied_class(&one(cmd)), None, "{cmd:?}");
+    }
+}
+
+#[test]
+fn secret_path_set() {
+    let home = Path::new("/home/u");
+    let fusor = Path::new("/home/u/.fusor");
+    for p in [
+        "/home/u/.ssh/id_rsa",
+        "/home/u/.ssh",
+        "/home/u/.aws/credentials",
+        "/home/u/.gnupg/x",
+        "/home/u/.config/gcloud/creds.json",
+        "/home/u/.kube/config",
+        "/home/u/.docker/config.json",
+        "/home/u/.netrc",
+        "/home/u/.claude/.credentials.json",
+        "/home/u/.codex/auth.json",
+        "/home/u/.fusor/trust.json",
+        "/work/repo/.env",
+        "/work/repo/app/.env.local",
+        "/work/repo/.env/x",
+        "/home/u/.SSH/id_rsa",
+        "/work/repo/.ENV",
+    ] {
+        assert!(is_secret_path(Path::new(p), home, fusor), "{p}");
+    }
+    for p in [
+        "/home/u/.claude/settings.json",
+        "/home/u/.codex/config.toml",
+        "/home/u/.kube/cache/x",
+        "/work/repo/.env.example",
+        "/work/repo/.env.sample",
+        "/work/repo/.env.template",
+        "/work/repo/.envrc",
+        "/work/repo/env",
+        "/other/.ssh/id_rsa",
+    ] {
+        assert!(!is_secret_path(Path::new(p), home, fusor), "{p}");
+    }
+    // FUSOR_HOME moves the trust file.
+    assert!(is_secret_path(
+        Path::new("/tmp/fh/trust.json"),
+        home,
+        Path::new("/tmp/fh")
+    ));
+    assert!(!is_secret_path(
+        Path::new("/home/u/.fusor/trust.json"),
+        home,
+        Path::new("/tmp/fh")
+    ));
+}

@@ -5,3 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+
+[dependencies]
+fusor-config.workspace = true
+fusor-protocol.workspace = true
+globset.workspace = true
+serde_json.workspace = true
+tree-sitter.workspace = true
+tree-sitter-bash.workspace = true
