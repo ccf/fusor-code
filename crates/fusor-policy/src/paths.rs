@@ -125,6 +125,23 @@ fn is_env_name(name: &str) -> bool {
     name == ".env" || (name.starts_with(".env.") && !ENV_EXCEPTIONS.contains(&name.as_str()))
 }
 
+/// Whether `dir` is, or is an ancestor of, a secret under home, Fusor's trust file or a
+/// `/proc` secret, so a recursive reader given `dir` reaches it. `.env` files are left
+/// out: every directory may hold one.
+pub(crate) fn holds_secret(dir: &Path, home: &Path, fusor_dir: &Path) -> bool {
+    let dir = lower(&normalize(dir));
+    let home = lower(&normalize(home));
+    if dir.starts_with("/proc") || Path::new("/proc").starts_with(&dir) {
+        return true;
+    }
+    SECRET_DIRS
+        .iter()
+        .chain(SECRET_FILES)
+        .map(|s| home.join(s))
+        .chain([lower(&normalize(fusor_dir)).join("trust.json")])
+        .any(|secret| secret.starts_with(&dir))
+}
+
 /// Whether a glob such as `~/.ss*/id_rsa` (already resolved to an absolute pattern) could
 /// name a secret path. Bash globs do not match a leading dot unless the pattern has one.
 pub(crate) fn glob_may_hit_secret(pattern: &Path, home: &Path, fusor_dir: &Path) -> bool {
@@ -188,7 +205,7 @@ pub(crate) fn glob_may_hit_secret(pattern: &Path, home: &Path, fusor_dir: &Path)
     })
 }
 
-fn has_glob(s: &str) -> bool {
+pub(crate) fn has_glob(s: &str) -> bool {
     s.contains(['*', '?', '['])
 }
 
@@ -300,11 +317,11 @@ pub(crate) fn resolve(s: &str, cwd: &Path, home: &Path) -> Vec<PathBuf> {
 /// `p` read lexically (`.` and `..` removed) and, when it differs, `p` as the file system
 /// resolves it, symlinks included, so `/tmp/x` on macOS also reads as `/private/tmp/x` and a
 /// dangling link reads as its target. `p` should be given as written, before
-/// normalizing: `link/../x` goes through `link`.
+/// normalizing: `link/../x` goes through `link`. Link targets with `..` are followed.
 pub(crate) fn forms(p: &Path) -> Vec<PathBuf> {
     let lexical = normalize(p);
     let mut out = vec![lexical.clone()];
-    if let Some(real) = resolve_links(p)
+    if let Some(real) = walk_links(p).real
         && real != lexical
     {
         out.push(real);
@@ -316,13 +333,28 @@ pub(crate) fn forms(p: &Path) -> Vec<PathBuf> {
 /// cannot be read, or one whose target has a `..` segment. Such a path is treated as
 /// outside the project and protected.
 pub(crate) fn has_unresolved_link(p: &Path) -> bool {
-    resolve_links(p).is_none()
+    let walk = walk_links(p);
+    walk.real.is_none() || walk.parent_target
+}
+
+/// Whether `p` passes through a symlink loop or a link that cannot be read, so where it
+/// leads is unknown.
+pub(crate) fn has_broken_link(p: &Path) -> bool {
+    walk_links(p).real.is_none()
+}
+
+/// What resolving a path's links found.
+struct Walk {
+    /// The path with every link resolved, or `None` for a loop or an unreadable link.
+    real: Option<PathBuf>,
+    /// Some link on the way had a target with a `..` segment.
+    parent_target: bool,
 }
 
 /// `p` resolved one component at a time as the kernel would: each symlink is read and its
-/// target walked in turn, and `..` drops the last real component. Components that do not
-/// exist are kept as written. `None` when a link cannot be resolved safely.
-fn resolve_links(p: &Path) -> Option<PathBuf> {
+/// target walked in turn, and `..` drops the last real component, so a target with `..`
+/// is followed correctly. Components that do not exist are kept as written.
+fn walk_links(p: &Path) -> Walk {
     let mut pending: Vec<std::ffi::OsString> = p
         .components()
         .rev()
@@ -331,6 +363,7 @@ fn resolve_links(p: &Path) -> Option<PathBuf> {
         .collect();
     let mut real = PathBuf::from("/");
     let mut hops = 0;
+    let mut parent_target = false;
     while let Some(c) = pending.pop() {
         if c == "." {
             continue;
@@ -342,13 +375,16 @@ fn resolve_links(p: &Path) -> Option<PathBuf> {
         let next = real.join(&c);
         if std::fs::symlink_metadata(&next).is_ok_and(|m| m.file_type().is_symlink()) {
             hops += 1;
-            if hops > 40 {
-                return None;
-            }
-            let target = std::fs::read_link(&next).ok()?;
-            if target.components().any(|c| c == Component::ParentDir) {
-                return None;
-            }
+            let target = match std::fs::read_link(&next) {
+                Ok(target) if hops <= 40 => target,
+                _ => {
+                    return Walk {
+                        real: None,
+                        parent_target,
+                    };
+                }
+            };
+            parent_target |= target.components().any(|c| c == Component::ParentDir);
             if target.is_absolute() {
                 real = PathBuf::from("/");
             }
@@ -363,7 +399,10 @@ fn resolve_links(p: &Path) -> Option<PathBuf> {
             real = next;
         }
     }
-    Some(real)
+    Walk {
+        real: Some(real),
+        parent_target,
+    }
 }
 
 /// Bash brace expansion of `word`: `a{b,c}d` and `{1..3}`, `{a..e}` sequences. `None`

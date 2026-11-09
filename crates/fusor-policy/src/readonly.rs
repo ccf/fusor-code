@@ -42,14 +42,14 @@ pub fn is_read_only(c: &SimpleCommand) -> bool {
     }
 }
 
-/// Prefix assignments a read-only command may carry.
-fn harmless_prefix(name: &str) -> bool {
+/// Prefix assignments a read-only command, or one an allow rule approves, may carry.
+pub(crate) fn harmless_prefix(name: &str) -> bool {
     matches!(name, "LANG" | "TZ" | "NO_COLOR" | "TERM" | "COLUMNS") || name.starts_with("LC_")
 }
 
-/// Assignments an allow rule never approves: they change which program runs, what it
-/// loads, which config it reads (`HOME`, `XDG_*`), where `cd` goes (`CDPATH`), or
-/// (`GLOBIGNORE`) which files a glob reaches.
+/// Assignments that change which program runs, what it loads, which config it reads
+/// (`HOME`, `XDG_*`), where `cd` goes (`CDPATH`), or (`GLOBIGNORE`) which files a glob
+/// reaches. A bare assignment of one is never read-only.
 pub(crate) fn is_dangerous_assignment(name: &str) -> bool {
     matches!(
         name,

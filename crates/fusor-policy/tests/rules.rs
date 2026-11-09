@@ -154,9 +154,15 @@ fn dangerous_assignments_block_allow_but_not_deny() {
         assert!(!bash_matches("Bash(make *)", cmd, RuleKind::Allow), "{cmd}");
         assert!(bash_matches("Bash(make *)", cmd, RuleKind::Deny), "{cmd}");
     }
-    assert!(bash_matches(
+    // Round 4: only locale and display settings keep an allow rule's approval.
+    assert!(!bash_matches(
         "Bash(make *)",
         "CC=clang make",
+        RuleKind::Allow
+    ));
+    assert!(bash_matches(
+        "Bash(make *)",
+        "LC_ALL=C TERM=dumb make",
         RuleKind::Allow
     ));
 }

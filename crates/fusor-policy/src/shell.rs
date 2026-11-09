@@ -24,6 +24,9 @@ pub struct SimpleCommand {
     /// arguments arrive at run time (`xargs`, `find -exec`). Nothing approves such a
     /// command automatically.
     pub non_literal: bool,
+    /// It sits in a loop or a function body, so it may run more than once, or later than
+    /// its place in the list.
+    pub repeats: bool,
 }
 
 /// A redirect such as `> out` (`op` `>`, `target` `out`) or `2>&1` (`>&`, `1`). For a
@@ -90,6 +93,8 @@ fn split_nested(cmd: &str, depth: usize) -> Result<Vec<SimpleCommand>, Unparseab
     if depth > MAX_NESTING {
         return Err(unparseable("shell scripts are nested too deeply"));
     }
+    let cmd = join_continuations(cmd)?;
+    let cmd = cmd.as_ref();
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_bash::LANGUAGE.into())
@@ -108,6 +113,7 @@ fn split_nested(cmd: &str, depth: usize) -> Result<Vec<SimpleCommand>, Unparseab
         out: Vec::new(),
         evaluates: false,
         code_text: false,
+        repeating: 0,
     };
     walker.walk(root, &[])?;
     if walker.evaluates && walker.code_text {
@@ -136,9 +142,13 @@ fn push_with_children(
     }
     let nested = nested_script(&c.argv);
     let execs = exec_commands(&c.argv);
+    let repeats = c.repeats;
     out.push(c);
     if let Some(script) = nested {
-        out.extend(split_nested(&script, depth + 1)?);
+        out.extend(split_nested(&script, depth + 1)?.into_iter().map(|mut n| {
+            n.repeats |= repeats;
+            n
+        }));
     }
     for argv in execs {
         // `find -exec` and `fd -x` fill in file names at run time.
@@ -146,6 +156,7 @@ fn push_with_children(
             SimpleCommand {
                 argv,
                 non_literal: true,
+                repeats,
                 ..Default::default()
             },
             depth + 1,
@@ -304,6 +315,8 @@ struct Walker<'s> {
     evaluates: bool,
     /// The script holds quoted or escaped text that looks like a substitution.
     code_text: bool,
+    /// How many loops and function bodies enclose the node being walked.
+    repeating: usize,
 }
 
 impl<'s> Walker<'s> {
@@ -312,6 +325,17 @@ impl<'s> Walker<'s> {
     }
 
     fn walk(&mut self, node: Node, redirects: &[Redirect]) -> Result<(), Unparseable> {
+        let repeats = matches!(
+            node.kind(),
+            "for_statement" | "c_style_for_statement" | "while_statement" | "function_definition"
+        );
+        self.repeating += usize::from(repeats);
+        let walked = self.walk_node(node, redirects);
+        self.repeating -= usize::from(repeats);
+        walked
+    }
+
+    fn walk_node(&mut self, node: Node, redirects: &[Redirect]) -> Result<(), Unparseable> {
         let kind = node.kind();
         if !node.is_named() {
             return Ok(());
@@ -397,8 +421,17 @@ impl<'s> Walker<'s> {
                 }
                 return self.walk_children(node, redirects);
             }
-            "raw_string" | "ansi_c_string" | "word" | "string_content" | "heredoc_body"
-            | "heredoc_content" => {
+            "ansi_c_string" => {
+                let Some(value) = decode_ansi_c(self.text(node)) else {
+                    return Err(unparseable(format!(
+                        "the ANSI-C string `{}` has an escape this policy does not decode",
+                        self.text(node)
+                    )));
+                };
+                self.code_text |=
+                    value.contains("$(") || value.contains("${") || value.contains('`');
+            }
+            "raw_string" | "word" | "string_content" | "heredoc_body" | "heredoc_content" => {
                 if node.named_child_count() == 0 {
                     let t = self.text(node);
                     self.code_text |= t.contains("$(") || t.contains("${") || t.contains('`');
@@ -559,7 +592,8 @@ impl<'s> Walker<'s> {
         Ok(())
     }
 
-    fn push(&mut self, c: SimpleCommand) {
+    fn push(&mut self, mut c: SimpleCommand) {
+        c.repeats |= self.repeating > 0;
         self.out.push(c);
     }
 
@@ -664,6 +698,7 @@ impl<'s> Walker<'s> {
         };
         match node.kind() {
             "number" | "raw_string" => true,
+            "ansi_c_string" => decode_ansi_c(self.text(node)).is_some(),
             "word" => unquoted_literal(self.text(node)) && braces_fixed(&self.word(node)),
             "string" => named_children(node).all(|c| c.kind() == "string_content"),
             "concatenation" => {
@@ -759,6 +794,8 @@ impl<'s> Walker<'s> {
                 .get(1..text.len().saturating_sub(1))
                 .unwrap_or_default()
                 .to_owned(),
+            // Checked in `walk`: an undecodable string makes the command unparseable.
+            "ansi_c_string" => decode_ansi_c(text).unwrap_or_default(),
             "string" => {
                 let inner_start = node.start_byte() + 1;
                 let inner_end = node.end_byte().saturating_sub(1).max(inner_start);
@@ -924,6 +961,159 @@ fn unescape_double_quoted(s: &str) -> String {
         }
     }
     out
+}
+
+/// `cmd` with each backslash-newline removed outside single quotes and comments, as Bash
+/// does before it splits words: `tr\<newline>ap` is `trap`. tree-sitter would split the
+/// word there instead.
+///
+/// Heredocs, ANSI-C strings, backticks and substitutions inside double quotes change the
+/// quoting rules in ways this scan does not follow. When the command has one of them, the
+/// text is left as it is, and a backslash-newline that does not follow whitespace (and so
+/// may join two parts of a word) makes the command unparseable.
+fn join_continuations(cmd: &str) -> Result<std::borrow::Cow<'_, str>, Unparseable> {
+    if !cmd.contains("\\\n") {
+        return Ok(cmd.into());
+    }
+    #[derive(PartialEq)]
+    enum State {
+        Normal,
+        Single,
+        Double,
+        Comment,
+    }
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut out = String::with_capacity(cmd.len());
+    let mut state = State::Normal;
+    let mut i = 0;
+    let mut followed = true;
+    while i < chars.len() && followed {
+        let (c, next) = (chars[i], chars.get(i + 1).copied());
+        match state {
+            State::Normal | State::Double if c == '\\' => {
+                if next != Some('\n') {
+                    out.push(c);
+                    out.extend(next);
+                }
+                i += 2;
+                continue;
+            }
+            State::Normal => match c {
+                '\'' => state = State::Single,
+                '"' => state = State::Double,
+                '`' => followed = false,
+                '$' if next == Some('\'') => followed = false,
+                '<' if next == Some('<') && chars.get(i + 2) != Some(&'<') => followed = false,
+                '#' if out
+                    .chars()
+                    .last()
+                    .is_none_or(|p| p.is_whitespace() || ";&|()".contains(p)) =>
+                {
+                    state = State::Comment
+                }
+                _ => {}
+            },
+            State::Double => match c {
+                '"' => state = State::Normal,
+                '`' => followed = false,
+                '$' if next == Some('(') => followed = false,
+                _ => {}
+            },
+            State::Single if c == '\'' => state = State::Normal,
+            State::Comment if c == '\n' => state = State::Normal,
+            State::Single | State::Comment => {}
+        }
+        out.push(c);
+        i += 1;
+    }
+    if followed {
+        return Ok(out.into());
+    }
+    // Fallback: keep the text, and refuse a continuation that may join a word.
+    for (i, _) in cmd.match_indices("\\\n") {
+        let before = &cmd[..i];
+        let run = before.len() - before.trim_end_matches('\\').len();
+        if run % 2 == 1 {
+            // This backslash is itself escaped: a literal backslash, then a newline.
+            continue;
+        }
+        if before.chars().last().is_some_and(|p| !p.is_whitespace()) {
+            return Err(unparseable(
+                "a backslash-newline joins a word in a command whose quoting this policy cannot follow",
+            ));
+        }
+    }
+    Ok(cmd.into())
+}
+
+/// The value of an ANSI-C string `$'...'` (given with its quotes), or `None` for an
+/// escape outside the standard set or a byte outside ASCII. A NUL ends the value, as in
+/// Bash.
+fn decode_ansi_c(text: &str) -> Option<String> {
+    let inner = text.strip_prefix("$'")?.strip_suffix('\'')?;
+    let mut out = String::new();
+    let mut chars = inner.chars().peekable();
+    let digits = |chars: &mut std::iter::Peekable<std::str::Chars>, radix: u32, max: usize| {
+        let mut v: u32 = 0;
+        let mut n = 0;
+        while n < max
+            && let Some(d) = chars.peek().and_then(|c| c.to_digit(radix))
+        {
+            v = v * radix + d;
+            chars.next();
+            n += 1;
+        }
+        (n > 0).then_some(v)
+    };
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let e = chars.next()?;
+        let decoded = match e {
+            'a' => '\u{7}',
+            'b' => '\u{8}',
+            'e' | 'E' => '\u{1b}',
+            'f' => '\u{c}',
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'v' => '\u{b}',
+            '\\' | '\'' | '"' | '?' => e,
+            '0'..='7' => {
+                let mut v = e.to_digit(8)?;
+                for _ in 0..2 {
+                    match chars.peek().and_then(|c| c.to_digit(8)) {
+                        Some(d) => {
+                            v = v * 8 + d;
+                            chars.next();
+                        }
+                        None => break,
+                    }
+                }
+                ascii(v)?
+            }
+            'x' => ascii(digits(&mut chars, 16, 2)?)?,
+            'u' => char::from_u32(digits(&mut chars, 16, 4)?)?,
+            'U' => char::from_u32(digits(&mut chars, 16, 8)?)?,
+            'c' => match chars.next()? {
+                '?' => '\u{7f}',
+                x if x.is_ascii() => char::from(x.to_ascii_uppercase() as u8 & 0x1f),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        if decoded == '\0' {
+            break;
+        }
+        out.push(decoded);
+    }
+    Some(out)
+}
+
+fn ascii(v: u32) -> Option<char> {
+    (v < 0x80).then(|| char::from(v as u8))
 }
 
 /// `-abc`, a bundle of short options.

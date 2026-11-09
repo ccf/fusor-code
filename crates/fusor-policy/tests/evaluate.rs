@@ -1097,3 +1097,241 @@ fn r3_literal_input_redirects_keep_approval() {
     let p = policy(rules, PermissionMode::Default, false);
     assert_bash(&p, "cat < ../secret/x", "deny");
 }
+
+// Review round 4.
+
+/// A temp tree with home at `<tmp>/home`, the project at `<home>/git/repo`, and symlinks
+/// in the project that lead to secrets through `..` targets.
+struct LinkTree {
+    _dir: tempfile::TempDir,
+    home: PathBuf,
+    root: PathBuf,
+}
+
+fn link_tree() -> LinkTree {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let root = home.join("git/repo");
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::write(home.join(".ssh/id_rsa"), "key").unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join(".env"), "TOKEN=x").unwrap();
+    std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+    symlink("../../.ssh/id_rsa", root.join("notes.txt")).unwrap();
+    symlink("../../.ssh", root.join("sshdir")).unwrap();
+    symlink("../.env", root.join("src/cfg")).unwrap();
+    symlink(dir.path().join("sub"), root.join("l")).unwrap();
+    symlink("loop", root.join("loop")).unwrap();
+    LinkTree {
+        _dir: dir,
+        home,
+        root,
+    }
+}
+
+fn tree_decide(
+    t: &LinkTree,
+    mode: PermissionMode,
+    unattended: bool,
+    tool: &str,
+    input: Value,
+) -> Decision {
+    let p = Policy::from_settings(
+        &PermissionSettings::default(),
+        mode,
+        unattended,
+        &t.root,
+        &t.home,
+        &t.home.join(".fusor"),
+    );
+    evaluate(
+        &p,
+        &ToolCall {
+            tool,
+            input: &input,
+            cwd: &t.root,
+        },
+    )
+}
+
+const ATTENDED_UNATTENDED_BYPASS: [(PermissionMode, bool); 3] = [
+    (PermissionMode::Default, false),
+    (PermissionMode::Default, true),
+    (PermissionMode::BypassPermissions, false),
+];
+
+#[test]
+fn r4_links_with_parent_targets_reach_secrets() {
+    let t = link_tree();
+    for (mode, unattended) in ATTENDED_UNATTENDED_BYPASS {
+        for cmd in [
+            "cat notes.txt",
+            "wc -l < notes.txt",
+            "cat sshdir/id_rsa",
+            "cat src/cfg",
+            // Lexical normalization before the link walk (item 7).
+            "cat l/../home/.ssh/id_rsa",
+            "cat sshdir/../.ssh/id_rsa",
+        ] {
+            let got = tree_decide(&t, mode, unattended, "Bash", json!({ "command": cmd }));
+            assert_eq!(
+                kind(&got),
+                "deny",
+                "{cmd:?} {mode:?} unattended={unattended}: {got:?}"
+            );
+        }
+        for name in ["notes.txt", "sshdir/id_rsa", "src/cfg"] {
+            let got = tree_decide(&t, mode, unattended, "Read", json!({ "file_path": name }));
+            assert_eq!(
+                kind(&got),
+                "deny",
+                "Read {name} {mode:?} unattended={unattended}"
+            );
+        }
+        // A link loop may hide a secret: never Allow.
+        let got = tree_decide(&t, mode, unattended, "Read", json!({ "file_path": "loop" }));
+        assert_ne!(kind(&got), "allow", "Read loop {mode:?}");
+        let got = tree_decide(
+            &t,
+            mode,
+            unattended,
+            "Bash",
+            json!({ "command": "cat loop" }),
+        );
+        assert_ne!(kind(&got), "allow", "cat loop {mode:?}");
+    }
+    // Ordinary files in the tree are still read.
+    let got = tree_decide(
+        &t,
+        PermissionMode::Default,
+        false,
+        "Bash",
+        json!({ "command": "cat src/main.rs" }),
+    );
+    assert_eq!(kind(&got), "allow");
+}
+
+#[test]
+fn r4_line_continuations_inside_words_are_joined() {
+    for cmd in [
+        "tr\\\nap 'touch PWNED' EXIT",
+        "tr\\\nuncate -s0 src/main.rs",
+        "cat .e\\\nnv",
+        "cat ~/.ss\\\nh/id_rsa",
+    ] {
+        let p = policy(Rules::default(), PermissionMode::Default, false);
+        assert_ne!(kind(&bash(&p, cmd)), "allow", "{cmd:?} with no rules");
+        let p = policy(Rules::default(), PermissionMode::Default, true);
+        assert_eq!(kind(&bash(&p, cmd)), "deny", "{cmd:?} unattended");
+    }
+    let p = policy(Rules::default(), PermissionMode::Default, false);
+    assert_bash(&p, "cat .e\\\nnv", "deny");
+    assert_bash(&p, "cat ~/.ss\\\nh/id_rsa", "deny");
+    for cmd in ["git pu\\\nsh origin main", "echo x | ba\\\nsh"] {
+        let p = policy(Rules::default(), PermissionMode::BypassPermissions, true);
+        assert_eq!(
+            kind(&bash(&p, cmd)),
+            "deny",
+            "{cmd:?} under bypass unattended"
+        );
+        assert_sticky(cmd);
+    }
+    // A continuation between words keeps the usual verdict.
+    let p = policy(Rules::default(), PermissionMode::Default, false);
+    assert_bash(&p, "cargo build \\\n  --release", "ask");
+    let p = policy(
+        allow(&["Bash(cargo build *)"]),
+        PermissionMode::Default,
+        false,
+    );
+    assert_bash(&p, "cargo build \\\n  --release", "allow");
+}
+
+#[test]
+fn r4_recursive_readers_above_secrets_are_sticky() {
+    for cmd in [
+        "rg SECRET ~/.config",
+        "rg SECRET ~/.codex",
+        "rg SECRET ~/.cargo ~/.docker",
+        "rg -a SECRET /proc/self",
+        "grep -r SECRET ~/.config",
+    ] {
+        assert_never_allowed_under(cmd, &["Bash(rg *)", "Bash(grep *)"]);
+        assert_sticky(cmd);
+    }
+    let p = policy(Rules::default(), PermissionMode::Default, false);
+    assert_bash(&p, "rg TODO src", "allow");
+}
+
+#[test]
+fn r4_cd_in_a_loop_or_function_taints_the_whole_list() {
+    for cmd in [
+        "for i in 1 2 3; do cat .ssh/id_rsa; cd ..; done",
+        "while true; do cat .ssh/id_rsa; cd ..; done",
+        "f() { cd ..; }; f; f; f; cat .ssh/id_rsa",
+    ] {
+        assert_never_allowed_under(cmd, &["Bash(cd *)", "Bash(cat *)", "Bash(f *)"]);
+        let p = policy(
+            allow(&["Bash(cd *)", "Bash(cat *)"]),
+            PermissionMode::BypassPermissions,
+            false,
+        );
+        assert_ne!(kind(&bash(&p, cmd)), "allow", "{cmd:?} under bypass");
+    }
+}
+
+#[test]
+fn r4_only_harmless_assignments_keep_rule_approval() {
+    for cmd in [
+        "VISUAL='touch PWN2; false' git commit",
+        "EDITOR=x git commit -a",
+        "SSH_ASKPASS=x git commit",
+        "VISUAL='touch PWN2; false'; git commit",
+        "export VISUAL=x; git commit",
+    ] {
+        let p = policy(
+            allow(&["Bash(git commit *)"]),
+            PermissionMode::Default,
+            true,
+        );
+        assert_eq!(kind(&bash(&p, cmd)), "deny", "{cmd:?} unattended");
+    }
+    let p = policy(
+        allow(&["Bash(git commit *)"]),
+        PermissionMode::Default,
+        true,
+    );
+    assert_bash(&p, "LC_ALL=C git commit -m x", "allow");
+    assert_bash(&p, "TZ=UTC NO_COLOR=1 git commit -m x", "allow");
+}
+
+#[test]
+fn r4_ansi_c_strings_reach_the_secret_check() {
+    for cmd in [
+        r"cat $'.env'",
+        r"cat $'\x2eenv'",
+        r"cat ~/$'\x2essh'/id_rsa",
+    ] {
+        assert_always_denied(cmd);
+        let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+        assert_bash(&p, cmd, "deny");
+    }
+    // Undecodable is unparseable.
+    assert_sticky(r"cat $'\q'");
+}
+
+#[test]
+fn r4_glob_options_and_namerefs_are_sticky() {
+    for cmd in [
+        "shopt -s dotglob; cat *",
+        "shopt -s extglob",
+        "set -o noglob",
+        "declare -n r=GLOBIGNORE; r=x",
+        "typeset -n r=GLOBIGNORE",
+        "f() { local -n r=GLOBIGNORE; r=x; }",
+    ] {
+        assert_sticky(cmd);
+        assert_never_allowed_under(cmd, &["Bash(cat *)", "Bash(shopt *)", "Bash(declare *)"]);
+    }
+}

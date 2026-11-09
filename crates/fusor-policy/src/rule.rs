@@ -7,7 +7,7 @@ use fusor_config::RuleOrigin;
 use globset::GlobBuilder;
 use serde_json::Value;
 
-use crate::readonly::{is_dangerous_assignment, is_hazardous};
+use crate::readonly::{harmless_prefix, is_hazardous};
 use crate::shell::{Redirect, SimpleCommand, Strip, args_from_stdin, basename, strip_wrappers};
 
 /// A parsed permission rule. `spec` is `None` for a bare tool name, and `Bash(*)` parses
@@ -139,9 +139,7 @@ impl Rule {
         }
         match kind {
             RuleKind::Allow => {
-                if c.assignments
-                    .iter()
-                    .any(|(n, _)| is_dangerous_assignment(n))
+                if c.assignments.iter().any(|(n, _)| !harmless_prefix(n))
                     || c.non_literal
                     || args_from_stdin(&c.argv)
                     || !c.redirects.iter().all(Redirect::allows_approval)

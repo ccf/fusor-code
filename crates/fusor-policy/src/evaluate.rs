@@ -1,6 +1,6 @@
 //! The decision for one tool call.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use fusor_config::PermissionSettings;
 use fusor_protocol::Decision;
@@ -8,14 +8,14 @@ use serde_json::Value;
 
 use crate::denied::{denied_class, is_denied_tool};
 use crate::paths::{
-    expand_braces, expand_home, forms, glob_may_hit_secret, has_unresolved_link, is_protected_path,
-    is_secret_path, normalize, resolve,
+    expand_braces, expand_home, forms, glob_may_hit_secret, has_broken_link, has_glob,
+    has_unresolved_link, holds_secret, is_protected_path, is_secret_path, normalize, resolve,
 };
-use crate::readonly::is_read_only;
+use crate::readonly::{harmless_prefix, is_read_only};
 use crate::rule::{Rule, RuleError, RuleKind, parse_rule};
 use crate::shell::{
-    SimpleCommand, Strip, args_from_stdin, basename, is_dynamic, reads_script_from_stdin,
-    split_commands, strip_wrappers,
+    SimpleCommand, Strip, args_from_stdin, basename, is_dynamic, is_short_cluster,
+    reads_script_from_stdin, split_commands, strip_wrappers,
 };
 
 /// Prefixed to the reason when an unattended run turns an Ask into a Deny.
@@ -135,20 +135,60 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    fn is_secret(&self, path: &Path) -> bool {
-        forms(path).iter().any(|f| {
+    /// Whether `path` (joined but not normalized) is a secret, read lexically and with its
+    /// links resolved, `..` targets included. A link loop or unreadable link may hide one.
+    fn secrecy(&self, path: &Path) -> Secrecy {
+        let secret = forms(path).iter().any(|f| {
             self.homes
                 .iter()
                 .any(|h| self.fusor_dirs.iter().any(|d| is_secret_path(f, h, d)))
-        })
+        });
+        if secret {
+            Secrecy::Secret
+        } else if has_broken_link(path) {
+            Secrecy::Unknown
+        } else {
+            Secrecy::Not
+        }
     }
 
-    fn glob_is_secret(&self, pattern: &Path) -> bool {
-        self.homes.iter().any(|h| {
-            self.fusor_dirs
+    /// Whether a glob pattern (joined but not normalized) may match a secret. The literal
+    /// directories before the first glob are resolved through their links. A `..` after a
+    /// glob climbs out of whatever the glob matched, which may be a link, so it is unknown.
+    fn glob_secrecy(&self, pattern: &Path) -> Secrecy {
+        let comps: Vec<Component> = pattern.components().collect();
+        let first_glob = comps
+            .iter()
+            .position(|c| has_glob(&c.as_os_str().to_string_lossy()))
+            .unwrap_or(comps.len());
+        if comps[first_glob..].contains(&Component::ParentDir) {
+            return Secrecy::Unknown;
+        }
+        let prefix: PathBuf = comps[..first_glob].iter().collect();
+        let rest: PathBuf = comps[first_glob..].iter().collect();
+        let hit = forms(&prefix).iter().any(|f| {
+            self.homes.iter().any(|h| {
+                self.fusor_dirs
+                    .iter()
+                    .any(|d| glob_may_hit_secret(&f.join(&rest), h, d))
+            })
+        });
+        if hit {
+            Secrecy::Secret
+        } else if has_broken_link(&prefix) {
+            Secrecy::Unknown
+        } else {
+            Secrecy::Not
+        }
+    }
+
+    /// Whether `dir` is, or holds, a secret under home or the Fusor directory.
+    fn holds_secret(&self, dir: &Path) -> bool {
+        forms(dir).iter().any(|f| {
+            self.homes
                 .iter()
-                .any(|d| glob_may_hit_secret(pattern, h, d))
-        })
+                .any(|h| self.fusor_dirs.iter().any(|d| holds_secret(f, h, d)))
+        }) || has_broken_link(dir)
     }
 
     fn is_protected(&self, path: &Path) -> bool {
@@ -166,6 +206,16 @@ impl<'a> Ctx<'a> {
                 .iter()
                 .all(|f| self.roots.iter().any(|r| f.starts_with(r)))
     }
+}
+
+/// Whether a path names a secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Secrecy {
+    Not,
+    /// It passes through a link loop or an unreadable link, or a glob climbs out of a
+    /// match with `..`: it may name a secret.
+    Unknown,
+    Secret,
 }
 
 /// A tool call to decide on. `cwd` is the session's working directory at the call.
@@ -279,7 +329,11 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     };
 
     // 3. Secret paths in any word or redirect target.
-    let CwdTrack { cwds, taint_after } = track_cwds(cx, &cmds, call.cwd);
+    let CwdTrack {
+        cwds,
+        taint_after,
+        taint_all,
+    } = track_cwds(cx, &cmds, call.cwd);
     let mut asks: Vec<(AskKind, String)> = Vec::new();
     let mut brace_overflow: Option<String> = None;
     for c in &cmds {
@@ -301,11 +355,21 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                     )
                 });
             }
-            if word_names_secret(cx, w, &cwds) {
-                return Outcome::Deny(format!(
-                    "`{}` touches a secret path ({w}); this is never allowed",
-                    show(c)
-                ));
+            match word_secrecy(cx, w, &cwds) {
+                Secrecy::Secret => {
+                    return Outcome::Deny(format!(
+                        "`{}` touches a secret path ({w}); this is never allowed",
+                        show(c)
+                    ));
+                }
+                Secrecy::Unknown => asks.push((
+                    AskKind::Sticky,
+                    format!(
+                        "`{}` names {w}, which passes through a symlink that cannot be resolved and may reach a secret",
+                        show(c)
+                    ),
+                )),
+                Secrecy::Not => {}
             }
         }
     }
@@ -315,9 +379,10 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     for c in &cmds {
         for arg in c.argv.iter().skip(1) {
             for cwd in &cwds {
-                let path =
-                    normalize(&cwd.join(expand_home(arg, &p.home).unwrap_or_else(|| arg.clone())));
-                if let Some(r) = path_rule(p, RuleKind::Deny, "Read", &path, call.cwd) {
+                // Joined as written, so `path_rule` resolves `link/..` through the link.
+                let joined = cwd.join(expand_home(arg, &p.home).unwrap_or_else(|| arg.clone()));
+                let path = normalize(&joined);
+                if let Some(r) = path_rule(p, RuleKind::Deny, "Read", &joined, call.cwd) {
                     return Outcome::Deny(format!(
                         "`{}` names {arg}, which matches the deny rule {}",
                         show(c),
@@ -387,6 +452,30 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                     show(c)
                 ),
             ));
+        }
+        if let Some(what) = changes_globbing_or_names(&c.argv) {
+            asks.push((AskKind::Sticky, format!("`{}` {what}", show(c))));
+        }
+        if reads_recursively(&c.argv) {
+            let argv = strip_wrappers(&c.argv, Strip::All);
+            let operands = argv.iter().skip(1).filter(|a| !a.starts_with('-'));
+            let dirs = operands
+                .flat_map(|a| {
+                    let a = expand_home(a, &p.home).unwrap_or_else(|| a.clone());
+                    cwds.iter().map(move |cwd| cwd.join(&a))
+                })
+                // With no directory operand, it reads the current one.
+                .chain(cwds.iter().cloned());
+            if let Some(dir) = dirs.into_iter().find(|d| cx.holds_secret(d)) {
+                asks.push((
+                    AskKind::Sticky,
+                    format!(
+                        "`{}` reads {} recursively, which holds a secret path",
+                        show(c),
+                        dir.display()
+                    ),
+                ));
+            }
         }
         if c.non_literal || args_from_stdin(&c.argv) {
             // A run-time word in a Denied-class tool may be its denied subcommand, and a
@@ -459,6 +548,25 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
 
     // 6. Every command allowed by a rule or read-only, and none after a `cd` out of the
     // project.
+    if taint_all && let Some(c) = cmds.first() {
+        asks.push((
+            AskKind::Plain,
+            format!(
+                "`{}` runs in a list where a loop or function may `cd` out of the project",
+                show(c)
+            ),
+        ));
+    }
+    // An assignment exported to later commands (`VISUAL=...; git commit`).
+    if let Some(c) = cmds.iter().find(|c| sets_shell_variable(c)) {
+        asks.push((
+            AskKind::Plain,
+            format!(
+                "`{}` sets a variable later commands may read from their environment",
+                show(c)
+            ),
+        ));
+    }
     if let Some(i) = taint_after
         && let Some(c) = cmds.get(i + 1..).and_then(|rest| rest.first())
     {
@@ -507,6 +615,9 @@ struct CwdTrack {
     /// followed, or after a `CDPATH` assignment. From there on nothing is approved
     /// automatically.
     taint_after: Option<usize>,
+    /// A `cd` in a loop or function body may leave the project before any command of the
+    /// list runs again, so nothing in it is approved automatically.
+    taint_all: bool,
 }
 
 fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
@@ -514,6 +625,7 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
     let mut cur = normalize(cwd);
     let mut cwds = vec![cur.clone()];
     let mut taint_after: Option<usize> = None;
+    let mut taint_all = false;
     let mut cdpath: Vec<PathBuf> = Vec::new();
     for (i, c) in cmds.iter().enumerate() {
         for (name, value) in &c.assignments {
@@ -534,6 +646,18 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
             continue;
         }
         let target = args.iter().find(|a| !a.starts_with('-'));
+        // In a loop or function body, a `cd` that is not to a fixed directory in the
+        // project may run any number of times: `cd ..` three times reaches home. Every
+        // directory above, home and `/` become possible cwds.
+        let fixed_inside = target
+            .filter(|t| name != "popd" && !c.non_literal && !is_dynamic(t))
+            .map(|t| PathBuf::from(expand_home(t, &home).unwrap_or_else(|| t.clone())))
+            .is_some_and(|t| t.is_absolute() && cx.inside_root(&t));
+        if c.repeats && !fixed_inside {
+            taint_all = true;
+            cwds.extend(cur.ancestors().map(Path::to_path_buf));
+            cwds.extend([home.clone(), PathBuf::from("/")]);
+        }
         match target {
             Some(t) if name != "popd" && !c.non_literal && !is_dynamic(t) => {
                 let t = expand_home(t, &home).unwrap_or_else(|| t.clone());
@@ -559,8 +683,13 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
             }
         }
     }
-    cwds.dedup();
-    CwdTrack { cwds, taint_after }
+    let mut seen = std::collections::HashSet::new();
+    cwds.retain(|d| seen.insert(d.clone()));
+    CwdTrack {
+        cwds,
+        taint_after,
+        taint_all,
+    }
 }
 
 /// Whether a shell word may name a secret path, read as a path from each possible cwd,
@@ -568,17 +697,20 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
 /// Brace expansions larger than this ask rather than being checked word by word.
 const BRACE_LIMIT: usize = 1024;
 
-fn word_names_secret(cx: &Ctx, word: &str, cwds: &[PathBuf]) -> bool {
+fn word_secrecy(cx: &Ctx, word: &str, cwds: &[PathBuf]) -> Secrecy {
     // Brace expansion first: `.{e,x}nv` is `.env` and `.xnv`. A larger one asks (above).
     let Some(words) = expand_braces(word, BRACE_LIMIT) else {
-        return false;
+        return Secrecy::Not;
     };
     words
         .iter()
-        .any(|w| expanded_word_names_secret(cx, w, cwds))
+        .map(|w| expanded_word_secrecy(cx, w, cwds))
+        .max()
+        .unwrap_or(Secrecy::Not)
 }
 
-fn expanded_word_names_secret(cx: &Ctx, word: &str, cwds: &[PathBuf]) -> bool {
+fn expanded_word_secrecy(cx: &Ctx, word: &str, cwds: &[PathBuf]) -> Secrecy {
+    let mut worst = Secrecy::Not;
     let mut candidates = vec![word.to_owned()];
     if let Some((_, after)) = word.split_once('=') {
         candidates.push(after.to_owned());
@@ -600,12 +732,11 @@ fn expanded_word_names_secret(cx: &Ctx, word: &str, cwds: &[PathBuf]) -> bool {
             if tail.contains(['$', '`']) {
                 continue;
             }
-            let bases = [&cx.p.home, &cx.p.fusor_dir];
-            if bases
-                .iter()
-                .any(|b| expanded_word_names_secret(cx, tail, &[normalize(b)]))
-            {
-                return true;
+            for b in [&cx.p.home, &cx.p.fusor_dir] {
+                worst = worst.max(expanded_word_secrecy(cx, tail, &[normalize(b)]));
+                if worst == Secrecy::Secret {
+                    return worst;
+                }
             }
         }
     }
@@ -632,18 +763,100 @@ fn expanded_word_names_secret(cx: &Ctx, word: &str, cwds: &[PathBuf]) -> bool {
         }
         let globbed = candidate.contains(['*', '?', '[']);
         for cwd in &bases {
-            let path = normalize(&cwd.join(&candidate));
-            let hit = if globbed {
-                cx.glob_is_secret(&path)
+            // Joined as written: `link/..` must go through the link, so no lexical
+            // normalization before the link walk.
+            let path = cwd.join(&candidate);
+            let found = if globbed {
+                cx.glob_secrecy(&path)
             } else {
-                cx.is_secret(&path)
+                cx.secrecy(&path)
             };
-            if hit {
-                return true;
+            worst = worst.max(found);
+            if worst == Secrecy::Secret {
+                return worst;
             }
         }
     }
-    false
+    worst
+}
+
+/// Whether `argv` reads the files below the directories it is given: `rg`, `ag`, `ack`
+/// and `tar` always; `grep`, `diff`, `cp`, `scp`, `rsync` and `zip` with their recursive
+/// flags.
+fn reads_recursively(argv: &[String]) -> bool {
+    let argv = strip_wrappers(argv, Strip::All);
+    let Some((name, args)) = argv.split_first() else {
+        return false;
+    };
+    let flag = |short: &[char], long: &[&str]| {
+        args.iter().any(|a| {
+            (is_short_cluster(a) && a.contains(short)) || long.iter().any(|l| a.starts_with(l))
+        })
+    };
+    match basename(name).as_str() {
+        "rg" | "ag" | "ack" | "tar" | "bsdtar" | "gtar" => true,
+        "grep" | "egrep" | "fgrep" => {
+            flag(
+                &['r', 'R'],
+                &[
+                    "--recursive",
+                    "--dereference-recursive",
+                    "--directories=recurse",
+                ],
+            ) || args.iter().any(|a| a == "recurse")
+        }
+        "diff" => flag(&['r'], &["--recursive"]),
+        "cp" | "scp" | "rsync" => flag(&['r', 'R', 'a'], &["--recursive", "--archive"]),
+        "zip" => flag(&['r'], &["--recurse-paths"]),
+        _ => false,
+    }
+}
+
+/// Why `argv` changes which files a glob reaches or makes a name refer to another
+/// variable: `shopt -s|-u`, `set` of `noglob` or `braceexpand`, and namerefs
+/// (`declare -n`), which can reach `GLOBIGNORE` under another name.
+fn changes_globbing_or_names(argv: &[String]) -> Option<&'static str> {
+    let argv = strip_wrappers(argv, Strip::All);
+    let (name, args) = argv.split_first()?;
+    let cluster_has = |a: &str, set: &[char]| {
+        a.len() > 1
+            && (a.starts_with('-') || a.starts_with('+'))
+            && !a.starts_with("--")
+            && a[1..].contains(set)
+    };
+    match basename(name).as_str() {
+        "shopt" if args.iter().any(|a| cluster_has(a, &['s', 'u'])) => {
+            Some("changes shell options, which can make globs reach hidden files")
+        }
+        "set" => {
+            let named = args.windows(2).any(|w| {
+                matches!(w[0].as_str(), "-o" | "+o")
+                    && (matches!(w[1].as_str(), "noglob" | "braceexpand") || is_dynamic(&w[1]))
+            });
+            let short = args
+                .iter()
+                .any(|a| !matches!(a.as_str(), "-o" | "+o") && cluster_has(a, &['f', 'B']));
+            (named || short).then_some("changes how the shell expands globs or braces")
+        }
+        "declare" | "typeset" | "local" if args.iter().any(|a| cluster_has(a, &['n'])) => {
+            Some("declares a name reference, which can set GLOBIGNORE under another name")
+        }
+        _ => None,
+    }
+}
+
+/// Whether `c` sets a shell variable other than locale and display settings, outside a
+/// command's prefix: a bare assignment, a declaration, or a `for` loop variable. If the
+/// name is exported, every later command sees the new value (`VISUAL=...; git commit`).
+fn sets_shell_variable(c: &SimpleCommand) -> bool {
+    let bare = match c.argv.first() {
+        None => true,
+        Some(name) => matches!(
+            basename(name).as_str(),
+            "export" | "declare" | "typeset" | "local" | "readonly"
+        ),
+    };
+    bare && c.assignments.iter().any(|(n, _)| !harmless_prefix(n))
 }
 
 /// `word` with each `$name`, `${...}`, `$(...)` and backtick span replaced by `*`.
@@ -742,6 +955,28 @@ fn input_paths(
     }
 }
 
+/// Deny for a secret path, Sticky Ask for a path whose links cannot be resolved.
+fn secret_outcome(cx: &Ctx, paths: &[PathBuf]) -> Option<Outcome> {
+    let worst = paths
+        .iter()
+        .map(|path| (cx.secrecy(path), path))
+        .max_by_key(|(s, _)| *s)?;
+    match worst {
+        (Secrecy::Secret, path) => Some(Outcome::Deny(format!(
+            "{} is a secret path; this is never allowed",
+            path.display()
+        ))),
+        (Secrecy::Unknown, path) => Some(Outcome::Ask(
+            AskKind::Sticky,
+            format!(
+                "{} passes through a symlink that cannot be resolved and may reach a secret",
+                path.display()
+            ),
+        )),
+        (Secrecy::Not, _) => None,
+    }
+}
+
 fn read(cx: &Ctx, call: &ToolCall) -> Outcome {
     let p = cx.p;
     let (field, required) = match call.tool {
@@ -753,11 +988,8 @@ fn read(cx: &Ctx, call: &ToolCall) -> Outcome {
         Ok(paths) => paths,
         Err(e) => return Outcome::Ask(AskKind::Plain, e),
     };
-    if let Some(path) = paths.iter().find(|path| cx.is_secret(path)) {
-        return Outcome::Deny(format!(
-            "{} is a secret path; this is never allowed",
-            path.display()
-        ));
+    if let Some(outcome) = secret_outcome(cx, &paths) {
+        return outcome;
     }
     for path in &paths {
         if let Some(r) = path_rule(p, RuleKind::Deny, call.tool, path, call.cwd) {
@@ -790,11 +1022,8 @@ fn edit(cx: &Ctx, call: &ToolCall) -> Outcome {
         Ok(paths) => paths,
         Err(e) => return Outcome::Ask(AskKind::Plain, e),
     };
-    if let Some(path) = paths.iter().find(|path| cx.is_secret(path)) {
-        return Outcome::Deny(format!(
-            "{} is a secret path; this is never allowed",
-            path.display()
-        ));
+    if let Some(outcome) = secret_outcome(cx, &paths) {
+        return outcome;
     }
     for path in &paths {
         if let Some(r) = path_rule(p, RuleKind::Deny, call.tool, path, call.cwd) {

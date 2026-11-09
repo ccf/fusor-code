@@ -401,3 +401,45 @@ fn find_exec_and_fd_exec_commands_are_split() {
     let c = split("fd -e rs -x git push");
     assert_eq!(c[1].argv, ["git", "push"]);
 }
+
+// Review round 4.
+
+#[test]
+fn r4_backslash_newline_inside_a_word_joins_it() {
+    let c = one("tr\\\nap 'touch PWNED' EXIT");
+    assert_eq!(c.argv, ["trap", "touch PWNED", "EXIT"]);
+    assert_eq!(one("cat .e\\\nnv").argv, ["cat", ".env"]);
+    assert_eq!(one("echo \"a\\\nb\"").argv, ["echo", "ab"]);
+    // Between words it is a normal line continuation.
+    assert_eq!(
+        one("cargo build \\\n  --release").argv,
+        ["cargo", "build", "--release"]
+    );
+    // Single quotes keep it, and a comment ends at the newline.
+    assert_eq!(one("echo 'a\\\nb'").argv, ["echo", "a\\\nb"]);
+    assert_eq!(
+        argvs("echo a # c \\\necho b"),
+        [["echo", "a"], ["echo", "b"]]
+    );
+    // The scripts given to `bash -c` are joined the same way.
+    let got = argvs("bash -c 'git pu\\\nsh'");
+    assert!(
+        got.contains(&vec!["git".to_owned(), "push".to_owned()]),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn r4_ansi_c_strings_are_decoded() {
+    let c = one(r"cat $'\x2eenv'");
+    assert_eq!(c.argv, ["cat", ".env"]);
+    assert!(!c.non_literal);
+    assert_eq!(one("cat $'.env'").argv, ["cat", ".env"]);
+    assert_eq!(
+        one(r#"echo $'a\tb\n\\\'\"\101\u00e9\cA'"#).argv,
+        ["echo", "a\tb\n\\'\"A\u{e9}\u{1}"]
+    );
+    assert_eq!(one(r"cat x$'\056'env").argv, ["cat", "x.env"]);
+    assert!(split_commands(r"cat $'\q'").is_err());
+    assert!(split_commands(r"cat $'\xZZ'").is_err());
+}
