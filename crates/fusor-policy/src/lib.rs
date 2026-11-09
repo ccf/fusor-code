@@ -72,7 +72,9 @@
 //! config that makes git run a program (`core.fsmonitor`, `core.pager`, credential
 //! helpers, diff, filter and merge drivers, `alias.*` starting with `!` and the like),
 //! whether written by `git config`, passed with `-c`/`--config-env`, or set through
-//! `GIT_CONFIG_KEY_*` or `GIT_CONFIG_PARAMETERS`.
+//! `GIT_CONFIG_KEY_*` or `GIT_CONFIG_PARAMETERS`; and any assignment of a variable that
+//! points git at another config, repository or program (`GIT_CONFIG_GLOBAL`, `GIT_DIR`,
+//! `GIT_SSH_COMMAND`, `GIT_PAGER` and the like).
 //! `REV:PATH` and `:PATH` operands of git are secret- and deny-checked as paths.
 //!
 //! The Denied class (`git push`, force operations, deploy tools) is found by parsing, so it

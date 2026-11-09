@@ -2094,3 +2094,41 @@ fn r7_git_config_keys_that_run_programs_are_sticky() {
         assert_bash(&p, cmd, "allow");
     }
 }
+
+#[test]
+fn r7_more_program_keys_and_git_environment_are_sticky() {
+    for cmd in [
+        "git config pager.log 'sh -c x'",
+        "git config core.askPass x",
+        "git config sendemail.smtpServer /tmp/x",
+        "git config sendemail.toCmd x",
+        "git config remote.origin.uploadpack x",
+        "git config remote.origin.receivepack x",
+        "git config web.browser x",
+        "git config browser.ff.cmd x",
+        "git config browser.ff.path x",
+        "git config man.x.cmd x",
+        "git config man.x.path x",
+        "git config difftool.x.cmd x",
+        "git config mergetool.x.cmd x",
+        "git config core.gitProxy x",
+        "git config protocol.ext.allow always",
+        "git config ssh.variant x",
+        "git -c pager.log=x log",
+        "GIT_CONFIG_GLOBAL=evil git log",
+        "GIT_DIR=../x/.git git log",
+        "GIT_SSH_COMMAND=x git fetch",
+        "env GIT_PAGER=x git log",
+        "export GIT_EDITOR=x; git commit",
+        "GIT_CONFIG_NOSYSTEM=1 git log",
+        "GIT_EXEC_PATH=/tmp git status",
+        "GIT_TEMPLATE_DIR=/tmp git init",
+    ] {
+        let p = policy(allow(&["Bash(git *)"]), PermissionMode::Default, true);
+        assert_eq!(kind(&bash(&p, cmd)), "deny", "{cmd:?} under Bash(git *)");
+        assert_not_allowed_in_bypass(cmd, &[]);
+    }
+    let p = policy(allow(&["Bash(git *)"]), PermissionMode::Default, false);
+    assert_bash(&p, "git config protocol.file.allow never", "allow");
+    assert_bash(&p, "git config pager.log", "allow");
+}

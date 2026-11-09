@@ -447,9 +447,12 @@ fn config_class(rest: &[String]) -> Option<&'static str> {
 }
 
 /// Whether setting `key` to `value` makes git run a program: `core.fsmonitor`,
-/// `core.sshCommand`, `core.editor`, `core.pager`, `core.hooksPath`, credential helpers,
-/// diff, filter and merge drivers, `gpg.program`, `sequence.editor`,
-/// `uploadpack.packObjectsHook`, includes, and `alias.*` starting with `!`. Keys are
+/// `core.sshCommand`, `core.editor`, `core.pager`, `core.hooksPath`, `core.askPass`,
+/// `core.gitProxy`, credential helpers, diff, filter and merge drivers, `gpg.program`,
+/// `sequence.editor`, `uploadpack.packObjectsHook`, includes, `pager.*`, `sendemail.*`,
+/// `remote.*.uploadpack|receivepack`, `web.browser`, `browser|man.*.cmd|path`,
+/// `difftool|mergetool.*.cmd`, `ssh.variant`, `protocol.*.allow` set to `always`, and
+/// `alias.*` starting with `!`. Keys are
 /// matched ignoring case. A key or value known only at run time counts, and so does an
 /// alias whose value is unknown (`None`).
 pub(crate) fn runs_program(key: &str, value: Option<&str>) -> bool {
@@ -463,8 +466,19 @@ pub(crate) fn runs_program(key: &str, value: Option<&str>) -> bool {
     match first {
         "core" => matches!(
             last,
-            "fsmonitor" | "sshcommand" | "editor" | "pager" | "hookspath"
+            "fsmonitor" | "sshcommand" | "editor" | "pager" | "hookspath" | "askpass" | "gitproxy"
         ),
+        "pager" | "sendemail" => true,
+        "remote" => three && matches!(last, "uploadpack" | "receivepack"),
+        "web" => last == "browser",
+        "browser" | "man" => three && matches!(last, "cmd" | "path"),
+        "difftool" | "mergetool" => three && last == "cmd",
+        "ssh" => last == "variant",
+        // `ext::` transports run a command when allowed.
+        "protocol" => {
+            last == "allow"
+                && value.is_none_or(|v| v.eq_ignore_ascii_case("always") || is_dynamic(v))
+        }
         "credential" => last == "helper",
         "diff" => last == "external" || (three && matches!(last, "textconv" | "command")),
         "filter" => three && matches!(last, "clean" | "smudge" | "process"),
@@ -478,7 +492,29 @@ pub(crate) fn runs_program(key: &str, value: Option<&str>) -> bool {
     }
 }
 
-/// Config set through the environment for git: `GIT_CONFIG_KEY_N` naming a key that runs
+/// Variables that point git at another config, repository or program.
+const GIT_ENV: &[&str] = &[
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_EXEC_PATH",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_PAGER",
+    "GIT_EDITOR",
+    "GIT_ASKPASS",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_PROXY_COMMAND",
+    "GIT_TEMPLATE_DIR",
+];
+
+const GIT_ENV_CLASS: &str = "a git variable that points at another config, repository or program";
+
+/// The variables in `GIT_ENV`, set on any command (they reach every later git), or
+/// config set through the environment for git: `GIT_CONFIG_KEY_N` naming a key that runs
 /// a program (or known only at run time), or any `GIT_CONFIG_PARAMETERS`. Prefix, bare and
 /// exported assignments count, and so do `env NAME=value` words.
 fn git_config_env(c: &SimpleCommand) -> Option<&'static str> {
@@ -493,6 +529,9 @@ fn git_config_env(c: &SimpleCommand) -> Option<&'static str> {
         .map(|(n, v)| (n.as_str(), v.as_str()))
         .chain(env_args.iter().filter_map(|a| a.split_once('=')));
     for (name, value) in pairs {
+        if GIT_ENV.contains(&name) {
+            return Some(GIT_ENV_CLASS);
+        }
         if name == "GIT_CONFIG_PARAMETERS"
             || (name.starts_with("GIT_CONFIG_KEY_") && runs_program(value, None))
         {
