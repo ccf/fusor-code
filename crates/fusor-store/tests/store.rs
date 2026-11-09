@@ -1,0 +1,468 @@
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use chrono::{DateTime, TimeZone, Utc};
+use fusor_protocol::{
+    CacheTtl, Effort, LogEvent, ModelRef, ProviderId, SessionMeta, SessionOutcome,
+};
+use fusor_store::{LiveLock, Migration, SCHEMA_VERSION, SessionStore, StoreError, migrate};
+
+fn meta(created_at: DateTime<Utc>) -> SessionMeta {
+    SessionMeta {
+        created_at,
+        cwd: "/work".into(),
+        project_root: "/work".into(),
+        model: ModelRef {
+            provider: ProviderId::Anthropic,
+            model: "claude-opus-5-5".into(),
+        },
+        effort: Effort::Medium,
+        cache_ttl: CacheTtl::OneHour,
+        unattended: true,
+        fusor_version: "0.0.1".into(),
+    }
+}
+
+fn ended(outcome: SessionOutcome) -> LogEvent {
+    LogEvent::SessionEnded { outcome }
+}
+
+fn mode(p: &Path) -> u32 {
+    fs::metadata(p).unwrap().permissions().mode() & 0o777
+}
+
+#[test]
+fn open_creates_private_dirs_and_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    let store = SessionStore::open(&root).unwrap();
+    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    store
+        .append(&lock, &ended(SessionOutcome::Completed))
+        .unwrap();
+    let blob = store.put_blob(&lock, b"hello").unwrap();
+
+    let sdir = root.join("sessions").join(id.to_string());
+    for d in [root.join("sessions"), sdir.clone(), sdir.join("blobs")] {
+        assert_eq!(mode(&d), 0o700, "{}", d.display());
+    }
+    for f in [
+        root.join("store.json"),
+        sdir.join("meta.json"),
+        sdir.join("log.jsonl"),
+        sdir.join("live.lock"),
+        sdir.join("blobs").join(&blob.sha256),
+    ] {
+        assert_eq!(mode(&f), 0o600, "{}", f.display());
+    }
+    let store_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("store.json")).unwrap()).unwrap();
+    assert_eq!(store_json, serde_json::json!({ "schema": 1 }));
+    assert_eq!(SCHEMA_VERSION, 1);
+}
+
+#[test]
+fn append_then_read_round_trips_in_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let events = vec![
+        LogEvent::SessionStarted {
+            meta: meta(Utc::now()),
+        },
+        ended(SessionOutcome::Interrupted),
+        ended(SessionOutcome::Completed),
+    ];
+    let seqs: Vec<u64> = events
+        .iter()
+        .map(|e| store.append(&lock, e).unwrap())
+        .collect();
+    assert_eq!(seqs, vec![0, 1, 2]);
+
+    let records = store.read_log(&id).unwrap();
+    assert_eq!(records.len(), 3);
+    for (i, (rec, ev)) in records.iter().zip(&events).enumerate() {
+        assert_eq!(rec.seq, i as u64);
+        assert_eq!(rec.schema, SCHEMA_VERSION);
+        assert_eq!(&rec.event, ev);
+    }
+
+    // A fresh store (a new process) sees the same log and continues the sequence.
+    let reopened = SessionStore::open(tmp.path()).unwrap();
+    assert_eq!(reopened.read_log(&id).unwrap(), records);
+    assert_eq!(reopened.append(&lock, &events[0]).unwrap(), 3);
+}
+
+#[test]
+fn truncated_last_line_is_dropped_on_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    store
+        .append(&lock, &ended(SessionOutcome::Completed))
+        .unwrap();
+    store
+        .append(&lock, &ended(SessionOutcome::Refused))
+        .unwrap();
+
+    let log = tmp
+        .path()
+        .join("sessions")
+        .join(id.to_string())
+        .join("log.jsonl");
+    let mut f = OpenOptions::new().append(true).open(&log).unwrap();
+    f.write_all(b"{\"seq\":2,\"ev").unwrap();
+    drop(f);
+
+    assert_eq!(store.read_log(&id).unwrap().len(), 2);
+    // The same store instance must notice the torn tail, not glue onto it.
+    assert_eq!(
+        store
+            .append(&lock, &ended(SessionOutcome::MaxTurns))
+            .unwrap(),
+        2
+    );
+    let records = store.read_log(&id).unwrap();
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[2].event, ended(SessionOutcome::MaxTurns));
+    let text = fs::read_to_string(&log).unwrap();
+    assert!(text.ends_with('\n'));
+    for line in text.lines() {
+        serde_json::from_str::<serde_json::Value>(line).unwrap();
+    }
+
+    // A fresh store (the process restarted after the crash) recovers the same way.
+    let mut f = OpenOptions::new().append(true).open(&log).unwrap();
+    f.write_all(b"{\"seq\":3,\"ev").unwrap();
+    drop(f);
+    let reopened = SessionStore::open(tmp.path()).unwrap();
+    assert_eq!(reopened.read_log(&id).unwrap().len(), 3);
+    assert_eq!(
+        reopened
+            .append(&lock, &ended(SessionOutcome::Truncated))
+            .unwrap(),
+        3
+    );
+    assert_eq!(reopened.read_log(&id).unwrap().len(), 4);
+
+    // A torn tail longer than the next record must be cut off, not just overwritten, both by
+    // a store that already has the log open and by a restarted one.
+    let long_tail = [b"{\"seq\":4,\"ev".as_slice(), &[b'x'; 4096]].concat();
+    for (store, seq) in [(&store, 4), (&SessionStore::open(tmp.path()).unwrap(), 5)] {
+        let mut f = OpenOptions::new().append(true).open(&log).unwrap();
+        f.write_all(&long_tail).unwrap();
+        drop(f);
+        assert_eq!(store.read_log(&id).unwrap().len(), seq as usize);
+        assert_eq!(
+            store
+                .append(&lock, &ended(SessionOutcome::Completed))
+                .unwrap(),
+            seq
+        );
+        assert_eq!(store.read_log(&id).unwrap().len(), seq as usize + 1);
+        let text = fs::read_to_string(&log).unwrap();
+        assert!(!text.contains("xxx"));
+        assert!(text.ends_with('\n'));
+    }
+}
+
+#[test]
+fn corrupt_middle_line_is_an_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    store
+        .append(&lock, &ended(SessionOutcome::Completed))
+        .unwrap();
+    store
+        .append(&lock, &ended(SessionOutcome::Completed))
+        .unwrap();
+    let log = tmp
+        .path()
+        .join("sessions")
+        .join(id.to_string())
+        .join("log.jsonl");
+    // Damage the first line in place; the second line is intact.
+    let mut bytes = fs::read(&log).unwrap();
+    bytes[0] = b'X';
+    fs::write(&log, &bytes).unwrap();
+
+    assert!(matches!(store.read_log(&id), Err(StoreError::Corrupt(_))));
+    // A restarted process must not skip it or truncate it away either.
+    let fresh = SessionStore::open(tmp.path()).unwrap();
+    assert!(matches!(
+        fresh.append(&lock, &ended(SessionOutcome::Completed)),
+        Err(StoreError::Corrupt(_))
+    ));
+    assert_eq!(fs::read(&log).unwrap(), bytes);
+}
+
+#[test]
+fn newer_schema_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("store.json"), br#"{"schema":2}"#).unwrap();
+    match SessionStore::open(tmp.path()) {
+        Err(StoreError::NewerSchema { found, supported }) => {
+            assert_eq!((found, supported), (2, 1));
+        }
+        other => panic!("expected NewerSchema, got {other:?}"),
+    }
+}
+
+static CALLS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+fn step0(_: &Path) -> io::Result<()> {
+    CALLS.lock().unwrap().push(0);
+    Ok(())
+}
+
+fn step1(_: &Path) -> io::Result<()> {
+    CALLS.lock().unwrap().push(1);
+    Ok(())
+}
+
+#[test]
+fn migrate_runs_registered_steps_in_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let steps: [Migration; 2] = [step0, step1];
+    migrate(tmp.path(), 0, &steps).unwrap();
+    assert_eq!(*CALLS.lock().unwrap(), vec![0, 1]);
+    let store_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(tmp.path().join("store.json")).unwrap()).unwrap();
+    assert_eq!(store_json, serde_json::json!({ "schema": 2 }));
+}
+
+#[test]
+fn put_blob_is_content_addressed_and_idempotent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let a = store.put_blob(&lock, b"same bytes").unwrap();
+    let b = store.put_blob(&lock, b"same bytes").unwrap();
+    assert_eq!(a, b);
+    assert_eq!(a.len, 10);
+    assert_eq!(
+        a.sha256,
+        "58100dc8fc06562ce3e578231dc948e083520ee49c4b4ee5a5a28bb4b4003feb"
+    );
+    let blobs = tmp
+        .path()
+        .join("sessions")
+        .join(id.to_string())
+        .join("blobs");
+    let files: Vec<_> = fs::read_dir(&blobs).unwrap().collect();
+    assert_eq!(files.len(), 1);
+
+    // Streaming from a file gives the same address.
+    let (mut spill, path) = store.spill_file(&lock).unwrap();
+    assert_eq!(mode(&path), 0o600);
+    spill.write_all(b"same bytes").unwrap();
+    drop(spill);
+    assert_eq!(store.put_blob_from_file(&lock, &path).unwrap(), a);
+    assert_eq!(fs::read_dir(&blobs).unwrap().count(), 1);
+    assert_eq!(store.get_blob(&id, &a, None).unwrap(), b"same bytes");
+}
+
+#[test]
+fn get_blob_range_returns_slice() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let r = store.put_blob(&lock, b"abcdef").unwrap();
+    assert_eq!(store.get_blob(&id, &r, Some(2..4)).unwrap(), b"cd");
+    assert_eq!(store.get_blob(&id, &r, None).unwrap(), b"abcdef");
+    assert!(store.get_blob(&id, &r, Some(4..9)).is_err());
+}
+
+#[test]
+fn gc_never_removes_a_live_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let old = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let now = Utc::now() + chrono::Duration::days(365);
+    let (live, live_lock) = store.create_session(&meta(old)).unwrap();
+    let (dead, dead_lock) = store.create_session(&meta(old)).unwrap();
+    store
+        .append(&dead_lock, &ended(SessionOutcome::Completed))
+        .unwrap();
+    store.put_blob(&dead_lock, b"payload").unwrap();
+    drop(dead_lock);
+    // Created "now" from gc's point of view, so it is young however old its files are.
+    let (young, young_lock) = store.create_session(&meta(now)).unwrap();
+    drop(young_lock);
+
+    let report = store.gc(Duration::from_secs(30 * 24 * 3600), now).unwrap();
+    assert_eq!(report.removed, vec![dead]);
+    assert_eq!(report.kept_live, vec![live]);
+    assert!(report.bytes_freed > 0);
+
+    let sessions = tmp.path().join("sessions");
+    assert!(sessions.join(live.to_string()).exists());
+    assert!(!sessions.join(dead.to_string()).exists());
+    // Unlocked but younger than max_age: kept.
+    assert!(sessions.join(young.to_string()).exists());
+    // The holder of the live lock can keep writing to the session gc kept.
+    assert_eq!(live_lock.id(), &live);
+    store
+        .append(&live_lock, &ended(SessionOutcome::Completed))
+        .unwrap();
+    store.put_blob(&live_lock, b"still here").unwrap();
+    assert_eq!(store.read_log(&live).unwrap().len(), 1);
+    drop(live_lock);
+}
+
+/// A store with one session holding one good record followed by the newline-terminated `line`.
+fn session_with_committed_line(
+    line: &str,
+) -> (tempfile::TempDir, fusor_store::SessionId, LiveLock, Vec<u8>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    store
+        .append(&lock, &ended(SessionOutcome::Completed))
+        .unwrap();
+    let log = tmp
+        .path()
+        .join("sessions")
+        .join(id.to_string())
+        .join("log.jsonl");
+    let mut f = OpenOptions::new().append(true).open(&log).unwrap();
+    f.write_all(line.as_bytes()).unwrap();
+    f.write_all(b"\n").unwrap();
+    drop(f);
+    let bytes = fs::read(&log).unwrap();
+    (tmp, id, lock, bytes)
+}
+
+fn log_bytes(root: &Path, id: &fusor_store::SessionId) -> Vec<u8> {
+    fs::read(root.join("sessions").join(id.to_string()).join("log.jsonl")).unwrap()
+}
+
+#[test]
+fn committed_newer_schema_line_is_refused_not_dropped() {
+    let (tmp, id, lock, before) = session_with_committed_line(
+        r#"{"seq":1,"ts":"2026-11-09T00:00:00Z","schema":2,"event":{"type":"future_thing","x":1}}"#,
+    );
+    let store = SessionStore::open(tmp.path()).unwrap();
+    assert!(matches!(
+        store.read_log(&id),
+        Err(StoreError::NewerSchema {
+            found: 2,
+            supported: 1
+        })
+    ));
+    assert!(matches!(
+        store.append(&lock, &ended(SessionOutcome::Completed)),
+        Err(StoreError::NewerSchema {
+            found: 2,
+            supported: 1
+        })
+    ));
+    assert_eq!(log_bytes(tmp.path(), &id), before);
+}
+
+#[test]
+fn committed_unparseable_record_is_corrupt_not_dropped() {
+    let (tmp, id, lock, before) = session_with_committed_line(
+        r#"{"seq":1,"ts":"2026-11-09T00:00:00Z","schema":1,"event":{"type":"future_thing","x":1}}"#,
+    );
+    let store = SessionStore::open(tmp.path()).unwrap();
+    assert!(matches!(store.read_log(&id), Err(StoreError::Corrupt(_))));
+    assert!(matches!(
+        store.append(&lock, &ended(SessionOutcome::Completed)),
+        Err(StoreError::Corrupt(_))
+    ));
+    assert_eq!(log_bytes(tmp.path(), &id), before);
+}
+
+#[test]
+fn refused_store_is_left_unmodified() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("store.json"), br#"{"schema":2}"#).unwrap();
+    let before = fs::metadata(tmp.path()).unwrap().permissions().mode();
+    assert!(matches!(
+        SessionStore::open(tmp.path()),
+        Err(StoreError::NewerSchema { .. })
+    ));
+    let names: Vec<_> = fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, vec!["store.json"]);
+    assert_eq!(
+        fs::read(tmp.path().join("store.json")).unwrap(),
+        br#"{"schema":2}"#
+    );
+    assert_eq!(
+        fs::metadata(tmp.path()).unwrap().permissions().mode(),
+        before
+    );
+}
+
+#[test]
+fn open_sets_sessions_private_but_keeps_an_existing_roots_mode() {
+    // An existing root keeps its mode; an existing sessions/ is made private.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("existing");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir(root.join("sessions")).unwrap();
+    fs::set_permissions(root.join("sessions"), fs::Permissions::from_mode(0o755)).unwrap();
+    SessionStore::open(&root).unwrap();
+    assert_eq!(mode(&root), 0o755);
+    assert_eq!(mode(&root.join("sessions")), 0o700);
+
+    // A root that open creates is private.
+    let fresh = tmp.path().join("fresh");
+    SessionStore::open(&fresh).unwrap();
+    assert_eq!(mode(&fresh), 0o700);
+    assert_eq!(mode(&fresh.join("sessions")), 0o700);
+}
+
+#[test]
+fn gc_ignores_non_canonical_session_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let old = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let (id, lock) = store.create_session(&meta(old)).unwrap();
+    drop(lock);
+    let sessions = tmp.path().join("sessions");
+    // The same id in simple (unhyphenated) form is not a directory the store made.
+    let simple = id.to_string().replace('-', "");
+    fs::rename(sessions.join(id.to_string()), sessions.join(&simple)).unwrap();
+
+    let now = Utc::now() + chrono::Duration::days(365);
+    let report = store.gc(Duration::from_secs(24 * 3600), now).unwrap();
+    assert!(report.removed.is_empty());
+    assert!(sessions.join(&simple).exists());
+}
+
+#[test]
+fn gc_skips_a_session_it_cannot_read_and_continues() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let old = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let (bad, lock) = store.create_session(&meta(old)).unwrap();
+    drop(lock);
+    let (good, lock) = store.create_session(&meta(old)).unwrap();
+    drop(lock);
+    let blobs = tmp
+        .path()
+        .join("sessions")
+        .join(bad.to_string())
+        .join("blobs");
+    fs::set_permissions(&blobs, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let now = Utc::now() + chrono::Duration::days(365);
+    let report = store.gc(Duration::from_secs(24 * 3600), now);
+    fs::set_permissions(&blobs, fs::Permissions::from_mode(0o700)).unwrap();
+    let report = report.unwrap();
+    assert_eq!(report.removed, vec![good]);
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(report.errors[0].0, bad.to_string());
+    assert!(blobs.exists());
+}
