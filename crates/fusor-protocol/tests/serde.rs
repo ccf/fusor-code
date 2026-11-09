@@ -311,6 +311,19 @@ fn log_events_match_golden_lines() {
                 retry_after: Some(Duration::from_secs(30)),
             },
             attempt: 2,
+            usage: None,
+        },
+        LogEvent::ProviderError {
+            class: ErrorClass::Dropped,
+            attempt: 1,
+            usage: Some(Usage {
+                input: 12,
+                cache_write_5m: 0,
+                cache_write_1h: 1800,
+                cache_read: 40000,
+                output: 7,
+                thinking: None,
+            }),
         },
         LogEvent::SessionEnded {
             outcome: SessionOutcome::Paused {

@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Display;
 
-use fusor_protocol::{ContentBlock, ErrorClass, Message, Role, StopReason, Usage};
+use fusor_protocol::{CacheTtl, ContentBlock, ErrorClass, Message, Role, StopReason, Usage};
 use futures::stream::{self, BoxStream, Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -16,16 +16,18 @@ use crate::provider::{ProviderError, StreamEvent};
 /// is kept under this key so the caller can answer with an error `tool_result`.
 pub const INVALID_JSON_KEY: &str = "__invalid_json__";
 
+/// An error with no usage yet; the stream attaches the billed usage before yielding it.
 fn error(class: ErrorClass, message: impl Into<String>) -> ProviderError {
     ProviderError {
         class,
         status: None,
         message: message.into(),
+        usage: None,
     }
 }
 
-fn dropped(message: impl Into<String>) -> ProviderError {
-    error(ErrorClass::Dropped, message)
+fn invalid(message: impl Into<String>) -> ProviderError {
+    error(ErrorClass::Invalid, message)
 }
 
 /// Splits a byte stream into SSE events and yields each event's `data`.
@@ -48,8 +50,7 @@ impl Decoder {
             if line.last() == Some(&b'\r') {
                 line.pop();
             }
-            let line = String::from_utf8(line)
-                .map_err(|_| error(ErrorClass::Invalid, "event stream is not UTF-8"))?;
+            let line = String::from_utf8(line).map_err(|_| invalid("event stream is not UTF-8"))?;
             if line.is_empty() {
                 out.extend(self.data.take());
             } else if let Some(value) = line.strip_prefix("data:") {
@@ -97,7 +98,7 @@ impl OpenBlock {
             self.block.insert("input".to_owned(), input);
         }
         serde_json::from_value(Value::Object(self.block))
-            .map_err(|e| error(ErrorClass::Invalid, format!("malformed content block: {e}")))
+            .map_err(|e| invalid(format!("malformed content block: {e}")))
     }
 }
 
@@ -123,9 +124,7 @@ enum Event {
         usage: Option<DeltaUsage>,
     },
     MessageStop,
-    Error {
-        error: Value,
-    },
+    Error,
     #[serde(other)]
     Other,
 }
@@ -141,6 +140,8 @@ struct StartUsage {
     input_tokens: u64,
     #[serde(default)]
     cache_read_input_tokens: Option<u64>,
+    #[serde(default)]
+    cache_creation_input_tokens: Option<u64>,
     #[serde(default)]
     cache_creation: Option<CacheCreation>,
     #[serde(default)]
@@ -166,47 +167,64 @@ struct DeltaUsage {
 }
 
 /// The state of one response as its events arrive.
-#[derive(Default)]
 struct Accumulator {
-    usage: Usage,
+    /// The request's cache TTL, which takes any write tokens the breakdown leaves out.
+    ttl: CacheTtl,
+    /// Set once `message_start` arrives: from then on the attempt is billed.
+    usage: Option<Usage>,
     stop: Option<StopReason>,
     open: BTreeMap<u64, OpenBlock>,
     done: Vec<(u64, ContentBlock)>,
 }
 
 impl Accumulator {
-    /// Applies one event's data, pushing what it yields onto `out`. Returns `true` once
-    /// the response is over, after `Done` or an error.
+    fn new(ttl: CacheTtl) -> Self {
+        Self {
+            ttl,
+            usage: None,
+            stop: None,
+            open: BTreeMap::new(),
+            done: Vec::new(),
+        }
+    }
+
+    /// The usage from `message_start`, merging `cache_creation_input_tokens` with the
+    /// per-TTL breakdown: tokens the breakdown does not cover (it may be null or absent)
+    /// go to the request's TTL.
+    fn start_usage(&self, u: StartUsage) -> Usage {
+        let (mut five, mut hour) = u.cache_creation.map_or((0, 0), |c| {
+            (c.ephemeral_5m_input_tokens, c.ephemeral_1h_input_tokens)
+        });
+        let uncovered = u
+            .cache_creation_input_tokens
+            .unwrap_or(0)
+            .saturating_sub(five.saturating_add(hour));
+        match self.ttl {
+            CacheTtl::FiveMinutes => five = five.saturating_add(uncovered),
+            CacheTtl::OneHour => hour = hour.saturating_add(uncovered),
+        }
+        Usage {
+            input: u.input_tokens,
+            cache_write_5m: five,
+            cache_write_1h: hour,
+            cache_read: u.cache_read_input_tokens.unwrap_or(0),
+            output: u.output_tokens,
+            thinking: None,
+        }
+    }
+
+    /// Applies one event's data, pushing what it yields onto `out`. Returns `Ok(true)`
+    /// after `Done`, when the response is over.
     fn handle(
         &mut self,
         data: &str,
         out: &mut VecDeque<Result<StreamEvent, ProviderError>>,
-    ) -> bool {
-        let event: Event = match serde_json::from_str(data) {
-            Ok(e) => e,
-            Err(e) => {
-                out.push_back(Err(error(
-                    ErrorClass::Invalid,
-                    format!("malformed stream event: {e}"),
-                )));
-                return true;
-            }
-        };
+    ) -> Result<bool, ProviderError> {
+        let event: Event = serde_json::from_str(data)
+            .map_err(|e| invalid(format!("malformed stream event: {e}")))?;
         match event {
             Event::MessageStart { message } => {
-                let u = message.usage;
-                let cache = u.cache_creation.unwrap_or(CacheCreation {
-                    ephemeral_5m_input_tokens: 0,
-                    ephemeral_1h_input_tokens: 0,
-                });
-                self.usage = Usage {
-                    input: u.input_tokens,
-                    cache_write_5m: cache.ephemeral_5m_input_tokens,
-                    cache_write_1h: cache.ephemeral_1h_input_tokens,
-                    cache_read: u.cache_read_input_tokens.unwrap_or(0),
-                    output: u.output_tokens,
-                    thinking: None,
-                };
+                self.usage = Some(self.start_usage(message.usage));
             }
             Event::ContentBlockStart {
                 index,
@@ -221,13 +239,10 @@ impl Accumulator {
                 );
             }
             Event::ContentBlockDelta { index, delta } => {
-                let Some(open) = self.open.get_mut(&index) else {
-                    out.push_back(Err(error(
-                        ErrorClass::Invalid,
-                        format!("delta for unopened block {index}"),
-                    )));
-                    return true;
-                };
+                let open = self
+                    .open
+                    .get_mut(&index)
+                    .ok_or_else(|| invalid(format!("delta for unopened block {index}")))?;
                 let field = |k: &str| delta.get(k).and_then(Value::as_str).unwrap_or("");
                 match delta.get("type").and_then(Value::as_str) {
                     Some("text_delta") => {
@@ -252,27 +267,22 @@ impl Accumulator {
                         }
                     }
                     // A delta type this client does not know yet: nothing to apply.
-                    _ => {}
+                    other => {
+                        tracing::warn!(
+                            delta_type = other.unwrap_or(""),
+                            "unknown delta type skipped"
+                        );
+                    }
                 }
             }
             Event::ContentBlockStop { index } => {
-                let Some(open) = self.open.remove(&index) else {
-                    out.push_back(Err(error(
-                        ErrorClass::Invalid,
-                        format!("stop for unopened block {index}"),
-                    )));
-                    return true;
-                };
-                match open.finish() {
-                    Ok(block) => {
-                        out.push_back(Ok(StreamEvent::BlockDone(block.clone())));
-                        self.done.push((index, block));
-                    }
-                    Err(e) => {
-                        out.push_back(Err(e));
-                        return true;
-                    }
-                }
+                let open = self
+                    .open
+                    .remove(&index)
+                    .ok_or_else(|| invalid(format!("stop for unopened block {index}")))?;
+                let block = open.finish()?;
+                out.push_back(Ok(StreamEvent::BlockDone(block.clone())));
+                self.done.push((index, block));
             }
             Event::MessageDelta { delta, usage } => {
                 if let Some(stop) = delta.stop_reason {
@@ -280,37 +290,38 @@ impl Accumulator {
                 }
                 // Cumulative: the last value wins.
                 if let Some(output) = usage.and_then(|u| u.output_tokens) {
-                    self.usage.output = output;
+                    self.usage.get_or_insert_default().output = output;
                 }
             }
             Event::MessageStop => {
-                let Some(stop) = self.stop.take() else {
-                    out.push_back(Err(error(
-                        ErrorClass::Invalid,
-                        "message_stop without a stop_reason",
+                if let Some(index) = self.open.keys().next() {
+                    return Err(invalid(format!(
+                        "message_stop with block {index} still open"
                     )));
-                    return true;
-                };
+                }
+                let stop = self
+                    .stop
+                    .take()
+                    .ok_or_else(|| invalid("message_stop without a stop_reason"))?;
                 let mut done = std::mem::take(&mut self.done);
                 done.sort_by_key(|(index, _)| *index);
                 out.push_back(Ok(StreamEvent::Done {
                     stop,
-                    usage: self.usage,
+                    usage: self.usage.unwrap_or_default(),
                     message: Message {
                         role: Role::Assistant,
                         content: done.into_iter().map(|(_, b)| b).collect(),
                     },
                 }));
-                return true;
+                return Ok(true);
             }
-            // Provisional class until Task 6 classifies Anthropic errors.
-            Event::Error { error: body } => {
-                out.push_back(Err(error(ErrorClass::Invalid, body.to_string())));
-                return true;
-            }
+            // The raw data keeps the `{"type":"error","error":{..}}` envelope an HTTP
+            // error body has, so both are classified alike. Provisional class until
+            // Task 6 classifies Anthropic errors.
+            Event::Error => return Err(invalid(data)),
             Event::Other => {}
         }
-        false
+        Ok(false)
     }
 }
 
@@ -322,9 +333,23 @@ struct State<S> {
     over: bool,
 }
 
-/// Parses a Messages API event stream. The stream ends after `Done` or after its first
-/// error. Bytes that stop before `message_stop`, or a transport error, yield `Dropped`.
-pub fn events<S, B, E>(input: S) -> BoxStream<'static, Result<StreamEvent, ProviderError>>
+impl<S> State<S> {
+    /// Ends the stream with `e`, carrying the usage billed so far.
+    fn fail(&mut self, mut e: ProviderError) {
+        e.usage = self.acc.usage;
+        self.queue.push_back(Err(e));
+        self.over = true;
+    }
+}
+
+/// Parses a Messages API event stream for a request with cache TTL `ttl`. The stream
+/// ends after `Done` or after its first error, which carries the usage billed so far
+/// once `message_start` has arrived. Bytes that stop before `message_stop`, or a
+/// transport error, yield `Dropped`.
+pub fn events<S, B, E>(
+    input: S,
+    ttl: CacheTtl,
+) -> BoxStream<'static, Result<StreamEvent, ProviderError>>
 where
     S: Stream<Item = Result<B, E>> + Send + Unpin + 'static,
     B: AsRef<[u8]>,
@@ -333,7 +358,7 @@ where
     let state = State {
         input,
         decoder: Decoder::default(),
-        acc: Accumulator::default(),
+        acc: Accumulator::new(ttl),
         queue: VecDeque::new(),
         over: false,
     };
@@ -349,27 +374,29 @@ where
                 Some(Ok(chunk)) => match st.decoder.push(chunk.as_ref()) {
                     Ok(datas) => {
                         for data in datas {
-                            if st.acc.handle(&data, &mut st.queue) {
-                                st.over = true;
-                                break;
+                            match st.acc.handle(&data, &mut st.queue) {
+                                Ok(false) => {}
+                                Ok(true) => {
+                                    st.over = true;
+                                    break;
+                                }
+                                Err(e) => {
+                                    st.fail(e);
+                                    break;
+                                }
                             }
                         }
                     }
-                    Err(e) => {
-                        st.queue.push_back(Err(e));
-                        st.over = true;
-                    }
+                    Err(e) => st.fail(e),
                 },
-                Some(Err(e)) => {
-                    st.queue
-                        .push_back(Err(dropped(format!("stream interrupted: {e}"))));
-                    st.over = true;
-                }
-                None => {
-                    st.queue
-                        .push_back(Err(dropped("stream ended before message_stop")));
-                    st.over = true;
-                }
+                Some(Err(e)) => st.fail(error(
+                    ErrorClass::Dropped,
+                    format!("stream interrupted: {e}"),
+                )),
+                None => st.fail(error(
+                    ErrorClass::Dropped,
+                    "stream ended before message_stop",
+                )),
             }
         }
     })
@@ -385,7 +412,92 @@ mod tests {
     async fn collect(
         chunks: Vec<Result<Vec<u8>, String>>,
     ) -> Vec<Result<StreamEvent, ProviderError>> {
-        events(stream::iter(chunks)).collect().await
+        events(stream::iter(chunks), CacheTtl::OneHour)
+            .collect()
+            .await
+    }
+
+    async fn run(body: &str, ttl: CacheTtl) -> Vec<Result<StreamEvent, ProviderError>> {
+        let chunks: Vec<Result<Vec<u8>, String>> = vec![Ok(body.as_bytes().to_vec())];
+        events(stream::iter(chunks), ttl).collect().await
+    }
+
+    fn sse(events: &[&str]) -> String {
+        events.iter().map(|d| format!("data: {d}\n\n")).collect()
+    }
+
+    const STOP: [&str; 2] = [
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"#,
+        r#"{"type":"message_stop"}"#,
+    ];
+
+    fn done_usage(got: &[Result<StreamEvent, ProviderError>]) -> Usage {
+        match got.last() {
+            Some(Ok(StreamEvent::Done { usage, .. })) => *usage,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn uncovered_cache_writes_go_to_the_request_ttl() {
+        // 1800 written, of which the breakdown accounts for 1000 in the 1h tier.
+        let start = r#"{"type":"message_start","message":{"usage":{"input_tokens":3,"cache_creation_input_tokens":1800,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":1000},"output_tokens":1}}}"#;
+        let body = sse(&[start, STOP[0], STOP[1]]);
+        let five = done_usage(&run(&body, CacheTtl::FiveMinutes).await);
+        assert_eq!((five.cache_write_5m, five.cache_write_1h), (800, 1000));
+        let one = done_usage(&run(&body, CacheTtl::OneHour).await);
+        assert_eq!((one.cache_write_5m, one.cache_write_1h), (0, 1800));
+    }
+
+    #[tokio::test]
+    async fn breakdown_without_a_total_is_used_as_is() {
+        let start = r#"{"type":"message_start","message":{"usage":{"input_tokens":3,"cache_creation":{"ephemeral_5m_input_tokens":5,"ephemeral_1h_input_tokens":7},"output_tokens":1}}}"#;
+        let u = done_usage(&run(&sse(&[start, STOP[0], STOP[1]]), CacheTtl::OneHour).await);
+        assert_eq!((u.cache_write_5m, u.cache_write_1h), (5, 7));
+    }
+
+    const START: &str =
+        r#"{"type":"message_start","message":{"usage":{"input_tokens":3,"output_tokens":1}}}"#;
+
+    #[tokio::test]
+    async fn block_left_open_at_message_stop_is_an_error() {
+        let open =
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#;
+        let got = run(&sse(&[START, open, STOP[0], STOP[1]]), CacheTtl::OneHour).await;
+        let err = got.last().unwrap().as_ref().unwrap_err();
+        assert_eq!(err.class, ErrorClass::Invalid);
+        assert!(err.message.contains("block 0"), "{err:?}");
+        assert!(err.usage.is_some());
+        assert!(
+            !got.iter()
+                .any(|e| matches!(e, Ok(StreamEvent::Done { .. })))
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_delta_type_is_skipped() {
+        let open =
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#;
+        let odd =
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"future_delta","x":1}}"#;
+        let close = r#"{"type":"content_block_stop","index":0}"#;
+        let got = run(
+            &sse(&[START, open, odd, close, STOP[0], STOP[1]]),
+            CacheTtl::OneHour,
+        )
+        .await;
+        assert!(
+            matches!(got.last(), Some(Ok(StreamEvent::Done { .. }))),
+            "{got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn failure_before_message_start_has_no_usage() {
+        let got = run("", CacheTtl::OneHour).await;
+        let err = got.last().unwrap().as_ref().unwrap_err();
+        assert_eq!(err.class, ErrorClass::Dropped);
+        assert_eq!(err.usage, None);
     }
 
     #[tokio::test]

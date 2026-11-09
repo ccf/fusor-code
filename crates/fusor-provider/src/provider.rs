@@ -44,11 +44,15 @@ pub enum StreamEvent {
 }
 
 /// A failed request or stream. `status` is the HTTP status when there was one.
+///
+/// `usage` is set when the response started (`message_start` arrived) before it failed:
+/// the provider bills those tokens, so the caller adds them to the session's spend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderError {
     pub class: ErrorClass,
     pub status: Option<u16>,
     pub message: String,
+    pub usage: Option<Usage>,
 }
 
 impl fmt::Display for ProviderError {
