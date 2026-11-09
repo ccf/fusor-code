@@ -7,6 +7,7 @@ use fusor_config::RuleOrigin;
 use globset::GlobBuilder;
 use serde_json::Value;
 
+use crate::paths::forms;
 use crate::readonly::{harmless_prefix, is_hazardous};
 use crate::shell::{Redirect, SimpleCommand, Strip, args_from_stdin, basename, strip_wrappers};
 
@@ -200,41 +201,34 @@ impl Rule {
             // nothing.
             return kind != RuleKind::Allow;
         };
-        let Ok(rel) = path.strip_prefix(&anchor) else {
-            return false;
-        };
-        if pattern.is_empty() {
-            return true;
-        }
         let single_dir = pattern
             .strip_suffix("/**")
             .is_some_and(|d| !d.contains('/') && !d.is_empty());
         let any_depth =
             relative && (!pattern.contains('/') || (kind != RuleKind::Allow && single_dir));
-        let full = if any_depth {
-            format!("**/{pattern}")
+        if glob_below(&anchor, pattern, any_depth, path, kind) {
+            return true;
+        }
+        // Deny and ask rules also hold at the anchor's link-resolved form, with the
+        // pattern's literal directories taken into the anchor (`//tmp/x/**` also covers
+        // `/private/tmp/x` on macOS). Allow rules keep the anchor as written.
+        if kind == RuleKind::Allow {
+            return false;
+        }
+        let (literal, rest) = if any_depth {
+            (anchor, pattern)
         } else {
-            pattern.to_owned()
+            literal_prefix(&anchor, pattern)
         };
-        let glob = GlobBuilder::new(&full)
-            .literal_separator(true)
-            .case_insensitive(kind != RuleKind::Allow)
-            .backslash_escape(true)
-            .build();
-        let Ok(glob) = glob else {
-            // An unreadable pattern blocks in deny and ask lists and approves nothing.
-            return kind != RuleKind::Allow;
-        };
-        let matcher = glob.compile_matcher();
-        // As in gitignore, a pattern that matches a directory covers everything below it.
-        rel.ancestors()
-            .filter(|a| !a.as_os_str().is_empty())
-            .any(|a| matcher.is_match(a))
+        forms(&literal)
+            .iter()
+            .any(|f| *f != literal && glob_below(f, rest, any_depth, path, kind))
     }
 
     /// Whether `path` (absolute and normalized) is a directory above, or the root of, what
     /// this `Read` or `Edit` rule covers, so a recursive reader given `path` could reach a
     /// covered file. A rule that matches at any depth covers everything below its anchor.
+    /// The covered prefix is also read with its links resolved.
     pub(crate) fn covers_below(&self, path: &Path, cwd: &Path, home: &Path) -> bool {
         let Some(spec) = &self.spec else { return false };
         if !matches!(self.tool.as_str(), "Read" | "Edit") || spec.starts_with('!') {
@@ -245,16 +239,18 @@ impl Rule {
             return true;
         };
         let any_depth = relative && !pattern.contains('/');
-        let mut prefix = anchor;
-        if !any_depth {
-            for seg in pattern.split('/') {
-                if seg.contains(['*', '?', '[', '{']) {
-                    break;
-                }
-                prefix.push(seg);
-            }
+        let prefix = if any_depth {
+            anchor
+        } else {
+            literal_prefix(&anchor, pattern).0
+        };
+        let mut prefixes = forms(&prefix);
+        if !prefixes.contains(&prefix) {
+            prefixes.push(prefix);
         }
-        prefix.starts_with(path) || (any_depth && path.starts_with(&prefix) && path.is_dir())
+        prefixes.iter().any(|prefix| {
+            prefix.starts_with(path) || (any_depth && path.starts_with(prefix) && path.is_dir())
+        })
     }
 
     /// Whether this rule matches a call to a tool without path or command specifiers.
@@ -283,6 +279,52 @@ impl Rule {
         };
         wildcard_match(pattern, &value)
     }
+}
+
+/// Whether `path` is below `anchor` where `pattern` (gitignore-style) matches it or one of
+/// its ancestors.
+fn glob_below(anchor: &Path, pattern: &str, any_depth: bool, path: &Path, kind: RuleKind) -> bool {
+    let Ok(rel) = path.strip_prefix(anchor) else {
+        return false;
+    };
+    if pattern.is_empty() {
+        return true;
+    }
+    let full = if any_depth {
+        format!("**/{pattern}")
+    } else {
+        pattern.to_owned()
+    };
+    let glob = GlobBuilder::new(&full)
+        .literal_separator(true)
+        .case_insensitive(kind != RuleKind::Allow)
+        .backslash_escape(true)
+        .build();
+    let Ok(glob) = glob else {
+        // An unreadable pattern blocks in deny and ask lists and approves nothing.
+        return kind != RuleKind::Allow;
+    };
+    let matcher = glob.compile_matcher();
+    // As in gitignore, a pattern that matches a directory covers everything below it.
+    rel.ancestors()
+        .filter(|a| !a.as_os_str().is_empty())
+        .any(|a| matcher.is_match(a))
+}
+
+/// `anchor` with the leading segments of `pattern` that hold no glob character, and the
+/// rest of the pattern.
+fn literal_prefix<'p>(anchor: &Path, pattern: &'p str) -> (PathBuf, &'p str) {
+    let mut prefix = anchor.to_path_buf();
+    let mut rest = pattern;
+    while !rest.is_empty() {
+        let (seg, tail) = rest.split_once('/').unwrap_or((rest, ""));
+        if seg.contains(['*', '?', '[', '{']) {
+            break;
+        }
+        prefix.push(seg);
+        rest = tail;
+    }
+    (prefix, rest)
 }
 
 /// Bash rule matching: `*` matches any text, spaces included; a trailing ` *` that is the

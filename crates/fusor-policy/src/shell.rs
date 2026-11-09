@@ -94,6 +94,16 @@ fn split_nested(cmd: &str, depth: usize) -> Result<Vec<SimpleCommand>, Unparseab
         return Err(unparseable("shell scripts are nested too deeply"));
     }
     check_continuations(cmd)?;
+    // tree-sitter and Bash disagree on where CR, vertical tab and the like end a word or
+    // a line, so only newline and tab are accepted.
+    if let Some(b) = cmd
+        .bytes()
+        .find(|&b| b.is_ascii_control() && b != b'\n' && b != b'\t')
+    {
+        return Err(unparseable(format!(
+            "the command holds the control character 0x{b:02x}"
+        )));
+    }
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_bash::LANGUAGE.into())
@@ -232,27 +242,63 @@ pub(crate) fn reads_script_from_stdin(argv: &[String]) -> bool {
     if !SHELLS.contains(&name.as_str()) {
         return false;
     }
+    let sh = shell_args(args);
+    if sh.command {
+        return false;
+    }
+    // The script operand: `-` or stdin under another name, or a file.
+    sh.stdin || sh.operand.is_none_or(|i| is_stdin(&args[i]))
+}
+
+/// A shell's options before its first operand.
+pub(crate) struct ShellArgs {
+    /// `-c`: the first operand is the script.
+    pub command: bool,
+    /// `-s`: the script comes from standard input.
+    pub stdin: bool,
+    /// The names `-o`, `+o`, `-O` and `+O` take, with their letter; in a cluster such as
+    /// `-euo pipefail` each `o` takes the next word. `None` when the words run out.
+    pub names: Vec<(char, Option<String>)>,
+    /// The index of the first operand.
+    pub operand: Option<usize>,
+}
+
+/// Reads a shell's options up to its first operand.
+pub(crate) fn shell_args(args: &[String]) -> ShellArgs {
+    let mut sh = ShellArgs {
+        command: false,
+        stdin: false,
+        names: Vec::new(),
+        operand: None,
+    };
     let mut i = 0;
     while let Some(a) = args.get(i) {
         i += 1;
         if a == "--" {
-            return args.get(i).is_none_or(|a| is_stdin(a));
+            sh.operand = (i < args.len()).then_some(i);
+            break;
         }
-        if matches!(a.as_str(), "-o" | "+o" | "-O" | "+O") {
-            i += 1;
-        } else if is_short_cluster(a) || a.starts_with('+') {
-            if a.contains('c') {
-                return false;
-            }
-            if a.contains('s') {
-                return true;
-            }
-        } else if !a.starts_with("--") {
-            // The script operand: `-` or stdin under another name, or a file.
-            return is_stdin(a);
+        if a.starts_with("--") {
+            continue;
         }
+        if a.len() > 1 && (a.starts_with('-') || a.starts_with('+')) {
+            for flag in a[1..].chars() {
+                match flag {
+                    'c' => sh.command = true,
+                    's' => sh.stdin = true,
+                    'o' | 'O' => {
+                        sh.names.push((flag, args.get(i).cloned()));
+                        i += 1;
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        sh.operand = Some(i - 1);
+        break;
     }
-    true
+    sh
 }
 
 /// Whether `argv` runs under `xargs`, which appends arguments read from stdin.
@@ -274,23 +320,9 @@ fn nested_script(argv: &[String]) -> Option<String> {
     let args = &argv[1..];
     match name.as_str() {
         n if SHELLS.contains(&n) => {
-            let mut has_c = false;
-            let mut i = 0;
-            while let Some(a) = args.get(i) {
-                i += 1;
-                if a == "--" {
-                    return has_c.then(|| args.get(i).cloned()).flatten();
-                }
-                if a == "-o" || a == "+o" || a == "-O" || a == "+O" {
-                    i += 1;
-                } else if is_short_cluster(a) || a.starts_with('+') {
-                    has_c |= a.contains('c');
-                } else if !a.starts_with("--") {
-                    // The first operand: the script with `-c`, otherwise a script file.
-                    return has_c.then(|| a.clone());
-                }
-            }
-            None
+            // The first operand: the script with `-c`, otherwise a script file.
+            let sh = shell_args(args);
+            sh.operand.filter(|_| sh.command).map(|i| args[i].clone())
         }
         "eval" => Some(args.join(" ")),
         // `trap ACTION SIGNAL...` runs ACTION later, as `eval` would.
@@ -354,7 +386,20 @@ impl<'s> Walker<'s> {
             return Ok(());
         }
         match kind {
-            "comment" => return Ok(()),
+            "comment" => {
+                // `\ #` is an escaped blank inside a word, so Bash reads the `#` as part
+                // of that word, not as the start of a comment.
+                let before = &self.src[..node.start_byte()];
+                if let Some(blank) = before.strip_suffix([' ', '\t']) {
+                    let run = blank.len() - blank.trim_end_matches('\\').len();
+                    if run % 2 == 1 {
+                        return Err(unparseable(
+                            "a `#` after an escaped blank is part of a word, not a comment",
+                        ));
+                    }
+                }
+                return Ok(());
+            }
             "process_substitution" => {
                 return Err(unparseable("process substitution is not supported"));
             }
@@ -389,18 +434,36 @@ impl<'s> Walker<'s> {
             }
             "redirected_statement" => {
                 let mut inherited = redirects.to_vec();
+                let mut extras = Vec::new();
                 let mut cursor = node.walk();
                 let redirect_nodes: Vec<Node> = node
                     .children_by_field_name("redirect", &mut cursor)
                     .collect();
                 for r in &redirect_nodes {
-                    inherited.push(self.redirect(*r));
+                    self.collect_redirect(*r, &mut inherited, &mut extras)?;
                     self.walk_children(*r, redirects)?;
                 }
                 let Some(body) = node.child_by_field_name("body") else {
                     return Err(unparseable("a redirect without a command"));
                 };
-                return self.walk_redirected(body, &inherited);
+                if extras.is_empty() {
+                    return self.walk_redirected(body, &inherited);
+                }
+                if body.kind() != "command" {
+                    return Err(unparseable(
+                        "words after the redirect of a compound command",
+                    ));
+                }
+                // The command is pushed first, before anything nested in it.
+                let at = self.out.len();
+                self.walk_redirected(body, &inherited)?;
+                for e in extras {
+                    let (word, literal) = (self.word(e), self.literal(e));
+                    let c = &mut self.out[at];
+                    c.argv.push(word);
+                    c.non_literal |= !literal;
+                }
+                return Ok(());
             }
             "function_definition" => {
                 // The definition's redirects apply to its body whenever it is called.
@@ -409,9 +472,15 @@ impl<'s> Walker<'s> {
                 let redirect_nodes: Vec<Node> = node
                     .children_by_field_name("redirect", &mut cursor)
                     .collect();
+                let mut extras = Vec::new();
                 for r in &redirect_nodes {
-                    inherited.push(self.redirect(*r));
+                    self.collect_redirect(*r, &mut inherited, &mut extras)?;
                     self.walk_children(*r, redirects)?;
+                }
+                if !extras.is_empty() {
+                    return Err(unparseable(
+                        "words after the redirect of a function definition",
+                    ));
                 }
                 let Some(body) = node.child_by_field_name("body") else {
                     return Err(unparseable("a function without a body"));
@@ -424,10 +493,19 @@ impl<'s> Walker<'s> {
                     let mut cursor = node.walk();
                     let value_nodes: Vec<Node> =
                         node.children_by_field_name("value", &mut cursor).collect();
-                    let values: Vec<String> = value_nodes.iter().map(|v| self.word(*v)).collect();
+                    touching_words(&value_nodes)?;
+                    let name = self.text(var).to_owned();
+                    // One assignment per value, so each is checked as a path.
+                    let mut assignments: Vec<(String, String)> = value_nodes
+                        .iter()
+                        .map(|v| (name.clone(), self.word(*v)))
+                        .collect();
+                    if assignments.is_empty() {
+                        assignments.push((name, String::new()));
+                    }
                     let non_literal = value_nodes.iter().any(|v| !self.literal(*v));
                     self.push(SimpleCommand {
-                        assignments: vec![(self.text(var).to_owned(), values.join(" "))],
+                        assignments,
                         non_literal,
                         ..Default::default()
                     });
@@ -625,7 +703,12 @@ impl<'s> Walker<'s> {
                 }
                 "file_redirect" | "heredoc_redirect" | "herestring_redirect" => {
                     c.non_literal |= !self.redirect_literal(child);
-                    c.redirects.push(self.redirect(child))
+                    let mut extras = Vec::new();
+                    self.collect_redirect(child, &mut c.redirects, &mut extras)?;
+                    for e in extras {
+                        c.non_literal |= !self.literal(e);
+                        c.argv.push(self.word(e));
+                    }
                 }
                 "comment" => {}
                 "command_name" => match child.named_child(0) {
@@ -699,7 +782,12 @@ impl<'s> Walker<'s> {
                 }
                 "file_redirect" | "heredoc_redirect" | "herestring_redirect" => {
                     c.non_literal |= !self.redirect_literal(child);
-                    c.redirects.push(self.redirect(child))
+                    let mut extras = Vec::new();
+                    self.collect_redirect(child, &mut c.redirects, &mut extras)?;
+                    for e in extras {
+                        c.non_literal |= !self.literal(e);
+                        c.argv.push(self.word(e));
+                    }
                 }
                 "comment" => {}
                 _ => {
@@ -777,6 +865,50 @@ impl<'s> Walker<'s> {
             .map(|v| self.word(v))
             .unwrap_or_default();
         (name, value)
+    }
+
+    /// Records a redirect node: its redirect, any redirect on the same heredoc line, and
+    /// the words tree-sitter attached to it that Bash reads as the command's arguments
+    /// (`git >/dev/null push` runs `git push`; `cat <<EOF x` reads `x`).
+    fn collect_redirect<'t>(
+        &self,
+        node: Node<'t>,
+        redirects: &mut Vec<Redirect>,
+        extras: &mut Vec<Node<'t>>,
+    ) -> Result<(), Unparseable> {
+        redirects.push(self.redirect(node));
+        let mut cursor = node.walk();
+        match node.kind() {
+            "file_redirect" => {
+                let dests: Vec<Node> = node
+                    .children_by_field_name("destination", &mut cursor)
+                    .collect();
+                touching_words(&dests)?;
+                extras.extend(dests.into_iter().skip(1));
+            }
+            "heredoc_redirect" => {
+                let args: Vec<Node> = node
+                    .children_by_field_name("argument", &mut cursor)
+                    .collect();
+                touching_words(&args)?;
+                extras.extend(args);
+                let nested: Vec<Node> = node
+                    .children_by_field_name("redirect", &mut cursor)
+                    .collect();
+                for r in nested {
+                    self.collect_redirect(r, redirects, extras)?;
+                }
+            }
+            "herestring_redirect" => {
+                let words: Vec<Node> = named_children(node)
+                    .filter(|c| c.kind() != "file_descriptor")
+                    .collect();
+                touching_words(&words)?;
+                extras.extend(words.into_iter().skip(1));
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn redirect(&self, node: Node) -> Redirect {

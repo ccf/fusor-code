@@ -502,3 +502,89 @@ fn r5_trap_actions_and_coproc_bodies_are_split() {
         assert!(split_commands(cmd).is_err(), "{cmd:?}");
     }
 }
+
+// Task 10b.
+
+#[test]
+fn r6_words_after_a_redirect_target_are_arguments() {
+    assert_eq!(
+        one("git >/dev/null push origin main").argv,
+        ["git", "push", "origin", "main"]
+    );
+    assert_eq!(
+        one("cat 2>/dev/null ~/.ssh/id_rsa").argv,
+        ["cat", "~/.ssh/id_rsa"]
+    );
+    assert_eq!(
+        one("cp 2>/dev/null ~/.ssh/id_rsa /tmp/k").argv,
+        ["cp", "~/.ssh/id_rsa", "/tmp/k"]
+    );
+    assert_eq!(
+        one("cat <<EOF ~/.ssh/id_rsa\nhello\nEOF").argv,
+        ["cat", "~/.ssh/id_rsa"]
+    );
+    // The redirect keeps its first destination only.
+    let c = one("cat a >x b c");
+    assert_eq!(c.argv, ["cat", "a", "b", "c"]);
+    assert_eq!(c.redirects.len(), 1);
+    assert_eq!(c.redirects[0].target, "x");
+    // A redirect inside a heredoc line applies to the command.
+    let c = one("cat <<EOF >out\nbody\nEOF");
+    assert!(
+        c.redirects.iter().any(|r| r.op == ">" && r.target == "out"),
+        "{c:?}"
+    );
+    // Extra words after a compound command's redirect are a syntax error in Bash.
+    for cmd in [
+        "{ ls; } >a b",
+        "f() { ls; } > a b",
+        r"cat >/dev/null '.'\env",
+    ] {
+        assert!(split_commands(cmd).is_err(), "{cmd:?}");
+    }
+}
+
+#[test]
+fn r6_for_values_are_checked_one_by_one() {
+    for cmd in [
+        r#"for f in '.'\env; do cat "$f"; done"#,
+        r#"for f in ~/'.ss'\h/id_rsa; do cat "$f"; done"#,
+    ] {
+        assert!(split_commands(cmd).is_err(), "{cmd:?}");
+    }
+    let loop_var = split("for f in src .env; do cat \"$f\"; done")
+        .into_iter()
+        .find(|c| c.argv.is_empty())
+        .unwrap();
+    assert_eq!(
+        loop_var.assignments,
+        [
+            ("f".to_owned(), "src".to_owned()),
+            ("f".to_owned(), ".env".to_owned())
+        ]
+    );
+}
+
+#[test]
+fn r6_control_characters_and_escaped_comments_are_unparseable() {
+    for cmd in [
+        "ls \\\r\nrm -rf ~/x",
+        "ls\rrm x",
+        "ls\u{b}rm x",
+        "ls\u{1}",
+        "ls\u{7f}",
+        "bash -c $'ls\\r'",
+        "echo \\ #; git push origin main",
+        "echo \\\t#; touch /tmp/PWN",
+    ] {
+        assert!(
+            split_commands(cmd).is_err(),
+            "{cmd:?} should be unparseable"
+        );
+    }
+    // An escaped backslash before the blank leaves a real comment, and tree-sitter reads
+    // an escaped blank after one as Bash does.
+    assert_eq!(argvs("echo \\\\ # x"), [vec!["echo", "\\"]]);
+    assert_eq!(argvs("echo \\\\\\ # x"), [vec!["echo", "\\ #", "x"]]);
+    assert_eq!(argvs("echo a\t# x"), [vec!["echo", "a"]]);
+}

@@ -6,7 +6,8 @@ use fusor_config::PermissionSettings;
 use fusor_protocol::Decision;
 use serde_json::Value;
 
-use crate::denied::{denied_class, is_denied_tool};
+use crate::denied::{denied_class, git_args, is_denied_tool};
+use crate::lexer::lex;
 use crate::paths::{
     expand_braces, expand_home, forms, glob_may_hit_secret, has_broken_link, has_glob,
     has_unresolved_link, holds_secret, is_protected_path, is_secret_path, normalize, resolve,
@@ -14,8 +15,8 @@ use crate::paths::{
 use crate::readonly::{harmless_prefix, is_read_only};
 use crate::rule::{Rule, RuleError, RuleKind, parse_rule};
 use crate::shell::{
-    SHELLS, SimpleCommand, Strip, args_from_stdin, basename, is_dynamic, is_short_cluster,
-    reads_script_from_stdin, split_commands, strip_wrappers,
+    SHELLS, SimpleCommand, Strip, args_from_stdin, basename, has_expansion, is_dynamic,
+    is_short_cluster, reads_script_from_stdin, shell_args, split_commands, strip_wrappers,
 };
 
 /// Prefixed to the reason when an unattended run turns an Ask into a Deny.
@@ -313,7 +314,7 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
         return Outcome::Ask(AskKind::Plain, "the Bash call has no command string".into());
     };
     // 1. A command that cannot be parsed needs a person.
-    let cmds = match split_commands(command) {
+    let ts_cmds = match split_commands(command) {
         Ok(cmds) => cmds,
         Err(e) if plan => {
             return Outcome::Deny(format!(
@@ -328,13 +329,33 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
         }
     };
 
-    // 3. Secret paths in any word or redirect target.
-    let CwdTrack {
-        cwds,
-        taint_after,
-        taint_all,
-    } = track_cwds(cx, &cmds, call.cwd);
+    // The strict lexer's reading is the only one automatic approval trusts. Its commands
+    // also go through every check below, which can only make the verdict stricter.
+    let lexed = lex(command);
+    let gate_cmds: &[SimpleCommand] = lexed.as_deref().unwrap_or(&[]);
+    let cmds: Vec<SimpleCommand> = ts_cmds.iter().chain(gate_cmds).cloned().collect();
+
+    let ts_track = track_cwds(cx, &ts_cmds, call.cwd);
+    let gate_track = track_cwds(cx, gate_cmds, call.cwd);
+    let taint_all = ts_track.taint_all || gate_track.taint_all;
+    let after_cd = [(&ts_track, &ts_cmds[..]), (&gate_track, gate_cmds)]
+        .into_iter()
+        .find_map(|(t, list)| t.taint_after.and_then(|i| list.get(i + 1)));
+    let mut cwds = ts_track.cwds.clone();
+    cwds.extend(gate_track.cwds.iter().cloned());
     let mut asks: Vec<(AskKind, String)> = Vec::new();
+    // `git -C DIR` and `--work-tree=DIR` resolve its paths from DIR.
+    for c in &cmds {
+        let (dirs, leaves) = git_dirs(cx, c, &cwds);
+        if let Some(reason) = leaves {
+            asks.push((AskKind::Sticky, reason));
+        }
+        cwds.extend(dirs);
+    }
+    let mut seen = std::collections::HashSet::new();
+    cwds.retain(|d| seen.insert(d.clone()));
+
+    // 3. Secret paths in any word or redirect target.
     let mut brace_overflow: Option<String> = None;
     for c in &cmds {
         let words = c
@@ -446,12 +467,23 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
         }
         // A declaration names the variable as a word (`export GLOBIGNORE`).
         let glob_vars = ["GLOBIGNORE", "BASHOPTS", "SHELLOPTS"];
+        // `env NAME=value cmd` assigns too.
+        let env_args = c
+            .argv
+            .iter()
+            .position(|w| basename(w) == "env")
+            .map_or(&[][..], |i| &c.argv[i + 1..]);
         let names_glob_var = c
             .assignments
             .iter()
-            .map(|(n, _)| n)
-            .chain(c.argv.iter().skip(1))
-            .find(|n| glob_vars.contains(&n.as_str()));
+            .map(|(n, _)| n.as_str())
+            .chain(c.argv.iter().skip(1).map(String::as_str))
+            .chain(
+                env_args
+                    .iter()
+                    .filter_map(|a| a.split_once('=').map(|(n, _)| n)),
+            )
+            .find(|n| glob_vars.contains(n));
         if let Some(var) = names_glob_var {
             asks.push((
                 AskKind::Sticky,
@@ -475,6 +507,15 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                 };
                 for w in words {
                     let w = expand_home(&w, &p.home).unwrap_or(w);
+                    // A first component known only at run time may be any directory.
+                    if Path::new(&w)
+                        .components()
+                        .next()
+                        .is_some_and(|c| has_expansion(&c.as_os_str().to_string_lossy()))
+                    {
+                        dirs.push(PathBuf::from("/"));
+                        continue;
+                    }
                     // A glob or run-time word may name anything below its literal
                     // directories, so those are what is tested.
                     let w = dynamic_as_glob(&w);
@@ -535,11 +576,18 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
         }
     }
 
-    if plan && let Some(c) = cmds.iter().find(|c| !is_read_only(c)) {
-        return Outcome::Deny(format!(
-            "plan mode runs only read-only commands; `{}` is not one",
-            show(c)
-        ));
+    if plan {
+        if let Err(e) = &lexed {
+            return Outcome::Deny(format!(
+                "plan mode runs only read-only commands, and this one is outside the narrow grammar automatic approval reads: {e}"
+            ));
+        }
+        if let Some(c) = cmds.iter().find(|c| !is_read_only(c)) {
+            return Outcome::Deny(format!(
+                "plan mode runs only read-only commands; `{}` is not one",
+                show(c)
+            ));
+        }
     }
 
     // 5. Ask rules.
@@ -588,9 +636,7 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
             ),
         ));
     }
-    if let Some(i) = taint_after
-        && let Some(c) = cmds.get(i + 1..).and_then(|rest| rest.first())
-    {
+    if let Some(c) = after_cd {
         asks.push((
             AskKind::Plain,
             format!(
@@ -599,13 +645,23 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
             ),
         ));
     }
-    if let Some(c) = cmds.iter().find(|c| {
+    // Approval needs the strict lexer's reading, and every command of both readings
+    // read-only or allowed by a rule.
+    let unapproved = |c: &&SimpleCommand| {
         !is_read_only(c)
             && !p
                 .allow
                 .iter()
                 .any(|r| r.matches_command(c, RuleKind::Allow))
-    }) {
+    };
+    if let Err(e) = &lexed {
+        asks.push((
+            AskKind::NonLiteral,
+            format!(
+                "the command is outside the narrow grammar automatic approval reads ({e}), so no allow rule or read-only check approves it"
+            ),
+        ));
+    } else if let Some(c) = cmds.iter().find(unapproved) {
         asks.push((
             AskKind::Plain,
             format!(
@@ -711,6 +767,51 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
         taint_after,
         taint_all,
     }
+}
+
+/// The directories `git -C DIR` and `--work-tree=DIR` make `c` work in, from each cwd,
+/// and why `c` needs a person if one of them is outside the project or known only at
+/// run time.
+fn git_dirs(cx: &Ctx, c: &SimpleCommand, cwds: &[PathBuf]) -> (Vec<PathBuf>, Option<String>) {
+    let argv = strip_wrappers(&c.argv, Strip::All);
+    let Some((name, args)) = argv.split_first() else {
+        return (Vec::new(), None);
+    };
+    if basename(name) != "git" {
+        return (Vec::new(), None);
+    }
+    let mut bases = cwds.to_vec();
+    let mut dirs = Vec::new();
+    for (flag, value) in git_args(args).globals {
+        if !matches!(flag.as_str(), "-C" | "--work-tree") {
+            continue;
+        }
+        let Some(v) = value else { continue };
+        if is_dynamic(&v) {
+            return (
+                dirs,
+                Some(format!(
+                    "`{}` runs git in {v}, a directory known only at run time",
+                    show(c)
+                )),
+            );
+        }
+        let v = expand_home(&v, &cx.p.home).unwrap_or(v);
+        let here: Vec<PathBuf> = bases.iter().map(|b| normalize(&b.join(&v))).collect();
+        dirs.extend(here.iter().cloned());
+        // `-C` moves git's cwd, so later ones and `--work-tree` resolve from it.
+        if flag == "-C" {
+            bases = here;
+        }
+    }
+    let leaves = dirs.iter().find(|d| !cx.inside_root(d)).map(|d| {
+        format!(
+            "`{}` runs git in {}, outside the project",
+            show(c),
+            d.display()
+        )
+    });
+    (dirs, leaves)
 }
 
 /// Whether a shell word may name a secret path, read as a path from each possible cwd,
@@ -831,9 +932,10 @@ fn reads_recursively(argv: &[String]) -> bool {
         "zip" => flag(&['r'], &["--recurse-paths"]),
         // `--no-index` compares or searches paths outside any repository.
         "git" => {
-            let sub = args.iter().find(|a| !a.starts_with('-'));
-            sub.is_some_and(|s| s == "diff" || s == "grep")
-                && args.iter().any(|a| a == "--no-index")
+            let g = git_args(args);
+            let sub = g.sub.map(|i| args[i].as_str());
+            (g.unknown || matches!(sub, Some("diff" | "grep")))
+                && args.iter().any(|a| a.starts_with("--no-in"))
         }
         // Running a command on every file found reads them all.
         "find" => args
@@ -876,12 +978,15 @@ fn changes_globbing_or_names(argv: &[String]) -> Option<&'static str> {
         "declare" | "typeset" | "local" if args.iter().any(|a| cluster_has(a, &['n'])) => {
             Some("declares a name reference, which can set GLOBIGNORE under another name")
         }
-        // `bash -O dotglob -c ...`: options before the script operand.
+        // `bash -O dotglob -c ...`: options before the script operand. `-o` names that
+        // only stop on errors or trace are harmless.
         n if SHELLS.contains(&n) => {
-            let sets_option = args
-                .iter()
-                .take_while(|a| *a != "--" && (a.starts_with('-') || a.starts_with('+')))
-                .any(|a| !a.starts_with("--") && cluster_has(a, &['o', 'O']));
+            let sets_option = shell_args(args).names.iter().any(|(flag, name)| {
+                *flag == 'O'
+                    || !name
+                        .as_deref()
+                        .is_some_and(|n| matches!(n, "pipefail" | "errexit" | "nounset" | "xtrace"))
+            });
             sets_option.then_some("starts a shell with options, which can change how globs expand")
         }
         // DEBUG runs before every command, RETURN and ERR after functions and failures,

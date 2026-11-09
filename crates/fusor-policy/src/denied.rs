@@ -95,34 +95,75 @@ pub(crate) fn is_denied_tool(name: &str) -> bool {
     ) || name.starts_with("git-")
 }
 
-fn git_class(args: &[String]) -> Option<&'static str> {
+/// Git's global options before the subcommand, and where the subcommand is.
+pub(crate) struct GitArgs {
+    /// Each global option with its value, if it takes one (`-C dir`, `--work-tree=dir`).
+    pub globals: Vec<(String, Option<String>)>,
+    /// The index of the subcommand in the arguments, if there is one.
+    pub sub: Option<usize>,
+    /// A global option the policy does not know hides where the subcommand starts.
+    pub unknown: bool,
+}
+
+/// Splits git's arguments into global options and the subcommand, skipping each global
+/// option's value.
+pub(crate) fn git_args(args: &[String]) -> GitArgs {
+    let mut globals = Vec::new();
     let mut i = 0;
     while let Some(a) = args.get(i) {
         if !a.starts_with('-') {
-            break;
+            return GitArgs {
+                globals,
+                sub: Some(i),
+                unknown: false,
+            };
         }
         let (flag, attached) = match a.split_once('=') {
-            Some((flag, _)) if flag.starts_with("--") => (flag, true),
-            _ => (a.as_str(), false),
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value.to_owned())),
+            _ => (a.as_str(), None),
         };
         let Some(&(_, takes_value)) = GIT_GLOBAL.iter().find(|(name, _)| *name == flag) else {
-            // It might take a value and hide the subcommand behind it.
-            return Some(GIT_UNKNOWN);
-        };
-        if matches!(flag, "-c" | "--config-env") {
-            // An alias defined on the command line could name push.
-            let value = if attached {
-                a.split_once('=').map(|(_, v)| v)
-            } else {
-                args.get(i + 1).map(String::as_str)
+            return GitArgs {
+                globals,
+                sub: None,
+                unknown: true,
             };
-            if value.is_some_and(|v| v.to_lowercase().starts_with("alias.")) {
-                return Some(GIT_PUSH);
+        };
+        let value = match attached {
+            Some(v) => Some(v),
+            None if takes_value => {
+                i += 1;
+                args.get(i).cloned()
             }
-        }
-        i += if takes_value && !attached { 2 } else { 1 };
+            None => None,
+        };
+        globals.push((flag.to_owned(), value));
+        i += 1;
     }
-    git_subcommand_class(args.get(i..)?)
+    GitArgs {
+        globals,
+        sub: None,
+        unknown: false,
+    }
+}
+
+fn git_class(args: &[String]) -> Option<&'static str> {
+    let g = git_args(args);
+    // An alias defined on the command line could name push.
+    let alias = g.globals.iter().any(|(flag, value)| {
+        matches!(flag.as_str(), "-c" | "--config-env")
+            && value
+                .as_ref()
+                .is_some_and(|v| v.to_lowercase().starts_with("alias."))
+    });
+    if alias {
+        return Some(GIT_PUSH);
+    }
+    if g.unknown {
+        // It might take a value and hide the subcommand behind it.
+        return Some(GIT_UNKNOWN);
+    }
+    git_subcommand_class(&args[g.sub?..])
 }
 
 /// The class of `git SUB ARGS...` (also reached from `git-SUB` executables).
