@@ -102,6 +102,9 @@ pub enum SessionOutcome {
 ///
 /// `HistoryMessage` records every non-assistant message appended to history, exactly as
 /// sent. With `ModelTurn.message` it lets the log rebuild every request.
+///
+/// Logs are read back by later versions: a field added to any variant needs
+/// `#[serde(default)]` so old logs still parse.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LogEvent {

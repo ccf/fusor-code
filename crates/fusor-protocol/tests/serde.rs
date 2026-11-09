@@ -6,7 +6,7 @@ use fusor_protocol::{
     ProviderId, RequestMeta, Role, SessionMeta, SessionOutcome, StopReason, Usage,
 };
 use rust_decimal::Decimal;
-use serde_json::json;
+use serde_json::{Map, Value, json};
 
 #[test]
 fn assistant_turn_round_trips_byte_equal() {
@@ -18,8 +18,8 @@ fn assistant_turn_round_trips_byte_equal() {
     assert_eq!(serde_json::to_string(&msg).unwrap(), raw);
     assert_eq!(msg.role, Role::Assistant);
     assert!(
-        matches!(&msg.content[0], ContentBlock::Thinking { thinking, signature }
-        if thinking.is_empty() && !signature.is_empty())
+        matches!(&msg.content[0], ContentBlock::Thinking { thinking, signature, extra }
+        if thinking.is_empty() && !signature.is_empty() && extra.is_empty())
     );
     assert!(matches!(&msg.content[1], ContentBlock::Text { .. }));
     assert!(matches!(&msg.content[2], ContentBlock::ToolUse { name, .. } if name == "Read"));
@@ -74,12 +74,34 @@ fn usage_add_sums_every_field() {
 }
 
 #[test]
-fn known_block_with_unexpected_field_is_kept_raw() {
-    // A text block with citations must not lose them on replay.
+fn tool_use_with_extra_field_parses_typed_and_keeps_it() {
+    let raw = r#"{"type":"tool_use","id":"toolu_1","name":"Read","input":{"file_path":"/a"},"caller":{"type":"direct"}}"#;
+    let block: ContentBlock = serde_json::from_str(raw).unwrap();
+    let ContentBlock::ToolUse {
+        id,
+        name,
+        input,
+        extra,
+    } = &block
+    else {
+        panic!("expected ToolUse, got {block:?}");
+    };
+    assert_eq!(id, "toolu_1");
+    assert_eq!(name, "Read");
+    assert_eq!(input, &json!({"file_path":"/a"}));
+    assert_eq!(extra.len(), 1);
+    assert_eq!(extra["caller"], json!({"type":"direct"}));
+    assert_eq!(serde_json::to_string(&block).unwrap(), raw);
+}
+
+#[test]
+fn text_with_citations_parses_typed_and_keeps_them() {
     let raw =
         r#"{"type":"text","text":"hi","citations":[{"type":"char_location","cited_text":"x"}]}"#;
     let block: ContentBlock = serde_json::from_str(raw).unwrap();
-    assert!(matches!(block, ContentBlock::Raw(_)));
+    assert!(
+        matches!(&block, ContentBlock::Text { text, extra } if text == "hi" && extra.contains_key("citations"))
+    );
     assert_eq!(serde_json::to_string(&block).unwrap(), raw);
 }
 
@@ -104,6 +126,7 @@ fn tool_use_input_keeps_key_order() {
         id: "toolu_1".into(),
         name: "Edit".into(),
         input: serde_json::from_str(r#"{"z":1,"a":2,"m":3}"#).unwrap(),
+        extra: Map::new(),
     };
     assert_eq!(
         serde_json::to_string(&block).unwrap(),
@@ -153,7 +176,7 @@ fn blob_ref_displays_as_fusor_uri() {
 }
 
 #[test]
-fn log_events_round_trip() {
+fn log_events_match_golden_lines() {
     let model = ModelRef {
         provider: ProviderId::Anthropic,
         model: "claude-opus-5-5".into(),
@@ -162,17 +185,15 @@ fn log_events_round_trip() {
         sha256: "00ff".into(),
         len: 42,
     };
-    let message = Message {
-        role: Role::User,
-        content: vec![ContentBlock::Text { text: "go".into() }],
-    };
-    let events = vec![
+    let mut caller = Map::new();
+    caller.insert("caller".into(), json!({"type":"direct"}));
+    let expected = vec![
         LogEvent::SessionStarted {
             meta: SessionMeta {
                 created_at: Utc.with_ymd_and_hms(2026, 11, 9, 12, 0, 0).unwrap(),
                 cwd: "/repo".into(),
                 project_root: "/repo".into(),
-                model: model.clone(),
+                model,
                 effort: Effort::Medium,
                 cache_ttl: CacheTtl::OneHour,
                 unattended: true,
@@ -180,10 +201,16 @@ fn log_events_round_trip() {
             },
         },
         LogEvent::HistoryMessage {
-            message: message.clone(),
+            message: Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "go".into(),
+                    extra: Map::new(),
+                }],
+            },
         },
         LogEvent::ModelTurn {
-            model: model.model.clone(),
+            model: "claude-opus-5-5".into(),
             request: RequestMeta {
                 effort: Effort::XHigh,
                 cache_ttl: CacheTtl::FiveMinutes,
@@ -193,11 +220,31 @@ fn log_events_round_trip() {
             },
             message: Message {
                 role: Role::Assistant,
-                content: vec![ContentBlock::Raw(json!({"type":"x","b":1}))],
+                content: vec![
+                    ContentBlock::Thinking {
+                        thinking: String::new(),
+                        signature: "sig".into(),
+                        extra: Map::new(),
+                    },
+                    ContentBlock::ToolUse {
+                        id: "toolu_1".into(),
+                        name: "Bash".into(),
+                        input: json!({"command":"ls"}),
+                        extra: caller,
+                    },
+                    ContentBlock::Raw(json!({"type":"future_block","b":1})),
+                ],
             },
-            usage: Usage::default(),
+            usage: Usage {
+                input: 10,
+                cache_write_5m: 0,
+                cache_write_1h: 20,
+                cache_read: 30,
+                output: 5,
+                thinking: None,
+            },
             cost_usd: Decimal::new(1234, 4),
-            stop: StopReason::EndTurn,
+            stop: StopReason::ToolUse,
             duration_ms: 900,
         },
         LogEvent::ToolCall {
@@ -226,11 +273,18 @@ fn log_events_round_trip() {
                 class: ErrorClass::SpendCap,
             },
         },
+        LogEvent::SessionEnded {
+            outcome: SessionOutcome::Failed {
+                class: ErrorClass::Auth,
+            },
+        },
     ];
-    for ev in events {
-        let s = serde_json::to_string(&ev).unwrap();
-        let back: LogEvent = serde_json::from_str(&s).unwrap();
-        assert_eq!(back, ev, "{s}");
+    let lines: Vec<&str> = include_str!("fixtures/log_events.jsonl").lines().collect();
+    assert_eq!(lines.len(), expected.len());
+    for (line, want) in lines.into_iter().zip(expected) {
+        let got: LogEvent = serde_json::from_str(line).unwrap();
+        assert_eq!(got, want, "{line}");
+        assert_eq!(serde_json::to_string(&got).unwrap(), line);
     }
 }
 
@@ -247,9 +301,46 @@ fn cache_ttl_serializes_as_api_values() {
 }
 
 #[test]
-fn known_block_in_other_key_order_is_kept_raw() {
-    let raw = r#"{"type":"thinking","signature":"sig","thinking":"t"}"#;
+fn tool_use_in_other_key_order_parses_typed_and_keeps_every_field() {
+    let raw = r#"{"type":"tool_use","name":"Read","id":"toolu_1","zeta":true,"input":{"b":1,"a":2},"alpha":0}"#;
     let block: ContentBlock = serde_json::from_str(raw).unwrap();
-    assert!(matches!(block, ContentBlock::Raw(_)));
-    assert_eq!(serde_json::to_string(&block).unwrap(), raw);
+    let ContentBlock::ToolUse {
+        id,
+        name,
+        input,
+        extra,
+    } = &block
+    else {
+        panic!("expected ToolUse, got {block:?}");
+    };
+    assert_eq!((id.as_str(), name.as_str()), ("toolu_1", "Read"));
+    assert_eq!(input, &json!({"b":1,"a":2}));
+    // Unmodelled fields keep their received order.
+    assert_eq!(extra.keys().collect::<Vec<_>>(), ["zeta", "alpha"]);
+    // Modelled keys are normalised to the API's order; every field and value survives.
+    let out = serde_json::to_string(&block).unwrap();
+    assert_eq!(
+        out,
+        r#"{"type":"tool_use","id":"toolu_1","name":"Read","input":{"b":1,"a":2},"zeta":true,"alpha":0}"#
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap(),
+        serde_json::from_str::<Value>(raw).unwrap()
+    );
+}
+
+#[test]
+fn non_object_block_reads_as_raw() {
+    for raw in [r#""text""#, "5", "null", r#"[1,2]"#] {
+        let block: ContentBlock = serde_json::from_str(raw).unwrap();
+        assert!(matches!(block, ContentBlock::Raw(_)), "{raw}");
+        assert_eq!(serde_json::to_string(&block).unwrap(), raw);
+    }
+}
+
+#[test]
+fn object_without_string_type_is_an_error() {
+    for raw in ["{}", r#"{"type":5}"#, r#"{"text":"hi"}"#] {
+        assert!(serde_json::from_str::<ContentBlock>(raw).is_err(), "{raw}");
+    }
 }

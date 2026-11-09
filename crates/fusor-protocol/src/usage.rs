@@ -5,6 +5,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 /// Token counts for one request, or a running total.
 ///
 /// Anthropic reports thinking inside `output`, so `thinking` stays `None` there.
+///
+/// `Usage` is written into session logs: a new field needs `#[serde(default)]` so old
+/// logs still parse.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     pub input: u64,
