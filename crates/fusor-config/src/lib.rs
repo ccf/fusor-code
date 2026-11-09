@@ -7,6 +7,7 @@ mod paths;
 mod report;
 mod rules;
 mod settings;
+mod trust;
 
 #[cfg(any(test, feature = "test-util"))]
 pub use fs::RecordingFs;
@@ -22,3 +23,4 @@ pub use settings::{
     DEFAULT_CAP_CHARS, FUSOR_KEYS, MergedSettings, PermissionSettings, RuleOrigin, Scope,
     TrustState, load_settings,
 };
+pub use trust::{ContentKind, TrustError, TrustStore, TrustView};

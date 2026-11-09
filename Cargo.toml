@@ -21,6 +21,8 @@ globset = "0.4.21"
 # rustls with the ring provider and native roots; not aws-lc-rs or webpki-roots. 0.13 always
 # pulls rustls-platform-verifier, whose wasm32 dependency webpki-root-certs fails the licence check.
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-native-roots", "http2", "stream"] }
+# The effective uid, for the trust store's ownership check.
+rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] }
 rust_decimal = { version = "1.43.0", features = ["serde", "serde-with-str"] }
 secrecy = "0.10.3"
 serde = { version = "1.0.229", features = ["derive"] }

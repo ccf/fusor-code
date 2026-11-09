@@ -449,8 +449,10 @@ dependencies = [
  "fusor-config",
  "fusor-protocol",
  "globset",
+ "rustix",
  "serde_json",
  "tempfile",
+ "tracing",
  "url",
  "yaml-rust2",
 ]
