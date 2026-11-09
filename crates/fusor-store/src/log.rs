@@ -1,9 +1,11 @@
 //! The append-only session log, `sessions/<id>/log.jsonl`.
 //!
 //! A record is committed once its line, newline included, is on disk. A crash mid-append
-//! leaves a torn final line: reads drop it, and the next append truncates the file back to
-//! the end of the last good record before writing. A bad line followed by another line
-//! cannot be a torn append, so it is `StoreError::Corrupt` and is never skipped.
+//! leaves a torn final line: bytes after the last newline, or a final line that is not JSON.
+//! Reads drop it, and the next append truncates the file back to the end of the last good
+//! record before writing. A terminated line that is valid JSON but not a readable record was
+//! committed, so it is `NewerSchema` or `Corrupt` and is never dropped; so is a bad line
+//! followed by another line.
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind};
@@ -103,14 +105,32 @@ fn scan(file: &File, path: &Path, keep: bool) -> Result<Scan, StoreError> {
         }
         let rec = match serde_json::from_slice::<LogRecord>(&line) {
             Ok(rec) => rec,
-            Err(e) => {
-                bad = Some(format!(
-                    "{}: record after seq {} does not parse: {e}",
-                    path.display(),
-                    out.next_seq
-                ));
-                continue;
-            }
+            Err(e) => match serde_json::from_slice::<serde_json::Value>(&line) {
+                // Valid JSON on a terminated line is a committed record, never a torn write:
+                // a newer Fusor's record, or a damaged one. Refuse it rather than drop it.
+                Ok(v) => {
+                    let schema = v.get("schema").and_then(serde_json::Value::as_u64);
+                    if let Some(found) = schema.filter(|s| *s > u64::from(SCHEMA_VERSION)) {
+                        return Err(StoreError::NewerSchema {
+                            found: u32::try_from(found).unwrap_or(u32::MAX),
+                            supported: SCHEMA_VERSION,
+                        });
+                    }
+                    return Err(StoreError::Corrupt(format!(
+                        "{}: record for seq {} does not parse: {e}",
+                        path.display(),
+                        out.next_seq
+                    )));
+                }
+                Err(_) => {
+                    bad = Some(format!(
+                        "{}: line for seq {} is not JSON: {e}",
+                        path.display(),
+                        out.next_seq
+                    ));
+                    continue;
+                }
+            },
         };
         if rec.schema > SCHEMA_VERSION {
             return Err(StoreError::NewerSchema {
@@ -165,7 +185,9 @@ impl SessionStore {
             .write_all_at(&line, w.end)
             .and_then(|()| w.file.sync_data())
         {
-            // The file may now hold part of the line: recover before the next append.
+            // The file may now hold part or all of the line. Cut it back so a retry neither
+            // glues onto it nor duplicates it; if that fails too, the next append recovers.
+            let _ = w.file.set_len(w.end).and_then(|()| w.file.sync_data());
             logs.remove(id);
             return Err(e.into());
         }

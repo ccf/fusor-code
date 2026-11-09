@@ -20,9 +20,9 @@ mod schema;
 
 use std::collections::HashMap;
 use std::fmt;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard};
@@ -116,9 +116,19 @@ pub struct SessionStore {
 
 impl SessionStore {
     /// Opens the store at `root`, creating it if needed and migrating it forward.
+    ///
+    /// A store with a newer schema is refused before anything on disk changes. `sessions/` is
+    /// always made mode 0700; `root` is made 0700 only if this call creates it.
     pub fn open(root: &Path) -> Result<Self, StoreError> {
-        create_private_dir_all(&root.join("sessions"))?;
-        schema::init(root)?;
+        let found = schema::check(root)?;
+        if !root.try_exists()? {
+            create_private_dir_all(root)?;
+            fs::set_permissions(root, Permissions::from_mode(0o700))?;
+        }
+        let sessions = root.join("sessions");
+        create_private_dir(&sessions)?;
+        fs::set_permissions(&sessions, Permissions::from_mode(0o700))?;
+        schema::init(root, found)?;
         Ok(SessionStore {
             root: root.to_path_buf(),
             logs: Mutex::new(HashMap::new()),

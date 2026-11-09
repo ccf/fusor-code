@@ -32,8 +32,9 @@ pub fn migrate(root: &Path, from: u32, steps: &[Migration]) -> Result<(), StoreE
     Ok(())
 }
 
-/// Writes `store.json` for a new store, or checks it and migrates an older one forward.
-pub(crate) fn init(root: &Path) -> Result<(), StoreError> {
+/// Reads the schema in `store.json`, or `None` for a new store. A newer schema is refused
+/// here, before `open` changes anything on disk.
+pub(crate) fn check(root: &Path) -> Result<Option<u32>, StoreError> {
     let path = root.join("store.json");
     let found = match fs::read(&path) {
         Ok(bytes) => {
@@ -41,10 +42,7 @@ pub(crate) fn init(root: &Path) -> Result<(), StoreError> {
                 .map_err(|e| StoreError::Corrupt(format!("{}: {e}", path.display())))?
                 .schema
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            write_store_file(root, SCHEMA_VERSION)?;
-            return Ok(());
-        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
     if found > SCHEMA_VERSION {
@@ -53,6 +51,15 @@ pub(crate) fn init(root: &Path) -> Result<(), StoreError> {
             supported: SCHEMA_VERSION,
         });
     }
+    Ok(Some(found))
+}
+
+/// Writes `store.json` for a new store, or migrates an older one forward.
+pub(crate) fn init(root: &Path, found: Option<u32>) -> Result<(), StoreError> {
+    let Some(found) = found else {
+        write_store_file(root, SCHEMA_VERSION)?;
+        return Ok(());
+    };
     if found < SCHEMA_VERSION {
         if MIGRATIONS.len() < SCHEMA_VERSION as usize {
             return Err(StoreError::Corrupt(format!(
