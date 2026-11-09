@@ -17,6 +17,7 @@ clap = { version = "4.6.7", features = ["derive"] }
 fastrand = "2.5.0"
 fusor-protocol = { path = "crates/fusor-protocol", version = "0.0.1" }
 futures = { version = "0.3.34", default-features = false, features = ["std"] }
+globset = "0.4.21"
 # rustls with the ring provider and native roots; not aws-lc-rs or webpki-roots. 0.13 always
 # pulls rustls-platform-verifier, whose wasm32 dependency webpki-root-certs fails the licence check.
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-native-roots", "http2", "stream"] }
@@ -31,3 +32,5 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 url = "2.5.8"
 uuid = { version = "1.29.2", features = ["v7"] }
 wiremock = "0.6.5"
+# YAML frontmatter; without the default `encoding` feature (UTF-8 input only).
+yaml-rust2 = { version = "0.13.0", default-features = false }

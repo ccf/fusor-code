@@ -47,6 +47,7 @@ impl Tree {
 
     fn paths(&self) -> ConfigPaths {
         ConfigPaths {
+            home: self.home.clone(),
             claude_dir: self.home.join(".claude"),
             fusor_dir: self.home.join(".fusor"),
             managed_dir: Some(self.managed.clone()),
