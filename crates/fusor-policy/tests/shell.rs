@@ -406,26 +406,38 @@ fn find_exec_and_fd_exec_commands_are_split() {
 
 #[test]
 fn r4_backslash_newline_inside_a_word_joins_it() {
-    let c = one("tr\\\nap 'touch PWNED' EXIT");
-    assert_eq!(c.argv, ["trap", "touch PWNED", "EXIT"]);
-    assert_eq!(one("cat .e\\\nnv").argv, ["cat", ".env"]);
-    assert_eq!(one("echo \"a\\\nb\"").argv, ["echo", "ab"]);
-    // Between words it is a normal line continuation.
+    // Round 5: a backslash-newline not preceded by a blank is unparseable, wherever it is.
+    for cmd in [
+        "tr\\\nap 'touch PWNED' EXIT",
+        "cat .e\\\nnv",
+        "echo \"a\\\nb\"",
+        "echo 'a\\\nb'",
+        "bash -c 'git pu\\\nsh'",
+        "echo \\)#x; tr\\\nap 'touch PWNED' EXIT",
+        "$(true)#x; git pu\\\nsh origin main",
+    ] {
+        assert!(
+            split_commands(cmd).is_err(),
+            "{cmd:?} should be unparseable"
+        );
+    }
+    // Between words it is a normal line continuation, and a comment ends at the newline.
     assert_eq!(
         one("cargo build \\\n  --release").argv,
         ["cargo", "build", "--release"]
     );
-    // Single quotes keep it, and a comment ends at the newline.
-    assert_eq!(one("echo 'a\\\nb'").argv, ["echo", "a\\\nb"]);
+    assert_eq!(
+        one("cargo build\t\\\n--release").argv,
+        ["cargo", "build", "--release"]
+    );
     assert_eq!(
         argvs("echo a # c \\\necho b"),
         [["echo", "a"], ["echo", "b"]]
     );
-    // The scripts given to `bash -c` are joined the same way.
-    let got = argvs("bash -c 'git pu\\\nsh'");
-    assert!(
-        got.contains(&vec!["git".to_owned(), "push".to_owned()]),
-        "{got:?}"
+    // An escaped backslash before a newline is not a continuation.
+    assert_eq!(
+        argvs("echo a\\\\\necho b"),
+        [["echo", "a\\"], ["echo", "b"]]
     );
 }
 
@@ -442,4 +454,51 @@ fn r4_ansi_c_strings_are_decoded() {
     assert_eq!(one(r"cat x$'\056'env").argv, ["cat", "x.env"]);
     assert!(split_commands(r"cat $'\q'").is_err());
     assert!(split_commands(r"cat $'\xZZ'").is_err());
+}
+
+// Review round 5.
+
+#[test]
+fn r5_touching_word_parts_are_unparseable() {
+    for cmd in [
+        r"cat '.'\env",
+        r#"cat ".e"\nv"#,
+        r"cat ~/'.ss'\h/id_rsa",
+        r"'tr'\ap 'touch PWNED2' EXIT",
+        r"cat $'.'\env",
+        r"git 'pu'\sh origin main",
+    ] {
+        assert!(
+            split_commands(cmd).is_err(),
+            "{cmd:?} should be unparseable"
+        );
+    }
+    // Ordinary concatenations still parse as one word; tree-sitter splits a backslash
+    // escape after a quote too, so that is unparseable.
+    assert_eq!(one(r#"cat a"b"'c'"#).argv, ["cat", "abc"]);
+    assert_eq!(one(r"cat a\ b\d").argv, ["cat", "a bd"]);
+    assert!(split_commands(r#"cat a"b"'c'\d"#).is_err());
+}
+
+#[test]
+fn r5_trap_actions_and_coproc_bodies_are_split() {
+    let got = argvs("trap 'git push origin main' EXIT");
+    assert!(
+        got.contains(&vec![
+            "git".into(),
+            "push".into(),
+            "origin".into(),
+            "main".into()
+        ]),
+        "{got:?}"
+    );
+    // A simple `coproc` keeps its words (the policy strips it as a wrapper); a compound
+    // body, which tree-sitter splits into words, is unparseable.
+    assert_eq!(
+        one("coproc git push origin main").argv,
+        ["coproc", "git", "push", "origin", "main"]
+    );
+    for cmd in ["coproc { git push; }", "coproc X { git push; }"] {
+        assert!(split_commands(cmd).is_err(), "{cmd:?}");
+    }
 }

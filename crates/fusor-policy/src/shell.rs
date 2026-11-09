@@ -93,8 +93,7 @@ fn split_nested(cmd: &str, depth: usize) -> Result<Vec<SimpleCommand>, Unparseab
     if depth > MAX_NESTING {
         return Err(unparseable("shell scripts are nested too deeply"));
     }
-    let cmd = join_continuations(cmd)?;
-    let cmd = cmd.as_ref();
+    check_continuations(cmd)?;
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_bash::LANGUAGE.into())
@@ -142,7 +141,11 @@ fn push_with_children(
     }
     let nested = nested_script(&c.argv);
     let execs = exec_commands(&c.argv);
-    let repeats = c.repeats;
+    // A trap action may run any number of times, whenever its signal arrives.
+    let repeats = c.repeats
+        || strip_wrappers(&c.argv, Strip::All)
+            .first()
+            .is_some_and(|n| basename(n) == "trap");
     out.push(c);
     if let Some(script) = nested {
         out.extend(split_nested(&script, depth + 1)?.into_iter().map(|mut n| {
@@ -262,7 +265,7 @@ pub(crate) fn args_from_stdin(argv: &[String]) -> bool {
         .any(|w| basename(w) == "xargs")
 }
 
-const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash"];
+pub(crate) const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash"];
 
 /// The script a command hands to a shell: `sh -c SCRIPT`, `eval ARGS` or `env -S STRING`.
 fn nested_script(argv: &[String]) -> Option<String> {
@@ -290,6 +293,16 @@ fn nested_script(argv: &[String]) -> Option<String> {
             None
         }
         "eval" => Some(args.join(" ")),
+        // `trap ACTION SIGNAL...` runs ACTION later, as `eval` would.
+        "trap" => {
+            let args = match args.first() {
+                Some(a) if a == "--" => &args[1..],
+                _ => args,
+            };
+            let action = args.first()?;
+            let listing = action.starts_with('-') && action.len() > 1;
+            (!listing && action != "-" && args.len() > 1).then(|| action.clone())
+        }
         "env" => {
             let i = args.iter().position(|a| {
                 a == "-S" || a.starts_with("-S") || a.starts_with("--split-string")
@@ -628,6 +641,30 @@ impl<'s> Walker<'s> {
                 }
             }
         }
+        touching_words(&children)?;
+        // tree-sitter reads `coproc` as an ordinary command and splits a compound body
+        // (`coproc NAME { ...; }`) into words, so such a body cannot be checked.
+        if c.argv.first().is_some_and(|n| basename(n) == "coproc")
+            && c.argv.iter().skip(1).take(2).any(|w| {
+                matches!(
+                    w.as_str(),
+                    "{" | "("
+                        | "(("
+                        | "[["
+                        | "if"
+                        | "while"
+                        | "until"
+                        | "for"
+                        | "case"
+                        | "select"
+                        | "function"
+                )
+            })
+        {
+            return Err(unparseable(
+                "`coproc` with a compound command is not supported",
+            ));
+        }
         self.push(c);
         self.walk_parts(&children, redirects)
     }
@@ -671,8 +708,9 @@ impl<'s> Walker<'s> {
                 }
             }
         }
-        self.push(c);
         let children: Vec<Node> = named_children(node).collect();
+        touching_words(&children)?;
+        self.push(c);
         self.walk_parts(&children, redirects)
     }
 
@@ -902,6 +940,29 @@ const KNOWN_KINDS: &[&str] = &[
     "comment",
 ];
 
+/// Refuses two word nodes of one command that touch in the source. tree-sitter splits
+/// `'.'\env` after the quoted part, but Bash reads one word, `.env`.
+fn touching_words(children: &[Node]) -> Result<(), Unparseable> {
+    let word = |n: &Node| {
+        !matches!(
+            n.kind(),
+            "variable_assignment"
+                | "file_redirect"
+                | "heredoc_redirect"
+                | "herestring_redirect"
+                | "comment"
+        )
+    };
+    for pair in children.windows(2) {
+        if word(&pair[0]) && word(&pair[1]) && pair[0].end_byte() == pair[1].start_byte() {
+            return Err(unparseable(
+                "two parts of one word were parsed as separate words",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn named_children(node: Node) -> impl Iterator<Item = Node> {
     (0..node.named_child_count()).filter_map(move |i| node.named_child(i as u32))
 }
@@ -963,87 +1024,27 @@ fn unescape_double_quoted(s: &str) -> String {
     out
 }
 
-/// `cmd` with each backslash-newline removed outside single quotes and comments, as Bash
-/// does before it splits words: `tr\<newline>ap` is `trap`. tree-sitter would split the
-/// word there instead.
-///
-/// Heredocs, ANSI-C strings, backticks and substitutions inside double quotes change the
-/// quoting rules in ways this scan does not follow. When the command has one of them, the
-/// text is left as it is, and a backslash-newline that does not follow whitespace (and so
-/// may join two parts of a word) makes the command unparseable.
-fn join_continuations(cmd: &str) -> Result<std::borrow::Cow<'_, str>, Unparseable> {
-    if !cmd.contains("\\\n") {
-        return Ok(cmd.into());
-    }
-    #[derive(PartialEq)]
-    enum State {
-        Normal,
-        Single,
-        Double,
-        Comment,
-    }
-    let chars: Vec<char> = cmd.chars().collect();
-    let mut out = String::with_capacity(cmd.len());
-    let mut state = State::Normal;
-    let mut i = 0;
-    let mut followed = true;
-    while i < chars.len() && followed {
-        let (c, next) = (chars[i], chars.get(i + 1).copied());
-        match state {
-            State::Normal | State::Double if c == '\\' => {
-                if next != Some('\n') {
-                    out.push(c);
-                    out.extend(next);
-                }
-                i += 2;
-                continue;
-            }
-            State::Normal => match c {
-                '\'' => state = State::Single,
-                '"' => state = State::Double,
-                '`' => followed = false,
-                '$' if next == Some('\'') => followed = false,
-                '<' if next == Some('<') && chars.get(i + 2) != Some(&'<') => followed = false,
-                '#' if out
-                    .chars()
-                    .last()
-                    .is_none_or(|p| p.is_whitespace() || ";&|()".contains(p)) =>
-                {
-                    state = State::Comment
-                }
-                _ => {}
-            },
-            State::Double => match c {
-                '"' => state = State::Normal,
-                '`' => followed = false,
-                '$' if next == Some('(') => followed = false,
-                _ => {}
-            },
-            State::Single if c == '\'' => state = State::Normal,
-            State::Comment if c == '\n' => state = State::Normal,
-            State::Single | State::Comment => {}
-        }
-        out.push(c);
-        i += 1;
-    }
-    if followed {
-        return Ok(out.into());
-    }
-    // Fallback: keep the text, and refuse a continuation that may join a word.
+/// Refuses a backslash-newline that is not immediately preceded by a blank (space or
+/// tab). Bash removes every backslash-newline outside single quotes before it splits
+/// words, so `tr\<newline>ap` is `trap`, while tree-sitter splits the word there. Where
+/// quoting or comments would decide whether the pair is removed, this does not try to
+/// follow them: a blank before the backslash means the removal cannot join two parts of
+/// a word, and tree-sitter treats such a pair as whitespace, as Bash does. A backslash
+/// that is itself escaped (an even run before the newline) is a literal backslash.
+fn check_continuations(cmd: &str) -> Result<(), Unparseable> {
     for (i, _) in cmd.match_indices("\\\n") {
         let before = &cmd[..i];
         let run = before.len() - before.trim_end_matches('\\').len();
         if run % 2 == 1 {
-            // This backslash is itself escaped: a literal backslash, then a newline.
             continue;
         }
-        if before.chars().last().is_some_and(|p| !p.is_whitespace()) {
+        if !before.ends_with([' ', '\t']) {
             return Err(unparseable(
-                "a backslash-newline joins a word in a command whose quoting this policy cannot follow",
+                "a backslash-newline not preceded by a blank may join two parts of a word",
             ));
         }
     }
-    Ok(cmd.into())
+    Ok(())
 }
 
 /// The value of an ANSI-C string `$'...'` (given with its quotes), or `None` for an
@@ -1246,7 +1247,7 @@ pub(crate) fn strip_wrappers(argv: &[String], how: Strip) -> &[String] {
             "env" => skip_env(rest),
             "sudo" | "doas" => skip_options(rest, SUDO_VALUE),
             "exec" => skip_options(rest, &["-a"]),
-            "setsid" | "chronic" => skip_options(rest, &[]),
+            "setsid" | "chronic" | "coproc" => skip_options(rest, &[]),
             "ionice" => skip_options(
                 rest,
                 &["-c", "-n", "-p", "-P", "-u", "--class", "--classdata"],

@@ -584,6 +584,10 @@ fn git_read_only(args: &[String]) -> bool {
     }
     let Some(sub) = args.get(i) else { return false };
     let rest = &args[i + 1..];
+    // `--no-index` reads paths outside the repository, recursively.
+    if rest.iter().any(|a| a == "--no-index") {
+        return false;
+    }
     let writes_or_runs = rest.iter().any(|a| {
         a.starts_with("--output")
             || a == "--ext-diff"

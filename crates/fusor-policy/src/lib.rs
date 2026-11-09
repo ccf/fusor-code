@@ -14,16 +14,19 @@
 //! other than a plain `$NAME` or `${NAME}` (offsets, lengths, defaults, `${!x}`, `@`
 //! transforms, subscripts) and `[[ -v` with a non-literal operand cannot be parsed safely.
 //! Secret-path and deny-rule checks still run on every word that can be resolved, since
-//! they only make a verdict stricter. Backslash-newlines are joined before parsing, as Bash
-//! joins them, and ANSI-C strings (`$'\x2eenv'`) are decoded to literal words. Prefix and
+//! they only make a verdict stricter. A backslash-newline not preceded by a blank, and two
+//! word parts tree-sitter splits but Bash joins (`'.'\env`), make a command unparseable;
+//! ANSI-C strings (`$'\x2eenv'`) are decoded to literal words. Prefix and
 //! bare assignments other than locale and display settings (`LC_*`, `LANG`, `TZ`,
 //! `NO_COLOR`, `TERM`, `COLUMNS`) remove automatic approval, and so does a `cd` in a loop
 //! or function body that is not to a fixed directory in the project.
 //!
 //! Secret paths are checked as written and with every symlink resolved, `..` targets
 //! included; a link loop or unreadable link may hide a secret, so it is a Sticky Ask. A
-//! recursive reader (`rg`, `grep -r` and the like) given a directory that holds a secret
-//! under home is a Sticky Ask too.
+//! recursive reader (`rg`, `grep -r`, `git diff --no-index`, `find -exec`, `fd -x` and the
+//! like) given a directory that holds a secret under home, or a brace or glob operand whose
+//! literal directories do, is a Sticky Ask too. `trap` actions are split like `eval`, and a
+//! simple `coproc` is stripped as a wrapper.
 //!
 //! An Ask has one of four strengths, which decide what the mode can do with it:
 //!
@@ -34,8 +37,9 @@
 //!   is there to see it.
 //! - Sticky: no mode allows it. This covers the Denied class, a run-time word in a
 //!   Denied-class tool or a run-time command name, shells reading their script from
-//!   stdin, network-socket redirects, `GLOBIGNORE`, glob-changing `shopt` and `set`
-//!   options, namerefs, recursive reads above a secret, unresolvable links, explicit ask
+//!   stdin, network-socket redirects, `GLOBIGNORE`, `BASHOPTS`, `SHELLOPTS`,
+//!   glob-changing `shopt` and `set` options, shells started with `-o` or `-O`, namerefs,
+//!   traps on DEBUG, RETURN or ERR, recursive reads above a secret, unresolvable links, explicit ask
 //!   rules and commands that cannot be parsed.
 //!
 //! `dontAsk` and unattended runs turn every Ask into Deny.

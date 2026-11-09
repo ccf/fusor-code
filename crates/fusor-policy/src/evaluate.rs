@@ -14,7 +14,7 @@ use crate::paths::{
 use crate::readonly::{harmless_prefix, is_read_only};
 use crate::rule::{Rule, RuleError, RuleKind, parse_rule};
 use crate::shell::{
-    SimpleCommand, Strip, args_from_stdin, basename, is_dynamic, is_short_cluster,
+    SHELLS, SimpleCommand, Strip, args_from_stdin, basename, is_dynamic, is_short_cluster,
     reads_script_from_stdin, split_commands, strip_wrappers,
 };
 
@@ -379,9 +379,8 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     for c in &cmds {
         for arg in c.argv.iter().skip(1) {
             for cwd in &cwds {
-                // Joined as written, so `path_rule` resolves `link/..` through the link.
+                // Joined as written, so `path_rule` and `covers_below` see `link/..` through the link.
                 let joined = cwd.join(expand_home(arg, &p.home).unwrap_or_else(|| arg.clone()));
-                let path = normalize(&joined);
                 if let Some(r) = path_rule(p, RuleKind::Deny, "Read", &joined, call.cwd) {
                     return Outcome::Deny(format!(
                         "`{}` names {arg}, which matches the deny rule {}",
@@ -392,7 +391,10 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                 // A directory above a denied path lets a recursive reader reach it.
                 let cwd_n = normalize(call.cwd);
                 if let Some(r) = p.deny.iter().find(|r| {
-                    r.names_tool("Read", RuleKind::Deny) && r.covers_below(&path, &cwd_n, &p.home)
+                    r.names_tool("Read", RuleKind::Deny)
+                        && forms(&joined)
+                            .iter()
+                            .any(|f| r.covers_below(f, &cwd_n, &p.home))
                 }) {
                     asks.push((
                         AskKind::Plain,
@@ -442,13 +444,19 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                 format!("`{}` runs a script read from standard input", show(c)),
             ));
         }
-        let globignore = c.assignments.iter().any(|(n, _)| n == "GLOBIGNORE")
-            || c.argv.iter().skip(1).any(|a| a == "GLOBIGNORE");
-        if globignore {
+        // A declaration names the variable as a word (`export GLOBIGNORE`).
+        let glob_vars = ["GLOBIGNORE", "BASHOPTS", "SHELLOPTS"];
+        let names_glob_var = c
+            .assignments
+            .iter()
+            .map(|(n, _)| n)
+            .chain(c.argv.iter().skip(1))
+            .find(|n| glob_vars.contains(&n.as_str()));
+        if let Some(var) = names_glob_var {
             asks.push((
                 AskKind::Sticky,
                 format!(
-                    "`{}` sets GLOBIGNORE, which makes globs reach hidden files",
+                    "`{}` sets {var}, which can make globs reach hidden files",
                     show(c)
                 ),
             ));
@@ -458,14 +466,27 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
         }
         if reads_recursively(&c.argv) {
             let argv = strip_wrappers(&c.argv, Strip::All);
-            let operands = argv.iter().skip(1).filter(|a| !a.starts_with('-'));
-            let dirs = operands
-                .flat_map(|a| {
-                    let a = expand_home(a, &p.home).unwrap_or_else(|| a.clone());
-                    cwds.iter().map(move |cwd| cwd.join(&a))
-                })
-                // With no directory operand, it reads the current one.
-                .chain(cwds.iter().cloned());
+            let mut dirs: Vec<PathBuf> = Vec::new();
+            for a in argv.iter().skip(1).filter(|a| !a.starts_with('-')) {
+                // Too many words to check: assume the worst.
+                let Some(words) = expand_braces(a, BRACE_LIMIT) else {
+                    dirs.push(PathBuf::from("/"));
+                    continue;
+                };
+                for w in words {
+                    let w = expand_home(&w, &p.home).unwrap_or(w);
+                    // A glob or run-time word may name anything below its literal
+                    // directories, so those are what is tested.
+                    let w = dynamic_as_glob(&w);
+                    let literal: PathBuf = Path::new(&w)
+                        .components()
+                        .take_while(|c| !has_glob(&c.as_os_str().to_string_lossy()))
+                        .collect();
+                    dirs.extend(cwds.iter().map(|cwd| cwd.join(&literal)));
+                }
+            }
+            // With no directory operand, it reads the current one.
+            dirs.extend(cwds.iter().cloned());
             if let Some(dir) = dirs.into_iter().find(|d| cx.holds_secret(d)) {
                 asks.push((
                     AskKind::Sticky,
@@ -782,7 +803,7 @@ fn expanded_word_secrecy(cx: &Ctx, word: &str, cwds: &[PathBuf]) -> Secrecy {
 
 /// Whether `argv` reads the files below the directories it is given: `rg`, `ag`, `ack`
 /// and `tar` always; `grep`, `diff`, `cp`, `scp`, `rsync` and `zip` with their recursive
-/// flags.
+/// flags; `git diff|grep --no-index`; `find -exec` and the like; `fd -x|-X`.
 fn reads_recursively(argv: &[String]) -> bool {
     let argv = strip_wrappers(argv, Strip::All);
     let Some((name, args)) = argv.split_first() else {
@@ -808,13 +829,27 @@ fn reads_recursively(argv: &[String]) -> bool {
         "diff" => flag(&['r'], &["--recursive"]),
         "cp" | "scp" | "rsync" => flag(&['r', 'R', 'a'], &["--recursive", "--archive"]),
         "zip" => flag(&['r'], &["--recurse-paths"]),
+        // `--no-index` compares or searches paths outside any repository.
+        "git" => {
+            let sub = args.iter().find(|a| !a.starts_with('-'));
+            sub.is_some_and(|s| s == "diff" || s == "grep")
+                && args.iter().any(|a| a == "--no-index")
+        }
+        // Running a command on every file found reads them all.
+        "find" => args
+            .iter()
+            .any(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")),
+        "fd" | "fdfind" => args
+            .iter()
+            .any(|a| a.starts_with("--exec") || (is_short_cluster(a) && a.contains(['x', 'X']))),
         _ => false,
     }
 }
 
-/// Why `argv` changes which files a glob reaches or makes a name refer to another
-/// variable: `shopt -s|-u`, `set` of `noglob` or `braceexpand`, and namerefs
-/// (`declare -n`), which can reach `GLOBIGNORE` under another name.
+/// Why `argv` changes which files a glob reaches, makes a name refer to another variable
+/// or runs code between commands: `shopt -s|-u`, `set` of `noglob` or `braceexpand`,
+/// shells started with `-o` or `-O`, namerefs (`declare -n`), which can reach
+/// `GLOBIGNORE` under another name, and traps on DEBUG, RETURN or ERR.
 fn changes_globbing_or_names(argv: &[String]) -> Option<&'static str> {
     let argv = strip_wrappers(argv, Strip::All);
     let (name, args) = argv.split_first()?;
@@ -840,6 +875,27 @@ fn changes_globbing_or_names(argv: &[String]) -> Option<&'static str> {
         }
         "declare" | "typeset" | "local" if args.iter().any(|a| cluster_has(a, &['n'])) => {
             Some("declares a name reference, which can set GLOBIGNORE under another name")
+        }
+        // `bash -O dotglob -c ...`: options before the script operand.
+        n if SHELLS.contains(&n) => {
+            let sets_option = args
+                .iter()
+                .take_while(|a| *a != "--" && (a.starts_with('-') || a.starts_with('+')))
+                .any(|a| !a.starts_with("--") && cluster_has(a, &['o', 'O']));
+            sets_option.then_some("starts a shell with options, which can change how globs expand")
+        }
+        // DEBUG runs before every command, RETURN and ERR after functions and failures,
+        // so the action can change what the rest of the script does.
+        "trap"
+            if args.iter().any(|a| {
+                let a = a.to_ascii_uppercase();
+                matches!(
+                    a.strip_prefix("SIG").unwrap_or(&a),
+                    "DEBUG" | "RETURN" | "ERR"
+                )
+            }) =>
+        {
+            Some("sets a trap that runs between the script's own commands")
         }
         _ => None,
     }

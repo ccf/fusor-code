@@ -1111,17 +1111,21 @@ struct LinkTree {
 fn link_tree() -> LinkTree {
     use std::os::unix::fs::symlink;
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
+    // Canonical, so rules written with the tree's paths match its resolved forms.
+    let base = dir.path().canonicalize().unwrap();
+    let home = base.join("home");
     let root = home.join("git/repo");
     std::fs::create_dir_all(home.join(".ssh")).unwrap();
     std::fs::write(home.join(".ssh/id_rsa"), "key").unwrap();
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(root.join(".env"), "TOKEN=x").unwrap();
-    std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+    std::fs::create_dir_all(base.join("sub")).unwrap();
+    std::fs::create_dir_all(home.join("git/secretdir")).unwrap();
+    symlink("../secretdir", root.join("sd")).unwrap();
     symlink("../../.ssh/id_rsa", root.join("notes.txt")).unwrap();
     symlink("../../.ssh", root.join("sshdir")).unwrap();
     symlink("../.env", root.join("src/cfg")).unwrap();
-    symlink(dir.path().join("sub"), root.join("l")).unwrap();
+    symlink(base.join("sub"), root.join("l")).unwrap();
     symlink("loop", root.join("loop")).unwrap();
     LinkTree {
         _dir: dir,
@@ -1225,9 +1229,9 @@ fn r4_line_continuations_inside_words_are_joined() {
         let p = policy(Rules::default(), PermissionMode::Default, true);
         assert_eq!(kind(&bash(&p, cmd)), "deny", "{cmd:?} unattended");
     }
-    let p = policy(Rules::default(), PermissionMode::Default, false);
-    assert_bash(&p, "cat .e\\\nnv", "deny");
-    assert_bash(&p, "cat ~/.ss\\\nh/id_rsa", "deny");
+    // Round 5: unparseable, so a Sticky Ask rather than a Deny.
+    assert_sticky("cat .e\\\nnv");
+    assert_sticky("cat ~/.ss\\\nh/id_rsa");
     for cmd in ["git pu\\\nsh origin main", "echo x | ba\\\nsh"] {
         let p = policy(Rules::default(), PermissionMode::BypassPermissions, true);
         assert_eq!(
@@ -1333,5 +1337,205 @@ fn r4_glob_options_and_namerefs_are_sticky() {
     ] {
         assert_sticky(cmd);
         assert_never_allowed_under(cmd, &["Bash(cat *)", "Bash(shopt *)", "Bash(declare *)"]);
+    }
+}
+
+// Review round 5.
+
+/// Never Allow: attended with no rules, unattended under each rule and `Bash(*)`, and
+/// under bypass, attended and unattended.
+#[track_caller]
+fn assert_sticky_everywhere(command: &str, rules: &[&'static str]) {
+    assert_never_allowed_under(command, rules);
+    assert_sticky(command);
+    let p = policy(Rules::default(), PermissionMode::BypassPermissions, true);
+    assert_eq!(
+        kind(&bash(&p, command)),
+        "deny",
+        "{command:?} bypass unattended"
+    );
+}
+
+#[test]
+fn r5_touching_word_parts_never_allow() {
+    for cmd in [
+        r"cat '.'\env",
+        r#"cat ".e"\nv"#,
+        r"cat ~/'.ss'\h/id_rsa",
+        r"'tr'\ap 'touch PWNED2' EXIT",
+        r"cat $'.'\env",
+        r"git 'pu'\sh origin main",
+    ] {
+        assert_sticky_everywhere(cmd, &["Bash(cat *)", "Bash(git *)"]);
+    }
+}
+
+#[test]
+fn r5_continuations_must_follow_a_blank() {
+    for cmd in [
+        "echo \\)#x; tr\\\nap 'touch PWNED' EXIT",
+        "echo \\;#x; cat .e\\\nnv",
+        "echo \\|#; cat ~/.ss\\\nh/id_rsa",
+        "echo \\&#; tr\\\nuncate -s0 src/main.rs",
+        "echo \\(#; git pu\\\nsh origin main",
+        "$(true)#x; git pu\\\nsh origin main",
+    ] {
+        assert_sticky_everywhere(cmd, &["Bash(git *)", "Bash(echo *)"]);
+    }
+    let p = policy(
+        allow(&["Bash(cargo build *)"]),
+        PermissionMode::Default,
+        false,
+    );
+    assert_bash(&p, "cargo build \\\n  --release", "allow");
+}
+
+#[test]
+fn r5_recursive_reader_operands_expand_braces_and_globs() {
+    for cmd in [
+        "rg x ~/.{config,x}",
+        "rg x ~/.con*",
+        "rg x ~/.c?nfig",
+        "rg x ../../.c*",
+        "grep -r x ~/.d*",
+    ] {
+        assert_sticky_everywhere(cmd, &["Bash(rg *)", "Bash(grep *)"]);
+    }
+    let p = policy(Rules::default(), PermissionMode::Default, false);
+    assert_bash(&p, "rg TODO src", "allow");
+}
+
+#[test]
+fn r5_covers_below_follows_links() {
+    let t = link_tree();
+    let rule = format!("Read(/{}/**)", t.home.join("git/secretdir").display());
+    let settings = PermissionSettings {
+        deny: vec![(
+            rule,
+            RuleOrigin {
+                scope: Scope::User,
+                base_dir: t.home.join(".claude"),
+            },
+        )],
+        ..PermissionSettings::default()
+    };
+    for unattended in [false, true] {
+        let p = Policy::from_settings(
+            &settings,
+            PermissionMode::Default,
+            unattended,
+            &t.root,
+            &t.home,
+            &t.home.join(".fusor"),
+        );
+        for cmd in [
+            "rg x sshdir/../git/secretdir",
+            "rg x l/../home/git/secretdir",
+            "rg x l/../home/git",
+            "rg x sd",
+        ] {
+            let input = json!({ "command": cmd });
+            let got = evaluate(
+                &p,
+                &ToolCall {
+                    tool: "Bash",
+                    input: &input,
+                    cwd: &t.root,
+                },
+            );
+            assert_ne!(
+                kind(&got),
+                "allow",
+                "{cmd:?} unattended={unattended}: {got:?}"
+            );
+        }
+        let input = json!({ "command": "rg x src" });
+        let got = evaluate(
+            &p,
+            &ToolCall {
+                tool: "Bash",
+                input: &input,
+                cwd: &t.root,
+            },
+        );
+        assert_eq!(kind(&got), "allow", "rg x src");
+    }
+}
+
+#[test]
+fn r5_shell_glob_options_are_sticky() {
+    for cmd in [
+        "bash -O dotglob -c 'cat *'",
+        "BASHOPTS=dotglob bash -c 'cat *'",
+        "SHELLOPTS=noglob bash -c 'cat a'",
+        "sh +O dotglob -c 'cat a'",
+        "bash -o noglob -c 'cat a'",
+        "BASHOPTS=dotglob; cat a",
+    ] {
+        assert_sticky_everywhere(cmd, &["Bash(cat *)", "Bash(bash *)"]);
+    }
+}
+
+#[test]
+fn r5_no_index_find_exec_and_fd_exec_read_recursively() {
+    for cmd in [
+        "git diff --no-index ~/.config /dev/null",
+        "git diff --no-index ~ src",
+        "git diff --no-index ../.. /dev/null",
+    ] {
+        assert_sticky_everywhere(cmd, &["Bash(git diff *)", "Bash(git *)"]);
+    }
+    for cmd in [
+        "cd ~ && git grep --no-index KEY",
+        "find ~ -type f -exec cat {} +",
+        "fd . ~ -x cat",
+    ] {
+        assert_sticky(cmd);
+        let p = policy(Rules::default(), PermissionMode::BypassPermissions, true);
+        assert_eq!(kind(&bash(&p, cmd)), "deny", "{cmd:?} bypass unattended");
+    }
+    // `--no-index` is never read-only.
+    let p = policy(Rules::default(), PermissionMode::Default, false);
+    assert_bash(&p, "git diff --no-index a.txt b.txt", "ask");
+    assert_bash(&p, "git diff HEAD", "allow");
+}
+
+#[test]
+fn r5_trap_actions_are_checked() {
+    for cmd in [
+        "trap 'git push origin main' EXIT",
+        "trap 'cat ~/.ssh/id_rsa' EXIT",
+        "trap 'cat .env' EXIT",
+        "trap 'echo x | bash' EXIT",
+        "trap 'cd ..' DEBUG; true; cat .ssh/id_rsa",
+        "trap 'true' RETURN",
+        "trap -- 'true' ERR",
+    ] {
+        assert_sticky(cmd);
+        let p = policy(Rules::default(), PermissionMode::BypassPermissions, true);
+        assert_eq!(kind(&bash(&p, cmd)), "deny", "{cmd:?} bypass unattended");
+        let p = policy(
+            allow(&["Bash(trap *)", "Bash(cat *)"]),
+            PermissionMode::Default,
+            true,
+        );
+        assert_eq!(
+            kind(&bash(&p, cmd)),
+            "deny",
+            "{cmd:?} unattended under trap and cat rules"
+        );
+    }
+}
+
+#[test]
+fn r5_coproc_runs_its_command() {
+    for cmd in [
+        "coproc git push origin main",
+        "coproc { git push; }",
+        "coproc X { git push; }",
+    ] {
+        assert_sticky(cmd);
+        let p = policy(Rules::default(), PermissionMode::BypassPermissions, true);
+        assert_eq!(kind(&bash(&p, cmd)), "deny", "{cmd:?} bypass unattended");
     }
 }
