@@ -12,6 +12,7 @@ test-util = []
 
 [dependencies]
 fusor-protocol.workspace = true
+globset.workspace = true
 serde_json.workspace = true
 url.workspace = true
 

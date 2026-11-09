@@ -1,0 +1,496 @@
+//! Instruction files already in Claude Code format: the `CLAUDE.md` hierarchy, rules and
+//! imports, loaded at launch and on demand.
+//!
+//! Launch order:
+//! 1. managed `CLAUDE.md`;
+//! 2. `~/.claude/CLAUDE.md`;
+//! 3. unconditional `~/.claude/rules/**/*.md`, in path order;
+//! 4. the ancestor walk from the highest trusted directory down to `cwd`. Each directory
+//!    gives `CLAUDE.md`, `.claude/CLAUDE.md`, at the project root its unconditional
+//!    `.claude/rules/**/*.md` in path order, then `CLAUDE.local.md`.
+//!
+//! Repo files load only when `project_root` is trusted, and a directory above the project
+//! root only when that directory is trusted itself. A repo file, or anything it imports,
+//! that resolves outside its boundary (the project root, or for a directory above it that
+//! directory) is reported and never opened.
+
+use std::collections::HashSet;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
+use crate::fs::ReadFs;
+use crate::imports::{ImportCtx, expand_imports};
+use crate::paths::ConfigPaths;
+use crate::report::ParseReport;
+use crate::rules::{RuleGlobs, outside_message, parse_paths, rule_files, split_frontmatter};
+use crate::settings::{Scope, TrustState};
+
+/// A file over this many bytes is skipped and reported.
+pub const MAX_INSTRUCTION_BYTES: usize = 4 * 1024 * 1024;
+
+/// Why an instruction file loaded, as the `InstructionsLoaded` hook names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadReason {
+    SessionStart,
+    NestedTraversal,
+    PathGlobMatch,
+    /// An imported file. Imports are inlined into the importing file's text, so nothing
+    /// loads with this reason yet.
+    Include,
+}
+
+/// One instruction file, ready for the prompt: frontmatter and block-level HTML comments
+/// removed, imports expanded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstructionFile {
+    pub path: PathBuf,
+    pub scope: Scope,
+    pub text: String,
+    pub reason: LoadReason,
+}
+
+/// The instruction files for the system prompt at launch, in order. `trust` is asked about
+/// `project_root` and then each directory above it.
+pub fn load_launch_instructions(
+    paths: &ConfigPaths,
+    fs: &dyn ReadFs,
+    trust: &dyn Fn(&Path) -> TrustState,
+) -> (Vec<InstructionFile>, ParseReport) {
+    let mut loader = Loader::new(paths);
+    let mut files = Vec::new();
+    let launch = LoadReason::SessionStart;
+
+    if let Some(dir) = &paths.managed_dir {
+        files.extend(loader.file(fs, &dir.join("CLAUDE.md"), Scope::Managed, None, launch));
+    }
+    files.extend(loader.file(
+        fs,
+        &paths.claude_dir.join("CLAUDE.md"),
+        Scope::User,
+        None,
+        launch,
+    ));
+    for rule in rule_files(
+        fs,
+        &paths.claude_dir.join("rules"),
+        None,
+        &mut loader.report,
+    ) {
+        files.extend(loader.launch_rule(fs, &rule, Scope::User, None));
+    }
+
+    let root = &paths.project_root;
+    if trust(root) == TrustState::Trusted {
+        let mut walk: Vec<&Path> = paths.cwd.ancestors().collect();
+        walk.reverse();
+        for dir in walk {
+            let boundary = if dir.starts_with(root) {
+                root.as_path()
+            } else if root.starts_with(dir) && trust(dir) == TrustState::Trusted {
+                dir
+            } else {
+                continue;
+            };
+            let b = Some(boundary);
+            files.extend(loader.file(fs, &dir.join("CLAUDE.md"), Scope::Project, b, launch));
+            files.extend(loader.file(
+                fs,
+                &dir.join(".claude/CLAUDE.md"),
+                Scope::Project,
+                b,
+                launch,
+            ));
+            if dir == root {
+                let rules = rule_files(fs, &dir.join(".claude/rules"), b, &mut loader.report);
+                for rule in rules {
+                    files.extend(loader.launch_rule(fs, &rule, Scope::Project, b));
+                }
+            }
+            files.extend(loader.file(fs, &dir.join("CLAUDE.local.md"), Scope::Local, b, launch));
+        }
+    }
+    (files, loader.report)
+}
+
+/// What loads mid-session when a file is read, written or edited: `CLAUDE.md` files in
+/// directories between the project root and the touched file, and rules whose `paths`
+/// match it. Each file loads once per session.
+///
+/// A session only runs in a trusted project (an untrusted directory exits before the
+/// first turn), so this does not ask about trust again.
+pub struct OnDemand {
+    cwd: PathBuf,
+    loader: Loader,
+    rules: Vec<ScopedRule>,
+}
+
+struct ScopedRule {
+    path: PathBuf,
+    real: PathBuf,
+    scope: Scope,
+    boundary: Option<PathBuf>,
+    globs: RuleGlobs,
+    body: String,
+}
+
+impl OnDemand {
+    /// Indexes the path-scoped rules (user rules match against `cwd`, project rules
+    /// against the project root) and marks `launched` as loaded.
+    pub fn new(paths: &ConfigPaths, launched: &[InstructionFile], fs: &dyn ReadFs) -> Self {
+        let mut loader = Loader::new(paths);
+        for file in launched {
+            let real = fs
+                .canonicalize(&file.path)
+                .unwrap_or_else(|_| normalize(&file.path));
+            loader.seen.insert(real);
+        }
+        // The launch reported every unreadable rule already; only glob errors are new.
+        let mut repeat = ParseReport::default();
+        let root = paths.project_root.as_path();
+        let sources = [
+            (
+                paths.claude_dir.join("rules"),
+                Scope::User,
+                None,
+                &paths.cwd,
+            ),
+            (
+                root.join(".claude/rules"),
+                Scope::Project,
+                Some(root),
+                &paths.project_root,
+            ),
+        ];
+        let mut rules = Vec::new();
+        for (dir, scope, boundary, base) in sources {
+            for path in rule_files(fs, &dir, boundary, &mut repeat) {
+                let Some((real, text)) = read_located(fs, &path, boundary, &mut repeat) else {
+                    continue;
+                };
+                let (frontmatter, body) = split_frontmatter(&text);
+                let Some(Ok(Some(patterns))) = frontmatter.map(parse_paths) else {
+                    continue;
+                };
+                let globs = RuleGlobs::new(&patterns, base, &path, &mut loader.report);
+                rules.push(ScopedRule {
+                    path,
+                    real,
+                    scope,
+                    boundary: boundary.map(Path::to_path_buf),
+                    globs,
+                    body: body.to_string(),
+                });
+            }
+        }
+        Self {
+            cwd: paths.cwd.clone(),
+            loader,
+            rules,
+        }
+    }
+
+    /// The instruction files that `touched` (absolute, or relative to `cwd`) brings in
+    /// and that have not loaded yet: nested `CLAUDE.md` files from the shallowest
+    /// directory down, then matching rules in index order.
+    pub fn on_touch(&mut self, touched: &Path, fs: &dyn ReadFs) -> Vec<InstructionFile> {
+        let touched = normalize(&self.cwd.join(touched));
+        let mut out = Vec::new();
+        let root = self.loader.project_root.clone();
+        if let Some(rel) = touched.strip_prefix(&root).ok().and_then(Path::parent) {
+            let b = Some(root.as_path());
+            let nested = LoadReason::NestedTraversal;
+            let mut dir = root.clone();
+            for part in rel.components() {
+                dir.push(part);
+                for (name, scope) in [
+                    ("CLAUDE.md", Scope::Project),
+                    (".claude/CLAUDE.md", Scope::Project),
+                    ("CLAUDE.local.md", Scope::Local),
+                ] {
+                    out.extend(self.loader.file(fs, &dir.join(name), scope, b, nested));
+                }
+            }
+        }
+        for rule in &self.rules {
+            if self.loader.seen.contains(&rule.real) || !rule.globs.matches(&touched) {
+                continue;
+            }
+            self.loader.seen.insert(rule.real.clone());
+            out.push(self.loader.finish(
+                fs,
+                &rule.path,
+                rule.scope,
+                rule.boundary.as_deref(),
+                &rule.body,
+                LoadReason::PathGlobMatch,
+            ));
+        }
+        out
+    }
+
+    /// What on-demand loading skipped or could not read since the last call.
+    pub fn take_report(&mut self) -> ParseReport {
+        std::mem::take(&mut self.loader.report)
+    }
+}
+
+/// Reads instruction files once each, by resolved path, and records what it skips.
+struct Loader {
+    home: PathBuf,
+    project_root: PathBuf,
+    seen: HashSet<PathBuf>,
+    report: ParseReport,
+}
+
+impl Loader {
+    fn new(paths: &ConfigPaths) -> Self {
+        Self {
+            home: home_dir(paths),
+            project_root: paths.project_root.clone(),
+            seen: HashSet::new(),
+            report: ParseReport::default(),
+        }
+    }
+
+    /// A `CLAUDE.md`-style file, if present, inside `boundary` and not loaded already.
+    fn file(
+        &mut self,
+        fs: &dyn ReadFs,
+        path: &Path,
+        scope: Scope,
+        boundary: Option<&Path>,
+        reason: LoadReason,
+    ) -> Option<InstructionFile> {
+        let (real, text) = self.read(fs, path, boundary)?;
+        self.seen.insert(real);
+        Some(self.finish(fs, path, scope, boundary, &text, reason))
+    }
+
+    /// A rule at launch: loaded only if it has no `paths`, or its frontmatter is bad.
+    fn launch_rule(
+        &mut self,
+        fs: &dyn ReadFs,
+        path: &Path,
+        scope: Scope,
+        boundary: Option<&Path>,
+    ) -> Option<InstructionFile> {
+        let (real, text) = self.read(fs, path, boundary)?;
+        let (frontmatter, body) = split_frontmatter(&text);
+        match frontmatter.map(parse_paths) {
+            Some(Ok(Some(_))) => return None,
+            Some(Err(e)) => self.report.file_errors.push((
+                path.to_path_buf(),
+                format!("frontmatter does not parse ({e}); loaded as unconditional"),
+            )),
+            None | Some(Ok(None)) => {}
+        }
+        self.seen.insert(real);
+        Some(self.finish(fs, path, scope, boundary, body, LoadReason::SessionStart))
+    }
+
+    fn read(
+        &mut self,
+        fs: &dyn ReadFs,
+        path: &Path,
+        boundary: Option<&Path>,
+    ) -> Option<(PathBuf, String)> {
+        let (real, text) = read_located(fs, path, boundary, &mut self.report)?;
+        (!self.seen.contains(&real)).then_some((real, text))
+    }
+
+    fn finish(
+        &mut self,
+        fs: &dyn ReadFs,
+        path: &Path,
+        scope: Scope,
+        boundary: Option<&Path>,
+        text: &str,
+        reason: LoadReason,
+    ) -> InstructionFile {
+        let ctx = ImportCtx {
+            scope,
+            project_root: boundary.unwrap_or(&self.project_root),
+            home: &self.home,
+        };
+        let text = expand_imports(&strip_html_comments(text), path, &ctx, fs, &mut self.report);
+        InstructionFile {
+            path: path.to_path_buf(),
+            scope,
+            text,
+            reason,
+        }
+    }
+}
+
+/// The home directory `~/` imports expand from: the parent of the Claude config
+/// directory. `ConfigPaths` does not carry `HOME` itself.
+fn home_dir(paths: &ConfigPaths) -> PathBuf {
+    paths
+        .claude_dir
+        .parent()
+        .unwrap_or(Path::new("/"))
+        .to_path_buf()
+}
+
+/// Where a path leads, checked against an optional boundary before anything opens it.
+pub(crate) enum Located {
+    /// The resolved path, inside the boundary if there is one.
+    Found(PathBuf),
+    Missing,
+    /// Outside the boundary, lexically or after resolving symlinks. Never opened.
+    Outside,
+    Failed(io::Error),
+}
+
+/// Resolves `path`. With a boundary, a path lexically outside it is refused before the
+/// filesystem sees it, and a path whose resolved form leaves it (through a symlink) is
+/// refused before it is read.
+pub(crate) fn locate(fs: &dyn ReadFs, path: &Path, boundary: Option<&Path>) -> Located {
+    let path = normalize(path);
+    if let Some(boundary) = boundary
+        && !path.starts_with(normalize(boundary))
+    {
+        return Located::Outside;
+    }
+    let real = match fs.canonicalize(&path) {
+        Ok(real) => real,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Located::Missing,
+        Err(e) => return Located::Failed(e),
+    };
+    if let Some(boundary) = boundary {
+        let real_boundary = fs
+            .canonicalize(boundary)
+            .unwrap_or_else(|_| normalize(boundary));
+        if !real.starts_with(real_boundary) {
+            return Located::Outside;
+        }
+    }
+    Located::Found(real)
+}
+
+/// Locates and reads `path`, reporting a skip against `path`.
+fn read_located(
+    fs: &dyn ReadFs,
+    path: &Path,
+    boundary: Option<&Path>,
+    report: &mut ParseReport,
+) -> Option<(PathBuf, String)> {
+    let real = match locate(fs, path, boundary) {
+        Located::Found(real) => real,
+        Located::Missing => return None,
+        Located::Outside => {
+            report
+                .file_errors
+                .push((path.to_path_buf(), outside_message()));
+            return None;
+        }
+        Located::Failed(e) => {
+            report.file_errors.push((path.to_path_buf(), e.to_string()));
+            return None;
+        }
+    };
+    let text = read_text(fs, &real, path, report)?;
+    Some((real, text))
+}
+
+/// Reads an already located file, skipping one over the size limit. Problems are
+/// reported against `shown`, the path as the user wrote or sees it.
+pub(crate) fn read_text(
+    fs: &dyn ReadFs,
+    real: &Path,
+    shown: &Path,
+    report: &mut ParseReport,
+) -> Option<String> {
+    match fs.read(real) {
+        Ok(bytes) if bytes.len() > MAX_INSTRUCTION_BYTES => {
+            report.file_errors.push((
+                shown.to_path_buf(),
+                format!(
+                    "{} bytes is over the 4 MiB limit for instruction files; skipped",
+                    bytes.len()
+                ),
+            ));
+            None
+        }
+        Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(e) => {
+            report
+                .file_errors
+                .push((shown.to_path_buf(), e.to_string()));
+            None
+        }
+    }
+}
+
+/// `p` with `.` and `..` resolved lexically. `..` at the root stays at the root.
+pub(crate) fn normalize(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in p.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// A fenced-code marker at the start of `line`: its character, its length, and whether
+/// nothing but whitespace follows it (which a closing fence needs).
+pub(crate) fn fence_marker(line: &str) -> Option<(char, usize, bool)> {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return None;
+    }
+    let ch = trimmed.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let len = trimmed.chars().take_while(|c| *c == ch).count();
+    (len >= 3).then(|| (ch, len, trimmed[len..].trim().is_empty()))
+}
+
+/// `text` without block-level HTML comments (a comment that starts a line), outside
+/// fenced code. Text after a comment's closing `-->` on the same line is kept.
+pub(crate) fn strip_html_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_comment = false;
+    let mut fence: Option<(char, usize)> = None;
+    let keep_rest = |rest: &str, out: &mut String| {
+        if !rest.trim().is_empty() {
+            out.push_str(rest);
+        }
+    };
+    for line in text.split_inclusive('\n') {
+        if in_comment {
+            if let Some(end) = line.find("-->") {
+                in_comment = false;
+                keep_rest(&line[end + 3..], &mut out);
+            }
+            continue;
+        }
+        if let Some(open) = fence {
+            if fence_marker(line).is_some_and(|m| m.0 == open.0 && m.1 >= open.1 && m.2) {
+                fence = None;
+            }
+            out.push_str(line);
+            continue;
+        }
+        if let Some((ch, len, _)) = fence_marker(line) {
+            fence = Some((ch, len));
+            out.push_str(line);
+            continue;
+        }
+        let trimmed = line.trim_start_matches(' ');
+        if line.len() - trimmed.len() <= 3
+            && let Some(after) = trimmed.strip_prefix("<!--")
+        {
+            match after.find("-->") {
+                Some(end) => keep_rest(&after[end + 3..], &mut out),
+                None => in_comment = true,
+            }
+            continue;
+        }
+        out.push_str(line);
+    }
+    out
+}

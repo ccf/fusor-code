@@ -1,0 +1,648 @@
+//! Instruction files: the CLAUDE.md hierarchy, `@` imports, rules, and the repo-trust
+//! boundary around all three.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+
+use fusor_config::{
+    ConfigPaths, ImportCtx, InstructionFile, LoadReason, OnDemand, ParseReport, ReadFs,
+    RecordingFs, Scope, StdFs, TrustState, expand_imports, load_launch_instructions,
+};
+use tempfile::TempDir;
+
+/// A temp tree with a home (`~/.claude`), a managed dir and a git repo two levels down,
+/// so `../../home` from the repo root reaches the home.
+struct Tree {
+    _dir: TempDir,
+    home: PathBuf,
+    managed: PathBuf,
+    /// The repo's parent, an ancestor directory above the project root.
+    outer: PathBuf,
+    repo: PathBuf,
+}
+
+impl Tree {
+    fn new() -> Self {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let managed = root.join("managed");
+        let outer = root.join("work");
+        let repo = outer.join("repo");
+        for d in [home.join(".claude"), managed.clone(), repo.join(".git")] {
+            fs::create_dir_all(d).unwrap();
+        }
+        Self {
+            _dir: dir,
+            home,
+            managed,
+            outer,
+            repo,
+        }
+    }
+
+    fn paths(&self) -> ConfigPaths {
+        self.paths_at(&self.repo)
+    }
+
+    fn paths_at(&self, cwd: &Path) -> ConfigPaths {
+        ConfigPaths {
+            claude_dir: self.home.join(".claude"),
+            fusor_dir: self.home.join(".fusor"),
+            managed_dir: Some(self.managed.clone()),
+            cwd: cwd.to_path_buf(),
+            project_root: self.repo.clone(),
+        }
+    }
+
+    /// Trusts the repo and everything below it, and nothing above it.
+    fn trust(&self) -> impl Fn(&Path) -> TrustState + use<> {
+        let repo = self.repo.clone();
+        move |p: &Path| {
+            if p.starts_with(&repo) {
+                TrustState::Trusted
+            } else {
+                TrustState::Untrusted
+            }
+        }
+    }
+}
+
+fn write(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+fn std_fs() -> StdFs {
+    StdFs::new(&BTreeMap::new())
+}
+
+fn untrusted(_: &Path) -> TrustState {
+    TrustState::Untrusted
+}
+
+fn launch(t: &Tree, paths: &ConfigPaths) -> (Vec<InstructionFile>, ParseReport) {
+    load_launch_instructions(paths, &std_fs(), &t.trust())
+}
+
+fn file_paths(files: &[InstructionFile]) -> Vec<PathBuf> {
+    files.iter().map(|f| f.path.clone()).collect()
+}
+
+fn all_text(files: &[InstructionFile]) -> String {
+    files
+        .iter()
+        .map(|f| f.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `p` with `.` and `..` resolved without touching the filesystem.
+fn lexical(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Logs only `read` calls, so a test can check which files had their contents opened.
+struct ReadLog<F> {
+    inner: F,
+    reads: Mutex<Vec<PathBuf>>,
+}
+
+impl<F: ReadFs> ReadFs for ReadLog<F> {
+    fn read(&self, p: &Path) -> io::Result<Vec<u8>> {
+        self.reads.lock().unwrap().push(p.to_path_buf());
+        self.inner.read(p)
+    }
+    fn exists(&self, p: &Path) -> bool {
+        self.inner.exists(p)
+    }
+    fn read_dir(&self, p: &Path) -> io::Result<Vec<PathBuf>> {
+        self.inner.read_dir(p)
+    }
+    fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+        self.inner.canonicalize(p)
+    }
+}
+
+#[test]
+fn order_is_managed_user_userrules_ancestors_then_local() {
+    let t = Tree::new();
+    let managed = t.managed.join("CLAUDE.md");
+    let user = t.home.join(".claude/CLAUDE.md");
+    let user_rule_a = t.home.join(".claude/rules/a.md");
+    let user_rule_nested = t.home.join(".claude/rules/b/c.md");
+    let user_rule_scoped = t.home.join(".claude/rules/scoped.md");
+    let project = t.repo.join("CLAUDE.md");
+    let dot_claude = t.repo.join(".claude/CLAUDE.md");
+    let project_rule_a = t.repo.join(".claude/rules/a.md");
+    let project_rule_z = t.repo.join(".claude/rules/z.md");
+    let project_rule_scoped = t.repo.join(".claude/rules/scoped.md");
+    let local = t.repo.join("CLAUDE.local.md");
+    write(&managed, "managed");
+    write(&user, "user");
+    write(&user_rule_a, "user rule a");
+    write(&user_rule_nested, "user rule c");
+    write(
+        &user_rule_scoped,
+        "---\npaths: \"**/*.rs\"\n---\nuser scoped",
+    );
+    write(&project, "project");
+    write(&dot_claude, "dot claude");
+    write(&project_rule_z, "project rule z");
+    write(
+        &project_rule_a,
+        "---\ndescription: ignored\n---\nproject rule a",
+    );
+    write(
+        &project_rule_scoped,
+        "---\npaths:\n  - \"src/**/*.rs\"\n---\nproject scoped",
+    );
+    write(&local, "local");
+
+    let (files, report) = launch(&t, &t.paths());
+    assert!(report.is_empty(), "{report:?}");
+    assert_eq!(
+        file_paths(&files),
+        vec![
+            managed,
+            user,
+            user_rule_a,
+            user_rule_nested,
+            project,
+            dot_claude,
+            project_rule_a.clone(),
+            project_rule_z,
+            local,
+        ]
+    );
+    let scopes: Vec<Scope> = files.iter().map(|f| f.scope).collect();
+    assert_eq!(
+        scopes,
+        vec![
+            Scope::Managed,
+            Scope::User,
+            Scope::User,
+            Scope::User,
+            Scope::Project,
+            Scope::Project,
+            Scope::Project,
+            Scope::Project,
+            Scope::Local,
+        ]
+    );
+    assert!(files.iter().all(|f| f.reason == LoadReason::SessionStart));
+    // Frontmatter is removed before injection.
+    let rule_a = files.iter().find(|f| f.path == project_rule_a).unwrap();
+    assert_eq!(rule_a.text.trim(), "project rule a");
+    // Path-scoped rules wait for a matching touch.
+    let text = all_text(&files);
+    assert!(!text.contains("scoped"), "{text}");
+}
+
+#[test]
+fn nearer_directories_come_later() {
+    let t = Tree::new();
+    let inner = t.repo.join("sub/inner");
+    fs::create_dir_all(&inner).unwrap();
+    let root_md = t.repo.join("CLAUDE.md");
+    let root_local = t.repo.join("CLAUDE.local.md");
+    let sub_md = t.repo.join("sub/CLAUDE.md");
+    let sub_local = t.repo.join("sub/CLAUDE.local.md");
+    let inner_md = inner.join(".claude/CLAUDE.md");
+    let user = t.home.join(".claude/CLAUDE.md");
+    write(&root_md, "root");
+    write(&root_local, "root local");
+    write(&sub_md, "sub");
+    write(&sub_local, "sub local");
+    write(&inner_md, "inner");
+    write(&user, "user");
+    // A sibling directory off the walk is not loaded at launch.
+    write(&t.repo.join("other/CLAUDE.md"), "other");
+
+    let (files, report) = launch(&t, &t.paths_at(&inner));
+    assert!(report.is_empty(), "{report:?}");
+    assert_eq!(
+        file_paths(&files),
+        vec![user, root_md, root_local, sub_md, sub_local, inner_md]
+    );
+}
+
+#[test]
+fn html_block_comments_stripped_outside_code() {
+    let t = Tree::new();
+    let text = "\
+keep one
+<!-- single line comment -->
+<!--
+multi line
+comment
+-->
+keep two
+```
+<!-- inside a fence -->
+```
+inline <!-- not block level --> stays
+<!-- trailing --> after
+";
+    write(&t.repo.join("CLAUDE.md"), text);
+    let (files, report) = launch(&t, &t.paths());
+    assert!(report.is_empty(), "{report:?}");
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        files[0].text,
+        "\
+keep one
+keep two
+```
+<!-- inside a fence -->
+```
+inline <!-- not block level --> stays
+ after
+"
+    );
+}
+
+#[test]
+fn file_over_4mib_is_skipped_and_reported() {
+    let t = Tree::new();
+    let big = t.repo.join("CLAUDE.md");
+    let at_limit = t.repo.join("CLAUDE.local.md");
+    write(&big, &"x".repeat(4 * 1024 * 1024 + 1));
+    write(&at_limit, &"y".repeat(4 * 1024 * 1024));
+    let (files, report) = launch(&t, &t.paths());
+    assert_eq!(file_paths(&files), vec![at_limit]);
+    assert_eq!(report.file_errors.len(), 1, "{report:?}");
+    assert_eq!(report.file_errors[0].0, big);
+    assert!(report.file_errors[0].1.contains("4 MiB"), "{report:?}");
+}
+
+#[test]
+fn imports_resolve_relative_to_importing_file_up_to_4_hops() {
+    let t = Tree::new();
+    // CLAUDE.md -> docs/h1.md -> docs/deeper/h2.md -> ../h3.md -> h4.md -> h5.md
+    write(&t.repo.join("CLAUDE.md"), "root\n@docs/h1.md\n");
+    write(&t.repo.join("docs/h1.md"), "hop one @deeper/h2.md");
+    write(&t.repo.join("docs/deeper/h2.md"), "hop two @../h3.md");
+    write(&t.repo.join("docs/h3.md"), "hop three @h4.md");
+    write(&t.repo.join("docs/h4.md"), "hop four @h5.md");
+    write(&t.repo.join("docs/h5.md"), "hop five");
+    // From the user file: `~/` and an absolute path.
+    write(
+        &t.home.join(".claude/CLAUDE.md"),
+        &format!("@~/notes/tilde.md @{}", t.home.join("abs.md").display()),
+    );
+    write(&t.home.join("notes/tilde.md"), "from tilde");
+    write(&t.home.join("abs.md"), "from absolute");
+
+    let (files, report) = launch(&t, &t.paths());
+    let text = all_text(&files);
+    for hop in ["hop one", "hop two", "hop three", "hop four"] {
+        assert!(text.contains(hop), "{hop} missing from {text}");
+    }
+    assert!(!text.contains("hop five"), "{text}");
+    assert!(text.contains("from tilde"), "{text}");
+    assert!(text.contains("from absolute"), "{text}");
+    assert_eq!(report.file_errors.len(), 1, "{report:?}");
+    let (path, message) = &report.file_errors[0];
+    assert_eq!(*path, t.repo.join("docs/h4.md"));
+    assert!(message.contains("4 hops"), "{message}");
+}
+
+#[test]
+fn import_in_code_fence_or_quoted_is_ignored() {
+    let t = Tree::new();
+    write(
+        &t.repo.join("CLAUDE.md"),
+        "\
+real @real.md
+`@span.md` in a code span
+```
+@fenced.md
+```
+quoted @\"quoted.md\" and \"@alsoquoted.md\"
+mail me at someone@mail.md
+",
+    );
+    for name in [
+        "real",
+        "span",
+        "fenced",
+        "quoted",
+        "alsoquoted",
+        "mail",
+        "someone@mail",
+    ] {
+        write(&t.repo.join(format!("{name}.md")), &format!("BODY-{name}"));
+    }
+    let (files, report) = launch(&t, &t.paths());
+    assert!(report.is_empty(), "{report:?}");
+    let text = all_text(&files);
+    assert!(text.contains("BODY-real"), "{text}");
+    for name in ["span", "fenced", "quoted", "alsoquoted", "mail"] {
+        assert!(!text.contains(&format!("BODY-{name}")), "{name}: {text}");
+    }
+    assert!(text.contains("`@span.md`"), "{text}");
+}
+
+#[test]
+fn import_cycle_is_cut_and_reported() {
+    let t = Tree::new();
+    write(&t.repo.join("CLAUDE.md"), "root @a.md");
+    write(&t.repo.join("a.md"), "in a @b.md");
+    write(&t.repo.join("b.md"), "in b @a.md");
+    let (files, report) = launch(&t, &t.paths());
+    let text = all_text(&files);
+    assert_eq!(text.matches("in a").count(), 1, "{text}");
+    assert_eq!(text.matches("in b").count(), 1, "{text}");
+    assert_eq!(report.file_errors.len(), 1, "{report:?}");
+    assert_eq!(report.file_errors[0].0, t.repo.join("b.md"));
+    assert!(report.file_errors[0].1.contains("cycle"), "{report:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn external_import_from_project_file_is_never_read() {
+    let t = Tree::new();
+    let secret = t.home.join(".ssh/id_rsa");
+    write(&secret, "PRIVATE KEY MATERIAL");
+    std::os::unix::fs::symlink(&secret, t.repo.join("notes.md")).unwrap();
+    write(
+        &t.repo.join("CLAUDE.md"),
+        "project\n@../../home/.ssh/id_rsa\n@notes.md\n",
+    );
+    // `ReadLog` sees only reads; the `RecordingFs` inside it sees every call.
+    let fs = ReadLog {
+        inner: RecordingFs::new(std_fs()),
+        reads: Mutex::new(Vec::new()),
+    };
+    let (files, report) = load_launch_instructions(&t.paths(), &fs, &t.trust());
+    assert_eq!(file_paths(&files), vec![t.repo.join("CLAUDE.md")]);
+    let text = &files[0].text;
+    assert!(!text.contains("PRIVATE KEY"), "{text}");
+    assert!(text.contains("@../../home/.ssh/id_rsa"), "{text}");
+    assert!(text.contains("@notes.md"), "{text}");
+
+    assert_eq!(report.file_errors.len(), 2, "{report:?}");
+    for (path, message) in &report.file_errors {
+        assert_eq!(*path, t.repo.join("CLAUDE.md"));
+        assert!(message.contains("outside the project"), "{message}");
+    }
+
+    // The traversal target is never passed to the filesystem at all. The symlink is
+    // resolved to find where it points, but no read opens anything that is the key.
+    let touched = fs.inner.touched();
+    assert!(!touched.is_empty());
+    assert!(touched.iter().all(|p| lexical(p) != secret), "{touched:?}");
+    let log = fs.reads.lock().unwrap().clone();
+    assert!(!log.is_empty());
+    for p in &log {
+        assert_ne!(lexical(p), secret, "{log:?}");
+        assert_ne!(fs::canonicalize(p).ok(), Some(secret.clone()), "{log:?}");
+    }
+
+    // A user file may import the same target freely.
+    write(&t.home.join(".claude/CLAUDE.md"), "user @~/.ssh/id_rsa");
+    let (files, _) = launch(&t, &t.paths());
+    let user = files
+        .iter()
+        .find(|f| f.path == t.home.join(".claude/CLAUDE.md"))
+        .unwrap();
+    assert!(user.text.contains("PRIVATE KEY"), "{}", user.text);
+}
+
+#[cfg(unix)]
+#[test]
+fn project_file_or_rule_symlinked_outside_is_never_read() {
+    let t = Tree::new();
+    let secret = t.home.join("secret.md");
+    write(&secret, "SECRET TEXT");
+    std::os::unix::fs::symlink(&secret, t.repo.join("CLAUDE.md")).unwrap();
+    fs::create_dir_all(t.repo.join(".claude/rules")).unwrap();
+    std::os::unix::fs::symlink(&secret, t.repo.join(".claude/rules/out.md")).unwrap();
+    std::os::unix::fs::symlink(t.home.join(".claude"), t.repo.join(".claude/rules/dir")).unwrap();
+    write(&t.home.join(".claude/rules/user.md"), "user rule");
+
+    let log = ReadLog {
+        inner: std_fs(),
+        reads: Mutex::new(Vec::new()),
+    };
+    let (files, report) = load_launch_instructions(&t.paths(), &log, &t.trust());
+    let text = all_text(&files);
+    assert!(!text.contains("SECRET"), "{text}");
+    let reported: Vec<&PathBuf> = report.file_errors.iter().map(|(p, _)| p).collect();
+    assert_eq!(
+        reported,
+        vec![
+            &t.repo.join("CLAUDE.md"),
+            &t.repo.join(".claude/rules/dir"),
+            &t.repo.join(".claude/rules/out.md"),
+        ],
+        "{report:?}"
+    );
+    let reads = log.reads.lock().unwrap().clone();
+    assert!(
+        reads
+            .iter()
+            .all(|p| fs::canonicalize(p).ok() != Some(secret.clone())),
+        "{reads:?}"
+    );
+}
+
+#[test]
+fn path_scoped_rule_loads_only_on_matching_touch() {
+    let t = Tree::new();
+    let rule = t.repo.join(".claude/rules/rust.md");
+    let comma = t.repo.join(".claude/rules/comma.md");
+    let top_md = t.repo.join(".claude/rules/top-md.md");
+    let bad = t.repo.join(".claude/rules/bad.md");
+    write(
+        &rule,
+        "---\npaths:\n  - \"src/**/*.rs\"\n---\nRUST RULE @../../docs/extra.md",
+    );
+    write(&t.repo.join("docs/extra.md"), "EXTRA");
+    write(&comma, "---\npaths: \"*.toml, docs/**\"\n---\nCOMMA RULE");
+    write(&top_md, "---\npaths: [\"/*.md\"]\n---\nTOP MD RULE");
+    // Bad YAML: the rule loads unconditionally at launch.
+    write(&bad, "---\npaths: [\"unclosed\n---\nBAD RULE");
+    let user_rule = t.home.join(".claude/rules/user-ts.md");
+    write(&user_rule, "---\npaths: \"**/*.ts\"\n---\nUSER TS RULE");
+
+    let (launched, report) = launch(&t, &t.paths());
+    assert_eq!(file_paths(&launched), vec![bad.clone()]);
+    assert_eq!(launched[0].text.trim(), "BAD RULE");
+    assert_eq!(report.file_errors.len(), 1, "{report:?}");
+    assert_eq!(report.file_errors[0].0, bad);
+
+    let fs = std_fs();
+    let mut od = OnDemand::new(&t.paths(), &launched, &fs);
+    assert!(od.on_touch(&t.repo.join("lib/main.rs"), &fs).is_empty());
+    assert!(od.on_touch(&t.repo.join("README.txt"), &fs).is_empty());
+
+    let got = od.on_touch(&t.repo.join("src/a/main.rs"), &fs);
+    assert_eq!(file_paths(&got), vec![rule.clone()]);
+    assert_eq!(got[0].reason, LoadReason::PathGlobMatch);
+    assert_eq!(got[0].scope, Scope::Project);
+    assert_eq!(got[0].text.trim(), "RUST RULE EXTRA");
+    // Each file loads once per session.
+    assert!(od.on_touch(&t.repo.join("src/b.rs"), &fs).is_empty());
+
+    // Comma-separated string: `*.toml` matches at any depth.
+    let got = od.on_touch(&t.repo.join("crates/x/Cargo.toml"), &fs);
+    assert_eq!(file_paths(&got), vec![comma]);
+
+    // `/*.md` matches only directly in the base directory.
+    assert!(od.on_touch(&t.repo.join("docs/guide.md"), &fs).is_empty());
+    let got = od.on_touch(&t.repo.join("NOTES.md"), &fs);
+    assert_eq!(file_paths(&got), vec![top_md]);
+
+    // A touch outside the project matches no project rule.
+    assert!(od.on_touch(&t.home.join("x.rs"), &fs).is_empty());
+
+    // User rules are relative to the session's working directory.
+    let got = od.on_touch(Path::new("web/app.ts"), &fs);
+    assert_eq!(file_paths(&got), vec![user_rule]);
+    assert_eq!(got[0].scope, Scope::User);
+    assert!(od.take_report().is_empty());
+}
+
+#[test]
+fn nested_claude_md_loads_once_when_subdir_touched() {
+    let t = Tree::new();
+    let root = t.repo.join("CLAUDE.md");
+    let sub = t.repo.join("pkg/CLAUDE.md");
+    let deep = t.repo.join("pkg/deep/.claude/CLAUDE.md");
+    let deep_local = t.repo.join("pkg/deep/CLAUDE.local.md");
+    write(&root, "root");
+    write(&sub, "sub");
+    write(&deep, "deep @../../../shared.md");
+    write(&deep_local, "deep local");
+    write(&t.repo.join("shared.md"), "SHARED");
+    write(&t.repo.join("../sibling/CLAUDE.md"), "sibling");
+
+    let (launched, _) = launch(&t, &t.paths());
+    assert_eq!(file_paths(&launched), vec![root]);
+
+    let fs = std_fs();
+    let mut od = OnDemand::new(&t.paths(), &launched, &fs);
+    let got = od.on_touch(&t.repo.join("pkg/deep/src/lib.rs"), &fs);
+    assert_eq!(file_paths(&got), vec![sub, deep, deep_local]);
+    assert!(got.iter().all(|f| f.reason == LoadReason::NestedTraversal));
+    assert_eq!(
+        got.iter().map(|f| f.scope).collect::<Vec<_>>(),
+        vec![Scope::Project, Scope::Project, Scope::Local]
+    );
+    assert_eq!(got[1].text, "deep SHARED");
+
+    assert!(
+        od.on_touch(&t.repo.join("pkg/deep/other.rs"), &fs)
+            .is_empty()
+    );
+    assert!(od.on_touch(&t.repo.join("pkg/x.rs"), &fs).is_empty());
+    // Outside the project root nothing loads.
+    assert!(od.on_touch(&t.outer.join("sibling/x.rs"), &fs).is_empty());
+}
+
+#[test]
+fn untrusted_repo_loads_only_managed_and_user_files() {
+    let t = Tree::new();
+    write(&t.managed.join("CLAUDE.md"), "managed");
+    write(&t.home.join(".claude/CLAUDE.md"), "user");
+    write(&t.home.join(".claude/rules/r.md"), "user rule");
+    write(&t.repo.join("CLAUDE.md"), "project");
+    write(&t.repo.join(".claude/CLAUDE.md"), "dot claude");
+    write(&t.repo.join(".claude/rules/r.md"), "project rule");
+    write(&t.repo.join("CLAUDE.local.md"), "local");
+    write(&t.outer.join("CLAUDE.md"), "outer");
+
+    let fs = RecordingFs::new(std_fs());
+    let (files, report) = load_launch_instructions(&t.paths(), &fs, &untrusted);
+    assert!(report.is_empty(), "{report:?}");
+    assert_eq!(
+        file_paths(&files),
+        vec![
+            t.managed.join("CLAUDE.md"),
+            t.home.join(".claude/CLAUDE.md"),
+            t.home.join(".claude/rules/r.md"),
+        ]
+    );
+    let touched = fs.touched();
+    assert!(
+        touched.iter().all(|p| !p.starts_with(&t.outer)),
+        "{touched:?}"
+    );
+}
+
+#[test]
+fn ancestor_above_trusted_root_needs_its_own_trust() {
+    let t = Tree::new();
+    let outer = t.outer.join("CLAUDE.md");
+    let project = t.repo.join("CLAUDE.md");
+    write(&outer, "outer @shared.md");
+    write(&t.outer.join("shared.md"), "OUTER SHARED");
+    write(&project, "project");
+
+    // Trusting the project root covers it, not its parent.
+    let repo = t.repo.clone();
+    let only_repo = move |p: &Path| {
+        if p.starts_with(&repo) {
+            TrustState::Trusted
+        } else {
+            TrustState::Untrusted
+        }
+    };
+    let fs = RecordingFs::new(std_fs());
+    let (files, report) = load_launch_instructions(&t.paths(), &fs, &only_repo);
+    assert!(report.is_empty(), "{report:?}");
+    assert_eq!(file_paths(&files), vec![project.clone()]);
+    let touched = fs.touched();
+    assert!(!touched.contains(&outer), "{touched:?}");
+
+    // Trusting the parent too loads its file first, and its own imports resolve inside it.
+    let outer_dir = t.outer.clone();
+    let both = move |p: &Path| {
+        if p.starts_with(&outer_dir) {
+            TrustState::Trusted
+        } else {
+            TrustState::Untrusted
+        }
+    };
+    let (files, report) = load_launch_instructions(&t.paths(), &std_fs(), &both);
+    assert!(report.is_empty(), "{report:?}");
+    assert_eq!(file_paths(&files), vec![outer, project]);
+    assert_eq!(files[0].text, "outer OUTER SHARED");
+}
+
+#[test]
+fn expand_imports_is_usable_directly() {
+    let t = Tree::new();
+    write(&t.repo.join("docs/a.md"), "A");
+    let importing = t.repo.join("CLAUDE.md");
+    let ctx = ImportCtx {
+        scope: Scope::Project,
+        project_root: &t.repo,
+        home: &t.home,
+    };
+    let mut report = ParseReport::default();
+    let text = expand_imports(
+        "see @docs/a.md and @docs/missing.md",
+        &importing,
+        &ctx,
+        &std_fs(),
+        &mut report,
+    );
+    assert_eq!(text, "see A and @docs/missing.md");
+    assert!(report.is_empty(), "{report:?}");
+}
