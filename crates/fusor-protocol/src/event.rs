@@ -1,0 +1,146 @@
+//! Session log events and the types they carry.
+
+use std::fmt;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::message::Message;
+use crate::usage::{Effort, ModelRef, StopReason, Usage};
+
+/// A content-addressed blob in the session store, displayed as `fusor://blob/<sha256>`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BlobRef {
+    pub sha256: String,
+    pub len: u64,
+}
+
+impl fmt::Display for BlobRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "fusor://blob/{}", self.sha256)
+    }
+}
+
+/// How a provider error is handled. Task 6 gives it behaviour.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorClass {
+    Overloaded,
+    Dropped,
+    RateLimited { retry_after: Option<Duration> },
+    SpendCap,
+    CreditsExhausted,
+    Auth,
+    RetiredModel,
+    ContextOverflow,
+    Invalid,
+}
+
+/// The policy decision for a tool call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Decision {
+    Allow,
+    Ask { reason: String },
+    Deny { reason: String },
+}
+
+/// Prompt-cache lifetime, serialized as the API's `ttl` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CacheTtl {
+    #[serde(rename = "5m")]
+    FiveMinutes,
+    #[serde(rename = "1h")]
+    OneHour,
+}
+
+/// The settings of one model request.
+///
+/// `prefix` is the blob of the request's `tools` and `system` JSON exactly as sent, and
+/// `message_count` is how many messages the request carried.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestMeta {
+    pub effort: Effort,
+    pub cache_ttl: CacheTtl,
+    pub max_tokens: u32,
+    pub prefix: BlobRef,
+    pub message_count: u32,
+}
+
+/// Session metadata, written to `meta.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMeta {
+    pub created_at: DateTime<Utc>,
+    pub cwd: PathBuf,
+    pub project_root: PathBuf,
+    pub model: ModelRef,
+    pub effort: Effort,
+    pub cache_ttl: CacheTtl,
+    pub unattended: bool,
+    pub fusor_version: String,
+}
+
+/// How a session ended. Mirrors the agent's turn outcome without its text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionOutcome {
+    Completed,
+    Truncated,
+    Refused,
+    MaxTurns,
+    BudgetReached,
+    Paused { class: ErrorClass },
+    Failed { class: ErrorClass },
+    Interrupted,
+}
+
+/// One line of the session log.
+///
+/// `HistoryMessage` records every non-assistant message appended to history, exactly as
+/// sent. With `ModelTurn.message` it lets the log rebuild every request.
+///
+/// Logs are read back by later versions: a field added to any variant needs
+/// `#[serde(default)]` so old logs still parse.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum LogEvent {
+    SessionStarted {
+        meta: SessionMeta,
+    },
+    HistoryMessage {
+        message: Message,
+    },
+    ModelTurn {
+        model: String,
+        request: RequestMeta,
+        message: Message,
+        usage: Usage,
+        cost_usd: Decimal,
+        stop: StopReason,
+        duration_ms: u64,
+    },
+    ToolCall {
+        id: String,
+        name: String,
+        input: Value,
+        decision: Decision,
+    },
+    ToolResult {
+        id: String,
+        content: String,
+        pointer: Option<BlobRef>,
+        is_error: bool,
+        duration_ms: u64,
+    },
+    ProviderError {
+        class: ErrorClass,
+        attempt: u32,
+    },
+    SessionEnded {
+        outcome: SessionOutcome,
+    },
+}
