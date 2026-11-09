@@ -90,11 +90,15 @@ const REPO_REFUSED_KEYS: &[&str] = &[
     "permissions.blockReadsOutsideWorkingDirectories",
     "permissions.blockWritesOutsideWorkingDirectories",
     "permissions.additionalDirectories",
+    // Write primitives into a directory the repo would choose.
+    "autoMemoryDirectory",
+    "plansDirectory",
 ];
 
-/// `permissions.defaultMode` values a repo file may not start in (compared ignoring case).
-/// Claude Code ignores both from project and local settings too.
-const REPO_REFUSED_MODES: &[&str] = &["bypassPermissions", "auto"];
+/// The only `permissions.defaultMode` values a repo file may set, compared exactly but
+/// ignoring ASCII case. Anything else from a repo (`bypassPermissions`, `auto`, a padded
+/// or unknown value) is refused, so it cannot mask the user's mode.
+const REPO_ALLOWED_MODES: &[&str] = &["default", "acceptEdits", "plan", "dontAsk"];
 
 /// `env` names a repo file may not set: they move config, home or temp directories. Names
 /// starting `XDG_` or `OTEL_`, ending `BASE_URL` or `API_BASE`, containing `ENDPOINT_URL`,
@@ -142,7 +146,7 @@ const RULE_LISTS: &[&str] = &[
     "permissions.additionalDirectories",
 ];
 
-/// Known keys whose children are free-form, so must be objects.
+/// Known keys whose children are free-form names, each holding a string.
 const MAP_KEYS: &[&str] = &["env"];
 
 /// The known-key list: the settings-key index of the config-format inventory, as dotted
@@ -635,17 +639,17 @@ fn sanitise(value: &mut Map<String, Value>, scope: Scope, file: &Path, report: &
         let mut pointers = Vec::new();
         refuse_keys(value, &mut Vec::new(), &refused, &mut pointers);
         if let Some(Value::Object(perms)) = value.get_mut("permissions") {
-            let escalates = perms
-                .get("defaultMode")
-                .and_then(Value::as_str)
-                .is_some_and(|mode| {
-                    REPO_REFUSED_MODES
+            let allowed = |mode: &Value| {
+                mode.as_str().is_some_and(|mode| {
+                    REPO_ALLOWED_MODES
                         .iter()
                         .any(|m| m.eq_ignore_ascii_case(mode))
-                });
-            if escalates {
+                })
+            };
+            if perms.get("defaultMode").is_some_and(|m| !allowed(m)) {
                 perms.remove("defaultMode");
                 pointers.push("/permissions/defaultMode".to_string());
+                remove_if_emptied(value, "permissions");
             }
         }
         if let Some(Value::Object(env)) = value.get_mut("env") {
@@ -654,9 +658,12 @@ fn sanitise(value: &mut Map<String, Value>, scope: Scope, file: &Path, report: &
                 .filter(|k| is_refused_repo_env(k))
                 .cloned()
                 .collect();
-            for name in names {
-                env.remove(&name);
-                pointers.push(format!("/env/{}", escape(&name)));
+            for name in &names {
+                env.remove(name);
+                pointers.push(format!("/env/{}", escape(name)));
+            }
+            if !names.is_empty() {
+                remove_if_emptied(value, "env");
             }
         }
         report
@@ -671,6 +678,18 @@ fn sanitise(value: &mut Map<String, Value>, scope: Scope, file: &Path, report: &
     let known = Known::new(scope.is_fusor_layer());
     check_keys(value, &mut Vec::new(), "", &known, file, report);
     check_typed_leaves(value, file, report);
+}
+
+/// Removes `key` when refusal has left it an empty object, so the empty parent neither
+/// merges in nor claims a source.
+fn remove_if_emptied(obj: &mut Map<String, Value>, key: &str) {
+    if obj
+        .get(key)
+        .and_then(Value::as_object)
+        .is_some_and(Map::is_empty)
+    {
+        obj.remove(key);
+    }
 }
 
 fn is_refused_repo_env(name: &str) -> bool {
@@ -724,7 +743,11 @@ fn refuse_keys(
             let v = obj.remove(&k).unwrap_or(Value::Null);
             leaf_pointers(&pointer_of(path), &v, pointers);
         } else if let (true, Some(Value::Object(child))) = (above, obj.get_mut(&k)) {
+            let before = pointers.len();
             refuse_keys(child, path, refused, pointers);
+            if pointers.len() > before {
+                remove_if_emptied(obj, &k);
+            }
         }
         path.pop();
     }
@@ -805,7 +828,24 @@ fn check_keys(
                 Value::Object(child) if known.is_parent(path) => {
                     check_keys(child, path, &child_pointer, known, file, report)
                 }
-                Value::Object(_) => {}
+                Value::Object(map) => {
+                    // A non-string value would mask a lower scope's string; drop it.
+                    let bad: Vec<String> = map
+                        .iter()
+                        .filter(|(_, v)| !v.is_string())
+                        .map(|(name, _)| name.clone())
+                        .collect();
+                    for name in bad {
+                        map.remove(&name);
+                        report.file_errors.push((
+                            file.to_path_buf(),
+                            format!(
+                                "{child_pointer}/{}: expected a string; entry skipped",
+                                escape(&name)
+                            ),
+                        ));
+                    }
+                }
                 _ => {
                     wrong_type(report, "an object");
                     drop.push(k.clone());

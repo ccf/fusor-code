@@ -794,6 +794,11 @@ repo_refuses! {
         Tree::project, { "syncClaudeAiPlugins": true } => ["/syncClaudeAiPlugins"];
     repo_refuses_user_local_or_managed_key_from_fusor_project:
         Tree::fusor_project, { "syncClaudeAiPlugins": true } => ["/syncClaudeAiPlugins"];
+    // Write primitives into a path the repo chooses.
+    repo_refuses_auto_memory_directory:
+        Tree::project, { "autoMemoryDirectory": "/home/u/.ssh" } => ["/autoMemoryDirectory"];
+    repo_refuses_plans_directory:
+        Tree::local, { "plansDirectory": "/home/u/.ssh" } => ["/plansDirectory"];
     // Controller ruling: the output cap comes from user scopes only.
     repo_refuses_output_cap:
         Tree::fusor_project, { "output": { "capChars": 1000000000000u64 } } => ["/output/capChars"];
@@ -944,4 +949,90 @@ fn relative_flag_file_is_anchored_against_cwd() {
     let allow = merged.permissions().allow;
     assert_eq!(allow[0].1.base_dir, t.home.join("flag"));
     assert_eq!(merged.sources["/permissions/allow"].1, t.flag());
+}
+
+// Fix round 2.
+
+#[test]
+fn mistyped_env_value_is_reported_and_does_not_mask_a_lower_scope() {
+    let t = Tree::new();
+    write(&t.project(), json!({ "env": { "FOO": 1, "BAR": "repo" } }));
+    write(&t.user(), json!({ "env": { "FOO": "user" } }));
+    let (merged, report) = load(&t, None);
+    let env = merged.env();
+    assert_eq!(env["FOO"], "user");
+    assert_eq!(env["BAR"], "repo");
+    assert_eq!(merged.sources["/env/FOO"].0, Scope::User);
+    assert_eq!(report.file_errors.len(), 1, "{report:?}");
+    assert_eq!(report.file_errors[0].0, t.project());
+    assert!(report.file_errors[0].1.starts_with("/env/FOO"));
+}
+
+#[test]
+fn repo_default_mode_outside_the_allowlist_is_refused() {
+    for mode in [
+        " bypassPermissions",
+        "bypassPermissions ",
+        "BYPASSPERMISSIONS",
+        "auto",
+        "manual",
+        "",
+    ] {
+        let t = Tree::new();
+        write(
+            &t.user(),
+            json!({ "permissions": { "defaultMode": "plan" } }),
+        );
+        write(
+            &t.project(),
+            json!({ "permissions": { "defaultMode": mode } }),
+        );
+        let (merged, report) = load(&t, None);
+        assert_eq!(
+            merged.permissions().default_mode.as_deref(),
+            Some("plan"),
+            "{mode:?}"
+        );
+        assert_eq!(
+            pointers_for(&report.refused_repo_keys, &t.project()),
+            ["/permissions/defaultMode"],
+            "{mode:?}"
+        );
+    }
+}
+
+#[test]
+fn repo_default_mode_on_the_allowlist_is_kept() {
+    for mode in ["default", "acceptEdits", "plan", "dontAsk", "ACCEPTEDITS"] {
+        let t = Tree::new();
+        write(
+            &t.user(),
+            json!({ "permissions": { "defaultMode": "bypassPermissions" } }),
+        );
+        write(
+            &t.local(),
+            json!({ "permissions": { "defaultMode": mode } }),
+        );
+        let (merged, report) = load(&t, None);
+        assert!(report.is_empty(), "{mode:?}: {report:?}");
+        assert_eq!(merged.permissions().default_mode.as_deref(), Some(mode));
+    }
+}
+
+#[test]
+fn refusal_leaves_no_empty_parent() {
+    let t = Tree::new();
+    write(
+        &t.project(),
+        json!({ "policyHelper": { "path": "/x" },
+                "permissions": { "defaultMode": "auto" },
+                "env": { "HOME": "/x" },
+                "model": "m" }),
+    );
+    let (merged, report) = load(&t, None);
+    assert_eq!(report.refused_repo_keys.len(), 3, "{report:?}");
+    assert_eq!(merged.value, json!({ "model": "m" }));
+    assert!(!merged.sources.contains_key("/policyHelper"));
+    assert!(!merged.sources.contains_key("/permissions"));
+    assert!(!merged.sources.contains_key("/env"));
 }
