@@ -1,0 +1,77 @@
+//! The provider-neutral request, stream and error types, and the `Provider` trait.
+
+use std::fmt;
+
+use async_trait::async_trait;
+use fusor_protocol::{
+    CacheTtl, ContentBlock, Effort, ErrorClass, Message, ProviderId, StopReason, ToolSpec, Usage,
+};
+use futures::stream::BoxStream;
+
+/// One block of the system prompt. `cache: true` puts a cache breakpoint after it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemBlock {
+    pub text: String,
+    pub cache: bool,
+}
+
+/// Everything one model request needs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelRequest {
+    pub model: String,
+    pub system: Vec<SystemBlock>,
+    pub messages: Vec<Message>,
+    pub tools: Vec<ToolSpec>,
+    pub max_tokens: u32,
+    pub effort: Effort,
+    pub cache_ttl: CacheTtl,
+}
+
+/// One item of a streamed response.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamEvent {
+    /// A piece of visible text, as it arrives.
+    TextDelta(String),
+    /// A finished content block.
+    BlockDone(ContentBlock),
+    /// The response finished: why it stopped, its merged usage and the whole assistant
+    /// message, every block in index order.
+    Done {
+        stop: StopReason,
+        usage: Usage,
+        message: Message,
+    },
+}
+
+/// A failed request or stream. `status` is the HTTP status when there was one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderError {
+    pub class: ErrorClass,
+    pub status: Option<u16>,
+    pub message: String,
+}
+
+impl fmt::Display for ProviderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "provider error ({:?}", self.class)?;
+        if let Some(status) = self.status {
+            write!(f, ", HTTP {status}")?;
+        }
+        write!(f, "): {}", self.message)
+    }
+}
+
+impl std::error::Error for ProviderError {}
+
+/// A model provider that streams responses.
+#[async_trait]
+pub trait Provider: Send + Sync {
+    fn id(&self) -> ProviderId;
+
+    /// Sends `req` and returns its event stream. An error before the response starts
+    /// returns `Err`; an error mid-stream is the stream's last item.
+    async fn stream(
+        &self,
+        req: &ModelRequest,
+    ) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError>;
+}
