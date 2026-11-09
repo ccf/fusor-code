@@ -14,7 +14,7 @@ assert_cmd = "2.2.2"
 chrono = { version = "0.4.45", default-features = false, features = ["std", "clock", "serde"] }
 clap = { version = "4.6.7", features = ["derive"] }
 fusor-protocol = { path = "crates/fusor-protocol", version = "0.0.1" }
-rust_decimal = { version = "1.43.0", features = ["serde"] }
+rust_decimal = { version = "1.43.0", features = ["serde", "serde-with-str"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 sha2 = "0.11.1"

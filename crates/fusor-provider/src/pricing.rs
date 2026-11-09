@@ -20,14 +20,25 @@ pub const BUILTIN_PRICES: &str = include_str!("../prices.json");
 /// Days after `as_of` during which the table counts as current.
 const STALE_AFTER_DAYS: i64 = 60;
 
-/// Rates in USD per million tokens.
+/// The highest rate a price file may hold, in USD per million tokens. It keeps
+/// `turn_cost` infallible: `u64::MAX` tokens in every component at this rate still fits
+/// in a `Decimal`.
+const MAX_RATE: Decimal = Decimal::from_parts(10_000, 0, 0, false, 0);
+
+/// Rates in USD per million tokens. Price files must write each rate as a JSON string,
+/// so no rate passes through a float.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rates {
+    #[serde(with = "rust_decimal::serde::str")]
     pub input: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
     pub output: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
     pub cache_read: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
     pub cache_write_5m: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
     pub cache_write_1h: Decimal,
 }
 
@@ -113,9 +124,20 @@ struct BuiltinFile {
 /// The override file only replaces or adds model entries; the table keeps the built-in
 /// date and source.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct OverrideFile {
     models: BTreeMap<String, ModelEntry>,
+}
+
+/// Parses an override file, rejecting any top-level key but `models` with a message
+/// that says so (a bare unknown-field error does not explain the rule).
+fn parse_override(text: &str) -> Result<OverrideFile, serde_json::Error> {
+    let raw: serde_json::Map<String, serde_json::Value> = serde_json::from_str(text)?;
+    if let Some(key) = raw.keys().find(|k| *k != "models") {
+        return Err(serde::de::Error::custom(format!(
+            "an override file may contain only `models`; found `{key}`"
+        )));
+    }
+    serde_json::from_value(serde_json::Value::Object(raw))
 }
 
 /// Loads the built-in table, then applies the override file if `override_path` names one
@@ -144,11 +166,10 @@ pub fn load_price_table(
         };
         if let Some(text) = text {
             let origin = path.display().to_string();
-            let over: OverrideFile =
-                serde_json::from_str(&text).map_err(|error| PriceError::Parse {
-                    origin: origin.clone(),
-                    error,
-                })?;
+            let over = parse_override(&text).map_err(|error| PriceError::Parse {
+                origin: origin.clone(),
+                error,
+            })?;
             models.extend(convert(over.models, &origin)?);
         }
     }
@@ -192,13 +213,17 @@ fn check_rates(rates: &Rates, model: &str, origin: &str) -> Result<(), PriceErro
         rates.cache_write_5m,
         rates.cache_write_1h,
     ];
-    if all.iter().any(Decimal::is_sign_negative) {
-        return Err(PriceError::Invalid {
-            origin: origin.to_owned(),
-            reason: format!("model `{model}` has a negative rate"),
-        });
-    }
-    Ok(())
+    let reason = if all.iter().any(Decimal::is_sign_negative) {
+        format!("model `{model}` has a negative rate")
+    } else if all.iter().any(|r| *r > MAX_RATE) {
+        format!("model `{model}` has a rate above {MAX_RATE} USD per million tokens")
+    } else {
+        return Ok(());
+    };
+    Err(PriceError::Invalid {
+        origin: origin.to_owned(),
+        reason,
+    })
 }
 
 impl PriceTable {
@@ -222,6 +247,9 @@ impl PriceTable {
 }
 
 /// The USD cost of one turn.
+///
+/// Call once per request; never on an aggregated Usage (the tier would be chosen on the
+/// summed prompt). Sum the returned costs instead.
 ///
 /// `usage.thinking` is not priced: `output` must count every billed output token.
 /// Anthropic reports thinking inside `output` and leaves `thinking` as `None`.

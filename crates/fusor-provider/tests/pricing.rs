@@ -226,3 +226,139 @@ fn table_is_stale_after_60_days() {
     assert!(!t.is_stale(date(2027, 1, 6)));
     assert!(t.is_stale(date(2027, 1, 7)));
 }
+
+fn rates_json(rate: &str) -> String {
+    format!(
+        r#"{{ "input": {rate}, "output": {rate}, "cache_read": {rate},
+             "cache_write_5m": {rate}, "cache_write_1h": {rate} }}"#
+    )
+}
+
+fn table_with_rate(rate: &str) -> String {
+    format!(
+        r#"{{ "as_of": "2026-11-07", "source": "s", "models": {{ "m": {{ "base": {} }} }} }}"#,
+        rates_json(rate)
+    )
+}
+
+#[test]
+fn rate_above_ceiling_is_rejected() {
+    let bad = table_with_rate(r#""100000000000000000000""#);
+    assert!(matches!(
+        load_price_table(&bad, None),
+        Err(PriceError::Invalid { .. })
+    ));
+    let just_over = table_with_rate(r#""10000.000001""#);
+    assert!(matches!(
+        load_price_table(&just_over, None),
+        Err(PriceError::Invalid { .. })
+    ));
+}
+
+#[test]
+fn turn_cost_at_ceiling_rate_and_max_tokens_does_not_panic() {
+    let t = load_price_table(&table_with_rate(r#""10000""#), None).unwrap();
+    let price = t.lookup("m").unwrap();
+    let u = Usage {
+        input: u64::MAX,
+        cache_write_5m: u64::MAX,
+        cache_write_1h: u64::MAX,
+        cache_read: u64::MAX,
+        output: u64::MAX,
+        thinking: Some(u64::MAX),
+    };
+    // 5 * u64::MAX tokens * $10,000 per million = u64::MAX * 5 / 100.
+    let expected = Decimal::from(u64::MAX) * Decimal::from(5) / Decimal::from(100);
+    assert_eq!(turn_cost(price, &u), expected);
+}
+
+#[test]
+fn unquoted_number_rate_is_rejected() {
+    let dir = Scratch::new("unquoted");
+    let path = dir.0.join("prices.json");
+    fs::write(
+        &path,
+        format!(
+            r#"{{ "models": {{ "m": {{ "base": {} }} }} }}"#,
+            rates_json("0.125")
+        ),
+    )
+    .unwrap();
+    assert!(matches!(
+        load_price_table(BUILTIN_PRICES, Some(&path)),
+        Err(PriceError::Parse { .. })
+    ));
+    assert!(matches!(
+        load_price_table(&table_with_rate("1"), None),
+        Err(PriceError::Parse { .. })
+    ));
+}
+
+#[test]
+fn thinking_count_does_not_change_cost() {
+    let t = builtin();
+    let opus = t.lookup("claude-opus-5-5").unwrap();
+    let u = Usage {
+        input: 2_000,
+        output: 3_000,
+        ..Usage::default()
+    };
+    let with_thinking = Usage {
+        thinking: Some(1_500),
+        ..u
+    };
+    assert_eq!(turn_cost(opus, &with_thinking), turn_cost(opus, &u));
+    assert_eq!(turn_cost(opus, &with_thinking), d("0.068"));
+}
+
+#[test]
+fn override_long_prompt_tier_applies_above_its_threshold() {
+    let dir = Scratch::new("override-tier");
+    let path = dir.0.join("prices.json");
+    fs::write(
+        &path,
+        format!(
+            r#"{{ "models": {{ "claude-opus-5-5": {{
+                "base": {},
+                "long_prompt": {{ "threshold": 1000, "rates": {} }} }} }} }}"#,
+            rates_json(r#""1""#),
+            rates_json(r#""2""#)
+        ),
+    )
+    .unwrap();
+    let t = load_price_table(BUILTIN_PRICES, Some(&path)).unwrap();
+    let opus = t.lookup("claude-opus-5-5").unwrap();
+    let at = Usage {
+        input: 1_000,
+        output: 1_000_000,
+        ..Usage::default()
+    };
+    // 1000*1 + 1_000_000*1 = 1_001_000 µ$
+    assert_eq!(turn_cost(opus, &at), d("1.001"));
+    let above = Usage { input: 1_001, ..at };
+    // 1001*2 + 1_000_000*2 = 2_002_002 µ$
+    assert_eq!(turn_cost(opus, &above), d("2.002002"));
+}
+
+#[test]
+fn override_path_that_is_a_directory_is_an_io_error() {
+    let dir = Scratch::new("dir");
+    assert!(matches!(
+        load_price_table(BUILTIN_PRICES, Some(&dir.0)),
+        Err(PriceError::Io { .. })
+    ));
+}
+
+#[test]
+fn override_with_table_fields_says_only_models_allowed() {
+    let dir = Scratch::new("as-of");
+    let path = dir.0.join("prices.json");
+    fs::write(&path, r#"{ "as_of": "2027-01-01", "models": {} }"#).unwrap();
+    let err = load_price_table(BUILTIN_PRICES, Some(&path)).unwrap_err();
+    assert!(matches!(err, PriceError::Parse { .. }));
+    let msg = err.to_string();
+    assert!(
+        msg.contains("an override file may contain only `models`"),
+        "{msg}"
+    );
+}
