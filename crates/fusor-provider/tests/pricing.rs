@@ -362,3 +362,54 @@ fn override_with_table_fields_says_only_models_allowed() {
         "{msg}"
     );
 }
+
+#[test]
+fn haiku_turn_cost_at_max_tokens_does_not_panic_and_uses_the_tier() {
+    let t = builtin();
+    let haiku = t.lookup("claude-haiku-5-5").unwrap();
+    let u = Usage {
+        input: u64::MAX,
+        cache_write_5m: u64::MAX,
+        cache_write_1h: u64::MAX,
+        cache_read: u64::MAX,
+        output: u64::MAX,
+        thinking: None,
+    };
+    // Tier rates 0.50 + 0.625 + 1.00 + 0.05 + 2.50 = 4.675 per million.
+    let expected = Decimal::from(u64::MAX) * d("4.675") / Decimal::from(1_000_000);
+    assert_eq!(turn_cost(haiku, &u), expected);
+}
+
+#[test]
+fn override_with_duplicate_models_key_is_an_error() {
+    let dir = Scratch::new("dup-models");
+    let path = dir.0.join("prices.json");
+    fs::write(
+        &path,
+        format!(
+            r#"{{ "models": {{ "claude-opus-5-5": {{ "base": {} }} }}, "models": {{}} }}"#,
+            rates_json(r#""1""#)
+        ),
+    )
+    .unwrap();
+    let err = load_price_table(BUILTIN_PRICES, Some(&path)).unwrap_err();
+    assert!(matches!(err, PriceError::Parse { .. }), "{err:?}");
+    assert!(err.to_string().contains("duplicate"), "{err}");
+}
+
+#[test]
+fn override_error_inside_models_carries_a_position() {
+    let dir = Scratch::new("position");
+    let path = dir.0.join("prices.json");
+    fs::write(
+        &path,
+        format!(
+            "{{\n  \"models\": {{\n    \"m\": {{ \"base\": {} }}\n  }}\n}}\n",
+            rates_json("0.125")
+        ),
+    )
+    .unwrap();
+    let err = load_price_table(BUILTIN_PRICES, Some(&path)).unwrap_err();
+    assert!(matches!(err, PriceError::Parse { .. }), "{err:?}");
+    assert!(err.to_string().contains("line"), "{err}");
+}

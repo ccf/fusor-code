@@ -40,6 +40,50 @@ fn usage_prompt_tokens_sums_all_input_kinds() {
 }
 
 #[test]
+fn usage_prompt_tokens_saturates_instead_of_overflowing() {
+    let u = Usage {
+        input: u64::MAX,
+        cache_write_5m: u64::MAX,
+        cache_write_1h: u64::MAX,
+        cache_read: u64::MAX,
+        output: 0,
+        thinking: None,
+    };
+    assert_eq!(u.prompt_tokens(), u64::MAX);
+    let one_over = Usage {
+        input: u64::MAX,
+        cache_read: 1,
+        ..Usage::default()
+    };
+    assert_eq!(one_over.prompt_tokens(), u64::MAX);
+}
+
+#[test]
+fn usage_add_saturates_every_field() {
+    let max = Usage {
+        input: u64::MAX,
+        cache_write_5m: u64::MAX,
+        cache_write_1h: u64::MAX,
+        cache_read: u64::MAX,
+        output: u64::MAX,
+        thinking: Some(u64::MAX),
+    };
+    let mut a = max;
+    a.add(&Usage {
+        input: 1,
+        cache_write_5m: 1,
+        cache_write_1h: 1,
+        cache_read: 1,
+        output: 1,
+        thinking: Some(1),
+    });
+    assert_eq!(a, max);
+    let mut b = max;
+    b.add(&max);
+    assert_eq!(b, max);
+}
+
+#[test]
 fn usage_add_sums_every_field() {
     let mut a = Usage {
         input: 1,

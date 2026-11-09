@@ -22,7 +22,8 @@ const STALE_AFTER_DAYS: i64 = 60;
 
 /// The highest rate a price file may hold, in USD per million tokens. It keeps
 /// `turn_cost` infallible: `u64::MAX` tokens in every component at this rate still fits
-/// in a `Decimal`.
+/// in a `Decimal`, and `Usage::prompt_tokens` saturates rather than overflowing, so the
+/// tier check cannot panic or wrap either.
 const MAX_RATE: Decimal = Decimal::from_parts(10_000, 0, 0, false, 0);
 
 /// Rates in USD per million tokens. Price files must write each rate as a JSON string,
@@ -123,21 +124,48 @@ struct BuiltinFile {
 
 /// The override file only replaces or adds model entries; the table keeps the built-in
 /// date and source.
-#[derive(Deserialize)]
 struct OverrideFile {
     models: BTreeMap<String, ModelEntry>,
 }
 
-/// Parses an override file, rejecting any top-level key but `models` with a message
-/// that says so (a bare unknown-field error does not explain the rule).
-fn parse_override(text: &str) -> Result<OverrideFile, serde_json::Error> {
-    let raw: serde_json::Map<String, serde_json::Value> = serde_json::from_str(text)?;
-    if let Some(key) = raw.keys().find(|k| *k != "models") {
-        return Err(serde::de::Error::custom(format!(
-            "an override file may contain only `models`; found `{key}`"
-        )));
+/// Hand-written so that any top-level key but `models` gets a message stating the rule,
+/// and a repeated `models` key is an error rather than silently keeping the last copy.
+/// It reads the original text in one pass, so errors keep their line and column.
+impl<'de> Deserialize<'de> for OverrideFile {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = OverrideFile;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object with only a `models` key")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<OverrideFile, A::Error> {
+                use serde::de::Error;
+                let mut models = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key != "models" {
+                        return Err(A::Error::custom(format!(
+                            "an override file may contain only `models`; found `{key}`"
+                        )));
+                    }
+                    if models.is_some() {
+                        return Err(A::Error::duplicate_field("models"));
+                    }
+                    models = Some(map.next_value()?);
+                }
+                let models = models.ok_or_else(|| A::Error::missing_field("models"))?;
+                Ok(OverrideFile { models })
+            }
+        }
+
+        deserializer.deserialize_map(Visitor)
     }
-    serde_json::from_value(serde_json::Value::Object(raw))
 }
 
 /// Loads the built-in table, then applies the override file if `override_path` names one
@@ -166,10 +194,11 @@ pub fn load_price_table(
         };
         if let Some(text) = text {
             let origin = path.display().to_string();
-            let over = parse_override(&text).map_err(|error| PriceError::Parse {
-                origin: origin.clone(),
-                error,
-            })?;
+            let over: OverrideFile =
+                serde_json::from_str(&text).map_err(|error| PriceError::Parse {
+                    origin: origin.clone(),
+                    error,
+                })?;
             models.extend(convert(over.models, &origin)?);
         }
     }
