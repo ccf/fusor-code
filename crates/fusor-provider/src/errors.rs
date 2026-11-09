@@ -49,6 +49,11 @@ const SPEND_LIMIT_TEXTS: [&str; 2] = [
     "you have reached your specified workspace api usage limits",
 ];
 
+/// The start of the 400 `invalid_request_error` message sent when prepaid credits run
+/// out, lowercased. This is the commonly observed text; the docs document only 402
+/// `billing_error`. Pinned by `tests/fixtures/anthropic/credit_balance_400.json`.
+const CREDIT_BALANCE_TEXT: &str = "your credit balance is too low";
+
 /// Classifies an Anthropic error. `status` is the HTTP status, or `None` for an error
 /// with no HTTP response (a transport failure) or one that arrived mid-stream. `body` is
 /// the `{"type":"error","error":{"type":..,"message":..}}` envelope when there is one,
@@ -90,6 +95,7 @@ pub fn classify_anthropic(status: Option<u16>, headers: &HeaderMap, body: &str) 
         401 | 403 => ErrorClass::Auth,
         404 if message.starts_with("model:") => ErrorClass::RetiredModel,
         400 if SPEND_LIMIT_TEXTS.iter().any(|t| lower.starts_with(t)) => ErrorClass::SpendCap,
+        400 if lower.starts_with(CREDIT_BALANCE_TEXT) => ErrorClass::CreditsExhausted,
         400 if lower.contains("prompt is too long") => ErrorClass::ContextOverflow,
         500..=599 => ErrorClass::Overloaded,
         _ => ErrorClass::Invalid,

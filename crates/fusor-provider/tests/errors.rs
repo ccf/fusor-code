@@ -41,6 +41,7 @@ fn classification_table() {
     retry_30.insert("retry-after", HeaderValue::from_static("30"));
     let spend_429 = fixture_body("spend_cap_429.json");
     let spend_400 = fixture_body("spend_limit_400.json");
+    let credit_400 = fixture_body("credit_balance_400.json");
 
     let rows: Vec<(Option<u16>, String, &HeaderMap, ErrorClass)> = vec![
         (
@@ -56,6 +57,16 @@ fn classification_table() {
         ),
         (Some(429), spend_429, &none, ErrorClass::SpendCap),
         (Some(400), spend_400, &none, ErrorClass::SpendCap),
+        (Some(400), credit_400, &none, ErrorClass::CreditsExhausted),
+        (
+            Some(400),
+            envelope(
+                "invalid_request_error",
+                "metadata: note that your credit balance is too low to access the Anthropic API",
+            ),
+            &none,
+            ErrorClass::Invalid,
+        ),
         (
             Some(400),
             envelope(
@@ -570,6 +581,49 @@ async fn http_429_reads_retry_after_from_the_response() {
             retry_after: Some(Duration::from_secs(12))
         }
     );
+}
+
+#[tokio::test]
+async fn http_400_credit_balance_is_credits_exhausted() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(400)
+                .set_body_raw(fixture_body("credit_balance_400.json"), "application/json"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let err = provider(&server).stream(&request()).await.err().unwrap();
+    assert_eq!(err.class, ErrorClass::CreditsExhausted);
+    assert_eq!(err.status, Some(400));
+}
+
+#[tokio::test]
+async fn mid_stream_credit_balance_is_credits_exhausted() {
+    let server = MockServer::start().await;
+    let start =
+        r#"{"type":"message_start","message":{"usage":{"input_tokens":4,"output_tokens":1}}}"#;
+    // The fixture's envelope on one line, as an SSE `data:` field carries it.
+    let data: serde_json::Value =
+        serde_json::from_str(&fixture_body("credit_balance_400.json")).unwrap();
+    let body = format!("event: message_start\ndata: {start}\n\nevent: error\ndata: {data}\n\n");
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(sse(body))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let events: Vec<_> = provider(&server)
+        .stream(&request())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    let err = events.last().unwrap().as_ref().unwrap_err();
+    assert_eq!(err.class, ErrorClass::CreditsExhausted);
+    assert_eq!(err.status, None);
 }
 
 #[tokio::test]
