@@ -11,8 +11,9 @@ use crate::lexer::lex;
 use crate::paths::{
     expand_braces, expand_home, forms, glob_may_hit_secret, has_broken_link, has_glob,
     has_unresolved_link, holds_secret, is_protected_path, is_secret_path, normalize, resolve,
+    scan_for_secrets,
 };
-use crate::readonly::{harmless_prefix, is_read_only};
+use crate::readonly::{grep_recurses, harmless_prefix, is_read_only};
 use crate::rule::{Rule, RuleError, RuleKind, parse_rule};
 use crate::shell::{
     SHELLS, SimpleCommand, Strip, args_from_stdin, basename, has_expansion, is_dynamic,
@@ -182,6 +183,16 @@ impl<'a> Ctx<'a> {
         } else {
             Secrecy::Not
         }
+    }
+
+    /// Whether a bounded scan of `dir` finds a secret-looking file, a link out of the
+    /// tree, or more than it can check.
+    fn scan_for_secrets(&self, dir: &Path) -> bool {
+        scan_for_secrets(dir, &|f| {
+            self.homes
+                .iter()
+                .any(|h| self.fusor_dirs.iter().any(|d| is_secret_path(f, h, d)))
+        })
     }
 
     /// Whether `dir` is, or holds, a secret under home or the Fusor directory.
@@ -408,6 +419,14 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     // PATH is from the top of the repository, or from cwd when it starts with `./`.
     let mut rev_bases = cwds.clone();
     rev_bases.push(normalize(&p.project_root));
+    // The repository git finds: the nearest directory above each cwd holding `.git`,
+    // which may be home for a dotfiles repository.
+    let toplevels: Vec<PathBuf> = cwds
+        .iter()
+        .filter_map(|cwd| cwd.ancestors().find(|d| d.join(".git").exists()))
+        .map(Path::to_path_buf)
+        .collect();
+    rev_bases.extend(toplevels);
     for c in &cmds {
         for path in git_rev_paths(&c.argv) {
             match word_secrecy(cx, &path, &rev_bases) {
@@ -542,23 +561,8 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
         if reads_recursively(&c.argv) {
             let argv = strip_wrappers(&c.argv, Strip::All);
             let mut dirs: Vec<PathBuf> = Vec::new();
-            // A searcher's first operand is its pattern, unless `-e` or `-f` gives it.
-            let searcher = matches!(
-                basename(&argv[0]).as_str(),
-                "rg" | "grep" | "egrep" | "fgrep" | "ag" | "ack"
-            );
-            let pattern_given = argv.iter().skip(1).any(|a| {
-                (is_short_cluster(a) && a.contains(['e', 'f']))
-                    || a.starts_with("--regexp")
-                    || a.starts_with("--file")
-            });
-            let skip = usize::from(searcher && !pattern_given);
-            for a in argv
-                .iter()
-                .skip(1)
-                .filter(|a| !a.starts_with('-'))
-                .skip(skip)
-            {
+            let (operands, reads_cwd) = reader_operands(argv);
+            for a in &operands {
                 // Too many words to check: assume the worst.
                 let Some(words) = expand_braces(a, BRACE_LIMIT) else {
                     dirs.push(PathBuf::from("/"));
@@ -596,12 +600,25 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                 }
             }
             // With no directory operand, it reads the current one.
-            dirs.extend(cwds.iter().cloned());
-            if let Some(dir) = dirs.into_iter().find(|d| cx.holds_secret(d)) {
+            if reads_cwd {
+                dirs.extend(cwds.iter().cloned());
+            }
+            if let Some(dir) = dirs.iter().find(|d| cx.holds_secret(d)) {
                 asks.push((
                     AskKind::Sticky,
                     format!(
                         "`{}` reads {} recursively, which holds a secret path",
+                        show(c),
+                        dir.display()
+                    ),
+                ));
+            } else if reads_hidden(argv)
+                && let Some(dir) = dirs.iter().find(|d| cx.scan_for_secrets(d))
+            {
+                asks.push((
+                    AskKind::Sticky,
+                    format!(
+                        "`{}` reads {} recursively, which holds a file that looks secret or is too large to check",
                         show(c),
                         dir.display()
                     ),
@@ -943,12 +960,20 @@ fn expanded_word_secrecy(cx: &Ctx, word: &str, cwds: &[PathBuf]) -> Secrecy {
                 .map(|(i, _)| word[i..].to_owned()),
         );
     }
-    // `@FILE` names a file to read in curl and the like (`-d @.env`, `-F f=@.env`).
-    let at_files: Vec<String> = candidates
-        .iter()
-        .filter_map(|c| c.strip_prefix('@').map(str::to_owned))
+    // `@FILE` and `<FILE` name a file to read in curl and the like, anywhere in a value
+    // and up to a `;type=...` suffix: `-d @.env`, `-F 'f=<.env'`, `--variable x@.env`.
+    let file_refs: Vec<String> = word
+        .match_indices(['@', '<'])
+        .map(|(i, _)| {
+            word[i + 1..]
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .filter(|f| !f.is_empty())
         .collect();
-    candidates.extend(at_files);
+    candidates.extend(file_refs);
     // A word that substitutes its directory (`$(cmd)/.ssh/id_rsa`) could start at home or
     // at the Fusor directory, so each static tail after a `/` is tried from both.
     if word.contains(['$', '`']) {
@@ -1013,23 +1038,19 @@ fn reads_recursively(argv: &[String]) -> bool {
     let Some((name, args)) = argv.split_first() else {
         return false;
     };
+    // Long options match by any abbreviation that could reach them.
     let flag = |short: &[char], long: &[&str]| {
         args.iter().any(|a| {
-            (is_short_cluster(a) && a.contains(short)) || long.iter().any(|l| a.starts_with(l))
+            let word = a.split('=').next().unwrap_or(a);
+            (is_short_cluster(a) && a.contains(short))
+                || long
+                    .iter()
+                    .any(|l| a.starts_with(l) || (word.len() > 2 && l.starts_with(word)))
         })
     };
     match basename(name).as_str() {
         "rg" | "ag" | "ack" | "tar" | "bsdtar" | "gtar" => true,
-        "grep" | "egrep" | "fgrep" => {
-            flag(
-                &['r', 'R'],
-                &[
-                    "--recursive",
-                    "--dereference-recursive",
-                    "--directories=recurse",
-                ],
-            ) || args.iter().any(|a| a == "recurse")
-        }
+        "grep" | "egrep" | "fgrep" => grep_recurses(args),
         "diff" => flag(&['r'], &["--recursive"]),
         "cp" | "scp" | "rsync" => flag(&['r', 'R', 'a'], &["--recursive", "--archive"]),
         "zip" => flag(&['r'], &["--recurse-paths"]),
@@ -1048,6 +1069,153 @@ fn reads_recursively(argv: &[String]) -> bool {
             .iter()
             .any(|a| a.starts_with("--exec") || (is_short_cluster(a) && a.contains(['x', 'X']))),
         _ => false,
+    }
+}
+
+/// The operands a recursive reader (already stripped of wrappers) reads, and whether it
+/// also reads the current directory. A searcher's first operand is its pattern unless an
+/// option gives the pattern; values of its known valued options are skipped; `--` ends the
+/// options. When unsure whether an option gave the pattern, nothing is skipped.
+fn reader_operands(argv: &[String]) -> (Vec<String>, bool) {
+    let Some((name, args)) = argv.split_first() else {
+        return (Vec::new(), true);
+    };
+    let name = basename(name);
+    let (tool, args) = if name == "git" {
+        match git_args(args).sub {
+            Some(i) => (format!("git-{}", args[i]), &args[i + 1..]),
+            None => (name, args),
+        }
+    } else {
+        (name, args)
+    };
+    let (valued_short, valued_long, searcher): (&str, &[&str], bool) = match tool.as_str() {
+        "grep" | "egrep" | "fgrep" => (
+            "efmABCdD",
+            &[
+                "--regexp",
+                "--file",
+                "--max-count",
+                "--label",
+                "--binary-files",
+                "--before-context",
+                "--after-context",
+                "--devices",
+                "--directories",
+                "--include",
+                "--exclude",
+                "--exclude-dir",
+                "--exclude-from",
+            ],
+            true,
+        ),
+        "rg" => (
+            "efABCmMtTrjEdg",
+            &[
+                "--regexp",
+                "--file",
+                "--after-context",
+                "--before-context",
+                "--context",
+                "--max-count",
+                "--max-columns",
+                "--type",
+                "--type-not",
+                "--replace",
+                "--threads",
+                "--encoding",
+                "--max-depth",
+                "--glob",
+                "--iglob",
+                "--colors",
+                "--sort",
+                "--sortr",
+                "--path-separator",
+                "--engine",
+                "--pre",
+                "--pre-glob",
+                "--ignore-file",
+                "--max-filesize",
+            ],
+            true,
+        ),
+        "git-grep" => (
+            "efmABC",
+            &[
+                "--max-depth",
+                "--threads",
+                "--max-count",
+                "--context",
+                "--after-context",
+                "--before-context",
+            ],
+            true,
+        ),
+        "ag" | "ack" => ("", &[], true),
+        _ => ("", &[], false),
+    };
+    let abbrev = |w: &str, full: &str| w.len() > 2 && full.starts_with(w);
+    let mut operands = Vec::new();
+    let mut pattern_given = false;
+    let mut after_dashes = false;
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        i += 1;
+        if after_dashes || a == "-" || !a.starts_with('-') {
+            operands.push(a.clone());
+        } else if a == "--" {
+            after_dashes = true;
+        } else if !searcher {
+            continue;
+        } else if a.starts_with("--") {
+            let (word, attached) = match a.split_once('=') {
+                Some((w, _)) => (w, true),
+                None => (a.as_str(), false),
+            };
+            if abbrev(word, "--regexp") || abbrev(word, "--file") {
+                pattern_given = true;
+            }
+            // Only an exact valued option is known to take the next word; skipping one
+            // too few keeps a directory in the list rather than hiding it.
+            if !attached && valued_long.contains(&word) {
+                i += 1;
+            }
+        } else {
+            for (k, flag) in a[1..].char_indices() {
+                if matches!(flag, 'e' | 'f') {
+                    pattern_given = true;
+                }
+                if valued_short.contains(flag) {
+                    i += usize::from(k + flag.len_utf8() == a.len() - 1);
+                    break;
+                }
+            }
+        }
+    }
+    if searcher && !pattern_given && !operands.is_empty() {
+        operands.remove(0);
+    }
+    // `find` starts at `.` when no path comes first; `fd` searches it by default.
+    let reads_cwd = operands.is_empty()
+        || matches!(tool.as_str(), "fd" | "fdfind")
+        || (tool == "find" && args.first().is_none_or(|a| a.starts_with('-')));
+    (operands, reads_cwd)
+}
+
+/// Whether a recursive reader reads hidden files such as `.env`: all of them except `rg`
+/// and `ag` without a hidden-file flag.
+fn reads_hidden(argv: &[String]) -> bool {
+    let Some((name, args)) = argv.split_first() else {
+        return false;
+    };
+    match basename(name).as_str() {
+        "rg" | "ag" => args.iter().any(|a| {
+            let word = a.split('=').next().unwrap_or(a);
+            (is_short_cluster(a) && a.contains(['u', '.']))
+                || (word.len() > 2
+                    && ("--hidden".starts_with(word) || "--unrestricted".starts_with(word)))
+        }),
+        _ => true,
     }
 }
 

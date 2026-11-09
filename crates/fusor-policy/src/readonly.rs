@@ -883,13 +883,7 @@ pub(crate) fn is_hazardous(argv: &[String]) -> bool {
                 || (is_short_cluster(a) && a.contains(['g', 'L', 'u', '.']))
         }),
         // Recursive reads include hidden files such as `.env`.
-        "grep" | "egrep" | "fgrep" => any(&|a| {
-            (is_short_cluster(a) && a.contains(['r', 'R']))
-                || a.starts_with("--recursive")
-                || a.starts_with("--dereference-recursive")
-                || a.starts_with("--directories=recurse")
-                || a == "recurse"
-        }),
+        "grep" | "egrep" | "fgrep" => grep_recurses(args),
         "diff" => any(&|a| (is_short_cluster(a) && a.contains('r')) || a == "--recursive"),
         "fd" | "fdfind" => {
             any(&|a| a.starts_with("--exec") || (is_short_cluster(a) && a.contains(['x', 'X'])))
@@ -1222,4 +1216,65 @@ fn branch_lists_only(args: &[String]) -> bool {
         }
     }
     true
+}
+
+/// Whether grep's arguments make it recurse: `-r`, `-R`, `--recursive`,
+/// `--dereference-recursive` or an abbreviation of either, or `-d`/`--directories` (or an
+/// abbreviation) with any value other than exactly `read` or `skip`. Values of grep's other
+/// valued flags are skipped, so `-e -r` searches for `-r`.
+pub(crate) fn grep_recurses(args: &[String]) -> bool {
+    let abbrev = |w: &str, full: &str| w.len() > 2 && full.starts_with(w);
+    let fine = |v: Option<&str>| matches!(v, Some("read" | "skip"));
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        i += 1;
+        if a == "--" {
+            break;
+        }
+        if a.starts_with("--") {
+            let (word, attached) = match a.split_once('=') {
+                Some((w, v)) => (w, Some(v)),
+                None => (a.as_str(), None),
+            };
+            if abbrev(word, "--recursive") || abbrev(word, "--dereference-recursive") {
+                return true;
+            }
+            if abbrev(word, "--directories") {
+                let value = attached.or_else(|| {
+                    i += 1;
+                    args.get(i - 1).map(String::as_str)
+                });
+                if !fine(value) {
+                    return true;
+                }
+            }
+        } else if is_short_cluster(a) {
+            for (k, flag) in a[1..].char_indices() {
+                let rest = &a[1 + k + flag.len_utf8()..];
+                let mut value = || {
+                    if rest.is_empty() {
+                        i += 1;
+                        args.get(i - 1).map(String::as_str)
+                    } else {
+                        Some(rest)
+                    }
+                };
+                match flag {
+                    'r' | 'R' => return true,
+                    'd' => {
+                        if !fine(value()) {
+                            return true;
+                        }
+                        break;
+                    }
+                    'e' | 'f' | 'm' | 'A' | 'B' | 'C' | 'D' => {
+                        value();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
 }

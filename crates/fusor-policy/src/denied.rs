@@ -7,12 +7,14 @@ const FORCE: &str = "force operation";
 const DEPLOY: &str = "deploy tool";
 
 /// The Denied class `c` belongs to, if any: `git push`, a force operation (`git reset
-/// --hard`, `git clean -f`, `git checkout -f`, `git branch -D`) or a deploy tool. Wrappers
-/// such as `sudo`, `env` and `npx` are seen past.
+/// --hard`, `git clean -f`, `git checkout -f`, `git branch -D`), a deploy tool, a git
+/// option or config that runs a command, `sudo`/`doas`, or a variable that makes a program
+/// run. Wrappers such as `sudo`, `env` and `npx` are seen past.
 pub fn denied_class(c: &SimpleCommand) -> Option<&'static str> {
-    if let Some(class) = git_config_env(c) {
-        return Some(class);
-    }
+    tool_class(c).or_else(|| program_env(c))
+}
+
+fn tool_class(c: &SimpleCommand) -> Option<&'static str> {
     let argv = strip_wrappers(&c.argv, Strip::All);
     let (name, args) = argv.split_first()?;
     let has = |words: &[&str]| args.iter().any(|a| words.contains(&a.as_str()));
@@ -237,8 +239,11 @@ const GIT_KNOWN: &[&str] = &[
 ];
 
 const GIT_ALIAS: &str = "git subcommand the policy does not know (it may be an alias)";
-const GIT_CONFIG: &str = "git config that can alias or redirect a push";
-const GIT_EXEC: &str = "git config that sets a program for git to run";
+const GIT_CONFIG: &str =
+    "git config that writes a key outside the safe list, opens an editor, or cannot be read";
+const GIT_RUNS: &str = "a git option that runs a command";
+const PROGRAM_ENV: &str = "a variable that makes a program run an editor, pager or other program";
+const AS_ROOT: &str = "a command run as another user";
 
 /// Tools the Denied class covers, so a run-time word in one may name a denied subcommand.
 pub(crate) fn is_denied_tool(name: &str) -> bool {
@@ -317,28 +322,16 @@ pub(crate) fn git_args(args: &[String]) -> GitArgs {
 
 fn git_class(args: &[String]) -> Option<&'static str> {
     let g = git_args(args);
-    // An alias defined on the command line could name push.
-    let alias = g.globals.iter().any(|(flag, value)| {
+    // `-c KEY=VALUE` and `--config-env KEY=ENVVAR` set config for this run: only safe
+    // keys. A missing value is an error, so nothing runs.
+    let unsafe_config = g.globals.iter().any(|(flag, value)| {
         matches!(flag.as_str(), "-c" | "--config-env")
             && value
                 .as_ref()
-                .is_some_and(|v| v.to_lowercase().starts_with("alias."))
+                .is_some_and(|v| !safe_config_key(v.split_once('=').map_or(v.as_str(), |(k, _)| k)))
     });
-    if alias {
-        return Some(GIT_PUSH);
-    }
-    // `-c KEY=VALUE` and `--config-env KEY=ENVVAR` set config for this run.
-    let runs = g.globals.iter().any(|(flag, value)| {
-        let Some(v) = value else { return false };
-        let (key, value) = v.split_once('=').unwrap_or((v, ""));
-        match flag.as_str() {
-            "-c" => runs_program(key, Some(value)),
-            "--config-env" => runs_program(key, None),
-            _ => false,
-        }
-    });
-    if runs {
-        return Some(GIT_EXEC);
+    if unsafe_config {
+        return Some(GIT_CONFIG);
     }
     if g.unknown {
         // It might take a value and hide the subcommand behind it.
@@ -366,6 +359,30 @@ fn git_subcommand_class(sub_and_args: &[String]) -> Option<&'static str> {
         }
         "p4" if rest.iter().any(|a| a == "submit") => return Some(GIT_PUSH),
         "config" => return config_class(rest),
+        "rebase" => {
+            return (long("--exec") || long("--interactive") || short('x') || short('i'))
+                .then_some(GIT_RUNS);
+        }
+        "bisect" if rest.iter().any(|a| a == "run") => return Some(GIT_RUNS),
+        "submodule" if rest.iter().any(|a| a == "foreach") => return Some(GIT_RUNS),
+        "difftool" | "mergetool" => {
+            return (long("--extcmd") || long("--tool") || short('x') || short('t'))
+                .then_some(GIT_RUNS);
+        }
+        "filter-branch" | "filter-repo" | "send-email" => return Some(GIT_RUNS),
+        "clone" | "fetch" | "pull" | "ls-remote" | "archive" | "remote" => {
+            return (long("--upload-pack")
+                || long("--exec")
+                || long("--config")
+                || long("--template")
+                || short('u')
+                || short('c'))
+            .then_some(GIT_RUNS);
+        }
+        "init" => {
+            return (long("--template") || long("--separate-git-dir")).then_some(GIT_RUNS);
+        }
+        "commit" | "interpret-trailers" if long("--trailer") => return Some(GIT_RUNS),
         s if !GIT_KNOWN.contains(&s) => return Some(GIT_ALIAS),
         "reset" => long("--hard"),
         "clean" | "checkout" => long("--force") || short('f'),
@@ -377,166 +394,252 @@ fn git_subcommand_class(sub_and_args: &[String]) -> Option<&'static str> {
     hit.then_some(FORCE)
 }
 
-/// `git config` writing a key that can define an alias, include another config, or change
-/// where a push goes: `alias.*`, `url.*`, `include.*`, `includeIf.*`, `remote.*.url`,
-/// `remote.*.pushurl` or a whole `remote.*` section. A write whose key cannot be read
-/// (run time, `--edit`) counts too.
-fn config_class(rest: &[String]) -> Option<&'static str> {
-    const VALUED: &[&str] = &[
-        "-f",
-        "--file",
-        "--blob",
-        "--type",
-        "--default",
-        "--comment",
-        "--value",
-        "--url",
-    ];
-    const WRITES: &[&str] = &[
-        "--add",
-        "--replace-all",
-        "--unset",
-        "--unset-all",
-        "--rename-section",
-        "--remove-section",
-        "-e",
-        "--edit",
-    ];
-    let mut ops: Vec<&String> = Vec::new();
-    let (mut write_flag, mut read_flag) = (false, false);
-    let mut i = 0;
-    while let Some(a) = rest.get(i) {
-        i += 1;
-        if VALUED.contains(&a.as_str()) {
-            i += 1;
-        } else if WRITES.contains(&a.as_str()) {
-            write_flag = true;
-        } else if a.starts_with("--get") || a == "--list" || a == "-l" {
-            read_flag = true;
-        } else if !a.starts_with('-') {
-            ops.push(a);
-        }
+/// The options of `git config`, and whether each takes a value.
+const CONFIG_OPTIONS: &[(&str, bool)] = &[
+    ("--global", false),
+    ("--system", false),
+    ("--local", false),
+    ("--worktree", false),
+    ("--file", true),
+    ("--blob", true),
+    ("--get", false),
+    ("--get-all", false),
+    ("--get-regexp", false),
+    ("--get-urlmatch", false),
+    ("--get-color", false),
+    ("--get-colorbool", false),
+    ("--replace-all", false),
+    ("--add", false),
+    ("--unset", false),
+    ("--unset-all", false),
+    ("--rename-section", false),
+    ("--remove-section", false),
+    ("--list", false),
+    ("--fixed-value", false),
+    ("--edit", false),
+    ("--type", true),
+    ("--no-type", false),
+    ("--bool", false),
+    ("--int", false),
+    ("--bool-or-int", false),
+    ("--bool-or-str", false),
+    ("--path", false),
+    ("--expiry-date", false),
+    ("--null", false),
+    ("--name-only", false),
+    ("--includes", false),
+    ("--no-includes", false),
+    ("--show-origin", false),
+    ("--show-scope", false),
+    ("--show-names", false),
+    ("--no-show-names", false),
+    ("--default", true),
+    ("--comment", true),
+    ("--value", true),
+    ("--all", false),
+    ("--regexp", false),
+    ("--url", true),
+    ("--append", false),
+];
+
+/// `word` (a `--name` without `=value`) resolved as git's option parser does: an exact
+/// match, or else the one option it is a prefix of. `None` when it is unknown or
+/// ambiguous.
+pub(crate) fn resolve_long<'o>(word: &str, options: &[&'o str]) -> Option<&'o str> {
+    if let Some(exact) = options.iter().find(|o| **o == word) {
+        return Some(exact);
     }
-    let (write, key) = match ops.first().map(|o| o.as_str()) {
-        Some("set" | "unset" | "rename-section" | "remove-section" | "edit") => (true, ops.get(1)),
-        Some("get" | "list") => (false, None),
-        _ => (write_flag || (!read_flag && ops.len() >= 2), ops.first()),
-    };
-    if !write {
-        return None;
+    let mut hits = options.iter().filter(|o| o.starts_with(word));
+    match (hits.next(), hits.next()) {
+        (Some(only), None) if word.len() > 2 => Some(only),
+        _ => None,
     }
-    let Some(key) = key else {
-        return Some(GIT_CONFIG);
-    };
-    // The value follows the key.
-    let value = ops
-        .iter()
-        .position(|o| o == key)
-        .and_then(|i| ops.get(i + 1))
-        .map(|v| v.as_str());
-    if runs_program(key, value) {
-        return Some(GIT_EXEC);
-    }
-    let key = key.to_lowercase();
-    let segs: Vec<&str> = key.split('.').collect();
-    let hit = is_dynamic(&key)
-        || matches!(segs[0], "alias" | "url" | "include" | "includeif")
-        || (segs[0] == "remote"
-            && (segs.len() <= 2 || matches!(segs[segs.len() - 1], "url" | "pushurl")));
-    hit.then_some(GIT_CONFIG)
 }
 
-/// Whether setting `key` to `value` makes git run a program: `core.fsmonitor`,
-/// `core.sshCommand`, `core.editor`, `core.pager`, `core.hooksPath`, `core.askPass`,
-/// `core.gitProxy`, credential helpers, diff, filter and merge drivers, `gpg.program`,
-/// `sequence.editor`, `uploadpack.packObjectsHook`, includes, `pager.*`, `sendemail.*`,
-/// `remote.*.uploadpack|receivepack`, `web.browser`, `browser|man.*.cmd|path`,
-/// `difftool|mergetool.*.cmd`, `ssh.variant`, `protocol.*.allow` set to `always`, and
-/// `alias.*` starting with `!`. Keys are
-/// matched ignoring case. A key or value known only at run time counts, and so does an
-/// alias whose value is unknown (`None`).
-pub(crate) fn runs_program(key: &str, value: Option<&str>) -> bool {
+/// Config keys an allow rule may write. Anything else may run a program, move the
+/// repository or change where pushes go.
+fn safe_config_key(key: &str) -> bool {
     if is_dynamic(key) {
-        return true;
+        return false;
     }
-    let key = key.to_lowercase();
-    let segs: Vec<&str> = key.split('.').collect();
-    let (first, last) = (segs[0], segs[segs.len() - 1]);
-    let three = segs.len() >= 3;
-    match first {
-        "core" => matches!(
-            last,
-            "fsmonitor" | "sshcommand" | "editor" | "pager" | "hookspath" | "askpass" | "gitproxy"
-        ),
-        "pager" | "sendemail" => true,
-        "remote" => three && matches!(last, "uploadpack" | "receivepack"),
-        "web" => last == "browser",
-        "browser" | "man" => three && matches!(last, "cmd" | "path"),
-        "difftool" | "mergetool" => three && last == "cmd",
-        "ssh" => last == "variant",
-        // `ext::` transports run a command when allowed.
-        "protocol" => {
-            last == "allow"
-                && value.is_none_or(|v| v.eq_ignore_ascii_case("always") || is_dynamic(v))
+    let segs: Vec<String> = key.split('.').map(str::to_owned).collect();
+    if segs.len() < 2 || segs.iter().any(String::is_empty) {
+        return false;
+    }
+    // Section and variable names ignore case; a subsection does not.
+    let first = segs[0].to_lowercase();
+    let last = segs[segs.len() - 1].to_lowercase();
+    let two = segs.len() == 2;
+    match first.as_str() {
+        "color" | "advice" | "log" => true,
+        "user" => two && matches!(last.as_str(), "name" | "email"),
+        "core" => {
+            two && matches!(
+                last.as_str(),
+                "autocrlf" | "eol" | "ignorecase" | "filemode"
+            )
         }
-        "credential" => last == "helper",
-        "diff" => last == "external" || (three && matches!(last, "textconv" | "command")),
-        "filter" => three && matches!(last, "clean" | "smudge" | "process"),
-        "gpg" => last == "program",
-        "sequence" => last == "editor",
-        "merge" => three && last == "driver",
-        "uploadpack" => last == "packobjectshook",
-        "include" | "includeif" => last == "path",
-        "alias" => value.is_none_or(|v| v.starts_with('!') || is_dynamic(v)),
+        "init" => two && last == "defaultbranch",
+        "pull" => two && last == "rebase",
+        "push" => two && last == "default",
+        "branch" => !two && matches!(last.as_str(), "merge" | "remote" | "rebase"),
+        "merge" => two && last == "ff",
+        "rebase" => two && last == "autostash",
+        "fetch" => two && last == "prune",
+        "format" => two && last == "pretty",
         _ => false,
     }
 }
 
-/// Variables that point git at another config, repository or program.
-const GIT_ENV: &[&str] = &[
-    "GIT_CONFIG_GLOBAL",
-    "GIT_CONFIG_SYSTEM",
-    "GIT_CONFIG_NOSYSTEM",
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_COMMON_DIR",
-    "GIT_EXEC_PATH",
-    "GIT_SSH",
-    "GIT_SSH_COMMAND",
-    "GIT_PAGER",
-    "GIT_EDITOR",
-    "GIT_ASKPASS",
-    "GIT_EXTERNAL_DIFF",
-    "GIT_PROXY_COMMAND",
-    "GIT_TEMPLATE_DIR",
-];
+/// A section whose every possible key is safe: the destination of a rename or copy.
+fn safe_config_section(section: &str) -> bool {
+    let first = section.split('.').next().unwrap_or("").to_lowercase();
+    !is_dynamic(section) && matches!(first.as_str(), "color" | "advice" | "log")
+}
 
-const GIT_ENV_CLASS: &str = "a git variable that points at another config, repository or program";
+/// `git config` writing a key outside the safe list, opening an editor, or using an
+/// option it cannot resolve. Reads are not in the class.
+fn config_class(rest: &[String]) -> Option<&'static str> {
+    let names: Vec<&str> = CONFIG_OPTIONS.iter().map(|(n, _)| *n).collect();
+    let mut ops: Vec<&String> = Vec::new();
+    let mut actions: Vec<&str> = Vec::new();
+    let mut after_dashes = false;
+    let mut i = 0;
+    while let Some(a) = rest.get(i) {
+        i += 1;
+        if after_dashes || a == "-" || !a.starts_with('-') {
+            ops.push(a);
+        } else if a == "--" {
+            after_dashes = true;
+        } else if a.starts_with("--") {
+            let (word, attached) = match a.split_once('=') {
+                Some((w, _)) => (w, true),
+                None => (a.as_str(), false),
+            };
+            let Some(option) = resolve_long(word, &names) else {
+                return Some(GIT_CONFIG);
+            };
+            let valued = CONFIG_OPTIONS.iter().any(|(n, v)| *n == option && *v);
+            i += usize::from(valued && !attached);
+            actions.push(option);
+        } else {
+            for (k, flag) in a[1..].char_indices() {
+                match flag {
+                    'e' => actions.push("--edit"),
+                    'l' => actions.push("--list"),
+                    'z' => {}
+                    'f' => {
+                        i += usize::from(k + 1 == a.len() - 1);
+                        break;
+                    }
+                    _ => return Some(GIT_CONFIG),
+                }
+            }
+        }
+    }
+    let has = |o: &str| actions.contains(&o);
+    if has("--edit") {
+        return Some(GIT_CONFIG);
+    }
+    // Keys whose values are written, and sections that receive keys.
+    let (keys, sections): (Vec<&String>, Vec<&String>) = match ops.first().map(|o| o.as_str()) {
+        Some("edit") => return Some(GIT_CONFIG),
+        Some("get" | "list") => return None,
+        Some("set" | "unset") => (ops.get(1).into_iter().copied().collect(), vec![]),
+        Some("rename-section" | "copy-section") => {
+            (vec![], ops.get(2).into_iter().copied().collect())
+        }
+        Some("remove-section") => (vec![], ops.get(1).into_iter().copied().collect()),
+        _ if has("--rename-section") => (vec![], ops.get(1).into_iter().copied().collect()),
+        _ if has("--remove-section") => (vec![], ops.first().into_iter().copied().collect()),
+        _ if ["--replace-all", "--add", "--unset", "--unset-all"]
+            .iter()
+            .any(|o| has(o)) =>
+        {
+            (ops.first().into_iter().copied().collect(), vec![])
+        }
+        _ if actions
+            .iter()
+            .any(|o| o.starts_with("--get") || *o == "--list") =>
+        {
+            return None;
+        }
+        _ if ops.len() >= 2 => (vec![ops[0]], vec![]),
+        _ => return None,
+    };
+    let write_named = !keys.is_empty() || !sections.is_empty();
+    let safe = write_named
+        && keys.iter().all(|k| safe_config_key(k))
+        && sections.iter().all(|s| safe_config_section(s));
+    (!safe).then_some(GIT_CONFIG)
+}
 
-/// The variables in `GIT_ENV`, set on any command (they reach every later git), or
-/// config set through the environment for git: `GIT_CONFIG_KEY_N` naming a key that runs
-/// a program (or known only at run time), or any `GIT_CONFIG_PARAMETERS`. Prefix, bare and
-/// exported assignments count, and so do `env NAME=value` words.
-fn git_config_env(c: &SimpleCommand) -> Option<&'static str> {
-    let env_args = c
+/// Whether `name`, set in the environment, makes a program run: an editor or pager
+/// (`EDITOR`, `VISUAL`, `PAGER`, `LESSOPEN`, `LESSCLOSE`, `*_EDITOR`, `*_PAGER`), or any
+/// `GIT_*` variable other than the author and committer identity.
+fn program_var(name: &str) -> bool {
+    matches!(
+        name,
+        "EDITOR" | "VISUAL" | "PAGER" | "LESSOPEN" | "LESSCLOSE"
+    ) || name.ends_with("_EDITOR")
+        || name.ends_with("_PAGER")
+        || (name.starts_with("GIT_")
+            && !matches!(
+                name,
+                "GIT_AUTHOR_NAME"
+                    | "GIT_AUTHOR_EMAIL"
+                    | "GIT_AUTHOR_DATE"
+                    | "GIT_COMMITTER_NAME"
+                    | "GIT_COMMITTER_EMAIL"
+                    | "GIT_COMMITTER_DATE"
+            ))
+}
+
+/// A command run through `sudo` or `doas`, or one that sets a program-running variable
+/// ([`program_var`]) as a prefix, bare, `export` or `declare -x` assignment or an
+/// `env`/`sudo`/`doas` `NAME=value` word. Bare and exported values reach every later
+/// command.
+fn program_env(c: &SimpleCommand) -> Option<&'static str> {
+    let stripped = strip_wrappers(&c.argv, Strip::All);
+    let wrappers = &c.argv[..c.argv.len() - stripped.len()];
+    if wrappers
+        .iter()
+        .chain(stripped.first())
+        .any(|w| matches!(basename(w).as_str(), "sudo" | "doas"))
+    {
+        return Some(AS_ROOT);
+    }
+    let words = c
         .argv
         .iter()
-        .position(|w| basename(w) == "env")
+        .position(|w| matches!(basename(w).as_str(), "env" | "sudo" | "doas"))
         .map_or(&[][..], |i| &c.argv[i + 1..]);
-    let pairs = c
-        .assignments
-        .iter()
-        .map(|(n, v)| (n.as_str(), v.as_str()))
-        .chain(env_args.iter().filter_map(|a| a.split_once('=')));
-    for (name, value) in pairs {
-        if GIT_ENV.contains(&name) {
-            return Some(GIT_ENV_CLASS);
-        }
-        if name == "GIT_CONFIG_PARAMETERS"
-            || (name.starts_with("GIT_CONFIG_KEY_") && runs_program(value, None))
-        {
-            return Some(GIT_EXEC);
+    let named = c.assignments.iter().map(|(n, _)| n.as_str()).chain(
+        words
+            .iter()
+            .filter_map(|a| a.split_once('=').map(|(n, _)| n)),
+    );
+    for name in named {
+        if program_var(name) {
+            return Some(PROGRAM_ENV);
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CONFIG_OPTIONS, resolve_long};
+
+    #[test]
+    fn long_options_resolve_by_unique_prefix() {
+        let names: Vec<&str> = CONFIG_OPTIONS.iter().map(|(n, _)| *n).collect();
+        assert_eq!(resolve_long("--fil", &names), Some("--file"));
+        assert_eq!(resolve_long("--ed", &names), Some("--edit"));
+        assert_eq!(resolve_long("--typ", &names), Some("--type"));
+        assert_eq!(resolve_long("--comm", &names), Some("--comment"));
+        assert_eq!(resolve_long("--get", &names), Some("--get"));
+        assert_eq!(resolve_long("--un", &names), None);
+        assert_eq!(resolve_long("--nope", &names), None);
+    }
 }

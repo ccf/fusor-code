@@ -120,7 +120,7 @@ pub fn is_secret_path(p: &Path, home: &Path, fusor_dir: &Path) -> bool {
         .any(|c| is_env_name(&c.as_os_str().to_string_lossy()))
 }
 
-fn is_env_name(name: &str) -> bool {
+pub(crate) fn is_env_name(name: &str) -> bool {
     let name = name.to_lowercase();
     name == ".env" || (name.starts_with(".env.") && !ENV_EXCEPTIONS.contains(&name.as_str()))
 }
@@ -503,4 +503,76 @@ fn sequence(inner: &str, limit: usize) -> Option<Result<Vec<String>, ()>> {
         })
         .collect();
     Some(Ok(seq))
+}
+
+/// How deep and how wide [`scan_for_secrets`] looks before it gives up.
+const SCAN_DEPTH: usize = 8;
+const SCAN_ENTRIES: usize = 20_000;
+
+/// Whether a file name looks like a secret wherever it is: `.env` and `.env.*` (but not
+/// the example, sample and template names), SSH private keys, `*.pem` and credential files.
+fn secret_file_name(name: &str) -> bool {
+    let name = name.to_lowercase();
+    is_env_name(&name)
+        || ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
+            .iter()
+            .any(|k| name.starts_with(k))
+        || name.ends_with(".pem")
+        || matches!(
+            name.as_str(),
+            "credentials"
+                | "credentials.json"
+                | "credentials.toml"
+                | ".git-credentials"
+                | ".netrc"
+                | ".npmrc"
+                | ".pypirc"
+        )
+}
+
+/// Whether a recursive read of `dir` may reach a secret: some entry has a secret name or
+/// `is_secret` says so, a link leads out of the tree, or the tree is deeper than 8 levels
+/// or holds more than 20,000 entries. Links are not followed. `false` when `dir` is not an
+/// existing directory.
+pub(crate) fn scan_for_secrets(dir: &Path, is_secret: &dyn Fn(&Path) -> bool) -> bool {
+    let Ok(root) = std::fs::canonicalize(dir) else {
+        return false;
+    };
+    if !root.is_dir() {
+        return false;
+    }
+    let mut stack = vec![(root.clone(), 0)];
+    let mut seen = 0;
+    while let Some((d, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > SCAN_ENTRIES {
+                return true;
+            }
+            let path = entry.path();
+            if secret_file_name(&entry.file_name().to_string_lossy()) || is_secret(&path) {
+                return true;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() {
+                match std::fs::canonicalize(&path) {
+                    Ok(target) if target.starts_with(&root) => {}
+                    Ok(_) => return true,
+                    // A dangling link reads nothing.
+                    Err(_) => {}
+                }
+            } else if kind.is_dir() {
+                if depth + 1 > SCAN_DEPTH {
+                    return true;
+                }
+                stack.push((path, depth + 1));
+            }
+        }
+    }
+    false
 }

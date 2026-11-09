@@ -235,7 +235,10 @@ fn denied_class_members() {
         ("git push --force origin main", "git push"),
         ("git -C x push", "git push"),
         ("/usr/bin/git push", "git push"),
-        ("git -c alias.p=push p", "git push"),
+        (
+            "git -c alias.p=push p",
+            "git config that writes a key outside the safe list, opens an editor, or cannot be read",
+        ),
         ("git reset --hard HEAD~1", "force operation"),
         ("git clean -fdx", "force operation"),
         ("git clean --force", "force operation"),
