@@ -12,6 +12,7 @@ use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 
+use crate::errors::classify_anthropic;
 use crate::provider::{ModelRequest, Provider, ProviderError, StreamEvent};
 
 pub use request::{build_body, parse_prefix, prefix_bytes};
@@ -134,11 +135,12 @@ impl Provider for AnthropicProvider {
             })?;
         let status = resp.status();
         if !status.is_success() {
+            let headers = resp.headers().clone();
             let text = resp.text().await.unwrap_or_default();
-            // Provisional class until Task 6 classifies Anthropic errors.
+            let status = Some(status.as_u16());
             return Err(provider_error(
-                ErrorClass::Invalid,
-                Some(status.as_u16()),
+                classify_anthropic(status, &headers, &text),
+                status,
                 text,
             ));
         }

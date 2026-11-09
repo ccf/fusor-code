@@ -1,0 +1,13 @@
+// From https://platform.claude.com/docs/en/api/rate-limits#setting-your-own-spend-limit
+// (read 2026-11-09): "When usage reaches a spend limit you set, requests return HTTP 400
+// with error type `invalid_request_error`. The message starts with `You have reached your
+// specified API usage limits` ... and states when access resumes." The docs give only the
+// message's start; the rest of this message and the `request_id` are invented.
+{
+  "type": "error",
+  "error": {
+    "type": "invalid_request_error",
+    "message": "You have reached your specified API usage limits. You will regain access on 2026-12-01 at 00:00 UTC."
+  },
+  "request_id": "req_011CSHoEeqs5C35K2UUqR7Fy"
+}

@@ -1,0 +1,12 @@
+// The 400 sent when prepaid credits run out. This is the commonly observed message
+// text, not quoted from the current docs, which document only 402 `billing_error`
+// (https://platform.claude.com/docs/en/api/errors, read 2026-11-09). The `request_id`
+// is invented.
+{
+  "type": "error",
+  "error": {
+    "type": "invalid_request_error",
+    "message": "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."
+  },
+  "request_id": "req_011CSHoEeqs5C35K2UUqR7Fy"
+}
