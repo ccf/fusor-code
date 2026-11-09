@@ -1,0 +1,22 @@
+# cargo-deny configuration. CI runs `cargo deny check licenses`.
+
+[graph]
+all-features = true
+
+[licenses]
+# Any licence not listed here fails the check.
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.93
+# Later dependencies use the rest of the list; do not warn that it is unused yet.
+unused-allowed-license = "allow"
+
+[licenses.private]
+ignore = false

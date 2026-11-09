@@ -1,0 +1,43 @@
+# Contributing to Fusor
+
+## Setup
+
+1. Install [rustup](https://rustup.rs). The toolchain and components pinned in
+   `rust-toolchain.toml` are installed on first build.
+2. Install cargo-deny for the licence check: `cargo install cargo-deny --locked`.
+3. Enable the repository's git hooks:
+
+   ```sh
+   git config core.hooksPath .githooks
+   ```
+
+   The pre-commit hook runs `cargo fmt --all --check` and
+   `cargo clippy --workspace --all-targets -- -D warnings`. Fix what it reports
+   rather than bypassing it with `--no-verify`.
+
+## Checks
+
+CI runs these on Ubuntu 24.04 and macOS for every pull request:
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo deny check licenses
+```
+
+Dependencies must be licensed under Apache-2.0, MIT, BSD-2-Clause,
+BSD-3-Clause, ISC, Unicode-3.0 or Zlib. `deny.toml` rejects anything else.
+
+## Workflow
+
+- Every change lands through a pull request from a branch off an up-to-date
+  `main`.
+- Write the failing test first, then the code that makes it pass.
+- Fusor supports macOS and Linux only. Do not add Windows code paths.
+- Build from public documentation only.
+
+## Licence
+
+By contributing, you agree that your contributions are licensed under the
+Apache License, Version 2.0.
