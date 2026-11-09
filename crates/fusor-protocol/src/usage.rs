@@ -20,20 +20,25 @@ pub struct Usage {
 
 impl Usage {
     /// All prompt-side tokens: uncached input, both cache-write tiers and cache reads.
+    /// Saturates at `u64::MAX`, so a huge prompt never wraps below a pricing threshold.
     pub fn prompt_tokens(&self) -> u64 {
-        self.input + self.cache_write_5m + self.cache_write_1h + self.cache_read
+        self.input
+            .saturating_add(self.cache_write_5m)
+            .saturating_add(self.cache_write_1h)
+            .saturating_add(self.cache_read)
     }
 
-    /// Adds `other` into `self`. `thinking` stays `None` only if both sides are `None`.
+    /// Adds `other` into `self`, saturating each field at `u64::MAX`. `thinking` stays
+    /// `None` only if both sides are `None`.
     pub fn add(&mut self, other: &Usage) {
-        self.input += other.input;
-        self.cache_write_5m += other.cache_write_5m;
-        self.cache_write_1h += other.cache_write_1h;
-        self.cache_read += other.cache_read;
-        self.output += other.output;
+        self.input = self.input.saturating_add(other.input);
+        self.cache_write_5m = self.cache_write_5m.saturating_add(other.cache_write_5m);
+        self.cache_write_1h = self.cache_write_1h.saturating_add(other.cache_write_1h);
+        self.cache_read = self.cache_read.saturating_add(other.cache_read);
+        self.output = self.output.saturating_add(other.output);
         self.thinking = match (self.thinking, other.thinking) {
             (None, None) => None,
-            (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+            (a, b) => Some(a.unwrap_or(0).saturating_add(b.unwrap_or(0))),
         };
     }
 }

@@ -351,6 +351,13 @@ dependencies = [
 [[package]]
 name = "fusor-provider"
 version = "0.0.1"
+dependencies = [
+ "chrono",
+ "fusor-protocol",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "fusor-store"
