@@ -14,19 +14,20 @@ use crate::provider::ProviderError;
 pub struct RetryPolicy {
     /// Backoff retries after the first attempt, in total, before giving up.
     pub max_backoff_attempts: u32,
-    /// The first backoff's ceiling; each later one doubles it.
+    /// The first backoff's ceiling, each later one doubling it; also the shortest
+    /// server-requested wait, so `retry-after: 0` cannot spin.
     pub base: Duration,
     /// The most any one backoff can be.
     pub cap: Duration,
-    /// The longest server-requested wait to sit out. Longer ones return the error, so
-    /// the caller can pause the session.
+    /// The most time one `with_retries` call spends on server-requested waits, in total.
+    /// A wait that would pass it returns the error instead, so the caller can pause.
     pub max_wait: Duration,
 }
 
 impl Default for RetryPolicy {
     fn default() -> Self {
         Self {
-            max_backoff_attempts: 5,
+            max_backoff_attempts: 8,
             base: Duration::from_secs(1),
             cap: Duration::from_secs(60),
             max_wait: Duration::from_secs(15 * 60),
@@ -133,8 +134,9 @@ mod fake {
 /// `on_attempt` is called once for every failed attempt, the last included, with the
 /// error (whose `usage` is what that attempt was billed for) and the attempt number
 /// counted from 1, before any wait. Backoff retries are bounded by
-/// `max_backoff_attempts` and use full jitter. A server-requested wait longer than
-/// `max_wait` returns the `RateLimited` error at once, so the caller can pause.
+/// `max_backoff_attempts` and use full jitter. Server-requested waits last at least
+/// `base` and share one `max_wait` budget: a wait that would take the total past it
+/// returns the `RateLimited` error at once, so the caller can pause.
 pub async fn with_retries<T, F, Fut, A>(
     p: &RetryPolicy,
     clock: &dyn Clock,
@@ -148,6 +150,7 @@ where
 {
     let mut attempt = 0u32;
     let mut backoffs = 0u32;
+    let mut waited = Duration::ZERO;
     loop {
         attempt = attempt.saturating_add(1);
         let e = match f().await {
@@ -157,8 +160,14 @@ where
         on_attempt(&e, attempt);
         let wait = match retry_action(&e.class) {
             RetryAction::Pause | RetryAction::Fail => return Err(e),
-            RetryAction::WaitFor(d) if d > p.max_wait => return Err(e),
-            RetryAction::WaitFor(d) => d,
+            RetryAction::WaitFor(d) => {
+                let d = d.max(p.base);
+                if waited.saturating_add(d) > p.max_wait {
+                    return Err(e);
+                }
+                waited += d;
+                d
+            }
             RetryAction::Backoff if backoffs >= p.max_backoff_attempts => return Err(e),
             RetryAction::Backoff => {
                 backoffs += 1;

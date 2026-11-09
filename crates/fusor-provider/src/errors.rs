@@ -57,8 +57,12 @@ const SPEND_LIMIT_TEXTS: [&str; 2] = [
 /// The envelope's `error.type` decides first; the status decides when the type is
 /// missing or unknown. With neither, the request was cut off: `Dropped`.
 pub fn classify_anthropic(status: Option<u16>, headers: &HeaderMap, body: &str) -> ErrorClass {
-    let (kind, message) = envelope(body);
-    if body.contains(SPEND_CAP_CODE) {
+    let Envelope {
+        kind,
+        message,
+        error_code,
+    } = envelope(body);
+    if error_code.as_deref() == Some(SPEND_CAP_CODE) {
         return ErrorClass::SpendCap;
     }
     let lower = message.to_ascii_lowercase();
@@ -92,15 +96,31 @@ pub fn classify_anthropic(status: Option<u16>, headers: &HeaderMap, body: &str) 
     }
 }
 
-/// The envelope's `error.type` and `error.message`, or no type and the whole body.
-fn envelope(body: &str) -> (Option<String>, String) {
+/// The parts of an error envelope the classifier reads.
+struct Envelope {
+    /// `error.type`.
+    kind: Option<String>,
+    /// `error.message`, or the whole body when there is none.
+    message: String,
+    /// `error.details.error_code`.
+    error_code: Option<String>,
+}
+
+fn envelope(body: &str) -> Envelope {
     let Ok(v) = serde_json::from_str::<Value>(body) else {
-        return (None, body.to_owned());
+        return Envelope {
+            kind: None,
+            message: body.to_owned(),
+            error_code: None,
+        };
     };
     let error = &v["error"];
-    let kind = error["type"].as_str().map(str::to_owned);
-    let message = error["message"].as_str().unwrap_or(body).to_owned();
-    (kind, message)
+    let text = |v: &Value| v.as_str().map(str::to_owned);
+    Envelope {
+        kind: text(&error["type"]),
+        message: text(&error["message"]).unwrap_or_else(|| body.to_owned()),
+        error_code: text(&error["details"]["error_code"]),
+    }
 }
 
 /// `retry-after` in whole seconds. Anthropic sends delta-seconds; an HTTP date is

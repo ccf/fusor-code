@@ -157,6 +157,18 @@ fn not_found_other_than_a_model_is_invalid() {
 }
 
 #[test]
+fn spend_cap_code_in_a_message_is_not_a_spend_cap() {
+    let body = envelope(
+        "invalid_request_error",
+        "unknown field `enforced_spend_limit_reached` in metadata",
+    );
+    assert_eq!(
+        classify_anthropic(Some(400), &HeaderMap::new(), &body),
+        ErrorClass::Invalid
+    );
+}
+
+#[test]
 fn rate_limit_without_retry_after_has_none() {
     let body = envelope("rate_limit_error", "rate limited");
     assert_eq!(
@@ -217,7 +229,7 @@ fn retry_actions_follow_the_class() {
 #[test]
 fn default_policy_values() {
     let p = RetryPolicy::default();
-    assert_eq!(p.max_backoff_attempts, 5);
+    assert_eq!(p.max_backoff_attempts, 8);
     assert_eq!(p.base, Duration::from_secs(1));
     assert_eq!(p.cap, Duration::from_secs(60));
     assert_eq!(p.max_wait, Duration::from_secs(15 * 60));
@@ -294,20 +306,21 @@ async fn fail_classes_are_never_retried() {
 async fn backoff_is_bounded() {
     let clock = FakeClock::new();
     let start = clock.now();
-    let script = (0..6).map(|_| Err(err(ErrorClass::Overloaded))).collect();
+    let script = (0..9).map(|_| Err(err(ErrorClass::Overloaded))).collect();
     let (out, calls, seen) = run_script(&clock, script).await;
     assert_eq!(out.unwrap_err().class, ErrorClass::Overloaded);
-    assert_eq!(calls, 1 + 5);
-    assert_eq!(seen.len(), 6);
+    assert_eq!(calls, 1 + 8);
+    assert_eq!(seen.len(), 9);
     let sleeps = clock.sleeps();
-    assert_eq!(sleeps.len(), 5);
+    assert_eq!(sleeps.len(), 8);
     // Full jitter: attempt n sleeps somewhere in [0, min(cap, base * 2^(n-1))].
     for (i, d) in sleeps.iter().enumerate() {
         let ceiling = Duration::from_secs(1 << i).min(Duration::from_secs(60));
         assert!(*d <= ceiling, "sleep {i}: {d:?} > {ceiling:?}");
     }
+    // The ceilings are 1, 2, 4, 8, 16, 32, 60 and 60 s.
     let total: Duration = sleeps.iter().sum();
-    assert!(total <= 5 * Duration::from_secs(60), "{total:?}");
+    assert!(total <= Duration::from_secs(183), "{total:?}");
     assert_eq!(clock.now() - start, total);
 }
 
@@ -340,6 +353,43 @@ async fn wait_beyond_max_wait_returns_for_pause() {
     assert_eq!(calls, 1);
     assert_eq!(seen.len(), 1);
     assert!(clock.sleeps().is_empty());
+}
+
+#[tokio::test]
+async fn rate_limit_waits_share_one_max_wait_budget() {
+    let clock = FakeClock::new();
+    let limited = err(ErrorClass::RateLimited {
+        retry_after: Some(Duration::from_secs(60)),
+    });
+    let script = (0..20).map(|_| Err(limited.clone())).collect();
+    let (out, calls, seen) = run_script(&clock, script).await;
+    assert_eq!(out.unwrap_err().class, limited.class);
+    let total: Duration = clock.sleeps().iter().sum();
+    assert!(total <= Duration::from_secs(15 * 60), "{total:?}");
+    // 15 waits of 60 s fill the budget exactly; the 16th attempt returns.
+    assert_eq!(clock.sleeps().len(), 15);
+    assert_eq!(calls, 16);
+    let attempts: Vec<u32> = seen.iter().map(|(_, n)| *n).collect();
+    assert_eq!(attempts, (1..=16).collect::<Vec<u32>>());
+}
+
+#[tokio::test]
+async fn zero_retry_after_waits_at_least_base_and_is_bounded() {
+    let clock = FakeClock::new();
+    let limited = err(ErrorClass::RateLimited {
+        retry_after: Some(Duration::ZERO),
+    });
+    let script = (0..2000).map(|_| Err(limited.clone())).collect();
+    let (out, calls, seen) = run_script(&clock, script).await;
+    assert_eq!(out.unwrap_err().class, limited.class);
+    let sleeps = clock.sleeps();
+    let base = RetryPolicy::default().base;
+    assert!(sleeps.iter().all(|d| *d >= base), "{sleeps:?}");
+    let total: Duration = sleeps.iter().sum();
+    assert!(total <= Duration::from_secs(15 * 60), "{total:?}");
+    assert_eq!(calls, sleeps.len() + 1);
+    assert_eq!(seen.len(), calls);
+    assert!(calls < 2000);
 }
 
 #[tokio::test]
@@ -378,10 +428,10 @@ async fn on_attempt_sees_every_failed_attempt() {
 #[tokio::test]
 async fn on_attempt_sees_the_last_failed_attempt_too() {
     let clock = FakeClock::new();
-    let script = (0..6).map(|_| Err(err(ErrorClass::Dropped))).collect();
+    let script = (0..9).map(|_| Err(err(ErrorClass::Dropped))).collect();
     let (_, _, seen) = run_script(&clock, script).await;
     let attempts: Vec<u32> = seen.iter().map(|(_, n)| *n).collect();
-    assert_eq!(attempts, vec![1, 2, 3, 4, 5, 6]);
+    assert_eq!(attempts, (1..=9).collect::<Vec<u32>>());
 }
 
 #[test]
