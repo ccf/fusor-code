@@ -9,16 +9,17 @@ use std::path::{Path, PathBuf};
 use fusor_protocol::BlobRef;
 use sha2::{Digest, Sha256};
 
-use crate::{SessionId, SessionStore, StoreError, create_temp_file, fsync_dir};
+use crate::{LiveLock, SessionId, SessionStore, StoreError, create_temp_file, fsync_dir};
 
 impl SessionStore {
-    /// Stores `bytes` under their SHA-256. Storing the same bytes again is a no-op.
-    pub fn put_blob(&self, id: &SessionId, bytes: &[u8]) -> Result<BlobRef, StoreError> {
+    /// Stores `bytes` in the locked session under their SHA-256. Storing the same bytes again
+    /// is a no-op.
+    pub fn put_blob(&self, lock: &LiveLock, bytes: &[u8]) -> Result<BlobRef, StoreError> {
         let r = BlobRef {
             sha256: hex(&Sha256::digest(bytes)),
             len: bytes.len() as u64,
         };
-        let dir = self.blobs_dir(id);
+        let dir = self.blobs_dir(lock.id());
         if self.has_blob(&dir, &r)? {
             return Ok(r);
         }
@@ -30,9 +31,9 @@ impl SessionStore {
 
     /// Stores the contents of the file at `path` as a blob, streaming it. The source file is
     /// left in place.
-    pub fn put_blob_from_file(&self, id: &SessionId, path: &Path) -> Result<BlobRef, StoreError> {
+    pub fn put_blob_from_file(&self, lock: &LiveLock, path: &Path) -> Result<BlobRef, StoreError> {
         let mut src = File::open(path)?;
-        let dir = self.blobs_dir(id);
+        let dir = self.blobs_dir(lock.id());
         let (mut file, tmp) = create_temp_file(&dir, ".tmp-")?;
         let mut hasher = Sha256::new();
         let mut len = 0u64;
@@ -99,9 +100,12 @@ impl SessionStore {
         Ok(buf)
     }
 
-    /// Creates a new, empty mode 0600 file under `sessions/<id>/spill/`.
-    pub fn spill_file(&self, id: &SessionId) -> Result<(File, PathBuf), StoreError> {
-        Ok(create_temp_file(&self.session_dir(id).join("spill"), "")?)
+    /// Creates a new, empty mode 0600 file under the locked session's `spill/`.
+    pub fn spill_file(&self, lock: &LiveLock) -> Result<(File, PathBuf), StoreError> {
+        Ok(create_temp_file(
+            &self.session_dir(lock.id()).join("spill"),
+            "",
+        )?)
     }
 
     fn blobs_dir(&self, id: &SessionId) -> PathBuf {

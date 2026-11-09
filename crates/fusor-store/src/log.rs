@@ -16,7 +16,7 @@ use chrono::{DateTime, Utc};
 use fusor_protocol::LogEvent;
 use serde::{Deserialize, Serialize};
 
-use crate::{SCHEMA_VERSION, SessionId, SessionStore, StoreError, fsync_dir};
+use crate::{LiveLock, SCHEMA_VERSION, SessionId, SessionStore, StoreError, fsync_dir};
 
 /// One line of the session log.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -156,8 +156,9 @@ fn scan(file: &File, path: &Path, keep: bool) -> Result<Scan, StoreError> {
 }
 
 impl SessionStore {
-    /// Appends one record to the session's log, syncs it to disk and returns its seq.
-    pub fn append(&self, id: &SessionId, ev: &LogEvent) -> Result<u64, StoreError> {
+    /// Appends one record to the locked session's log, syncs it to disk and returns its seq.
+    pub fn append(&self, lock: &LiveLock, ev: &LogEvent) -> Result<u64, StoreError> {
+        let id = lock.id();
         let path = self.session_dir(id).join("log.jsonl");
         let mut logs = self.logs();
         // Something other than this writer changed the file, such as a torn line left by a

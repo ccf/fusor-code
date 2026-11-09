@@ -9,7 +9,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use fusor_protocol::{
     CacheTtl, Effort, LogEvent, ModelRef, ProviderId, SessionMeta, SessionOutcome,
 };
-use fusor_store::{Migration, SCHEMA_VERSION, SessionStore, StoreError, migrate};
+use fusor_store::{LiveLock, Migration, SCHEMA_VERSION, SessionStore, StoreError, migrate};
 
 fn meta(created_at: DateTime<Utc>) -> SessionMeta {
     SessionMeta {
@@ -40,11 +40,11 @@ fn open_creates_private_dirs_and_files() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("home");
     let store = SessionStore::open(&root).unwrap();
-    let (id, _lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
     store
-        .append(&id, &ended(SessionOutcome::Completed))
+        .append(&lock, &ended(SessionOutcome::Completed))
         .unwrap();
-    let blob = store.put_blob(&id, b"hello").unwrap();
+    let blob = store.put_blob(&lock, b"hello").unwrap();
 
     let sdir = root.join("sessions").join(id.to_string());
     for d in [root.join("sessions"), sdir.clone(), sdir.join("blobs")] {
@@ -69,7 +69,7 @@ fn open_creates_private_dirs_and_files() {
 fn append_then_read_round_trips_in_order() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let (id, _lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
     let events = vec![
         LogEvent::SessionStarted {
             meta: meta(Utc::now()),
@@ -79,7 +79,7 @@ fn append_then_read_round_trips_in_order() {
     ];
     let seqs: Vec<u64> = events
         .iter()
-        .map(|e| store.append(&id, e).unwrap())
+        .map(|e| store.append(&lock, e).unwrap())
         .collect();
     assert_eq!(seqs, vec![0, 1, 2]);
 
@@ -94,18 +94,20 @@ fn append_then_read_round_trips_in_order() {
     // A fresh store (a new process) sees the same log and continues the sequence.
     let reopened = SessionStore::open(tmp.path()).unwrap();
     assert_eq!(reopened.read_log(&id).unwrap(), records);
-    assert_eq!(reopened.append(&id, &events[0]).unwrap(), 3);
+    assert_eq!(reopened.append(&lock, &events[0]).unwrap(), 3);
 }
 
 #[test]
 fn truncated_last_line_is_dropped_on_read() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let (id, _lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
     store
-        .append(&id, &ended(SessionOutcome::Completed))
+        .append(&lock, &ended(SessionOutcome::Completed))
         .unwrap();
-    store.append(&id, &ended(SessionOutcome::Refused)).unwrap();
+    store
+        .append(&lock, &ended(SessionOutcome::Refused))
+        .unwrap();
 
     let log = tmp
         .path()
@@ -119,7 +121,9 @@ fn truncated_last_line_is_dropped_on_read() {
     assert_eq!(store.read_log(&id).unwrap().len(), 2);
     // The same store instance must notice the torn tail, not glue onto it.
     assert_eq!(
-        store.append(&id, &ended(SessionOutcome::MaxTurns)).unwrap(),
+        store
+            .append(&lock, &ended(SessionOutcome::MaxTurns))
+            .unwrap(),
         2
     );
     let records = store.read_log(&id).unwrap();
@@ -139,7 +143,7 @@ fn truncated_last_line_is_dropped_on_read() {
     assert_eq!(reopened.read_log(&id).unwrap().len(), 3);
     assert_eq!(
         reopened
-            .append(&id, &ended(SessionOutcome::Truncated))
+            .append(&lock, &ended(SessionOutcome::Truncated))
             .unwrap(),
         3
     );
@@ -155,7 +159,7 @@ fn truncated_last_line_is_dropped_on_read() {
         assert_eq!(store.read_log(&id).unwrap().len(), seq as usize);
         assert_eq!(
             store
-                .append(&id, &ended(SessionOutcome::Completed))
+                .append(&lock, &ended(SessionOutcome::Completed))
                 .unwrap(),
             seq
         );
@@ -170,12 +174,12 @@ fn truncated_last_line_is_dropped_on_read() {
 fn corrupt_middle_line_is_an_error() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let (id, _lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
     store
-        .append(&id, &ended(SessionOutcome::Completed))
+        .append(&lock, &ended(SessionOutcome::Completed))
         .unwrap();
     store
-        .append(&id, &ended(SessionOutcome::Completed))
+        .append(&lock, &ended(SessionOutcome::Completed))
         .unwrap();
     let log = tmp
         .path()
@@ -191,7 +195,7 @@ fn corrupt_middle_line_is_an_error() {
     // A restarted process must not skip it or truncate it away either.
     let fresh = SessionStore::open(tmp.path()).unwrap();
     assert!(matches!(
-        fresh.append(&id, &ended(SessionOutcome::Completed)),
+        fresh.append(&lock, &ended(SessionOutcome::Completed)),
         Err(StoreError::Corrupt(_))
     ));
     assert_eq!(fs::read(&log).unwrap(), bytes);
@@ -236,9 +240,9 @@ fn migrate_runs_registered_steps_in_order() {
 fn put_blob_is_content_addressed_and_idempotent() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let (id, _lock) = store.create_session(&meta(Utc::now())).unwrap();
-    let a = store.put_blob(&id, b"same bytes").unwrap();
-    let b = store.put_blob(&id, b"same bytes").unwrap();
+    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let a = store.put_blob(&lock, b"same bytes").unwrap();
+    let b = store.put_blob(&lock, b"same bytes").unwrap();
     assert_eq!(a, b);
     assert_eq!(a.len, 10);
     assert_eq!(
@@ -254,11 +258,11 @@ fn put_blob_is_content_addressed_and_idempotent() {
     assert_eq!(files.len(), 1);
 
     // Streaming from a file gives the same address.
-    let (mut spill, path) = store.spill_file(&id).unwrap();
+    let (mut spill, path) = store.spill_file(&lock).unwrap();
     assert_eq!(mode(&path), 0o600);
     spill.write_all(b"same bytes").unwrap();
     drop(spill);
-    assert_eq!(store.put_blob_from_file(&id, &path).unwrap(), a);
+    assert_eq!(store.put_blob_from_file(&lock, &path).unwrap(), a);
     assert_eq!(fs::read_dir(&blobs).unwrap().count(), 1);
     assert_eq!(store.get_blob(&id, &a, None).unwrap(), b"same bytes");
 }
@@ -267,8 +271,8 @@ fn put_blob_is_content_addressed_and_idempotent() {
 fn get_blob_range_returns_slice() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let (id, _lock) = store.create_session(&meta(Utc::now())).unwrap();
-    let r = store.put_blob(&id, b"abcdef").unwrap();
+    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let r = store.put_blob(&lock, b"abcdef").unwrap();
     assert_eq!(store.get_blob(&id, &r, Some(2..4)).unwrap(), b"cd");
     assert_eq!(store.get_blob(&id, &r, None).unwrap(), b"abcdef");
     assert!(store.get_blob(&id, &r, Some(4..9)).is_err());
@@ -283,9 +287,9 @@ fn gc_never_removes_a_live_session() {
     let (live, live_lock) = store.create_session(&meta(old)).unwrap();
     let (dead, dead_lock) = store.create_session(&meta(old)).unwrap();
     store
-        .append(&dead, &ended(SessionOutcome::Completed))
+        .append(&dead_lock, &ended(SessionOutcome::Completed))
         .unwrap();
-    store.put_blob(&dead, b"payload").unwrap();
+    store.put_blob(&dead_lock, b"payload").unwrap();
     drop(dead_lock);
     // Created "now" from gc's point of view, so it is young however old its files are.
     let (young, young_lock) = store.create_session(&meta(now)).unwrap();
@@ -301,18 +305,26 @@ fn gc_never_removes_a_live_session() {
     assert!(!sessions.join(dead.to_string()).exists());
     // Unlocked but younger than max_age: kept.
     assert!(sessions.join(young.to_string()).exists());
+    // The holder of the live lock can keep writing to the session gc kept.
+    assert_eq!(live_lock.id(), &live);
+    store
+        .append(&live_lock, &ended(SessionOutcome::Completed))
+        .unwrap();
+    store.put_blob(&live_lock, b"still here").unwrap();
+    assert_eq!(store.read_log(&live).unwrap().len(), 1);
     drop(live_lock);
 }
 
 /// A store with one session holding one good record followed by the newline-terminated `line`.
-fn session_with_committed_line(line: &str) -> (tempfile::TempDir, fusor_store::SessionId, Vec<u8>) {
+fn session_with_committed_line(
+    line: &str,
+) -> (tempfile::TempDir, fusor_store::SessionId, LiveLock, Vec<u8>) {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
     let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
     store
-        .append(&id, &ended(SessionOutcome::Completed))
+        .append(&lock, &ended(SessionOutcome::Completed))
         .unwrap();
-    drop(lock);
     let log = tmp
         .path()
         .join("sessions")
@@ -323,7 +335,7 @@ fn session_with_committed_line(line: &str) -> (tempfile::TempDir, fusor_store::S
     f.write_all(b"\n").unwrap();
     drop(f);
     let bytes = fs::read(&log).unwrap();
-    (tmp, id, bytes)
+    (tmp, id, lock, bytes)
 }
 
 fn log_bytes(root: &Path, id: &fusor_store::SessionId) -> Vec<u8> {
@@ -332,7 +344,7 @@ fn log_bytes(root: &Path, id: &fusor_store::SessionId) -> Vec<u8> {
 
 #[test]
 fn committed_newer_schema_line_is_refused_not_dropped() {
-    let (tmp, id, before) = session_with_committed_line(
+    let (tmp, id, lock, before) = session_with_committed_line(
         r#"{"seq":1,"ts":"2026-11-09T00:00:00Z","schema":2,"event":{"type":"future_thing","x":1}}"#,
     );
     let store = SessionStore::open(tmp.path()).unwrap();
@@ -344,7 +356,7 @@ fn committed_newer_schema_line_is_refused_not_dropped() {
         })
     ));
     assert!(matches!(
-        store.append(&id, &ended(SessionOutcome::Completed)),
+        store.append(&lock, &ended(SessionOutcome::Completed)),
         Err(StoreError::NewerSchema {
             found: 2,
             supported: 1
@@ -355,13 +367,13 @@ fn committed_newer_schema_line_is_refused_not_dropped() {
 
 #[test]
 fn committed_unparseable_record_is_corrupt_not_dropped() {
-    let (tmp, id, before) = session_with_committed_line(
+    let (tmp, id, lock, before) = session_with_committed_line(
         r#"{"seq":1,"ts":"2026-11-09T00:00:00Z","schema":1,"event":{"type":"future_thing","x":1}}"#,
     );
     let store = SessionStore::open(tmp.path()).unwrap();
     assert!(matches!(store.read_log(&id), Err(StoreError::Corrupt(_))));
     assert!(matches!(
-        store.append(&id, &ended(SessionOutcome::Completed)),
+        store.append(&lock, &ended(SessionOutcome::Completed)),
         Err(StoreError::Corrupt(_))
     ));
     assert_eq!(log_bytes(tmp.path(), &id), before);

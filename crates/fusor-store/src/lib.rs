@@ -101,9 +101,39 @@ impl From<io::Error> for StoreError {
 
 /// The advisory lock on `sessions/<id>/live.lock`, held while the session runs.
 /// Dropping it releases the lock.
+///
+/// Every write to a session takes its `LiveLock`, so nothing can write to a session that gc
+/// may remove: gc removes only sessions whose lock it can take itself. Reads take the id.
+///
+/// ```compile_fail
+/// # use fusor_store::SessionStore;
+/// # use fusor_protocol::{LogEvent, SessionMeta, SessionOutcome};
+/// # fn f(store: &SessionStore, meta: &SessionMeta, ev: &LogEvent) {
+/// let (id, _lock) = store.create_session(meta).unwrap();
+/// store.append(&id, ev).unwrap(); // a bare id cannot write
+/// # }
+/// ```
+///
+/// ```no_run
+/// # use fusor_store::SessionStore;
+/// # use fusor_protocol::{LogEvent, SessionMeta, SessionOutcome};
+/// # fn f(store: &SessionStore, meta: &SessionMeta, ev: &LogEvent) {
+/// let (id, lock) = store.create_session(meta).unwrap();
+/// store.append(&lock, ev).unwrap();
+/// store.read_log(&id).unwrap();
+/// # }
+/// ```
 #[derive(Debug)]
 pub struct LiveLock {
+    id: SessionId,
     _file: File,
+}
+
+impl LiveLock {
+    /// The session this lock is held on.
+    pub fn id(&self) -> &SessionId {
+        &self.id
+    }
 }
 
 /// The session store rooted at the Fusor home directory.
@@ -155,7 +185,7 @@ impl SessionStore {
         create_private_dir(&dir.join("spill"))?;
         fsync_dir(&dir)?;
         fsync_dir(&self.root.join("sessions"))?;
-        Ok((id, LiveLock { _file: file }))
+        Ok((id, LiveLock { id, _file: file }))
     }
 
     fn session_dir(&self, id: &SessionId) -> PathBuf {
