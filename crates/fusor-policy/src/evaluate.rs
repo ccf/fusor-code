@@ -187,8 +187,8 @@ impl<'a> Ctx<'a> {
 
     /// Whether a bounded scan of `dir` finds a secret-looking file, a link out of the
     /// tree, or more than it can check.
-    fn scan_for_secrets(&self, dir: &Path) -> bool {
-        scan_for_secrets(dir, &|f| {
+    fn scan_for_secrets(&self, dir: &Path, hidden: bool) -> bool {
+        scan_for_secrets(dir, hidden, &|f| {
             self.homes
                 .iter()
                 .any(|h| self.fusor_dirs.iter().any(|d| is_secret_path(f, h, d)))
@@ -612,8 +612,9 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                         dir.display()
                     ),
                 ));
-            } else if reads_hidden(argv)
-                && let Some(dir) = dirs.iter().find(|d| cx.scan_for_secrets(d))
+            } else if let Some(dir) = dirs
+                .iter()
+                .find(|d| cx.scan_for_secrets(d, reads_hidden(argv)))
             {
                 asks.push((
                     AskKind::Sticky,
@@ -1203,7 +1204,7 @@ fn reader_operands(argv: &[String]) -> (Vec<String>, bool) {
 }
 
 /// Whether a recursive reader reads hidden files such as `.env`: all of them except `rg`
-/// and `ag` without a hidden-file flag.
+/// and `ag` without a hidden-file flag (`--hidden`, `--unrestricted`, `-u`, `-.`).
 fn reads_hidden(argv: &[String]) -> bool {
     let Some((name, args)) = argv.split_first() else {
         return false;

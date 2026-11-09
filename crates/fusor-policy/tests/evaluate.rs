@@ -2420,3 +2420,56 @@ fn r8_rev_paths_resolve_from_the_enclosing_repository() {
     );
     assert_eq!(kind(&got), "deny", "{got:?}");
 }
+
+#[test]
+fn r8_rg_and_ag_scan_for_non_hidden_secrets() {
+    let (_dir, home, root) = secret_tree();
+    std::fs::create_dir_all(home.join("git/sshkeys/nested")).unwrap();
+    std::fs::write(home.join("git/sshkeys/nested/id_rsa"), "k").unwrap();
+    let decide = |mode: PermissionMode, unattended: bool, cmd: &str| {
+        let p = Policy::from_settings(
+            &PermissionSettings::default(),
+            mode,
+            unattended,
+            &root,
+            &home,
+            &home.join(".fusor"),
+        );
+        let input = json!({ "command": cmd });
+        evaluate(
+            &p,
+            &ToolCall {
+                tool: "Bash",
+                input: &input,
+                cwd: &root,
+            },
+        )
+    };
+    for cmd in [
+        "rg KEY ../sshkeys",
+        "rg KEY ../keys",
+        "ag KEY ../keys",
+        "rg --hidden KEY ../secretdir",
+        "rg -uu KEY ../secretdir",
+        "rg -. KEY ../secretdir",
+    ] {
+        for (mode, unattended) in [
+            (PermissionMode::BypassPermissions, true),
+            (PermissionMode::Default, false),
+            (PermissionMode::Default, true),
+        ] {
+            let got = decide(mode, unattended, cmd);
+            assert_ne!(
+                kind(&got),
+                "allow",
+                "{cmd:?} in {mode:?} unattended={unattended}"
+            );
+        }
+    }
+    for cmd in ["rg TODO src", "rg KEY ../secretdir"] {
+        for mode in [PermissionMode::BypassPermissions, PermissionMode::Default] {
+            let got = decide(mode, false, cmd);
+            assert_eq!(kind(&got), "allow", "{cmd:?} in {mode:?}: {got:?}");
+        }
+    }
+}

@@ -510,14 +510,17 @@ const SCAN_DEPTH: usize = 8;
 const SCAN_ENTRIES: usize = 20_000;
 
 /// Whether a file name looks like a secret wherever it is: `.env` and `.env.*` (but not
-/// the example, sample and template names), SSH private keys, `*.pem` and credential files.
+/// the example, sample and template names), SSH private keys, key and certificate stores
+/// (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.keystore`) and credential files.
 fn secret_file_name(name: &str) -> bool {
     let name = name.to_lowercase();
     is_env_name(&name)
         || ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
             .iter()
             .any(|k| name.starts_with(k))
-        || name.ends_with(".pem")
+        || [".pem", ".key", ".p12", ".pfx", ".keystore"]
+            .iter()
+            .any(|ext| name.ends_with(ext))
         || matches!(
             name.as_str(),
             "credentials"
@@ -532,9 +535,15 @@ fn secret_file_name(name: &str) -> bool {
 
 /// Whether a recursive read of `dir` may reach a secret: some entry has a secret name or
 /// `is_secret` says so, a link leads out of the tree, or the tree is deeper than 8 levels
-/// or holds more than 20,000 entries. Links are not followed. `false` when `dir` is not an
-/// existing directory.
-pub(crate) fn scan_for_secrets(dir: &Path, is_secret: &dyn Fn(&Path) -> bool) -> bool {
+/// or holds more than 20,000 entries. Links are not followed. Without `hidden`, the reader
+/// skips dot-files and dot-directories (`rg`, `ag`), so the scan does too, and links are
+/// ignored since those readers do not follow them. `false` when `dir` is not an existing
+/// directory.
+pub(crate) fn scan_for_secrets(
+    dir: &Path,
+    hidden: bool,
+    is_secret: &dyn Fn(&Path) -> bool,
+) -> bool {
     let Ok(root) = std::fs::canonicalize(dir) else {
         return false;
     };
@@ -553,13 +562,20 @@ pub(crate) fn scan_for_secrets(dir: &Path, is_secret: &dyn Fn(&Path) -> bool) ->
                 return true;
             }
             let path = entry.path();
-            if secret_file_name(&entry.file_name().to_string_lossy()) || is_secret(&path) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !hidden && name.starts_with('.') {
+                continue;
+            }
+            if secret_file_name(&name) || is_secret(&path) {
                 return true;
             }
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
             if kind.is_symlink() {
+                if !hidden {
+                    continue;
+                }
                 match std::fs::canonicalize(&path) {
                     Ok(target) if target.starts_with(&root) => {}
                     Ok(_) => return true,

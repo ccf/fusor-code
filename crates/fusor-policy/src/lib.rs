@@ -44,11 +44,12 @@
 //! included; a link loop or unreadable link may hide a secret, so it is a Sticky Ask. A
 //! recursive reader (`rg`, `grep -r`, `git diff --no-index`, `find -exec`, `fd -x` and the
 //! like) given a directory that holds a secret under home, or a brace or glob operand whose
-//! literal directories do, is a Sticky Ask too. One that reads hidden files (all but `rg`
-//! and `ag` without a hidden flag) also scans each literal directory it reads, at most 8
-//! levels and 20,000 entries without following links, and a secret-looking file (`.env`,
-//! `id_rsa*`, `*.pem`, credential files), a link out of the tree or a tree past the bound
-//! is a Sticky Ask. A searcher's pattern operand is skipped only when its options are
+//! literal directories do, is a Sticky Ask too. Every recursive reader also scans each
+//! literal directory it reads, at most 8 levels and 20,000 entries without following
+//! links, and a secret-looking file (`.env`, `id_rsa*`, `*.pem`, `*.key`, `*.p12`,
+//! credential files), a link out of the tree or a tree past the bound is a Sticky Ask.
+//! For `rg` and `ag` without a hidden-file flag the scan skips dot-files and links, as
+//! they do. A searcher's pattern operand is skipped only when its options are
 //! walked with confidence. `@FILE` and `<FILE` inside a word are secret-checked. `trap` actions are split like `eval`, and a
 //! simple `coproc` is stripped as a wrapper. Deny and ask path rules match at their anchor
 //! as written and at its link-resolved form; allow rules keep the anchor as written.
