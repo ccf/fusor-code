@@ -45,7 +45,7 @@ impl Tree {
     }
 
     fn load(&self) -> TrustStore {
-        TrustStore::load(&self.fusor).unwrap()
+        TrustStore::load(&self.fusor, &self.home).unwrap()
     }
 
     /// Writes `trust.json` with mode 0600 under a mode 0700 Fusor home, whatever the umask.
@@ -81,7 +81,7 @@ fn untrusted_by_default() {
 fn trusting_a_dir_covers_descendants_not_siblings() {
     let t = Tree::new();
     let mut store = t.load();
-    store.trust_dir(&t.path("work/proj"), &t.home).unwrap();
+    store.trust_dir(&t.path("work/proj")).unwrap();
     for s in [&store, &t.load()] {
         assert_eq!(s.state_for(&t.path("work/proj")), TrustState::Trusted);
         assert_eq!(
@@ -103,7 +103,7 @@ fn symlinked_path_resolves_before_lookup() {
     symlink(t.path("work/proj"), t.path("link-to-proj")).unwrap();
     symlink(t.path("work/other"), t.path("work/proj/escape")).unwrap();
     let mut store = t.load();
-    store.trust_dir(&t.path("work/proj"), &t.home).unwrap();
+    store.trust_dir(&t.path("work/proj")).unwrap();
 
     // A symlink to a trusted directory is trusted.
     assert_eq!(
@@ -140,7 +140,7 @@ fn trusting_through_a_symlink_records_the_real_directory() {
     let t = Tree::new();
     symlink(t.path("work/proj"), t.path("link-to-proj")).unwrap();
     let mut store = t.load();
-    store.trust_dir(&t.path("link-to-proj"), &t.home).unwrap();
+    store.trust_dir(&t.path("link-to-proj")).unwrap();
     assert_eq!(t.file_json()["dirs"], json!([t.path("work/proj")]));
 
     // Repointing the link later does not carry the trust to the new target.
@@ -157,7 +157,7 @@ fn a_differently_cased_path_is_trusted_only_if_it_is_the_same_directory() {
     let t = Tree::new();
     fs::create_dir_all(t.path("case/Proj")).unwrap();
     let mut store = t.load();
-    store.trust_dir(&t.path("case/Proj"), &t.home).unwrap();
+    store.trust_dir(&t.path("case/Proj")).unwrap();
     let other_case = t.path("case/proj");
     if other_case.exists() {
         // Case-insensitive volume: canonicalizing returns the on-disk case, so the
@@ -194,7 +194,7 @@ fn run_grant_is_not_persisted() {
 fn view_covers_persisted_dirs_and_the_run_grant() {
     let t = Tree::new();
     let mut store = t.load();
-    store.trust_dir(&t.path("work/proj"), &t.home).unwrap();
+    store.trust_dir(&t.path("work/proj")).unwrap();
     let view = store.with_run_grant(&t.path("work/other"));
     assert_eq!(
         view.state_for(&t.path("work/proj/sub")),
@@ -231,7 +231,7 @@ fn a_run_grant_for_a_missing_dir_grants_nothing() {
 fn trust_file_is_private() {
     let t = Tree::new();
     let mut store = t.load();
-    store.trust_dir(&t.path("work/proj"), &t.home).unwrap();
+    store.trust_dir(&t.path("work/proj")).unwrap();
     assert_eq!(mode(&t.trust_file()), 0o600);
     assert_eq!(mode(&t.fusor), 0o700);
     // Written through a temporary file and a rename, which leaves nothing behind.
@@ -250,7 +250,7 @@ fn trust_file_is_private() {
 fn trusting_a_missing_dir_is_an_error_and_writes_nothing() {
     let t = Tree::new();
     let mut store = t.load();
-    assert!(store.trust_dir(&t.path("work/missing"), &t.home).is_err());
+    assert!(store.trust_dir(&t.path("work/missing")).is_err());
     assert!(!t.trust_file().exists());
 }
 
@@ -259,8 +259,8 @@ fn trust_dir_keeps_entries_another_process_wrote() {
     let t = Tree::new();
     let mut first = t.load();
     let mut second = t.load();
-    first.trust_dir(&t.path("work/proj"), &t.home).unwrap();
-    second.trust_dir(&t.path("work/other"), &t.home).unwrap();
+    first.trust_dir(&t.path("work/proj")).unwrap();
+    second.trust_dir(&t.path("work/other")).unwrap();
     let reloaded = t.load();
     assert_eq!(
         reloaded.state_for(&t.path("work/proj")),
@@ -342,7 +342,7 @@ fn a_corrupt_trust_file_trusts_nothing_and_is_reported() {
     for body in cases {
         let t = Tree::new();
         t.write_trust_file(body);
-        let err = TrustStore::load(&t.fusor).err();
+        let err = TrustStore::load(&t.fusor, &t.home).err();
         assert!(
             matches!(err, Some(TrustError::Corrupt { .. })),
             "{body:?} gave {err:?}"
@@ -362,7 +362,7 @@ fn an_unreadable_trust_file_is_an_error() {
         fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
     }
     assert!(matches!(
-        TrustStore::load(&t.fusor),
+        TrustStore::load(&t.fusor, &t.home),
         Err(TrustError::Io { .. })
     ));
 }
@@ -374,7 +374,10 @@ fn a_trust_file_others_can_write_is_refused() {
     for m in [0o620, 0o602, 0o666] {
         fs::set_permissions(t.trust_file(), fs::Permissions::from_mode(m)).unwrap();
         assert!(
-            matches!(TrustStore::load(&t.fusor), Err(TrustError::Insecure { .. })),
+            matches!(
+                TrustStore::load(&t.fusor, &t.home),
+                Err(TrustError::Insecure { .. })
+            ),
             "mode {m:o} was accepted"
         );
     }
@@ -390,7 +393,7 @@ fn unknown_content_kinds_survive_a_rewrite() {
     let t = Tree::new();
     t.write_trust_file(&json!({ "dirs": [], "content": { "future_kind": [HASH] } }).to_string());
     let mut store = t.load();
-    store.trust_dir(&t.path("work/proj"), &t.home).unwrap();
+    store.trust_dir(&t.path("work/proj")).unwrap();
     assert_eq!(t.file_json()["content"], json!({ "future_kind": [HASH] }));
 }
 
@@ -401,7 +404,10 @@ fn a_fusor_home_others_can_write_is_refused() {
     for m in [0o770, 0o707, 0o777] {
         fs::set_permissions(&t.fusor, fs::Permissions::from_mode(m)).unwrap();
         assert!(
-            matches!(TrustStore::load(&t.fusor), Err(TrustError::Insecure { .. })),
+            matches!(
+                TrustStore::load(&t.fusor, &t.home),
+                Err(TrustError::Insecure { .. })
+            ),
             "home mode {m:o} was accepted"
         );
     }
@@ -426,10 +432,7 @@ fn trusting_root_home_or_an_ancestor_of_home_is_refused() {
         t.home.join("code/.."),
     ] {
         assert!(
-            matches!(
-                store.trust_dir(&dir, &t.home),
-                Err(TrustError::TooBroad { .. })
-            ),
+            matches!(store.trust_dir(&dir), Err(TrustError::TooBroad { .. })),
             "{} was accepted",
             dir.display()
         );
@@ -438,7 +441,7 @@ fn trusting_root_home_or_an_ancestor_of_home_is_refused() {
     assert_eq!(store.state_for(&t.home), TrustState::Untrusted);
 
     // A directory under home is still accepted.
-    store.trust_dir(&t.home.join("code/repo"), &t.home).unwrap();
+    store.trust_dir(&t.home.join("code/repo")).unwrap();
     assert_eq!(
         store.state_for(&t.home.join("code/repo")),
         TrustState::Trusted
@@ -450,7 +453,7 @@ fn trusting_root_home_or_an_ancestor_of_home_is_refused() {
 fn run_grant_only_works_without_reading_a_broken_trust_file() {
     let t = Tree::new();
     t.write_trust_file("not json");
-    assert!(TrustStore::load(&t.fusor).is_err());
+    assert!(TrustStore::load(&t.fusor, &t.home).is_err());
     let view = TrustView::run_grant_only(&t.path("work/proj"));
     assert_eq!(view.state_for(&t.path("work/proj")), TrustState::Trusted);
     assert_eq!(
@@ -475,7 +478,7 @@ fn a_failed_directory_sync_after_the_rename_still_persists() {
     // the directory to sync it fails (except as root, where it succeeds anyway).
     fs::set_permissions(&t.fusor, fs::Permissions::from_mode(0o300)).unwrap();
     let mut store = t.load();
-    let result = store.trust_dir(&t.path("work/proj"), &t.home);
+    let result = store.trust_dir(&t.path("work/proj"));
     fs::set_permissions(&t.fusor, fs::Permissions::from_mode(0o700)).unwrap();
     result.unwrap();
     assert_eq!(store.state_for(&t.path("work/proj")), TrustState::Trusted);
@@ -483,4 +486,31 @@ fn a_failed_directory_sync_after_the_rename_still_persists() {
         t.load().state_for(&t.path("work/proj")),
         TrustState::Trusted
     );
+}
+
+#[test]
+fn a_stored_entry_for_root_home_or_above_home_fails_to_load() {
+    let t = Tree::new();
+    fs::create_dir_all(t.home.join("code/repo")).unwrap();
+    for dir in [PathBuf::from("/"), t.home.clone(), t.root.clone()] {
+        let body = json!({ "dirs": [t.path("work/proj"), dir] }).to_string();
+        t.write_trust_file(&body);
+        let err = TrustStore::load(&t.fusor, &t.home).err();
+        assert!(
+            matches!(err, Some(TrustError::Corrupt { .. })),
+            "{} gave {err:?}",
+            dir.display()
+        );
+        assert_eq!(fs::read_to_string(t.trust_file()).unwrap(), body);
+        // `--trust` still works with the file refused.
+        let view = TrustView::run_grant_only(&t.path("work/other"));
+        assert_eq!(view.state_for(&t.path("work/other")), TrustState::Trusted);
+    }
+    t.write_trust_file(&json!({ "dirs": [t.home.join("code/repo")] }).to_string());
+    let store = t.load();
+    assert_eq!(
+        store.state_for(&t.home.join("code/repo")),
+        TrustState::Trusted
+    );
+    assert_eq!(store.state_for(&t.home), TrustState::Untrusted);
 }

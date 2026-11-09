@@ -15,9 +15,10 @@
 //! case-sensitive volume it names a different directory and is not.
 //!
 //! The file is written atomically with mode 0600, under a directory created with mode
-//! 0700. A file that cannot be read or does not parse, that others can write or that sits
-//! in a directory others can write, or that a different user owns from its directory, is
-//! an error from `load`, never an empty or partial store, so it cannot fail open.
+//! 0700. A file that cannot be read or does not parse, that lists `/`, the home directory
+//! or an ancestor of it, that others can write or that sits in a directory others can
+//! write, or that the current user does not own along with its directory, is an error
+//! from `load`, never an empty or partial store, so it cannot fail open.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -40,8 +41,8 @@ pub enum TrustError {
     Io { path: PathBuf, source: io::Error },
     /// `trust.json` does not parse or holds an invalid entry. It is left as it is.
     Corrupt { path: PathBuf, reason: String },
-    /// `trust.json` or its directory (`path`) is writable by group or others, or the file
-    /// and directory have different owners, so someone else could have added trust.
+    /// `trust.json` or its directory (`path`) is writable by group or others, or is not
+    /// owned by the current user, so someone else could have added trust.
     Insecure { path: PathBuf, reason: String },
     /// A content hash that is not 64 lowercase hex digits.
     InvalidHash(String),
@@ -118,19 +119,25 @@ impl ContentKind {
 #[derive(Debug, Clone)]
 pub struct TrustStore {
     file: PathBuf,
+    /// `ConfigPaths::home`, canonicalized when it resolves.
+    home: PathBuf,
     dirs: Vec<PathBuf>,
     /// Keyed by kind name, so kinds a newer Fusor wrote survive a rewrite.
     content: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl TrustStore {
-    /// Loads `trust.json` from `fusor_dir`. A missing file trusts nothing. On any error the
-    /// caller must treat every directory as untrusted; the file is left untouched.
-    pub fn load(fusor_dir: &Path) -> Result<Self, TrustError> {
+    /// Loads `trust.json` from `fusor_dir`. `home` is `ConfigPaths::home`: a stored entry
+    /// that is `/`, `home` or an ancestor of it makes the file invalid. A missing file
+    /// trusts nothing. On any error the caller must treat every directory as untrusted
+    /// (`TrustView::run_grant_only` still serves `--trust`); the file is left untouched.
+    pub fn load(fusor_dir: &Path, home: &Path) -> Result<Self, TrustError> {
         let file = fusor_dir.join(TRUST_FILE);
-        let (dirs, content) = read_file(&file)?.unwrap_or_default();
+        let home = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+        let (dirs, content) = read_file(&file, &home)?.unwrap_or_default();
         Ok(Self {
             file,
+            home,
             dirs,
             content,
         })
@@ -147,11 +154,11 @@ impl TrustStore {
     /// Trusts `dir` and its descendants, and writes `trust.json` before returning. Entries
     /// another process added since `load` are kept. On error nothing changes.
     ///
-    /// Refuses (`TooBroad`) `/`, `home` (`ConfigPaths::home`) and every ancestor of `home`.
-    pub fn trust_dir(&mut self, dir: &Path, home: &Path) -> Result<(), TrustError> {
+    /// Refuses (`TooBroad`) `/`, the home directory given to `load` and every ancestor of
+    /// it.
+    pub fn trust_dir(&mut self, dir: &Path) -> Result<(), TrustError> {
         let canonical = fs::canonicalize(dir).map_err(io_err(dir))?;
-        let home = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
-        if canonical.parent().is_none() || home.starts_with(&canonical) {
+        if too_broad(&canonical, &self.home) {
             return Err(TrustError::TooBroad { dir: canonical });
         }
         if !canonical.is_dir() {
@@ -215,7 +222,7 @@ impl TrustStore {
     /// adopts it, so a failed write leaves this store as it was.
     fn update(&mut self, change: impl FnOnce(&mut Self)) -> Result<(), TrustError> {
         let mut next = self.clone();
-        if let Some((dirs, content)) = read_file(&self.file)? {
+        if let Some((dirs, content)) = read_file(&self.file, &self.home)? {
             for dir in dirs {
                 if !next.dirs.contains(&dir) {
                     next.dirs.push(dir);
@@ -295,8 +302,13 @@ fn state_for<'a>(mut trusted: impl Iterator<Item = &'a Path>, dir: &Path) -> Tru
 
 type Contents = (Vec<PathBuf>, BTreeMap<String, BTreeSet<String>>);
 
+/// Whether trusting `dir` would trust `/`, `home` or an ancestor of `home`.
+fn too_broad(dir: &Path, home: &Path) -> bool {
+    dir.parent().is_none() || home.starts_with(dir)
+}
+
 /// Reads and validates `trust.json`. `Ok(None)` when it does not exist.
-fn read_file(path: &Path) -> Result<Option<Contents>, TrustError> {
+fn read_file(path: &Path, home: &Path) -> Result<Option<Contents>, TrustError> {
     let dir = path.parent().expect("trust.json has a parent");
     let dir_meta = match fs::metadata(dir) {
         Ok(m) => m,
@@ -324,17 +336,13 @@ fn read_file(path: &Path) -> Result<Option<Contents>, TrustError> {
         let reason = format!("has mode {:o}, which others can write", meta.mode() & 0o777);
         return Err(insecure(path, reason));
     }
-    if meta.uid() != dir_meta.uid() {
-        let reason = format!(
-            "is owned by uid {}, but its directory by uid {}",
-            meta.uid(),
-            dir_meta.uid()
-        );
+    let euid = rustix::process::geteuid().as_raw();
+    if let Some(reason) = owner_problem(dir_meta.uid(), meta.uid(), euid) {
         return Err(insecure(path, reason));
     }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(io_err(path))?;
-    parse(&bytes)
+    parse(&bytes, home)
         .map(Some)
         .map_err(|reason| TrustError::Corrupt {
             path: path.to_path_buf(),
@@ -342,7 +350,7 @@ fn read_file(path: &Path) -> Result<Option<Contents>, TrustError> {
         })
 }
 
-fn parse(bytes: &[u8]) -> Result<Contents, String> {
+fn parse(bytes: &[u8], home: &Path) -> Result<Contents, String> {
     let doc: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     let doc = doc.as_object().ok_or("the top level is not an object")?;
 
@@ -358,6 +366,11 @@ fn parse(bytes: &[u8]) -> Result<Contents, String> {
         if !dir.is_absolute() || !plain {
             return Err(format!(
                 "dirs entry {entry} is not an absolute, resolved path"
+            ));
+        }
+        if too_broad(&dir, home) {
+            return Err(format!(
+                "dirs entry {entry} is the root, the home directory or above it"
             ));
         }
         dirs.push(dir);
@@ -429,4 +442,37 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         tracing::warn!(dir = %dir.display(), error = %e, "trust.json written, but syncing its directory failed");
     }
     Ok(())
+}
+
+/// Why `trust.json` (owned by `file_uid`) in a directory owned by `dir_uid` cannot be
+/// trusted by a process running as `euid`, if it cannot. Both must be the process's own:
+/// anyone who could create the directory could otherwise plant a private-looking file.
+fn owner_problem(dir_uid: u32, file_uid: u32, euid: u32) -> Option<String> {
+    if dir_uid != euid {
+        Some(format!(
+            "is in a directory owned by uid {dir_uid}, not the current uid {euid}"
+        ))
+    } else if file_uid != euid {
+        Some(format!(
+            "is owned by uid {file_uid}, not the current uid {euid}"
+        ))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::owner_problem;
+
+    #[test]
+    fn the_file_and_its_directory_must_be_owned_by_the_current_user() {
+        assert_eq!(owner_problem(501, 501, 501), None);
+        // Another user owns both: they could have planted the home and the file.
+        assert!(owner_problem(502, 502, 501).is_some());
+        assert!(owner_problem(501, 502, 501).is_some());
+        assert!(owner_problem(502, 501, 501).is_some());
+        // Root gets no exemption.
+        assert!(owner_problem(501, 501, 0).is_some());
+    }
 }
