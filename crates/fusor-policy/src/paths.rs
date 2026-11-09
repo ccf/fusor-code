@@ -737,8 +737,9 @@ pub(crate) fn looks_like_git_dir(dir: &Path) -> bool {
 }
 
 /// File names that make a directory a git directory or point git elsewhere.
+/// Compared ignoring ASCII case, as the default macOS file system does.
 const GIT_DIR_FILES: &[&str] = &[
-    "HEAD",
+    "head",
     "commondir",
     "gitdir",
     "config.worktree",
@@ -757,7 +758,10 @@ pub(crate) fn in_git_dir(path: &Path) -> bool {
             .any(|n| std::fs::symlink_metadata(d.join(n)).is_ok())
     };
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
-    if name.as_deref().is_some_and(|n| GIT_DIR_FILES.contains(&n)) {
+    if name
+        .as_deref()
+        .is_some_and(|n| GIT_DIR_FILES.contains(&n.to_ascii_lowercase().as_str()))
+    {
         return true;
     }
     if name.is_some_and(|n| n.eq_ignore_ascii_case("config")) && path.parent().is_some_and(has_head)
@@ -769,8 +773,9 @@ pub(crate) fn in_git_dir(path: &Path) -> bool {
 
 /// Whether git, run in `dir`, would treat it as a repository it was not meant to find: a
 /// directory other than `.git` that looks like a git directory, or one holding a `.git`
-/// file (a gitdir pointer).
+/// entry of any kind (a directory, a gitdir file or a symlink). The project root's own
+/// `.git` is exempt (`is_root`).
 pub(crate) fn embedded_git_dir(dir: &Path, is_root: bool) -> bool {
     let bare = dir.file_name().is_none_or(|n| n != ".git") && looks_like_git_dir(dir);
-    bare || (!is_root && dir.join(".git").is_file())
+    bare || (!is_root && std::fs::symlink_metadata(dir.join(".git")).is_ok())
 }

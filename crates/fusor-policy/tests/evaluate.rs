@@ -3177,3 +3177,128 @@ fn r11_run_time_cd_target_has_an_accurate_reason() {
     };
     assert!(reason.contains("run time"), "{reason}");
 }
+
+// Task 10c.
+
+/// Layout (a) as `evil/` (dangling `HEAD` symlink), links into it from the project, a
+/// nested repository `nest/.git`, and `lnk/.git -> ../hid`.
+fn resolved_git_tree() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    use std::os::unix::fs::symlink;
+    let (dir, home, root) = git_dir_layouts();
+    std::fs::create_dir_all(root.join("evil/refs/heads")).unwrap();
+    symlink(root.join("evil/refs"), root.join("docs2")).unwrap();
+    symlink(root.join("evil/objects"), root.join("link")).unwrap();
+    symlink("evil/refs", root.join("a2")).unwrap();
+    for d in [
+        "nest/.git/objects",
+        "nest/.git/refs",
+        "nest/deep",
+        "hid/objects",
+        "hid/refs",
+        "lnk",
+    ] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    std::fs::write(root.join("nest/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(root.join("nest/.git/config"), "[core]\n").unwrap();
+    std::fs::write(root.join("hid/HEAD"), "ref: refs/heads/main\n").unwrap();
+    symlink("../hid", root.join("lnk/.git")).unwrap();
+    (dir, home, root)
+}
+
+#[test]
+fn r12_git_run_dirs_are_resolved_and_nested_git_entries_found() {
+    let (_dir, home, root) = resolved_git_tree();
+    let rows: [(&str, &str); 12] = [
+        ("", "git -C docs2 status"),
+        ("link", "git status"),
+        ("", "cd link && git status"),
+        ("", "git -C link diff"),
+        ("", "git -C link log"),
+        ("", "git -C link/.. status"),
+        ("", "git -C a2/heads status"),
+        ("", "git -C nest status"),
+        ("nest/deep", "git status"),
+        ("", "git --git-dir=nest/.git --work-tree=nest status"),
+        ("", "git -C lnk status"),
+        ("", "cd a2 && git log"),
+    ];
+    for (cwd, cmd) in rows {
+        for (rules, mode) in [
+            (&["Bash(git *)", "Bash(cd *)"][..], PermissionMode::Default),
+            (&[][..], PermissionMode::BypassPermissions),
+        ] {
+            let p = tree_policy(&home, &root, rules, mode, true);
+            let got = tree_call(&p, &root.join(cwd), "Bash", json!({ "command": cmd }));
+            assert_eq!(kind(&got), "deny", "{cmd:?} in {cwd:?} {mode:?}: {got:?}");
+        }
+    }
+    let p = tree_policy(
+        &home,
+        &root,
+        &["Bash(git *)", "Bash(cd *)"],
+        PermissionMode::Default,
+        true,
+    );
+    for cmd in ["git -C src status", "git status", "cd src && git status"] {
+        let got = tree_call(&p, &root, "Bash", json!({ "command": cmd }));
+        assert_eq!(kind(&got), "allow", "{cmd:?}: {got:?}");
+    }
+}
+
+#[test]
+fn r12_git_dir_file_names_ignore_case() {
+    let (_dir, home, root) = git_dir_layouts();
+    std::fs::create_dir_all(root.join("fresh")).unwrap();
+    let p = tree_policy(&home, &root, &[], PermissionMode::AcceptEdits, false);
+    for path in [
+        "fresh/head",
+        "fresh/Commondir",
+        "fresh/Packed-Refs",
+        "fresh/Config.Worktree",
+        "fresh/GITDIR",
+    ] {
+        let got = tree_call(
+            &p,
+            &root,
+            "Write",
+            json!({ "file_path": root.join(path), "content": "x" }),
+        );
+        assert_ne!(kind(&got), "allow", "Write {path}: {got:?}");
+    }
+}
+
+#[test]
+fn r12_write_targets_of_copy_and_edit_commands() {
+    for (rule, cmd) in [
+        ("Bash(cp *)", "cp src/a.rs .git/config"),
+        ("Bash(mv *)", "mv src/a.rs .git/config"),
+        ("Bash(cp *)", "cp src/a.rs .git/hooks/pre-commit"),
+        ("Bash(cp *)", "cp -t .git/hooks src/a.rs"),
+        ("Bash(cp *)", "cp --target-directory=.git/hooks src/a.rs"),
+        ("Bash(install *)", "install src/a.rs .git/hooks/pre-commit"),
+        ("Bash(ln *)", "ln -s /tmp/x .git/hooks/pre-commit"),
+        ("Bash(tee *)", "echo x | tee .git/config"),
+        ("Bash(tee *)", "echo x | tee -a src/b.rs .git/config"),
+        ("Bash(sed *)", "sed -i s/a/b/ .git/config"),
+        ("Bash(perl *)", "perl -pi -e s/a/b/ .git/config"),
+        ("Bash(dd *)", "dd if=src/a.rs of=.git/config"),
+        ("Bash(rsync *)", "rsync src/a.rs .git/config"),
+        ("Bash(cp *)", "cp src/a.rs /hm/u/.zshrc"),
+    ] {
+        let rules = allow(&[rule, "Bash(echo *)"]);
+        let p = policy(rules, PermissionMode::Default, true);
+        assert_eq!(kind(&bash(&p, cmd)), "deny", "{cmd:?} under {rule}");
+        assert_not_allowed_in_bypass(cmd, &[]);
+    }
+    let p = policy(allow(&["Bash(cp *)"]), PermissionMode::Default, true);
+    assert_bash(&p, "cp src/a.rs src/b.rs", "allow");
+    // Outside the project: loses rule approval, bypass allows.
+    assert_bash(&p, "cp src/a.rs /tmp/b.rs", "deny");
+    let rules = Rules {
+        deny: vec![("Edit(./locked/**)", Scope::Project)],
+        ..allow(&["Bash(cp *)"])
+    };
+    let p = policy(rules, PermissionMode::Default, false);
+    assert_bash(&p, "cp src/a.rs locked/x", "deny");
+}

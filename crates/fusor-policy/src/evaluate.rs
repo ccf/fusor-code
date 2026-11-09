@@ -238,11 +238,36 @@ impl<'a> Ctx<'a> {
     /// The first directory git may discover as a repository it was not meant to find,
     /// walking up from `dir` to the project root (or `dir` alone outside the project).
     fn embedded_repo(&self, dir: &Path) -> Option<PathBuf> {
-        let dir = normalize(dir);
-        let root = self.roots.iter().find(|r| dir.starts_with(r));
-        dir.ancestors()
-            .take_while(|d| *d == dir || root.is_some_and(|r| d.starts_with(r)))
+        let written = normalize(dir);
+        let root = self.roots.iter().find(|r| written.starts_with(r));
+        let lexical = written
+            .ancestors()
+            .take_while(|d| *d == written || root.is_some_and(|r| d.starts_with(r)))
             .find(|d| embedded_git_dir(d, root.is_some_and(|r| *d == r.as_path())))
+            .map(Path::to_path_buf);
+        lexical.or_else(|| self.resolved_repo(dir))
+    }
+
+    /// git chdirs into a directory and walks up from where it really is, links resolved:
+    /// the walk is repeated on `dir`'s canonical path, bounded by the canonical project
+    /// root. A directory that does not exist is checked elsewhere; one that cannot be
+    /// resolved, or that resolves outside the project, is returned as the problem.
+    fn resolved_repo(&self, dir: &Path) -> Option<PathBuf> {
+        if std::fs::symlink_metadata(dir).is_err() {
+            return None;
+        }
+        let Ok(real) = std::fs::canonicalize(dir) else {
+            return Some(dir.to_path_buf());
+        };
+        let Ok(root) = std::fs::canonicalize(&self.p.project_root) else {
+            return Some(real);
+        };
+        if !real.starts_with(&root) {
+            return Some(real);
+        }
+        real.ancestors()
+            .take_while(|d| d.starts_with(&root))
+            .find(|d| embedded_git_dir(d, *d == root))
             .map(Path::to_path_buf)
     }
 
@@ -402,12 +427,14 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     let moved_to: Vec<PathBuf> = cwds.iter().filter(|d| **d != start).cloned().collect();
     // `git -C DIR` and `--work-tree=DIR` resolve its paths from DIR.
     let mut git_runs_in: Vec<PathBuf> = Vec::new();
+    let mut git_runs_in_raw: Vec<PathBuf> = Vec::new();
     for c in &cmds {
-        let (dirs, leaves) = git_dirs(cx, c, &cwds);
+        let GitDirs { dirs, raw, leaves } = git_dirs(cx, c, &cwds);
         if let Some(reason) = leaves {
             asks.push((AskKind::Sticky, reason));
         }
         git_runs_in.extend(dirs);
+        git_runs_in_raw.extend(raw);
     }
     let runs_git = cmds.iter().any(|c| {
         strip_wrappers(&c.argv, Strip::All)
@@ -474,11 +501,17 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     // git discovers the repository from where it runs: a bare-looking directory or a
     // `.git` file on the way up to the project root may be one planted in the tree, whose
     // config runs programs.
-    if runs_git && let Some(repo) = cwds.iter().find_map(|d| cx.embedded_repo(d)) {
+    if runs_git
+        && let Some(repo) = cwds
+            .iter()
+            .chain(&git_runs_in_raw)
+            .chain([&call.cwd.to_path_buf()])
+            .find_map(|d| cx.embedded_repo(d))
+    {
         asks.push((
             AskKind::Sticky,
             format!(
-                "git would run in {}, a repository inside the project that git may discover",
+                "git would run in or above {}, which may be a repository planted in the project, or is outside it",
                 repo.display()
             ),
         ));
@@ -869,17 +902,20 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     }
 
     // Paths git writes through an option (`--output`, `-o`, `--prefix`, `config --file`,
-    // `bundle create FILE`) are writes: Edit deny rules, protected paths and the project
-    // bound apply as they do to Edit.
+    // `bundle create FILE`), and the destinations of `cp`, `mv`, `install`, `ln`, `rsync`,
+    // `tee`, `dd of=` and in-place `sed`/`perl`, are writes: Edit deny rules, protected
+    // paths and the project bound apply as they do to Edit.
     for c in &cmds {
         let argv = strip_wrappers(&c.argv, Strip::All);
         let Some((name, args)) = argv.split_first() else {
             continue;
         };
-        if basename(name) != "git" {
-            continue;
-        }
-        for target in crate::git::output_paths(args) {
+        let targets = if basename(name) == "git" {
+            crate::git::output_paths(args)
+        } else {
+            write_targets(argv)
+        };
+        for target in targets {
             let paths: Vec<PathBuf> = cwds
                 .iter()
                 .flat_map(|cwd| resolve(&target, cwd, &p.home))
@@ -1143,40 +1179,56 @@ fn reads_git_content(sub_and_args: &[String]) -> bool {
     }
 }
 
+/// The directories a git command works in, normalized and as written, and why it needs a
+/// person if one is outside the project or known only at run time.
+#[derive(Default)]
+struct GitDirs {
+    dirs: Vec<PathBuf>,
+    raw: Vec<PathBuf>,
+    leaves: Option<String>,
+}
+
 /// The directories `git -C DIR`, `--work-tree=DIR` and `--git-dir=DIR` make `c` work in,
 /// from each cwd,
 /// and why `c` needs a person if one of them is outside the project or known only at
 /// run time.
-fn git_dirs(cx: &Ctx, c: &SimpleCommand, cwds: &[PathBuf]) -> (Vec<PathBuf>, Option<String>) {
+fn git_dirs(cx: &Ctx, c: &SimpleCommand, cwds: &[PathBuf]) -> GitDirs {
     let argv = strip_wrappers(&c.argv, Strip::All);
     let Some((name, args)) = argv.split_first() else {
-        return (Vec::new(), None);
+        return GitDirs::default();
     };
     if basename(name) != "git" {
-        return (Vec::new(), None);
+        return GitDirs::default();
     }
     let mut bases = cwds.to_vec();
+    let mut raw_bases = cwds.to_vec();
     let mut dirs = Vec::new();
+    let mut raw = Vec::new();
     for (flag, value) in git_args(args).globals {
         if !matches!(flag.as_str(), "-C" | "--work-tree" | "--git-dir") {
             continue;
         }
         let Some(v) = value else { continue };
         if is_dynamic(&v) {
-            return (
+            return GitDirs {
                 dirs,
-                Some(format!(
+                raw,
+                leaves: Some(format!(
                     "`{}` runs git in {v}, a directory known only at run time",
                     show(c)
                 )),
-            );
+            };
         }
         let v = expand_home(&v, &cx.p.home).unwrap_or(v);
         let here: Vec<PathBuf> = bases.iter().map(|b| normalize(&b.join(&v))).collect();
+        // As written, so `link/..` resolves through the link as git's chdir does.
+        let raw_here: Vec<PathBuf> = raw_bases.iter().map(|b| b.join(&v)).collect();
         dirs.extend(here.iter().cloned());
+        raw.extend(raw_here.iter().cloned());
         // `-C` moves git's cwd, so later ones and `--work-tree` resolve from it.
         if flag == "-C" {
             bases = here;
+            raw_bases = raw_here;
         }
     }
     let leaves = dirs.iter().find(|d| !cx.inside_root(d)).map(|d| {
@@ -1186,7 +1238,7 @@ fn git_dirs(cx: &Ctx, c: &SimpleCommand, cwds: &[PathBuf]) -> (Vec<PathBuf>, Opt
             d.display()
         )
     });
-    (dirs, leaves)
+    GitDirs { dirs, raw, leaves }
 }
 
 /// Whether a shell word may name a secret path, read as a path from each possible cwd,
@@ -1296,6 +1348,56 @@ fn expanded_word_secrecy(cx: &Ctx, word: &str, cwds: &[PathBuf]) -> Secrecy {
         }
     }
     worst
+}
+
+/// The files a command writes through its operands: the destination of `cp`, `mv`,
+/// `install`, `ln` and `rsync` (the last operand, or `-t DIR`/`--target-directory`), the
+/// files of `tee`, `dd of=FILE`, and the files `sed -i`, `perl -i` and `perl -pi` edit in
+/// place (every operand, the script included, which is harmless to check).
+fn write_targets(argv: &[String]) -> Vec<String> {
+    let Some((name, args)) = argv.split_first() else {
+        return Vec::new();
+    };
+    let operands = || {
+        let mut out = Vec::new();
+        let mut after_dashes = false;
+        for a in args {
+            if after_dashes || a == "-" || !a.starts_with('-') {
+                out.push(a.clone());
+            } else if a == "--" {
+                after_dashes = true;
+            }
+        }
+        out
+    };
+    let in_place = |flag: char| {
+        args.iter()
+            .any(|a| (is_short_cluster(a) && a.contains(flag)) || a.starts_with("--in-place"))
+    };
+    match basename(name).as_str() {
+        "cp" | "mv" | "install" | "ln" | "rsync" => {
+            let mut out = Vec::new();
+            for (i, a) in args.iter().enumerate() {
+                if a == "-t" || a == "--target-directory" {
+                    out.extend(args.get(i + 1).cloned());
+                } else if let Some(d) = a.strip_prefix("--target-directory=") {
+                    out.push(d.to_owned());
+                } else if let Some(d) = a.strip_prefix("-t").filter(|d| !d.is_empty()) {
+                    out.push(d.to_owned());
+                }
+            }
+            out.extend(operands().last().cloned());
+            out
+        }
+        "tee" => operands(),
+        "dd" => args
+            .iter()
+            .filter_map(|a| a.strip_prefix("of=").map(str::to_owned))
+            .collect(),
+        "sed" | "gsed" if in_place('i') => operands(),
+        "perl" if in_place('i') => operands(),
+        _ => Vec::new(),
+    }
 }
 
 /// Whether `argv` reads the files below the directories it is given: `rg`, `ag`, `ack`

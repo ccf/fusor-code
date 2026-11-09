@@ -29,8 +29,12 @@
 //! rebase, cherry-pick, revert, fetch, pull, grep, notes (listing, `show`), worktree
 //! `list` or config (safe keys), each with its own option allowlist resolved by unique
 //! prefix. Paths git writes through an option (`--output`, `-o`, `--prefix`,
-//! `config --file`, `bundle create`) go through the Edit-deny, protected-path and
-//! outside-project checks. A git command run where git may discover a repository planted
+//! `config --file`, `bundle create`), and the destinations of `cp`, `mv`, `install`, `ln`,
+//! `rsync`, `tee`, `dd of=` and in-place `sed`/`perl`, go through the Edit-deny,
+//! protected-path and outside-project checks. Where git runs is also checked on its
+//! resolved path, links followed, up to the canonical project root; one that cannot be
+//! resolved or resolves outside the project is Sticky, and so is any `.git` entry below
+//! the root. A git command run where git may discover a repository planted
 //! in the project (a directory other than `.git` with a `HEAD` entry of any kind beside
 //! `objects`, `refs`, `commondir` or `gitdir`, or one holding a `.git` file, between its
 //! directory and the project root), or in a directory that does not exist yet, is Sticky, and so
