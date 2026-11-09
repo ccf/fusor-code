@@ -14,6 +14,7 @@ assert_cmd = "2.2.2"
 async-trait = "0.1.92"
 chrono = { version = "0.4.45", default-features = false, features = ["std", "clock", "serde"] }
 clap = { version = "4.6.7", features = ["derive"] }
+fastrand = "2.5.0"
 fusor-protocol = { path = "crates/fusor-protocol", version = "0.0.1" }
 futures = { version = "0.3.34", default-features = false, features = ["std"] }
 # rustls with the ring provider and native roots; not aws-lc-rs or webpki-roots. 0.13 always

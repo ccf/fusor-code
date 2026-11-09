@@ -1,0 +1,197 @@
+//! The retry driver: runs a request until it succeeds or its error class says stop.
+
+use std::future::Future;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+
+use crate::errors::{RetryAction, retry_action};
+use crate::provider::ProviderError;
+
+/// How hard to retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryPolicy {
+    /// Backoff retries after the first attempt, in total, before giving up.
+    pub max_backoff_attempts: u32,
+    /// The first backoff's ceiling; each later one doubles it.
+    pub base: Duration,
+    /// The most any one backoff can be.
+    pub cap: Duration,
+    /// The longest server-requested wait to sit out. Longer ones return the error, so
+    /// the caller can pause the session.
+    pub max_wait: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_backoff_attempts: 5,
+            base: Duration::from_secs(1),
+            cap: Duration::from_secs(60),
+            max_wait: Duration::from_secs(15 * 60),
+        }
+    }
+}
+
+impl RetryPolicy {
+    /// The ceiling of backoff number `n`, counted from 1: `min(cap, base * 2^(n-1))`.
+    fn ceiling(&self, n: u32) -> Duration {
+        let factor = 1u32.checked_shl(n.saturating_sub(1)).unwrap_or(u32::MAX);
+        self.base.saturating_mul(factor).min(self.cap)
+    }
+}
+
+/// Time, injectable so retries can be tested without waiting.
+#[async_trait]
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Instant;
+    fn utc_now(&self) -> DateTime<Utc>;
+    async fn sleep(&self, d: Duration);
+}
+
+/// The real clock.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+
+#[async_trait]
+impl Clock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn utc_now(&self) -> DateTime<Utc> {
+        Utc::now()
+    }
+
+    async fn sleep(&self, d: Duration) {
+        tokio::time::sleep(d).await;
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+pub use fake::FakeClock;
+
+#[cfg(any(test, feature = "test-util"))]
+mod fake {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    /// A clock whose `sleep` returns at once, advancing its time and recording the wait.
+    #[derive(Debug)]
+    pub struct FakeClock {
+        start: Instant,
+        utc_start: DateTime<Utc>,
+        sleeps: Mutex<Vec<Duration>>,
+    }
+
+    impl Default for FakeClock {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl FakeClock {
+        pub fn new() -> Self {
+            Self {
+                start: Instant::now(),
+                utc_start: Utc::now(),
+                sleeps: Mutex::new(Vec::new()),
+            }
+        }
+
+        /// Every sleep so far, in order.
+        pub fn sleeps(&self) -> Vec<Duration> {
+            self.sleeps.lock().expect("lock").clone()
+        }
+
+        fn elapsed(&self) -> Duration {
+            self.sleeps.lock().expect("lock").iter().sum()
+        }
+    }
+
+    #[async_trait]
+    impl Clock for FakeClock {
+        fn now(&self) -> Instant {
+            self.start + self.elapsed()
+        }
+
+        fn utc_now(&self) -> DateTime<Utc> {
+            let elapsed = chrono::Duration::from_std(self.elapsed()).expect("in range");
+            self.utc_start + elapsed
+        }
+
+        async fn sleep(&self, d: Duration) {
+            self.sleeps.lock().expect("lock").push(d);
+        }
+    }
+}
+
+/// Runs `f` until it succeeds or its error's class says stop.
+///
+/// `on_attempt` is called once for every failed attempt, the last included, with the
+/// error (whose `usage` is what that attempt was billed for) and the attempt number
+/// counted from 1, before any wait. Backoff retries are bounded by
+/// `max_backoff_attempts` and use full jitter. A server-requested wait longer than
+/// `max_wait` returns the `RateLimited` error at once, so the caller can pause.
+pub async fn with_retries<T, F, Fut, A>(
+    p: &RetryPolicy,
+    clock: &dyn Clock,
+    mut on_attempt: A,
+    mut f: F,
+) -> Result<T, ProviderError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, ProviderError>>,
+    A: FnMut(&ProviderError, u32),
+{
+    let mut attempt = 0u32;
+    let mut backoffs = 0u32;
+    loop {
+        attempt = attempt.saturating_add(1);
+        let e = match f().await {
+            Ok(v) => return Ok(v),
+            Err(e) => e,
+        };
+        on_attempt(&e, attempt);
+        let wait = match retry_action(&e.class) {
+            RetryAction::Pause | RetryAction::Fail => return Err(e),
+            RetryAction::WaitFor(d) if d > p.max_wait => return Err(e),
+            RetryAction::WaitFor(d) => d,
+            RetryAction::Backoff if backoffs >= p.max_backoff_attempts => return Err(e),
+            RetryAction::Backoff => {
+                backoffs += 1;
+                full_jitter(p.ceiling(backoffs))
+            }
+        };
+        tracing::debug!(attempt, class = ?e.class, ?wait, "retrying provider request");
+        clock.sleep(wait).await;
+    }
+}
+
+/// A uniformly random duration in `[0, ceiling]`.
+fn full_jitter(ceiling: Duration) -> Duration {
+    let nanos = u64::try_from(ceiling.as_nanos()).unwrap_or(u64::MAX);
+    Duration::from_nanos(fastrand::u64(0..=nanos))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ceilings_double_to_the_cap() {
+        let p = RetryPolicy::default();
+        let got: Vec<u64> = (1..=8).map(|n| p.ceiling(n).as_secs()).collect();
+        assert_eq!(got, vec![1, 2, 4, 8, 16, 32, 60, 60]);
+        assert_eq!(p.ceiling(40), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn jitter_stays_within_its_ceiling() {
+        let c = Duration::from_millis(5);
+        assert!((0..1000).all(|_| full_jitter(c) <= c));
+        assert_eq!(full_jitter(Duration::ZERO), Duration::ZERO);
+    }
+}

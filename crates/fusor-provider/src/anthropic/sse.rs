@@ -7,9 +7,11 @@ use std::fmt::Display;
 
 use fusor_protocol::{CacheTtl, ContentBlock, ErrorClass, Message, Role, StopReason, Usage};
 use futures::stream::{self, BoxStream, Stream, StreamExt};
+use reqwest::header::HeaderMap;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::errors::classify_anthropic;
 use crate::provider::{ProviderError, StreamEvent};
 
 /// The `input` a tool call gets when its streamed input is not valid JSON. The raw text
@@ -316,9 +318,11 @@ impl Accumulator {
                 return Ok(true);
             }
             // The raw data keeps the `{"type":"error","error":{..}}` envelope an HTTP
-            // error body has, so both are classified alike. Provisional class until
-            // Task 6 classifies Anthropic errors.
-            Event::Error => return Err(invalid(data)),
+            // error body has, so both are classified alike.
+            Event::Error => {
+                let class = classify_anthropic(None, &HeaderMap::new(), data);
+                return Err(error(class, data));
+            }
             Event::Other => {}
         }
         Ok(false)

@@ -1,0 +1,111 @@
+//! Classifying provider errors, and what the retry driver does with each class.
+
+use std::time::Duration;
+
+use fusor_protocol::ErrorClass;
+use reqwest::header::{HeaderMap, RETRY_AFTER};
+use serde_json::Value;
+
+/// What to do after a failed attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryAction {
+    /// Retry after an exponential backoff with full jitter.
+    Backoff,
+    /// Retry after exactly this long, as the server asked.
+    WaitFor(Duration),
+    /// Stop and pause the session: only the user can fix it (spend, credits, key, model).
+    Pause,
+    /// Stop and fail the turn: retrying the same request cannot succeed.
+    Fail,
+}
+
+/// The retry decision for an error class.
+pub fn retry_action(c: &ErrorClass) -> RetryAction {
+    match c {
+        ErrorClass::Overloaded | ErrorClass::Dropped => RetryAction::Backoff,
+        ErrorClass::RateLimited {
+            retry_after: Some(d),
+        } => RetryAction::WaitFor(*d),
+        ErrorClass::RateLimited { retry_after: None } => RetryAction::Backoff,
+        ErrorClass::SpendCap
+        | ErrorClass::CreditsExhausted
+        | ErrorClass::Auth
+        | ErrorClass::RetiredModel => RetryAction::Pause,
+        ErrorClass::ContextOverflow | ErrorClass::Invalid => RetryAction::Fail,
+    }
+}
+
+/// The `error.details.error_code` of the 429 sent once the usage tier's monthly spend
+/// cap is reached. It has no `retry-after` and keeps failing until the month turns.
+/// Pinned by `tests/fixtures/anthropic/spend_cap_429.json`.
+const SPEND_CAP_CODE: &str = "enforced_spend_limit_reached";
+
+/// The documented starts of the 400 message sent once a spend limit the user set, on the
+/// organisation or on a workspace, is reached, lowercased. Pinned by
+/// `tests/fixtures/anthropic/spend_limit_400.json`.
+/// Source: https://platform.claude.com/docs/en/api/rate-limits#setting-your-own-spend-limit
+const SPEND_LIMIT_TEXTS: [&str; 2] = [
+    "you have reached your specified api usage limits",
+    "you have reached your specified workspace api usage limits",
+];
+
+/// Classifies an Anthropic error. `status` is the HTTP status, or `None` for an error
+/// with no HTTP response (a transport failure) or one that arrived mid-stream. `body` is
+/// the `{"type":"error","error":{"type":..,"message":..}}` envelope when there is one,
+/// otherwise any text describing the failure.
+///
+/// The envelope's `error.type` decides first; the status decides when the type is
+/// missing or unknown. With neither, the request was cut off: `Dropped`.
+pub fn classify_anthropic(status: Option<u16>, headers: &HeaderMap, body: &str) -> ErrorClass {
+    let (kind, message) = envelope(body);
+    if body.contains(SPEND_CAP_CODE) {
+        return ErrorClass::SpendCap;
+    }
+    let lower = message.to_ascii_lowercase();
+    let by_type = match kind.as_deref() {
+        Some("rate_limit_error") => Some(429),
+        Some("billing_error") => Some(402),
+        Some("authentication_error") => Some(401),
+        Some("permission_error") => Some(403),
+        Some("not_found_error") => Some(404),
+        Some("request_too_large") => Some(413),
+        Some("invalid_request_error") => Some(400),
+        Some("api_error") => Some(500),
+        Some("timeout_error") => Some(504),
+        Some("overloaded_error") => Some(529),
+        _ => None,
+    };
+    let Some(code) = by_type.or(status) else {
+        return ErrorClass::Dropped;
+    };
+    match code {
+        429 => ErrorClass::RateLimited {
+            retry_after: retry_after(headers),
+        },
+        402 => ErrorClass::CreditsExhausted,
+        401 | 403 => ErrorClass::Auth,
+        404 if message.starts_with("model:") => ErrorClass::RetiredModel,
+        400 if SPEND_LIMIT_TEXTS.iter().any(|t| lower.starts_with(t)) => ErrorClass::SpendCap,
+        400 if lower.contains("prompt is too long") => ErrorClass::ContextOverflow,
+        500..=599 => ErrorClass::Overloaded,
+        _ => ErrorClass::Invalid,
+    }
+}
+
+/// The envelope's `error.type` and `error.message`, or no type and the whole body.
+fn envelope(body: &str) -> (Option<String>, String) {
+    let Ok(v) = serde_json::from_str::<Value>(body) else {
+        return (None, body.to_owned());
+    };
+    let error = &v["error"];
+    let kind = error["type"].as_str().map(str::to_owned);
+    let message = error["message"].as_str().unwrap_or(body).to_owned();
+    (kind, message)
+}
+
+/// `retry-after` in whole seconds. Anthropic sends delta-seconds; an HTTP date is
+/// ignored and the caller backs off instead.
+fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let v = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    v.parse::<u64>().ok().map(Duration::from_secs)
+}
