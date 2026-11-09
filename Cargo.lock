@@ -439,6 +439,13 @@ dependencies = [
 [[package]]
 name = "fusor-config"
 version = "0.0.1"
+dependencies = [
+ "fusor-config",
+ "fusor-protocol",
+ "serde_json",
+ "tempfile",
+ "url",
+]
 
 [[package]]
 name = "fusor-eval"
