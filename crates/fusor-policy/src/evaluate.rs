@@ -8,11 +8,15 @@ use serde_json::Value;
 
 use crate::denied::denied_class;
 use crate::paths::{
-    expand_home, forms, glob_may_hit_secret, is_protected_path, is_secret_path, normalize, resolve,
+    expand_braces, expand_home, forms, glob_may_hit_secret, has_unresolved_link, is_protected_path,
+    is_secret_path, normalize, resolve,
 };
 use crate::readonly::is_read_only;
-use crate::rule::{Rule, RuleKind, parse_rule};
-use crate::shell::{SimpleCommand, Strip, basename, is_dynamic, split_commands, strip_wrappers};
+use crate::rule::{Rule, RuleError, RuleKind, parse_rule};
+use crate::shell::{
+    SimpleCommand, Strip, basename, is_dynamic, reads_script_from_stdin, split_commands,
+    strip_wrappers,
+};
 
 /// Prefixed to the reason when an unattended run turns an Ask into a Deny.
 pub const UNATTENDED_PREFIX: &str = "no one can approve this in an unattended run; do not retry: ";
@@ -52,7 +56,8 @@ impl PermissionMode {
     }
 }
 
-/// Rules, mode and the paths the policy needs. Rules that do not parse are dropped.
+/// Rules, mode and the paths the policy needs. Rules that do not parse are left out of the
+/// lists and recorded in `invalid_rules`, so the caller can report them.
 #[derive(Debug, Clone)]
 pub struct Policy {
     pub deny: Vec<Rule>,
@@ -64,6 +69,8 @@ pub struct Policy {
     pub home: PathBuf,
     /// The resolved `ConfigPaths.fusor_dir`, so `FUSOR_HOME` moves the trust file with it.
     pub fusor_dir: PathBuf,
+    /// Rules that did not parse, deny list first, then ask, then allow.
+    pub invalid_rules: Vec<RuleError>,
 }
 
 impl Policy {
@@ -75,16 +82,23 @@ impl Policy {
         home: &Path,
         fusor_dir: &Path,
     ) -> Self {
-        let parse = |rules: &[(String, fusor_config::RuleOrigin)]| {
-            rules
-                .iter()
-                .filter_map(|(text, origin)| parse_rule(text, origin.clone()).ok())
-                .collect()
+        let mut invalid_rules = Vec::new();
+        let mut parse = |rules: &[(String, fusor_config::RuleOrigin)]| {
+            let mut parsed = Vec::new();
+            for (text, origin) in rules {
+                match parse_rule(text, origin.clone()) {
+                    Ok(rule) => parsed.push(rule),
+                    Err(e) => invalid_rules.push(e),
+                }
+            }
+            parsed
         };
+        let (deny, ask, allow) = (parse(&p.deny), parse(&p.ask), parse(&p.allow));
         Self {
-            deny: parse(&p.deny),
-            ask: parse(&p.ask),
-            allow: parse(&p.allow),
+            deny,
+            ask,
+            allow,
+            invalid_rules,
             mode,
             unattended,
             project_root: project_root.to_path_buf(),
@@ -138,17 +152,19 @@ impl<'a> Ctx<'a> {
     }
 
     fn is_protected(&self, path: &Path) -> bool {
-        forms(path).iter().any(|f| {
-            self.roots
-                .iter()
-                .any(|r| self.fusor_dirs.iter().any(|d| is_protected_path(f, r, d)))
-        })
+        has_unresolved_link(path)
+            || forms(path).iter().any(|f| {
+                self.roots
+                    .iter()
+                    .any(|r| self.fusor_dirs.iter().any(|d| is_protected_path(f, r, d)))
+            })
     }
 
     fn inside_root(&self, path: &Path) -> bool {
-        forms(path)
-            .iter()
-            .all(|f| self.roots.iter().any(|r| f.starts_with(r)))
+        !has_unresolved_link(path)
+            && forms(path)
+                .iter()
+                .all(|f| self.roots.iter().any(|r| f.starts_with(r)))
     }
 }
 
@@ -186,6 +202,11 @@ pub fn evaluate(p: &Policy, call: &ToolCall) -> Decision {
         "Bash" => bash(&cx, call),
         "Read" | "Glob" | "Grep" | "LSP" => read(&cx, call),
         "Edit" | "Write" | "NotebookEdit" => edit(&cx, call),
+        // Reads only this session's own stored tool output.
+        "ReadStored" => match other(p, call) {
+            Outcome::Ask(AskKind::Plain, _) => Outcome::Allow,
+            decided => decided,
+        },
         _ => other(p, call),
     };
     let (kind, reason) = match outcome {
@@ -276,8 +297,22 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
         }
     }
 
-    // 4. Deny rules, on the command and on redirect targets.
+    // 4. Deny rules, on the command, on its arguments read as paths (Read rules), and on
+    // redirect targets.
     for c in &cmds {
+        for arg in c.argv.iter().skip(1) {
+            for cwd in &cwds {
+                let path =
+                    normalize(&cwd.join(expand_home(arg, &p.home).unwrap_or_else(|| arg.clone())));
+                if let Some(r) = path_rule(p, RuleKind::Deny, "Read", &path, call.cwd) {
+                    return Outcome::Deny(format!(
+                        "`{}` names {arg}, which matches the deny rule {}",
+                        show(c),
+                        rule_text(r)
+                    ));
+                }
+            }
+        }
         if let Some(r) = p.deny.iter().find(|r| r.matches_command(c, RuleKind::Deny)) {
             return Outcome::Deny(format!(
                 "`{}` matches the deny rule {}",
@@ -317,6 +352,21 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
             asks.push((
                 AskKind::Sticky,
                 format!("`{}` names its command only at run time", show(c)),
+            ));
+        } else if reads_script_from_stdin(&c.argv) {
+            asks.push((
+                AskKind::Sticky,
+                format!("`{}` runs a script read from standard input", show(c)),
+            ));
+        }
+        if let Some(r) = c.redirects.iter().find(|r| r.is_risky()) {
+            asks.push((
+                AskKind::Sticky,
+                format!(
+                    "`{}` redirects to {}, a network socket or a target known only at run time",
+                    show(c),
+                    r.target
+                ),
             ));
         }
     }
@@ -402,9 +452,24 @@ fn possible_cwds(cmds: &[SimpleCommand], cwd: &Path, home: &Path) -> Vec<PathBuf
 /// Whether a shell word may name a secret path, read as a path from each possible cwd,
 /// with home expanded, and including the part after an `=` (`--key=~/.ssh/id`).
 fn word_names_secret(cx: &Ctx, word: &str, cwds: &[PathBuf]) -> bool {
+    // Brace expansion first: `.{e,x}nv` is `.env` and `.xnv`.
+    let Some(words) = expand_braces(word, 1024) else {
+        // Too many words to check one by one.
+        return true;
+    };
+    words
+        .iter()
+        .any(|w| expanded_word_names_secret(cx, w, cwds))
+}
+
+fn expanded_word_names_secret(cx: &Ctx, word: &str, cwds: &[PathBuf]) -> bool {
     let mut candidates = vec![word.to_owned()];
     if let Some((_, after)) = word.split_once('=') {
         candidates.push(after.to_owned());
+    }
+    // Text attached to a short option: `grep -f.env`, `ssh -i~/.ssh/id`.
+    if word.len() > 2 && word.starts_with('-') && !word.starts_with("--") {
+        candidates.push(word[2..].to_owned());
     }
     // A word that substitutes its directory (`$(cmd)/.ssh/id_rsa`) could start at home or
     // at the Fusor directory, so each static tail after a `/` is tried from both.
@@ -417,20 +482,36 @@ fn word_names_secret(cx: &Ctx, word: &str, cwds: &[PathBuf]) -> bool {
             let bases = [&cx.p.home, &cx.p.fusor_dir];
             if bases
                 .iter()
-                .any(|b| word_names_secret(cx, tail, &[normalize(b)]))
+                .any(|b| expanded_word_names_secret(cx, tail, &[normalize(b)]))
             {
                 return true;
             }
         }
     }
     for candidate in candidates {
-        let expanded = expand_home(&candidate, &cx.p.home).unwrap_or(candidate);
-        if expanded.is_empty() {
+        // `~+` and `~-` are the current and previous directories: any directory the
+        // command may be in.
+        let relative_to_cwd = candidate
+            .strip_prefix("~+")
+            .or_else(|| candidate.strip_prefix("~-"))
+            .filter(|rest| rest.is_empty() || rest.starts_with('/'));
+        let mut bases = cwds.to_vec();
+        if candidate.starts_with("~-") {
+            // The previous directory comes from the environment: it may be anywhere.
+            bases.extend([normalize(&cx.p.home), PathBuf::from("/")]);
+        }
+        let candidate = match relative_to_cwd {
+            Some(rest) => format!(".{rest}"),
+            None => expand_home(&candidate, &cx.p.home).unwrap_or(candidate),
+        };
+        // Each expansion or substitution stands for any text.
+        let candidate = dynamic_as_glob(&candidate);
+        if candidate.is_empty() {
             continue;
         }
-        let globbed = expanded.contains(['*', '?', '[']);
-        for cwd in cwds {
-            let path = normalize(&cwd.join(&expanded));
+        let globbed = candidate.contains(['*', '?', '[']);
+        for cwd in &bases {
+            let path = normalize(&cwd.join(&candidate));
             let hit = if globbed {
                 cx.glob_is_secret(&path)
             } else {
@@ -442,6 +523,55 @@ fn word_names_secret(cx: &Ctx, word: &str, cwds: &[PathBuf]) -> bool {
         }
     }
     false
+}
+
+/// `word` with each `$name`, `${...}`, `$(...)` and backtick span replaced by `*`.
+fn dynamic_as_glob(word: &str) -> String {
+    let chars: Vec<char> = word.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    // The index after the bracket that closes the one at `i`, or the end.
+    let close = |i: usize, open: char, shut: char| {
+        let mut depth = 0;
+        for (j, &c) in chars.iter().enumerate().skip(i) {
+            if c == open {
+                depth += 1;
+            } else if c == shut {
+                depth -= 1;
+                if depth == 0 {
+                    return j + 1;
+                }
+            }
+        }
+        chars.len()
+    };
+    while i < chars.len() {
+        match (chars[i], chars.get(i + 1)) {
+            ('$', Some('(')) => i = close(i + 1, '(', ')'),
+            ('$', Some('{')) => i = close(i + 1, '{', '}'),
+            ('$', Some(c)) if c.is_ascii_alphanumeric() || "_?$!#@*-".contains(*c) => {
+                i += 2;
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+            }
+            ('`', _) => {
+                i = chars[i + 1..]
+                    .iter()
+                    .position(|&c| c == '`')
+                    .map_or(chars.len(), |p| i + p + 2);
+            }
+            (c, _) => {
+                out.push(c);
+                i += 1;
+                continue;
+            }
+        }
+        if !out.ends_with('*') {
+            out.push('*');
+        }
+    }
+    out
 }
 
 fn rule_text(r: &Rule) -> String {
@@ -465,7 +595,15 @@ fn path_rule<'p>(
             // A Read deny or ask also covers Edit and Write; an Edit allow implies Read.
             || (kind != RuleKind::Allow && r.tool == "Read" && matches!(tool, "Edit" | "Write"))
             || (kind == RuleKind::Allow && r.tool == "Edit" && matches!(tool, "Read" | "Glob" | "Grep" | "LSP"));
-        names && forms(path).iter().any(|f| r.matches_path(f, &cwd, &p.home, kind))
+        let forms = forms(path);
+        let hit = |f: &PathBuf| r.matches_path(f, &cwd, &p.home, kind);
+        // An allow must hold for the path both as written and as its links resolve.
+        names
+            && if kind == RuleKind::Allow {
+                forms.iter().all(hit)
+            } else {
+                forms.iter().any(hit)
+            }
     })
 }
 

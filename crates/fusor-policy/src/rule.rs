@@ -8,7 +8,7 @@ use globset::GlobBuilder;
 use serde_json::Value;
 
 use crate::readonly::{is_dangerous_assignment, is_hazardous};
-use crate::shell::{SimpleCommand, Strip, basename, strip_wrappers};
+use crate::shell::{Redirect, SimpleCommand, Strip, basename, strip_wrappers};
 
 /// A parsed permission rule. `spec` is `None` for a bare tool name, and `Bash(*)` parses
 /// as bare `Bash`.
@@ -42,6 +42,9 @@ impl fmt::Display for RuleError {
 
 impl std::error::Error for RuleError {}
 
+/// Input fields a parameter rule may not name; their own specifier forms cover them.
+const PRIMARY_FIELDS: &[&str] = &["command", "file_path", "path", "notebook_path", "url"];
+
 pub fn parse_rule(s: &str, origin: RuleOrigin) -> Result<Rule, RuleError> {
     let err = |reason| RuleError {
         rule: s.to_owned(),
@@ -67,6 +70,14 @@ pub fn parse_rule(s: &str, origin: RuleOrigin) -> Result<Rule, RuleError> {
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '*'))
     {
         return Err(err("the tool name has characters a tool name cannot have"));
+    }
+    if tool != "Bash"
+        && let Some((param, _)) = spec.and_then(|s| s.split_once(':'))
+        && PRIMARY_FIELDS.contains(&param)
+    {
+        return Err(err(
+            "parameter rules on a primary field (command, file_path, path, notebook_path, url) are refused",
+        ));
     }
     let spec = spec
         .filter(|s| !(tool == "Bash" && *s == "*"))
@@ -130,6 +141,7 @@ impl Rule {
                 if c.assignments
                     .iter()
                     .any(|(n, _)| is_dangerous_assignment(n))
+                    || c.redirects.iter().any(Redirect::is_risky)
                 {
                     return false;
                 }
@@ -194,8 +206,30 @@ impl Rule {
         } else {
             (cwd, spec.as_str(), true)
         };
-        let pattern = pattern.trim_end_matches('/');
-        let Ok(rel) = path.strip_prefix(crate::paths::normalize(anchor)) else {
+        let mut pattern = pattern.trim_end_matches('/');
+        let mut anchor = anchor.to_path_buf();
+        let mut relative = relative;
+        // Leading `..` segments move the anchor up: `../secret/**` from `/a/b` is `/a/secret/**`.
+        loop {
+            if let Some(rest) = pattern.strip_prefix("../") {
+                anchor.push("..");
+                pattern = rest;
+            } else if pattern == ".." {
+                anchor.push("..");
+                pattern = "";
+            } else if let Some(rest) = pattern.strip_prefix("./") {
+                pattern = rest;
+            } else {
+                break;
+            }
+            relative = false;
+        }
+        if pattern.split('/').any(|seg| seg == ".." || seg == ".") {
+            // A pattern that cannot be anchored blocks in deny and ask lists and approves
+            // nothing.
+            return kind != RuleKind::Allow;
+        }
+        let Ok(rel) = path.strip_prefix(crate::paths::normalize(&anchor)) else {
             return false;
         };
         if pattern.is_empty() {

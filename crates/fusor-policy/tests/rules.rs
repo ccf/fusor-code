@@ -14,8 +14,8 @@ fn origin() -> RuleOrigin {
 
 fn bash_matches(rule: &str, command: &str, kind: RuleKind) -> bool {
     let rule = parse_rule(rule, origin()).unwrap();
+    // The first command is the one written; `find -exec` adds the command it runs.
     let cmds = split_commands(command).unwrap();
-    assert_eq!(cmds.len(), 1, "{command} should be one simple command");
     rule.matches_command(&cmds[0], kind)
 }
 

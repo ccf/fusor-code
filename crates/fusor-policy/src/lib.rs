@@ -4,6 +4,12 @@
 //! the permission mode, the Denied class, secret and protected paths, and a parse of Bash
 //! commands. With no OS sandbox in M0 this is the main line of defence, so whatever the
 //! policy cannot fully understand resolves to Ask or Deny, never Allow.
+//!
+//! The Denied class (`git push`, force operations, deploy tools) is found by parsing, so it
+//! is a syntactic, best-effort guard. It holds against shell constructs the parser models,
+//! but not against inline interpreter code such as `python3 -c '...'`, which no parse of the
+//! shell can close. Under `bypassPermissions`, which the user chooses explicitly, such
+//! code is approved like any other command.
 
 mod denied;
 mod evaluate;

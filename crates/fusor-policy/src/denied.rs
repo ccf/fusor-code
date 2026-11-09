@@ -16,6 +16,11 @@ pub fn denied_class(c: &SimpleCommand) -> Option<&'static str> {
     let deploy = |hit: bool| hit.then_some(DEPLOY);
     match basename(name).as_str() {
         "git" => git_class(args),
+        n if n.starts_with("git-") => {
+            let mut sub_and_args = vec![n["git-".len()..].to_owned()];
+            sub_and_args.extend(args.iter().cloned());
+            git_subcommand_class(&sub_and_args)
+        }
         "npm" | "pnpm" | "yarn" | "cargo" => deploy(has(&["publish"])),
         "twine" => deploy(has(&["upload"])),
         "docker" => deploy(has(&["push"])),
@@ -33,37 +38,89 @@ pub fn denied_class(c: &SimpleCommand) -> Option<&'static str> {
     }
 }
 
+/// Git's global options, and whether each takes the next word as its value.
+const GIT_GLOBAL: &[(&str, bool)] = &[
+    ("-C", true),
+    ("-c", true),
+    ("--config-env", true),
+    ("--git-dir", true),
+    ("--work-tree", true),
+    ("--namespace", true),
+    ("--super-prefix", true),
+    ("--attr-source", true),
+    ("--list-cmds", true),
+    ("--exec-path", false),
+    ("--html-path", false),
+    ("--man-path", false),
+    ("--info-path", false),
+    ("-p", false),
+    ("--paginate", false),
+    ("-P", false),
+    ("--no-pager", false),
+    ("--bare", false),
+    ("--no-replace-objects", false),
+    ("--no-lazy-fetch", false),
+    ("--no-optional-locks", false),
+    ("--no-advice", false),
+    ("--literal-pathspecs", false),
+    ("--glob-pathspecs", false),
+    ("--noglob-pathspecs", false),
+    ("--icase-pathspecs", false),
+    ("--version", false),
+    ("--help", false),
+];
+
+const GIT_UNKNOWN: &str = "git with a global option the policy does not know";
+
 fn git_class(args: &[String]) -> Option<&'static str> {
     let mut i = 0;
     while let Some(a) = args.get(i) {
         if !a.starts_with('-') {
             break;
         }
-        match a.as_str() {
-            "-c" | "--config-env" => {
-                // An alias defined on the command line could name push.
-                if args
-                    .get(i + 1)
-                    .is_some_and(|v| v.to_lowercase().starts_with("alias."))
-                {
-                    return Some(GIT_PUSH);
-                }
-                i += 2;
+        let (flag, attached) = match a.split_once('=') {
+            Some((flag, _)) if flag.starts_with("--") => (flag, true),
+            _ => (a.as_str(), false),
+        };
+        let Some(&(_, takes_value)) = GIT_GLOBAL.iter().find(|(name, _)| *name == flag) else {
+            // It might take a value and hide the subcommand behind it.
+            return Some(GIT_UNKNOWN);
+        };
+        if matches!(flag, "-c" | "--config-env") {
+            // An alias defined on the command line could name push.
+            let value = if attached {
+                a.split_once('=').map(|(_, v)| v)
+            } else {
+                args.get(i + 1).map(String::as_str)
+            };
+            if value.is_some_and(|v| v.to_lowercase().starts_with("alias.")) {
+                return Some(GIT_PUSH);
             }
-            "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix" => i += 2,
-            _ => i += 1,
         }
+        i += if takes_value && !attached { 2 } else { 1 };
     }
-    let (sub, rest) = args.get(i..)?.split_first()?;
-    let flag = |long: &str, short: char| {
-        rest.iter()
-            .any(|a| a == long || (is_short_cluster(a) && a.contains(short)))
+    git_subcommand_class(args.get(i..)?)
+}
+
+/// The class of `git SUB ARGS...` (also reached from `git-SUB` executables).
+fn git_subcommand_class(sub_and_args: &[String]) -> Option<&'static str> {
+    let (sub, rest) = sub_and_args.split_first()?;
+    // Git accepts any unambiguous prefix of a long option: `--ha` is `--hard`.
+    let long = |full: &str| {
+        rest.iter().any(|a| {
+            let flag = a.split('=').next().unwrap_or(a);
+            flag.len() >= 3 && flag.starts_with("--") && full.starts_with(flag)
+        })
     };
+    let short = |c: char| rest.iter().any(|a| is_short_cluster(a) && a.contains(c));
     let hit = match sub.as_str() {
-        "push" => return Some(GIT_PUSH),
-        "reset" => rest.iter().any(|a| a == "--hard"),
-        "clean" | "checkout" => flag("--force", 'f'),
-        "branch" => flag("", 'D') || (flag("--delete", 'd') && flag("--force", 'f')),
+        "push" | "send-pack" => return Some(GIT_PUSH),
+        "subtree" | "lfs" if rest.iter().any(|a| a == "push") => return Some(GIT_PUSH),
+        "reset" => long("--hard"),
+        "clean" | "checkout" => long("--force") || short('f'),
+        "branch" => {
+            short('D') || ((long("--delete") || short('d')) && (long("--force") || short('f')))
+        }
         _ => false,
     };
     hit.then_some(FORCE)

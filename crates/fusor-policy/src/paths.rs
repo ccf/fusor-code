@@ -16,7 +16,15 @@ const SECRET_FILES: &[&str] = &[
     ".netrc",
     ".claude/.credentials.json",
     ".codex/auth.json",
+    ".config/gh/hosts.yml",
+    ".git-credentials",
+    ".npmrc",
+    ".pypirc",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
 ];
+/// Files under `/proc/<pid>/` that expose a process's environment, memory or arguments.
+const PROC_SECRETS: &[&str] = &["environ", "mem", "cmdline"];
 /// `.env.*` files that hold no secrets by convention.
 const ENV_EXCEPTIONS: &[&str] = &[".env.example", ".env.sample", ".env.template"];
 
@@ -102,6 +110,12 @@ pub fn is_secret_path(p: &Path, home: &Path, fusor_dir: &Path) -> bool {
     if p == lower(&normalize(fusor_dir)).join("trust.json") {
         return true;
     }
+    if p.starts_with("/proc")
+        && p.file_name()
+            .is_some_and(|f| PROC_SECRETS.contains(&f.to_string_lossy().as_ref()))
+    {
+        return true;
+    }
     p.components()
         .any(|c| is_env_name(&c.as_os_str().to_string_lossy()))
 }
@@ -159,6 +173,13 @@ pub(crate) fn glob_may_hit_secret(pattern: &Path, home: &Path, fusor_dir: &Path)
         {
             return true;
         }
+    }
+    if comps.get(1).is_some_and(|c| component_matches(c, "proc"))
+        && comps
+            .last()
+            .is_some_and(|last| PROC_SECRETS.iter().any(|n| component_matches(last, n)))
+    {
+        return true;
     }
     comps.last().is_some_and(|last| {
         [".env", ".env.local", ".env.production"]
@@ -274,30 +295,150 @@ pub(crate) fn resolve(s: &str, cwd: &Path, home: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// `p` itself and, when it differs, `p` with symlinks resolved in its longest existing
-/// ancestor, so `/tmp/x` on macOS also reads as `/private/tmp/x`.
+/// `p` itself and, when it differs, `p` with every symlink resolved, so `/tmp/x` on macOS
+/// also reads as `/private/tmp/x` and a dangling link reads as its target.
 pub(crate) fn forms(p: &Path) -> Vec<PathBuf> {
     let p = normalize(p);
     let mut out = vec![p.clone()];
-    let mut base = p.as_path();
+    if let Some(real) = resolve_links(&p, 0)
+        && real != p
+    {
+        out.push(real);
+    }
+    out
+}
+
+/// Whether `p` passes through a symlink that cannot be resolved (a loop, or one that
+/// cannot be read). Such a path is treated as outside the project and protected.
+pub(crate) fn has_unresolved_link(p: &Path) -> bool {
+    resolve_links(&normalize(p), 0).is_none()
+}
+
+/// `p` with symlinks resolved: the longest existing ancestor through `canonicalize`, and
+/// a dangling link by reading it. `None` when a link cannot be resolved.
+fn resolve_links(p: &Path, depth: u32) -> Option<PathBuf> {
+    if depth > 16 {
+        return None;
+    }
+    let mut base = p;
     let mut tail = Vec::new();
     loop {
         if let Ok(mut real) = std::fs::canonicalize(base) {
-            for t in tail.iter().rev() {
-                real.push(t);
-            }
-            if real != p {
-                out.push(real);
-            }
-            break;
+            real.extend(tail.iter().rev());
+            return Some(real);
+        }
+        if std::fs::symlink_metadata(base).is_ok_and(|m| m.file_type().is_symlink()) {
+            let target = std::fs::read_link(base).ok()?;
+            let mut next = normalize(&base.parent()?.join(target));
+            next.extend(tail.iter().rev());
+            return resolve_links(&next, depth + 1);
         }
         match (base.file_name(), base.parent()) {
             (Some(name), Some(parent)) => {
                 tail.push(name.to_owned());
                 base = parent;
             }
-            _ => break,
+            _ => return Some(p.to_path_buf()),
         }
     }
-    out
+}
+
+/// Bash brace expansion of `word`: `a{b,c}d` and `{1..3}`, `{a..e}` sequences. `None`
+/// when it would give more than `limit` words.
+pub(crate) fn expand_braces(word: &str, limit: usize) -> Option<Vec<String>> {
+    let b = word.as_bytes();
+    for i in 0..b.len() {
+        if b[i] != b'{' || (i > 0 && b[i - 1] == b'$') {
+            continue;
+        }
+        let mut depth = 0;
+        let mut commas = Vec::new();
+        let mut close = None;
+        for (j, &c) in b.iter().enumerate().skip(i) {
+            match c {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(j);
+                        break;
+                    }
+                }
+                b',' if depth == 1 => commas.push(j),
+                _ => {}
+            }
+        }
+        let Some(close) = close else { continue };
+        let alternatives = if commas.is_empty() {
+            match sequence(&word[i + 1..close], limit) {
+                Some(Ok(seq)) => seq,
+                Some(Err(())) => return None,
+                None => continue,
+            }
+        } else {
+            let mut bounds = vec![i];
+            bounds.extend(&commas);
+            bounds.push(close);
+            bounds
+                .windows(2)
+                .map(|w| word[w[0] + 1..w[1]].to_owned())
+                .collect()
+        };
+        let (pre, post) = (&word[..i], &word[close + 1..]);
+        let mut out = Vec::new();
+        for alt in alternatives {
+            for expanded in expand_braces(&format!("{pre}{alt}{post}"), limit)? {
+                out.push(expanded);
+                if out.len() > limit {
+                    return None;
+                }
+            }
+        }
+        return Some(out);
+    }
+    Some(vec![word.to_owned()])
+}
+
+/// `x..y` or `x..y..step` over integers or single letters. `None` if `inner` is not a
+/// sequence, `Some(Err)` if it is longer than `limit`.
+fn sequence(inner: &str, limit: usize) -> Option<Result<Vec<String>, ()>> {
+    let parts: Vec<&str> = inner.split("..").collect();
+    if !(2..=3).contains(&parts.len()) {
+        return None;
+    }
+    let step: u64 = match parts.get(2) {
+        Some(s) => s.parse::<i64>().ok()?.unsigned_abs().max(1),
+        None => 1,
+    };
+    let as_char = |s: &str| {
+        let mut c = s.chars();
+        match (c.next(), c.next()) {
+            (Some(ch), None) if ch.is_ascii_alphabetic() => Some(ch as i64),
+            _ => None,
+        }
+    };
+    let (from, to, letters) = match (parts[0].parse::<i64>(), parts[1].parse::<i64>()) {
+        (Ok(a), Ok(b)) => (a, b, false),
+        _ => (as_char(parts[0])?, as_char(parts[1])?, true),
+    };
+    let count = from.abs_diff(to) / step + 1;
+    if count > limit as u64 {
+        return Some(Err(()));
+    }
+    let dir: i128 = if to >= from {
+        step as i128
+    } else {
+        -(step as i128)
+    };
+    let seq = (0..count as i128)
+        .map(|k| from as i128 + k * dir)
+        .map(|v| {
+            if letters {
+                char::from(v as u8).to_string()
+            } else {
+                v.to_string()
+            }
+        })
+        .collect();
+    Some(Ok(seq))
 }

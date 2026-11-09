@@ -262,6 +262,10 @@ fn denied_class_members() {
         ("timeout 5 git push", "git push"),
         ("xargs -n1 git push", "git push"),
         ("env -i A=1 git push", "git push"),
+        ("git send-pack origin", "git push"),
+        ("git subtree push --prefix x o main", "git push"),
+        ("git lfs push origin", "git push"),
+        ("git-push origin", "git push"),
     ] {
         assert_eq!(denied_class(&one(cmd)), Some(class), "{cmd:?}");
     }
@@ -337,4 +341,47 @@ fn secret_path_set() {
         home,
         Path::new("/tmp/fh")
     ));
+}
+
+#[test]
+fn arithmetic_on_variables_is_unparseable() {
+    for cmd in [
+        "echo $((x))",
+        "echo $(($x + 1))",
+        "((x++))",
+        "for ((i=0;i<3;i++)); do ls; done",
+        "[[ $a -eq 1 ]]",
+        "[[ a -lt b ]]",
+        "[[ -v a[i] ]]",
+        "echo ${a[$i]}",
+        "a[i]=2",
+        "echo ${x:y}",
+    ] {
+        assert!(
+            split_commands(cmd).is_err(),
+            "{cmd:?} should be unparseable"
+        );
+    }
+    for cmd in [
+        "echo $((1+2))",
+        "echo $(( 3 * (2+1) ))",
+        "((1+2))",
+        "echo ${a[@]} ${a[1]}",
+        "echo ${x:1:2} ${x: -1} ${x:-def}",
+        "[[ -f a && $x == y ]]",
+        "[[ 1 -eq 1 ]]",
+    ] {
+        assert!(split_commands(cmd).is_ok(), "{cmd:?} should parse");
+    }
+}
+
+#[test]
+fn find_exec_and_fd_exec_commands_are_split() {
+    let names: Vec<String> = split(r"find . -name x -exec rm {} \; -o -execdir git push +")
+        .into_iter()
+        .map(|c| c.argv[0].clone())
+        .collect();
+    assert_eq!(names, ["find", "rm", "git"]);
+    let c = split("fd -e rs -x git push");
+    assert_eq!(c[1].argv, ["git", "push"]);
 }

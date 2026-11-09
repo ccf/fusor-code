@@ -113,14 +113,117 @@ fn split_nested(cmd: &str, depth: usize) -> Result<Vec<SimpleCommand>, Unparseab
     }
     let mut out = Vec::with_capacity(walker.out.len());
     for c in walker.out {
-        let nested = nested_script(&c.argv);
-        out.push(c);
-        if let Some(script) = nested {
-            out.extend(split_nested(&script, depth + 1)?);
-        }
+        push_with_children(c, depth, &mut out)?;
     }
     Ok(out)
 }
+
+/// Pushes `c`, then the commands it runs: a nested shell script, or the command after
+/// `find -exec` and the like or `fd -x`.
+fn push_with_children(
+    c: SimpleCommand,
+    depth: usize,
+    out: &mut Vec<SimpleCommand>,
+) -> Result<(), Unparseable> {
+    if depth > MAX_NESTING {
+        return Err(unparseable("commands are nested too deeply"));
+    }
+    let nested = nested_script(&c.argv);
+    let execs = exec_commands(&c.argv);
+    out.push(c);
+    if let Some(script) = nested {
+        out.extend(split_nested(&script, depth + 1)?);
+    }
+    for argv in execs {
+        push_with_children(
+            SimpleCommand {
+                argv,
+                ..Default::default()
+            },
+            depth + 1,
+            out,
+        )?;
+    }
+    Ok(())
+}
+
+/// The commands `find -exec|-execdir|-ok|-okdir CMD ... ;|+` and `fd -x|-X CMD ...` run.
+fn exec_commands(argv: &[String]) -> Vec<Vec<String>> {
+    let argv = strip_wrappers(argv, Strip::All);
+    let Some((name, args)) = argv.split_first() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    match basename(name).as_str() {
+        "find" => {
+            let mut i = 0;
+            while i < args.len() {
+                if matches!(args[i].as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+                    let end = args[i + 1..]
+                        .iter()
+                        .position(|a| a == ";" || a == "+")
+                        .map_or(args.len(), |p| i + 1 + p);
+                    if end > i + 1 {
+                        out.push(args[i + 1..end].to_vec());
+                    }
+                    i = end;
+                }
+                i += 1;
+            }
+        }
+        "fd" | "fdfind" => {
+            let exec = args.iter().position(|a| {
+                a.starts_with("--exec") || (is_short_cluster(a) && a.ends_with(['x', 'X']))
+            });
+            if let Some(i) = exec {
+                let rest: Vec<String> = args[i + 1..]
+                    .iter()
+                    .take_while(|a| *a != ";")
+                    .cloned()
+                    .collect();
+                if !rest.is_empty() {
+                    out.push(rest);
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Whether `argv` is a shell reading its script from standard input: no `-c` and no
+/// script operand, or `-s`.
+pub(crate) fn reads_script_from_stdin(argv: &[String]) -> bool {
+    let argv = strip_wrappers(argv, Strip::All);
+    let Some((name, args)) = argv.split_first() else {
+        return false;
+    };
+    if !SHELLS.contains(&basename(name).as_str()) {
+        return false;
+    }
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        i += 1;
+        if a == "--" {
+            return args.get(i).is_none();
+        }
+        if matches!(a.as_str(), "-o" | "+o" | "-O" | "+O") {
+            i += 1;
+        } else if is_short_cluster(a) || a.starts_with('+') {
+            if a.contains('c') {
+                return false;
+            }
+            if a.contains('s') {
+                return true;
+            }
+        } else if !a.starts_with("--") {
+            return false;
+        }
+    }
+    true
+}
+
+const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash"];
 
 /// The script a command hands to a shell: `sh -c SCRIPT`, `eval ARGS` or `env -S STRING`.
 fn nested_script(argv: &[String]) -> Option<String> {
@@ -128,7 +231,7 @@ fn nested_script(argv: &[String]) -> Option<String> {
     let name = basename(argv.first()?);
     let args = &argv[1..];
     match name.as_str() {
-        "sh" | "bash" | "zsh" | "dash" | "ksh" | "mksh" | "ash" => {
+        n if SHELLS.contains(&n) => {
             let mut has_c = false;
             let mut i = 0;
             while let Some(a) = args.get(i) {
@@ -250,11 +353,42 @@ impl<'s> Walker<'s> {
                     self.code_text |= t.contains("$(") || t.contains("${") || t.contains('`');
                 }
             }
-            "arithmetic_expansion"
-            | "c_style_for_statement"
-            | "test_command"
-            | "subscript"
-            | "binary_expression"
+            // Arithmetic evaluates variable values as expressions, recursively, and an
+            // array subscript in such a value runs command substitutions. So arithmetic
+            // may hold only literals.
+            "arithmetic_expansion" => {
+                self.evaluates = true;
+                self.literal_arithmetic(node)?;
+            }
+            "c_style_for_statement" => {
+                self.evaluates = true;
+                for field in ["initializer", "condition", "update"] {
+                    let mut cursor = node.walk();
+                    let parts: Vec<Node> =
+                        node.children_by_field_name(field, &mut cursor).collect();
+                    for part in parts {
+                        self.literal_operand(part)?;
+                    }
+                }
+            }
+            "compound_statement" if self.text(node).starts_with("((") => {
+                self.evaluates = true;
+                self.literal_arithmetic(node)?;
+            }
+            "test_command" => {
+                self.evaluates = true;
+                self.test_arithmetic(node)?;
+            }
+            "subscript" => {
+                self.evaluates = true;
+                if let Some(index) = node.child_by_field_name("index") {
+                    let t = self.text(index);
+                    if t != "@" && t != "*" {
+                        self.literal_operand(index)?;
+                    }
+                }
+            }
+            "binary_expression"
             | "unary_expression"
             | "postfix_expression"
             | "ternary_expression"
@@ -264,6 +398,21 @@ impl<'s> Walker<'s> {
                 if t.contains('@') || t.starts_with("${!") {
                     self.evaluates = true;
                 }
+                // `${x:offset:length}` evaluates offset and length as arithmetic.
+                let body = t.trim_start_matches("${").trim_end_matches('}');
+                let name_len = body
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(body.len());
+                if let Some(rest) = body[name_len..].strip_prefix(':')
+                    && !rest.starts_with(['-', '=', '?', '+'])
+                    && !rest
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || " :-+".contains(c))
+                {
+                    return Err(unparseable(
+                        "a substring offset reads a variable, which Bash evaluates as code",
+                    ));
+                }
             }
             _ => {}
         }
@@ -271,6 +420,76 @@ impl<'s> Walker<'s> {
             return Err(unparseable(format!("unsupported shell construct `{kind}`")));
         }
         self.walk_children(node, redirects)
+    }
+
+    /// Refuses arithmetic whose operand `node` is anything but numbers and operators.
+    fn literal_operand(&self, node: Node) -> Result<(), Unparseable> {
+        self.literal_nodes(vec![node])
+    }
+
+    /// Refuses arithmetic below `node` that holds anything but numbers and operators.
+    fn literal_arithmetic(&self, node: Node) -> Result<(), Unparseable> {
+        self.literal_nodes(named_children(node).collect())
+    }
+
+    fn literal_nodes(&self, mut stack: Vec<Node>) -> Result<(), Unparseable> {
+        let literal = |n: Node| match n.kind() {
+            "number"
+            | "binary_expression"
+            | "unary_expression"
+            | "parenthesized_expression"
+            | "ternary_expression"
+            | "comment" => true,
+            "word" => self.text(n).bytes().all(|b| b.is_ascii_digit()),
+            _ => false,
+        };
+        while let Some(n) = stack.pop() {
+            if !literal(n) {
+                return Err(unparseable(format!(
+                    "arithmetic reads `{}`, which Bash evaluates as code",
+                    self.text(n)
+                )));
+            }
+            stack.extend(named_children(n));
+        }
+        Ok(())
+    }
+
+    /// `[[ ]]` compares `-eq`, `-lt` and the like arithmetically, and `-v` evaluates a
+    /// subscript.
+    fn test_arithmetic(&self, node: Node) -> Result<(), Unparseable> {
+        let mut stack: Vec<Node> = named_children(node).collect();
+        while let Some(n) = stack.pop() {
+            if n.kind() == "command_substitution" {
+                continue;
+            }
+            let op = n
+                .child_by_field_name("operator")
+                .map(|o| self.text(o))
+                .unwrap_or_default();
+            match n.kind() {
+                "binary_expression"
+                    if matches!(op, "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge") =>
+                {
+                    for side in ["left", "right"] {
+                        if let Some(operand) = n.child_by_field_name(side)
+                            && !(operand.kind() == "number"
+                                || self.text(operand).bytes().all(|b| b.is_ascii_digit()))
+                        {
+                            return Err(unparseable(
+                                "an arithmetic comparison in `[[ ]]` reads a variable, which Bash evaluates as code",
+                            ));
+                        }
+                    }
+                }
+                "unary_expression" if op == "-v" && self.text(n).contains('[') => {
+                    return Err(unparseable("`[[ -v` evaluates an array subscript"));
+                }
+                _ => {}
+            }
+            stack.extend(named_children(n));
+        }
+        Ok(())
     }
 
     fn walk_children(&mut self, node: Node, redirects: &[Redirect]) -> Result<(), Unparseable> {
@@ -575,9 +794,34 @@ pub(crate) fn basename(word: &str) -> String {
     word.rsplit('/').next().unwrap_or(word).to_lowercase()
 }
 
-/// A word whose value Bash only knows at run time: an expansion, a substitution or a glob.
+/// A word whose value Bash only knows at run time: an expansion, a substitution, a glob,
+/// a brace expansion, or `~+` and `~-` (the current and previous directories).
 pub(crate) fn is_dynamic(word: &str) -> bool {
-    word.contains(['$', '`', '*', '?']) || (word.contains('[') && word != "[")
+    word.contains(['$', '`', '*', '?', '{'])
+        || (word.contains('[') && word != "[")
+        || word.starts_with("~+")
+        || word.starts_with("~-")
+}
+
+/// A word holding an expansion or substitution, whose value only exists at run time.
+pub(crate) fn has_expansion(word: &str) -> bool {
+    word.contains(['$', '`']) || word.starts_with("~+") || word.starts_with("~-")
+}
+
+impl Redirect {
+    /// A heredoc or herestring, whose target is data rather than a path.
+    pub(crate) fn is_data(&self) -> bool {
+        self.op.starts_with("<<")
+    }
+
+    /// A redirect to a network socket (`/dev/tcp/...`, `/dev/udp/...`) or to a target only
+    /// known at run time. No mode or rule approves one without a person.
+    pub(crate) fn is_risky(&self) -> bool {
+        !self.is_data()
+            && (self.target.contains("dev/tcp/")
+                || self.target.contains("dev/udp/")
+                || has_expansion(&self.target))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
