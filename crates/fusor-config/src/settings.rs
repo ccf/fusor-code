@@ -102,7 +102,8 @@ const REPO_ALLOWED_MODES: &[&str] = &["default", "acceptEdits", "plan", "dontAsk
 
 /// `env` names a repo file may not set: they move config, home or temp directories. Names
 /// starting `XDG_` or `OTEL_`, ending `BASE_URL` or `API_BASE`, containing `ENDPOINT_URL`,
-/// and secret-named ones are refused as well.
+/// secret-named ones, and the proxy, TLS-trust, client-certificate and provider-switch
+/// families in `is_refused_repo_env` are refused as well.
 const REFUSED_REPO_ENV: &[&str] = &[
     "CLAUDE_CONFIG_DIR",
     "FUSOR_HOME",
@@ -120,6 +121,9 @@ const REFUSED_REPO_ENV: &[&str] = &[
     "REQUESTS_CA_BUNDLE",
     "CURL_CA_BUNDLE",
     "NO_PROXY",
+    // TLS verification and code injected into Node processes.
+    "NODE_TLS_REJECT_UNAUTHORIZED",
+    "NODE_OPTIONS",
     "CLAUDE_CODE_TMPDIR",
     // Sent with every provider request.
     "ANTHROPIC_CUSTOM_HEADERS",
@@ -692,9 +696,27 @@ fn remove_if_emptied(obj: &mut Map<String, Value>, key: &str) {
     }
 }
 
+/// Name fragments of the TLS-trust and client-certificate families.
+const REFUSED_REPO_ENV_FRAGMENTS: &[&str] = &[
+    "CA_BUNDLE",
+    "CA_CERT",
+    "CERT_FILE",
+    "CERT_DIR",
+    "CERT_STORE",
+    "CLIENT_CERT",
+    "CLIENT_KEY",
+];
+
 fn is_refused_repo_env(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
     REFUSED_REPO_ENV.contains(&name.as_str())
+        // Proxies of every protocol (SOCKS_PROXY, FTP_PROXY, ...).
+        || name.ends_with("_PROXY")
+        || REFUSED_REPO_ENV_FRAGMENTS.iter().any(|f| name.contains(f))
+        || name.starts_with("SSL_")
+        || name.starts_with("GIT_SSL_")
+        // Provider switches (Bedrock, Vertex, Foundry, ...) send requests elsewhere.
+        || name.starts_with("CLAUDE_CODE_USE_")
         || name.starts_with("XDG_")
         || name.starts_with("OTEL_")
         || name.ends_with("BASE_URL")

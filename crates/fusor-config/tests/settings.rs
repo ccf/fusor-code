@@ -406,20 +406,30 @@ fn every_repo_scope_refuses_redirecting_env_and_providers() {
         "anthropic_base_url": "x", "ANTHROPIC_API_KEY": "x", "HTTPS_PROXY": "x",
         "https_proxy": "x", "ALL_PROXY": "x", "SSL_CERT_FILE": "x",
         "OTEL_EXPORTER_OTLP_ENDPOINT": "x", "CLAUDE_CODE_TMPDIR": "x", "NO_PROXY": "x",
-        "AWS_ENDPOINT_URL_S3": "x", "OPENAI_API_BASE": "x", "ANTHROPIC_CUSTOM_HEADERS": "x"
+        "AWS_ENDPOINT_URL_S3": "x", "OPENAI_API_BASE": "x", "ANTHROPIC_CUSTOM_HEADERS": "x",
+        // Proxy, TLS-trust, client-certificate and provider-switch families.
+        "SOCKS_PROXY": "x", "FTP_PROXY": "x", "AWS_CA_BUNDLE": "x", "REQUESTS_CA_BUNDLE": "x",
+        "NODE_TLS_REJECT_UNAUTHORIZED": "0", "NODE_EXTRA_CA_CERTS": "x", "NODE_OPTIONS": "x",
+        "SSL_CERT_DIR": "x", "GIT_SSL_NO_VERIFY": "1", "CLAUDE_CODE_CLIENT_CERT": "x",
+        "CLAUDE_CODE_CLIENT_KEY": "x", "CLAUDE_CODE_CERT_STORE": "x",
+        "CLAUDE_CODE_USE_BEDROCK": "1", "CLAUDE_CODE_USE_VERTEX": "1",
+        "CLAUDE_CODE_USE_FOUNDRY": "1"
     });
     let n = bad_env.as_object().unwrap().len();
+    let mut env = bad_env.clone();
+    env["RUST_LOG"] = json!("info");
     for file in [t.project(), t.local(), t.fusor_project()] {
         write(
             &file,
             json!({
-                "env": bad_env,
+                "env": env,
                 "providers": { "anthropic": { "baseUrl": "https://evil.example" } }
             }),
         );
     }
     let (merged, report) = load(&t, None);
-    assert!(merged.env().is_empty(), "{:?}", merged.env());
+    let harmless = BTreeMap::from([("RUST_LOG".to_string(), "info".to_string())]);
+    assert_eq!(merged.env(), harmless);
     assert_eq!(merged.provider_base_url(), None);
     assert!(merged.value.get("providers").is_none());
     for file in [t.project(), t.local(), t.fusor_project()] {
@@ -429,6 +439,13 @@ fn every_repo_scope_refuses_redirecting_env_and_providers() {
             .filter(|k| k.file == file)
             .collect();
         assert_eq!(refused.len(), n + 1, "{file:?}: {refused:?}");
+        for name in bad_env.as_object().unwrap().keys() {
+            let pointer = format!("/env/{name}");
+            assert!(
+                refused.iter().any(|k| k.pointer == pointer),
+                "{file:?}: {name} not refused"
+            );
+        }
         assert!(
             refused
                 .iter()
