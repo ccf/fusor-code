@@ -136,9 +136,13 @@ pub enum LogEvent {
         is_error: bool,
         duration_ms: u64,
     },
+    /// A failed provider attempt. `usage` is what the attempt was billed for, present
+    /// when the response started before it failed.
     ProviderError {
         class: ErrorClass,
         attempt: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<Usage>,
     },
     SessionEnded {
         outcome: SessionOutcome,
