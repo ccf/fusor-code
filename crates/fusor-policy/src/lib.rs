@@ -30,7 +30,13 @@
 //! `list` or config (safe keys), each with its own option allowlist resolved by unique
 //! prefix. Paths git writes through an option (`--output`, `-o`, `--prefix`,
 //! `config --file`, `bundle create`) go through the Edit-deny, protected-path and
-//! outside-project checks.
+//! outside-project checks. A git command run where git may discover a repository planted
+//! in the project (a directory other than `.git` holding `HEAD`, `objects/` and `refs/`, or
+//! one holding a `.git` file, between its directory and the project root) is Sticky, and so
+//! is fetching from a local path that holds a secret; fetching from any other local path
+//! outside the project loses rule approval. Writing a git directory's `HEAD` or `config`,
+//! anything under a directory that looks like a git directory, the `core.hooksPath`
+//! directories, `.husky/`, `.githooks/` and lefthook files is a protected write.
 //!
 //! The read-only set allows each command an explicit list of short and long options and
 //! a maximum number of operands (`-` and every word after `--` count), leaving out every
@@ -60,9 +66,10 @@
 //! links, and a secret-looking file (`.env`, `id_rsa*`, `*.pem`, `*.key`, `*.p12`,
 //! credential files), a link out of the tree or a tree past the bound is a Sticky Ask.
 //! For `rg` and `ag` without a hidden-file flag the scan skips dot-files and links, as
-//! they do, unless `RIPGREP_CONFIG_PATH` is set or an ignore file in or above the operand
-//! (within the project) has a `!` line; with `rg -L`/`ag -f` it follows links. `tar -C`
-//! (any form) is Sticky. A searcher's pattern operand is skipped only when its options are
+//! they do, unless `RIPGREP_CONFIG_PATH` or `--ignore-file` is given, or a `!` line that
+//! could re-include a secret name sits in an ignore file in or above the operand, in
+//! `.git/info/exclude` or in the global excludes file; with `rg -L`/`ag -f` it follows
+//! links. `tar -C`, `--directory` and `--cd` (any form) are Sticky. A searcher's pattern operand is skipped only when its options are
 //! walked with confidence. `@FILE` and `<FILE` inside a word are secret-checked. `trap` actions are split like `eval`, and a
 //! simple `coproc` is stripped as a wrapper. Deny and ask path rules match at their anchor
 //! as written and at its link-resolved form; allow rules keep the anchor as written.
@@ -99,6 +106,8 @@
 //! `REV:PATH` and `:PATH` operands of git, `:/PATH` and `:(magic)PATH` pathspecs and every
 //! word after `--` are secret- and deny-checked as paths, from each cwd, the project and
 //! the enclosing repository's top; a pathspec directory that holds a secret is Sticky.
+//! Every operand of a git subcommand that prints file contents counts as a pathspec, and
+//! such a command run in a repository above the project that holds a secret is Sticky.
 //! Variables set without `=` by `printf -v`, `read`, `mapfile`, `readarray` and
 //! `export`/`declare NAME` count as assignments for the program-running check.
 //!

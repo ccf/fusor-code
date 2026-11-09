@@ -51,21 +51,22 @@ fn opts(sub: &str) -> Option<Opts> {
         // `--ext-diff` or `-O` (an order file).
         "log" | "show" | "diff" => Opts {
             flags: "pPusRawbzNqmctrW",
-            valued: "UnSGMCB",
+            valued: "nSG",
+            attached: "UMCB",
             long: GIT_DIFF_LOG,
             long_valued: &["output"],
             numeric: true,
-            ..NONE
         },
         "blame" => Opts {
             flags: "bltfnsepwc",
-            valued: "LMC",
+            valued: "L",
+            attached: "MC",
             long: git_long_options("blame")?,
             ..NONE
         },
         "shortlog" => Opts {
             flags: "nsec",
-            valued: "w",
+            attached: "w",
             long: &[
                 "numbered",
                 "summary",
@@ -619,14 +620,16 @@ struct Parsed<'a> {
 }
 
 /// `word` (without `--` and `=value`) resolved against `names`: an exact match, or else
-/// the one name it is a prefix of.
+/// the one name it is a prefix of. A word that ends where the name has a `-` is refused
+/// (`--force` against `force-create`): it is likely an option of its own that git reads
+/// exactly, and not on the allowlist.
 fn resolve<'n>(word: &str, names: &[&'n str]) -> Option<&'n str> {
     if let Some(exact) = names.iter().find(|n| **n == word) {
         return Some(exact);
     }
     let mut hits = names.iter().filter(|n| n.starts_with(word));
     match (hits.next(), hits.next()) {
-        (Some(only), None) if !word.is_empty() => Some(only),
+        (Some(only), None) if !word.is_empty() && only.as_bytes()[word.len()] != b'-' => Some(only),
         _ => None,
     }
 }
@@ -751,6 +754,28 @@ pub(crate) fn approvable(args: &[String]) -> bool {
     if !strategies.iter().all(|s| s.is_some_and(strategy_ok)) {
         return false;
     }
+    let value_of = |name: &'static str| -> Vec<Option<&str>> {
+        p.longs
+            .iter()
+            .filter(|(n, _)| *n == name)
+            .map(|(_, v)| v.as_deref())
+            .collect()
+    };
+    // `pull --rebase=interactive` opens an editor; so do `commit --fixup=amend:`/`reword:`.
+    if sub == "pull"
+        && value_of("rebase")
+            .into_iter()
+            .any(|v| v.is_some_and(|v| !matches!(v, "true" | "false" | "merges")))
+    {
+        return false;
+    }
+    if sub == "commit"
+        && value_of("fixup")
+            .into_iter()
+            .any(|v| v.is_none_or(|v| v.starts_with("amend:") || v.starts_with("reword:")))
+    {
+        return false;
+    }
     match sub.as_str() {
         // Listing only: a name creates a tag.
         "tag" => {
@@ -826,4 +851,19 @@ pub(crate) fn output_paths(args: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+/// The repository a `git fetch` or `git pull` reads from: its first operand.
+pub(crate) fn fetch_source(args: &[String]) -> Option<String> {
+    let i = crate::denied::git_args(args).sub?;
+    let sub = args[i].as_str();
+    if !matches!(sub, "fetch" | "pull") {
+        return None;
+    }
+    let rest = &args[i + 1..];
+    match opts(sub).and_then(|o| parse(&o, rest).map(|p| p.operands.first().cloned().cloned())) {
+        Some(first) => first,
+        // Options the allowlist does not know: take the first word that is not one.
+        None => rest.iter().find(|a| !a.starts_with('-')).cloned(),
+    }
 }

@@ -34,6 +34,7 @@ const PROTECTED_DIRS: &[&str] = &[
     ".vscode",
     ".idea",
     ".husky",
+    ".githooks",
     ".cargo",
     ".devcontainer",
     ".yarn",
@@ -247,9 +248,11 @@ pub(crate) fn is_protected_path(p: &Path, project_root: &Path, fusor_dir: &Path)
     if comps.windows(2).any(|w| w[0] == ".config" && w[1] == "git") {
         return true;
     }
-    comps
-        .last()
-        .is_some_and(|f| PROTECTED_FILES.contains(&f.as_str()))
+    comps.last().is_some_and(|f| {
+        PROTECTED_FILES.contains(&f.as_str())
+            || f.starts_with(".lefthook")
+            || f.starts_with("lefthook")
+    })
 }
 
 /// `p` without `.` and `..` components. `..` at the root stays at the root.
@@ -598,11 +601,154 @@ pub(crate) fn scan_for_secrets(
     false
 }
 
+/// Names a `!` line in an ignore file is tested against: if its pattern matches one, the
+/// line may re-include a secret that `rg` and `ag` would otherwise skip.
+const SECRET_SAMPLES: &[&str] = &[
+    ".env",
+    ".env.local",
+    ".env.production",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    "server.pem",
+    "server.key",
+    "cert.p12",
+    "cert.pfx",
+    "app.keystore",
+    "credentials",
+    "credentials.json",
+    "credentials.toml",
+    ".git-credentials",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".docker",
+    ".config",
+    "gcloud",
+];
+
+/// Whether an ignore-file line re-includes (`!`) something whose last path segment could
+/// match a secret name. `!.gitkeep` and `!.env.example` do not; `!.env`, `!*` and
+/// `!.env*` do. A pattern that does not parse counts.
+fn negation_may_reveal_secret(line: &str) -> bool {
+    let Some(pattern) = line.trim().strip_prefix('!') else {
+        return false;
+    };
+    let pattern = pattern.trim_matches('/');
+    let last = pattern.rsplit('/').next().unwrap_or(pattern);
+    if last.is_empty() || last == "**" {
+        return true;
+    }
+    let Ok(glob) = GlobBuilder::new(last).case_insensitive(true).build() else {
+        return true;
+    };
+    let m = glob.compile_matcher();
+    SECRET_SAMPLES.iter().any(|s| m.is_match(s))
+}
+
+/// Whether the ignore file at `path` has a `!` line that may re-include a secret.
+pub(crate) fn file_negates_secret(path: &Path) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|text| text.lines().any(negation_may_reveal_secret))
+}
+
 /// Whether `dir` holds an ignore file (`.ignore`, `.rgignore`, `.gitignore`) with a `!`
-/// line, which can make `rg` and `ag` read a hidden file such as `.env`.
+/// line that may re-include a secret, which `rg` and `ag` would then read.
 pub(crate) fn negates_ignore(dir: &Path) -> bool {
-    [".ignore", ".rgignore", ".gitignore"].iter().any(|f| {
-        std::fs::read_to_string(dir.join(f))
-            .is_ok_and(|text| text.lines().any(|l| l.trim_start().starts_with('!')))
-    })
+    [".ignore", ".rgignore", ".gitignore"]
+        .iter()
+        .any(|f| file_negates_secret(&dir.join(f)))
+}
+
+/// The value of `core.KEY` in the given git config files, read literally (the last one
+/// set wins in git; every value is returned here).
+fn core_values(files: &[PathBuf], key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for file in files {
+        let Ok(text) = std::fs::read_to_string(file) else {
+            continue;
+        };
+        let mut in_core = false;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('[') {
+                in_core = line.to_lowercase().starts_with("[core");
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=')
+                && in_core
+                && k.trim().eq_ignore_ascii_case(key)
+            {
+                out.push(v.trim().trim_matches('"').to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// The user's global git excludes files: `core.excludesFile` from `~/.gitconfig` and
+/// `~/.config/git/config`, and the default `~/.config/git/ignore`.
+pub(crate) fn global_excludes(home: &Path) -> Vec<PathBuf> {
+    let files = [home.join(".gitconfig"), home.join(".config/git/config")];
+    let mut out: Vec<PathBuf> = core_values(&files, "excludesfile")
+        .into_iter()
+        .map(|v| match v.strip_prefix("~/") {
+            Some(rest) => home.join(rest),
+            None => PathBuf::from(v),
+        })
+        .collect();
+    out.push(home.join(".config/git/ignore"));
+    out
+}
+
+/// The hook directories `core.hooksPath` names in the project's `.git/config` and the
+/// user's git config files (`~/.gitconfig`, `~/.config/git/config`), read literally. A
+/// relative path is from the project root.
+pub(crate) fn hooks_paths(project_root: &Path, home: &Path) -> Vec<PathBuf> {
+    let files = [
+        project_root.join(".git/config"),
+        home.join(".gitconfig"),
+        home.join(".config/git/config"),
+    ];
+    core_values(&files, "hookspath")
+        .into_iter()
+        .map(|v| {
+            normalize(&match v.strip_prefix("~/") {
+                Some(rest) => home.join(rest),
+                None => project_root.join(v),
+            })
+        })
+        .collect()
+}
+
+/// Whether `path` is, or is inside, a git directory other than `.git`: its own name is
+/// `HEAD` or `config` beside `objects/` or `refs/`, or some directory above it holds a
+/// `HEAD` file beside `objects/` or `refs/`. Writing there can configure a repository git
+/// discovers (`core.fsmonitor`, hooks).
+pub(crate) fn in_git_dir(path: &Path) -> bool {
+    let looks_like = |d: &Path| d.join("objects").is_dir() || d.join("refs").is_dir();
+    let named = path
+        .file_name()
+        .is_some_and(|n| n == "HEAD" || n.eq_ignore_ascii_case("config"));
+    if named && path.parent().is_some_and(looks_like) {
+        return true;
+    }
+    path.ancestors()
+        .skip(1)
+        .any(|d| d.join("HEAD").is_file() && looks_like(d))
+}
+
+/// Whether git, run in `dir`, would treat it as a repository it was not meant to find: a
+/// directory other than `.git` that holds a `HEAD` file beside `objects/` and `refs/`, or
+/// one holding a `.git` file (a gitdir pointer).
+pub(crate) fn embedded_git_dir(dir: &Path, is_root: bool) -> bool {
+    let bare = dir.file_name().is_none_or(|n| n != ".git")
+        && dir.join("HEAD").is_file()
+        && dir.join("objects").is_dir()
+        && dir.join("refs").is_dir();
+    bare || (!is_root && dir.join(".git").is_file())
 }

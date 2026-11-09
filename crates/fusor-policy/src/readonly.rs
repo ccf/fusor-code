@@ -89,6 +89,8 @@ struct Spec {
     flags: &'static str,
     /// Short flags whose value is the rest of the cluster or the next word.
     valued: &'static str,
+    /// Short flags with an optional value that can only be attached (`git log -M50%`).
+    attached: &'static str,
     /// Long options without a value, or with an attached `=value` only.
     long: &'static [&'static str],
     /// Long options whose value is attached or the next word.
@@ -106,6 +108,7 @@ const ANY: usize = usize::MAX;
 const SPEC: Spec = Spec {
     flags: "",
     valued: "",
+    attached: "",
     long: &[],
     long_valued: &[],
     long_two: &[],
@@ -155,6 +158,10 @@ fn operands<'a>(spec: &Spec, args: &'a [String]) -> Option<Vec<&'a String>> {
         for (k, flag) in body.char_indices() {
             if spec.flags.contains(flag) {
                 continue;
+            }
+            // The rest of the cluster, if any, is its value; the next word never is.
+            if spec.attached.contains(flag) {
+                break;
             }
             if !spec.valued.contains(flag) {
                 return None;
@@ -930,18 +937,20 @@ fn git_read_only(args: &[String]) -> bool {
     if let Some(long) = git_long_options(sub) {
         // Short flags too: not `-O` (an order file or a pager), `-f` (a pattern file),
         // `-S` in blame (a revisions file), `-X` (an exclude file) or `-L` in log.
-        let (flags, valued, numeric) = match sub.as_str() {
-            "status" => ("sbvz", "u", false),
-            "diff" | "log" | "show" => ("pPusRawbzNqmctrW", "UnSGMCB", true),
-            "rev-parse" => ("q", "", false),
-            "ls-files" => ("cdmoskutvfz", "x", false),
-            "blame" => ("bltfnsepwc", "LMC", false),
-            "grep" => ("iIwvhHlLnczoqEFGPa", "eABCm", true),
-            _ => ("", "", false),
+        // `-U`, `-M`, `-C` and `-B` take an optional value that must be attached.
+        let (flags, valued, attached, numeric) = match sub.as_str() {
+            "status" => ("sbvz", "", "u", false),
+            "diff" | "log" | "show" => ("pPusRawbzNqmctrW", "nSG", "UMCB", true),
+            "rev-parse" => ("q", "", "", false),
+            "ls-files" => ("cdmoskutvfz", "x", "", false),
+            "blame" => ("bltfnsepwc", "L", "MC", false),
+            "grep" => ("iIwvhHlLnczoqEFGPa", "eABCm", "", true),
+            _ => ("", "", "", false),
         };
         let spec = Spec {
             flags,
             valued,
+            attached,
             long,
             numeric,
             ..SPEC
