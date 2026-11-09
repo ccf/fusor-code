@@ -506,6 +506,12 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                 });
             }
             match word_secrecy(cx, w, &cwds) {
+                Secrecy::Secret if has_expansion(w) => {
+                    return Outcome::Deny(format!(
+                        "`{}` names {w}, a path known only at run time that may be a secret path; this is never allowed",
+                        show(c)
+                    ));
+                }
                 Secrecy::Secret => {
                     return Outcome::Deny(format!(
                         "`{}` touches a secret path ({w}); this is never allowed",

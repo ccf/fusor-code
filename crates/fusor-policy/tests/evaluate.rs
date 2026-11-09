@@ -3086,3 +3086,94 @@ fn r10_git_in_a_directory_that_does_not_exist_is_sticky() {
         assert_eq!(kind(&got), "allow", "{cmd:?}: {got:?}");
     }
 }
+
+// Task 10b, fix round 5.
+
+/// Layout (a): `evil/HEAD -> refs/heads/ghost` (dangling), real `objects/` and `refs/`.
+/// Layout (b): `evil2/HEAD` and `evil2/commondir -> ../stuff`, with `evil2/config.worktree`.
+fn git_dir_layouts() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    use std::os::unix::fs::symlink;
+    let (dir, home, root) = embedded_tree();
+    std::fs::remove_dir_all(root.join("evil")).unwrap();
+    std::fs::remove_dir_all(root.join("sub")).unwrap();
+    std::fs::create_dir_all(root.join("evil/objects")).unwrap();
+    std::fs::create_dir_all(root.join("evil/refs")).unwrap();
+    symlink("refs/heads/ghost", root.join("evil/HEAD")).unwrap();
+    std::fs::write(root.join("evil/config"), "[core]\n\tbare = false\n").unwrap();
+    std::fs::create_dir_all(root.join("evil2")).unwrap();
+    std::fs::write(root.join("evil2/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(root.join("evil2/commondir"), "../stuff\n").unwrap();
+    std::fs::write(
+        root.join("evil2/config.worktree"),
+        "[core]\n\tworktree = ..\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("stuff/objects")).unwrap();
+    std::fs::create_dir_all(root.join("stuff/refs")).unwrap();
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    (dir, home, root)
+}
+
+#[test]
+fn r11_git_dirs_are_found_by_any_head_entry() {
+    let (_dir, home, root) = git_dir_layouts();
+    for d in ["evil", "evil2"] {
+        for (rules, mode) in [
+            (&["Bash(git *)"][..], PermissionMode::Default),
+            (&[][..], PermissionMode::BypassPermissions),
+        ] {
+            let p = tree_policy(&home, &root, rules, mode, true);
+            for cmd in [format!("git -C {d} status"), format!("git -C {d} diff")] {
+                let got = tree_call(&p, &root, "Bash", json!({ "command": cmd }));
+                assert_eq!(kind(&got), "deny", "{cmd:?} in {mode:?}: {got:?}");
+            }
+            let got = tree_call(
+                &p,
+                &root.join(d),
+                "Bash",
+                json!({ "command": "git status" }),
+            );
+            assert_eq!(kind(&got), "deny", "git status in {d} in {mode:?}: {got:?}");
+        }
+    }
+    let p = tree_policy(&home, &root, &[], PermissionMode::AcceptEdits, false);
+    for path in [
+        "evil/hooks/pre-commit",
+        "evil/config",
+        "evil2/config.worktree",
+        "evil2/config",
+        "evil2/commondir",
+        "src/HEAD",
+        "src/gitdir",
+        "src/packed-refs",
+        "src/config.worktree",
+    ] {
+        let got = tree_call(
+            &p,
+            &root,
+            "Write",
+            json!({ "file_path": root.join(path), "content": "x" }),
+        );
+        assert_ne!(kind(&got), "allow", "Write {path}: {got:?}");
+    }
+    for path in ["src/config", "docs/HEAD.md"] {
+        let got = tree_call(
+            &p,
+            &root,
+            "Write",
+            json!({ "file_path": root.join(path), "content": "x" }),
+        );
+        assert_eq!(kind(&got), "allow", "Write {path}: {got:?}");
+    }
+}
+
+#[test]
+fn r11_run_time_cd_target_has_an_accurate_reason() {
+    let p = policy(Rules::default(), PermissionMode::Default, false);
+    let got = bash(&p, "D=evil; cd $D && git status");
+    let reason = match &got {
+        Decision::Ask { reason } | Decision::Deny { reason } => reason.clone(),
+        Decision::Allow => panic!("allowed"),
+    };
+    assert!(reason.contains("run time"), "{reason}");
+}

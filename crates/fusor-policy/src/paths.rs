@@ -725,30 +725,52 @@ pub(crate) fn hooks_paths(project_root: &Path, home: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Whether `path` is, or is inside, a git directory other than `.git`: its own name is
-/// `HEAD` or `config` beside `objects/` or `refs/`, or some directory above it holds a
-/// `HEAD` file beside `objects/` or `refs/`. Writing there can configure a repository git
-/// discovers (`core.fsmonitor`, hooks).
+/// Whether `dir` looks like a git directory as git itself accepts one: a `HEAD` entry of
+/// any kind (a file or a symlink, dangling included) beside any of `objects`, `refs`,
+/// `commondir` or `gitdir` (any kind, links included).
+pub(crate) fn looks_like_git_dir(dir: &Path) -> bool {
+    let exists = |name: &str| std::fs::symlink_metadata(dir.join(name)).is_ok();
+    exists("HEAD")
+        && ["objects", "refs", "commondir", "gitdir"]
+            .iter()
+            .any(|n| exists(n))
+}
+
+/// File names that make a directory a git directory or point git elsewhere.
+const GIT_DIR_FILES: &[&str] = &[
+    "HEAD",
+    "commondir",
+    "gitdir",
+    "config.worktree",
+    "packed-refs",
+];
+
+/// Whether writing `path` can create or configure a git directory: a file named `HEAD`,
+/// `commondir`, `gitdir`, `config.worktree` or `packed-refs` anywhere, a `config` beside
+/// a `HEAD`, `objects` or `refs` entry, or anything under a directory that looks like a git directory. git
+/// discovers such a directory and runs what its config names (`core.fsmonitor`, hooks).
 pub(crate) fn in_git_dir(path: &Path) -> bool {
-    let looks_like = |d: &Path| d.join("objects").is_dir() || d.join("refs").is_dir();
-    let named = path
-        .file_name()
-        .is_some_and(|n| n == "HEAD" || n.eq_ignore_ascii_case("config"));
-    if named && path.parent().is_some_and(looks_like) {
+    // A `HEAD` entry, or `objects`/`refs`, beside it: the rest can be written next.
+    let has_head = |d: &Path| {
+        ["HEAD", "objects", "refs"]
+            .iter()
+            .any(|n| std::fs::symlink_metadata(d.join(n)).is_ok())
+    };
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+    if name.as_deref().is_some_and(|n| GIT_DIR_FILES.contains(&n)) {
         return true;
     }
-    path.ancestors()
-        .skip(1)
-        .any(|d| d.join("HEAD").is_file() && looks_like(d))
+    if name.is_some_and(|n| n.eq_ignore_ascii_case("config")) && path.parent().is_some_and(has_head)
+    {
+        return true;
+    }
+    path.ancestors().skip(1).any(looks_like_git_dir)
 }
 
 /// Whether git, run in `dir`, would treat it as a repository it was not meant to find: a
-/// directory other than `.git` that holds a `HEAD` file beside `objects/` and `refs/`, or
-/// one holding a `.git` file (a gitdir pointer).
+/// directory other than `.git` that looks like a git directory, or one holding a `.git`
+/// file (a gitdir pointer).
 pub(crate) fn embedded_git_dir(dir: &Path, is_root: bool) -> bool {
-    let bare = dir.file_name().is_none_or(|n| n != ".git")
-        && dir.join("HEAD").is_file()
-        && dir.join("objects").is_dir()
-        && dir.join("refs").is_dir();
+    let bare = dir.file_name().is_none_or(|n| n != ".git") && looks_like_git_dir(dir);
     bare || (!is_root && dir.join(".git").is_file())
 }

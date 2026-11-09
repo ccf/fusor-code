@@ -31,11 +31,13 @@
 //! prefix. Paths git writes through an option (`--output`, `-o`, `--prefix`,
 //! `config --file`, `bundle create`) go through the Edit-deny, protected-path and
 //! outside-project checks. A git command run where git may discover a repository planted
-//! in the project (a directory other than `.git` holding `HEAD`, `objects/` and `refs/`, or
-//! one holding a `.git` file, between its directory and the project root) is Sticky, and so
+//! in the project (a directory other than `.git` with a `HEAD` entry of any kind beside
+//! `objects`, `refs`, `commondir` or `gitdir`, or one holding a `.git` file, between its
+//! directory and the project root), or in a directory that does not exist yet, is Sticky, and so
 //! is fetching from a local path that holds a secret; fetching from any other local path
-//! outside the project loses rule approval. Writing a git directory's `HEAD` or `config`,
-//! anything under a directory that looks like a git directory, the `core.hooksPath`
+//! outside the project loses rule approval. Writing a file named `HEAD`, `commondir`,
+//! `gitdir`, `config.worktree` or `packed-refs`, a `config` beside a `HEAD`, `objects` or
+//! `refs` entry, anything under a directory that looks like a git directory, the `core.hooksPath`
 //! directories, `.husky/`, `.githooks/` and lefthook files is a protected write.
 //!
 //! The read-only set allows each command an explicit list of short and long options and
