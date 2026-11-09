@@ -1967,7 +1967,7 @@ fn r7_git_push_through_aliases_and_bridges_is_denied_class() {
     for cmd in [
         "git config user.name",
         "git config --get alias.p",
-        "git config core.editor vim",
+        "git config user.email a@b.c",
         "git commit -m x",
         "git lfs ls-files",
     ] {
@@ -2049,5 +2049,48 @@ fn r7_git_c_through_a_link_leaves_the_project() {
             );
             assert_eq!(kind(&got), "deny", "{cmd:?} in {mode:?}: {got:?}");
         }
+    }
+}
+
+#[test]
+fn r7_git_config_keys_that_run_programs_are_sticky() {
+    for cmd in [
+        "git config core.fsmonitor 'touch PWNED'",
+        "git config Core.FSMonitor x",
+        "git config --add alias.x '!sh'",
+        "git config --replace-all core.sshCommand x",
+        "git config set core.hooksPath /tmp/h",
+        "git config --global credential.helper x",
+        "git config credential.https://example.com.helper x",
+        "git config diff.external x",
+        "git config diff.foo.textconv x",
+        "git config filter.lfs.smudge x",
+        "git config gpg.program x",
+        "git config gpg.ssh.program x",
+        "git config sequence.editor x",
+        "git config merge.foo.driver x",
+        "git config uploadpack.packObjectsHook x",
+        "git config includeIf.gitdir:/x.path /tmp/c",
+        "git config $K x",
+        "git -c core.pager='sh -c x' log",
+        "git -c core.editor=x commit",
+        "git -c alias.x='!sh' x",
+        "git --config-env core.fsmonitor=FOO status",
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=x git status",
+        "env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=x git log",
+        "GIT_CONFIG_PARAMETERS=\"'core.pager'='x'\" git log",
+        "export GIT_CONFIG_KEY_0=core.fsmonitor; git status",
+    ] {
+        let p = policy(allow(&["Bash(git *)"]), PermissionMode::Default, true);
+        assert_eq!(kind(&bash(&p, cmd)), "deny", "{cmd:?} under Bash(git *)");
+        assert_not_allowed_in_bypass(cmd, &[]);
+    }
+    let p = policy(allow(&["Bash(git *)"]), PermissionMode::Default, false);
+    for cmd in [
+        "git config user.name x",
+        "git -c color.ui=never log",
+        "git config core.fsmonitor",
+    ] {
+        assert_bash(&p, cmd, "allow");
     }
 }

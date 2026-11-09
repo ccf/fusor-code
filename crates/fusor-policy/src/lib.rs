@@ -68,7 +68,11 @@
 //!
 //! The Denied class also holds `git http-push`, `git svn dcommit`, `git p4 submit`, a
 //! `git config` write to `alias.*`, `url.*`, `include*` or a remote's URL (or to a key it
-//! cannot read), and any git subcommand outside git's own list, which may be an alias.
+//! cannot read), any git subcommand outside git's own list, which may be an alias, and
+//! config that makes git run a program (`core.fsmonitor`, `core.pager`, credential
+//! helpers, diff, filter and merge drivers, `alias.*` starting with `!` and the like),
+//! whether written by `git config`, passed with `-c`/`--config-env`, or set through
+//! `GIT_CONFIG_KEY_*` or `GIT_CONFIG_PARAMETERS`.
 //! `REV:PATH` and `:PATH` operands of git are secret- and deny-checked as paths.
 //!
 //! The Denied class (`git push`, force operations, deploy tools) is found by parsing, so it

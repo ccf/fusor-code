@@ -10,6 +10,9 @@ const DEPLOY: &str = "deploy tool";
 /// --hard`, `git clean -f`, `git checkout -f`, `git branch -D`) or a deploy tool. Wrappers
 /// such as `sudo`, `env` and `npx` are seen past.
 pub fn denied_class(c: &SimpleCommand) -> Option<&'static str> {
+    if let Some(class) = git_config_env(c) {
+        return Some(class);
+    }
     let argv = strip_wrappers(&c.argv, Strip::All);
     let (name, args) = argv.split_first()?;
     let has = |words: &[&str]| args.iter().any(|a| words.contains(&a.as_str()));
@@ -235,6 +238,7 @@ const GIT_KNOWN: &[&str] = &[
 
 const GIT_ALIAS: &str = "git subcommand the policy does not know (it may be an alias)";
 const GIT_CONFIG: &str = "git config that can alias or redirect a push";
+const GIT_EXEC: &str = "git config that sets a program for git to run";
 
 /// Tools the Denied class covers, so a run-time word in one may name a denied subcommand.
 pub(crate) fn is_denied_tool(name: &str) -> bool {
@@ -322,6 +326,19 @@ fn git_class(args: &[String]) -> Option<&'static str> {
     });
     if alias {
         return Some(GIT_PUSH);
+    }
+    // `-c KEY=VALUE` and `--config-env KEY=ENVVAR` set config for this run.
+    let runs = g.globals.iter().any(|(flag, value)| {
+        let Some(v) = value else { return false };
+        let (key, value) = v.split_once('=').unwrap_or((v, ""));
+        match flag.as_str() {
+            "-c" => runs_program(key, Some(value)),
+            "--config-env" => runs_program(key, None),
+            _ => false,
+        }
+    });
+    if runs {
+        return Some(GIT_EXEC);
     }
     if g.unknown {
         // It might take a value and hide the subcommand behind it.
@@ -411,6 +428,15 @@ fn config_class(rest: &[String]) -> Option<&'static str> {
     let Some(key) = key else {
         return Some(GIT_CONFIG);
     };
+    // The value follows the key.
+    let value = ops
+        .iter()
+        .position(|o| o == key)
+        .and_then(|i| ops.get(i + 1))
+        .map(|v| v.as_str());
+    if runs_program(key, value) {
+        return Some(GIT_EXEC);
+    }
     let key = key.to_lowercase();
     let segs: Vec<&str> = key.split('.').collect();
     let hit = is_dynamic(&key)
@@ -418,4 +444,60 @@ fn config_class(rest: &[String]) -> Option<&'static str> {
         || (segs[0] == "remote"
             && (segs.len() <= 2 || matches!(segs[segs.len() - 1], "url" | "pushurl")));
     hit.then_some(GIT_CONFIG)
+}
+
+/// Whether setting `key` to `value` makes git run a program: `core.fsmonitor`,
+/// `core.sshCommand`, `core.editor`, `core.pager`, `core.hooksPath`, credential helpers,
+/// diff, filter and merge drivers, `gpg.program`, `sequence.editor`,
+/// `uploadpack.packObjectsHook`, includes, and `alias.*` starting with `!`. Keys are
+/// matched ignoring case. A key or value known only at run time counts, and so does an
+/// alias whose value is unknown (`None`).
+pub(crate) fn runs_program(key: &str, value: Option<&str>) -> bool {
+    if is_dynamic(key) {
+        return true;
+    }
+    let key = key.to_lowercase();
+    let segs: Vec<&str> = key.split('.').collect();
+    let (first, last) = (segs[0], segs[segs.len() - 1]);
+    let three = segs.len() >= 3;
+    match first {
+        "core" => matches!(
+            last,
+            "fsmonitor" | "sshcommand" | "editor" | "pager" | "hookspath"
+        ),
+        "credential" => last == "helper",
+        "diff" => last == "external" || (three && matches!(last, "textconv" | "command")),
+        "filter" => three && matches!(last, "clean" | "smudge" | "process"),
+        "gpg" => last == "program",
+        "sequence" => last == "editor",
+        "merge" => three && last == "driver",
+        "uploadpack" => last == "packobjectshook",
+        "include" | "includeif" => last == "path",
+        "alias" => value.is_none_or(|v| v.starts_with('!') || is_dynamic(v)),
+        _ => false,
+    }
+}
+
+/// Config set through the environment for git: `GIT_CONFIG_KEY_N` naming a key that runs
+/// a program (or known only at run time), or any `GIT_CONFIG_PARAMETERS`. Prefix, bare and
+/// exported assignments count, and so do `env NAME=value` words.
+fn git_config_env(c: &SimpleCommand) -> Option<&'static str> {
+    let env_args = c
+        .argv
+        .iter()
+        .position(|w| basename(w) == "env")
+        .map_or(&[][..], |i| &c.argv[i + 1..]);
+    let pairs = c
+        .assignments
+        .iter()
+        .map(|(n, v)| (n.as_str(), v.as_str()))
+        .chain(env_args.iter().filter_map(|a| a.split_once('=')));
+    for (name, value) in pairs {
+        if name == "GIT_CONFIG_PARAMETERS"
+            || (name.starts_with("GIT_CONFIG_KEY_") && runs_program(value, None))
+        {
+            return Some(GIT_EXEC);
+        }
+    }
+    None
 }
