@@ -148,6 +148,14 @@ impl Rule {
                     return false;
                 }
                 let argv = strip_wrappers(&c.argv, Strip::Safe);
+                // git: only allowlisted subcommands and options.
+                if let Some((name, args)) = argv.split_first() {
+                    let name = basename(name);
+                    if name.starts_with("git-") || (name == "git" && !crate::git::approvable(args))
+                    {
+                        return false;
+                    }
+                }
                 let is_prefix = self.spec.as_ref().is_none_or(|s| s.contains('*'));
                 if is_prefix && is_hazardous(argv) {
                     return false;

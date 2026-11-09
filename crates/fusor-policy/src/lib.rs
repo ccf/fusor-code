@@ -21,6 +21,17 @@
 //! or `env -S` must pass the lexer too, at every level. Plan mode runs only commands that
 //! pass.
 //!
+//! An allow rule (`Bash(git *)` included) approves git only through an allowlist (the
+//! `git` module): `-C DIR`, `-c SAFE_KEY=...`, `--no-pager`, `-P` and
+//! `--no-optional-locks` before one of status, log, show, diff, blame, shortlog, describe,
+//! rev-parse, rev-list, ls-files, ls-tree, cat-file, branch, tag (listing), remote
+//! (listing, `show`), stash, add, rm, mv, restore, checkout, switch, reset, commit, merge,
+//! rebase, cherry-pick, revert, fetch, pull, grep, notes (listing, `show`), worktree
+//! `list` or config (safe keys), each with its own option allowlist resolved by unique
+//! prefix. Paths git writes through an option (`--output`, `-o`, `--prefix`,
+//! `config --file`, `bundle create`) go through the Edit-deny, protected-path and
+//! outside-project checks.
+//!
 //! The read-only set allows each command an explicit list of short and long options and
 //! a maximum number of operands (`-` and every word after `--` count), leaving out every
 //! option that writes a file, runs a program, or reads a file other than the operands.
@@ -49,7 +60,9 @@
 //! links, and a secret-looking file (`.env`, `id_rsa*`, `*.pem`, `*.key`, `*.p12`,
 //! credential files), a link out of the tree or a tree past the bound is a Sticky Ask.
 //! For `rg` and `ag` without a hidden-file flag the scan skips dot-files and links, as
-//! they do. A searcher's pattern operand is skipped only when its options are
+//! they do, unless `RIPGREP_CONFIG_PATH` is set or an ignore file in or above the operand
+//! (within the project) has a `!` line; with `rg -L`/`ag -f` it follows links. `tar -C`
+//! (any form) is Sticky. A searcher's pattern operand is skipped only when its options are
 //! walked with confidence. `@FILE` and `<FILE` inside a word are secret-checked. `trap` actions are split like `eval`, and a
 //! simple `coproc` is stripped as a wrapper. Deny and ask path rules match at their anchor
 //! as written and at its link-resolved form; allow rules keep the anchor as written.
@@ -83,7 +96,11 @@
 //! assignment of a program-running variable (`EDITOR`, `VISUAL`, `PAGER`, `LESSOPEN`,
 //! `LESSCLOSE`, `*_EDITOR`, `*_PAGER`, and `GIT_*` other than the author and committer
 //! identity) as a prefix, bare, exported or `env`/`sudo` assignment.
-//! `REV:PATH` and `:PATH` operands of git are secret- and deny-checked as paths.
+//! `REV:PATH` and `:PATH` operands of git, `:/PATH` and `:(magic)PATH` pathspecs and every
+//! word after `--` are secret- and deny-checked as paths, from each cwd, the project and
+//! the enclosing repository's top; a pathspec directory that holds a secret is Sticky.
+//! Variables set without `=` by `printf -v`, `read`, `mapfile`, `readarray` and
+//! `export`/`declare NAME` count as assignments for the program-running check.
 //!
 //! The Denied class (`git push`, force operations, deploy tools) is found by parsing, so it
 //! is a syntactic, best-effort guard. It holds against shell constructs the parser models,
@@ -93,6 +110,7 @@
 
 mod denied;
 mod evaluate;
+mod git;
 mod lexer;
 mod paths;
 mod readonly;

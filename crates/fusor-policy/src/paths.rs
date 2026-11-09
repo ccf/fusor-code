@@ -536,12 +536,14 @@ fn secret_file_name(name: &str) -> bool {
 /// Whether a recursive read of `dir` may reach a secret: some entry has a secret name or
 /// `is_secret` says so, a link leads out of the tree, or the tree is deeper than 8 levels
 /// or holds more than 20,000 entries. Links are not followed. Without `hidden`, the reader
-/// skips dot-files and dot-directories (`rg`, `ag`), so the scan does too, and links are
-/// ignored since those readers do not follow them. `false` when `dir` is not an existing
-/// directory.
+/// skips dot-files and dot-directories (`rg`, `ag`), so the scan does too; it ignores
+/// links unless `follow` says the reader follows them; and an ignore file with a `!` line
+/// (which can re-include a hidden file) counts as a hit. `false` when `dir` is not an
+/// existing directory.
 pub(crate) fn scan_for_secrets(
     dir: &Path,
     hidden: bool,
+    follow: bool,
     is_secret: &dyn Fn(&Path) -> bool,
 ) -> bool {
     let Ok(root) = std::fs::canonicalize(dir) else {
@@ -553,6 +555,9 @@ pub(crate) fn scan_for_secrets(
     let mut stack = vec![(root.clone(), 0)];
     let mut seen = 0;
     while let Some((d, depth)) = stack.pop() {
+        if !hidden && negates_ignore(&d) {
+            return true;
+        }
         let Ok(entries) = std::fs::read_dir(&d) else {
             continue;
         };
@@ -573,7 +578,7 @@ pub(crate) fn scan_for_secrets(
                 continue;
             };
             if kind.is_symlink() {
-                if !hidden {
+                if !hidden && !follow {
                     continue;
                 }
                 match std::fs::canonicalize(&path) {
@@ -591,4 +596,13 @@ pub(crate) fn scan_for_secrets(
         }
     }
     false
+}
+
+/// Whether `dir` holds an ignore file (`.ignore`, `.rgignore`, `.gitignore`) with a `!`
+/// line, which can make `rg` and `ag` read a hidden file such as `.env`.
+pub(crate) fn negates_ignore(dir: &Path) -> bool {
+    [".ignore", ".rgignore", ".gitignore"].iter().any(|f| {
+        std::fs::read_to_string(dir.join(f))
+            .is_ok_and(|text| text.lines().any(|l| l.trim_start().starts_with('!')))
+    })
 }

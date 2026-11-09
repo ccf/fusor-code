@@ -333,6 +333,10 @@ fn git_class(args: &[String]) -> Option<&'static str> {
     if unsafe_config {
         return Some(GIT_CONFIG);
     }
+    // `--exec-path=DIR` runs git's helpers from DIR.
+    if g.globals.iter().any(|(flag, _)| flag == "--exec-path") {
+        return Some(GIT_RUNS);
+    }
     if g.unknown {
         // It might take a value and hide the subcommand behind it.
         return Some(GIT_UNKNOWN);
@@ -369,7 +373,10 @@ fn git_subcommand_class(sub_and_args: &[String]) -> Option<&'static str> {
             return (long("--extcmd") || long("--tool") || short('x') || short('t'))
                 .then_some(GIT_RUNS);
         }
-        "filter-branch" | "filter-repo" | "send-email" => return Some(GIT_RUNS),
+        "filter-branch" | "filter-repo" | "send-email" | "instaweb" | "daemon" | "receive-pack"
+        | "upload-pack" | "http-backend" | "shell" | "credential" => return Some(GIT_RUNS),
+        s if s.starts_with("credential-") => return Some(GIT_RUNS),
+        "grep" if short('O') || long("--open-files-in-pager") => return Some(GIT_RUNS),
         "clone" | "fetch" | "pull" | "ls-remote" | "archive" | "remote" => {
             return (long("--upload-pack")
                 || long("--exec")
@@ -458,7 +465,7 @@ pub(crate) fn resolve_long<'o>(word: &str, options: &[&'o str]) -> Option<&'o st
 
 /// Config keys an allow rule may write. Anything else may run a program, move the
 /// repository or change where pushes go.
-fn safe_config_key(key: &str) -> bool {
+pub(crate) fn safe_config_key(key: &str) -> bool {
     if is_dynamic(key) {
         return false;
     }
@@ -499,7 +506,7 @@ fn safe_config_section(section: &str) -> bool {
 
 /// `git config` writing a key outside the safe list, opening an editor, or using an
 /// option it cannot resolve. Reads are not in the class.
-fn config_class(rest: &[String]) -> Option<&'static str> {
+pub(crate) fn config_class(rest: &[String]) -> Option<&'static str> {
     let names: Vec<&str> = CONFIG_OPTIONS.iter().map(|(n, _)| *n).collect();
     let mut ops: Vec<&String> = Vec::new();
     let mut actions: Vec<&str> = Vec::new();
@@ -595,6 +602,39 @@ fn program_var(name: &str) -> bool {
             ))
 }
 
+/// The variables a builtin sets or exports without an `=`: `printf -v NAME`, `read NAME...`
+/// (and `-a NAME`), `mapfile`/`readarray NAME`, and `export`/`declare`/`typeset`/`local`/
+/// `readonly NAME`. Every non-option word counts, so an option's value may be read as a
+/// name too.
+fn builtin_targets(argv: &[String]) -> Vec<String> {
+    let Some((name, args)) = argv.split_first() else {
+        return Vec::new();
+    };
+    match basename(name).as_str() {
+        "printf" => {
+            let mut out = Vec::new();
+            for (i, a) in args.iter().enumerate() {
+                if a == "--" {
+                    break;
+                }
+                if a == "-v" {
+                    out.extend(args.get(i + 1).cloned());
+                } else if let Some(v) = a.strip_prefix("-v") {
+                    out.push(v.to_owned());
+                }
+            }
+            out
+        }
+        "read" | "mapfile" | "readarray" | "export" | "declare" | "typeset" | "local"
+        | "readonly" => args
+            .iter()
+            .filter(|a| !a.starts_with('-') && !a.starts_with('+'))
+            .map(|a| a.split_once('=').map_or(a.as_str(), |(n, _)| n).to_owned())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// A command run through `sudo` or `doas`, or one that sets a program-running variable
 /// ([`program_var`]) as a prefix, bare, `export` or `declare -x` assignment or an
 /// `env`/`sudo`/`doas` `NAME=value` word. Bare and exported values reach every later
@@ -614,11 +654,17 @@ fn program_env(c: &SimpleCommand) -> Option<&'static str> {
         .iter()
         .position(|w| matches!(basename(w).as_str(), "env" | "sudo" | "doas"))
         .map_or(&[][..], |i| &c.argv[i + 1..]);
-    let named = c.assignments.iter().map(|(n, _)| n.as_str()).chain(
-        words
-            .iter()
-            .filter_map(|a| a.split_once('=').map(|(n, _)| n)),
-    );
+    let set_by_builtin = builtin_targets(stripped);
+    let named = c
+        .assignments
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .chain(
+            words
+                .iter()
+                .filter_map(|a| a.split_once('=').map(|(n, _)| n)),
+        )
+        .chain(set_by_builtin.iter().map(String::as_str));
     for name in named {
         if program_var(name) {
             return Some(PROGRAM_ENV);

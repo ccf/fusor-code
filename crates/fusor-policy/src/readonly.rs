@@ -960,7 +960,7 @@ fn git_read_only(args: &[String]) -> bool {
 }
 
 /// Options shared by `git diff`, `log` and `show` that only shape output.
-const GIT_DIFF_LOG: &[&str] = &[
+pub(crate) const GIT_DIFF_LOG: &[&str] = &[
     "stat",
     "numstat",
     "shortstat",
@@ -1034,7 +1034,7 @@ const GIT_DIFF_LOG: &[&str] = &[
 ];
 
 /// The long options each read-only git subcommand may use, written in full.
-fn git_long_options(sub: &str) -> Option<&'static [&'static str]> {
+pub(crate) fn git_long_options(sub: &str) -> Option<&'static [&'static str]> {
     Some(match sub {
         "status" => &[
             "short",

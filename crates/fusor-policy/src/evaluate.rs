@@ -10,8 +10,8 @@ use crate::denied::{denied_class, git_args, is_denied_tool};
 use crate::lexer::lex;
 use crate::paths::{
     expand_braces, expand_home, forms, glob_may_hit_secret, has_broken_link, has_glob,
-    has_unresolved_link, holds_secret, is_protected_path, is_secret_path, normalize, resolve,
-    scan_for_secrets,
+    has_unresolved_link, holds_secret, is_protected_path, is_secret_path, negates_ignore,
+    normalize, resolve, scan_for_secrets,
 };
 use crate::readonly::{grep_recurses, harmless_prefix, is_read_only};
 use crate::rule::{Rule, RuleError, RuleKind, parse_rule};
@@ -187,12 +187,24 @@ impl<'a> Ctx<'a> {
 
     /// Whether a bounded scan of `dir` finds a secret-looking file, a link out of the
     /// tree, or more than it can check.
-    fn scan_for_secrets(&self, dir: &Path, hidden: bool) -> bool {
-        scan_for_secrets(dir, hidden, &|f| {
+    fn scan_for_secrets(&self, dir: &Path, hidden: bool, follow: bool) -> bool {
+        scan_for_secrets(dir, hidden, follow, &|f| {
             self.homes
                 .iter()
                 .any(|h| self.fusor_dirs.iter().any(|d| is_secret_path(f, h, d)))
         })
+    }
+
+    /// Whether an ignore file with a `!` line sits in `dir` or above it, up to the top of
+    /// the project, so `rg` and `ag` may read hidden files there.
+    fn ignore_negated_above(&self, dir: &Path) -> bool {
+        let dir = normalize(dir);
+        let Some(root) = self.roots.iter().find(|r| dir.starts_with(r)) else {
+            return negates_ignore(&dir);
+        };
+        dir.ancestors()
+            .take_while(|a| a.starts_with(root))
+            .any(negates_ignore)
     }
 
     /// Whether `dir` is, or holds, a secret under home or the Fusor directory.
@@ -429,6 +441,24 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     rev_bases.extend(toplevels);
     for c in &cmds {
         for path in git_rev_paths(&c.argv) {
+            // A directory pathspec reads everything below it.
+            if let Some(dir) = rev_bases
+                .iter()
+                .map(|b| b.join(&path))
+                .find(|d| cx.holds_secret(d))
+            {
+                asks.push((
+                    AskKind::Sticky,
+                    format!(
+                        "`{}` reads {} through git, which holds a secret path",
+                        show(c),
+                        dir.display()
+                    ),
+                ));
+            }
+            if path.is_empty() {
+                continue;
+            }
             match word_secrecy(cx, &path, &rev_bases) {
                 Secrecy::Secret => {
                     return Outcome::Deny(format!(
@@ -560,6 +590,15 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
         }
         if reads_recursively(&c.argv) {
             let argv = strip_wrappers(&c.argv, Strip::All);
+            if tar_changes_directory(argv) {
+                asks.push((
+                    AskKind::Sticky,
+                    format!(
+                        "`{}` uses tar -C, which reads its operands from another directory",
+                        show(c)
+                    ),
+                ));
+            }
             let mut dirs: Vec<PathBuf> = Vec::new();
             let (operands, reads_cwd) = reader_operands(argv);
             for a in &operands {
@@ -612,10 +651,11 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                         dir.display()
                     ),
                 ));
-            } else if let Some(dir) = dirs
-                .iter()
-                .find(|d| cx.scan_for_secrets(d, reads_hidden(argv)))
-            {
+            } else if let Some(dir) = dirs.iter().find(|d| {
+                let hidden =
+                    reads_hidden(argv) || sets_ripgrep_config(c) || cx.ignore_negated_above(d);
+                cx.scan_for_secrets(d, hidden, follows_links(argv))
+            }) {
                 asks.push((
                     AskKind::Sticky,
                     format!(
@@ -697,6 +737,45 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                 asks.push((
                     AskKind::Protected,
                     format!("`{}` writes to the protected path {target}", show(c)),
+                ));
+            }
+        }
+    }
+
+    // Paths git writes through an option (`--output`, `-o`, `--prefix`, `config --file`,
+    // `bundle create FILE`) are writes: Edit deny rules, protected paths and the project
+    // bound apply as they do to Edit.
+    for c in &cmds {
+        let argv = strip_wrappers(&c.argv, Strip::All);
+        let Some((name, args)) = argv.split_first() else {
+            continue;
+        };
+        if basename(name) != "git" {
+            continue;
+        }
+        for target in crate::git::output_paths(args) {
+            let paths: Vec<PathBuf> = cwds
+                .iter()
+                .flat_map(|cwd| resolve(&target, cwd, &p.home))
+                .collect();
+            for path in &paths {
+                if let Some(r) = path_rule(p, RuleKind::Deny, "Edit", path, call.cwd) {
+                    return Outcome::Deny(format!(
+                        "`{}` writes {target}, which matches the deny rule {}",
+                        show(c),
+                        rule_text(r)
+                    ));
+                }
+            }
+            if paths.iter().any(|path| cx.is_protected(path)) {
+                asks.push((
+                    AskKind::Protected,
+                    format!("`{}` writes to the protected path {target}", show(c)),
+                ));
+            } else if !paths.iter().all(|path| cx.inside_root(path)) {
+                asks.push((
+                    AskKind::Plain,
+                    format!("`{}` writes {target}, outside the project", show(c)),
                 ));
             }
         }
@@ -856,7 +935,9 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
     }
 }
 
-/// The paths of `REV:PATH`, `:PATH` and `:N:PATH` operands after git's subcommand.
+/// The paths git reads from its objects, index or work tree: `REV:PATH`, `:PATH` and
+/// `:N:PATH` operands, `:/PATH` and `:(magic)PATH` pathspecs, and every word after `--`.
+/// An empty path is the top of the repository.
 fn git_rev_paths(argv: &[String]) -> Vec<String> {
     let argv = strip_wrappers(argv, Strip::All);
     let Some((name, args)) = argv.split_first() else {
@@ -868,20 +949,39 @@ fn git_rev_paths(argv: &[String]) -> Vec<String> {
     let Some(sub) = git_args(args).sub else {
         return Vec::new();
     };
-    args[sub + 1..]
-        .iter()
-        .filter(|a| !a.starts_with('-') && !a.contains("://"))
-        .filter_map(|a| {
-            let path = match a.strip_prefix(':') {
-                Some(rest) => match rest.split_once(':') {
-                    Some(("0" | "1" | "2" | "3", path)) => path,
-                    _ => rest,
-                },
-                None => a.split_once(':')?.1,
+    // A pathspec `:/PATH` or `:(magic)PATH` is from the top of the repository.
+    let pathspec = |a: &str| -> String {
+        let a = a.strip_prefix(':').unwrap_or(a);
+        let a = match a.strip_prefix('(') {
+            Some(magic) => magic.split_once(')').map_or("", |(_, p)| p),
+            None => a,
+        };
+        a.trim_start_matches(['/', '!', '^']).to_owned()
+    };
+    let mut out = Vec::new();
+    let mut after_dashes = false;
+    for a in &args[sub + 1..] {
+        if a == "--" && !after_dashes {
+            after_dashes = true;
+        } else if after_dashes {
+            out.push(if a.starts_with(':') {
+                pathspec(a)
+            } else {
+                a.clone()
+            });
+        } else if a.starts_with('-') || a.contains("://") {
+            continue;
+        } else if let Some(rest) = a.strip_prefix(':') {
+            let path = match rest.split_once(':') {
+                Some(("0" | "1" | "2" | "3", path)) => path.to_owned(),
+                _ => pathspec(a),
             };
-            (!path.is_empty()).then(|| path.to_owned())
-        })
-        .collect()
+            out.push(path);
+        } else if let Some((_, path)) = a.split_once(':') {
+            out.push(path.trim_start_matches('/').to_owned());
+        }
+    }
+    out
 }
 
 /// The directories `git -C DIR` and `--work-tree=DIR` make `c` work in, from each cwd,
@@ -962,15 +1062,17 @@ fn expanded_word_secrecy(cx: &Ctx, word: &str, cwds: &[PathBuf]) -> Secrecy {
         );
     }
     // `@FILE` and `<FILE` name a file to read in curl and the like, anywhere in a value
-    // and up to a `;type=...` suffix: `-d @.env`, `-F 'f=<.env'`, `--variable x@.env`.
+    // and up to a `;type=...` suffix: `-d @.env`, `-F 'f=<.env'`, `--variable x@.env`. A
+    // pair of surrounding `"` is removed, and a `,` separates files (`-F f=@a,.env`).
     let file_refs: Vec<String> = word
         .match_indices(['@', '<'])
-        .map(|(i, _)| {
-            word[i + 1..]
-                .split(';')
-                .next()
-                .unwrap_or_default()
-                .to_owned()
+        .flat_map(|(i, _)| {
+            let f = word[i + 1..].split(';').next().unwrap_or_default();
+            let f = f
+                .strip_prefix('"')
+                .and_then(|f| f.strip_suffix('"'))
+                .unwrap_or(f);
+            f.split(',').map(str::to_owned).collect::<Vec<_>>()
         })
         .filter(|f| !f.is_empty())
         .collect();
@@ -1201,6 +1303,55 @@ fn reader_operands(argv: &[String]) -> (Vec<String>, bool) {
         || matches!(tool.as_str(), "fd" | "fdfind")
         || (tool == "find" && args.first().is_none_or(|a| a.starts_with('-')));
     (operands, reads_cwd)
+}
+
+/// Whether `RIPGREP_CONFIG_PATH` is set for `c` (as an assignment or `env` word) or in
+/// Fusor's own environment, which children inherit: the config may add `--hidden`.
+fn sets_ripgrep_config(c: &SimpleCommand) -> bool {
+    let var = "RIPGREP_CONFIG_PATH";
+    std::env::var_os(var).is_some()
+        || c.assignments.iter().any(|(n, _)| n == var)
+        || c.argv
+            .iter()
+            .any(|a| a.split_once('=').is_some_and(|(n, _)| n == var))
+}
+
+/// Whether `rg -L`/`--follow` or `ag -f`/`--follow` follows links while reading.
+fn follows_links(argv: &[String]) -> bool {
+    let Some((name, args)) = argv.split_first() else {
+        return false;
+    };
+    let short = match basename(name).as_str() {
+        "rg" => 'L',
+        "ag" => 'f',
+        _ => return false,
+    };
+    args.iter().any(|a| {
+        let word = a.split('=').next().unwrap_or(a);
+        (is_short_cluster(a) && a.contains(short))
+            || (word.len() > 2 && "--follow".starts_with(word))
+    })
+}
+
+/// Whether tar changes the directory its operands are read from: `-C DIR`, `-CDIR`, a
+/// cluster holding `C`, `--directory` (or an abbreviation), or an old-style first word
+/// holding `C`.
+fn tar_changes_directory(argv: &[String]) -> bool {
+    let Some((name, args)) = argv.split_first() else {
+        return false;
+    };
+    if !matches!(basename(name).as_str(), "tar" | "bsdtar" | "gtar") {
+        return false;
+    }
+    let old_style = args
+        .first()
+        .is_some_and(|a| !a.starts_with('-') && a.contains('C'));
+    old_style
+        || args.iter().any(|a| {
+            let word = a.split('=').next().unwrap_or(a);
+            (is_short_cluster(a) && a.contains('C'))
+                || (a.starts_with("--") && word.len() > 4 && "--directory".starts_with(word))
+        })
 }
 
 /// Whether a recursive reader reads hidden files such as `.env`: all of them except `rg`
