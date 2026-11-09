@@ -12,6 +12,7 @@
 //! [`MAX_IMPORT_HOPS`] hops from the instruction file; a deeper import, or one that would
 //! form a cycle, is reported and left as written.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -166,27 +167,44 @@ fn find_in_paragraph(text: &str, range: Range<usize>, found: &mut Vec<(Range<usi
     let base = range.start;
     let para = &text[range];
     let chars: Vec<(usize, char)> = para.char_indices().collect();
-    let run_at = |i: usize| chars[i..].iter().take_while(|(_, c)| *c == '`').count();
+    // Every backtick run, and for each the next run of the same length, found in one
+    // pass each way so the scan stays linear however many runs never close.
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut k = 0;
+    while k < chars.len() {
+        let len = chars[k..].iter().take_while(|(_, c)| *c == '`').count();
+        if len > 0 {
+            runs.push((k, len));
+            k += len;
+        } else {
+            k += 1;
+        }
+    }
+    let mut next_same = vec![None; runs.len()];
+    let mut later: HashMap<usize, usize> = HashMap::new();
+    for (r, &(_, len)) in runs.iter().enumerate().rev() {
+        next_same[r] = later.insert(len, r);
+    }
+    let mut r = 0;
     let mut i = 0;
     while i < chars.len() {
         let (at, c) = chars[i];
         if c == '`' {
-            let run = run_at(i);
-            let mut j = i + run;
-            let mut close = None;
-            while j < chars.len() {
-                if chars[j].1 == '`' {
-                    let other = run_at(j);
-                    if other == run {
-                        close = Some(j + other);
-                        break;
-                    }
-                    j += other;
-                } else {
-                    j += 1;
+            // Runs inside an import path were consumed with it.
+            while runs[r].0 < i {
+                r += 1;
+            }
+            let (_, len) = runs[r];
+            match next_same[r] {
+                Some(close) => {
+                    i = runs[close].0 + len;
+                    r = close + 1;
+                }
+                None => {
+                    i += len;
+                    r += 1;
                 }
             }
-            i = close.unwrap_or(i + run);
             continue;
         }
         if c != '@' || !(i == 0 || chars[i - 1].1.is_whitespace()) {

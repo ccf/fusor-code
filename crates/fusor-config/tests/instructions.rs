@@ -6,6 +6,7 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use fusor_config::{
     ConfigPaths, ImportCtx, InstructionFile, LoadReason, MAX_INSTRUCTION_CHARS, OnDemand,
@@ -847,12 +848,13 @@ fn network_paths_are_never_followed() {
     // Written lexically, from a user file: refused before the filesystem sees them.
     write(
         &t.home.join(".claude/CLAUDE.md"),
-        "user @/net/example/a.md @/Network/Servers/b.md @//host/share/c.md",
+        "user @/net/example/a.md @/Network/Servers/b.md @//host/share/c.md \
+         @/NET/d.md @/network/e.md @/Net/f.md",
     );
     let fs = RecordingFs::new(std_fs());
     let (files, report) = load_launch_instructions(&t.paths(), &fs, &t.trust());
     assert_eq!(files.len(), 1);
-    assert_eq!(report.file_errors.len(), 3, "{report:?}");
+    assert_eq!(report.file_errors.len(), 6, "{report:?}");
     assert!(
         report
             .file_errors
@@ -864,7 +866,8 @@ fn network_paths_are_never_followed() {
     assert!(
         touched.iter().all(|p| {
             let s = p.display().to_string();
-            !s.starts_with("/net") && !s.starts_with("/Network") && !s.contains("host/share")
+            let lower = s.to_ascii_lowercase();
+            !lower.starts_with("/net") && !s.contains("host/share")
         }),
         "{touched:?}"
     );
@@ -899,7 +902,7 @@ fn code_spans_and_indented_code_follow_markdown() {
 a lone ` backtick, then @after_lone.md
 
 a `multi line
-@in_span.md` code span
+@in_span.md and` code span
 para line
     @continuation.md
 
@@ -916,4 +919,101 @@ para line
     assert!(text.contains("BODY-continuation"), "{text}");
     assert!(!text.contains("BODY-in_span"), "{text}");
     assert!(!text.contains("BODY-indented_code"), "{text}");
+}
+
+/// A rule whose frontmatter nests aliases nine deep: expanded, `paths` would be 10^9
+/// strings.
+fn alias_bomb() -> String {
+    let mut fm =
+        String::from("a: &a [\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\",\"x\"]\n");
+    for (prev, name) in "abcdefgh".chars().zip("bcdefghi".chars()) {
+        let refs = vec![format!("*{prev}"); 10].join(",");
+        fm.push_str(&format!("{name}: &{name} [{refs}]\n"));
+    }
+    fm.push_str("paths: *i\n");
+    format!("---\n{fm}---\nBOMB")
+}
+
+#[test]
+fn yaml_alias_bomb_is_bad_yaml_and_fast() {
+    let t = Tree::new();
+    let rule = t.repo.join(".claude/rules/bomb.md");
+    write(&rule, &alias_bomb());
+
+    let start = Instant::now();
+    let (launched, report) = launch(&t, &t.paths());
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(file_paths(&launched), vec![rule.clone()]);
+    assert_eq!(launched[0].text.trim(), "BOMB");
+    assert_eq!(report.file_errors.len(), 1, "{report:?}");
+    assert_eq!(report.file_errors[0].0, rule);
+    assert!(report.file_errors[0].1.contains("alias"), "{report:?}");
+
+    // Indexing for on-demand loading parses it again, just as fast, and adds nothing.
+    let fs = std_fs();
+    let start = Instant::now();
+    let mut od = OnDemand::new(&t.paths(), &launched, &fs);
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(od.on_touch(&t.repo.join("src/a.rs"), &fs).is_empty());
+    assert!(od.take_report().is_empty());
+}
+
+#[test]
+fn unquoted_star_glob_report_says_to_quote_it() {
+    let t = Tree::new();
+    for (name, fm) in [("scalar", "paths: **/*.ts"), ("item", "paths:\n  - *.md")] {
+        let rule = t.repo.join(format!(".claude/rules/{name}.md"));
+        write(&rule, &format!("---\n{fm}\n---\n{name}"));
+    }
+    let (launched, report) = launch(&t, &t.paths());
+    assert_eq!(launched.len(), 2);
+    assert_eq!(report.file_errors.len(), 2, "{report:?}");
+    for (_, message) in &report.file_errors {
+        assert!(message.contains("quote"), "{message}");
+    }
+}
+
+#[test]
+fn many_unmatched_backtick_runs_scan_in_linear_time() {
+    let t = Tree::new();
+    // 500 runs of distinct lengths, so none closes another, in one paragraph.
+    let mut text = String::new();
+    for len in 1..=500 {
+        text.push_str(&"`".repeat(len));
+        text.push_str(&"x".repeat(3000));
+        text.push(' ');
+    }
+    text.push_str("@real.md\n");
+    write(&t.repo.join("real.md"), "REAL");
+    let ctx = ImportCtx {
+        scope: Scope::Project,
+        project_root: &t.repo,
+        home: &t.home,
+    };
+    let mut report = ParseReport::default();
+    let start = Instant::now();
+    // Called directly: the launch would cut this text at 40,000 characters.
+    let out = expand_imports(
+        &text,
+        &t.repo.join("CLAUDE.md"),
+        &ctx,
+        &std_fs(),
+        &mut report,
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(report.is_empty(), "{report:?}");
+    // Every run is literal, so the import after them all still loads.
+    assert!(out.ends_with(" REAL\n"), "{}", &out[out.len() - 40..]);
 }

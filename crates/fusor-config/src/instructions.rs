@@ -398,8 +398,9 @@ pub(crate) fn locate(fs: &dyn ReadFs, path: &Path, boundary: Option<&Path>) -> L
     Located::Found(real)
 }
 
-/// Whether `p` names a network mount (`/net`, `/Network`) or a `//host` path, which
-/// resolving could make the system contact a host.
+/// Whether `p` names a network mount (`/net`, `/Network`, in any case, since macOS volumes
+/// are usually case-insensitive) or a `//host` path, which resolving could make the system
+/// contact a host.
 fn is_network(p: &Path) -> bool {
     if p.to_string_lossy().starts_with("//") {
         return true;
@@ -408,7 +409,8 @@ fn is_network(p: &Path) -> bool {
     parts.next() == Some(Component::RootDir)
         && parts
             .next()
-            .is_some_and(|c| c.as_os_str() == "net" || c.as_os_str() == "Network")
+            .and_then(|c| c.as_os_str().to_str())
+            .is_some_and(|c| c.eq_ignore_ascii_case("net") || c.eq_ignore_ascii_case("network"))
 }
 
 /// Locates and reads `path`, reporting a skip against `path`.

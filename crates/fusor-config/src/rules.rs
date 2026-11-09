@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use yaml_rust2::parser::{Event, EventReceiver, Parser};
 use yaml_rust2::{Yaml, YamlLoader};
 
 use crate::fs::ReadFs;
@@ -107,6 +108,18 @@ pub(crate) fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
 /// YAML, is not a mapping, or has a `paths` of another type is an error, which makes the
 /// rule unconditional.
 pub(crate) fn parse_paths(frontmatter: &str) -> Result<Option<Vec<String>>, String> {
+    // Aliases expand by copying, so nested ones grow exponentially ("billion laughs").
+    // Refuse anchors and aliases in a first, event-only pass, which never expands them.
+    let mut events = NoAliases::default();
+    Parser::new_from_str(frontmatter)
+        .load(&mut events, true)
+        .map_err(|e| with_quote_hint(e.to_string(), frontmatter))?;
+    if events.refused {
+        return Err(with_quote_hint(
+            "YAML anchors and aliases are not supported".to_string(),
+            frontmatter,
+        ));
+    }
     let docs = YamlLoader::load_from_str(frontmatter).map_err(|e| e.to_string())?;
     let Some(doc) = docs.first() else {
         return Ok(None);
@@ -132,6 +145,47 @@ pub(crate) fn parse_paths(frontmatter: &str) -> Result<Option<Vec<String>>, Stri
         .filter(|s| !s.is_empty())
         .collect();
     Ok((!items.is_empty()).then_some(items))
+}
+
+/// Records whether a YAML stream holds any anchor or alias.
+#[derive(Default)]
+struct NoAliases {
+    refused: bool,
+}
+
+impl EventReceiver for NoAliases {
+    fn on_event(&mut self, ev: Event) {
+        match ev {
+            Event::Alias(_) => self.refused = true,
+            Event::Scalar(_, _, anchor, _)
+            | Event::SequenceStart(anchor, _)
+            | Event::MappingStart(anchor, _)
+                if anchor != 0 =>
+            {
+                self.refused = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `message`, plus advice to quote globs when a value starts with an unquoted `*`, which
+/// YAML reads as an alias.
+fn with_quote_hint(message: String, frontmatter: &str) -> String {
+    let unquoted_star = frontmatter.lines().any(|line| {
+        let line = line.trim_start();
+        let value = match line.strip_prefix('-') {
+            Some(item) => item,
+            None => line.split_once(':').map_or("", |(_, v)| v),
+        };
+        let value = value.trim_start();
+        value.starts_with('*') || value.starts_with("[*")
+    });
+    if unquoted_star {
+        format!("{message}; quote globs that start with `*`, as in \"**/*.ts\"")
+    } else {
+        message
+    }
 }
 
 /// `s` split at commas outside `{}` and `[]`, so a brace glob such as `*.{ts,tsx}` stays
