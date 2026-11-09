@@ -15,14 +15,15 @@
 //! case-sensitive volume it names a different directory and is not.
 //!
 //! The file is written atomically with mode 0600, under a directory created with mode
-//! 0700. A file that cannot be read, does not parse, or that others can write is an error
-//! from `load`, never an empty or partial store, so it cannot fail open.
+//! 0700. A file that cannot be read or does not parse, that others can write or that sits
+//! in a directory others can write, or that a different user owns from its directory, is
+//! an error from `load`, never an empty or partial store, so it cannot fail open.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -39,10 +40,14 @@ pub enum TrustError {
     Io { path: PathBuf, source: io::Error },
     /// `trust.json` does not parse or holds an invalid entry. It is left as it is.
     Corrupt { path: PathBuf, reason: String },
-    /// `trust.json` is writable by group or others, so anyone could have added trust.
-    Insecure { path: PathBuf, mode: u32 },
+    /// `trust.json` or its directory (`path`) is writable by group or others, or the file
+    /// and directory have different owners, so someone else could have added trust.
+    Insecure { path: PathBuf, reason: String },
     /// A content hash that is not 64 lowercase hex digits.
     InvalidHash(String),
+    /// `dir` is `/`, the home directory or an ancestor of it. Trusting it would trust
+    /// every repo cloned below, including through a stray `~/.git`.
+    TooBroad { dir: PathBuf },
 }
 
 impl fmt::Display for TrustError {
@@ -54,12 +59,16 @@ impl fmt::Display for TrustError {
                 "{} is corrupt, so nothing is trusted: {reason}",
                 path.display()
             ),
-            Self::Insecure { path, mode } => write!(
-                f,
-                "{} has mode {mode:o}, which others can write, so nothing is trusted",
-                path.display()
-            ),
+            Self::Insecure { path, reason } => {
+                write!(f, "{} {reason}, so nothing is trusted", path.display())
+            }
             Self::InvalidHash(h) => write!(f, "{h:?} is not a lowercase hex SHA-256"),
+            Self::TooBroad { dir } => write!(
+                f,
+                "refusing to trust {}: it is the root, the home directory or above it, \
+                 which would trust every repo below",
+                dir.display()
+            ),
         }
     }
 }
@@ -137,8 +146,14 @@ impl TrustStore {
 
     /// Trusts `dir` and its descendants, and writes `trust.json` before returning. Entries
     /// another process added since `load` are kept. On error nothing changes.
-    pub fn trust_dir(&mut self, dir: &Path) -> Result<(), TrustError> {
+    ///
+    /// Refuses (`TooBroad`) `/`, `home` (`ConfigPaths::home`) and every ancestor of `home`.
+    pub fn trust_dir(&mut self, dir: &Path, home: &Path) -> Result<(), TrustError> {
         let canonical = fs::canonicalize(dir).map_err(io_err(dir))?;
+        let home = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+        if canonical.parent().is_none() || home.starts_with(&canonical) {
+            return Err(TrustError::TooBroad { dir: canonical });
+        }
         if !canonical.is_dir() {
             return Err(TrustError::Io {
                 path: canonical,
@@ -239,6 +254,16 @@ pub struct TrustView {
 }
 
 impl TrustView {
+    /// Trust for `dir` and its descendants for this run only, without reading
+    /// `trust.json`, so `--trust` works even when that file is broken. If `dir` cannot be
+    /// resolved, nothing is granted.
+    pub fn run_grant_only(dir: &Path) -> Self {
+        Self {
+            dirs: Vec::new(),
+            run_grant: fs::canonicalize(dir).ok(),
+        }
+    }
+
     /// Whether `dir` is trusted by a persisted directory or the run grant, with the same
     /// rule and the same requirement as `TrustStore::state_for`: pass the project root.
     pub fn state_for(&self, dir: &Path) -> TrustState {
@@ -272,17 +297,40 @@ type Contents = (Vec<PathBuf>, BTreeMap<String, BTreeSet<String>>);
 
 /// Reads and validates `trust.json`. `Ok(None)` when it does not exist.
 fn read_file(path: &Path) -> Result<Option<Contents>, TrustError> {
+    let dir = path.parent().expect("trust.json has a parent");
+    let dir_meta = match fs::metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_err(dir)(e)),
+    };
+    let insecure = |path: &Path, reason: String| TrustError::Insecure {
+        path: path.to_path_buf(),
+        reason,
+    };
+    if dir_meta.mode() & 0o022 != 0 {
+        let reason = format!(
+            "has mode {:o}, which others can write",
+            dir_meta.mode() & 0o777
+        );
+        return Err(insecure(dir, reason));
+    }
     let mut file = match File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(io_err(path)(e)),
     };
-    let mode = file.metadata().map_err(io_err(path))?.permissions().mode() & 0o777;
-    if mode & 0o022 != 0 {
-        return Err(TrustError::Insecure {
-            path: path.to_path_buf(),
-            mode,
-        });
+    let meta = file.metadata().map_err(io_err(path))?;
+    if meta.mode() & 0o022 != 0 {
+        let reason = format!("has mode {:o}, which others can write", meta.mode() & 0o777);
+        return Err(insecure(path, reason));
+    }
+    if meta.uid() != dir_meta.uid() {
+        let reason = format!(
+            "is owned by uid {}, but its directory by uid {}",
+            meta.uid(),
+            dir_meta.uid()
+        );
+        return Err(insecure(path, reason));
     }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(io_err(path))?;
@@ -350,7 +398,8 @@ fn is_sha256(s: &str) -> bool {
 }
 
 /// Writes `bytes` to `path` through a synced mode 0600 temporary file and a rename, so
-/// readers see either the old file or the whole new one.
+/// readers see either the old file or the whole new one. Once the rename has succeeded
+/// the write stands: a failure to sync the directory afterwards is logged, not returned.
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().expect("trust.json has a parent");
@@ -376,5 +425,8 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
     }
     result?;
-    File::open(dir)?.sync_all()
+    if let Err(e) = File::open(dir).and_then(|d| d.sync_all()) {
+        tracing::warn!(dir = %dir.display(), error = %e, "trust.json written, but syncing its directory failed");
+    }
+    Ok(())
 }
