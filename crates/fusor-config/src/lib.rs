@@ -13,7 +13,8 @@ pub use fs::RecordingFs;
 pub use fs::{NEVER_READ, ReadFs, StdFs};
 pub use imports::{ImportCtx, MAX_IMPORT_HOPS, expand_imports};
 pub use instructions::{
-    InstructionFile, LoadReason, MAX_INSTRUCTION_BYTES, OnDemand, load_launch_instructions,
+    InstructionFile, LoadReason, MAX_INSTRUCTION_BYTES, MAX_INSTRUCTION_CHARS, OnDemand,
+    load_launch_instructions,
 };
 pub use paths::ConfigPaths;
 pub use report::{KeyRef, ParseReport};

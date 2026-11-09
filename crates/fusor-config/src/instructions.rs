@@ -22,11 +22,14 @@ use crate::fs::ReadFs;
 use crate::imports::{ImportCtx, expand_imports};
 use crate::paths::ConfigPaths;
 use crate::report::ParseReport;
-use crate::rules::{RuleGlobs, outside_message, parse_paths, rule_files, split_frontmatter};
+use crate::rules::{RuleGlobs, parse_paths, rule_files, split_frontmatter};
 use crate::settings::{Scope, TrustState};
 
 /// A file over this many bytes is skipped and reported.
 pub const MAX_INSTRUCTION_BYTES: usize = 4 * 1024 * 1024;
+
+/// An instruction file's text is cut at this many characters, with a marker saying so.
+pub const MAX_INSTRUCTION_CHARS: usize = 40_000;
 
 /// Why an instruction file loaded, as the `InstructionsLoaded` hook names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,15 +242,19 @@ struct Loader {
     home: PathBuf,
     project_root: PathBuf,
     seen: HashSet<PathBuf>,
+    /// Files already reported and skipped, by written and resolved path, so a later touch
+    /// neither re-reads nor re-reports them.
+    skipped: HashSet<PathBuf>,
     report: ParseReport,
 }
 
 impl Loader {
     fn new(paths: &ConfigPaths) -> Self {
         Self {
-            home: home_dir(paths),
+            home: paths.home.clone(),
             project_root: paths.project_root.clone(),
             seen: HashSet::new(),
+            skipped: HashSet::new(),
             report: ParseReport::default(),
         }
     }
@@ -294,8 +301,30 @@ impl Loader {
         path: &Path,
         boundary: Option<&Path>,
     ) -> Option<(PathBuf, String)> {
-        let (real, text) = read_located(fs, path, boundary, &mut self.report)?;
-        (!self.seen.contains(&real)).then_some((real, text))
+        let written = normalize(path);
+        if self.skipped.contains(&written) {
+            return None;
+        }
+        let real = match locate(fs, path, boundary) {
+            Located::Found(real) => real,
+            Located::Missing => return None,
+            Located::Skipped(why) => {
+                self.report.file_errors.push((path.to_path_buf(), why));
+                self.skipped.insert(written);
+                return None;
+            }
+        };
+        if self.seen.contains(&real) || self.skipped.contains(&real) {
+            return None;
+        }
+        match read_text(fs, &real, path, &mut self.report) {
+            Some(text) => Some((real, text)),
+            None => {
+                self.skipped.insert(written);
+                self.skipped.insert(real);
+                None
+            }
+        }
     }
 
     fn finish(
@@ -313,6 +342,7 @@ impl Loader {
             home: &self.home,
         };
         let text = expand_imports(&strip_html_comments(text), path, &ctx, fs, &mut self.report);
+        let text = truncate(text, path);
         InstructionFile {
             path: path.to_path_buf(),
             scope,
@@ -322,50 +352,63 @@ impl Loader {
     }
 }
 
-/// The home directory `~/` imports expand from: the parent of the Claude config
-/// directory. `ConfigPaths` does not carry `HOME` itself.
-fn home_dir(paths: &ConfigPaths) -> PathBuf {
-    paths
-        .claude_dir
-        .parent()
-        .unwrap_or(Path::new("/"))
-        .to_path_buf()
-}
-
-/// Where a path leads, checked against an optional boundary before anything opens it.
+/// Where a path leads, checked before anything opens it.
 pub(crate) enum Located {
     /// The resolved path, inside the boundary if there is one.
     Found(PathBuf),
     Missing,
-    /// Outside the boundary, lexically or after resolving symlinks. Never opened.
-    Outside,
-    Failed(io::Error),
+    /// Refused or unresolvable, with the reason to report. Never opened.
+    Skipped(String),
 }
 
-/// Resolves `path`. With a boundary, a path lexically outside it is refused before the
-/// filesystem sees it, and a path whose resolved form leaves it (through a symlink) is
-/// refused before it is read.
+/// Resolves `path`. A network path (`/net`, `/Network`, a leading `//`) is refused before
+/// the filesystem sees it, and so is a path lexically outside the boundary, if there is
+/// one. The resolved path is checked again for both, so a symlink cannot lead out.
 pub(crate) fn locate(fs: &dyn ReadFs, path: &Path, boundary: Option<&Path>) -> Located {
+    let outside = || Located::Skipped("resolves outside the project; skipped, not read".into());
+    let network = || Located::Skipped("is on a network path; skipped, not read".into());
+    if is_network(path) {
+        return network();
+    }
     let path = normalize(path);
+    if is_network(&path) {
+        return network();
+    }
     if let Some(boundary) = boundary
         && !path.starts_with(normalize(boundary))
     {
-        return Located::Outside;
+        return outside();
     }
     let real = match fs.canonicalize(&path) {
         Ok(real) => real,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Located::Missing,
-        Err(e) => return Located::Failed(e),
+        Err(e) => return Located::Skipped(e.to_string()),
     };
+    if is_network(&real) {
+        return network();
+    }
     if let Some(boundary) = boundary {
         let real_boundary = fs
             .canonicalize(boundary)
             .unwrap_or_else(|_| normalize(boundary));
         if !real.starts_with(real_boundary) {
-            return Located::Outside;
+            return outside();
         }
     }
     Located::Found(real)
+}
+
+/// Whether `p` names a network mount (`/net`, `/Network`) or a `//host` path, which
+/// resolving could make the system contact a host.
+fn is_network(p: &Path) -> bool {
+    if p.to_string_lossy().starts_with("//") {
+        return true;
+    }
+    let mut parts = p.components();
+    parts.next() == Some(Component::RootDir)
+        && parts
+            .next()
+            .is_some_and(|c| c.as_os_str() == "net" || c.as_os_str() == "Network")
 }
 
 /// Locates and reads `path`, reporting a skip against `path`.
@@ -378,19 +421,27 @@ fn read_located(
     let real = match locate(fs, path, boundary) {
         Located::Found(real) => real,
         Located::Missing => return None,
-        Located::Outside => {
-            report
-                .file_errors
-                .push((path.to_path_buf(), outside_message()));
-            return None;
-        }
-        Located::Failed(e) => {
-            report.file_errors.push((path.to_path_buf(), e.to_string()));
+        Located::Skipped(why) => {
+            report.file_errors.push((path.to_path_buf(), why));
             return None;
         }
     };
     let text = read_text(fs, &real, path, report)?;
     Some((real, text))
+}
+
+/// `text` cut at `MAX_INSTRUCTION_CHARS` characters, with a marker naming the file to
+/// read for the rest.
+fn truncate(text: String, path: &Path) -> String {
+    match text.char_indices().nth(MAX_INSTRUCTION_CHARS) {
+        None => text,
+        Some((at, _)) => format!(
+            "{}\n\n[Instruction file truncated at {MAX_INSTRUCTION_CHARS} characters. \
+             Read {} for the rest.]\n",
+            &text[..at],
+            path.display()
+        ),
+    }
 }
 
 /// Reads an already located file, skipping one over the size limit. Problems are

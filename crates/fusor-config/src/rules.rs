@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use yaml_rust2::{Yaml, YamlLoader};
 
 use crate::fs::ReadFs;
 use crate::instructions::{Located, locate};
@@ -25,14 +26,8 @@ pub(crate) fn rule_files(
     let real = match locate(fs, dir, boundary) {
         Located::Found(real) => real,
         Located::Missing => return out,
-        Located::Outside => {
-            report
-                .file_errors
-                .push((dir.to_path_buf(), outside_message()));
-            return out;
-        }
-        Located::Failed(e) => {
-            report.file_errors.push((dir.to_path_buf(), e.to_string()));
+        Located::Skipped(why) => {
+            report.file_errors.push((dir.to_path_buf(), why));
             return out;
         }
     };
@@ -67,12 +62,8 @@ fn walk(
         let real = match locate(fs, &entry, boundary) {
             Located::Found(real) => real,
             Located::Missing => continue,
-            Located::Outside => {
-                report.file_errors.push((entry, outside_message()));
-                continue;
-            }
-            Located::Failed(e) => {
-                report.file_errors.push((entry, e.to_string()));
+            Located::Skipped(why) => {
+                report.file_errors.push((entry, why));
                 continue;
             }
         };
@@ -88,10 +79,6 @@ fn walk(
             Err(_) => {}
         }
     }
-}
-
-pub(crate) fn outside_message() -> String {
-    "resolves outside the project; skipped, not read".to_string()
 }
 
 /// Splits leading `---` frontmatter from the body. Without a closing `---` line there is
@@ -115,91 +102,57 @@ pub(crate) fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
     (None, text)
 }
 
-/// The `paths` globs from a rule's frontmatter: a YAML list (block or flow) or a
-/// comma-separated string. `Ok(None)` means unconditional. This reads the subset of YAML
-/// a `paths` key uses; anything it cannot read is an error, which makes the rule
-/// unconditional.
+/// The `paths` globs from a rule's frontmatter: a YAML list of strings, or a string of
+/// comma-separated globs. `Ok(None)` means unconditional. Frontmatter that is not valid
+/// YAML, is not a mapping, or has a `paths` of another type is an error, which makes the
+/// rule unconditional.
 pub(crate) fn parse_paths(frontmatter: &str) -> Result<Option<Vec<String>>, String> {
-    let lines: Vec<&str> = frontmatter.lines().collect();
-    let mut found = None;
-    let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i];
-        i += 1;
-        let content = line.trim();
-        if content.is_empty() || content.starts_with('#') {
-            continue;
-        }
-        if line.starts_with('\t') {
-            return Err(format!("line {i} is indented with a tab"));
-        }
-        if line.starts_with(' ') || line.starts_with('-') {
-            // Part of another key's value.
-            continue;
-        }
-        let Some((key, value)) = content.split_once(':') else {
-            return Err(format!("line {i} is not a `key: value` pair"));
-        };
-        if key.trim() != "paths" {
-            continue;
-        }
-        let value = value.trim();
-        let items = if value.is_empty() {
-            let mut items = Vec::new();
-            while i < lines.len() {
-                let line = lines[i];
-                let content = line.trim();
-                if content.is_empty() || content.starts_with('#') {
-                    i += 1;
-                } else if let Some(item) = content.strip_prefix('-') {
-                    if !(line.starts_with(' ') || line.starts_with('-')) {
-                        break;
-                    }
-                    items.push(scalar(item.trim())?);
-                    i += 1;
-                } else if line.starts_with(' ') || line.starts_with('\t') {
-                    return Err(format!("line {} is not a list item", i + 1));
-                } else {
-                    break;
-                }
-            }
-            items
-        } else if let Some(inner) = value.strip_prefix('[') {
-            let inner = inner
-                .strip_suffix(']')
-                .ok_or_else(|| "the `paths` list is not closed".to_string())?;
-            inner
-                .split(',')
-                .map(|s| scalar(s.trim()))
-                .collect::<Result<Vec<_>, _>>()?
-        } else {
-            scalar(value)?.split(',').map(str::to_string).collect()
-        };
-        found = Some(
-            items
-                .into_iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>(),
-        );
+    let docs = YamlLoader::load_from_str(frontmatter).map_err(|e| e.to_string())?;
+    let Some(doc) = docs.first() else {
+        return Ok(None);
+    };
+    if !matches!(doc, Yaml::Hash(_)) {
+        return Err("frontmatter is not a mapping".to_string());
     }
-    Ok(found.filter(|v| !v.is_empty()))
+    let items = match &doc["paths"] {
+        Yaml::BadValue | Yaml::Null => return Ok(None),
+        Yaml::String(s) => split_top_level(s),
+        Yaml::Array(items) => items
+            .iter()
+            .map(|item| match item {
+                Yaml::String(s) => Ok(s.clone()),
+                other => Err(format!("`paths` entry {other:?} is not a string")),
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        other => return Err(format!("`paths` is {other:?}, not a list or string")),
+    };
+    let items: Vec<String> = items
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    Ok((!items.is_empty()).then_some(items))
 }
 
-/// A YAML scalar: plain, or wrapped in matching single or double quotes.
-fn scalar(s: &str) -> Result<String, String> {
-    for quote in ['"', '\''] {
-        if let Some(rest) = s.strip_prefix(quote) {
-            return rest
-                .strip_suffix(quote)
-                .map(str::to_string)
-                .ok_or_else(|| format!("unclosed quote in {s}"));
+/// `s` split at commas outside `{}` and `[]`, so a brace glob such as `*.{ts,tsx}` stays
+/// whole.
+fn split_top_level(s: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (i, c) in s.char_indices() {
+        match c {
+            '{' | '[' => depth += 1,
+            '}' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(s[start..i].to_string());
+                start = i + 1;
+            }
+            _ => {}
         }
     }
-    if s.starts_with(['[', '{']) {
-        return Err(format!("nested collection {s}"));
-    }
-    Ok(s.to_string())
+    parts.push(s[start..].to_string());
+    parts
 }
 
 /// A rule's `paths`, compiled against its base directory.

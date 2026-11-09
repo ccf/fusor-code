@@ -3,7 +3,8 @@
 //! An import is `@` at the start of a line or after whitespace, followed by a path that
 //! runs to the next unescaped whitespace (`\ ` is a space). It resolves relative to the
 //! importing file, from `~/`, or as an absolute path, and its text replaces the `@path`
-//! token. Imports inside code spans or fences are ignored, a quoted path is not an import,
+//! token. Imports inside code spans (which may cross lines), fenced code or indented code
+//! blocks are ignored, a quoted path is not an import,
 //! and a target that does not exist leaves the token as written.
 //!
 //! An import in a repo file whose target lies outside the project root, lexically or after
@@ -19,7 +20,6 @@ use crate::instructions::{
     Located, fence_marker, locate, normalize, read_text, strip_html_comments,
 };
 use crate::report::ParseReport;
-use crate::rules::outside_message;
 use crate::settings::Scope;
 
 /// How many imports deep an instruction file may reach.
@@ -85,10 +85,12 @@ fn import(
     report: &mut ParseReport,
     stack: &mut Vec<PathBuf>,
 ) -> Option<String> {
-    let target = normalize(&match raw.strip_prefix("~/") {
+    // `locate` sees the joined path before normalizing, so it can refuse `//host` paths.
+    let joined = match raw.strip_prefix("~/") {
         Some(rest) => ctx.home.join(rest),
         None => file.parent().unwrap_or(Path::new("/")).join(raw),
-    });
+    };
+    let target = normalize(&joined);
     let boundary = ctx.scope.is_repo().then_some(ctx.project_root);
     let mut skip = |why: String| {
         report
@@ -96,11 +98,10 @@ fn import(
             .push((file.to_path_buf(), format!("import {token} {why}")));
         None
     };
-    let real = match locate(fs, &target, boundary) {
+    let real = match locate(fs, &joined, boundary) {
         Located::Found(real) => real,
         Located::Missing => return None,
-        Located::Outside => return skip(outside_message()),
-        Located::Failed(e) => return skip(e.to_string()),
+        Located::Skipped(why) => return skip(why),
     };
     if stack.len() > MAX_IMPORT_HOPS {
         return skip(format!(
@@ -117,13 +118,21 @@ fn import(
     Some(expanded)
 }
 
-/// Each import's byte range in `text` (from the `@`) and its unescaped path.
+/// Each import's byte range in `text` (from the `@`) and its unescaped path. Fenced and
+/// indented code blocks are skipped whole; the rest is split into paragraphs, where code
+/// spans may cross lines.
 fn find_imports(text: &str) -> Vec<(Range<usize>, String)> {
     let mut found = Vec::new();
     let mut fence: Option<(char, usize)> = None;
+    let mut paragraph: Option<Range<usize>> = None;
+    let flush = |paragraph: &mut Option<Range<usize>>, found: &mut Vec<_>| {
+        if let Some(range) = paragraph.take() {
+            find_in_paragraph(text, range, found);
+        }
+    };
     let mut offset = 0;
     for line in text.split_inclusive('\n') {
-        let line_start = offset;
+        let start = offset;
         offset += line.len();
         if let Some(open) = fence {
             if fence_marker(line).is_some_and(|m| m.0 == open.0 && m.1 >= open.1 && m.2) {
@@ -132,32 +141,55 @@ fn find_imports(text: &str) -> Vec<(Range<usize>, String)> {
             continue;
         }
         if let Some((ch, len, _)) = fence_marker(line) {
+            flush(&mut paragraph, &mut found);
             fence = Some((ch, len));
             continue;
         }
-        find_in_line(line, line_start, &mut found);
+        if line.trim().is_empty() {
+            flush(&mut paragraph, &mut found);
+            continue;
+        }
+        // An indented line outside a paragraph is code; inside one it continues it.
+        let indented = line.starts_with("    ") || line.starts_with('\t');
+        if indented && paragraph.is_none() {
+            continue;
+        }
+        paragraph = Some(paragraph.map_or(start..offset, |p| p.start..offset));
     }
+    flush(&mut paragraph, &mut found);
     found
 }
 
-fn find_in_line(line: &str, line_start: usize, found: &mut Vec<(Range<usize>, String)>) {
-    let chars: Vec<(usize, char)> = line.char_indices().collect();
-    let mut span: Option<usize> = None;
+/// Imports in one paragraph, outside code spans. A backtick run opens a span only if a
+/// run of the same length closes it later in the paragraph; otherwise it is literal.
+fn find_in_paragraph(text: &str, range: Range<usize>, found: &mut Vec<(Range<usize>, String)>) {
+    let base = range.start;
+    let para = &text[range];
+    let chars: Vec<(usize, char)> = para.char_indices().collect();
+    let run_at = |i: usize| chars[i..].iter().take_while(|(_, c)| *c == '`').count();
     let mut i = 0;
     while i < chars.len() {
         let (at, c) = chars[i];
         if c == '`' {
-            let run = chars[i..].iter().take_while(|(_, c)| *c == '`').count();
-            span = match span {
-                None => Some(run),
-                Some(open) if open == run => None,
-                other => other,
-            };
-            i += run;
+            let run = run_at(i);
+            let mut j = i + run;
+            let mut close = None;
+            while j < chars.len() {
+                if chars[j].1 == '`' {
+                    let other = run_at(j);
+                    if other == run {
+                        close = Some(j + other);
+                        break;
+                    }
+                    j += other;
+                } else {
+                    j += 1;
+                }
+            }
+            i = close.unwrap_or(i + run);
             continue;
         }
-        let after_space = i == 0 || chars[i - 1].1.is_whitespace();
-        if span.is_some() || c != '@' || !after_space {
+        if c != '@' || !(i == 0 || chars[i - 1].1.is_whitespace()) {
             i += 1;
             continue;
         }
@@ -175,9 +207,9 @@ fn find_in_line(line: &str, line_start: usize, found: &mut Vec<(Range<usize>, St
                 j += 1;
             }
         }
-        let end = chars.get(j).map_or(line.len(), |(at, _)| *at);
+        let end = chars.get(j).map_or(para.len(), |(at, _)| *at);
         if !path.is_empty() && !path.starts_with(['"', '\'', '@']) {
-            found.push((line_start + at..line_start + end, path));
+            found.push((base + at..base + end, path));
         }
         i = j;
     }

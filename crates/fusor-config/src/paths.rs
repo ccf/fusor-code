@@ -8,6 +8,8 @@ use crate::fs::ReadFs;
 /// The directories settings are read from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigPaths {
+    /// `$HOME`, or `/`. What `~/` means in instruction-file imports.
+    pub home: PathBuf,
     /// `$CLAUDE_CONFIG_DIR`, or `~/.claude`.
     pub claude_dir: PathBuf,
     /// `$FUSOR_HOME`, or `~/.fusor`.
@@ -31,6 +33,7 @@ impl ConfigPaths {
             .unwrap_or(cwd)
             .to_path_buf();
         Self {
+            home: home.clone(),
             claude_dir: var("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude")),
             fusor_dir: var("FUSOR_HOME").unwrap_or_else(|| home.join(".fusor")),
             managed_dir: managed_dir(),

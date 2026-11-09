@@ -8,8 +8,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
 use fusor_config::{
-    ConfigPaths, ImportCtx, InstructionFile, LoadReason, OnDemand, ParseReport, ReadFs,
-    RecordingFs, Scope, StdFs, TrustState, expand_imports, load_launch_instructions,
+    ConfigPaths, ImportCtx, InstructionFile, LoadReason, MAX_INSTRUCTION_CHARS, OnDemand,
+    ParseReport, ReadFs, RecordingFs, Scope, StdFs, TrustState, expand_imports,
+    load_launch_instructions,
 };
 use tempfile::TempDir;
 
@@ -50,6 +51,7 @@ impl Tree {
 
     fn paths_at(&self, cwd: &Path) -> ConfigPaths {
         ConfigPaths {
+            home: self.home.clone(),
             claude_dir: self.home.join(".claude"),
             fusor_dir: self.home.join(".fusor"),
             managed_dir: Some(self.managed.clone()),
@@ -645,4 +647,273 @@ fn expand_imports_is_usable_directly() {
     );
     assert_eq!(text, "see A and @docs/missing.md");
     assert!(report.is_empty(), "{report:?}");
+}
+
+/// Whether a fresh session with only `rule` as a project rule loads it when `touched`
+/// (relative to the repo) is touched.
+fn rule_matches(t: &Tree, rule: &str, touched: &str) -> bool {
+    let path = t.repo.join(".claude/rules/r.md");
+    write(&path, rule);
+    let (launched, report) = launch(t, &t.paths());
+    assert!(launched.is_empty(), "{rule} loaded at launch");
+    assert!(report.is_empty(), "{report:?}");
+    let fs = std_fs();
+    let mut od = OnDemand::new(&t.paths(), &launched, &fs);
+    let got = od.on_touch(&t.repo.join(touched), &fs);
+    assert!(od.take_report().is_empty());
+    match got.as_slice() {
+        [] => false,
+        [file] if file.path == path => true,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+fn assert_rule(t: &Tree, rule: &str, hits: &[&str], misses: &[&str]) {
+    for touched in hits {
+        assert!(
+            rule_matches(t, rule, touched),
+            "{rule:?} should match {touched}"
+        );
+    }
+    for touched in misses {
+        assert!(
+            !rule_matches(t, rule, touched),
+            "{rule:?} should not match {touched}"
+        );
+    }
+}
+
+#[test]
+fn brace_glob_in_flow_list_matches() {
+    let t = Tree::new();
+    assert_rule(
+        &t,
+        "---\npaths: [\"src/**/*.{ts,tsx}\"]\n---\nTS",
+        &["src/a.ts", "src/x/b.tsx"],
+        &["src/a.js", "lib/a.ts"],
+    );
+}
+
+#[test]
+fn inline_comment_after_paths_is_ignored() {
+    let t = Tree::new();
+    assert_rule(
+        &t,
+        "---\npaths: \"**/*.py\"  # python\n---\nPY",
+        &["a.py", "pkg/mod/b.py"],
+        &["a.pyc", "python"],
+    );
+}
+
+#[test]
+fn multi_line_flow_list_parses() {
+    let t = Tree::new();
+    assert_rule(
+        &t,
+        "---\npaths: [\n  \"docs/**\",\n  \"*.toml\"\n  ]\n---\nMULTI",
+        &["docs/a/b.md", "Cargo.toml", "crates/x/Cargo.toml"],
+        &["src/main.rs"],
+    );
+}
+
+#[test]
+fn comma_string_splits_only_outside_braces() {
+    let t = Tree::new();
+    assert_rule(
+        &t,
+        "---\npaths: \"src/**/*.{ts,tsx}, lib/*.js\"\n---\nSPLIT",
+        &["src/a.ts", "src/b/c.tsx", "lib/x.js"],
+        &["lib/a/x.js", "tsx}", "src/a.js"],
+    );
+}
+
+#[test]
+fn tilde_import_resolves_against_home_not_config_dir_parent() {
+    let t = Tree::new();
+    let root = t.home.parent().unwrap().to_path_buf();
+    let config = root.join("config");
+    write(&config.join("CLAUDE.md"), "user @~/notes.md");
+    write(&t.home.join("notes.md"), "FROM HOME");
+    write(&root.join("notes.md"), "WRONG HOME");
+    let mut paths = t.paths();
+    paths.claude_dir = config.clone();
+    let (files, report) = launch(&t, &paths);
+    assert!(report.is_empty(), "{report:?}");
+    assert_eq!(file_paths(&files), vec![config.join("CLAUDE.md")]);
+    assert_eq!(files[0].text, "user FROM HOME");
+
+    // `from_env` takes `home` from HOME, whatever CLAUDE_CONFIG_DIR says.
+    let env = BTreeMap::from([
+        ("HOME".to_string(), t.home.display().to_string()),
+        (
+            "CLAUDE_CONFIG_DIR".to_string(),
+            config.display().to_string(),
+        ),
+    ]);
+    let from_env = ConfigPaths::from_env(&env, &t.repo, &std_fs());
+    assert_eq!(from_env.home, t.home);
+    assert_eq!(from_env.claude_dir, config);
+}
+
+#[cfg(unix)]
+#[test]
+fn skipped_nested_file_is_processed_and_reported_once() {
+    let t = Tree::new();
+    let big = t.repo.join("pkg/CLAUDE.md");
+    let link = t.repo.join("pkg/.claude/CLAUDE.md");
+    write(&big, &"x".repeat(4 * 1024 * 1024 + 1));
+    write(&t.home.join("outside.md"), "OUTSIDE");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(t.home.join("outside.md"), &link).unwrap();
+
+    let fs = RecordingFs::new(std_fs());
+    let (launched, _) = load_launch_instructions(&t.paths(), &fs, &t.trust());
+    let mut od = OnDemand::new(&t.paths(), &launched, &fs);
+    assert!(od.on_touch(&t.repo.join("pkg/a.rs"), &fs).is_empty());
+    let report = od.take_report();
+    let reported: Vec<&PathBuf> = report.file_errors.iter().map(|(p, _)| p).collect();
+    assert_eq!(reported, vec![&big, &link], "{report:?}");
+    let count = |p: &PathBuf| fs.touched().iter().filter(|q| *q == p).count();
+    let (big_calls, link_calls) = (count(&big), count(&link));
+    assert!(big_calls > 0 && link_calls > 0);
+
+    assert!(od.on_touch(&t.repo.join("pkg/b.rs"), &fs).is_empty());
+    assert!(od.take_report().is_empty());
+    assert_eq!(count(&big), big_calls);
+    assert_eq!(count(&link), link_calls);
+}
+
+#[test]
+fn long_instruction_text_is_truncated_with_a_marker() {
+    let t = Tree::new();
+    let long = "x".repeat(MAX_INSTRUCTION_CHARS + 10_000);
+    write(&t.repo.join("CLAUDE.md"), &long);
+    write(&t.repo.join("pkg/CLAUDE.md"), &long);
+    write(
+        &t.repo.join("CLAUDE.local.md"),
+        &"y".repeat(MAX_INSTRUCTION_CHARS),
+    );
+
+    let (launched, report) = launch(&t, &t.paths());
+    assert!(report.is_empty(), "{report:?}");
+    let check = |f: &InstructionFile| {
+        let kept = f.text.chars().take_while(|c| *c == 'x').count();
+        assert_eq!(kept, MAX_INSTRUCTION_CHARS);
+        let marker = &f.text[kept..];
+        assert!(marker.contains("truncated"), "{marker}");
+        assert!(marker.contains(&f.path.display().to_string()), "{marker}");
+    };
+    check(&launched[0]);
+    // Exactly at the limit is kept whole.
+    assert_eq!(launched[1].text, "y".repeat(MAX_INSTRUCTION_CHARS));
+
+    let fs = std_fs();
+    let mut od = OnDemand::new(&t.paths(), &launched, &fs);
+    let got = od.on_touch(&t.repo.join("pkg/a.rs"), &fs);
+    assert_eq!(got.len(), 1);
+    check(&got[0]);
+}
+
+/// Pretends one path is a symlink into `/net`, so the test never contacts the automounter.
+struct NetLink {
+    inner: StdFs,
+    link: PathBuf,
+    reads: Mutex<Vec<PathBuf>>,
+}
+
+impl ReadFs for NetLink {
+    fn read(&self, p: &Path) -> io::Result<Vec<u8>> {
+        self.reads.lock().unwrap().push(p.to_path_buf());
+        self.inner.read(p)
+    }
+    fn exists(&self, p: &Path) -> bool {
+        self.inner.exists(p)
+    }
+    fn read_dir(&self, p: &Path) -> io::Result<Vec<PathBuf>> {
+        self.inner.read_dir(p)
+    }
+    fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+        if p == self.link {
+            return Ok(PathBuf::from("/net/example"));
+        }
+        self.inner.canonicalize(p)
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn network_paths_are_never_followed() {
+    let t = Tree::new();
+    // Written lexically, from a user file: refused before the filesystem sees them.
+    write(
+        &t.home.join(".claude/CLAUDE.md"),
+        "user @/net/example/a.md @/Network/Servers/b.md @//host/share/c.md",
+    );
+    let fs = RecordingFs::new(std_fs());
+    let (files, report) = load_launch_instructions(&t.paths(), &fs, &t.trust());
+    assert_eq!(files.len(), 1);
+    assert_eq!(report.file_errors.len(), 3, "{report:?}");
+    assert!(
+        report
+            .file_errors
+            .iter()
+            .all(|(p, m)| *p == t.home.join(".claude/CLAUDE.md") && m.contains("network")),
+        "{report:?}"
+    );
+    let touched = fs.touched();
+    assert!(
+        touched.iter().all(|p| {
+            let s = p.display().to_string();
+            !s.starts_with("/net") && !s.starts_with("/Network") && !s.contains("host/share")
+        }),
+        "{touched:?}"
+    );
+
+    // Reached through a repo symlink: refused on the resolved path, never read.
+    write(&t.home.join(".claude/CLAUDE.md"), "user");
+    let link = t.repo.join("CLAUDE.md");
+    std::os::unix::fs::symlink("/net/example", &link).unwrap();
+    let fs = NetLink {
+        inner: std_fs(),
+        link: link.clone(),
+        reads: Mutex::new(Vec::new()),
+    };
+    let (files, report) = load_launch_instructions(&t.paths(), &fs, &t.trust());
+    assert_eq!(file_paths(&files), vec![t.home.join(".claude/CLAUDE.md")]);
+    assert_eq!(report.file_errors.len(), 1, "{report:?}");
+    assert_eq!(report.file_errors[0].0, link);
+    assert!(report.file_errors[0].1.contains("network"), "{report:?}");
+    let reads = fs.reads.lock().unwrap().clone();
+    assert!(
+        reads.iter().all(|p| *p != link && !p.starts_with("/net")),
+        "{reads:?}"
+    );
+}
+
+#[test]
+fn code_spans_and_indented_code_follow_markdown() {
+    let t = Tree::new();
+    write(
+        &t.repo.join("CLAUDE.md"),
+        "\
+a lone ` backtick, then @after_lone.md
+
+a `multi line
+@in_span.md` code span
+para line
+    @continuation.md
+
+    @indented_code.md
+",
+    );
+    for name in ["after_lone", "in_span", "continuation", "indented_code"] {
+        write(&t.repo.join(format!("{name}.md")), &format!("BODY-{name}"));
+    }
+    let (files, report) = launch(&t, &t.paths());
+    assert!(report.is_empty(), "{report:?}");
+    let text = all_text(&files);
+    assert!(text.contains("BODY-after_lone"), "{text}");
+    assert!(text.contains("BODY-continuation"), "{text}");
+    assert!(!text.contains("BODY-in_span"), "{text}");
+    assert!(!text.contains("BODY-indented_code"), "{text}");
 }
