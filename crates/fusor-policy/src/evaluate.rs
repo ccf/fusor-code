@@ -6,7 +6,7 @@ use fusor_config::PermissionSettings;
 use fusor_protocol::Decision;
 use serde_json::Value;
 
-use crate::denied::denied_class;
+use crate::denied::{denied_class, is_denied_tool};
 use crate::paths::{
     expand_braces, expand_home, forms, glob_may_hit_secret, has_unresolved_link, is_protected_path,
     is_secret_path, normalize, resolve,
@@ -181,6 +181,9 @@ pub struct ToolCall<'a> {
 enum AskKind {
     /// Bypass turns it into Allow.
     Plain,
+    /// A word known only at run time: no allow rule approves it, but bypass, the user's
+    /// explicit choice, does.
+    NonLiteral,
     /// A protected path: bypass turns it into Allow only when someone is there.
     Protected,
     /// The Denied class, an explicit ask rule, or a command the policy cannot read: no
@@ -221,7 +224,8 @@ pub fn evaluate(p: &Policy, call: &ToolCall) -> Decision {
             };
         }
         PermissionMode::BypassPermissions
-            if kind == AskKind::Plain || (kind == AskKind::Protected && !p.unattended) =>
+            if matches!(kind, AskKind::Plain | AskKind::NonLiteral)
+                || (kind == AskKind::Protected && !p.unattended) =>
         {
             return Decision::Allow;
         }
@@ -367,14 +371,6 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                 AskKind::Sticky,
                 format!("`{}` is in the Denied class ({class})", show(c)),
             ));
-        } else if c.non_literal || args_from_stdin(&c.argv) {
-            asks.push((
-                AskKind::Sticky,
-                format!(
-                    "`{}` has a word known only at run time, so nothing approves it automatically",
-                    show(c)
-                ),
-            ));
         } else if reads_script_from_stdin(&c.argv) {
             asks.push((
                 AskKind::Sticky,
@@ -392,11 +388,36 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                 ),
             ));
         }
-        if let Some(r) = c.redirects.iter().find(|r| r.is_risky()) {
+        if c.non_literal || args_from_stdin(&c.argv) {
+            // A run-time word in a Denied-class tool may be its denied subcommand, and a
+            // run-time command name may be any tool.
+            let name = strip_wrappers(&c.argv, Strip::All)
+                .first()
+                .cloned()
+                .unwrap_or_default();
+            let kind = if is_dynamic(&name) || is_denied_tool(&basename(&name)) {
+                AskKind::Sticky
+            } else {
+                AskKind::NonLiteral
+            };
+            asks.push((
+                kind,
+                format!(
+                    "`{}` has a word known only at run time, so no allow rule approves it",
+                    show(c)
+                ),
+            ));
+        }
+        if let Some(r) = c.redirects.iter().find(|r| r.is_network()) {
             asks.push((
                 AskKind::Sticky,
+                format!("`{}` redirects to the network socket {}", show(c), r.target),
+            ));
+        } else if let Some(r) = c.redirects.iter().find(|r| r.is_risky()) {
+            asks.push((
+                AskKind::NonLiteral,
                 format!(
-                    "`{}` redirects to {}, a network socket or a target known only at run time",
+                    "`{}` redirects to {}, a target known only at run time",
                     show(c),
                     r.target
                 ),
@@ -466,9 +487,9 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     }
 
     // Last, so its reason wins among equals: an expansion too large to check is an Ask,
-    // Sticky like any other brace expansion, never a Deny.
+    // non-literal like any other brace expansion, never a Deny.
     if let Some(reason) = brace_overflow {
-        asks.push((AskKind::Sticky, reason));
+        asks.push((AskKind::NonLiteral, reason));
     }
     match asks.into_iter().max_by_key(|(kind, _)| *kind) {
         Some((kind, reason)) => Outcome::Ask(kind, reason),

@@ -72,6 +72,29 @@ const GIT_GLOBAL: &[(&str, bool)] = &[
 
 const GIT_UNKNOWN: &str = "git with a global option the policy does not know";
 
+/// Tools the Denied class covers, so a run-time word in one may name a denied subcommand.
+pub(crate) fn is_denied_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "git"
+            | "npm"
+            | "pnpm"
+            | "yarn"
+            | "cargo"
+            | "twine"
+            | "docker"
+            | "kubectl"
+            | "helm"
+            | "terraform"
+            | "gh"
+            | "fly"
+            | "flyctl"
+            | "vercel"
+            | "netlify"
+            | "wrangler"
+    ) || name.starts_with("git-")
+}
+
 fn git_class(args: &[String]) -> Option<&'static str> {
     let mut i = 0;
     while let Some(a) = args.get(i) {

@@ -9,12 +9,26 @@
 //! every word to be a literal: the command name, arguments, assignment values and redirect
 //! targets hold no parameter, command or arithmetic expansion, no backtick, no process
 //! substitution, no unquoted glob (`*`, `?`, `[`) and no brace expansion. Its redirects
-//! may only go to or from `/dev/null` or between descriptors (`2>&1`). A non-literal word
-//! makes the command an Ask that no allow rule or mode approves, so unattended runs deny
-//! it. Parameter expansions other than a plain `$NAME` or `${NAME}` (offsets, lengths,
-//! defaults, `${!x}`, `@` transforms, subscripts) and `[[ -v` with a non-literal operand
-//! cannot be parsed safely and ask likewise. Secret-path and deny-rule checks still run on
-//! every word that can be resolved, since they only make a verdict stricter.
+//! may only send output to `/dev/null`, read input from a literal path, or duplicate
+//! descriptors (`2>&1`); heredocs and herestrings do not qualify. Parameter expansions
+//! other than a plain `$NAME` or `${NAME}` (offsets, lengths, defaults, `${!x}`, `@`
+//! transforms, subscripts) and `[[ -v` with a non-literal operand cannot be parsed safely.
+//! Secret-path and deny-rule checks still run on every word that can be resolved, since
+//! they only make a verdict stricter.
+//!
+//! An Ask has one of four strengths, which decide what the mode can do with it:
+//!
+//! - Plain (nothing approved the command): `bypassPermissions` allows it.
+//! - Non-literal (a word known only at run time): no allow rule approves it, but
+//!   `bypassPermissions`, the user's explicit choice, allows it.
+//! - Protected (a write to a protected path): `bypassPermissions` allows it when someone
+//!   is there to see it.
+//! - Sticky: no mode allows it. This covers the Denied class, a run-time word in a
+//!   Denied-class tool or a run-time command name, shells reading their script from
+//!   stdin, network-socket redirects, `GLOBIGNORE`, explicit ask rules and commands that
+//!   cannot be parsed.
+//!
+//! `dontAsk` and unattended runs turn every Ask into Deny.
 //!
 //! The Denied class (`git push`, force operations, deploy tools) is found by parsing, so it
 //! is a syntactic, best-effort guard. It holds against shell constructs the parser models,

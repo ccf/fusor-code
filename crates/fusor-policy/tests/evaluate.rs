@@ -895,12 +895,13 @@ fn r2_only_literal_words_are_approved() {
     ] {
         assert_never_allowed_under(cmd, &rules);
     }
+    // Dynamic subcommands of a Denied-class tool survive bypass (round 3 ruling).
     for cmd in [
-        "cat $F",
         "git $(echo push)",
         "git \"$SUB\"",
         "echo push | xargs git",
-        "cat ~/$D/id_rsa",
+        "$X push",
+        "kubectl $(echo apply)",
     ] {
         assert_sticky(cmd);
     }
@@ -1050,4 +1051,49 @@ fn r2_globignore_is_sticky() {
         assert_sticky(cmd);
         assert_never_allowed_under(cmd, &["Bash(cat *)"]);
     }
+}
+
+// Review round 3: rulings on bypass and input redirects.
+
+#[test]
+fn r3_bypass_approves_non_literal_but_not_sticky() {
+    let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+    assert_bash(&p, "echo $HOME", "allow");
+    assert_bash(&p, "cat $F", "allow");
+    assert_bash(&p, "cat ~/$D/id_rsa", "allow");
+    assert_bash(&p, "cat src > \"$OUT\"", "allow");
+    for cmd in [
+        "echo git push | bash -",
+        "git $(echo push)",
+        "cat .env",
+        "[[ -f a ]] > /dev/tcp/x/80",
+        "git push",
+        "GLOBIGNORE=x; cat a",
+    ] {
+        assert_ne!(kind(&bash(&p, cmd)), "allow", "{cmd:?} under bypass");
+    }
+    // Without bypass, an allow rule still cannot approve a non-literal word.
+    let p = policy(allow(&["Bash(echo *)"]), PermissionMode::Default, false);
+    assert_bash(&p, "echo $HOME", "ask");
+    let p = policy(allow(&["Bash(echo *)"]), PermissionMode::Default, true);
+    assert_bash(&p, "echo $HOME", "deny");
+}
+
+#[test]
+fn r3_literal_input_redirects_keep_approval() {
+    let p = policy(Rules::default(), PermissionMode::Default, false);
+    assert_bash(&p, "wc -l < src/a.rs", "allow");
+    assert_ne!(kind(&bash(&p, "wc -l < .env")), "allow");
+    assert_bash(&p, "wc -l < .env", "deny");
+    assert_bash(&p, "wc -l <<< x", "ask");
+    assert_bash(&p, "cat <<'EOF'\nx\nEOF", "ask");
+    assert_bash(&p, "wc -l < $F", "ask");
+    let p = policy(allow(&["Bash(sort *)"]), PermissionMode::Default, false);
+    assert_bash(&p, "sort -o out < src/a.rs", "allow");
+    let rules = Rules {
+        deny: vec![("Read(../secret/**)", Scope::Project)],
+        ..Rules::default()
+    };
+    let p = policy(rules, PermissionMode::Default, false);
+    assert_bash(&p, "cat < ../secret/x", "deny");
 }

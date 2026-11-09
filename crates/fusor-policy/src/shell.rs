@@ -957,23 +957,31 @@ impl Redirect {
         self.op.starts_with("<<")
     }
 
-    /// A redirect to a network socket (`/dev/tcp/...`, `/dev/udp/...`) or to a target only
-    /// known at run time. No mode or rule approves one without a person.
+    /// A redirect to a network socket (`/dev/tcp/...`, `/dev/udp/...`). No mode approves
+    /// one without a person.
+    pub(crate) fn is_network(&self) -> bool {
+        !self.is_data() && (self.target.contains("dev/tcp/") || self.target.contains("dev/udp/"))
+    }
+
+    /// A redirect to a network socket or to a target only known at run time (an
+    /// expansion, a glob or braces). No allow rule approves one.
     pub(crate) fn is_risky(&self) -> bool {
         !self.is_data()
-            && (self.target.contains("dev/tcp/")
-                || self.target.contains("dev/udp/")
+            && (self.is_network()
                 || has_expansion(&self.target)
                 || self.target.contains(['*', '?', '[', '{']))
     }
 
-    /// The only redirects automatic approval accepts: to or from `/dev/null`, and file
-    /// descriptor duplications such as `2>&1` and `>&-`.
+    /// The only redirects automatic approval accepts: output to `/dev/null`, input from a
+    /// literal path, and file descriptor duplications such as `2>&1` and `>&-`. Heredocs
+    /// and herestrings are not accepted.
     pub(crate) fn allows_approval(&self) -> bool {
         let fd = |t: &str| t.is_empty() || t == "-" || t.bytes().all(|b| b.is_ascii_digit());
         match self.op.as_str() {
             ">&" | "<&" => fd(&self.target) || self.target == "/dev/null",
-            ">" | ">>" | ">|" | "&>" | "&>>" | "<" => self.target == "/dev/null",
+            ">" | ">>" | ">|" | "&>" | "&>>" => self.target == "/dev/null",
+            // Reading a literal file; the secret and Read-deny checks still apply.
+            "<" => !self.is_risky(),
             _ => false,
         }
     }
