@@ -1017,3 +1017,77 @@ fn many_unmatched_backtick_runs_scan_in_linear_time() {
     // Every run is literal, so the import after them all still loads.
     assert!(out.ends_with(" REAL\n"), "{}", &out[out.len() - 40..]);
 }
+
+#[test]
+fn rule_with_empty_paths_never_loads_and_is_reported() {
+    let t = Tree::new();
+    let cases = [
+        ("flow", "paths: []"),
+        ("string", "paths: \"\""),
+        ("blanks", "paths:\n  - \"\"\n  - \"  \""),
+    ];
+    for (name, fm) in cases {
+        write(
+            &t.repo.join(format!(".claude/rules/{name}.md")),
+            &format!("---\n{fm}\n---\nEMPTY-{name}"),
+        );
+    }
+    // A missing `paths` key still loads unconditionally.
+    let plain = t.repo.join(".claude/rules/plain.md");
+    write(&plain, "---\ndescription: none\n---\nPLAIN");
+
+    let (launched, report) = launch(&t, &t.paths());
+    assert_eq!(file_paths(&launched), vec![plain]);
+    let mut reported: Vec<PathBuf> = report.file_errors.iter().map(|(p, _)| p.clone()).collect();
+    reported.sort();
+    let mut expected: Vec<PathBuf> = cases
+        .iter()
+        .map(|(name, _)| t.repo.join(format!(".claude/rules/{name}.md")))
+        .collect();
+    expected.sort();
+    assert_eq!(reported, expected, "{report:?}");
+    assert!(
+        report
+            .file_errors
+            .iter()
+            .all(|(_, m)| m.contains("empty `paths`") && m.contains("never load")),
+        "{report:?}"
+    );
+
+    let fs = std_fs();
+    let mut od = OnDemand::new(&t.paths(), &launched, &fs);
+    for touched in ["a.rs", "src/b.md", "x/y/z.txt", ""] {
+        assert!(
+            od.on_touch(&t.repo.join(touched), &fs).is_empty(),
+            "{touched}"
+        );
+    }
+    assert!(od.take_report().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn launch_skips_on_the_cwd_walk_are_not_repeated_on_touch() {
+    let t = Tree::new();
+    let pkg = t.repo.join("pkg");
+    let big = pkg.join("CLAUDE.md");
+    let link = pkg.join(".claude/CLAUDE.md");
+    write(&big, &"x".repeat(4 * 1024 * 1024 + 1));
+    write(&t.home.join("outside.md"), "OUTSIDE");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(t.home.join("outside.md"), &link).unwrap();
+
+    let fs = RecordingFs::new(std_fs());
+    let paths = t.paths_at(&pkg);
+    let (launched, report) = load_launch_instructions(&paths, &fs, &t.trust());
+    let reported: Vec<&PathBuf> = report.file_errors.iter().map(|(p, _)| p).collect();
+    assert_eq!(reported, vec![&big, &link], "{report:?}");
+
+    let mut od = OnDemand::new(&paths, &launched, &fs);
+    let count = |p: &PathBuf| fs.touched().iter().filter(|q| *q == p).count();
+    let (big_calls, link_calls) = (count(&big), count(&link));
+    assert!(od.on_touch(&pkg.join("a.rs"), &fs).is_empty());
+    assert!(od.take_report().is_empty());
+    assert_eq!(count(&big), big_calls);
+    assert_eq!(count(&link), link_calls);
+}

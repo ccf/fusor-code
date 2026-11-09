@@ -171,9 +171,13 @@ impl OnDemand {
                     continue;
                 };
                 let (frontmatter, body) = split_frontmatter(&text);
+                // An empty `paths` matches nothing; the launch reported it.
                 let Some(Ok(Some(patterns))) = frontmatter.map(parse_paths) else {
                     continue;
                 };
+                if patterns.is_empty() {
+                    continue;
+                }
                 let globs = RuleGlobs::new(&patterns, base, &path, &mut loader.report);
                 rules.push(ScopedRule {
                     path,
@@ -194,7 +198,8 @@ impl OnDemand {
 
     /// The instruction files that `touched` (absolute, or relative to `cwd`) brings in
     /// and that have not loaded yet: nested `CLAUDE.md` files from the shallowest
-    /// directory down, then matching rules in index order.
+    /// directory down, then matching rules in index order. Directories on the launch walk
+    /// (the project root down to `cwd`) are not probed again.
     pub fn on_touch(&mut self, touched: &Path, fs: &dyn ReadFs) -> Vec<InstructionFile> {
         let touched = normalize(&self.cwd.join(touched));
         let mut out = Vec::new();
@@ -205,6 +210,11 @@ impl OnDemand {
             let mut dir = root.clone();
             for part in rel.components() {
                 dir.push(part);
+                // The launch walk already settled every file from the root down to `cwd`:
+                // loaded, skipped and reported, or absent.
+                if self.cwd.starts_with(&dir) {
+                    continue;
+                }
                 for (name, scope) in [
                     ("CLAUDE.md", Scope::Project),
                     (".claude/CLAUDE.md", Scope::Project),
@@ -284,7 +294,15 @@ impl Loader {
         let (real, text) = self.read(fs, path, boundary)?;
         let (frontmatter, body) = split_frontmatter(&text);
         match frontmatter.map(parse_paths) {
-            Some(Ok(Some(_))) => return None,
+            Some(Ok(Some(patterns))) => {
+                if patterns.is_empty() {
+                    self.report.file_errors.push((
+                        path.to_path_buf(),
+                        "rule has an empty `paths`; it will never load".to_string(),
+                    ));
+                }
+                return None;
+            }
             Some(Err(e)) => self.report.file_errors.push((
                 path.to_path_buf(),
                 format!("frontmatter does not parse ({e}); loaded as unconditional"),

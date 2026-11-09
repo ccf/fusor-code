@@ -106,7 +106,8 @@ pub(crate) fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
 /// The `paths` globs from a rule's frontmatter: a YAML list of strings, or a string of
 /// comma-separated globs. `Ok(None)` means unconditional. Frontmatter that is not valid
 /// YAML, is not a mapping, or has a `paths` of another type is an error, which makes the
-/// rule unconditional.
+/// rule unconditional. A `paths` that is present but yields no globs (`[]`, `""`, only blank
+/// entries) is `Ok(Some(vec![]))`: the rule matches nothing.
 pub(crate) fn parse_paths(frontmatter: &str) -> Result<Option<Vec<String>>, String> {
     // Aliases expand by copying, so nested ones grow exponentially ("billion laughs").
     // Refuse anchors and aliases in a first, event-only pass, which never expands them.
@@ -144,7 +145,7 @@ pub(crate) fn parse_paths(frontmatter: &str) -> Result<Option<Vec<String>>, Stri
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    Ok((!items.is_empty()).then_some(items))
+    Ok(Some(items))
 }
 
 /// Records whether a YAML stream holds any anchor or alias.
