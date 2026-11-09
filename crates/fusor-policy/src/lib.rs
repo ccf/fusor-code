@@ -17,7 +17,13 @@
 //! (Sticky, Deny) holds. The argv the read-only
 //! set and allow rules judge comes from the lexer; tree-sitter's split must be approved
 //! too, and both readings go through the secret-path, deny-rule, Denied-class and other
-//! checks, which only make a verdict stricter. Plan mode runs only commands that pass.
+//! checks, which only make a verdict stricter. A script handed to `sh -c`, `eval`, `trap`
+//! or `env -S` must pass the lexer too, at every level. Plan mode runs only commands that
+//! pass.
+//!
+//! The read-only set allows each command an explicit list of short and long options and
+//! a maximum number of operands (`-` and every word after `--` count), leaving out every
+//! option that writes a file, runs a program, or reads a file other than the operands.
 //!
 //! Behind the gate, tree-sitter's reading also needs literal words: no parameter, command
 //! or arithmetic expansion, no backtick, no process substitution, no unquoted glob and no
@@ -59,6 +65,11 @@
 //!   rules and commands that cannot be parsed.
 //!
 //! `dontAsk` and unattended runs turn every Ask into Deny.
+//!
+//! The Denied class also holds `git http-push`, `git svn dcommit`, `git p4 submit`, a
+//! `git config` write to `alias.*`, `url.*`, `include*` or a remote's URL (or to a key it
+//! cannot read), and any git subcommand outside git's own list, which may be an alias.
+//! `REV:PATH` and `:PATH` operands of git are secret- and deny-checked as paths.
 //!
 //! The Denied class (`git push`, force operations, deploy tools) is found by parsing, so it
 //! is a syntactic, best-effort guard. It holds against shell constructs the parser models,

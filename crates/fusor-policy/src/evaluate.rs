@@ -16,7 +16,8 @@ use crate::readonly::{harmless_prefix, is_read_only};
 use crate::rule::{Rule, RuleError, RuleKind, parse_rule};
 use crate::shell::{
     SHELLS, SimpleCommand, Strip, args_from_stdin, basename, has_expansion, is_dynamic,
-    is_short_cluster, reads_script_from_stdin, shell_args, split_commands, strip_wrappers,
+    is_short_cluster, nested_script, reads_script_from_stdin, shell_args, split_commands,
+    strip_wrappers,
 };
 
 /// Prefixed to the reason when an unattended run turns an Ask into a Deny.
@@ -334,6 +335,14 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     let lexed = lex(command);
     let gate_cmds: &[SimpleCommand] = lexed.as_deref().unwrap_or(&[]);
     let cmds: Vec<SimpleCommand> = ts_cmds.iter().chain(gate_cmds).cloned().collect();
+    // A script handed to a shell, `eval`, `trap` or `env -S` must pass the lexer too. The
+    // nested commands are in the list themselves, so every level is checked.
+    let gate_error = lexed.as_ref().err().cloned().or_else(|| {
+        cmds.iter().find_map(|c| {
+            let script = nested_script(&c.argv)?;
+            lex(&script).err()
+        })
+    });
 
     let ts_track = track_cwds(cx, &ts_cmds, call.cwd);
     let gate_track = track_cwds(cx, gate_cmds, call.cwd);
@@ -391,6 +400,40 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                     ),
                 )),
                 Secrecy::Not => {}
+            }
+        }
+    }
+
+    // `git show REV:PATH` and `:PATH` read a file from the repository's objects or index:
+    // PATH is from the top of the repository, or from cwd when it starts with `./`.
+    let mut rev_bases = cwds.clone();
+    rev_bases.push(normalize(&p.project_root));
+    for c in &cmds {
+        for path in git_rev_paths(&c.argv) {
+            match word_secrecy(cx, &path, &rev_bases) {
+                Secrecy::Secret => {
+                    return Outcome::Deny(format!(
+                        "`{}` reads the secret path {path} from git; this is never allowed",
+                        show(c)
+                    ));
+                }
+                Secrecy::Unknown => asks.push((
+                    AskKind::Sticky,
+                    format!(
+                        "`{}` names {path}, which passes through a symlink that cannot be resolved",
+                        show(c)
+                    ),
+                )),
+                Secrecy::Not => {}
+            }
+            for base in &rev_bases {
+                if let Some(r) = path_rule(p, RuleKind::Deny, "Read", &base.join(&path), call.cwd) {
+                    return Outcome::Deny(format!(
+                        "`{}` reads {path} from git, which matches the deny rule {}",
+                        show(c),
+                        rule_text(r)
+                    ));
+                }
             }
         }
     }
@@ -499,13 +542,39 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
         if reads_recursively(&c.argv) {
             let argv = strip_wrappers(&c.argv, Strip::All);
             let mut dirs: Vec<PathBuf> = Vec::new();
-            for a in argv.iter().skip(1).filter(|a| !a.starts_with('-')) {
+            // A searcher's first operand is its pattern, unless `-e` or `-f` gives it.
+            let searcher = matches!(
+                basename(&argv[0]).as_str(),
+                "rg" | "grep" | "egrep" | "fgrep" | "ag" | "ack"
+            );
+            let pattern_given = argv.iter().skip(1).any(|a| {
+                (is_short_cluster(a) && a.contains(['e', 'f']))
+                    || a.starts_with("--regexp")
+                    || a.starts_with("--file")
+            });
+            let skip = usize::from(searcher && !pattern_given);
+            for a in argv
+                .iter()
+                .skip(1)
+                .filter(|a| !a.starts_with('-'))
+                .skip(skip)
+            {
                 // Too many words to check: assume the worst.
                 let Some(words) = expand_braces(a, BRACE_LIMIT) else {
                     dirs.push(PathBuf::from("/"));
                     continue;
                 };
                 for w in words {
+                    // tree-sitter read every word as literal text: `'$HOME'` is no
+                    // expansion. A `~` is expanded either way.
+                    if !c.non_literal && !w.starts_with('~') {
+                        let literal: PathBuf = Path::new(&w)
+                            .components()
+                            .take_while(|c| !has_glob(&c.as_os_str().to_string_lossy()))
+                            .collect();
+                        dirs.extend(cwds.iter().map(|cwd| cwd.join(&literal)));
+                        continue;
+                    }
                     let w = expand_home(&w, &p.home).unwrap_or(w);
                     // A first component known only at run time may be any directory.
                     if Path::new(&w)
@@ -577,7 +646,7 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     }
 
     if plan {
-        if let Err(e) = &lexed {
+        if let Some(e) = &gate_error {
             return Outcome::Deny(format!(
                 "plan mode runs only read-only commands, and this one is outside the narrow grammar automatic approval reads: {e}"
             ));
@@ -654,7 +723,7 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                 .iter()
                 .any(|r| r.matches_command(c, RuleKind::Allow))
     };
-    if let Err(e) = &lexed {
+    if let Some(e) = &gate_error {
         asks.push((
             AskKind::NonLiteral,
             format!(
@@ -769,6 +838,34 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
     }
 }
 
+/// The paths of `REV:PATH`, `:PATH` and `:N:PATH` operands after git's subcommand.
+fn git_rev_paths(argv: &[String]) -> Vec<String> {
+    let argv = strip_wrappers(argv, Strip::All);
+    let Some((name, args)) = argv.split_first() else {
+        return Vec::new();
+    };
+    if basename(name) != "git" {
+        return Vec::new();
+    }
+    let Some(sub) = git_args(args).sub else {
+        return Vec::new();
+    };
+    args[sub + 1..]
+        .iter()
+        .filter(|a| !a.starts_with('-') && !a.contains("://"))
+        .filter_map(|a| {
+            let path = match a.strip_prefix(':') {
+                Some(rest) => match rest.split_once(':') {
+                    Some(("0" | "1" | "2" | "3", path)) => path,
+                    _ => rest,
+                },
+                None => a.split_once(':')?.1,
+            };
+            (!path.is_empty()).then(|| path.to_owned())
+        })
+        .collect()
+}
+
 /// The directories `git -C DIR` and `--work-tree=DIR` make `c` work in, from each cwd,
 /// and why `c` needs a person if one of them is outside the project or known only at
 /// run time.
@@ -846,6 +943,12 @@ fn expanded_word_secrecy(cx: &Ctx, word: &str, cwds: &[PathBuf]) -> Secrecy {
                 .map(|(i, _)| word[i..].to_owned()),
         );
     }
+    // `@FILE` names a file to read in curl and the like (`-d @.env`, `-F f=@.env`).
+    let at_files: Vec<String> = candidates
+        .iter()
+        .filter_map(|c| c.strip_prefix('@').map(str::to_owned))
+        .collect();
+    candidates.extend(at_files);
     // A word that substitutes its directory (`$(cmd)/.ssh/id_rsa`) could start at home or
     // at the Fusor directory, so each static tail after a `/` is tried from both.
     if word.contains(['$', '`']) {
@@ -981,7 +1084,11 @@ fn changes_globbing_or_names(argv: &[String]) -> Option<&'static str> {
         // `bash -O dotglob -c ...`: options before the script operand. `-o` names that
         // only stop on errors or trace are harmless.
         n if SHELLS.contains(&n) => {
-            let sets_option = shell_args(args).names.iter().any(|(flag, name)| {
+            let sh = shell_args(args);
+            if sh.unknown_long.is_some() {
+                return Some("starts a shell with a long option the policy does not know");
+            }
+            let sets_option = sh.names.iter().any(|(flag, name)| {
                 *flag == 'O'
                     || !name
                         .as_deref()

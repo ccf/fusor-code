@@ -261,7 +261,22 @@ pub(crate) struct ShellArgs {
     pub names: Vec<(char, Option<String>)>,
     /// The index of the first operand.
     pub operand: Option<usize>,
+    /// A long option the policy does not know, which may take a value or run code.
+    pub unknown_long: Option<String>,
 }
+
+/// Long options of `bash` and the like that take no value.
+const SHELL_LONG: &[&str] = &[
+    "--norc",
+    "--noprofile",
+    "--login",
+    "--posix",
+    "--restricted",
+    "--verbose",
+    "--noediting",
+    "--version",
+    "--help",
+];
 
 /// Reads a shell's options up to its first operand.
 pub(crate) fn shell_args(args: &[String]) -> ShellArgs {
@@ -270,6 +285,7 @@ pub(crate) fn shell_args(args: &[String]) -> ShellArgs {
         stdin: false,
         names: Vec::new(),
         operand: None,
+        unknown_long: None,
     };
     let mut i = 0;
     while let Some(a) = args.get(i) {
@@ -279,6 +295,13 @@ pub(crate) fn shell_args(args: &[String]) -> ShellArgs {
             break;
         }
         if a.starts_with("--") {
+            // The startup file is read only by interactive shells, but its name is the
+            // next word, not the script.
+            if matches!(a.as_str(), "--rcfile" | "--init-file") {
+                i += 1;
+            } else if !SHELL_LONG.contains(&a.as_str()) {
+                sh.unknown_long.get_or_insert_with(|| a.clone());
+            }
             continue;
         }
         if a.len() > 1 && (a.starts_with('-') || a.starts_with('+')) {
@@ -314,7 +337,7 @@ pub(crate) fn args_from_stdin(argv: &[String]) -> bool {
 pub(crate) const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash"];
 
 /// The script a command hands to a shell: `sh -c SCRIPT`, `eval ARGS` or `env -S STRING`.
-fn nested_script(argv: &[String]) -> Option<String> {
+pub(crate) fn nested_script(argv: &[String]) -> Option<String> {
     let argv = strip_wrappers(argv, Strip::All);
     let name = basename(argv.first()?);
     let args = &argv[1..];

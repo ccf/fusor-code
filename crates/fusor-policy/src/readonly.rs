@@ -11,9 +11,10 @@ const READ_ONLY: &[&str] = &[
     "find", "grep", "egrep", "fgrep", "rg", "fd",
 ];
 
-/// Whether `c` only reads: a command in the M0 read-only set, with only allowlisted long
-/// options, no write flag, no argument known only at run time, no output redirect other
-/// than to `/dev/null`, and no prefix assignment beyond locale and display settings.
+/// Whether `c` only reads: a command in the M0 read-only set, with only allowlisted short
+/// and long options and no more operands than allowed, no argument known only at run
+/// time, no output redirect other than to `/dev/null`, and no prefix assignment beyond
+/// locale and display settings.
 pub fn is_read_only(c: &SimpleCommand) -> bool {
     // Approval needs literal words and no redirect but to /dev/null or between descriptors.
     if c.non_literal || !c.redirects.iter().all(Redirect::allows_approval) {
@@ -37,7 +38,7 @@ pub fn is_read_only(c: &SimpleCommand) -> bool {
     match name.as_str() {
         "env" => args.is_empty(),
         "git" => git_read_only(args),
-        n if READ_ONLY.contains(&n) => long_options_allowed(n, args) && args_read_only(n, args),
+        n if READ_ONLY.contains(&n) => args_read_only(n, args),
         _ => false,
     }
 }
@@ -78,427 +79,782 @@ fn changes_execution(name: &str) -> bool {
 /// Commands whose arguments are all data, so no word is an option.
 const NO_OPTIONS: &[&str] = &["echo", "printf", "true", "false", "test", "["];
 
-/// Whether every `--` word before a lone `--` is an allowlisted long option of `name`,
-/// written in full (`--opt` or `--opt=value`). GNU tools accept abbreviations, so a
-/// denylist of long options can be dodged; an allowlist cannot.
-fn long_options_allowed(name: &str, args: &[String]) -> bool {
-    if NO_OPTIONS.contains(&name) {
-        return true;
-    }
-    let allowed = long_options(name);
-    for a in args {
-        if a == "--" {
-            break;
-        }
-        if let Some(opt) = a.strip_prefix("--") {
-            let opt = opt.split('=').next().unwrap_or(opt);
-            if !allowed.contains(&opt) {
-                return false;
-            }
-        }
-    }
-    true
+/// The options and operands a read-only command may take. Everything not listed is
+/// refused: GNU tools accept abbreviated long options and BSD tools add short ones, so
+/// only an allowlist holds. Flags that write a file, run a program, or read a file other
+/// than the operands (pattern files, name lists, magic files, temporary directories) are
+/// left out of every list.
+struct Spec {
+    /// Short flags without a value.
+    flags: &'static str,
+    /// Short flags whose value is the rest of the cluster or the next word.
+    valued: &'static str,
+    /// Long options without a value, or with an attached `=value` only.
+    long: &'static [&'static str],
+    /// Long options whose value is attached or the next word.
+    long_valued: &'static [&'static str],
+    /// Long options that take the next two words (`jq --arg NAME VALUE`).
+    long_two: &'static [&'static str],
+    /// A count written as a flag (`head -5`).
+    numeric: bool,
+    /// The most operands, counting `-` and every word after `--`.
+    max_operands: usize,
 }
 
-/// The long options each read-only command may use. Anything that writes, runs a
-/// program, reads a list of files or recurses into hidden files is left out.
-fn long_options(name: &str) -> &'static [&'static str] {
+const ANY: usize = usize::MAX;
+
+const SPEC: Spec = Spec {
+    flags: "",
+    valued: "",
+    long: &[],
+    long_valued: &[],
+    long_two: &[],
+    numeric: false,
+    max_operands: ANY,
+};
+
+/// The operands of `args` under `spec`, or `None` if some word is not allowed.
+fn operands<'a>(spec: &Spec, args: &'a [String]) -> Option<Vec<&'a String>> {
+    let mut operands = Vec::new();
+    let mut after_dashes = false;
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        i += 1;
+        if after_dashes || a == "-" || !a.starts_with('-') {
+            operands.push(a);
+            continue;
+        }
+        if a == "--" {
+            after_dashes = true;
+            continue;
+        }
+        if let Some(long) = a.strip_prefix("--") {
+            let (name, attached) = match long.split_once('=') {
+                Some((name, _)) => (name, true),
+                None => (long, false),
+            };
+            if spec.long.contains(&name) {
+                continue;
+            }
+            if spec.long_valued.contains(&name) {
+                i += usize::from(!attached);
+            } else if spec.long_two.contains(&name) && !attached {
+                i += 2;
+            } else {
+                return None;
+            }
+            if i > args.len() {
+                return None;
+            }
+            continue;
+        }
+        let body = &a[1..];
+        if spec.numeric && body.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        for (k, flag) in body.char_indices() {
+            if spec.flags.contains(flag) {
+                continue;
+            }
+            if !spec.valued.contains(flag) {
+                return None;
+            }
+            // The value is the rest of the cluster, or the next word.
+            if k + flag.len_utf8() == body.len() {
+                i += 1;
+                if i > args.len() {
+                    return None;
+                }
+            }
+            break;
+        }
+    }
+    (operands.len() <= spec.max_operands).then_some(operands)
+}
+
+/// The options each read-only command may use, GNU and BSD forms together.
+fn spec(name: &str) -> Option<Spec> {
+    Some(match name {
+        "cat" => Spec {
+            flags: "AbeEnstTuvl",
+            long: &[
+                "show-all",
+                "number-nonblank",
+                "show-ends",
+                "number",
+                "squeeze-blank",
+                "show-tabs",
+                "show-nonprinting",
+            ],
+            ..SPEC
+        },
+        "head" => Spec {
+            flags: "qvz",
+            valued: "nc",
+            long: &["quiet", "silent", "verbose", "zero-terminated"],
+            long_valued: &["bytes", "lines"],
+            numeric: true,
+            ..SPEC
+        },
+        "tail" => Spec {
+            flags: "fFqvzr",
+            valued: "ncsb",
+            long: &[
+                "quiet",
+                "silent",
+                "verbose",
+                "zero-terminated",
+                "retry",
+                "follow",
+            ],
+            long_valued: &[
+                "bytes",
+                "lines",
+                "sleep-interval",
+                "pid",
+                "max-unchanged-stats",
+            ],
+            numeric: true,
+            ..SPEC
+        },
+        "ls" => Spec {
+            flags: "1@aAbBcCdeEfFgGhHiklLmnNopqQrRsStuUvxXZ%,O",
+            valued: "wDIT",
+            long: &[
+                "all",
+                "almost-all",
+                "author",
+                "escape",
+                "ignore-backups",
+                "directory",
+                "classify",
+                "file-type",
+                "full-time",
+                "group-directories-first",
+                "no-group",
+                "human-readable",
+                "si",
+                "dereference-command-line",
+                "dereference-command-line-symlink-to-dir",
+                "dereference",
+                "inode",
+                "kibibytes",
+                "literal",
+                "numeric-uid-gid",
+                "hide-control-chars",
+                "show-control-chars",
+                "quote-name",
+                "reverse",
+                "recursive",
+                "size",
+                "zero",
+                "color",
+            ],
+            long_valued: &[
+                "block-size",
+                "format",
+                "hide",
+                "indicator-style",
+                "ignore",
+                "quoting-style",
+                "sort",
+                "time",
+                "time-style",
+                "tabsize",
+                "width",
+            ],
+            ..SPEC
+        },
+        "pwd" => Spec {
+            flags: "LP",
+            long: &["logical", "physical"],
+            max_operands: 0,
+            ..SPEC
+        },
+        // Not `--files0-from`, which reads the names from a file.
+        "wc" => Spec {
+            flags: "clmwL",
+            long: &[
+                "bytes",
+                "chars",
+                "lines",
+                "max-line-length",
+                "words",
+                "total",
+            ],
+            ..SPEC
+        },
+        // Not `-o`/`--output` (writes), `-T` (temporary files), `--compress-program`
+        // (runs), `--random-source` or `--files0-from` (read another file).
+        "sort" => Spec {
+            flags: "bdfgiMhnRrVcCmsuz",
+            valued: "kSt",
+            long: &[
+                "ignore-leading-blanks",
+                "dictionary-order",
+                "ignore-case",
+                "general-numeric-sort",
+                "ignore-nonprinting",
+                "month-sort",
+                "human-numeric-sort",
+                "numeric-sort",
+                "random-sort",
+                "reverse",
+                "version-sort",
+                "merge",
+                "stable",
+                "unique",
+                "zero-terminated",
+                "debug",
+                "check",
+            ],
+            long_valued: &["key", "field-separator", "buffer-size", "parallel", "sort"],
+            ..SPEC
+        },
+        // A second operand is the output file.
+        "uniq" => Spec {
+            flags: "cdDiuz",
+            valued: "fsw",
+            long: &[
+                "count",
+                "repeated",
+                "ignore-case",
+                "unique",
+                "zero-terminated",
+                "all-repeated",
+                "group",
+            ],
+            long_valued: &["skip-fields", "skip-chars", "check-chars"],
+            max_operands: 1,
+            ..SPEC
+        },
+        "cut" => Spec {
+            flags: "nswz",
+            valued: "bcdf",
+            long: &["complement", "only-delimited", "zero-terminated"],
+            long_valued: &[
+                "bytes",
+                "characters",
+                "delimiter",
+                "fields",
+                "output-delimiter",
+            ],
+            ..SPEC
+        },
+        "tr" => Spec {
+            flags: "cCdsut",
+            long: &["complement", "delete", "squeeze-repeats", "truncate-set1"],
+            max_operands: 2,
+            ..SPEC
+        },
+        // Not `-r` (recursive), `-l` (runs `pr`), `-X`/`--exclude-from`, `-S`,
+        // `--from-file` or `--to-file`.
+        "diff" => Spec {
+            flags: "abBcdeEfhHinNpPqsStTuvwyZ",
+            valued: "CUWDFIx",
+            long: &[
+                "brief",
+                "report-identical-files",
+                "ignore-case",
+                "ignore-space-change",
+                "ignore-all-space",
+                "ignore-blank-lines",
+                "ignore-tab-expansion",
+                "ignore-trailing-space",
+                "text",
+                "side-by-side",
+                "suppress-common-lines",
+                "expand-tabs",
+                "initial-tab",
+                "minimal",
+                "speed-large-files",
+                "strip-trailing-cr",
+                "normal",
+                "show-c-function",
+                "ed",
+                "rcs",
+                "new-file",
+                "unidirectional-new-file",
+                "left-column",
+                "suppress-blank-empty",
+                "context",
+                "unified",
+                "color",
+            ],
+            long_valued: &[
+                "width",
+                "label",
+                "show-function-line",
+                "ifdef",
+                "ignore-matching-lines",
+                "exclude",
+                "tabsize",
+                "horizon-lines",
+            ],
+            max_operands: 2,
+            ..SPEC
+        },
+        "cmp" => Spec {
+            flags: "blsvhxz",
+            valued: "in",
+            long: &["print-bytes", "verbose", "quiet", "silent"],
+            long_valued: &["ignore-initial", "bytes"],
+            max_operands: 4,
+            ..SPEC
+        },
+        // Not `-C` (compiles a magic file), `-m`/`-M` (another magic file), `-f` (a list
+        // of names) or `-p` (resets access times).
+        "file" => Spec {
+            flags: "bcdEhiIkLlNnrsSvzZ0",
+            valued: "eFP",
+            long: &[
+                "brief",
+                "mime",
+                "mime-type",
+                "mime-encoding",
+                "dereference",
+                "no-dereference",
+                "keep-going",
+                "raw",
+            ],
+            long_valued: &["separator", "exclude"],
+            ..SPEC
+        },
+        "stat" => Spec {
+            flags: "LFlnqrsx",
+            valued: "cft",
+            long: &["dereference", "file-system", "terse"],
+            long_valued: &["format", "printf"],
+            ..SPEC
+        },
+        // Not `-X`/`--exclude-from` or `--files0-from`.
+        "du" => Spec {
+            flags: "aAbcDhHklLmPsSx0g",
+            valued: "BdtI",
+            long: &[
+                "all",
+                "apparent-size",
+                "bytes",
+                "total",
+                "dereference-args",
+                "human-readable",
+                "si",
+                "summarize",
+                "separate-dirs",
+                "count-links",
+                "dereference",
+                "no-dereference",
+                "null",
+                "one-file-system",
+                "inodes",
+                "time",
+            ],
+            long_valued: &[
+                "block-size",
+                "max-depth",
+                "threshold",
+                "exclude",
+                "time-style",
+            ],
+            ..SPEC
+        },
+        "df" => Spec {
+            flags: "aghHiklmnPTY",
+            valued: "tBx",
+            long: &[
+                "all",
+                "human-readable",
+                "si",
+                "inodes",
+                "local",
+                "portability",
+                "print-type",
+                "total",
+                "sync",
+                "no-sync",
+                "output",
+            ],
+            long_valued: &["block-size", "type", "exclude-type"],
+            ..SPEC
+        },
+        "which" => Spec {
+            flags: "as",
+            long: &["all"],
+            ..SPEC
+        },
+        "type" => Spec {
+            flags: "afpPt",
+            ..SPEC
+        },
+        // Not `-s`/`--set` or `-f`/`--file`; operands must be `+FORMAT` (checked below),
+        // since any other operand sets the clock.
+        "date" => Spec {
+            flags: "uRjn",
+            valued: "drvIz",
+            long: &["utc", "universal", "rfc-email", "debug", "iso-8601"],
+            long_valued: &["date", "reference", "rfc-3339"],
+            max_operands: 1,
+            ..SPEC
+        },
+        "uname" => Spec {
+            flags: "asnrvmpio",
+            long: &[
+                "all",
+                "kernel-name",
+                "nodename",
+                "kernel-release",
+                "kernel-version",
+                "machine",
+                "processor",
+                "hardware-platform",
+                "operating-system",
+            ],
+            max_operands: 0,
+            ..SPEC
+        },
+        "whoami" => Spec {
+            max_operands: 0,
+            ..SPEC
+        },
+        "id" => Spec {
+            flags: "AFGMPagnpruz",
+            long: &["user", "group", "groups", "name", "real", "zero", "context"],
+            max_operands: 1,
+            ..SPEC
+        },
+        "basename" => Spec {
+            flags: "az",
+            valued: "s",
+            long: &["multiple", "zero"],
+            long_valued: &["suffix"],
+            ..SPEC
+        },
+        "dirname" => Spec {
+            flags: "z",
+            long: &["zero"],
+            ..SPEC
+        },
+        "realpath" => Spec {
+            flags: "eLmPqsz",
+            long: &[
+                "canonicalize-existing",
+                "canonicalize-missing",
+                "logical",
+                "physical",
+                "quiet",
+                "no-symlinks",
+                "strip",
+                "zero",
+            ],
+            long_valued: &["relative-to", "relative-base"],
+            ..SPEC
+        },
+        "readlink" => Spec {
+            flags: "efmnqsvz",
+            long: &[
+                "canonicalize",
+                "canonicalize-existing",
+                "canonicalize-missing",
+                "no-newline",
+                "quiet",
+                "silent",
+                "verbose",
+                "zero",
+            ],
+            ..SPEC
+        },
+        // Not `-o` (writes), `-R` and `-H` (write `00Tree.html` files), `-T` (HTML) or
+        // `--fromfile` (reads a listing from a file).
+        "tree" => Spec {
+            flags: "adlfxipsughDFqNQrtvUcACSnJX",
+            valued: "LPI",
+            long: &[
+                "noreport",
+                "dirsfirst",
+                "du",
+                "prune",
+                "matchdirs",
+                "ignore-case",
+                "gitignore",
+            ],
+            long_valued: &["filelimit", "charset", "sort"],
+            ..SPEC
+        },
+        // Not `-f`/`--from-file`, `-L` (module search path), `--rawfile` or `--slurpfile`.
+        "jq" => Spec {
+            flags: "nrjascCMSeRh",
+            long: &[
+                "raw-output",
+                "join-output",
+                "compact-output",
+                "tab",
+                "sort-keys",
+                "slurp",
+                "null-input",
+                "exit-status",
+                "ascii-output",
+                "color-output",
+                "monochrome-output",
+                "raw-input",
+                "seq",
+                "stream",
+                "stream-errors",
+                "raw-output0",
+                "args",
+                "jsonargs",
+            ],
+            long_valued: &["indent"],
+            long_two: &["arg", "argjson"],
+            ..SPEC
+        },
+        // Not `-r`/`-R` (recursive), `-f`/`--file` or `--exclude-from`.
+        "grep" | "egrep" | "fgrep" => Spec {
+            flags: "EFGPiyvwxclLobnHhsqaIUuzZTJ",
+            valued: "emABCdD",
+            long: &[
+                "extended-regexp",
+                "fixed-strings",
+                "basic-regexp",
+                "perl-regexp",
+                "ignore-case",
+                "no-ignore-case",
+                "word-regexp",
+                "line-regexp",
+                "null-data",
+                "no-messages",
+                "invert-match",
+                "byte-offset",
+                "line-number",
+                "line-buffered",
+                "with-filename",
+                "no-filename",
+                "only-matching",
+                "quiet",
+                "silent",
+                "text",
+                "files-without-match",
+                "files-with-matches",
+                "count",
+                "initial-tab",
+                "null",
+                "context",
+                "color",
+                "colour",
+            ],
+            long_valued: &[
+                "regexp",
+                "max-count",
+                "label",
+                "binary-files",
+                "before-context",
+                "after-context",
+                "devices",
+                "directories",
+            ],
+            numeric: true,
+            ..SPEC
+        },
+        // Not `-z`/`--search-zip` (runs decompressors), `-f`/`--file`, `--ignore-file`, or
+        // the hazards (`--pre`, globs, `-L`, `-u`, `--hidden`).
+        "rg" => Spec {
+            flags: "FisSwxvclnNHIqUPbpoa0hV",
+            valued: "eABCmMtTrjEd",
+            long: &[
+                "fixed-strings",
+                "ignore-case",
+                "smart-case",
+                "case-sensitive",
+                "word-regexp",
+                "line-regexp",
+                "invert-match",
+                "count",
+                "count-matches",
+                "files",
+                "files-with-matches",
+                "files-without-match",
+                "line-number",
+                "no-line-number",
+                "column",
+                "heading",
+                "no-heading",
+                "with-filename",
+                "no-filename",
+                "only-matching",
+                "type-list",
+                "multiline",
+                "multiline-dotall",
+                "json",
+                "vimgrep",
+                "trim",
+                "quiet",
+                "stats",
+                "max-columns-preview",
+                "null",
+                "pcre2",
+                "no-ignore",
+                "no-messages",
+                "no-config",
+                "color",
+            ],
+            long_valued: &[
+                "context",
+                "before-context",
+                "after-context",
+                "max-count",
+                "max-depth",
+                "type",
+                "type-not",
+                "regexp",
+                "colors",
+                "sort",
+                "sortr",
+                "max-columns",
+                "path-separator",
+                "replace",
+                "engine",
+                "threads",
+                "encoding",
+            ],
+            numeric: true,
+            ..SPEC
+        },
+        // Not `-x`/`-X`/`--exec*` (run) or `--ignore-file`.
+        "fd" => Spec {
+            flags: "HIusigFaLp0lq1h",
+            valued: "dteESjoc",
+            long: &[
+                "hidden",
+                "no-ignore",
+                "case-sensitive",
+                "ignore-case",
+                "glob",
+                "regex",
+                "fixed-strings",
+                "absolute-path",
+                "follow",
+                "full-path",
+                "print0",
+            ],
+            long_valued: &[
+                "max-depth",
+                "min-depth",
+                "exact-depth",
+                "type",
+                "extension",
+                "exclude",
+                "size",
+                "changed-within",
+                "changed-before",
+                "owner",
+                "max-results",
+                "color",
+                "base-directory",
+            ],
+            ..SPEC
+        },
+        _ => return None,
+    })
+}
+
+/// The `find` primaries and options that only test or print. Not `-exec` and the like,
+/// `-delete`, `-fprint*`, `-fls` or `-files0-from`.
+const FIND_PRIMARIES: &[&str] = &[
+    "-name",
+    "-iname",
+    "-path",
+    "-ipath",
+    "-wholename",
+    "-iwholename",
+    "-regex",
+    "-iregex",
+    "-regextype",
+    "-type",
+    "-xtype",
+    "-maxdepth",
+    "-mindepth",
+    "-size",
+    "-mtime",
+    "-mmin",
+    "-atime",
+    "-amin",
+    "-ctime",
+    "-cmin",
+    "-empty",
+    "-print",
+    "-print0",
+    "-printf",
+    "-prune",
+    "-not",
+    "-and",
+    "-or",
+    "-a",
+    "-o",
+    "-ls",
+    "-depth",
+    "-d",
+    "-follow",
+    "-perm",
+    "-user",
+    "-group",
+    "-uid",
+    "-gid",
+    "-links",
+    "-inum",
+    "-samefile",
+    "-readable",
+    "-writable",
+    "-executable",
+    "-true",
+    "-false",
+    "-quit",
+    "-nouser",
+    "-nogroup",
+    "-xdev",
+    "-mount",
+    "-noleaf",
+    "-lname",
+    "-ilname",
+    "-used",
+    "-fstype",
+    "-L",
+    "-H",
+    "-P",
+    "-E",
+    "-X",
+    "-s",
+    "-x",
+    "-f",
+];
+
+/// Whether every `-` word of a `find` is an allowlisted primary, a `-newer*` test or a
+/// signed number (`-mtime -1`, `-perm -644`).
+fn find_read_only(args: &[String]) -> bool {
+    args.iter()
+        .filter(|a| a.starts_with('-') && *a != "-")
+        .all(|a| {
+            FIND_PRIMARIES.contains(&a.as_str())
+                || a.starts_with("-newer")
+                || a[1..].bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+/// Whether `args` keeps a read-only command read-only: every option allowlisted, no more
+/// operands than allowed, and the per-command rules.
+fn args_read_only(name: &str, args: &[String]) -> bool {
+    let any = |f: &dyn Fn(&str) -> bool| args.iter().any(|a| f(a));
     match name {
-        "cat" => &[
-            "number",
-            "number-nonblank",
-            "show-all",
-            "show-ends",
-            "show-nonprinting",
-            "show-tabs",
-            "squeeze-blank",
-        ],
-        "head" => &[
-            "bytes",
-            "lines",
-            "quiet",
-            "silent",
-            "verbose",
-            "zero-terminated",
-        ],
-        "tail" => &[
-            "bytes",
-            "lines",
-            "quiet",
-            "silent",
-            "verbose",
-            "zero-terminated",
-            "follow",
-            "retry",
-            "sleep-interval",
-        ],
-        "ls" => &[
-            "all",
-            "almost-all",
-            "author",
-            "escape",
-            "block-size",
-            "ignore-backups",
-            "color",
-            "directory",
-            "classify",
-            "file-type",
-            "format",
-            "full-time",
-            "group-directories-first",
-            "no-group",
-            "human-readable",
-            "si",
-            "dereference-command-line",
-            "dereference",
-            "hide",
-            "indicator-style",
-            "inode",
-            "ignore",
-            "kibibytes",
-            "literal",
-            "numeric-uid-gid",
-            "hide-control-chars",
-            "show-control-chars",
-            "quote-name",
-            "quoting-style",
-            "reverse",
-            "recursive",
-            "size",
-            "sort",
-            "time",
-            "time-style",
-            "tabsize",
-            "width",
-            "zero",
-        ],
-        "pwd" => &["logical", "physical"],
-        "wc" => &[
-            "bytes",
-            "chars",
-            "lines",
-            "max-line-length",
-            "words",
-            "total",
-        ],
-        "sort" => &[
-            "ignore-leading-blanks",
-            "dictionary-order",
-            "ignore-case",
-            "general-numeric-sort",
-            "ignore-nonprinting",
-            "month-sort",
-            "human-numeric-sort",
-            "numeric-sort",
-            "random-sort",
-            "reverse",
-            "version-sort",
-            "check",
-            "merge",
-            "key",
-            "field-separator",
-            "stable",
-            "unique",
-            "zero-terminated",
-            "buffer-size",
-            "parallel",
-        ],
-        "uniq" => &[
-            "count",
-            "repeated",
-            "all-repeated",
-            "skip-fields",
-            "ignore-case",
-            "skip-chars",
-            "unique",
-            "zero-terminated",
-            "check-chars",
-            "group",
-        ],
-        "cut" => &[
-            "bytes",
-            "characters",
-            "delimiter",
-            "fields",
-            "complement",
-            "only-delimited",
-            "output-delimiter",
-            "zero-terminated",
-        ],
-        "tr" => &["complement", "delete", "squeeze-repeats", "truncate-set1"],
-        "diff" => &[
-            "brief",
-            "report-identical-files",
-            "context",
-            "unified",
-            "ignore-case",
-            "ignore-space-change",
-            "ignore-all-space",
-            "ignore-blank-lines",
-            "ignore-tab-expansion",
-            "ignore-trailing-space",
-            "text",
-            "side-by-side",
-            "width",
-            "suppress-common-lines",
-            "color",
-            "label",
-            "expand-tabs",
-            "initial-tab",
-            "minimal",
-            "speed-large-files",
-            "strip-trailing-cr",
-            "normal",
-            "show-c-function",
-            "show-function-line",
-        ],
-        "cmp" => &[
-            "print-bytes",
-            "ignore-initial",
-            "verbose",
-            "bytes",
-            "quiet",
-            "silent",
-        ],
-        "file" => &[
-            "brief",
-            "mime",
-            "mime-type",
-            "mime-encoding",
-            "dereference",
-            "no-dereference",
-        ],
-        "stat" => &["dereference", "file-system", "format", "printf", "terse"],
-        "du" => &[
-            "all",
-            "apparent-size",
-            "block-size",
-            "bytes",
-            "total",
-            "dereference-args",
-            "max-depth",
-            "human-readable",
-            "si",
-            "summarize",
-            "threshold",
-            "time",
-            "exclude",
-            "one-file-system",
-        ],
-        "df" => &[
-            "all",
-            "block-size",
-            "human-readable",
-            "si",
-            "inodes",
-            "local",
-            "portability",
-            "print-type",
-            "type",
-            "exclude-type",
-            "total",
-            "output",
-        ],
-        "which" => &["all"],
-        "date" => &[
-            "date",
-            "iso-8601",
-            "rfc-3339",
-            "rfc-email",
-            "utc",
-            "universal",
-            "reference",
-        ],
-        "uname" => &[
-            "all",
-            "kernel-name",
-            "nodename",
-            "kernel-release",
-            "kernel-version",
-            "machine",
-            "processor",
-            "hardware-platform",
-            "operating-system",
-        ],
-        "id" => &["user", "group", "groups", "name", "real", "zero"],
-        "basename" => &["multiple", "suffix", "zero"],
-        "dirname" => &["zero"],
-        "realpath" => &[
-            "canonicalize-existing",
-            "canonicalize-missing",
-            "logical",
-            "physical",
-            "quiet",
-            "relative-to",
-            "relative-base",
-            "no-symlinks",
-            "strip",
-            "zero",
-        ],
-        "readlink" => &[
-            "canonicalize",
-            "canonicalize-existing",
-            "canonicalize-missing",
-            "no-newline",
-            "quiet",
-            "silent",
-            "verbose",
-            "zero",
-        ],
-        "tree" => &[
-            "noreport",
-            "dirsfirst",
-            "filelimit",
-            "charset",
-            "du",
-            "prune",
-            "matchdirs",
-            "ignore-case",
-            "sort",
-            "gitignore",
-        ],
-        "jq" => &[
-            "raw-output",
-            "join-output",
-            "compact-output",
-            "tab",
-            "indent",
-            "sort-keys",
-            "slurp",
-            "null-input",
-            "exit-status",
-            "arg",
-            "argjson",
-            "ascii-output",
-            "color-output",
-            "monochrome-output",
-            "raw-input",
-            "seq",
-            "stream",
-            "raw-output0",
-            "args",
-            "jsonargs",
-        ],
-        "grep" | "egrep" | "fgrep" => &[
-            "extended-regexp",
-            "fixed-strings",
-            "basic-regexp",
-            "perl-regexp",
-            "regexp",
-            "ignore-case",
-            "no-ignore-case",
-            "word-regexp",
-            "line-regexp",
-            "null-data",
-            "no-messages",
-            "invert-match",
-            "max-count",
-            "byte-offset",
-            "line-number",
-            "line-buffered",
-            "with-filename",
-            "no-filename",
-            "label",
-            "only-matching",
-            "quiet",
-            "silent",
-            "binary-files",
-            "text",
-            "files-without-match",
-            "files-with-matches",
-            "count",
-            "initial-tab",
-            "null",
-            "before-context",
-            "after-context",
-            "context",
-            "color",
-            "colour",
-        ],
-        "rg" => &[
-            "fixed-strings",
-            "ignore-case",
-            "smart-case",
-            "case-sensitive",
-            "word-regexp",
-            "line-regexp",
-            "invert-match",
-            "count",
-            "count-matches",
-            "files",
-            "files-with-matches",
-            "files-without-match",
-            "line-number",
-            "no-line-number",
-            "column",
-            "heading",
-            "no-heading",
-            "with-filename",
-            "no-filename",
-            "only-matching",
-            "context",
-            "before-context",
-            "after-context",
-            "max-count",
-            "max-depth",
-            "glob",
-            "iglob",
-            "type",
-            "type-not",
-            "type-list",
-            "regexp",
-            "multiline",
-            "multiline-dotall",
-            "json",
-            "color",
-            "colors",
-            "vimgrep",
-            "sort",
-            "sortr",
-            "trim",
-            "quiet",
-            "stats",
-            "max-columns",
-            "max-columns-preview",
-            "null",
-            "pcre2",
-            "engine",
-            "follow",
-            "no-ignore",
-            "no-messages",
-            "replace",
-            "path-separator",
-            "no-config",
-        ],
-        "fd" => &[
-            "hidden",
-            "no-ignore",
-            "case-sensitive",
-            "ignore-case",
-            "glob",
-            "regex",
-            "fixed-strings",
-            "absolute-path",
-            "follow",
-            "full-path",
-            "print0",
-            "max-depth",
-            "min-depth",
-            "exact-depth",
-            "type",
-            "extension",
-            "exclude",
-            "size",
-            "changed-within",
-            "changed-before",
-            "owner",
-            "max-results",
-            "color",
-            "base-directory",
-        ],
-        _ => &[],
+        // `printf -v` and `test -v` evaluate an array subscript.
+        "printf" | "test" | "[" => !any(&|a| a == "-v"),
+        n if NO_OPTIONS.contains(&n) => true,
+        "find" => find_read_only(args),
+        // Any operand other than `+FORMAT` sets the clock.
+        "date" => spec("date")
+            .and_then(|s| operands(&s, args))
+            .is_some_and(|ops| ops.iter().all(|o| o.starts_with('+'))),
+        n => spec(n).is_some_and(|s| operands(&s, args).is_some()),
     }
 }
+
 /// Forms a prefix rule cannot approve and that are never read-only: `watch`, `setsid`,
 /// `ionice`, `flock`, `find` that runs or deletes or writes, `rg --pre` and `fd -x`/`-X`.
 pub(crate) fn is_hazardous(argv: &[String]) -> bool {
@@ -542,26 +898,6 @@ pub(crate) fn is_hazardous(argv: &[String]) -> bool {
     }
 }
 
-fn args_read_only(name: &str, args: &[String]) -> bool {
-    let any = |f: &dyn Fn(&str) -> bool| args.iter().any(|a| f(a));
-    match name {
-        // `-o FILE` writes; `--compress-program` runs a program.
-        "sort" => !any(&|a| {
-            (is_short_cluster(a) && a.contains('o'))
-                || a.starts_with("--output")
-                || a.starts_with("--compress-program")
-        }),
-        // A second operand is the output file.
-        "uniq" => args.iter().filter(|a| !a.starts_with('-')).count() <= 1,
-        "tree" => !any(&|a| a.starts_with("-o")),
-        "date" => !any(&|a| a.starts_with("-s") || a.starts_with("--set")),
-        // `printf -v` and `test -v` evaluate an array subscript.
-        "printf" | "test" | "[" => !any(&|a| a == "-v"),
-        "file" => !any(&|a| a == "-C" || a == "--compile"),
-        _ => true,
-    }
-}
-
 fn git_read_only(args: &[String]) -> bool {
     let mut i = 0;
     while let Some(a) = args.get(i) {
@@ -597,16 +933,27 @@ fn git_read_only(args: &[String]) -> bool {
     if writes_or_runs {
         return false;
     }
-    if let Some(allowed) = git_long_options(sub) {
-        for a in rest {
-            if a == "--" {
-                break;
-            }
-            if let Some(opt) = a.strip_prefix("--")
-                && !allowed.contains(&opt.split('=').next().unwrap_or(opt))
-            {
-                return false;
-            }
+    if let Some(long) = git_long_options(sub) {
+        // Short flags too: not `-O` (an order file or a pager), `-f` (a pattern file),
+        // `-S` in blame (a revisions file), `-X` (an exclude file) or `-L` in log.
+        let (flags, valued, numeric) = match sub.as_str() {
+            "status" => ("sbvz", "u", false),
+            "diff" | "log" | "show" => ("pPusRawbzNqmctrW", "UnSGMCB", true),
+            "rev-parse" => ("q", "", false),
+            "ls-files" => ("cdmoskutvfz", "x", false),
+            "blame" => ("bltfnsepwc", "LMC", false),
+            "grep" => ("iIwvhHlLnczoqEFGPa", "eABCm", true),
+            _ => ("", "", false),
+        };
+        let spec = Spec {
+            flags,
+            valued,
+            long,
+            numeric,
+            ..SPEC
+        };
+        if operands(&spec, rest).is_none() {
+            return false;
         }
     }
     match sub.as_str() {

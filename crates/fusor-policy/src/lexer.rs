@@ -251,3 +251,192 @@ fn end_command(
     out.push(c);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::lex;
+
+    fn argvs(cmd: &str) -> Vec<Vec<String>> {
+        lex(cmd)
+            .unwrap_or_else(|e| panic!("{cmd:?} should lex: {e}"))
+            .into_iter()
+            .map(|c| c.argv)
+            .collect()
+    }
+
+    #[test]
+    fn accepts_the_narrow_grammar() {
+        assert_eq!(argvs("cat src/a.rs"), [vec!["cat", "src/a.rs"]]);
+        assert_eq!(
+            argvs("ls;cat a&&wc -l||true|tail -n 5"),
+            [
+                vec!["ls"],
+                vec!["cat", "a"],
+                vec!["wc", "-l"],
+                vec!["true"],
+                vec!["tail", "-n", "5"]
+            ]
+        );
+        assert_eq!(argvs("echo 'a b' ''"), [vec!["echo", "a b", ""]]);
+        assert_eq!(argvs("ls;"), [vec!["ls"]]);
+        assert_eq!(argvs(""), Vec::<Vec<String>>::new());
+        let c = &lex("LC_ALL=C cat <src/a.rs 2>/dev/null >&2 2>&1 &> /dev/null").unwrap()[0];
+        assert_eq!(c.argv, ["cat"]);
+        assert_eq!(c.assignments, [("LC_ALL".to_owned(), "C".to_owned())]);
+        let redirects: Vec<(&str, &str)> = c
+            .redirects
+            .iter()
+            .map(|r| (r.op.as_str(), r.target.as_str()))
+            .collect();
+        assert_eq!(
+            redirects,
+            [
+                ("<", "src/a.rs"),
+                (">", "/dev/null"),
+                (">&", "2"),
+                (">&", "1"),
+                ("&>", "/dev/null")
+            ]
+        );
+    }
+
+    #[test]
+    fn refuses_everything_else() {
+        for cmd in [
+            "echo \"a\"",
+            "echo $x",
+            "echo `x`",
+            "echo a\\ b",
+            "echo #x",
+            "echo ~/x",
+            "echo *",
+            "echo a?",
+            "echo [a]",
+            "echo {a,b}",
+            "echo (a)",
+            "echo !x",
+            "echo a\nls",
+            "echo a\rls",
+            "echo é",
+            "echo a &",
+            "echo a |& cat",
+            "echo a ;; ls",
+            "; ls",
+            "ls &&",
+            "ls |",
+            "ls && ; ls",
+            "echo a'b'",
+            "echo 'a'b",
+            "echo --x='a b'",
+            "echo 'a\\b'",
+            "echo 'a",
+            "cat <<EOF",
+            "cat <&3",
+            "cat <>x",
+            "cat <(ls)",
+            "cat <",
+            "echo >x",
+            "echo >>/dev/null",
+            "echo 1>/dev/null",
+            "echo a2>/dev/null",
+            "echo >/dev/nullx",
+            "echo >&1",
+            "X+=1 ls",
+            "X=1",
+            ">/dev/null",
+            "if true",
+            "time ls",
+            "coproc ls",
+        ] {
+            assert!(lex(cmd).is_err(), "{cmd:?} should be refused");
+        }
+    }
+
+    /// Runs each accepted input through `/bin/bash -c` with every command name an
+    /// argv-logging shim, and compares the logged argvs with the lexer's.
+    #[test]
+    fn bash_reads_accepted_inputs_the_same_way() {
+        use std::os::unix::fs::PermissionsExt;
+        let bash = std::path::Path::new("/bin/bash");
+        if !bash.exists() {
+            eprintln!("skipped: /bin/bash is missing");
+            return;
+        }
+        let corpus = [
+            "a",
+            "a b c",
+            "a 'b c' d",
+            "a '' b",
+            "a ' x  y '",
+            "a '$x' '`y`' '\"q\"' '#h' '*' '~/x'",
+            "a b;c d",
+            "a;b;",
+            "a&&b",
+            "a && b ; c",
+            "a | b",
+            "a|b|c",
+            "a b=c d",
+            "X=1 a b",
+            "X=1 Y=2 a",
+            "a --opt=x,y:z@w+v%u",
+            "a -n 5 ./p/q.r",
+            "a 2>/dev/null b",
+            "a >/dev/null b",
+            "a 2>&1 b",
+            "a >&2 b",
+            "a &>/dev/null b",
+            "a > /dev/null b",
+            "a 2> /dev/null b",
+            "a <in b",
+            "a < in b",
+            "a b <in",
+            "a 2>/dev/null|b",
+            "a 'b'|c",
+            "a 2",
+            "a 2 3",
+            "'a' b",
+            "a\tb",
+            "a = b",
+            "a -- -b",
+            "a b=",
+            "a =b",
+            "a 1,2",
+            "a ./x:y",
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        std::fs::write(dir.path().join("in"), "x").unwrap();
+        let shim = "#!/bin/bash\nprintf -v line '%s\\037' \"${0##*/}\" \"$@\"\nprintf '%s\\n' \"$line\" >> \"$LOG\"\n";
+        for cmd in corpus {
+            let cmds = lex(cmd).unwrap_or_else(|e| panic!("{cmd:?} should lex: {e}"));
+            for c in &cmds {
+                let path = dir.path().join(&c.argv[0]);
+                std::fs::write(&path, shim).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            std::fs::write(&log, "").unwrap();
+            let status = std::process::Command::new(bash)
+                .arg("-c")
+                .arg(cmd)
+                .current_dir(dir.path())
+                .env_clear()
+                .env("PATH", dir.path())
+                .env("LOG", &log)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{cmd:?}: {status}");
+            let mut got: Vec<String> = std::fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            let mut want: Vec<String> = cmds
+                .iter()
+                .map(|c| c.argv.iter().map(|w| format!("{w}\u{1f}")).collect())
+                .collect();
+            got.sort();
+            want.sort();
+            assert_eq!(got, want, "{cmd:?}");
+        }
+    }
+}

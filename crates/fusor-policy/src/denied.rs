@@ -1,6 +1,6 @@
 //! The Denied class: commands no rule or mode approves without a person.
 
-use crate::shell::{SimpleCommand, Strip, basename, is_short_cluster, strip_wrappers};
+use crate::shell::{SimpleCommand, Strip, basename, is_dynamic, is_short_cluster, strip_wrappers};
 
 const GIT_PUSH: &str = "git push";
 const FORCE: &str = "force operation";
@@ -71,6 +71,170 @@ const GIT_GLOBAL: &[(&str, bool)] = &[
 ];
 
 const GIT_UNKNOWN: &str = "git with a global option the policy does not know";
+
+/// Git's own subcommands. Any other subcommand may be an alias, which can run `push` or
+/// a shell command, so it is in the Denied class.
+const GIT_KNOWN: &[&str] = &[
+    "add",
+    "am",
+    "annotate",
+    "apply",
+    "archive",
+    "backfill",
+    "bisect",
+    "blame",
+    "branch",
+    "bugreport",
+    "bundle",
+    "cat-file",
+    "check-attr",
+    "check-ignore",
+    "check-mailmap",
+    "check-ref-format",
+    "checkout",
+    "checkout-index",
+    "cherry",
+    "cherry-pick",
+    "citool",
+    "clean",
+    "clone",
+    "column",
+    "commit",
+    "commit-graph",
+    "commit-tree",
+    "config",
+    "count-objects",
+    "credential",
+    "credential-cache",
+    "credential-store",
+    "cvsexportcommit",
+    "cvsimport",
+    "cvsserver",
+    "daemon",
+    "describe",
+    "diagnose",
+    "diff",
+    "diff-files",
+    "diff-index",
+    "diff-pairs",
+    "diff-tree",
+    "difftool",
+    "fast-export",
+    "fast-import",
+    "fetch",
+    "fetch-pack",
+    "filter-branch",
+    "fmt-merge-msg",
+    "for-each-ref",
+    "for-each-repo",
+    "format-patch",
+    "fsck",
+    "fsck-objects",
+    "gc",
+    "get-tar-commit-id",
+    "grep",
+    "gui",
+    "hash-object",
+    "help",
+    "history",
+    "hook",
+    "http-backend",
+    "http-fetch",
+    "http-push",
+    "imap-send",
+    "index-pack",
+    "init",
+    "init-db",
+    "instaweb",
+    "interpret-trailers",
+    "last-modified",
+    "lfs",
+    "log",
+    "ls-files",
+    "ls-remote",
+    "ls-tree",
+    "mailinfo",
+    "mailsplit",
+    "maintenance",
+    "merge",
+    "merge-base",
+    "merge-file",
+    "merge-index",
+    "merge-one-file",
+    "merge-tree",
+    "mergetool",
+    "mktag",
+    "mktree",
+    "multi-pack-index",
+    "mv",
+    "name-rev",
+    "notes",
+    "p4",
+    "pack-objects",
+    "pack-redundant",
+    "pack-refs",
+    "patch-id",
+    "prune",
+    "prune-packed",
+    "pull",
+    "push",
+    "quiltimport",
+    "range-diff",
+    "read-tree",
+    "rebase",
+    "receive-pack",
+    "reflog",
+    "refs",
+    "remote",
+    "repack",
+    "replace",
+    "replay",
+    "repo",
+    "request-pull",
+    "rerere",
+    "reset",
+    "restore",
+    "rev-list",
+    "rev-parse",
+    "revert",
+    "rm",
+    "send-email",
+    "send-pack",
+    "shortlog",
+    "show",
+    "show-branch",
+    "show-index",
+    "show-ref",
+    "sparse-checkout",
+    "stage",
+    "stash",
+    "status",
+    "stripspace",
+    "submodule",
+    "subtree",
+    "svn",
+    "switch",
+    "symbolic-ref",
+    "tag",
+    "unpack-file",
+    "unpack-objects",
+    "update-index",
+    "update-ref",
+    "update-server-info",
+    "upload-archive",
+    "upload-pack",
+    "var",
+    "verify-commit",
+    "verify-pack",
+    "verify-tag",
+    "version",
+    "whatchanged",
+    "worktree",
+    "write-tree",
+];
+
+const GIT_ALIAS: &str = "git subcommand the policy does not know (it may be an alias)";
+const GIT_CONFIG: &str = "git config that can alias or redirect a push";
 
 /// Tools the Denied class covers, so a run-time word in one may name a denied subcommand.
 pub(crate) fn is_denied_tool(name: &str) -> bool {
@@ -178,8 +342,14 @@ fn git_subcommand_class(sub_and_args: &[String]) -> Option<&'static str> {
     };
     let short = |c: char| rest.iter().any(|a| is_short_cluster(a) && a.contains(c));
     let hit = match sub.as_str() {
-        "push" | "send-pack" => return Some(GIT_PUSH),
+        "push" | "send-pack" | "http-push" => return Some(GIT_PUSH),
         "subtree" | "lfs" if rest.iter().any(|a| a == "push") => return Some(GIT_PUSH),
+        "svn" if rest.iter().any(|a| a == "dcommit" || a == "set-tree") => {
+            return Some(GIT_PUSH);
+        }
+        "p4" if rest.iter().any(|a| a == "submit") => return Some(GIT_PUSH),
+        "config" => return config_class(rest),
+        s if !GIT_KNOWN.contains(&s) => return Some(GIT_ALIAS),
         "reset" => long("--hard"),
         "clean" | "checkout" => long("--force") || short('f'),
         "branch" => {
@@ -188,4 +358,64 @@ fn git_subcommand_class(sub_and_args: &[String]) -> Option<&'static str> {
         _ => false,
     };
     hit.then_some(FORCE)
+}
+
+/// `git config` writing a key that can define an alias, include another config, or change
+/// where a push goes: `alias.*`, `url.*`, `include.*`, `includeIf.*`, `remote.*.url`,
+/// `remote.*.pushurl` or a whole `remote.*` section. A write whose key cannot be read
+/// (run time, `--edit`) counts too.
+fn config_class(rest: &[String]) -> Option<&'static str> {
+    const VALUED: &[&str] = &[
+        "-f",
+        "--file",
+        "--blob",
+        "--type",
+        "--default",
+        "--comment",
+        "--value",
+        "--url",
+    ];
+    const WRITES: &[&str] = &[
+        "--add",
+        "--replace-all",
+        "--unset",
+        "--unset-all",
+        "--rename-section",
+        "--remove-section",
+        "-e",
+        "--edit",
+    ];
+    let mut ops: Vec<&String> = Vec::new();
+    let (mut write_flag, mut read_flag) = (false, false);
+    let mut i = 0;
+    while let Some(a) = rest.get(i) {
+        i += 1;
+        if VALUED.contains(&a.as_str()) {
+            i += 1;
+        } else if WRITES.contains(&a.as_str()) {
+            write_flag = true;
+        } else if a.starts_with("--get") || a == "--list" || a == "-l" {
+            read_flag = true;
+        } else if !a.starts_with('-') {
+            ops.push(a);
+        }
+    }
+    let (write, key) = match ops.first().map(|o| o.as_str()) {
+        Some("set" | "unset" | "rename-section" | "remove-section" | "edit") => (true, ops.get(1)),
+        Some("get" | "list") => (false, None),
+        _ => (write_flag || (!read_flag && ops.len() >= 2), ops.first()),
+    };
+    if !write {
+        return None;
+    }
+    let Some(key) = key else {
+        return Some(GIT_CONFIG);
+    };
+    let key = key.to_lowercase();
+    let segs: Vec<&str> = key.split('.').collect();
+    let hit = is_dynamic(&key)
+        || matches!(segs[0], "alias" | "url" | "include" | "includeif")
+        || (segs[0] == "remote"
+            && (segs.len() <= 2 || matches!(segs[segs.len() - 1], "url" | "pushurl")));
+    hit.then_some(GIT_CONFIG)
 }
