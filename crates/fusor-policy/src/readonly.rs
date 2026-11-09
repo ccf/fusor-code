@@ -1,6 +1,6 @@
 //! Commands that run without a rule because they only read.
 
-use crate::shell::{SimpleCommand, has_expansion, is_dynamic, is_short_cluster};
+use crate::shell::{Redirect, SimpleCommand, has_expansion, is_dynamic, is_short_cluster};
 
 /// Commands that only read whatever their arguments, apart from the per-command
 /// exceptions in `args_read_only`.
@@ -15,11 +15,8 @@ const READ_ONLY: &[&str] = &[
 /// options, no write flag, no argument known only at run time, no output redirect other
 /// than to `/dev/null`, and no prefix assignment beyond locale and display settings.
 pub fn is_read_only(c: &SimpleCommand) -> bool {
-    if c.redirects.iter().any(|r| {
-        r.is_risky()
-            || r.output_file().is_some_and(|t| t != "/dev/null")
-            || (!r.is_data() && has_expansion(&r.target))
-    }) {
+    // Approval needs literal words and no redirect but to /dev/null or between descriptors.
+    if c.non_literal || !c.redirects.iter().all(Redirect::allows_approval) {
         return false;
     }
     let Some((name, args)) = c.argv.split_first() else {
@@ -51,7 +48,8 @@ fn harmless_prefix(name: &str) -> bool {
 }
 
 /// Assignments an allow rule never approves: they change which program runs, what it
-/// loads, or (`GLOBIGNORE`) which files a glob reaches.
+/// loads, which config it reads (`HOME`, `XDG_*`), where `cd` goes (`CDPATH`), or
+/// (`GLOBIGNORE`) which files a glob reaches.
 pub(crate) fn is_dangerous_assignment(name: &str) -> bool {
     matches!(
         name,
@@ -64,7 +62,10 @@ pub(crate) fn is_dangerous_assignment(name: &str) -> bool {
             | "BASHOPTS"
             | "PS4"
             | "GLOBIGNORE"
+            | "CDPATH"
+            | "HOME"
     ) || name.starts_with("LD_")
+        || name.starts_with("XDG_")
         || name.starts_with("DYLD_")
         || name.starts_with("GIT_")
 }
@@ -513,9 +514,27 @@ pub(crate) fn is_hazardous(argv: &[String]) -> bool {
                 "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete" | "-fls"
             ) || a.starts_with("-fprint")
         }),
-        "rg" => {
-            any(&|a| a == "--pre" || a.starts_with("--pre=") || a.starts_with("--hostname-bin"))
-        }
+        // Globs, followed links and hidden-file flags can reach `.env`.
+        "rg" => any(&|a| {
+            a == "--pre"
+                || a.starts_with("--pre=")
+                || a.starts_with("--hostname-bin")
+                || a.starts_with("--glob")
+                || a.starts_with("--iglob")
+                || a == "--follow"
+                || a.starts_with("--hidden")
+                || a.starts_with("--unrestricted")
+                || (is_short_cluster(a) && a.contains(['g', 'L', 'u', '.']))
+        }),
+        // Recursive reads include hidden files such as `.env`.
+        "grep" | "egrep" | "fgrep" => any(&|a| {
+            (is_short_cluster(a) && a.contains(['r', 'R']))
+                || a.starts_with("--recursive")
+                || a.starts_with("--dereference-recursive")
+                || a.starts_with("--directories=recurse")
+                || a == "recurse"
+        }),
+        "diff" => any(&|a| (is_short_cluster(a) && a.contains('r')) || a == "--recursive"),
         "fd" | "fdfind" => {
             any(&|a| a.starts_with("--exec") || (is_short_cluster(a) && a.contains(['x', 'X'])))
         }
@@ -539,20 +558,6 @@ fn args_read_only(name: &str, args: &[String]) -> bool {
         // `printf -v` and `test -v` evaluate an array subscript.
         "printf" | "test" | "[" => !any(&|a| a == "-v"),
         "file" => !any(&|a| a == "-C" || a == "--compile"),
-        // Recursive reads that include hidden files would read `.env` and its like.
-        "grep" | "egrep" | "fgrep" => !any(&|a| {
-            (is_short_cluster(a) && a.contains(['r', 'R']))
-                || a.starts_with("--recursive")
-                || a.starts_with("--dereference-recursive")
-                || a.starts_with("--directories=recurse")
-                || a == "recurse"
-        }),
-        "rg" => !any(&|a| {
-            (is_short_cluster(a) && a.contains(['u', '.']))
-                || a.starts_with("--hidden")
-                || a.starts_with("--unrestricted")
-        }),
-        "diff" => !any(&|a| (is_short_cluster(a) && a.contains('r')) || a == "--recursive"),
         _ => true,
     }
 }

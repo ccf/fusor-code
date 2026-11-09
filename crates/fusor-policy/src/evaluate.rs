@@ -14,8 +14,8 @@ use crate::paths::{
 use crate::readonly::is_read_only;
 use crate::rule::{Rule, RuleError, RuleKind, parse_rule};
 use crate::shell::{
-    SimpleCommand, Strip, basename, is_dynamic, reads_script_from_stdin, split_commands,
-    strip_wrappers,
+    SimpleCommand, Strip, args_from_stdin, basename, is_dynamic, reads_script_from_stdin,
+    split_commands, strip_wrappers,
 };
 
 /// Prefixed to the reason when an unattended run turns an Ask into a Deny.
@@ -275,7 +275,9 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     };
 
     // 3. Secret paths in any word or redirect target.
-    let cwds = possible_cwds(&cmds, call.cwd, &p.home);
+    let CwdTrack { cwds, taint_after } = track_cwds(cx, &cmds, call.cwd);
+    let mut asks: Vec<(AskKind, String)> = Vec::new();
+    let mut brace_overflow: Option<String> = None;
     for c in &cmds {
         let words = c
             .argv
@@ -288,6 +290,13 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                     .map(|r| &r.target),
             );
         for w in words {
+            if expand_braces(w, BRACE_LIMIT).is_none() {
+                brace_overflow.get_or_insert_with(|| {
+                    format!(
+                        "`{w}` brace-expands to more than {BRACE_LIMIT} words, too many to check"
+                    )
+                });
+            }
             if word_names_secret(cx, w, &cwds) {
                 return Outcome::Deny(format!(
                     "`{}` touches a secret path ({w}); this is never allowed",
@@ -309,6 +318,20 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                         "`{}` names {arg}, which matches the deny rule {}",
                         show(c),
                         rule_text(r)
+                    ));
+                }
+                // A directory above a denied path lets a recursive reader reach it.
+                let cwd_n = normalize(call.cwd);
+                if let Some(r) = p.deny.iter().find(|r| {
+                    r.names_tool("Read", RuleKind::Deny) && r.covers_below(&path, &cwd_n, &p.home)
+                }) {
+                    asks.push((
+                        AskKind::Plain,
+                        format!(
+                            "`{}` names {arg}, a directory holding paths the deny rule {} covers",
+                            show(c),
+                            rule_text(r)
+                        ),
                     ));
                 }
             }
@@ -337,26 +360,36 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
         }
     }
 
-    // 2. The Denied class, and command names only known at run time, which could be in it.
-    let mut asks: Vec<(AskKind, String)> = Vec::new();
+    // 2. The Denied class, and words only known at run time, which could be in it.
     for c in &cmds {
         if let Some(class) = denied_class(c) {
             asks.push((
                 AskKind::Sticky,
                 format!("`{}` is in the Denied class ({class})", show(c)),
             ));
-        } else if strip_wrappers(&c.argv, Strip::All)
-            .first()
-            .is_some_and(|n| is_dynamic(n))
-        {
+        } else if c.non_literal || args_from_stdin(&c.argv) {
             asks.push((
                 AskKind::Sticky,
-                format!("`{}` names its command only at run time", show(c)),
+                format!(
+                    "`{}` has a word known only at run time, so nothing approves it automatically",
+                    show(c)
+                ),
             ));
         } else if reads_script_from_stdin(&c.argv) {
             asks.push((
                 AskKind::Sticky,
                 format!("`{}` runs a script read from standard input", show(c)),
+            ));
+        }
+        let globignore = c.assignments.iter().any(|(n, _)| n == "GLOBIGNORE")
+            || c.argv.iter().skip(1).any(|a| a == "GLOBIGNORE");
+        if globignore {
+            asks.push((
+                AskKind::Sticky,
+                format!(
+                    "`{}` sets GLOBIGNORE, which makes globs reach hidden files",
+                    show(c)
+                ),
             ));
         }
         if let Some(r) = c.redirects.iter().find(|r| r.is_risky()) {
@@ -403,7 +436,19 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
         }
     }
 
-    // 6. Every command allowed by a rule or read-only.
+    // 6. Every command allowed by a rule or read-only, and none after a `cd` out of the
+    // project.
+    if let Some(i) = taint_after
+        && let Some(c) = cmds.get(i + 1..).and_then(|rest| rest.first())
+    {
+        asks.push((
+            AskKind::Plain,
+            format!(
+                "`{}` runs after a `cd` that leaves the project or cannot be followed",
+                show(c)
+            ),
+        ));
+    }
     if let Some(c) = cmds.iter().find(|c| {
         !is_read_only(c)
             && !p
@@ -420,42 +465,92 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
         ));
     }
 
+    // Last, so its reason wins among equals: an expansion too large to check is an Ask,
+    // Sticky like any other brace expansion, never a Deny.
+    if let Some(reason) = brace_overflow {
+        asks.push((AskKind::Sticky, reason));
+    }
     match asks.into_iter().max_by_key(|(kind, _)| *kind) {
         Some((kind, reason)) => Outcome::Ask(kind, reason),
         None => Outcome::Allow,
     }
 }
 
-/// The directories relative words could resolve against: the call's cwd and every
-/// directory a `cd` or `pushd` in the command moves to. A target known only at run time
-/// adds home and `/`.
-fn possible_cwds(cmds: &[SimpleCommand], cwd: &Path, home: &Path) -> Vec<PathBuf> {
-    let mut out = vec![normalize(cwd)];
-    for c in cmds {
+/// Where a command's relative words may resolve, and where approval stops.
+struct CwdTrack {
+    /// The call's cwd and every directory a `cd`, `pushd` or `popd` may move to, tracked in
+    /// order so `cd .. && cd ..` reaches two levels up. A target known only at run time,
+    /// `cd -`, `popd` and a `CDPATH` assignment add home and `/`.
+    cwds: Vec<PathBuf>,
+    /// The index of the first command after a `cd` that leaves the project or cannot be
+    /// followed, or after a `CDPATH` assignment. From there on nothing is approved
+    /// automatically.
+    taint_after: Option<usize>,
+}
+
+fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
+    let home = normalize(&cx.p.home);
+    let mut cur = normalize(cwd);
+    let mut cwds = vec![cur.clone()];
+    let mut taint_after: Option<usize> = None;
+    let mut cdpath: Vec<PathBuf> = Vec::new();
+    for (i, c) in cmds.iter().enumerate() {
+        for (name, value) in &c.assignments {
+            if name == "CDPATH" {
+                taint_after.get_or_insert(i);
+                cdpath.extend(value.split(':').map(|d| {
+                    normalize(&cur.join(expand_home(d, &home).unwrap_or_else(|| d.to_owned())))
+                }));
+                cwds.extend([home.clone(), PathBuf::from("/")]);
+            }
+        }
         let argv = strip_wrappers(&c.argv, Strip::All);
         let Some((name, args)) = argv.split_first() else {
             continue;
         };
-        if !matches!(basename(name).as_str(), "cd" | "pushd") {
+        let name = basename(name);
+        if !matches!(name.as_str(), "cd" | "pushd" | "popd") {
             continue;
         }
-        match args.iter().find(|a| !a.starts_with('-')) {
-            Some(t) if !is_dynamic(t) && t != "-" => out.extend(resolve(t, cwd, home)),
-            Some(_) => out.extend([normalize(home), PathBuf::from("/")]),
-            None => out.push(normalize(home)),
+        let target = args.iter().find(|a| !a.starts_with('-'));
+        match target {
+            Some(t) if name != "popd" && !c.non_literal && !is_dynamic(t) => {
+                let t = expand_home(t, &home).unwrap_or_else(|| t.clone());
+                let next = normalize(&cur.join(&t));
+                // With CDPATH set, a relative target may resolve under any of its entries.
+                for base in &cdpath {
+                    cwds.push(normalize(&base.join(&t)));
+                }
+                if !cx.inside_root(&cur.join(&t)) {
+                    taint_after.get_or_insert(i);
+                }
+                cwds.push(next.clone());
+                cur = next;
+            }
+            None if name == "cd" => {
+                taint_after.get_or_insert(i);
+                cwds.push(home.clone());
+                cur = home.clone();
+            }
+            _ => {
+                taint_after.get_or_insert(i);
+                cwds.extend([home.clone(), PathBuf::from("/")]);
+            }
         }
     }
-    out.dedup();
-    out
+    cwds.dedup();
+    CwdTrack { cwds, taint_after }
 }
 
 /// Whether a shell word may name a secret path, read as a path from each possible cwd,
 /// with home expanded, and including the part after an `=` (`--key=~/.ssh/id`).
+/// Brace expansions larger than this ask rather than being checked word by word.
+const BRACE_LIMIT: usize = 1024;
+
 fn word_names_secret(cx: &Ctx, word: &str, cwds: &[PathBuf]) -> bool {
-    // Brace expansion first: `.{e,x}nv` is `.env` and `.xnv`.
-    let Some(words) = expand_braces(word, 1024) else {
-        // Too many words to check one by one.
-        return true;
+    // Brace expansion first: `.{e,x}nv` is `.env` and `.xnv`. A larger one asks (above).
+    let Some(words) = expand_braces(word, BRACE_LIMIT) else {
+        return false;
     };
     words
         .iter()
@@ -467,9 +562,14 @@ fn expanded_word_names_secret(cx: &Ctx, word: &str, cwds: &[PathBuf]) -> bool {
     if let Some((_, after)) = word.split_once('=') {
         candidates.push(after.to_owned());
     }
-    // Text attached to a short option: `grep -f.env`, `ssh -i~/.ssh/id`.
-    if word.len() > 2 && word.starts_with('-') && !word.starts_with("--") {
-        candidates.push(word[2..].to_owned());
+    // Text attached to a short option, after any letter of the cluster: `grep -if.env`
+    // and `file -bm.env` both read `.env`.
+    if word.starts_with('-') && !word.starts_with("--") {
+        candidates.extend(
+            word.char_indices()
+                .skip(2)
+                .map(|(i, _)| word[i..].to_owned()),
+        );
     }
     // A word that substitutes its directory (`$(cmd)/.ssh/id_rsa`) could start at home or
     // at the Fusor directory, so each static tail after a `/` is tried from both.

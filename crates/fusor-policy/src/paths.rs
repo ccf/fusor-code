@@ -284,10 +284,12 @@ pub(crate) fn expand_home(s: &str, home: &Path) -> Option<String> {
 
 /// The absolute paths a path argument may name: as written against `cwd`, and with a
 /// leading `~` or `$HOME` expanded.
+/// The paths are joined but not normalized, so `forms` can resolve `link/..` as the file
+/// system does.
 pub(crate) fn resolve(s: &str, cwd: &Path, home: &Path) -> Vec<PathBuf> {
-    let mut out = vec![normalize(&cwd.join(s))];
+    let mut out = vec![cwd.join(s)];
     if let Some(expanded) = expand_home(s, home) {
-        let p = normalize(&cwd.join(expanded));
+        let p = cwd.join(expanded);
         if !out.contains(&p) {
             out.push(p);
         }
@@ -295,52 +297,73 @@ pub(crate) fn resolve(s: &str, cwd: &Path, home: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// `p` itself and, when it differs, `p` with every symlink resolved, so `/tmp/x` on macOS
-/// also reads as `/private/tmp/x` and a dangling link reads as its target.
+/// `p` read lexically (`.` and `..` removed) and, when it differs, `p` as the file system
+/// resolves it, symlinks included, so `/tmp/x` on macOS also reads as `/private/tmp/x` and a
+/// dangling link reads as its target. `p` should be given as written, before
+/// normalizing: `link/../x` goes through `link`.
 pub(crate) fn forms(p: &Path) -> Vec<PathBuf> {
-    let p = normalize(p);
-    let mut out = vec![p.clone()];
-    if let Some(real) = resolve_links(&p, 0)
-        && real != p
+    let lexical = normalize(p);
+    let mut out = vec![lexical.clone()];
+    if let Some(real) = resolve_links(p)
+        && real != lexical
     {
         out.push(real);
     }
     out
 }
 
-/// Whether `p` passes through a symlink that cannot be resolved (a loop, or one that
-/// cannot be read). Such a path is treated as outside the project and protected.
+/// Whether `p` passes through a symlink that cannot be resolved safely: a loop, one that
+/// cannot be read, or one whose target has a `..` segment. Such a path is treated as
+/// outside the project and protected.
 pub(crate) fn has_unresolved_link(p: &Path) -> bool {
-    resolve_links(&normalize(p), 0).is_none()
+    resolve_links(p).is_none()
 }
 
-/// `p` with symlinks resolved: the longest existing ancestor through `canonicalize`, and
-/// a dangling link by reading it. `None` when a link cannot be resolved.
-fn resolve_links(p: &Path, depth: u32) -> Option<PathBuf> {
-    if depth > 16 {
-        return None;
-    }
-    let mut base = p;
-    let mut tail = Vec::new();
-    loop {
-        if let Ok(mut real) = std::fs::canonicalize(base) {
-            real.extend(tail.iter().rev());
-            return Some(real);
+/// `p` resolved one component at a time as the kernel would: each symlink is read and its
+/// target walked in turn, and `..` drops the last real component. Components that do not
+/// exist are kept as written. `None` when a link cannot be resolved safely.
+fn resolve_links(p: &Path) -> Option<PathBuf> {
+    let mut pending: Vec<std::ffi::OsString> = p
+        .components()
+        .rev()
+        .filter(|c| !matches!(c, Component::RootDir | Component::Prefix(_)))
+        .map(|c| c.as_os_str().to_owned())
+        .collect();
+    let mut real = PathBuf::from("/");
+    let mut hops = 0;
+    while let Some(c) = pending.pop() {
+        if c == "." {
+            continue;
         }
-        if std::fs::symlink_metadata(base).is_ok_and(|m| m.file_type().is_symlink()) {
-            let target = std::fs::read_link(base).ok()?;
-            let mut next = normalize(&base.parent()?.join(target));
-            next.extend(tail.iter().rev());
-            return resolve_links(&next, depth + 1);
+        if c == ".." {
+            real.pop();
+            continue;
         }
-        match (base.file_name(), base.parent()) {
-            (Some(name), Some(parent)) => {
-                tail.push(name.to_owned());
-                base = parent;
+        let next = real.join(&c);
+        if std::fs::symlink_metadata(&next).is_ok_and(|m| m.file_type().is_symlink()) {
+            hops += 1;
+            if hops > 40 {
+                return None;
             }
-            _ => return Some(p.to_path_buf()),
+            let target = std::fs::read_link(&next).ok()?;
+            if target.components().any(|c| c == Component::ParentDir) {
+                return None;
+            }
+            if target.is_absolute() {
+                real = PathBuf::from("/");
+            }
+            pending.extend(
+                target
+                    .components()
+                    .rev()
+                    .filter(|c| !matches!(c, Component::RootDir | Component::Prefix(_)))
+                    .map(|c| c.as_os_str().to_owned()),
+            );
+        } else {
+            real = next;
         }
     }
+    Some(real)
 }
 
 /// Bash brace expansion of `word`: `a{b,c}d` and `{1..3}`, `{a..e}` sequences. `None`

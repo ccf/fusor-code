@@ -1,14 +1,14 @@
 //! Permission rules in Claude Code format: `Tool` or `Tool(specifier)`.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use fusor_config::RuleOrigin;
 use globset::GlobBuilder;
 use serde_json::Value;
 
 use crate::readonly::{is_dangerous_assignment, is_hazardous};
-use crate::shell::{Redirect, SimpleCommand, Strip, basename, strip_wrappers};
+use crate::shell::{Redirect, SimpleCommand, Strip, args_from_stdin, basename, strip_wrappers};
 
 /// A parsed permission rule. `spec` is `None` for a bare tool name, and `Bash(*)` parses
 /// as bare `Bash`.
@@ -129,7 +129,8 @@ impl Rule {
     }
 
     /// Whether this `Bash` rule matches one simple command. Allow rules see past the safe
-    /// wrappers only, never approve a dangerous assignment, and as prefix rules never
+    /// wrappers only, need every word to be a literal and every redirect to go to
+    /// `/dev/null` or another descriptor, never approve a dangerous assignment, and as prefix rules never
     /// approve `find -exec` and the like. Deny and ask rules also see past `env`, `sudo`
     /// and full paths, and ignore assignments.
     pub fn matches_command(&self, c: &SimpleCommand, kind: RuleKind) -> bool {
@@ -141,7 +142,9 @@ impl Rule {
                 if c.assignments
                     .iter()
                     .any(|(n, _)| is_dangerous_assignment(n))
-                    || c.redirects.iter().any(Redirect::is_risky)
+                    || c.non_literal
+                    || args_from_stdin(&c.argv)
+                    || !c.redirects.iter().all(Redirect::allows_approval)
                 {
                     return false;
                 }
@@ -193,43 +196,13 @@ impl Rule {
             // Negation only narrows a deny or ask list; on its own it matches nothing.
             return false;
         }
-        let (anchor, pattern, relative) = if let Some(rest) = spec.strip_prefix("//") {
-            (Path::new("/"), rest, false)
-        } else if spec == "~" {
-            (home, "", false)
-        } else if let Some(rest) = spec.strip_prefix("~/") {
-            (home, rest, false)
-        } else if let Some(rest) = spec.strip_prefix('/') {
-            (self.origin.base_dir.as_path(), rest, false)
-        } else if let Some(rest) = spec.strip_prefix("./") {
-            (cwd, rest, false)
-        } else {
-            (cwd, spec.as_str(), true)
-        };
-        let mut pattern = pattern.trim_end_matches('/');
-        let mut anchor = anchor.to_path_buf();
-        let mut relative = relative;
-        // Leading `..` segments move the anchor up: `../secret/**` from `/a/b` is `/a/secret/**`.
-        loop {
-            if let Some(rest) = pattern.strip_prefix("../") {
-                anchor.push("..");
-                pattern = rest;
-            } else if pattern == ".." {
-                anchor.push("..");
-                pattern = "";
-            } else if let Some(rest) = pattern.strip_prefix("./") {
-                pattern = rest;
-            } else {
-                break;
-            }
-            relative = false;
-        }
-        if pattern.split('/').any(|seg| seg == ".." || seg == ".") {
+        let Some((anchor, pattern, relative)) = anchored(spec, &self.origin.base_dir, cwd, home)
+        else {
             // A pattern that cannot be anchored blocks in deny and ask lists and approves
             // nothing.
             return kind != RuleKind::Allow;
-        }
-        let Ok(rel) = path.strip_prefix(crate::paths::normalize(&anchor)) else {
+        };
+        let Ok(rel) = path.strip_prefix(&anchor) else {
             return false;
         };
         if pattern.is_empty() {
@@ -259,6 +232,31 @@ impl Rule {
         rel.ancestors()
             .filter(|a| !a.as_os_str().is_empty())
             .any(|a| matcher.is_match(a))
+    }
+
+    /// Whether `path` (absolute and normalized) is a directory above, or the root of, what
+    /// this `Read` or `Edit` rule covers, so a recursive reader given `path` could reach a
+    /// covered file. A rule that matches at any depth covers everything below its anchor.
+    pub(crate) fn covers_below(&self, path: &Path, cwd: &Path, home: &Path) -> bool {
+        let Some(spec) = &self.spec else { return false };
+        if !matches!(self.tool.as_str(), "Read" | "Edit") || spec.starts_with('!') {
+            return false;
+        }
+        let Some((anchor, pattern, relative)) = anchored(spec, &self.origin.base_dir, cwd, home)
+        else {
+            return true;
+        };
+        let any_depth = relative && !pattern.contains('/');
+        let mut prefix = anchor;
+        if !any_depth {
+            for seg in pattern.split('/') {
+                if seg.contains(['*', '?', '[', '{']) {
+                    break;
+                }
+                prefix.push(seg);
+            }
+        }
+        prefix.starts_with(path) || (any_depth && path.starts_with(&prefix) && path.is_dir())
     }
 
     /// Whether this rule matches a call to a tool without path or command specifiers.
@@ -327,4 +325,49 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
         }
     }
     p[pi..].iter().all(|&c| c == '*')
+}
+
+/// The directory a path specifier is anchored at, the pattern below it, and whether the
+/// pattern was written relative to cwd (so it may match at any depth). `//abs`, `~/home`,
+/// `/` from `base_dir`, otherwise from `cwd`; leading `..` segments move the anchor up.
+/// `None` when a `..` or `.` remains inside the pattern.
+fn anchored<'s>(
+    spec: &'s str,
+    base_dir: &Path,
+    cwd: &Path,
+    home: &Path,
+) -> Option<(PathBuf, &'s str, bool)> {
+    let (anchor, pattern, mut relative) = if let Some(rest) = spec.strip_prefix("//") {
+        (Path::new("/"), rest, false)
+    } else if spec == "~" {
+        (home, "", false)
+    } else if let Some(rest) = spec.strip_prefix("~/") {
+        (home, rest, false)
+    } else if let Some(rest) = spec.strip_prefix('/') {
+        (base_dir, rest, false)
+    } else if let Some(rest) = spec.strip_prefix("./") {
+        (cwd, rest, false)
+    } else {
+        (cwd, spec, true)
+    };
+    let mut pattern = pattern.trim_end_matches('/');
+    let mut anchor = anchor.to_path_buf();
+    loop {
+        if let Some(rest) = pattern.strip_prefix("../") {
+            anchor.push("..");
+            pattern = rest;
+        } else if pattern == ".." {
+            anchor.push("..");
+            pattern = "";
+        } else if let Some(rest) = pattern.strip_prefix("./") {
+            pattern = rest;
+        } else {
+            break;
+        }
+        relative = false;
+    }
+    if pattern.split('/').any(|seg| seg == ".." || seg == ".") {
+        return None;
+    }
+    Some((crate::paths::normalize(&anchor), pattern, relative))
 }

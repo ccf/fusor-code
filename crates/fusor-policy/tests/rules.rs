@@ -37,7 +37,8 @@ fn rule_matching_table() {
         ("Bash(git * main)", "git checkout main", true),
         ("Bash(git * main)", "git checkout dev", false),
         ("Bash(echo *)", "nohup echo hi", true),
-        ("Bash(echo *)", "xargs echo", true),
+        // `xargs` feeds arguments from stdin, so nothing approves it (round 2 ruling).
+        ("Bash(echo *)", "xargs echo", false),
         ("Bash(echo *)", "xargs -n1 echo", false),
         ("Bash(a:*b)", "a:xb", true),
     ];

