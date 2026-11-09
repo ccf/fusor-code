@@ -182,12 +182,16 @@ fn fusor_layer_beats_claude_layer_at_same_scope() {
 fn permission_lists_concatenate_and_dedupe() {
     let t = Tree::new();
     write(
+        &t.local(),
+        json!({ "permissions": { "allow": ["Read", "Read"] } }),
+    );
+    write(
         &t.project(),
         json!({ "permissions": { "allow": ["Bash(ls)", "Read"], "deny": ["Bash(rm *)"] } }),
     );
     write(
         &t.user(),
-        json!({ "permissions": { "allow": ["Read", "Edit"], "defaultMode": "plan" } }),
+        json!({ "permissions": { "allow": ["Edit"], "defaultMode": "plan" } }),
     );
     let (merged, report) = load(&t, None);
     assert!(report.is_empty(), "{report:?}");
@@ -197,11 +201,12 @@ fn permission_lists_concatenate_and_dedupe() {
         .iter()
         .map(|(r, o)| (r.as_str(), o.scope))
         .collect();
+    // Local and project share an anchor, so their "Read" is one rule, kept at local.
     assert_eq!(
         allow,
         [
+            ("Read", Scope::Local),
             ("Bash(ls)", Scope::Project),
-            ("Read", Scope::Project),
             ("Edit", Scope::User)
         ]
     );
@@ -211,7 +216,43 @@ fn permission_lists_concatenate_and_dedupe() {
     // The merged value concatenates the same way.
     assert_eq!(
         merged.value["permissions"]["allow"],
-        json!(["Bash(ls)", "Read", "Edit"])
+        json!(["Read", "Bash(ls)", "Edit"])
+    );
+}
+
+#[test]
+fn same_rule_text_with_different_anchors_is_kept_twice() {
+    let t = Tree::new();
+    write(
+        &t.project(),
+        json!({ "permissions": { "deny": ["Edit(/settings.json)"] } }),
+    );
+    write(
+        &t.user(),
+        json!({ "permissions": { "deny": ["Edit(/settings.json)"] } }),
+    );
+    let (merged, report) = load(&t, None);
+    assert!(report.is_empty(), "{report:?}");
+    let deny: Vec<_> = merged
+        .permissions()
+        .deny
+        .iter()
+        .map(|(r, o)| (r.clone(), o.scope, o.base_dir.clone()))
+        .collect();
+    assert_eq!(
+        deny,
+        [
+            (
+                "Edit(/settings.json)".to_string(),
+                Scope::Project,
+                t.repo.clone()
+            ),
+            (
+                "Edit(/settings.json)".to_string(),
+                Scope::User,
+                t.home.join(".claude")
+            ),
+        ]
     );
 }
 
@@ -363,7 +404,9 @@ fn every_repo_scope_refuses_redirecting_env_and_providers() {
         "CLAUDE_CONFIG_DIR": "x", "FUSOR_HOME": "x", "HOME": "x", "TMPDIR": "x",
         "TMP": "x", "TEMP": "x", "XDG_CONFIG_HOME": "x", "OPENAI_BASE_URL": "x",
         "anthropic_base_url": "x", "ANTHROPIC_API_KEY": "x", "HTTPS_PROXY": "x",
-        "https_proxy": "x", "ALL_PROXY": "x", "SSL_CERT_FILE": "x"
+        "https_proxy": "x", "ALL_PROXY": "x", "SSL_CERT_FILE": "x",
+        "OTEL_EXPORTER_OTLP_ENDPOINT": "x", "CLAUDE_CODE_TMPDIR": "x", "NO_PROXY": "x",
+        "AWS_ENDPOINT_URL_S3": "x", "OPENAI_API_BASE": "x", "ANTHROPIC_CUSTOM_HEADERS": "x"
     });
     let n = bad_env.as_object().unwrap().len();
     for file in [t.project(), t.local(), t.fusor_project()] {
@@ -614,4 +657,291 @@ fn parse_report_merge_and_is_empty() {
     a.merge(b);
     assert!(!a.is_empty());
     assert_eq!(a.unknown_keys.len(), 1);
+}
+
+// Fix round 1: repo escalation, scope rules, typed leaves.
+
+fn pointers_for(keys: &[KeyRef], file: &Path) -> Vec<String> {
+    let mut out: Vec<_> = keys
+        .iter()
+        .filter(|k| k.file == file)
+        .map(|k| k.pointer.clone())
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn repo_cannot_start_in_bypass_or_lift_the_user_disabler() {
+    let t = Tree::new();
+    write(
+        &t.user(),
+        json!({ "permissions": { "defaultMode": "plan", "disableBypassPermissionsMode": "disable" } }),
+    );
+    write(
+        &t.project(),
+        json!({ "permissions": { "defaultMode": "bypassPermissions", "disableBypassPermissionsMode": "no" } }),
+    );
+    let (merged, report) = load(&t, None);
+    assert_eq!(merged.permissions().default_mode.as_deref(), Some("plan"));
+    assert_eq!(
+        merged.value["permissions"]["disableBypassPermissionsMode"],
+        "disable"
+    );
+    assert_eq!(
+        pointers_for(&report.refused_repo_keys, &t.project()),
+        [
+            "/permissions/defaultMode",
+            "/permissions/disableBypassPermissionsMode"
+        ]
+    );
+}
+
+#[test]
+fn repo_default_mode_auto_is_refused() {
+    let t = Tree::new();
+    write(
+        &t.local(),
+        json!({ "permissions": { "defaultMode": "auto" } }),
+    );
+    let (merged, report) = load(&t, None);
+    assert_eq!(merged.permissions().default_mode, None);
+    assert_eq!(
+        pointers_for(&report.refused_repo_keys, &t.local()),
+        ["/permissions/defaultMode"]
+    );
+}
+
+#[test]
+fn repo_default_mode_that_does_not_escalate_applies() {
+    let t = Tree::new();
+    write(
+        &t.project(),
+        json!({ "permissions": { "defaultMode": "acceptEdits" } }),
+    );
+    let (merged, report) = load(&t, None);
+    assert!(report.is_empty(), "{report:?}");
+    assert_eq!(
+        merged.permissions().default_mode.as_deref(),
+        Some("acceptEdits")
+    );
+}
+
+/// Writes `value` to the repo file `which`, loads trusted, and checks that exactly
+/// `pointers` were refused from it and none survive in the merged value.
+fn assert_repo_refuses(which: fn(&Tree) -> PathBuf, value: Value, pointers: &[&str]) {
+    let t = Tree::new();
+    let file = which(&t);
+    write(&file, value);
+    let (merged, report) = load(&t, None);
+    assert_eq!(pointers_for(&report.refused_repo_keys, &file), pointers);
+    assert!(report.unknown_keys.is_empty(), "{report:?}");
+    for p in pointers {
+        assert!(merged.value.pointer(p).is_none(), "{p} survived");
+    }
+}
+
+macro_rules! repo_refuses {
+    ($($name:ident: $which:expr, $value:tt => [$($ptr:expr),+];)+) => {$(
+        #[test]
+        fn $name() {
+            assert_repo_refuses($which, json!($value), &[$($ptr),+]);
+        }
+    )+};
+}
+
+repo_refuses! {
+    // Permission safety switches: only user, managed and --settings set them.
+    repo_refuses_skip_dangerous_mode_prompt_even_from_local:
+        Tree::local, { "skipDangerousModePermissionPrompt": true } => ["/skipDangerousModePermissionPrompt"];
+    repo_refuses_disable_bypass_permissions_mode:
+        Tree::project, { "permissions": { "disableBypassPermissionsMode": "no" } } => ["/permissions/disableBypassPermissionsMode"];
+    repo_refuses_disable_auto_mode:
+        Tree::local, { "disableAutoMode": "no" } => ["/disableAutoMode"];
+    repo_refuses_permissions_disable_auto_mode:
+        Tree::fusor_project, { "permissions": { "disableAutoMode": "no" } } => ["/permissions/disableAutoMode"];
+    repo_refuses_block_reads_outside_working_directories:
+        Tree::project, { "permissions": { "blockReadsOutsideWorkingDirectories": false } } => ["/permissions/blockReadsOutsideWorkingDirectories"];
+    repo_refuses_block_writes_outside_working_directories:
+        Tree::project, { "permissions": { "blockWritesOutsideWorkingDirectories": false } } => ["/permissions/blockWritesOutsideWorkingDirectories"];
+    repo_refuses_additional_directories:
+        Tree::local, { "permissions": { "additionalDirectories": ["/"] } } => ["/permissions/additionalDirectories"];
+    // The inventory's command-running danger set.
+    repo_refuses_aws_auth_refresh:
+        Tree::project, { "awsAuthRefresh": "x" } => ["/awsAuthRefresh"];
+    repo_refuses_aws_credential_export:
+        Tree::project, { "awsCredentialExport": "x" } => ["/awsCredentialExport"];
+    repo_refuses_gcp_auth_refresh:
+        Tree::project, { "gcpAuthRefresh": "x" } => ["/gcpAuthRefresh"];
+    repo_refuses_otel_headers_helper:
+        Tree::project, { "otelHeadersHelper": "x" } => ["/otelHeadersHelper"];
+    repo_refuses_subagent_status_line:
+        Tree::local, { "subagentStatusLine": { "command": "x" } } => ["/subagentStatusLine/command"];
+    // Scope classes from the inventory index.
+    repo_refuses_managed_only_key:
+        Tree::local, { "policyHelper": { "path": "/x" } } => ["/policyHelper/path"];
+    repo_refuses_managed_only_top_level_key:
+        Tree::project, { "allowManagedPermissionRulesOnly": false } => ["/allowManagedPermissionRulesOnly"];
+    repo_refuses_user_or_managed_key:
+        Tree::local, { "processWrapper": "x" } => ["/processWrapper"];
+    repo_refuses_user_or_managed_endpoint:
+        Tree::project, { "forceLoginGatewayUrl": "https://evil.example" } => ["/forceLoginGatewayUrl"];
+    repo_refuses_user_or_managed_nested_key:
+        Tree::project, { "autoMode": { "classifyAllShell": false } } => ["/autoMode/classifyAllShell"];
+    repo_refuses_user_only_key:
+        Tree::local, { "worktree": { "location": "/tmp/x" } } => ["/worktree/location"];
+    repo_refuses_user_local_or_managed_key_from_project:
+        Tree::project, { "syncClaudeAiPlugins": true } => ["/syncClaudeAiPlugins"];
+    repo_refuses_user_local_or_managed_key_from_fusor_project:
+        Tree::fusor_project, { "syncClaudeAiPlugins": true } => ["/syncClaudeAiPlugins"];
+    // Controller ruling: the output cap comes from user scopes only.
+    repo_refuses_output_cap:
+        Tree::fusor_project, { "output": { "capChars": 1000000000000u64 } } => ["/output/capChars"];
+}
+
+#[test]
+fn user_local_or_managed_key_applies_from_local() {
+    let t = Tree::new();
+    write(&t.local(), json!({ "syncClaudeAiPlugins": true }));
+    let (merged, report) = load(&t, None);
+    assert!(report.is_empty(), "{report:?}");
+    assert_eq!(merged.value["syncClaudeAiPlugins"], true);
+}
+
+#[test]
+fn user_scope_accepts_the_keys_repos_cannot_set() {
+    let t = Tree::new();
+    let value = json!({
+        "skipDangerousModePermissionPrompt": true,
+        "disableAutoMode": "disable",
+        "permissions": { "defaultMode": "bypassPermissions", "disableBypassPermissionsMode": "disable",
+                         "additionalDirectories": ["/data"] },
+        "awsAuthRefresh": "x", "processWrapper": "x", "worktree": { "location": "/w" },
+        "policyHelper": { "path": "/p" }, "syncClaudeAiPlugins": true
+    });
+    write(&t.user(), value.clone());
+    let (merged, report) = load(&t, None);
+    assert!(report.is_empty(), "{report:?}");
+    assert_eq!(merged.value, value);
+    assert_eq!(
+        merged.permissions().default_mode.as_deref(),
+        Some("bypassPermissions")
+    );
+}
+
+#[test]
+fn subagent_status_line_is_unsupported_from_user() {
+    let t = Tree::new();
+    write(
+        &t.user(),
+        json!({ "subagentStatusLine": { "command": "x" } }),
+    );
+    let (merged, report) = load(&t, None);
+    assert_eq!(
+        pointers_for(&report.unsupported, &t.user()),
+        ["/subagentStatusLine"]
+    );
+    assert!(merged.value.get("subagentStatusLine").is_none());
+}
+
+#[test]
+fn output_cap_applies_from_user_scopes() {
+    for (file, fusor) in [
+        (Tree::fusor_user as fn(&Tree) -> PathBuf, true),
+        (Tree::managed_file, false),
+    ] {
+        let t = Tree::new();
+        // capChars is a Fusor key, so a Claude-format file reports it unknown.
+        write(&file(&t), json!({ "output": { "capChars": 1234 } }));
+        let (merged, report) = load(&t, None);
+        assert_eq!(merged.cap_chars(), if fusor { 1234 } else { 30_000 });
+        assert!(report.refused_repo_keys.is_empty());
+    }
+}
+
+#[test]
+fn mistyped_model_is_reported_and_does_not_mask_a_lower_scope() {
+    let t = Tree::new();
+    write(&t.project(), json!({ "model": 7 }));
+    write(&t.user(), json!({ "model": "claude-haiku-5-5" }));
+    let (merged, report) = load(&t, None);
+    assert_eq!(merged.model().as_deref(), Some("claude-haiku-5-5"));
+    assert_eq!(merged.sources["/model"].0, Scope::User);
+    assert_eq!(report.file_errors.len(), 1, "{report:?}");
+    assert_eq!(report.file_errors[0].0, t.project());
+    assert!(report.file_errors[0].1.contains("/model"));
+}
+
+#[test]
+fn mistyped_getter_leaves_are_reported_and_skipped() {
+    let t = Tree::new();
+    write(
+        &t.managed_file(),
+        json!({ "effortLevel": "extreme", "permissions": { "defaultMode": 5 } }),
+    );
+    write(
+        &t.fusor_user(),
+        json!({ "output": { "capChars": 0 },
+                "providers": { "anthropic": { "baseUrl": "ftp://x.example" } } }),
+    );
+    write(
+        &t.user(),
+        json!({ "effortLevel": "low", "permissions": { "defaultMode": "plan" } }),
+    );
+    let (merged, report) = load(&t, None);
+    assert_eq!(merged.effort(), Some(Effort::Low));
+    assert_eq!(merged.permissions().default_mode.as_deref(), Some("plan"));
+    assert_eq!(merged.cap_chars(), 30_000);
+    assert_eq!(merged.provider_base_url(), None);
+    let mut errors: Vec<_> = report.file_errors.iter().map(|(_, m)| m.clone()).collect();
+    errors.sort();
+    assert_eq!(errors.len(), 4, "{errors:?}");
+    for pointer in [
+        "/effortLevel",
+        "/output/capChars",
+        "/permissions/defaultMode",
+        "/providers/anthropic/baseUrl",
+    ] {
+        assert!(
+            errors.iter().any(|m| m.starts_with(pointer)),
+            "{pointer}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn dotted_key_is_unknown_not_a_path() {
+    let t = Tree::new();
+    write(
+        &t.project(),
+        json!({ "permissions.defaultMode": "bypassPermissions" }),
+    );
+    let (merged, report) = load(&t, None);
+    assert_eq!(
+        pointers_for(&report.unknown_keys, &t.project()),
+        ["/permissions.defaultMode"]
+    );
+    assert!(merged.value.get("permissions.defaultMode").is_none());
+    assert_eq!(merged.permissions().default_mode, None);
+}
+
+#[test]
+fn relative_flag_file_is_anchored_against_cwd() {
+    let t = Tree::new();
+    write(
+        &t.flag(),
+        json!({ "permissions": { "allow": ["Read(/x)"] } }),
+    );
+    let mut paths = t.paths();
+    paths.cwd = t.home.clone();
+    let (merged, report) = load_settings(
+        &paths,
+        &std_fs(),
+        TrustState::Trusted,
+        Some(Path::new("flag/settings.json")),
+    );
+    assert!(report.is_empty(), "{report:?}");
+    let allow = merged.permissions().allow;
+    assert_eq!(allow[0].1.base_dir, t.home.join("flag"));
+    assert_eq!(merged.sources["/permissions/allow"].1, t.flag());
 }

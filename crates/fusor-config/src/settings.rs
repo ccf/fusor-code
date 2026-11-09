@@ -66,9 +66,39 @@ const UNSUPPORTED: &[&str] = &[
     "fileSuggestion",
     "mcpServers",
     "enabledPlugins",
+    "subagentStatusLine",
 ];
 
-/// `env` names a repo file may not set: they move config, home or temp directories.
+/// Keys no repo file may set, whatever scope the index allows: command-running and
+/// credential helpers, endpoints, the sandbox, the output cap and the permission safety
+/// switches. Only user, managed and `--settings` files set these. A listed key refuses
+/// everything below it.
+const REPO_REFUSED_KEYS: &[&str] = &[
+    "apiKeyHelper",
+    "awsAuthRefresh",
+    "awsCredentialExport",
+    "gcpAuthRefresh",
+    "otelHeadersHelper",
+    "subagentStatusLine",
+    "sandbox",
+    "providers",
+    "output.capChars",
+    "skipDangerousModePermissionPrompt",
+    "disableAutoMode",
+    "permissions.disableAutoMode",
+    "permissions.disableBypassPermissionsMode",
+    "permissions.blockReadsOutsideWorkingDirectories",
+    "permissions.blockWritesOutsideWorkingDirectories",
+    "permissions.additionalDirectories",
+];
+
+/// `permissions.defaultMode` values a repo file may not start in (compared ignoring case).
+/// Claude Code ignores both from project and local settings too.
+const REPO_REFUSED_MODES: &[&str] = &["bypassPermissions", "auto"];
+
+/// `env` names a repo file may not set: they move config, home or temp directories. Names
+/// starting `XDG_` or `OTEL_`, ending `BASE_URL` or `API_BASE`, containing `ENDPOINT_URL`,
+/// and secret-named ones are refused as well.
 const REFUSED_REPO_ENV: &[&str] = &[
     "CLAUDE_CONFIG_DIR",
     "FUSOR_HOME",
@@ -85,6 +115,10 @@ const REFUSED_REPO_ENV: &[&str] = &[
     "NODE_EXTRA_CA_CERTS",
     "REQUESTS_CA_BUNDLE",
     "CURL_CA_BUNDLE",
+    "NO_PROXY",
+    "CLAUDE_CODE_TMPDIR",
+    // Sent with every provider request.
+    "ANTHROPIC_CUSTOM_HEADERS",
 ];
 
 /// Segments that make a variable name secret-named (the plan's definition), so a repo
@@ -112,11 +146,18 @@ const RULE_LISTS: &[&str] = &[
 const MAP_KEYS: &[&str] = &["env"];
 
 /// The known-key list: the settings-key index of the config-format inventory, as dotted
-/// paths. A parent of a listed path is known too; a listed path with no listed children
-/// is a leaf, and anything below it is accepted.
-const KNOWN_KEYS: &[&str] = &[
-    "$schema",
-    // Managed only.
+/// paths, split by the scopes the index allows. A parent of a listed path is known too; a
+/// listed path with no listed children is a leaf, and anything below it is accepted.
+const KNOWN_KEY_LISTS: &[&[&str]] = &[
+    MANAGED_ONLY_KEYS,
+    USER_OR_MANAGED_KEYS,
+    USER_LOCAL_OR_MANAGED_KEYS,
+    USER_ONLY_KEYS,
+    ANY_SCOPE_KEYS,
+];
+
+/// Settable only in managed settings. Refused from repo files.
+const MANAGED_ONLY_KEYS: &[&str] = &[
     "allowAllClaudeAiMcps",
     "allowClaudeInChromeWithManagedMcp",
     "allowedChannelPlugins",
@@ -159,7 +200,10 @@ const KNOWN_KEYS: &[&str] = &[
     "strictPluginOnlyCustomization.hooks",
     "strictPluginOnlyCustomization.mcp",
     "wslInheritsWindowsSettings",
-    // User or managed.
+];
+
+/// Settable in user or managed settings. Refused from repo files.
+const USER_OR_MANAGED_KEYS: &[&str] = &[
     "appendPlugins",
     "askUserQuestionTimeout",
     "autoContinueAtUsageLimit",
@@ -189,14 +233,22 @@ const KNOWN_KEYS: &[&str] = &[
     "sshConfigs",
     "sshHostCommands",
     "vimInsertModeRemaps",
-    // User, local or managed.
+];
+
+/// Settable in user, local or managed settings. Refused from the shared repo files.
+const USER_LOCAL_OR_MANAGED_KEYS: &[&str] = &[
     "skipDangerousModePermissionPrompt",
     "syncClaudeAiPlugins",
     "syncClaudeAiSkills",
     "useAutoModeDuringPlan",
-    // User.
-    "worktree.location",
-    // Model.
+];
+
+/// Settable in user settings only. Refused from repo files.
+const USER_ONLY_KEYS: &[&str] = &["worktree.location"];
+
+/// Settable in any settings file, subject to `REPO_REFUSED_KEYS`.
+const ANY_SCOPE_KEYS: &[&str] = &[
+    "$schema",
     "advisorModel",
     "alwaysThinkingEnabled",
     "availableModels",
@@ -369,7 +421,7 @@ pub struct RuleOrigin {
     pub base_dir: PathBuf,
 }
 
-/// Permission rules from every scope, highest first, deduplicated by rule text.
+/// Permission rules from every scope, highest first, deduplicated by rule text and anchor.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PermissionSettings {
     pub allow: Vec<(String, RuleOrigin)>,
@@ -423,9 +475,7 @@ impl MergedSettings {
     pub fn cap_chars(&self) -> usize {
         self.value
             .pointer("/output/capChars")
-            .and_then(Value::as_u64)
-            .filter(|&n| n > 0)
-            .and_then(|n| usize::try_from(n).ok())
+            .and_then(cap_chars_of)
             .unwrap_or(DEFAULT_CAP_CHARS)
     }
 
@@ -436,8 +486,7 @@ impl MergedSettings {
         if self.sources.get(POINTER)?.0 != Scope::FusorUser {
             return None;
         }
-        let url = Url::parse(self.value.pointer(POINTER)?.as_str()?).ok()?;
-        matches!(url.scheme(), "http" | "https").then_some(url)
+        parse_base_url(self.value.pointer(POINTER)?.as_str()?)
     }
 }
 
@@ -474,8 +523,10 @@ pub fn load_settings(
         ));
     }
     if let Some(flag) = flag_file {
+        // A relative path is relative to cwd; joining leaves an absolute one as it is.
+        let flag = paths.cwd.join(flag);
         let base = flag.parent().unwrap_or(Path::new("/")).to_path_buf();
-        files.push((Scope::Flag, flag.to_path_buf(), base));
+        files.push((Scope::Flag, flag, base));
     }
     let root = &paths.project_root;
     if trust == TrustState::Trusted {
@@ -580,28 +631,37 @@ fn sanitise(value: &mut Map<String, Value>, scope: Scope, file: &Path, report: &
         pointer,
     };
     if scope.is_repo() {
-        for name in ["apiKeyHelper", "sandbox", "providers"] {
-            if let Some(v) = value.remove(name) {
-                let mut leaves = Vec::new();
-                leaf_pointers(&format!("/{}", escape(name)), &v, &mut leaves);
-                report
-                    .refused_repo_keys
-                    .extend(leaves.into_iter().map(key_ref));
+        let refused = repo_refused_keys(scope);
+        let mut pointers = Vec::new();
+        refuse_keys(value, &mut Vec::new(), &refused, &mut pointers);
+        if let Some(Value::Object(perms)) = value.get_mut("permissions") {
+            let escalates = perms
+                .get("defaultMode")
+                .and_then(Value::as_str)
+                .is_some_and(|mode| {
+                    REPO_REFUSED_MODES
+                        .iter()
+                        .any(|m| m.eq_ignore_ascii_case(mode))
+                });
+            if escalates {
+                perms.remove("defaultMode");
+                pointers.push("/permissions/defaultMode".to_string());
             }
         }
         if let Some(Value::Object(env)) = value.get_mut("env") {
-            let refused: Vec<String> = env
+            let names: Vec<String> = env
                 .keys()
                 .filter(|k| is_refused_repo_env(k))
                 .cloned()
                 .collect();
-            for name in refused {
+            for name in names {
                 env.remove(&name);
-                report
-                    .refused_repo_keys
-                    .push(key_ref(format!("/env/{}", escape(&name))));
+                pointers.push(format!("/env/{}", escape(&name)));
             }
         }
+        report
+            .refused_repo_keys
+            .extend(pointers.into_iter().map(key_ref));
     }
     for name in UNSUPPORTED {
         if value.remove(*name).is_some() {
@@ -609,54 +669,116 @@ fn sanitise(value: &mut Map<String, Value>, scope: Scope, file: &Path, report: &
         }
     }
     let known = Known::new(scope.is_fusor_layer());
-    check_keys(value, "", "", &known, file, report);
+    check_keys(value, &mut Vec::new(), "", &known, file, report);
+    check_typed_leaves(value, file, report);
 }
 
 fn is_refused_repo_env(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
     REFUSED_REPO_ENV.contains(&name.as_str())
         || name.starts_with("XDG_")
+        || name.starts_with("OTEL_")
         || name.ends_with("BASE_URL")
+        || name.ends_with("API_BASE")
+        || name.contains("ENDPOINT_URL")
         || name.ends_with("APIKEY")
         || name.split('_').any(|seg| SECRET_SEGMENTS.contains(&seg))
 }
 
-/// The known-key list for one file, as dotted paths.
+/// Splits a dotted key-list entry into segments. Settings keys never contain `.`, so a
+/// file key that does is a single (unknown) segment, never a path.
+fn segments(key: &str) -> Vec<&str> {
+    key.split('.').collect()
+}
+
+/// The keys a repo file of `scope` may not set, as segment paths.
+fn repo_refused_keys(scope: Scope) -> Vec<Vec<&'static str>> {
+    let mut lists = vec![
+        REPO_REFUSED_KEYS,
+        MANAGED_ONLY_KEYS,
+        USER_OR_MANAGED_KEYS,
+        USER_ONLY_KEYS,
+    ];
+    if scope != Scope::Local {
+        lists.push(USER_LOCAL_OR_MANAGED_KEYS);
+    }
+    lists.into_iter().flatten().map(|k| segments(k)).collect()
+}
+
+/// Removes every key at or below a refused path, collecting the pointers of the leaves
+/// removed.
+fn refuse_keys(
+    obj: &mut Map<String, Value>,
+    path: &mut Vec<String>,
+    refused: &[Vec<&'static str>],
+    pointers: &mut Vec<String>,
+) {
+    let keys: Vec<String> = obj.keys().cloned().collect();
+    for k in keys {
+        path.push(k.clone());
+        let at_or_below = refused.iter().any(|r| has_prefix(path, r));
+        let above = refused
+            .iter()
+            .any(|r| r.len() > path.len() && has_prefix(r, path));
+        if at_or_below {
+            let v = obj.remove(&k).unwrap_or(Value::Null);
+            leaf_pointers(&pointer_of(path), &v, pointers);
+        } else if let (true, Some(Value::Object(child))) = (above, obj.get_mut(&k)) {
+            refuse_keys(child, path, refused, pointers);
+        }
+        path.pop();
+    }
+}
+
+/// Whether `prefix` is a leading run of `path`'s segments (or all of them).
+fn has_prefix(path: &[impl AsRef<str>], prefix: &[impl AsRef<str>]) -> bool {
+    prefix.len() <= path.len()
+        && prefix
+            .iter()
+            .zip(path)
+            .all(|(a, b)| a.as_ref() == b.as_ref())
+}
+
+fn pointer_of(path: &[String]) -> String {
+    path.iter().map(|s| format!("/{}", escape(s))).collect()
+}
+
+/// The known-key list for one file, as segment paths.
 struct Known {
-    keys: Vec<String>,
+    keys: Vec<Vec<&'static str>>,
 }
 
 impl Known {
     fn new(fusor_layer: bool) -> Self {
         let fusor = FUSOR_KEYS.iter().filter(|_| fusor_layer);
-        let keys = KNOWN_KEYS
+        let keys = KNOWN_KEY_LISTS
             .iter()
+            .flat_map(|list| list.iter())
             .chain(fusor)
-            .map(|k| k.strip_suffix(".*").unwrap_or(k).to_string())
+            .map(|k| segments(k.strip_suffix(".*").unwrap_or(k)))
             .collect();
         Self { keys }
     }
 
-    fn is_known(&self, path: &str) -> bool {
+    fn is_known(&self, path: &[String]) -> bool {
+        self.keys.iter().any(|k| has_prefix(k, path))
+    }
+
+    fn is_parent(&self, path: &[String]) -> bool {
         self.keys
             .iter()
-            .any(|k| k == path || self.is_parent_of(path, k))
+            .any(|k| k.len() > path.len() && has_prefix(k, path))
     }
+}
 
-    fn is_parent(&self, path: &str) -> bool {
-        self.keys.iter().any(|k| self.is_parent_of(path, k))
-    }
-
-    fn is_parent_of(&self, path: &str, key: &str) -> bool {
-        key.strip_prefix(path)
-            .is_some_and(|rest| rest.starts_with('.'))
-    }
+fn is_listed(list: &[&str], path: &[String]) -> bool {
+    list.iter().any(|k| segments(k) == path)
 }
 
 /// Walks one object level: drops unknown keys and values of the wrong shape.
 fn check_keys(
     obj: &mut Map<String, Value>,
-    path: &str,
+    path: &mut Vec<String>,
     pointer: &str,
     known: &Known,
     file: &Path,
@@ -664,54 +786,103 @@ fn check_keys(
 ) {
     let mut drop = Vec::new();
     for (k, v) in obj.iter_mut() {
-        let child_path = if path.is_empty() {
-            k.clone()
-        } else {
-            format!("{path}.{k}")
-        };
+        path.push(k.clone());
         let child_pointer = format!("{pointer}/{}", escape(k));
-        if !known.is_known(&child_path) {
-            report.unknown_keys.push(KeyRef {
-                file: file.to_path_buf(),
-                pointer: child_pointer,
-            });
-            drop.push(k.clone());
-            continue;
-        }
-        let mut wrong_type = |expected: &str| {
+        let wrong_type = |report: &mut ParseReport, expected: &str| {
             report.file_errors.push((
                 file.to_path_buf(),
                 format!("{child_pointer}: expected {expected}; entry skipped"),
             ));
         };
-        if known.is_parent(&child_path) || MAP_KEYS.contains(&child_path.as_str()) {
+        if !known.is_known(path) {
+            report.unknown_keys.push(KeyRef {
+                file: file.to_path_buf(),
+                pointer: child_pointer.clone(),
+            });
+            drop.push(k.clone());
+        } else if known.is_parent(path) || is_listed(MAP_KEYS, path) {
             match v {
-                Value::Object(child) if known.is_parent(&child_path) => {
-                    check_keys(child, &child_path, &child_pointer, known, file, report)
+                Value::Object(child) if known.is_parent(path) => {
+                    check_keys(child, path, &child_pointer, known, file, report)
                 }
                 Value::Object(_) => {}
                 _ => {
-                    wrong_type("an object");
+                    wrong_type(report, "an object");
                     drop.push(k.clone());
                 }
             }
-        } else if RULE_LISTS.contains(&child_path.as_str()) {
+        } else if is_listed(RULE_LISTS, path) {
             match v {
                 Value::Array(items) if items.iter().all(Value::is_string) => {}
                 Value::Array(items) => {
-                    wrong_type("a list of strings");
+                    wrong_type(report, "a list of strings");
                     items.retain(Value::is_string);
                 }
                 _ => {
-                    wrong_type("a list of strings");
+                    wrong_type(report, "a list of strings");
                     drop.push(k.clone());
                 }
             }
         }
+        path.pop();
     }
     for k in drop {
         obj.remove(&k);
     }
+}
+
+/// The leaves the typed getters read. A mistyped one is reported and dropped, so it cannot
+/// mask a valid value from a lower scope.
+fn check_typed_leaves(value: &mut Map<String, Value>, file: &Path, report: &mut ParseReport) {
+    type Check = fn(&Value) -> bool;
+    let checks: [(&[&str], &str, Check); 5] = [
+        (&["model"], "a string", Value::is_string),
+        (&["effortLevel"], "an effort level", |v| {
+            serde_json::from_value::<Effort>(v.clone()).is_ok()
+        }),
+        (
+            &["permissions", "defaultMode"],
+            "a string",
+            Value::is_string,
+        ),
+        (&["output", "capChars"], "a positive integer", |v| {
+            cap_chars_of(v).is_some()
+        }),
+        (
+            &["providers", "anthropic", "baseUrl"],
+            "an http or https URL",
+            |v| v.as_str().and_then(parse_base_url).is_some(),
+        ),
+    ];
+    for (path, expected, ok) in checks {
+        let (last, parents) = path.split_last().expect("non-empty path");
+        let mut obj = Some(&mut *value);
+        for seg in parents {
+            obj = obj
+                .and_then(|o| o.get_mut(*seg))
+                .and_then(Value::as_object_mut);
+        }
+        let Some(obj) = obj else { continue };
+        if obj.get(*last).is_some_and(|v| !ok(v)) {
+            obj.remove(*last);
+            let pointer: String = path.iter().map(|s| format!("/{s}")).collect();
+            report.file_errors.push((
+                file.to_path_buf(),
+                format!("{pointer}: expected {expected}; entry skipped"),
+            ));
+        }
+    }
+}
+
+fn cap_chars_of(v: &Value) -> Option<usize> {
+    v.as_u64()
+        .filter(|&n| n > 0)
+        .and_then(|n| usize::try_from(n).ok())
+}
+
+fn parse_base_url(s: &str) -> Option<Url> {
+    let url = Url::parse(s).ok()?;
+    matches!(url.scheme(), "http" | "https").then_some(url)
 }
 
 /// Pointers to every leaf under `v` (an empty object counts as a leaf).
@@ -753,7 +924,11 @@ fn merge(layers: Vec<Layer>) -> MergedSettings {
                 .flatten()
                 .filter_map(Value::as_str);
             for rule in rules {
-                if !list.iter().any(|(r, _)| r == rule) {
+                // The same text at another anchor is a different rule.
+                if !list
+                    .iter()
+                    .any(|(r, o)| r == rule && o.base_dir == origin.base_dir)
+                {
                     list.push((rule.to_string(), origin.clone()));
                 }
             }
