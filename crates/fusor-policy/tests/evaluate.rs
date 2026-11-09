@@ -1698,7 +1698,9 @@ fn r6_git_global_options_do_not_hide_the_subcommand() {
     let p = policy(allow(&["Bash(git *)"]), PermissionMode::Default, false);
     // `--no-index` is outside `git diff`'s rule allowlist (round 10b-3).
     assert_bash(&p, "git -C src diff --no-index a.rs b.rs", "ask");
-    assert_bash(&p, "git -C src diff a.rs", "allow");
+    // `/work/repo/src` does not exist, so `-C src` is Sticky here; the real-tree case is
+    // in `r10_git_in_a_directory_that_does_not_exist_is_sticky`.
+    assert_bash(&p, "git -C src diff a.rs", "ask");
 }
 
 /// A temp tree whose deny rule is written through a symlinked parent (`<base>/tmp ->
@@ -2559,7 +2561,6 @@ fn r9_git_rules_approve_only_allowlisted_subcommands_and_options() {
         "git restore --staged src/a.rs",
         "git reset --soft abc123",
         "git log --oneline --auth=me",
-        "git -C src status",
         "git -c color.ui=never log",
         "git --no-pager log -1",
         "git notes list",
@@ -3047,4 +3048,41 @@ fn r10_hook_files_are_protected() {
         json!({ "file_path": root.join("src/a.rs"), "content": "x" }),
     );
     assert_eq!(kind(&got), "allow", "Write src/a.rs: {got:?}");
+}
+
+#[test]
+fn r10_git_in_a_directory_that_does_not_exist_is_sticky() {
+    let (_dir, home, root) = embedded_tree();
+    std::fs::remove_dir_all(root.join("evil")).unwrap();
+    for cmd in [
+        "git fetch ../x main && git checkout FETCH_HEAD -- evil && git -C evil status",
+        "git checkout FETCH_HEAD -- evil; cd evil && git status",
+        "git -C newdir log",
+        "git --work-tree=newdir status",
+        "git --git-dir=newdir/.git log",
+        "pushd newdir && git log",
+    ] {
+        for (rules, mode) in [
+            (
+                &["Bash(git *)", "Bash(cd *)", "Bash(pushd *)"][..],
+                PermissionMode::Default,
+            ),
+            (&[][..], PermissionMode::BypassPermissions),
+        ] {
+            let p = tree_policy(&home, &root, rules, mode, true);
+            let got = tree_call(&p, &root, "Bash", json!({ "command": cmd }));
+            assert_eq!(kind(&got), "deny", "{cmd:?} in {mode:?}: {got:?}");
+        }
+    }
+    let p = tree_policy(
+        &home,
+        &root,
+        &["Bash(git *)", "Bash(cd *)"],
+        PermissionMode::Default,
+        true,
+    );
+    for cmd in ["git -C src status", "cd src && git status", "git status"] {
+        let got = tree_call(&p, &root, "Bash", json!({ "command": cmd }));
+        assert_eq!(kind(&got), "allow", "{cmd:?}: {got:?}");
+    }
 }

@@ -397,6 +397,9 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     let mut cwds = ts_track.cwds.clone();
     cwds.extend(gate_track.cwds.iter().cloned());
     let mut asks: Vec<(AskKind, String)> = Vec::new();
+    // Directories a `cd`, `pushd` or `popd` moves to, before the git directories join.
+    let start = normalize(call.cwd);
+    let moved_to: Vec<PathBuf> = cwds.iter().filter(|d| **d != start).cloned().collect();
     // `git -C DIR` and `--work-tree=DIR` resolve its paths from DIR.
     let mut git_runs_in: Vec<PathBuf> = Vec::new();
     for c in &cmds {
@@ -405,6 +408,23 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
             asks.push((AskKind::Sticky, reason));
         }
         git_runs_in.extend(dirs);
+    }
+    let runs_git = cmds.iter().any(|c| {
+        strip_wrappers(&c.argv, Strip::All)
+            .first()
+            .is_some_and(|n| basename(n) == "git" || basename(n).starts_with("git-"))
+    });
+    // A directory that does not exist yet may be created by an earlier command in the
+    // list (`git checkout FETCH_HEAD -- evil && git -C evil status`), and what git would
+    // discover there cannot be checked.
+    if runs_git && let Some(d) = moved_to.iter().chain(&git_runs_in).find(|d| !d.is_dir()) {
+        asks.push((
+            AskKind::Sticky,
+            format!(
+                "git would run in {}, which does not exist yet, so what it finds there cannot be checked",
+                d.display()
+            ),
+        ));
     }
     cwds.extend(git_runs_in);
     let mut seen = std::collections::HashSet::new();
@@ -454,12 +474,7 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     // git discovers the repository from where it runs: a bare-looking directory or a
     // `.git` file on the way up to the project root may be one planted in the tree, whose
     // config runs programs.
-    if cmds.iter().any(|c| {
-        strip_wrappers(&c.argv, Strip::All)
-            .first()
-            .is_some_and(|n| basename(n) == "git" || basename(n).starts_with("git-"))
-    }) && let Some(repo) = cwds.iter().find_map(|d| cx.embedded_repo(d))
-    {
+    if runs_git && let Some(repo) = cwds.iter().find_map(|d| cx.embedded_repo(d)) {
         asks.push((
             AskKind::Sticky,
             format!(
@@ -1122,7 +1137,8 @@ fn reads_git_content(sub_and_args: &[String]) -> bool {
     }
 }
 
-/// The directories `git -C DIR` and `--work-tree=DIR` make `c` work in, from each cwd,
+/// The directories `git -C DIR`, `--work-tree=DIR` and `--git-dir=DIR` make `c` work in,
+/// from each cwd,
 /// and why `c` needs a person if one of them is outside the project or known only at
 /// run time.
 fn git_dirs(cx: &Ctx, c: &SimpleCommand, cwds: &[PathBuf]) -> (Vec<PathBuf>, Option<String>) {
@@ -1136,7 +1152,7 @@ fn git_dirs(cx: &Ctx, c: &SimpleCommand, cwds: &[PathBuf]) -> (Vec<PathBuf>, Opt
     let mut bases = cwds.to_vec();
     let mut dirs = Vec::new();
     for (flag, value) in git_args(args).globals {
-        if !matches!(flag.as_str(), "-C" | "--work-tree") {
+        if !matches!(flag.as_str(), "-C" | "--work-tree" | "--git-dir") {
             continue;
         }
         let Some(v) = value else { continue };
