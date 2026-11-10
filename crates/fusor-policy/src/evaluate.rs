@@ -9,8 +9,8 @@ use serde_json::Value;
 use crate::denied::{denied_class, git_args, is_denied_tool};
 use crate::lexer::lex;
 use crate::paths::{
-    configured_remotes, embedded_git_dir, expand_braces, expand_home, file_negates_secret, forms,
-    glob_may_hit_secret, global_excludes, has_broken_link, has_glob, has_unresolved_link,
+    configured_remotes, embedded_git_dir, expand_braces, expand_home, file_negates_secret, fold,
+    forms, glob_may_hit_secret, global_excludes, has_broken_link, has_glob, has_unresolved_link,
     holds_secret, hooks_paths, in_git_dir, is_protected_path, is_secret_path, looks_like_git_dir,
     negates_ignore, normalize, resolve, scan_for_secrets,
 };
@@ -230,7 +230,7 @@ impl<'a> Ctx<'a> {
                 self.roots
                     .iter()
                     .any(|r| self.fusor_dirs.iter().any(|d| is_protected_path(f, r, d)))
-                    || self.hooks.iter().any(|h| f.starts_with(h))
+                    || self.hooks.iter().any(|h| folded(f).starts_with(folded(h)))
                     || in_git_dir(f)
             })
     }
@@ -245,7 +245,7 @@ impl<'a> Ctx<'a> {
         let dir_forms = forms(dir);
         self.hooks
             .iter()
-            .any(|h| dir_forms.iter().any(|d| h.starts_with(d)))
+            .any(|h| dir_forms.iter().any(|d| folded(h).starts_with(folded(d))))
             || entries
                 .flatten()
                 .filter(|e| e.file_name() != ".git")
@@ -294,6 +294,11 @@ impl<'a> Ctx<'a> {
                 .iter()
                 .all(|f| self.roots.iter().any(|r| f.starts_with(r)))
     }
+}
+
+/// `p` case-folded as APFS compares names.
+fn folded(p: &Path) -> PathBuf {
+    PathBuf::from(fold(&p.to_string_lossy()))
 }
 
 /// Whether a path names a secret.
@@ -876,6 +881,28 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
             // With no directory operand, it reads the current one.
             if reads_cwd {
                 dirs.extend(cwds.iter().cloned());
+            }
+            // A directory above what a Read deny rule covers lets the reader reach it;
+            // this holds under bypass too.
+            let cwd_n = normalize(call.cwd);
+            if let Some((dir, r)) = dirs.iter().find_map(|d| {
+                p.deny
+                    .iter()
+                    .find(|r| {
+                        r.names_tool("Read", RuleKind::Deny)
+                            && forms(d).iter().any(|f| r.covers_below(f, &cwd_n, &p.home))
+                    })
+                    .map(|r| (d, r))
+            }) {
+                asks.push((
+                    AskKind::Sticky,
+                    format!(
+                        "`{}` reads {} recursively, which holds paths the deny rule {} covers",
+                        show(c),
+                        dir.display(),
+                        rule_text(r)
+                    ),
+                ));
             }
             if let Some(dir) = dirs.iter().find(|d| cx.holds_secret(d)) {
                 asks.push((
@@ -1513,15 +1540,41 @@ fn write_targets(argv: &[String]) -> Writes {
                 }
                 // rsync writes backups, logs, temporary and partial files elsewhere.
                 if tool == "rsync"
-                    && ((a.starts_with("--")
-                        && ["--backup-dir", "--log-file", "--temp-dir", "--partial-dir"]
-                            .iter()
-                            .any(|o| long_prefix(a, o)))
-                        || a == "-T")
+                    && a.starts_with("--")
+                    && [
+                        "--backup-dir",
+                        "--log-file",
+                        "--temp-dir",
+                        "--partial-dir",
+                        "--write-batch",
+                        "--only-write-batch",
+                    ]
+                    .iter()
+                    .any(|o| long_prefix(a, o))
                 {
-                    match a.split_once('=') {
-                        Some((_, v)) => rsync_dirs.push(v.to_owned()),
-                        None => rsync_dirs.extend(args.get(i).cloned()),
+                    let value = match a.split_once('=') {
+                        Some((_, v)) => Some(v.to_owned()),
+                        None => args.get(i).cloned(),
+                    };
+                    if let Some(v) = value {
+                        // A batch file also writes `PATH.sh`.
+                        if a.contains("write-b") || a.contains("only-w") {
+                            rsync_dirs.push(format!("{v}.sh"));
+                        }
+                        rsync_dirs.push(v);
+                    }
+                    continue;
+                }
+                // `-T DIR`, `-TDIR` or `-aTDIR`: the temporary directory.
+                if tool == "rsync"
+                    && is_short_cluster(a)
+                    && let Some(k) = a[1..].find('T')
+                {
+                    let rest = &a[1 + k + 1..];
+                    if rest.is_empty() {
+                        rsync_dirs.extend(args.get(i).cloned());
+                    } else {
+                        rsync_dirs.push(rest.to_owned());
                     }
                     continue;
                 }

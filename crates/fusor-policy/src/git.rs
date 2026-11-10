@@ -934,7 +934,7 @@ fn url_or_path(word: &str) -> bool {
 /// - `FETCH_HEAD`, named in any form by `checkout`, `restore`, `switch`, `merge`,
 ///   `rebase`, `cherry-pick` or `reset`, which is whatever was fetched last (Sticky);
 /// - a `fetch`/`pull`/`ls-remote` remote name that is not in `remotes`, the remotes
-///   configured in the repository (approval lost).
+///   configured in the repository (Sticky: git also resolves it as a path).
 pub(crate) fn untrusted_source(
     args: &[String],
     remotes: &[String],
@@ -966,8 +966,9 @@ pub(crate) fn untrusted_source(
             {
                 Some((true, format!("fetches from {source}, a URL or path")))
             } else if !remotes.contains(&source) {
+                // git also tries NAME.git, NAME/.git and NAME.git/.git on disk.
                 Some((
-                    false,
+                    true,
                     format!("fetches from {source}, which is not a configured remote"),
                 ))
             } else {
@@ -990,19 +991,18 @@ pub(crate) fn untrusted_source(
     })
 }
 
-/// Whether a `checkout` or `restore` pathspec may reach more than it names: a glob
-/// (`*`, `?`, `[`) or pathspec magic (`:(top)`, `:!`, `:^`, `:/`). Such a write is
-/// treated as reaching protected paths.
+/// Whether a `checkout`, `restore` or `rm` pathspec may reach more than it names: a glob
+/// (`*`, `?`, `[`) or any operand starting with `:` (pathspec magic such as `:(top)`,
+/// `:!`, `:/`, `:.x`). Such a write is treated as reaching protected paths.
 pub(crate) fn pathspec_magic(args: &[String]) -> bool {
     let Some(i) = crate::denied::git_args(args).sub else {
         return false;
     };
-    if !matches!(args[i].as_str(), "checkout" | "restore") {
+    if !matches!(args[i].as_str(), "checkout" | "restore" | "rm") {
         return false;
     }
-    args[i + 1..].iter().any(|a| {
-        !a.starts_with('-')
-            && (a.contains(['*', '?', '['])
-                || [":(", ":!", ":^", ":/"].iter().any(|m| a.starts_with(m)))
-    })
+    // Any operand starting with `:` is magic (`:.husky`, `::x`, `:(top)x`, `:!x`).
+    args[i + 1..]
+        .iter()
+        .any(|a| !a.starts_with('-') && (a.contains(['*', '?', '[']) || a.starts_with(':')))
 }

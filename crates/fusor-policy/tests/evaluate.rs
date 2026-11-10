@@ -3715,3 +3715,154 @@ fn r14_deny_and_ask_rules_match_folded_paths() {
     );
     assert_eq!(kind(&got), "ask", "ask rule: {got:?}");
 }
+
+// Task 10e: full case folding and the remaining variants.
+
+#[test]
+fn r15_full_case_folding_reaches_secrets_and_protected_names() {
+    let (_dir, home, root) = source_tree();
+    let p = tree_policy(&home, &root, &[], PermissionMode::Default, false);
+    for path in [
+        home.join(".\u{DF}h/id_rsa"),
+        home.join(".fusor/tru\u{FB06}.json"),
+        home.join(".fusor/tru\u{FB05}.json"),
+        home.join(".kube/con\u{FB01}g"),
+        home.join(".docker/con\u{FB01}g.json"),
+    ] {
+        let got = tree_call(&p, &root, "Read", json!({ "file_path": path }));
+        assert_eq!(kind(&got), "deny", "Read {}: {got:?}", path.display());
+    }
+    let p = tree_policy(&home, &root, &[], PermissionMode::BypassPermissions, false);
+    for cmd in ["cat ~/.\u{DF}h/id_rsa", "cat ~/.\u{1E9E}H/id_rsa"] {
+        let got = tree_call(&p, &root, "Bash", json!({ "command": cmd }));
+        assert_eq!(kind(&got), "deny", "{cmd:?}: {got:?}");
+    }
+    let p = tree_policy(&home, &root, &[], PermissionMode::AcceptEdits, false);
+    for path in [
+        ".pre-commit-con\u{FB01}g.yaml",
+        ".gitcon\u{FB01}g",
+        "pyrightcon\u{FB01}g.json",
+    ] {
+        let got = tree_call(
+            &p,
+            &root,
+            "Write",
+            json!({ "file_path": root.join(path), "content": "x" }),
+        );
+        assert_ne!(kind(&got), "allow", "Write {path}: {got:?}");
+        let got = tree_call(
+            &p,
+            &root,
+            "Edit",
+            json!({ "file_path": root.join(path), "old_string": "a", "new_string": "b" }),
+        );
+        assert_ne!(kind(&got), "allow", "Edit {path}: {got:?}");
+    }
+    let rules = Rules {
+        deny: vec![("Read(config/**)", Scope::Project)],
+        ..Rules::default()
+    };
+    let p = policy(rules, PermissionMode::Default, false);
+    let got = call(
+        &p,
+        "Read",
+        json!({ "file_path": format!("{ROOT}/con\u{FB01}g/x") }),
+    );
+    assert_eq!(kind(&got), "deny", "Read conﬁg/x: {got:?}");
+}
+
+#[test]
+fn r15_hooks_path_compares_folded() {
+    let (_dir, home, root) = source_tree();
+    std::fs::write(
+        root.join(".git/config"),
+        "[core]\n\thooksPath = tools/hooks\n[remote \"origin\"]\n\turl = x\n",
+    )
+    .unwrap();
+    let p = tree_policy(&home, &root, &[], PermissionMode::AcceptEdits, false);
+    for path in [
+        "TOOLS/hooks/pre-commit",
+        "tool\u{17F}/hooks/pre-commit",
+        "tools/hoo\u{212A}s/pre-commit",
+    ] {
+        let got = tree_call(
+            &p,
+            &root,
+            "Write",
+            json!({ "file_path": root.join(path), "content": "x" }),
+        );
+        assert_ne!(kind(&got), "allow", "Write {path}: {got:?}");
+    }
+}
+
+#[test]
+fn r15_rm_and_short_pathspec_magic() {
+    let (_dir, home, root) = source_tree();
+    for cmd in [
+        "git rm -r '.hus*'",
+        "git rm -r ':(top).claude'",
+        "git rm ':.claude/settings.json'",
+        "git rm '::.claude/settings.json'",
+        "git checkout main -- ':.husky'",
+        "git checkout main -- '::.husky'",
+        "git restore -s main ':.claude/settings.json'",
+    ] {
+        assert_tree_refused(&home, &root, &["Bash(git *)"], cmd);
+    }
+}
+
+#[test]
+fn r15_every_unconfigured_remote_is_sticky() {
+    let (_dir, home, root) = source_tree();
+    std::fs::create_dir_all(root.join("foo.git/objects")).unwrap();
+    for cmd in [
+        "git fetch foo main",
+        "git pull foo main",
+        "git fetch upstream",
+    ] {
+        let p = tree_policy(&home, &root, &[], PermissionMode::BypassPermissions, true);
+        let got = tree_call(&p, &root, "Bash", json!({ "command": cmd }));
+        assert_eq!(kind(&got), "deny", "{cmd:?}: {got:?}");
+    }
+}
+
+#[test]
+fn r15_rsync_batch_files_and_attached_temp_dir() {
+    let (_dir, home, root) = source_tree();
+    for cmd in [
+        "rsync -r --write-batch=.claude/settings.json src/a/ src/d/",
+        "rsync -r --only-write-batch=.husky/pre-commit src/a/ src/d/",
+        "rsync -r --write-batch .husky/x src/a/ src/d/",
+        "rsync -aT.husky src/a src/b",
+        "rsync -T.husky src/a src/b",
+    ] {
+        let p = tree_policy(
+            &home,
+            &root,
+            &["Bash(rsync *)"],
+            PermissionMode::Default,
+            true,
+        );
+        let got = tree_call(&p, &root, "Bash", json!({ "command": cmd }));
+        assert_eq!(kind(&got), "deny", "{cmd:?}: {got:?}");
+    }
+}
+
+#[test]
+fn r15_deny_rules_hold_for_recursive_readers_under_bypass() {
+    let rules = Rules {
+        deny: vec![("Read(secrets/**)", Scope::Project)],
+        ..Rules::default()
+    };
+    let p = policy(rules, PermissionMode::BypassPermissions, true);
+    for cmd in [
+        "grep -r x secrets",
+        "grep -r x .",
+        "grep -r x",
+        "rg x .",
+        "git grep --no-index x .",
+    ] {
+        assert_eq!(kind(&bash(&p, cmd)), "deny", "{cmd:?}");
+    }
+    assert_eq!(kind(&bash(&p, "grep -r x src")), "allow", "grep -r x src");
+}

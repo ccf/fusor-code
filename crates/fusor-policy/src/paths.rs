@@ -92,11 +92,11 @@ const PROTECTED_FILES: &[&str] = &[
     "remote-settings.json",
 ];
 
-/// `s` case-folded as the default macOS file system (APFS) compares names: Unicode
-/// lowercase, plus the long s (U+017F) as `s`. The Kelvin sign (U+212A) already lowercases
-/// to `k`.
+/// `s` case-folded as the default macOS file system (APFS) compares names: full Unicode
+/// case folding (CaseFolding.txt statuses C and F), so `ß` and `ẞ` are `ss`, the `ﬁ`
+/// ligature is `fi`, `ﬆ` is `st`, the long s is `s` and the Kelvin sign is `k`.
 pub(crate) fn fold(s: &str) -> String {
-    s.to_lowercase().replace('\u{17F}', "s")
+    caseless::default_case_fold_str(s)
 }
 
 fn lower(p: &Path) -> PathBuf {
@@ -803,4 +803,32 @@ pub(crate) fn configured_remotes(project_root: &Path) -> Vec<String> {
                 .then(|| name.trim().trim_matches('"').to_owned())
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fold;
+
+    /// Every full case fold that yields ASCII, as APFS compares names.
+    #[test]
+    fn fold_covers_every_full_fold_to_ascii() {
+        for (from, to) in [
+            ("\u{DF}", "ss"),
+            ("\u{1E9E}", "ss"),
+            ("\u{FB00}", "ff"),
+            ("\u{FB01}", "fi"),
+            ("\u{FB02}", "fl"),
+            ("\u{FB03}", "ffi"),
+            ("\u{FB04}", "ffl"),
+            ("\u{FB05}", "st"),
+            ("\u{FB06}", "st"),
+            ("\u{17F}", "s"),
+            ("\u{212A}", "k"),
+            ("ABC", "abc"),
+        ] {
+            assert_eq!(fold(from), to, "{from:?}");
+        }
+        assert_eq!(fold(".\u{DF}h/id_rsa"), ".ssh/id_rsa");
+        assert_eq!(fold("tru\u{FB06}.json"), "trust.json");
+    }
 }
