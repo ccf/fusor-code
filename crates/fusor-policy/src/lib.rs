@@ -128,7 +128,8 @@
 //! `git rm` operand is a write, and so are rsync's `--backup-dir`, `--log-file`,
 //! `--temp-dir` and `--partial-dir` values. Path names in the secret, protected, Fusor
 //! directory and git-directory checks are compared case-folded as APFS does (Unicode
-//! lowercase, long s as `s`, the Kelvin sign as `k`). `set -P` and `set -o physical` are Sticky, and
+//! lowercase, long s as `s`, the Kelvin sign as `k`), and so are paths matched against
+//! deny and ask rules; allow rules match as written. `set -P` and `set -o physical` are Sticky, and
 //! `cd`/`pushd` targets are also walked on their real path.
 //!
 //! Broad allow rules on tools such as `git`, `cp`, `mv`, `install`, `sed` and `rsync` grant

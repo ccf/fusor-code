@@ -7,7 +7,12 @@ use fusor_config::RuleOrigin;
 use globset::GlobBuilder;
 use serde_json::Value;
 
-use crate::paths::forms;
+use crate::paths::{fold, forms};
+
+/// `p` case-folded as APFS compares names (see [`fold`]).
+fn fold_path(p: &Path) -> PathBuf {
+    PathBuf::from(fold(&p.to_string_lossy()))
+}
 use crate::readonly::{harmless_prefix, is_hazardous};
 use crate::shell::{Redirect, SimpleCommand, Strip, args_from_stdin, basename, strip_wrappers};
 
@@ -217,6 +222,19 @@ impl Rule {
         if glob_below(&anchor, pattern, any_depth, path, kind) {
             return true;
         }
+        // Deny and ask rules also match case-folded as APFS compares names, so
+        // `ſecrets/x` cannot pass `Read(secrets/**)`. Allow rules keep exact matching.
+        if kind != RuleKind::Allow
+            && glob_below(
+                &fold_path(&anchor),
+                &fold(pattern),
+                any_depth,
+                &fold_path(path),
+                kind,
+            )
+        {
+            return true;
+        }
         // Deny and ask rules also hold at the anchor's link-resolved form, with the
         // pattern's literal directories taken into the anchor (`//tmp/x/**` also covers
         // `/private/tmp/x` on macOS). Allow rules keep the anchor as written.
@@ -228,9 +246,12 @@ impl Rule {
         } else {
             literal_prefix(&anchor, pattern)
         };
-        forms(&literal)
-            .iter()
-            .any(|f| *f != literal && glob_below(f, rest, any_depth, path, kind))
+        let (folded_rest, folded_path) = (fold(rest), fold_path(path));
+        forms(&literal).iter().any(|f| {
+            *f != literal
+                && (glob_below(f, rest, any_depth, path, kind)
+                    || glob_below(&fold_path(f), &folded_rest, any_depth, &folded_path, kind))
+        })
     }
 
     /// Whether `path` (absolute and normalized) is a directory above, or the root of, what
@@ -256,8 +277,14 @@ impl Rule {
         if !prefixes.contains(&prefix) {
             prefixes.push(prefix);
         }
+        let folded = fold_path(path);
         prefixes.iter().any(|prefix| {
-            prefix.starts_with(path) || (any_depth && path.starts_with(prefix) && path.is_dir())
+            let folded_prefix = fold_path(prefix);
+            prefix.starts_with(path)
+                || folded_prefix.starts_with(&folded)
+                || (any_depth
+                    && (path.starts_with(prefix) || folded.starts_with(&folded_prefix))
+                    && path.is_dir())
         })
     }
 

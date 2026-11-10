@@ -3662,3 +3662,56 @@ fn r14_fetch_head_in_any_git_subcommand_loses_approval() {
         assert_eq!(kind(&got), "deny", "{cmd:?}: {got:?}");
     }
 }
+
+#[test]
+fn r14_deny_and_ask_rules_match_folded_paths() {
+    let rules = Rules {
+        deny: vec![
+            ("Read(secrets/**)", Scope::Project),
+            ("Edit(.husky/**)", Scope::Project),
+        ],
+        ..Rules::default()
+    };
+    for mode in [PermissionMode::Default, PermissionMode::BypassPermissions] {
+        let p = policy(
+            Rules {
+                deny: rules.deny.clone(),
+                ..Rules::default()
+            },
+            mode,
+            true,
+        );
+        for path in ["\u{17F}ecrets/x", "\u{17F}ECRETS/x"] {
+            let got = call(&p, "Read", json!({ "file_path": format!("{ROOT}/{path}") }));
+            assert_eq!(kind(&got), "deny", "Read {path} in {mode:?}: {got:?}");
+            let got = call(
+                &p,
+                "Edit",
+                json!({ "file_path": format!("{ROOT}/{path}"), "old_string": "a", "new_string": "b" }),
+            );
+            assert_eq!(kind(&got), "deny", "Edit {path} in {mode:?}: {got:?}");
+        }
+        assert_eq!(
+            kind(&bash(&p, "cat \u{17F}ecrets/x")),
+            "deny",
+            "cat in {mode:?}"
+        );
+        let got = call(
+            &p,
+            "Write",
+            json!({ "file_path": format!("{ROOT}/.hu\u{17F}ky/pre-commit"), "content": "x" }),
+        );
+        assert_ne!(kind(&got), "allow", "Write .huſky in {mode:?}: {got:?}");
+    }
+    let rules = Rules {
+        ask: vec![("Read(secrets/**)", Scope::Project)],
+        ..Rules::default()
+    };
+    let p = policy(rules, PermissionMode::Default, false);
+    let got = call(
+        &p,
+        "Read",
+        json!({ "file_path": format!("{ROOT}/\u{17F}ecrets/x") }),
+    );
+    assert_eq!(kind(&got), "ask", "ask rule: {got:?}");
+}
