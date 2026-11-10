@@ -11,4 +11,18 @@ name = "fusor-eval"
 path = "src/main.rs"
 
 [dependencies]
+chrono.workspace = true
 clap.workspace = true
+fusor-protocol.workspace = true
+fusor-provider.workspace = true
+fusor-store.workspace = true
+fusor-tools.workspace = true
+# Installing the SIGINT, SIGTERM and SIGHUP handlers; PR_SET_PDEATHSIG on Linux.
+libc.workspace = true
+rust_decimal.workspace = true
+rustix = { workspace = true, features = ["process"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+

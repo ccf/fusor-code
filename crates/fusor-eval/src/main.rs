@@ -1,10 +1,151 @@
-use clap::Parser;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use fusor_eval::manifest::MAX_TIMEOUT_S;
+use fusor_eval::runner::{INTERRUPTED_EXIT, RunConfig, run};
+use rust_decimal::Decimal;
 
 /// Runs Fusor over a sample task set and records the outcome and cost of each task.
 #[derive(Parser)]
 #[command(name = "fusor-eval", version)]
-struct Cli {}
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
 
-fn main() {
-    let _cli = Cli::parse();
+#[derive(Subcommand)]
+enum Command {
+    /// Run every task in a manifest and write results.jsonl and summary.json.
+    Run(RunArgs),
+}
+
+#[derive(clap::Args)]
+struct RunArgs {
+    /// The task manifest (JSONL).
+    #[arg(long, value_name = "FILE")]
+    tasks: PathBuf,
+    /// Which agent configuration runs the tasks.
+    #[arg(long, value_enum)]
+    arm: Arm,
+    /// The permission profile: the agent's user-level settings.json, the same for every arm.
+    #[arg(long, value_name = "FILE")]
+    permissions: PathBuf,
+    /// A new or empty directory for results, predictions and logs.
+    #[arg(long, value_name = "DIR")]
+    out: PathBuf,
+    /// The `fusor` binary for local tasks.
+    #[arg(long, value_name = "PATH", default_value = "fusor")]
+    fusor_bin: PathBuf,
+    /// The Linux x86_64 `fusor` build mounted into SWE-bench containers. Required when any
+    /// task is a SWE-bench task.
+    #[arg(long, value_name = "PATH")]
+    container_fusor_bin: Option<PathBuf>,
+    /// The Python that has the pinned swebench installed, for SWE-bench tasks.
+    #[arg(long, value_name = "PATH", default_value = "python3")]
+    python: PathBuf,
+    /// Run only the first N tasks.
+    #[arg(long, value_name = "N")]
+    limit: Option<usize>,
+    /// Seconds before a task's agent is stopped and the task recorded as failed (at most a
+    /// day).
+    #[arg(long, value_name = "SECONDS", default_value_t = 3600,
+          value_parser = clap::value_parser!(u64).range(1..=MAX_TIMEOUT_S))]
+    task_timeout_s: u64,
+    /// The most each task's agent may spend, in US dollars; passed as `--max-budget-usd`.
+    #[arg(long, value_name = "USD", default_value = "10.00", value_parser = parse_budget)]
+    task_budget_usd: Decimal,
+    /// The lead model, passed to every task.
+    #[arg(long, default_value = "claude-opus-5-5")]
+    model: String,
+    /// Reasoning effort, passed to every task.
+    #[arg(long, default_value = "medium",
+          value_parser = ["low", "medium", "high", "xhigh", "max"])]
+    effort: String,
+}
+
+fn parse_budget(s: &str) -> Result<Decimal, String> {
+    let d: Decimal = s.parse().map_err(|e| format!("{e}"))?;
+    if d.is_sign_negative() {
+        return Err("the budget cannot be negative".into());
+    }
+    Ok(d)
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Arm {
+    LeadOnly,
+}
+
+impl Arm {
+    fn name(self) -> &'static str {
+        match self {
+            Self::LeadOnly => "lead-only",
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let Command::Run(a) = Cli::parse().command;
+    // A path with a directory part is made absolute, since commands run elsewhere: the agent
+    // in the clone, the harness in the output directory. A bare name is looked up on PATH.
+    let absolute = |p: PathBuf| {
+        if p.components().count() > 1 {
+            std::fs::canonicalize(&p).map_err(|e| {
+                eprintln!("fusor-eval: cannot find {}: {e}", p.display());
+                ExitCode::from(2)
+            })
+        } else {
+            Ok(p)
+        }
+    };
+    let fusor_bin = match absolute(a.fusor_bin) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    // Absolute but not canonical: a venv's `bin/python` is a symlink, and resolving it would
+    // leave the venv and the swebench installed in it.
+    let python = if a.python.components().count() > 1 {
+        match std::path::absolute(&a.python) {
+            Ok(p) if p.exists() => p,
+            _ => {
+                eprintln!("fusor-eval: cannot find {}", a.python.display());
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        a.python
+    };
+    let cfg = RunConfig {
+        tasks: a.tasks,
+        arm: a.arm.name().to_owned(),
+        permissions: a.permissions,
+        out: a.out,
+        fusor_bin: fusor_bin.to_string_lossy().into_owned(),
+        container_fusor_bin: a.container_fusor_bin,
+        limit: a.limit,
+        task_timeout: Duration::from_secs(a.task_timeout_s),
+        task_budget_usd: a.task_budget_usd,
+        python: python.to_string_lossy().into_owned(),
+        model: a.model,
+        effort: a.effort,
+    };
+    match run(&cfg) {
+        Ok(outcome) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&outcome.summary).expect("a summary serializes")
+            );
+            if outcome.interrupted {
+                ExitCode::from(INTERRUPTED_EXIT)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => {
+            eprintln!("fusor-eval: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }

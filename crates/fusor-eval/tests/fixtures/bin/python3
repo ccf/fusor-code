@@ -1,0 +1,39 @@
+#!/bin/bash
+# Stands in for python3 with swebench installed, in the eval runner's tests: the version
+# check, the dataset loader (rows from $STUB_ROWS) and the harness, which resolves the ids
+# in $STUB_RESOLVED_IDS (comma-separated) and writes its report to the working directory.
+set -eu
+root="${STUB_DOCKER_ROOT:?STUB_DOCKER_ROOT is not set}"
+# The name this was run as, so tests can tell which interpreter the runner chose.
+basename "$0" >> "$root/python-calls"
+if [ "$1" = -c ]; then
+    case "$2" in
+        *importlib.metadata*) echo 5.0.2; exit 0 ;;
+        *load_swebench_dataset*) cat "${STUB_ROWS:?}"; exit 0 ;;
+    esac
+fi
+if [ "$1" = -m ] && [ "$2" = swebench.harness.run_evaluation ]; then
+    run_id=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --run_id) run_id="$2"; shift 2 ;;
+            *) shift ;;
+        esac
+    done
+    echo "$$" > "$root/harness-pid"
+    if [ -n "${STUB_HARNESS_SLEEP:-}" ]; then
+        sleep "$STUB_HARNESS_SLEEP" &
+        echo "$!" > "$root/harness-sleep-pid"
+        wait "$!"
+    fi
+    ids=""
+    IFS=, read -ra resolved <<< "${STUB_RESOLVED_IDS:-}"
+    for id in ${resolved[@]+"${resolved[@]}"}; do
+        ids="${ids:+$ids,}\"$id\""
+    done
+    printf '{"resolved_ids":[%s],"unresolved_ids":[],"error_ids":[],"empty_patch_ids":[]}\n' \
+        "$ids" > "fusor-lead-only.$run_id.json"
+    exit 0
+fi
+echo "fake python: unsupported arguments: $*" >&2
+exit 1

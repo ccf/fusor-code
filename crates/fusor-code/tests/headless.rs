@@ -429,16 +429,19 @@ fn sigint_kills_children_and_logs_interrupted() {
 fn fusor_environment_is_unreadable_through_proc() {
     let env = Env::new();
     let (child, sleep_pid) = start_sleeping_run(&env);
-    // The pid file is written before bash execs sleep; read the control only once the exec
-    // has landed, or the read can race it and come back empty.
+    // The pid file is written before bash execs sleep, and during an exec the new program's
+    // environment is briefly empty even after its name has changed. Retry the control read
+    // until it returns the environment, so the read cannot race the exec.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while fs::read_to_string(format!("/proc/{sleep_pid}/comm")).is_ok_and(|c| c.trim() != "sleep")
-        && std::time::Instant::now() < deadline
-    {
+    let control = loop {
+        let read = fs::read(format!("/proc/{sleep_pid}/environ"));
+        let ready = read.as_ref().is_ok_and(|b| !b.is_empty());
+        if ready || std::time::Instant::now() >= deadline {
+            break read;
+        }
         std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    };
     let fusor = fs::read(format!("/proc/{}/environ", child.id()));
-    let control = fs::read(format!("/proc/{sleep_pid}/environ"));
     // End the run before asserting, so a failure leaves nothing running.
     send("TERM", child.id());
     let out = child.wait_with_output().unwrap();
