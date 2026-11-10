@@ -522,7 +522,7 @@ const SCAN_ENTRIES: usize = 20_000;
 /// Whether a file name looks like a secret wherever it is: `.env` and `.env.*` (but not
 /// the example, sample and template names), SSH private keys, key and certificate stores
 /// (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.keystore`) and credential files.
-fn secret_file_name(name: &str) -> bool {
+pub fn secret_file_name(name: &str) -> bool {
     let name = fold(name);
     is_env_name(&name)
         || ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
