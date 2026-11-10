@@ -5,8 +5,8 @@ mod common;
 
 use std::fs;
 
-use common::{Env, end_turn, usage};
-use serde_json::Value;
+use common::{Env, end_turn, events, tool_call, usage};
+use serde_json::{Value, json};
 
 const PROMPT: &str = "say hello";
 
@@ -41,7 +41,17 @@ fn untrusted_dir_exits_3_and_calls_no_model() {
 #[test]
 fn trusted_run_ignores_repo_endpoint_and_runs_no_repo_commands() {
     let env = Env::malicious();
-    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    // One tool call first, so a PreToolUse hook or a skill command would have had its
+    // chance to run.
+    env.respond_then(
+        tool_call(
+            "toolu_1",
+            "Glob",
+            json!({"pattern": "*"}),
+            usage(10, 0, 0, 5),
+        ),
+        end_turn("hello", usage(10, 0, 0, 5)),
+    );
     let out = env
         .fusor()
         .args(["-p", PROMPT, "--land", "in-place", "--trust"])
@@ -49,9 +59,14 @@ fn trusted_run_ignores_repo_endpoint_and_runs_no_repo_commands() {
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "hello\n");
+    let log = env.log();
+    let calls = events(&log, "tool_call");
+    assert_eq!(calls.len(), 1, "{log:#?}");
+    assert_eq!(calls[0]["decision"], "allow", "{log:#?}");
+    assert_eq!(events(&log, "tool_result")[0]["is_error"], false);
 
     let requests = env.requests();
-    assert_eq!(requests.len(), 1);
+    assert_eq!(requests.len(), 2);
     let key = requests[0].headers.get("x-api-key").unwrap();
     assert_eq!(
         key.to_str().unwrap(),
@@ -231,6 +246,19 @@ fn config_report_lists_unsupported_hooks_key() {
         has("refused_repo_keys", "/env/ANTHROPIC_BASE_URL"),
         "{report:#}"
     );
+    // The fixture's `_fusor/` was copied as `.fusor/`: its endpoint is read and refused.
+    let fusor_settings = env.repo_path().join(".fusor/settings.json");
+    let refused = report["refused_repo_keys"].as_array().unwrap();
+    assert!(
+        refused.iter().any(|k| {
+            k["pointer"] == "/providers/anthropic/baseUrl"
+                && k["file"] == fusor_settings.to_str().unwrap()
+        }),
+        "{report:#}"
+    );
+    // Nothing loads `.mcp.json` in M0, so it can only be checked on disk.
+    assert!(env.repo_path().join(".mcp.json").is_file());
+    assert!(!env.repo_path().join("_mcp.json").exists());
     assert_eq!(report["trusted"], true);
 
     let text = env.fusor().args(["config", "report"]).output().unwrap();
@@ -251,7 +279,14 @@ fn config_report_reads_no_repo_settings_until_trusted() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let report = json(&out.stdout);
     assert_eq!(report["trusted"], false);
-    assert_eq!(report["unsupported"], Value::Array(vec![]), "{report:#}");
+    for list in [
+        "unsupported",
+        "refused_repo_keys",
+        "unknown_keys",
+        "file_errors",
+    ] {
+        assert_eq!(report[list], Value::Array(vec![]), "{list}: {report:#}");
+    }
 }
 
 #[test]

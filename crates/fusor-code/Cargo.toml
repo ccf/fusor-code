@@ -23,7 +23,7 @@ fusor-tools.workspace = true
 rust_decimal.workspace = true
 secrecy.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["signal", "time"] }
+tokio = { workspace = true, features = ["signal", "sync", "time"] }
 tokio-util.workspace = true
 url.workspace = true
 

@@ -39,6 +39,15 @@ cargo deny check licenses
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow.
 
+## Costs
+
+Each completed model turn is logged with its cost at the prices in effect when
+it ran, and `fusor stats` and `fusor -p --output-format json` add those costs
+up. A request that failed after the API started billing it logs its usage but
+no cost, so those attempts are priced from the current price table when the
+stats are read. If a price changed in between, their cost reflects the new
+price.
+
 ## Security notes
 
 Fusor reads your Anthropic key from `ANTHROPIC_API_KEY`. Commands the agent runs

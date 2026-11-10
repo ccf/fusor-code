@@ -23,4 +23,4 @@ pub use settings::{
     DEFAULT_CAP_CHARS, FUSOR_KEYS, MergedSettings, PermissionSettings, RuleOrigin, Scope,
     TrustState, load_settings,
 };
-pub use trust::{ContentKind, TrustError, TrustStore, TrustView};
+pub use trust::{ContentKind, TrustError, TrustStore, TrustView, too_broad};

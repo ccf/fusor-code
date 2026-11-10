@@ -73,6 +73,9 @@ pub struct Summary {
     pub cold_resumes: Vec<Miss>,
     /// Misses with the same prefix inside the TTL: the cache should have hit.
     pub unexpected_misses: Vec<Miss>,
+    /// Whether this was read from the log. If not, only `total.cost_usd` is known, and
+    /// the counts and per-model figures are not.
+    pub logged: bool,
 }
 
 impl Summary {
@@ -80,7 +83,10 @@ impl Summary {
     /// billed (a `ProviderError` with usage) is priced on its own, at the session's
     /// requested model, from `prices`; with no price there, the cost becomes unknown.
     pub fn from_log(records: &[LogRecord], prices: &PriceTable) -> Self {
-        let mut s = Self::default();
+        let mut s = Self {
+            logged: true,
+            ..Self::default()
+        };
         let mut requested = None;
         let mut prev: Option<(DateTime<Utc>, String)> = None;
         for record in records {
@@ -96,16 +102,22 @@ impl Summary {
                 } => {
                     s.turns += 1;
                     s.add(model, usage, Some(*cost_usd));
-                    let started = record.ts
-                        - chrono::Duration::milliseconds(
-                            i64::try_from(*duration_ms).unwrap_or(i64::MAX),
-                        );
+                    // A duration too large to subtract leaves the start unknown, and no miss
+                    // is classified for the turn.
+                    let started = i64::try_from(*duration_ms)
+                        .ok()
+                        .and_then(chrono::TimeDelta::try_milliseconds)
+                        .and_then(|d| record.ts.checked_sub_signed(d));
                     if let Some((ended, prefix)) = &prev
+                        && let Some(started) = started
                         && usage.cache_read == 0
                     {
                         let miss = Miss {
                             turn: s.turns,
-                            gap_ms: (started - *ended).num_milliseconds().max(0),
+                            gap_ms: started
+                                .signed_duration_since(*ended)
+                                .num_milliseconds()
+                                .max(0),
                             ttl: request.cache_ttl,
                             prefix_changed: *prefix != request.prefix.sha256,
                         };
@@ -128,6 +140,17 @@ impl Summary {
             }
         }
         s
+    }
+
+    /// What is known when the log could not be read: the spend the session counted.
+    pub fn unread(spend_usd: Decimal) -> Self {
+        Self {
+            total: Tally {
+                usage: Usage::default(),
+                cost_usd: Some(spend_usd),
+            },
+            ..Self::default()
+        }
     }
 
     fn add(&mut self, model: &str, usage: &Usage, cost: Option<Decimal>) {

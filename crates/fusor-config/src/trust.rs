@@ -302,8 +302,10 @@ fn state_for<'a>(mut trusted: impl Iterator<Item = &'a Path>, dir: &Path) -> Tru
 
 type Contents = (Vec<PathBuf>, BTreeMap<String, BTreeSet<String>>);
 
-/// Whether trusting `dir` would trust `/`, `home` or an ancestor of `home`.
-fn too_broad(dir: &Path, home: &Path) -> bool {
+/// Whether trusting `dir` would trust `/`, `home` or an ancestor of `home`: the rule
+/// [`TrustStore::trust_dir`] applies. Pass both canonical, as `trust_dir` does; the
+/// comparison is by component and does not resolve anything.
+pub fn too_broad(dir: &Path, home: &Path) -> bool {
     dir.parent().is_none() || home.starts_with(dir)
 }
 

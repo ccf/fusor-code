@@ -193,42 +193,6 @@ fn provider_key_absent_from_tool_environment() {
     }
 }
 
-/// Without `PR_SET_DUMPABLE` cleared, a tool command could read the key from its parent's
-/// initial environment.
-#[cfg(target_os = "linux")]
-#[test]
-fn tool_command_cannot_read_the_parent_environment() {
-    let env = Env::new();
-    env.respond_then(
-        tool_call(
-            "toolu_1",
-            "Bash",
-            json!({"command": "cat /proc/$PPID/environ; echo; echo ran"}),
-            usage(10, 0, 0, 5),
-        ),
-        end_turn("done", usage(10, 0, 0, 5)),
-    );
-    let out = env
-        .fusor()
-        .args(RUN)
-        .args(["--trust", "--permission-mode", "bypassPermissions"])
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
-    let log = env.log();
-    assert_eq!(
-        events(&log, "tool_call")[0]["decision"],
-        "allow",
-        "{log:#?}"
-    );
-    let content = events(&log, "tool_result")[0]["content"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert!(content.contains("ran"), "the command ran: {content}");
-    assert!(!content.contains(TEST_KEY), "{content}");
-}
-
 #[test]
 fn spend_cap_exits_4() {
     let env = Env::new();
@@ -375,9 +339,9 @@ fn invalid_permission_rules_are_reported_at_startup() {
     assert!(stderr.contains("Bash(unclosed"), "{stderr}");
 }
 
-#[test]
-fn sigterm_kills_children_and_logs_interrupted() {
-    let env = Env::new();
+/// A `fusor -p` run whose one tool call is still running: its shell wrote its pid to the
+/// returned path and became `sleep 30`.
+fn start_sleeping_run(env: &Env) -> (std::process::Child, u32) {
     let pid_file = env.markers.path().join("pid");
     let command = format!("echo $$ > {}; exec sleep 30", pid_file.display());
     env.respond_then(
@@ -397,26 +361,36 @@ fn sigterm_kills_children_and_logs_interrupted() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-
     let deadline = Instant::now() + Duration::from_secs(30);
-    let pid = loop {
+    loop {
         if let Some(pid) = fs::read_to_string(&pid_file)
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
         {
-            break pid;
+            return (child, pid);
         }
         if Instant::now() > deadline || child.try_wait().unwrap().is_some() {
             let _ = child.kill();
             panic!("the command never started: {:?}", child.wait_with_output());
         }
         std::thread::sleep(Duration::from_millis(50));
-    };
+    }
+}
+
+fn send(signal: &str, pid: u32) {
     let sent = std::process::Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
+        .args([&format!("-{signal}"), &pid.to_string()])
         .status()
         .unwrap();
     assert!(sent.success());
+}
+
+/// The signal ends the run: exit 130, `SessionEnded { Interrupted }` logged, and the
+/// command's process gone.
+fn signal_kills_children_and_logs_interrupted(signal: &str) {
+    let env = Env::new();
+    let (child, pid) = start_sleeping_run(&env);
+    send(signal, child.id());
     let out = child.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(130), "{out:?}");
 
@@ -435,6 +409,47 @@ fn sigterm_kills_children_and_logs_interrupted() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[test]
+fn sigterm_kills_children_and_logs_interrupted() {
+    signal_kills_children_and_logs_interrupted("TERM");
+}
+
+#[test]
+fn sigint_kills_children_and_logs_interrupted() {
+    signal_kills_children_and_logs_interrupted("INT");
+}
+
+/// Linux only: Fusor is non-dumpable, so a process of the same user (here the test, as a
+/// tool command would be) cannot read its environment, where the provider key is. The
+/// tool command itself stays dumpable, which is the positive control.
+#[cfg(target_os = "linux")]
+#[test]
+fn fusor_environment_is_unreadable_through_proc() {
+    let env = Env::new();
+    let (child, sleep_pid) = start_sleeping_run(&env);
+    let fusor = fs::read(format!("/proc/{}/environ", child.id()));
+    let control = fs::read(format!("/proc/{sleep_pid}/environ"));
+    // End the run before asserting, so a failure leaves nothing running.
+    send("TERM", child.id());
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(130), "{out:?}");
+
+    let uid = std::process::Command::new("id").arg("-u").output().unwrap();
+    if String::from_utf8_lossy(&uid.stdout).trim() == "0" {
+        eprintln!(
+            "note: running as root, whose CAP_SYS_PTRACE reads any process's environment; \
+             the non-dumpable check is skipped"
+        );
+        return;
+    }
+    let err = fusor.expect_err("fusor's environment must not be readable");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+    let control =
+        String::from_utf8_lossy(&control.expect("the tool command is readable")).into_owned();
+    assert!(control.contains("PATH="), "{control}");
+    assert!(!control.contains(TEST_KEY), "{control}");
 }
 
 fn alive(pid: u32) -> bool {

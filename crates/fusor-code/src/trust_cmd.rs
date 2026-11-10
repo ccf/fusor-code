@@ -1,9 +1,9 @@
 //! `fusor trust [DIR]`, and the trust decision every other command shares.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use fusor_config::{ConfigPaths, TrustError, TrustStore, TrustView};
+use fusor_config::{ConfigPaths, TrustError, TrustStore, TrustView, too_broad};
 
 use crate::{Launch, exit};
 
@@ -59,7 +59,8 @@ pub fn for_run(paths: &ConfigPaths, run_grant: bool) -> Result<TrustView, u8> {
             eprintln!("fusor: {}: {e}", root.display());
             exit::UNTRUSTED
         })?;
-        if too_broad(&canonical, &paths.home) {
+        let home = fs::canonicalize(&paths.home).unwrap_or_else(|_| paths.home.clone());
+        if too_broad(&canonical, &home) {
             eprintln!("fusor: {}", TrustError::TooBroad { dir: canonical });
             return Err(exit::UNTRUSTED);
         }
@@ -86,13 +87,6 @@ pub fn persisted(paths: &ConfigPaths) -> Result<TrustView, String> {
     TrustStore::load(&paths.fusor_dir, &paths.home)
         .map(|s| s.view())
         .map_err(|e| format!("{e}\n{}", fix_hint(&e, paths)))
-}
-
-/// Whether trusting `dir` (canonical) would trust `/`, the home directory or an ancestor
-/// of it: the rule `TrustStore::trust_dir` applies.
-fn too_broad(dir: &Path, home: &Path) -> bool {
-    let home = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
-    dir.parent().is_none() || home.starts_with(dir)
 }
 
 /// How to repair a `trust.json` that could not be loaded.

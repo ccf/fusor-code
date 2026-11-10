@@ -188,6 +188,36 @@ fn stats_flag_unexpected_cache_miss() {
 }
 
 #[test]
+fn stats_survive_a_duration_too_large_to_subtract() {
+    let env = Env::new();
+    let id = write_log(&env, |t0| {
+        let same = prefix("a");
+        let u = Usage {
+            input: 10,
+            output: 20,
+            ..Usage::default()
+        };
+        vec![
+            turn(t0, 1_000, same.clone(), u),
+            // A start time that cannot be computed: no miss is classified for it.
+            turn(t0 + Duration::seconds(30), u64::MAX, same.clone(), u),
+            // The next turn still measures its gap from the end of that one.
+            turn(t0 + Duration::seconds(60), 1_000, same, u),
+        ]
+    });
+    let out = env.fusor().args(["stats", &id, "--json"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let v = json_out(&out.stdout);
+    assert_eq!(v["turns"], 3);
+    assert_eq!(
+        v["unexpected_misses"],
+        json!([{"turn": 3, "gap_secs": 29, "ttl": "1h"}]),
+        "{v:#}"
+    );
+    assert_eq!(v["cold_resumes"]["count"], 0, "{v:#}");
+}
+
+#[test]
 fn stats_of_an_unknown_session_fails() {
     let env = Env::new();
     let out = env.fusor().args(["stats", "last"]).output().unwrap();

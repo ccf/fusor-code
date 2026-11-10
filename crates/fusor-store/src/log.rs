@@ -159,7 +159,7 @@ impl SessionStore {
     /// Appends one record to the locked session's log, syncs it to disk and returns its seq.
     pub fn append(&self, lock: &LiveLock, ev: &LogEvent) -> Result<u64, StoreError> {
         let id = lock.id();
-        let path = self.session_dir(id).join("log.jsonl");
+        let path = self.log_path(id);
         let mut logs = self.logs();
         // Something other than this writer changed the file, such as a torn line left by a
         // crashed process: scan it again rather than write after it.
@@ -197,9 +197,15 @@ impl SessionStore {
         Ok(seq)
     }
 
+    /// The session's log file, for readers that follow it as it grows. Only complete
+    /// lines (ending in a newline) are committed records.
+    pub fn log_path(&self, id: &SessionId) -> std::path::PathBuf {
+        self.session_dir(id).join("log.jsonl")
+    }
+
     /// Reads the session's log. A torn final line is dropped; any other bad line is an error.
     pub fn read_log(&self, id: &SessionId) -> Result<Vec<LogRecord>, StoreError> {
-        let path = self.session_dir(id).join("log.jsonl");
+        let path = self.log_path(id);
         let file = match File::open(&path) {
             Ok(f) => f,
             Err(e) if e.kind() == ErrorKind::NotFound && self.session_dir(id).is_dir() => {

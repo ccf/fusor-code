@@ -1,7 +1,8 @@
 //! `fusor -p`: one unattended lead session.
 
-use std::io::{IsTerminal, Read, Write};
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,11 +14,12 @@ use fusor_protocol::{CacheTtl, Effort, ModelRef, ProviderId};
 use fusor_provider::anthropic::AnthropicProvider;
 use fusor_provider::pricing::PriceTable;
 use fusor_provider::retry::{RetryPolicy, SystemClock};
-use fusor_store::{SessionId, SessionStore};
+use fusor_store::{LogRecord, SessionId, SessionStore, StoreError};
 use fusor_tools::{ProcessGroups, ToolRegistry};
 use rust_decimal::Decimal;
 use secrecy::SecretString;
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -328,7 +330,7 @@ async fn drive(plan: Plan) -> u8 {
     let id = *session.id();
     let tail = (format == OutputFormat::StreamJson).then(|| {
         let stop = CancellationToken::new();
-        let task = tokio::spawn(tail_log(store.clone(), id, stop.clone()));
+        let task = tokio::spawn(tail_log(store.log_path(&id), stop.clone()));
         (task, stop)
     });
 
@@ -345,17 +347,28 @@ async fn drive(plan: Plan) -> u8 {
     if !skipped.is_empty() {
         eprint!("fusor: instruction files skipped during the session:\n{skipped}");
     }
+    let spend = session.spend_usd();
     drop(session);
 
-    let summary = match store.read_log(&id) {
-        Ok(records) => Summary::from_log(&records, &prices),
-        Err(e) => {
-            eprintln!("fusor: reading the session log: {e}");
-            Summary::default()
-        }
-    };
+    let summary = summarize(store.read_log(&id), spend, &prices);
     print_result(format, &outcome, &id, duration_ms, &summary, &prices);
     output::exit_code(&outcome)
+}
+
+/// The run's summary from its log. If the log cannot be read, only the spend the session
+/// counted is known, so counts and per-model figures are reported as unknown, never zero.
+fn summarize(
+    log: Result<Vec<LogRecord>, StoreError>,
+    spend_usd: Decimal,
+    prices: &PriceTable,
+) -> Summary {
+    match log {
+        Ok(records) => Summary::from_log(&records, prices),
+        Err(e) => {
+            eprintln!("fusor: reading the session log: {e}");
+            Summary::unread(spend_usd)
+        }
+    }
 }
 
 fn print_result(
@@ -384,37 +397,56 @@ fn print_result(
     }
 }
 
-/// Cancels `cancel` on the first SIGINT or SIGTERM. Later signals are ignored while the
-/// session shuts down, which takes at most the process-group grace period.
+/// Cancels `cancel` on the first SIGINT or SIGTERM, and exits 130 at once on a second.
 fn cancel_on_signals(cancel: CancellationToken) -> std::io::Result<()> {
     let mut int = signal(SignalKind::interrupt())?;
     let mut term = signal(SignalKind::terminate())?;
+    let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
-        tokio::select! {
-            _ = int.recv() => {}
-            _ = term.recv() => {}
+        loop {
+            tokio::select! {
+                _ = int.recv() => {}
+                _ = term.recv() => {}
+            }
+            if tx.send(()).is_err() {
+                return;
+            }
         }
-        cancel.cancel();
     });
+    tokio::spawn(on_signals(rx, cancel, || {
+        std::process::exit(i32::from(exit::INTERRUPTED))
+    }));
     Ok(())
 }
 
+/// The first signal cancels the session, which then shuts down in order. A second one
+/// calls `force`, for a user who will not wait for that.
+async fn on_signals(
+    mut signals: mpsc::UnboundedReceiver<()>,
+    cancel: CancellationToken,
+    force: impl FnOnce(),
+) {
+    if signals.recv().await.is_none() {
+        return;
+    }
+    cancel.cancel();
+    if signals.recv().await.is_some() {
+        eprintln!("fusor: second signal; exiting without waiting for the session to end");
+        force();
+    }
+}
+
 /// Prints each log record as one JSON line as it is written, until `stop`, then prints
-/// whatever is left.
-async fn tail_log(store: Arc<SessionStore>, id: SessionId, stop: CancellationToken) {
-    let mut next = 0;
+/// whatever is left. It follows the file by byte offset and prints only complete lines,
+/// each a committed record, exactly as written. The file IO runs off the async workers.
+async fn tail_log(path: PathBuf, stop: CancellationToken) {
+    let mut offset = 0;
     loop {
         let last = stop.is_cancelled();
-        if let Ok(records) = store.read_log(&id) {
-            let mut stdout = std::io::stdout().lock();
-            let from = next;
-            for r in records.iter().filter(|r| r.seq >= from) {
-                if let Ok(line) = serde_json::to_string(r) {
-                    let _ = writeln!(stdout, "{line}");
-                }
-                next = r.seq + 1;
-            }
-            let _ = stdout.flush();
+        let p = path.clone();
+        if let Ok(Ok(next)) = tokio::task::spawn_blocking(move || print_new_lines(&p, offset)).await
+        {
+            offset = next;
         }
         if last {
             return;
@@ -423,5 +455,71 @@ async fn tail_log(store: Arc<SessionStore>, id: SessionId, stop: CancellationTok
             _ = stop.cancelled() => {}
             _ = tokio::time::sleep(TAIL_EVERY) => {}
         }
+    }
+}
+
+/// Prints the complete lines of `path` after byte `offset` to stdout, and returns the
+/// offset just past the last one printed.
+fn print_new_lines(path: &Path, offset: u64) -> std::io::Result<u64> {
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    let Some(end) = buf.iter().rposition(|&b| b == b'\n') else {
+        return Ok(offset);
+    };
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(&buf[..=end])?;
+    stdout.flush()?;
+    Ok(offset + end as u64 + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn first_signal_cancels_and_a_second_forces_exit() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let forced = Arc::new(AtomicBool::new(false));
+        let f = forced.clone();
+        let task = tokio::spawn(on_signals(rx, cancel.clone(), move || {
+            f.store(true, Ordering::SeqCst)
+        }));
+        tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), cancel.cancelled())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!forced.load(Ordering::SeqCst), "one signal only cancels");
+        tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(forced.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn unreadable_log_reports_the_session_spend_and_null_counts() {
+        let prices = stats::prices(Path::new("/nonexistent-fusor-home")).unwrap();
+        let s = summarize(
+            Err(StoreError::Corrupt("bad line".into())),
+            Decimal::new(123, 4),
+            &prices,
+        );
+        let id: SessionId = "01a1c359-100f-733b-a26c-b7b62539dd4b".parse().unwrap();
+        let outcome = TurnOutcome::Completed { text: "hi".into() };
+        let v = output::result_json(&outcome, &id, 5, &s, &prices);
+        assert_eq!(v["total_cost_usd"], json!(0.0123), "{v:#}");
+        assert_eq!(v["fusor"]["total_cost_usd"], "0.0123");
+        assert_eq!(v["num_turns"], Value::Null);
+        assert_eq!(v["usage"], Value::Null);
+        assert_eq!(v["fusor"]["model_usage"], Value::Null);
     }
 }

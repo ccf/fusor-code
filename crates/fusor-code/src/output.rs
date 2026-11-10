@@ -101,17 +101,19 @@ pub fn result_json(
     };
     let u = &s.total.usage;
     let cost = s.total.cost_usd;
+    // Without the log only the session's own spend total is known.
+    let known = |v: Value| if s.logged { v } else { Value::Null };
     json!({
         "type": "result",
         "subtype": subtype,
         "is_error": !matches!(o, TurnOutcome::Completed { .. }),
         "result": result,
         "session_id": id.to_string(),
-        "num_turns": s.turns,
+        "num_turns": known(json!(s.turns)),
         "duration_ms": duration_ms,
         // A number, as documented; the exact decimal is `fusor.total_cost_usd`.
         "total_cost_usd": cost.and_then(|c| c.to_f64()),
-        "usage": {
+        "usage": known(json!({
             "input_tokens": u.input,
             "cache_creation_input_tokens": u.cache_write_5m.saturating_add(u.cache_write_1h),
             "cache_read_input_tokens": u.cache_read,
@@ -120,10 +122,10 @@ pub fn result_json(
                 "ephemeral_5m_input_tokens": u.cache_write_5m,
                 "ephemeral_1h_input_tokens": u.cache_write_1h,
             },
-        },
+        })),
         "fusor": {
             "total_cost_usd": cost.map(|c| c.to_string()),
-            "model_usage": s.models_json(),
+            "model_usage": known(s.models_json()),
             "prices": prices_json(prices),
             "outcome": outcome_json(o),
         },
