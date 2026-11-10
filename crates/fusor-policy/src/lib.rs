@@ -117,6 +117,20 @@
 //! Variables set without `=` by `printf -v`, `read`, `mapfile`, `readarray` and
 //! `export`/`declare NAME` count as assignments for the program-running check.
 //!
+//! git content from a source that is not already trusted needs a person: a URL or path
+//! given to `fetch`, `pull` or `ls-remote`, `clone`, `remote add`/`set-url`, `submodule
+//! add`, and `FETCH_HEAD` named by `checkout`, `restore`, `switch`, `merge`, `rebase`,
+//! `cherry-pick` or `reset`. A remote name not configured in the project's `.git/config`
+//! loses rule approval. The paths `checkout` and `restore` overwrite are writes, and so is a
+//! directory holding a protected entry. `set -P` and `set -o physical` are Sticky, and
+//! `cd`/`pushd` targets are also walked on their real path.
+//!
+//! Broad allow rules on tools such as `git`, `cp`, `mv`, `install`, `sed` and `rsync` grant
+//! near-arbitrary power: they write files, run hooks and configured programs, and fetch
+//! content from elsewhere. This policy narrows them where it can, but `Bash(git *)` is not
+//! safe against an untrusted repository until the harness runs git with
+//! `safe.bareRepository=explicit` (Task 12).
+//!
 //! The Denied class (`git push`, force operations, deploy tools) is found by parsing, so it
 //! is a syntactic, best-effort guard. It holds against shell constructs the parser models,
 //! but not against inline interpreter code such as `python3 -c '...'`, which no parse of the

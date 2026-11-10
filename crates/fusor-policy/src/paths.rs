@@ -737,7 +737,8 @@ pub(crate) fn looks_like_git_dir(dir: &Path) -> bool {
 }
 
 /// File names that make a directory a git directory or point git elsewhere.
-/// Compared ignoring ASCII case, as the default macOS file system does.
+/// Compared after Unicode lowercasing, as the default macOS file system folds case
+/// (`pac\u{212A}ed-refs`, with a Kelvin sign, is `packed-refs`).
 const GIT_DIR_FILES: &[&str] = &[
     "head",
     "commondir",
@@ -760,12 +761,11 @@ pub(crate) fn in_git_dir(path: &Path) -> bool {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
     if name
         .as_deref()
-        .is_some_and(|n| GIT_DIR_FILES.contains(&n.to_ascii_lowercase().as_str()))
+        .is_some_and(|n| GIT_DIR_FILES.contains(&n.to_lowercase().as_str()))
     {
         return true;
     }
-    if name.is_some_and(|n| n.eq_ignore_ascii_case("config")) && path.parent().is_some_and(has_head)
-    {
+    if name.is_some_and(|n| n.to_lowercase() == "config") && path.parent().is_some_and(has_head) {
         return true;
     }
     path.ancestors().skip(1).any(looks_like_git_dir)
@@ -778,4 +778,22 @@ pub(crate) fn in_git_dir(path: &Path) -> bool {
 pub(crate) fn embedded_git_dir(dir: &Path, is_root: bool) -> bool {
     let bare = dir.file_name().is_none_or(|n| n != ".git") && looks_like_git_dir(dir);
     bare || (!is_root && std::fs::symlink_metadata(dir.join(".git")).is_ok())
+}
+
+/// The remote names configured in the project's `.git/config` (`[remote "NAME"]`),
+/// read literally.
+pub(crate) fn configured_remotes(project_root: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(project_root.join(".git/config")) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|l| {
+            let l = l.trim();
+            let inner = l.strip_prefix('[')?.strip_suffix(']')?.trim();
+            let (section, name) = inner.split_once(char::is_whitespace)?;
+            section
+                .eq_ignore_ascii_case("remote")
+                .then(|| name.trim().trim_matches('"').to_owned())
+        })
+        .collect()
 }

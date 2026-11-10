@@ -9,10 +9,10 @@ use serde_json::Value;
 use crate::denied::{denied_class, git_args, is_denied_tool};
 use crate::lexer::lex;
 use crate::paths::{
-    embedded_git_dir, expand_braces, expand_home, file_negates_secret, forms, glob_may_hit_secret,
-    global_excludes, has_broken_link, has_glob, has_unresolved_link, holds_secret, hooks_paths,
-    in_git_dir, is_protected_path, is_secret_path, negates_ignore, normalize, resolve,
-    scan_for_secrets,
+    configured_remotes, embedded_git_dir, expand_braces, expand_home, file_negates_secret, forms,
+    glob_may_hit_secret, global_excludes, has_broken_link, has_glob, has_unresolved_link,
+    holds_secret, hooks_paths, in_git_dir, is_protected_path, is_secret_path, looks_like_git_dir,
+    negates_ignore, normalize, resolve, scan_for_secrets,
 };
 use crate::readonly::{grep_recurses, harmless_prefix, is_read_only};
 use crate::rule::{Rule, RuleError, RuleKind, parse_rule};
@@ -233,6 +233,23 @@ impl<'a> Ctx<'a> {
                     || self.hooks.iter().any(|h| f.starts_with(h))
                     || in_git_dir(f)
             })
+    }
+
+    /// Whether `dir` is a directory that directly holds a protected entry (other than
+    /// `.git`, which `checkout` and `restore` do not write) or a `core.hooksPath`
+    /// directory: writing all of it writes those.
+    fn dir_holds_protected(&self, dir: &Path) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        let dir_forms = forms(dir);
+        self.hooks
+            .iter()
+            .any(|h| dir_forms.iter().any(|d| h.starts_with(d)))
+            || entries
+                .flatten()
+                .filter(|e| e.file_name() != ".git")
+                .any(|e| self.is_protected(&e.path()))
     }
 
     /// The first directory git may discover as a repository it was not meant to find,
@@ -498,13 +515,64 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
         }
     }
 
+    // Content from a source that is not already trusted: a URL or path, a fresh clone,
+    // a new remote, `FETCH_HEAD`, or a remote name the repository does not configure.
+    let remotes = configured_remotes(&p.project_root);
+    for c in &cmds {
+        let argv = strip_wrappers(&c.argv, Strip::All);
+        let Some((name, args)) = argv.split_first() else {
+            continue;
+        };
+        if basename(name) != "git" {
+            continue;
+        }
+        if let Some((sticky, why)) = crate::git::untrusted_source(args, &remotes) {
+            let kind = if sticky {
+                AskKind::Sticky
+            } else {
+                AskKind::Plain
+            };
+            asks.push((kind, format!("`{}` {why}", show(c))));
+        }
+    }
+
     // git discovers the repository from where it runs: a bare-looking directory or a
     // `.git` file on the way up to the project root may be one planted in the tree, whose
     // config runs programs.
+    // `cd` and `pushd` targets as written, so `cd -P link/..` and `cd link/../` resolve
+    // through the link when walked on their real path.
+    let cd_raw: Vec<PathBuf> = cmds
+        .iter()
+        .filter_map(|c| {
+            let argv = strip_wrappers(&c.argv, Strip::All);
+            let (name, args) = argv.split_first()?;
+            if !matches!(basename(name).as_str(), "cd" | "pushd") {
+                return None;
+            }
+            let mut after_dashes = false;
+            args.iter()
+                .find(|a| {
+                    if after_dashes {
+                        return true;
+                    }
+                    if *a == "--" {
+                        after_dashes = true;
+                        return false;
+                    }
+                    !a.starts_with('-')
+                })
+                .cloned()
+        })
+        .flat_map(|t| {
+            let t = expand_home(&t, &p.home).unwrap_or(t);
+            cwds.iter().map(move |cwd| cwd.join(&t)).collect::<Vec<_>>()
+        })
+        .collect();
     if runs_git
         && let Some(repo) = cwds
             .iter()
             .chain(&git_runs_in_raw)
+            .chain(&cd_raw)
             .chain([&call.cwd.to_path_buf()])
             .find_map(|d| cx.embedded_repo(d))
     {
@@ -910,11 +978,37 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
         let Some((name, args)) = argv.split_first() else {
             continue;
         };
-        let targets = if basename(name) == "git" {
-            crate::git::output_paths(args)
+        let is_mv = basename(name) == "mv";
+        let Writes { targets, sources } = if basename(name) == "git" {
+            Writes {
+                targets: crate::git::output_paths(args),
+                ..Writes::default()
+            }
         } else {
             write_targets(argv)
         };
+        // A `.git` or a git directory copied anywhere plants a repository there, and a
+        // protected path moved away is changed.
+        for source in &sources {
+            let paths: Vec<PathBuf> = cwds
+                .iter()
+                .flat_map(|cwd| resolve(source, cwd, &p.home))
+                .collect();
+            let plants = paths.iter().any(|s| {
+                s.file_name().is_some_and(|n| n == ".git")
+                    || looks_like_git_dir(s)
+                    || std::fs::symlink_metadata(s.join(".git")).is_ok()
+            });
+            if plants || (is_mv && paths.iter().any(|s| cx.is_protected(s))) {
+                asks.push((
+                    AskKind::Protected,
+                    format!(
+                        "`{}` copies or moves {source}, a git directory or protected path",
+                        show(c)
+                    ),
+                ));
+            }
+        }
         for target in targets {
             let paths: Vec<PathBuf> = cwds
                 .iter()
@@ -929,7 +1023,10 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                     ));
                 }
             }
-            if paths.iter().any(|path| cx.is_protected(path)) {
+            if paths
+                .iter()
+                .any(|path| cx.is_protected(path) || cx.dir_holds_protected(path))
+            {
                 asks.push((
                     AskKind::Protected,
                     format!("`{}` writes to the protected path {target}", show(c)),
@@ -1350,13 +1447,26 @@ fn expanded_word_secrecy(cx: &Ctx, word: &str, cwds: &[PathBuf]) -> Secrecy {
     worst
 }
 
-/// The files a command writes through its operands: the destination of `cp`, `mv`,
-/// `install`, `ln` and `rsync` (the last operand, or `-t DIR`/`--target-directory`), the
-/// files of `tee`, `dd of=FILE`, and the files `sed -i`, `perl -i` and `perl -pi` edit in
-/// place (every operand, the script included, which is harmless to check).
-fn write_targets(argv: &[String]) -> Vec<String> {
+/// What a command writes through its operands.
+#[derive(Default)]
+struct Writes {
+    /// Paths it may write.
+    targets: Vec<String>,
+    /// Paths it copies, moves or links, whose own kind matters (a `.git` or git directory
+    /// copied anywhere plants a repository; a moved protected path is changed).
+    sources: Vec<String>,
+}
+
+/// The paths a command writes: for `cp`, `mv`, `install`, `ln` and `rsync`, every
+/// non-option word (GNU options may follow the operands, so the destination need not be
+/// last), the value of `t` in any short cluster (`-vt DIR`, `-at.git/hooks`), and of any
+/// prefix of `--target-directory` down to `--t`, plus `DEST/basename(SOURCE)` for each
+/// pair; the files of `tee`; `dd of=FILE`; and the files `sed`/`perl` edit in place (`-i`
+/// in a cluster or any prefix of `--in-place` down to `--i`; the script word is checked
+/// too, which is harmless).
+fn write_targets(argv: &[String]) -> Writes {
     let Some((name, args)) = argv.split_first() else {
-        return Vec::new();
+        return Writes::default();
     };
     let operands = || {
         let mut out = Vec::new();
@@ -1370,33 +1480,74 @@ fn write_targets(argv: &[String]) -> Vec<String> {
         }
         out
     };
-    let in_place = |flag: char| {
-        args.iter()
-            .any(|a| (is_short_cluster(a) && a.contains(flag)) || a.starts_with("--in-place"))
+    let long_prefix = |a: &str, full: &str| {
+        let word = a.split('=').next().unwrap_or(a);
+        word.len() > 2 && full.starts_with(word)
     };
-    match basename(name).as_str() {
+    let in_place = |flag: char| {
+        args.iter().any(|a| {
+            (is_short_cluster(a) && a.contains(flag))
+                || (a.starts_with("--") && long_prefix(a, "--in-place"))
+        })
+    };
+    let tool = basename(name);
+    match tool.as_str() {
         "cp" | "mv" | "install" | "ln" | "rsync" => {
-            let mut out = Vec::new();
-            for (i, a) in args.iter().enumerate() {
-                if a == "-t" || a == "--target-directory" {
-                    out.extend(args.get(i + 1).cloned());
-                } else if let Some(d) = a.strip_prefix("--target-directory=") {
-                    out.push(d.to_owned());
-                } else if let Some(d) = a.strip_prefix("-t").filter(|d| !d.is_empty()) {
-                    out.push(d.to_owned());
+            let mut dirs = Vec::new();
+            let mut i = 0;
+            while let Some(a) = args.get(i) {
+                i += 1;
+                if a == "--" {
+                    break;
+                }
+                if a.starts_with("--") && long_prefix(a, "--target-directory") {
+                    match a.split_once('=') {
+                        Some((_, v)) => dirs.push(v.to_owned()),
+                        None => dirs.extend(args.get(i).cloned()),
+                    }
+                } else if tool != "rsync"
+                    && is_short_cluster(a)
+                    && let Some(k) = a[1..].find('t')
+                {
+                    let rest = &a[1 + k + 1..];
+                    if rest.is_empty() {
+                        dirs.extend(args.get(i).cloned());
+                    } else {
+                        dirs.push(rest.to_owned());
+                    }
                 }
             }
-            out.extend(operands().last().cloned());
-            out
+            let ops = operands();
+            let mut targets = ops.clone();
+            targets.extend(dirs.iter().cloned());
+            for dest in ops.iter().chain(&dirs) {
+                for src in &ops {
+                    if let Some(base) = Path::new(src).file_name() {
+                        targets.push(format!("{dest}/{}", base.to_string_lossy()));
+                    }
+                }
+            }
+            Writes {
+                targets,
+                sources: ops,
+            }
         }
-        "tee" => operands(),
-        "dd" => args
-            .iter()
-            .filter_map(|a| a.strip_prefix("of=").map(str::to_owned))
-            .collect(),
-        "sed" | "gsed" if in_place('i') => operands(),
-        "perl" if in_place('i') => operands(),
-        _ => Vec::new(),
+        "tee" => Writes {
+            targets: operands(),
+            ..Writes::default()
+        },
+        "dd" => Writes {
+            targets: args
+                .iter()
+                .filter_map(|a| a.strip_prefix("of=").map(str::to_owned))
+                .collect(),
+            ..Writes::default()
+        },
+        "sed" | "gsed" | "perl" if in_place('i') => Writes {
+            targets: operands(),
+            ..Writes::default()
+        },
+        _ => Writes::default(),
     }
 }
 
@@ -1656,15 +1807,19 @@ fn changes_globbing_or_names(argv: &[String]) -> Option<&'static str> {
         "shopt" if args.iter().any(|a| cluster_has(a, &['s', 'u'])) => {
             Some("changes shell options, which can make globs reach hidden files")
         }
+        // `set -P` and `set -o physical` make `cd` resolve links, so `cd link/..` lands
+        // where the policy's lexical tracking does not look.
         "set" => {
             let named = args.windows(2).any(|w| {
                 matches!(w[0].as_str(), "-o" | "+o")
-                    && (matches!(w[1].as_str(), "noglob" | "braceexpand") || is_dynamic(&w[1]))
+                    && (matches!(w[1].as_str(), "noglob" | "braceexpand" | "physical")
+                        || is_dynamic(&w[1]))
             });
             let short = args
                 .iter()
-                .any(|a| !matches!(a.as_str(), "-o" | "+o") && cluster_has(a, &['f', 'B']));
-            (named || short).then_some("changes how the shell expands globs or braces")
+                .any(|a| !matches!(a.as_str(), "-o" | "+o") && cluster_has(a, &['f', 'B', 'P']));
+            (named || short)
+                .then_some("changes how the shell expands globs or braces, or resolves `cd` paths")
         }
         "declare" | "typeset" | "local" if args.iter().any(|a| cluster_has(a, &['n'])) => {
             Some("declares a name reference, which can set GLOBIGNORE under another name")

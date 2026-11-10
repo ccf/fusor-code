@@ -793,7 +793,8 @@ pub(crate) fn approvable(args: &[String]) -> bool {
     }
 }
 
-/// The paths a git command writes through an option or operand: `--output` (and `-o` for
+/// The paths a git command writes through an option or operand: the paths `checkout`
+/// and `restore` overwrite, `--output` (and `-o` for
 /// `archive` and `format-patch`), `--output-directory`, `checkout-index --prefix`,
 /// `bundle create FILE`, and `config --file`/`-f`. Long options match any abbreviation of
 /// three or more characters.
@@ -806,6 +807,26 @@ pub(crate) fn output_paths(args: &[String]) -> Vec<String> {
     let rest = &args[i + 1..];
     let abbrev = |w: &str, full: &str| w.len() > 2 && full.starts_with(w);
     let mut out = Vec::new();
+    // `checkout COMMIT -- PATHS`, `checkout -- PATHS` and `restore PATHS` overwrite the
+    // named paths in the work tree.
+    if matches!(sub, "checkout" | "restore") {
+        let operands: Vec<String> = match opts(sub).and_then(|o| parse(&o, rest)) {
+            Some(p) => p.operands.into_iter().cloned().collect(),
+            None => rest
+                .iter()
+                .filter(|a| !a.starts_with('-'))
+                .cloned()
+                .collect(),
+        };
+        let dashes = rest.iter().position(|a| a == "--");
+        if sub == "restore" {
+            out.extend(operands);
+        } else if let Some(d) = dashes {
+            out.extend(rest[d + 1..].iter().cloned());
+        } else if operands.len() > 1 {
+            out.extend(operands[1..].iter().cloned());
+        }
+    }
     if sub == "bundle"
         && rest.first().is_some_and(|a| a == "create")
         && let Some(file) = rest.iter().skip(1).find(|a| !a.starts_with('-'))
@@ -865,5 +886,61 @@ pub(crate) fn fetch_source(args: &[String]) -> Option<String> {
         Some(first) => first,
         // Options the allowlist does not know: take the first word that is not one.
         None => rest.iter().find(|a| !a.starts_with('-')).cloned(),
+    }
+}
+
+/// Whether `word` names a repository by URL or path rather than by a configured remote:
+/// `scheme://…`, `user@host:path`, `host:path`, or a path starting with `/`, `.` or `~`.
+fn url_or_path(word: &str) -> bool {
+    let scp = word
+        .split_once(':')
+        .is_some_and(|(host, _)| !host.is_empty() && !host.contains('/'));
+    word.contains("://") || scp || word.starts_with(['/', '.', '~'])
+}
+
+/// Why `git ARGS` takes its content from a source that is not already trusted, and
+/// whether that needs a person (Sticky) or only loses rule approval:
+/// - a URL or path given to `fetch`, `pull` or `ls-remote`, any `clone`, `remote add` or
+///   `set-url`, and `submodule add` (Sticky);
+/// - `FETCH_HEAD`, named in any form by `checkout`, `restore`, `switch`, `merge`,
+///   `rebase`, `cherry-pick` or `reset`, which is whatever was fetched last (Sticky);
+/// - a `fetch`/`pull`/`ls-remote` remote name that is not in `remotes`, the remotes
+///   configured in the repository (approval lost).
+pub(crate) fn untrusted_source(args: &[String], remotes: &[String]) -> Option<(bool, String)> {
+    let i = crate::denied::git_args(args).sub?;
+    let sub = args[i].as_str();
+    let rest = &args[i + 1..];
+    match sub {
+        "clone" => Some((true, "clones a repository from a URL or path".into())),
+        "remote" if rest.iter().any(|a| matches!(a.as_str(), "add" | "set-url")) => {
+            Some((true, "adds or changes a remote's URL".into()))
+        }
+        "submodule" if rest.iter().any(|a| a == "add") => {
+            Some((true, "adds a submodule from a URL or path".into()))
+        }
+        "fetch" | "pull" | "ls-remote" => {
+            let source = match opts(sub).and_then(|o| parse(&o, rest)) {
+                Some(p) => p.operands.first().map(|s| s.to_string()),
+                None => rest.iter().find(|a| !a.starts_with('-')).cloned(),
+            }?;
+            if url_or_path(&source) {
+                Some((true, format!("fetches from {source}, a URL or path")))
+            } else if !remotes.contains(&source) {
+                Some((
+                    false,
+                    format!("fetches from {source}, which is not a configured remote"),
+                ))
+            } else {
+                None
+            }
+        }
+        "checkout" | "restore" | "switch" | "merge" | "rebase" | "cherry-pick" | "reset"
+            if rest
+                .iter()
+                .any(|a| a.to_ascii_uppercase().contains("FETCH_HEAD")) =>
+        {
+            Some((true, "uses FETCH_HEAD, whatever was fetched last".into()))
+        }
+        _ => None,
     }
 }

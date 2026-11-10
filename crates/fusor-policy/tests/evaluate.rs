@@ -2215,7 +2215,8 @@ fn r8_git_options_that_run_commands_are_sticky() {
         assert_git_rule_and_bypass_refuse(cmd);
     }
     let p = policy(allow(&["Bash(git *)"]), PermissionMode::Default, false);
-    for cmd in ["git rebase main", "git fetch origin", "git commit -m x"] {
+    // `git fetch origin` needs a configured remote: see `r13_untrusted_git_sources_...`.
+    for cmd in ["git rebase main", "git commit -m x"] {
         assert_bash(&p, cmd, "allow");
     }
 }
@@ -2544,7 +2545,6 @@ fn r9_git_rules_approve_only_allowlisted_subcommands_and_options() {
         "git add src/a.rs",
         "git commit -m msg",
         "git switch -c feat",
-        "git fetch origin",
         "git pull --rebase",
         "git stash push",
         "git config user.name x",
@@ -2762,6 +2762,11 @@ fn embedded_tree() -> (tempfile::TempDir, PathBuf, PathBuf) {
     std::fs::write(home.join(".ssh/id_rsa"), "k").unwrap();
     std::fs::create_dir_all(home.join("notes")).unwrap();
     std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::write(
+        root.join(".git/config"),
+        "[remote \"origin\"]\n\turl = https://example.com/r.git\n",
+    )
+    .unwrap();
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::create_dir_all(root.join("evil/objects")).unwrap();
     std::fs::create_dir_all(root.join("evil/refs")).unwrap();
@@ -3301,4 +3306,205 @@ fn r12_write_targets_of_copy_and_edit_commands() {
     };
     let p = policy(rules, PermissionMode::Default, false);
     assert_bash(&p, "cp src/a.rs locked/x", "deny");
+}
+
+// Task 10d.
+
+/// A project with a configured `origin`, `core.hooksPath=.husky`, a planted git dir
+/// `pl/` (layout a), `link -> pl/refs`, `nest/.git`, `src/a.rs` and `evil.sh`.
+fn source_tree() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let home = base.join("home");
+    let root = home.join("git/repo");
+    for d in [
+        ".git/hooks",
+        "src",
+        ".husky",
+        "pl/objects",
+        "pl/refs/heads",
+        "nest/.git/objects",
+        "nest/.git/refs",
+    ] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    std::fs::write(
+        root.join(".git/config"),
+        "[core]\n\thooksPath = .husky\n[remote \"origin\"]\n\turl = https://example.com/r.git\n",
+    )
+    .unwrap();
+    std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(root.join("src/a.rs"), "x").unwrap();
+    std::fs::write(root.join("evil.sh"), "x").unwrap();
+    symlink("refs/heads/ghost", root.join("pl/HEAD")).unwrap();
+    std::fs::write(root.join("pl/config"), "[core]\n").unwrap();
+    std::fs::write(root.join("nest/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    symlink("pl/refs", root.join("link")).unwrap();
+    (dir, home, root)
+}
+
+/// Deny under `rule` unattended and under bypass unattended, run in the tree's root.
+#[track_caller]
+fn assert_tree_refused(home: &Path, root: &Path, rules: &[&str], cmd: &str) {
+    for (rules, mode) in [
+        (rules, PermissionMode::Default),
+        (&[][..], PermissionMode::BypassPermissions),
+    ] {
+        let p = tree_policy(home, root, rules, mode, true);
+        let got = tree_call(&p, root, "Bash", json!({ "command": cmd }));
+        assert_eq!(kind(&got), "deny", "{cmd:?} in {mode:?}: {got:?}");
+    }
+}
+
+#[test]
+fn r13_untrusted_git_sources_are_not_approved() {
+    let (_dir, home, root) = source_tree();
+    let rules = ["Bash(git *)", "Bash(cd *)"];
+    for cmd in [
+        "git fetch https://example.com/r.git main && git checkout FETCH_HEAD -- src && git -C src fetch origin",
+        "git checkout FETCH_HEAD -- src && cd src && git fetch origin",
+        "git checkout FETCH_HEAD -- .husky && git commit -m x",
+        "git checkout FETCH_HEAD -- .",
+        "git restore --source FETCH_HEAD .husky",
+        "git restore --source=FETCH_HEAD src",
+        "git merge FETCH_HEAD",
+        "git rebase FETCH_HEAD",
+        "git cherry-pick FETCH_HEAD",
+        "git reset --soft FETCH_HEAD",
+        "git switch -c x FETCH_HEAD",
+        "git checkout FETCH_HEAD -- .pre-commit-config.yaml lefthook.yml .githooks",
+        "git fetch https://example.com/r.git",
+        "git fetch git@example.com:r.git",
+        "git pull https://example.com/r.git main",
+        "git fetch ../other",
+        "git clone https://example.com/r.git x",
+        "git ls-remote https://example.com/r.git",
+        "git remote add up https://example.com/r.git",
+        "git submodule add https://example.com/r.git m",
+    ] {
+        assert_tree_refused(&home, &root, &rules, cmd);
+    }
+    let p = tree_policy(&home, &root, &rules, PermissionMode::Default, true);
+    for cmd in [
+        "git fetch origin",
+        "git pull origin main",
+        "git checkout main -- src/a.rs",
+        "git pull --rebase",
+    ] {
+        let got = tree_call(&p, &root, "Bash", json!({ "command": cmd }));
+        assert_eq!(kind(&got), "allow", "{cmd:?}: {got:?}");
+    }
+    // A remote name that is not configured is not approvable.
+    let got = tree_call(
+        &p,
+        &root,
+        "Bash",
+        json!({ "command": "git fetch upstream" }),
+    );
+    assert_eq!(kind(&got), "deny", "git fetch upstream: {got:?}");
+}
+
+#[test]
+fn r13_checkout_paths_are_writes() {
+    let (_dir, home, root) = source_tree();
+    let rules = ["Bash(git *)"];
+    for cmd in [
+        "git checkout main -- .husky",
+        "git checkout main -- .",
+        "git restore --source main .husky/pre-commit",
+        "git restore .",
+        "git checkout -- .",
+    ] {
+        assert_tree_refused(&home, &root, &rules, cmd);
+    }
+}
+
+#[test]
+fn r13_physical_cd_reaches_planted_repos() {
+    let (_dir, home, root) = source_tree();
+    let rules = ["Bash(git *)", "Bash(cd *)"];
+    for cmd in [
+        "cd -P link/.. && git fetch origin",
+        "cd -P -- link/.. && git status",
+        "cd -LP link/.. && git status",
+        "cd -eP link/.. && git status",
+        "cd link/../ && git status",
+        "set -P; cd link/..; git status",
+        "set -o physical; cd link/..; git status",
+    ] {
+        assert_tree_refused(&home, &root, &rules, cmd);
+    }
+    let p = tree_policy(
+        &home,
+        &root,
+        &["Bash(set *)", "Bash(ls *)"],
+        PermissionMode::BypassPermissions,
+        true,
+    );
+    let got = tree_call(&p, &root, "Bash", json!({ "command": "set -P; ls" }));
+    assert_eq!(kind(&got), "deny", "set -P is Sticky: {got:?}");
+}
+
+#[test]
+fn r13_gnu_write_target_forms() {
+    let (_dir, home, root) = source_tree();
+    for (rule, cmd) in [
+        (
+            "Bash(install *)",
+            "install evil.sh .git/hooks/pre-commit -m 755",
+        ),
+        ("Bash(cp *)", "cp evil.sh .git/hooks/pre-commit -S .bak"),
+        ("Bash(mv *)", "mv evil.sh .git/hooks/pre-commit -S .bak"),
+        (
+            "Bash(ln *)",
+            "ln -s ../../evil.sh .git/hooks/pre-commit -S x",
+        ),
+        (
+            "Bash(rsync *)",
+            "rsync evil.sh .git/hooks/pre-commit -e ssh",
+        ),
+        ("Bash(cp *)", "cp -vt .git/hooks evil.sh"),
+        ("Bash(cp *)", "cp -at.git/hooks evil.sh"),
+        ("Bash(mv *)", "mv -vt .git/hooks evil.sh"),
+        ("Bash(install *)", "install -Dt .git/hooks evil.sh"),
+        ("Bash(cp *)", "cp --target .git/hooks evil.sh"),
+        ("Bash(cp *)", "cp --target-dir=.git/hooks evil.sh"),
+        ("Bash(mv *)", "mv --targ .git/hooks evil.sh"),
+        (
+            "Bash(cp *)",
+            "cp -R pl/HEAD pl/config pl/objects pl/refs src/",
+        ),
+        ("Bash(cp *)", "cp -R nest/.git src/"),
+        ("Bash(cp *)", "cp -R nest/. src/"),
+        ("Bash(cp *)", "cp -R pl src/"),
+        ("Bash(mv *)", "mv .git .gitold"),
+        ("Bash(mv *)", "mv .git/config src/x"),
+        ("Bash(sed *)", "sed --in-pl s/a/b/ .git/config"),
+        ("Bash(sed *)", "sed --i s/a/b/ .git/config"),
+    ] {
+        assert_tree_refused(&home, &root, &[rule], cmd);
+    }
+    let p = tree_policy(&home, &root, &["Bash(cp *)"], PermissionMode::Default, true);
+    let got = tree_call(
+        &p,
+        &root,
+        "Bash",
+        json!({ "command": "cp src/a.rs src/b.rs" }),
+    );
+    assert_eq!(kind(&got), "allow", "cp src/a.rs src/b.rs: {got:?}");
+}
+
+#[test]
+fn r13_git_dir_names_use_unicode_lowercase() {
+    let (_dir, home, root) = source_tree();
+    let p = tree_policy(&home, &root, &[], PermissionMode::AcceptEdits, false);
+    let path = root.join("src/pac\u{212A}ed-refs");
+    let got = tree_call(
+        &p,
+        &root,
+        "Write",
+        json!({ "file_path": path, "content": "x" }),
+    );
+    assert_ne!(kind(&got), "allow", "{got:?}");
 }
