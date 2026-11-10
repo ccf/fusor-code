@@ -39,6 +39,20 @@ cargo deny check licenses
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow.
 
+## Security notes
+
+Fusor reads your Anthropic key from `ANTHROPIC_API_KEY`. Commands the agent runs
+never get it: they start with provider keys and secret-named variables removed
+from their environment.
+
+A command can still try to read the key from Fusor's own process. On Linux,
+Fusor marks itself non-dumpable at startup, so other processes running as you,
+the agent's commands included, cannot read `/proc/<pid>/environ` or its memory.
+macOS has no equivalent: `ps eww <pid>` shows another process's starting
+environment to any process of the same user, and nothing Fusor does after it
+starts can hide it. On macOS, treat any command the agent may run as able to
+read the key, and use a key with a spend limit you can live with.
+
 ## Licence
 
 Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

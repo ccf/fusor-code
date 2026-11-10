@@ -1,0 +1,123 @@
+//! `fusor config report`: what loading this directory's config skipped, refused or does
+//! not support yet. In M0 this is how unsupported config is reported.
+
+use std::fmt::Write as _;
+use std::path::Path;
+
+use fusor_config::{KeyRef, ParseReport, TrustState, load_launch_instructions, load_settings};
+use fusor_policy::{PermissionMode, Policy, RuleError};
+use serde_json::{Value, json};
+
+use crate::{Launch, exit, trust_cmd};
+
+pub fn run(as_json: bool) -> u8 {
+    let launch = match Launch::here() {
+        Ok(l) => l,
+        Err(code) => return code,
+    };
+    let paths = &launch.paths;
+    let root = &paths.project_root;
+    let (view, trust_error) = match trust_cmd::persisted(paths) {
+        Ok(v) => (Some(v), None),
+        Err(e) => (None, Some(e)),
+    };
+    let trust = |dir: &Path| {
+        view.as_ref()
+            .map_or(TrustState::Untrusted, |v| v.state_for(dir))
+    };
+    let state = trust(root);
+    let (settings, mut report) = load_settings(paths, &launch.fs, state, None);
+    let (_, instructions) = load_launch_instructions(paths, &launch.fs, &trust);
+    report.merge(instructions);
+    let perms = settings.permissions();
+    let policy = Policy::from_settings(
+        &perms,
+        PermissionMode::from_setting(perms.default_mode.as_deref()),
+        false,
+        root,
+        &paths.home,
+        &paths.fusor_dir,
+    );
+    let trusted = state == TrustState::Trusted;
+
+    if as_json {
+        let mut doc = report_json(&report, &policy.invalid_rules);
+        doc["project_root"] = json!(root);
+        doc["trusted"] = json!(trusted);
+        doc["trust_error"] = json!(trust_error);
+        println!("{doc:#}");
+    } else {
+        println!("Project root: {}", root.display());
+        if trusted {
+            println!("Trusted: yes");
+        } else {
+            println!("Trusted: no, so no repo config was read");
+        }
+        if let Some(e) = trust_error {
+            println!("Trust store: {e}");
+        }
+        let text = report_text(&report, &policy.invalid_rules);
+        if text.is_empty() {
+            println!("Nothing was skipped.");
+        } else {
+            print!("{text}");
+        }
+    }
+    exit::OK
+}
+
+/// The report as text, one section per non-empty list; empty when there is nothing to say.
+pub fn report_text(report: &ParseReport, invalid_rules: &[RuleError]) -> String {
+    let mut out = String::new();
+    let keys = |out: &mut String, title: &str, keys: &[KeyRef]| {
+        if keys.is_empty() {
+            return;
+        }
+        let _ = writeln!(out, "{title}:");
+        for k in keys {
+            let _ = writeln!(out, "  {} {}", k.file.display(), k.pointer);
+        }
+    };
+    keys(&mut out, "Not supported yet (ignored)", &report.unsupported);
+    keys(
+        &mut out,
+        "Refused in repo files (endpoints, keys and commands are user-level only)",
+        &report.refused_repo_keys,
+    );
+    keys(&mut out, "Unknown keys (ignored)", &report.unknown_keys);
+    if !report.file_errors.is_empty() {
+        out.push_str("Files skipped:\n");
+        for (file, e) in &report.file_errors {
+            let _ = writeln!(out, "  {}: {e}", file.display());
+        }
+    }
+    if !invalid_rules.is_empty() {
+        out.push_str("Invalid permission rules (ignored):\n");
+        for e in invalid_rules {
+            let _ = writeln!(out, "  {e}");
+        }
+    }
+    out
+}
+
+pub fn report_json(report: &ParseReport, invalid_rules: &[RuleError]) -> Value {
+    let keys = |keys: &[KeyRef]| -> Value {
+        keys.iter()
+            .map(|k| json!({"file": k.file, "pointer": k.pointer}))
+            .collect()
+    };
+    json!({
+        "unsupported": keys(&report.unsupported),
+        "refused_repo_keys": keys(&report.refused_repo_keys),
+        "unknown_keys": keys(&report.unknown_keys),
+        "file_errors": report
+            .file_errors
+            .iter()
+            .map(|(file, e)| json!({"file": file, "error": e}))
+            .collect::<Value>(),
+        "invalid_rules": invalid_rules
+            .iter()
+            .map(|e| json!({"rule": e.rule, "reason": e.reason}))
+            .collect::<Value>(),
+    })
+}
