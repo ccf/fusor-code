@@ -559,6 +559,24 @@ fn nested_claude_md_loads_once_when_subdir_touched() {
 }
 
 #[test]
+fn searched_directory_loads_its_own_claude_md() {
+    let t = Tree::new();
+    let sub = t.repo.join("pkg/CLAUDE.md");
+    let deep = t.repo.join("pkg/deep/CLAUDE.md");
+    write(&sub, "sub");
+    write(&deep, "deep");
+    let (launched, _) = launch(&t, &t.paths());
+
+    let fs = std_fs();
+    let mut od = OnDemand::new(&t.paths(), &launched, &fs);
+    // A directory brings in the files of every directory down to and including itself.
+    let got = od.on_dir(&t.repo.join("pkg/deep"), &fs);
+    assert_eq!(file_paths(&got), vec![sub, deep]);
+    assert!(od.on_dir(&t.repo.join("pkg"), &fs).is_empty());
+    assert!(od.on_dir(&t.outer.join("sibling"), &fs).is_empty());
+}
+
+#[test]
 fn untrusted_repo_loads_only_managed_and_user_files() {
     let t = Tree::new();
     write(&t.managed.join("CLAUDE.md"), "managed");

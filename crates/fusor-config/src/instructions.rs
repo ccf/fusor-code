@@ -201,10 +201,24 @@ impl OnDemand {
     /// directory down, then matching rules in index order. Directories on the launch walk
     /// (the project root down to `cwd`) are not probed again.
     pub fn on_touch(&mut self, touched: &Path, fs: &dyn ReadFs) -> Vec<InstructionFile> {
+        self.load(touched, false, fs)
+    }
+
+    /// Like [`OnDemand::on_touch`], for a directory a search reads: its nested `CLAUDE.md`
+    /// files come from every directory down to and including `dir`, and rules match `dir`.
+    pub fn on_dir(&mut self, dir: &Path, fs: &dyn ReadFs) -> Vec<InstructionFile> {
+        self.load(dir, true, fs)
+    }
+
+    fn load(&mut self, touched: &Path, is_dir: bool, fs: &dyn ReadFs) -> Vec<InstructionFile> {
         let touched = normalize(&self.cwd.join(touched));
         let mut out = Vec::new();
         let root = self.loader.project_root.clone();
-        if let Some(rel) = touched.strip_prefix(&root).ok().and_then(Path::parent) {
+        let rel = touched
+            .strip_prefix(&root)
+            .ok()
+            .and_then(|r| if is_dir { Some(r) } else { r.parent() });
+        if let Some(rel) = rel {
             let b = Some(root.as_path());
             let nested = LoadReason::NestedTraversal;
             let mut dir = root.clone();

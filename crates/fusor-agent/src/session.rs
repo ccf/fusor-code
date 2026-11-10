@@ -1,11 +1,12 @@
 //! The lead session: the model loop, tool calls through the policy, logging and limits.
 
 use std::fmt;
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
-use fusor_config::{InstructionFile, OnDemand, StdFs};
+use fusor_config::{InstructionFile, OnDemand, ParseReport, StdFs};
 use fusor_policy::{Policy, ToolCall, evaluate};
 use fusor_protocol::{
     CacheTtl, ContentBlock, Decision, Effort, ErrorClass, LogEvent, Message, ModelRef, RequestMeta,
@@ -168,6 +169,8 @@ pub struct Session {
     spend: Decimal,
     /// Model turns that completed.
     turns: u32,
+    /// Whether `run` has been called.
+    ran: bool,
 }
 
 impl Session {
@@ -219,7 +222,17 @@ impl Session {
             history: Vec::new(),
             spend: Decimal::ZERO,
             turns: 0,
+            ran: false,
         })
+    }
+
+    /// What on-demand instruction loading skipped or could not read since the last call;
+    /// empty when on-demand loading is off.
+    pub fn take_on_demand_report(&mut self) -> ParseReport {
+        self.on_demand
+            .as_mut()
+            .map(OnDemand::take_report)
+            .unwrap_or_default()
     }
 
     pub fn id(&self) -> &SessionId {
@@ -233,7 +246,16 @@ impl Session {
 
     /// Runs `prompt` until the model ends its turn or a limit, error or `cancel` stops it.
     /// Every exit kills the session's remaining commands and logs `SessionEnded`.
+    ///
+    /// A session runs once in M0: a second call returns `Failed { class: Invalid }` without
+    /// sending a request or logging anything.
     pub async fn run(&mut self, prompt: String, cancel: CancellationToken) -> TurnOutcome {
+        if self.ran {
+            return TurnOutcome::Failed {
+                class: ErrorClass::Invalid,
+            };
+        }
+        self.ran = true;
         self.ctx.cancel = cancel.clone();
         let outcome = match self.drive(prompt, &cancel).await {
             Ok(o) => o,
@@ -293,10 +315,12 @@ impl Session {
             let started = self.clock.now();
             // Each failed attempt is logged and its billed usage charged here, once; the
             // error `with_retries` finally returns is one of them and is not charged again.
-            let mut log_error = None;
+            // Retries stop once the spend reaches the budget or a log write fails.
+            let mut halted = None;
             let sent = {
                 let (store, lock, price, spend) =
                     (&self.store, &self.lock, &self.price, &mut self.spend);
+                let budget = self.cfg.budget_usd;
                 let on_attempt = |e: &ProviderError, attempt: u32| {
                     if let Some(u) = &e.usage {
                         *spend += turn_cost(price, u);
@@ -307,31 +331,47 @@ impl Session {
                         usage: e.usage,
                     };
                     if let Err(err) = store.append(lock, &ev) {
-                        log_error.get_or_insert(err);
+                        halted = Some(Halt::Log(err));
+                        return ControlFlow::Break(());
                     }
+                    if budget.is_some_and(|b| *spend >= b) {
+                        halted = Some(Halt::Budget);
+                        return ControlFlow::Break(());
+                    }
+                    ControlFlow::Continue(())
                 };
                 let provider = self.provider.as_ref();
                 let send = with_retries(&self.cfg.retry, self.clock.as_ref(), on_attempt, || {
                     stream_turn(provider, &req)
                 });
+                // A cancel mid-stream drops the attempt, and with it the usage billed so far:
+                // the provider reports usage only when a stream ends or fails. Fixed when it
+                // exposes running usage.
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => None,
                     r = send => Some(r),
                 }
             };
-            if let Some(e) = log_error {
-                return Err(e);
-            }
             let Some(sent) = sent else {
                 return Ok(TurnOutcome::Interrupted);
             };
-            let (stop, usage, message) = match sent {
-                Ok(t) => t,
-                Err(e) => return Ok(stopped_by(e.class)),
+            let (stop, usage, message) = match (sent, halted) {
+                (Ok(t), None) => t,
+                (Ok((_, usage, _)), Some(Halt::Log(e))) => {
+                    // Unreachable while a log failure breaks the retries, but a paid
+                    // response is charged before the error ends the run.
+                    self.spend += turn_cost(&self.price, &usage);
+                    return Err(e);
+                }
+                (_, Some(Halt::Log(e))) => return Err(e),
+                (Ok(t), Some(Halt::Budget)) => t,
+                (Err(_), Some(Halt::Budget)) => return Ok(TurnOutcome::BudgetReached),
+                (Err(e), None) => return Ok(stopped_by(e.class)),
             };
             let duration_ms = millis(self.clock.now(), started);
 
+            // Charged before anything below can fail, so a paid turn always counts.
             let cost = turn_cost(&self.price, &usage);
             self.spend += cost;
             self.turns += 1;
@@ -381,7 +421,8 @@ impl Session {
 
     /// Answers every tool call in `message` in one user message, followed by any instruction
     /// files the calls brought in as a system message. Calls in a message cut off by
-    /// `max_tokens` do not run. Returns whether `cancel` fired; calls not yet run then get an
+    /// `max_tokens` do not run: the last call, the one cut off, is told to split the work, and
+    /// any complete calls before it are told to send again. Returns whether `cancel` fired; calls not yet run then get an
     /// error result, so history stays well formed.
     async fn answer_tools(
         &mut self,
@@ -392,7 +433,11 @@ impl Session {
         let mut results = Vec::new();
         let mut touched = Vec::new();
         let mut interrupted = false;
-        for block in &message.content {
+        let last_call = message
+            .content
+            .iter()
+            .rposition(|b| matches!(b, ContentBlock::ToolUse { .. }));
+        for (i, block) in message.content.iter().enumerate() {
             let ContentBlock::ToolUse {
                 id, name, input, ..
             } = block
@@ -404,9 +449,14 @@ impl Session {
                 interrupted = true;
                 ToolOutput::error("interrupted by the user before this call ran")
             } else if cut_off {
-                let reason = "the response hit its output token limit while writing this \
-                    call, so it did not run; split the work into smaller steps, such as \
-                    several smaller writes or edits";
+                let reason = if Some(i) == last_call {
+                    "the response hit its output token limit while writing this call, so it \
+                     did not run; split the work into smaller steps, such as several smaller \
+                     writes or edits"
+                } else {
+                    "not run because the response was cut off at its output token limit \
+                     after this call; send it again"
+                };
                 self.log_call(
                     id,
                     name,
@@ -457,7 +507,12 @@ impl Session {
         let mut files = Vec::new();
         if let Some(od) = &mut self.on_demand {
             for p in &touched {
-                files.extend(od.on_touch(p, &self.fs));
+                // A searched directory brings in its own instruction files too.
+                if p.is_dir() {
+                    files.extend(od.on_dir(p, &self.fs));
+                } else {
+                    files.extend(od.on_touch(p, &self.fs));
+                }
             }
         }
         if !files.is_empty() {
@@ -574,6 +629,14 @@ impl Session {
     fn log(&self, ev: &LogEvent) -> Result<(), StoreError> {
         self.store.append(&self.lock, ev).map(|_| ())
     }
+}
+
+/// Why the loop stopped retrying a request early.
+enum Halt {
+    /// The spend reached the budget.
+    Budget,
+    /// Logging an attempt failed.
+    Log(StoreError),
 }
 
 /// Streams one response to its end: its stop reason, usage and whole message.

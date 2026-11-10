@@ -431,6 +431,78 @@ async fn budget_stops_before_next_request() {
 }
 
 #[tokio::test]
+async fn budget_reached_when_spend_equals_it_exactly() {
+    let e = env();
+    let mut c = cfg();
+    // The first turn costs exactly the budget.
+    c.budget_usd = Some(turn_cost(&price(), &usage(4_000)));
+    let script = vec![
+        turn_with(
+            vec![tool_use("t", "Glob", json!({"pattern": "*"}))],
+            StopReason::ToolUse,
+            usage(4_000),
+        ),
+        end("never"),
+    ];
+    let (mut s, b) = session(&e, script, c.clone());
+    let out = s.run("go".into(), CancellationToken::new()).await;
+    assert_eq!(out, TurnOutcome::BudgetReached);
+    assert_eq!(b.fake.requests().len(), 1);
+    assert_eq!(Some(s.spend_usd()), c.budget_usd);
+}
+
+#[tokio::test]
+async fn budget_is_checked_between_retry_attempts() {
+    let e = env();
+    let mut c = cfg();
+    c.budget_usd = Some("0.10".parse().unwrap());
+    // A dropped attempt billed $0.12 spends the budget, so no retry goes out.
+    let billed = Usage {
+        output: 4_800,
+        ..Usage::default()
+    };
+    let script = vec![err(ErrorClass::Dropped, Some(billed)), end("never")];
+    let (mut s, b) = session(&e, script, c);
+    let out = s.run("go".into(), CancellationToken::new()).await;
+    assert_eq!(out, TurnOutcome::BudgetReached);
+    assert_eq!(b.fake.requests().len(), 1);
+    assert_eq!(s.spend_usd(), "0.12".parse::<Decimal>().unwrap());
+    assert_eq!(
+        events(&e.store, s.id()).last(),
+        Some(&LogEvent::SessionEnded {
+            outcome: SessionOutcome::BudgetReached
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_session_runs_once() {
+    let e = env();
+    let (mut s, b) = session(&e, vec![end("one"), end("two")], cfg());
+    assert_eq!(
+        s.run("first".into(), CancellationToken::new()).await,
+        completed("one")
+    );
+    let logged = events(&e.store, s.id()).len();
+    let out = s.run("second".into(), CancellationToken::new()).await;
+    assert_eq!(
+        out,
+        TurnOutcome::Failed {
+            class: ErrorClass::Invalid
+        }
+    );
+    assert_eq!(b.fake.requests().len(), 1);
+    let ev = events(&e.store, s.id());
+    assert_eq!(ev.len(), logged, "the second run logs nothing");
+    let ended = ev
+        .iter()
+        .filter(|ev| matches!(ev, LogEvent::SessionEnded { .. }))
+        .count();
+    assert_eq!(ended, 1);
+    assert!(matches!(ev.last(), Some(LogEvent::SessionEnded { .. })));
+}
+
+#[tokio::test]
 async fn max_turns_stops() {
     let e = env();
     let mut c = cfg();
@@ -536,11 +608,14 @@ async fn max_tokens_inside_tool_use_asks_the_model_to_split_the_work() {
     let e = env();
     let script = vec![
         turn(
-            vec![tool_use(
-                "w",
-                "Write",
-                json!({"__invalid_json__": "{\"file_path\": \"big.txt\", \"content\": \"aaa"}),
-            )],
+            vec![
+                tool_use("g", "Glob", json!({"pattern": "*"})),
+                tool_use(
+                    "w",
+                    "Write",
+                    json!({"__invalid_json__": "{\"file_path\": \"big.txt\", \"content\": \"aaa"}),
+                ),
+            ],
             StopReason::MaxTokens,
         ),
         end("split"),
@@ -550,10 +625,24 @@ async fn max_tokens_inside_tool_use_asks_the_model_to_split_the_work() {
     assert_eq!(out, completed("split"));
     let reqs = b.fake.requests();
     assert_eq!(reqs.len(), 2);
-    let r = &last_results(&reqs[1])[0];
-    assert_eq!(r.0, "w");
-    assert!(r.2);
-    assert!(r.1.contains("split"), "{}", r.1);
+    let results = last_results(&reqs[1]);
+    // The complete call before the cut-off one did not run either, and is told to resend.
+    assert_eq!(results[0].0, "g");
+    assert!(results[0].2);
+    assert!(
+        results[0].1.contains("cut off") && results[0].1.contains("send it again"),
+        "{}",
+        results[0].1
+    );
+    assert!(!results[0].1.contains("split"), "{}", results[0].1);
+    // Only the call the limit cut off gets the token-limit reason.
+    assert_eq!(results[1].0, "w");
+    assert!(results[1].2);
+    assert!(
+        results[1].1.contains("output token limit") && results[1].1.contains("split"),
+        "{}",
+        results[1].1
+    );
     assert!(!e.root.join("big.txt").exists());
 }
 
@@ -786,6 +875,84 @@ async fn nested_instructions_arrive_as_system_message_after_touch() {
     let reqs = fake.requests();
     assert!(reqs[1].messages.iter().all(|m| m.role != Role::System));
     assert_eq!(reqs[1].messages.len(), 3);
+}
+
+#[tokio::test]
+async fn searched_directory_loads_its_own_instructions() {
+    let e = env();
+    nested_project(&e);
+    let script = vec![
+        turn(
+            vec![tool_use(
+                "g",
+                "Glob",
+                json!({"pattern": "*.txt", "path": "sub"}),
+            )],
+            StopReason::ToolUse,
+        ),
+        end("ok"),
+    ];
+    let od = on_demand(&e, &[]);
+    let (deps, fake, _) = deps_with(
+        &e,
+        script,
+        policy(&e, PermissionMode::Default, true),
+        vec![],
+        Some(od),
+        Arc::new(FakeClock::new()),
+    );
+    let mut s = Session::new(deps, cfg()).unwrap();
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("ok")
+    );
+    let msgs = &fake.requests()[1].messages;
+    let system: Vec<&Message> = msgs.iter().filter(|m| m.role == Role::System).collect();
+    assert_eq!(system.len(), 1);
+    let ContentBlock::Text { text: sys, .. } = &system[0].content[0] else {
+        panic!("{:?}", system[0]);
+    };
+    assert!(sys.contains("Nested rule: use tabs."), "{sys}");
+}
+
+#[tokio::test]
+async fn on_demand_report_is_surfaced() {
+    let e = env();
+    fs::create_dir_all(e.root.join("sub")).unwrap();
+    fs::write(e.base.join("outside.md"), "OUTSIDE").unwrap();
+    fs::write(e.root.join("sub/CLAUDE.md"), "Import: @../../outside.md\n").unwrap();
+    fs::write(e.root.join("sub/f.txt"), "content\n").unwrap();
+    let script = vec![
+        turn(
+            vec![tool_use("r", "Read", json!({"file_path": "sub/f.txt"}))],
+            StopReason::ToolUse,
+        ),
+        end("ok"),
+    ];
+    let od = on_demand(&e, &[]);
+    let (deps, fake, _) = deps_with(
+        &e,
+        script,
+        policy(&e, PermissionMode::Default, true),
+        vec![],
+        Some(od),
+        Arc::new(FakeClock::new()),
+    );
+    let mut s = Session::new(deps, cfg()).unwrap();
+    s.run("go".into(), CancellationToken::new()).await;
+    // The nested file loaded, without the import that reaches outside the project.
+    let sent = format!("{:?}", fake.requests()[1].messages);
+    assert!(sent.contains("Import:"), "{sent}");
+    assert!(!sent.contains("OUTSIDE"), "{sent}");
+    let report = s.take_on_demand_report();
+    assert!(!report.is_empty(), "{report:?}");
+    assert!(format!("{report:?}").contains("outside.md"), "{report:?}");
+    assert!(s.take_on_demand_report().is_empty());
+
+    // Without on-demand loading the report is empty.
+    let (mut s, _) = session(&e, vec![end("ok")], cfg());
+    s.run("go".into(), CancellationToken::new()).await;
+    assert!(s.take_on_demand_report().is_empty());
 }
 
 #[tokio::test]
@@ -1157,4 +1324,82 @@ async fn run_future_is_send() {
     let (mut s, _) = session(&e, vec![end("ok")], cfg());
     let out = assert_send(s.run("go".into(), CancellationToken::new())).await;
     assert_eq!(out, completed("ok"));
+}
+
+/// A provider that corrupts the session log as each request goes out, so the loop's next
+/// log write fails, then answers from its script.
+struct LogBreaker {
+    log: std::sync::Mutex<Option<PathBuf>>,
+    inner: FakeProvider,
+}
+
+#[async_trait]
+impl fusor_provider::Provider for LogBreaker {
+    fn id(&self) -> ProviderId {
+        ProviderId::Anthropic
+    }
+
+    async fn stream(
+        &self,
+        req: &ModelRequest,
+    ) -> Result<
+        futures::stream::BoxStream<'static, Result<fusor_provider::StreamEvent, ProviderError>>,
+        ProviderError,
+    > {
+        let path = self.log.lock().unwrap().clone().unwrap();
+        // A committed line that is JSON but no record: the store refuses to append after it.
+        let mut f = fs::OpenOptions::new().append(true).open(path).unwrap();
+        std::io::Write::write_all(&mut f, b"{}\n").unwrap();
+        self.inner.stream(req).await
+    }
+}
+
+#[tokio::test]
+async fn log_failure_stops_retries_and_keeps_paid_spend() {
+    let cost = |out: u64| turn_cost(&price(), &usage(out));
+    let failed = TurnOutcome::Failed {
+        class: ErrorClass::Invalid,
+    };
+    for (script, requests) in [
+        // A failed attempt whose log write fails: no retry, and its usage is still charged.
+        (
+            vec![err(ErrorClass::Dropped, Some(usage(1_000))), end("never")],
+            1,
+        ),
+        // A paid success whose log write fails: its cost is still charged.
+        (
+            vec![turn_with(
+                vec![text("ok")],
+                StopReason::EndTurn,
+                usage(1_000),
+            )],
+            1,
+        ),
+    ] {
+        let e = env();
+        let breaker = Arc::new(LogBreaker {
+            log: std::sync::Mutex::new(None),
+            inner: FakeProvider::new(script),
+        });
+        let (mut deps, _, _) = deps_with(
+            &e,
+            vec![],
+            policy(&e, PermissionMode::Default, true),
+            vec![],
+            None,
+            Arc::new(FakeClock::new()),
+        );
+        deps.provider = breaker.clone();
+        let mut s = Session::new(deps, cfg()).unwrap();
+        let log = e
+            .base
+            .join("fusor/sessions")
+            .join(s.id().to_string())
+            .join("log.jsonl");
+        *breaker.log.lock().unwrap() = Some(log);
+        let out = s.run("go".into(), CancellationToken::new()).await;
+        assert_eq!(out, failed);
+        assert_eq!(breaker.inner.requests().len(), requests);
+        assert_eq!(s.spend_usd(), cost(1_000));
+    }
 }
