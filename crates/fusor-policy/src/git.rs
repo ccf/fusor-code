@@ -798,7 +798,10 @@ pub(crate) fn approvable(args: &[String]) -> bool {
 /// `archive` and `format-patch`), `--output-directory`, `checkout-index --prefix`,
 /// `bundle create FILE`, and `config --file`/`-f`. Long options match any abbreviation of
 /// three or more characters.
-pub(crate) fn output_paths(args: &[String]) -> Vec<String> {
+///
+/// `is_revision` tells a `checkout`/`restore` operand before any `--` that names a
+/// revision (and so writes nothing by that name) from one that names a path.
+pub(crate) fn output_paths(args: &[String], is_revision: &dyn Fn(&str) -> bool) -> Vec<String> {
     let g = crate::denied::git_args(args);
     let Some(i) = g.sub else {
         return Vec::new();
@@ -818,9 +821,13 @@ pub(crate) fn output_paths(args: &[String]) -> Vec<String> {
                 .cloned()
                 .collect(),
         };
-        // Every operand, a single one included: `git checkout PATH` restores PATH from
-        // the index. A branch or commit name that is not a path matches nothing protected.
-        out.extend(operands);
+        // After `--`, every word is a path. Without `--`, every operand that is not a
+        // revision is one, a single operand included (`git checkout PATH` restores PATH from
+        // the index). The tree-ish before `--` and `--source`/`-s` values never are.
+        match rest.iter().position(|a| a == "--") {
+            Some(d) => out.extend(rest[d + 1..].iter().cloned()),
+            None => out.extend(operands.into_iter().filter(|o| !is_revision(o))),
+        }
     }
     // `git mv` and `git rm` change every operand, sources included, and `git mv` writes
     // `DEST/basename(SOURCE)`.

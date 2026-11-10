@@ -3938,3 +3938,57 @@ fn r16_redirects_after_cd_resolve_from_every_cwd() {
     );
     assert_eq!(kind(&got), "ask", "acceptEdits: {got:?}");
 }
+
+#[test]
+fn r16_checkout_revisions_are_not_writes() {
+    let (_dir, home, root) = source_tree();
+    std::fs::create_dir_all(root.join(".git/refs/heads")).unwrap();
+    std::fs::write(root.join(".git/refs/heads/.husky-fix"), "0\n").unwrap();
+    std::fs::write(
+        root.join(".git/packed-refs"),
+        "# pack-refs\n0 refs/tags/.claude-v1\n",
+    )
+    .unwrap();
+    let p = tree_policy(
+        &home,
+        &root,
+        &["Bash(git *)"],
+        PermissionMode::Default,
+        true,
+    );
+    for cmd in [
+        "git checkout HEAD",
+        "git checkout HEAD -- src/a.rs",
+        "git checkout main",
+        "git checkout @",
+        "git checkout ORIG_HEAD -- src/a.rs",
+        "git checkout .husky-fix",
+        "git checkout .claude-v1",
+        "git restore -s HEAD src/a.rs",
+    ] {
+        let got = tree_call(&p, &root, "Bash", json!({ "command": cmd }));
+        assert_eq!(kind(&got), "allow", "{cmd:?}: {got:?}");
+    }
+    // Revision syntax the strict lexer refuses: not a protected write, so bypass allows it.
+    let b = tree_policy(&home, &root, &[], PermissionMode::BypassPermissions, true);
+    let got = tree_call(
+        &b,
+        &root,
+        "Bash",
+        json!({ "command": "git checkout HEAD~1 -- src/a.rs" }),
+    );
+    assert_eq!(kind(&got), "allow", "HEAD~1 under bypass: {got:?}");
+    for cmd in [
+        "git checkout HEAD -- .husky/pre-commit",
+        "git checkout .husky/pre-commit",
+        "git checkout .bashrc",
+        "git checkout .claude/settings.json",
+    ] {
+        assert_tree_refused(&home, &root, &["Bash(git *)"], cmd);
+    }
+    // A ref name that is also a protected path on disk stays a write candidate.
+    std::fs::create_dir_all(root.join(".husky-fix")).unwrap();
+    std::fs::write(root.join(".husky-fix/x"), "x").unwrap();
+    std::fs::write(root.join(".git/refs/heads/.husky"), "0\n").unwrap();
+    assert_tree_refused(&home, &root, &["Bash(git *)"], "git checkout .husky");
+}

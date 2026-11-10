@@ -1020,7 +1020,9 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
         let is_mv = basename(name) == "mv";
         let Writes { targets, sources } = if basename(name) == "git" {
             Writes {
-                targets: crate::git::output_paths(args),
+                targets: crate::git::output_paths(args, &|name| {
+                    is_git_revision(name, &p.project_root, &cwds)
+                }),
                 ..Writes::default()
             }
         } else {
@@ -1484,6 +1486,40 @@ fn expanded_word_secrecy(cx: &Ctx, word: &str, cwds: &[PathBuf]) -> Secrecy {
         }
     }
     worst
+}
+
+/// Whether a `git checkout`/`restore` operand names a revision rather than a path: `HEAD`,
+/// `@`, any `*_HEAD` (`ORIG_HEAD`, `MERGE_HEAD`; `FETCH_HEAD` has its own rule), revision
+/// syntax (`~`, `^`, `@{`), or a branch, tag or remote ref of the project's repository
+/// (loose or in `packed-refs`). A name that also exists as a path from some cwd stays a
+/// path, to fail safe.
+fn is_git_revision(name: &str, project_root: &Path, cwds: &[PathBuf]) -> bool {
+    if cwds
+        .iter()
+        .any(|d| std::fs::symlink_metadata(d.join(name)).is_ok())
+    {
+        return false;
+    }
+    if name == "HEAD" || name == "@" || name.ends_with("_HEAD") {
+        return true;
+    }
+    if name.contains(['~', '^']) || name.contains("@{") {
+        return true;
+    }
+    let git = project_root.join(".git");
+    let loose = ["refs/heads", "refs/tags", "refs/remotes"]
+        .iter()
+        .any(|d| git.join(d).join(name).is_file());
+    let packed = std::fs::read_to_string(git.join("packed-refs")).is_ok_and(|text| {
+        text.lines().any(|l| {
+            l.split_whitespace().nth(1).is_some_and(|r| {
+                ["refs/heads/", "refs/tags/", "refs/remotes/"]
+                    .iter()
+                    .any(|p| r.strip_prefix(p) == Some(name))
+            })
+        })
+    });
+    loose || packed
 }
 
 /// What a command writes through its operands.
