@@ -24,6 +24,16 @@ fn replace_with(
     mode: Option<u32>,
     fill: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<Metadata> {
+    replace_with_sync(target, mode, fill, sync_dir)
+}
+
+/// [`replace_with`], with the directory sync as a seam tests can fail.
+fn replace_with_sync(
+    target: &Path,
+    mode: Option<u32>,
+    fill: impl FnOnce(&mut File) -> io::Result<()>,
+    sync_dir: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<Metadata> {
     let dir = match target.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
@@ -32,7 +42,7 @@ fn replace_with(
         .file_name()
         .ok_or_else(|| io::Error::other("the path names no file"))?;
     let Some(mode) = mode else {
-        return create_new(target, dir, fill);
+        return create_new(target, dir, fill, sync_dir);
     };
     refuse_link(target)?;
     let (tmp, mut file) = create_temp(dir, &name.to_string_lossy())?;
@@ -45,11 +55,12 @@ fn replace_with(
         // following it, so a link planted in between is never written through.
         refuse_link(target)?;
         fs::rename(&tmp, target)?;
-        File::open(dir)?.sync_all()?;
         Ok(meta)
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
+    match result {
+        // Best-effort: the file's fsync made the data durable and the name is visible.
+        Ok(_) => drop(sync_dir(dir)),
+        Err(_) => drop(fs::remove_file(&tmp)),
     }
     result
 }
@@ -61,19 +72,25 @@ fn create_new(
     target: &Path,
     dir: &Path,
     fill: impl FnOnce(&mut File) -> io::Result<()>,
+    sync_dir: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<Metadata> {
     let mut file = open_new(target)?;
     let result = (|| {
         fill(&mut file)?;
         file.sync_all()?;
-        let meta = file.metadata()?;
-        File::open(dir)?.sync_all()?;
-        Ok(meta)
+        file.metadata()
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(target);
+    match result {
+        // Best-effort: the file's fsync made the data durable and the name is visible.
+        Ok(_) => drop(sync_dir(dir)),
+        Err(_) => drop(fs::remove_file(target)),
     }
     result
+}
+
+/// Flushes `dir`'s entries to disk, so a new or renamed name survives a crash.
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
 }
 
 /// An error if `target` is a symbolic link or not a regular file.
@@ -230,5 +247,27 @@ mod tests {
         .unwrap();
         assert_eq!(seen, ["fresh.txt"]);
         assert_eq!(fs::read(&fresh).unwrap(), b"x");
+    }
+
+    #[test]
+    fn a_failed_directory_sync_after_the_commit_point_keeps_the_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fail = |_: &Path| Err(io::Error::other("dir sync failed"));
+
+        let fresh = tmp.path().join("fresh.txt");
+        let meta = replace_with_sync(&fresh, None, |f| f.write_all(b"new file"), fail).unwrap();
+        assert_eq!(meta.len(), 8);
+        assert_eq!(fs::read(&fresh).unwrap(), b"new file");
+
+        let old = tmp.path().join("old.txt");
+        fs::write(&old, b"before").unwrap();
+        let meta = replace_with_sync(&old, Some(0o644), |f| f.write_all(b"after!!"), fail).unwrap();
+        assert_eq!(meta.len(), 7);
+        assert_eq!(fs::read(&old).unwrap(), b"after!!");
+        assert!(
+            leftovers(tmp.path()).is_empty(),
+            "{:?}",
+            leftovers(tmp.path())
+        );
     }
 }
