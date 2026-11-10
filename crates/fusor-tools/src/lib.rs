@@ -38,7 +38,7 @@ pub struct ToolCtx {
     pub lock: Arc<LiveLock>,
     /// Canonical paths this session has read or written, which Write over an existing file
     /// and Edit require.
-    pub read_files: Arc<Mutex<HashSet<PathBuf>>>,
+    pub(crate) read_files: Arc<Mutex<HashSet<PathBuf>>>,
     /// The modification time and length of each file in `read_files` when this session
     /// last read or wrote it, so Write and Edit refuse a file changed since.
     stamps: Arc<Mutex<HashMap<PathBuf, Stamp>>>,
@@ -61,6 +61,10 @@ impl ToolCtx {
         lock: Arc<LiveLock>,
         cancel: CancellationToken,
     ) -> Self {
+        // Canonical, so secrets match the canonical paths the tools resolve: on macOS
+        // `/var/...` names `/private/var/...`.
+        let canonical = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
+        let (home, fusor_dir) = (canonical(home), canonical(fusor_dir));
         Self {
             cwd: Arc::new(Mutex::new(project_root.clone())),
             project_root,
@@ -84,7 +88,8 @@ impl ToolCtx {
         }
     }
 
-    pub(crate) fn has_read(&self, canonical: &Path) -> bool {
+    /// Whether this session has read or written the file at canonical path `canonical`.
+    pub fn has_read(&self, canonical: &Path) -> bool {
         lock(&self.read_files).contains(canonical)
     }
 

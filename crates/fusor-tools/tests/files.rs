@@ -179,7 +179,7 @@ async fn read_numbers_lines_and_honours_offset_limit() {
 
     // A successful read records the canonical path.
     let canon = fs::canonicalize(f.root.join("a.txt")).unwrap();
-    assert!(f.ctx.read_files.lock().unwrap().contains(&canon));
+    assert!(f.ctx.has_read(&canon));
 }
 
 #[tokio::test]
@@ -199,7 +199,7 @@ async fn read_refuses_binary_and_large_without_range() {
     assert!(out.content.contains("limit"), "{}", out.content);
     assert!(out.content.len() < 1000);
     let canon = fs::canonicalize(f.root.join("big.txt")).unwrap();
-    assert!(!f.ctx.read_files.lock().unwrap().contains(&canon));
+    assert!(!f.ctx.has_read(&canon));
 
     // With a range the read succeeds and the result stays under the 30,000-character cap.
     let out = f
@@ -211,7 +211,7 @@ async fn read_refuses_binary_and_large_without_range() {
     assert!(!out.is_error, "{}", out.content);
     assert!(out.content.chars().count() <= 30_000);
     assert!(out.content.contains("     2\tsecond"), "{}", out.content);
-    assert!(f.ctx.read_files.lock().unwrap().contains(&canon));
+    assert!(f.ctx.has_read(&canon));
 
     // Many lines, each long: the result still stays under the cap.
     let wide: String = (0..2000)
@@ -781,24 +781,19 @@ async fn glob_and_grep_are_fast_on_large_trees() {
         "{}",
         out.content
     );
-    let start = std::time::Instant::now();
+    // Before the fix, Glob took 29 s on this tree in a debug build; after it, about 0.2 s.
+    // Grep is not timed: it opens every file, so its time measures the platform.
+    assert!(
+        glob_time < Duration::from_millis(1000),
+        "Glob took {glob_time:?}"
+    );
     let out = f
         .call(
             "Grep",
             json!({"pattern": "nomatch", "output_mode": "count"}),
         )
         .await;
-    let grep_time = start.elapsed();
     assert!(out.content.contains("No files"), "{}", out.content);
-    // Before the fix, Glob took 29 s on this tree in a debug build; after it, about 0.2 s (Grep, which opens every file, about 0.5 s).
-    assert!(
-        glob_time < Duration::from_millis(1000),
-        "Glob took {glob_time:?}"
-    );
-    assert!(
-        grep_time < Duration::from_millis(3000),
-        "Grep took {grep_time:?}"
-    );
 }
 
 #[tokio::test]
@@ -833,8 +828,7 @@ async fn non_regular_files_are_refused_promptly() {
     let fifo = f.root.join("pipe");
     mkfifo(&fifo);
     let p = f.path("pipe");
-    // Pretend it was read, so Edit and Write reach the file itself.
-    f.ctx.read_files.lock().unwrap().insert(fifo.clone());
+    // Edit and Write check the file type before asking for a prior Read.
     for (tool, input) in [
         ("Read", json!({"file_path": p})),
         (
@@ -930,7 +924,7 @@ async fn read_rejects_zero_limit() {
     assert!(out.is_error);
     assert!(out.content.contains("limit"), "{}", out.content);
     let canon = fs::canonicalize(f.root.join("a.txt")).unwrap();
-    assert!(!f.ctx.read_files.lock().unwrap().contains(&canon));
+    assert!(!f.ctx.has_read(&canon));
 }
 
 #[tokio::test]
@@ -978,5 +972,30 @@ async fn grep_glob_with_slash_matches_when_path_is_a_file() {
             json!({"pattern": "needle", "path": f.path("src/a.rs"), "glob": "other/*.rs"}),
         )
         .await;
+    assert!(out.content.contains("No files"), "{}", out.content);
+}
+
+#[tokio::test]
+async fn trust_file_is_skipped_when_fusor_dir_is_given_through_a_link() {
+    let f = fixture();
+    // The Fusor directory lives in the project, and is named through a link to it, as
+    // `/var/...` names `/private/var/...` on macOS.
+    f.write("state/trust.json", "SECRET_MARKER\n");
+    f.write("ok.txt", "SECRET_MARKER\n");
+    let link = f.root.parent().unwrap().join("fusor-link");
+    std::os::unix::fs::symlink(f.root.join("state"), &link).unwrap();
+    let ctx = ToolCtx::new(
+        f.root.clone(),
+        f.root.parent().unwrap().join("home"),
+        link,
+        Arc::clone(&f.ctx.store),
+        Arc::clone(&f.ctx.lock),
+        CancellationToken::new(),
+    );
+    let grep = f.reg.get("Grep").unwrap();
+    let out = grep.call(json!({"pattern": "SECRET_MARKER"}), &ctx).await;
+    assert_eq!(out.content.trim_end(), f.path("ok.txt"), "{}", out.content);
+    let glob = f.reg.get("Glob").unwrap();
+    let out = glob.call(json!({"pattern": "**/*.json"}), &ctx).await;
     assert!(out.content.contains("No files"), "{}", out.content);
 }
