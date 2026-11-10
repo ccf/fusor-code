@@ -12,6 +12,9 @@ const PROVIDER_KEYS: [&str; 5] = [
     "CLAUDE_CODE_OAUTH_TOKEN",
 ];
 
+/// Files bash or sh source on startup, which could re-export what was removed.
+const STARTUP_FILES: [&str; 2] = ["BASH_ENV", "ENV"];
+
 /// Name segments that mark a variable secret.
 const SECRET_SEGMENTS: [&str; 8] = [
     "KEY",
@@ -29,6 +32,10 @@ const SECRET_SEGMENTS: [&str; 8] = [
 /// working tree, whose config could run commands.
 const GIT_GUARD: [(&str, &str); 1] = [("safe.bareRepository", "explicit")];
 
+/// `GIT_GUARD` in git's own quoting for `GIT_CONFIG_PARAMETERS`, which git reads after the
+/// `GIT_CONFIG_COUNT` entries, so an inherited value there would otherwise win.
+const GIT_GUARD_PARAMETERS: &str = "'safe.bareRepository'='explicit'";
+
 /// Whether `name` is secret-named: any `_`-separated segment of its uppercased form is
 /// `KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PASSWD`, `CREDENTIAL`, `CREDENTIALS` or
 /// `PRIVATE`, or it ends in `APIKEY`.
@@ -39,30 +46,52 @@ pub fn is_secret_name(name: &str) -> bool {
 
 /// The environment for a child process, from the parent's.
 ///
-/// Provider keys and secret-named variables are removed. The user's own
-/// `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>` entries are kept in order
-/// (`GIT_CONFIG_KEY_<n>` is secret-named by the segment rule, so they are carried over
-/// explicitly), renumbered without gaps, and followed by [`GIT_GUARD`].
+/// Provider keys, secret-named variables and `BASH_ENV`/`ENV` are removed, and
+/// `GIT_TERMINAL_PROMPT=0` is set. The user's own
+/// `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>` entries are kept in index
+/// order (`GIT_CONFIG_KEY_<n>` is secret-named by the segment rule, so they are carried over
+/// explicitly), renumbered without gaps, and followed by [`GIT_GUARD`]. An inherited
+/// `GIT_CONFIG_PARAMETERS` gets the guard appended, since git reads it last.
 pub fn child_env(parent: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut env: BTreeMap<String, String> = parent
         .iter()
         .filter(|(k, _)| {
-            !PROVIDER_KEYS.contains(&k.as_str()) && !is_secret_name(k) && !is_git_config(k)
+            !PROVIDER_KEYS.contains(&k.as_str())
+                && !STARTUP_FILES.contains(&k.as_str())
+                && !is_secret_name(k)
+                && !is_git_config(k)
         })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
+    if let Some(p) = parent.get("GIT_CONFIG_PARAMETERS") {
+        env.insert(
+            "GIT_CONFIG_PARAMETERS".into(),
+            format!("{p} {GIT_GUARD_PARAMETERS}"),
+        );
+    }
 
-    let count: usize = parent
+    // The indices actually present below the count, so a huge count costs nothing.
+    let count: u64 = parent
         .get("GIT_CONFIG_COUNT")
         .and_then(|c| c.trim().parse().ok())
         .unwrap_or(0);
-    let user = (0..count).filter_map(|i| {
-        let key = parent.get(&format!("GIT_CONFIG_KEY_{i}"))?;
-        let value = parent.get(&format!("GIT_CONFIG_VALUE_{i}"))?;
-        Some((key.as_str(), value.as_str()))
-    });
+    let mut user: Vec<(u64, &str, &str)> = parent
+        .iter()
+        .filter_map(|(k, key)| {
+            let i = k.strip_prefix("GIT_CONFIG_KEY_")?;
+            // Only the decimal form git itself looks up: `GIT_CONFIG_KEY_007` is not entry 7.
+            let n: u64 = i
+                .parse()
+                .ok()
+                .filter(|n: &u64| *n < count && n.to_string() == i)?;
+            let value = parent.get(&format!("GIT_CONFIG_VALUE_{i}"))?;
+            Some((n, key.as_str(), value.as_str()))
+        })
+        .collect();
+    user.sort_unstable_by_key(|(n, ..)| *n);
     let mut n = 0;
-    for (key, value) in user.chain(GIT_GUARD) {
+    for (key, value) in user.into_iter().map(|(_, k, v)| (k, v)).chain(GIT_GUARD) {
         env.insert(format!("GIT_CONFIG_KEY_{n}"), key.into());
         env.insert(format!("GIT_CONFIG_VALUE_{n}"), value.into());
         n += 1;

@@ -1,6 +1,6 @@
 //! The built-in tools: file reads and edits, search and shell.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -63,12 +63,18 @@ pub struct ToolCtx {
     pub cap_chars: usize,
     /// The blobs this session's tool results point to, by SHA-256, which ReadStored may read.
     stored: Arc<Mutex<HashMap<String, BlobRef>>>,
+    /// The most bytes of one Bash result stored.
+    store_limit: u64,
+    /// The environment Bash's child environment is built from; `None` for the process
+    /// environment, read at each call.
+    parent_env: Option<Arc<BTreeMap<String, String>>>,
 }
 
 impl ToolCtx {
     /// A context whose working directory starts at `project_root`, with nothing read yet.
     /// `home` and `fusor_dir` are the resolved `ConfigPaths.home` and
-    /// `ConfigPaths.fusor_dir`; the tools never read the process environment.
+    /// `ConfigPaths.fusor_dir`. Bash's child environment is built from the process
+    /// environment unless [`ToolCtx::with_parent_env`] gives another.
     pub fn new(
         project_root: PathBuf,
         home: PathBuf,
@@ -94,6 +100,8 @@ impl ToolCtx {
             groups: Arc::new(ProcessGroups::new()),
             cap_chars: CAP_CHARS,
             stored: Arc::new(Mutex::new(HashMap::new())),
+            store_limit: cap::STORE_LIMIT,
+            parent_env: None,
         }
     }
 
@@ -101,6 +109,26 @@ impl ToolCtx {
     pub fn with_groups(mut self, groups: Arc<ProcessGroups>) -> Self {
         self.groups = groups;
         self
+    }
+
+    /// Stores at most `bytes` of one Bash result (64 MiB by default); a hook for tests.
+    pub fn with_store_limit(mut self, bytes: u64) -> Self {
+        self.store_limit = bytes;
+        self
+    }
+
+    /// Builds Bash's child environment from `env` instead of the process environment.
+    pub fn with_parent_env(mut self, env: BTreeMap<String, String>) -> Self {
+        self.parent_env = Some(Arc::new(env));
+        self
+    }
+
+    /// The environment Bash's child environment is built from.
+    pub(crate) fn parent_env(&self) -> BTreeMap<String, String> {
+        match &self.parent_env {
+            Some(env) => (**env).clone(),
+            None => env::process_env(),
+        }
     }
 
     /// Caps Bash results at `n` characters.

@@ -35,6 +35,8 @@ fn child_env_strips_provider_keys_and_secret_names() {
         "GOOGLE_APPLICATION_CREDENTIALS",
         "SSH_PRIVATE_KEYFILE",
         "STRIPE_APIKEY",
+        "BASH_ENV",
+        "ENV",
     ];
     let kept = [
         "PATH",
@@ -72,6 +74,132 @@ fn child_env_strips_provider_keys_and_secret_names() {
     for n in ["TOKENIZER", "SECRETARY", "KEYS", "PASSWORDS", "APIKEYS"] {
         assert!(!is_secret_name(n), "{n} is not secret-named");
     }
+    // Git never prompts for credentials on a terminal, whatever the parent says.
+    assert_eq!(
+        child.get("GIT_TERMINAL_PROMPT").map(String::as_str),
+        Some("0")
+    );
+    let child = child_env(&map(&[("GIT_TERMINAL_PROMPT", "1")]));
+    assert_eq!(
+        child.get("GIT_TERMINAL_PROMPT").map(String::as_str),
+        Some("0")
+    );
+}
+
+#[test]
+fn huge_git_config_count_returns_promptly() {
+    let parent = map(&[
+        ("GIT_CONFIG_COUNT", "100000000000"),
+        ("GIT_CONFIG_KEY_0", "user.name"),
+        ("GIT_CONFIG_VALUE_0", "Fusor Test"),
+        ("GIT_CONFIG_KEY_3", "core.pager"),
+        ("GIT_CONFIG_KEY_12", "user.email"),
+        ("GIT_CONFIG_VALUE_12", "test@example.com"),
+        ("GIT_CONFIG_KEY_5", "core.editor"),
+        ("GIT_CONFIG_VALUE_5", "vi"),
+        ("GIT_CONFIG_KEY_x", "bogus.index"),
+        ("GIT_CONFIG_VALUE_x", "no"),
+    ]);
+    let start = Instant::now();
+    let child = child_env(&parent);
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+    let git: BTreeMap<&str, &str> = child
+        .iter()
+        .filter(|(k, _)| k.starts_with("GIT_CONFIG"))
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    // Present pairs in numeric order (5 before 12), renumbered, then the guard.
+    assert_eq!(
+        git,
+        BTreeMap::from([
+            ("GIT_CONFIG_COUNT", "4"),
+            ("GIT_CONFIG_KEY_0", "user.name"),
+            ("GIT_CONFIG_VALUE_0", "Fusor Test"),
+            ("GIT_CONFIG_KEY_1", "core.editor"),
+            ("GIT_CONFIG_VALUE_1", "vi"),
+            ("GIT_CONFIG_KEY_2", "user.email"),
+            ("GIT_CONFIG_VALUE_2", "test@example.com"),
+            ("GIT_CONFIG_KEY_3", "safe.bareRepository"),
+            ("GIT_CONFIG_VALUE_3", "explicit"),
+        ])
+    );
+    // Entries at or past the count are still dropped.
+    let child = child_env(&map(&[
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "user.name"),
+        ("GIT_CONFIG_VALUE_0", "Fusor Test"),
+        ("GIT_CONFIG_KEY_1", "core.editor"),
+        ("GIT_CONFIG_VALUE_1", "vi"),
+    ]));
+    assert_eq!(child.get("GIT_CONFIG_COUNT").map(String::as_str), Some("2"));
+    assert_eq!(
+        child.get("GIT_CONFIG_KEY_1").map(String::as_str),
+        Some("safe.bareRepository")
+    );
+}
+
+#[test]
+fn inherited_git_config_parameters_cannot_override_the_guard() {
+    let parent = map(&[
+        ("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"),
+        ("GIT_CONFIG_PARAMETERS", "'safe.bareRepository'='all'"),
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+    ]);
+    let child = child_env(&parent);
+    assert_eq!(
+        child.get("GIT_CONFIG_PARAMETERS").map(String::as_str),
+        Some("'safe.bareRepository'='all' 'safe.bareRepository'='explicit'")
+    );
+    // Without GIT_CONFIG_PARAMETERS in the parent, none is added.
+    assert!(!child_env(&map(&[])).contains_key("GIT_CONFIG_PARAMETERS"));
+
+    if git_missing() {
+        eprintln!("git not found; skipping the git half");
+        return;
+    }
+    let out = Command::new("git")
+        .args(["config", "--get", "safe.bareRepository"])
+        .env_clear()
+        .envs(&child)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "explicit\n",
+        "{out:?}"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("planted.git");
+    let init = Command::new("git")
+        .args(["init", "--quiet", "--bare"])
+        .arg(&bare)
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{init:?}");
+    let probe = |env: &BTreeMap<String, String>| {
+        Command::new("git")
+            .arg("-C")
+            .arg(&bare)
+            .args(["rev-parse", "--is-bare-repository"])
+            .env_clear()
+            .envs(env)
+            .output()
+            .unwrap()
+    };
+    // The inherited parameter alone lets git use the bare repository; the child's does not.
+    assert_eq!(String::from_utf8_lossy(&probe(&parent).stdout), "true\n");
+    let refused = probe(&child);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("safe.bareRepository"),
+        "{refused:?}"
+    );
 }
 
 #[test]
@@ -389,7 +517,95 @@ async fn processes_left_running_are_stopped_when_the_command_ends() {
         .await;
     assert!(start.elapsed() < Duration::from_secs(5));
     assert!(!out.is_error, "{out:?}");
-    assert!(out.content.contains("still running"), "{out:?}");
+    assert!(out.content.contains("were signalled"), "{out:?}");
     assert!(group_gone(first_pid(&out.content), Duration::from_secs(3)));
     assert!(f.ctx.groups.is_empty());
+}
+
+#[tokio::test]
+async fn stopped_shell_is_killed_without_waiting_for_the_grace_period() {
+    let f = fixture();
+    let start = Instant::now();
+    let out = f
+        .call(
+            "Bash",
+            json!({"command": "echo $$; kill -STOP $$", "timeout": 500}),
+        )
+        .await;
+    let took = start.elapsed();
+    assert!(took < Duration::from_millis(1_500), "took {took:?}");
+    assert!(out.is_error, "{out:?}");
+    assert!(group_gone(first_pid(&out.content), Duration::from_secs(3)));
+}
+
+#[tokio::test]
+async fn scrubbed_env_reaches_bash_end_to_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rc = tmp.path().join("rc.sh");
+    std::fs::write(&rc, "export ANTHROPIC_API_KEY=leaked-through-bash-env\n").unwrap();
+    let rc = rc.to_string_lossy().into_owned();
+    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    let parent = map(&[
+        ("PATH", &path),
+        ("ANTHROPIC_API_KEY", "sk-ant-test-parent"),
+        ("BASH_ENV", &rc),
+        ("FUSOR_PLAIN", "kept"),
+    ]);
+
+    // Control: bash -c sources BASH_ENV, so passing it on would re-export the key.
+    let control = Command::new("/bin/bash")
+        .args(["-c", "env"])
+        .env_clear()
+        .env("BASH_ENV", &rc)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&control.stdout).contains("leaked-through-bash-env"));
+
+    let mut f = fixture();
+    f.ctx = f.ctx.with_parent_env(parent);
+    let out = f.call("Bash", json!({"command": "env"})).await;
+    assert!(!out.is_error, "{out:?}");
+    assert!(out.content.contains("FUSOR_PLAIN=kept"), "{out:?}");
+    for leaked in [
+        "ANTHROPIC_API_KEY",
+        "sk-ant-test",
+        "BASH_ENV",
+        "leaked-through",
+    ] {
+        assert!(
+            !out.content.contains(leaked),
+            "{leaked} reached the command"
+        );
+    }
+}
+
+#[test]
+fn dropping_groups_does_not_block() {
+    let groups = ProcessGroups::new();
+    let sh = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("trap '' TERM; sleep 100 >/dev/null 2>&1 & echo $!")
+        .process_group(0)
+        .output()
+        .unwrap();
+    let sleeper: i32 = String::from_utf8_lossy(&sh.stdout).trim().parse().unwrap();
+    let pgid = rustix::process::getpgid(Some(Pid::from_raw(sleeper).unwrap()))
+        .unwrap()
+        .as_raw_nonzero()
+        .get();
+    groups.register(Pid::from_raw(pgid).unwrap());
+
+    let start = Instant::now();
+    drop(groups);
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        start.elapsed()
+    );
+    // The member ignores SIGTERM, so it goes only with the SIGKILL after the grace period.
+    assert!(!group_gone(pgid, Duration::from_millis(500)));
+    assert!(
+        group_gone(pgid, Duration::from_secs(4)),
+        "group {pgid} survived"
+    );
 }

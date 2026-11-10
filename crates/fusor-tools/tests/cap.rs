@@ -15,6 +15,15 @@ fn marker(len: u64, r: &BlobRef) -> String {
     )
 }
 
+/// The marker for output past the store ceiling.
+fn dropped_marker(len: u64, r: &BlobRef, dropped: u64) -> String {
+    format!(
+        "[output truncated: {len} bytes; the first {} bytes at fusor://blob/{}, {dropped} \
+         bytes past the storage limit dropped; use ReadStored]",
+        r.len, r.sha256
+    )
+}
+
 /// This process's peak resident set size in bytes.
 fn max_rss() -> u64 {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
@@ -236,4 +245,104 @@ async fn read_stored_returns_slice_and_rejects_other_sessions() {
         let out = f.call("ReadStored", json!({"pointer": bad})).await;
         assert!(out.is_error, "{bad}: {out:?}");
     }
+}
+
+#[tokio::test]
+async fn output_past_the_store_ceiling_keeps_head_and_tail() {
+    const LIMIT: u64 = 64 * 1024;
+    let f = fixture();
+    let write = |c: &mut Captured, byte: u8, n: usize| {
+        let chunk = vec![byte; 8 * 1024];
+        let mut left = n;
+        while left > 0 {
+            let k = left.min(chunk.len());
+            c.write(&chunk[..k]).unwrap();
+            left -= k;
+        }
+    };
+
+    // Just past the ceiling: the tail joins the stored end to the dropped bytes.
+    let mut c = Captured::new(f.store.clone(), f.ctx.lock.clone()).with_limit(LIMIT);
+    write(&mut c, b'a', LIMIT as usize);
+    write(&mut c, b'c', 100);
+    assert_eq!(c.len(), LIMIT + 100);
+    assert_eq!(c.dropped(), 100);
+    let out = cap_output(c, true, 1_000, &f.store, &f.ctx.lock);
+    let r = out.pointer.clone().expect("a pointer");
+    assert_eq!(r.len, LIMIT);
+    assert_eq!(
+        out.content,
+        format!(
+            "{}\n{}\n{}{}",
+            "a".repeat(400),
+            dropped_marker(LIMIT + 100, &r, 100),
+            "a".repeat(500),
+            "c".repeat(100)
+        )
+    );
+    assert_eq!(
+        f.store.get_blob(&f.id, &r, None).unwrap(),
+        vec![b'a'; LIMIT as usize]
+    );
+
+    // Far past it: the tail is the stream's real end, and memory holds only the rolling tail.
+    let mut c = Captured::new(f.store.clone(), f.ctx.lock.clone()).with_limit(LIMIT);
+    write(&mut c, b'a', LIMIT as usize);
+    write(&mut c, b'b', 3 * 1024 * 1024);
+    write(&mut c, b'c', 1_000);
+    let total = LIMIT + 3 * 1024 * 1024 + 1_000;
+    assert_eq!(c.len(), total);
+    assert_eq!(c.dropped(), total - LIMIT);
+    let out = cap_output(c, true, 1_000, &f.store, &f.ctx.lock);
+    let r = out.pointer.clone().unwrap();
+    assert_eq!(
+        out.content,
+        format!(
+            "{}\n{}\n{}",
+            "a".repeat(400),
+            dropped_marker(total, &r, total - LIMIT),
+            "c".repeat(600)
+        )
+    );
+}
+
+#[tokio::test]
+async fn endless_output_is_drained_to_the_timeout_and_stored_up_to_the_ceiling() {
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    let mut f = fixture();
+    f.ctx = f.ctx.with_store_limit(LIMIT);
+    let start = std::time::Instant::now();
+    let out = f
+        .call("Bash", json!({"command": "yes", "timeout": 1_000}))
+        .await;
+    let took = start.elapsed();
+    // The timeout, then at most the grace period, plus a margin.
+    assert!(
+        took < std::time::Duration::from_millis(1_000 + 2_000 + 1_500),
+        "{took:?}"
+    );
+    assert!(took >= std::time::Duration::from_millis(1_000), "{took:?}");
+    assert!(
+        out.is_error,
+        "{}",
+        &out.content[..200.min(out.content.len())]
+    );
+    let r = out.pointer.clone().expect("a pointer");
+    assert_eq!(r.len, LIMIT);
+    let marker = out
+        .content
+        .lines()
+        .find(|l| l.starts_with("[output truncated:"))
+        .expect("a marker");
+    let total: u64 = marker
+        .strip_prefix("[output truncated: ")
+        .and_then(|m| m.split(' ').next())
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(total > LIMIT, "{marker}");
+    assert_eq!(*marker, dropped_marker(total, &r, total - LIMIT));
+    assert!(out.content.contains("y\ny\ny\n"), "{out:?}");
+    assert!(out.content.contains("timed out after 1000 ms"), "{out:?}");
+    assert_eq!(std::fs::read_dir(f.spill_dir()).unwrap().count(), 0);
 }

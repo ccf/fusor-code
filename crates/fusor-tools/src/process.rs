@@ -17,8 +17,11 @@ pub(crate) const POLL: Duration = Duration::from_millis(20);
 /// Every process group the session has started and not yet seen end.
 ///
 /// A command's group is registered from its spawn until the group is gone, so `kill_all`
-/// reaches everything still running: it is called at session end, on cancel and on signal,
-/// and when the last reference is dropped.
+/// reaches everything still running: it is called at session end, on cancel and on signal.
+/// Dropping the last reference signals the groups too, without blocking.
+///
+/// Only the group is signalled. A process that leaves it with `setsid` or `setpgid` is not
+/// reached; the OS sandbox, not this, is what contains such a process.
 #[derive(Debug, Default)]
 pub struct ProcessGroups {
     groups: Mutex<HashSet<Pid>>,
@@ -53,9 +56,7 @@ impl ProcessGroups {
         if groups.is_empty() {
             return;
         }
-        for &g in &groups {
-            let _ = kill_process_group(g, Signal::TERM);
-        }
+        terminate(&groups);
         let end = Instant::now() + GRACE;
         let mut left = groups;
         loop {
@@ -72,8 +73,29 @@ impl ProcessGroups {
 }
 
 impl Drop for ProcessGroups {
+    /// Sends SIGTERM now and leaves the SIGKILL after the grace period to a detached thread,
+    /// so dropping never blocks an async worker.
     fn drop(&mut self) {
-        self.kill_all();
+        let groups: Vec<Pid> = lock(&self.groups).drain().collect();
+        if groups.is_empty() {
+            return;
+        }
+        terminate(&groups);
+        std::thread::spawn(move || {
+            std::thread::sleep(GRACE);
+            for g in groups.into_iter().filter(|&g| alive(g)) {
+                let _ = kill_process_group(g, Signal::KILL);
+            }
+        });
+    }
+}
+
+/// SIGTERM to each group, then SIGCONT, so a stopped process receives the SIGTERM now rather
+/// than only the SIGKILL after the grace period.
+pub(crate) fn terminate(groups: &[Pid]) {
+    for &g in groups {
+        let _ = kill_process_group(g, Signal::TERM);
+        let _ = kill_process_group(g, Signal::CONT);
     }
 }
 

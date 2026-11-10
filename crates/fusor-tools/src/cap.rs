@@ -13,15 +13,29 @@ use crate::{ToolOutput, truncate_chars};
 
 /// Output kept in memory before it spills to a file.
 const MEMORY_BYTES: usize = 1024 * 1024;
+/// The most output stored for one result; past it, output is counted and dropped.
+pub(crate) const STORE_LIMIT: u64 = 64 * 1024 * 1024;
+/// Bytes of the stream's end kept once output passes the store limit.
+const TAIL_BYTES: usize = 1024 * 1024;
 /// Characters a successful result keeps before the marker.
 const SUCCESS_HEAD_CHARS: usize = 2_000;
 /// The most bytes a character takes in UTF-8.
 const MAX_CHAR_BYTES: usize = 4;
 
-/// Output captured so far: in memory up to 1 MiB, then in a spill file of the session.
+/// Output captured so far: in memory up to 1 MiB, then in a spill file of the session, up to
+/// a store limit (64 MiB by default). Past the limit the output is still consumed, so the
+/// command never blocks on a full pipe, but only counted, with its last 1 MiB kept for the
+/// tail of the result.
 pub struct Captured {
     sink: Sink,
+    /// Bytes seen, kept or not.
     len: u64,
+    limit: u64,
+    /// Bytes seen past `limit`.
+    dropped: u64,
+    /// The end of the dropped bytes: at least the last [`TAIL_BYTES`] of them, at most twice
+    /// that.
+    rolling: Vec<u8>,
     /// Where to spill; `None` for output that was already in memory.
     store: Option<(Arc<SessionStore>, Arc<LiveLock>)>,
 }
@@ -37,6 +51,9 @@ impl Captured {
         Self {
             sink: Sink::Memory(Vec::new()),
             len: 0,
+            limit: STORE_LIMIT,
+            dropped: 0,
+            rolling: Vec::new(),
             store: Some((store, lock)),
         }
     }
@@ -46,12 +63,39 @@ impl Captured {
         Self {
             len: bytes.len() as u64,
             sink: Sink::Memory(bytes),
+            limit: u64::MAX,
+            dropped: 0,
+            rolling: Vec::new(),
             store: None,
         }
     }
 
-    /// Appends `bytes`, spilling everything to a file once memory would pass 1 MiB.
+    /// Appends `bytes`: kept up to the store limit, spilling everything to a file once memory
+    /// would pass 1 MiB, and counted past it.
     pub fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let room = self.limit.saturating_sub(self.stored());
+        let (keep, rest) = bytes.split_at(room.min(bytes.len() as u64) as usize);
+        self.keep(keep)?;
+        if !rest.is_empty() {
+            self.rolling.extend_from_slice(rest);
+            if self.rolling.len() > 2 * TAIL_BYTES {
+                self.rolling.drain(..self.rolling.len() - TAIL_BYTES);
+            }
+            self.dropped += rest.len() as u64;
+            self.len += rest.len() as u64;
+        }
+        Ok(())
+    }
+
+    /// Bytes kept for the store.
+    fn stored(&self) -> u64 {
+        self.len - self.dropped
+    }
+
+    fn keep(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
         match &mut self.sink {
             Sink::Memory(buf)
                 if buf.len() + bytes.len() <= MEMORY_BYTES || self.store.is_none() =>
@@ -74,6 +118,17 @@ impl Captured {
         Ok(())
     }
 
+    /// Stores at most `bytes`; past them, output is counted and only a rolling tail kept.
+    pub fn with_limit(mut self, bytes: u64) -> Self {
+        self.limit = bytes;
+        self
+    }
+
+    /// Bytes past the store limit, counted but not kept beyond the rolling tail.
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
     /// Bytes captured.
     pub fn len(&self) -> u64 {
         self.len
@@ -88,7 +143,7 @@ impl Captured {
         matches!(self.sink, Sink::Spill(..))
     }
 
-    /// The first `n` bytes, or all if fewer.
+    /// The first `n` stored bytes, or all if fewer.
     fn head(&self, n: usize) -> io::Result<Vec<u8>> {
         match &self.sink {
             Sink::Memory(buf) => Ok(buf[..n.min(buf.len())].to_vec()),
@@ -96,12 +151,32 @@ impl Captured {
         }
     }
 
-    /// The last `n` bytes, or all if fewer.
+    /// The last `n` bytes of the stream, or all that are kept if fewer.
     fn tail(&self, n: usize) -> io::Result<Vec<u8>> {
-        let start = self.len.saturating_sub(n as u64);
+        let r = &self.rolling;
+        if self.dropped == 0 {
+            return self.stored_tail(n);
+        }
+        if r.len() >= n {
+            return Ok(r[r.len() - n..].to_vec());
+        }
+        if r.len() as u64 == self.dropped {
+            // Nothing has left the rolling tail, so it follows the stored bytes directly.
+            let mut v = self.stored_tail(n - r.len())?;
+            v.extend_from_slice(r);
+            return Ok(v);
+        }
+        Ok(r.clone())
+    }
+
+    /// The last `n` stored bytes, or all if fewer.
+    fn stored_tail(&self, n: usize) -> io::Result<Vec<u8>> {
         match &self.sink {
-            Sink::Memory(buf) => Ok(buf[start as usize..].to_vec()),
-            Sink::Spill(_, path) => read_at(path, start, n),
+            Sink::Memory(buf) => Ok(buf[buf.len().saturating_sub(n)..].to_vec()),
+            Sink::Spill(_, path) => {
+                let start = self.stored().saturating_sub(n as u64);
+                read_at(path, start, n)
+            }
         }
     }
 
@@ -144,6 +219,8 @@ fn read_at(path: &Path, start: u64, n: usize) -> io::Result<Vec<u8>> {
 /// `[output truncated: N bytes; full output at fusor://blob/<sha>; use ReadStored]`. A
 /// failure keeps 40% of the cap from the head and 60% from the tail, with the marker
 /// between, since errors tend to be at the end. Only the kept bytes are read into memory.
+/// Output past the store limit is not stored; the marker then gives the stored and dropped
+/// byte counts, and the tail still comes from the stream's real end.
 pub fn cap_output(
     mut captured: Captured,
     is_error: bool,
@@ -161,7 +238,8 @@ pub fn cap_output(
     // Every character takes at least one byte, so output within `cap_chars` bytes fits; past
     // `cap_chars * 4` bytes it cannot.
     let len = captured.len();
-    if len <= cap_chars.saturating_mul(MAX_CHAR_BYTES) as u64 {
+    let dropped = captured.dropped();
+    if dropped == 0 && len <= cap_chars.saturating_mul(MAX_CHAR_BYTES) as u64 {
         let bytes = match captured.head(len as usize) {
             Ok(b) => b,
             Err(e) => return fail(e),
@@ -193,8 +271,16 @@ pub fn cap_output(
     let tail = last_chars(&tail, tail_chars);
 
     let (marker, pointer) = match captured.store(store, lock) {
-        Ok(r) => (
+        Ok(r) if dropped == 0 => (
             format!("[output truncated: {len} bytes; full output at {r}; use ReadStored]"),
+            Some(r),
+        ),
+        Ok(r) => (
+            format!(
+                "[output truncated: {len} bytes; the first {} bytes at {r}, {dropped} bytes \
+                 past the storage limit dropped; use ReadStored]",
+                r.len
+            ),
             Some(r),
         ),
         Err(e) => (

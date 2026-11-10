@@ -1,4 +1,8 @@
-//! Bash: runs a command with `/bin/bash -c` in its own process group.
+//! Bash: runs a command with `/bin/bash -c` in its own session and process group.
+//!
+//! Timeouts, cancellation and session end signal the command's process group. A process
+//! that leaves the group with `setsid` or `setpgid` is not reached; containing that is the
+//! OS sandbox's job.
 
 use std::io;
 use std::os::fd::OwnedFd;
@@ -19,8 +23,8 @@ use tokio::process::{Child, Command};
 use tokio::time::{Sleep, sleep};
 
 use crate::cap::{Captured, cap_output};
-use crate::env::{child_env, process_env};
-use crate::process::{GRACE, POLL, ProcessGroups, alive};
+use crate::env::child_env;
+use crate::process::{GRACE, POLL, ProcessGroups, alive, terminate};
 use crate::{Tool, ToolCtx, ToolOutput, lock, parse};
 
 /// The timeout when none is given, in milliseconds.
@@ -160,12 +164,23 @@ async fn run(
         .arg(script(command, &cwd_file.0))
         .current_dir(&cwd)
         .env_clear()
-        .envs(child_env(&process_env()))
+        .envs(child_env(&ctx.parent_env()))
         .stdin(Stdio::null())
         .stdout(writer.try_clone()?)
         .stderr(writer)
-        .process_group(0)
         .kill_on_drop(true);
+    // A new session: its process group id is the shell's pid, as with `process_group(0)`, and
+    // it has no controlling terminal, so a read from /dev/tty fails at once instead of
+    // stopping the command.
+    // SAFETY: setsid is async-signal-safe and touches no memory of the parent.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     let mut child = cmd.spawn()?;
     // The command holds the pipe's write ends; drop them so end of file comes when the
     // command's processes close theirs.
@@ -177,7 +192,8 @@ async fn run(
     let group = Group::new(ctx.groups.clone(), pgid);
     let mut rx = pipe::Receiver::from_owned_fd(OwnedFd::from(reader))?;
 
-    let mut captured = Captured::new(ctx.store.clone(), ctx.lock.clone());
+    let mut captured =
+        Captured::new(ctx.store.clone(), ctx.lock.clone()).with_limit(ctx.store_limit);
     let mut buf = vec![0u8; READ_BYTES];
     let mut eof = false;
     let mut status: Option<ExitStatus> = None;
@@ -235,7 +251,7 @@ async fn run(
         End::Finished | End::Lingering => {
             if left_running {
                 notes.push(
-                    "[processes the command left still running were stopped; \
+                    "[processes the command left running were signalled to stop; \
                      run_in_background is not supported in M0]"
                         .into(),
                 );
@@ -315,9 +331,10 @@ impl Group {
         }
     }
 
-    /// SIGTERM, up to 2 seconds for the group to exit while reaping the shell, then SIGKILL.
+    /// SIGTERM and SIGCONT, up to 2 seconds for the group to exit while reaping the shell,
+    /// then SIGKILL.
     async fn kill(&self, child: &mut Child) {
-        let _ = kill_process_group(self.pgid, Signal::TERM);
+        terminate(&[self.pgid]);
         let end = Instant::now() + GRACE;
         while Instant::now() < end {
             // An exited shell stays a zombie, and keeps the group alive, until reaped.
