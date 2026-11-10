@@ -16,9 +16,14 @@ chrono = { version = "0.4.45", default-features = false, features = ["std", "clo
 clap = { version = "4.6.7", features = ["derive"] }
 fastrand = "2.5.0"
 fusor-config = { path = "crates/fusor-config", version = "0.0.1" }
+fusor-policy = { path = "crates/fusor-policy", version = "0.0.1" }
 fusor-protocol = { path = "crates/fusor-protocol", version = "0.0.1" }
+fusor-store = { path = "crates/fusor-store", version = "0.0.1" }
 futures = { version = "0.3.34", default-features = false, features = ["std"] }
 globset = "0.4.21"
+grep-regex = "0.1.14"
+grep-searcher = "0.1.17"
+ignore = "0.4.34"
 caseless = "0.2.2"
 # rustls with the ring provider and native roots; not aws-lc-rs or webpki-roots. 0.13 always
 # pulls rustls-platform-verifier, whose wasm32 dependency webpki-root-certs fails the licence check.
@@ -32,6 +37,7 @@ serde_json = { version = "1.0.154", features = ["preserve_order"] }
 sha2 = "0.11.1"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
+tokio-util = { version = "0.7.20", default-features = false }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 tree-sitter = "0.27.2"
 tree-sitter-bash = "0.25.1"

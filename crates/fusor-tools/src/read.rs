@@ -1,0 +1,176 @@
+//! Read: a text file's lines, numbered from 1.
+
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read as _};
+
+use async_trait::async_trait;
+use fusor_protocol::ToolSpec;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::{CAP_CHARS, Tool, ToolCtx, ToolOutput, parse, truncate_chars};
+
+/// Lines returned when no `limit` is given.
+const DEFAULT_LIMIT: u64 = 2_000;
+/// Files larger than this need `offset` or `limit`.
+const MAX_WHOLE_BYTES: u64 = 256 * 1024;
+/// A NUL byte in this many leading bytes marks a file binary.
+const SNIFF_BYTES: u64 = 8 * 1024;
+/// Characters kept from each line; the rest is cut.
+const MAX_LINE_CHARS: usize = 2_000;
+/// Room left under the cap for the truncation note.
+const NOTE_ROOM: usize = 200;
+
+pub(crate) struct Read;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Input {
+    file_path: String,
+    offset: Option<u64>,
+    limit: Option<u64>,
+}
+
+#[async_trait]
+impl Tool for Read {
+    fn name(&self) -> &'static str {
+        "Read"
+    }
+
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "Read".into(),
+            description: "Reads a text file and returns its lines numbered from 1, like `cat -n`. \
+                Returns at most 2000 lines from `offset` (a 1-based line number) unless `limit` \
+                says otherwise. Files over 256 KiB need `offset` or `limit`. Binary files are \
+                refused. Lines over 2000 characters are cut. A relative path resolves against \
+                the working directory."
+                .into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string", "description": "The file to read."},
+                    "offset": {"type": "integer", "minimum": 1, "description": "The line number to start from."},
+                    "limit": {"type": "integer", "minimum": 0, "description": "How many lines to return."}
+                },
+                "required": ["file_path"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn call(&self, input: Value, ctx: &ToolCtx) -> ToolOutput {
+        let input: Input = match parse("Read", input) {
+            Ok(i) => i,
+            Err(e) => return e,
+        };
+        let path = ctx.resolve(&input.file_path);
+        let canonical = match std::fs::canonicalize(&path) {
+            Ok(p) => p,
+            Err(e) => return ToolOutput::error(format!("Read: {}: {e}", path.display())),
+        };
+        match read(&canonical, input.offset, input.limit) {
+            Ok(text) => {
+                ctx.mark_read(canonical);
+                ToolOutput::ok(text)
+            }
+            Err(msg) => ToolOutput::error(format!("Read: {}: {msg}", path.display())),
+        }
+    }
+}
+
+fn read(path: &std::path::Path, offset: Option<u64>, limit: Option<u64>) -> Result<String, String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if meta.is_dir() {
+        return Err("is a directory; use Glob to list it".into());
+    }
+    let mut head = Vec::new();
+    (&file)
+        .take(SNIFF_BYTES)
+        .read_to_end(&mut head)
+        .map_err(|e| e.to_string())?;
+    if head.contains(&0) {
+        return Err("binary file (NUL byte in the first 8 KiB); not read".into());
+    }
+    if meta.len() > MAX_WHOLE_BYTES && offset.is_none() && limit.is_none() {
+        return Err(format!(
+            "file is {} bytes, over the 256 KiB limit for a whole read; pass `offset` and \
+             `limit` to read part of it, or use Grep to find the lines you need",
+            meta.len()
+        ));
+    }
+    let start = offset.unwrap_or(1).max(1);
+    let limit = limit.unwrap_or(DEFAULT_LIMIT);
+    let end = start.saturating_add(limit);
+
+    // Reopen rather than seek so the sniffed bytes are read again as lines.
+    let mut reader = BufReader::new(File::open(path).map_err(|e| e.to_string())?);
+    let mut out = String::new();
+    let mut chars = 0;
+    let mut n: u64 = 0;
+    let mut line = Vec::new();
+    while n + 1 < end {
+        if !next_line(&mut reader, &mut line).map_err(|e| e.to_string())? {
+            break;
+        }
+        n += 1;
+        if n < start {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&line);
+        let text = text.strip_suffix('\r').unwrap_or(&text);
+        let cut = truncate_chars(text, MAX_LINE_CHARS);
+        let mut entry = format!("{n:>6}\t{cut}");
+        if cut.len() < text.len() {
+            entry.push_str(" [line cut at 2000 characters]");
+        }
+        entry.push('\n');
+        let len = entry.chars().count();
+        if chars + len > CAP_CHARS - NOTE_ROOM {
+            out.push_str(&format!(
+                "[output cut at {CAP_CHARS} characters; continue with offset {n}]\n"
+            ));
+            return Ok(out);
+        }
+        chars += len;
+        out.push_str(&entry);
+    }
+    if out.is_empty() {
+        if n == 0 && start == 1 {
+            return Ok("(the file is empty)\n".into());
+        }
+        if n < start {
+            return Ok(format!(
+                "(no lines from offset {start}; the file has {n} lines)\n"
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// Reads the next line into `buf` without its `\n`, keeping at most 4 bytes per kept
+/// character (`MAX_LINE_CHARS * 4` bytes) and discarding the rest, so a huge line costs no
+/// more memory than a short one. Returns `false` at end of file.
+fn next_line(reader: &mut impl BufRead, buf: &mut Vec<u8>) -> io::Result<bool> {
+    const KEEP: usize = MAX_LINE_CHARS * 4 + 4;
+    buf.clear();
+    let mut any = false;
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok(any);
+        }
+        any = true;
+        let (take, done) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(i) => (i, true),
+            None => (chunk.len(), false),
+        };
+        let room = KEEP.saturating_sub(buf.len());
+        buf.extend_from_slice(&chunk[..take.min(room)]);
+        reader.consume(if done { take + 1 } else { take });
+        if done {
+            return Ok(true);
+        }
+    }
+}

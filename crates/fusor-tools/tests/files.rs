@@ -1,0 +1,734 @@
+use std::fs::{self, File};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use chrono::Utc;
+use fusor_protocol::{CacheTtl, Effort, ModelRef, ProviderId, SessionMeta};
+use fusor_store::SessionStore;
+use fusor_tools::{ToolCtx, ToolOutput, ToolRegistry};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+
+/// A temporary project with its own store, home and Fusor directory.
+struct Fixture {
+    _tmp: TempDir,
+    root: std::path::PathBuf,
+    ctx: ToolCtx,
+    reg: ToolRegistry,
+}
+
+fn fixture() -> Fixture {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(tmp.path()).unwrap();
+    let root = base.join("project");
+    fs::create_dir(&root).unwrap();
+    let store = Arc::new(SessionStore::open(&base.join("fusor")).unwrap());
+    let meta = SessionMeta {
+        created_at: Utc::now(),
+        cwd: root.clone(),
+        project_root: root.clone(),
+        model: ModelRef {
+            provider: ProviderId::Anthropic,
+            model: "claude-opus-5-5".into(),
+        },
+        effort: Effort::Medium,
+        cache_ttl: CacheTtl::OneHour,
+        unattended: true,
+        fusor_version: "0.0.1".into(),
+    };
+    let (_id, lock) = store.create_session(&meta).unwrap();
+    let mut ctx = ToolCtx::new(
+        root.clone(),
+        store,
+        Arc::new(lock),
+        CancellationToken::new(),
+    );
+    ctx.home = base.join("home");
+    ctx.fusor_dir = base.join("fusor");
+    Fixture {
+        _tmp: tmp,
+        root,
+        ctx,
+        reg: ToolRegistry::m0_default(),
+    }
+}
+
+impl Fixture {
+    async fn call(&self, tool: &str, input: Value) -> ToolOutput {
+        self.reg
+            .get(tool)
+            .unwrap_or_else(|| panic!("no tool {tool}"))
+            .call(input, &self.ctx)
+            .await
+    }
+
+    fn path(&self, rel: &str) -> String {
+        self.root.join(rel).to_string_lossy().into_owned()
+    }
+
+    fn write(&self, rel: &str, bytes: impl AsRef<[u8]>) {
+        let p = self.root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, bytes).unwrap();
+    }
+
+    async fn read_ok(&self, rel: &str) {
+        let out = self
+            .call("Read", json!({"file_path": self.path(rel)}))
+            .await;
+        assert!(!out.is_error, "read {rel}: {}", out.content);
+    }
+}
+
+fn props(spec: &fusor_protocol::ToolSpec) -> Vec<String> {
+    let mut v: Vec<String> = spec.input_schema["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    v.sort();
+    v
+}
+
+fn sorted(xs: &[&str]) -> Vec<String> {
+    let mut v: Vec<String> = xs.iter().map(|s| s.to_string()).collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn tool_specs_use_documented_names_and_fields() {
+    let specs = ToolRegistry::m0_default().specs();
+    let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["Read", "Write", "Edit", "Glob", "Grep"]);
+    assert_eq!(props(&specs[0]), sorted(&["file_path", "offset", "limit"]));
+    assert_eq!(props(&specs[1]), sorted(&["file_path", "content"]));
+    assert_eq!(
+        props(&specs[2]),
+        sorted(&["file_path", "old_string", "new_string", "replace_all"])
+    );
+    assert_eq!(props(&specs[3]), sorted(&["pattern", "path"]));
+    assert_eq!(
+        props(&specs[4]),
+        sorted(&["pattern", "path", "glob", "output_mode", "-i", "multiline"])
+    );
+    for s in &specs {
+        assert_eq!(s.input_schema["type"], "object");
+        assert_eq!(s.input_schema["additionalProperties"], false);
+        assert!(!s.description.is_empty());
+    }
+    let required = |i: usize| specs[i].input_schema["required"].clone();
+    assert_eq!(required(0), json!(["file_path"]));
+    assert_eq!(required(1), json!(["file_path", "content"]));
+    assert_eq!(
+        required(2),
+        json!(["file_path", "old_string", "new_string"])
+    );
+    assert_eq!(required(3), json!(["pattern"]));
+    assert_eq!(required(4), json!(["pattern"]));
+    let reg = ToolRegistry::m0_default();
+    for n in names {
+        assert_eq!(reg.get(n).unwrap().name(), n);
+    }
+    assert!(reg.get("Bash").is_none());
+}
+
+#[tokio::test]
+async fn read_numbers_lines_and_honours_offset_limit() {
+    let f = fixture();
+    // Short lines, so 2,000 of them fit under the 30,000-character cap.
+    let text: String = (1..=2500).map(|i| format!("l{i}\n")).collect();
+    f.write("a.txt", &text);
+
+    let out = f.call("Read", json!({"file_path": f.path("a.txt")})).await;
+    assert!(!out.is_error, "{}", out.content);
+    let lines: Vec<&str> = out.content.lines().collect();
+    assert_eq!(lines[0], "     1\tl1");
+    assert_eq!(lines.len(), 2000);
+    assert_eq!(lines[1999], "  2000\tl2000");
+    assert!(!out.content.contains("l2001"));
+    assert!(out.pointer.is_none());
+
+    let out = f
+        .call(
+            "Read",
+            json!({"file_path": f.path("a.txt"), "offset": 10, "limit": 3}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(
+        out.content.lines().collect::<Vec<_>>(),
+        ["    10\tl10", "    11\tl11", "    12\tl12"]
+    );
+
+    // A relative path resolves against the working directory.
+    let out = f
+        .call("Read", json!({"file_path": "a.txt", "limit": 1}))
+        .await;
+    assert_eq!(out.content.trim_end(), "     1\tl1");
+
+    // A missing file is an error result, not a panic.
+    let out = f
+        .call("Read", json!({"file_path": f.path("nope.txt")}))
+        .await;
+    assert!(out.is_error);
+
+    // A successful read records the canonical path.
+    let canon = fs::canonicalize(f.root.join("a.txt")).unwrap();
+    assert!(f.ctx.read_files.lock().unwrap().contains(&canon));
+}
+
+#[tokio::test]
+async fn read_refuses_binary_and_large_without_range() {
+    let f = fixture();
+    // 300 KiB of text in one line plus short lines.
+    let mut big = "x".repeat(300 * 1024);
+    big.push('\n');
+    big.push_str("second\n");
+    f.write("big.txt", &big);
+
+    let out = f
+        .call("Read", json!({"file_path": f.path("big.txt")}))
+        .await;
+    assert!(out.is_error);
+    assert!(out.content.contains("offset"), "{}", out.content);
+    assert!(out.content.contains("limit"), "{}", out.content);
+    assert!(out.content.len() < 1000);
+    let canon = fs::canonicalize(f.root.join("big.txt")).unwrap();
+    assert!(!f.ctx.read_files.lock().unwrap().contains(&canon));
+
+    // With a range the read succeeds and the result stays under the 30,000-character cap.
+    let out = f
+        .call(
+            "Read",
+            json!({"file_path": f.path("big.txt"), "offset": 1, "limit": 2}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert!(out.content.chars().count() <= 30_000);
+    assert!(out.content.contains("     2\tsecond"), "{}", out.content);
+    assert!(f.ctx.read_files.lock().unwrap().contains(&canon));
+
+    // Many lines, each long: the result still stays under the cap.
+    let wide: String = (0..2000)
+        .map(|_| format!("{}\n", "y".repeat(1000)))
+        .collect();
+    f.write("wide.txt", &wide);
+    let out = f
+        .call(
+            "Read",
+            json!({"file_path": f.path("wide.txt"), "limit": 2000}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert!(
+        out.content.chars().count() <= 30_000,
+        "{}",
+        out.content.len()
+    );
+    assert!(
+        out.content.contains("continue with offset"),
+        "{}",
+        out.content
+    );
+
+    // A NUL byte in the first 8 KiB is refused as binary, with or without a range.
+    let mut bin = b"text".to_vec();
+    bin.push(0);
+    bin.extend_from_slice(b"more");
+    f.write("bin.dat", &bin);
+    for input in [
+        json!({"file_path": f.path("bin.dat")}),
+        json!({"file_path": f.path("bin.dat"), "offset": 1, "limit": 1}),
+    ] {
+        let out = f.call("Read", input).await;
+        assert!(out.is_error);
+        assert!(out.content.contains("binary"), "{}", out.content);
+    }
+}
+
+#[tokio::test]
+async fn unknown_input_field_is_an_error_result() {
+    let f = fixture();
+    f.write("a.txt", "a\n");
+    let p = f.path("a.txt");
+    for (tool, mut input) in [
+        ("Read", json!({"file_path": p})),
+        ("Write", json!({"file_path": p, "content": "b"})),
+        (
+            "Edit",
+            json!({"file_path": p, "old_string": "a", "new_string": "b"}),
+        ),
+        ("Glob", json!({"pattern": "*"})),
+        ("Grep", json!({"pattern": "a"})),
+    ] {
+        input["bogus"] = json!(1);
+        let out = f.call(tool, input).await;
+        assert!(out.is_error, "{tool}");
+        assert!(
+            out.content.contains("unknown field"),
+            "{tool}: {}",
+            out.content
+        );
+        assert!(out.content.contains("bogus"), "{tool}: {}", out.content);
+        // The provider's marker for unparseable tool input.
+        let out = f
+            .call(tool, json!({"__invalid_json__": "{\"file_path\": \"a"}))
+            .await;
+        assert!(out.is_error, "{tool}");
+        assert!(
+            out.content.contains("__invalid_json__"),
+            "{tool}: {}",
+            out.content
+        );
+    }
+    assert_eq!(fs::read_to_string(f.root.join("a.txt")).unwrap(), "a\n");
+    // A wrong type is a serde error too.
+    let out = f
+        .call(
+            "Read",
+            json!({"file_path": f.path("a.txt"), "limit": "ten"}),
+        )
+        .await;
+    assert!(out.is_error);
+    assert!(out.content.contains("invalid type"), "{}", out.content);
+}
+
+#[tokio::test]
+async fn edit_requires_prior_read() {
+    let f = fixture();
+    f.write("a.txt", "hello\n");
+    let edit = json!({"file_path": f.path("a.txt"), "old_string": "hello", "new_string": "bye"});
+    let out = f.call("Edit", edit.clone()).await;
+    assert!(out.is_error);
+    assert!(out.content.contains("Read"), "{}", out.content);
+    assert_eq!(fs::read_to_string(f.root.join("a.txt")).unwrap(), "hello\n");
+
+    f.read_ok("a.txt").await;
+    let out = f.call("Edit", edit).await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(fs::read_to_string(f.root.join("a.txt")).unwrap(), "bye\n");
+
+    // old_string equal to new_string is an error.
+    let out = f
+        .call(
+            "Edit",
+            json!({"file_path": f.path("a.txt"), "old_string": "bye", "new_string": "bye"}),
+        )
+        .await;
+    assert!(out.is_error);
+    assert_eq!(fs::read_to_string(f.root.join("a.txt")).unwrap(), "bye\n");
+}
+
+#[tokio::test]
+async fn edit_requires_unique_match_unless_replace_all() {
+    let f = fixture();
+    f.write("a.txt", "foo bar foo\n");
+    f.read_ok("a.txt").await;
+
+    let out = f
+        .call(
+            "Edit",
+            json!({"file_path": f.path("a.txt"), "old_string": "foo", "new_string": "baz"}),
+        )
+        .await;
+    assert!(out.is_error);
+    assert!(out.content.contains('2'), "{}", out.content);
+    assert_eq!(
+        fs::read_to_string(f.root.join("a.txt")).unwrap(),
+        "foo bar foo\n"
+    );
+
+    let out = f
+        .call(
+            "Edit",
+            json!({"file_path": f.path("a.txt"), "old_string": "missing", "new_string": "x"}),
+        )
+        .await;
+    assert!(out.is_error);
+    assert!(out.content.contains("not found"), "{}", out.content);
+
+    let out = f
+        .call(
+            "Edit",
+            json!({"file_path": f.path("a.txt"), "old_string": "foo", "new_string": "baz", "replace_all": true}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(
+        fs::read_to_string(f.root.join("a.txt")).unwrap(),
+        "baz bar baz\n"
+    );
+
+    let out = f
+        .call(
+            "Edit",
+            json!({"file_path": f.path("a.txt"), "old_string": "bar", "new_string": "qux"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(
+        fs::read_to_string(f.root.join("a.txt")).unwrap(),
+        "baz qux baz\n"
+    );
+}
+
+#[tokio::test]
+async fn edit_preserves_crlf() {
+    let f = fixture();
+    f.write("crlf.txt", "a\r\nb\r\n");
+    f.read_ok("crlf.txt").await;
+    let out = f
+        .call(
+            "Edit",
+            json!({"file_path": f.path("crlf.txt"), "old_string": "a\nb", "new_string": "x\ny"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(fs::read(f.root.join("crlf.txt")).unwrap(), b"x\r\ny\r\n");
+
+    // An LF file stays LF.
+    f.write("lf.txt", "a\nb\n");
+    f.read_ok("lf.txt").await;
+    let out = f
+        .call(
+            "Edit",
+            json!({"file_path": f.path("lf.txt"), "old_string": "a\nb", "new_string": "x\ny"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(fs::read(f.root.join("lf.txt")).unwrap(), b"x\ny\n");
+}
+
+#[tokio::test]
+async fn edit_rejects_non_utf8() {
+    let f = fixture();
+    let bytes = b"caf\xe9 latin-1\n";
+    f.write("latin1.txt", bytes);
+    f.read_ok("latin1.txt").await;
+    let out = f
+        .call(
+            "Edit",
+            json!({"file_path": f.path("latin1.txt"), "old_string": "latin", "new_string": "x"}),
+        )
+        .await;
+    assert!(out.is_error);
+    assert!(out.content.contains("UTF-8"), "{}", out.content);
+    assert_eq!(fs::read(f.root.join("latin1.txt")).unwrap(), bytes);
+}
+
+#[tokio::test]
+async fn write_creates_parents_and_requires_read_to_overwrite() {
+    let f = fixture();
+    let out = f
+        .call(
+            "Write",
+            json!({"file_path": f.path("deep/er/new.txt"), "content": "one\n"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(
+        fs::read_to_string(f.root.join("deep/er/new.txt")).unwrap(),
+        "one\n"
+    );
+
+    f.write("old.txt", "keep\n");
+    let out = f
+        .call(
+            "Write",
+            json!({"file_path": f.path("old.txt"), "content": "new\n"}),
+        )
+        .await;
+    assert!(out.is_error);
+    assert!(out.content.contains("Read"), "{}", out.content);
+    assert_eq!(
+        fs::read_to_string(f.root.join("old.txt")).unwrap(),
+        "keep\n"
+    );
+
+    f.read_ok("old.txt").await;
+    let out = f
+        .call(
+            "Write",
+            json!({"file_path": f.path("old.txt"), "content": "new\n"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(fs::read_to_string(f.root.join("old.txt")).unwrap(), "new\n");
+
+    // A file this session wrote may be written again without a Read.
+    let out = f
+        .call(
+            "Write",
+            json!({"file_path": f.path("deep/er/new.txt"), "content": "two\n"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(
+        fs::read_to_string(f.root.join("deep/er/new.txt")).unwrap(),
+        "two\n"
+    );
+}
+
+fn set_mtime(p: &Path, secs_ago: u64) {
+    let t = SystemTime::now() - Duration::from_secs(secs_ago);
+    File::options()
+        .write(true)
+        .open(p)
+        .unwrap()
+        .set_modified(t)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn glob_sorted_by_mtime_capped_at_100_skips_git() {
+    let f = fixture();
+    f.write("old.rs", "");
+    f.write("src/mid.rs", "");
+    f.write("src/new.rs", "");
+    f.write("notes.txt", "");
+    f.write(".git/hooks/x.rs", "");
+    f.write("ignored/i.rs", "");
+    f.write(".gitignore", "ignored/\n");
+    set_mtime(&f.root.join("old.rs"), 300);
+    set_mtime(&f.root.join("src/mid.rs"), 200);
+    set_mtime(&f.root.join("src/new.rs"), 100);
+    set_mtime(&f.root.join("ignored/i.rs"), 400);
+
+    let out = f.call("Glob", json!({"pattern": "**/*.rs"})).await;
+    assert!(!out.is_error, "{}", out.content);
+    let got: Vec<&str> = out.content.lines().collect();
+    assert_eq!(
+        got,
+        [
+            f.path("src/new.rs"),
+            f.path("src/mid.rs"),
+            f.path("old.rs"),
+            f.path("ignored/i.rs"),
+        ]
+    );
+
+    // `path` scopes the search; the pattern is relative to it.
+    let out = f
+        .call("Glob", json!({"pattern": "*.rs", "path": f.path("src")}))
+        .await;
+    assert_eq!(
+        out.content.lines().collect::<Vec<_>>(),
+        [f.path("src/new.rs"), f.path("src/mid.rs")]
+    );
+
+    // No match is not an error.
+    let out = f.call("Glob", json!({"pattern": "*.zig"})).await;
+    assert!(!out.is_error);
+    assert!(out.content.contains("No files"), "{}", out.content);
+
+    for i in 0..150 {
+        f.write(&format!("many/f{i:03}.md"), "");
+    }
+    let out = f.call("Glob", json!({"pattern": "many/*.md"})).await;
+    assert!(!out.is_error);
+    let paths: Vec<&str> = out.content.lines().filter(|l| l.starts_with('/')).collect();
+    assert_eq!(paths.len(), 100);
+    assert!(out.content.contains("truncated"), "{}", out.content);
+}
+
+#[tokio::test]
+async fn grep_modes_files_content_count() {
+    let f = fixture();
+    f.write("a.rs", "fn main() {}\nlet needle = 1;\nneedle again\n");
+    f.write("b.txt", "Needle upper\n");
+    f.write("c.rs", "nothing here\n");
+    f.write("ignored/d.rs", "needle\n");
+    f.write(".gitignore", "ignored/\n");
+    f.write(".hidden/e.rs", "needle\n");
+    f.write(".git/f.rs", "needle\n");
+    f.write("multi.txt", "start\nmiddle\nend\n");
+
+    let out = f.call("Grep", json!({"pattern": "needle"})).await;
+    assert!(!out.is_error, "{}", out.content);
+    let mut files: Vec<&str> = out.content.lines().collect();
+    files.sort();
+    assert_eq!(files, [f.path(".hidden/e.rs"), f.path("a.rs")]);
+
+    let out = f
+        .call(
+            "Grep",
+            json!({"pattern": "needle", "output_mode": "content", "path": f.path("a.rs")}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(
+        out.content.lines().collect::<Vec<_>>(),
+        [
+            format!("{}:2:let needle = 1;", f.path("a.rs")),
+            format!("{}:3:needle again", f.path("a.rs")),
+        ]
+    );
+
+    let out = f
+        .call(
+            "Grep",
+            json!({"pattern": "needle", "output_mode": "count", "-i": true, "glob": "*.{rs,txt}"}),
+        )
+        .await;
+    let mut counts: Vec<&str> = out.content.lines().collect();
+    counts.sort();
+    assert_eq!(
+        counts,
+        [
+            format!("{}:1", f.path(".hidden/e.rs")),
+            format!("{}:2", f.path("a.rs")),
+            format!("{}:1", f.path("b.txt")),
+        ]
+    );
+
+    let out = f
+        .call("Grep", json!({"pattern": "needle", "glob": "*.txt"}))
+        .await;
+    assert!(out.content.contains("No files"), "{}", out.content);
+
+    let out = f
+        .call(
+            "Grep",
+            json!({"pattern": "start.middle", "multiline": true}),
+        )
+        .await;
+    assert_eq!(out.content.trim_end(), f.path("multi.txt"));
+    let out = f.call("Grep", json!({"pattern": "start.middle"})).await;
+    assert!(out.content.contains("No files"), "{}", out.content);
+
+    let out = f.call("Grep", json!({"pattern": "("})).await;
+    assert!(out.is_error);
+
+    let out = f
+        .call("Grep", json!({"pattern": "x", "output_mode": "lines"}))
+        .await;
+    assert!(out.is_error);
+}
+
+/// Plants secrets in the project: a `.env`, a `.ssh/id_rsa` and a private key under a
+/// fake home inside the search root. Each holds the marker, and is unreadable, so a search
+/// that opened one would fail loudly rather than skip it silently.
+fn plant_secrets(f: &Fixture) {
+    f.write(".env", "SECRET_MARKER=1\n");
+    f.write(".env.local", "SECRET_MARKER=1\n");
+    f.write(".ssh/id_rsa", "SECRET_MARKER\n");
+    f.write("deploy/server.pem", "SECRET_MARKER\n");
+    f.write(".env.example", "SECRET_MARKER_EXAMPLE\n");
+    f.write("src/ok.rs", "SECRET_MARKER is a name only\n");
+    for s in [".env", ".env.local", ".ssh/id_rsa", "deploy/server.pem"] {
+        fs::set_permissions(f.root.join(s), fs::Permissions::from_mode(0o000)).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn grep_never_reads_secret_files() {
+    let f = fixture();
+    plant_secrets(&f);
+    for mode in ["files_with_matches", "content", "count"] {
+        let out = f
+            .call(
+                "Grep",
+                json!({"pattern": "SECRET_MARKER", "output_mode": mode}),
+            )
+            .await;
+        assert!(!out.is_error, "{mode}: {}", out.content);
+        // Neither the path alone nor `path:` (content and count modes) appears.
+        let env = f.path(".env");
+        assert!(
+            !out.content
+                .lines()
+                .any(|l| l == env || l.starts_with(&format!("{env}:"))),
+            "{mode}: {}",
+            out.content
+        );
+        assert!(
+            !out.content.contains(".env.local"),
+            "{mode}: {}",
+            out.content
+        );
+        // The planted secrets are mode 000: opening one would be reported here.
+        assert!(
+            !out.content.contains("could not be read"),
+            "{mode}: {}",
+            out.content
+        );
+        assert!(!out.content.contains("id_rsa"), "{mode}: {}", out.content);
+        assert!(
+            !out.content.contains("server.pem"),
+            "{mode}: {}",
+            out.content
+        );
+        assert!(out.content.contains("src/ok.rs"), "{mode}: {}", out.content);
+        assert!(
+            out.content.contains(".env.example"),
+            "{mode}: {}",
+            out.content
+        );
+    }
+    // Pointed at a secret directly, Grep refuses.
+    let out = f
+        .call("Grep", json!({"pattern": "SECRET", "path": f.path(".env")}))
+        .await;
+    assert!(out.is_error);
+    assert!(!out.content.contains("SECRET_MARKER=1"));
+}
+
+#[tokio::test]
+async fn glob_never_lists_secret_files() {
+    let f = fixture();
+    plant_secrets(&f);
+    let out = f.call("Glob", json!({"pattern": "**/*"})).await;
+    assert!(!out.is_error, "{}", out.content);
+    let got: Vec<&str> = out.content.lines().collect();
+    assert!(
+        got.contains(&f.path("src/ok.rs").as_str()),
+        "{}",
+        out.content
+    );
+    assert!(
+        got.contains(&f.path(".env.example").as_str()),
+        "{}",
+        out.content
+    );
+    for s in [".env", ".env.local", ".ssh/id_rsa", "deploy/server.pem"] {
+        assert!(!got.contains(&f.path(s).as_str()), "{s}: {}", out.content);
+    }
+    let out = f.call("Glob", json!({"pattern": "**/id_rsa"})).await;
+    assert!(out.content.contains("No files"), "{}", out.content);
+}
+
+#[tokio::test]
+async fn search_skips_secrets_under_home_and_does_not_follow_links_out() {
+    let f = fixture();
+    // The fake home is inside the search root, holding an `.aws` credentials directory.
+    let home = f.ctx.home.clone();
+    fs::create_dir_all(home.join(".aws")).unwrap();
+    fs::write(home.join(".aws/config"), "SECRET_MARKER\n").unwrap();
+    let outside = f.root.parent().unwrap().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("leak.txt"), "SECRET_MARKER\n").unwrap();
+    std::os::unix::fs::symlink(&outside, f.root.join("link")).unwrap();
+    std::os::unix::fs::symlink(outside.join("leak.txt"), f.root.join("leak.txt")).unwrap();
+    f.write("ok.txt", "SECRET_MARKER\n");
+
+    // Search from the common parent so the fake home is inside the tree.
+    let base = f.root.parent().unwrap().to_string_lossy().into_owned();
+    let out = f
+        .call(
+            "Grep",
+            json!({"pattern": "SECRET_MARKER", "path": f.path("")}),
+        )
+        .await;
+    assert_eq!(out.content.trim_end(), f.path("ok.txt"), "{}", out.content);
+    let out = f
+        .call("Grep", json!({"pattern": "SECRET_MARKER", "path": base}))
+        .await;
+    assert!(!out.content.contains(".aws"), "{}", out.content);
+    let out = f.call("Glob", json!({"pattern": "**/*.txt"})).await;
+    assert!(!out.content.contains("link/"), "{}", out.content);
+}
