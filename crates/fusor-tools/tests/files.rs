@@ -40,14 +40,14 @@ fn fixture() -> Fixture {
         fusor_version: "0.0.1".into(),
     };
     let (_id, lock) = store.create_session(&meta).unwrap();
-    let mut ctx = ToolCtx::new(
+    let ctx = ToolCtx::new(
         root.clone(),
+        base.join("home"),
+        base.join("fusor"),
         store,
         Arc::new(lock),
         CancellationToken::new(),
     );
-    ctx.home = base.join("home");
-    ctx.fusor_dir = base.join("fusor");
     Fixture {
         _tmp: tmp,
         root,

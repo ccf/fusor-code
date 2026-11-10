@@ -37,28 +37,24 @@ pub struct ToolCtx {
     /// and Edit require.
     pub read_files: Arc<Mutex<HashSet<PathBuf>>>,
     pub cancel: CancellationToken,
-    /// `$HOME`, or `/`: where the secret paths under home are.
+    /// `ConfigPaths.home`: where the secret paths under home are.
     pub home: PathBuf,
-    /// `$FUSOR_HOME`, or `~/.fusor`: where the trust file is.
+    /// `ConfigPaths.fusor_dir`: where the trust file is.
     pub fusor_dir: PathBuf,
 }
 
 impl ToolCtx {
     /// A context whose working directory starts at `project_root`, with nothing read yet.
-    /// `home` and `fusor_dir` come from the process environment.
+    /// `home` and `fusor_dir` are the resolved `ConfigPaths.home` and
+    /// `ConfigPaths.fusor_dir`; the tools never read the process environment.
     pub fn new(
         project_root: PathBuf,
+        home: PathBuf,
+        fusor_dir: PathBuf,
         store: Arc<SessionStore>,
         lock: Arc<LiveLock>,
         cancel: CancellationToken,
     ) -> Self {
-        let var = |name: &str| {
-            std::env::var_os(name)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        };
-        let home = var("HOME").unwrap_or_else(|| PathBuf::from("/"));
-        let fusor_dir = var("FUSOR_HOME").unwrap_or_else(|| home.join(".fusor"));
         Self {
             cwd: Arc::new(Mutex::new(project_root.clone())),
             project_root,
