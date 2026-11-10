@@ -1,0 +1,640 @@
+mod common;
+
+use std::collections::BTreeMap;
+use std::os::unix::process::CommandExt;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use common::{first_pid, fixture, group_gone};
+use fusor_tools::{ProcessGroups, child_env, is_secret_name};
+use rustix::process::Pid;
+use serde_json::json;
+
+fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+#[test]
+fn child_env_strips_provider_keys_and_secret_names() {
+    let stripped = [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "GITHUB_TOKEN",
+        "AWS_SECRET_ACCESS_KEY",
+        "MY_API_KEY",
+        "NPM_TOKEN",
+        "DB_PASSWORD",
+        "db_passwd",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "SSH_PRIVATE_KEYFILE",
+        "STRIPE_APIKEY",
+        "BASH_ENV",
+        "ENV",
+    ];
+    let kept = [
+        "PATH",
+        "HOME",
+        "SSH_AUTH_SOCK",
+        "MONKEY",
+        "KEYCHAIN_PROFILE",
+        "LANG",
+    ];
+    let mut parent = BTreeMap::new();
+    for n in stripped.iter().chain(&kept) {
+        parent.insert(n.to_string(), format!("value of {n}"));
+    }
+    let child = child_env(&parent);
+    for n in stripped {
+        assert!(!child.contains_key(n), "{n} reached the child");
+    }
+    for n in kept {
+        assert_eq!(
+            child.get(n),
+            Some(&format!("value of {n}")),
+            "{n} was dropped"
+        );
+        assert!(!is_secret_name(n), "{n} is not secret-named");
+    }
+    for n in [
+        "GITHUB_TOKEN",
+        "my_api_key",
+        "X_CREDENTIAL",
+        "A_SECRET_B",
+        "FOOAPIKEY",
+    ] {
+        assert!(is_secret_name(n), "{n} is secret-named");
+    }
+    for n in ["TOKENIZER", "SECRETARY", "KEYS", "PASSWORDS", "APIKEYS"] {
+        assert!(!is_secret_name(n), "{n} is not secret-named");
+    }
+    // Git never prompts for credentials on a terminal, whatever the parent says.
+    assert_eq!(
+        child.get("GIT_TERMINAL_PROMPT").map(String::as_str),
+        Some("0")
+    );
+    let child = child_env(&map(&[("GIT_TERMINAL_PROMPT", "1")]));
+    assert_eq!(
+        child.get("GIT_TERMINAL_PROMPT").map(String::as_str),
+        Some("0")
+    );
+}
+
+#[test]
+fn huge_git_config_count_returns_promptly() {
+    let parent = map(&[
+        ("GIT_CONFIG_COUNT", "100000000000"),
+        ("GIT_CONFIG_KEY_0", "user.name"),
+        ("GIT_CONFIG_VALUE_0", "Fusor Test"),
+        ("GIT_CONFIG_KEY_3", "core.pager"),
+        ("GIT_CONFIG_KEY_12", "user.email"),
+        ("GIT_CONFIG_VALUE_12", "test@example.com"),
+        ("GIT_CONFIG_KEY_5", "core.editor"),
+        ("GIT_CONFIG_VALUE_5", "vi"),
+        ("GIT_CONFIG_KEY_x", "bogus.index"),
+        ("GIT_CONFIG_VALUE_x", "no"),
+    ]);
+    let start = Instant::now();
+    let child = child_env(&parent);
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+    let git: BTreeMap<&str, &str> = child
+        .iter()
+        .filter(|(k, _)| k.starts_with("GIT_CONFIG"))
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    // Present pairs in numeric order (5 before 12), renumbered, then the guard.
+    assert_eq!(
+        git,
+        BTreeMap::from([
+            ("GIT_CONFIG_COUNT", "4"),
+            ("GIT_CONFIG_KEY_0", "user.name"),
+            ("GIT_CONFIG_VALUE_0", "Fusor Test"),
+            ("GIT_CONFIG_KEY_1", "core.editor"),
+            ("GIT_CONFIG_VALUE_1", "vi"),
+            ("GIT_CONFIG_KEY_2", "user.email"),
+            ("GIT_CONFIG_VALUE_2", "test@example.com"),
+            ("GIT_CONFIG_KEY_3", "safe.bareRepository"),
+            ("GIT_CONFIG_VALUE_3", "explicit"),
+        ])
+    );
+    // Entries at or past the count are still dropped.
+    let child = child_env(&map(&[
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "user.name"),
+        ("GIT_CONFIG_VALUE_0", "Fusor Test"),
+        ("GIT_CONFIG_KEY_1", "core.editor"),
+        ("GIT_CONFIG_VALUE_1", "vi"),
+    ]));
+    assert_eq!(child.get("GIT_CONFIG_COUNT").map(String::as_str), Some("2"));
+    assert_eq!(
+        child.get("GIT_CONFIG_KEY_1").map(String::as_str),
+        Some("safe.bareRepository")
+    );
+}
+
+#[test]
+fn inherited_git_config_parameters_cannot_override_the_guard() {
+    let parent = map(&[
+        ("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"),
+        ("GIT_CONFIG_PARAMETERS", "'safe.bareRepository'='all'"),
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+    ]);
+    let child = child_env(&parent);
+    assert_eq!(
+        child.get("GIT_CONFIG_PARAMETERS").map(String::as_str),
+        Some("'safe.bareRepository'='all' 'safe.bareRepository'='explicit'")
+    );
+    // Without GIT_CONFIG_PARAMETERS in the parent, none is added.
+    assert!(!child_env(&map(&[])).contains_key("GIT_CONFIG_PARAMETERS"));
+
+    if git_missing() {
+        eprintln!("git not found; skipping the git half");
+        return;
+    }
+    let out = Command::new("git")
+        .args(["config", "--get", "safe.bareRepository"])
+        .env_clear()
+        .envs(&child)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "explicit\n",
+        "{out:?}"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("planted.git");
+    let init = Command::new("git")
+        .args(["init", "--quiet", "--bare"])
+        .arg(&bare)
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{init:?}");
+    let probe = |env: &BTreeMap<String, String>| {
+        Command::new("git")
+            .arg("-C")
+            .arg(&bare)
+            .args(["rev-parse", "--is-bare-repository"])
+            .env_clear()
+            .envs(env)
+            .output()
+            .unwrap()
+    };
+    // The inherited parameter alone lets git use the bare repository; the child's does not.
+    assert_eq!(String::from_utf8_lossy(&probe(&parent).stdout), "true\n");
+    let refused = probe(&child);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("safe.bareRepository"),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn child_env_appends_bare_repository_guard_after_user_git_config() {
+    // With no git config from the user, the guard is the only entry.
+    let child = child_env(&map(&[("PATH", "/usr/bin:/bin")]));
+    assert_eq!(child.get("GIT_CONFIG_COUNT").map(String::as_str), Some("1"));
+    assert_eq!(
+        child.get("GIT_CONFIG_KEY_0").map(String::as_str),
+        Some("safe.bareRepository")
+    );
+    assert_eq!(
+        child.get("GIT_CONFIG_VALUE_0").map(String::as_str),
+        Some("explicit")
+    );
+
+    // The user's entries keep their order and come first; an incomplete pair and an entry
+    // past the count are dropped, and the guard follows, renumbered.
+    let parent = map(&[
+        ("PATH", "/usr/bin:/bin"),
+        ("GIT_CONFIG_COUNT", "3"),
+        ("GIT_CONFIG_KEY_0", "user.name"),
+        ("GIT_CONFIG_VALUE_0", "Fusor Test"),
+        ("GIT_CONFIG_KEY_1", "core.pager"),
+        ("GIT_CONFIG_KEY_2", "user.email"),
+        ("GIT_CONFIG_VALUE_2", "test@example.com"),
+        ("GIT_CONFIG_KEY_7", "core.editor"),
+        ("GIT_CONFIG_VALUE_7", "vi"),
+    ]);
+    let child = child_env(&parent);
+    let git: BTreeMap<&str, &str> = child
+        .iter()
+        .filter(|(k, _)| k.starts_with("GIT_CONFIG"))
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    assert_eq!(
+        git,
+        BTreeMap::from([
+            ("GIT_CONFIG_COUNT", "3"),
+            ("GIT_CONFIG_KEY_0", "user.name"),
+            ("GIT_CONFIG_VALUE_0", "Fusor Test"),
+            ("GIT_CONFIG_KEY_1", "user.email"),
+            ("GIT_CONFIG_VALUE_1", "test@example.com"),
+            ("GIT_CONFIG_KEY_2", "safe.bareRepository"),
+            ("GIT_CONFIG_VALUE_2", "explicit"),
+        ])
+    );
+
+    // A child started with that environment sees the guard after the user's entries.
+    let out = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("echo \"$GIT_CONFIG_COUNT $GIT_CONFIG_KEY_0 $GIT_CONFIG_KEY_1 $GIT_CONFIG_KEY_2=$GIT_CONFIG_VALUE_2\"")
+        .env_clear()
+        .envs(&child)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "3 user.name user.email safe.bareRepository=explicit\n"
+    );
+
+    // And git reads it at command-line scope, where a repository cannot override it.
+    if git_missing() {
+        eprintln!("git not found; skipping the git half");
+        return;
+    }
+    let out = Command::new("git")
+        .args(["config", "--show-scope", "--get-all", "safe.bareRepository"])
+        .env_clear()
+        .envs(&child)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "command\texplicit\n",
+        "{out:?}"
+    );
+}
+
+fn git_missing() -> bool {
+    Command::new("git").arg("--version").output().is_err()
+}
+
+#[tokio::test]
+async fn bash_child_refuses_planted_bare_repository() {
+    if git_missing() {
+        eprintln!("git not found; skipping");
+        return;
+    }
+    let f = fixture();
+    let bare = f.root.join("planted.git");
+    let init = Command::new("git")
+        .args(["init", "--quiet", "--bare"])
+        .arg(&bare)
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{init:?}");
+    // Without the guard, and with no user or system config in play, git uses it.
+    let control = Command::new("git")
+        .arg("-C")
+        .arg(&bare)
+        .args(["rev-parse", "--is-bare-repository"])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_COUNT")
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&control.stdout), "true\n");
+
+    let out = f
+        .call("Bash", json!({"command": "git -C planted.git status"}))
+        .await;
+    assert!(out.is_error, "{out:?}");
+    assert!(out.content.contains("safe.bareRepository"), "{out:?}");
+}
+
+#[tokio::test]
+async fn timeout_kills_whole_process_group() {
+    let f = fixture();
+    let start = Instant::now();
+    let out = f
+        .call(
+            "Bash",
+            json!({"command": "echo $$; sleep 100 & sleep 100", "timeout": 500}),
+        )
+        .await;
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(out.is_error, "{out:?}");
+    assert!(out.content.contains("timed out after 500 ms"), "{out:?}");
+    let pgid = first_pid(&out.content);
+    assert!(
+        group_gone(pgid, Duration::from_secs(3)),
+        "group {pgid} survived"
+    );
+    assert!(f.ctx.groups.is_empty());
+}
+
+#[tokio::test]
+async fn cancel_kills_running_command() {
+    let f = fixture();
+    let cancel = f.ctx.cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        cancel.cancel();
+    });
+    let start = Instant::now();
+    let out = f
+        .call("Bash", json!({"command": "echo $$; sleep 100"}))
+        .await;
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(out.is_error, "{out:?}");
+    assert!(out.content.contains("cancelled"), "{out:?}");
+    assert!(group_gone(first_pid(&out.content), Duration::from_secs(3)));
+    assert!(f.ctx.groups.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_end_kills_leftover_groups() {
+    let groups = Arc::new(ProcessGroups::new());
+
+    // A group left behind whose member ignores SIGTERM: the grace period passes, then SIGKILL.
+    let sh = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("trap '' TERM; sleep 100 >/dev/null 2>&1 & echo $!")
+        .process_group(0)
+        .output()
+        .unwrap();
+    assert!(sh.status.success());
+    // `sh` has exited and been reaped; its orphaned `sleep` keeps the group alive.
+    let sleeper: i32 = String::from_utf8_lossy(&sh.stdout).trim().parse().unwrap();
+    let pgid = rustix::process::getpgid(Some(Pid::from_raw(sleeper).unwrap()))
+        .unwrap()
+        .as_raw_nonzero()
+        .get();
+    assert!(!group_gone(pgid, Duration::ZERO));
+    groups.register(Pid::from_raw(pgid).unwrap());
+
+    // A command still running through Bash when the session ends.
+    let mut f = fixture();
+    f.ctx = f.ctx.with_groups(groups.clone());
+    let f = Arc::new(f);
+    let running = {
+        let f = f.clone();
+        tokio::spawn(async move {
+            f.call(
+                "Bash",
+                json!({"command": "echo $$; sleep 100", "timeout": 600000}),
+            )
+            .await
+        })
+    };
+    let wait = Instant::now();
+    while groups.len() < 2 {
+        assert!(
+            wait.elapsed() < Duration::from_secs(5),
+            "Bash never registered"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let start = Instant::now();
+    let g = groups.clone();
+    tokio::task::spawn_blocking(move || g.kill_all())
+        .await
+        .unwrap();
+    let took = start.elapsed();
+    assert!(
+        took >= Duration::from_secs(2),
+        "SIGKILL came before the grace period: {took:?}"
+    );
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert!(
+        group_gone(pgid, Duration::from_secs(3)),
+        "leftover group survived"
+    );
+
+    let out = tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("Bash did not return after kill_all")
+        .unwrap();
+    assert!(out.is_error, "{out:?}");
+    assert!(group_gone(first_pid(&out.content), Duration::from_secs(3)));
+    assert!(groups.is_empty());
+}
+
+#[tokio::test]
+async fn timeout_above_max_is_reduced() {
+    let f = fixture();
+    let out = f
+        .call("Bash", json!({"command": "echo hi", "timeout": 10_000_000}))
+        .await;
+    assert!(!out.is_error, "{out:?}");
+    assert!(out.content.starts_with("hi\n"), "{out:?}");
+    assert!(
+        out.content.contains("[timeout reduced to 600000 ms]"),
+        "{out:?}"
+    );
+    let out = f.call("Bash", json!({"command": "echo hi"})).await;
+    assert_eq!(out.content, "hi\n");
+}
+
+#[tokio::test]
+async fn cwd_persists_inside_project_only() {
+    let f = fixture();
+    std::fs::create_dir(f.root.join("sub")).unwrap();
+    let out = f.call("Bash", json!({"command": "cd sub"})).await;
+    assert!(!out.is_error, "{out:?}");
+    let out = f.call("Bash", json!({"command": "pwd"})).await;
+    assert_eq!(out.content, format!("{}\n", f.root.join("sub").display()));
+
+    // `exit` still records where the command ended up.
+    let out = f.call("Bash", json!({"command": "cd ..; exit 0"})).await;
+    assert!(!out.is_error, "{out:?}");
+    let out = f.call("Bash", json!({"command": "pwd"})).await;
+    assert_eq!(out.content, format!("{}\n", f.root.display()));
+
+    let out = f.call("Bash", json!({"command": "cd /"})).await;
+    assert!(!out.is_error, "{out:?}");
+    assert!(
+        out.content
+            .contains(&format!("[working directory reset to {}", f.root.display())),
+        "{out:?}"
+    );
+    let out = f.call("Bash", json!({"command": "pwd"})).await;
+    assert_eq!(out.content, format!("{}\n", f.root.display()));
+    assert_eq!(*f.ctx.cwd.lock().unwrap(), f.root);
+}
+
+#[tokio::test]
+async fn non_zero_exit_is_error_with_code() {
+    let f = fixture();
+    let out = f
+        .call(
+            "Bash",
+            json!({"command": "echo one; echo two >&2; echo three; exit 3"}),
+        )
+        .await;
+    assert!(out.is_error, "{out:?}");
+    // stdout and stderr are merged in arrival order.
+    assert!(out.content.starts_with("one\ntwo\nthree\n"), "{out:?}");
+    assert!(out.content.ends_with("exit code: 3"), "{out:?}");
+
+    let out = f.call("Bash", json!({"command": "true"})).await;
+    assert!(!out.is_error, "{out:?}");
+    assert!(!out.content.contains("exit code"), "{out:?}");
+}
+
+#[tokio::test]
+async fn background_is_refused_in_m0() {
+    let f = fixture();
+    let out = f
+        .call(
+            "Bash",
+            json!({"command": "touch ran", "run_in_background": true}),
+        )
+        .await;
+    assert!(out.is_error, "{out:?}");
+    assert!(out.content.contains("not supported in M0"), "{out:?}");
+    assert!(!f.root.join("ran").exists());
+}
+
+#[tokio::test]
+async fn processes_left_running_are_stopped_when_the_command_ends() {
+    let f = fixture();
+    let start = Instant::now();
+    let out = f
+        .call(
+            "Bash",
+            json!({"command": "echo $$; sleep 100 >/dev/null 2>&1 &"}),
+        )
+        .await;
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(!out.is_error, "{out:?}");
+    assert!(out.content.contains("were signalled"), "{out:?}");
+    assert!(group_gone(first_pid(&out.content), Duration::from_secs(3)));
+    assert!(f.ctx.groups.is_empty());
+}
+
+#[test]
+fn blank_git_config_parameters_get_the_guard_alone() {
+    for blank in ["", "  "] {
+        let child = child_env(&map(&[
+            ("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"),
+            ("GIT_CONFIG_PARAMETERS", blank),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ]));
+        // git rejects a leading space as a bogus format.
+        assert_eq!(
+            child.get("GIT_CONFIG_PARAMETERS").map(String::as_str),
+            Some("'safe.bareRepository'='explicit'"),
+            "{blank:?}"
+        );
+        if git_missing() {
+            continue;
+        }
+        let out = Command::new("git")
+            .args(["config", "--get", "safe.bareRepository"])
+            .env_clear()
+            .envs(&child)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{blank:?}: {out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "explicit\n");
+    }
+}
+
+#[tokio::test]
+async fn stopped_shell_is_killed_without_waiting_for_the_grace_period() {
+    let f = fixture();
+    let start = Instant::now();
+    let out = f
+        .call(
+            "Bash",
+            json!({"command": "echo $$; kill -STOP $$", "timeout": 500}),
+        )
+        .await;
+    let took = start.elapsed();
+    assert!(took < Duration::from_millis(1_500), "took {took:?}");
+    assert!(out.is_error, "{out:?}");
+    assert!(group_gone(first_pid(&out.content), Duration::from_secs(3)));
+}
+
+#[tokio::test]
+async fn scrubbed_env_reaches_bash_end_to_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rc = tmp.path().join("rc.sh");
+    std::fs::write(&rc, "export ANTHROPIC_API_KEY=leaked-through-bash-env\n").unwrap();
+    let rc = rc.to_string_lossy().into_owned();
+    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    let parent = map(&[
+        ("PATH", &path),
+        ("ANTHROPIC_API_KEY", "sk-ant-test-parent"),
+        ("BASH_ENV", &rc),
+        ("FUSOR_PLAIN", "kept"),
+    ]);
+
+    // Control: bash -c sources BASH_ENV, so passing it on would re-export the key.
+    let control = Command::new("/bin/bash")
+        .args(["-c", "env"])
+        .env_clear()
+        .env("BASH_ENV", &rc)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&control.stdout).contains("leaked-through-bash-env"));
+
+    let mut f = fixture();
+    f.ctx = f.ctx.with_parent_env(parent);
+    let out = f.call("Bash", json!({"command": "env"})).await;
+    assert!(!out.is_error, "{out:?}");
+    assert!(out.content.contains("FUSOR_PLAIN=kept"), "{out:?}");
+    for leaked in [
+        "ANTHROPIC_API_KEY",
+        "sk-ant-test",
+        "BASH_ENV",
+        "leaked-through",
+    ] {
+        assert!(
+            !out.content.contains(leaked),
+            "{leaked} reached the command"
+        );
+    }
+}
+
+#[test]
+fn dropping_groups_does_not_block() {
+    let groups = ProcessGroups::new();
+    let sh = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("trap '' TERM; sleep 100 >/dev/null 2>&1 & echo $!")
+        .process_group(0)
+        .output()
+        .unwrap();
+    let sleeper: i32 = String::from_utf8_lossy(&sh.stdout).trim().parse().unwrap();
+    let pgid = rustix::process::getpgid(Some(Pid::from_raw(sleeper).unwrap()))
+        .unwrap()
+        .as_raw_nonzero()
+        .get();
+    groups.register(Pid::from_raw(pgid).unwrap());
+
+    let start = Instant::now();
+    drop(groups);
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        start.elapsed()
+    );
+    // The member ignores SIGTERM, so it goes only with the SIGKILL after the grace period.
+    assert!(!group_gone(pgid, Duration::from_millis(500)));
+    assert!(
+        group_gone(pgid, Duration::from_secs(4)),
+        "group {pgid} survived"
+    );
+}

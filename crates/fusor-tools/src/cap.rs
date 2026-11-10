@@ -1,0 +1,324 @@
+//! Tool output held within bounded memory, and cut to the character cap with the full
+//! output stored as a blob.
+
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use fusor_protocol::BlobRef;
+use fusor_store::{LiveLock, SessionStore};
+
+use crate::{ToolOutput, truncate_chars};
+
+/// Output kept in memory before it spills to a file.
+const MEMORY_BYTES: usize = 1024 * 1024;
+/// The most output stored for one result; past it, output is counted and dropped.
+pub(crate) const STORE_LIMIT: u64 = 64 * 1024 * 1024;
+/// Bytes of the stream's end kept once output passes the store limit.
+const TAIL_BYTES: usize = 1024 * 1024;
+/// Characters a successful result keeps before the marker.
+const SUCCESS_HEAD_CHARS: usize = 2_000;
+/// The most bytes a character takes in UTF-8.
+const MAX_CHAR_BYTES: usize = 4;
+
+/// Output captured so far: in memory up to 1 MiB, then in a spill file of the session, up to
+/// a store limit (64 MiB by default). Past the limit the output is still consumed, so the
+/// command never blocks on a full pipe, but only counted, with its last 1 MiB kept for the
+/// tail of the result.
+pub struct Captured {
+    sink: Sink,
+    /// Bytes seen, kept or not.
+    len: u64,
+    limit: u64,
+    /// Bytes seen past `limit`.
+    dropped: u64,
+    /// The end of the dropped bytes: at least the last [`TAIL_BYTES`] of them, at most twice
+    /// that.
+    rolling: Vec<u8>,
+    /// Where to spill; `None` for output that was already in memory.
+    store: Option<(Arc<SessionStore>, Arc<LiveLock>)>,
+}
+
+enum Sink {
+    Memory(Vec<u8>),
+    Spill(File, PathBuf),
+}
+
+impl Captured {
+    /// Empty, spilling to `store` past 1 MiB.
+    pub fn new(store: Arc<SessionStore>, lock: Arc<LiveLock>) -> Self {
+        Self {
+            sink: Sink::Memory(Vec::new()),
+            len: 0,
+            limit: STORE_LIMIT,
+            dropped: 0,
+            rolling: Vec::new(),
+            store: Some((store, lock)),
+        }
+    }
+
+    /// Output already held in memory, such as a file tool's result. It never spills.
+    pub fn in_memory(bytes: Vec<u8>) -> Self {
+        Self {
+            len: bytes.len() as u64,
+            sink: Sink::Memory(bytes),
+            limit: u64::MAX,
+            dropped: 0,
+            rolling: Vec::new(),
+            store: None,
+        }
+    }
+
+    /// Appends `bytes`: kept up to the store limit, spilling everything to a file once memory
+    /// would pass 1 MiB, and counted past it.
+    pub fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let room = self.limit.saturating_sub(self.stored());
+        let (keep, rest) = bytes.split_at(room.min(bytes.len() as u64) as usize);
+        self.keep(keep)?;
+        if !rest.is_empty() {
+            self.rolling.extend_from_slice(rest);
+            if self.rolling.len() > 2 * TAIL_BYTES {
+                self.rolling.drain(..self.rolling.len() - TAIL_BYTES);
+            }
+            self.dropped += rest.len() as u64;
+            self.len += rest.len() as u64;
+        }
+        Ok(())
+    }
+
+    /// Bytes kept for the store.
+    fn stored(&self) -> u64 {
+        self.len - self.dropped
+    }
+
+    fn keep(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        match &mut self.sink {
+            Sink::Memory(buf)
+                if buf.len() + bytes.len() <= MEMORY_BYTES || self.store.is_none() =>
+            {
+                buf.extend_from_slice(bytes);
+            }
+            Sink::Memory(buf) => {
+                let (store, lock) = self.store.as_ref().expect("checked above");
+                let (mut file, path) = store.spill_file(lock).map_err(io::Error::other)?;
+                let spilled = file.write_all(buf).and_then(|()| file.write_all(bytes));
+                if let Err(e) = spilled {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e);
+                }
+                self.sink = Sink::Spill(file, path);
+            }
+            Sink::Spill(file, _) => file.write_all(bytes)?,
+        }
+        self.len += bytes.len() as u64;
+        Ok(())
+    }
+
+    /// Stores at most `bytes`; past them, output is counted and only a rolling tail kept.
+    pub fn with_limit(mut self, bytes: u64) -> Self {
+        self.limit = bytes;
+        self
+    }
+
+    /// Bytes past the store limit, counted but not kept beyond the rolling tail.
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    /// Bytes captured.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Whether the output has spilled to a file.
+    pub fn is_spilled(&self) -> bool {
+        matches!(self.sink, Sink::Spill(..))
+    }
+
+    /// The first `n` stored bytes, or all if fewer.
+    fn head(&self, n: usize) -> io::Result<Vec<u8>> {
+        match &self.sink {
+            Sink::Memory(buf) => Ok(buf[..n.min(buf.len())].to_vec()),
+            Sink::Spill(_, path) => read_at(path, 0, n),
+        }
+    }
+
+    /// The last `n` bytes of the stream, or all that are kept if fewer.
+    fn tail(&self, n: usize) -> io::Result<Vec<u8>> {
+        let r = &self.rolling;
+        if self.dropped == 0 {
+            return self.stored_tail(n);
+        }
+        if r.len() >= n {
+            return Ok(r[r.len() - n..].to_vec());
+        }
+        if r.len() as u64 == self.dropped {
+            // Nothing has left the rolling tail, so it follows the stored bytes directly.
+            let mut v = self.stored_tail(n - r.len())?;
+            v.extend_from_slice(r);
+            return Ok(v);
+        }
+        Ok(r.clone())
+    }
+
+    /// The last `n` dropped bytes, or all that are kept if fewer.
+    fn dropped_tail(&self, n: usize) -> Vec<u8> {
+        self.rolling[self.rolling.len().saturating_sub(n)..].to_vec()
+    }
+
+    /// The last `n` stored bytes, or all if fewer.
+    fn stored_tail(&self, n: usize) -> io::Result<Vec<u8>> {
+        match &self.sink {
+            Sink::Memory(buf) => Ok(buf[buf.len().saturating_sub(n)..].to_vec()),
+            Sink::Spill(_, path) => {
+                let start = self.stored().saturating_sub(n as u64);
+                read_at(path, start, n)
+            }
+        }
+    }
+
+    /// Stores everything captured as a blob of the locked session.
+    fn store(&mut self, store: &SessionStore, lock: &LiveLock) -> Result<BlobRef, String> {
+        match &mut self.sink {
+            Sink::Memory(buf) => store.put_blob(lock, buf),
+            Sink::Spill(file, path) => {
+                file.sync_all().map_err(|e| e.to_string())?;
+                store.put_blob_from_file(lock, path)
+            }
+        }
+        .map_err(|e| e.to_string())
+    }
+}
+
+impl Drop for Captured {
+    fn drop(&mut self) {
+        if let Sink::Spill(_, path) = &self.sink {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Up to `n` bytes of the file at `path` from `start`. The spill file's own handle is
+/// write-only.
+fn read_at(path: &Path, start: u64, n: usize) -> io::Result<Vec<u8>> {
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::with_capacity(n);
+    file.take(n as u64).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// The tool result for `captured` output, cut to `cap_chars` characters.
+///
+/// Output within the cap is returned whole. Over it, the full output is stored as a blob in
+/// the locked session and `pointer` names it. A success keeps the first 2,000 characters (or
+/// the cap, if smaller), then the marker
+/// `[output truncated: N bytes; full output at fusor://blob/<sha>; use ReadStored]`. A
+/// failure keeps 40% of the cap from the head and 60% from the tail, with the marker
+/// between, since errors tend to be at the end. Only the kept bytes are read into memory.
+/// Output past the store limit is not stored; the marker then gives the stored and dropped
+/// byte counts, and the tail still comes from the stream's real end.
+pub fn cap_output(
+    mut captured: Captured,
+    is_error: bool,
+    cap_chars: usize,
+    store: &SessionStore,
+    lock: &LiveLock,
+) -> ToolOutput {
+    let result = |content: String, pointer: Option<BlobRef>| ToolOutput {
+        content,
+        is_error,
+        pointer,
+    };
+    let fail = |e: io::Error| result(format!("reading the command's output failed: {e}"), None);
+
+    // Every character takes at least one byte, so output within `cap_chars` bytes fits; past
+    // `cap_chars * 4` bytes it cannot.
+    let len = captured.len();
+    let dropped = captured.dropped();
+    if dropped == 0 && len <= cap_chars.saturating_mul(MAX_CHAR_BYTES) as u64 {
+        let bytes = match captured.head(len as usize) {
+            Ok(b) => b,
+            Err(e) => return fail(e),
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        if text.chars().count() <= cap_chars {
+            return result(text.into_owned(), None);
+        }
+    }
+
+    let (head_chars, tail_chars) = if is_error {
+        let head = cap_chars * 2 / 5;
+        (head, cap_chars - head)
+    } else {
+        (SUCCESS_HEAD_CHARS.min(cap_chars), 0)
+    };
+    let head = match captured.head(head_chars * MAX_CHAR_BYTES) {
+        Ok(b) => b,
+        Err(e) => return fail(e),
+    };
+    let head_bytes = head.len() as u64;
+    let head = String::from_utf8_lossy(&head);
+    // When the store limit is below the head, the head already shows every stored byte, so
+    // the tail must come from the dropped bytes alone or it would repeat them.
+    let head_has_all_stored =
+        dropped > 0 && head_bytes == captured.stored() && head.chars().count() <= head_chars;
+    let head = truncate_chars(&head, head_chars);
+    // Three bytes more, so a character cut at the start of the read is not among those kept.
+    let tail_bytes = tail_chars * MAX_CHAR_BYTES + MAX_CHAR_BYTES - 1;
+    let tail = if head_has_all_stored {
+        Ok(captured.dropped_tail(tail_bytes))
+    } else {
+        captured.tail(tail_bytes)
+    };
+    let tail = match tail {
+        Ok(b) => b,
+        Err(e) => return fail(e),
+    };
+    let tail = String::from_utf8_lossy(&tail);
+    let tail = last_chars(&tail, tail_chars);
+
+    let (marker, pointer) = match captured.store(store, lock) {
+        Ok(r) if dropped == 0 => (
+            format!("[output truncated: {len} bytes; full output at {r}; use ReadStored]"),
+            Some(r),
+        ),
+        Ok(r) => (
+            format!(
+                "[output truncated: {len} bytes; the first {} bytes at {r}, {dropped} bytes \
+                 past the storage limit dropped; use ReadStored]",
+                r.len
+            ),
+            Some(r),
+        ),
+        Err(e) => (
+            format!("[output truncated: {len} bytes; storing the full output failed: {e}]"),
+            None,
+        ),
+    };
+    let content = if tail_chars == 0 {
+        format!("{head}\n{marker}")
+    } else {
+        format!("{head}\n{marker}\n{tail}")
+    };
+    result(content, pointer)
+}
+
+/// The last `n` characters of `s`.
+fn last_chars(s: &str, n: usize) -> &str {
+    if n == 0 {
+        return "";
+    }
+    match s.char_indices().rev().nth(n - 1) {
+        Some((i, _)) => &s[i..],
+        None => s,
+    }
+}
