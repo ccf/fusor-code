@@ -391,3 +391,30 @@ async fn store_limit_under_the_head_shows_stored_bytes_once() {
         )
     );
 }
+
+#[tokio::test]
+async fn large_stored_output_whole_read_points_to_offset_and_limit_not_grep() {
+    let mut f = fixture();
+    f.ctx = f.ctx.with_cap_chars(100);
+    // About 590 KB of output, over the 256 KiB limit for a whole read.
+    let out = f.call("Bash", json!({"command": "seq 1 100000"})).await;
+    let pointer = out.pointer.clone().expect("a pointer").to_string();
+
+    let out = f.call("ReadStored", json!({"pointer": pointer})).await;
+    assert!(out.is_error, "{out:?}");
+    assert!(out.content.contains("stored output is"), "{out:?}");
+    assert!(out.content.contains("`offset` and `limit`"), "{out:?}");
+    // Grep cannot search stored output, so the error must not send the model there.
+    assert!(!out.content.contains("Grep"), "{out:?}");
+    assert!(!out.content.contains("file is"), "{out:?}");
+
+    // A ranged read of the same blob still works.
+    let out = f
+        .call(
+            "ReadStored",
+            json!({"pointer": pointer, "offset": 99999, "limit": 2}),
+        )
+        .await;
+    assert!(!out.is_error, "{out:?}");
+    assert_eq!(out.content, " 99999\t99999\n100000\t100000\n");
+}

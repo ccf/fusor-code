@@ -104,7 +104,7 @@ fn read(
         .read_to_end(&mut head)
         .map_err(|e| e.to_string())?;
     check_text(&head)?;
-    check_whole_read(meta.len(), offset, limit)?;
+    check_whole_read(WholeRead::File, meta.len(), offset, limit)?;
     (&file)
         .seek(SeekFrom::Start(0))
         .map_err(|e| e.to_string())?;
@@ -174,17 +174,33 @@ pub(crate) fn check_text(head: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// What a whole read is reading, which decides the advice when it is too large.
+#[derive(Clone, Copy)]
+pub(crate) enum WholeRead {
+    /// A file on disk, which Grep can also search.
+    File,
+    /// Stored tool output, which only ReadStored can read.
+    StoredOutput,
+}
+
 /// An error if `len` bytes is too much to read whole and neither `offset` nor `limit` is given.
 pub(crate) fn check_whole_read(
+    what: WholeRead,
     len: u64,
     offset: Option<u64>,
     limit: Option<u64>,
 ) -> Result<(), String> {
     if len > MAX_WHOLE_BYTES && offset.is_none() && limit.is_none() {
-        return Err(format!(
-            "file is {len} bytes, over the 256 KiB limit for a whole read; pass `offset` and \
-             `limit` to read part of it, or use Grep to find the lines you need"
-        ));
+        return Err(match what {
+            WholeRead::File => format!(
+                "file is {len} bytes, over the 256 KiB limit for a whole read; pass `offset` \
+                 and `limit` to read part of it, or use Grep to find the lines you need"
+            ),
+            WholeRead::StoredOutput => format!(
+                "stored output is {len} bytes, over the 256 KiB limit for a whole read; pass \
+                 `offset` and `limit` to read part of it"
+            ),
+        });
     }
     Ok(())
 }

@@ -8,7 +8,7 @@ use fusor_store::{SessionId, SessionStore};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::read::{SNIFF_BYTES, check_text, check_whole_read, numbered_lines};
+use crate::read::{SNIFF_BYTES, WholeRead, check_text, check_whole_read, numbered_lines};
 use crate::{Tool, ToolCtx, ToolOutput, parse};
 
 /// Bytes fetched from the blob per read.
@@ -83,7 +83,7 @@ fn read(ctx: &ToolCtx, input: &Input) -> Result<String, String> {
     };
     let head = blob.fetch(0, SNIFF_BYTES).map_err(|e| e.to_string())?;
     check_text(&head)?;
-    check_whole_read(r.len, input.offset, input.limit)?;
+    check_whole_read(WholeRead::StoredOutput, r.len, input.offset, input.limit)?;
     numbered_lines(
         &mut BufReader::with_capacity(CHUNK as usize, blob),
         input.offset,
