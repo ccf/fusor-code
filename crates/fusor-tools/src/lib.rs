@@ -1,8 +1,11 @@
 //! The built-in tools: file reads and edits, search and shell.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::fs::{File, Metadata, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::SystemTime;
 
 use async_trait::async_trait;
 use fusor_protocol::{BlobRef, ToolSpec};
@@ -36,6 +39,9 @@ pub struct ToolCtx {
     /// Canonical paths this session has read or written, which Write over an existing file
     /// and Edit require.
     pub read_files: Arc<Mutex<HashSet<PathBuf>>>,
+    /// The modification time and length of each file in `read_files` when this session
+    /// last read or wrote it, so Write and Edit refuse a file changed since.
+    stamps: Arc<Mutex<HashMap<PathBuf, Stamp>>>,
     pub cancel: CancellationToken,
     /// `ConfigPaths.home`: where the secret paths under home are.
     pub home: PathBuf,
@@ -61,6 +67,7 @@ impl ToolCtx {
             store,
             lock,
             read_files: Arc::new(Mutex::new(HashSet::new())),
+            stamps: Arc::new(Mutex::new(HashMap::new())),
             cancel,
             home,
             fusor_dir,
@@ -81,8 +88,21 @@ impl ToolCtx {
         lock(&self.read_files).contains(canonical)
     }
 
-    pub(crate) fn mark_read(&self, canonical: PathBuf) {
+    /// Records that this session has seen `canonical` as it is in `meta`.
+    pub(crate) fn mark_read(&self, canonical: PathBuf, meta: &Metadata) {
+        lock(&self.stamps).insert(canonical.clone(), Stamp::of(meta));
         lock(&self.read_files).insert(canonical);
+    }
+
+    /// `Ok` if `canonical` was read in this session and has not changed since.
+    pub(crate) fn check_fresh(&self, canonical: &Path, meta: &Metadata) -> Result<(), String> {
+        if !self.has_read(canonical) {
+            return Err("the file exists; Read it before changing it".into());
+        }
+        if lock(&self.stamps).get(canonical) != Some(&Stamp::of(meta)) {
+            return Err("the file changed since it was last read; Read it again".into());
+        }
+        Ok(())
     }
 
     /// Whether a search must not open or list `p`; see [`walk::is_secret`].
@@ -102,6 +122,42 @@ impl ToolCtx {
         }
         Ok(root)
     }
+}
+
+/// A file's modification time and length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+impl Stamp {
+    fn of(meta: &Metadata) -> Self {
+        Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        }
+    }
+}
+
+/// The metadata of `p` (following links), or an error unless it is a regular file. Checked
+/// before opening, so a FIFO or device is never opened and cannot block the tool.
+pub(crate) fn regular_file(p: &Path) -> Result<Metadata, String> {
+    let meta = std::fs::metadata(p).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("not a regular file".into());
+    }
+    Ok(meta)
+}
+
+/// Opens the existing file `canonical` to replace its contents, without following a link
+/// planted at its final component since it was checked.
+pub(crate) fn open_truncate(canonical: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(canonical)
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {

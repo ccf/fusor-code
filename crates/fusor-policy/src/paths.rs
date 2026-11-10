@@ -95,7 +95,7 @@ const PROTECTED_FILES: &[&str] = &[
 /// `s` case-folded as the default macOS file system (APFS) compares names: full Unicode
 /// case folding (CaseFolding.txt statuses C and F), so `ß` and `ẞ` are `ss`, the `ﬁ`
 /// ligature is `fi`, `ﬆ` is `st`, the long s is `s` and the Kelvin sign is `k`.
-pub(crate) fn fold(s: &str) -> String {
+pub fn fold(s: &str) -> String {
     caseless::default_case_fold_str(s)
 }
 

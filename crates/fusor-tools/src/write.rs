@@ -1,11 +1,16 @@
 //! Write: create or replace a file.
 
+use std::fs::{Metadata, OpenOptions};
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
 use async_trait::async_trait;
 use fusor_protocol::ToolSpec;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Tool, ToolCtx, ToolOutput, parse};
+use crate::{Tool, ToolCtx, ToolOutput, open_truncate, parse, regular_file};
 
 pub(crate) struct Write;
 
@@ -50,34 +55,44 @@ impl Tool for Write {
         let fail = |e: &dyn std::fmt::Display| {
             ToolOutput::error(format!("Write: {}: {e}", path.display()))
         };
-        // A dangling link counts as existing: writing through it would create its target.
-        if std::fs::symlink_metadata(&path).is_ok() {
-            let canonical = match std::fs::canonicalize(&path) {
-                Ok(p) => p,
-                Err(e) => return fail(&e),
-            };
-            if canonical.is_dir() {
-                return fail(&"is a directory");
-            }
-            if !ctx.has_read(&canonical) {
-                return fail(&"the file exists; Read it before overwriting it");
-            }
-        } else if let Some(parent) = path.parent()
-            && let Err(e) = std::fs::create_dir_all(parent)
-        {
-            return fail(&e);
-        }
-        if let Err(e) = std::fs::write(&path, &input.content) {
-            return fail(&e);
-        }
-        match std::fs::canonicalize(&path) {
-            Ok(canonical) => ctx.mark_read(canonical),
+        let written = match write(ctx, &path, input.content.as_bytes()) {
+            Ok(w) => w,
             Err(e) => return fail(&e),
-        }
+        };
+        ctx.mark_read(written.0, &written.1);
         ToolOutput::ok(format!(
             "Wrote {} bytes to {}",
             input.content.len(),
             path.display()
         ))
     }
+}
+
+/// Writes `content` to `path`, returning the canonical path and its metadata afterwards.
+fn write(ctx: &ToolCtx, path: &Path, content: &[u8]) -> Result<(PathBuf, Metadata), String> {
+    // A dangling link counts as existing: writing through it would create its target.
+    let mut file = if std::fs::symlink_metadata(path).is_ok() {
+        let canonical = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
+        if canonical.is_dir() {
+            return Err("is a directory".into());
+        }
+        let meta = regular_file(&canonical)?;
+        ctx.check_fresh(&canonical, &meta)?;
+        open_truncate(&canonical).map_err(|e| e.to_string())?
+    } else {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        // O_EXCL and O_NOFOLLOW: a file or link created here since the check is refused.
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|e| e.to_string())?
+    };
+    file.write_all(content).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    let canonical = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
+    Ok((canonical, meta))
 }

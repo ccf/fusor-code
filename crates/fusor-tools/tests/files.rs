@@ -391,6 +391,33 @@ async fn edit_preserves_crlf() {
     assert!(!out.is_error, "{}", out.content);
     assert_eq!(fs::read(f.root.join("crlf.txt")).unwrap(), b"x\r\ny\r\n");
 
+    // A literal single-line match in a CRLF file still writes new lines as CRLF.
+    f.write("crlf2.txt", "a\r\nb\r\n");
+    f.read_ok("crlf2.txt").await;
+    let out = f
+        .call(
+            "Edit",
+            json!({"file_path": f.path("crlf2.txt"), "old_string": "a", "new_string": "x\ny"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(
+        fs::read(f.root.join("crlf2.txt")).unwrap(),
+        b"x\r\ny\r\nb\r\n"
+    );
+
+    // `old_string` already in CRLF form, `new_string` in LF form.
+    f.write("crlf3.txt", "a\r\nb\r\n");
+    f.read_ok("crlf3.txt").await;
+    let out = f
+        .call(
+            "Edit",
+            json!({"file_path": f.path("crlf3.txt"), "old_string": "a\r\nb", "new_string": "x\ny"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(fs::read(f.root.join("crlf3.txt")).unwrap(), b"x\r\ny\r\n");
+
     // An LF file stays LF.
     f.write("lf.txt", "a\nb\n");
     f.read_ok("lf.txt").await;
@@ -731,4 +758,225 @@ async fn search_skips_secrets_under_home_and_does_not_follow_links_out() {
     assert!(!out.content.contains(".aws"), "{}", out.content);
     let out = f.call("Glob", json!({"pattern": "**/*.txt"})).await;
     assert!(!out.content.contains("link/"), "{}", out.content);
+}
+
+#[tokio::test]
+async fn glob_and_grep_are_fast_on_large_trees() {
+    let f = fixture();
+    // 20,000 files at depth 6.
+    let deep = f.root.join("a/b/c/d/e");
+    for d in 0..20 {
+        let dir = deep.join(format!("d{d}"));
+        fs::create_dir_all(&dir).unwrap();
+        for i in 0..1000 {
+            fs::write(dir.join(format!("f{i}.rs")), "x\n").unwrap();
+        }
+    }
+    let start = std::time::Instant::now();
+    let out = f.call("Glob", json!({"pattern": "**/*.rs"})).await;
+    let glob_time = start.elapsed();
+    assert!(!out.is_error, "{}", out.content);
+    assert!(
+        out.content.contains("truncated: 100 of 20000"),
+        "{}",
+        out.content
+    );
+    let start = std::time::Instant::now();
+    let out = f
+        .call(
+            "Grep",
+            json!({"pattern": "nomatch", "output_mode": "count"}),
+        )
+        .await;
+    let grep_time = start.elapsed();
+    assert!(out.content.contains("No files"), "{}", out.content);
+    // Before the fix, Glob took 29 s on this tree in a debug build; after it, about 0.2 s (Grep, which opens every file, about 0.5 s).
+    assert!(
+        glob_time < Duration::from_millis(1000),
+        "Glob took {glob_time:?}"
+    );
+    assert!(
+        grep_time < Duration::from_millis(3000),
+        "Grep took {grep_time:?}"
+    );
+}
+
+#[tokio::test]
+async fn gitignore_above_a_non_repo_project_is_not_honoured() {
+    let f = fixture();
+    // The fixture's parent directory holds the store; put an ignore-everything file there.
+    let above = f.root.parent().unwrap().join(".gitignore");
+    fs::write(&above, "*\n!*/\n").unwrap();
+    f.write("a.txt", "needle\n");
+    let out = f.call("Grep", json!({"pattern": "needle"})).await;
+    assert_eq!(out.content.trim_end(), f.path("a.txt"), "{}", out.content);
+
+    // Inside a git repository the project's own `.gitignore` applies.
+    fs::create_dir(f.root.join(".git")).unwrap();
+    f.write(".gitignore", "a.txt\n");
+    let out = f.call("Grep", json!({"pattern": "needle"})).await;
+    assert!(out.content.contains("No files"), "{}", out.content);
+}
+
+fn mkfifo(p: &Path) {
+    let ok = std::process::Command::new("mkfifo")
+        .arg(p)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+}
+
+#[tokio::test]
+async fn non_regular_files_are_refused_promptly() {
+    let f = Arc::new(fixture());
+    let fifo = f.root.join("pipe");
+    mkfifo(&fifo);
+    let p = f.path("pipe");
+    // Pretend it was read, so Edit and Write reach the file itself.
+    f.ctx.read_files.lock().unwrap().insert(fifo.clone());
+    for (tool, input) in [
+        ("Read", json!({"file_path": p})),
+        (
+            "Edit",
+            json!({"file_path": p, "old_string": "a", "new_string": "b"}),
+        ),
+        ("Write", json!({"file_path": p, "content": "b"})),
+    ] {
+        // A blocked open never yields, so time it out from another thread.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let g = Arc::clone(&f);
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread().build().unwrap();
+            let _ = tx.send(rt.block_on(g.call(tool, input)));
+        });
+        let out = rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| panic!("{tool} blocked on a FIFO"));
+        assert!(out.is_error, "{tool}");
+        assert!(
+            out.content.contains("not a regular file"),
+            "{tool}: {}",
+            out.content
+        );
+    }
+}
+
+#[tokio::test]
+async fn write_and_edit_refuse_a_file_changed_since_read() {
+    let f = fixture();
+    f.write("v.txt", "v1\n");
+    f.read_ok("v.txt").await;
+    // Same length, later mtime: changed on disk after the Read.
+    fs::write(f.root.join("v.txt"), "v2\n").unwrap();
+    let later = SystemTime::now() + Duration::from_secs(5);
+    File::options()
+        .write(true)
+        .open(f.root.join("v.txt"))
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+    let out = f
+        .call(
+            "Write",
+            json!({"file_path": f.path("v.txt"), "content": "v3\n"}),
+        )
+        .await;
+    assert!(out.is_error);
+    assert!(out.content.contains("Read it again"), "{}", out.content);
+    let out = f
+        .call(
+            "Edit",
+            json!({"file_path": f.path("v.txt"), "old_string": "v2", "new_string": "v3"}),
+        )
+        .await;
+    assert!(out.is_error);
+    assert!(out.content.contains("Read it again"), "{}", out.content);
+    assert_eq!(fs::read_to_string(f.root.join("v.txt")).unwrap(), "v2\n");
+
+    // After a fresh Read, both work, and a tool's own change does not count as stale.
+    f.read_ok("v.txt").await;
+    let out = f
+        .call(
+            "Edit",
+            json!({"file_path": f.path("v.txt"), "old_string": "v2", "new_string": "v3"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    let out = f
+        .call(
+            "Write",
+            json!({"file_path": f.path("v.txt"), "content": "v4\n"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    let out = f
+        .call(
+            "Edit",
+            json!({"file_path": f.path("v.txt"), "old_string": "v4", "new_string": "v5"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(fs::read_to_string(f.root.join("v.txt")).unwrap(), "v5\n");
+}
+
+#[tokio::test]
+async fn read_rejects_zero_limit() {
+    let f = fixture();
+    f.write("a.txt", "a\n");
+    let out = f
+        .call("Read", json!({"file_path": f.path("a.txt"), "limit": 0}))
+        .await;
+    assert!(out.is_error);
+    assert!(out.content.contains("limit"), "{}", out.content);
+    let canon = fs::canonicalize(f.root.join("a.txt")).unwrap();
+    assert!(!f.ctx.read_files.lock().unwrap().contains(&canon));
+}
+
+#[tokio::test]
+async fn grep_error_note_is_capped_and_whole() {
+    let f = fixture();
+    for i in 0..25 {
+        let name = format!("locked{i:02}.txt");
+        f.write(&name, "needle\n");
+        fs::set_permissions(f.root.join(&name), fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    f.write("open.txt", "needle\n");
+    let out = f.call("Grep", json!({"pattern": "needle"})).await;
+    assert!(!out.is_error, "{}", out.content);
+    assert!(out.content.contains(&f.path("open.txt")), "{}", out.content);
+    assert!(
+        out.content.contains("25 files could not be read"),
+        "{}",
+        out.content
+    );
+    assert!(out.content.contains("and 5 more"), "{}", out.content);
+    assert!(out.content.contains("locked19.txt"), "{}", out.content);
+    assert!(!out.content.contains("locked20.txt"), "{}", out.content);
+    assert!(out.content.ends_with('\n'));
+}
+
+#[tokio::test]
+async fn grep_glob_with_slash_matches_when_path_is_a_file() {
+    let f = fixture();
+    f.write("src/a.rs", "needle\n");
+    let out = f
+        .call(
+            "Grep",
+            json!({"pattern": "needle", "path": f.path("src/a.rs"), "glob": "**/a.rs"}),
+        )
+        .await;
+    assert_eq!(
+        out.content.trim_end(),
+        f.path("src/a.rs"),
+        "{}",
+        out.content
+    );
+    let out = f
+        .call(
+            "Grep",
+            json!({"pattern": "needle", "path": f.path("src/a.rs"), "glob": "other/*.rs"}),
+        )
+        .await;
+    assert!(out.content.contains("No files"), "{}", out.content);
 }

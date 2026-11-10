@@ -1,11 +1,13 @@
 //! Edit: replace an exact string in a file.
 
+use std::io::Write as _;
+
 use async_trait::async_trait;
 use fusor_protocol::ToolSpec;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Tool, ToolCtx, ToolOutput, parse};
+use crate::{Tool, ToolCtx, ToolOutput, open_truncate, parse, regular_file};
 
 pub(crate) struct Edit;
 
@@ -72,16 +74,20 @@ fn edit(ctx: &ToolCtx, path: &std::path::Path, input: &Input) -> Result<usize, S
         return Err("`old_string` and `new_string` are the same".into());
     }
     let canonical = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
-    if !ctx.has_read(&canonical) {
-        return Err("Read the file before editing it".into());
-    }
+    let meta = regular_file(&canonical)?;
+    ctx.check_fresh(&canonical, &meta)?;
     let bytes = std::fs::read(&canonical).map_err(|e| e.to_string())?;
     let text = String::from_utf8(bytes).map_err(|_| "the file is not valid UTF-8".to_string())?;
 
     let (mut old, mut new) = (input.old_string.clone(), input.new_string.clone());
-    if !text.contains(&old) && text.contains("\r\n") {
-        old = to_crlf(&old);
+    if text.contains("\r\n") {
+        // A CRLF file: new lines are always written as CRLF, and `old_string` matches in
+        // CRLF form if it can, else as given.
         new = to_crlf(&new);
+        let crlf = to_crlf(&old);
+        if text.contains(&crlf) {
+            old = crlf;
+        }
     }
     let count = text.matches(&old).count();
     if count == 0 {
@@ -98,7 +104,11 @@ fn edit(ctx: &ToolCtx, path: &std::path::Path, input: &Input) -> Result<usize, S
     } else {
         text.replacen(&old, &new, 1)
     };
-    std::fs::write(&canonical, updated).map_err(|e| e.to_string())?;
+    let mut file = open_truncate(&canonical).map_err(|e| e.to_string())?;
+    file.write_all(updated.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    ctx.mark_read(canonical, &meta);
     Ok(count)
 }
 

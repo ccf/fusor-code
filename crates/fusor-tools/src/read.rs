@@ -1,14 +1,15 @@
 //! Read: a text file's lines, numbered from 1.
 
-use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read as _};
+use std::fs::{File, Metadata};
+use std::io::{self, BufRead, BufReader, Read as _, Seek, SeekFrom};
+use std::path::Path;
 
 use async_trait::async_trait;
 use fusor_protocol::ToolSpec;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{CAP_CHARS, Tool, ToolCtx, ToolOutput, parse, truncate_chars};
+use crate::{CAP_CHARS, Tool, ToolCtx, ToolOutput, parse, regular_file, truncate_chars};
 
 /// Lines returned when no `limit` is given.
 const DEFAULT_LIMIT: u64 = 2_000;
@@ -51,7 +52,7 @@ impl Tool for Read {
                 "properties": {
                     "file_path": {"type": "string", "description": "The file to read."},
                     "offset": {"type": "integer", "minimum": 1, "description": "The line number to start from."},
-                    "limit": {"type": "integer", "minimum": 0, "description": "How many lines to return."}
+                    "limit": {"type": "integer", "minimum": 1, "description": "How many lines to return."}
                 },
                 "required": ["file_path"],
                 "additionalProperties": false
@@ -70,8 +71,8 @@ impl Tool for Read {
             Err(e) => return ToolOutput::error(format!("Read: {}: {e}", path.display())),
         };
         match read(&canonical, input.offset, input.limit) {
-            Ok(text) => {
-                ctx.mark_read(canonical);
+            Ok((text, meta)) => {
+                ctx.mark_read(canonical, &meta);
                 ToolOutput::ok(text)
             }
             Err(msg) => ToolOutput::error(format!("Read: {}: {msg}", path.display())),
@@ -79,11 +80,23 @@ impl Tool for Read {
     }
 }
 
-fn read(path: &std::path::Path, offset: Option<u64>, limit: Option<u64>) -> Result<String, String> {
+/// The numbered lines, and the metadata of the file they were read from.
+fn read(
+    path: &Path,
+    offset: Option<u64>,
+    limit: Option<u64>,
+) -> Result<(String, Metadata), String> {
+    if limit == Some(0) {
+        return Err("`limit` must be at least 1".into());
+    }
+    if std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+        return Err("is a directory; use Glob to list it".into());
+    }
+    regular_file(path)?;
     let file = File::open(path).map_err(|e| e.to_string())?;
     let meta = file.metadata().map_err(|e| e.to_string())?;
-    if meta.is_dir() {
-        return Err("is a directory; use Glob to list it".into());
+    if !meta.is_file() {
+        return Err("not a regular file".into());
     }
     let mut head = Vec::new();
     (&file)
@@ -104,8 +117,10 @@ fn read(path: &std::path::Path, offset: Option<u64>, limit: Option<u64>) -> Resu
     let limit = limit.unwrap_or(DEFAULT_LIMIT);
     let end = start.saturating_add(limit);
 
-    // Reopen rather than seek so the sniffed bytes are read again as lines.
-    let mut reader = BufReader::new(File::open(path).map_err(|e| e.to_string())?);
+    (&file)
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| e.to_string())?;
+    let mut reader = BufReader::new(&file);
     let mut out = String::new();
     let mut chars = 0;
     let mut n: u64 = 0;
@@ -131,22 +146,23 @@ fn read(path: &std::path::Path, offset: Option<u64>, limit: Option<u64>) -> Resu
             out.push_str(&format!(
                 "[output cut at {CAP_CHARS} characters; continue with offset {n}]\n"
             ));
-            return Ok(out);
+            return Ok((out, meta));
         }
         chars += len;
         out.push_str(&entry);
     }
     if out.is_empty() {
         if n == 0 && start == 1 {
-            return Ok("(the file is empty)\n".into());
+            return Ok(("(the file is empty)\n".into(), meta));
         }
         if n < start {
-            return Ok(format!(
-                "(no lines from offset {start}; the file has {n} lines)\n"
+            return Ok((
+                format!("(no lines from offset {start}; the file has {n} lines)\n"),
+                meta,
             ));
         }
     }
-    Ok(out)
+    Ok((out, meta))
 }
 
 /// Reads the next line into `buf` without its `\n`, keeping at most 4 bytes per kept

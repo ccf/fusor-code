@@ -1,6 +1,6 @@
 //! Grep: regex search over file contents, honouring `.gitignore`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use fusor_protocol::ToolSpec;
@@ -10,12 +10,20 @@ use grep_searcher::sinks::Lossy;
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
 use crate::walk::{self, Ignores};
 use crate::{CAP_CHARS, Tool, ToolCtx, ToolOutput, parse, truncate_chars};
 
 /// Room left under the cap for the closing notes.
-const NOTE_ROOM: usize = 400;
+const NOTE_ROOM: usize = 4_000;
+/// The most unreadable files the error note names.
+const MAX_ERRORS: usize = 20;
+/// The most one file's search may buffer: a longer line, or a larger file in multiline
+/// mode, is reported as unreadable rather than read into memory.
+const HEAP_LIMIT: usize = 64 << 20;
+/// The compiled size limits of the regex and its lazy DFA.
+const REGEX_SIZE_LIMIT: usize = 10 << 20;
 /// Characters kept from each matching line in `content` mode.
 const MAX_LINE_CHARS: usize = 2_000;
 
@@ -86,19 +94,45 @@ impl Tool for Grep {
             Ok(i) => i,
             Err(e) => return e,
         };
-        match grep(ctx, &input) {
-            Ok(out) => ToolOutput::ok(out),
-            Err(e) => ToolOutput::error(format!("Grep: {e}")),
+        let root = match ctx.search_root(input.path.as_deref()) {
+            Ok(r) => r,
+            Err(e) => return ToolOutput::error(format!("Grep: {e}")),
+        };
+        let job = Job {
+            input,
+            root,
+            home: ctx.home.clone(),
+            fusor_dir: ctx.fusor_dir.clone(),
+            cancel: ctx.cancel.clone(),
+        };
+        // The walk and search block, so they run off the async workers.
+        match tokio::task::spawn_blocking(move || grep(&job, HEAP_LIMIT)).await {
+            Ok(Ok(out)) => ToolOutput::ok(out),
+            Ok(Err(e)) => ToolOutput::error(format!("Grep: {e}")),
+            Err(e) => ToolOutput::error(format!("Grep: the search failed: {e}")),
         }
     }
 }
 
-fn grep(ctx: &ToolCtx, input: &Input) -> Result<String, String> {
-    let root = ctx.search_root(input.path.as_deref())?;
+/// One search, owning what it needs to run on a blocking thread.
+struct Job {
+    input: Input,
+    /// The canonical file or directory searched.
+    root: PathBuf,
+    home: PathBuf,
+    fusor_dir: PathBuf,
+    cancel: CancellationToken,
+}
+
+/// Runs `job`, letting the searcher buffer at most `heap_limit` bytes of one file.
+fn grep(job: &Job, heap_limit: usize) -> Result<String, String> {
+    let input = &job.input;
     let matcher = RegexMatcherBuilder::new()
         .case_insensitive(input.case_insensitive)
         .multi_line(input.multiline)
         .dot_matches_new_line(input.multiline)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .dfa_size_limit(REGEX_SIZE_LIMIT)
         .build(&input.pattern)
         .map_err(|e| e.to_string())?;
     let filter = match &input.glob {
@@ -115,14 +149,22 @@ fn grep(ctx: &ToolCtx, input: &Input) -> Result<String, String> {
         .line_number(true)
         .multi_line(input.multiline)
         .binary_detection(BinaryDetection::quit(0))
+        .heap_limit(Some(heap_limit))
         .build();
+    // A glob with a `/` matches paths relative to the directory searched, or to the
+    // directory holding the file searched.
+    let base = if job.root.is_file() {
+        job.root.parent().unwrap_or(&job.root)
+    } else {
+        &job.root
+    };
 
     let mut files = walk::files(
-        &root,
+        &job.root,
         Ignores::Honour,
-        &ctx.home,
-        &ctx.fusor_dir,
-        &ctx.cancel,
+        &job.home,
+        &job.fusor_dir,
+        &job.cancel,
     );
     files.sort();
     let mut out = String::new();
@@ -130,11 +172,11 @@ fn grep(ctx: &ToolCtx, input: &Input) -> Result<String, String> {
     let mut errors = Vec::new();
     let mut cut = false;
     for file in files {
-        if ctx.cancel.is_cancelled() {
+        if job.cancel.is_cancelled() {
             break;
         }
         if let Some(f) = &filter
-            && !glob_matches(f, input.glob.as_deref().unwrap_or(""), &root, &file)
+            && !glob_matches(f, input.glob.as_deref().unwrap_or(""), base, &file)
         {
             continue;
         }
@@ -163,15 +205,30 @@ fn grep(ctx: &ToolCtx, input: &Input) -> Result<String, String> {
             "(output cut at {CAP_CHARS} characters; narrow the pattern, path or glob)\n"
         ));
     }
-    if !errors.is_empty() {
-        let note = format!(
-            "({} files could not be read: {})\n",
-            errors.len(),
-            errors.join("; ")
-        );
-        out.push_str(truncate_chars(&note, NOTE_ROOM / 2));
-    }
+    out.push_str(&error_note(&errors));
     Ok(out)
+}
+
+/// The files that could not be read: whole entries only, at most 20 of them and at most
+/// `NOTE_ROOM` characters, then a count of the rest. Empty when there are none.
+fn error_note(errors: &[String]) -> String {
+    if errors.is_empty() {
+        return String::new();
+    }
+    let mut note = format!("{} files could not be read:\n", errors.len());
+    let mut shown = 0;
+    for e in errors.iter().take(MAX_ERRORS) {
+        let line = format!("  {e}\n");
+        if note.chars().count() + line.chars().count() > NOTE_ROOM - 100 {
+            break;
+        }
+        note.push_str(&line);
+        shown += 1;
+    }
+    if shown < errors.len() {
+        note.push_str(&format!("  and {} more\n", errors.len() - shown));
+    }
+    note
 }
 
 /// A glob with a `/` matches the path relative to the root; one without matches the name.
@@ -234,4 +291,48 @@ fn search(
         return Ok(Some((String::new(), false)));
     }
     Ok(Some((entry, true)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(root: PathBuf, input: Value) -> Job {
+        Job {
+            input: serde_json::from_value(input).unwrap(),
+            home: root.join("home"),
+            fusor_dir: root.join("fusor"),
+            root,
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    #[test]
+    fn a_line_over_the_heap_limit_is_reported_not_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        // One 2 MiB line against a 1 MiB limit.
+        let mut long = "x".repeat(2 << 20);
+        long.push_str("needle\n");
+        std::fs::write(root.join("long.txt"), long).unwrap();
+        std::fs::write(root.join("short.txt"), "needle\n").unwrap();
+        for mode in ["files_with_matches", "content", "count"] {
+            let out = grep(
+                &job(
+                    root.clone(),
+                    json!({"pattern": "needle", "output_mode": mode}),
+                ),
+                1 << 20,
+            )
+            .unwrap();
+            assert!(out.contains("short.txt"), "{mode}: {out}");
+            assert!(out.contains("1 files could not be read"), "{mode}: {out}");
+            assert!(out.contains("long.txt: "), "{mode}: {out}");
+            assert!(out.len() < 1000, "{mode}: {}", out.len());
+        }
+        // With the default limit the same file is searched.
+        let out = grep(&job(root.clone(), json!({"pattern": "needle"})), HEAP_LIMIT).unwrap();
+        assert!(out.contains("long.txt\n"), "{out}");
+        assert!(!out.contains("could not be read"), "{out}");
+    }
 }
