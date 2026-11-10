@@ -496,6 +496,23 @@ dependencies = [
 [[package]]
 name = "fusor-agent"
 version = "0.0.1"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "fusor-config",
+ "fusor-policy",
+ "fusor-protocol",
+ "fusor-provider",
+ "fusor-store",
+ "fusor-tools",
+ "futures",
+ "rust_decimal",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
 
 [[package]]
 name = "fusor-code"

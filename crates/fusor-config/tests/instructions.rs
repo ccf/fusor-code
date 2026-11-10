@@ -559,6 +559,64 @@ fn nested_claude_md_loads_once_when_subdir_touched() {
 }
 
 #[test]
+fn searched_directory_loads_its_own_claude_md() {
+    let t = Tree::new();
+    let sub = t.repo.join("pkg/CLAUDE.md");
+    let deep = t.repo.join("pkg/deep/CLAUDE.md");
+    write(&sub, "sub");
+    write(&deep, "deep");
+    let (launched, _) = launch(&t, &t.paths());
+
+    let fs = std_fs();
+    let mut od = OnDemand::new(&t.paths(), &launched, &fs);
+    // A directory brings in the files of every directory down to and including itself.
+    let got = od.on_dir(&t.repo.join("pkg/deep"), &fs);
+    assert_eq!(file_paths(&got), vec![sub, deep]);
+    assert!(od.on_dir(&t.repo.join("pkg"), &fs).is_empty());
+    assert!(od.on_dir(&t.outer.join("sibling"), &fs).is_empty());
+}
+
+#[test]
+fn on_path_picks_file_or_directory_and_never_stats_network_paths() {
+    let t = Tree::new();
+    let sub = t.repo.join("pkg/CLAUDE.md");
+    let deep = t.repo.join("pkg/deep/CLAUDE.md");
+    write(&sub, "sub");
+    write(&deep, "deep");
+    write(&t.repo.join("pkg/a.rs"), "fn a() {}");
+    let (launched, _) = launch(&t, &t.paths());
+
+    let fs = RecordingFs::new(std_fs());
+    let mut od = OnDemand::new(&t.paths(), &launched, &fs);
+    // A network path is refused before the filesystem sees it.
+    for p in [
+        "/net/example/x",
+        "/Network/Servers/y",
+        "//host/share/z",
+        "/NET/w",
+    ] {
+        assert!(od.on_path(Path::new(p), &fs).is_empty());
+    }
+    let touched = fs.touched();
+    assert!(
+        touched.iter().all(|p| {
+            let s = p.display().to_string();
+            !s.to_ascii_lowercase().starts_with("/net") && !s.contains("host/share")
+        }),
+        "{touched:?}"
+    );
+    // A file brings in its directory's files; a directory brings in its own too.
+    assert_eq!(
+        file_paths(&od.on_path(&t.repo.join("pkg/a.rs"), &fs)),
+        vec![sub]
+    );
+    assert_eq!(
+        file_paths(&od.on_path(&t.repo.join("pkg/deep"), &fs)),
+        vec![deep]
+    );
+}
+
+#[test]
 fn untrusted_repo_loads_only_managed_and_user_files() {
     let t = Tree::new();
     write(&t.managed.join("CLAUDE.md"), "managed");

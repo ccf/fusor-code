@@ -1,3 +1,4 @@
+use std::ops::ControlFlow;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -266,7 +267,10 @@ async fn run_script(
     let out = with_retries(
         &RetryPolicy::default(),
         clock,
-        |e, n| seen.push((e.class.clone(), n)),
+        |e, n| {
+            seen.push((e.class.clone(), n));
+            ControlFlow::Continue(())
+        },
         || {
             let i = {
                 let mut c = calls.lock().unwrap();
@@ -420,7 +424,10 @@ async fn on_attempt_sees_every_failed_attempt() {
         &RetryPolicy::default(),
         &clock,
         // Records how many sleeps had happened when it was called: it runs before the wait.
-        |e, n| seen.push((e.usage, n, clock.sleeps().len())),
+        |e, n| {
+            seen.push((e.usage, n, clock.sleeps().len()));
+            ControlFlow::Continue(())
+        },
         || {
             let i = {
                 let mut c = calls.lock().unwrap();
@@ -443,6 +450,39 @@ async fn on_attempt_sees_the_last_failed_attempt_too() {
     let (_, _, seen) = run_script(&clock, script).await;
     let attempts: Vec<u32> = seen.iter().map(|(_, n)| *n).collect();
     assert_eq!(attempts, (1..=9).collect::<Vec<u32>>());
+}
+
+#[tokio::test]
+async fn on_attempt_break_stops_retries() {
+    let clock = FakeClock::new();
+    let calls = Mutex::new(0usize);
+    let mut seen = Vec::new();
+    let out = with_retries(
+        &RetryPolicy::default(),
+        &clock,
+        // Stops after the second failed attempt, as a caller over its budget would.
+        |e, n| {
+            seen.push((e.class.clone(), n));
+            if n == 2 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        },
+        || {
+            *calls.lock().unwrap() += 1;
+            async { Err::<u32, _>(err(ErrorClass::Overloaded)) }
+        },
+    )
+    .await;
+    assert_eq!(out.unwrap_err().class, ErrorClass::Overloaded);
+    assert_eq!(*calls.lock().unwrap(), 2);
+    assert_eq!(
+        seen,
+        [(ErrorClass::Overloaded, 1), (ErrorClass::Overloaded, 2)]
+    );
+    // No wait follows the attempt that broke.
+    assert_eq!(clock.sleeps().len(), 1);
 }
 
 #[test]
@@ -526,7 +566,10 @@ async fn dropped_stream_retries_whole_request() {
     let events = with_retries(
         &RetryPolicy::default(),
         &clock,
-        |e, n| seen.push((e.class.clone(), e.usage, n)),
+        |e, n| {
+            seen.push((e.class.clone(), e.usage, n));
+            ControlFlow::Continue(())
+        },
         || attempt(&p, &tool_uses),
     )
     .await

@@ -18,7 +18,9 @@ fastrand = "2.5.0"
 fusor-config = { path = "crates/fusor-config", version = "0.0.1" }
 fusor-policy = { path = "crates/fusor-policy", version = "0.0.1" }
 fusor-protocol = { path = "crates/fusor-protocol", version = "0.0.1" }
+fusor-provider = { path = "crates/fusor-provider", version = "0.0.1" }
 fusor-store = { path = "crates/fusor-store", version = "0.0.1" }
+fusor-tools = { path = "crates/fusor-tools", version = "0.0.1" }
 futures = { version = "0.3.34", default-features = false, features = ["std"] }
 globset = "0.4.21"
 grep-regex = "0.1.14"

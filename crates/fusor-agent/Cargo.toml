@@ -5,3 +5,23 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+fusor-config.workspace = true
+fusor-policy.workspace = true
+fusor-protocol.workspace = true
+fusor-provider.workspace = true
+fusor-store.workspace = true
+fusor-tools.workspace = true
+futures.workspace = true
+rust_decimal.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+fusor-provider = { workspace = true, features = ["test-util"] }
+tempfile.workspace = true

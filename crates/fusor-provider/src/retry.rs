@@ -1,6 +1,7 @@
 //! The retry driver: runs a request until it succeeds or its error class says stop.
 
 use std::future::Future;
+use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -133,7 +134,9 @@ mod fake {
 ///
 /// `on_attempt` is called once for every failed attempt, the last included, with the
 /// error (whose `usage` is what that attempt was billed for) and the attempt number
-/// counted from 1, before any wait. Backoff retries are bounded by
+/// counted from 1, before any wait. If it returns `Break`, no further attempt is made and
+/// that attempt's error is returned, so a caller can stop on its own limits (a budget, a
+/// failed log write). Backoff retries are bounded by
 /// `max_backoff_attempts` and use full jitter. Server-requested waits last at least
 /// `base` and share one `max_wait` budget: a wait that would take the total past it
 /// returns the `RateLimited` error at once, so the caller can pause.
@@ -146,7 +149,7 @@ pub async fn with_retries<T, F, Fut, A>(
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, ProviderError>>,
-    A: FnMut(&ProviderError, u32),
+    A: FnMut(&ProviderError, u32) -> ControlFlow<()>,
 {
     let mut attempt = 0u32;
     let mut backoffs = 0u32;
@@ -157,7 +160,9 @@ where
             Ok(v) => return Ok(v),
             Err(e) => e,
         };
-        on_attempt(&e, attempt);
+        if on_attempt(&e, attempt).is_break() {
+            return Err(e);
+        }
         let wait = match retry_action(&e.class) {
             RetryAction::Pause | RetryAction::Fail => return Err(e),
             RetryAction::WaitFor(d) => {
