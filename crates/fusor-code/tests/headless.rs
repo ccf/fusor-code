@@ -1,0 +1,470 @@
+//! `fusor -p`: arguments, output formats, exit codes, limits and signals.
+
+mod common;
+
+use std::fs;
+use std::time::{Duration, Instant};
+
+use common::{Env, TEST_KEY, body, end_turn, events, refusal, tool_call, usage};
+use serde_json::{Value, json};
+
+const RUN: [&str; 4] = ["-p", "say hello", "--land", "in-place"];
+
+fn json_out(out: &[u8]) -> Value {
+    serde_json::from_slice(out).unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(out)))
+}
+
+fn spend_cap_body() -> Value {
+    json!({
+        "type": "error",
+        "error": {
+            "type": "rate_limit_error",
+            "message": "You have reached your API usage limits.",
+            "details": {"error_code": "enforced_spend_limit_reached"}
+        }
+    })
+}
+
+#[test]
+fn p_without_land_flag_exits_2() {
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env
+        .fusor()
+        .args(["-p", "say hello", "--trust"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--land in-place"));
+    assert!(env.requests().is_empty());
+}
+
+#[test]
+fn bare_fusor_points_to_m1_and_exits_2() {
+    let env = Env::new();
+    let out = env.fusor().output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("M1"), "{stderr}");
+    assert!(stderr.contains("-p"), "{stderr}");
+}
+
+#[test]
+fn text_output_prints_the_final_message() {
+    let env = Env::new();
+    env.respond(end_turn("hello there", usage(10, 0, 0, 5)));
+    let out = env.fusor().args(RUN).arg("--trust").output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "hello there\n");
+}
+
+#[test]
+fn prompt_comes_from_stdin_when_not_given() {
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env
+        .fusor()
+        .args(["-p", "--land", "in-place", "--trust"])
+        .write_stdin("prompt from stdin")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let messages = body(&env.requests()[0])["messages"].to_string();
+    assert!(messages.contains("prompt from stdin"), "{messages}");
+}
+
+#[test]
+fn json_output_has_cost_and_per_model_usage() {
+    let env = Env::new();
+    // 100 input at $4, 1000 1-hour cache writes at $8 and 50 output at $20 per million.
+    env.respond(end_turn("hello", usage(100, 1000, 0, 50)));
+    let out = env
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--output-format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let v = json_out(&out.stdout);
+    assert_eq!(v["type"], "result");
+    assert_eq!(v["subtype"], "success");
+    assert_eq!(v["is_error"], false);
+    assert_eq!(v["result"], "hello");
+    let session = env.sessions()[0]
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(v["session_id"], session);
+    assert_eq!(v["num_turns"], 1);
+    assert!(v["duration_ms"].is_u64(), "{v:#}");
+    assert!(
+        (v["total_cost_usd"].as_f64().unwrap() - 0.0094).abs() < 1e-12,
+        "{v:#}"
+    );
+    assert_eq!(v["usage"]["input_tokens"], 100);
+    assert_eq!(v["usage"]["cache_creation_input_tokens"], 1000);
+    assert_eq!(v["usage"]["cache_read_input_tokens"], 0);
+    assert_eq!(v["usage"]["output_tokens"], 50);
+
+    let f = &v["fusor"];
+    let model = &f["model_usage"]["claude-opus-5-5"];
+    assert_eq!(model["input"], 100);
+    assert_eq!(model["cache_write_1h"], 1000);
+    assert_eq!(model["output"], 50);
+    assert_eq!(model["cost_usd"], "0.0094");
+    assert_eq!(f["total_cost_usd"], "0.0094");
+    assert_eq!(f["prices"]["as_of"], "2026-11-07");
+    assert!(f["prices"]["stale"].is_boolean());
+    assert_eq!(f["outcome"]["kind"], "completed");
+    assert!(f["outcome"].get("error_class").is_none());
+
+    // A paused run says why.
+    let paused = Env::new();
+    paused.respond_error(429, spend_cap_body());
+    let out = paused
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--output-format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(4), "{out:?}");
+    let v = json_out(&out.stdout);
+    assert_eq!(v["is_error"], true);
+    assert_eq!(v["num_turns"], 0);
+    assert_eq!(v["fusor"]["outcome"]["kind"], "paused");
+    assert_eq!(v["fusor"]["outcome"]["error_class"], "spend_cap");
+}
+
+#[test]
+fn stream_json_prints_one_line_per_log_event_then_the_result() {
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--output-format", "stream-json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let log = env.log();
+    assert_eq!(lines.len(), log.len() + 1, "{lines:#?}");
+    assert_eq!(&lines[..log.len()], &log[..]);
+    assert_eq!(lines[0]["event"]["type"], "session_started");
+    assert_eq!(lines.last().unwrap()["type"], "result");
+}
+
+#[test]
+fn provider_key_absent_from_tool_environment() {
+    let env = Env::new();
+    env.respond_then(
+        tool_call(
+            "toolu_1",
+            "Bash",
+            json!({"command": "env"}),
+            usage(10, 0, 0, 5),
+        ),
+        end_turn("done", usage(10, 0, 0, 5)),
+    );
+    let out = env
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--permission-mode", "bypassPermissions"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let log = env.log();
+    let calls = events(&log, "tool_call");
+    assert_eq!(calls[0]["decision"], "allow", "{log:#?}");
+    let results = events(&log, "tool_result");
+    let content = results[0]["content"].as_str().unwrap();
+    assert!(content.contains("PATH="), "the command ran: {content}");
+    assert!(!content.contains(TEST_KEY), "{content}");
+    let raw = fs::read_to_string(env.sessions()[0].join("log.jsonl")).unwrap();
+    assert!(!raw.contains(TEST_KEY));
+    for r in env.requests() {
+        assert!(!String::from_utf8_lossy(&r.body).contains(TEST_KEY));
+    }
+}
+
+#[test]
+fn spend_cap_exits_4() {
+    let env = Env::new();
+    env.respond_error(429, spend_cap_body());
+    let out = env.fusor().args(RUN).arg("--trust").output().unwrap();
+    assert_eq!(out.status.code(), Some(4), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("spend_cap"));
+    assert_eq!(env.requests().len(), 1, "a spend cap is not retried");
+    let log = env.log();
+    assert_eq!(
+        events(&log, "session_ended")[0]["outcome"],
+        json!({"paused": {"class": "spend_cap"}})
+    );
+}
+
+#[test]
+fn max_turns_exits_5() {
+    let env = Env::new();
+    env.respond(tool_call(
+        "toolu_1",
+        "Glob",
+        json!({"pattern": "*"}),
+        usage(10, 0, 0, 5),
+    ));
+    let out = env
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--max-turns", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    assert_eq!(env.requests().len(), 1);
+    let log = env.log();
+    assert_eq!(events(&log, "session_ended")[0]["outcome"], "max_turns");
+}
+
+#[test]
+fn budget_reached_exits_5() {
+    let env = Env::new();
+    env.respond(tool_call(
+        "toolu_1",
+        "Glob",
+        json!({"pattern": "*"}),
+        usage(1000, 0, 0, 500),
+    ));
+    let out = env
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--max-budget-usd", "0.001"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    assert_eq!(env.requests().len(), 1);
+    let log = env.log();
+    assert_eq!(
+        events(&log, "session_ended")[0]["outcome"],
+        "budget_reached"
+    );
+}
+
+#[test]
+fn refusal_exits_6() {
+    let env = Env::new();
+    env.respond(refusal(usage(10, 0, 0, 5)));
+    let out = env.fusor().args(RUN).arg("--trust").output().unwrap();
+    assert_eq!(out.status.code(), Some(6), "{out:?}");
+}
+
+#[test]
+fn default_effort_medium_is_sent() {
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env.fusor().args(RUN).arg("--trust").output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let b = body(&env.requests()[0]);
+    assert_eq!(b["output_config"]["effort"], "medium");
+    assert_eq!(b["model"], "claude-opus-5-5");
+    assert_eq!(b["max_tokens"], 64000);
+    assert_eq!(b["thinking"], json!({"type": "adaptive"}));
+
+    let high = Env::new();
+    high.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = high
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--effort", "high"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(body(&high.requests()[0])["output_config"]["effort"], "high");
+}
+
+#[test]
+fn missing_price_blocks_unattended_run() {
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--model", "claude-unpriced-9"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no price"));
+    assert!(env.requests().is_empty());
+    assert!(env.sessions().is_empty());
+}
+
+#[test]
+fn invalid_permission_mode_exits_2() {
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--permission-mode", " plan"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(env.requests().is_empty());
+    // Case is ignored.
+    let ok = env
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--permission-mode", "PLAN"])
+        .output()
+        .unwrap();
+    assert_eq!(ok.status.code(), Some(0), "{ok:?}");
+}
+
+#[test]
+fn invalid_permission_rules_are_reported_at_startup() {
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    fs::create_dir_all(env.home.path().join(".claude")).unwrap();
+    fs::write(
+        env.home.path().join(".claude/settings.json"),
+        json!({"permissions": {"allow": ["Bash(unclosed"]}}).to_string(),
+    )
+    .unwrap();
+    let out = env.fusor().args(RUN).arg("--trust").output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Bash(unclosed"), "{stderr}");
+}
+
+/// A `fusor -p` run whose one tool call is still running: its shell wrote its pid to the
+/// returned path and became `sleep 30`.
+fn start_sleeping_run(env: &Env) -> (std::process::Child, u32) {
+    let pid_file = env.markers.path().join("pid");
+    let command = format!("echo $$ > {}; exec sleep 30", pid_file.display());
+    env.respond_then(
+        tool_call(
+            "toolu_1",
+            "Bash",
+            json!({"command": command}),
+            usage(10, 0, 0, 5),
+        ),
+        end_turn("done", usage(10, 0, 0, 5)),
+    );
+    let mut child = env
+        .fusor_std()
+        .args(RUN)
+        .args(["--trust", "--permission-mode", "bypassPermissions"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(pid) = fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+        {
+            return (child, pid);
+        }
+        if Instant::now() > deadline || child.try_wait().unwrap().is_some() {
+            let _ = child.kill();
+            panic!("the command never started: {:?}", child.wait_with_output());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn send(signal: &str, pid: u32) {
+    let sent = std::process::Command::new("kill")
+        .args([&format!("-{signal}"), &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+}
+
+/// The signal ends the run: exit 130, `SessionEnded { Interrupted }` logged, and the
+/// command's process gone.
+fn signal_kills_children_and_logs_interrupted(signal: &str) {
+    let env = Env::new();
+    let (child, pid) = start_sleeping_run(&env);
+    send(signal, child.id());
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(130), "{out:?}");
+
+    let log = env.log();
+    assert_eq!(
+        events(&log, "session_ended")[0]["outcome"],
+        "interrupted",
+        "{log:#?}"
+    );
+    assert_eq!(env.requests().len(), 1);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while alive(pid) {
+        assert!(
+            Instant::now() < deadline,
+            "the command's process {pid} survived"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn sigterm_kills_children_and_logs_interrupted() {
+    signal_kills_children_and_logs_interrupted("TERM");
+}
+
+#[test]
+fn sigint_kills_children_and_logs_interrupted() {
+    signal_kills_children_and_logs_interrupted("INT");
+}
+
+/// Linux only: Fusor is non-dumpable, so a process of the same user (here the test, as a
+/// tool command would be) cannot read its environment, where the provider key is. The
+/// tool command itself stays dumpable, which is the positive control.
+#[cfg(target_os = "linux")]
+#[test]
+fn fusor_environment_is_unreadable_through_proc() {
+    let env = Env::new();
+    let (child, sleep_pid) = start_sleeping_run(&env);
+    // The pid file is written before bash execs sleep; read the control only once the exec
+    // has landed, or the read can race it and come back empty.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while fs::read_to_string(format!("/proc/{sleep_pid}/comm")).is_ok_and(|c| c.trim() != "sleep")
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let fusor = fs::read(format!("/proc/{}/environ", child.id()));
+    let control = fs::read(format!("/proc/{sleep_pid}/environ"));
+    // End the run before asserting, so a failure leaves nothing running.
+    send("TERM", child.id());
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(130), "{out:?}");
+
+    let uid = std::process::Command::new("id").arg("-u").output().unwrap();
+    if String::from_utf8_lossy(&uid.stdout).trim() == "0" {
+        eprintln!(
+            "note: running as root, whose CAP_SYS_PTRACE reads any process's environment; \
+             the non-dumpable check is skipped"
+        );
+        return;
+    }
+    let err = fusor.expect_err("fusor's environment must not be readable");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+    let control =
+        String::from_utf8_lossy(&control.expect("the tool command is readable")).into_owned();
+    assert!(control.contains("PATH="), "{control}");
+    assert!(!control.contains(TEST_KEY), "{control}");
+}
+
+fn alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}

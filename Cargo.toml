@@ -15,6 +15,7 @@ async-trait = "0.1.92"
 chrono = { version = "0.4.45", default-features = false, features = ["std", "clock", "serde"] }
 clap = { version = "4.6.7", features = ["derive"] }
 fastrand = "2.5.0"
+fusor-agent = { path = "crates/fusor-agent", version = "0.0.1" }
 fusor-config = { path = "crates/fusor-config", version = "0.0.1" }
 fusor-policy = { path = "crates/fusor-policy", version = "0.0.1" }
 fusor-protocol = { path = "crates/fusor-protocol", version = "0.0.1" }

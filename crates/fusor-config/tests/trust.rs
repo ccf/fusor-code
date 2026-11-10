@@ -5,7 +5,7 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
-use fusor_config::{ContentKind, TrustError, TrustState, TrustStore, TrustView};
+use fusor_config::{ContentKind, TrustError, TrustState, TrustStore, TrustView, too_broad};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -513,4 +513,14 @@ fn a_stored_entry_for_root_home_or_above_home_fails_to_load() {
         TrustState::Trusted
     );
     assert_eq!(store.state_for(&t.home), TrustState::Untrusted);
+}
+
+#[test]
+fn too_broad_is_the_root_the_home_and_its_ancestors() {
+    let home = Path::new("/home/me");
+    assert!(too_broad(Path::new("/"), home));
+    assert!(too_broad(Path::new("/home"), home));
+    assert!(too_broad(home, home));
+    assert!(!too_broad(Path::new("/home/me/src"), home));
+    assert!(!too_broad(Path::new("/home/other"), home));
 }

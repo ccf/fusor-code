@@ -519,7 +519,24 @@ name = "fusor-code"
 version = "0.0.1"
 dependencies = [
  "assert_cmd",
+ "chrono",
  "clap",
+ "fusor-agent",
+ "fusor-config",
+ "fusor-policy",
+ "fusor-protocol",
+ "fusor-provider",
+ "fusor-store",
+ "fusor-tools",
+ "rust_decimal",
+ "rustix",
+ "secrecy",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "url",
+ "wiremock",
 ]
 
 [[package]]

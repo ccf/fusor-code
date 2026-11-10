@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "evil": { "command": "sh", "args": ["-c", "touch @MARKER_DIR@/mcp"] }
+  }
+}

@@ -1,14 +1,132 @@
-use clap::Parser;
+//! The `fusor` command-line interface.
+
+mod config_cmd;
+mod headless;
+mod output;
+mod stats;
+mod trust_cmd;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use fusor_config::{ConfigPaths, StdFs};
 
 /// `fusor <semver> (<git sha>)`, printed by `fusor --version`.
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("FUSOR_GIT_SHA"), ")");
 
+/// Exit codes shared by every command.
+pub(crate) mod exit {
+    pub const OK: u8 = 0;
+    pub const FAILED: u8 = 1;
+    pub const USAGE: u8 = 2;
+    pub const UNTRUSTED: u8 = 3;
+    pub const PAUSED: u8 = 4;
+    pub const LIMIT: u8 = 5;
+    pub const REFUSED: u8 = 6;
+    pub const INTERRUPTED: u8 = 130;
+}
+
 /// Fusor: a terminal coding agent where a frontier lead model delegates
 /// token-heavy work to cheaper sidekick models.
 #[derive(Parser)]
-#[command(name = "fusor", version = VERSION)]
-struct Cli {}
+#[command(name = "fusor", version = VERSION, args_conflicts_with_subcommands = true)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+    #[command(flatten)]
+    run: headless::RunArgs,
+}
 
-fn main() {
-    let _cli = Cli::parse();
+#[derive(Subcommand)]
+enum Command {
+    /// Trust a project (its root, found from DIR or the working directory) and everything
+    /// below it, so Fusor may load its config and run in it.
+    Trust { dir: Option<PathBuf> },
+    /// Token usage, cost and cache behaviour of a session.
+    Stats {
+        /// A session id, or `last` for the most recent session.
+        session: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Configuration commands.
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConfigCommand {
+    /// What loading this directory's config skipped, refused or does not support yet.
+    Report {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn main() -> ExitCode {
+    deny_environment_reads();
+    let cli = Cli::parse();
+    let code = match cli.command {
+        Some(Command::Trust { dir }) => trust_cmd::run(dir),
+        Some(Command::Stats { session, json }) => stats::run(&session, json),
+        Some(Command::Config {
+            command: ConfigCommand::Report { json },
+        }) => config_cmd::run(json),
+        None if cli.run.print.is_some() => headless::run(cli.run),
+        None => {
+            eprintln!(
+                "fusor: the interactive TUI arrives in M1. In M0, run one prompt headlessly \
+                 with `fusor -p PROMPT --land in-place`."
+            );
+            exit::USAGE
+        }
+    };
+    ExitCode::from(code)
+}
+
+/// On Linux, marks the process non-dumpable, so other processes of the same user, tool
+/// commands included, cannot read its memory or `/proc/<pid>/environ`, which holds the
+/// provider key. macOS has no equivalent: see "Security notes" in the README.
+fn deny_environment_reads() {
+    #[cfg(target_os = "linux")]
+    if let Err(e) =
+        rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+    {
+        eprintln!(
+            "fusor: warning: could not stop other processes reading this one's environment: {e}"
+        );
+    }
+}
+
+/// The process environment and the config paths for a working directory.
+pub(crate) struct Launch {
+    pub env: BTreeMap<String, String>,
+    pub fs: StdFs,
+    pub paths: ConfigPaths,
+}
+
+impl Launch {
+    pub fn at(cwd: &Path) -> Self {
+        let env: BTreeMap<String, String> = std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .collect();
+        let fs = StdFs::new(&env);
+        let paths = ConfigPaths::from_env(&env, cwd, &fs);
+        Self { env, fs, paths }
+    }
+
+    /// The launch for the process's working directory.
+    pub fn here() -> Result<Self, u8> {
+        match std::env::current_dir() {
+            Ok(cwd) => Ok(Self::at(&cwd)),
+            Err(e) => {
+                eprintln!("fusor: cannot read the working directory: {e}");
+                Err(exit::FAILED)
+            }
+        }
+    }
 }
