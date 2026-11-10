@@ -158,7 +158,7 @@ mod shell;
 
 pub use denied::denied_class;
 pub use evaluate::{PermissionMode, Policy, ToolCall, UNATTENDED_PREFIX, evaluate};
-pub use paths::is_secret_path;
+pub use paths::{fold, is_secret_path, secret_file_name as is_secret_name};
 pub use readonly::is_read_only;
 pub use rule::{Rule, RuleError, RuleKind, parse_rule};
 pub use shell::{Redirect, SimpleCommand, Unparseable, split_commands};

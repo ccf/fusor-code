@@ -95,7 +95,7 @@ const PROTECTED_FILES: &[&str] = &[
 /// `s` case-folded as the default macOS file system (APFS) compares names: full Unicode
 /// case folding (CaseFolding.txt statuses C and F), so `ß` and `ẞ` are `ss`, the `ﬁ`
 /// ligature is `fi`, `ﬆ` is `st`, the long s is `s` and the Kelvin sign is `k`.
-pub(crate) fn fold(s: &str) -> String {
+pub fn fold(s: &str) -> String {
     caseless::default_case_fold_str(s)
 }
 
@@ -522,7 +522,7 @@ const SCAN_ENTRIES: usize = 20_000;
 /// Whether a file name looks like a secret wherever it is: `.env` and `.env.*` (but not
 /// the example, sample and template names), SSH private keys, key and certificate stores
 /// (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.keystore`) and credential files.
-fn secret_file_name(name: &str) -> bool {
+pub fn secret_file_name(name: &str) -> bool {
     let name = fold(name);
     is_env_name(&name)
         || ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
