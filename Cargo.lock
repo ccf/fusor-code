@@ -558,7 +558,15 @@ dependencies = [
 name = "fusor-eval"
 version = "0.0.1"
 dependencies = [
+ "chrono",
  "clap",
+ "fusor-tools",
+ "rust_decimal",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]

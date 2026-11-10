@@ -1,0 +1,117 @@
+# Evals
+
+`fusor-eval` runs `fusor` over a sample task set and records, for each task, whether
+it was resolved, what it cost and how long it took.
+
+## Running a sample
+
+Build both binaries, then run a manifest:
+
+```sh
+cargo build --release -p fusor-code -p fusor-eval
+export ANTHROPIC_API_KEY=...   # the run spends real money
+target/release/fusor-eval run \
+  --tasks tasks.jsonl \
+  --arm lead-only \
+  --permissions evals/profiles/permissions.json \
+  --out runs/2026-11-09-lead-only \
+  --fusor-bin target/release/fusor \
+  --limit 5
+```
+
+Other options: `--model` (default `claude-opus-5-5`) and `--effort` (default
+`medium`) are passed to every task, `--task-timeout-s` (default 3600) stops a task's
+agent, and `--container-fusor-bin` names the Linux x86_64 `fusor` build that SWE-bench
+tasks need.
+
+`--out` must be a new or empty directory. When the run finishes it holds:
+
+- `results.jsonl`: one row per task, rewritten after each task, so a run that stops
+  partway keeps the rows it finished;
+- `summary.json`: counts, resolve rate, total and mean cost, and median wall-clock time;
+- `predictions.jsonl`: the SWE-bench predictions, when the manifest has SWE-bench tasks;
+- `logs/<task id>/`: setup, agent and acceptance output, and the agent's Fusor home with
+  its session log.
+
+## The summary is a small sample
+
+A sample of a few dozen tasks shows large problems, such as a broken tool or a cost
+several times what was expected. It cannot show small differences between arms or
+versions: one task flipping moves the resolve rate by several points. `summary.json`
+says so in its `note`.
+
+Cost is what Fusor reports for each task, summed. When any task's cost is unknown (the
+agent timed out, or its output could not be read), the total and mean are `null` and
+`unknown_cost_rows` counts those rows, rather than reporting a smaller number.
+
+## Manifest
+
+JSONL, one task per line, tagged by `runtime`.
+
+A local task:
+
+```json
+{"id": "fix-parse-1", "source": "internal", "licence": "Apache-2.0", "runtime": "local",
+ "repo": "https://github.com/example/proj", "commit": "<sha>", "prompt": "Fix ...",
+ "setup": ["cargo fetch"],
+ "acceptance": [{"command": "cargo test parse", "timeout_s": 600}],
+ "acceptance_files": [{"path": "tests/parse_fix.rs", "from": "hidden/parse_fix.rs"}]}
+```
+
+Each local task gets a fresh clone at `commit` in a scratch directory, deleted after the
+task. `setup` runs before the agent. `acceptance_files` (optional) are copied in after
+the agent exits, from paths relative to the manifest's directory, so the agent never
+sees them. The task is resolved when every `acceptance` command exits 0 within its
+timeout.
+
+A SWE-bench task:
+
+```json
+{"id": "django__django-11099", "source": "SWE-bench Verified", "licence": "MIT",
+ "runtime": {"swebench": {"dataset": "SWE-bench/SWE-bench_Verified",
+  "instance_id": "django__django-11099",
+  "image": "swebench/sweb.eval.x86_64.django_1776_django-11099:latest"}}}
+```
+
+The prompt, repo and base commit come from the dataset row. The agent sees the
+instance's `problem_statement` only, with no hints and no test patch. Before it starts,
+every ref but `HEAD` is deleted and the history pruned, so the fix is not in the
+container's git history. Its diff against the base commit becomes the prediction, and
+after all tasks the official harness grades the predictions. All SWE-bench tasks in one
+manifest must name the same dataset.
+
+## SWE-bench needs Docker and the pinned harness
+
+Grading uses the official harness pinned at `swebench==5.0.2`; the run checks the
+installed version before it starts:
+
+```sh
+pip install swebench==5.0.2
+```
+
+It also needs Docker, and a Linux x86_64 `fusor` build for `--container-fusor-bin`,
+which is mounted read-only at `/opt/fusor/fusor` in each container.
+
+SWE-bench images are x86_64. Run full SWE-bench samples on a Linux x86_64 host. On
+Apple silicon the images run under emulation: results are valid, but wall-clock times
+are not comparable with runs on x86_64.
+
+## Environment and permissions
+
+Every task's agent runs with:
+
+- a fresh temporary `FUSOR_HOME` whose `settings.json` is the `--permissions` profile,
+  and an empty `CLAUDE_CONFIG_DIR`, so your own settings do not change the result;
+- your environment with provider keys and secret-named variables removed, plus
+  `ANTHROPIC_API_KEY`, the only provider key passed through;
+- `--trust --land in-place --output-format json`.
+
+The endpoint comes only from the profile (`providers.anthropic.baseUrl`), never from the
+environment.
+
+`setup` and `acceptance` commands get the same scrubbed environment as the agent's own
+tools, without the key.
+
+`profiles/permissions.json` allows common build and test commands and accepts edits.
+It denies `git push`, publishing and network deploy tools. Every arm uses the same
+profile, and each result row records its SHA-256 in `permissions_sha256`.

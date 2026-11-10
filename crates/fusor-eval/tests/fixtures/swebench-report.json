@@ -1,0 +1,12 @@
+{
+    "total_instances": 2,
+    "submitted_instances": 2,
+    "completed_instances": 2,
+    "resolved_instances": 1,
+    "unresolved_instances": 1,
+    "resolved_ids": ["a"],
+    "unresolved_ids": ["b"],
+    "error_ids": [],
+    "empty_patch_ids": [],
+    "schema_version": 2
+}

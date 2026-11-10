@@ -1,0 +1,41 @@
+{
+  "permissions": {
+    "defaultMode": "acceptEdits",
+    "allow": [
+      "Bash(cargo build *)",
+      "Bash(cargo check *)",
+      "Bash(cargo test *)",
+      "Bash(cargo clippy *)",
+      "Bash(cargo fmt *)",
+      "Bash(python -m pytest *)",
+      "Bash(python3 -m pytest *)",
+      "Bash(pytest *)",
+      "Bash(tox *)",
+      "Bash(npm test *)",
+      "Bash(npm run build *)",
+      "Bash(npm run test *)",
+      "Bash(go build *)",
+      "Bash(go test *)",
+      "Bash(go vet *)",
+      "Bash(make *)"
+    ],
+    "deny": [
+      "Bash(git push *)",
+      "Bash(cargo publish *)",
+      "Bash(npm publish *)",
+      "Bash(pnpm publish *)",
+      "Bash(yarn publish *)",
+      "Bash(twine upload *)",
+      "Bash(docker push *)",
+      "Bash(kubectl *)",
+      "Bash(helm *)",
+      "Bash(terraform *)",
+      "Bash(gh release *)",
+      "Bash(fly *)",
+      "Bash(flyctl *)",
+      "Bash(netlify *)",
+      "Bash(vercel *)",
+      "Bash(wrangler *)"
+    ]
+  }
+}

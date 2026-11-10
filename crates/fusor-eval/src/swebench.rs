@@ -1,0 +1,473 @@
+//! SWE-bench tasks: the instance's prebuilt image as the testbed, a prediction from the
+//! agent's diff, and grading by the official harness.
+//!
+//! The harness is pinned: `swebench==5.0.2`. The run checks the installed version before it
+//! starts. Its images are x86_64, so they run under emulation on Apple silicon.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use fusor_tools::child_env;
+use serde_json::{Value, json};
+
+use crate::manifest::{Task, TaskKind};
+use crate::results::{ResultRow, apply_swebench_report};
+use crate::runner::{AgentSpec, Testbed, failed_before_agent, home_vars, run_agent};
+
+/// The official harness version results are graded with.
+pub const SWEBENCH_VERSION: &str = "5.0.2";
+/// Where the Linux x86_64 `fusor` build is mounted, read-only, in the container.
+pub const CONTAINER_FUSOR: &str = "/opt/fusor/fusor";
+/// Where SWE-bench images keep the repo.
+pub const TESTBED_DIR: &str = "/testbed";
+/// The platform SWE-bench images are built for.
+pub const PLATFORM: &str = "linux/amd64";
+/// The agent's home inside the container, outside `/testbed` so it is not in the diff.
+const CONTAINER_HOME: &str = "/tmp/fusor-eval";
+
+/// Removes every ref but a detached `HEAD` at the base commit, expires the reflog and
+/// prunes, so the fix cannot be found in git history; then checks that `git log --all`
+/// ends at the base commit. `$1` is the base commit.
+const PREPARE_HISTORY: &str = r#"set -eu
+base="$1"
+head=$(git rev-parse HEAD)
+if [ "$head" != "$base" ]; then
+    echo "HEAD is $head, not the base commit $base" >&2
+    exit 1
+fi
+for r in $(git remote); do git remote remove "$r"; done
+git update-ref --no-deref HEAD "$base"
+git for-each-ref --format='%(refname)' | while read -r ref; do git update-ref -d "$ref"; done
+gitdir=$(git rev-parse --git-dir)
+rm -f "$gitdir/ORIG_HEAD" "$gitdir/FETCH_HEAD" "$gitdir/MERGE_HEAD" "$gitdir/CHERRY_PICK_HEAD"
+git reflog expire --expire=now --all
+git gc --prune=now --quiet
+if [ -n "$(git rev-list --all --not "$base")" ]; then
+    echo "commits after the base commit remain" >&2
+    exit 1
+fi
+last=$(git log --all -1 --format=%H)
+if [ "$last" != "$base" ]; then
+    echo "git log --all ends at $last, not the base commit $base" >&2
+    exit 1
+fi
+"#;
+
+/// Every change in the work tree against the base commit (`$1`), new files included, in a
+/// form `git apply` takes whatever the user's git config says.
+const DIFF: &str = r#"set -eu
+git add -A
+git -c core.quotepath=false diff --cached --no-color --no-ext-diff --no-renames \
+    --src-prefix=a/ --dst-prefix=b/ "$1"
+"#;
+
+fn sh(script: &str, args: &[&str]) -> Vec<String> {
+    ["sh", "-c", script, "sh"]
+        .iter()
+        .chain(args)
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+
+/// The agent's prompt for a dataset row: its problem statement and nothing else, no hints
+/// and no test patch.
+pub fn prompt(row: &Value) -> Result<String, String> {
+    row_str(row, "problem_statement").map(str::to_owned)
+}
+
+fn row_str<'a>(row: &'a Value, field: &str) -> Result<&'a str, String> {
+    row.get(field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("the dataset row has no string `{field}`"))
+}
+
+/// Strips the testbed repo's history back to `base` (see [`PREPARE_HISTORY`]).
+pub fn prepare_history(tb: &dyn Testbed, base: &str) -> Result<(), String> {
+    let out = tb
+        .command(&sh(PREPARE_HISTORY, &[base]), &[], &[])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "preparing the history failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// Runs one SWE-bench instance in `tb` and appends its prediction to `predictions`. The
+/// row stays unresolved until [`grade_rows`] reads the harness's report.
+pub fn run_instance(
+    spec: &AgentSpec,
+    arm: &str,
+    task: &Task,
+    row: &Value,
+    tb: &mut dyn Testbed,
+    logs: &Path,
+    predictions: &Path,
+) -> ResultRow {
+    let mut r = spec.row(&task.id, arm);
+    let TaskKind::Swebench(s) = &task.kind else {
+        failed_before_agent(&mut r, "not_a_swebench_task");
+        return r;
+    };
+    if let Err(e) = fs::create_dir_all(logs) {
+        eprintln!(
+            "fusor-eval: {}: cannot make {}: {e}",
+            task.id,
+            logs.display()
+        );
+        failed_before_agent(&mut r, "testbed_failed");
+        return r;
+    }
+    let (base, prompt) = match (row_str(row, "base_commit"), prompt(row)) {
+        (Ok(b), Ok(p)) => (b.to_owned(), p),
+        (Err(e), _) | (_, Err(e)) => {
+            eprintln!("fusor-eval: {}: {e}", task.id);
+            failed_before_agent(&mut r, "dataset_row_invalid");
+            return r;
+        }
+    };
+    if let Err(e) = prepare_history(tb, &base) {
+        eprintln!("fusor-eval: {}: {e}", task.id);
+        let _ = fs::write(logs.join("prepare.log"), &e);
+        failed_before_agent(&mut r, "testbed_failed");
+        return r;
+    }
+    if !run_agent(spec, tb, &prompt, logs, &mut r) {
+        return r;
+    }
+    let diff = tb
+        .command(&sh(DIFF, &[&base]), &[], &[])
+        .stdin(Stdio::null())
+        .output();
+    let patch = match diff {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+        other => {
+            eprintln!(
+                "fusor-eval: {}: cannot diff the testbed: {other:?}",
+                task.id
+            );
+            r.error_class = Some("diff_failed".into());
+            return r;
+        }
+    };
+    let line = json!({
+        "instance_id": s.instance_id,
+        "model_name_or_path": crate::runner::model_name(arm),
+        "model_patch": patch,
+    });
+    let appended = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(predictions)
+        .and_then(|mut f| writeln!(f, "{line}"));
+    if let Err(e) = appended {
+        eprintln!("fusor-eval: {}: cannot write the prediction: {e}", task.id);
+        r.error_class = Some("diff_failed".into());
+    }
+    r
+}
+
+/// A SWE-bench instance's prebuilt image, running with the Linux `fusor` build mounted.
+pub struct DockerTestbed {
+    container: String,
+    host: BTreeMap<String, String>,
+}
+
+impl DockerTestbed {
+    /// Starts `image` as container `name`, idle, with `fusor_bin` mounted read-only at
+    /// [`CONTAINER_FUSOR`].
+    pub fn start(
+        image: &str,
+        platform: Option<&str>,
+        fusor_bin: &Path,
+        name: &str,
+    ) -> Result<Self, String> {
+        let bin = fs::canonicalize(fusor_bin)
+            .map_err(|e| format!("cannot find {}: {e}", fusor_bin.display()))?;
+        let host = crate::runner::host_env();
+        let mut cmd = docker(&host);
+        cmd.args(["run", "-d", "--name", name]);
+        if let Some(p) = platform {
+            cmd.args(["--platform", p]);
+        }
+        cmd.arg("-v")
+            .arg(format!("{}:{CONTAINER_FUSOR}:ro", bin.display()))
+            .args(["--entrypoint", "sleep", image, "infinity"]);
+        // From here the container may exist, so dropping the testbed removes it.
+        let tb = Self {
+            container: name.to_owned(),
+            host,
+        };
+        let out = cmd
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("cannot run docker: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "cannot start {image}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(tb)
+    }
+}
+
+/// `docker` with the scrubbed host environment.
+fn docker(host: &BTreeMap<String, String>) -> Command {
+    let mut cmd = Command::new("docker");
+    cmd.env_clear().envs(child_env(host));
+    cmd
+}
+
+impl Testbed for DockerTestbed {
+    fn command(&self, argv: &[String], env: &[(String, String)], pass: &[&str]) -> Command {
+        let mut cmd = docker(&self.host);
+        cmd.args(["exec", "-i", "-w", TESTBED_DIR]);
+        for (k, v) in env {
+            cmd.arg("-e").arg(format!("{k}={v}"));
+        }
+        for name in pass {
+            // `-e NAME` takes the value from docker's own environment, not the command line.
+            if let Some(v) = self.host.get(*name) {
+                cmd.args(["-e", name]).env(name, v);
+            }
+        }
+        cmd.arg(&self.container).args(argv);
+        cmd
+    }
+
+    fn install_home(&mut self, profile: &[u8]) -> io::Result<Vec<(String, String)>> {
+        let fusor = format!("{CONTAINER_HOME}/fusor");
+        let claude = format!("{CONTAINER_HOME}/claude");
+        let script = format!(
+            "umask 077 && rm -rf {CONTAINER_HOME} && mkdir -p {fusor} {claude} \
+             && cat > {fusor}/settings.json"
+        );
+        let mut child = self
+            .command(&sh(&script, &[]), &[], &[])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child
+            .stdin
+            .take()
+            .expect("stdin is piped")
+            .write_all(profile)?;
+        let out = child.wait_with_output()?;
+        if !out.status.success() {
+            return Err(io::Error::other(format!(
+                "cannot write the settings in the container: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        Ok(home_vars(&fusor, &claude))
+    }
+
+    fn save_home(&self, dest: &Path) -> io::Result<()> {
+        let status = docker(&self.host)
+            .args(["cp", &format!("{}:{CONTAINER_HOME}/fusor", self.container)])
+            .arg(dest)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other("docker cp failed"))
+        }
+    }
+
+    fn kill_leftovers(&self) {
+        // Everything but the container's idle PID 1.
+        let _ = self
+            .command(&sh("kill -KILL -1", &[]), &[], &[])
+            .stdin(Stdio::null())
+            .output();
+    }
+}
+
+impl Drop for DockerTestbed {
+    fn drop(&mut self) {
+        let _ = docker(&self.host)
+            .args(["rm", "-f", "-v", &self.container])
+            .stdin(Stdio::null())
+            .output();
+    }
+}
+
+/// `python` with the scrubbed host environment.
+fn python(host: &BTreeMap<String, String>) -> Command {
+    let mut cmd = Command::new("python");
+    cmd.env_clear().envs(child_env(host)).stdin(Stdio::null());
+    cmd
+}
+
+/// Fails unless the installed harness is [`SWEBENCH_VERSION`].
+pub fn check_harness_version(host: &BTreeMap<String, String>) -> Result<(), String> {
+    let out = python(host)
+        .args([
+            "-c",
+            "import importlib.metadata as m; print(m.version('swebench'))",
+        ])
+        .output()
+        .map_err(|e| format!("cannot run python: {e}"))?;
+    let found = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if out.status.success() && found == SWEBENCH_VERSION {
+        Ok(())
+    } else {
+        Err(format!(
+            "SWE-bench tasks are graded with swebench=={SWEBENCH_VERSION}; found {:?}. \
+             Install it with `pip install swebench=={SWEBENCH_VERSION}`.",
+            if found.is_empty() { "none" } else { &found }
+        ))
+    }
+}
+
+/// The dataset rows for `ids`, by instance id, loaded with the harness's own loader.
+pub fn load_rows(
+    dataset: &str,
+    ids: &[String],
+    host: &BTreeMap<String, String>,
+) -> Result<HashMap<String, Value>, String> {
+    const LOADER: &str = "import json, sys\n\
+        from swebench.harness.utils import load_swebench_dataset\n\
+        for r in load_swebench_dataset(sys.argv[1], 'test', sys.argv[2:]):\n    \
+        print(json.dumps(dict(r)))\n";
+    let out = python(host)
+        .args(["-c", LOADER, dataset])
+        .args(ids)
+        .output()
+        .map_err(|e| format!("cannot run python: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "cannot load {dataset}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let mut rows = HashMap::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let v: Value = serde_json::from_str(line).map_err(|e| format!("bad dataset row: {e}"))?;
+        let id = row_str(&v, "instance_id")?.to_owned();
+        rows.insert(id, v);
+    }
+    Ok(rows)
+}
+
+/// Grades `predictions` with the official harness and sets `resolved` on the rows it
+/// reports. A row with a prediction the report does not cover gets error class
+/// `not_graded`. Removes the run's harness containers afterwards.
+pub fn grade_rows(
+    rows: &mut [ResultRow],
+    dataset: &str,
+    predictions: &Path,
+    run_id: &str,
+    model_name: &str,
+    out: &Path,
+    host: &BTreeMap<String, String>,
+) {
+    let predicted: Vec<String> = fs::read_to_string(predictions)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|v| v["instance_id"].as_str().map(str::to_owned))
+        .collect();
+    let report = grade(dataset, predictions, run_id, model_name, out, host);
+    remove_run_containers(run_id, host);
+    let report = match report {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("fusor-eval: grading failed: {e}");
+            Value::Null
+        }
+    };
+    apply_swebench_report(rows, &report);
+    let listed = |id: &str| {
+        [
+            "resolved_ids",
+            "unresolved_ids",
+            "error_ids",
+            "empty_patch_ids",
+        ]
+        .iter()
+        .any(|k| {
+            report[*k]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v == id))
+        })
+    };
+    for r in rows.iter_mut() {
+        if predicted.contains(&r.id) && !listed(&r.id) && r.error_class.is_none() {
+            r.error_class = Some("not_graded".into());
+        }
+    }
+}
+
+/// Runs the harness and reads its report, `<model>.<run_id>.json` in `out`.
+fn grade(
+    dataset: &str,
+    predictions: &Path,
+    run_id: &str,
+    model_name: &str,
+    out: &Path,
+    host: &BTreeMap<String, String>,
+) -> Result<Value, String> {
+    let log = out.join("logs").join("harness.log");
+    let file = File::create(&log).map_err(|e| format!("cannot write {}: {e}", log.display()))?;
+    let err = file.try_clone().map_err(|e| e.to_string())?;
+    let predictions: PathBuf =
+        fs::canonicalize(predictions).map_err(|e| format!("cannot find predictions: {e}"))?;
+    let status = python(host)
+        .args([
+            "-m",
+            "swebench.harness.run_evaluation",
+            "--dataset_name",
+            dataset,
+        ])
+        .arg("--predictions_path")
+        .arg(&predictions)
+        .args(["--run_id", run_id])
+        .current_dir(out)
+        .stdout(file)
+        .stderr(err)
+        .status()
+        .map_err(|e| format!("cannot run the harness: {e}"))?;
+    if !status.success() {
+        return Err(format!("the harness failed; see {}", log.display()));
+    }
+    let report = out.join(format!("{}.{run_id}.json", model_name.replace('/', "__")));
+    let text = fs::read_to_string(&report)
+        .map_err(|e| format!("cannot read {}: {e}", report.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("bad report {}: {e}", report.display()))
+}
+
+/// Removes every container whose name holds `run_id`, volumes included.
+fn remove_run_containers(run_id: &str, host: &BTreeMap<String, String>) {
+    let Ok(out) = docker(host)
+        .args(["ps", "-aq", "--filter", &format!("name={run_id}")])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return;
+    };
+    let ids: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    if !ids.is_empty() {
+        let _ = docker(host)
+            .args(["rm", "-f", "-v"])
+            .args(&ids)
+            .stdin(Stdio::null())
+            .output();
+    }
+}

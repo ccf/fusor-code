@@ -1,0 +1,686 @@
+//! Running tasks: the testbed a task runs in, the agent process, local tasks and the run as
+//! a whole.
+//!
+//! Every task runs its agent the same way: `fusor --print=<prompt> --land in-place --trust
+//! --output-format json --model <m> --effort <e>`, with a fresh Fusor home whose
+//! `settings.json` is the permission profile, the environment `child_env` leaves, and, of
+//! the provider keys, only `ANTHROPIC_API_KEY`. Setup and acceptance commands get
+//! `child_env` alone, as the agent's own tools do.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::str::FromStr;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use fusor_tools::child_env;
+use rust_decimal::Decimal;
+use rustix::process::{Pid, Signal, kill_process_group};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+
+use crate::manifest::{LocalTask, Task, TaskKind, load_manifest};
+use crate::results::{ResultRow, summarize, write_atomic, write_results};
+use crate::swebench;
+
+/// The only provider key the agent receives.
+const AGENT_KEY: &str = "ANTHROPIC_API_KEY";
+/// How long a timed-out process group has after SIGTERM before SIGKILL.
+const KILL_GRACE: Duration = Duration::from_secs(5);
+const POLL: Duration = Duration::from_millis(20);
+
+/// Where a task's commands run: a directory on this host, or a container.
+pub trait Testbed {
+    /// A command that runs `argv` in the repo with `env` added to the testbed's base
+    /// environment (`child_env` of the host's) and the host variables named in `pass`
+    /// passed through.
+    fn command(&self, argv: &[String], env: &[(String, String)], pass: &[&str]) -> Command;
+    /// Makes a fresh agent home whose user-level `settings.json` is `profile`. Returns the
+    /// variables that point the agent at it.
+    fn install_home(&mut self, profile: &[u8]) -> io::Result<Vec<(String, String)>>;
+    /// Copies the agent's Fusor home to `dest` on the host, for the logs.
+    fn save_home(&self, dest: &Path) -> io::Result<()>;
+    /// Stops whatever a timed-out agent left running.
+    fn kill_leftovers(&self);
+}
+
+/// A repo directory on this host.
+pub struct LocalTestbed {
+    dir: PathBuf,
+    host: BTreeMap<String, String>,
+    home: Option<TempDir>,
+}
+
+impl LocalTestbed {
+    /// A testbed whose host environment is this process's.
+    pub fn new(dir: &Path) -> Self {
+        Self::with_env(dir, host_env())
+    }
+
+    /// A testbed whose host environment is `host`.
+    pub fn with_env(dir: &Path, host: BTreeMap<String, String>) -> Self {
+        Self {
+            dir: dir.to_owned(),
+            host,
+            home: None,
+        }
+    }
+}
+
+impl Testbed for LocalTestbed {
+    fn command(&self, argv: &[String], env: &[(String, String)], pass: &[&str]) -> Command {
+        let mut cmd = Command::new(&argv[0]);
+        cmd.args(&argv[1..])
+            .current_dir(&self.dir)
+            .env_clear()
+            .envs(child_env(&self.host))
+            .envs(env.iter().cloned());
+        for name in pass {
+            if let Some(v) = self.host.get(*name) {
+                cmd.env(name, v);
+            }
+        }
+        cmd
+    }
+
+    fn install_home(&mut self, profile: &[u8]) -> io::Result<Vec<(String, String)>> {
+        let home = tempfile::Builder::new()
+            .prefix("fusor-eval-home-")
+            .tempdir()?;
+        let fusor = home.path().join("fusor");
+        let claude = home.path().join("claude");
+        for d in [&fusor, &claude] {
+            fs::DirBuilder::new().mode(0o700).create(d)?;
+        }
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(fusor.join("settings.json"))?
+            .write_all(profile)?;
+        let vars = home_vars(&fusor.to_string_lossy(), &claude.to_string_lossy());
+        self.home = Some(home);
+        Ok(vars)
+    }
+
+    fn save_home(&self, dest: &Path) -> io::Result<()> {
+        match &self.home {
+            Some(h) => copy_dir(&h.path().join("fusor"), dest),
+            None => Ok(()),
+        }
+    }
+
+    fn kill_leftovers(&self) {}
+}
+
+/// The agent's home variables. `CLAUDE_CONFIG_DIR` points at an empty directory, so the
+/// host's own `~/.claude` settings do not change the arm's permissions.
+pub(crate) fn home_vars(fusor_home: &str, claude_dir: &str) -> Vec<(String, String)> {
+    vec![
+        ("FUSOR_HOME".into(), fusor_home.into()),
+        ("CLAUDE_CONFIG_DIR".into(), claude_dir.into()),
+    ]
+}
+
+/// This process's environment, as UTF-8 pairs.
+pub fn host_env() -> BTreeMap<String, String> {
+    std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect()
+}
+
+fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    for e in fs::read_dir(from)? {
+        let e = e?;
+        let ty = e.file_type()?;
+        let dest = to.join(e.file_name());
+        if ty.is_dir() {
+            copy_dir(&e.path(), &dest)?;
+        } else if ty.is_file() {
+            fs::copy(e.path(), dest)?;
+        }
+    }
+    Ok(())
+}
+
+/// How a timed process ended.
+#[derive(Debug)]
+pub enum Exit {
+    /// It exited; the code is `None` when a signal ended it.
+    Exited(Option<i32>),
+    TimedOut,
+    SpawnFailed(io::Error),
+}
+
+impl Exit {
+    pub fn success(&self) -> bool {
+        matches!(self, Self::Exited(Some(0)))
+    }
+}
+
+/// Runs `cmd` in its own process group with stdin closed and output going to `stdout` and
+/// `stderr`. Past `timeout` the group gets SIGTERM, then SIGKILL after a grace period.
+pub fn run_timed(mut cmd: Command, stdout: File, stderr: File, timeout: Duration) -> Exit {
+    cmd.stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr)
+        .process_group(0);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return Exit::SpawnFailed(e),
+    };
+    let deadline = Instant::now() + timeout;
+    match wait_until(&mut child, deadline) {
+        Some(status) => Exit::Exited(status.code()),
+        None => {
+            let group = Pid::from_child(&child);
+            let _ = kill_process_group(group, Signal::TERM);
+            let _ = kill_process_group(group, Signal::CONT);
+            if wait_until(&mut child, Instant::now() + KILL_GRACE).is_none() {
+                let _ = kill_process_group(group, Signal::KILL);
+                let _ = child.wait();
+            }
+            // Whatever is left in the group after its leader exited.
+            let _ = kill_process_group(group, Signal::KILL);
+            Exit::TimedOut
+        }
+    }
+}
+
+fn wait_until(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => return Some(s),
+            Ok(None) if Instant::now() < deadline => sleep(POLL),
+            _ => return None,
+        }
+    }
+}
+
+/// Runs `argv` in `tb` with `child_env`, appending its output to the log at `log` under a
+/// `$ command` header.
+fn run_logged(tb: &dyn Testbed, argv: &[String], log: &Path, timeout: Duration) -> Exit {
+    let open = || {
+        let mut f = OpenOptions::new().create(true).append(true).open(log)?;
+        writeln!(f, "$ {}", argv.join(" "))?;
+        let g = f.try_clone()?;
+        Ok::<_, io::Error>((f, g))
+    };
+    match open() {
+        Ok((out, err)) => run_timed(tb.command(argv, &[], &[]), out, err, timeout),
+        Err(e) => Exit::SpawnFailed(e),
+    }
+}
+
+fn shell(command: &str) -> Vec<String> {
+    vec!["/bin/bash".into(), "-c".into(), command.into()]
+}
+
+/// How every task's agent runs.
+pub struct AgentSpec {
+    /// The `fusor` binary, as the testbed sees it.
+    pub bin: String,
+    pub model: String,
+    pub effort: String,
+    /// The permission profile's bytes: the agent's user-level `settings.json`.
+    pub profile: Vec<u8>,
+    pub timeout: Duration,
+}
+
+impl AgentSpec {
+    pub fn profile_sha256(&self) -> String {
+        Sha256::digest(&self.profile)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// A not-yet-run row for task `id` with this spec's settings.
+    pub fn row(&self, id: &str, arm: &str) -> ResultRow {
+        let mut r = ResultRow::new(id, arm);
+        r.model = self.model.clone();
+        r.effort = self.effort.clone();
+        r.permissions_sha256 = self.profile_sha256();
+        r
+    }
+
+    fn argv(&self, prompt: &str) -> Vec<String> {
+        // `--print=` keeps a prompt that starts with `-` from being read as a flag.
+        [
+            &format!("--print={prompt}"),
+            "--land",
+            "in-place",
+            "--trust",
+            "--output-format",
+            "json",
+            "--model",
+            &self.model,
+            "--effort",
+            &self.effort,
+        ]
+        .iter()
+        .fold(vec![self.bin.clone()], |mut v, a| {
+            v.push((*a).to_owned());
+            v
+        })
+    }
+}
+
+/// Marks `row` as failed before the agent started, so nothing was spent.
+pub(crate) fn failed_before_agent(row: &mut ResultRow, class: &str) {
+    row.error_class = Some(class.into());
+    row.cost_usd = Some(Decimal::ZERO);
+}
+
+/// Runs the agent on `prompt` in `tb` and records it in `row`. Returns whether the agent
+/// ran to its own exit: false when it could not start or timed out, and then the task
+/// should not be graded.
+pub fn run_agent(
+    spec: &AgentSpec,
+    tb: &mut dyn Testbed,
+    prompt: &str,
+    logs: &Path,
+    row: &mut ResultRow,
+) -> bool {
+    if let Ok(out) = tb
+        .command(&[spec.bin.clone(), "--version".into()], &[], &[])
+        .stdin(Stdio::null())
+        .output()
+        && let Some((v, sha)) = parse_version(&String::from_utf8_lossy(&out.stdout))
+    {
+        row.fusor_version = Some(v);
+        row.fusor_git_sha = Some(sha);
+    }
+    let home = match tb.install_home(&spec.profile) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("fusor-eval: {}: cannot make the agent home: {e}", row.id);
+            failed_before_agent(row, "agent_home_failed");
+            return false;
+        }
+    };
+    let files = File::create(logs.join("agent.stdout"))
+        .and_then(|o| Ok((o, File::create(logs.join("agent.stderr"))?)));
+    let (out, err) = match files {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("fusor-eval: {}: cannot write the agent logs: {e}", row.id);
+            failed_before_agent(row, "agent_spawn_failed");
+            return false;
+        }
+    };
+    let cmd = tb.command(&spec.argv(prompt), &home, &[AGENT_KEY]);
+    let start = Instant::now();
+    let exit = run_timed(cmd, out, err, spec.timeout);
+    row.wall_clock_s = Some(start.elapsed().as_secs_f64());
+    if matches!(exit, Exit::TimedOut) {
+        tb.kill_leftovers();
+    }
+    let _ = tb.save_home(&logs.join("fusor-home"));
+    match exit {
+        Exit::SpawnFailed(e) => {
+            eprintln!("fusor-eval: {}: cannot start {}: {e}", row.id, spec.bin);
+            failed_before_agent(row, "agent_spawn_failed");
+            row.wall_clock_s = None;
+            false
+        }
+        Exit::TimedOut => {
+            // It may have spent anything: unknown, not 0.
+            row.error_class = Some("timeout".into());
+            false
+        }
+        Exit::Exited(code) => {
+            row.exit_code = code;
+            let stdout = fs::read_to_string(logs.join("agent.stdout")).unwrap_or_default();
+            match parse_result(&stdout) {
+                Some(v) => record_result(row, &v),
+                None => row.error_class = Some("invalid_agent_output".into()),
+            }
+            true
+        }
+    }
+}
+
+/// `(version, git sha)` from `fusor <version> (<sha>)`.
+pub fn parse_version(s: &str) -> Option<(String, String)> {
+    let rest = s.trim().strip_prefix("fusor ")?;
+    let (v, sha) = rest.split_once(" (")?;
+    Some((v.to_owned(), sha.strip_suffix(')')?.to_owned()))
+}
+
+/// The `--output-format json` result object: the whole output, or its last line.
+fn parse_result(stdout: &str) -> Option<Value> {
+    let parsed = serde_json::from_str::<Value>(stdout.trim())
+        .ok()
+        .or_else(|| serde_json::from_str(stdout.trim().lines().last()?).ok())?;
+    (parsed.get("type").and_then(Value::as_str) == Some("result")).then_some(parsed)
+}
+
+/// Fills `row` from Fusor's result: cost as Fusor reports it, turns, per-model usage, and
+/// how the session ended when it did not complete.
+fn record_result(row: &mut ResultRow, v: &Value) {
+    let fusor = v.get("fusor");
+    row.cost_usd = match fusor.and_then(|f| f.get("total_cost_usd")) {
+        // The exact decimal.
+        Some(Value::String(s)) => Decimal::from_str(s).ok(),
+        Some(_) => None,
+        // An older result without it: the documented number.
+        None => v
+            .get("total_cost_usd")
+            .and_then(Value::as_f64)
+            .and_then(|f| Decimal::from_str(&f.to_string()).ok()),
+    };
+    row.num_turns = v.get("num_turns").and_then(Value::as_u64);
+    row.usage_by_model = fusor
+        .and_then(|f| f.get("model_usage"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let outcome = fusor.and_then(|f| f.get("outcome"));
+    let class = outcome
+        .and_then(|o| o.get("error_class"))
+        .and_then(Value::as_str);
+    let kind = outcome.and_then(|o| o.get("kind")).and_then(Value::as_str);
+    row.error_class = match (class, kind) {
+        (Some(c), _) => Some(c.to_owned()),
+        (None, Some(k)) if k != "completed" => Some(k.to_owned()),
+        _ => None,
+    };
+}
+
+/// Runs one local task: a fresh clone at its commit, setup, the agent, the acceptance
+/// files, then acceptance. The clone and the agent's home are deleted afterwards; the logs
+/// in `logs` stay.
+pub fn run_local_task(
+    spec: &AgentSpec,
+    arm: &str,
+    id: &str,
+    task: &LocalTask,
+    host: &BTreeMap<String, String>,
+    logs: &Path,
+) -> ResultRow {
+    let mut row = spec.row(id, arm);
+    let scratch = match tempfile::Builder::new().prefix("fusor-eval-").tempdir() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("fusor-eval: {id}: cannot make a scratch directory: {e}");
+            failed_before_agent(&mut row, "clone_failed");
+            return row;
+        }
+    };
+    let repo = scratch.path().join("repo");
+    let mut tb = LocalTestbed::with_env(scratch.path(), host.clone());
+    let setup_log = logs.join("setup.log");
+    let clone = [
+        vec![
+            "git",
+            "clone",
+            "--quiet",
+            "--no-checkout",
+            "--",
+            &task.repo,
+            "repo",
+        ],
+        vec![
+            "git",
+            "-C",
+            "repo",
+            "-c",
+            "advice.detachedHead=false",
+            "checkout",
+            "--quiet",
+            &task.commit,
+        ],
+    ];
+    for argv in clone {
+        let argv: Vec<String> = argv.into_iter().map(str::to_owned).collect();
+        if !run_logged(&tb, &argv, &setup_log, spec.timeout).success() {
+            failed_before_agent(&mut row, "clone_failed");
+            return row;
+        }
+    }
+    tb.dir = repo.clone();
+    for cmd in &task.setup {
+        if !run_logged(&tb, &shell(cmd), &setup_log, spec.timeout).success() {
+            failed_before_agent(&mut row, "setup_failed");
+            return row;
+        }
+    }
+
+    if !run_agent(spec, &mut tb, &task.prompt, logs, &mut row) {
+        return row;
+    }
+
+    for f in &task.acceptance_files {
+        let dest = repo.join(&f.path);
+        let copied = dest
+            .parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|_| fs::copy(&f.from, &dest));
+        if let Err(e) = copied {
+            eprintln!(
+                "fusor-eval: {id}: cannot copy {} to {}: {e}",
+                f.from.display(),
+                f.path.display()
+            );
+            row.error_class = Some("acceptance_files_failed".into());
+            return row;
+        }
+    }
+    let log = logs.join("acceptance.log");
+    row.resolved = task.acceptance.iter().all(|a| {
+        run_logged(
+            &tb,
+            &shell(&a.command),
+            &log,
+            Duration::from_secs(a.timeout_s),
+        )
+        .success()
+    });
+    row
+}
+
+/// The settings of one `fusor-eval run`.
+pub struct RunConfig {
+    pub tasks: PathBuf,
+    pub arm: String,
+    pub permissions: PathBuf,
+    pub out: PathBuf,
+    pub fusor_bin: String,
+    pub container_fusor_bin: Option<PathBuf>,
+    pub limit: Option<usize>,
+    pub task_timeout: Duration,
+    pub model: String,
+    pub effort: String,
+}
+
+/// Runs every task, grades the SWE-bench ones, and writes `results.jsonl` (rewritten after
+/// each task) and `summary.json` into the output directory. Returns the summary.
+pub fn run(cfg: &RunConfig) -> Result<Value, String> {
+    let mut tasks = load_manifest(&cfg.tasks).map_err(|e| e.to_string())?;
+    if let Some(n) = cfg.limit {
+        tasks.truncate(n);
+    }
+    let datasets: Vec<&str> = {
+        let mut d: Vec<&str> = tasks
+            .iter()
+            .filter_map(|t| match &t.kind {
+                TaskKind::Swebench(s) => Some(s.dataset.as_str()),
+                TaskKind::Local(_) => None,
+            })
+            .collect();
+        d.sort_unstable();
+        d.dedup();
+        d
+    };
+    if datasets.len() > 1 {
+        return Err(format!(
+            "the SWE-bench tasks name more than one dataset ({}); run each dataset separately",
+            datasets.join(", ")
+        ));
+    }
+    let dataset = datasets.first().map(|d| (*d).to_owned());
+    if dataset.is_some() && cfg.container_fusor_bin.is_none() {
+        return Err("SWE-bench tasks need --container-fusor-bin".into());
+    }
+    let profile = fs::read(&cfg.permissions)
+        .map_err(|e| format!("cannot read {}: {e}", cfg.permissions.display()))?;
+    if !serde_json::from_slice::<Value>(&profile).is_ok_and(|v| v.is_object()) {
+        return Err(format!(
+            "{} is not a JSON settings object",
+            cfg.permissions.display()
+        ));
+    }
+    fs::create_dir_all(cfg.out.join("logs"))
+        .map_err(|e| format!("cannot make {}: {e}", cfg.out.display()))?;
+    let results_path = cfg.out.join("results.jsonl");
+    if results_path.exists() {
+        return Err(format!(
+            "{} already holds a run; use a new --out directory",
+            cfg.out.display()
+        ));
+    }
+
+    let host = host_env();
+    let run_id = format!(
+        "fusor-eval-{}-{}",
+        cfg.arm,
+        Utc::now().format("%Y%m%dt%H%M%Sz")
+    );
+    let mut dataset_rows = HashMap::new();
+    if let Some(d) = &dataset {
+        swebench::check_harness_version(&host)?;
+        let ids: Vec<String> = tasks
+            .iter()
+            .filter_map(|t| match &t.kind {
+                TaskKind::Swebench(s) => Some(s.instance_id.clone()),
+                TaskKind::Local(_) => None,
+            })
+            .collect();
+        dataset_rows = swebench::load_rows(d, &ids, &host)?;
+    }
+
+    let local_spec = AgentSpec {
+        bin: cfg.fusor_bin.clone(),
+        model: cfg.model.clone(),
+        effort: cfg.effort.clone(),
+        profile,
+        timeout: cfg.task_timeout,
+    };
+    let container_spec = AgentSpec {
+        bin: swebench::CONTAINER_FUSOR.into(),
+        profile: local_spec.profile.clone(),
+        model: cfg.model.clone(),
+        effort: cfg.effort.clone(),
+        timeout: cfg.task_timeout,
+    };
+    let predictions = cfg.out.join("predictions.jsonl");
+    let mut rows: Vec<ResultRow> = Vec::new();
+    for (i, task) in tasks.iter().enumerate() {
+        let logs = cfg.out.join("logs").join(&task.id);
+        fs::create_dir_all(&logs).map_err(|e| format!("cannot make {}: {e}", logs.display()))?;
+        let row = match &task.kind {
+            TaskKind::Local(t) => run_local_task(&local_spec, &cfg.arm, &task.id, t, &host, &logs),
+            TaskKind::Swebench(s) => run_swebench_task(
+                &container_spec,
+                cfg,
+                task,
+                s,
+                &dataset_rows,
+                &run_id,
+                i,
+                &logs,
+                &predictions,
+            ),
+        };
+        eprintln!(
+            "fusor-eval: [{}/{}] {}: {}{}",
+            i + 1,
+            tasks.len(),
+            task.id,
+            if row.resolved {
+                "resolved"
+            } else {
+                "unresolved"
+            },
+            row.error_class
+                .as_deref()
+                .map(|c| format!(" ({c})"))
+                .unwrap_or_default()
+        );
+        rows.push(row);
+        write_results(&results_path, &rows)
+            .map_err(|e| format!("cannot write {}: {e}", results_path.display()))?;
+    }
+
+    if let (Some(d), true) = (&dataset, predictions.exists()) {
+        swebench::grade_rows(
+            &mut rows,
+            d,
+            &predictions,
+            &run_id,
+            &model_name(&cfg.arm),
+            &cfg.out,
+            &host,
+        );
+        write_results(&results_path, &rows)
+            .map_err(|e| format!("cannot write {}: {e}", results_path.display()))?;
+    }
+
+    let summary = summarize(&cfg.arm, &rows, Utc::now());
+    let text = serde_json::to_string_pretty(&summary).expect("a summary serializes") + "\n";
+    write_atomic(&cfg.out.join("summary.json"), text.as_bytes())
+        .map_err(|e| format!("cannot write the summary: {e}"))?;
+    Ok(summary)
+}
+
+/// The predictions' `model_name_or_path` for an arm.
+pub fn model_name(arm: &str) -> String {
+    format!("fusor-{arm}")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_swebench_task(
+    spec: &AgentSpec,
+    cfg: &RunConfig,
+    task: &Task,
+    s: &crate::manifest::SwebenchRef,
+    rows: &HashMap<String, Value>,
+    run_id: &str,
+    index: usize,
+    logs: &Path,
+    predictions: &Path,
+) -> ResultRow {
+    let Some(data) = rows.get(&s.instance_id) else {
+        let mut row = spec.row(&task.id, &cfg.arm);
+        eprintln!(
+            "fusor-eval: {}: {} is not in {}",
+            task.id, s.instance_id, s.dataset
+        );
+        failed_before_agent(&mut row, "dataset_row_missing");
+        return row;
+    };
+    let bin = cfg
+        .container_fusor_bin
+        .as_deref()
+        .expect("checked before the run");
+    let name = format!("{run_id}-{index}");
+    match swebench::DockerTestbed::start(&s.image, Some(swebench::PLATFORM), bin, &name) {
+        Ok(mut tb) => {
+            swebench::run_instance(spec, &cfg.arm, task, data, &mut tb, logs, predictions)
+        }
+        Err(e) => {
+            let mut row = spec.row(&task.id, &cfg.arm);
+            eprintln!("fusor-eval: {}: {e}", task.id);
+            failed_before_agent(&mut row, "testbed_failed");
+            row
+        }
+    }
+}

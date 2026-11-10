@@ -1,0 +1,220 @@
+//! The task manifest: JSONL, one task per line, tagged by `runtime`.
+//!
+//! A local task names a repo, a commit, a prompt, setup commands and acceptance commands. A
+//! SWE-bench task names a dataset instance and its prebuilt image; the prompt, repo and base
+//! commit come from the dataset row at run time, and the official harness grades it.
+
+use std::collections::HashSet;
+use std::fmt;
+use std::path::{Component, Path, PathBuf};
+
+use serde::Deserialize;
+
+#[derive(Debug, Clone)]
+pub struct Task {
+    pub id: String,
+    pub source: String,
+    pub licence: String,
+    pub kind: TaskKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum TaskKind {
+    Local(LocalTask),
+    Swebench(SwebenchRef),
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalTask {
+    /// A clone URL or path.
+    pub repo: String,
+    pub commit: String,
+    pub prompt: String,
+    /// Shell commands run in the fresh clone before the agent starts.
+    pub setup: Vec<String>,
+    /// Shell commands that must all exit 0 for the task to count as resolved. Never empty.
+    pub acceptance: Vec<Acceptance>,
+    /// Files copied into the clone after the agent exits and before acceptance runs.
+    pub acceptance_files: Vec<AcceptanceFile>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Acceptance {
+    pub command: String,
+    pub timeout_s: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct AcceptanceFile {
+    /// Where the file goes, relative to the clone's root.
+    pub path: PathBuf,
+    /// Where it comes from: absolute, or relative to the manifest's directory.
+    pub from: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwebenchRef {
+    pub dataset: String,
+    pub instance_id: String,
+    pub image: String,
+}
+
+#[derive(Debug)]
+pub struct ManifestError {
+    pub line: usize,
+    pub message: String,
+}
+
+impl fmt::Display for ManifestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "manifest line {}: {}", self.line, self.message)
+    }
+}
+
+impl std::error::Error for ManifestError {}
+
+/// One manifest line as written, before the per-runtime checks.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Line {
+    id: String,
+    source: String,
+    licence: String,
+    runtime: Runtime,
+    repo: Option<String>,
+    commit: Option<String>,
+    prompt: Option<String>,
+    setup: Option<Vec<String>>,
+    acceptance: Option<Vec<Acceptance>>,
+    acceptance_files: Option<Vec<FileLine>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Runtime {
+    Local,
+    Swebench(SwebenchRef),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileLine {
+    path: PathBuf,
+    from: PathBuf,
+}
+
+/// Reads the manifest at `path`; `acceptance_files` sources resolve against its directory.
+pub fn load_manifest(path: &Path) -> Result<Vec<Task>, ManifestError> {
+    let text = std::fs::read_to_string(path).map_err(|e| ManifestError {
+        line: 0,
+        message: format!("cannot read {}: {e}", path.display()),
+    })?;
+    let base = path.parent().unwrap_or(Path::new("."));
+    parse_manifest(&text, base)
+}
+
+/// Parses manifest text. Blank lines are skipped. Ids must be unique and usable as a file
+/// name, since each task's logs go in a directory named after it.
+pub fn parse_manifest(text: &str, base_dir: &Path) -> Result<Vec<Task>, ManifestError> {
+    let mut tasks = Vec::new();
+    let mut ids = HashSet::new();
+    for (i, raw) in text.lines().enumerate() {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let line = i + 1;
+        let err = |message: String| ManifestError { line, message };
+        let parsed: Line = serde_json::from_str(raw).map_err(|e| err(e.to_string()))?;
+        let task = check(parsed, base_dir).map_err(err)?;
+        if !ids.insert(task.id.clone()) {
+            return Err(err(format!("duplicate id {:?}", task.id)));
+        }
+        tasks.push(task);
+    }
+    Ok(tasks)
+}
+
+fn check(l: Line, base_dir: &Path) -> Result<Task, String> {
+    let id_ok = !l.id.is_empty()
+        && !l.id.starts_with('.')
+        && l.id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if !id_ok {
+        return Err(format!(
+            "id {:?} must be letters, digits, '.', '_' or '-', not starting with '.'",
+            l.id
+        ));
+    }
+    let kind = match l.runtime {
+        Runtime::Local => {
+            let need = |v: Option<String>, name: &str| {
+                v.filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("a local task needs `{name}`"))
+            };
+            let acceptance = l
+                .acceptance
+                .filter(|a| !a.is_empty())
+                .ok_or("a local task needs at least one `acceptance` command")?;
+            let setup = l
+                .setup
+                .ok_or("a local task needs `setup` (it may be empty)")?;
+            let acceptance_files = l
+                .acceptance_files
+                .unwrap_or_default()
+                .into_iter()
+                .map(|f| file(f, base_dir))
+                .collect::<Result<_, _>>()?;
+            TaskKind::Local(LocalTask {
+                repo: need(l.repo, "repo")?,
+                commit: need(l.commit, "commit")?,
+                prompt: need(l.prompt, "prompt")?,
+                setup,
+                acceptance,
+                acceptance_files,
+            })
+        }
+        Runtime::Swebench(r) => {
+            let local_only = [
+                ("repo", l.repo.is_some()),
+                ("commit", l.commit.is_some()),
+                ("prompt", l.prompt.is_some()),
+                ("setup", l.setup.is_some()),
+                ("acceptance", l.acceptance.is_some()),
+                ("acceptance_files", l.acceptance_files.is_some()),
+            ];
+            if let Some((name, _)) = local_only.iter().find(|(_, set)| *set) {
+                return Err(format!(
+                    "a SWE-bench task takes `{name}` from its dataset row or harness, not the \
+                     manifest"
+                ));
+            }
+            TaskKind::Swebench(r)
+        }
+    };
+    Ok(Task {
+        id: l.id,
+        source: l.source,
+        licence: l.licence,
+        kind,
+    })
+}
+
+fn file(f: FileLine, base_dir: &Path) -> Result<AcceptanceFile, String> {
+    let inside = f.path.is_relative()
+        && f.path
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+    if !inside {
+        return Err(format!(
+            "acceptance file path {:?} must be relative and inside the repo",
+            f.path
+        ));
+    }
+    Ok(AcceptanceFile {
+        path: f.path,
+        from: base_dir.join(f.from),
+    })
+}
