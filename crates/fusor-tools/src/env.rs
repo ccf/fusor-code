@@ -65,10 +65,13 @@ pub fn child_env(parent: &BTreeMap<String, String>) -> BTreeMap<String, String> 
         .collect();
     env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
     if let Some(p) = parent.get("GIT_CONFIG_PARAMETERS") {
-        env.insert(
-            "GIT_CONFIG_PARAMETERS".into(),
-            format!("{p} {GIT_GUARD_PARAMETERS}"),
-        );
+        // git rejects a value that starts with a space, so a blank one is replaced.
+        let guarded = if p.trim().is_empty() {
+            GIT_GUARD_PARAMETERS.to_string()
+        } else {
+            format!("{p} {GIT_GUARD_PARAMETERS}")
+        };
+        env.insert("GIT_CONFIG_PARAMETERS".into(), guarded);
     }
 
     // The indices actually present below the count, so a huge count costs nothing.

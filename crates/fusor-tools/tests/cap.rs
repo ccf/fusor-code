@@ -346,3 +346,48 @@ async fn endless_output_is_drained_to_the_timeout_and_stored_up_to_the_ceiling()
     assert!(out.content.contains("timed out after 1000 ms"), "{out:?}");
     assert_eq!(std::fs::read_dir(f.spill_dir()).unwrap().count(), 0);
 }
+
+#[tokio::test]
+async fn store_limit_under_the_head_shows_stored_bytes_once() {
+    let f = fixture();
+    let captured = |c: &mut Captured| c.write(b"0123456789abcdefghij").unwrap();
+
+    // A failure: the stored bytes once, the marker, then only the dropped tail.
+    let mut c = Captured::new(f.store.clone(), f.ctx.lock.clone()).with_limit(10);
+    captured(&mut c);
+    let out = cap_output(c, true, 1_000, &f.store, &f.ctx.lock);
+    let r = out.pointer.clone().expect("a pointer");
+    assert_eq!(r.len, 10);
+    assert_eq!(
+        out.content,
+        format!("0123456789\n{}\nabcdefghij", dropped_marker(20, &r, 10))
+    );
+
+    // A success: the stored bytes once, then the marker.
+    let mut c = Captured::new(f.store.clone(), f.ctx.lock.clone()).with_limit(10);
+    captured(&mut c);
+    let out = cap_output(c, false, 1_000, &f.store, &f.ctx.lock);
+    let r = out.pointer.clone().unwrap();
+    assert_eq!(
+        out.content,
+        format!("0123456789\n{}", dropped_marker(20, &r, 10))
+    );
+
+    // Through Bash with the store-limit hook.
+    let mut f = fixture();
+    f.ctx = f.ctx.with_store_limit(10);
+    let out = f
+        .call(
+            "Bash",
+            json!({"command": "printf 0123456789abcdefghij; exit 1"}),
+        )
+        .await;
+    let r = out.pointer.clone().expect("a pointer");
+    assert_eq!(
+        out.content,
+        format!(
+            "0123456789\n{}\nabcdefghij\nexit code: 1",
+            dropped_marker(20, &r, 10)
+        )
+    );
+}

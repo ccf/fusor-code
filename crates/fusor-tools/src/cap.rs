@@ -169,6 +169,11 @@ impl Captured {
         Ok(r.clone())
     }
 
+    /// The last `n` dropped bytes, or all that are kept if fewer.
+    fn dropped_tail(&self, n: usize) -> Vec<u8> {
+        self.rolling[self.rolling.len().saturating_sub(n)..].to_vec()
+    }
+
     /// The last `n` stored bytes, or all if fewer.
     fn stored_tail(&self, n: usize) -> io::Result<Vec<u8>> {
         match &self.sink {
@@ -260,13 +265,24 @@ pub fn cap_output(
         Ok(b) => b,
         Err(e) => return fail(e),
     };
+    let head_bytes = head.len() as u64;
+    let head = String::from_utf8_lossy(&head);
+    // When the store limit is below the head, the head already shows every stored byte, so
+    // the tail must come from the dropped bytes alone or it would repeat them.
+    let head_has_all_stored =
+        dropped > 0 && head_bytes == captured.stored() && head.chars().count() <= head_chars;
+    let head = truncate_chars(&head, head_chars);
     // Three bytes more, so a character cut at the start of the read is not among those kept.
-    let tail = match captured.tail(tail_chars * MAX_CHAR_BYTES + MAX_CHAR_BYTES - 1) {
+    let tail_bytes = tail_chars * MAX_CHAR_BYTES + MAX_CHAR_BYTES - 1;
+    let tail = if head_has_all_stored {
+        Ok(captured.dropped_tail(tail_bytes))
+    } else {
+        captured.tail(tail_bytes)
+    };
+    let tail = match tail {
         Ok(b) => b,
         Err(e) => return fail(e),
     };
-    let head = String::from_utf8_lossy(&head);
-    let head = truncate_chars(&head, head_chars);
     let tail = String::from_utf8_lossy(&tail);
     let tail = last_chars(&tail, tail_chars);
 

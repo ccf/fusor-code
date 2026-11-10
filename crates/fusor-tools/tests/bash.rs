@@ -522,6 +522,35 @@ async fn processes_left_running_are_stopped_when_the_command_ends() {
     assert!(f.ctx.groups.is_empty());
 }
 
+#[test]
+fn blank_git_config_parameters_get_the_guard_alone() {
+    for blank in ["", "  "] {
+        let child = child_env(&map(&[
+            ("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"),
+            ("GIT_CONFIG_PARAMETERS", blank),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ]));
+        // git rejects a leading space as a bogus format.
+        assert_eq!(
+            child.get("GIT_CONFIG_PARAMETERS").map(String::as_str),
+            Some("'safe.bareRepository'='explicit'"),
+            "{blank:?}"
+        );
+        if git_missing() {
+            continue;
+        }
+        let out = Command::new("git")
+            .args(["config", "--get", "safe.bareRepository"])
+            .env_clear()
+            .envs(&child)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{blank:?}: {out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "explicit\n");
+    }
+}
+
 #[tokio::test]
 async fn stopped_shell_is_killed_without_waiting_for_the_grace_period() {
     let f = fixture();
