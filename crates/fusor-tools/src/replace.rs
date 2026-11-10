@@ -6,9 +6,10 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Writes `content` to `target` through a temporary file in the same directory, then moves
-/// it into place, so a failure at any point leaves the original byte for byte. `mode` is
-/// the original's permission bits, or `None` for a new file. Returns the metadata of the
+/// Writes `content` to `target`. An existing file (`mode` is its permission bits) is
+/// replaced through a temporary file in the same directory renamed over it, so a failure
+/// at any point leaves the original byte for byte. A new file (`mode` is `None`) is created
+/// in place and removed if writing it fails. Returns the metadata of the
 /// file as written.
 pub(crate) fn replace_file(
     target: &Path,
@@ -30,33 +31,47 @@ fn replace_with(
     let name = target
         .file_name()
         .ok_or_else(|| io::Error::other("the path names no file"))?;
-    if mode.is_some() {
-        refuse_link(target)?;
-    }
+    let Some(mode) = mode else {
+        return create_new(target, dir, fill);
+    };
+    refuse_link(target)?;
     let (tmp, mut file) = create_temp(dir, &name.to_string_lossy())?;
     let result = (|| {
         fill(&mut file)?;
-        if let Some(mode) = mode {
-            file.set_permissions(Permissions::from_mode(mode))?;
-        }
+        file.set_permissions(Permissions::from_mode(mode))?;
         file.sync_all()?;
         let meta = file.metadata()?;
-        if mode.is_some() {
-            // Checked again just before the move; `rename` replaces a link rather than
-            // following it, so a link planted in between is never written through.
-            refuse_link(target)?;
-            fs::rename(&tmp, target)?;
-        } else {
-            // `link` fails if the name exists, link or not, so a new file never replaces
-            // anything made since the check.
-            fs::hard_link(&tmp, target)?;
-            fs::remove_file(&tmp)?;
-        }
+        // Checked again just before the move; `rename` replaces a link rather than
+        // following it, so a link planted in between is never written through.
+        refuse_link(target)?;
+        fs::rename(&tmp, target)?;
         File::open(dir)?.sync_all()?;
         Ok(meta)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// A new file has no original to protect: it is created at `target` itself with
+/// `O_CREAT | O_EXCL | O_NOFOLLOW`, so an existing name, link or not, is refused, and it is
+/// removed again if writing it fails.
+fn create_new(
+    target: &Path,
+    dir: &Path,
+    fill: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<Metadata> {
+    let mut file = open_new(target)?;
+    let result = (|| {
+        fill(&mut file)?;
+        file.sync_all()?;
+        let meta = file.metadata()?;
+        File::open(dir)?.sync_all()?;
+        Ok(meta)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(target);
     }
     result
 }
@@ -75,25 +90,28 @@ fn refuse_link(target: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// A new, empty temporary file next to the target: `O_CREAT | O_EXCL | O_NOFOLLOW`, mode
-/// 0o666 less the umask.
+/// A new, empty temporary file next to the target.
 fn create_temp(dir: &Path, name: &str) -> io::Result<(PathBuf, File)> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     loop {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let tmp = dir.join(format!(".{name}.fusor-tmp-{}-{n}", std::process::id()));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o666)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp)
-        {
+        match open_new(&tmp) {
             Ok(f) => return Ok((tmp, f)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
     }
+}
+
+/// Creates `p` with `O_CREAT | O_EXCL | O_NOFOLLOW`, mode 0o666 less the umask.
+fn open_new(p: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o666)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(p)
 }
 
 #[cfg(test)]
@@ -172,5 +190,45 @@ mod tests {
                 .is_symlink()
         );
         assert!(leftovers(tmp.path()).is_empty());
+    }
+
+    #[test]
+    fn a_failed_new_file_leaves_nothing_and_an_existing_name_is_never_taken() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fresh = tmp.path().join("fresh.txt");
+        let err = replace_with(&fresh, None, |f| {
+            f.write_all(b"partial")?;
+            Err(io::Error::other("disk full"))
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "disk full");
+        assert!(fs::symlink_metadata(&fresh).is_err());
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+
+        // A caller expecting a new file finds the name taken: refused, untouched.
+        let taken = tmp.path().join("taken.txt");
+        fs::write(&taken, b"theirs").unwrap();
+        let err = replace_file(&taken, b"mine", None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&taken).unwrap(), b"theirs");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_new_file_is_created_in_place_without_a_temporary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fresh = tmp.path().join("fresh.txt");
+        let mut seen = Vec::new();
+        replace_with(&fresh, None, |f| {
+            // While the content is written, the target itself is the only entry.
+            seen = fs::read_dir(tmp.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            f.write_all(b"x")
+        })
+        .unwrap();
+        assert_eq!(seen, ["fresh.txt"]);
+        assert_eq!(fs::read(&fresh).unwrap(), b"x");
     }
 }
