@@ -3992,3 +3992,34 @@ fn r16_checkout_revisions_are_not_writes() {
     std::fs::write(root.join(".git/refs/heads/.husky"), "0\n").unwrap();
     assert_tree_refused(&home, &root, &["Bash(git *)"], "git checkout .husky");
 }
+
+#[test]
+fn r16_restore_operands_are_always_paths() {
+    let (_dir, home, root) = source_tree();
+    std::fs::create_dir_all(root.join(".git/refs/heads")).unwrap();
+    std::fs::write(root.join(".git/refs/heads/.husky"), "0\n").unwrap();
+    std::fs::write(root.join(".git/refs/heads/.claude"), "0\n").unwrap();
+    for cmd in [
+        "git restore .husky -- src/a.rs",
+        "git restore .husky",
+        "git restore .claude",
+        "git restore HEAD",
+    ] {
+        assert_tree_refused(&home, &root, &["Bash(git *)"], cmd);
+    }
+    let p = tree_policy(
+        &home,
+        &root,
+        &["Bash(git *)"],
+        PermissionMode::Default,
+        true,
+    );
+    for cmd in [
+        "git restore src/a.rs",
+        "git restore -s HEAD src/a.rs",
+        "git checkout HEAD",
+    ] {
+        let got = tree_call(&p, &root, "Bash", json!({ "command": cmd }));
+        assert_eq!(kind(&got), "allow", "{cmd:?}: {got:?}");
+    }
+}

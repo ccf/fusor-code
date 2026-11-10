@@ -799,8 +799,9 @@ pub(crate) fn approvable(args: &[String]) -> bool {
 /// `bundle create FILE`, and `config --file`/`-f`. Long options match any abbreviation of
 /// three or more characters.
 ///
-/// `is_revision` tells a `checkout`/`restore` operand before any `--` that names a
-/// revision (and so writes nothing by that name) from one that names a path.
+/// `is_revision` tells a `checkout` operand (with no `--`) that names a revision, and so
+/// writes nothing by that name, from one that names a path. `restore` operands are always
+/// paths.
 pub(crate) fn output_paths(args: &[String], is_revision: &dyn Fn(&str) -> bool) -> Vec<String> {
     let g = crate::denied::git_args(args);
     let Some(i) = g.sub else {
@@ -821,12 +822,18 @@ pub(crate) fn output_paths(args: &[String], is_revision: &dyn Fn(&str) -> bool) 
                 .cloned()
                 .collect(),
         };
-        // After `--`, every word is a path. Without `--`, every operand that is not a
-        // revision is one, a single operand included (`git checkout PATH` restores PATH from
-        // the index). The tree-ish before `--` and `--source`/`-s` values never are.
-        match rest.iter().position(|a| a == "--") {
-            Some(d) => out.extend(rest[d + 1..].iter().cloned()),
-            None => out.extend(operands.into_iter().filter(|o| !is_revision(o))),
+        // `restore` has no tree-ish operand (its source is only `-s`/`--source`), so every
+        // operand, before or after `--`, is a path. For `checkout`, every word after `--`
+        // is a path; without `--`, every operand that is not a revision is one, a single
+        // operand included (`git checkout PATH` restores PATH from the index). The tree-ish
+        // before `--` and `--source`/`-s` values never are.
+        if sub == "restore" {
+            out.extend(operands);
+        } else {
+            match rest.iter().position(|a| a == "--") {
+                Some(d) => out.extend(rest[d + 1..].iter().cloned()),
+                None => out.extend(operands.into_iter().filter(|o| !is_revision(o))),
+            }
         }
     }
     // `git mv` and `git rm` change every operand, sources included, and `git mv` writes
