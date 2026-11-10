@@ -104,7 +104,18 @@ fn sorted(xs: &[&str]) -> Vec<String> {
 fn tool_specs_use_documented_names_and_fields() {
     let specs = ToolRegistry::m0_default().specs();
     let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
-    assert_eq!(names, ["Read", "Write", "Edit", "Glob", "Grep"]);
+    assert_eq!(
+        names,
+        [
+            "Read",
+            "Write",
+            "Edit",
+            "Glob",
+            "Grep",
+            "Bash",
+            "ReadStored"
+        ]
+    );
     assert_eq!(props(&specs[0]), sorted(&["file_path", "offset", "limit"]));
     assert_eq!(props(&specs[1]), sorted(&["file_path", "content"]));
     assert_eq!(
@@ -130,11 +141,18 @@ fn tool_specs_use_documented_names_and_fields() {
     );
     assert_eq!(required(3), json!(["pattern"]));
     assert_eq!(required(4), json!(["pattern"]));
+    assert_eq!(
+        props(&specs[5]),
+        sorted(&["command", "description", "timeout", "run_in_background"])
+    );
+    assert_eq!(props(&specs[6]), sorted(&["pointer", "offset", "limit"]));
+    assert_eq!(required(5), json!(["command"]));
+    assert_eq!(required(6), json!(["pointer"]));
     let reg = ToolRegistry::m0_default();
     for n in names {
         assert_eq!(reg.get(n).unwrap().name(), n);
     }
-    assert!(reg.get("Bash").is_none());
+    assert!(reg.get("Shell").is_none());
 }
 
 #[tokio::test]

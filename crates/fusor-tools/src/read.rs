@@ -16,7 +16,7 @@ const DEFAULT_LIMIT: u64 = 2_000;
 /// Files larger than this need `offset` or `limit`.
 const MAX_WHOLE_BYTES: u64 = 256 * 1024;
 /// A NUL byte in this many leading bytes marks a file binary.
-const SNIFF_BYTES: u64 = 8 * 1024;
+pub(crate) const SNIFF_BYTES: u64 = 8 * 1024;
 /// Characters kept from each line; the rest is cut.
 const MAX_LINE_CHARS: usize = 2_000;
 /// Room left under the cap for the truncation note.
@@ -103,30 +103,32 @@ fn read(
         .take(SNIFF_BYTES)
         .read_to_end(&mut head)
         .map_err(|e| e.to_string())?;
-    if head.contains(&0) {
-        return Err("binary file (NUL byte in the first 8 KiB); not read".into());
-    }
-    if meta.len() > MAX_WHOLE_BYTES && offset.is_none() && limit.is_none() {
-        return Err(format!(
-            "file is {} bytes, over the 256 KiB limit for a whole read; pass `offset` and \
-             `limit` to read part of it, or use Grep to find the lines you need",
-            meta.len()
-        ));
-    }
+    check_text(&head)?;
+    check_whole_read(meta.len(), offset, limit)?;
+    (&file)
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| e.to_string())?;
+    let text = numbered_lines(&mut BufReader::new(&file), offset, limit)?;
+    Ok((text, meta))
+}
+
+/// Up to `limit` lines (default 2,000) from line `offset` (default 1) of `reader`, numbered
+/// like `cat -n`, with long lines cut and the whole kept under the character cap.
+pub(crate) fn numbered_lines(
+    reader: &mut impl BufRead,
+    offset: Option<u64>,
+    limit: Option<u64>,
+) -> Result<String, String> {
     let start = offset.unwrap_or(1).max(1);
     let limit = limit.unwrap_or(DEFAULT_LIMIT);
     let end = start.saturating_add(limit);
 
-    (&file)
-        .seek(SeekFrom::Start(0))
-        .map_err(|e| e.to_string())?;
-    let mut reader = BufReader::new(&file);
     let mut out = String::new();
     let mut chars = 0;
     let mut n: u64 = 0;
     let mut line = Vec::new();
     while n + 1 < end {
-        if !next_line(&mut reader, &mut line).map_err(|e| e.to_string())? {
+        if !next_line(reader, &mut line).map_err(|e| e.to_string())? {
             break;
         }
         n += 1;
@@ -146,23 +148,45 @@ fn read(
             out.push_str(&format!(
                 "[output cut at {CAP_CHARS} characters; continue with offset {n}]\n"
             ));
-            return Ok((out, meta));
+            return Ok(out);
         }
         chars += len;
         out.push_str(&entry);
     }
     if out.is_empty() {
         if n == 0 && start == 1 {
-            return Ok(("(the file is empty)\n".into(), meta));
+            return Ok("(the file is empty)\n".into());
         }
         if n < start {
-            return Ok((
-                format!("(no lines from offset {start}; the file has {n} lines)\n"),
-                meta,
+            return Ok(format!(
+                "(no lines from offset {start}; the file has {n} lines)\n"
             ));
         }
     }
-    Ok((out, meta))
+    Ok(out)
+}
+
+/// An error if the first 8 KiB of `head` hold a NUL byte.
+pub(crate) fn check_text(head: &[u8]) -> Result<(), String> {
+    if head[..head.len().min(SNIFF_BYTES as usize)].contains(&0) {
+        return Err("binary file (NUL byte in the first 8 KiB); not read".into());
+    }
+    Ok(())
+}
+
+/// An error if `len` bytes is too much to read whole and neither `offset` nor `limit` is given.
+pub(crate) fn check_whole_read(
+    len: u64,
+    offset: Option<u64>,
+    limit: Option<u64>,
+) -> Result<(), String> {
+    if len > MAX_WHOLE_BYTES && offset.is_none() && limit.is_none() {
+        return Err(format!(
+            "file is {len} bytes, over the 256 KiB limit for a whole read; pass `offset` and \
+             `limit` to read part of it, or use Grep to find the lines you need"
+        ));
+    }
+    Ok(())
 }
 
 /// Reads the next line into `buf` without its `\n`, keeping at most 4 bytes per kept

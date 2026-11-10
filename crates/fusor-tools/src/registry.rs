@@ -3,10 +3,12 @@
 use fusor_protocol::ToolSpec;
 
 use crate::Tool;
+use crate::bash::Bash;
 use crate::edit::Edit;
 use crate::glob::Glob;
 use crate::grep::Grep;
 use crate::read::Read;
+use crate::read_stored::ReadStored;
 use crate::write::Write;
 
 /// The registered tools. Specs are sent in registration order, which never changes, so the
@@ -16,7 +18,7 @@ pub struct ToolRegistry {
 }
 
 impl ToolRegistry {
-    /// The M0 file tools: Read, Write, Edit, Glob and Grep.
+    /// The M0 tools: Read, Write, Edit, Glob, Grep, Bash and ReadStored.
     pub fn m0_default() -> Self {
         Self {
             tools: vec![
@@ -25,6 +27,8 @@ impl ToolRegistry {
                 Box::new(Edit),
                 Box::new(Glob),
                 Box::new(Grep),
+                Box::new(Bash),
+                Box::new(ReadStored),
             ],
         }
     }

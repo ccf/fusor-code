@@ -13,10 +13,15 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+mod bash;
+mod cap;
 mod edit;
+mod env;
 mod glob;
 mod grep;
+mod process;
 mod read;
+mod read_stored;
 mod registry;
 mod replace;
 mod walk;
@@ -24,9 +29,12 @@ mod write;
 
 pub(crate) use replace::replace_file;
 
+pub use cap::{Captured, cap_output};
+pub use env::{child_env, is_secret_name};
+pub use process::ProcessGroups;
 pub use registry::ToolRegistry;
 
-/// The most characters one tool result holds.
+/// The most characters one tool result holds by default (`output.capChars`).
 pub(crate) const CAP_CHARS: usize = 30_000;
 
 /// What every tool call can see and change.
@@ -49,6 +57,12 @@ pub struct ToolCtx {
     pub home: PathBuf,
     /// `ConfigPaths.fusor_dir`: where the trust file is.
     pub fusor_dir: PathBuf,
+    /// The process groups of commands still running, killed at session end.
+    pub groups: Arc<ProcessGroups>,
+    /// The most characters a Bash result holds inline.
+    pub cap_chars: usize,
+    /// The blobs this session's tool results point to, by SHA-256, which ReadStored may read.
+    stored: Arc<Mutex<HashMap<String, BlobRef>>>,
 }
 
 impl ToolCtx {
@@ -77,7 +91,33 @@ impl ToolCtx {
             cancel,
             home,
             fusor_dir,
+            groups: Arc::new(ProcessGroups::new()),
+            cap_chars: CAP_CHARS,
+            stored: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Tracks command process groups in `groups`, such as the session's shared set.
+    pub fn with_groups(mut self, groups: Arc<ProcessGroups>) -> Self {
+        self.groups = groups;
+        self
+    }
+
+    /// Caps Bash results at `n` characters.
+    pub fn with_cap_chars(mut self, n: usize) -> Self {
+        self.cap_chars = n;
+        self
+    }
+
+    /// Records that a tool result in this session points to `r`, so ReadStored may read it.
+    /// Callers of [`cap_output`] outside the tools record the pointers they return here.
+    pub fn remember_blob(&self, r: &BlobRef) {
+        lock(&self.stored).insert(r.sha256.clone(), r.clone());
+    }
+
+    /// The blob a tool result in this session pointed to under `sha256`.
+    pub(crate) fn stored_blob(&self, sha256: &str) -> Option<BlobRef> {
+        lock(&self.stored).get(sha256).cloned()
     }
 
     /// `p` made absolute against the working directory.
