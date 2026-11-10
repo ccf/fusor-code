@@ -3866,3 +3866,75 @@ fn r15_deny_rules_hold_for_recursive_readers_under_bypass() {
     }
     assert_eq!(kind(&bash(&p, "grep -r x src")), "allow", "grep -r x src");
 }
+
+// PR review: checkout path operands and redirects after `cd`.
+
+#[test]
+fn r16_checkout_single_path_operands_are_writes() {
+    let (_dir, home, root) = source_tree();
+    std::fs::create_dir_all(root.join(".claude")).unwrap();
+    for cmd in [
+        "git checkout .husky/pre-commit",
+        "git checkout .bashrc",
+        "git checkout .claude/settings.json",
+    ] {
+        assert_tree_refused(&home, &root, &["Bash(git *)"], cmd);
+    }
+    let p = tree_policy(
+        &home,
+        &root,
+        &["Bash(git *)"],
+        PermissionMode::Default,
+        true,
+    );
+    for cmd in [
+        "git checkout main",
+        "git checkout -b feat",
+        "git checkout src/a.rs",
+    ] {
+        let got = tree_call(&p, &root, "Bash", json!({ "command": cmd }));
+        assert_eq!(kind(&got), "allow", "{cmd:?}: {got:?}");
+    }
+}
+
+#[test]
+fn r16_redirects_after_cd_resolve_from_every_cwd() {
+    let (_dir, home, root) = source_tree();
+    std::fs::create_dir_all(root.join(".claude")).unwrap();
+    for cmd in [
+        "cd .husky && echo x > pre-commit",
+        "cd .git/hooks && echo x > pre-commit",
+        "pushd .claude && echo '{}' > settings.json",
+    ] {
+        for (mode, unattended) in [
+            (PermissionMode::BypassPermissions, true),
+            (PermissionMode::AcceptEdits, false),
+            (PermissionMode::AcceptEdits, true),
+        ] {
+            let p = tree_policy(&home, &root, &[], mode, unattended);
+            let got = tree_call(&p, &root, "Bash", json!({ "command": cmd }));
+            assert_ne!(
+                kind(&got),
+                "allow",
+                "{cmd:?} in {mode:?} unattended={unattended}: {got:?}"
+            );
+        }
+    }
+    // Unchanged: a plain write inside the project.
+    let p = tree_policy(&home, &root, &[], PermissionMode::BypassPermissions, true);
+    let got = tree_call(
+        &p,
+        &root,
+        "Bash",
+        json!({ "command": "cd src && echo x > out.txt" }),
+    );
+    assert_eq!(kind(&got), "allow", "bypass: {got:?}");
+    let p = tree_policy(&home, &root, &[], PermissionMode::AcceptEdits, false);
+    let got = tree_call(
+        &p,
+        &root,
+        "Bash",
+        json!({ "command": "cd src && echo x > out.txt" }),
+    );
+    assert_eq!(kind(&got), "ask", "acceptEdits: {got:?}");
+}

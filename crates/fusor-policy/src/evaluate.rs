@@ -773,7 +773,7 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                 .filter_map(|(t, tool)| Some((t?, tool)))
         });
         for (target, tool) in targets {
-            for path in resolve(target, call.cwd, &p.home) {
+            for path in cwds.iter().flat_map(|cwd| resolve(target, cwd, &p.home)) {
                 if let Some(r) = path_rule(p, RuleKind::Deny, tool, &path, call.cwd) {
                     return Outcome::Deny(format!(
                         "the redirect to {target} matches the deny rule {}",
@@ -991,12 +991,14 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
         }
     }
 
-    // Writes to protected paths ask, as Edit does.
+    // Writes to protected paths ask, as Edit does. A redirect target resolves from every
+    // directory a `cd`, `pushd` or `git -C` may have moved to, as write operands do.
     for c in &cmds {
         for target in c.redirects.iter().filter_map(|r| r.output_file()) {
-            if resolve(target, call.cwd, &p.home)
+            if cwds
                 .iter()
-                .any(|path| cx.is_protected(path))
+                .flat_map(|cwd| resolve(target, cwd, &p.home))
+                .any(|path| cx.is_protected(&path))
             {
                 asks.push((
                     AskKind::Protected,

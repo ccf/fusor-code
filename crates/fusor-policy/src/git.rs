@@ -807,8 +807,8 @@ pub(crate) fn output_paths(args: &[String]) -> Vec<String> {
     let rest = &args[i + 1..];
     let abbrev = |w: &str, full: &str| w.len() > 2 && full.starts_with(w);
     let mut out = Vec::new();
-    // `checkout COMMIT -- PATHS`, `checkout -- PATHS` and `restore PATHS` overwrite the
-    // named paths in the work tree.
+    // `checkout [COMMIT] [--] PATHS` and `restore PATHS` overwrite the named paths in the
+    // work tree.
     if matches!(sub, "checkout" | "restore") {
         let operands: Vec<String> = match opts(sub).and_then(|o| parse(&o, rest)) {
             Some(p) => p.operands.into_iter().cloned().collect(),
@@ -818,14 +818,9 @@ pub(crate) fn output_paths(args: &[String]) -> Vec<String> {
                 .cloned()
                 .collect(),
         };
-        let dashes = rest.iter().position(|a| a == "--");
-        if sub == "restore" {
-            out.extend(operands);
-        } else if let Some(d) = dashes {
-            out.extend(rest[d + 1..].iter().cloned());
-        } else if operands.len() > 1 {
-            out.extend(operands[1..].iter().cloned());
-        }
+        // Every operand, a single one included: `git checkout PATH` restores PATH from
+        // the index. A branch or commit name that is not a path matches nothing protected.
+        out.extend(operands);
     }
     // `git mv` and `git rm` change every operand, sources included, and `git mv` writes
     // `DEST/basename(SOURCE)`.
