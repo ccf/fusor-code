@@ -334,7 +334,13 @@ impl Session {
                         halted = Some(Halt::Log(err));
                         return ControlFlow::Break(());
                     }
-                    if budget.is_some_and(|b| *spend >= b) {
+                    // A pause-class error is not retried anyway, and the user must see it
+                    // rather than the budget.
+                    let retries = matches!(
+                        retry_action(&e.class),
+                        RetryAction::Backoff | RetryAction::WaitFor(_)
+                    );
+                    if retries && budget.is_some_and(|b| *spend >= b) {
                         halted = Some(Halt::Budget);
                         return ControlFlow::Break(());
                     }
@@ -421,8 +427,9 @@ impl Session {
 
     /// Answers every tool call in `message` in one user message, followed by any instruction
     /// files the calls brought in as a system message. Calls in a message cut off by
-    /// `max_tokens` do not run: the last call, the one cut off, is told to split the work, and
-    /// any complete calls before it are told to send again. Returns whether `cancel` fired; calls not yet run then get an
+    /// `max_tokens` do not run: a call the limit cut off (the message's last block, or one
+    /// whose input did not parse) is told to split the work, and every other call to send
+    /// again. Returns whether `cancel` fired; calls not yet run then get an
     /// error result, so history stays well formed.
     async fn answer_tools(
         &mut self,
@@ -433,10 +440,7 @@ impl Session {
         let mut results = Vec::new();
         let mut touched = Vec::new();
         let mut interrupted = false;
-        let last_call = message
-            .content
-            .iter()
-            .rposition(|b| matches!(b, ContentBlock::ToolUse { .. }));
+        let last_block = message.content.len().checked_sub(1);
         for (i, block) in message.content.iter().enumerate() {
             let ContentBlock::ToolUse {
                 id, name, input, ..
@@ -449,7 +453,10 @@ impl Session {
                 interrupted = true;
                 ToolOutput::error("interrupted by the user before this call ran")
             } else if cut_off {
-                let reason = if Some(i) == last_call {
+                // The limit cut off a call only if it is the message's last block or its
+                // input did not parse.
+                let was_cut = Some(i) == last_block || input.get(INVALID_JSON_KEY).is_some();
+                let reason = if was_cut {
                     "the response hit its output token limit while writing this call, so it \
                      did not run; split the work into smaller steps, such as several smaller \
                      writes or edits"
@@ -508,11 +515,7 @@ impl Session {
         if let Some(od) = &mut self.on_demand {
             for p in &touched {
                 // A searched directory brings in its own instruction files too.
-                if p.is_dir() {
-                    files.extend(od.on_dir(p, &self.fs));
-                } else {
-                    files.extend(od.on_touch(p, &self.fs));
-                }
+                files.extend(od.on_path(p, &self.fs));
             }
         }
         if !files.is_empty() {

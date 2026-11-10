@@ -476,6 +476,53 @@ async fn budget_is_checked_between_retry_attempts() {
 }
 
 #[tokio::test]
+async fn pause_class_with_usage_over_budget_still_pauses() {
+    let e = env();
+    let mut c = cfg();
+    c.budget_usd = Some("0.10".parse().unwrap());
+    let billed = Usage {
+        output: 4_800,
+        ..Usage::default()
+    };
+    let script = vec![err(ErrorClass::SpendCap, Some(billed)), end("never")];
+    let (mut s, b) = session(&e, script, c);
+    let out = s.run("go".into(), CancellationToken::new()).await;
+    assert_eq!(
+        out,
+        TurnOutcome::Paused {
+            class: ErrorClass::SpendCap
+        }
+    );
+    assert_eq!(b.fake.requests().len(), 1);
+    assert_eq!(s.spend_usd(), "0.12".parse::<Decimal>().unwrap());
+}
+
+#[tokio::test]
+async fn complete_call_before_cut_off_text_is_told_to_send_again() {
+    let e = env();
+    let script = vec![
+        turn(
+            vec![
+                tool_use("g", "Glob", json!({"pattern": "*"})),
+                text("and then I will expla"),
+            ],
+            StopReason::MaxTokens,
+        ),
+        end("ok"),
+    ];
+    let (mut s, b) = session(&e, script, cfg());
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("ok")
+    );
+    let r = &last_results(&b.fake.requests()[1])[0];
+    assert_eq!(r.0, "g");
+    assert!(r.2);
+    assert!(r.1.contains("send it again"), "{}", r.1);
+    assert!(!r.1.contains("split"), "{}", r.1);
+}
+
+#[tokio::test]
 async fn a_session_runs_once() {
     let e = env();
     let (mut s, b) = session(&e, vec![end("one"), end("two")], cfg());

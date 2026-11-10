@@ -210,6 +210,21 @@ impl OnDemand {
         self.load(dir, true, fs)
     }
 
+    /// [`OnDemand::on_dir`] when `path` is a directory, otherwise [`OnDemand::on_touch`],
+    /// asking `fs`. A network path (`/net`, `/Network`, a leading `//`) loads nothing and is
+    /// never passed to `fs`.
+    pub fn on_path(&mut self, path: &Path, fs: &dyn ReadFs) -> Vec<InstructionFile> {
+        let full = normalize(&self.cwd.join(path));
+        if is_network(path) || is_network(&full) {
+            return Vec::new();
+        }
+        if fs.is_dir(&full) {
+            self.on_dir(&full, fs)
+        } else {
+            self.on_touch(&full, fs)
+        }
+    }
+
     fn load(&mut self, touched: &Path, is_dir: bool, fs: &dyn ReadFs) -> Vec<InstructionFile> {
         let touched = normalize(&self.cwd.join(touched));
         let mut out = Vec::new();

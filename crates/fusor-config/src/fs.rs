@@ -17,6 +17,10 @@ pub trait ReadFs {
     fn exists(&self, p: &Path) -> bool;
     fn read_dir(&self, p: &Path) -> io::Result<Vec<PathBuf>>;
     fn canonicalize(&self, p: &Path) -> io::Result<PathBuf>;
+    /// Whether `p` is a directory, following links.
+    fn is_dir(&self, p: &Path) -> bool {
+        self.read_dir(p).is_ok()
+    }
 }
 
 /// The real filesystem. `read` refuses every `NEVER_READ` path, before and after
@@ -82,6 +86,10 @@ impl ReadFs for StdFs {
     fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
         std::fs::canonicalize(p)
     }
+
+    fn is_dir(&self, p: &Path) -> bool {
+        p.is_dir()
+    }
 }
 
 /// Wraps another `ReadFs` and logs every path passed to it, for tests that check what
@@ -131,5 +139,10 @@ impl ReadFs for RecordingFs {
     fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
         self.log(p);
         self.inner.canonicalize(p)
+    }
+
+    fn is_dir(&self, p: &Path) -> bool {
+        self.log(p);
+        self.inner.is_dir(p)
     }
 }
