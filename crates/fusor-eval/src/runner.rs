@@ -20,7 +20,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -47,13 +47,24 @@ const POLL: Duration = Duration::from_millis(20);
 
 /// Set by SIGINT, SIGTERM or SIGHUP.
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+/// How many of those signals have arrived.
+static SIGNALS: AtomicUsize = AtomicUsize::new(0);
+/// The signal count at which the run gives up cleaning up and exits at once.
+const SIGNALS_TO_EXIT: usize = 3;
+/// The exit code after a signal stopped the run.
+pub const INTERRUPTED_EXIT: u8 = 130;
 
 extern "C" fn on_signal(_: libc::c_int) {
     INTERRUPTED.store(true, Ordering::SeqCst);
+    if SIGNALS.fetch_add(1, Ordering::SeqCst) + 1 >= SIGNALS_TO_EXIT {
+        // SAFETY: _exit is async-signal-safe.
+        unsafe { libc::_exit(libc::c_int::from(INTERRUPTED_EXIT)) };
+    }
 }
 
 /// Makes SIGINT, SIGTERM and SIGHUP set the flag [`interrupted`] reads, instead of killing
-/// the process with its agent still running.
+/// the process with its agent still running. The third such signal exits at once, with
+/// code 130, skipping the cleanup the first one started.
 pub fn install_signal_handlers() {
     for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
         // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
@@ -229,9 +240,9 @@ pub fn run_timed(mut cmd: Command, stdout: File, stderr: File, timeout: Duration
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong) != 0 {
                     return Err(io::Error::last_os_error());
                 }
-                // The parent died before the prctl took effect.
+                // The parent died before the prctl took effect. No allocation after fork.
                 if libc::getppid() as u32 != parent {
-                    return Err(io::Error::other("the eval runner exited"));
+                    return Err(io::Error::from_raw_os_error(libc::ESRCH));
                 }
                 Ok(())
             });
@@ -284,6 +295,30 @@ fn wait_grace(child: &mut Child) -> Option<ExitStatus> {
             _ => return None,
         }
     }
+}
+
+/// Runs `cmd` as [`run_timed`] does, appending its stdout to `out` and its stderr to `err`
+/// (which may be the same file).
+pub(crate) fn run_to_files(cmd: Command, out: &Path, err: &Path, timeout: Duration) -> Exit {
+    let files = (|| {
+        let o = OpenOptions::new().create(true).append(true).open(out)?;
+        let e = if out == err {
+            o.try_clone()?
+        } else {
+            OpenOptions::new().create(true).append(true).open(err)?
+        };
+        Ok::<_, io::Error>((o, e))
+    })();
+    match files {
+        Ok((o, e)) => run_timed(cmd, o, e, timeout),
+        Err(e) => Exit::SpawnFailed(e),
+    }
+}
+
+/// The error class for a step that failed: `interrupted` when the run has been stopped,
+/// since the stop is what made it fail, and `class` otherwise.
+pub(crate) fn failure_class(class: &str) -> &str {
+    if interrupted() { "interrupted" } else { class }
 }
 
 /// Runs `argv` in `tb` with `child_env`, appending its output to the log at `log` under a
@@ -580,13 +615,13 @@ pub fn run_local_task(
     }
     tb.dir = repo.clone();
     // As for SWE-bench: no commit after `commit` is left for the agent to find.
-    if let Err(e) = swebench::prepare_history(&tb, &task.commit) {
+    if let Err(e) = swebench::prepare_history(&tb, &task.commit, &setup_log) {
         let _ = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&setup_log)
             .and_then(|mut f| writeln!(f, "{e}"));
-        failed_before_agent(&mut row, "clone_failed");
+        failed_before_agent(&mut row, failure_class("clone_failed"));
         return row;
     }
     for cmd in &task.setup {
@@ -796,8 +831,7 @@ pub fn run(cfg: &RunConfig) -> Result<RunOutcome, String> {
             .map_err(|e| format!("cannot write {}: {e}", results_path.display()))?;
     }
 
-    let stopped = interrupted();
-    if stopped {
+    if interrupted() {
         eprintln!("fusor-eval: interrupted; writing the results so far");
         // Grading takes long: the predictions stay for a later harness run.
         swebench::mark_not_graded(
@@ -825,9 +859,10 @@ pub fn run(cfg: &RunConfig) -> Result<RunOutcome, String> {
     let text = serde_json::to_string_pretty(&summary).expect("a summary serializes") + "\n";
     write_atomic(&cfg.out.join("summary.json"), text.as_bytes())
         .map_err(|e| format!("cannot write the summary: {e}"))?;
+    // Read again: a signal during grading stops the run too.
     Ok(RunOutcome {
         summary,
-        interrupted: stopped,
+        interrupted: interrupted(),
     })
 }
 
@@ -869,7 +904,7 @@ fn run_swebench_task(
         Err(e) => {
             let mut row = spec.row(&task.id, &cfg.arm);
             eprintln!("fusor-eval: {}: {e}", task.id);
-            failed_before_agent(&mut row, "testbed_failed");
+            failed_before_agent(&mut row, failure_class("testbed_failed"));
             row
         }
     }

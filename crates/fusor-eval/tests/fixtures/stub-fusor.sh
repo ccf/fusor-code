@@ -8,6 +8,11 @@ if [ "${1:-}" = "--version" ]; then
     exit 0
 fi
 
+if [ -n "${STUB_IGNORE_TERM:-}" ]; then
+    # An agent that does not stop on SIGTERM; its children inherit the disposition.
+    trap '' TERM
+fi
+
 rec="${STUB_RECORD:?STUB_RECORD is not set}"
 mkdir -p "$rec"
 prompt=""

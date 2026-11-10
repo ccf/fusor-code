@@ -350,6 +350,7 @@ fn summary_counts_and_rates() {
         "small sample: shows large problems, not small differences"
     );
     assert!(s.get("unknown_cost_rows").is_none());
+    assert!(s.get("cost_overflow").is_none());
 
     // One unknown cost makes the totals unknown, never a smaller number.
     let mut rows = rows.to_vec();
@@ -620,7 +621,8 @@ fn local_git_history_ends_at_base() {
     fs::create_dir_all(dir.join(".git/rr-cache/abc")).unwrap();
     fs::write(dir.join(".git/rr-cache/abc/postimage"), "fixed\n").unwrap();
     let tb = LocalTestbed::new(dir);
-    swebench::prepare_history(&tb, &base).unwrap();
+    let log = TempDir::new().unwrap();
+    swebench::prepare_history(&tb, &base, &log.path().join("prepare.log")).unwrap();
     assert!(!dir.join(".git/rr-cache").exists());
     assert_eq!(git(dir, &["log", "--all", "--format=%H"]), base);
     assert_eq!(git(dir, &["rev-parse", "HEAD"]), base);
@@ -763,7 +765,7 @@ fn container_git_history_ends_at_base() {
     fs::write(&agent, "#!/bin/sh\n").unwrap();
     let tb = swebench::DockerTestbed::start(&image.tag, None, &agent, "fusor-eval-test-history")
         .unwrap();
-    swebench::prepare_history(&tb, &image.base).unwrap();
+    swebench::prepare_history(&tb, &image.base, &work.path().join("prepare.log")).unwrap();
     let out = tb
         .command(
             &[
@@ -954,6 +956,9 @@ fn summary_cost_overflow_is_unknown() {
     let s = summarize("lead-only", &rows, as_of);
     assert_eq!(s["total_cost_usd"], Value::Null);
     assert_eq!(s["mean_cost_usd"], Value::Null);
+    // No row's cost is unknown, so the overflow is what explains the null.
+    assert!(s.get("unknown_cost_rows").is_none(), "{s}");
+    assert_eq!(s["cost_overflow"], true);
 }
 
 #[test]
@@ -996,11 +1001,7 @@ fn prediction_missing_from_report_is_not_graded() {
     swebench::mark_not_graded(&mut rows, &["a".into(), "c".into(), "d".into()], &report);
     assert_eq!(rows[0].error_class, None);
     assert_eq!(rows[1].error_class.as_deref(), Some("not_graded"));
-    assert!(
-        rows[1].note.as_deref().unwrap().contains("max_turns"),
-        "{:?}",
-        rows[1]
-    );
+    assert_eq!(rows[1].prior_error_class.as_deref(), Some("max_turns"));
     assert_eq!(rows[2].error_class.as_deref(), Some("not_graded"));
 }
 
@@ -1041,6 +1042,234 @@ fn local_clone_does_not_borrow_objects_through_alternates() {
 fn history_strip_refuses_a_repo_with_alternates() {
     let (_origin, shared, base, _fix) = shared_clone();
     let tb = LocalTestbed::new(shared.path());
-    let err = swebench::prepare_history(&tb, &base).unwrap_err();
+    let log = TempDir::new().unwrap();
+    let err = swebench::prepare_history(&tb, &base, &log.path().join("prepare.log")).unwrap_err();
     assert!(err.contains("alternates"), "{err}");
+}
+
+const FAKE_BIN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/bin");
+
+/// A SWE-bench run through the binary, with the fake `docker` and `python` on `PATH`: one
+/// instance whose testbed is a copy of a fixture repo at its base commit.
+struct SweRun {
+    h: Harness,
+    _testbed: TempDir,
+}
+
+impl SweRun {
+    fn new() -> Self {
+        let (testbed, base) = fixture_repo();
+        let h = Harness::new(&[swebench_line("repo__repo-1", "repo__repo-1")]);
+        let row = json!({
+            "instance_id": "repo__repo-1",
+            "repo": "repo/repo",
+            "base_commit": base,
+            "problem_statement": "src.txt says broken",
+            "hints_text": "",
+            "test_patch": "",
+        });
+        fs::write(h.path("rows.jsonl"), format!("{row}\n")).unwrap();
+        fs::create_dir(h.path("docker")).unwrap();
+        Self {
+            h,
+            _testbed: testbed,
+        }
+    }
+
+    fn docker_root(&self) -> PathBuf {
+        self.h.path("docker")
+    }
+
+    fn command(&self, extra_env: &[(&str, &str)]) -> Command {
+        let path = format!("{FAKE_BIN}:{}", std::env::var("PATH").unwrap());
+        let root = self.docker_root();
+        let rows = self.h.path("rows.jsonl");
+        let testbed = self._testbed.path().to_str().unwrap().to_owned();
+        let mut env = vec![
+            ("PATH", path.as_str()),
+            ("STUB_DOCKER_ROOT", root.to_str().unwrap()),
+            ("STUB_TESTBED", testbed.as_str()),
+            ("STUB_ROWS", rows.to_str().unwrap()),
+            ("STUB_EDIT", "src.txt"),
+        ];
+        env.extend_from_slice(extra_env);
+        self.h.command(&["--container-fusor-bin", STUB], &env)
+    }
+
+    /// The fake containers still present.
+    fn containers(&self) -> Vec<String> {
+        fs::read_dir(self.docker_root())
+            .unwrap()
+            .filter_map(|e| {
+                let e = e.unwrap();
+                e.file_type()
+                    .unwrap()
+                    .is_dir()
+                    .then(|| e.file_name().into_string().unwrap())
+            })
+            .collect()
+    }
+}
+
+/// Starts `cmd` in its own process group, waits for `ready` to exist, sends the group
+/// `signals` SIGINTs 300 ms apart, and returns its exit status and the time from the
+/// first signal to the exit.
+fn interrupt(
+    mut cmd: Command,
+    ready: &Path,
+    signals: usize,
+) -> (std::process::ExitStatus, Duration) {
+    let mut child = cmd
+        .process_group(0)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ready.exists() {
+        if let Some(s) = child.try_wait().unwrap() {
+            panic!("fusor-eval exited before {}: {s:?}", ready.display());
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{} never appeared",
+            ready.display()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let group = rustix::process::Pid::from_raw(child.id() as i32).unwrap();
+    let first = Instant::now();
+    for i in 0..signals {
+        if i > 0 {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        rustix::process::kill_process_group(group, rustix::process::Signal::INT).unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            return (s, first.elapsed());
+        }
+        assert!(Instant::now() < deadline, "fusor-eval did not exit");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn swebench_run_grades_with_the_harness() {
+    let s = SweRun::new();
+    let out = s
+        .command(&[("STUB_RESOLVED_IDS", "repo__repo-1")])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let r = &s.h.rows()[0];
+    assert_eq!(r["resolved"], true, "{r}");
+    assert_eq!(r["error_class"], Value::Null, "{r}");
+    assert_eq!(r["cost_usd"], 0.25);
+    let p = fs::read_to_string(s.h.out().join("predictions.jsonl")).unwrap();
+    assert!(p.contains("+fixed"), "{p}");
+    // The agent's prompt is the problem statement.
+    assert_eq!(s.h.recorded("prompt"), "src.txt says broken");
+    assert!(s.containers().is_empty(), "{:?}", s.containers());
+}
+
+#[test]
+fn signal_during_grading_exits_130() {
+    let s = SweRun::new();
+    let (status, _) = interrupt(
+        s.command(&[("STUB_HARNESS_SLEEP", "60")]),
+        &s.docker_root().join("harness-sleep-pid"),
+        1,
+    );
+    assert_eq!(status.code(), Some(130));
+    let root = s.docker_root();
+    for pid in ["harness-pid", "harness-sleep-pid"] {
+        let pid = fs::read_to_string(root.join(pid)).unwrap();
+        assert!(!pid_alive(&pid), "the harness survived");
+    }
+    let r = &s.h.rows()[0];
+    assert_eq!(r["error_class"], "not_graded", "{r}");
+    assert_eq!(r["resolved"], false);
+    assert_eq!(s.h.summary()["n"], 1);
+    assert!(s.containers().is_empty(), "{:?}", s.containers());
+}
+
+#[test]
+fn signal_during_history_strip_records_interrupted() {
+    let s = SweRun::new();
+    let (status, _) = interrupt(
+        s.command(&[("STUB_EXEC_SLEEP_ON", "reflog expire")]),
+        &s.docker_root().join("exec-sleep-pid"),
+        1,
+    );
+    assert_eq!(status.code(), Some(130));
+    let pid = fs::read_to_string(s.docker_root().join("exec-sleep-pid")).unwrap();
+    assert!(!pid_alive(&pid), "the history strip survived");
+    let r = &s.h.rows()[0];
+    assert_eq!(r["error_class"], "interrupted", "{r}");
+    // The agent never started.
+    assert!(!s.h.record().join("prompt").exists());
+    assert!(s.containers().is_empty(), "{:?}", s.containers());
+}
+
+#[test]
+fn third_signal_exits_at_once() {
+    let (repo, sha) = fixture_repo();
+    let h = Harness::new(&[local_task("stubborn", repo.path(), &sha, &["true"])]);
+    let (status, took) = interrupt(
+        h.command(&[], &[("STUB_SLEEP", "60"), ("STUB_IGNORE_TERM", "1")]),
+        &h.record().join("sleep-pid"),
+        3,
+    );
+    // The stub ignores SIGTERM, so the grace period (5 s) would otherwise run out.
+    let stub = h.recorded("pid");
+    let sleeper = h.recorded("sleep-pid");
+    let cwds = h.recorded("cwds");
+    let home = h
+        .recorded("env")
+        .lines()
+        .find_map(|l| l.strip_prefix("FUSOR_HOME=").map(str::to_owned))
+        .unwrap();
+    // This exit skips cleanup by design: clean up after the stub here.
+    for pid in [&stub, &sleeper] {
+        let pid = rustix::process::Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+    }
+    for dir in cwds.lines() {
+        let _ = fs::remove_dir_all(Path::new(dir).parent().unwrap());
+    }
+    let _ = fs::remove_dir_all(Path::new(&home).parent().unwrap());
+
+    assert_eq!(status.code(), Some(130));
+    assert!(took < Duration::from_secs(3), "{took:?}");
+}
+
+#[test]
+fn swebench_rejects_a_base_commit_that_is_not_a_full_sha() {
+    let (repo, base) = fixture_repo();
+    for bad in [base[..7].to_owned(), "z".repeat(40)] {
+        let (task, mut row, spec) = swebench_case(&base);
+        row["base_commit"] = json!(bad);
+        let work = TempDir::new().unwrap();
+        let mut tb = LocalTestbed::with_env(repo.path(), stub_env(work.path()));
+        let r = swebench::run_instance(
+            &spec,
+            "lead-only",
+            &task,
+            &row,
+            &mut tb,
+            &work.path().join("logs"),
+            &work.path().join("predictions.jsonl"),
+        );
+        assert_eq!(
+            r.error_class.as_deref(),
+            Some("dataset_row_invalid"),
+            "{bad}"
+        );
+        assert!(
+            !work.path().join("prompt").exists(),
+            "the agent ran for {bad}"
+        );
+    }
 }

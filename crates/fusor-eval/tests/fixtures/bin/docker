@@ -1,0 +1,82 @@
+#!/bin/bash
+# Stands in for docker in the eval runner's tests. A "container" is a directory under
+# $STUB_DOCKER_ROOT holding a copy of $STUB_TESTBED at testbed/ and the agent's home at
+# home/; `exec` runs the command on this host in testbed/, with the container paths
+# /tmp/fusor-eval and /opt/fusor/fusor mapped to the directory and the mounted binary.
+set -eu
+root="${STUB_DOCKER_ROOT:?STUB_DOCKER_ROOT is not set}"
+printf '%s\n' "$*" >> "$root/calls"
+cmd="$1"
+shift
+case "$cmd" in
+run)
+    name="" src=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --name) name="$2"; shift 2 ;;
+            --mount) src="${2#*src=}"; src="${src%%,*}"; shift 2 ;;
+            --platform | --entrypoint) shift 2 ;;
+            -d) shift ;;
+            *) break ;;
+        esac
+    done
+    mkdir -p "$root/$name/home"
+    cp -R "${STUB_TESTBED:?}" "$root/$name/testbed"
+    printf '%s' "$src" > "$root/$name/fusor-bin"
+    echo "$name"
+    ;;
+exec)
+    envs=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -i) shift ;;
+            -w) shift 2 ;;
+            -e) envs+=("$2"); shift 2 ;;
+            *) break ;;
+        esac
+    done
+    name="$1"
+    shift
+    dir="$root/$name"
+    [ -d "$dir/testbed" ] || { echo "fake docker: no container $name" >&2; exit 1; }
+    # The in-container kill script ends in `kill -KILL -1`, which on this host would kill
+    # every process of the user: never run it here.
+    case "$*" in *"kill -KILL -1"*) exit 0 ;; esac
+    if [ -n "${STUB_EXEC_SLEEP_ON:-}" ]; then
+        case "$*" in
+            *"$STUB_EXEC_SLEEP_ON"*)
+                sleep 60 &
+                echo "$!" > "$root/exec-sleep-pid"
+                wait "$!"
+                ;;
+        esac
+    fi
+    args=()
+    for a in "$@"; do
+        a="${a//\/tmp\/fusor-eval/$dir/home}"
+        if [ "$a" = /opt/fusor/fusor ]; then a="$(cat "$dir/fusor-bin")"; fi
+        args+=("$a")
+    done
+    for e in ${envs[@]+"${envs[@]}"}; do
+        # `-e NAME` passes NAME from docker's own environment, which this process has.
+        case "$e" in *=*) export "${e//\/tmp\/fusor-eval/$dir/home}" ;; esac
+    done
+    cd "$dir/testbed"
+    exec "${args[@]}"
+    ;;
+cp)
+    from="$1" to="$2"
+    name="${from%%:*}" path="${from#*:}"
+    cp -R "$root/$name/home${path#/tmp/fusor-eval}" "$to"
+    ;;
+rm)
+    for a in "$@"; do
+        case "$a" in -*) ;; *) rm -rf "${root:?}/$a" ;; esac
+    done
+    ;;
+ps) ;;
+*)
+    echo "fake docker: $cmd is not supported" >&2
+    exit 1
+    ;;
+esac

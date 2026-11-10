@@ -27,11 +27,24 @@ Other options:
 - `--task-timeout-s` (default 3600, at most 86400) stops a task's agent.
 - `--container-fusor-bin` names the Linux x86_64 `fusor` build that SWE-bench tasks need.
 
-Ctrl-C (SIGINT), SIGTERM or SIGHUP stops the run cleanly. The running agent gets SIGTERM
-and then SIGKILL, its spend is recovered from its session log, scratch clones and
-containers are removed, and the rows so far and the summary are written. The run then
-exits 130 without grading. On Linux, an agent whose runner dies outright gets SIGTERM.
-On macOS, nothing stops it if the runner is killed with SIGKILL.
+Ctrl-C (SIGINT), SIGTERM or SIGHUP stops the run cleanly. The running agent, history
+strip, diff or harness gets SIGTERM and then, after 5 seconds, SIGKILL. The agent's spend
+is recovered from its session log, scratch clones and containers are removed, and the
+rows so far and the summary are written. The run then exits 130. A run stopped before or
+during grading leaves its SWE-bench rows `not_graded`. A third signal exits 130 at once
+and skips that cleanup.
+
+If the runner itself dies outright (SIGKILL, or a crash), a local task's agent gets
+SIGTERM on Linux; on macOS nothing stops it. For a SWE-bench task, that SIGTERM reaches
+only the `docker exec` client, and `fusor` keeps running inside its container. The
+runner's containers are named `fusor-eval-<arm>-<timestamp>-<n>` and the harness's
+`sweb.eval.<instance>.fusor-eval-<arm>-<timestamp>`. To find and remove what a dead run
+left:
+
+```sh
+docker ps -a --filter name=fusor-eval-
+docker rm -f -v $(docker ps -aq --filter name=fusor-eval-)
+```
 
 `--out` must be a new or empty directory. When the run finishes it holds:
 
@@ -39,8 +52,28 @@ On macOS, nothing stops it if the runner is killed with SIGKILL.
   partway keeps the rows it finished;
 - `summary.json`: counts, resolve rate, total and mean cost, and median wall-clock time;
 - `predictions.jsonl`: the SWE-bench predictions, when the manifest has SWE-bench tasks;
-- `logs/<task id>/`: setup, agent and acceptance output, and the agent's Fusor home with
-  its session log.
+- `logs/<task id>/`: setup, agent and acceptance output, the history strip and diff
+  output for SWE-bench tasks, and the agent's Fusor home with its session log.
+
+Each row of `results.jsonl` has `id`, `arm`, `resolved`, `exit_code`, `cost_usd`,
+`wall_clock_s`, `num_turns`, `usage_by_model`, `model`, `effort`, `fusor_version`,
+`fusor_git_sha`, `permissions_sha256`, `error_class`, `takeover_rate`,
+`delegation_share` and `prior_error_class`.
+
+`error_class` is `null` when everything ran; an unresolved task can still have none.
+Otherwise it is Fusor's own error class, or how Fusor's session ended when it did not
+complete (for example `max_turns`), or one of the runner's:
+
+- `interrupted`: a signal stopped the run during this task;
+- `timeout`: the agent ran past `--task-timeout-s`;
+- `not_graded`: the task has a SWE-bench prediction but the harness never reported it,
+  because grading failed or the run was stopped;
+- `clone_failed`, `setup_failed`, `testbed_failed`, `agent_home_failed`,
+  `agent_spawn_failed`, `invalid_agent_output`, `acceptance_files_failed`,
+  `dataset_row_missing`, `dataset_row_invalid`, `diff_failed`, `harness_error`.
+
+`prior_error_class` holds the class a row had before `not_graded` replaced it, and is
+`null` otherwise.
 
 ## The summary is a small sample
 
@@ -49,11 +82,13 @@ several times what was expected. It cannot show small differences between arms o
 versions: one task flipping moves the resolve rate by several points. `summary.json`
 says so in its `note`.
 
-Cost is what Fusor reports for each task, summed. When a task times out, its cost is
-recovered from its session log, summed as `fusor stats` sums it. When any task's cost is
-still unknown (no readable session log, or output that could not be read), the total
+Cost is what Fusor reports for each task, summed. When a task times out, is
+interrupted, or its result cannot be read, its cost is recovered from its session log,
+summed as `fusor stats` sums it. When any task's cost is still unknown (no readable
+session log), the total
 and mean are `null` and `unknown_cost_rows` counts those rows, rather than reporting a
-smaller number.
+smaller number. If every cost is known but the sum is too large to represent, the total
+and mean are `null` and `cost_overflow` is `true`.
 
 ## Manifest
 
@@ -75,8 +110,8 @@ stripped back to `commit` before setup, so the clone holds no later commit. A cl
 borrows objects through git alternates is refused. `setup` runs before the agent.
 `acceptance_files` (optional) are copied into the clone after the agent exits, from
 paths relative to the manifest's directory. They are absent from the clone while the
-agent runs, but they are not hidden from it: see the isolation notes below. The task is resolved when every `acceptance` command exits 0 within its
-timeout.
+agent runs, but they are not hidden from it: see the isolation notes below. The task
+is resolved when every `acceptance` command exits 0 within its timeout.
 
 A SWE-bench task:
 

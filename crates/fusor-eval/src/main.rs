@@ -4,11 +4,8 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use fusor_eval::manifest::MAX_TIMEOUT_S;
-use fusor_eval::runner::{RunConfig, run};
+use fusor_eval::runner::{INTERRUPTED_EXIT, RunConfig, run};
 use rust_decimal::Decimal;
-
-/// The exit code after a signal stopped the run.
-const INTERRUPTED: u8 = 130;
 
 /// Runs Fusor over a sample task set and records the outcome and cost of each task.
 #[derive(Parser)]
@@ -120,7 +117,7 @@ fn main() -> ExitCode {
                 serde_json::to_string_pretty(&outcome.summary).expect("a summary serializes")
             );
             if outcome.interrupted {
-                ExitCode::from(INTERRUPTED)
+                ExitCode::from(INTERRUPTED_EXIT)
             } else {
                 ExitCode::SUCCESS
             }

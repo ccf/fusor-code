@@ -5,22 +5,32 @@
 //! starts. Its images are x86_64, so they run under emulation on Apple silicon.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use fusor_tools::child_env;
 use serde_json::{Value, json};
 
 use crate::manifest::{Task, TaskKind};
 use crate::results::{ResultRow, apply_swebench_report};
-use crate::runner::{AgentSpec, Testbed, failed_before_agent, home_vars, run_agent};
+use crate::runner::{
+    AgentSpec, Exit, Testbed, failed_before_agent, failure_class, home_vars, run_agent,
+    run_to_files,
+};
 
 /// The official harness version results are graded with.
 pub const SWEBENCH_VERSION: &str = "5.0.2";
 /// Where the Linux x86_64 `fusor` build is mounted, read-only, in the container.
 pub const CONTAINER_FUSOR: &str = "/opt/fusor/fusor";
+/// The longest the history strip or the diff may take.
+const STEP_TIMEOUT: Duration = Duration::from_secs(3600);
+/// The longest the harness may take to grade a run.
+const HARNESS_TIMEOUT: Duration = Duration::from_secs(48 * 3600);
+
 /// Where SWE-bench images keep the repo.
 pub const TESTBED_DIR: &str = "/testbed";
 /// The platform SWE-bench images are built for.
@@ -110,20 +120,21 @@ fn row_str<'a>(row: &'a Value, field: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("the dataset row has no string `{field}`"))
 }
 
-/// Strips the testbed repo's history back to `base` (see [`PREPARE_HISTORY`]).
-pub fn prepare_history(tb: &dyn Testbed, base: &str) -> Result<(), String> {
-    let out = tb
-        .command(&sh(PREPARE_HISTORY, &[base]), &[], &[])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("cannot run git: {e}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "preparing the history failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))
+/// Strips the testbed repo's history back to `base` (see [`PREPARE_HISTORY`]), with its
+/// output appended to `log`. It runs in its own process group and stops when the run is
+/// interrupted; the caller tells that apart with [`crate::runner::interrupted`].
+pub fn prepare_history(tb: &dyn Testbed, base: &str, log: &Path) -> Result<(), String> {
+    let cmd = tb.command(&sh(PREPARE_HISTORY, &[base]), &[], &[]);
+    match run_to_files(cmd, log, log, STEP_TIMEOUT) {
+        Exit::Exited(Some(0)) => Ok(()),
+        Exit::Interrupted => Err("interrupted while preparing the history".into()),
+        Exit::TimedOut => Err(format!("preparing the history took over {STEP_TIMEOUT:?}")),
+        Exit::SpawnFailed(e) => Err(format!("cannot run git: {e}")),
+        Exit::Exited(_) => {
+            let text = fs::read_to_string(log).unwrap_or_default();
+            let last = text.lines().last().unwrap_or("").trim().to_owned();
+            Err(format!("preparing the history failed: {last}"))
+        }
     }
 }
 
@@ -166,27 +177,31 @@ pub fn run_instance(
             return r;
         }
     };
-    if let Err(e) = prepare_history(tb, &base) {
+    if let Err(e) = prepare_history(tb, &base, &logs.join("prepare.log")) {
         eprintln!("fusor-eval: {}: {e}", task.id);
-        let _ = fs::write(logs.join("prepare.log"), &e);
-        failed_before_agent(&mut r, "testbed_failed");
+        failed_before_agent(&mut r, failure_class("testbed_failed"));
         return r;
     }
     if !run_agent(spec, tb, &prompt, logs, &mut r) {
         return r;
     }
-    let diff = tb
-        .command(&sh(DIFF, &[&base]), &[], &[])
-        .stdin(Stdio::null())
-        .output();
-    let patch = match diff {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
-        other => {
+    let patch_path = logs.join("model.patch");
+    let _ = fs::remove_file(&patch_path);
+    let diff = run_to_files(
+        tb.command(&sh(DIFF, &[&base]), &[], &[]),
+        &patch_path,
+        &logs.join("diff.log"),
+        STEP_TIMEOUT,
+    );
+    let patch = match (diff.success(), fs::read(&patch_path)) {
+        (true, Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+        (_, read) => {
             eprintln!(
-                "fusor-eval: {}: cannot diff the testbed: {other:?}",
-                task.id
+                "fusor-eval: {}: cannot diff the testbed: {diff:?} {:?}",
+                task.id,
+                read.err()
             );
-            r.error_class = Some("diff_failed".into());
+            r.error_class = Some(failure_class("diff_failed").into());
             return r;
         }
     };
@@ -258,6 +273,13 @@ impl DockerTestbed {
     }
 }
 
+/// `cmd` in its own process group, so a further Ctrl-C at the terminal does not kill the
+/// cleanup it does.
+fn cleanup(mut cmd: Command) -> Command {
+    cmd.process_group(0);
+    cmd
+}
+
 /// `docker` with the scrubbed host environment.
 fn docker(host: &BTreeMap<String, String>) -> Command {
     let mut cmd = Command::new("docker");
@@ -311,7 +333,7 @@ impl Testbed for DockerTestbed {
     }
 
     fn save_home(&self, dest: &Path) -> io::Result<()> {
-        let status = docker(&self.host)
+        let status = cleanup(docker(&self.host))
             .args(["cp", &format!("{}:{CONTAINER_HOME}/fusor", self.container)])
             .arg(dest)
             .stdin(Stdio::null())
@@ -328,8 +350,7 @@ impl Testbed for DockerTestbed {
     fn kill_leftovers(&self) {
         // SIGTERM to the agent, so it can stop its tools and finish its log; after the grace
         // period, SIGKILL to everything but the container's idle PID 1.
-        let _ = self
-            .command(&sh(KILL_AGENT, &[]), &[], &[])
+        let _ = cleanup(self.command(&sh(KILL_AGENT, &[]), &[], &[]))
             .stdin(Stdio::null())
             .output();
     }
@@ -337,7 +358,7 @@ impl Testbed for DockerTestbed {
 
 impl Drop for DockerTestbed {
     fn drop(&mut self) {
-        let _ = docker(&self.host)
+        let _ = cleanup(docker(&self.host))
             .args(["rm", "-f", "-v", &self.container])
             .stdin(Stdio::null())
             .output();
@@ -458,7 +479,7 @@ pub fn mark_not_graded(rows: &mut [ResultRow], predicted: &[String], report: &Va
     for r in rows.iter_mut() {
         if predicted.contains(&r.id) && !listed(&r.id) {
             if let Some(c) = r.error_class.replace("not_graded".into()) {
-                r.note = Some(format!("error_class before grading: {c}"));
+                r.prior_error_class = Some(c);
             }
             r.resolved = false;
         }
@@ -475,27 +496,30 @@ fn grade(
     host: &BTreeMap<String, String>,
 ) -> Result<Value, String> {
     let log = out.join("logs").join("harness.log");
-    let file = File::create(&log).map_err(|e| format!("cannot write {}: {e}", log.display()))?;
-    let err = file.try_clone().map_err(|e| e.to_string())?;
     let predictions: PathBuf =
         fs::canonicalize(predictions).map_err(|e| format!("cannot find predictions: {e}"))?;
-    let status = python(host)
-        .args([
-            "-m",
-            "swebench.harness.run_evaluation",
-            "--dataset_name",
-            dataset,
-        ])
-        .arg("--predictions_path")
-        .arg(&predictions)
-        .args(["--run_id", run_id])
-        .current_dir(out)
-        .stdout(file)
-        .stderr(err)
-        .status()
-        .map_err(|e| format!("cannot run the harness: {e}"))?;
-    if !status.success() {
-        return Err(format!("the harness failed; see {}", log.display()));
+    let mut cmd = python(host);
+    cmd.args([
+        "-m",
+        "swebench.harness.run_evaluation",
+        "--dataset_name",
+        dataset,
+    ])
+    .arg("--predictions_path")
+    .arg(&predictions)
+    .args(["--run_id", run_id])
+    .current_dir(out);
+    // In its own process group, so Ctrl-C reaches the runner, which stops the harness.
+    match run_to_files(cmd, &log, &log, HARNESS_TIMEOUT) {
+        Exit::Exited(Some(0)) => {}
+        Exit::Interrupted => return Err("interrupted while grading".into()),
+        Exit::SpawnFailed(e) => return Err(format!("cannot run the harness: {e}")),
+        other => {
+            return Err(format!(
+                "the harness failed ({other:?}); see {}",
+                log.display()
+            ));
+        }
     }
     let report = out.join(format!("{}.{run_id}.json", model_name.replace('/', "__")));
     let text = fs::read_to_string(&report)
@@ -505,7 +529,7 @@ fn grade(
 
 /// Removes every container whose name holds `run_id`, volumes included.
 fn remove_run_containers(run_id: &str, host: &BTreeMap<String, String>) {
-    let Ok(out) = docker(host)
+    let Ok(out) = cleanup(docker(host))
         .args(["ps", "-aq", "--filter", &format!("name={run_id}")])
         .stdin(Stdio::null())
         .output()
@@ -517,7 +541,7 @@ fn remove_run_containers(run_id: &str, host: &BTreeMap<String, String>) {
         .map(str::to_owned)
         .collect();
     if !ids.is_empty() {
-        let _ = docker(host)
+        let _ = cleanup(docker(host))
             .args(["rm", "-f", "-v"])
             .args(&ids)
             .stdin(Stdio::null())

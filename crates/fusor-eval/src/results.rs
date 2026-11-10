@@ -43,8 +43,8 @@ pub struct ResultRow {
     /// Lead-plus-sidekick metrics, which the lead-only arm does not have.
     pub takeover_rate: Option<f64>,
     pub delegation_share: Option<f64>,
-    /// What else a reader needs, such as the class a row had before grading replaced it.
-    pub note: Option<String>,
+    /// The error class a row had before grading replaced it with `not_graded`.
+    pub prior_error_class: Option<String>,
 }
 
 impl ResultRow {
@@ -67,7 +67,7 @@ impl ResultRow {
             error_class: None,
             takeover_rate: None,
             delegation_share: None,
-            note: None,
+            prior_error_class: None,
         }
     }
 }
@@ -118,6 +118,9 @@ pub fn summarize(arm: &str, rows: &[ResultRow], as_of: DateTime<Utc>) -> Value {
     });
     if unknown > 0 {
         s["unknown_cost_rows"] = json!(unknown);
+    } else if total.is_none() {
+        // Every row's cost is known, so the sum overflowed.
+        s["cost_overflow"] = json!(true);
     }
     s
 }
