@@ -26,7 +26,7 @@ pub enum TaskKind {
 
 #[derive(Debug, Clone)]
 pub struct LocalTask {
-    /// A clone URL or path.
+    /// A clone URL, or a path resolved against the manifest's directory.
     pub repo: String,
     pub commit: String,
     pub prompt: String,
@@ -200,6 +200,7 @@ fn check(l: Line, base_dir: &Path) -> Result<Task, String> {
             let commit = need(l.commit, "commit")?;
             no_dash("repo", &repo)?;
             no_dash("commit", &commit)?;
+            let repo = resolve_repo(&repo, base_dir);
             TaskKind::Local(LocalTask {
                 repo,
                 commit,
@@ -243,6 +244,29 @@ fn check(l: Line, base_dir: &Path) -> Result<Task, String> {
         licence: l.licence,
         kind,
     })
+}
+
+/// Whether git reads `repo` as a remote: a URL (`scheme://...`) or scp-style
+/// `[user@]host:path`, where a `:` comes before any `/`.
+fn is_remote(repo: &str) -> bool {
+    repo.contains("://")
+        || repo
+            .split_once(':')
+            .is_some_and(|(host, _)| !host.is_empty() && !host.contains('/'))
+}
+
+/// A local `repo` path resolved against the manifest's directory, as `acceptance_files`
+/// sources are, and canonicalized when it exists; a remote is kept as written. The clone
+/// runs in a scratch directory, where a relative path would mean nothing.
+fn resolve_repo(repo: &str, base_dir: &Path) -> String {
+    if is_remote(repo) {
+        return repo.to_owned();
+    }
+    let path = base_dir.join(repo);
+    std::fs::canonicalize(&path)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn file(f: FileLine, base_dir: &Path) -> Result<AcceptanceFile, String> {

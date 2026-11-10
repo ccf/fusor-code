@@ -1081,6 +1081,10 @@ impl SweRun {
     }
 
     fn command(&self, extra_env: &[(&str, &str)]) -> Command {
+        self.command_with(&[], extra_env)
+    }
+
+    fn command_with(&self, extra_args: &[&str], extra_env: &[(&str, &str)]) -> Command {
         let path = format!("{FAKE_BIN}:{}", std::env::var("PATH").unwrap());
         let root = self.docker_root();
         let rows = self.h.path("rows.jsonl");
@@ -1093,7 +1097,9 @@ impl SweRun {
             ("STUB_EDIT", "src.txt"),
         ];
         env.extend_from_slice(extra_env);
-        self.h.command(&["--container-fusor-bin", STUB], &env)
+        let mut args = vec!["--container-fusor-bin", STUB];
+        args.extend_from_slice(extra_args);
+        self.h.command(&args, &env)
     }
 
     /// The fake containers still present.
@@ -1272,4 +1278,93 @@ fn swebench_rejects_a_base_commit_that_is_not_a_full_sha() {
             "the agent ran for {bad}"
         );
     }
+}
+
+#[test]
+fn relative_repo_path_resolves_against_the_manifest_dir() {
+    let h = Harness::new(&[json!({
+        "id": "t1",
+        "source": "test",
+        "licence": "Apache-2.0",
+        "runtime": "local",
+        "repo": "src-repo",
+        "commit": "HEAD",
+        "prompt": "fix src.txt",
+        "setup": [],
+        "acceptance": [{"command": "grep -q fixed src.txt", "timeout_s": 30}],
+    })]);
+    let src = h.path("src-repo");
+    fs::create_dir(&src).unwrap();
+    git(&src, &["init", "-q", "-b", "main"]);
+    fs::write(src.join("src.txt"), "broken\n").unwrap();
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-qm", "base"]);
+    h.run(&[], &[("STUB_EDIT", "src.txt")]);
+    let r = &h.rows()[0];
+    assert_eq!(r["error_class"], Value::Null, "{r}");
+    assert_eq!(r["resolved"], true, "{r}");
+}
+
+#[test]
+fn local_repo_urls_are_kept_and_paths_resolved() {
+    let base = TempDir::new().unwrap();
+    fs::create_dir(base.path().join("src-repo")).unwrap();
+    let repo_of = |repo: &str| {
+        let line = local_task("t1", Path::new(repo), "abc", &["true"]);
+        match parse_manifest(&line.to_string(), base.path())
+            .unwrap()
+            .remove(0)
+            .kind
+        {
+            TaskKind::Local(t) => t.repo,
+            TaskKind::Swebench(_) => unreachable!(),
+        }
+    };
+    for url in [
+        "https://github.com/example/proj",
+        "ssh://git@github.com/example/proj.git",
+        "git@github.com:example/proj.git",
+        "/abs/repo",
+    ] {
+        assert_eq!(repo_of(url), url);
+    }
+    let canonical = fs::canonicalize(base.path().join("src-repo")).unwrap();
+    assert_eq!(repo_of("src-repo"), canonical.to_str().unwrap());
+    assert_eq!(repo_of("./src-repo"), canonical.to_str().unwrap());
+}
+
+#[test]
+fn python_defaults_to_python3_and_can_be_overridden() {
+    let calls = |s: &SweRun| -> Vec<String> {
+        fs::read_to_string(s.docker_root().join("python-calls"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+    let s = SweRun::new();
+    let out = s
+        .command(&[("STUB_RESOLVED_IDS", "repo__repo-1")])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    // The version check, the dataset load and the harness.
+    assert_eq!(calls(&s), ["python3", "python3", "python3"]);
+
+    let s = SweRun::new();
+    let custom = s.h.path("custom-python");
+    std::os::unix::fs::symlink(Path::new(FAKE_BIN).join("python3"), &custom).unwrap();
+    let out = s
+        .command_with(
+            &["--python", custom.to_str().unwrap()],
+            &[("STUB_RESOLVED_IDS", "repo__repo-1")],
+        )
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        calls(&s),
+        ["custom-python", "custom-python", "custom-python"]
+    );
+    assert_eq!(s.h.rows()[0]["resolved"], true);
 }

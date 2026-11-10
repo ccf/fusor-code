@@ -1,9 +1,11 @@
 #!/bin/bash
-# Stands in for python with swebench installed, in the eval runner's tests: the version
+# Stands in for python3 with swebench installed, in the eval runner's tests: the version
 # check, the dataset loader (rows from $STUB_ROWS) and the harness, which resolves the ids
 # in $STUB_RESOLVED_IDS (comma-separated) and writes its report to the working directory.
 set -eu
 root="${STUB_DOCKER_ROOT:?STUB_DOCKER_ROOT is not set}"
+# The name this was run as, so tests can tell which interpreter the runner chose.
+basename "$0" >> "$root/python-calls"
 if [ "$1" = -c ]; then
     case "$2" in
         *importlib.metadata*) echo 5.0.2; exit 0 ;;

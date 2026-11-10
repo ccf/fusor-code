@@ -365,22 +365,25 @@ impl Drop for DockerTestbed {
     }
 }
 
-/// `python` with the scrubbed host environment.
-fn python(host: &BTreeMap<String, String>) -> Command {
-    let mut cmd = Command::new("python");
+/// The interpreter `python` (from `--python`) with the scrubbed host environment.
+fn python(python: &str, host: &BTreeMap<String, String>) -> Command {
+    let mut cmd = Command::new(python);
     cmd.env_clear().envs(child_env(host)).stdin(Stdio::null());
     cmd
 }
 
 /// Fails unless the installed harness is [`SWEBENCH_VERSION`].
-pub fn check_harness_version(host: &BTreeMap<String, String>) -> Result<(), String> {
-    let out = python(host)
+pub fn check_harness_version(
+    python_bin: &str,
+    host: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let out = python(python_bin, host)
         .args([
             "-c",
             "import importlib.metadata as m; print(m.version('swebench'))",
         ])
         .output()
-        .map_err(|e| format!("cannot run python: {e}"))?;
+        .map_err(|e| format!("cannot run {python_bin}: {e}"))?;
     let found = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     if out.status.success() && found == SWEBENCH_VERSION {
         Ok(())
@@ -395,6 +398,7 @@ pub fn check_harness_version(host: &BTreeMap<String, String>) -> Result<(), Stri
 
 /// The dataset rows for `ids`, by instance id, loaded with the harness's own loader.
 pub fn load_rows(
+    python_bin: &str,
     dataset: &str,
     ids: &[String],
     host: &BTreeMap<String, String>,
@@ -403,11 +407,11 @@ pub fn load_rows(
         from swebench.harness.utils import load_swebench_dataset\n\
         for r in load_swebench_dataset(sys.argv[1], 'test', sys.argv[2:]):\n    \
         print(json.dumps(dict(r)))\n";
-    let out = python(host)
+    let out = python(python_bin, host)
         .args(["-c", LOADER, dataset])
         .args(ids)
         .output()
-        .map_err(|e| format!("cannot run python: {e}"))?;
+        .map_err(|e| format!("cannot run {python_bin}: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "cannot load {dataset}: {}",
@@ -426,7 +430,9 @@ pub fn load_rows(
 /// Grades `predictions` with the official harness and sets `resolved` on the rows it
 /// reports. A row with a prediction the report does not cover gets error class
 /// `not_graded`. Removes the run's harness containers afterwards.
+#[allow(clippy::too_many_arguments)]
 pub fn grade_rows(
+    python_bin: &str,
     rows: &mut [ResultRow],
     dataset: &str,
     predictions: &Path,
@@ -436,7 +442,15 @@ pub fn grade_rows(
     host: &BTreeMap<String, String>,
 ) {
     let predicted = predicted_ids(predictions);
-    let report = grade(dataset, predictions, run_id, model_name, out, host);
+    let report = grade(
+        python_bin,
+        dataset,
+        predictions,
+        run_id,
+        model_name,
+        out,
+        host,
+    );
     remove_run_containers(run_id, host);
     let report = match report {
         Ok(r) => r,
@@ -488,6 +502,7 @@ pub fn mark_not_graded(rows: &mut [ResultRow], predicted: &[String], report: &Va
 
 /// Runs the harness and reads its report, `<model>.<run_id>.json` in `out`.
 fn grade(
+    python_bin: &str,
     dataset: &str,
     predictions: &Path,
     run_id: &str,
@@ -498,7 +513,7 @@ fn grade(
     let log = out.join("logs").join("harness.log");
     let predictions: PathBuf =
         fs::canonicalize(predictions).map_err(|e| format!("cannot find predictions: {e}"))?;
-    let mut cmd = python(host);
+    let mut cmd = python(python_bin, host);
     cmd.args([
         "-m",
         "swebench.harness.run_evaluation",

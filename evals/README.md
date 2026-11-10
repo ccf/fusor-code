@@ -26,6 +26,9 @@ Other options:
 - `--task-budget-usd` (default 10.00) is passed to every task as `--max-budget-usd`.
 - `--task-timeout-s` (default 3600, at most 86400) stops a task's agent.
 - `--container-fusor-bin` names the Linux x86_64 `fusor` build that SWE-bench tasks need.
+- `--python` (default `python3`) is the interpreter with the pinned swebench installed,
+  used for the version check, the dataset load and the harness. Give a venv's
+  `bin/python` to use the venv.
 
 Ctrl-C (SIGINT), SIGTERM or SIGHUP stops the run cleanly. The running agent, history
 strip, diff or harness gets SIGTERM and then, after 5 seconds, SIGKILL. The agent's spend
@@ -104,9 +107,11 @@ A local task:
  "acceptance_files": [{"path": "tests/parse_fix.rs", "from": "hidden/parse_fix.rs"}]}
 ```
 
-Each local task gets a fresh clone at `commit` in a scratch directory, deleted after the
-task. The clone copies objects (`--no-local`), and as for SWE-bench its history is
-stripped back to `commit` before setup, so the clone holds no later commit. A clone that
+`repo` is a URL (`https://...`, `ssh://...`, or scp-style `git@host:path`) or a path; a
+relative path is relative to the manifest's directory. Each local task gets a fresh clone
+at `commit` in a scratch directory, deleted after the task. The clone copies objects
+(`--no-local`), and as for SWE-bench its history is stripped back to `commit` before
+setup, so the clone holds no later commit. A clone that
 borrows objects through git alternates is refused. `setup` runs before the agent.
 `acceptance_files` (optional) are copied into the clone after the agent exits, from
 paths relative to the manifest's directory. They are absent from the clone while the
@@ -135,8 +140,12 @@ Grading uses the official harness pinned at `swebench==5.0.2`; the run checks th
 installed version before it starts:
 
 ```sh
-pip install swebench==5.0.2
+python3 -m venv .venv-swebench
+.venv-swebench/bin/python -m pip install swebench==5.0.2
+fusor-eval run ... --python .venv-swebench/bin/python
 ```
+
+Without `--python`, the run uses `python3` from `PATH`. Ubuntu 24.04 ships no `python`.
 
 It also needs Docker, and a Linux x86_64 `fusor` build for `--container-fusor-bin`,
 which is mounted read-only at `/opt/fusor/fusor` in each container.

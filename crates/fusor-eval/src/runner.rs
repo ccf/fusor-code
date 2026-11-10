@@ -693,6 +693,8 @@ pub struct RunConfig {
     pub limit: Option<usize>,
     pub task_timeout: Duration,
     pub task_budget_usd: Decimal,
+    /// The Python with the pinned swebench installed, for SWE-bench tasks.
+    pub python: String,
     pub model: String,
     pub effort: String,
 }
@@ -762,7 +764,7 @@ pub fn run(cfg: &RunConfig) -> Result<RunOutcome, String> {
     );
     let mut dataset_rows = HashMap::new();
     if let Some(d) = &dataset {
-        swebench::check_harness_version(&host)?;
+        swebench::check_harness_version(&cfg.python, &host)?;
         let ids: Vec<String> = tasks
             .iter()
             .filter_map(|t| match &t.kind {
@@ -770,7 +772,7 @@ pub fn run(cfg: &RunConfig) -> Result<RunOutcome, String> {
                 TaskKind::Local(_) => None,
             })
             .collect();
-        dataset_rows = swebench::load_rows(d, &ids, &host)?;
+        dataset_rows = swebench::load_rows(&cfg.python, d, &ids, &host)?;
     }
 
     let local_spec = AgentSpec {
@@ -843,6 +845,7 @@ pub fn run(cfg: &RunConfig) -> Result<RunOutcome, String> {
             .map_err(|e| format!("cannot write {}: {e}", results_path.display()))?;
     } else if let (Some(d), true) = (&dataset, predictions.exists()) {
         swebench::grade_rows(
+            &cfg.python,
             &mut rows,
             d,
             &predictions,

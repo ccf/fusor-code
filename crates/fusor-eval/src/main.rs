@@ -42,6 +42,9 @@ struct RunArgs {
     /// task is a SWE-bench task.
     #[arg(long, value_name = "PATH")]
     container_fusor_bin: Option<PathBuf>,
+    /// The Python that has the pinned swebench installed, for SWE-bench tasks.
+    #[arg(long, value_name = "PATH", default_value = "python3")]
+    python: PathBuf,
     /// Run only the first N tasks.
     #[arg(long, value_name = "N")]
     limit: Option<usize>,
@@ -85,17 +88,34 @@ impl Arm {
 
 fn main() -> ExitCode {
     let Command::Run(a) = Cli::parse().command;
-    // A path with a directory part is made absolute, since the agent runs in the clone.
-    let fusor_bin = if a.fusor_bin.components().count() > 1 {
-        match std::fs::canonicalize(&a.fusor_bin) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("fusor-eval: cannot find {}: {e}", a.fusor_bin.display());
+    // A path with a directory part is made absolute, since commands run elsewhere: the agent
+    // in the clone, the harness in the output directory. A bare name is looked up on PATH.
+    let absolute = |p: PathBuf| {
+        if p.components().count() > 1 {
+            std::fs::canonicalize(&p).map_err(|e| {
+                eprintln!("fusor-eval: cannot find {}: {e}", p.display());
+                ExitCode::from(2)
+            })
+        } else {
+            Ok(p)
+        }
+    };
+    let fusor_bin = match absolute(a.fusor_bin) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    // Absolute but not canonical: a venv's `bin/python` is a symlink, and resolving it would
+    // leave the venv and the swebench installed in it.
+    let python = if a.python.components().count() > 1 {
+        match std::path::absolute(&a.python) {
+            Ok(p) if p.exists() => p,
+            _ => {
+                eprintln!("fusor-eval: cannot find {}", a.python.display());
                 return ExitCode::from(2);
             }
         }
     } else {
-        a.fusor_bin
+        a.python
     };
     let cfg = RunConfig {
         tasks: a.tasks,
@@ -107,6 +127,7 @@ fn main() -> ExitCode {
         limit: a.limit,
         task_timeout: Duration::from_secs(a.task_timeout_s),
         task_budget_usd: a.task_budget_usd,
+        python: python.to_string_lossy().into_owned(),
         model: a.model,
         effort: a.effort,
     };
