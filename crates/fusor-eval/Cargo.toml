@@ -13,6 +13,9 @@ path = "src/main.rs"
 [dependencies]
 chrono.workspace = true
 clap.workspace = true
+fusor-protocol.workspace = true
+fusor-provider.workspace = true
+fusor-store.workspace = true
 fusor-tools.workspace = true
 rust_decimal.workspace = true
 rustix = { workspace = true, features = ["process"] }

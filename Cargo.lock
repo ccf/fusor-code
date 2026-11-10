@@ -560,6 +560,9 @@ version = "0.0.1"
 dependencies = [
  "chrono",
  "clap",
+ "fusor-protocol",
+ "fusor-provider",
+ "fusor-store",
  "fusor-tools",
  "rust_decimal",
  "rustix",

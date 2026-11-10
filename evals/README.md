@@ -40,9 +40,11 @@ several times what was expected. It cannot show small differences between arms o
 versions: one task flipping moves the resolve rate by several points. `summary.json`
 says so in its `note`.
 
-Cost is what Fusor reports for each task, summed. When any task's cost is unknown (the
-agent timed out, or its output could not be read), the total and mean are `null` and
-`unknown_cost_rows` counts those rows, rather than reporting a smaller number.
+Cost is what Fusor reports for each task, summed. When a task times out, its cost is
+recovered from its session log, summed as `fusor stats` sums it. When any task's cost is
+still unknown (no readable session log, or output that could not be read), the total
+and mean are `null` and `unknown_cost_rows` counts those rows, rather than reporting a
+smaller number.
 
 ## Manifest
 
@@ -59,7 +61,8 @@ A local task:
 ```
 
 Each local task gets a fresh clone at `commit` in a scratch directory, deleted after the
-task. `setup` runs before the agent. `acceptance_files` (optional) are copied in after
+task. As for SWE-bench, the clone's history is stripped back to `commit` before setup, so
+no later commit is there for the agent to find. `setup` runs before the agent. `acceptance_files` (optional) are copied in after
 the agent exits, from paths relative to the manifest's directory, so the agent never
 sees them. The task is resolved when every `acceptance` command exits 0 within its
 timeout.

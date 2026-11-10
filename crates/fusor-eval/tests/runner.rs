@@ -8,11 +8,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
-use chrono::{TimeZone, Utc};
+use chrono::{DateTime, TimeZone, Utc};
 use fusor_eval::manifest::{TaskKind, parse_manifest};
 use fusor_eval::results::{ResultRow, apply_swebench_report, summarize};
 use fusor_eval::runner::{AgentSpec, LocalTestbed, Testbed};
 use fusor_eval::swebench;
+use fusor_protocol::{
+    BlobRef, CacheTtl, ContentBlock, Effort, LogEvent, Message, ModelRef, ProviderId, RequestMeta,
+    Role, SessionMeta, StopReason, Usage,
+};
+use fusor_store::{LogRecord, SCHEMA_VERSION, SessionStore};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -346,12 +351,85 @@ fn summary_counts_and_rates() {
     assert_eq!(s["unknown_cost_rows"], 1);
 }
 
+/// A Fusor home whose one session logged a single turn costing `cost`, as Fusor writes it.
+fn session_store_with_turn(dir: &Path, cost: Decimal) {
+    let store = SessionStore::open(dir).unwrap();
+    let t0: DateTime<Utc> = "2026-11-09T10:00:00Z".parse().unwrap();
+    let meta = SessionMeta {
+        created_at: t0,
+        cwd: PathBuf::from("/tmp"),
+        project_root: PathBuf::from("/tmp"),
+        model: ModelRef {
+            provider: ProviderId::Anthropic,
+            model: "claude-opus-5-5".into(),
+        },
+        effort: Effort::Medium,
+        cache_ttl: CacheTtl::OneHour,
+        unattended: true,
+        fusor_version: "0.0.1".into(),
+    };
+    let (id, lock) = store.create_session(&meta).unwrap();
+    drop(lock);
+    let turn = LogEvent::ModelTurn {
+        model: "claude-opus-5-5".into(),
+        request: RequestMeta {
+            effort: Effort::Medium,
+            cache_ttl: CacheTtl::OneHour,
+            max_tokens: 64_000,
+            prefix: BlobRef {
+                sha256: "a".repeat(64),
+                len: 100,
+            },
+            message_count: 1,
+        },
+        message: Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text {
+                text: "working".into(),
+                extra: Default::default(),
+            }],
+        },
+        usage: Usage {
+            input: 1000,
+            output: 200,
+            ..Usage::default()
+        },
+        cost_usd: cost,
+        stop: StopReason::ToolUse,
+        duration_ms: 1_000,
+    };
+    let mut lines = String::new();
+    for (seq, event) in [LogEvent::SessionStarted { meta }, turn]
+        .into_iter()
+        .enumerate()
+    {
+        let record = LogRecord {
+            seq: seq as u64,
+            ts: t0,
+            schema: SCHEMA_VERSION,
+            event,
+        };
+        lines.push_str(&serde_json::to_string(&record).unwrap());
+        lines.push('\n');
+    }
+    let log = dir.join("sessions").join(id.to_string()).join("log.jsonl");
+    fs::write(log, lines).unwrap();
+}
+
 #[test]
 fn task_timeout_kills_agent_and_records_failure() {
     let (repo, sha) = fixture_repo();
     let h = Harness::new(&[local_task("slow", repo.path(), &sha, &["true"])]);
+    let sessions = h.path("sessions-template");
+    session_store_with_turn(&sessions, Decimal::new(123, 4));
     let start = Instant::now();
-    h.run(&["--task-timeout-s", "1"], &[("STUB_SLEEP", "60")]);
+    h.run(
+        &["--task-timeout-s", "1"],
+        &[
+            ("STUB_SLEEP", "60"),
+            ("STUB_SESSIONS_FROM", sessions.to_str().unwrap()),
+        ],
+    );
     assert!(
         start.elapsed() < Duration::from_secs(30),
         "{:?}",
@@ -362,12 +440,44 @@ fn task_timeout_kills_agent_and_records_failure() {
     assert_eq!(r["resolved"], false);
     assert_eq!(r["error_class"], "timeout");
     assert_eq!(r["exit_code"], Value::Null);
-    assert_eq!(r["cost_usd"], Value::Null);
+    // The spend comes back from the session log: the one turn's cost.
+    assert_eq!(r["cost_usd"], 0.0123, "{r}");
     let s = h.summary();
     assert_eq!(s["n"], 1);
     assert_eq!(s["resolved"], 0);
+    assert_eq!(s["total_cost_usd"], 0.0123);
+    assert!(s.get("unknown_cost_rows").is_none(), "{s}");
+}
+
+#[test]
+fn task_timeout_without_a_session_log_records_unknown_cost() {
+    let (repo, sha) = fixture_repo();
+    let h = Harness::new(&[local_task("slow", repo.path(), &sha, &["true"])]);
+    h.run(&["--task-timeout-s", "1"], &[("STUB_SLEEP", "60")]);
+
+    let r = &h.rows()[0];
+    assert_eq!(r["error_class"], "timeout");
+    assert_eq!(r["cost_usd"], Value::Null);
+    let s = h.summary();
     assert_eq!(s["total_cost_usd"], Value::Null);
     assert_eq!(s["unknown_cost_rows"], 1);
+}
+
+#[test]
+fn local_clone_history_ends_at_commit() {
+    let (repo, base) = fixture_repo();
+    let dir = repo.path();
+    git(dir, &["checkout", "-qb", "future"]);
+    fs::write(dir.join("src.txt"), "fixed\n").unwrap();
+    git(dir, &["commit", "-qam", "the fix"]);
+    git(dir, &["tag", "v1"]);
+    git(dir, &["checkout", "-q", "main"]);
+    let h = Harness::new(&[local_task("t1", dir, &base, &["true"])]);
+    h.run(&[], &[]);
+
+    // What the agent saw: no commit after the task's commit, on any ref.
+    assert_eq!(h.recorded("log-all").trim(), base);
+    assert_eq!(h.rows()[0]["error_class"], Value::Null);
 }
 
 /// A SWE-bench task line, its dataset row and the agent settings for the library tests.

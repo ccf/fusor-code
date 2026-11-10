@@ -19,6 +19,9 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use fusor_protocol::LogEvent;
+use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table, turn_cost};
+use fusor_store::{SessionId, SessionStore};
 use fusor_tools::child_env;
 use rust_decimal::Decimal;
 use rustix::process::{Pid, Signal, kill_process_group};
@@ -333,7 +336,9 @@ pub fn run_agent(
             false
         }
         Exit::TimedOut => {
-            // It may have spent anything: unknown, not 0.
+            // The session log has what it spent up to the kill; without it the spend is
+            // unknown, not 0.
+            row.cost_usd = logged_spend(&logs.join("fusor-home"));
             row.error_class = Some("timeout".into());
             false
         }
@@ -347,6 +352,33 @@ pub fn run_agent(
             true
         }
     }
+}
+
+/// What the session in `fusor_home` spent, summed from its log as `fusor stats` sums it:
+/// each completed turn at the `cost_usd` it logged, and each billed failed attempt priced
+/// at the session's model from the price table. `None` when there is no readable session
+/// or an attempt has no price.
+pub fn logged_spend(fusor_home: &Path) -> Option<Decimal> {
+    let sessions = fusor_home.join("sessions");
+    let id = fs::read_dir(&sessions)
+        .ok()?
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<SessionId>().ok())
+        .max()?;
+    let records = SessionStore::open(fusor_home).ok()?.read_log(&id).ok()?;
+    let prices = load_price_table(BUILTIN_PRICES, Some(&fusor_home.join("prices.json"))).ok()?;
+    let mut model = None;
+    let mut total = Decimal::ZERO;
+    for r in &records {
+        match &r.event {
+            LogEvent::SessionStarted { meta } => model = Some(meta.model.model.clone()),
+            LogEvent::ModelTurn { cost_usd, .. } => total += *cost_usd,
+            LogEvent::ProviderError {
+                usage: Some(usage), ..
+            } => total += turn_cost(prices.lookup(model.as_deref()?)?, usage),
+            _ => {}
+        }
+    }
+    Some(total)
 }
 
 /// `(version, git sha)` from `fusor <version> (<sha>)`.
@@ -447,6 +479,16 @@ pub fn run_local_task(
         }
     }
     tb.dir = repo.clone();
+    // As for SWE-bench: no commit after `commit` is left for the agent to find.
+    if let Err(e) = swebench::prepare_history(&tb, &task.commit) {
+        let _ = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&setup_log)
+            .and_then(|mut f| writeln!(f, "{e}"));
+        failed_before_agent(&mut row, "clone_failed");
+        return row;
+    }
     for cmd in &task.setup {
         if !run_logged(&tb, &shell(cmd), &setup_log, spec.timeout).success() {
             failed_before_agent(&mut row, "setup_failed");

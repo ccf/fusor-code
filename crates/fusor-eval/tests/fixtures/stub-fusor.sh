@@ -19,10 +19,15 @@ printf '%s\n' "$@" > "$rec/args"
 pwd -P >> "$rec/cwds"
 env > "$rec/env"
 cp "$FUSOR_HOME/settings.json" "$rec/settings.json"
+git log --all --format=%H > "$rec/log-all" 2>/dev/null || true
 
 if [ -n "${STUB_FAIL_IF_EXISTS:-}" ] && [ -e "$STUB_FAIL_IF_EXISTS" ]; then
     touch "$rec/saw-acceptance-file"
     exit 1
+fi
+if [ -n "${STUB_SESSIONS_FROM:-}" ]; then
+    # A session store with a priced turn, as Fusor would have logged before hanging.
+    cp -R "$STUB_SESSIONS_FROM"/. "$FUSOR_HOME"/
 fi
 if [ -n "${STUB_SLEEP:-}" ]; then
     sleep "$STUB_SLEEP"

@@ -30,9 +30,13 @@ const CONTAINER_HOME: &str = "/tmp/fusor-eval";
 
 /// Removes every ref but a detached `HEAD` at the base commit, expires the reflog and
 /// prunes, so the fix cannot be found in git history; then checks that `git log --all`
-/// ends at the base commit. `$1` is the base commit.
+/// ends at the base commit. `$1` is the base commit: a sha, abbreviated or not, or any
+/// name git resolves to one.
 const PREPARE_HISTORY: &str = r#"set -eu
-base="$1"
+base=$(git rev-parse --verify --quiet "$1^{commit}") || {
+    echo "$1 is not a commit in this repo" >&2
+    exit 1
+}
 head=$(git rev-parse HEAD)
 if [ "$head" != "$base" ]; then
     echo "HEAD is $head, not the base commit $base" >&2
