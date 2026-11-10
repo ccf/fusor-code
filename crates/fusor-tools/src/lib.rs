@@ -1,8 +1,7 @@
 //! The built-in tools: file reads and edits, search and shell.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{File, Metadata, OpenOptions};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
@@ -19,8 +18,11 @@ mod glob;
 mod grep;
 mod read;
 mod registry;
+mod replace;
 mod walk;
 mod write;
+
+pub(crate) use replace::replace_file;
 
 pub use registry::ToolRegistry;
 
@@ -153,16 +155,6 @@ pub(crate) fn regular_file(p: &Path) -> Result<Metadata, String> {
         return Err("not a regular file".into());
     }
     Ok(meta)
-}
-
-/// Opens the existing file `canonical` to replace its contents, without following a link
-/// planted at its final component since it was checked.
-pub(crate) fn open_truncate(canonical: &Path) -> std::io::Result<File> {
-    OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(canonical)
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {

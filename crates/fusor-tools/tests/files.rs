@@ -999,3 +999,109 @@ async fn trust_file_is_skipped_when_fusor_dir_is_given_through_a_link() {
     let out = glob.call(json!({"pattern": "**/*.json"}), &ctx).await;
     assert!(out.content.contains("No files"), "{}", out.content);
 }
+
+#[tokio::test]
+async fn edit_refuses_files_over_16_mib_even_after_a_ranged_read() {
+    let f = fixture();
+    // Text in the first 8 KiB, then a sparse hole: just over 16 MiB, small on disk.
+    let path = f.root.join("huge.txt");
+    fs::write(&path, "line\n".repeat(2000)).unwrap();
+    File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len((16 << 20) + 1)
+        .unwrap();
+    let out = f
+        .call(
+            "Read",
+            json!({"file_path": f.path("huge.txt"), "offset": 1, "limit": 2}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    let out = f
+        .call(
+            "Edit",
+            json!({"file_path": f.path("huge.txt"), "old_string": "line", "new_string": "LINE"}),
+        )
+        .await;
+    assert!(out.is_error);
+    assert!(out.content.contains("too large to edit"), "{}", out.content);
+    assert_eq!(fs::metadata(&path).unwrap().len(), (16 << 20) + 1);
+}
+
+#[tokio::test]
+async fn edit_and_write_keep_the_file_mode() {
+    let f = fixture();
+    f.write("run.sh", "echo a\n");
+    fs::set_permissions(f.root.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    f.read_ok("run.sh").await;
+    let out = f
+        .call(
+            "Edit",
+            json!({"file_path": f.path("run.sh"), "old_string": "a", "new_string": "b"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    let mode = |rel: &str| fs::metadata(f.root.join(rel)).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode("run.sh"), 0o755);
+    assert_eq!(
+        fs::read_to_string(f.root.join("run.sh")).unwrap(),
+        "echo b\n"
+    );
+
+    f.write("secret.cfg", "a\n");
+    fs::set_permissions(f.root.join("secret.cfg"), fs::Permissions::from_mode(0o640)).unwrap();
+    f.read_ok("secret.cfg").await;
+    let out = f
+        .call(
+            "Write",
+            json!({"file_path": f.path("secret.cfg"), "content": "b\n"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(mode("secret.cfg"), 0o640);
+}
+
+#[tokio::test]
+async fn a_failed_replace_leaves_the_original_intact() {
+    let f = fixture();
+    f.write("ro/a.txt", "original\n");
+    f.read_ok("ro/a.txt").await;
+    // The file stays writable, but its directory does not: no temporary file can be made
+    // there, so the edit fails before the original is touched.
+    let dir = f.root.join("ro");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let edit = f
+        .call(
+            "Edit",
+            json!({"file_path": f.path("ro/a.txt"), "old_string": "original", "new_string": "changed"}),
+        )
+        .await;
+    let write = f
+        .call(
+            "Write",
+            json!({"file_path": f.path("ro/a.txt"), "content": "changed\n"}),
+        )
+        .await;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(edit.is_error, "{}", edit.content);
+    assert!(write.is_error, "{}", write.content);
+    assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"original\n");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn write_through_a_dangling_link_is_refused() {
+    let f = fixture();
+    let outside = f.root.parent().unwrap().join("made-by-link.txt");
+    std::os::unix::fs::symlink(&outside, f.root.join("dangling")).unwrap();
+    let out = f
+        .call(
+            "Write",
+            json!({"file_path": f.path("dangling"), "content": "x"}),
+        )
+        .await;
+    assert!(out.is_error);
+    assert!(!outside.exists());
+}

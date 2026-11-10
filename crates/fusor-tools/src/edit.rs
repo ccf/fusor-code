@@ -1,13 +1,18 @@
 //! Edit: replace an exact string in a file.
 
-use std::io::Write as _;
+use std::fs::File;
+use std::io::Read as _;
+use std::os::unix::fs::PermissionsExt;
 
 use async_trait::async_trait;
 use fusor_protocol::ToolSpec;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Tool, ToolCtx, ToolOutput, open_truncate, parse, regular_file};
+use crate::{Tool, ToolCtx, ToolOutput, parse, regular_file, replace_file};
+
+/// The largest file Edit loads; a ranged Read does not lift it.
+const MAX_EDIT_BYTES: u64 = 16 << 20;
 
 pub(crate) struct Edit;
 
@@ -75,8 +80,21 @@ fn edit(ctx: &ToolCtx, path: &std::path::Path, input: &Input) -> Result<usize, S
     }
     let canonical = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
     let meta = regular_file(&canonical)?;
+    if meta.len() > MAX_EDIT_BYTES {
+        return Err(format!(
+            "the file is {} bytes, too large to edit (the limit is 16 MiB)",
+            meta.len()
+        ));
+    }
     ctx.check_fresh(&canonical, &meta)?;
-    let bytes = std::fs::read(&canonical).map_err(|e| e.to_string())?;
+    // Bounded even if the file grew since the check.
+    let mut bytes = Vec::new();
+    File::open(&canonical)
+        .and_then(|f| f.take(MAX_EDIT_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_EDIT_BYTES {
+        return Err("the file grew past 16 MiB, too large to edit".into());
+    }
     let text = String::from_utf8(bytes).map_err(|_| "the file is not valid UTF-8".to_string())?;
 
     let (mut old, mut new) = (input.old_string.clone(), input.new_string.clone());
@@ -104,11 +122,13 @@ fn edit(ctx: &ToolCtx, path: &std::path::Path, input: &Input) -> Result<usize, S
     } else {
         text.replacen(&old, &new, 1)
     };
-    let mut file = open_truncate(&canonical).map_err(|e| e.to_string())?;
-    file.write_all(updated.as_bytes())
-        .map_err(|e| e.to_string())?;
-    let meta = file.metadata().map_err(|e| e.to_string())?;
-    ctx.mark_read(canonical, &meta);
+    let written = replace_file(
+        &canonical,
+        updated.as_bytes(),
+        Some(meta.permissions().mode() & 0o7777),
+    )
+    .map_err(|e| e.to_string())?;
+    ctx.mark_read(canonical, &written);
     Ok(count)
 }
 
