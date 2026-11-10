@@ -1,0 +1,1160 @@
+//! The lead loop, driven by a scripted provider.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use chrono::{DateTime, TimeZone, Utc};
+use fusor_agent::{
+    FakeProvider, LeadConfig, ScriptedTurn, Session, SessionDeps, TurnOutcome, rebuild_requests,
+};
+use fusor_config::{ConfigPaths, InstructionFile, LoadReason, OnDemand, Scope, StdFs};
+use fusor_policy::{PermissionMode, Policy, UNATTENDED_PREFIX};
+use fusor_protocol::{
+    CacheTtl, ContentBlock, Effort, ErrorClass, LogEvent, Message, ModelRef, ProviderId, Role,
+    SessionOutcome, StopReason, Usage,
+};
+use fusor_provider::anthropic::build_body;
+use fusor_provider::pricing::{ModelPrice, PriceTable, Rates, turn_cost};
+use fusor_provider::retry::{Clock, FakeClock, RetryPolicy};
+use fusor_provider::{ModelRequest, ProviderError};
+use fusor_store::{SessionId, SessionStore};
+use fusor_tools::{ProcessGroups, ToolRegistry};
+use rust_decimal::Decimal;
+use serde_json::{Map, Value, json};
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+
+const MODEL: &str = "claude-opus-5-5";
+
+struct Env {
+    _tmp: TempDir,
+    base: PathBuf,
+    root: PathBuf,
+    store: Arc<SessionStore>,
+}
+
+fn env() -> Env {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(tmp.path()).unwrap();
+    let root = base.join("project");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::create_dir_all(base.join("home")).unwrap();
+    let store = Arc::new(SessionStore::open(&base.join("fusor")).unwrap());
+    Env {
+        _tmp: tmp,
+        base,
+        root,
+        store,
+    }
+}
+
+fn rates() -> Rates {
+    let d = |s: &str| s.parse::<Decimal>().unwrap();
+    Rates {
+        input: d("5"),
+        output: d("25"),
+        cache_read: d("0.5"),
+        cache_write_5m: d("6.25"),
+        cache_write_1h: d("10"),
+    }
+}
+
+fn prices() -> PriceTable {
+    let mut models = BTreeMap::new();
+    models.insert(
+        MODEL.to_owned(),
+        ModelPrice {
+            base: rates(),
+            long_prompt: None,
+        },
+    );
+    PriceTable {
+        as_of: chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
+        source: "test".into(),
+        models,
+    }
+}
+
+fn price() -> ModelPrice {
+    prices().models[MODEL].clone()
+}
+
+fn policy(e: &Env, mode: PermissionMode, unattended: bool) -> Policy {
+    Policy {
+        deny: vec![],
+        ask: vec![],
+        allow: vec![],
+        mode,
+        unattended,
+        project_root: e.root.clone(),
+        home: e.base.join("home"),
+        fusor_dir: e.base.join("fusor"),
+        invalid_rules: vec![],
+    }
+}
+
+fn cfg() -> LeadConfig {
+    LeadConfig {
+        model: ModelRef {
+            provider: ProviderId::Anthropic,
+            model: MODEL.into(),
+        },
+        effort: Effort::Medium,
+        max_tokens: LeadConfig::DEFAULT_MAX_TOKENS,
+        cache_ttl: CacheTtl::OneHour,
+        max_turns: None,
+        budget_usd: None,
+        retry: RetryPolicy::default(),
+        cap_chars: 30_000,
+    }
+}
+
+struct Built {
+    fake: Arc<FakeProvider>,
+    clock: Arc<FakeClock>,
+    groups: Arc<ProcessGroups>,
+}
+
+fn deps_with(
+    e: &Env,
+    script: Vec<Result<ScriptedTurn, ProviderError>>,
+    policy: Policy,
+    instructions: Vec<InstructionFile>,
+    on_demand: Option<OnDemand>,
+    clock: Arc<dyn Clock>,
+) -> (SessionDeps, Arc<FakeProvider>, Arc<ProcessGroups>) {
+    let fake = Arc::new(FakeProvider::new(script));
+    let groups = Arc::new(ProcessGroups::new());
+    let deps = SessionDeps {
+        provider: fake.clone(),
+        tools: ToolRegistry::m0_default(),
+        policy,
+        store: e.store.clone(),
+        prices: prices(),
+        instructions,
+        on_demand,
+        groups: groups.clone(),
+        clock,
+        cwd: e.root.clone(),
+        project_root: e.root.clone(),
+    };
+    (deps, fake, groups)
+}
+
+/// A session with an unattended default policy, no instructions and a fake clock.
+fn session(
+    e: &Env,
+    script: Vec<Result<ScriptedTurn, ProviderError>>,
+    cfg: LeadConfig,
+) -> (Session, Built) {
+    session_with(e, script, cfg, policy(e, PermissionMode::Default, true))
+}
+
+fn session_with(
+    e: &Env,
+    script: Vec<Result<ScriptedTurn, ProviderError>>,
+    cfg: LeadConfig,
+    policy: Policy,
+) -> (Session, Built) {
+    let clock = Arc::new(FakeClock::new());
+    let (deps, fake, groups) = deps_with(e, script, policy, vec![], None, clock.clone());
+    let s = Session::new(deps, cfg).unwrap();
+    (
+        s,
+        Built {
+            fake,
+            clock,
+            groups,
+        },
+    )
+}
+
+fn text(s: &str) -> ContentBlock {
+    ContentBlock::Text {
+        text: s.into(),
+        extra: Map::new(),
+    }
+}
+
+fn tool_use(id: &str, name: &str, input: Value) -> ContentBlock {
+    ContentBlock::ToolUse {
+        id: id.into(),
+        name: name.into(),
+        input,
+        extra: Map::new(),
+    }
+}
+
+fn usage(output: u64) -> Usage {
+    Usage {
+        input: 100,
+        output,
+        ..Usage::default()
+    }
+}
+
+fn turn(blocks: Vec<ContentBlock>, stop: StopReason) -> Result<ScriptedTurn, ProviderError> {
+    turn_with(blocks, stop, usage(10))
+}
+
+fn turn_with(
+    blocks: Vec<ContentBlock>,
+    stop: StopReason,
+    usage: Usage,
+) -> Result<ScriptedTurn, ProviderError> {
+    Ok(ScriptedTurn {
+        message: Message {
+            role: Role::Assistant,
+            content: blocks,
+        },
+        usage,
+        stop,
+    })
+}
+
+fn end(s: &str) -> Result<ScriptedTurn, ProviderError> {
+    turn(vec![text(s)], StopReason::EndTurn)
+}
+
+fn err(class: ErrorClass, usage: Option<Usage>) -> Result<ScriptedTurn, ProviderError> {
+    Err(ProviderError {
+        class,
+        status: None,
+        message: "scripted failure".into(),
+        usage,
+    })
+}
+
+fn events(store: &SessionStore, id: &SessionId) -> Vec<LogEvent> {
+    store
+        .read_log(id)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.event)
+        .collect()
+}
+
+/// The tool results of the last user message of `req`.
+fn last_results(req: &ModelRequest) -> Vec<(String, String, bool)> {
+    let msg = req
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::User)
+        .unwrap();
+    msg.content
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+                ..
+            } => Some((tool_use_id.clone(), content.clone(), *is_error)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn completed(s: &str) -> TurnOutcome {
+    TurnOutcome::Completed { text: s.into() }
+}
+
+#[tokio::test]
+async fn tool_loop_runs_until_end_turn() {
+    let e = env();
+    fs::write(e.root.join("a.txt"), "alpha\n").unwrap();
+    let script = vec![
+        turn(
+            vec![tool_use("t1", "Read", json!({"file_path": "a.txt"}))],
+            StopReason::ToolUse,
+        ),
+        turn(
+            vec![tool_use("t2", "Glob", json!({"pattern": "*.txt"}))],
+            StopReason::ToolUse,
+        ),
+        end("done"),
+    ];
+    let (mut s, b) = session(&e, script, cfg());
+    let out = s.run("read a".into(), CancellationToken::new()).await;
+    assert_eq!(out, completed("done"));
+    let reqs = b.fake.requests();
+    assert_eq!(reqs.len(), 3);
+    let read = last_results(&reqs[1]);
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].0, "t1");
+    assert!(read[0].1.contains("alpha"), "{}", read[0].1);
+    assert!(!read[0].2);
+    let glob = last_results(&reqs[2]);
+    assert!(glob[0].1.contains("a.txt"), "{}", glob[0].1);
+    // The loop sends the request's settings from the config.
+    assert!(reqs.iter().all(|r| r.model == MODEL
+        && r.max_tokens == 64_000
+        && r.effort == Effort::Medium
+        && r.cache_ttl == CacheTtl::OneHour));
+}
+
+#[tokio::test]
+async fn history_is_append_only_and_thinking_replayed_verbatim() {
+    let e = env();
+    let mut thinking_extra = Map::new();
+    thinking_extra.insert("future_field".into(), json!({"k": [1, 2]}));
+    let thinking = ContentBlock::Thinking {
+        thinking: "let me look".into(),
+        signature: "sig-abc==".into(),
+        extra: thinking_extra,
+    };
+    let unknown = ContentBlock::Raw(json!({"type": "server_hint", "data": "opaque"}));
+    let script = vec![
+        turn(
+            vec![
+                thinking.clone(),
+                unknown.clone(),
+                tool_use("t1", "Glob", json!({"pattern": "*"})),
+            ],
+            StopReason::ToolUse,
+        ),
+        turn(
+            vec![tool_use("t2", "Glob", json!({"pattern": "*.md"}))],
+            StopReason::ToolUse,
+        ),
+        end("ok"),
+    ];
+    let (mut s, b) = session(&e, script, cfg());
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("ok")
+    );
+    let reqs = b.fake.requests();
+    assert_eq!(reqs.len(), 3);
+    let thinking_json = serde_json::to_string(&thinking).unwrap();
+    for pair in reqs.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        assert!(a.messages.len() < b.messages.len());
+        assert_eq!(a.messages[..], b.messages[..a.messages.len()]);
+    }
+    // The signed thinking block and the unknown block go back exactly as received.
+    for r in &reqs[1..] {
+        let assistant = &r.messages[1];
+        assert_eq!(assistant.role, Role::Assistant);
+        assert_eq!(
+            serde_json::to_string(&assistant.content[0]).unwrap(),
+            thinking_json
+        );
+        assert_eq!(assistant.content[1], unknown);
+    }
+}
+
+#[tokio::test]
+async fn all_tool_results_return_in_one_user_message() {
+    let e = env();
+    fs::write(e.root.join("x.rs"), "fn main() {}\n").unwrap();
+    let script = vec![
+        turn(
+            vec![
+                text("two calls"),
+                tool_use("a", "Glob", json!({"pattern": "*.rs"})),
+                tool_use("b", "Read", json!({"file_path": "x.rs"})),
+                tool_use("c", "Glob", json!({"pattern": "*.none"})),
+            ],
+            StopReason::ToolUse,
+        ),
+        end("fin"),
+    ];
+    let (mut s, b) = session(&e, script, cfg());
+    s.run("go".into(), CancellationToken::new()).await;
+    let reqs = b.fake.requests();
+    assert_eq!(reqs[1].messages.len(), reqs[0].messages.len() + 2);
+    let user = reqs[1].messages.last().unwrap();
+    assert_eq!(user.role, Role::User);
+    let ids: Vec<String> = last_results(&reqs[1]).into_iter().map(|r| r.0).collect();
+    assert_eq!(ids, ["a", "b", "c"]);
+    assert_eq!(user.content.len(), 3);
+}
+
+#[tokio::test]
+async fn denied_tool_returns_structured_error_and_loop_continues() {
+    let e = env();
+    let script = vec![
+        turn(
+            vec![tool_use(
+                "p",
+                "Bash",
+                json!({"command": "git push origin main"}),
+            )],
+            StopReason::ToolUse,
+        ),
+        end("gave up"),
+    ];
+    let (mut s, b) = session(&e, script, cfg());
+    let out = s.run("push".into(), CancellationToken::new()).await;
+    assert_eq!(out, completed("gave up"));
+    let reqs = b.fake.requests();
+    assert_eq!(reqs.len(), 2);
+    let r = &last_results(&reqs[1])[0];
+    assert_eq!(r.0, "p");
+    assert!(r.2, "a denied call is an error result");
+    assert!(r.1.contains("push"), "{}", r.1);
+    let ev = events(&e.store, s.id());
+    assert!(ev.iter().any(|ev| matches!(ev,
+        LogEvent::ToolCall { id, decision: fusor_protocol::Decision::Deny { .. }, .. } if id == "p")));
+    assert!(ev.iter().any(|ev| matches!(ev,
+        LogEvent::ToolResult { id, is_error: true, .. } if id == "p")));
+}
+
+#[tokio::test]
+async fn budget_stops_before_next_request() {
+    let e = env();
+    let mut c = cfg();
+    c.budget_usd = Some("0.10".parse().unwrap());
+    // 4,800 output tokens at $25 per million is $0.12.
+    let script = vec![
+        turn_with(
+            vec![tool_use("t", "Glob", json!({"pattern": "*"}))],
+            StopReason::ToolUse,
+            Usage {
+                output: 4_800,
+                ..Usage::default()
+            },
+        ),
+        end("never"),
+    ];
+    let (mut s, b) = session(&e, script, c);
+    let out = s.run("go".into(), CancellationToken::new()).await;
+    assert_eq!(out, TurnOutcome::BudgetReached);
+    assert_eq!(b.fake.requests().len(), 1);
+    assert_eq!(s.spend_usd(), "0.12".parse::<Decimal>().unwrap());
+}
+
+#[tokio::test]
+async fn max_turns_stops() {
+    let e = env();
+    let mut c = cfg();
+    c.max_turns = Some(2);
+    let glob = || {
+        turn(
+            vec![tool_use("g", "Glob", json!({"pattern": "*"}))],
+            StopReason::ToolUse,
+        )
+    };
+    let (mut s, b) = session(&e, vec![glob(), glob(), glob(), end("x")], c);
+    let out = s.run("go".into(), CancellationToken::new()).await;
+    assert_eq!(out, TurnOutcome::MaxTurns);
+    assert_eq!(b.fake.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn pause_class_ends_with_paused() {
+    let e = env();
+    let (mut s, b) = session(&e, vec![err(ErrorClass::SpendCap, None), end("x")], cfg());
+    let out = s.run("go".into(), CancellationToken::new()).await;
+    assert_eq!(
+        out,
+        TurnOutcome::Paused {
+            class: ErrorClass::SpendCap
+        }
+    );
+    assert_eq!(b.fake.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn long_rate_limit_ends_paused() {
+    let e = env();
+    let class = ErrorClass::RateLimited {
+        retry_after: Some(Duration::from_secs(2 * 3600)),
+    };
+    let (mut s, b) = session(&e, vec![err(class.clone(), None), end("x")], cfg());
+    let out = s.run("go".into(), CancellationToken::new()).await;
+    assert_eq!(out, TurnOutcome::Paused { class });
+    assert_eq!(b.fake.requests().len(), 1);
+    assert!(b.clock.sleeps().is_empty(), "{:?}", b.clock.sleeps());
+}
+
+#[tokio::test]
+async fn rate_limit_without_retry_after_that_exhausts_backoff_ends_paused() {
+    let e = env();
+    let mut c = cfg();
+    c.retry.max_backoff_attempts = 1;
+    let class = ErrorClass::RateLimited { retry_after: None };
+    let script = vec![err(class.clone(), None), err(class.clone(), None), end("x")];
+    let (mut s, b) = session(&e, script, c);
+    let out = s.run("go".into(), CancellationToken::new()).await;
+    assert_eq!(out, TurnOutcome::Paused { class });
+    assert_eq!(b.fake.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn refusal_ends_with_refused() {
+    let e = env();
+    let script = vec![turn(vec![text("no")], StopReason::Refusal), end("x")];
+    let (mut s, b) = session(&e, script, cfg());
+    let out = s.run("go".into(), CancellationToken::new()).await;
+    assert_eq!(out, TurnOutcome::Refused);
+    assert_eq!(b.fake.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn pause_turn_resends_request() {
+    let e = env();
+    let paused = Message {
+        role: Role::Assistant,
+        content: vec![text("still working")],
+    };
+    let script = vec![
+        turn(paused.content.clone(), StopReason::PauseTurn),
+        end("finished"),
+    ];
+    let (mut s, b) = session(&e, script, cfg());
+    let out = s.run("go".into(), CancellationToken::new()).await;
+    assert_eq!(out, completed("finished"));
+    let reqs = b.fake.requests();
+    assert_eq!(reqs.len(), 2);
+    let mut expected = reqs[0].messages.clone();
+    expected.push(paused);
+    assert_eq!(reqs[1].messages, expected);
+}
+
+#[tokio::test]
+async fn max_tokens_outside_tool_use_ends_truncated() {
+    let e = env();
+    let script = vec![
+        turn(vec![text("a very long answ")], StopReason::MaxTokens),
+        end("x"),
+    ];
+    let (mut s, b) = session(&e, script, cfg());
+    let out = s.run("go".into(), CancellationToken::new()).await;
+    assert_eq!(out, TurnOutcome::Truncated);
+    assert_eq!(b.fake.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn max_tokens_inside_tool_use_asks_the_model_to_split_the_work() {
+    let e = env();
+    let script = vec![
+        turn(
+            vec![tool_use(
+                "w",
+                "Write",
+                json!({"__invalid_json__": "{\"file_path\": \"big.txt\", \"content\": \"aaa"}),
+            )],
+            StopReason::MaxTokens,
+        ),
+        end("split"),
+    ];
+    let (mut s, b) = session(&e, script, cfg());
+    let out = s.run("go".into(), CancellationToken::new()).await;
+    assert_eq!(out, completed("split"));
+    let reqs = b.fake.requests();
+    assert_eq!(reqs.len(), 2);
+    let r = &last_results(&reqs[1])[0];
+    assert_eq!(r.0, "w");
+    assert!(r.2);
+    assert!(r.1.contains("split"), "{}", r.1);
+    assert!(!e.root.join("big.txt").exists());
+}
+
+#[tokio::test]
+async fn invalid_json_tool_input_gets_parse_error_before_policy() {
+    let e = env();
+    let script = vec![
+        turn(
+            vec![tool_use("j", "Bash", json!({"__invalid_json__": "{"}))],
+            StopReason::ToolUse,
+        ),
+        end("x"),
+    ];
+    let (mut s, b) = session(&e, script, cfg());
+    s.run("go".into(), CancellationToken::new()).await;
+    let reqs = b.fake.requests();
+    let r = &last_results(&reqs[1])[0];
+    assert!(r.2);
+    assert!(r.1.contains("JSON"), "{}", r.1);
+    assert!(r.1.contains("EOF while parsing"), "{}", r.1);
+    assert!(!r.1.contains(UNATTENDED_PREFIX), "{}", r.1);
+    assert!(!r.1.contains("do not retry"), "{}", r.1);
+    // The tool never ran: no process group was ever needed, and no Bash output was logged.
+    assert!(b.groups.is_empty());
+}
+
+#[tokio::test]
+async fn file_tool_output_is_capped() {
+    let e = env();
+    fs::write(e.root.join("long.txt"), "x".repeat(5_000) + "\n").unwrap();
+    let mut c = cfg();
+    c.cap_chars = 1_000;
+    let script = vec![
+        turn(
+            vec![tool_use("r", "Read", json!({"file_path": "long.txt"}))],
+            StopReason::ToolUse,
+        ),
+        end("x"),
+    ];
+    let (mut s, b) = session(&e, script, c);
+    s.run("go".into(), CancellationToken::new()).await;
+    let reqs = b.fake.requests();
+    let r = &last_results(&reqs[1])[0];
+    assert!(!r.2);
+    let marker_at = r.1.find("[output truncated:").expect("marker");
+    let head = r.1[..marker_at].strip_suffix('\n').unwrap();
+    assert!(head.chars().count() <= 1_000, "{}", head.len());
+    assert!(r.1.contains("use ReadStored"), "{}", r.1);
+    let pointer = events(&e.store, s.id())
+        .into_iter()
+        .find_map(|ev| match ev {
+            LogEvent::ToolResult { id, pointer, .. } if id == "r" => pointer,
+            _ => None,
+        })
+        .expect("the capped result's pointer is logged");
+    assert!(r.1.contains(&pointer.to_string()));
+
+    // The loop registers the pointer, so ReadStored reads it in a later turn. The same file
+    // gives the same blob address in a fresh session.
+    let e2 = env();
+    fs::write(e2.root.join("long.txt"), "x".repeat(5_000) + "\n").unwrap();
+    let mut c = cfg();
+    c.cap_chars = 1_000;
+    let script = vec![
+        turn(
+            vec![tool_use("r", "Read", json!({"file_path": "long.txt"}))],
+            StopReason::ToolUse,
+        ),
+        turn(
+            vec![tool_use(
+                "s",
+                "ReadStored",
+                json!({"pointer": pointer.to_string()}),
+            )],
+            StopReason::ToolUse,
+        ),
+        end("x"),
+    ];
+    let (mut s2, b2) = session(&e2, script, c);
+    s2.run("go".into(), CancellationToken::new()).await;
+    let r = &last_results(&b2.fake.requests()[2])[0];
+    assert!(!r.2, "{}", r.1);
+}
+
+#[tokio::test]
+async fn session_events_logged_on_every_exit_path() {
+    let check = |ev: &[LogEvent], want: SessionOutcome| {
+        assert!(
+            matches!(ev.first(), Some(LogEvent::SessionStarted { .. })),
+            "{ev:?}"
+        );
+        assert_eq!(
+            ev.last(),
+            Some(&LogEvent::SessionEnded { outcome: want }),
+            "{ev:?}"
+        );
+    };
+
+    let e = env();
+    let (mut s, _) = session(&e, vec![end("ok")], cfg());
+    let out = s.run("go".into(), CancellationToken::new()).await;
+    assert_eq!(SessionOutcome::from(&out), SessionOutcome::Completed);
+    check(&events(&e.store, s.id()), SessionOutcome::Completed);
+
+    let (mut s, _) = session(&e, vec![err(ErrorClass::CreditsExhausted, None)], cfg());
+    let out = s.run("go".into(), CancellationToken::new()).await;
+    let paused = SessionOutcome::Paused {
+        class: ErrorClass::CreditsExhausted,
+    };
+    assert_eq!(SessionOutcome::from(&out), paused);
+    check(&events(&e.store, s.id()), paused);
+
+    let script = vec![
+        err(ErrorClass::Overloaded, None),
+        err(ErrorClass::Overloaded, None),
+        err(ErrorClass::Invalid, None),
+    ];
+    let (mut s, _) = session(&e, script, cfg());
+    let out = s.run("go".into(), CancellationToken::new()).await;
+    let failed = SessionOutcome::Failed {
+        class: ErrorClass::Invalid,
+    };
+    assert_eq!(SessionOutcome::from(&out), failed);
+    let ev = events(&e.store, s.id());
+    check(&ev, failed);
+    let attempts: Vec<(ErrorClass, u32)> = ev
+        .iter()
+        .filter_map(|ev| match ev {
+            LogEvent::ProviderError { class, attempt, .. } => Some((class.clone(), *attempt)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        attempts,
+        [
+            (ErrorClass::Overloaded, 1),
+            (ErrorClass::Overloaded, 2),
+            (ErrorClass::Invalid, 3)
+        ]
+    );
+
+    let (mut s, b) = session(&e, vec![end("never")], cfg());
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let out = s.run("go".into(), cancel).await;
+    assert_eq!(out, TurnOutcome::Interrupted);
+    assert_eq!(b.fake.requests().len(), 0);
+    check(&events(&e.store, s.id()), SessionOutcome::Interrupted);
+}
+
+fn nested_project(e: &Env) {
+    fs::create_dir_all(e.root.join("sub")).unwrap();
+    fs::write(e.root.join("sub/CLAUDE.md"), "Nested rule: use tabs.\n").unwrap();
+    fs::write(e.root.join("sub/f.txt"), "content\n").unwrap();
+}
+
+fn on_demand(e: &Env, launched: &[InstructionFile]) -> OnDemand {
+    let paths = ConfigPaths {
+        home: e.base.join("home"),
+        claude_dir: e.base.join("home/.claude"),
+        fusor_dir: e.base.join("fusor"),
+        managed_dir: None,
+        cwd: e.root.clone(),
+        project_root: e.root.clone(),
+    };
+    OnDemand::new(&paths, launched, &StdFs::new(&BTreeMap::new()))
+}
+
+#[tokio::test]
+async fn nested_instructions_arrive_as_system_message_after_touch() {
+    let script = || {
+        vec![
+            turn(
+                vec![tool_use("r", "Read", json!({"file_path": "sub/f.txt"}))],
+                StopReason::ToolUse,
+            ),
+            end("ok"),
+        ]
+    };
+
+    let e = env();
+    nested_project(&e);
+    let od = on_demand(&e, &[]);
+    let (deps, fake, _) = deps_with(
+        &e,
+        script(),
+        policy(&e, PermissionMode::Default, true),
+        vec![],
+        Some(od),
+        Arc::new(FakeClock::new()),
+    );
+    let mut s = Session::new(deps, cfg()).unwrap();
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("ok")
+    );
+    let reqs = fake.requests();
+    let msgs = &reqs[1].messages;
+    assert_eq!(msgs.len(), 4);
+    assert_eq!(msgs[2].role, Role::User);
+    assert_eq!(msgs[3].role, Role::System);
+    let ContentBlock::Text { text: sys, .. } = &msgs[3].content[0] else {
+        panic!("{:?}", msgs[3]);
+    };
+    let path = e.root.join("sub/CLAUDE.md");
+    assert!(
+        sys.contains(&format!("<instructions path=\"{}\">", path.display())),
+        "{sys}"
+    );
+    assert!(sys.contains("Nested rule: use tabs."), "{sys}");
+    // The cached prefix is untouched.
+    assert_eq!(reqs[0].system, reqs[1].system);
+    let ev = events(&e.store, s.id());
+    assert!(ev.iter().any(|ev| matches!(ev,
+        LogEvent::HistoryMessage { message } if message.role == Role::System)));
+
+    // Without on-demand loading (an untrusted project), nothing nested ever loads.
+    let e = env();
+    nested_project(&e);
+    let (deps, fake, _) = deps_with(
+        &e,
+        script(),
+        policy(&e, PermissionMode::Default, true),
+        vec![],
+        None,
+        Arc::new(FakeClock::new()),
+    );
+    let mut s = Session::new(deps, cfg()).unwrap();
+    s.run("go".into(), CancellationToken::new()).await;
+    let reqs = fake.requests();
+    assert!(reqs[1].messages.iter().all(|m| m.role != Role::System));
+    assert_eq!(reqs[1].messages.len(), 3);
+}
+
+#[tokio::test]
+async fn volatile_env_facts_are_not_in_system_prompt() {
+    let e = env();
+    let clock = Arc::new(FixedClock(
+        Utc.with_ymd_and_hms(2031, 3, 4, 5, 6, 7).unwrap(),
+    ));
+    let instr = InstructionFile {
+        path: e.root.join("CLAUDE.md"),
+        scope: Scope::Project,
+        text: "Project rule.".into(),
+        reason: LoadReason::SessionStart,
+    };
+    let (deps, fake, _) = deps_with(
+        &e,
+        vec![end("ok")],
+        policy(&e, PermissionMode::Default, true),
+        vec![instr],
+        None,
+        clock,
+    );
+    let mut s = Session::new(deps, cfg()).unwrap();
+    s.run("hello there".into(), CancellationToken::new()).await;
+    let req = &fake.requests()[0];
+    let system: String = req.system.iter().map(|b| b.text.as_str()).collect();
+    assert!(!system.contains("2031"), "{system}");
+    assert!(system.contains("Project rule."));
+    // Only the last block carries the cache breakpoint.
+    let marks: Vec<bool> = req.system.iter().map(|b| b.cache).collect();
+    assert_eq!(marks.last(), Some(&true));
+    assert!(marks[..marks.len() - 1].iter().all(|c| !c));
+    let first = &req.messages[0];
+    assert_eq!(first.role, Role::User);
+    let user: String = first
+        .content
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(user.contains("2031-03-04"), "{user}");
+    assert!(user.contains(&e.root.display().to_string()), "{user}");
+    assert!(user.contains("hello there"), "{user}");
+}
+
+#[tokio::test]
+async fn every_turn_logged_with_usage_and_cost() {
+    let e = env();
+    let u1 = Usage {
+        input: 1_000,
+        cache_write_1h: 3_000,
+        output: 200,
+        ..Usage::default()
+    };
+    let u2 = Usage {
+        input: 50,
+        cache_read: 3_000,
+        output: 40,
+        ..Usage::default()
+    };
+    let script = vec![
+        turn_with(
+            vec![tool_use("g", "Glob", json!({"pattern": "*"}))],
+            StopReason::ToolUse,
+            u1,
+        ),
+        turn_with(vec![text("ok")], StopReason::EndTurn, u2),
+    ];
+    let (mut s, b) = session(&e, script, cfg());
+    s.run("go".into(), CancellationToken::new()).await;
+    let reqs = b.fake.requests();
+    let turns: Vec<_> = events(&e.store, s.id())
+        .into_iter()
+        .filter_map(|ev| match ev {
+            LogEvent::ModelTurn {
+                model,
+                request,
+                usage,
+                cost_usd,
+                stop,
+                ..
+            } => Some((model, request, usage, cost_usd, stop)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(turns.len(), 2);
+    for (i, (model, request, u, cost, _)) in turns.iter().enumerate() {
+        assert_eq!(model, MODEL);
+        assert_eq!(*u, [u1, u2][i]);
+        assert_eq!(*cost, turn_cost(&price(), u));
+        assert_eq!(request.effort, Effort::Medium);
+        assert_eq!(request.cache_ttl, CacheTtl::OneHour);
+        assert_eq!(request.max_tokens, 64_000);
+        assert_eq!(request.message_count as usize, reqs[i].messages.len());
+    }
+    assert_eq!(turns[0].4, StopReason::ToolUse);
+    assert_eq!(turns[1].4, StopReason::EndTurn);
+    assert_eq!(
+        s.spend_usd(),
+        turn_cost(&price(), &u1) + turn_cost(&price(), &u2)
+    );
+    let tool_results = events(&e.store, s.id())
+        .into_iter()
+        .filter(|ev| matches!(ev, LogEvent::ToolResult { .. }))
+        .count();
+    assert_eq!(tool_results, 1);
+}
+
+#[tokio::test]
+async fn failed_attempt_usage_counts_toward_spend() {
+    let cost = |out: u64| turn_cost(&price(), &usage(out));
+
+    // A dropped stream billed for its partial usage, then a success: both count, and
+    // together they reach the budget that the successful turn alone would not.
+    let e = env();
+    let mut c = cfg();
+    c.budget_usd = Some(cost(2_400) + cost(2_000) - Decimal::new(1, 6));
+    assert!(cost(2_000) < c.budget_usd.unwrap());
+    let script = vec![
+        err(ErrorClass::Dropped, Some(usage(2_400))),
+        turn_with(
+            vec![tool_use("g", "Glob", json!({"pattern": "*"}))],
+            StopReason::ToolUse,
+            usage(2_000),
+        ),
+        end("never"),
+    ];
+    let (mut s, b) = session(&e, script, c);
+    let out = s.run("go".into(), CancellationToken::new()).await;
+    assert_eq!(out, TurnOutcome::BudgetReached);
+    assert_eq!(b.fake.requests().len(), 2);
+    assert_eq!(s.spend_usd(), cost(2_400) + cost(2_000));
+    let ev = events(&e.store, s.id());
+    assert!(ev.contains(&LogEvent::ProviderError {
+        class: ErrorClass::Dropped,
+        attempt: 1,
+        usage: Some(usage(2_400)),
+    }));
+
+    // Every attempt fails: each attempt's usage is charged once, and the final error is not
+    // charged again.
+    let script = vec![
+        err(ErrorClass::Dropped, Some(usage(1_000))),
+        err(ErrorClass::Invalid, Some(usage(300))),
+    ];
+    let (mut s, _) = session(&e, script, cfg());
+    let out = s.run("go".into(), CancellationToken::new()).await;
+    assert_eq!(
+        out,
+        TurnOutcome::Failed {
+            class: ErrorClass::Invalid
+        }
+    );
+    assert_eq!(s.spend_usd(), cost(1_000) + cost(300));
+    let logged: Vec<Option<Usage>> = events(&e.store, s.id())
+        .into_iter()
+        .filter_map(|ev| match ev {
+            LogEvent::ProviderError { usage, .. } => Some(usage),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(logged, [Some(usage(1_000)), Some(usage(300))]);
+}
+
+#[tokio::test]
+async fn requests_rebuild_from_log_byte_for_byte() {
+    let e = env();
+    nested_project(&e);
+    let instr = InstructionFile {
+        path: e.root.join("CLAUDE.md"),
+        scope: Scope::Project,
+        text: "Top rule.".into(),
+        reason: LoadReason::SessionStart,
+    };
+    let od = on_demand(&e, std::slice::from_ref(&instr));
+    let script = vec![
+        turn(
+            vec![
+                ContentBlock::Thinking {
+                    thinking: "hmm".into(),
+                    signature: "s1".into(),
+                    extra: Map::new(),
+                },
+                tool_use("r", "Read", json!({"file_path": "sub/f.txt"})),
+                tool_use("g", "Glob", json!({"pattern": "**/*.txt"})),
+            ],
+            StopReason::ToolUse,
+        ),
+        turn(vec![text("thinking aloud")], StopReason::PauseTurn),
+        turn(
+            vec![tool_use("p", "Bash", json!({"command": "git push"}))],
+            StopReason::ToolUse,
+        ),
+        end("done"),
+    ];
+    let (deps, fake, _) = deps_with(
+        &e,
+        script,
+        policy(&e, PermissionMode::Default, true),
+        vec![instr],
+        Some(od),
+        Arc::new(FakeClock::new()),
+    );
+    let mut s = Session::new(deps, cfg()).unwrap();
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("done")
+    );
+    let sent = fake.requests();
+    let rebuilt = rebuild_requests(&e.store, s.id()).unwrap();
+    assert_eq!(sent.len(), 4);
+    assert_eq!(rebuilt.len(), sent.len());
+    for (a, b) in rebuilt.iter().zip(&sent) {
+        assert_eq!(
+            serde_json::to_vec(&build_body(a)).unwrap(),
+            serde_json::to_vec(&build_body(b)).unwrap()
+        );
+    }
+    // The on-demand system message is part of what was rebuilt.
+    assert!(rebuilt[1].messages.iter().any(|m| m.role == Role::System));
+}
+
+#[tokio::test]
+async fn prefix_is_identical_across_turns_and_sessions() {
+    let e = env();
+    let instr = || InstructionFile {
+        path: e.root.join("CLAUDE.md"),
+        scope: Scope::Project,
+        text: "Same rule.".into(),
+        reason: LoadReason::SessionStart,
+    };
+    let script = || {
+        vec![
+            turn(
+                vec![tool_use("g", "Glob", json!({"pattern": "*"}))],
+                StopReason::ToolUse,
+            ),
+            end("ok"),
+        ]
+    };
+    let mut prefixes = Vec::new();
+    let mut firsts = Vec::new();
+    for day in [1, 2] {
+        let clock = Arc::new(FixedClock(
+            Utc.with_ymd_and_hms(2026, 11, day, 9, 0, 0).unwrap(),
+        ));
+        let (deps, fake, _) = deps_with(
+            &e,
+            script(),
+            policy(&e, PermissionMode::Default, true),
+            vec![instr()],
+            None,
+            clock,
+        );
+        let mut s = Session::new(deps, cfg()).unwrap();
+        s.run("go".into(), CancellationToken::new()).await;
+        let turns: Vec<_> = events(&e.store, s.id())
+            .into_iter()
+            .filter_map(|ev| match ev {
+                LogEvent::ModelTurn { request, .. } => Some(request.prefix),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0], turns[1]);
+        prefixes.push(turns[0].clone());
+        firsts.push(fake.requests()[0].messages[0].clone());
+    }
+    assert_eq!(prefixes[0].sha256, prefixes[1].sha256);
+    // The days differ, and that shows only in the first user message.
+    assert_ne!(firsts[0], firsts[1]);
+}
+
+#[tokio::test]
+async fn cancel_kills_tools_and_returns_interrupted() {
+    let e = env();
+    let marker = "31337.5";
+    let script = vec![
+        turn(
+            vec![tool_use(
+                "b",
+                "Bash",
+                json!({"command": format!("sleep {marker}")}),
+            )],
+            StopReason::ToolUse,
+        ),
+        end("never"),
+    ];
+    let (mut s, b) = session_with(
+        &e,
+        script,
+        cfg(),
+        policy(&e, PermissionMode::BypassPermissions, false),
+    );
+    let cancel = CancellationToken::new();
+    let groups = b.groups.clone();
+    let trigger = cancel.clone();
+    tokio::spawn(async move {
+        // Cancel once the command is running.
+        let start = Instant::now();
+        while groups.is_empty() && start.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        trigger.cancel();
+    });
+    let start = Instant::now();
+    let out = s.run("go".into(), cancel).await;
+    assert_eq!(out, TurnOutcome::Interrupted);
+    assert!(
+        start.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(b.groups.is_empty());
+    assert_eq!(b.fake.requests().len(), 1);
+    assert!(
+        sleeper_gone(marker),
+        "the command's process is still running"
+    );
+    let ev = events(&e.store, s.id());
+    assert_eq!(
+        ev.last(),
+        Some(&LogEvent::SessionEnded {
+            outcome: SessionOutcome::Interrupted
+        })
+    );
+}
+
+/// Whether no `sleep <marker>` process is left, waiting up to 3 seconds for it to exit.
+fn sleeper_gone(marker: &str) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(3) {
+        let out = std::process::Command::new("pgrep")
+            .args(["-f", &format!("sleep {marker}")])
+            .output()
+            .unwrap();
+        if !out.status.success() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+/// A clock fixed at one instant.
+struct FixedClock(DateTime<Utc>);
+
+#[async_trait]
+impl Clock for FixedClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn utc_now(&self) -> DateTime<Utc> {
+        self.0
+    }
+
+    async fn sleep(&self, _d: Duration) {}
+}
+
+#[tokio::test]
+async fn run_future_is_send() {
+    fn assert_send<T: Send>(t: T) -> T {
+        t
+    }
+    let e = env();
+    let (mut s, _) = session(&e, vec![end("ok")], cfg());
+    let out = assert_send(s.run("go".into(), CancellationToken::new())).await;
+    assert_eq!(out, completed("ok"));
+}
