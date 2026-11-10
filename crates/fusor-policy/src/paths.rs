@@ -92,8 +92,15 @@ const PROTECTED_FILES: &[&str] = &[
     "remote-settings.json",
 ];
 
+/// `s` case-folded as the default macOS file system (APFS) compares names: Unicode
+/// lowercase, plus the long s (U+017F) as `s`. The Kelvin sign (U+212A) already lowercases
+/// to `k`.
+pub(crate) fn fold(s: &str) -> String {
+    s.to_lowercase().replace('\u{17F}', "s")
+}
+
 fn lower(p: &Path) -> PathBuf {
-    PathBuf::from(p.to_string_lossy().to_lowercase())
+    PathBuf::from(fold(&p.to_string_lossy()))
 }
 
 /// Whether `p` is a secret every tool is denied: credentials under home, Fusor's trust
@@ -122,7 +129,7 @@ pub fn is_secret_path(p: &Path, home: &Path, fusor_dir: &Path) -> bool {
 }
 
 pub(crate) fn is_env_name(name: &str) -> bool {
-    let name = name.to_lowercase();
+    let name = fold(name);
     name == ".env" || (name.starts_with(".env.") && !ENV_EXCEPTIONS.contains(&name.as_str()))
 }
 
@@ -212,7 +219,7 @@ pub(crate) fn has_glob(s: &str) -> bool {
 
 fn component_matches(pattern: &str, name: &str) -> bool {
     if !has_glob(pattern) {
-        return pattern.eq_ignore_ascii_case(name);
+        return fold(pattern) == fold(name);
     }
     if name.starts_with('.') && !pattern.starts_with('.') {
         return false;
@@ -516,7 +523,7 @@ const SCAN_ENTRIES: usize = 20_000;
 /// the example, sample and template names), SSH private keys, key and certificate stores
 /// (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.keystore`) and credential files.
 fn secret_file_name(name: &str) -> bool {
-    let name = name.to_lowercase();
+    let name = fold(name);
     is_env_name(&name)
         || ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
             .iter()
@@ -761,11 +768,11 @@ pub(crate) fn in_git_dir(path: &Path) -> bool {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
     if name
         .as_deref()
-        .is_some_and(|n| GIT_DIR_FILES.contains(&n.to_lowercase().as_str()))
+        .is_some_and(|n| GIT_DIR_FILES.contains(&fold(n).as_str()))
     {
         return true;
     }
-    if name.is_some_and(|n| n.to_lowercase() == "config") && path.parent().is_some_and(has_head) {
+    if name.is_some_and(|n| fold(&n) == "config") && path.parent().is_some_and(has_head) {
         return true;
     }
     path.ancestors().skip(1).any(looks_like_git_dir)

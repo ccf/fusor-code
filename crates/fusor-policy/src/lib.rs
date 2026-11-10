@@ -121,8 +121,14 @@
 //! given to `fetch`, `pull` or `ls-remote`, `clone`, `remote add`/`set-url`, `submodule
 //! add`, and `FETCH_HEAD` named by `checkout`, `restore`, `switch`, `merge`, `rebase`,
 //! `cherry-pick` or `reset`. A remote name not configured in the project's `.git/config`
-//! loses rule approval. The paths `checkout` and `restore` overwrite are writes, and so is a
-//! directory holding a protected entry. `set -P` and `set -o physical` are Sticky, and
+//! loses rule approval, and one that holds a `/` or names a path is Sticky. `FETCH_HEAD`
+//! named by any other git subcommand loses rule approval. The paths `checkout` and
+//! `restore` overwrite are writes, and so is a directory holding a protected entry; a
+//! pathspec glob or magic (`'*'`, `:(top)`, `:!`) is a protected write. Every `git mv` and
+//! `git rm` operand is a write, and so are rsync's `--backup-dir`, `--log-file`,
+//! `--temp-dir` and `--partial-dir` values. Path names in the secret, protected, Fusor
+//! directory and git-directory checks are compared case-folded as APFS does (Unicode
+//! lowercase, long s as `s`, the Kelvin sign as `k`). `set -P` and `set -o physical` are Sticky, and
 //! `cd`/`pushd` targets are also walked on their real path.
 //!
 //! Broad allow rules on tools such as `git`, `cp`, `mv`, `install`, `sed` and `rsync` grant

@@ -827,6 +827,35 @@ pub(crate) fn output_paths(args: &[String]) -> Vec<String> {
             out.extend(operands[1..].iter().cloned());
         }
     }
+    // `git mv` and `git rm` change every operand, sources included, and `git mv` writes
+    // `DEST/basename(SOURCE)`.
+    if matches!(sub, "mv" | "rm") {
+        let mut after_dashes = false;
+        let ops: Vec<String> = rest
+            .iter()
+            .filter(|a| {
+                if after_dashes {
+                    return true;
+                }
+                if *a == "--" {
+                    after_dashes = true;
+                    return false;
+                }
+                !a.starts_with('-')
+            })
+            .cloned()
+            .collect();
+        if sub == "mv" {
+            for dest in &ops {
+                for src in &ops {
+                    if let Some(base) = std::path::Path::new(src).file_name() {
+                        out.push(format!("{dest}/{}", base.to_string_lossy()));
+                    }
+                }
+            }
+        }
+        out.extend(ops);
+    }
     if sub == "bundle"
         && rest.first().is_some_and(|a| a == "create")
         && let Some(file) = rest.iter().skip(1).find(|a| !a.starts_with('-'))
@@ -906,11 +935,18 @@ fn url_or_path(word: &str) -> bool {
 ///   `rebase`, `cherry-pick` or `reset`, which is whatever was fetched last (Sticky);
 /// - a `fetch`/`pull`/`ls-remote` remote name that is not in `remotes`, the remotes
 ///   configured in the repository (approval lost).
-pub(crate) fn untrusted_source(args: &[String], remotes: &[String]) -> Option<(bool, String)> {
+pub(crate) fn untrusted_source(
+    args: &[String],
+    remotes: &[String],
+    exists: &dyn Fn(&str) -> bool,
+) -> Option<(bool, String)> {
     let i = crate::denied::git_args(args).sub?;
     let sub = args[i].as_str();
     let rest = &args[i + 1..];
-    match sub {
+    let fetch_head = rest
+        .iter()
+        .any(|a| a.to_ascii_uppercase().contains("FETCH_HEAD"));
+    let found = match sub {
         "clone" => Some((true, "clones a repository from a URL or path".into())),
         "remote" if rest.iter().any(|a| matches!(a.as_str(), "add" | "set-url")) => {
             Some((true, "adds or changes a remote's URL".into()))
@@ -923,7 +959,11 @@ pub(crate) fn untrusted_source(args: &[String], remotes: &[String]) -> Option<(b
                 Some(p) => p.operands.first().map(|s| s.to_string()),
                 None => rest.iter().find(|a| !a.starts_with('-')).cloned(),
             }?;
-            if url_or_path(&source) {
+            // A remote name with a `/`, or one that names a path from the cwd, may be a
+            // repository on disk.
+            if url_or_path(&source)
+                || (!remotes.contains(&source) && (source.contains('/') || exists(&source)))
+            {
                 Some((true, format!("fetches from {source}, a URL or path")))
             } else if !remotes.contains(&source) {
                 Some((
@@ -942,5 +982,27 @@ pub(crate) fn untrusted_source(args: &[String], remotes: &[String]) -> Option<(b
             Some((true, "uses FETCH_HEAD, whatever was fetched last".into()))
         }
         _ => None,
+    };
+    // `FETCH_HEAD` named anywhere else (`branch x FETCH_HEAD`, `stash apply`) loses rule
+    // approval.
+    found.or_else(|| {
+        fetch_head.then(|| (false, "names FETCH_HEAD, whatever was fetched last".into()))
+    })
+}
+
+/// Whether a `checkout` or `restore` pathspec may reach more than it names: a glob
+/// (`*`, `?`, `[`) or pathspec magic (`:(top)`, `:!`, `:^`, `:/`). Such a write is
+/// treated as reaching protected paths.
+pub(crate) fn pathspec_magic(args: &[String]) -> bool {
+    let Some(i) = crate::denied::git_args(args).sub else {
+        return false;
+    };
+    if !matches!(args[i].as_str(), "checkout" | "restore") {
+        return false;
     }
+    args[i + 1..].iter().any(|a| {
+        !a.starts_with('-')
+            && (a.contains(['*', '?', '['])
+                || [":(", ":!", ":^", ":/"].iter().any(|m| a.starts_with(m)))
+    })
 }

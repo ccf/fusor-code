@@ -526,7 +526,17 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
         if basename(name) != "git" {
             continue;
         }
-        if let Some((sticky, why)) = crate::git::untrusted_source(args, &remotes) {
+        let exists = |w: &str| cwds.iter().any(|d| d.join(w).exists());
+        if crate::git::pathspec_magic(args) {
+            asks.push((
+                AskKind::Protected,
+                format!(
+                    "`{}` checks out a pathspec with a glob or magic, which may reach protected paths",
+                    show(c)
+                ),
+            ));
+        }
+        if let Some((sticky, why)) = crate::git::untrusted_source(args, &remotes, &exists) {
             let kind = if sticky {
                 AskKind::Sticky
             } else {
@@ -1494,11 +1504,26 @@ fn write_targets(argv: &[String]) -> Writes {
     match tool.as_str() {
         "cp" | "mv" | "install" | "ln" | "rsync" => {
             let mut dirs = Vec::new();
+            let mut rsync_dirs: Vec<String> = Vec::new();
             let mut i = 0;
             while let Some(a) = args.get(i) {
                 i += 1;
                 if a == "--" {
                     break;
+                }
+                // rsync writes backups, logs, temporary and partial files elsewhere.
+                if tool == "rsync"
+                    && ((a.starts_with("--")
+                        && ["--backup-dir", "--log-file", "--temp-dir", "--partial-dir"]
+                            .iter()
+                            .any(|o| long_prefix(a, o)))
+                        || a == "-T")
+                {
+                    match a.split_once('=') {
+                        Some((_, v)) => rsync_dirs.push(v.to_owned()),
+                        None => rsync_dirs.extend(args.get(i).cloned()),
+                    }
+                    continue;
                 }
                 if a.starts_with("--") && long_prefix(a, "--target-directory") {
                     match a.split_once('=') {
@@ -1520,6 +1545,13 @@ fn write_targets(argv: &[String]) -> Writes {
             let ops = operands();
             let mut targets = ops.clone();
             targets.extend(dirs.iter().cloned());
+            // Relative to the cwd and to each destination.
+            for d in &rsync_dirs {
+                targets.push(d.clone());
+                for dest in &ops {
+                    targets.push(format!("{dest}/{d}"));
+                }
+            }
             for dest in ops.iter().chain(&dirs) {
                 for src in &ops {
                     if let Some(base) = Path::new(src).file_name() {

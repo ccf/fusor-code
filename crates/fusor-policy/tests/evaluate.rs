@@ -3508,3 +3508,157 @@ fn r13_git_dir_names_use_unicode_lowercase() {
     );
     assert_ne!(kind(&got), "allow", "{got:?}");
 }
+
+// Task 10e.
+
+#[test]
+fn r14_long_s_and_kelvin_fold_like_apfs() {
+    let (_dir, home, root) = source_tree();
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::write(home.join(".ssh/id_rsa"), "k").unwrap();
+    for mode in [
+        PermissionMode::AcceptEdits,
+        PermissionMode::BypassPermissions,
+    ] {
+        let p = tree_policy(&home, &root, &[], mode, true);
+        for path in [
+            root.join(".hu\u{17F}ky/pre-commit"),
+            home.join(".fu\u{17F}or/x"),
+            root.join("src/packed-ref\u{17F}"),
+            root.join("src/pac\u{212A}ed-refs"),
+            root.join(".\u{212A}eep/../.hu\u{17F}ky/x"),
+        ] {
+            let got = tree_call(
+                &p,
+                &root,
+                "Write",
+                json!({ "file_path": path, "content": "x" }),
+            );
+            assert_ne!(
+                kind(&got),
+                "allow",
+                "Write {} in {mode:?}: {got:?}",
+                path.display()
+            );
+        }
+    }
+    let p = tree_policy(&home, &root, &[], PermissionMode::BypassPermissions, false);
+    for cmd in [
+        "cat ~/.\u{17F}sh/id_rsa",
+        "cat ~/.SSH/id_rsa",
+        "cat ~/.aw\u{17F}/credentials",
+    ] {
+        let got = tree_call(&p, &root, "Bash", json!({ "command": cmd }));
+        assert_eq!(kind(&got), "deny", "{cmd:?}: {got:?}");
+    }
+}
+
+#[test]
+fn r14_git_mv_and_rm_operands_are_writes() {
+    let (_dir, home, root) = source_tree();
+    for cmd in [
+        "git mv -f evil.sh .husky/pre-commit",
+        "git mv src/a.rs .claude/settings.json",
+        "git mv src/a.rs .cargo/config.toml",
+        "git mv src/a.rs .envrc",
+        "git mv src .githooks",
+        "git rm .claude/settings.json",
+        "git mv .claude/settings.json src/x",
+        "git rm -r --cached .husky",
+    ] {
+        assert_tree_refused(&home, &root, &["Bash(git *)"], cmd);
+    }
+    let p = tree_policy(
+        &home,
+        &root,
+        &["Bash(git *)"],
+        PermissionMode::Default,
+        true,
+    );
+    let got = tree_call(
+        &p,
+        &root,
+        "Bash",
+        json!({ "command": "git mv src/a.rs src/b.rs" }),
+    );
+    assert_eq!(kind(&got), "allow", "git mv src/a.rs src/b.rs: {got:?}");
+}
+
+#[test]
+fn r14_checkout_pathspec_globs_and_magic_are_protected_writes() {
+    let (_dir, home, root) = source_tree();
+    for cmd in [
+        "git checkout main -- '.hus*'",
+        "git checkout main -- ':(top).husky'",
+        "git restore -s main ':(top).husky'",
+        "git checkout main -- ':!src'",
+        "git checkout main -- '*'",
+        "git checkout main -- ':/.husky'",
+        "git restore '?husky'",
+        "git checkout main -- '[.]husky'",
+    ] {
+        assert_tree_refused(&home, &root, &["Bash(git *)"], cmd);
+    }
+}
+
+#[test]
+fn r14_unconfigured_remote_names_that_are_paths_are_sticky() {
+    let (_dir, home, root) = source_tree();
+    std::fs::create_dir_all(root.join("vend/.git")).unwrap();
+    for cmd in [
+        "git fetch vend main",
+        "git pull vend main",
+        "git fetch src/../../up main",
+        "git fetch a/b main",
+    ] {
+        let p = tree_policy(&home, &root, &[], PermissionMode::BypassPermissions, true);
+        let got = tree_call(&p, &root, "Bash", json!({ "command": cmd }));
+        assert_eq!(kind(&got), "deny", "{cmd:?}: {got:?}");
+    }
+}
+
+#[test]
+fn r14_rsync_write_options_are_targets() {
+    let (_dir, home, root) = source_tree();
+    for cmd in [
+        "rsync -b --backup-dir=../../.husky src/a/ src/b/",
+        "rsync -b --backup-dir ../../.husky src/a/ src/b/",
+        "rsync --log-file=.git/hooks/pre-commit src/a src/b",
+        "rsync --log-f .git/hooks/pre-commit src/a src/b",
+        "rsync --temp-dir=.husky src/a src/b",
+        "rsync -T .husky src/a src/b",
+        "rsync --partial-dir=.husky src/a src/b",
+        "rsync --backup-dir=../.husky src/a src",
+    ] {
+        let p = tree_policy(
+            &home,
+            &root,
+            &["Bash(rsync *)"],
+            PermissionMode::Default,
+            true,
+        );
+        let got = tree_call(&p, &root, "Bash", json!({ "command": cmd }));
+        assert_eq!(kind(&got), "deny", "{cmd:?}: {got:?}");
+    }
+}
+
+#[test]
+fn r14_fetch_head_in_any_git_subcommand_loses_approval() {
+    let (_dir, home, root) = source_tree();
+    let p = tree_policy(
+        &home,
+        &root,
+        &["Bash(git *)"],
+        PermissionMode::Default,
+        true,
+    );
+    for cmd in [
+        "git branch x FETCH_HEAD",
+        "git stash apply FETCH_HEAD",
+        "git revert FETCH_HEAD",
+        "git log fetch_head",
+    ] {
+        let got = tree_call(&p, &root, "Bash", json!({ "command": cmd }));
+        assert_eq!(kind(&got), "deny", "{cmd:?}: {got:?}");
+    }
+}
