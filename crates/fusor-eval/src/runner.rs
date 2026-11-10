@@ -6,6 +6,11 @@
 //! `settings.json` is the permission profile, the environment `child_env` leaves, and, of
 //! the provider keys, only `ANTHROPIC_API_KEY`. Setup and acceptance commands get
 //! `child_env` alone, as the agent's own tools do.
+//!
+//! SIGINT, SIGTERM and SIGHUP stop the run cleanly: the running agent's process group gets
+//! SIGTERM, then SIGKILL after a grace period, its spend is recovered from its log, the
+//! scratch directories and containers are removed, and the rows so far and the summary are
+//! written. On Linux the agent also gets SIGTERM if this process dies outright.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
@@ -15,6 +20,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -39,6 +45,33 @@ const AGENT_KEY: &str = "ANTHROPIC_API_KEY";
 const KILL_GRACE: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(20);
 
+/// Set by SIGINT, SIGTERM or SIGHUP.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    INTERRUPTED.store(true, Ordering::SeqCst);
+}
+
+/// Makes SIGINT, SIGTERM and SIGHUP set the flag [`interrupted`] reads, instead of killing
+/// the process with its agent still running.
+pub fn install_signal_handlers() {
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(sig, &action, std::ptr::null_mut());
+        }
+    }
+}
+
+/// Whether the run has been asked to stop.
+pub fn interrupted() -> bool {
+    INTERRUPTED.load(Ordering::SeqCst)
+}
+
 /// Where a task's commands run: a directory on this host, or a container.
 pub trait Testbed {
     /// A command that runs `argv` in the repo with `env` added to the testbed's base
@@ -50,7 +83,7 @@ pub trait Testbed {
     fn install_home(&mut self, profile: &[u8]) -> io::Result<Vec<(String, String)>>;
     /// Copies the agent's Fusor home to `dest` on the host, for the logs.
     fn save_home(&self, dest: &Path) -> io::Result<()>;
-    /// Stops whatever a timed-out agent left running.
+    /// Stops whatever a timed-out or interrupted agent left running.
     fn kill_leftovers(&self);
 }
 
@@ -160,6 +193,8 @@ pub enum Exit {
     /// It exited; the code is `None` when a signal ended it.
     Exited(Option<i32>),
     TimedOut,
+    /// The run was interrupted and the process stopped.
+    Interrupted,
     SpawnFailed(io::Error),
 }
 
@@ -170,35 +205,78 @@ impl Exit {
 }
 
 /// Runs `cmd` in its own process group with stdin closed and output going to `stdout` and
-/// `stderr`. Past `timeout` the group gets SIGTERM, then SIGKILL after a grace period.
+/// `stderr`. Past `timeout`, or when the run is interrupted, the group gets SIGTERM, then
+/// SIGKILL after a grace period. On Linux the process gets SIGTERM if this one dies.
 pub fn run_timed(mut cmd: Command, stdout: File, stderr: File, timeout: Duration) -> Exit {
+    let Some(deadline) = Instant::now().checked_add(timeout) else {
+        return Exit::SpawnFailed(io::Error::other(format!(
+            "the timeout {timeout:?} is too large"
+        )));
+    };
+    if interrupted() {
+        return Exit::Interrupted;
+    }
     cmd.stdin(Stdio::null())
         .stdout(stdout)
         .stderr(stderr)
         .process_group(0);
+    #[cfg(target_os = "linux")]
+    {
+        let parent = std::process::id();
+        // SAFETY: prctl and getppid are async-signal-safe.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // The parent died before the prctl took effect.
+                if libc::getppid() as u32 != parent {
+                    return Err(io::Error::other("the eval runner exited"));
+                }
+                Ok(())
+            });
+        }
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return Exit::SpawnFailed(e),
     };
-    let deadline = Instant::now() + timeout;
     match wait_until(&mut child, deadline) {
         Some(status) => Exit::Exited(status.code()),
         None => {
             let group = Pid::from_child(&child);
             let _ = kill_process_group(group, Signal::TERM);
             let _ = kill_process_group(group, Signal::CONT);
-            if wait_until(&mut child, Instant::now() + KILL_GRACE).is_none() {
+            if wait_grace(&mut child).is_none() {
                 let _ = kill_process_group(group, Signal::KILL);
                 let _ = child.wait();
             }
             // Whatever is left in the group after its leader exited.
             let _ = kill_process_group(group, Signal::KILL);
-            Exit::TimedOut
+            if interrupted() {
+                Exit::Interrupted
+            } else {
+                Exit::TimedOut
+            }
         }
     }
 }
 
+/// Waits for `child` until `deadline` or an interrupt; `None` if it is still running.
 fn wait_until(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => return Some(s),
+            Ok(None) if Instant::now() < deadline && !interrupted() => sleep(POLL),
+            _ => return None,
+        }
+    }
+}
+
+/// Waits out the kill grace period for a group already sent SIGTERM; interrupts do not
+/// shorten it.
+fn wait_grace(child: &mut Child) -> Option<ExitStatus> {
+    let deadline = Instant::now() + KILL_GRACE;
     loop {
         match child.try_wait() {
             Ok(Some(s)) => return Some(s),
@@ -236,6 +314,8 @@ pub struct AgentSpec {
     /// The permission profile's bytes: the agent's user-level `settings.json`.
     pub profile: Vec<u8>,
     pub timeout: Duration,
+    /// Passed as `--max-budget-usd`.
+    pub budget_usd: Decimal,
 }
 
 impl AgentSpec {
@@ -268,6 +348,8 @@ impl AgentSpec {
             &self.model,
             "--effort",
             &self.effort,
+            "--max-budget-usd",
+            &self.budget_usd.to_string(),
         ]
         .iter()
         .fold(vec![self.bin.clone()], |mut v, a| {
@@ -324,7 +406,7 @@ pub fn run_agent(
     let start = Instant::now();
     let exit = run_timed(cmd, out, err, spec.timeout);
     row.wall_clock_s = Some(start.elapsed().as_secs_f64());
-    if matches!(exit, Exit::TimedOut) {
+    if matches!(exit, Exit::TimedOut | Exit::Interrupted) {
         tb.kill_leftovers();
     }
     let _ = tb.save_home(&logs.join("fusor-home"));
@@ -342,12 +424,21 @@ pub fn run_agent(
             row.error_class = Some("timeout".into());
             false
         }
+        Exit::Interrupted => {
+            row.cost_usd = logged_spend(&logs.join("fusor-home"));
+            row.error_class = Some("interrupted".into());
+            false
+        }
         Exit::Exited(code) => {
             row.exit_code = code;
             let stdout = fs::read_to_string(logs.join("agent.stdout")).unwrap_or_default();
             match parse_result(&stdout) {
                 Some(v) => record_result(row, &v),
-                None => row.error_class = Some("invalid_agent_output".into()),
+                None => {
+                    // It ran, so it may have spent: the log says how much.
+                    row.cost_usd = logged_spend(&logs.join("fusor-home"));
+                    row.error_class = Some("invalid_agent_output".into());
+                }
             }
             true
         }
@@ -356,8 +447,8 @@ pub fn run_agent(
 
 /// What the session in `fusor_home` spent, summed from its log as `fusor stats` sums it:
 /// each completed turn at the `cost_usd` it logged, and each billed failed attempt priced
-/// at the session's model from the price table. `None` when there is no readable session
-/// or an attempt has no price.
+/// at the session's model from the price table. `None` when there is no readable session,
+/// an attempt has no price, or the sum overflows.
 pub fn logged_spend(fusor_home: &Path) -> Option<Decimal> {
     let sessions = fusor_home.join("sessions");
     let id = fs::read_dir(&sessions)
@@ -371,10 +462,13 @@ pub fn logged_spend(fusor_home: &Path) -> Option<Decimal> {
     for r in &records {
         match &r.event {
             LogEvent::SessionStarted { meta } => model = Some(meta.model.model.clone()),
-            LogEvent::ModelTurn { cost_usd, .. } => total += *cost_usd,
+            LogEvent::ModelTurn { cost_usd, .. } => total = total.checked_add(*cost_usd)?,
             LogEvent::ProviderError {
                 usage: Some(usage), ..
-            } => total += turn_cost(prices.lookup(model.as_deref()?)?, usage),
+            } => {
+                let cost = turn_cost(prices.lookup(model.as_deref()?)?, usage);
+                total = total.checked_add(cost)?;
+            }
             _ => {}
         }
     }
@@ -455,6 +549,9 @@ pub fn run_local_task(
             "git",
             "clone",
             "--quiet",
+            // Copies objects rather than hard-linking or borrowing them through alternates,
+            // so the history strip can remove the fix's objects.
+            "--no-local",
             "--no-checkout",
             "--",
             &task.repo,
@@ -468,13 +565,16 @@ pub fn run_local_task(
             "advice.detachedHead=false",
             "checkout",
             "--quiet",
+            "--detach",
             &task.commit,
+            "--",
         ],
     ];
     for argv in clone {
         let argv: Vec<String> = argv.into_iter().map(str::to_owned).collect();
-        if !run_logged(&tb, &argv, &setup_log, spec.timeout).success() {
-            failed_before_agent(&mut row, "clone_failed");
+        let exit = run_logged(&tb, &argv, &setup_log, spec.timeout);
+        if !exit.success() {
+            failed_before_agent(&mut row, stage_class(&exit, "clone_failed"));
             return row;
         }
     }
@@ -490,8 +590,9 @@ pub fn run_local_task(
         return row;
     }
     for cmd in &task.setup {
-        if !run_logged(&tb, &shell(cmd), &setup_log, spec.timeout).success() {
-            failed_before_agent(&mut row, "setup_failed");
+        let exit = run_logged(&tb, &shell(cmd), &setup_log, spec.timeout);
+        if !exit.success() {
+            failed_before_agent(&mut row, stage_class(&exit, "setup_failed"));
             return row;
         }
     }
@@ -517,16 +618,33 @@ pub fn run_local_task(
         }
     }
     let log = logs.join("acceptance.log");
-    row.resolved = task.acceptance.iter().all(|a| {
-        run_logged(
+    row.resolved = true;
+    for a in &task.acceptance {
+        let exit = run_logged(
             &tb,
             &shell(&a.command),
             &log,
             Duration::from_secs(a.timeout_s),
-        )
-        .success()
-    });
+        );
+        if !exit.success() {
+            row.resolved = false;
+            if matches!(exit, Exit::Interrupted) {
+                row.error_class = Some("interrupted".into());
+            }
+            break;
+        }
+    }
     row
+}
+
+/// The error class for a stage that did not succeed: `interrupted` when the run was
+/// stopped, `class` otherwise.
+fn stage_class<'a>(exit: &Exit, class: &'a str) -> &'a str {
+    if matches!(exit, Exit::Interrupted) {
+        "interrupted"
+    } else {
+        class
+    }
 }
 
 /// The settings of one `fusor-eval run`.
@@ -539,13 +657,24 @@ pub struct RunConfig {
     pub container_fusor_bin: Option<PathBuf>,
     pub limit: Option<usize>,
     pub task_timeout: Duration,
+    pub task_budget_usd: Decimal,
     pub model: String,
     pub effort: String,
 }
 
+/// How a run ended.
+pub struct RunOutcome {
+    pub summary: Value,
+    /// Stopped by a signal: the summary covers the tasks that ran.
+    pub interrupted: bool,
+}
+
 /// Runs every task, grades the SWE-bench ones, and writes `results.jsonl` (rewritten after
-/// each task) and `summary.json` into the output directory. Returns the summary.
-pub fn run(cfg: &RunConfig) -> Result<Value, String> {
+/// each task) and `summary.json` into the output directory. A signal stops the run after
+/// cleaning up the current task; the rows so far and the summary are still written, and
+/// grading is skipped.
+pub fn run(cfg: &RunConfig) -> Result<RunOutcome, String> {
+    install_signal_handlers();
     let mut tasks = load_manifest(&cfg.tasks).map_err(|e| e.to_string())?;
     if let Some(n) = cfg.limit {
         tasks.truncate(n);
@@ -615,6 +744,7 @@ pub fn run(cfg: &RunConfig) -> Result<Value, String> {
         effort: cfg.effort.clone(),
         profile,
         timeout: cfg.task_timeout,
+        budget_usd: cfg.task_budget_usd,
     };
     let container_spec = AgentSpec {
         bin: swebench::CONTAINER_FUSOR.into(),
@@ -622,10 +752,14 @@ pub fn run(cfg: &RunConfig) -> Result<Value, String> {
         model: cfg.model.clone(),
         effort: cfg.effort.clone(),
         timeout: cfg.task_timeout,
+        budget_usd: cfg.task_budget_usd,
     };
     let predictions = cfg.out.join("predictions.jsonl");
     let mut rows: Vec<ResultRow> = Vec::new();
     for (i, task) in tasks.iter().enumerate() {
+        if interrupted() {
+            break;
+        }
         let logs = cfg.out.join("logs").join(&task.id);
         fs::create_dir_all(&logs).map_err(|e| format!("cannot make {}: {e}", logs.display()))?;
         let row = match &task.kind {
@@ -662,7 +796,18 @@ pub fn run(cfg: &RunConfig) -> Result<Value, String> {
             .map_err(|e| format!("cannot write {}: {e}", results_path.display()))?;
     }
 
-    if let (Some(d), true) = (&dataset, predictions.exists()) {
+    let stopped = interrupted();
+    if stopped {
+        eprintln!("fusor-eval: interrupted; writing the results so far");
+        // Grading takes long: the predictions stay for a later harness run.
+        swebench::mark_not_graded(
+            &mut rows,
+            &swebench::predicted_ids(&predictions),
+            &Value::Null,
+        );
+        write_results(&results_path, &rows)
+            .map_err(|e| format!("cannot write {}: {e}", results_path.display()))?;
+    } else if let (Some(d), true) = (&dataset, predictions.exists()) {
         swebench::grade_rows(
             &mut rows,
             d,
@@ -680,7 +825,10 @@ pub fn run(cfg: &RunConfig) -> Result<Value, String> {
     let text = serde_json::to_string_pretty(&summary).expect("a summary serializes") + "\n";
     write_atomic(&cfg.out.join("summary.json"), text.as_bytes())
         .map_err(|e| format!("cannot write the summary: {e}"))?;
-    Ok(summary)
+    Ok(RunOutcome {
+        summary,
+        interrupted: stopped,
+    })
 }
 
 /// The predictions' `model_name_or_path` for an arm.

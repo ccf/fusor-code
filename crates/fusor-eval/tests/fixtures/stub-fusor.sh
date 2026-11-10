@@ -19,7 +19,12 @@ printf '%s\n' "$@" > "$rec/args"
 pwd -P >> "$rec/cwds"
 env > "$rec/env"
 cp "$FUSOR_HOME/settings.json" "$rec/settings.json"
+echo "$$" > "$rec/pid"
 git log --all --format=%H > "$rec/log-all" 2>/dev/null || true
+git cat-file --batch-all-objects --batch-check='%(objectname)' > "$rec/objects" 2>/dev/null || true
+if alt=$(git rev-parse --git-path objects/info/alternates 2>/dev/null) && [ -e "$alt" ]; then
+    touch "$rec/has-alternates"
+fi
 
 if [ -n "${STUB_FAIL_IF_EXISTS:-}" ] && [ -e "$STUB_FAIL_IF_EXISTS" ]; then
     touch "$rec/saw-acceptance-file"
@@ -30,13 +35,22 @@ if [ -n "${STUB_SESSIONS_FROM:-}" ]; then
     cp -R "$STUB_SESSIONS_FROM"/. "$FUSOR_HOME"/
 fi
 if [ -n "${STUB_SLEEP:-}" ]; then
-    sleep "$STUB_SLEEP"
+    sleep "$STUB_SLEEP" &
+    echo "$!" > "$rec/sleep-pid"
+    wait "$!"
 fi
 if [ -n "${STUB_EDIT:-}" ]; then
     echo "fixed" >> "$STUB_EDIT"
 fi
 if [ -n "${STUB_NEW_FILE:-}" ]; then
     echo "new" > "$STUB_NEW_FILE"
+fi
+if [ -n "${STUB_BINARY_FILE:-}" ]; then
+    printf '\000\001\002\377binary' > "$STUB_BINARY_FILE"
+fi
+if [ -n "${STUB_BAD_OUTPUT:-}" ]; then
+    echo "this is not the result object"
+    exit 0
 fi
 
 cost="${STUB_COST:-0.25}"

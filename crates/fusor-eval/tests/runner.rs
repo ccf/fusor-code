@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
@@ -12,6 +13,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use fusor_eval::manifest::{TaskKind, parse_manifest};
 use fusor_eval::results::{ResultRow, apply_swebench_report, summarize};
 use fusor_eval::runner::{AgentSpec, LocalTestbed, Testbed};
+use fusor_eval::runner::{Exit, logged_spend, run_timed};
 use fusor_eval::swebench;
 use fusor_protocol::{
     BlobRef, CacheTtl, ContentBlock, Effort, LogEvent, Message, ModelRef, ProviderId, RequestMeta,
@@ -91,6 +93,13 @@ impl Harness {
 
     /// Runs `fusor-eval run` with the stub as `fusor` and `stub_env` added.
     fn run(&self, extra: &[&str], stub_env: &[(&str, &str)]) -> Output {
+        let out = self.command(extra, stub_env).output().unwrap();
+        assert!(out.status.success(), "fusor-eval failed: {out:?}");
+        out
+    }
+
+    /// The `fusor-eval run` command `run` runs.
+    fn command(&self, extra: &[&str], stub_env: &[(&str, &str)]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_fusor-eval"));
         cmd.args(["run", "--tasks"])
             .arg(self.path("tasks.jsonl"))
@@ -107,9 +116,7 @@ impl Harness {
         for (k, v) in stub_env {
             cmd.env(k, v);
         }
-        let out = cmd.output().unwrap();
-        assert!(out.status.success(), "fusor-eval failed: {out:?}");
-        out
+        cmd
     }
 
     fn rows(&self) -> Vec<Value> {
@@ -231,6 +238,8 @@ fn resolved_when_all_acceptance_commands_pass() {
             "claude-opus-5-5",
             "--effort",
             "medium",
+            "--max-budget-usd",
+            "10.00",
         ]
     );
     // Of the provider keys, only the Anthropic key reaches the agent.
@@ -353,6 +362,11 @@ fn summary_counts_and_rates() {
 
 /// A Fusor home whose one session logged a single turn costing `cost`, as Fusor writes it.
 fn session_store_with_turn(dir: &Path, cost: Decimal) {
+    session_store_with_turns(dir, &[cost]);
+}
+
+/// A Fusor home whose one session logged one turn per entry of `costs`.
+fn session_store_with_turns(dir: &Path, costs: &[Decimal]) {
     let store = SessionStore::open(dir).unwrap();
     let t0: DateTime<Utc> = "2026-11-09T10:00:00Z".parse().unwrap();
     let meta = SessionMeta {
@@ -370,7 +384,7 @@ fn session_store_with_turn(dir: &Path, cost: Decimal) {
     };
     let (id, lock) = store.create_session(&meta).unwrap();
     drop(lock);
-    let turn = LogEvent::ModelTurn {
+    let turn = |cost: Decimal| LogEvent::ModelTurn {
         model: "claude-opus-5-5".into(),
         request: RequestMeta {
             effort: Effort::Medium,
@@ -399,10 +413,9 @@ fn session_store_with_turn(dir: &Path, cost: Decimal) {
         duration_ms: 1_000,
     };
     let mut lines = String::new();
-    for (seq, event) in [LogEvent::SessionStarted { meta }, turn]
-        .into_iter()
-        .enumerate()
-    {
+    let events =
+        std::iter::once(LogEvent::SessionStarted { meta }).chain(costs.iter().map(|c| turn(*c)));
+    for (seq, event) in events.enumerate() {
         let record = LogRecord {
             seq: seq as u64,
             ts: t0,
@@ -510,6 +523,7 @@ fn swebench_case(base: &str) -> (fusor_eval::manifest::Task, Value, AgentSpec) {
         effort: "medium".into(),
         profile: profile().into_bytes(),
         timeout: Duration::from_secs(60),
+        budget_usd: Decimal::new(1000, 2),
     };
     (task, row, spec)
 }
@@ -522,6 +536,7 @@ fn stub_env(record: &Path) -> BTreeMap<String, String> {
         ("STUB_RECORD", record.to_str().unwrap().to_owned()),
         ("STUB_EDIT", "src.txt".into()),
         ("STUB_NEW_FILE", "new.txt".into()),
+        ("STUB_BINARY_FILE", "blob.bin".into()),
         ("ANTHROPIC_API_KEY", TEST_KEY.into()),
         ("OPENAI_API_KEY", "sk-openai-eval-test".into()),
     ]
@@ -583,6 +598,7 @@ fn predictions_written_from_diff() {
     let patch = p["model_patch"].as_str().unwrap();
     assert!(patch.contains("+fixed"), "{patch}");
     assert!(patch.contains("+++ b/new.txt"), "{patch}");
+    assert!(patch.contains("GIT binary patch"), "{patch}");
 
     // The patch applies to a fresh checkout at the base commit.
     let (fresh, _) = fixture_repo();
@@ -601,8 +617,11 @@ fn local_git_history_ends_at_base() {
     git(dir, &["tag", "v1"]);
     git(dir, &["checkout", "-q", "main"]);
 
+    fs::create_dir_all(dir.join(".git/rr-cache/abc")).unwrap();
+    fs::write(dir.join(".git/rr-cache/abc/postimage"), "fixed\n").unwrap();
     let tb = LocalTestbed::new(dir);
     swebench::prepare_history(&tb, &base).unwrap();
+    assert!(!dir.join(".git/rr-cache").exists());
     assert_eq!(git(dir, &["log", "--all", "--format=%H"]), base);
     assert_eq!(git(dir, &["rev-parse", "HEAD"]), base);
     let gone = Command::new("git")
@@ -773,4 +792,255 @@ fn container_git_history_ends_at_base() {
         .status()
         .unwrap();
     assert!(!gone.success());
+}
+
+#[test]
+fn task_budget_reaches_the_agent() {
+    let (repo, sha) = fixture_repo();
+    let h = Harness::new(&[local_task("t1", repo.path(), &sha, &["true"])]);
+    h.run(&["--task-budget-usd", "2.5"], &[]);
+    let args = h.recorded("args");
+    let args: Vec<&str> = args.lines().collect();
+    let at = args.iter().position(|a| *a == "--max-budget-usd").unwrap();
+    assert_eq!(args[at + 1], "2.5");
+}
+
+#[test]
+fn cli_caps_the_task_timeout() {
+    let (repo, sha) = fixture_repo();
+    let h = Harness::new(&[local_task("t1", repo.path(), &sha, &["true"])]);
+    for bad in ["0", "86401"] {
+        let out = h.command(&["--task-timeout-s", bad], &[]).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{bad}: {out:?}");
+    }
+}
+
+fn pid_alive(pid: &str) -> bool {
+    let pid = rustix::process::Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
+    rustix::process::test_kill_process(pid).is_ok()
+}
+
+#[test]
+fn sigint_stops_the_agent_cleans_up_and_exits_130() {
+    let (repo, sha) = fixture_repo();
+    let h = Harness::new(&[
+        local_task("slow", repo.path(), &sha, &["true"]),
+        local_task("never", repo.path(), &sha, &["true"]),
+    ]);
+    let mut child = h
+        .command(&[], &[("STUB_SLEEP", "60")])
+        .process_group(0)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    // Wait for the stub's sleep to start.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !h.record().join("sleep-pid").exists() {
+        assert!(Instant::now() < deadline, "the stub never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let stub = h.recorded("pid");
+    let sleeper = h.recorded("sleep-pid");
+    // Ctrl-C reaches fusor-eval's group; the agent runs in a group of its own.
+    let group = rustix::process::Pid::from_raw(child.id() as i32).unwrap();
+    rustix::process::kill_process_group(group, rustix::process::Signal::INT).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        assert!(Instant::now() < deadline, "fusor-eval did not exit");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(130));
+    assert!(!pid_alive(&stub), "the stub survived");
+    assert!(!pid_alive(&sleeper), "the stub's child survived");
+    let cwds = h.recorded("cwds");
+    for dir in cwds.lines() {
+        assert!(!Path::new(dir).exists(), "{dir} was left behind");
+    }
+    let home = h
+        .recorded("env")
+        .lines()
+        .find_map(|l| l.strip_prefix("FUSOR_HOME=").map(str::to_owned))
+        .unwrap();
+    assert!(!Path::new(&home).exists(), "{home} was left behind");
+    let rows = h.rows();
+    assert_eq!(rows.len(), 1, "the second task must not start");
+    assert_eq!(rows[0]["error_class"], "interrupted");
+    assert_eq!(h.summary()["n"], 1);
+}
+
+fn swebench_line(id: &str, instance_id: &str) -> Value {
+    json!({
+        "id": id,
+        "source": "SWE-bench Verified",
+        "licence": "MIT",
+        "runtime": {"swebench": {
+            "dataset": "SWE-bench/SWE-bench_Verified",
+            "instance_id": instance_id,
+            "image": "swebench/img:latest",
+        }},
+    })
+}
+
+#[test]
+fn swebench_manifest_rejects_id_unlike_instance_id() {
+    let err = parse_manifest(&swebench_line("a", "b").to_string(), Path::new("/")).unwrap_err();
+    assert!(err.to_string().contains("instance_id"), "{err}");
+}
+
+#[test]
+fn swebench_manifest_rejects_duplicate_instance_ids() {
+    let line = swebench_line("a", "a").to_string();
+    let err = parse_manifest(&format!("{line}\n{line}\n"), Path::new("/")).unwrap_err();
+    assert!(err.to_string().contains("instance_id"), "{err}");
+}
+
+#[test]
+fn manifest_rejects_values_starting_with_a_dash() {
+    let mut cases = Vec::new();
+    let mut l = swebench_line("a", "a");
+    l["runtime"]["swebench"]["image"] = json!("--privileged");
+    cases.push(l);
+    let mut l = swebench_line("-a", "-a");
+    l["runtime"]["swebench"]["instance_id"] = json!("-a");
+    cases.push(l);
+    cases.push(local_task("t1", Path::new("/r"), "--orphan", &["true"]));
+    cases.push(local_task(
+        "t1",
+        Path::new("--upload-pack=x"),
+        "abc",
+        &["true"],
+    ));
+    let mut l = local_task("t1", Path::new("/r"), "abc", &["true"]);
+    l["acceptance_files"] = json!([{"path": "-x", "from": "check.sh"}]);
+    cases.push(l);
+    let mut l = local_task("t1", Path::new("/r"), "abc", &["true"]);
+    l["acceptance_files"] = json!([{"path": "x", "from": "-check.sh"}]);
+    cases.push(l);
+    for c in cases {
+        let err = parse_manifest(&c.to_string(), Path::new("/")).unwrap_err();
+        assert!(err.to_string().contains("-"), "{c}: {err}");
+    }
+}
+
+#[test]
+fn manifest_rejects_bad_acceptance_timeouts() {
+    for t in [0, 86_401] {
+        let mut l = local_task("t1", Path::new("/r"), "abc", &["true"]);
+        l["acceptance"][0]["timeout_s"] = json!(t);
+        let err = parse_manifest(&l.to_string(), Path::new("/")).unwrap_err();
+        assert!(err.to_string().contains("timeout_s"), "{t}: {err}");
+    }
+}
+
+#[test]
+fn run_timed_with_an_unrepresentable_timeout_does_not_panic() {
+    let null = || fs::File::create("/dev/null").unwrap();
+    let exit = run_timed(Command::new("true"), null(), null(), Duration::MAX);
+    assert!(matches!(exit, Exit::SpawnFailed(_)), "{exit:?}");
+}
+
+#[test]
+fn summary_cost_overflow_is_unknown() {
+    let as_of = Utc.with_ymd_and_hms(2026, 11, 9, 12, 0, 0).unwrap();
+    let mut rows = vec![row("a", true, None, 1.0), row("b", true, None, 1.0)];
+    for r in &mut rows {
+        r.cost_usd = Some(Decimal::MAX);
+    }
+    let s = summarize("lead-only", &rows, as_of);
+    assert_eq!(s["total_cost_usd"], Value::Null);
+    assert_eq!(s["mean_cost_usd"], Value::Null);
+}
+
+#[test]
+fn logged_spend_overflow_is_unknown() {
+    let home = TempDir::new().unwrap();
+    session_store_with_turns(home.path(), &[Decimal::MAX, Decimal::MAX]);
+    assert_eq!(logged_spend(home.path()), None);
+    let home = TempDir::new().unwrap();
+    session_store_with_turns(home.path(), &[Decimal::new(1, 2), Decimal::new(2, 2)]);
+    assert_eq!(logged_spend(home.path()), Some(Decimal::new(3, 2)));
+}
+
+#[test]
+fn unreadable_output_recovers_spend_from_the_log() {
+    let (repo, sha) = fixture_repo();
+    let h = Harness::new(&[local_task("t1", repo.path(), &sha, &["true"])]);
+    let sessions = h.path("sessions-template");
+    session_store_with_turn(&sessions, Decimal::new(123, 4));
+    h.run(
+        &[],
+        &[
+            ("STUB_BAD_OUTPUT", "1"),
+            ("STUB_SESSIONS_FROM", sessions.to_str().unwrap()),
+        ],
+    );
+    let r = &h.rows()[0];
+    assert_eq!(r["error_class"], "invalid_agent_output");
+    assert_eq!(r["cost_usd"], 0.0123, "{r}");
+}
+
+#[test]
+fn prediction_missing_from_report_is_not_graded() {
+    let report: Value = serde_json::from_str(&fs::read_to_string(REPORT).unwrap()).unwrap();
+    let mut rows = vec![
+        ResultRow::new("a", "lead-only"),
+        ResultRow::new("c", "lead-only"),
+        ResultRow::new("d", "lead-only"),
+    ];
+    rows[1].error_class = Some("max_turns".into());
+    swebench::mark_not_graded(&mut rows, &["a".into(), "c".into(), "d".into()], &report);
+    assert_eq!(rows[0].error_class, None);
+    assert_eq!(rows[1].error_class.as_deref(), Some("not_graded"));
+    assert!(
+        rows[1].note.as_deref().unwrap().contains("max_turns"),
+        "{:?}",
+        rows[1]
+    );
+    assert_eq!(rows[2].error_class.as_deref(), Some("not_graded"));
+}
+
+/// A repo that borrows its objects from `fixture` through alternates, with the fix commit
+/// reachable on a remote-tracking ref; returns it, the base and the fix commit.
+fn shared_clone() -> (TempDir, TempDir, String, String) {
+    let (origin, base) = fixture_repo();
+    let dir = origin.path();
+    git(dir, &["checkout", "-qb", "future"]);
+    fs::write(dir.join("src.txt"), "fixed\n").unwrap();
+    git(dir, &["commit", "-qam", "the fix"]);
+    let fix = git(dir, &["rev-parse", "HEAD"]);
+    git(dir, &["checkout", "-q", "main"]);
+    let shared = TempDir::new().unwrap();
+    git(
+        shared.path(),
+        &["clone", "-q", "--shared", dir.to_str().unwrap(), "."],
+    );
+    (origin, shared, base, fix)
+}
+
+#[test]
+fn local_clone_does_not_borrow_objects_through_alternates() {
+    let (_origin, shared, base, fix) = shared_clone();
+    let h = Harness::new(&[local_task("t1", shared.path(), &base, &["true"])]);
+    h.run(&[], &[]);
+    assert_eq!(h.rows()[0]["error_class"], Value::Null, "{:?}", h.rows());
+    assert!(!h.record().join("has-alternates").exists());
+    let objects = h.recorded("objects");
+    assert!(objects.lines().any(|o| o == base), "{objects}");
+    assert!(
+        !objects.lines().any(|o| o == fix),
+        "the fix commit is reachable"
+    );
+}
+
+#[test]
+fn history_strip_refuses_a_repo_with_alternates() {
+    let (_origin, shared, base, _fix) = shared_clone();
+    let tb = LocalTestbed::new(shared.path());
+    let err = swebench::prepare_history(&tb, &base).unwrap_err();
+    assert!(err.contains("alternates"), "{err}");
 }

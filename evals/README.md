@@ -19,10 +19,19 @@ target/release/fusor-eval run \
   --limit 5
 ```
 
-Other options: `--model` (default `claude-opus-5-5`) and `--effort` (default
-`medium`) are passed to every task, `--task-timeout-s` (default 3600) stops a task's
-agent, and `--container-fusor-bin` names the Linux x86_64 `fusor` build that SWE-bench
-tasks need.
+Other options:
+
+- `--model` (default `claude-opus-5-5`) and `--effort` (default `medium`) are passed to
+  every task.
+- `--task-budget-usd` (default 10.00) is passed to every task as `--max-budget-usd`.
+- `--task-timeout-s` (default 3600, at most 86400) stops a task's agent.
+- `--container-fusor-bin` names the Linux x86_64 `fusor` build that SWE-bench tasks need.
+
+Ctrl-C (SIGINT), SIGTERM or SIGHUP stops the run cleanly. The running agent gets SIGTERM
+and then SIGKILL, its spend is recovered from its session log, scratch clones and
+containers are removed, and the rows so far and the summary are written. The run then
+exits 130 without grading. On Linux, an agent whose runner dies outright gets SIGTERM.
+On macOS, nothing stops it if the runner is killed with SIGKILL.
 
 `--out` must be a new or empty directory. When the run finishes it holds:
 
@@ -61,10 +70,12 @@ A local task:
 ```
 
 Each local task gets a fresh clone at `commit` in a scratch directory, deleted after the
-task. As for SWE-bench, the clone's history is stripped back to `commit` before setup, so
-no later commit is there for the agent to find. `setup` runs before the agent. `acceptance_files` (optional) are copied in after
-the agent exits, from paths relative to the manifest's directory, so the agent never
-sees them. The task is resolved when every `acceptance` command exits 0 within its
+task. The clone copies objects (`--no-local`), and as for SWE-bench its history is
+stripped back to `commit` before setup, so the clone holds no later commit. A clone that
+borrows objects through git alternates is refused. `setup` runs before the agent.
+`acceptance_files` (optional) are copied into the clone after the agent exits, from
+paths relative to the manifest's directory. They are absent from the clone while the
+agent runs, but they are not hidden from it: see the isolation notes below. The task is resolved when every `acceptance` command exits 0 within its
 timeout.
 
 A SWE-bench task:
@@ -115,6 +126,23 @@ environment.
 `setup` and `acceptance` commands get the same scrubbed environment as the agent's own
 tools, without the key.
 
-`profiles/permissions.json` allows common build and test commands and accepts edits.
-It denies `git push`, publishing and network deploy tools. Every arm uses the same
-profile, and each result row records its SHA-256 in `permissions_sha256`.
+`profiles/permissions.json` allows common build and test commands, `python` and
+`python3`, and accepts edits. It denies `git push`, publishing and network deploy tools.
+Every arm uses the same profile, and each result row records its SHA-256 in
+`permissions_sha256`.
+
+## What the runner does not isolate
+
+M0 has no sandbox; the M1 sandbox closes these gaps. Until then:
+
+- The agent runs unsandboxed as you. Its commands can read any file you can, including
+  the manifest's `acceptance_files`, the source repo of a local task, and the logs of
+  earlier tasks in the output directory.
+- A local task's source repo must not contain the fix, on any ref or in any object. The
+  history strip cleans the clone, but the agent can read the source directly.
+- `setup` and `acceptance` commands run as you, with your real `HOME`.
+- `--trust` makes Fusor load the task repo's own settings, so a repo's
+  `.claude/settings.json` can add allow rules. `permissions_sha256` identifies the
+  profile, not the whole policy the agent ran under.
+- Manifests and task repos are trusted code: `setup`, `acceptance` and anything the repo
+  configures run on your machine.

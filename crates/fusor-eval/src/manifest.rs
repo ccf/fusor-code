@@ -115,11 +115,17 @@ pub fn load_manifest(path: &Path) -> Result<Vec<Task>, ManifestError> {
     parse_manifest(&text, base)
 }
 
+/// The longest timeout a manifest or the command line may set: one day.
+pub const MAX_TIMEOUT_S: u64 = 86_400;
+
 /// Parses manifest text. Blank lines are skipped. Ids must be unique and usable as a file
-/// name, since each task's logs go in a directory named after it.
+/// name, since each task's logs go in a directory named after it. A SWE-bench task's id must
+/// be its instance id, since the harness reports by instance id. No value that reaches a
+/// command line may start with `-`, where a command would read it as an option.
 pub fn parse_manifest(text: &str, base_dir: &Path) -> Result<Vec<Task>, ManifestError> {
     let mut tasks = Vec::new();
     let mut ids = HashSet::new();
+    let mut instances = HashSet::new();
     for (i, raw) in text.lines().enumerate() {
         if raw.trim().is_empty() {
             continue;
@@ -128,6 +134,11 @@ pub fn parse_manifest(text: &str, base_dir: &Path) -> Result<Vec<Task>, Manifest
         let err = |message: String| ManifestError { line, message };
         let parsed: Line = serde_json::from_str(raw).map_err(|e| err(e.to_string()))?;
         let task = check(parsed, base_dir).map_err(err)?;
+        if let TaskKind::Swebench(s) = &task.kind
+            && !instances.insert(s.instance_id.clone())
+        {
+            return Err(err(format!("duplicate instance_id {:?}", s.instance_id)));
+        }
         if !ids.insert(task.id.clone()) {
             return Err(err(format!("duplicate id {:?}", task.id)));
         }
@@ -136,15 +147,24 @@ pub fn parse_manifest(text: &str, base_dir: &Path) -> Result<Vec<Task>, Manifest
     Ok(tasks)
 }
 
+/// Fails when `value`, which reaches a command line as `name`, starts with `-`.
+fn no_dash(name: &str, value: &str) -> Result<(), String> {
+    if value.starts_with('-') {
+        Err(format!("`{name}` {value:?} must not start with '-'"))
+    } else {
+        Ok(())
+    }
+}
+
 fn check(l: Line, base_dir: &Path) -> Result<Task, String> {
     let id_ok = !l.id.is_empty()
-        && !l.id.starts_with('.')
+        && !l.id.starts_with(['.', '-'])
         && l.id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
     if !id_ok {
         return Err(format!(
-            "id {:?} must be letters, digits, '.', '_' or '-', not starting with '.'",
+            "id {:?} must be letters, digits, '.', '_' or '-', not starting with '.' or '-'",
             l.id
         ));
     }
@@ -158,6 +178,15 @@ fn check(l: Line, base_dir: &Path) -> Result<Task, String> {
                 .acceptance
                 .filter(|a| !a.is_empty())
                 .ok_or("a local task needs at least one `acceptance` command")?;
+            if let Some(a) = acceptance
+                .iter()
+                .find(|a| !(1..=MAX_TIMEOUT_S).contains(&a.timeout_s))
+            {
+                return Err(format!(
+                    "acceptance `timeout_s` {} must be between 1 and {MAX_TIMEOUT_S}",
+                    a.timeout_s
+                ));
+            }
             let setup = l
                 .setup
                 .ok_or("a local task needs `setup` (it may be empty)")?;
@@ -167,9 +196,13 @@ fn check(l: Line, base_dir: &Path) -> Result<Task, String> {
                 .into_iter()
                 .map(|f| file(f, base_dir))
                 .collect::<Result<_, _>>()?;
+            let repo = need(l.repo, "repo")?;
+            let commit = need(l.commit, "commit")?;
+            no_dash("repo", &repo)?;
+            no_dash("commit", &commit)?;
             TaskKind::Local(LocalTask {
-                repo: need(l.repo, "repo")?,
-                commit: need(l.commit, "commit")?,
+                repo,
+                commit,
                 prompt: need(l.prompt, "prompt")?,
                 setup,
                 acceptance,
@@ -191,6 +224,16 @@ fn check(l: Line, base_dir: &Path) -> Result<Task, String> {
                      manifest"
                 ));
             }
+            no_dash("dataset", &r.dataset)?;
+            no_dash("instance_id", &r.instance_id)?;
+            no_dash("image", &r.image)?;
+            if r.instance_id != l.id {
+                return Err(format!(
+                    "a SWE-bench task's id {:?} must equal its instance_id {:?}, which the \
+                     harness reports by",
+                    l.id, r.instance_id
+                ));
+            }
             TaskKind::Swebench(r)
         }
     };
@@ -203,6 +246,8 @@ fn check(l: Line, base_dir: &Path) -> Result<Task, String> {
 }
 
 fn file(f: FileLine, base_dir: &Path) -> Result<AcceptanceFile, String> {
+    no_dash("acceptance_files.path", &f.path.to_string_lossy())?;
+    no_dash("acceptance_files.from", &f.from.to_string_lossy())?;
     let inside = f.path.is_relative()
         && f.path
             .components()

@@ -7,8 +7,6 @@
       "Bash(cargo test *)",
       "Bash(cargo clippy *)",
       "Bash(cargo fmt *)",
-      "Bash(python -m pytest *)",
-      "Bash(python3 -m pytest *)",
       "Bash(pytest *)",
       "Bash(tox *)",
       "Bash(npm test *)",
@@ -17,7 +15,10 @@
       "Bash(go build *)",
       "Bash(go test *)",
       "Bash(go vet *)",
-      "Bash(make *)"
+      "Bash(python *)",
+      "Bash(python3 *)",
+      "Bash(make test*)",
+      "Bash(make check*)"
     ],
     "deny": [
       "Bash(git push *)",

@@ -564,6 +564,7 @@ dependencies = [
  "fusor-provider",
  "fusor-store",
  "fusor-tools",
+ "libc",
  "rust_decimal",
  "rustix",
  "serde",

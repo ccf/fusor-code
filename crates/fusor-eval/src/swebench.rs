@@ -28,25 +28,35 @@ pub const PLATFORM: &str = "linux/amd64";
 /// The agent's home inside the container, outside `/testbed` so it is not in the diff.
 const CONTAINER_HOME: &str = "/tmp/fusor-eval";
 
-/// Removes every ref but a detached `HEAD` at the base commit, expires the reflog and
-/// prunes, so the fix cannot be found in git history; then checks that `git log --all`
-/// ends at the base commit. `$1` is the base commit: a sha, abbreviated or not, or any
+/// Removes every ref but a detached `HEAD` at the base commit, the remotes, stale worktree
+/// records and the rerere cache, expires the reflog and prunes, so the fix cannot be found
+/// in git history; then checks that `git log --all` ends at the base commit. A repo that
+/// borrows objects through alternates is refused, since pruning cannot remove what another
+/// repo holds. `$1` is the base commit: a sha, abbreviated or not, or any
 /// name git resolves to one.
 const PREPARE_HISTORY: &str = r#"set -eu
 base=$(git rev-parse --verify --quiet "$1^{commit}") || {
     echo "$1 is not a commit in this repo" >&2
     exit 1
 }
+alternates=$(git rev-parse --git-path objects/info/alternates)
+if [ -s "$alternates" ]; then
+    echo "the repo borrows objects from another repo through $alternates (alternates)," \
+        "which pruning cannot remove" >&2
+    exit 1
+fi
 head=$(git rev-parse HEAD)
 if [ "$head" != "$base" ]; then
     echo "HEAD is $head, not the base commit $base" >&2
     exit 1
 fi
 for r in $(git remote); do git remote remove "$r"; done
+git worktree prune
 git update-ref --no-deref HEAD "$base"
 git for-each-ref --format='%(refname)' | while read -r ref; do git update-ref -d "$ref"; done
 gitdir=$(git rev-parse --git-dir)
 rm -f "$gitdir/ORIG_HEAD" "$gitdir/FETCH_HEAD" "$gitdir/MERGE_HEAD" "$gitdir/CHERRY_PICK_HEAD"
+rm -rf "$gitdir/rr-cache"
 git reflog expire --expire=now --all
 git gc --prune=now --quiet
 if [ -n "$(git rev-list --all --not "$base")" ]; then
@@ -60,12 +70,24 @@ if [ "$last" != "$base" ]; then
 fi
 "#;
 
-/// Every change in the work tree against the base commit (`$1`), new files included, in a
-/// form `git apply` takes whatever the user's git config says.
+/// Every change in the work tree against the base commit (`$1`), new and binary files
+/// included, in a form `git apply` takes whatever the user's git config says.
 const DIFF: &str = r#"set -eu
 git add -A
-git -c core.quotepath=false diff --cached --no-color --no-ext-diff --no-renames \
+git -c core.quotepath=false diff --cached --binary --no-color --no-ext-diff --no-renames \
     --src-prefix=a/ --dst-prefix=b/ "$1"
+"#;
+
+/// Stops a timed-out or interrupted agent in its container: SIGTERM to every
+/// [`CONTAINER_FUSOR`] process, about 5 seconds' grace, then SIGKILL to every process but
+/// PID 1 and this shell.
+const KILL_AGENT: &str = r#"for d in /proc/[0-9]*; do
+    case "$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null)" in
+        "/opt/fusor/fusor "*) kill -TERM "${d#/proc/}" 2>/dev/null || true ;;
+    esac
+done
+sleep 5
+kill -KILL -1 2>/dev/null || true
 "#;
 
 fn sh(script: &str, args: &[&str]) -> Vec<String> {
@@ -130,7 +152,13 @@ pub fn run_instance(
         failed_before_agent(&mut r, "testbed_failed");
         return r;
     }
-    let (base, prompt) = match (row_str(row, "base_commit"), prompt(row)) {
+    let base = row_str(row, "base_commit").and_then(|b| {
+        // A full sha, so it reaches git as a commit and never as an option.
+        let sha = matches!(b.len(), 40 | 64) && b.bytes().all(|c| c.is_ascii_hexdigit());
+        sha.then_some(b)
+            .ok_or_else(|| format!("base_commit {b:?} is not a full commit sha"))
+    });
+    let (base, prompt) = match (base, prompt(row)) {
         (Ok(b), Ok(p)) => (b.to_owned(), p),
         (Err(e), _) | (_, Err(e)) => {
             eprintln!("fusor-eval: {}: {e}", task.id);
@@ -202,8 +230,14 @@ impl DockerTestbed {
         if let Some(p) = platform {
             cmd.args(["--platform", p]);
         }
-        cmd.arg("-v")
-            .arg(format!("{}:{CONTAINER_FUSOR}:ro", bin.display()))
+        let src = bin.to_string_lossy();
+        if src.contains(',') {
+            return Err(format!("{src} cannot be mounted: its path holds a ','"));
+        }
+        cmd.arg("--mount")
+            .arg(format!(
+                "type=bind,src={src},dst={CONTAINER_FUSOR},readonly"
+            ))
             .args(["--entrypoint", "sleep", image, "infinity"]);
         // From here the container may exist, so dropping the testbed removes it.
         let tb = Self {
@@ -292,9 +326,10 @@ impl Testbed for DockerTestbed {
     }
 
     fn kill_leftovers(&self) {
-        // Everything but the container's idle PID 1.
+        // SIGTERM to the agent, so it can stop its tools and finish its log; after the grace
+        // period, SIGKILL to everything but the container's idle PID 1.
         let _ = self
-            .command(&sh("kill -KILL -1", &[]), &[], &[])
+            .command(&sh(KILL_AGENT, &[]), &[], &[])
             .stdin(Stdio::null())
             .output();
     }
@@ -379,12 +414,7 @@ pub fn grade_rows(
     out: &Path,
     host: &BTreeMap<String, String>,
 ) {
-    let predicted: Vec<String> = fs::read_to_string(predictions)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter_map(|v| v["instance_id"].as_str().map(str::to_owned))
-        .collect();
+    let predicted = predicted_ids(predictions);
     let report = grade(dataset, predictions, run_id, model_name, out, host);
     remove_run_containers(run_id, host);
     let report = match report {
@@ -395,6 +425,22 @@ pub fn grade_rows(
         }
     };
     apply_swebench_report(rows, &report);
+    mark_not_graded(rows, &predicted, &report);
+}
+
+/// The instance ids in `predictions`.
+pub fn predicted_ids(predictions: &Path) -> Vec<String> {
+    fs::read_to_string(predictions)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|v| v["instance_id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Gives every row in `predicted` that `report` does not list error class `not_graded`,
+/// since its resolved state means nothing. A class it already had moves to its `note`.
+pub fn mark_not_graded(rows: &mut [ResultRow], predicted: &[String], report: &Value) {
     let listed = |id: &str| {
         [
             "resolved_ids",
@@ -410,8 +456,11 @@ pub fn grade_rows(
         })
     };
     for r in rows.iter_mut() {
-        if predicted.contains(&r.id) && !listed(&r.id) && r.error_class.is_none() {
-            r.error_class = Some("not_graded".into());
+        if predicted.contains(&r.id) && !listed(&r.id) {
+            if let Some(c) = r.error_class.replace("not_graded".into()) {
+                r.note = Some(format!("error_class before grading: {c}"));
+            }
+            r.resolved = false;
         }
     }
 }

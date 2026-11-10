@@ -3,7 +3,12 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use fusor_eval::manifest::MAX_TIMEOUT_S;
 use fusor_eval::runner::{RunConfig, run};
+use rust_decimal::Decimal;
+
+/// The exit code after a signal stopped the run.
+const INTERRUPTED: u8 = 130;
 
 /// Runs Fusor over a sample task set and records the outcome and cost of each task.
 #[derive(Parser)]
@@ -43,9 +48,14 @@ struct RunArgs {
     /// Run only the first N tasks.
     #[arg(long, value_name = "N")]
     limit: Option<usize>,
-    /// Seconds before a task's agent is stopped and the task recorded as failed.
-    #[arg(long, value_name = "SECONDS", default_value_t = 3600)]
+    /// Seconds before a task's agent is stopped and the task recorded as failed (at most a
+    /// day).
+    #[arg(long, value_name = "SECONDS", default_value_t = 3600,
+          value_parser = clap::value_parser!(u64).range(1..=MAX_TIMEOUT_S))]
     task_timeout_s: u64,
+    /// The most each task's agent may spend, in US dollars; passed as `--max-budget-usd`.
+    #[arg(long, value_name = "USD", default_value = "10.00", value_parser = parse_budget)]
+    task_budget_usd: Decimal,
     /// The lead model, passed to every task.
     #[arg(long, default_value = "claude-opus-5-5")]
     model: String,
@@ -53,6 +63,14 @@ struct RunArgs {
     #[arg(long, default_value = "medium",
           value_parser = ["low", "medium", "high", "xhigh", "max"])]
     effort: String,
+}
+
+fn parse_budget(s: &str) -> Result<Decimal, String> {
+    let d: Decimal = s.parse().map_err(|e| format!("{e}"))?;
+    if d.is_sign_negative() {
+        return Err("the budget cannot be negative".into());
+    }
+    Ok(d)
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -91,16 +109,21 @@ fn main() -> ExitCode {
         container_fusor_bin: a.container_fusor_bin,
         limit: a.limit,
         task_timeout: Duration::from_secs(a.task_timeout_s),
+        task_budget_usd: a.task_budget_usd,
         model: a.model,
         effort: a.effort,
     };
     match run(&cfg) {
-        Ok(summary) => {
+        Ok(outcome) => {
             println!(
                 "{}",
-                serde_json::to_string_pretty(&summary).expect("a summary serializes")
+                serde_json::to_string_pretty(&outcome.summary).expect("a summary serializes")
             );
-            ExitCode::SUCCESS
+            if outcome.interrupted {
+                ExitCode::from(INTERRUPTED)
+            } else {
+                ExitCode::SUCCESS
+            }
         }
         Err(e) => {
             eprintln!("fusor-eval: {e}");

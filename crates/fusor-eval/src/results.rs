@@ -43,6 +43,8 @@ pub struct ResultRow {
     /// Lead-plus-sidekick metrics, which the lead-only arm does not have.
     pub takeover_rate: Option<f64>,
     pub delegation_share: Option<f64>,
+    /// What else a reader needs, such as the class a row had before grading replaced it.
+    pub note: Option<String>,
 }
 
 impl ResultRow {
@@ -65,6 +67,7 @@ impl ResultRow {
             error_class: None,
             takeover_rate: None,
             delegation_share: None,
+            note: None,
         }
     }
 }
@@ -86,10 +89,13 @@ pub fn summarize(arm: &str, rows: &[ResultRow], as_of: DateTime<Utc>) -> Value {
     let n = rows.len();
     let resolved = rows.iter().filter(|r| r.resolved).count();
     let unknown = rows.iter().filter(|r| r.cost_usd.is_none()).count();
+    // A sum too large for a decimal is unknown too, never a wrapped or clamped number.
     let total: Option<Decimal> = if unknown > 0 {
         None
     } else {
-        Some(rows.iter().filter_map(|r| r.cost_usd).sum())
+        rows.iter()
+            .filter_map(|r| r.cost_usd)
+            .try_fold(Decimal::ZERO, Decimal::checked_add)
     };
     let mean = total.filter(|_| n > 0).map(|t| t / Decimal::from(n));
     let mut walls: Vec<f64> = rows.iter().filter_map(|r| r.wall_clock_s).collect();
