@@ -1,0 +1,2229 @@
+//! The decision for one tool call.
+
+use std::path::{Component, Path, PathBuf};
+
+use fusor_config::PermissionSettings;
+use fusor_protocol::Decision;
+use serde_json::Value;
+
+use crate::denied::{denied_class, git_args, is_denied_tool};
+use crate::lexer::lex;
+use crate::paths::{
+    configured_remotes, embedded_git_dir, expand_braces, expand_home, file_negates_secret, fold,
+    forms, glob_may_hit_secret, global_excludes, has_broken_link, has_glob, has_unresolved_link,
+    holds_secret, hooks_paths, in_git_dir, is_protected_path, is_secret_path, looks_like_git_dir,
+    negates_ignore, normalize, resolve, scan_for_secrets,
+};
+use crate::readonly::{grep_recurses, harmless_prefix, is_read_only};
+use crate::rule::{Rule, RuleError, RuleKind, parse_rule};
+use crate::shell::{
+    SHELLS, SimpleCommand, Strip, args_from_stdin, basename, has_expansion, is_dynamic,
+    is_short_cluster, nested_script, reads_script_from_stdin, shell_args, split_commands,
+    strip_wrappers,
+};
+
+/// Prefixed to the reason when an unattended run turns an Ask into a Deny.
+pub const UNATTENDED_PREFIX: &str = "no one can approve this in an unattended run; do not retry: ";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionMode {
+    Default,
+    AcceptEdits,
+    Plan,
+    /// Behaves as `Default` in M0.
+    Auto,
+    DontAsk,
+    BypassPermissions,
+}
+
+impl PermissionMode {
+    /// Parses a mode name, ignoring ASCII case but not whitespace. `manual` is `default`.
+    pub fn parse(s: &str) -> Option<Self> {
+        let modes = [
+            ("default", Self::Default),
+            ("manual", Self::Default),
+            ("acceptedits", Self::AcceptEdits),
+            ("plan", Self::Plan),
+            ("auto", Self::Auto),
+            ("dontask", Self::DontAsk),
+            ("bypasspermissions", Self::BypassPermissions),
+        ];
+        modes
+            .into_iter()
+            .find(|(name, _)| s.eq_ignore_ascii_case(name))
+            .map(|(_, m)| m)
+    }
+
+    /// The mode a setting names, or `Default` when it is unset or not a mode.
+    pub fn from_setting(s: Option<&str>) -> Self {
+        s.and_then(Self::parse).unwrap_or(Self::Default)
+    }
+}
+
+/// Rules, mode and the paths the policy needs. Rules that do not parse are left out of the
+/// lists and recorded in `invalid_rules`, so the caller can report them.
+#[derive(Debug, Clone)]
+pub struct Policy {
+    pub deny: Vec<Rule>,
+    pub ask: Vec<Rule>,
+    pub allow: Vec<Rule>,
+    pub mode: PermissionMode,
+    pub unattended: bool,
+    pub project_root: PathBuf,
+    pub home: PathBuf,
+    /// The resolved `ConfigPaths.fusor_dir`, so `FUSOR_HOME` moves the trust file with it.
+    pub fusor_dir: PathBuf,
+    /// Rules that did not parse, deny list first, then ask, then allow.
+    pub invalid_rules: Vec<RuleError>,
+}
+
+impl Policy {
+    pub fn from_settings(
+        p: &PermissionSettings,
+        mode: PermissionMode,
+        unattended: bool,
+        project_root: &Path,
+        home: &Path,
+        fusor_dir: &Path,
+    ) -> Self {
+        let mut invalid_rules = Vec::new();
+        let mut parse = |rules: &[(String, fusor_config::RuleOrigin)]| {
+            let mut parsed = Vec::new();
+            for (text, origin) in rules {
+                match parse_rule(text, origin.clone()) {
+                    Ok(rule) => parsed.push(rule),
+                    Err(e) => invalid_rules.push(e),
+                }
+            }
+            parsed
+        };
+        let (deny, ask, allow) = (parse(&p.deny), parse(&p.ask), parse(&p.allow));
+        Self {
+            deny,
+            ask,
+            allow,
+            invalid_rules,
+            mode,
+            unattended,
+            project_root: project_root.to_path_buf(),
+            home: home.to_path_buf(),
+            fusor_dir: fusor_dir.to_path_buf(),
+        }
+    }
+
+    fn rules(&self, kind: RuleKind) -> &[Rule] {
+        match kind {
+            RuleKind::Allow => &self.allow,
+            RuleKind::Ask => &self.ask,
+            RuleKind::Deny => &self.deny,
+        }
+    }
+}
+
+/// A policy with its anchor paths resolved once per call, in both their written and
+/// symlink-resolved forms.
+struct Ctx<'a> {
+    p: &'a Policy,
+    homes: Vec<PathBuf>,
+    fusor_dirs: Vec<PathBuf>,
+    roots: Vec<PathBuf>,
+    /// The `core.hooksPath` directories, in all their forms.
+    hooks: Vec<PathBuf>,
+}
+
+impl<'a> Ctx<'a> {
+    fn new(p: &'a Policy) -> Self {
+        Self {
+            p,
+            homes: forms(&p.home),
+            fusor_dirs: forms(&p.fusor_dir),
+            roots: forms(&p.project_root),
+            hooks: hooks_paths(&p.project_root, &p.home)
+                .iter()
+                .flat_map(|h| forms(h))
+                .collect(),
+        }
+    }
+
+    /// Whether `path` (joined but not normalized) is a secret, read lexically and with its
+    /// links resolved, `..` targets included. A link loop or unreadable link may hide one.
+    fn secrecy(&self, path: &Path) -> Secrecy {
+        let secret = forms(path).iter().any(|f| {
+            self.homes
+                .iter()
+                .any(|h| self.fusor_dirs.iter().any(|d| is_secret_path(f, h, d)))
+        });
+        if secret {
+            Secrecy::Secret
+        } else if has_broken_link(path) {
+            Secrecy::Unknown
+        } else {
+            Secrecy::Not
+        }
+    }
+
+    /// Whether a glob pattern (joined but not normalized) may match a secret. The literal
+    /// directories before the first glob are resolved through their links. A `..` after a
+    /// glob climbs out of whatever the glob matched, which may be a link, so it is unknown.
+    fn glob_secrecy(&self, pattern: &Path) -> Secrecy {
+        let comps: Vec<Component> = pattern.components().collect();
+        let first_glob = comps
+            .iter()
+            .position(|c| has_glob(&c.as_os_str().to_string_lossy()))
+            .unwrap_or(comps.len());
+        if comps[first_glob..].contains(&Component::ParentDir) {
+            return Secrecy::Unknown;
+        }
+        let prefix: PathBuf = comps[..first_glob].iter().collect();
+        let rest: PathBuf = comps[first_glob..].iter().collect();
+        let hit = forms(&prefix).iter().any(|f| {
+            self.homes.iter().any(|h| {
+                self.fusor_dirs
+                    .iter()
+                    .any(|d| glob_may_hit_secret(&f.join(&rest), h, d))
+            })
+        });
+        if hit {
+            Secrecy::Secret
+        } else if has_broken_link(&prefix) {
+            Secrecy::Unknown
+        } else {
+            Secrecy::Not
+        }
+    }
+
+    /// Whether a bounded scan of `dir` finds a secret-looking file, a link out of the
+    /// tree, or more than it can check.
+    fn scan_for_secrets(&self, dir: &Path, hidden: bool, follow: bool) -> bool {
+        scan_for_secrets(dir, hidden, follow, &|f| {
+            self.homes
+                .iter()
+                .any(|h| self.fusor_dirs.iter().any(|d| is_secret_path(f, h, d)))
+        })
+    }
+
+    /// Whether an ignore file with a `!` line that may re-include a secret applies to
+    /// `dir`: in `dir` or any directory above it, in `.git/info/exclude` of a repository
+    /// above it, or in the user's global excludes file. `rg` and `ag` may then read hidden
+    /// files there.
+    fn ignore_negated_above(&self, dir: &Path) -> bool {
+        let dir = normalize(dir);
+        dir.ancestors()
+            .any(|a| negates_ignore(a) || file_negates_secret(&a.join(".git/info/exclude")))
+            || global_excludes(&self.p.home)
+                .iter()
+                .any(|f| file_negates_secret(f))
+    }
+
+    /// Whether `dir` is, or holds, a secret under home or the Fusor directory.
+    fn holds_secret(&self, dir: &Path) -> bool {
+        forms(dir).iter().any(|f| {
+            self.homes
+                .iter()
+                .any(|h| self.fusor_dirs.iter().any(|d| holds_secret(f, h, d)))
+        }) || has_broken_link(dir)
+    }
+
+    fn is_protected(&self, path: &Path) -> bool {
+        has_unresolved_link(path)
+            || forms(path).iter().any(|f| {
+                self.roots
+                    .iter()
+                    .any(|r| self.fusor_dirs.iter().any(|d| is_protected_path(f, r, d)))
+                    || self.hooks.iter().any(|h| folded(f).starts_with(folded(h)))
+                    || in_git_dir(f)
+            })
+    }
+
+    /// Whether `dir` is a directory that directly holds a protected entry (other than
+    /// `.git`, which `checkout` and `restore` do not write) or a `core.hooksPath`
+    /// directory: writing all of it writes those.
+    fn dir_holds_protected(&self, dir: &Path) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        let dir_forms = forms(dir);
+        self.hooks
+            .iter()
+            .any(|h| dir_forms.iter().any(|d| folded(h).starts_with(folded(d))))
+            || entries
+                .flatten()
+                .filter(|e| e.file_name() != ".git")
+                .any(|e| self.is_protected(&e.path()))
+    }
+
+    /// The first directory git may discover as a repository it was not meant to find,
+    /// walking up from `dir` to the project root (or `dir` alone outside the project).
+    fn embedded_repo(&self, dir: &Path) -> Option<PathBuf> {
+        let written = normalize(dir);
+        let root = self.roots.iter().find(|r| written.starts_with(r));
+        let lexical = written
+            .ancestors()
+            .take_while(|d| *d == written || root.is_some_and(|r| d.starts_with(r)))
+            .find(|d| embedded_git_dir(d, root.is_some_and(|r| *d == r.as_path())))
+            .map(Path::to_path_buf);
+        lexical.or_else(|| self.resolved_repo(dir))
+    }
+
+    /// git chdirs into a directory and walks up from where it really is, links resolved:
+    /// the walk is repeated on `dir`'s canonical path, bounded by the canonical project
+    /// root. A directory that does not exist is checked elsewhere; one that cannot be
+    /// resolved, or that resolves outside the project, is returned as the problem.
+    fn resolved_repo(&self, dir: &Path) -> Option<PathBuf> {
+        if std::fs::symlink_metadata(dir).is_err() {
+            return None;
+        }
+        let Ok(real) = std::fs::canonicalize(dir) else {
+            return Some(dir.to_path_buf());
+        };
+        let Ok(root) = std::fs::canonicalize(&self.p.project_root) else {
+            return Some(real);
+        };
+        if !real.starts_with(&root) {
+            return Some(real);
+        }
+        real.ancestors()
+            .take_while(|d| d.starts_with(&root))
+            .find(|d| embedded_git_dir(d, *d == root))
+            .map(Path::to_path_buf)
+    }
+
+    fn inside_root(&self, path: &Path) -> bool {
+        !has_unresolved_link(path)
+            && forms(path)
+                .iter()
+                .all(|f| self.roots.iter().any(|r| f.starts_with(r)))
+    }
+}
+
+/// `p` case-folded as APFS compares names.
+fn folded(p: &Path) -> PathBuf {
+    PathBuf::from(fold(&p.to_string_lossy()))
+}
+
+/// Whether a path names a secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Secrecy {
+    Not,
+    /// It passes through a link loop or an unreadable link, or a glob climbs out of a
+    /// match with `..`: it may name a secret.
+    Unknown,
+    Secret,
+}
+
+/// A tool call to decide on. `cwd` is the session's working directory at the call.
+#[derive(Debug, Clone, Copy)]
+pub struct ToolCall<'a> {
+    pub tool: &'a str,
+    pub input: &'a Value,
+    pub cwd: &'a Path,
+}
+
+/// How strongly an Ask holds against the mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AskKind {
+    /// Bypass turns it into Allow.
+    Plain,
+    /// A word known only at run time: no allow rule approves it, but bypass, the user's
+    /// explicit choice, does.
+    NonLiteral,
+    /// A protected path: bypass turns it into Allow only when someone is there.
+    Protected,
+    /// The Denied class, an explicit ask rule, or a command the policy cannot read: no
+    /// mode turns it into Allow.
+    Sticky,
+}
+
+enum Outcome {
+    Allow,
+    Ask(AskKind, String),
+    Deny(String),
+}
+
+/// Decides a tool call: Allow, Ask or Deny. When the policy is unattended, every Ask
+/// becomes a Deny whose reason starts with [`UNATTENDED_PREFIX`].
+pub fn evaluate(p: &Policy, call: &ToolCall) -> Decision {
+    let cx = Ctx::new(p);
+    let outcome = match call.tool {
+        "Bash" => bash(&cx, call),
+        "Read" | "Glob" | "Grep" | "LSP" => read(&cx, call),
+        "Edit" | "Write" | "NotebookEdit" => edit(&cx, call),
+        // Reads only this session's own stored tool output.
+        "ReadStored" => match other(p, call) {
+            Outcome::Ask(AskKind::Plain, _) => Outcome::Allow,
+            decided => decided,
+        },
+        _ => other(p, call),
+    };
+    let (kind, reason) = match outcome {
+        Outcome::Allow => return Decision::Allow,
+        Outcome::Deny(reason) => return Decision::Deny { reason },
+        Outcome::Ask(kind, reason) => (kind, reason),
+    };
+    match p.mode {
+        PermissionMode::DontAsk => {
+            return Decision::Deny {
+                reason: format!("dontAsk mode denies what would need approval: {reason}"),
+            };
+        }
+        PermissionMode::BypassPermissions
+            if matches!(kind, AskKind::Plain | AskKind::NonLiteral)
+                || (kind == AskKind::Protected && !p.unattended) =>
+        {
+            return Decision::Allow;
+        }
+        _ => {}
+    }
+    if p.unattended {
+        Decision::Deny {
+            reason: format!("{UNATTENDED_PREFIX}{reason}"),
+        }
+    } else {
+        Decision::Ask { reason }
+    }
+}
+
+fn show(c: &SimpleCommand) -> String {
+    let mut s = c.argv.join(" ");
+    if s.is_empty() {
+        s = c
+            .assignments
+            .iter()
+            .map(|(n, v)| format!("{n}={v}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    if s.chars().count() > 80 {
+        s = s.chars().take(77).collect::<String>() + "...";
+    }
+    s
+}
+
+fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
+    let p = cx.p;
+    let plan = p.mode == PermissionMode::Plan;
+    let Some(command) = call.input.get("command").and_then(Value::as_str) else {
+        return Outcome::Ask(AskKind::Plain, "the Bash call has no command string".into());
+    };
+    // 1. A command that cannot be parsed needs a person.
+    let ts_cmds = match split_commands(command) {
+        Ok(cmds) => cmds,
+        Err(e) if plan => {
+            return Outcome::Deny(format!(
+                "plan mode runs only read-only commands, and this one cannot be parsed: {e}"
+            ));
+        }
+        Err(e) => {
+            return Outcome::Ask(
+                AskKind::Sticky,
+                format!("the command cannot be parsed safely: {e}"),
+            );
+        }
+    };
+
+    // The strict lexer's reading is the only one automatic approval trusts. Its commands
+    // also go through every check below, which can only make the verdict stricter.
+    let lexed = lex(command);
+    let gate_cmds: &[SimpleCommand] = lexed.as_deref().unwrap_or(&[]);
+    let cmds: Vec<SimpleCommand> = ts_cmds.iter().chain(gate_cmds).cloned().collect();
+    // A script handed to a shell, `eval`, `trap` or `env -S` must pass the lexer too. The
+    // nested commands are in the list themselves, so every level is checked.
+    let gate_error = lexed.as_ref().err().cloned().or_else(|| {
+        cmds.iter().find_map(|c| {
+            let script = nested_script(&c.argv)?;
+            lex(&script).err()
+        })
+    });
+
+    let ts_track = track_cwds(cx, &ts_cmds, call.cwd);
+    let gate_track = track_cwds(cx, gate_cmds, call.cwd);
+    let taint_all = ts_track.taint_all || gate_track.taint_all;
+    let after_cd = [(&ts_track, &ts_cmds[..]), (&gate_track, gate_cmds)]
+        .into_iter()
+        .find_map(|(t, list)| t.taint_after.and_then(|i| list.get(i + 1)));
+    let mut cwds = ts_track.cwds.clone();
+    cwds.extend(gate_track.cwds.iter().cloned());
+    let mut asks: Vec<(AskKind, String)> = Vec::new();
+    // Directories a `cd`, `pushd` or `popd` moves to, before the git directories join.
+    let start = normalize(call.cwd);
+    let moved_to: Vec<PathBuf> = cwds.iter().filter(|d| **d != start).cloned().collect();
+    // `git -C DIR` and `--work-tree=DIR` resolve its paths from DIR.
+    let mut git_runs_in: Vec<PathBuf> = Vec::new();
+    let mut git_runs_in_raw: Vec<PathBuf> = Vec::new();
+    for c in &cmds {
+        let GitDirs { dirs, raw, leaves } = git_dirs(cx, c, &cwds);
+        if let Some(reason) = leaves {
+            asks.push((AskKind::Sticky, reason));
+        }
+        git_runs_in.extend(dirs);
+        git_runs_in_raw.extend(raw);
+    }
+    let runs_git = cmds.iter().any(|c| {
+        strip_wrappers(&c.argv, Strip::All)
+            .first()
+            .is_some_and(|n| basename(n) == "git" || basename(n).starts_with("git-"))
+    });
+    // A directory that does not exist yet may be created by an earlier command in the
+    // list (`git checkout FETCH_HEAD -- evil && git -C evil status`), and what git would
+    // discover there cannot be checked.
+    if runs_git && let Some(d) = moved_to.iter().chain(&git_runs_in).find(|d| !d.is_dir()) {
+        asks.push((
+            AskKind::Sticky,
+            format!(
+                "git would run in {}, which does not exist yet, so what it finds there cannot be checked",
+                d.display()
+            ),
+        ));
+    }
+    cwds.extend(git_runs_in);
+    let mut seen = std::collections::HashSet::new();
+    cwds.retain(|d| seen.insert(d.clone()));
+    // `git fetch PATH` and `git pull PATH` read another repository on this machine: one
+    // outside the project loses rule approval, and one holding a secret (a home-rooted
+    // dotfiles repository) needs a person.
+    for c in &cmds {
+        let argv = strip_wrappers(&c.argv, Strip::All);
+        let Some((name, args)) = argv.split_first() else {
+            continue;
+        };
+        if basename(name) != "git" {
+            continue;
+        }
+        let Some(source) = crate::git::fetch_source(args) else {
+            continue;
+        };
+        let path = source.strip_prefix("file://").unwrap_or(&source);
+        let looks_local = source.starts_with("file://")
+            || path.starts_with(['/', '.', '~'])
+            || cwds.iter().any(|d| d.join(path).exists());
+        if !looks_local {
+            continue;
+        }
+        let paths: Vec<PathBuf> = cwds
+            .iter()
+            .flat_map(|cwd| resolve(path, cwd, &p.home))
+            .collect();
+        if let Some(dir) = paths.iter().find(|d| cx.holds_secret(d)) {
+            asks.push((
+                AskKind::Sticky,
+                format!(
+                    "`{}` fetches from {}, which holds a secret path",
+                    show(c),
+                    dir.display()
+                ),
+            ));
+        } else if !paths.iter().all(|d| cx.inside_root(d)) {
+            asks.push((
+                AskKind::Plain,
+                format!("`{}` fetches from {source}, outside the project", show(c)),
+            ));
+        }
+    }
+
+    // Content from a source that is not already trusted: a URL or path, a fresh clone,
+    // a new remote, `FETCH_HEAD`, or a remote name the repository does not configure.
+    let remotes = configured_remotes(&p.project_root);
+    for c in &cmds {
+        let argv = strip_wrappers(&c.argv, Strip::All);
+        let Some((name, args)) = argv.split_first() else {
+            continue;
+        };
+        if basename(name) != "git" {
+            continue;
+        }
+        let exists = |w: &str| cwds.iter().any(|d| d.join(w).exists());
+        if crate::git::pathspec_magic(args) {
+            asks.push((
+                AskKind::Protected,
+                format!(
+                    "`{}` checks out a pathspec with a glob or magic, which may reach protected paths",
+                    show(c)
+                ),
+            ));
+        }
+        if let Some((sticky, why)) = crate::git::untrusted_source(args, &remotes, &exists) {
+            let kind = if sticky {
+                AskKind::Sticky
+            } else {
+                AskKind::Plain
+            };
+            asks.push((kind, format!("`{}` {why}", show(c))));
+        }
+    }
+
+    // git discovers the repository from where it runs: a bare-looking directory or a
+    // `.git` file on the way up to the project root may be one planted in the tree, whose
+    // config runs programs.
+    // `cd` and `pushd` targets as written, so `cd -P link/..` and `cd link/../` resolve
+    // through the link when walked on their real path.
+    let cd_raw: Vec<PathBuf> = cmds
+        .iter()
+        .filter_map(|c| {
+            let argv = strip_wrappers(&c.argv, Strip::All);
+            let (name, args) = argv.split_first()?;
+            if !matches!(basename(name).as_str(), "cd" | "pushd") {
+                return None;
+            }
+            let mut after_dashes = false;
+            args.iter()
+                .find(|a| {
+                    if after_dashes {
+                        return true;
+                    }
+                    if *a == "--" {
+                        after_dashes = true;
+                        return false;
+                    }
+                    !a.starts_with('-')
+                })
+                .cloned()
+        })
+        .flat_map(|t| {
+            let t = expand_home(&t, &p.home).unwrap_or(t);
+            cwds.iter().map(move |cwd| cwd.join(&t)).collect::<Vec<_>>()
+        })
+        .collect();
+    if runs_git
+        && let Some(repo) = cwds
+            .iter()
+            .chain(&git_runs_in_raw)
+            .chain(&cd_raw)
+            .chain([&call.cwd.to_path_buf()])
+            .find_map(|d| cx.embedded_repo(d))
+    {
+        asks.push((
+            AskKind::Sticky,
+            format!(
+                "git would run in or above {}, which may be a repository planted in the project, or is outside it",
+                repo.display()
+            ),
+        ));
+    }
+
+    // 3. Secret paths in any word or redirect target.
+    let mut brace_overflow: Option<String> = None;
+    for c in &cmds {
+        let words = c
+            .argv
+            .iter()
+            .chain(c.assignments.iter().map(|(_, v)| v))
+            .chain(
+                c.redirects
+                    .iter()
+                    .filter(|r| !r.op.starts_with("<<"))
+                    .map(|r| &r.target),
+            );
+        for w in words {
+            if expand_braces(w, BRACE_LIMIT).is_none() {
+                brace_overflow.get_or_insert_with(|| {
+                    format!(
+                        "`{w}` brace-expands to more than {BRACE_LIMIT} words, too many to check"
+                    )
+                });
+            }
+            match word_secrecy(cx, w, &cwds) {
+                Secrecy::Secret if has_expansion(w) => {
+                    return Outcome::Deny(format!(
+                        "`{}` names {w}, a path known only at run time that may be a secret path; this is never allowed",
+                        show(c)
+                    ));
+                }
+                Secrecy::Secret => {
+                    return Outcome::Deny(format!(
+                        "`{}` touches a secret path ({w}); this is never allowed",
+                        show(c)
+                    ));
+                }
+                Secrecy::Unknown => asks.push((
+                    AskKind::Sticky,
+                    format!(
+                        "`{}` names {w}, which passes through a symlink that cannot be resolved and may reach a secret",
+                        show(c)
+                    ),
+                )),
+                Secrecy::Not => {}
+            }
+        }
+    }
+
+    // `git show REV:PATH` and `:PATH` read a file from the repository's objects or index:
+    // PATH is from the top of the repository, or from cwd when it starts with `./`.
+    let mut rev_bases = cwds.clone();
+    rev_bases.push(normalize(&p.project_root));
+    // The repository git finds: the nearest directory above each cwd holding `.git`,
+    // which may be home for a dotfiles repository.
+    let toplevels_found: Vec<PathBuf> = cwds
+        .iter()
+        .filter_map(|cwd| cwd.ancestors().find(|d| d.join(".git").exists()))
+        .map(Path::to_path_buf)
+        .collect();
+    rev_bases.extend(toplevels_found.iter().cloned());
+    // A repository discovered above the project that holds a secret (a home-rooted
+    // dotfiles repository): any command that prints file contents from it may print one.
+    let outside_top = toplevels_found
+        .iter()
+        .find(|t| !cx.inside_root(t) && cx.holds_secret(t));
+    for c in &cmds {
+        let argv = strip_wrappers(&c.argv, Strip::All);
+        if let Some(top) = outside_top
+            && let Some((name, args)) = argv.split_first()
+            && basename(name) == "git"
+            && let Some(sub) = git_args(args).sub
+            && reads_git_content(&args[sub..])
+        {
+            asks.push((
+                AskKind::Sticky,
+                format!(
+                    "`{}` reads file contents from the repository at {}, which holds a secret path",
+                    show(c),
+                    top.display()
+                ),
+            ));
+        }
+        for path in git_rev_paths(&c.argv) {
+            // A directory pathspec reads everything below it.
+            if let Some(dir) = rev_bases
+                .iter()
+                .map(|b| b.join(&path))
+                .find(|d| cx.holds_secret(d))
+            {
+                asks.push((
+                    AskKind::Sticky,
+                    format!(
+                        "`{}` reads {} through git, which holds a secret path",
+                        show(c),
+                        dir.display()
+                    ),
+                ));
+            }
+            if path.is_empty() {
+                continue;
+            }
+            match word_secrecy(cx, &path, &rev_bases) {
+                Secrecy::Secret => {
+                    return Outcome::Deny(format!(
+                        "`{}` reads the secret path {path} from git; this is never allowed",
+                        show(c)
+                    ));
+                }
+                Secrecy::Unknown => asks.push((
+                    AskKind::Sticky,
+                    format!(
+                        "`{}` names {path}, which passes through a symlink that cannot be resolved",
+                        show(c)
+                    ),
+                )),
+                Secrecy::Not => {}
+            }
+            for base in &rev_bases {
+                if let Some(r) = path_rule(p, RuleKind::Deny, "Read", &base.join(&path), call.cwd) {
+                    return Outcome::Deny(format!(
+                        "`{}` reads {path} from git, which matches the deny rule {}",
+                        show(c),
+                        rule_text(r)
+                    ));
+                }
+            }
+        }
+    }
+
+    // 4. Deny rules, on the command, on its arguments read as paths (Read rules), and on
+    // redirect targets.
+    for c in &cmds {
+        for arg in c.argv.iter().skip(1) {
+            for cwd in &cwds {
+                // Joined as written, so `path_rule` and `covers_below` see `link/..` through the link.
+                let joined = cwd.join(expand_home(arg, &p.home).unwrap_or_else(|| arg.clone()));
+                if let Some(r) = path_rule(p, RuleKind::Deny, "Read", &joined, call.cwd) {
+                    return Outcome::Deny(format!(
+                        "`{}` names {arg}, which matches the deny rule {}",
+                        show(c),
+                        rule_text(r)
+                    ));
+                }
+                // A directory above a denied path lets a recursive reader reach it.
+                let cwd_n = normalize(call.cwd);
+                if let Some(r) = p.deny.iter().find(|r| {
+                    r.names_tool("Read", RuleKind::Deny)
+                        && forms(&joined)
+                            .iter()
+                            .any(|f| r.covers_below(f, &cwd_n, &p.home))
+                }) {
+                    asks.push((
+                        AskKind::Plain,
+                        format!(
+                            "`{}` names {arg}, a directory holding paths the deny rule {} covers",
+                            show(c),
+                            rule_text(r)
+                        ),
+                    ));
+                }
+            }
+        }
+        if let Some(r) = p.deny.iter().find(|r| r.matches_command(c, RuleKind::Deny)) {
+            return Outcome::Deny(format!(
+                "`{}` matches the deny rule {}",
+                show(c),
+                rule_text(r)
+            ));
+        }
+        let targets = c.redirects.iter().flat_map(|r| {
+            [(r.input_file(), "Read"), (r.output_file(), "Edit")]
+                .into_iter()
+                .filter_map(|(t, tool)| Some((t?, tool)))
+        });
+        for (target, tool) in targets {
+            for path in cwds.iter().flat_map(|cwd| resolve(target, cwd, &p.home)) {
+                if let Some(r) = path_rule(p, RuleKind::Deny, tool, &path, call.cwd) {
+                    return Outcome::Deny(format!(
+                        "the redirect to {target} matches the deny rule {}",
+                        rule_text(r)
+                    ));
+                }
+            }
+        }
+    }
+
+    // 2. The Denied class, and words only known at run time, which could be in it.
+    for c in &cmds {
+        if let Some(class) = denied_class(c) {
+            asks.push((
+                AskKind::Sticky,
+                format!("`{}` is in the Denied class ({class})", show(c)),
+            ));
+        } else if reads_script_from_stdin(&c.argv) {
+            asks.push((
+                AskKind::Sticky,
+                format!("`{}` runs a script read from standard input", show(c)),
+            ));
+        }
+        // A declaration names the variable as a word (`export GLOBIGNORE`).
+        let glob_vars = ["GLOBIGNORE", "BASHOPTS", "SHELLOPTS"];
+        // `env NAME=value cmd` assigns too.
+        let env_args = c
+            .argv
+            .iter()
+            .position(|w| basename(w) == "env")
+            .map_or(&[][..], |i| &c.argv[i + 1..]);
+        let names_glob_var = c
+            .assignments
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .chain(c.argv.iter().skip(1).map(String::as_str))
+            .chain(
+                env_args
+                    .iter()
+                    .filter_map(|a| a.split_once('=').map(|(n, _)| n)),
+            )
+            .find(|n| glob_vars.contains(n));
+        if let Some(var) = names_glob_var {
+            asks.push((
+                AskKind::Sticky,
+                format!(
+                    "`{}` sets {var}, which can make globs reach hidden files",
+                    show(c)
+                ),
+            ));
+        }
+        if let Some(what) = changes_globbing_or_names(&c.argv) {
+            asks.push((AskKind::Sticky, format!("`{}` {what}", show(c))));
+        }
+        if reads_recursively(&c.argv) {
+            let argv = strip_wrappers(&c.argv, Strip::All);
+            if tar_changes_directory(argv) {
+                asks.push((
+                    AskKind::Sticky,
+                    format!(
+                        "`{}` uses tar -C, which reads its operands from another directory",
+                        show(c)
+                    ),
+                ));
+            }
+            let mut dirs: Vec<PathBuf> = Vec::new();
+            let (operands, reads_cwd) = reader_operands(argv);
+            for a in &operands {
+                // Too many words to check: assume the worst.
+                let Some(words) = expand_braces(a, BRACE_LIMIT) else {
+                    dirs.push(PathBuf::from("/"));
+                    continue;
+                };
+                for w in words {
+                    // tree-sitter read every word as literal text: `'$HOME'` is no
+                    // expansion. A `~` is expanded either way.
+                    if !c.non_literal && !w.starts_with('~') {
+                        let literal: PathBuf = Path::new(&w)
+                            .components()
+                            .take_while(|c| !has_glob(&c.as_os_str().to_string_lossy()))
+                            .collect();
+                        dirs.extend(cwds.iter().map(|cwd| cwd.join(&literal)));
+                        continue;
+                    }
+                    let w = expand_home(&w, &p.home).unwrap_or(w);
+                    // A first component known only at run time may be any directory.
+                    if Path::new(&w)
+                        .components()
+                        .next()
+                        .is_some_and(|c| has_expansion(&c.as_os_str().to_string_lossy()))
+                    {
+                        dirs.push(PathBuf::from("/"));
+                        continue;
+                    }
+                    // A glob or run-time word may name anything below its literal
+                    // directories, so those are what is tested.
+                    let w = dynamic_as_glob(&w);
+                    let literal: PathBuf = Path::new(&w)
+                        .components()
+                        .take_while(|c| !has_glob(&c.as_os_str().to_string_lossy()))
+                        .collect();
+                    dirs.extend(cwds.iter().map(|cwd| cwd.join(&literal)));
+                }
+            }
+            // With no directory operand, it reads the current one.
+            if reads_cwd {
+                dirs.extend(cwds.iter().cloned());
+            }
+            // A directory above what a Read deny rule covers lets the reader reach it;
+            // this holds under bypass too.
+            let cwd_n = normalize(call.cwd);
+            if let Some((dir, r)) = dirs.iter().find_map(|d| {
+                p.deny
+                    .iter()
+                    .find(|r| {
+                        r.names_tool("Read", RuleKind::Deny)
+                            && forms(d).iter().any(|f| r.covers_below(f, &cwd_n, &p.home))
+                    })
+                    .map(|r| (d, r))
+            }) {
+                asks.push((
+                    AskKind::Sticky,
+                    format!(
+                        "`{}` reads {} recursively, which holds paths the deny rule {} covers",
+                        show(c),
+                        dir.display(),
+                        rule_text(r)
+                    ),
+                ));
+            }
+            if let Some(dir) = dirs.iter().find(|d| cx.holds_secret(d)) {
+                asks.push((
+                    AskKind::Sticky,
+                    format!(
+                        "`{}` reads {} recursively, which holds a secret path",
+                        show(c),
+                        dir.display()
+                    ),
+                ));
+            } else if let Some(dir) = dirs.iter().find(|d| {
+                let hidden = reads_hidden(argv)
+                    || sets_ripgrep_config(c)
+                    || argv.iter().any(|a| a.starts_with("--ignore-file"))
+                    || cx.ignore_negated_above(d);
+                cx.scan_for_secrets(d, hidden, follows_links(argv))
+            }) {
+                asks.push((
+                    AskKind::Sticky,
+                    format!(
+                        "`{}` reads {} recursively, which holds a file that looks secret or is too large to check",
+                        show(c),
+                        dir.display()
+                    ),
+                ));
+            }
+        }
+        if c.non_literal || args_from_stdin(&c.argv) {
+            // A run-time word in a Denied-class tool may be its denied subcommand, and a
+            // run-time command name may be any tool.
+            let name = strip_wrappers(&c.argv, Strip::All)
+                .first()
+                .cloned()
+                .unwrap_or_default();
+            let kind = if is_dynamic(&name) || is_denied_tool(&basename(&name)) {
+                AskKind::Sticky
+            } else {
+                AskKind::NonLiteral
+            };
+            asks.push((
+                kind,
+                format!(
+                    "`{}` has a word known only at run time, so no allow rule approves it",
+                    show(c)
+                ),
+            ));
+        }
+        if let Some(r) = c.redirects.iter().find(|r| r.is_network()) {
+            asks.push((
+                AskKind::Sticky,
+                format!("`{}` redirects to the network socket {}", show(c), r.target),
+            ));
+        } else if let Some(r) = c.redirects.iter().find(|r| r.is_risky()) {
+            asks.push((
+                AskKind::NonLiteral,
+                format!(
+                    "`{}` redirects to {}, a target known only at run time",
+                    show(c),
+                    r.target
+                ),
+            ));
+        }
+    }
+
+    if plan {
+        if let Some(e) = &gate_error {
+            return Outcome::Deny(format!(
+                "plan mode runs only read-only commands, and this one is outside the narrow grammar automatic approval reads: {e}"
+            ));
+        }
+        if let Some(c) = cmds.iter().find(|c| !is_read_only(c)) {
+            return Outcome::Deny(format!(
+                "plan mode runs only read-only commands; `{}` is not one",
+                show(c)
+            ));
+        }
+    }
+
+    // 5. Ask rules.
+    for c in &cmds {
+        if let Some(r) = p.ask.iter().find(|r| r.matches_command(c, RuleKind::Ask)) {
+            asks.push((
+                AskKind::Sticky,
+                format!("`{}` matches the ask rule {}", show(c), rule_text(r)),
+            ));
+        }
+    }
+
+    // Writes to protected paths ask, as Edit does. A redirect target resolves from every
+    // directory a `cd`, `pushd` or `git -C` may have moved to, as write operands do.
+    for c in &cmds {
+        for target in c.redirects.iter().filter_map(|r| r.output_file()) {
+            if cwds
+                .iter()
+                .flat_map(|cwd| resolve(target, cwd, &p.home))
+                .any(|path| cx.is_protected(&path))
+            {
+                asks.push((
+                    AskKind::Protected,
+                    format!("`{}` writes to the protected path {target}", show(c)),
+                ));
+            }
+        }
+    }
+
+    // Paths git writes through an option (`--output`, `-o`, `--prefix`, `config --file`,
+    // `bundle create FILE`), and the destinations of `cp`, `mv`, `install`, `ln`, `rsync`,
+    // `tee`, `dd of=` and in-place `sed`/`perl`, are writes: Edit deny rules, protected
+    // paths and the project bound apply as they do to Edit.
+    for c in &cmds {
+        let argv = strip_wrappers(&c.argv, Strip::All);
+        let Some((name, args)) = argv.split_first() else {
+            continue;
+        };
+        let is_mv = basename(name) == "mv";
+        let Writes { targets, sources } = if basename(name) == "git" {
+            Writes {
+                targets: crate::git::output_paths(args, &|name| {
+                    is_git_revision(name, &p.project_root, &cwds)
+                }),
+                ..Writes::default()
+            }
+        } else {
+            write_targets(argv)
+        };
+        // A `.git` or a git directory copied anywhere plants a repository there, and a
+        // protected path moved away is changed.
+        for source in &sources {
+            let paths: Vec<PathBuf> = cwds
+                .iter()
+                .flat_map(|cwd| resolve(source, cwd, &p.home))
+                .collect();
+            let plants = paths.iter().any(|s| {
+                s.file_name().is_some_and(|n| n == ".git")
+                    || looks_like_git_dir(s)
+                    || std::fs::symlink_metadata(s.join(".git")).is_ok()
+            });
+            if plants || (is_mv && paths.iter().any(|s| cx.is_protected(s))) {
+                asks.push((
+                    AskKind::Protected,
+                    format!(
+                        "`{}` copies or moves {source}, a git directory or protected path",
+                        show(c)
+                    ),
+                ));
+            }
+        }
+        for target in targets {
+            let paths: Vec<PathBuf> = cwds
+                .iter()
+                .flat_map(|cwd| resolve(&target, cwd, &p.home))
+                .collect();
+            for path in &paths {
+                if let Some(r) = path_rule(p, RuleKind::Deny, "Edit", path, call.cwd) {
+                    return Outcome::Deny(format!(
+                        "`{}` writes {target}, which matches the deny rule {}",
+                        show(c),
+                        rule_text(r)
+                    ));
+                }
+            }
+            if paths
+                .iter()
+                .any(|path| cx.is_protected(path) || cx.dir_holds_protected(path))
+            {
+                asks.push((
+                    AskKind::Protected,
+                    format!("`{}` writes to the protected path {target}", show(c)),
+                ));
+            } else if !paths.iter().all(|path| cx.inside_root(path)) {
+                asks.push((
+                    AskKind::Plain,
+                    format!("`{}` writes {target}, outside the project", show(c)),
+                ));
+            }
+        }
+    }
+
+    // 6. Every command allowed by a rule or read-only, and none after a `cd` out of the
+    // project.
+    if taint_all && let Some(c) = cmds.first() {
+        asks.push((
+            AskKind::Plain,
+            format!(
+                "`{}` runs in a list where a loop or function may `cd` out of the project",
+                show(c)
+            ),
+        ));
+    }
+    // An assignment exported to later commands (`VISUAL=...; git commit`).
+    if let Some(c) = cmds.iter().find(|c| sets_shell_variable(c)) {
+        asks.push((
+            AskKind::Plain,
+            format!(
+                "`{}` sets a variable later commands may read from their environment",
+                show(c)
+            ),
+        ));
+    }
+    if let Some(c) = after_cd {
+        asks.push((
+            AskKind::Plain,
+            format!(
+                "`{}` runs after a `cd` that leaves the project or cannot be followed",
+                show(c)
+            ),
+        ));
+    }
+    // Approval needs the strict lexer's reading, and every command of both readings
+    // read-only or allowed by a rule.
+    let unapproved = |c: &&SimpleCommand| {
+        !is_read_only(c)
+            && !p
+                .allow
+                .iter()
+                .any(|r| r.matches_command(c, RuleKind::Allow))
+    };
+    if let Some(e) = &gate_error {
+        asks.push((
+            AskKind::NonLiteral,
+            format!(
+                "the command is outside the narrow grammar automatic approval reads ({e}), so no allow rule or read-only check approves it"
+            ),
+        ));
+    } else if let Some(c) = cmds.iter().find(unapproved) {
+        asks.push((
+            AskKind::Plain,
+            format!(
+                "`{}` is not read-only and no allow rule matches it",
+                show(c)
+            ),
+        ));
+    }
+
+    // Last, so its reason wins among equals: an expansion too large to check is an Ask,
+    // non-literal like any other brace expansion, never a Deny.
+    if let Some(reason) = brace_overflow {
+        asks.push((AskKind::NonLiteral, reason));
+    }
+    match asks.into_iter().max_by_key(|(kind, _)| *kind) {
+        Some((kind, reason)) => Outcome::Ask(kind, reason),
+        None => Outcome::Allow,
+    }
+}
+
+/// Where a command's relative words may resolve, and where approval stops.
+struct CwdTrack {
+    /// The call's cwd and every directory a `cd`, `pushd` or `popd` may move to, tracked in
+    /// order so `cd .. && cd ..` reaches two levels up. A target known only at run time,
+    /// `cd -`, `popd` and a `CDPATH` assignment add home and `/`.
+    cwds: Vec<PathBuf>,
+    /// The index of the first command after a `cd` that leaves the project or cannot be
+    /// followed, or after a `CDPATH` assignment. From there on nothing is approved
+    /// automatically.
+    taint_after: Option<usize>,
+    /// A `cd` in a loop or function body may leave the project before any command of the
+    /// list runs again, so nothing in it is approved automatically.
+    taint_all: bool,
+}
+
+fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
+    let home = normalize(&cx.p.home);
+    let mut cur = normalize(cwd);
+    let mut cwds = vec![cur.clone()];
+    let mut taint_after: Option<usize> = None;
+    let mut taint_all = false;
+    let mut cdpath: Vec<PathBuf> = Vec::new();
+    for (i, c) in cmds.iter().enumerate() {
+        for (name, value) in &c.assignments {
+            if name == "CDPATH" {
+                taint_after.get_or_insert(i);
+                cdpath.extend(value.split(':').map(|d| {
+                    normalize(&cur.join(expand_home(d, &home).unwrap_or_else(|| d.to_owned())))
+                }));
+                cwds.extend([home.clone(), PathBuf::from("/")]);
+            }
+        }
+        let argv = strip_wrappers(&c.argv, Strip::All);
+        let Some((name, args)) = argv.split_first() else {
+            continue;
+        };
+        let name = basename(name);
+        if !matches!(name.as_str(), "cd" | "pushd" | "popd") {
+            continue;
+        }
+        let target = args.iter().find(|a| !a.starts_with('-'));
+        // In a loop or function body, a `cd` that is not to a fixed directory in the
+        // project may run any number of times: `cd ..` three times reaches home. Every
+        // directory above, home and `/` become possible cwds.
+        let fixed_inside = target
+            .filter(|t| name != "popd" && !c.non_literal && !is_dynamic(t))
+            .map(|t| PathBuf::from(expand_home(t, &home).unwrap_or_else(|| t.clone())))
+            .is_some_and(|t| t.is_absolute() && cx.inside_root(&t));
+        if c.repeats && !fixed_inside {
+            taint_all = true;
+            cwds.extend(cur.ancestors().map(Path::to_path_buf));
+            cwds.extend([home.clone(), PathBuf::from("/")]);
+        }
+        match target {
+            Some(t) if name != "popd" && !c.non_literal && !is_dynamic(t) => {
+                let t = expand_home(t, &home).unwrap_or_else(|| t.clone());
+                let next = normalize(&cur.join(&t));
+                // With CDPATH set, a relative target may resolve under any of its entries.
+                for base in &cdpath {
+                    cwds.push(normalize(&base.join(&t)));
+                }
+                if !cx.inside_root(&cur.join(&t)) {
+                    taint_after.get_or_insert(i);
+                }
+                cwds.push(next.clone());
+                cur = next;
+            }
+            None if name == "cd" => {
+                taint_after.get_or_insert(i);
+                cwds.push(home.clone());
+                cur = home.clone();
+            }
+            _ => {
+                taint_after.get_or_insert(i);
+                cwds.extend([home.clone(), PathBuf::from("/")]);
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    cwds.retain(|d| seen.insert(d.clone()));
+    CwdTrack {
+        cwds,
+        taint_after,
+        taint_all,
+    }
+}
+
+/// The paths git reads from its objects, index or work tree: `REV:PATH`, `:PATH` and
+/// `:N:PATH` operands, `:/PATH` and `:(magic)PATH` pathspecs, every word after `--`, and,
+/// for a subcommand that prints file contents, every operand (a revision such as `HEAD`
+/// read as a path names nothing). An empty path is the top of the repository.
+fn git_rev_paths(argv: &[String]) -> Vec<String> {
+    let argv = strip_wrappers(argv, Strip::All);
+    let Some((name, args)) = argv.split_first() else {
+        return Vec::new();
+    };
+    if basename(name) != "git" {
+        return Vec::new();
+    }
+    let Some(sub) = git_args(args).sub else {
+        return Vec::new();
+    };
+    // A pathspec `:/PATH` or `:(magic)PATH` is from the top of the repository.
+    let pathspec = |a: &str| -> String {
+        let a = a.strip_prefix(':').unwrap_or(a);
+        let a = match a.strip_prefix('(') {
+            Some(magic) => magic.split_once(')').map_or("", |(_, p)| p),
+            None => a,
+        };
+        a.trim_start_matches(['/', '!', '^']).to_owned()
+    };
+    let mut out = Vec::new();
+    let mut after_dashes = false;
+    let content = reads_git_content(&args[sub..]);
+    for a in &args[sub + 1..] {
+        if a == "--" && !after_dashes {
+            after_dashes = true;
+        } else if after_dashes || (content && !a.starts_with('-') && !a.contains(':')) {
+            out.push(if a.starts_with(':') {
+                pathspec(a)
+            } else {
+                a.clone()
+            });
+        } else if a.starts_with('-') || a.contains("://") {
+            continue;
+        } else if let Some(rest) = a.strip_prefix(':') {
+            let path = match rest.split_once(':') {
+                Some(("0" | "1" | "2" | "3", path)) => path.to_owned(),
+                _ => pathspec(a),
+            };
+            out.push(path);
+        } else if let Some((_, path)) = a.split_once(':') {
+            out.push(path.trim_start_matches('/').to_owned());
+        }
+    }
+    out
+}
+
+/// Whether `git SUB ARGS` prints file contents from the repository: `show`, `grep`,
+/// `diff`, `archive`, `blame`, `cat-file`, `format-patch`, `difftool`, `range-diff`, and
+/// `log`/`whatchanged` with a patch (`-p`, `-u`, `-L`, `--patch`, `--cc` and the like).
+fn reads_git_content(sub_and_args: &[String]) -> bool {
+    let Some((sub, rest)) = sub_and_args.split_first() else {
+        return false;
+    };
+    match sub.as_str() {
+        "show" | "grep" | "diff" | "archive" | "blame" | "annotate" | "cat-file"
+        | "format-patch" | "difftool" | "range-diff" => true,
+        "log" | "whatchanged" | "shortlog" => rest.iter().any(|a| {
+            (is_short_cluster(a) && a.contains(['p', 'u', 'L']))
+                || a.starts_with("-U")
+                || [
+                    "--patch",
+                    "--cc",
+                    "--unified",
+                    "--word-diff",
+                    "--line-prefix",
+                    "--diff-merges",
+                ]
+                .iter()
+                .any(|o| a.starts_with(o))
+                || a == "-c"
+                || a == "-m"
+                || a.starts_with("--pat")
+        }),
+        _ => false,
+    }
+}
+
+/// The directories a git command works in, normalized and as written, and why it needs a
+/// person if one is outside the project or known only at run time.
+#[derive(Default)]
+struct GitDirs {
+    dirs: Vec<PathBuf>,
+    raw: Vec<PathBuf>,
+    leaves: Option<String>,
+}
+
+/// The directories `git -C DIR`, `--work-tree=DIR` and `--git-dir=DIR` make `c` work in,
+/// from each cwd,
+/// and why `c` needs a person if one of them is outside the project or known only at
+/// run time.
+fn git_dirs(cx: &Ctx, c: &SimpleCommand, cwds: &[PathBuf]) -> GitDirs {
+    let argv = strip_wrappers(&c.argv, Strip::All);
+    let Some((name, args)) = argv.split_first() else {
+        return GitDirs::default();
+    };
+    if basename(name) != "git" {
+        return GitDirs::default();
+    }
+    let mut bases = cwds.to_vec();
+    let mut raw_bases = cwds.to_vec();
+    let mut dirs = Vec::new();
+    let mut raw = Vec::new();
+    for (flag, value) in git_args(args).globals {
+        if !matches!(flag.as_str(), "-C" | "--work-tree" | "--git-dir") {
+            continue;
+        }
+        let Some(v) = value else { continue };
+        if is_dynamic(&v) {
+            return GitDirs {
+                dirs,
+                raw,
+                leaves: Some(format!(
+                    "`{}` runs git in {v}, a directory known only at run time",
+                    show(c)
+                )),
+            };
+        }
+        let v = expand_home(&v, &cx.p.home).unwrap_or(v);
+        let here: Vec<PathBuf> = bases.iter().map(|b| normalize(&b.join(&v))).collect();
+        // As written, so `link/..` resolves through the link as git's chdir does.
+        let raw_here: Vec<PathBuf> = raw_bases.iter().map(|b| b.join(&v)).collect();
+        dirs.extend(here.iter().cloned());
+        raw.extend(raw_here.iter().cloned());
+        // `-C` moves git's cwd, so later ones and `--work-tree` resolve from it.
+        if flag == "-C" {
+            bases = here;
+            raw_bases = raw_here;
+        }
+    }
+    let leaves = dirs.iter().find(|d| !cx.inside_root(d)).map(|d| {
+        format!(
+            "`{}` runs git in {}, outside the project",
+            show(c),
+            d.display()
+        )
+    });
+    GitDirs { dirs, raw, leaves }
+}
+
+/// Whether a shell word may name a secret path, read as a path from each possible cwd,
+/// with home expanded, and including the part after an `=` (`--key=~/.ssh/id`).
+/// Brace expansions larger than this ask rather than being checked word by word.
+const BRACE_LIMIT: usize = 1024;
+
+fn word_secrecy(cx: &Ctx, word: &str, cwds: &[PathBuf]) -> Secrecy {
+    // Brace expansion first: `.{e,x}nv` is `.env` and `.xnv`. A larger one asks (above).
+    let Some(words) = expand_braces(word, BRACE_LIMIT) else {
+        return Secrecy::Not;
+    };
+    words
+        .iter()
+        .map(|w| expanded_word_secrecy(cx, w, cwds))
+        .max()
+        .unwrap_or(Secrecy::Not)
+}
+
+fn expanded_word_secrecy(cx: &Ctx, word: &str, cwds: &[PathBuf]) -> Secrecy {
+    let mut worst = Secrecy::Not;
+    let mut candidates = vec![word.to_owned()];
+    if let Some((_, after)) = word.split_once('=') {
+        candidates.push(after.to_owned());
+    }
+    // Text attached to a short option, after any letter of the cluster: `grep -if.env`
+    // and `file -bm.env` both read `.env`.
+    if word.starts_with('-') && !word.starts_with("--") {
+        candidates.extend(
+            word.char_indices()
+                .skip(2)
+                .map(|(i, _)| word[i..].to_owned()),
+        );
+    }
+    // `@FILE` and `<FILE` name files to read in curl and the like, anywhere in a value:
+    // the rest is split on `,`, `;` and `"`, and `name=`, `type=`, `filename=` and
+    // `headers=` prefixes are dropped, so every segment is checked as a path
+    // (`-F 'f=@"a",".env"'`, `-F 'f=@a;filename=x,.env'`, `--variable x@.env`).
+    let file_refs: Vec<String> = word
+        .match_indices(['@', '<'])
+        .flat_map(|(i, _)| {
+            word[i + 1..]
+                .split([',', ';', '"'])
+                .map(|seg| {
+                    ["name=", "type=", "filename=", "headers="]
+                        .iter()
+                        .find_map(|p| seg.strip_prefix(p))
+                        .unwrap_or(seg)
+                        .to_owned()
+                })
+                .collect::<Vec<_>>()
+        })
+        .filter(|f| !f.is_empty())
+        .collect();
+    candidates.extend(file_refs);
+    // A word that substitutes its directory (`$(cmd)/.ssh/id_rsa`) could start at home or
+    // at the Fusor directory, so each static tail after a `/` is tried from both.
+    if word.contains(['$', '`']) {
+        for (i, _) in word.match_indices('/') {
+            let tail = &word[i + 1..];
+            if tail.contains(['$', '`']) {
+                continue;
+            }
+            for b in [&cx.p.home, &cx.p.fusor_dir] {
+                worst = worst.max(expanded_word_secrecy(cx, tail, &[normalize(b)]));
+                if worst == Secrecy::Secret {
+                    return worst;
+                }
+            }
+        }
+    }
+    for candidate in candidates {
+        // `~+` and `~-` are the current and previous directories: any directory the
+        // command may be in.
+        let relative_to_cwd = candidate
+            .strip_prefix("~+")
+            .or_else(|| candidate.strip_prefix("~-"))
+            .filter(|rest| rest.is_empty() || rest.starts_with('/'));
+        let mut bases = cwds.to_vec();
+        if candidate.starts_with("~-") {
+            // The previous directory comes from the environment: it may be anywhere.
+            bases.extend([normalize(&cx.p.home), PathBuf::from("/")]);
+        }
+        let candidate = match relative_to_cwd {
+            Some(rest) => format!(".{rest}"),
+            None => expand_home(&candidate, &cx.p.home).unwrap_or(candidate),
+        };
+        // Each expansion or substitution stands for any text.
+        let candidate = dynamic_as_glob(&candidate);
+        if candidate.is_empty() {
+            continue;
+        }
+        let globbed = candidate.contains(['*', '?', '[']);
+        for cwd in &bases {
+            // Joined as written: `link/..` must go through the link, so no lexical
+            // normalization before the link walk.
+            let path = cwd.join(&candidate);
+            let found = if globbed {
+                cx.glob_secrecy(&path)
+            } else {
+                cx.secrecy(&path)
+            };
+            worst = worst.max(found);
+            if worst == Secrecy::Secret {
+                return worst;
+            }
+        }
+    }
+    worst
+}
+
+/// Whether a `git checkout`/`restore` operand names a revision rather than a path: `HEAD`,
+/// `@`, any `*_HEAD` (`ORIG_HEAD`, `MERGE_HEAD`; `FETCH_HEAD` has its own rule), revision
+/// syntax (`~`, `^`, `@{`), or a branch, tag or remote ref of the project's repository
+/// (loose or in `packed-refs`). A name that also exists as a path from some cwd stays a
+/// path, to fail safe.
+fn is_git_revision(name: &str, project_root: &Path, cwds: &[PathBuf]) -> bool {
+    if cwds
+        .iter()
+        .any(|d| std::fs::symlink_metadata(d.join(name)).is_ok())
+    {
+        return false;
+    }
+    if name == "HEAD" || name == "@" || name.ends_with("_HEAD") {
+        return true;
+    }
+    if name.contains(['~', '^']) || name.contains("@{") {
+        return true;
+    }
+    let git = project_root.join(".git");
+    let loose = ["refs/heads", "refs/tags", "refs/remotes"]
+        .iter()
+        .any(|d| git.join(d).join(name).is_file());
+    let packed = std::fs::read_to_string(git.join("packed-refs")).is_ok_and(|text| {
+        text.lines().any(|l| {
+            l.split_whitespace().nth(1).is_some_and(|r| {
+                ["refs/heads/", "refs/tags/", "refs/remotes/"]
+                    .iter()
+                    .any(|p| r.strip_prefix(p) == Some(name))
+            })
+        })
+    });
+    loose || packed
+}
+
+/// What a command writes through its operands.
+#[derive(Default)]
+struct Writes {
+    /// Paths it may write.
+    targets: Vec<String>,
+    /// Paths it copies, moves or links, whose own kind matters (a `.git` or git directory
+    /// copied anywhere plants a repository; a moved protected path is changed).
+    sources: Vec<String>,
+}
+
+/// The paths a command writes: for `cp`, `mv`, `install`, `ln` and `rsync`, every
+/// non-option word (GNU options may follow the operands, so the destination need not be
+/// last), the value of `t` in any short cluster (`-vt DIR`, `-at.git/hooks`), and of any
+/// prefix of `--target-directory` down to `--t`, plus `DEST/basename(SOURCE)` for each
+/// pair; the files of `tee`; `dd of=FILE`; and the files `sed`/`perl` edit in place (`-i`
+/// in a cluster or any prefix of `--in-place` down to `--i`; the script word is checked
+/// too, which is harmless).
+fn write_targets(argv: &[String]) -> Writes {
+    let Some((name, args)) = argv.split_first() else {
+        return Writes::default();
+    };
+    let operands = || {
+        let mut out = Vec::new();
+        let mut after_dashes = false;
+        for a in args {
+            if after_dashes || a == "-" || !a.starts_with('-') {
+                out.push(a.clone());
+            } else if a == "--" {
+                after_dashes = true;
+            }
+        }
+        out
+    };
+    let long_prefix = |a: &str, full: &str| {
+        let word = a.split('=').next().unwrap_or(a);
+        word.len() > 2 && full.starts_with(word)
+    };
+    let in_place = |flag: char| {
+        args.iter().any(|a| {
+            (is_short_cluster(a) && a.contains(flag))
+                || (a.starts_with("--") && long_prefix(a, "--in-place"))
+        })
+    };
+    let tool = basename(name);
+    match tool.as_str() {
+        "cp" | "mv" | "install" | "ln" | "rsync" => {
+            let mut dirs = Vec::new();
+            let mut rsync_dirs: Vec<String> = Vec::new();
+            let mut i = 0;
+            while let Some(a) = args.get(i) {
+                i += 1;
+                if a == "--" {
+                    break;
+                }
+                // rsync writes backups, logs, temporary and partial files elsewhere.
+                if tool == "rsync"
+                    && a.starts_with("--")
+                    && [
+                        "--backup-dir",
+                        "--log-file",
+                        "--temp-dir",
+                        "--partial-dir",
+                        "--write-batch",
+                        "--only-write-batch",
+                    ]
+                    .iter()
+                    .any(|o| long_prefix(a, o))
+                {
+                    let value = match a.split_once('=') {
+                        Some((_, v)) => Some(v.to_owned()),
+                        None => args.get(i).cloned(),
+                    };
+                    if let Some(v) = value {
+                        // A batch file also writes `PATH.sh`.
+                        if a.contains("write-b") || a.contains("only-w") {
+                            rsync_dirs.push(format!("{v}.sh"));
+                        }
+                        rsync_dirs.push(v);
+                    }
+                    continue;
+                }
+                // `-T DIR`, `-TDIR` or `-aTDIR`: the temporary directory.
+                if tool == "rsync"
+                    && is_short_cluster(a)
+                    && let Some(k) = a[1..].find('T')
+                {
+                    let rest = &a[1 + k + 1..];
+                    if rest.is_empty() {
+                        rsync_dirs.extend(args.get(i).cloned());
+                    } else {
+                        rsync_dirs.push(rest.to_owned());
+                    }
+                    continue;
+                }
+                if a.starts_with("--") && long_prefix(a, "--target-directory") {
+                    match a.split_once('=') {
+                        Some((_, v)) => dirs.push(v.to_owned()),
+                        None => dirs.extend(args.get(i).cloned()),
+                    }
+                } else if tool != "rsync"
+                    && is_short_cluster(a)
+                    && let Some(k) = a[1..].find('t')
+                {
+                    let rest = &a[1 + k + 1..];
+                    if rest.is_empty() {
+                        dirs.extend(args.get(i).cloned());
+                    } else {
+                        dirs.push(rest.to_owned());
+                    }
+                }
+            }
+            let ops = operands();
+            let mut targets = ops.clone();
+            targets.extend(dirs.iter().cloned());
+            // Relative to the cwd and to each destination.
+            for d in &rsync_dirs {
+                targets.push(d.clone());
+                for dest in &ops {
+                    targets.push(format!("{dest}/{d}"));
+                }
+            }
+            for dest in ops.iter().chain(&dirs) {
+                for src in &ops {
+                    if let Some(base) = Path::new(src).file_name() {
+                        targets.push(format!("{dest}/{}", base.to_string_lossy()));
+                    }
+                }
+            }
+            Writes {
+                targets,
+                sources: ops,
+            }
+        }
+        "tee" => Writes {
+            targets: operands(),
+            ..Writes::default()
+        },
+        "dd" => Writes {
+            targets: args
+                .iter()
+                .filter_map(|a| a.strip_prefix("of=").map(str::to_owned))
+                .collect(),
+            ..Writes::default()
+        },
+        "sed" | "gsed" | "perl" if in_place('i') => Writes {
+            targets: operands(),
+            ..Writes::default()
+        },
+        _ => Writes::default(),
+    }
+}
+
+/// Whether `argv` reads the files below the directories it is given: `rg`, `ag`, `ack`
+/// and `tar` always; `grep`, `diff`, `cp`, `scp`, `rsync` and `zip` with their recursive
+/// flags; `git diff|grep --no-index`; `find -exec` and the like; `fd -x|-X`.
+fn reads_recursively(argv: &[String]) -> bool {
+    let argv = strip_wrappers(argv, Strip::All);
+    let Some((name, args)) = argv.split_first() else {
+        return false;
+    };
+    // Long options match by any abbreviation that could reach them.
+    let flag = |short: &[char], long: &[&str]| {
+        args.iter().any(|a| {
+            let word = a.split('=').next().unwrap_or(a);
+            (is_short_cluster(a) && a.contains(short))
+                || long
+                    .iter()
+                    .any(|l| a.starts_with(l) || (word.len() > 2 && l.starts_with(word)))
+        })
+    };
+    match basename(name).as_str() {
+        "rg" | "ag" | "ack" | "tar" | "bsdtar" | "gtar" => true,
+        "grep" | "egrep" | "fgrep" => grep_recurses(args),
+        "diff" => flag(&['r'], &["--recursive"]),
+        "cp" | "scp" | "rsync" => flag(&['r', 'R', 'a'], &["--recursive", "--archive"]),
+        "zip" => flag(&['r'], &["--recurse-paths"]),
+        // `--no-index` compares or searches paths outside any repository.
+        "git" => {
+            let g = git_args(args);
+            let sub = g.sub.map(|i| args[i].as_str());
+            (g.unknown || matches!(sub, Some("diff" | "grep")))
+                && args.iter().any(|a| a.starts_with("--no-in"))
+        }
+        // Running a command on every file found reads them all.
+        "find" => args
+            .iter()
+            .any(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")),
+        "fd" | "fdfind" => args
+            .iter()
+            .any(|a| a.starts_with("--exec") || (is_short_cluster(a) && a.contains(['x', 'X']))),
+        _ => false,
+    }
+}
+
+/// The operands a recursive reader (already stripped of wrappers) reads, and whether it
+/// also reads the current directory. A searcher's first operand is its pattern unless an
+/// option gives the pattern; values of its known valued options are skipped; `--` ends the
+/// options. When unsure whether an option gave the pattern, nothing is skipped.
+fn reader_operands(argv: &[String]) -> (Vec<String>, bool) {
+    let Some((name, args)) = argv.split_first() else {
+        return (Vec::new(), true);
+    };
+    let name = basename(name);
+    let (tool, args) = if name == "git" {
+        match git_args(args).sub {
+            Some(i) => (format!("git-{}", args[i]), &args[i + 1..]),
+            None => (name, args),
+        }
+    } else {
+        (name, args)
+    };
+    let (valued_short, valued_long, searcher): (&str, &[&str], bool) = match tool.as_str() {
+        "grep" | "egrep" | "fgrep" => (
+            "efmABCdD",
+            &[
+                "--regexp",
+                "--file",
+                "--max-count",
+                "--label",
+                "--binary-files",
+                "--before-context",
+                "--after-context",
+                "--devices",
+                "--directories",
+                "--include",
+                "--exclude",
+                "--exclude-dir",
+                "--exclude-from",
+            ],
+            true,
+        ),
+        "rg" => (
+            "efABCmMtTrjEdg",
+            &[
+                "--regexp",
+                "--file",
+                "--after-context",
+                "--before-context",
+                "--context",
+                "--max-count",
+                "--max-columns",
+                "--type",
+                "--type-not",
+                "--replace",
+                "--threads",
+                "--encoding",
+                "--max-depth",
+                "--glob",
+                "--iglob",
+                "--colors",
+                "--sort",
+                "--sortr",
+                "--path-separator",
+                "--engine",
+                "--pre",
+                "--pre-glob",
+                "--ignore-file",
+                "--max-filesize",
+            ],
+            true,
+        ),
+        "git-grep" => (
+            "efmABC",
+            &[
+                "--max-depth",
+                "--threads",
+                "--max-count",
+                "--context",
+                "--after-context",
+                "--before-context",
+            ],
+            true,
+        ),
+        "ag" | "ack" => ("", &[], true),
+        _ => ("", &[], false),
+    };
+    let abbrev = |w: &str, full: &str| w.len() > 2 && full.starts_with(w);
+    let mut operands = Vec::new();
+    let mut pattern_given = false;
+    let mut after_dashes = false;
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        i += 1;
+        if after_dashes || a == "-" || !a.starts_with('-') {
+            operands.push(a.clone());
+        } else if a == "--" {
+            after_dashes = true;
+        } else if !searcher {
+            continue;
+        } else if a.starts_with("--") {
+            let (word, attached) = match a.split_once('=') {
+                Some((w, _)) => (w, true),
+                None => (a.as_str(), false),
+            };
+            if abbrev(word, "--regexp") || abbrev(word, "--file") {
+                pattern_given = true;
+            }
+            // Only an exact valued option is known to take the next word; skipping one
+            // too few keeps a directory in the list rather than hiding it.
+            if !attached && valued_long.contains(&word) {
+                i += 1;
+            }
+        } else {
+            for (k, flag) in a[1..].char_indices() {
+                if matches!(flag, 'e' | 'f') {
+                    pattern_given = true;
+                }
+                if valued_short.contains(flag) {
+                    i += usize::from(k + flag.len_utf8() == a.len() - 1);
+                    break;
+                }
+            }
+        }
+    }
+    if searcher && !pattern_given && !operands.is_empty() {
+        operands.remove(0);
+    }
+    // `find` starts at `.` when no path comes first; `fd` searches it by default.
+    let reads_cwd = operands.is_empty()
+        || matches!(tool.as_str(), "fd" | "fdfind")
+        || (tool == "find" && args.first().is_none_or(|a| a.starts_with('-')));
+    (operands, reads_cwd)
+}
+
+/// Whether `RIPGREP_CONFIG_PATH` is set for `c` (as an assignment or `env` word) or in
+/// Fusor's own environment, which children inherit: the config may add `--hidden`.
+fn sets_ripgrep_config(c: &SimpleCommand) -> bool {
+    let var = "RIPGREP_CONFIG_PATH";
+    std::env::var_os(var).is_some()
+        || c.assignments.iter().any(|(n, _)| n == var)
+        || c.argv
+            .iter()
+            .any(|a| a.split_once('=').is_some_and(|(n, _)| n == var))
+}
+
+/// Whether `rg -L`/`--follow` or `ag -f`/`--follow` follows links while reading.
+fn follows_links(argv: &[String]) -> bool {
+    let Some((name, args)) = argv.split_first() else {
+        return false;
+    };
+    let short = match basename(name).as_str() {
+        "rg" => 'L',
+        "ag" => 'f',
+        _ => return false,
+    };
+    args.iter().any(|a| {
+        let word = a.split('=').next().unwrap_or(a);
+        (is_short_cluster(a) && a.contains(short))
+            || (word.len() > 2 && "--follow".starts_with(word))
+    })
+}
+
+/// Whether tar changes the directory its operands are read from: `-C DIR`, `-CDIR`, a
+/// cluster holding `C`, `--directory` (or an abbreviation), `--cd`, or an old-style first word
+/// holding `C`.
+fn tar_changes_directory(argv: &[String]) -> bool {
+    let Some((name, args)) = argv.split_first() else {
+        return false;
+    };
+    if !matches!(basename(name).as_str(), "tar" | "bsdtar" | "gtar") {
+        return false;
+    }
+    let old_style = args
+        .first()
+        .is_some_and(|a| !a.starts_with('-') && a.contains('C'));
+    old_style
+        || args.iter().any(|a| {
+            let word = a.split('=').next().unwrap_or(a);
+            (is_short_cluster(a) && a.contains('C'))
+                || (a.starts_with("--") && word.len() > 4 && "--directory".starts_with(word))
+                || word == "--cd"
+        })
+}
+
+/// Whether a recursive reader reads hidden files such as `.env`: all of them except `rg`
+/// and `ag` without a hidden-file flag (`--hidden`, `--unrestricted`, `-u`, `-.`).
+fn reads_hidden(argv: &[String]) -> bool {
+    let Some((name, args)) = argv.split_first() else {
+        return false;
+    };
+    match basename(name).as_str() {
+        "rg" | "ag" => args.iter().any(|a| {
+            let word = a.split('=').next().unwrap_or(a);
+            (is_short_cluster(a) && a.contains(['u', '.']))
+                || (word.len() > 2
+                    && ("--hidden".starts_with(word) || "--unrestricted".starts_with(word)))
+        }),
+        _ => true,
+    }
+}
+
+/// Why `argv` changes which files a glob reaches, makes a name refer to another variable
+/// or runs code between commands: `shopt -s|-u`, `set` of `noglob` or `braceexpand`,
+/// shells started with `-o` or `-O`, namerefs (`declare -n`), which can reach
+/// `GLOBIGNORE` under another name, and traps on DEBUG, RETURN or ERR.
+fn changes_globbing_or_names(argv: &[String]) -> Option<&'static str> {
+    let argv = strip_wrappers(argv, Strip::All);
+    let (name, args) = argv.split_first()?;
+    let cluster_has = |a: &str, set: &[char]| {
+        a.len() > 1
+            && (a.starts_with('-') || a.starts_with('+'))
+            && !a.starts_with("--")
+            && a[1..].contains(set)
+    };
+    match basename(name).as_str() {
+        "shopt" if args.iter().any(|a| cluster_has(a, &['s', 'u'])) => {
+            Some("changes shell options, which can make globs reach hidden files")
+        }
+        // `set -P` and `set -o physical` make `cd` resolve links, so `cd link/..` lands
+        // where the policy's lexical tracking does not look.
+        "set" => {
+            let named = args.windows(2).any(|w| {
+                matches!(w[0].as_str(), "-o" | "+o")
+                    && (matches!(w[1].as_str(), "noglob" | "braceexpand" | "physical")
+                        || is_dynamic(&w[1]))
+            });
+            let short = args
+                .iter()
+                .any(|a| !matches!(a.as_str(), "-o" | "+o") && cluster_has(a, &['f', 'B', 'P']));
+            (named || short)
+                .then_some("changes how the shell expands globs or braces, or resolves `cd` paths")
+        }
+        "declare" | "typeset" | "local" if args.iter().any(|a| cluster_has(a, &['n'])) => {
+            Some("declares a name reference, which can set GLOBIGNORE under another name")
+        }
+        // `bash -O dotglob -c ...`: options before the script operand. `-o` names that
+        // only stop on errors or trace are harmless.
+        n if SHELLS.contains(&n) => {
+            let sh = shell_args(args);
+            if sh.unknown_long.is_some() {
+                return Some("starts a shell with a long option the policy does not know");
+            }
+            let sets_option = sh.names.iter().any(|(flag, name)| {
+                *flag == 'O'
+                    || !name
+                        .as_deref()
+                        .is_some_and(|n| matches!(n, "pipefail" | "errexit" | "nounset" | "xtrace"))
+            });
+            sets_option.then_some("starts a shell with options, which can change how globs expand")
+        }
+        // DEBUG runs before every command, RETURN and ERR after functions and failures,
+        // so the action can change what the rest of the script does.
+        "trap"
+            if args.iter().any(|a| {
+                let a = a.to_ascii_uppercase();
+                matches!(
+                    a.strip_prefix("SIG").unwrap_or(&a),
+                    "DEBUG" | "RETURN" | "ERR"
+                )
+            }) =>
+        {
+            Some("sets a trap that runs between the script's own commands")
+        }
+        _ => None,
+    }
+}
+
+/// Whether `c` sets a shell variable other than locale and display settings, outside a
+/// command's prefix: a bare assignment, a declaration, or a `for` loop variable. If the
+/// name is exported, every later command sees the new value (`VISUAL=...; git commit`).
+fn sets_shell_variable(c: &SimpleCommand) -> bool {
+    let bare = match c.argv.first() {
+        None => true,
+        Some(name) => matches!(
+            basename(name).as_str(),
+            "export" | "declare" | "typeset" | "local" | "readonly"
+        ),
+    };
+    bare && c.assignments.iter().any(|(n, _)| !harmless_prefix(n))
+}
+
+/// `word` with each `$name`, `${...}`, `$(...)` and backtick span replaced by `*`.
+fn dynamic_as_glob(word: &str) -> String {
+    let chars: Vec<char> = word.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    // The index after the bracket that closes the one at `i`, or the end.
+    let close = |i: usize, open: char, shut: char| {
+        let mut depth = 0;
+        for (j, &c) in chars.iter().enumerate().skip(i) {
+            if c == open {
+                depth += 1;
+            } else if c == shut {
+                depth -= 1;
+                if depth == 0 {
+                    return j + 1;
+                }
+            }
+        }
+        chars.len()
+    };
+    while i < chars.len() {
+        match (chars[i], chars.get(i + 1)) {
+            ('$', Some('(')) => i = close(i + 1, '(', ')'),
+            ('$', Some('{')) => i = close(i + 1, '{', '}'),
+            ('$', Some(c)) if c.is_ascii_alphanumeric() || "_?$!#@*-".contains(*c) => {
+                i += 2;
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+            }
+            ('`', _) => {
+                i = chars[i + 1..]
+                    .iter()
+                    .position(|&c| c == '`')
+                    .map_or(chars.len(), |p| i + p + 2);
+            }
+            (c, _) => {
+                out.push(c);
+                i += 1;
+                continue;
+            }
+        }
+        if !out.ends_with('*') {
+            out.push('*');
+        }
+    }
+    out
+}
+
+fn rule_text(r: &Rule) -> String {
+    match &r.spec {
+        Some(spec) => format!("{}({spec})", r.tool),
+        None => r.tool.clone(),
+    }
+}
+
+/// The first rule of `kind` that names `tool` and matches `path`.
+fn path_rule<'p>(
+    p: &'p Policy,
+    kind: RuleKind,
+    tool: &str,
+    path: &Path,
+    cwd: &Path,
+) -> Option<&'p Rule> {
+    let cwd = normalize(cwd);
+    p.rules(kind).iter().find(|r| {
+        let names = r.names_tool(tool, kind)
+            // A Read deny or ask also covers Edit and Write; an Edit allow implies Read.
+            || (kind != RuleKind::Allow && r.tool == "Read" && matches!(tool, "Edit" | "Write"))
+            || (kind == RuleKind::Allow && r.tool == "Edit" && matches!(tool, "Read" | "Glob" | "Grep" | "LSP"));
+        let forms = forms(path);
+        let hit = |f: &PathBuf| r.matches_path(f, &cwd, &p.home, kind);
+        // An allow must hold for the path both as written and as its links resolve.
+        names
+            && if kind == RuleKind::Allow {
+                forms.iter().all(hit)
+            } else {
+                forms.iter().any(hit)
+            }
+    })
+}
+
+/// The paths a file tool's input names, or why it names none.
+fn input_paths(
+    p: &Policy,
+    call: &ToolCall,
+    field: &str,
+    required: bool,
+) -> Result<Vec<PathBuf>, String> {
+    match call.input.get(field) {
+        Some(Value::String(s)) if !s.is_empty() => Ok(resolve(s, call.cwd, &p.home)),
+        None if !required => Ok(vec![normalize(call.cwd)]),
+        _ => Err(format!("the {} call has no usable `{field}`", call.tool)),
+    }
+}
+
+/// Deny for a secret path, Sticky Ask for a path whose links cannot be resolved.
+fn secret_outcome(cx: &Ctx, paths: &[PathBuf]) -> Option<Outcome> {
+    let worst = paths
+        .iter()
+        .map(|path| (cx.secrecy(path), path))
+        .max_by_key(|(s, _)| *s)?;
+    match worst {
+        (Secrecy::Secret, path) => Some(Outcome::Deny(format!(
+            "{} is a secret path; this is never allowed",
+            path.display()
+        ))),
+        (Secrecy::Unknown, path) => Some(Outcome::Ask(
+            AskKind::Sticky,
+            format!(
+                "{} passes through a symlink that cannot be resolved and may reach a secret",
+                path.display()
+            ),
+        )),
+        (Secrecy::Not, _) => None,
+    }
+}
+
+fn read(cx: &Ctx, call: &ToolCall) -> Outcome {
+    let p = cx.p;
+    let (field, required) = match call.tool {
+        "Read" => ("file_path", true),
+        "LSP" => ("file_path", false),
+        _ => ("path", false),
+    };
+    let paths = match input_paths(p, call, field, required) {
+        Ok(paths) => paths,
+        Err(e) => return Outcome::Ask(AskKind::Plain, e),
+    };
+    if let Some(outcome) = secret_outcome(cx, &paths) {
+        return outcome;
+    }
+    for path in &paths {
+        if let Some(r) = path_rule(p, RuleKind::Deny, call.tool, path, call.cwd) {
+            return Outcome::Deny(format!(
+                "{} matches the deny rule {}",
+                path.display(),
+                rule_text(r)
+            ));
+        }
+    }
+    for path in &paths {
+        if let Some(r) = path_rule(p, RuleKind::Ask, call.tool, path, call.cwd) {
+            return Outcome::Ask(
+                AskKind::Sticky,
+                format!("{} matches the ask rule {}", path.display(), rule_text(r)),
+            );
+        }
+    }
+    Outcome::Allow
+}
+
+fn edit(cx: &Ctx, call: &ToolCall) -> Outcome {
+    let p = cx.p;
+    let field = if call.tool == "NotebookEdit" {
+        "notebook_path"
+    } else {
+        "file_path"
+    };
+    let paths = match input_paths(p, call, field, true) {
+        Ok(paths) => paths,
+        Err(e) => return Outcome::Ask(AskKind::Plain, e),
+    };
+    if let Some(outcome) = secret_outcome(cx, &paths) {
+        return outcome;
+    }
+    for path in &paths {
+        if let Some(r) = path_rule(p, RuleKind::Deny, call.tool, path, call.cwd) {
+            return Outcome::Deny(format!(
+                "{} matches the deny rule {}",
+                path.display(),
+                rule_text(r)
+            ));
+        }
+    }
+    if p.mode == PermissionMode::Plan {
+        return Outcome::Deny("plan mode does not change files".into());
+    }
+    for path in &paths {
+        if let Some(r) = path_rule(p, RuleKind::Ask, call.tool, path, call.cwd) {
+            return Outcome::Ask(
+                AskKind::Sticky,
+                format!("{} matches the ask rule {}", path.display(), rule_text(r)),
+            );
+        }
+    }
+    if let Some(path) = paths.iter().find(|path| cx.is_protected(path)) {
+        return Outcome::Ask(
+            AskKind::Protected,
+            format!("{} is a protected path", path.display()),
+        );
+    }
+    if paths
+        .iter()
+        .all(|path| path_rule(p, RuleKind::Allow, call.tool, path, call.cwd).is_some())
+    {
+        return Outcome::Allow;
+    }
+    if p.mode == PermissionMode::AcceptEdits && paths.iter().all(|path| cx.inside_root(path)) {
+        return Outcome::Allow;
+    }
+    Outcome::Ask(
+        AskKind::Plain,
+        format!("{} changes {}", call.tool, paths[0].display()),
+    )
+}
+
+fn other(p: &Policy, call: &ToolCall) -> Outcome {
+    let find = |kind| {
+        p.rules(kind)
+            .iter()
+            .find(|r| r.names_tool(call.tool, kind) && r.matches_other(call.input, kind))
+    };
+    if let Some(r) = find(RuleKind::Deny) {
+        return Outcome::Deny(format!(
+            "{} matches the deny rule {}",
+            call.tool,
+            rule_text(r)
+        ));
+    }
+    if let Some(r) = find(RuleKind::Ask) {
+        return Outcome::Ask(
+            AskKind::Sticky,
+            format!("{} matches the ask rule {}", call.tool, rule_text(r)),
+        );
+    }
+    if find(RuleKind::Allow).is_some() {
+        return Outcome::Allow;
+    }
+    Outcome::Ask(
+        AskKind::Plain,
+        format!("no allow rule covers {}", call.tool),
+    )
+}

@@ -1,0 +1,1466 @@
+//! Splits a Bash command into the simple commands it would run, using tree-sitter-bash.
+//!
+//! Written for Fusor rather than vendored: Codex's parser (`codex-rs/shell-command/src/bash.rs`)
+//! accepts only plain word sequences and rejects everything else, while this policy has to
+//! descend into subshells, substitutions and control-flow bodies and keep redirects and
+//! assignments. Whatever this module cannot model is `Unparseable`, which the policy turns
+//! into Ask.
+
+use std::fmt;
+
+use tree_sitter::{Node, Parser};
+
+/// One command as Bash would run it: its words after quote removal, its prefix
+/// assignments and its redirects (including those inherited from an enclosing
+/// redirected compound statement or function definition). A word holding an expansion
+/// keeps its source text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SimpleCommand {
+    pub argv: Vec<String>,
+    pub assignments: Vec<(String, String)>,
+    pub redirects: Vec<Redirect>,
+    /// Some word (name, argument, assignment value or herestring) is not a literal: it
+    /// holds an expansion, a substitution, an unquoted glob or a brace expansion, or its
+    /// arguments arrive at run time (`xargs`, `find -exec`). Nothing approves such a
+    /// command automatically.
+    pub non_literal: bool,
+    /// It sits in a loop or a function body, so it may run more than once, or later than
+    /// its place in the list.
+    pub repeats: bool,
+}
+
+/// A redirect such as `> out` (`op` `>`, `target` `out`) or `2>&1` (`>&`, `1`). For a
+/// heredoc, `target` is the delimiter and the body is not kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Redirect {
+    pub op: String,
+    pub target: String,
+}
+
+impl Redirect {
+    /// The file this redirect writes to, if it writes to one.
+    pub fn output_file(&self) -> Option<&str> {
+        let is_fd = |t: &str| t.is_empty() || t == "-" || t.bytes().all(|b| b.is_ascii_digit());
+        match self.op.as_str() {
+            ">" | ">>" | ">|" | "&>" | "&>>" | "<>" => Some(&self.target),
+            ">&" if !is_fd(&self.target) => Some(&self.target),
+            _ => None,
+        }
+    }
+
+    /// The file this redirect reads from, if it reads from one.
+    pub fn input_file(&self) -> Option<&str> {
+        let is_fd = self.target.is_empty() || self.target.bytes().all(|b| b.is_ascii_digit());
+        match self.op.as_str() {
+            "<" | "<>" => Some(&self.target),
+            "<&" if !is_fd && self.target != "-" => Some(&self.target),
+            _ => None,
+        }
+    }
+}
+
+/// A command the parser cannot fully understand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unparseable {
+    pub reason: String,
+}
+
+impl fmt::Display for Unparseable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for Unparseable {}
+
+fn unparseable(reason: impl Into<String>) -> Unparseable {
+    Unparseable {
+        reason: reason.into(),
+    }
+}
+
+/// How deep `bash -c '...'` and `eval` nest before the command is refused.
+const MAX_NESTING: usize = 4;
+
+/// Splits `cmd` into simple commands, descending into subshells, command substitutions,
+/// control-flow and function bodies, and the scripts given to `sh -c` and `eval`.
+/// Process substitution, parse errors and dangling operators are `Unparseable`.
+pub fn split_commands(cmd: &str) -> Result<Vec<SimpleCommand>, Unparseable> {
+    split_nested(cmd, 0)
+}
+
+fn split_nested(cmd: &str, depth: usize) -> Result<Vec<SimpleCommand>, Unparseable> {
+    if depth > MAX_NESTING {
+        return Err(unparseable("shell scripts are nested too deeply"));
+    }
+    check_continuations(cmd)?;
+    // tree-sitter and Bash disagree on where CR, vertical tab and the like end a word or
+    // a line, so only newline and tab are accepted.
+    if let Some(b) = cmd
+        .bytes()
+        .find(|&b| b.is_ascii_control() && b != b'\n' && b != b'\t')
+    {
+        return Err(unparseable(format!(
+            "the command holds the control character 0x{b:02x}"
+        )));
+    }
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_bash::LANGUAGE.into())
+        .map_err(|e| unparseable(format!("cannot load the Bash grammar: {e}")))?;
+    let tree = parser
+        .parse(cmd, None)
+        .ok_or_else(|| unparseable("the parser gave up"))?;
+    let root = tree.root_node();
+    if root.has_error() {
+        return Err(unparseable(
+            "the command does not parse (a syntax error or dangling operator)",
+        ));
+    }
+    let mut walker = Walker {
+        src: cmd,
+        out: Vec::new(),
+        evaluates: false,
+        code_text: false,
+        repeating: 0,
+    };
+    walker.walk(root, &[])?;
+    if walker.evaluates && walker.code_text {
+        // Arithmetic, `[[ ]]`, subscripts and `${x@P}` evaluate variable values as code,
+        // so quoted text that looks like a substitution could run.
+        return Err(unparseable(
+            "quoted text containing `$(`, `${` or a backtick meets an expression Bash evaluates",
+        ));
+    }
+    let mut out = Vec::with_capacity(walker.out.len());
+    for c in walker.out {
+        push_with_children(c, depth, &mut out)?;
+    }
+    Ok(out)
+}
+
+/// Pushes `c`, then the commands it runs: a nested shell script, or the command after
+/// `find -exec` and the like or `fd -x`.
+fn push_with_children(
+    c: SimpleCommand,
+    depth: usize,
+    out: &mut Vec<SimpleCommand>,
+) -> Result<(), Unparseable> {
+    if depth > MAX_NESTING {
+        return Err(unparseable("commands are nested too deeply"));
+    }
+    let nested = nested_script(&c.argv);
+    let execs = exec_commands(&c.argv);
+    // A trap action may run any number of times, whenever its signal arrives.
+    let repeats = c.repeats
+        || strip_wrappers(&c.argv, Strip::All)
+            .first()
+            .is_some_and(|n| basename(n) == "trap");
+    out.push(c);
+    if let Some(script) = nested {
+        out.extend(split_nested(&script, depth + 1)?.into_iter().map(|mut n| {
+            n.repeats |= repeats;
+            n
+        }));
+    }
+    for argv in execs {
+        // `find -exec` and `fd -x` fill in file names at run time.
+        push_with_children(
+            SimpleCommand {
+                argv,
+                non_literal: true,
+                repeats,
+                ..Default::default()
+            },
+            depth + 1,
+            out,
+        )?;
+    }
+    Ok(())
+}
+
+/// The commands `find -exec|-execdir|-ok|-okdir CMD ... ;|+` and `fd -x|-X CMD ...` run.
+fn exec_commands(argv: &[String]) -> Vec<Vec<String>> {
+    let argv = strip_wrappers(argv, Strip::All);
+    let Some((name, args)) = argv.split_first() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    match basename(name).as_str() {
+        "find" => {
+            let mut i = 0;
+            while i < args.len() {
+                if matches!(args[i].as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+                    let end = args[i + 1..]
+                        .iter()
+                        .position(|a| a == ";" || a == "+")
+                        .map_or(args.len(), |p| i + 1 + p);
+                    if end > i + 1 {
+                        out.push(args[i + 1..end].to_vec());
+                    }
+                    i = end;
+                }
+                i += 1;
+            }
+        }
+        "fd" | "fdfind" => {
+            let exec = args.iter().position(|a| {
+                a.starts_with("--exec") || (is_short_cluster(a) && a.ends_with(['x', 'X']))
+            });
+            if let Some(i) = exec {
+                // `--exec=CMD ARGS...` carries the command in its value.
+                let attached = args[i]
+                    .strip_prefix("--exec-batch=")
+                    .or_else(|| args[i].strip_prefix("--exec="))
+                    .map(str::to_owned);
+                let rest: Vec<String> = attached
+                    .into_iter()
+                    .chain(args[i + 1..].iter().take_while(|a| *a != ";").cloned())
+                    .collect();
+                if !rest.is_empty() {
+                    out.push(rest);
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Whether `argv` is a shell reading its script from standard input: no `-c` and no
+/// script operand, or `-s`.
+pub(crate) fn reads_script_from_stdin(argv: &[String]) -> bool {
+    let argv = strip_wrappers(argv, Strip::All);
+    let Some((name, args)) = argv.split_first() else {
+        return false;
+    };
+    let is_stdin = |a: &str| matches!(a, "-" | "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0");
+    let name = basename(name);
+    if name == "source" || name == "." {
+        return args.first().is_some_and(|a| is_stdin(a));
+    }
+    if !SHELLS.contains(&name.as_str()) {
+        return false;
+    }
+    let sh = shell_args(args);
+    if sh.command {
+        return false;
+    }
+    // The script operand: `-` or stdin under another name, or a file.
+    sh.stdin || sh.operand.is_none_or(|i| is_stdin(&args[i]))
+}
+
+/// A shell's options before its first operand.
+pub(crate) struct ShellArgs {
+    /// `-c`: the first operand is the script.
+    pub command: bool,
+    /// `-s`: the script comes from standard input.
+    pub stdin: bool,
+    /// The names `-o`, `+o`, `-O` and `+O` take, with their letter; in a cluster such as
+    /// `-euo pipefail` each `o` takes the next word. `None` when the words run out.
+    pub names: Vec<(char, Option<String>)>,
+    /// The index of the first operand.
+    pub operand: Option<usize>,
+    /// A long option the policy does not know, which may take a value or run code.
+    pub unknown_long: Option<String>,
+}
+
+/// Long options of `bash` and the like that take no value.
+const SHELL_LONG: &[&str] = &[
+    "--norc",
+    "--noprofile",
+    "--login",
+    "--posix",
+    "--restricted",
+    "--verbose",
+    "--noediting",
+    "--version",
+    "--help",
+];
+
+/// Reads a shell's options up to its first operand.
+pub(crate) fn shell_args(args: &[String]) -> ShellArgs {
+    let mut sh = ShellArgs {
+        command: false,
+        stdin: false,
+        names: Vec::new(),
+        operand: None,
+        unknown_long: None,
+    };
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        i += 1;
+        if a == "--" {
+            sh.operand = (i < args.len()).then_some(i);
+            break;
+        }
+        if a.starts_with("--") {
+            // The startup file is read only by interactive shells, but its name is the
+            // next word, not the script.
+            if matches!(a.as_str(), "--rcfile" | "--init-file") {
+                i += 1;
+            } else if !SHELL_LONG.contains(&a.as_str()) {
+                sh.unknown_long.get_or_insert_with(|| a.clone());
+            }
+            continue;
+        }
+        if a.len() > 1 && (a.starts_with('-') || a.starts_with('+')) {
+            for flag in a[1..].chars() {
+                match flag {
+                    'c' => sh.command = true,
+                    's' => sh.stdin = true,
+                    'o' | 'O' => {
+                        sh.names.push((flag, args.get(i).cloned()));
+                        i += 1;
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        sh.operand = Some(i - 1);
+        break;
+    }
+    sh
+}
+
+/// Whether `argv` runs under `xargs`, which appends arguments read from stdin.
+pub(crate) fn args_from_stdin(argv: &[String]) -> bool {
+    let stripped = strip_wrappers(argv, Strip::All);
+    let wrappers = &argv[..argv.len() - stripped.len()];
+    wrappers
+        .iter()
+        .chain(stripped.first())
+        .any(|w| basename(w) == "xargs")
+}
+
+pub(crate) const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash"];
+
+/// The script a command hands to a shell: `sh -c SCRIPT`, `eval ARGS` or `env -S STRING`.
+pub(crate) fn nested_script(argv: &[String]) -> Option<String> {
+    let argv = strip_wrappers(argv, Strip::All);
+    let name = basename(argv.first()?);
+    let args = &argv[1..];
+    match name.as_str() {
+        n if SHELLS.contains(&n) => {
+            // The first operand: the script with `-c`, otherwise a script file.
+            let sh = shell_args(args);
+            sh.operand.filter(|_| sh.command).map(|i| args[i].clone())
+        }
+        "eval" => Some(args.join(" ")),
+        // `trap ACTION SIGNAL...` runs ACTION later, as `eval` would.
+        "trap" => {
+            let args = match args.first() {
+                Some(a) if a == "--" => &args[1..],
+                _ => args,
+            };
+            let action = args.first()?;
+            let listing = action.starts_with('-') && action.len() > 1;
+            (!listing && action != "-" && args.len() > 1).then(|| action.clone())
+        }
+        "env" => {
+            let i = args.iter().position(|a| {
+                a == "-S" || a.starts_with("-S") || a.starts_with("--split-string")
+            })?;
+            let a = &args[i];
+            let mut parts = Vec::new();
+            if let Some(v) = a.strip_prefix("--split-string=") {
+                parts.push(v.to_owned());
+            } else if a.len() > 2 && a.starts_with("-S") {
+                parts.push(a[2..].to_owned());
+            }
+            parts.extend(args[i + 1..].iter().cloned());
+            Some(parts.join(" "))
+        }
+        _ => None,
+    }
+}
+
+struct Walker<'s> {
+    src: &'s str,
+    out: Vec<SimpleCommand>,
+    /// The script holds a construct that evaluates variable values as code.
+    evaluates: bool,
+    /// The script holds quoted or escaped text that looks like a substitution.
+    code_text: bool,
+    /// How many loops and function bodies enclose the node being walked.
+    repeating: usize,
+}
+
+impl<'s> Walker<'s> {
+    fn text(&self, n: Node) -> &'s str {
+        &self.src[n.byte_range()]
+    }
+
+    fn walk(&mut self, node: Node, redirects: &[Redirect]) -> Result<(), Unparseable> {
+        let repeats = matches!(
+            node.kind(),
+            "for_statement" | "c_style_for_statement" | "while_statement" | "function_definition"
+        );
+        self.repeating += usize::from(repeats);
+        let walked = self.walk_node(node, redirects);
+        self.repeating -= usize::from(repeats);
+        walked
+    }
+
+    fn walk_node(&mut self, node: Node, redirects: &[Redirect]) -> Result<(), Unparseable> {
+        let kind = node.kind();
+        if !node.is_named() {
+            return Ok(());
+        }
+        match kind {
+            "comment" => {
+                // `\ #` is an escaped blank inside a word, so Bash reads the `#` as part
+                // of that word, not as the start of a comment.
+                let before = &self.src[..node.start_byte()];
+                if let Some(blank) = before.strip_suffix([' ', '\t']) {
+                    let run = blank.len() - blank.trim_end_matches('\\').len();
+                    if run % 2 == 1 {
+                        return Err(unparseable(
+                            "a `#` after an escaped blank is part of a word, not a comment",
+                        ));
+                    }
+                }
+                return Ok(());
+            }
+            "process_substitution" => {
+                return Err(unparseable("process substitution is not supported"));
+            }
+            "command" => return self.command(node, redirects),
+            "declaration_command" | "unset_command" => return self.declaration(node, redirects),
+            "variable_assignment" => {
+                let a = self.assignment(node);
+                let non_literal = !self.assignment_literal(node);
+                self.push(SimpleCommand {
+                    assignments: vec![a],
+                    redirects: redirects.to_vec(),
+                    non_literal,
+                    ..Default::default()
+                });
+                return self.walk_children(node, redirects);
+            }
+            "variable_assignments" => {
+                let assignments = named_children(node)
+                    .filter(|c| c.kind() == "variable_assignment")
+                    .map(|c| self.assignment(c))
+                    .collect();
+                let non_literal = named_children(node)
+                    .filter(|c| c.kind() == "variable_assignment")
+                    .any(|c| !self.assignment_literal(c));
+                self.push(SimpleCommand {
+                    assignments,
+                    non_literal,
+                    redirects: redirects.to_vec(),
+                    ..Default::default()
+                });
+                return self.walk_children(node, redirects);
+            }
+            "redirected_statement" => {
+                let mut inherited = redirects.to_vec();
+                let mut extras = Vec::new();
+                let mut cursor = node.walk();
+                let redirect_nodes: Vec<Node> = node
+                    .children_by_field_name("redirect", &mut cursor)
+                    .collect();
+                for r in &redirect_nodes {
+                    self.collect_redirect(*r, &mut inherited, &mut extras)?;
+                    self.walk_children(*r, redirects)?;
+                }
+                let Some(body) = node.child_by_field_name("body") else {
+                    return Err(unparseable("a redirect without a command"));
+                };
+                if extras.is_empty() {
+                    return self.walk_redirected(body, &inherited);
+                }
+                if body.kind() != "command" {
+                    return Err(unparseable(
+                        "words after the redirect of a compound command",
+                    ));
+                }
+                // The command is pushed first, before anything nested in it.
+                let at = self.out.len();
+                self.walk_redirected(body, &inherited)?;
+                for e in extras {
+                    let (word, literal) = (self.word(e), self.literal(e));
+                    let c = &mut self.out[at];
+                    c.argv.push(word);
+                    c.non_literal |= !literal;
+                }
+                return Ok(());
+            }
+            "function_definition" => {
+                // The definition's redirects apply to its body whenever it is called.
+                let mut inherited = redirects.to_vec();
+                let mut cursor = node.walk();
+                let redirect_nodes: Vec<Node> = node
+                    .children_by_field_name("redirect", &mut cursor)
+                    .collect();
+                let mut extras = Vec::new();
+                for r in &redirect_nodes {
+                    self.collect_redirect(*r, &mut inherited, &mut extras)?;
+                    self.walk_children(*r, redirects)?;
+                }
+                if !extras.is_empty() {
+                    return Err(unparseable(
+                        "words after the redirect of a function definition",
+                    ));
+                }
+                let Some(body) = node.child_by_field_name("body") else {
+                    return Err(unparseable("a function without a body"));
+                };
+                return self.walk_redirected(body, &inherited);
+            }
+            "for_statement" => {
+                // `for PATH in ...` assigns the loop variable.
+                if let Some(var) = node.child_by_field_name("variable") {
+                    let mut cursor = node.walk();
+                    let value_nodes: Vec<Node> =
+                        node.children_by_field_name("value", &mut cursor).collect();
+                    touching_words(&value_nodes)?;
+                    let name = self.text(var).to_owned();
+                    // One assignment per value, so each is checked as a path.
+                    let mut assignments: Vec<(String, String)> = value_nodes
+                        .iter()
+                        .map(|v| (name.clone(), self.word(*v)))
+                        .collect();
+                    if assignments.is_empty() {
+                        assignments.push((name, String::new()));
+                    }
+                    let non_literal = value_nodes.iter().any(|v| !self.literal(*v));
+                    self.push(SimpleCommand {
+                        assignments,
+                        non_literal,
+                        ..Default::default()
+                    });
+                }
+                return self.walk_children(node, redirects);
+            }
+            "ansi_c_string" => {
+                let Some(value) = decode_ansi_c(self.text(node)) else {
+                    return Err(unparseable(format!(
+                        "the ANSI-C string `{}` has an escape this policy does not decode",
+                        self.text(node)
+                    )));
+                };
+                self.code_text |=
+                    value.contains("$(") || value.contains("${") || value.contains('`');
+            }
+            "raw_string" | "word" | "string_content" | "heredoc_body" | "heredoc_content" => {
+                if node.named_child_count() == 0 {
+                    let t = self.text(node);
+                    self.code_text |= t.contains("$(") || t.contains("${") || t.contains('`');
+                }
+            }
+            // Arithmetic evaluates variable values as expressions, recursively, and an
+            // array subscript in such a value runs command substitutions. So arithmetic
+            // may hold only literals.
+            "arithmetic_expansion" => {
+                self.evaluates = true;
+                self.literal_arithmetic(node)?;
+            }
+            "c_style_for_statement" => {
+                self.evaluates = true;
+                for field in ["initializer", "condition", "update"] {
+                    let mut cursor = node.walk();
+                    let parts: Vec<Node> =
+                        node.children_by_field_name(field, &mut cursor).collect();
+                    for part in parts {
+                        self.literal_operand(part)?;
+                    }
+                }
+            }
+            "compound_statement" if self.text(node).starts_with("((") => {
+                self.evaluates = true;
+                self.literal_arithmetic(node)?;
+            }
+            "test_command" => {
+                self.evaluates = true;
+                self.test_arithmetic(node)?;
+            }
+            "subscript" => {
+                self.evaluates = true;
+                if let Some(index) = node.child_by_field_name("index") {
+                    let t = self.text(index);
+                    if t != "@" && t != "*" {
+                        self.literal_operand(index)?;
+                    }
+                }
+            }
+            "binary_expression"
+            | "unary_expression"
+            | "postfix_expression"
+            | "ternary_expression"
+            | "parenthesized_expression" => self.evaluates = true,
+            "expansion" => {
+                // Only `${NAME}` and `${@}`-style plain parameters. Offsets, lengths,
+                // defaults, indirection, transforms and subscripts are refused.
+                let t = self.text(node);
+                let body = t
+                    .strip_prefix("${")
+                    .and_then(|b| b.strip_suffix('}'))
+                    .unwrap_or("");
+                let plain_name = body
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && body.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                let special = body.len() == 1 && "@*#?$!-0123456789".contains(body)
+                    || (!body.is_empty() && body.bytes().all(|b| b.is_ascii_digit()));
+                if !(plain_name || special) {
+                    return Err(unparseable(format!(
+                        "the parameter expansion `{t}` is not a plain `${{NAME}}`"
+                    )));
+                }
+            }
+            _ => {}
+        }
+        if !KNOWN_KINDS.contains(&kind) {
+            return Err(unparseable(format!("unsupported shell construct `{kind}`")));
+        }
+        self.walk_children(node, redirects)
+    }
+
+    /// Refuses arithmetic whose operand `node` is anything but numbers and operators.
+    fn literal_operand(&self, node: Node) -> Result<(), Unparseable> {
+        self.literal_nodes(vec![node])
+    }
+
+    /// Refuses arithmetic below `node` that holds anything but numbers and operators.
+    fn literal_arithmetic(&self, node: Node) -> Result<(), Unparseable> {
+        self.literal_nodes(named_children(node).collect())
+    }
+
+    fn literal_nodes(&self, mut stack: Vec<Node>) -> Result<(), Unparseable> {
+        let literal = |n: Node| match n.kind() {
+            "number"
+            | "binary_expression"
+            | "unary_expression"
+            | "parenthesized_expression"
+            | "ternary_expression"
+            | "comment" => true,
+            "word" => self.text(n).bytes().all(|b| b.is_ascii_digit()),
+            _ => false,
+        };
+        while let Some(n) = stack.pop() {
+            if !literal(n) {
+                return Err(unparseable(format!(
+                    "arithmetic reads `{}`, which Bash evaluates as code",
+                    self.text(n)
+                )));
+            }
+            stack.extend(named_children(n));
+        }
+        Ok(())
+    }
+
+    /// `[[ ]]` compares `-eq`, `-lt` and the like arithmetically, and `-v` evaluates a
+    /// subscript.
+    fn test_arithmetic(&self, node: Node) -> Result<(), Unparseable> {
+        let mut stack: Vec<Node> = named_children(node).collect();
+        while let Some(n) = stack.pop() {
+            if n.kind() == "command_substitution" {
+                continue;
+            }
+            let op = n
+                .child_by_field_name("operator")
+                .map(|o| self.text(o))
+                .unwrap_or_default();
+            match n.kind() {
+                "binary_expression"
+                    if matches!(op, "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge") =>
+                {
+                    for side in ["left", "right"] {
+                        if let Some(operand) = n.child_by_field_name(side)
+                            && !(operand.kind() == "number"
+                                || self.text(operand).bytes().all(|b| b.is_ascii_digit()))
+                        {
+                            return Err(unparseable(
+                                "an arithmetic comparison in `[[ ]]` reads a variable, which Bash evaluates as code",
+                            ));
+                        }
+                    }
+                }
+                "unary_expression"
+                    if op == "-v"
+                        && (self.text(n).contains('[')
+                            || named_children(n)
+                                .filter(|c| c.kind() != "test_operator")
+                                .any(|c| !self.literal(c))) =>
+                {
+                    return Err(unparseable(
+                        "`[[ -v` with a subscript or a non-literal operand evaluates code",
+                    ));
+                }
+                _ => {}
+            }
+            stack.extend(named_children(n));
+        }
+        Ok(())
+    }
+
+    fn walk_children(&mut self, node: Node, redirects: &[Redirect]) -> Result<(), Unparseable> {
+        let children: Vec<Node> = named_children(node).collect();
+        for c in children {
+            self.walk(c, redirects)?;
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, mut c: SimpleCommand) {
+        c.repeats |= self.repeating > 0;
+        self.out.push(c);
+    }
+
+    fn command(&mut self, node: Node, redirects: &[Redirect]) -> Result<(), Unparseable> {
+        let mut c = SimpleCommand {
+            redirects: redirects.to_vec(),
+            ..Default::default()
+        };
+        let children: Vec<Node> = named_children(node).collect();
+        for &child in &children {
+            match child.kind() {
+                "variable_assignment" => {
+                    let a = self.assignment(child);
+                    c.non_literal |= !self.assignment_literal(child);
+                    c.assignments.push(a);
+                }
+                "file_redirect" | "heredoc_redirect" | "herestring_redirect" => {
+                    c.non_literal |= !self.redirect_literal(child);
+                    let mut extras = Vec::new();
+                    self.collect_redirect(child, &mut c.redirects, &mut extras)?;
+                    for e in extras {
+                        c.non_literal |= !self.literal(e);
+                        c.argv.push(self.word(e));
+                    }
+                }
+                "comment" => {}
+                "command_name" => match child.named_child(0) {
+                    Some(w) => {
+                        c.non_literal |= !self.literal(w);
+                        c.argv.push(self.word(w));
+                    }
+                    None => return Err(unparseable("a command without a name")),
+                },
+                _ => {
+                    c.non_literal |= !self.literal(child);
+                    c.argv.push(self.word(child));
+                }
+            }
+        }
+        touching_words(&children)?;
+        // tree-sitter reads `coproc` as an ordinary command and splits a compound body
+        // (`coproc NAME { ...; }`) into words, so such a body cannot be checked.
+        if c.argv.first().is_some_and(|n| basename(n) == "coproc")
+            && c.argv.iter().skip(1).take(2).any(|w| {
+                matches!(
+                    w.as_str(),
+                    "{" | "("
+                        | "(("
+                        | "[["
+                        | "if"
+                        | "while"
+                        | "until"
+                        | "for"
+                        | "case"
+                        | "select"
+                        | "function"
+                )
+            })
+        {
+            return Err(unparseable(
+                "`coproc` with a compound command is not supported",
+            ));
+        }
+        self.push(c);
+        self.walk_parts(&children, redirects)
+    }
+
+    /// Walks a command's parts for nested commands. Its own assignments are already
+    /// recorded on it, so only their values are walked.
+    fn walk_parts(&mut self, parts: &[Node], redirects: &[Redirect]) -> Result<(), Unparseable> {
+        for &part in parts {
+            if part.kind() == "variable_assignment" {
+                self.walk_children(part, redirects)?;
+            } else {
+                self.walk(part, redirects)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn declaration(&mut self, node: Node, redirects: &[Redirect]) -> Result<(), Unparseable> {
+        let keyword = node.child(0).map(|k| self.text(k)).unwrap_or_default();
+        let mut c = SimpleCommand {
+            argv: vec![keyword.to_owned()],
+            redirects: redirects.to_vec(),
+            ..Default::default()
+        };
+        for child in named_children(node) {
+            match child.kind() {
+                "variable_assignment" => {
+                    c.non_literal |= !self.assignment_literal(child);
+                    let (name, value) = self.assignment(child);
+                    c.argv.push(format!("{name}={value}"));
+                    c.assignments.push((name, value));
+                }
+                "file_redirect" | "heredoc_redirect" | "herestring_redirect" => {
+                    c.non_literal |= !self.redirect_literal(child);
+                    let mut extras = Vec::new();
+                    self.collect_redirect(child, &mut c.redirects, &mut extras)?;
+                    for e in extras {
+                        c.non_literal |= !self.literal(e);
+                        c.argv.push(self.word(e));
+                    }
+                }
+                "comment" => {}
+                _ => {
+                    c.non_literal |= !self.literal(child);
+                    c.argv.push(self.word(child));
+                }
+            }
+        }
+        let children: Vec<Node> = named_children(node).collect();
+        touching_words(&children)?;
+        self.push(c);
+        self.walk_parts(&children, redirects)
+    }
+
+    /// Walks a redirected body. If it yields no simple command (`[[ ]]`, `(( ))`), an
+    /// empty command carries the redirects so they are still checked.
+    fn walk_redirected(&mut self, body: Node, redirects: &[Redirect]) -> Result<(), Unparseable> {
+        let before = self.out.len();
+        self.walk(body, redirects)?;
+        if self.out.len() == before {
+            self.push(SimpleCommand {
+                redirects: redirects.to_vec(),
+                ..Default::default()
+            });
+        }
+        Ok(())
+    }
+
+    /// Whether a word node is a literal: no expansion or substitution, no unquoted glob
+    /// character, no brace expansion, and not `~+` or `~-`.
+    fn literal(&self, node: Node) -> bool {
+        let braces_fixed = |value: &str| {
+            crate::paths::expand_braces(value, 2).is_some_and(|v| v.len() == 1 && v[0] == value)
+        };
+        match node.kind() {
+            "number" | "raw_string" => true,
+            "ansi_c_string" => decode_ansi_c(self.text(node)).is_some(),
+            "word" => unquoted_literal(self.text(node)) && braces_fixed(&self.word(node)),
+            "string" => named_children(node).all(|c| c.kind() == "string_content"),
+            "concatenation" => {
+                named_children(node).all(|c| self.literal(c)) && braces_fixed(&self.word(node))
+            }
+            "command_name" => node.named_child(0).is_some_and(|w| self.literal(w)),
+            _ => false,
+        }
+    }
+
+    fn assignment_literal(&self, node: Node) -> bool {
+        node.child_by_field_name("value")
+            .is_none_or(|v| self.literal(v))
+            && node
+                .child_by_field_name("name")
+                .is_none_or(|n| n.kind() == "variable_name")
+    }
+
+    /// A herestring's word must be a literal; a file redirect's target is checked by
+    /// [`Redirect::is_risky`]; a heredoc body is data.
+    fn redirect_literal(&self, node: Node) -> bool {
+        match node.kind() {
+            "herestring_redirect" => named_children(node).last().is_none_or(|w| self.literal(w)),
+            "file_redirect" => node
+                .child_by_field_name("destination")
+                .is_none_or(|d| self.literal(d)),
+            _ => true,
+        }
+    }
+
+    fn assignment(&self, node: Node) -> (String, String) {
+        let name = node
+            .child_by_field_name("name")
+            .map(|n| self.text(n).to_owned())
+            .unwrap_or_default();
+        let value = node
+            .child_by_field_name("value")
+            .map(|v| self.word(v))
+            .unwrap_or_default();
+        (name, value)
+    }
+
+    /// Records a redirect node: its redirect, any redirect on the same heredoc line, and
+    /// the words tree-sitter attached to it that Bash reads as the command's arguments
+    /// (`git >/dev/null push` runs `git push`; `cat <<EOF x` reads `x`).
+    fn collect_redirect<'t>(
+        &self,
+        node: Node<'t>,
+        redirects: &mut Vec<Redirect>,
+        extras: &mut Vec<Node<'t>>,
+    ) -> Result<(), Unparseable> {
+        redirects.push(self.redirect(node));
+        let mut cursor = node.walk();
+        match node.kind() {
+            "file_redirect" => {
+                let dests: Vec<Node> = node
+                    .children_by_field_name("destination", &mut cursor)
+                    .collect();
+                touching_words(&dests)?;
+                extras.extend(dests.into_iter().skip(1));
+            }
+            "heredoc_redirect" => {
+                let args: Vec<Node> = node
+                    .children_by_field_name("argument", &mut cursor)
+                    .collect();
+                touching_words(&args)?;
+                extras.extend(args);
+                let nested: Vec<Node> = node
+                    .children_by_field_name("redirect", &mut cursor)
+                    .collect();
+                for r in nested {
+                    self.collect_redirect(r, redirects, extras)?;
+                }
+            }
+            "herestring_redirect" => {
+                let words: Vec<Node> = named_children(node)
+                    .filter(|c| c.kind() != "file_descriptor")
+                    .collect();
+                touching_words(&words)?;
+                extras.extend(words.into_iter().skip(1));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn redirect(&self, node: Node) -> Redirect {
+        match node.kind() {
+            "heredoc_redirect" => {
+                let op = if self.text(node).starts_with("<<-") {
+                    "<<-"
+                } else {
+                    "<<"
+                };
+                let target = named_children(node)
+                    .find(|c| c.kind() == "heredoc_start")
+                    .map(|c| self.text(c).to_owned())
+                    .unwrap_or_default();
+                Redirect {
+                    op: op.to_owned(),
+                    target,
+                }
+            }
+            "herestring_redirect" => {
+                let target = named_children(node)
+                    .last()
+                    .map(|c| self.word(c))
+                    .unwrap_or_default();
+                Redirect {
+                    op: "<<<".to_owned(),
+                    target,
+                }
+            }
+            _ => {
+                let mut op = String::new();
+                let mut cursor = node.walk();
+                for c in node.children(&mut cursor) {
+                    if !c.is_named() {
+                        op.push_str(self.text(c));
+                    }
+                }
+                let target = node
+                    .child_by_field_name("destination")
+                    .map(|d| self.word(d))
+                    .unwrap_or_default();
+                Redirect { op, target }
+            }
+        }
+    }
+
+    /// A word's value after quote removal. Expansions and substitutions keep their source text.
+    fn word(&self, node: Node) -> String {
+        let text = self.text(node);
+        match node.kind() {
+            "word" | "number" => unescape_unquoted(text),
+            "raw_string" => text
+                .get(1..text.len().saturating_sub(1))
+                .unwrap_or_default()
+                .to_owned(),
+            // Checked in `walk`: an undecodable string makes the command unparseable.
+            "ansi_c_string" => decode_ansi_c(text).unwrap_or_default(),
+            "string" => {
+                let inner_start = node.start_byte() + 1;
+                let inner_end = node.end_byte().saturating_sub(1).max(inner_start);
+                self.joined(node, inner_start, inner_end, true)
+            }
+            "concatenation" => self.joined(node, node.start_byte(), node.end_byte(), false),
+            "command_name" => node
+                .named_child(0)
+                .map(|w| self.word(w))
+                .unwrap_or_default(),
+            _ => text.to_owned(),
+        }
+    }
+
+    /// Joins the values of `node`'s named children with the text between them.
+    fn joined(&self, node: Node, start: usize, end: usize, in_double_quotes: bool) -> String {
+        let mut out = String::new();
+        let mut pos = start;
+        let gap = |s: &str| {
+            if in_double_quotes {
+                unescape_double_quoted(s)
+            } else {
+                s.to_owned()
+            }
+        };
+        for child in named_children(node) {
+            if child.start_byte() > pos {
+                out.push_str(&gap(&self.src[pos..child.start_byte()]));
+            }
+            if child.kind() == "string_content" {
+                out.push_str(&unescape_double_quoted(self.text(child)));
+            } else {
+                out.push_str(&self.word(child));
+            }
+            pos = child.end_byte();
+        }
+        if end > pos {
+            out.push_str(&gap(&self.src[pos..end]));
+        }
+        out
+    }
+}
+
+/// Every named node kind of tree-sitter-bash 0.25 except `process_substitution`. A kind
+/// outside this list (from a newer grammar) is refused rather than guessed at.
+const KNOWN_KINDS: &[&str] = &[
+    "program",
+    "list",
+    "pipeline",
+    "subshell",
+    "compound_statement",
+    "if_statement",
+    "elif_clause",
+    "else_clause",
+    "case_statement",
+    "case_item",
+    "while_statement",
+    "for_statement",
+    "c_style_for_statement",
+    "do_group",
+    "function_definition",
+    "negated_command",
+    "test_command",
+    "test_operator",
+    "redirected_statement",
+    "file_redirect",
+    "file_descriptor",
+    "heredoc_redirect",
+    "heredoc_start",
+    "heredoc_body",
+    "heredoc_content",
+    "heredoc_end",
+    "herestring_redirect",
+    "command",
+    "command_name",
+    "declaration_command",
+    "unset_command",
+    "variable_assignment",
+    "variable_assignments",
+    "variable_name",
+    "special_variable_name",
+    "word",
+    "number",
+    "string",
+    "string_content",
+    "raw_string",
+    "ansi_c_string",
+    "translated_string",
+    "concatenation",
+    "simple_expansion",
+    "expansion",
+    "command_substitution",
+    "arithmetic_expansion",
+    "subscript",
+    "array",
+    "brace_expression",
+    "binary_expression",
+    "unary_expression",
+    "postfix_expression",
+    "ternary_expression",
+    "parenthesized_expression",
+    "regex",
+    "extglob_pattern",
+    "comment",
+];
+
+/// Refuses two word nodes of one command that touch in the source. tree-sitter splits
+/// `'.'\env` after the quoted part, but Bash reads one word, `.env`.
+fn touching_words(children: &[Node]) -> Result<(), Unparseable> {
+    let word = |n: &Node| {
+        !matches!(
+            n.kind(),
+            "variable_assignment"
+                | "file_redirect"
+                | "heredoc_redirect"
+                | "herestring_redirect"
+                | "comment"
+        )
+    };
+    for pair in children.windows(2) {
+        if word(&pair[0]) && word(&pair[1]) && pair[0].end_byte() == pair[1].start_byte() {
+            return Err(unparseable(
+                "two parts of one word were parsed as separate words",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn named_children(node: Node) -> impl Iterator<Item = Node> {
+    (0..node.named_child_count()).filter_map(move |i| node.named_child(i as u32))
+}
+
+/// Whether unquoted word text has no glob character outside a backslash escape and does
+/// not start with `~+` or `~-`.
+fn unquoted_literal(text: &str) -> bool {
+    if text.starts_with("~+") || text.starts_with("~-") {
+        return false;
+    }
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '*' | '?' | '[' => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Backslash removal outside quotes: `\x` is `x`, and a backslash-newline disappears.
+fn unescape_unquoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('\n') | None => {}
+                Some(n) => out.push(n),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Backslash removal inside double quotes, where only `$`, `` ` ``, `"`, `\` and newline
+/// are escapable.
+fn unescape_double_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.peek() {
+                Some('$' | '`' | '"' | '\\') => out.push(chars.next().unwrap_or_default()),
+                Some('\n') => {
+                    chars.next();
+                }
+                _ => out.push(c),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Refuses a backslash-newline that is not immediately preceded by a blank (space or
+/// tab). Bash removes every backslash-newline outside single quotes before it splits
+/// words, so `tr\<newline>ap` is `trap`, while tree-sitter splits the word there. Where
+/// quoting or comments would decide whether the pair is removed, this does not try to
+/// follow them: a blank before the backslash means the removal cannot join two parts of
+/// a word, and tree-sitter treats such a pair as whitespace, as Bash does. A backslash
+/// that is itself escaped (an even run before the newline) is a literal backslash.
+fn check_continuations(cmd: &str) -> Result<(), Unparseable> {
+    for (i, _) in cmd.match_indices("\\\n") {
+        let before = &cmd[..i];
+        let run = before.len() - before.trim_end_matches('\\').len();
+        if run % 2 == 1 {
+            continue;
+        }
+        if !before.ends_with([' ', '\t']) {
+            return Err(unparseable(
+                "a backslash-newline not preceded by a blank may join two parts of a word",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The value of an ANSI-C string `$'...'` (given with its quotes), or `None` for an
+/// escape outside the standard set or a byte outside ASCII. A NUL ends the value, as in
+/// Bash.
+fn decode_ansi_c(text: &str) -> Option<String> {
+    let inner = text.strip_prefix("$'")?.strip_suffix('\'')?;
+    let mut out = String::new();
+    let mut chars = inner.chars().peekable();
+    let digits = |chars: &mut std::iter::Peekable<std::str::Chars>, radix: u32, max: usize| {
+        let mut v: u32 = 0;
+        let mut n = 0;
+        while n < max
+            && let Some(d) = chars.peek().and_then(|c| c.to_digit(radix))
+        {
+            v = v * radix + d;
+            chars.next();
+            n += 1;
+        }
+        (n > 0).then_some(v)
+    };
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let e = chars.next()?;
+        let decoded = match e {
+            'a' => '\u{7}',
+            'b' => '\u{8}',
+            'e' | 'E' => '\u{1b}',
+            'f' => '\u{c}',
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'v' => '\u{b}',
+            '\\' | '\'' | '"' | '?' => e,
+            '0'..='7' => {
+                let mut v = e.to_digit(8)?;
+                for _ in 0..2 {
+                    match chars.peek().and_then(|c| c.to_digit(8)) {
+                        Some(d) => {
+                            v = v * 8 + d;
+                            chars.next();
+                        }
+                        None => break,
+                    }
+                }
+                ascii(v)?
+            }
+            'x' => ascii(digits(&mut chars, 16, 2)?)?,
+            'u' => char::from_u32(digits(&mut chars, 16, 4)?)?,
+            'U' => char::from_u32(digits(&mut chars, 16, 8)?)?,
+            'c' => match chars.next()? {
+                '?' => '\u{7f}',
+                x if x.is_ascii() => char::from(x.to_ascii_uppercase() as u8 & 0x1f),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        if decoded == '\0' {
+            break;
+        }
+        out.push(decoded);
+    }
+    Some(out)
+}
+
+fn ascii(v: u32) -> Option<char> {
+    (v < 0x80).then(|| char::from(v as u8))
+}
+
+/// `-abc`, a bundle of short options.
+pub(crate) fn is_short_cluster(a: &str) -> bool {
+    a.len() > 1 && a.starts_with('-') && !a.starts_with("--")
+}
+
+/// The last path segment of a command name, lowercased because macOS file systems
+/// usually ignore case (`/usr/bin/GIT` runs git).
+pub(crate) fn basename(word: &str) -> String {
+    word.rsplit('/').next().unwrap_or(word).to_lowercase()
+}
+
+/// A word whose value Bash only knows at run time: an expansion, a substitution, a glob,
+/// a brace expansion, or `~+` and `~-` (the current and previous directories).
+pub(crate) fn is_dynamic(word: &str) -> bool {
+    word.contains(['$', '`', '*', '?', '{'])
+        || (word.contains('[') && word != "[")
+        || word.starts_with("~+")
+        || word.starts_with("~-")
+}
+
+/// A word holding an expansion or substitution, whose value only exists at run time.
+pub(crate) fn has_expansion(word: &str) -> bool {
+    word.contains(['$', '`']) || word.starts_with("~+") || word.starts_with("~-")
+}
+
+impl Redirect {
+    /// A heredoc or herestring, whose target is data rather than a path.
+    pub(crate) fn is_data(&self) -> bool {
+        self.op.starts_with("<<")
+    }
+
+    /// A redirect to a network socket (`/dev/tcp/...`, `/dev/udp/...`). No mode approves
+    /// one without a person.
+    pub(crate) fn is_network(&self) -> bool {
+        !self.is_data() && (self.target.contains("dev/tcp/") || self.target.contains("dev/udp/"))
+    }
+
+    /// A redirect to a network socket or to a target only known at run time (an
+    /// expansion, a glob or braces). No allow rule approves one.
+    pub(crate) fn is_risky(&self) -> bool {
+        !self.is_data()
+            && (self.is_network()
+                || has_expansion(&self.target)
+                || self.target.contains(['*', '?', '[', '{']))
+    }
+
+    /// The only redirects automatic approval accepts: output to `/dev/null`, input from a
+    /// literal path, and file descriptor duplications such as `2>&1` and `>&-`. Heredocs
+    /// and herestrings are not accepted.
+    pub(crate) fn allows_approval(&self) -> bool {
+        let fd = |t: &str| t.is_empty() || t == "-" || t.bytes().all(|b| b.is_ascii_digit());
+        match self.op.as_str() {
+            ">&" | "<&" => fd(&self.target) || self.target == "/dev/null",
+            ">" | ">>" | ">|" | "&>" | "&>>" => self.target == "/dev/null",
+            // Reading a literal file; the secret and Read-deny checks still apply.
+            "<" => !self.is_risky(),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Strip {
+    /// The wrappers an allow rule sees past: `timeout`, `time`, `nice`, `nohup`, `stdbuf`,
+    /// `command`, `builtin`, `noglob` and a flagless `xargs`.
+    Safe,
+    /// Those plus `env`, `sudo`, `exec`, `xargs` with flags and package runners, for deny
+    /// and ask rules and the Denied class.
+    All,
+}
+
+/// `argv` without its leading wrappers.
+pub(crate) fn strip_wrappers(argv: &[String], how: Strip) -> &[String] {
+    const XARGS_VALUE: &[&str] = &[
+        "-I",
+        "-n",
+        "-P",
+        "-L",
+        "-s",
+        "-d",
+        "-E",
+        "-a",
+        "--arg-file",
+        "--delimiter",
+        "--max-args",
+        "--max-procs",
+        "--max-lines",
+        "--max-chars",
+    ];
+    const SUDO_VALUE: &[&str] = &[
+        "-u",
+        "-g",
+        "-h",
+        "-p",
+        "-C",
+        "-D",
+        "-r",
+        "-t",
+        "-U",
+        "-T",
+        "--user",
+        "--group",
+        "--host",
+        "--prompt",
+        "--chdir",
+        "--role",
+        "--type",
+        "--other-user",
+        "--command-timeout",
+    ];
+    let all = how == Strip::All;
+    let mut rest = argv;
+    for _ in 0..16 {
+        let Some(first) = rest.first() else { break };
+        let next = match first.as_str() {
+            "timeout" => {
+                skip_options(rest, &["-s", "-k", "--signal", "--kill-after"]).map(|i| i + 1)
+            }
+            "time" => skip_options(rest, &[]),
+            "nice" => skip_options(rest, &["-n", "--adjustment"]),
+            "nohup" | "builtin" | "noglob" => Some(1),
+            "stdbuf" => skip_options(rest, &["-i", "-o", "-e", "--input", "--output", "--error"]),
+            "command" if matches!(rest.get(1).map(String::as_str), Some("-v" | "-V")) => None,
+            "command" => skip_options(rest, &[]),
+            "xargs" if rest.get(1).is_some_and(|a| !a.starts_with('-')) => Some(1),
+            "xargs" if all => skip_options(rest, XARGS_VALUE),
+            _ if !all => None,
+            "env" => skip_env(rest),
+            "sudo" | "doas" => skip_options(rest, SUDO_VALUE),
+            "exec" => skip_options(rest, &["-a"]),
+            "setsid" | "chronic" | "coproc" => skip_options(rest, &[]),
+            "ionice" => skip_options(
+                rest,
+                &["-c", "-n", "-p", "-P", "-u", "--class", "--classdata"],
+            ),
+            "watch" => skip_options(rest, &["-n", "--interval", "-q", "--equexit"]),
+            "caffeinate" => skip_options(rest, &["-t", "-w"]),
+            "npx" | "bunx" | "pnpx" => skip_options(rest, &["-p", "--package"]),
+            "npm" | "pnpm" | "yarn" | "bun"
+                if matches!(rest.get(1).map(String::as_str), Some("exec" | "dlx" | "x")) =>
+            {
+                skip_options(&rest[1..], &["-p", "--package"]).map(|i| i + 1)
+            }
+            _ => None,
+        };
+        match next {
+            Some(n) if n < rest.len() => rest = &rest[n..],
+            _ => break,
+        }
+    }
+    rest
+}
+
+/// The index after a command's options, where `value_flags` take the next word.
+fn skip_options(argv: &[String], value_flags: &[&str]) -> Option<usize> {
+    let mut i = 1;
+    while let Some(a) = argv.get(i) {
+        if a == "--" {
+            return Some(i + 1);
+        }
+        if !a.starts_with('-') || a == "-" {
+            break;
+        }
+        i += if value_flags.contains(&a.as_str()) {
+            2
+        } else {
+            1
+        };
+    }
+    Some(i)
+}
+
+fn skip_env(argv: &[String]) -> Option<usize> {
+    let mut i = 1;
+    while let Some(a) = argv.get(i) {
+        if a == "--" {
+            return Some(i + 1);
+        }
+        if a == "-S" || a.starts_with("-S") || a.starts_with("--split-string") {
+            // The command is inside a string; `nested_script` splits it.
+            return None;
+        }
+        if matches!(a.as_str(), "-u" | "--unset" | "-C" | "--chdir") {
+            i += 2;
+        } else if a.starts_with('-') || (a.contains('=') && !a.starts_with('=')) {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    Some(i)
+}

@@ -1,0 +1,834 @@
+//! Secret paths, protected paths and path resolution.
+//!
+//! Comparisons ignore ASCII case, because the default macOS file system does: `~/.SSH/id_rsa`
+//! is the same file as `~/.ssh/id_rsa`.
+
+use std::path::{Component, Path, PathBuf};
+
+use globset::GlobBuilder;
+
+/// Directories under home whose contents are secret.
+const SECRET_DIRS: &[&str] = &[".ssh", ".aws", ".gnupg", ".config/gcloud"];
+/// Files under home that are secret.
+const SECRET_FILES: &[&str] = &[
+    ".kube/config",
+    ".docker/config.json",
+    ".netrc",
+    ".claude/.credentials.json",
+    ".codex/auth.json",
+    ".config/gh/hosts.yml",
+    ".git-credentials",
+    ".npmrc",
+    ".pypirc",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+];
+/// Files under `/proc/<pid>/` that expose a process's environment, memory or arguments.
+const PROC_SECRETS: &[&str] = &["environ", "mem", "cmdline"];
+/// `.env.*` files that hold no secrets by convention.
+const ENV_EXCEPTIONS: &[&str] = &[".env.example", ".env.sample", ".env.template"];
+
+/// Directories whose contents Edit and Write never change without asking.
+const PROTECTED_DIRS: &[&str] = &[
+    ".git",
+    ".vscode",
+    ".idea",
+    ".husky",
+    ".githooks",
+    ".cargo",
+    ".devcontainer",
+    ".yarn",
+    ".mvn",
+    ".claude",
+    ".fusor",
+];
+/// Files Edit and Write never change without asking, at any depth.
+const PROTECTED_FILES: &[&str] = &[
+    ".gitconfig",
+    ".gitmodules",
+    ".bashrc",
+    ".bash_profile",
+    ".bash_login",
+    ".bash_aliases",
+    ".bash_logout",
+    ".zshrc",
+    ".zprofile",
+    ".zshenv",
+    ".zlogin",
+    ".zlogout",
+    ".profile",
+    ".envrc",
+    ".npmrc",
+    ".yarnrc",
+    ".yarnrc.yml",
+    ".pnp.cjs",
+    ".pnp.loader.mjs",
+    ".pnpmfile.cjs",
+    "bunfig.toml",
+    ".bunfig.toml",
+    ".bazelrc",
+    ".bazelversion",
+    ".bazeliskrc",
+    ".pre-commit-config.yaml",
+    "lefthook.yml",
+    "lefthook.yaml",
+    "lefthook.json",
+    "lefthook.toml",
+    ".lefthook.yml",
+    ".lefthook.yaml",
+    ".lefthook.json",
+    ".lefthook.toml",
+    "lefthook-local.yml",
+    "lefthook-local.yaml",
+    ".lefthook-local.yml",
+    ".lefthook-local.yaml",
+    "gradle-wrapper.properties",
+    "maven-wrapper.properties",
+    ".devcontainer.json",
+    ".ripgreprc",
+    "pyrightconfig.json",
+    ".mcp.json",
+    ".claude.json",
+    "remote-settings.json",
+];
+
+/// `s` case-folded as the default macOS file system (APFS) compares names: full Unicode
+/// case folding (CaseFolding.txt statuses C and F), so `ß` and `ẞ` are `ss`, the `ﬁ`
+/// ligature is `fi`, `ﬆ` is `st`, the long s is `s` and the Kelvin sign is `k`.
+pub(crate) fn fold(s: &str) -> String {
+    caseless::default_case_fold_str(s)
+}
+
+fn lower(p: &Path) -> PathBuf {
+    PathBuf::from(fold(&p.to_string_lossy()))
+}
+
+/// Whether `p` is a secret every tool is denied: credentials under home, Fusor's trust
+/// file under `fusor_dir`, and `.env` files other than the example, sample and template.
+/// `p` is compared lexically after removing `.` and `..`.
+pub fn is_secret_path(p: &Path, home: &Path, fusor_dir: &Path) -> bool {
+    let p = lower(&normalize(p));
+    let home = lower(&normalize(home));
+    if SECRET_DIRS.iter().any(|d| p.starts_with(home.join(d))) {
+        return true;
+    }
+    if SECRET_FILES.iter().any(|f| p == home.join(f)) {
+        return true;
+    }
+    if p == lower(&normalize(fusor_dir)).join("trust.json") {
+        return true;
+    }
+    if p.starts_with("/proc")
+        && p.file_name()
+            .is_some_and(|f| PROC_SECRETS.contains(&f.to_string_lossy().as_ref()))
+    {
+        return true;
+    }
+    p.components()
+        .any(|c| is_env_name(&c.as_os_str().to_string_lossy()))
+}
+
+pub(crate) fn is_env_name(name: &str) -> bool {
+    let name = fold(name);
+    name == ".env" || (name.starts_with(".env.") && !ENV_EXCEPTIONS.contains(&name.as_str()))
+}
+
+/// Whether `dir` is, or is an ancestor of, a secret under home, Fusor's trust file or a
+/// `/proc` secret, so a recursive reader given `dir` reaches it. `.env` files are left
+/// out: every directory may hold one.
+pub(crate) fn holds_secret(dir: &Path, home: &Path, fusor_dir: &Path) -> bool {
+    let dir = lower(&normalize(dir));
+    let home = lower(&normalize(home));
+    if dir.starts_with("/proc") || Path::new("/proc").starts_with(&dir) {
+        return true;
+    }
+    SECRET_DIRS
+        .iter()
+        .chain(SECRET_FILES)
+        .map(|s| home.join(s))
+        .chain([lower(&normalize(fusor_dir)).join("trust.json")])
+        .any(|secret| secret.starts_with(&dir))
+}
+
+/// Whether a glob such as `~/.ss*/id_rsa` (already resolved to an absolute pattern) could
+/// name a secret path. Bash globs do not match a leading dot unless the pattern has one.
+pub(crate) fn glob_may_hit_secret(pattern: &Path, home: &Path, fusor_dir: &Path) -> bool {
+    let comps: Vec<String> = normalize(pattern)
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    // The literal prefix before the first glob component.
+    let literal: PathBuf = comps.iter().take_while(|c| !has_glob(c)).collect();
+    if is_secret_path(&literal, home, fusor_dir) {
+        return true;
+    }
+    let home = normalize(home);
+    let comps_of = |p: PathBuf| -> Vec<String> {
+        p.components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect()
+    };
+    let dirs = SECRET_DIRS.iter().map(|d| (comps_of(home.join(d)), true));
+    let files = SECRET_FILES
+        .iter()
+        .map(|f| home.join(f))
+        .chain([normalize(fusor_dir).join("trust.json")])
+        .map(|f| (comps_of(f), false));
+    for (target, is_dir) in dirs.chain(files) {
+        // `**` can reach anything below the components before it.
+        if let Some(k) = comps.iter().position(|c| c == "**")
+            && k <= target.len()
+            && comps[..k]
+                .iter()
+                .zip(&target)
+                .all(|(p, t)| component_matches(p, t))
+        {
+            return true;
+        }
+        let long_enough = if is_dir {
+            comps.len() >= target.len()
+        } else {
+            comps.len() == target.len()
+        };
+        if long_enough
+            && target
+                .iter()
+                .zip(&comps)
+                .all(|(t, p)| component_matches(p, t))
+        {
+            return true;
+        }
+    }
+    if comps.get(1).is_some_and(|c| component_matches(c, "proc"))
+        && comps
+            .last()
+            .is_some_and(|last| PROC_SECRETS.iter().any(|n| component_matches(last, n)))
+    {
+        return true;
+    }
+    comps.last().is_some_and(|last| {
+        [".env", ".env.local", ".env.production"]
+            .iter()
+            .any(|n| component_matches(last, n))
+    })
+}
+
+pub(crate) fn has_glob(s: &str) -> bool {
+    s.contains(['*', '?', '['])
+}
+
+fn component_matches(pattern: &str, name: &str) -> bool {
+    if !has_glob(pattern) {
+        return fold(pattern) == fold(name);
+    }
+    if name.starts_with('.') && !pattern.starts_with('.') {
+        return false;
+    }
+    match GlobBuilder::new(pattern)
+        .case_insensitive(true)
+        .literal_separator(true)
+        .build()
+    {
+        Ok(g) => g.compile_matcher().is_match(name),
+        // A pattern globset cannot read might still match in Bash.
+        Err(_) => true,
+    }
+}
+
+/// Whether Edit and Write must ask before changing `p`: a protected directory or file name
+/// at any depth below the project root (or anywhere in the path outside it), or anything
+/// under `fusor_dir`.
+pub(crate) fn is_protected_path(p: &Path, project_root: &Path, fusor_dir: &Path) -> bool {
+    let p = lower(&normalize(p));
+    if p.starts_with(lower(&normalize(fusor_dir))) {
+        return true;
+    }
+    let root = lower(&normalize(project_root));
+    let rel = p.strip_prefix(&root).unwrap_or(&p);
+    let comps: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    if comps.iter().any(|c| PROTECTED_DIRS.contains(&c.as_str())) {
+        return true;
+    }
+    if comps.windows(2).any(|w| w[0] == ".config" && w[1] == "git") {
+        return true;
+    }
+    comps.last().is_some_and(|f| {
+        PROTECTED_FILES.contains(&f.as_str())
+            || f.starts_with(".lefthook")
+            || f.starts_with("lefthook")
+    })
+}
+
+/// `p` without `.` and `..` components. `..` at the root stays at the root.
+pub(crate) fn normalize(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && !p.is_absolute() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// `~`, `~/x`, `$HOME` and `${HOME}` with home substituted, if `s` starts with one of them.
+/// `~user` counts as home too, since the user may be the current one.
+pub(crate) fn expand_home(s: &str, home: &Path) -> Option<String> {
+    let home = home.to_string_lossy();
+    if let Some(rest) = s.strip_prefix('~') {
+        let (user, tail) = match rest.split_once('/') {
+            Some((user, tail)) => (user, Some(tail)),
+            None => (rest, None),
+        };
+        // `~+` and `~-` are directories, not homes.
+        if user
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+            && !user.starts_with('-')
+        {
+            return Some(match tail {
+                Some(tail) => format!("{home}/{tail}"),
+                None => home.into_owned(),
+            });
+        }
+        return None;
+    }
+    for prefix in ["$HOME/", "${HOME}/"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            return Some(format!("{home}/{rest}"));
+        }
+    }
+    matches!(s, "$HOME" | "${HOME}").then(|| home.into_owned())
+}
+
+/// The absolute paths a path argument may name: as written against `cwd`, and with a
+/// leading `~` or `$HOME` expanded.
+/// The paths are joined but not normalized, so `forms` can resolve `link/..` as the file
+/// system does.
+pub(crate) fn resolve(s: &str, cwd: &Path, home: &Path) -> Vec<PathBuf> {
+    let mut out = vec![cwd.join(s)];
+    if let Some(expanded) = expand_home(s, home) {
+        let p = cwd.join(expanded);
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// `p` read lexically (`.` and `..` removed) and, when it differs, `p` as the file system
+/// resolves it, symlinks included, so `/tmp/x` on macOS also reads as `/private/tmp/x` and a
+/// dangling link reads as its target. `p` should be given as written, before
+/// normalizing: `link/../x` goes through `link`. Link targets with `..` are followed.
+pub(crate) fn forms(p: &Path) -> Vec<PathBuf> {
+    let lexical = normalize(p);
+    let mut out = vec![lexical.clone()];
+    if let Some(real) = walk_links(p).real
+        && real != lexical
+    {
+        out.push(real);
+    }
+    out
+}
+
+/// Whether `p` passes through a symlink that cannot be resolved safely: a loop, one that
+/// cannot be read, or one whose target has a `..` segment. Such a path is treated as
+/// outside the project and protected.
+pub(crate) fn has_unresolved_link(p: &Path) -> bool {
+    let walk = walk_links(p);
+    walk.real.is_none() || walk.parent_target
+}
+
+/// Whether `p` passes through a symlink loop or a link that cannot be read, so where it
+/// leads is unknown.
+pub(crate) fn has_broken_link(p: &Path) -> bool {
+    walk_links(p).real.is_none()
+}
+
+/// What resolving a path's links found.
+struct Walk {
+    /// The path with every link resolved, or `None` for a loop or an unreadable link.
+    real: Option<PathBuf>,
+    /// Some link on the way had a target with a `..` segment.
+    parent_target: bool,
+}
+
+/// `p` resolved one component at a time as the kernel would: each symlink is read and its
+/// target walked in turn, and `..` drops the last real component, so a target with `..`
+/// is followed correctly. Components that do not exist are kept as written.
+fn walk_links(p: &Path) -> Walk {
+    let mut pending: Vec<std::ffi::OsString> = p
+        .components()
+        .rev()
+        .filter(|c| !matches!(c, Component::RootDir | Component::Prefix(_)))
+        .map(|c| c.as_os_str().to_owned())
+        .collect();
+    let mut real = PathBuf::from("/");
+    let mut hops = 0;
+    let mut parent_target = false;
+    while let Some(c) = pending.pop() {
+        if c == "." {
+            continue;
+        }
+        if c == ".." {
+            real.pop();
+            continue;
+        }
+        let next = real.join(&c);
+        if std::fs::symlink_metadata(&next).is_ok_and(|m| m.file_type().is_symlink()) {
+            hops += 1;
+            let target = match std::fs::read_link(&next) {
+                Ok(target) if hops <= 40 => target,
+                _ => {
+                    return Walk {
+                        real: None,
+                        parent_target,
+                    };
+                }
+            };
+            parent_target |= target.components().any(|c| c == Component::ParentDir);
+            if target.is_absolute() {
+                real = PathBuf::from("/");
+            }
+            pending.extend(
+                target
+                    .components()
+                    .rev()
+                    .filter(|c| !matches!(c, Component::RootDir | Component::Prefix(_)))
+                    .map(|c| c.as_os_str().to_owned()),
+            );
+        } else {
+            real = next;
+        }
+    }
+    Walk {
+        real: Some(real),
+        parent_target,
+    }
+}
+
+/// Bash brace expansion of `word`: `a{b,c}d` and `{1..3}`, `{a..e}` sequences. `None`
+/// when it would give more than `limit` words.
+pub(crate) fn expand_braces(word: &str, limit: usize) -> Option<Vec<String>> {
+    let b = word.as_bytes();
+    for i in 0..b.len() {
+        if b[i] != b'{' || (i > 0 && b[i - 1] == b'$') {
+            continue;
+        }
+        let mut depth = 0;
+        let mut commas = Vec::new();
+        let mut close = None;
+        for (j, &c) in b.iter().enumerate().skip(i) {
+            match c {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(j);
+                        break;
+                    }
+                }
+                b',' if depth == 1 => commas.push(j),
+                _ => {}
+            }
+        }
+        let Some(close) = close else { continue };
+        let alternatives = if commas.is_empty() {
+            match sequence(&word[i + 1..close], limit) {
+                Some(Ok(seq)) => seq,
+                Some(Err(())) => return None,
+                None => continue,
+            }
+        } else {
+            let mut bounds = vec![i];
+            bounds.extend(&commas);
+            bounds.push(close);
+            bounds
+                .windows(2)
+                .map(|w| word[w[0] + 1..w[1]].to_owned())
+                .collect()
+        };
+        let (pre, post) = (&word[..i], &word[close + 1..]);
+        let mut out = Vec::new();
+        for alt in alternatives {
+            for expanded in expand_braces(&format!("{pre}{alt}{post}"), limit)? {
+                out.push(expanded);
+                if out.len() > limit {
+                    return None;
+                }
+            }
+        }
+        return Some(out);
+    }
+    Some(vec![word.to_owned()])
+}
+
+/// `x..y` or `x..y..step` over integers or single letters. `None` if `inner` is not a
+/// sequence, `Some(Err)` if it is longer than `limit`.
+fn sequence(inner: &str, limit: usize) -> Option<Result<Vec<String>, ()>> {
+    let parts: Vec<&str> = inner.split("..").collect();
+    if !(2..=3).contains(&parts.len()) {
+        return None;
+    }
+    let step: u64 = match parts.get(2) {
+        Some(s) => s.parse::<i64>().ok()?.unsigned_abs().max(1),
+        None => 1,
+    };
+    let as_char = |s: &str| {
+        let mut c = s.chars();
+        match (c.next(), c.next()) {
+            (Some(ch), None) if ch.is_ascii_alphabetic() => Some(ch as i64),
+            _ => None,
+        }
+    };
+    let (from, to, letters) = match (parts[0].parse::<i64>(), parts[1].parse::<i64>()) {
+        (Ok(a), Ok(b)) => (a, b, false),
+        _ => (as_char(parts[0])?, as_char(parts[1])?, true),
+    };
+    let count = from.abs_diff(to) / step + 1;
+    if count > limit as u64 {
+        return Some(Err(()));
+    }
+    let dir: i128 = if to >= from {
+        step as i128
+    } else {
+        -(step as i128)
+    };
+    let seq = (0..count as i128)
+        .map(|k| from as i128 + k * dir)
+        .map(|v| {
+            if letters {
+                char::from(v as u8).to_string()
+            } else {
+                v.to_string()
+            }
+        })
+        .collect();
+    Some(Ok(seq))
+}
+
+/// How deep and how wide [`scan_for_secrets`] looks before it gives up.
+const SCAN_DEPTH: usize = 8;
+const SCAN_ENTRIES: usize = 20_000;
+
+/// Whether a file name looks like a secret wherever it is: `.env` and `.env.*` (but not
+/// the example, sample and template names), SSH private keys, key and certificate stores
+/// (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.keystore`) and credential files.
+fn secret_file_name(name: &str) -> bool {
+    let name = fold(name);
+    is_env_name(&name)
+        || ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
+            .iter()
+            .any(|k| name.starts_with(k))
+        || [".pem", ".key", ".p12", ".pfx", ".keystore"]
+            .iter()
+            .any(|ext| name.ends_with(ext))
+        || matches!(
+            name.as_str(),
+            "credentials"
+                | "credentials.json"
+                | "credentials.toml"
+                | ".git-credentials"
+                | ".netrc"
+                | ".npmrc"
+                | ".pypirc"
+        )
+}
+
+/// Whether a recursive read of `dir` may reach a secret: some entry has a secret name or
+/// `is_secret` says so, a link leads out of the tree, or the tree is deeper than 8 levels
+/// or holds more than 20,000 entries. Links are not followed. Without `hidden`, the reader
+/// skips dot-files and dot-directories (`rg`, `ag`), so the scan does too; it ignores
+/// links unless `follow` says the reader follows them; and an ignore file with a `!` line
+/// (which can re-include a hidden file) counts as a hit. `false` when `dir` is not an
+/// existing directory.
+pub(crate) fn scan_for_secrets(
+    dir: &Path,
+    hidden: bool,
+    follow: bool,
+    is_secret: &dyn Fn(&Path) -> bool,
+) -> bool {
+    let Ok(root) = std::fs::canonicalize(dir) else {
+        return false;
+    };
+    if !root.is_dir() {
+        return false;
+    }
+    let mut stack = vec![(root.clone(), 0)];
+    let mut seen = 0;
+    while let Some((d, depth)) = stack.pop() {
+        if !hidden && negates_ignore(&d) {
+            return true;
+        }
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > SCAN_ENTRIES {
+                return true;
+            }
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !hidden && name.starts_with('.') {
+                continue;
+            }
+            if secret_file_name(&name) || is_secret(&path) {
+                return true;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() {
+                if !hidden && !follow {
+                    continue;
+                }
+                match std::fs::canonicalize(&path) {
+                    Ok(target) if target.starts_with(&root) => {}
+                    Ok(_) => return true,
+                    // A dangling link reads nothing.
+                    Err(_) => {}
+                }
+            } else if kind.is_dir() {
+                if depth + 1 > SCAN_DEPTH {
+                    return true;
+                }
+                stack.push((path, depth + 1));
+            }
+        }
+    }
+    false
+}
+
+/// Names a `!` line in an ignore file is tested against: if its pattern matches one, the
+/// line may re-include a secret that `rg` and `ag` would otherwise skip.
+const SECRET_SAMPLES: &[&str] = &[
+    ".env",
+    ".env.local",
+    ".env.production",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    "server.pem",
+    "server.key",
+    "cert.p12",
+    "cert.pfx",
+    "app.keystore",
+    "credentials",
+    "credentials.json",
+    "credentials.toml",
+    ".git-credentials",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".docker",
+    ".config",
+    "gcloud",
+];
+
+/// Whether an ignore-file line re-includes (`!`) something whose last path segment could
+/// match a secret name. `!.gitkeep` and `!.env.example` do not; `!.env`, `!*` and
+/// `!.env*` do. A pattern that does not parse counts.
+fn negation_may_reveal_secret(line: &str) -> bool {
+    let Some(pattern) = line.trim().strip_prefix('!') else {
+        return false;
+    };
+    let pattern = pattern.trim_matches('/');
+    let last = pattern.rsplit('/').next().unwrap_or(pattern);
+    if last.is_empty() || last == "**" {
+        return true;
+    }
+    let Ok(glob) = GlobBuilder::new(last).case_insensitive(true).build() else {
+        return true;
+    };
+    let m = glob.compile_matcher();
+    SECRET_SAMPLES.iter().any(|s| m.is_match(s))
+}
+
+/// Whether the ignore file at `path` has a `!` line that may re-include a secret.
+pub(crate) fn file_negates_secret(path: &Path) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|text| text.lines().any(negation_may_reveal_secret))
+}
+
+/// Whether `dir` holds an ignore file (`.ignore`, `.rgignore`, `.gitignore`) with a `!`
+/// line that may re-include a secret, which `rg` and `ag` would then read.
+pub(crate) fn negates_ignore(dir: &Path) -> bool {
+    [".ignore", ".rgignore", ".gitignore"]
+        .iter()
+        .any(|f| file_negates_secret(&dir.join(f)))
+}
+
+/// The value of `core.KEY` in the given git config files, read literally (the last one
+/// set wins in git; every value is returned here).
+fn core_values(files: &[PathBuf], key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for file in files {
+        let Ok(text) = std::fs::read_to_string(file) else {
+            continue;
+        };
+        let mut in_core = false;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('[') {
+                in_core = line.to_lowercase().starts_with("[core");
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=')
+                && in_core
+                && k.trim().eq_ignore_ascii_case(key)
+            {
+                out.push(v.trim().trim_matches('"').to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// The user's global git excludes files: `core.excludesFile` from `~/.gitconfig` and
+/// `~/.config/git/config`, and the default `~/.config/git/ignore`.
+pub(crate) fn global_excludes(home: &Path) -> Vec<PathBuf> {
+    let files = [home.join(".gitconfig"), home.join(".config/git/config")];
+    let mut out: Vec<PathBuf> = core_values(&files, "excludesfile")
+        .into_iter()
+        .map(|v| match v.strip_prefix("~/") {
+            Some(rest) => home.join(rest),
+            None => PathBuf::from(v),
+        })
+        .collect();
+    out.push(home.join(".config/git/ignore"));
+    out
+}
+
+/// The hook directories `core.hooksPath` names in the project's `.git/config` and the
+/// user's git config files (`~/.gitconfig`, `~/.config/git/config`), read literally. A
+/// relative path is from the project root.
+pub(crate) fn hooks_paths(project_root: &Path, home: &Path) -> Vec<PathBuf> {
+    let files = [
+        project_root.join(".git/config"),
+        home.join(".gitconfig"),
+        home.join(".config/git/config"),
+    ];
+    core_values(&files, "hookspath")
+        .into_iter()
+        .map(|v| {
+            normalize(&match v.strip_prefix("~/") {
+                Some(rest) => home.join(rest),
+                None => project_root.join(v),
+            })
+        })
+        .collect()
+}
+
+/// Whether `dir` looks like a git directory as git itself accepts one: a `HEAD` entry of
+/// any kind (a file or a symlink, dangling included) beside any of `objects`, `refs`,
+/// `commondir` or `gitdir` (any kind, links included).
+pub(crate) fn looks_like_git_dir(dir: &Path) -> bool {
+    let exists = |name: &str| std::fs::symlink_metadata(dir.join(name)).is_ok();
+    exists("HEAD")
+        && ["objects", "refs", "commondir", "gitdir"]
+            .iter()
+            .any(|n| exists(n))
+}
+
+/// File names that make a directory a git directory or point git elsewhere.
+/// Compared after Unicode lowercasing, as the default macOS file system folds case
+/// (`pac\u{212A}ed-refs`, with a Kelvin sign, is `packed-refs`).
+const GIT_DIR_FILES: &[&str] = &[
+    "head",
+    "commondir",
+    "gitdir",
+    "config.worktree",
+    "packed-refs",
+];
+
+/// Whether writing `path` can create or configure a git directory: a file named `HEAD`,
+/// `commondir`, `gitdir`, `config.worktree` or `packed-refs` anywhere, a `config` beside
+/// a `HEAD`, `objects` or `refs` entry, or anything under a directory that looks like a git directory. git
+/// discovers such a directory and runs what its config names (`core.fsmonitor`, hooks).
+pub(crate) fn in_git_dir(path: &Path) -> bool {
+    // A `HEAD` entry, or `objects`/`refs`, beside it: the rest can be written next.
+    let has_head = |d: &Path| {
+        ["HEAD", "objects", "refs"]
+            .iter()
+            .any(|n| std::fs::symlink_metadata(d.join(n)).is_ok())
+    };
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+    if name
+        .as_deref()
+        .is_some_and(|n| GIT_DIR_FILES.contains(&fold(n).as_str()))
+    {
+        return true;
+    }
+    if name.is_some_and(|n| fold(&n) == "config") && path.parent().is_some_and(has_head) {
+        return true;
+    }
+    path.ancestors().skip(1).any(looks_like_git_dir)
+}
+
+/// Whether git, run in `dir`, would treat it as a repository it was not meant to find: a
+/// directory other than `.git` that looks like a git directory, or one holding a `.git`
+/// entry of any kind (a directory, a gitdir file or a symlink). The project root's own
+/// `.git` is exempt (`is_root`).
+pub(crate) fn embedded_git_dir(dir: &Path, is_root: bool) -> bool {
+    let bare = dir.file_name().is_none_or(|n| n != ".git") && looks_like_git_dir(dir);
+    bare || (!is_root && std::fs::symlink_metadata(dir.join(".git")).is_ok())
+}
+
+/// The remote names configured in the project's `.git/config` (`[remote "NAME"]`),
+/// read literally.
+pub(crate) fn configured_remotes(project_root: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(project_root.join(".git/config")) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|l| {
+            let l = l.trim();
+            let inner = l.strip_prefix('[')?.strip_suffix(']')?.trim();
+            let (section, name) = inner.split_once(char::is_whitespace)?;
+            section
+                .eq_ignore_ascii_case("remote")
+                .then(|| name.trim().trim_matches('"').to_owned())
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fold;
+
+    /// Every full case fold that yields ASCII, as APFS compares names.
+    #[test]
+    fn fold_covers_every_full_fold_to_ascii() {
+        for (from, to) in [
+            ("\u{DF}", "ss"),
+            ("\u{1E9E}", "ss"),
+            ("\u{FB00}", "ff"),
+            ("\u{FB01}", "fi"),
+            ("\u{FB02}", "fl"),
+            ("\u{FB03}", "ffi"),
+            ("\u{FB04}", "ffl"),
+            ("\u{FB05}", "st"),
+            ("\u{FB06}", "st"),
+            ("\u{17F}", "s"),
+            ("\u{212A}", "k"),
+            ("ABC", "abc"),
+        ] {
+            assert_eq!(fold(from), to, "{from:?}");
+        }
+        assert_eq!(fold(".\u{DF}h/id_rsa"), ".ssh/id_rsa");
+        assert_eq!(fold("tru\u{FB06}.json"), "trust.json");
+    }
+}

@@ -15,9 +15,11 @@ async-trait = "0.1.92"
 chrono = { version = "0.4.45", default-features = false, features = ["std", "clock", "serde"] }
 clap = { version = "4.6.7", features = ["derive"] }
 fastrand = "2.5.0"
+fusor-config = { path = "crates/fusor-config", version = "0.0.1" }
 fusor-protocol = { path = "crates/fusor-protocol", version = "0.0.1" }
 futures = { version = "0.3.34", default-features = false, features = ["std"] }
 globset = "0.4.21"
+caseless = "0.2.2"
 # rustls with the ring provider and native roots; not aws-lc-rs or webpki-roots. 0.13 always
 # pulls rustls-platform-verifier, whose wasm32 dependency webpki-root-certs fails the licence check.
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-native-roots", "http2", "stream"] }
@@ -31,6 +33,8 @@ sha2 = "0.11.1"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+tree-sitter = "0.27.2"
+tree-sitter-bash = "0.25.1"
 url = "2.5.8"
 uuid = { version = "1.29.2", features = ["v7"] }
 wiremock = "0.6.5"
