@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 
 use crate::{Launch, exit};
 
-/// Tokens and cost. `cost_usd` is `None` once anything in it has no price: an unknown
-/// cost is never shown as zero.
+/// Tokens and cost. `cost_usd` is `None` once anything in it has no price or the sum
+/// overflows: an unknown cost is never shown as zero.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tally {
     pub usage: Usage,
@@ -34,7 +34,8 @@ impl Default for Tally {
 impl Tally {
     fn add(&mut self, usage: &Usage, cost: Option<Decimal>) {
         self.usage.add(usage);
-        self.cost_usd = self.cost_usd.zip(cost).map(|(a, b)| a + b);
+        // A sum past `Decimal::MAX`, which only a crafted log holds, is unknown too.
+        self.cost_usd = self.cost_usd.zip(cost).and_then(|(a, b)| a.checked_add(b));
     }
 
     pub fn json(&self) -> Value {

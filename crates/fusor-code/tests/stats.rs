@@ -218,6 +218,33 @@ fn stats_survive_a_duration_too_large_to_subtract() {
 }
 
 #[test]
+fn stats_cost_that_overflows_is_unknown_not_a_panic() {
+    let env = Env::new();
+    let id = write_log(&env, |t0| {
+        let u = Usage {
+            input: 10,
+            output: 20,
+            ..Usage::default()
+        };
+        let mut a = turn(t0, 1_000, prefix("a"), u);
+        let mut b = turn(t0 + Duration::seconds(30), 1_000, prefix("a"), u);
+        for (_, e) in [&mut a, &mut b] {
+            if let LogEvent::ModelTurn { cost_usd, .. } = e {
+                *cost_usd = Decimal::MAX;
+            }
+        }
+        vec![a, b]
+    });
+    let out = env.fusor().args(["stats", &id, "--json"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let v = json_out(&out.stdout);
+    assert_eq!(v["turns"], 2, "{v:#}");
+    assert_eq!(v["total"]["cost_usd"], Value::Null, "{v:#}");
+    let text = env.fusor().args(["stats", &id]).output().unwrap();
+    assert_eq!(text.status.code(), Some(0), "{text:?}");
+}
+
+#[test]
 fn stats_of_an_unknown_session_fails() {
     let env = Env::new();
     let out = env.fusor().args(["stats", "last"]).output().unwrap();
