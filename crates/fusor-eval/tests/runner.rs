@@ -671,27 +671,43 @@ fn predictions_written_from_diff() {
     git(fresh.path(), &["apply", "--check", "p.diff"]);
 }
 
-/// Adds a commit on `fixture_repo`'s base as the SWE-bench images do (author
-/// `setup@swebench.com`), changing `setup.cfg`; returns that commit.
-fn add_setup_commit(dir: &Path, email: &str) -> String {
-    fs::write(dir.join("setup.cfg"), "pinned\n").unwrap();
-    git(dir, &["add", "setup.cfg"]);
-    git(
-        dir,
-        &[
-            "commit",
-            "-qm",
-            "SWE-bench",
-            &format!("--author=SWE-bench <{email}>"),
-        ],
-    );
+/// Commits `file` (contents "pinned") in `dir` as `email`, author and committer both, with
+/// `message`; returns the commit.
+fn commit_as(dir: &Path, file: &str, email: &str, message: &str) -> String {
+    fs::write(dir.join(file), "pinned\n").unwrap();
+    git(dir, &["add", file]);
+    let out = Command::new("git")
+        .args(["-c", "commit.gpgsign=false", "commit", "-qm", message])
+        .env("GIT_AUTHOR_NAME", "SWE-bench")
+        .env("GIT_AUTHOR_EMAIL", email)
+        .env("GIT_COMMITTER_NAME", "SWE-bench")
+        .env("GIT_COMMITTER_EMAIL", email)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
     git(dir, &["rev-parse", "HEAD"])
+}
+
+/// Adds a commit on `fixture_repo`'s base as the SWE-bench images do, changing
+/// `setup.cfg`; returns that commit.
+fn add_setup_commit(dir: &Path) -> String {
+    commit_as(dir, "setup.cfg", "setup@swebench.com", "SWE-bench")
+}
+
+/// Runs the history strip on `dir` with `protected` as the files a setup commit must not
+/// touch.
+fn strip(dir: &Path, base: &str, protected: &[&str]) -> Result<(), String> {
+    let tb = LocalTestbed::new(dir);
+    let log = TempDir::new().unwrap();
+    let protected: Vec<String> = protected.iter().map(|s| (*s).to_owned()).collect();
+    swebench::prepare_history(&tb, base, &protected, &log.path().join("prepare.log"))
 }
 
 #[test]
 fn swebench_setup_commit_after_base_is_kept_and_not_in_the_prediction() {
     let (repo, base) = fixture_repo();
-    let tip = add_setup_commit(repo.path(), "setup@swebench.com");
+    let tip = add_setup_commit(repo.path());
     let (task, row, spec) = swebench_case(&base);
     let work = TempDir::new().unwrap();
     let predictions = work.path().join("predictions.jsonl");
@@ -722,19 +738,191 @@ fn swebench_setup_commit_after_base_is_kept_and_not_in_the_prediction() {
 
     // The patch applies where the harness applies it: the image's HEAD, setup commit included.
     let (fresh, _) = fixture_repo();
-    add_setup_commit(fresh.path(), "setup@swebench.com");
+    add_setup_commit(fresh.path());
     fs::write(fresh.path().join("p.diff"), patch).unwrap();
     git(fresh.path(), &["apply", "--check", "p.diff"]);
 }
 
 #[test]
-fn other_commits_after_base_are_refused() {
+fn setup_commit_from_the_config_address_is_kept() {
     let (repo, base) = fixture_repo();
-    add_setup_commit(repo.path(), "someone@example.com");
-    let tb = LocalTestbed::new(repo.path());
-    let log = TempDir::new().unwrap();
-    let err = swebench::prepare_history(&tb, &base, &log.path().join("prepare.log")).unwrap_err();
+    let tip = commit_as(
+        repo.path(),
+        "setup.cfg",
+        "setup@swebench.config",
+        "SWE-bench",
+    );
+    strip(repo.path(), &base, &["test.txt"]).unwrap();
+    assert_eq!(git(repo.path(), &["rev-parse", "HEAD"]), tip);
+}
+
+#[test]
+fn commit_after_base_from_another_author_is_refused() {
+    let (repo, base) = fixture_repo();
+    commit_as(repo.path(), "setup.cfg", "someone@example.com", "SWE-bench");
+    let err = strip(repo.path(), &base, &[]).unwrap_err();
     assert!(err.contains("not the SWE-bench setup commit"), "{err}");
+}
+
+#[test]
+fn setup_address_compared_exactly() {
+    // `setup@swebench_com` would match the address as a regex with an unescaped '.'.
+    let (repo, base) = fixture_repo();
+    commit_as(repo.path(), "setup.cfg", "setup@swebench_com", "SWE-bench");
+    let err = strip(repo.path(), &base, &[]).unwrap_err();
+    assert!(err.contains("not the SWE-bench setup commit"), "{err}");
+}
+
+#[test]
+fn setup_commit_with_another_message_is_refused() {
+    let (repo, base) = fixture_repo();
+    commit_as(
+        repo.path(),
+        "setup.cfg",
+        "setup@swebench.com",
+        "SWE-bench fix",
+    );
+    let err = strip(repo.path(), &base, &[]).unwrap_err();
+    assert!(err.contains("not the SWE-bench setup commit"), "{err}");
+}
+
+#[test]
+fn head_behind_base_is_refused() {
+    let (repo, older) = fixture_repo();
+    let base = add_setup_commit(repo.path());
+    git(repo.path(), &["checkout", "-q", &older]);
+    let err = strip(repo.path(), &base, &[]).unwrap_err();
+    assert!(err.contains("not the base commit"), "{err}");
+}
+
+#[test]
+fn setup_commit_then_another_author_is_refused() {
+    let (repo, base) = fixture_repo();
+    add_setup_commit(repo.path());
+    commit_as(repo.path(), "src.txt", "someone@example.com", "the fix");
+    let err = strip(repo.path(), &base, &[]).unwrap_err();
+    assert!(err.contains("2 commits after the base commit"), "{err}");
+}
+
+#[test]
+fn two_setup_commits_are_refused() {
+    let (repo, base) = fixture_repo();
+    add_setup_commit(repo.path());
+    commit_as(repo.path(), "other.cfg", "setup@swebench.com", "SWE-bench");
+    let err = strip(repo.path(), &base, &[]).unwrap_err();
+    assert!(err.contains("2 commits after the base commit"), "{err}");
+}
+
+#[test]
+fn setup_commit_touching_a_test_patch_file_is_refused() {
+    let (repo, base) = fixture_repo();
+    commit_as(repo.path(), "test.txt", "setup@swebench.com", "SWE-bench");
+    let err = strip(repo.path(), &base, &["test.txt"]).unwrap_err();
+    assert!(err.contains("test.txt"), "{err}");
+}
+
+#[test]
+fn setup_commit_changing_only_a_protected_files_mode_is_kept() {
+    // Some images' setup commit makes every file executable, test files included.
+    let (repo, _) = fixture_repo();
+    let dir = repo.path();
+    let base = commit_as(dir, "test.txt", "t@example.com", "add test");
+    fs::set_permissions(dir.join("test.txt"), fs::Permissions::from_mode(0o755)).unwrap();
+    git(dir, &["add", "test.txt"]);
+    let out = Command::new("git")
+        .args(["-c", "commit.gpgsign=false", "commit", "-qm", "SWE-bench"])
+        .env("GIT_AUTHOR_EMAIL", "setup@swebench.com")
+        .env("GIT_COMMITTER_EMAIL", "setup@swebench.com")
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let tip = git(dir, &["rev-parse", "HEAD"]);
+    strip(dir, &base, &["test.txt"]).unwrap();
+    assert_eq!(git(dir, &["rev-parse", "HEAD"]), tip);
+}
+
+#[test]
+fn swebench_setup_commit_touching_the_rows_test_patch_is_refused() {
+    let (repo, base) = fixture_repo();
+    // swebench_case's test_patch names test.txt.
+    commit_as(repo.path(), "test.txt", "setup@swebench.com", "SWE-bench");
+    let (task, row, spec) = swebench_case(&base);
+    let work = TempDir::new().unwrap();
+    let mut tb = LocalTestbed::with_env(repo.path(), stub_env(work.path()));
+    let r = swebench::run_instance(
+        &spec,
+        "lead-only",
+        &task,
+        &row,
+        &mut tb,
+        &work.path().join("logs"),
+        &work.path().join("predictions.jsonl"),
+    );
+    assert_eq!(r.error_class.as_deref(), Some("testbed_failed"), "{r:?}");
+    assert!(!work.path().join("prompt").exists(), "the agent ran");
+}
+
+#[test]
+fn swebench_setup_commit_touching_the_rows_gold_patch_is_refused() {
+    let (repo, base) = fixture_repo();
+    // swebench_case's gold patch names src.txt.
+    commit_as(repo.path(), "src.txt", "setup@swebench.com", "SWE-bench");
+    let (task, row, spec) = swebench_case(&base);
+    let work = TempDir::new().unwrap();
+    let mut tb = LocalTestbed::with_env(repo.path(), stub_env(work.path()));
+    let r = swebench::run_instance(
+        &spec,
+        "lead-only",
+        &task,
+        &row,
+        &mut tb,
+        &work.path().join("logs"),
+        &work.path().join("predictions.jsonl"),
+    );
+    assert_eq!(r.error_class.as_deref(), Some("testbed_failed"), "{r:?}");
+    assert!(!work.path().join("prompt").exists(), "the agent ran");
+}
+
+/// A local testbed whose `git rev-parse` of `HEAD` fails.
+struct NoHead(LocalTestbed);
+
+impl Testbed for NoHead {
+    fn command(&self, argv: &[String], env: &[(String, String)], pass: &[&str]) -> Command {
+        if argv.first().is_some_and(|a| a == "git") && argv.iter().any(|a| a == "rev-parse") {
+            return Command::new("false");
+        }
+        self.0.command(argv, env, pass)
+    }
+    fn install_home(&mut self, profile: &[u8]) -> std::io::Result<Vec<(String, String)>> {
+        self.0.install_home(profile)
+    }
+    fn save_home(&self, dest: &Path) -> std::io::Result<()> {
+        self.0.save_home(dest)
+    }
+    fn kill_leftovers(&self) {
+        self.0.kill_leftovers()
+    }
+}
+
+#[test]
+fn unreadable_testbed_head_stops_the_task_before_the_agent() {
+    let (repo, base) = fixture_repo();
+    let (task, row, spec) = swebench_case(&base);
+    let work = TempDir::new().unwrap();
+    let mut tb = NoHead(LocalTestbed::with_env(repo.path(), stub_env(work.path())));
+    let r = swebench::run_instance(
+        &spec,
+        "lead-only",
+        &task,
+        &row,
+        &mut tb,
+        &work.path().join("logs"),
+        &work.path().join("predictions.jsonl"),
+    );
+    assert_eq!(r.error_class.as_deref(), Some("testbed_failed"), "{r:?}");
+    assert_eq!(r.cost_usd, Some(Decimal::ZERO));
+    assert!(!work.path().join("prompt").exists(), "the agent ran");
 }
 
 #[test]
@@ -752,7 +940,7 @@ fn local_git_history_ends_at_base() {
     fs::write(dir.join(".git/rr-cache/abc/postimage"), "fixed\n").unwrap();
     let tb = LocalTestbed::new(dir);
     let log = TempDir::new().unwrap();
-    swebench::prepare_history(&tb, &base, &log.path().join("prepare.log")).unwrap();
+    swebench::prepare_history(&tb, &base, &[], &log.path().join("prepare.log")).unwrap();
     assert!(!dir.join(".git/rr-cache").exists());
     assert_eq!(git(dir, &["log", "--all", "--format=%H"]), base);
     assert_eq!(git(dir, &["rev-parse", "HEAD"]), base);
@@ -895,7 +1083,7 @@ fn container_git_history_ends_at_base() {
     fs::write(&agent, "#!/bin/sh\n").unwrap();
     let tb = swebench::DockerTestbed::start(&image.tag, None, &agent, "fusor-eval-test-history")
         .unwrap();
-    swebench::prepare_history(&tb, &image.base, &work.path().join("prepare.log")).unwrap();
+    swebench::prepare_history(&tb, &image.base, &[], &work.path().join("prepare.log")).unwrap();
     let out = tb
         .command(
             &[
@@ -1173,7 +1361,8 @@ fn history_strip_refuses_a_repo_with_alternates() {
     let (_origin, shared, base, _fix) = shared_clone();
     let tb = LocalTestbed::new(shared.path());
     let log = TempDir::new().unwrap();
-    let err = swebench::prepare_history(&tb, &base, &log.path().join("prepare.log")).unwrap_err();
+    let err =
+        swebench::prepare_history(&tb, &base, &[], &log.path().join("prepare.log")).unwrap_err();
     assert!(err.contains("alternates"), "{err}");
 }
 
@@ -1197,6 +1386,7 @@ impl SweRun {
             "problem_statement": "src.txt says broken",
             "hints_text": "",
             "test_patch": "",
+            "patch": "",
         });
         fs::write(h.path("rows.jsonl"), format!("{row}\n")).unwrap();
         fs::create_dir(h.path("docker")).unwrap();

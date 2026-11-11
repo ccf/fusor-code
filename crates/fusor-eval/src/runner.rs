@@ -615,7 +615,7 @@ pub fn run_local_task(
     }
     tb.dir = repo.clone();
     // As for SWE-bench: no commit after `commit` is left for the agent to find.
-    if let Err(e) = swebench::prepare_history(&tb, &task.commit, &setup_log) {
+    if let Err(e) = swebench::prepare_history(&tb, &task.commit, &[], &setup_log) {
         let _ = OpenOptions::new()
             .create(true)
             .append(true)
