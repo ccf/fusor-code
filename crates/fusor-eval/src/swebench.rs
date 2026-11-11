@@ -38,12 +38,19 @@ pub const PLATFORM: &str = "linux/amd64";
 /// The agent's home inside the container, outside `/testbed` so it is not in the diff.
 const CONTAINER_HOME: &str = "/tmp/fusor-eval";
 
-/// Removes every ref but a detached `HEAD` at the base commit, the remotes, stale worktree
+/// Removes every ref but a detached `HEAD` at the testbed's tip, the remotes, stale worktree
 /// records and the rerere cache, expires the reflog and prunes, so the fix cannot be found
-/// in git history; then checks that `git log --all` ends at the base commit. A repo that
-/// borrows objects through alternates is refused, since pruning cannot remove what another
-/// repo holds. `$1` is the base commit: a sha, abbreviated or not, or any
-/// name git resolves to one.
+/// in git history; then checks that `git log --all` ends at the tip.
+///
+/// The tip is `HEAD`. It must be the base commit, or the one setup commit SWE-bench images
+/// add on top of it: its only parent is the base commit, its message is `SWE-bench`, its
+/// author and committer addresses are both `setup@swebench.com` or `setup@swebench.config`,
+/// and it changes the content of none of the protected files (a mode change is allowed).
+/// Anything else after the base commit is refused. A repo that borrows objects through
+/// alternates is refused, since pruning cannot remove what another repo holds.
+///
+/// `$1` is the base commit: a sha, abbreviated or not, or any name git resolves to one.
+/// The rest are the protected files, paths relative to the repo's root.
 const PREPARE_HISTORY: &str = r#"set -eu
 base=$(git rev-parse --verify --quiet "$1^{commit}") || {
     echo "$1 is not a commit in this repo" >&2
@@ -57,31 +64,64 @@ if [ -s "$alternates" ]; then
 fi
 head=$(git rev-parse HEAD)
 if [ "$head" != "$base" ]; then
-    echo "HEAD is $head, not the base commit $base" >&2
-    exit 1
+    if ! git merge-base --is-ancestor "$base" "$head"; then
+        echo "HEAD is $head, not the base commit $base or a commit after it" >&2
+        exit 1
+    fi
+    n=$(git rev-list --count "$base..$head")
+    if [ "$n" != 1 ]; then
+        echo "HEAD is $head, $n commits after the base commit $base; only one SWE-bench" \
+            "setup commit may follow it" >&2
+        exit 1
+    fi
+    parents=$(git rev-parse "$head^@")
+    message=$(git log -1 --format=%B "$head")
+    author=$(git log -1 --format=%ae "$head")
+    committer=$(git log -1 --format=%ce "$head")
+    setup=yes
+    [ "$parents" = "$base" ] || setup=no
+    [ "$message" = "SWE-bench" ] || setup=no
+    case "$author" in setup@swebench.com|setup@swebench.config) ;; *) setup=no ;; esac
+    case "$committer" in setup@swebench.com|setup@swebench.config) ;; *) setup=no ;; esac
+    if [ "$setup" != yes ]; then
+        echo "HEAD is $head, after the base commit $base, and is not the SWE-bench setup" \
+            "commit (author $author, committer $committer)" >&2
+        exit 1
+    fi
+    shift
+    # By content: a mode-only change (some images make every file executable) is kept.
+    for f in "$@"; do
+        before=$(git rev-parse --quiet --verify "$base:$f" || true)
+        after=$(git rev-parse --quiet --verify "$head:$f" || true)
+        if [ "$before" != "$after" ]; then
+            echo "the SWE-bench setup commit $head changes $f, which the task's patches" \
+                "touch" >&2
+            exit 1
+        fi
+    done
 fi
 for r in $(git remote); do git remote remove "$r"; done
 git worktree prune
-git update-ref --no-deref HEAD "$base"
+git update-ref --no-deref HEAD "$head"
 git for-each-ref --format='%(refname)' | while read -r ref; do git update-ref -d "$ref"; done
 gitdir=$(git rev-parse --git-dir)
 rm -f "$gitdir/ORIG_HEAD" "$gitdir/FETCH_HEAD" "$gitdir/MERGE_HEAD" "$gitdir/CHERRY_PICK_HEAD"
 rm -rf "$gitdir/rr-cache"
 git reflog expire --expire=now --all
 git gc --prune=now --quiet
-if [ -n "$(git rev-list --all --not "$base")" ]; then
-    echo "commits after the base commit remain" >&2
+if [ -n "$(git rev-list --all --not "$head")" ]; then
+    echo "commits after $head remain" >&2
     exit 1
 fi
 last=$(git log --all -1 --format=%H)
-if [ "$last" != "$base" ]; then
-    echo "git log --all ends at $last, not the base commit $base" >&2
+if [ "$last" != "$head" ]; then
+    echo "git log --all ends at $last, not $head" >&2
     exit 1
 fi
 "#;
 
-/// Every change in the work tree against the base commit (`$1`), new and binary files
-/// included, in a form `git apply` takes whatever the user's git config says.
+/// Every change in the work tree against `$1`, the testbed's tip before the agent ran, new
+/// and binary files included, in a form `git apply` takes whatever the user's git config says.
 const DIFF: &str = r#"set -eu
 git add -A
 git -c core.quotepath=false diff --cached --binary --no-color --no-ext-diff --no-renames \
@@ -120,11 +160,20 @@ fn row_str<'a>(row: &'a Value, field: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("the dataset row has no string `{field}`"))
 }
 
-/// Strips the testbed repo's history back to `base` (see [`PREPARE_HISTORY`]), with its
-/// output appended to `log`. It runs in its own process group and stops when the run is
+/// Strips the testbed repo's history back to its tip, which is `base` or the image's setup
+/// commit on it (see [`PREPARE_HISTORY`]), with its output appended to `log`. A setup commit
+/// that changes any of `protected` is refused. It runs in its own process group and stops when the run is
 /// interrupted; the caller tells that apart with [`crate::runner::interrupted`].
-pub fn prepare_history(tb: &dyn Testbed, base: &str, log: &Path) -> Result<(), String> {
-    let cmd = tb.command(&sh(PREPARE_HISTORY, &[base]), &[], &[]);
+pub fn prepare_history(
+    tb: &dyn Testbed,
+    base: &str,
+    protected: &[String],
+    log: &Path,
+) -> Result<(), String> {
+    let args: Vec<&str> = std::iter::once(base)
+        .chain(protected.iter().map(String::as_str))
+        .collect();
+    let cmd = tb.command(&sh(PREPARE_HISTORY, &args), &[], &[]);
     match run_to_files(cmd, log, log, STEP_TIMEOUT) {
         Exit::Exited(Some(0)) => Ok(()),
         Exit::Interrupted => Err("interrupted while preparing the history".into()),
@@ -177,18 +226,42 @@ pub fn run_instance(
             return r;
         }
     };
-    if let Err(e) = prepare_history(tb, &base, &logs.join("prepare.log")) {
+    // The image's setup commit must not change a file the test patch or the gold patch
+    // touches.
+    let protected = match (row_str(row, "test_patch"), row_str(row, "patch")) {
+        (Ok(test), Ok(gold)) => patch_files(&format!("{test}\n{gold}")),
+        (Err(e), _) | (_, Err(e)) => Err(e),
+    };
+    let protected = match protected {
+        Ok(files) => files,
+        Err(e) => {
+            eprintln!("fusor-eval: {}: {e}", task.id);
+            failed_before_agent(&mut r, "dataset_row_invalid");
+            return r;
+        }
+    };
+    if let Err(e) = prepare_history(tb, &base, &protected, &logs.join("prepare.log")) {
         eprintln!("fusor-eval: {}: {e}", task.id);
         failed_before_agent(&mut r, failure_class("testbed_failed"));
         return r;
     }
+    // The prediction is diffed against the tip the harness applies it to: the base commit,
+    // or the image's setup commit after it.
+    let tip = match testbed_head(tb) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("fusor-eval: {}: {e}", task.id);
+            failed_before_agent(&mut r, failure_class("testbed_failed"));
+            return r;
+        }
+    };
     if !run_agent(spec, tb, &prompt, logs, &mut r) {
         return r;
     }
     let patch_path = logs.join("model.patch");
     let _ = fs::remove_file(&patch_path);
     let diff = run_to_files(
-        tb.command(&sh(DIFF, &[&base]), &[], &[]),
+        tb.command(&sh(DIFF, &[&tip]), &[], &[]),
         &patch_path,
         &logs.join("diff.log"),
         STEP_TIMEOUT,
@@ -220,6 +293,84 @@ pub fn run_instance(
         r.error_class = Some("diff_failed".into());
     }
     r
+}
+
+/// The full sha of the testbed's `HEAD`.
+fn testbed_head(tb: &dyn Testbed) -> Result<String, String> {
+    let argv: Vec<String> = ["git", "rev-parse", "--verify", "HEAD^{commit}"]
+        .map(str::to_owned)
+        .into();
+    let out = tb
+        .command(&argv, &[], &[])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let full = matches!(sha.len(), 40 | 64) && sha.bytes().all(|c| c.is_ascii_hexdigit());
+    if out.status.success() && full {
+        Ok(sha)
+    } else {
+        Err(format!("cannot read the testbed's HEAD: {:?}", out.status))
+    }
+}
+
+/// The paths a git patch changes, before and after. Fails rather than guess: a header it
+/// cannot read unambiguously is an error, so no protected file is silently dropped.
+///
+/// A `diff --git a/X b/X` header names one path; a path holding ` b/` is read by requiring
+/// both sides to be equal, and more than one way to split is an error. A header whose sides
+/// differ is a rename or copy, read from its `rename from`/`rename to` (or `copy`) lines,
+/// which must match the header exactly. Quoted paths are an error.
+pub fn patch_files(patch: &str) -> Result<Vec<String>, String> {
+    let lines: Vec<&str> = patch.lines().collect();
+    let mut files: Vec<String> = Vec::new();
+    let mut add = |f: &str| {
+        if !files.iter().any(|x| x == f) {
+            files.push(f.to_owned());
+        }
+    };
+    for (i, line) in lines.iter().enumerate() {
+        let Some(rest) = line.strip_prefix("diff --git ") else {
+            continue;
+        };
+        let bad = || format!("cannot read the patch header {line:?}");
+        let sides = rest.strip_prefix("a/").ok_or_else(bad)?;
+        let same: Vec<&str> = sides
+            .match_indices(" b/")
+            .map(|(at, _)| (&sides[..at], &sides[at + 3..]))
+            .filter(|(a, b)| a == b)
+            .map(|(a, _)| a)
+            .collect();
+        match same.as_slice() {
+            [path] => add(path),
+            [] => {
+                // A rename or copy: its extended headers, before the hunks, name both paths.
+                let headers = lines[i + 1..]
+                    .iter()
+                    .take_while(|l| !l.starts_with("diff --git ") && !l.starts_with("--- "));
+                let (mut from, mut to) = (None, None);
+                for h in headers {
+                    for kind in ["rename", "copy"] {
+                        if let Some(f) = h.strip_prefix(&format!("{kind} from ")) {
+                            from = Some(f);
+                        }
+                        if let Some(t) = h.strip_prefix(&format!("{kind} to ")) {
+                            to = Some(t);
+                        }
+                    }
+                }
+                match (from, to) {
+                    (Some(f), Some(t)) if format!("{f} b/{t}") == sides => {
+                        add(f);
+                        add(t);
+                    }
+                    _ => return Err(bad()),
+                }
+            }
+            _ => return Err(bad()),
+        }
+    }
+    Ok(files)
 }
 
 /// A SWE-bench instance's prebuilt image, running with the Linux `fusor` build mounted.

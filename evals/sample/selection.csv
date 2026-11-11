@@ -1,0 +1,31 @@
+instance_id,repo,difficulty
+django__django-13112,django/django,<15 min fix
+mwaskom__seaborn-3187,mwaskom/seaborn,15 min - 1 hour
+astropy__astropy-14369,astropy/astropy,1-4 hours
+pydata__xarray-4094,pydata/xarray,<15 min fix
+django__django-14349,django/django,15 min - 1 hour
+sphinx-doc__sphinx-11510,sphinx-doc/sphinx,1-4 hours
+astropy__astropy-14309,astropy/astropy,<15 min fix
+pydata__xarray-7229,pydata/xarray,15 min - 1 hour
+scikit-learn__scikit-learn-25102,scikit-learn/scikit-learn,1-4 hours
+sphinx-doc__sphinx-8721,sphinx-doc/sphinx,<15 min fix
+mwaskom__seaborn-3069,mwaskom/seaborn,15 min - 1 hour
+pytest-dev__pytest-6197,pytest-dev/pytest,1-4 hours
+scikit-learn__scikit-learn-13439,scikit-learn/scikit-learn,<15 min fix
+astropy__astropy-14182,astropy/astropy,15 min - 1 hour
+sympy__sympy-17630,sympy/sympy,1-4 hours
+pytest-dev__pytest-5262,pytest-dev/pytest,<15 min fix
+sphinx-doc__sphinx-8551,sphinx-doc/sphinx,15 min - 1 hour
+sympy__sympy-20916,sympy/sympy,<15 min fix
+scikit-learn__scikit-learn-10297,scikit-learn/scikit-learn,15 min - 1 hour
+matplotlib__matplotlib-13989,matplotlib/matplotlib,<15 min fix
+pytest-dev__pytest-10051,pytest-dev/pytest,15 min - 1 hour
+psf__requests-1724,psf/requests,<15 min fix
+sympy__sympy-20428,sympy/sympy,15 min - 1 hour
+pallets__flask-5014,pallets/flask,<15 min fix
+matplotlib__matplotlib-20826,matplotlib/matplotlib,15 min - 1 hour
+pylint-dev__pylint-6903,pylint-dev/pylint,<15 min fix
+psf__requests-2931,psf/requests,15 min - 1 hour
+pylint-dev__pylint-4661,pylint-dev/pylint,15 min - 1 hour
+django__django-13121,django/django,15 min - 1 hour
+pydata__xarray-3677,pydata/xarray,15 min - 1 hour

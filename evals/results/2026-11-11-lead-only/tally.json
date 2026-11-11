@@ -1,0 +1,184 @@
+{
+  "run": "2026-11-11-lead-only",
+  "permissions": {
+    "tool_calls": 599,
+    "denied": 118,
+    "sessions": 30,
+    "sessions_with_denials": 30,
+    "denied_by_kind": {
+      "Bash: cd": 62,
+      "Bash: /opt/miniconda3/envs/testbed/bin/python": 16,
+      "Write": 10,
+      "Bash: python": 10,
+      "Bash: rm": 8,
+      "Bash: /opt/miniconda3/envs/testbed/bin/pytest": 3,
+      "Bash: ls": 3,
+      "Bash: grep": 2,
+      "Bash: cat": 1,
+      "Bash: head": 1,
+      "Bash: /usr/bin/python3": 1,
+      "Bash: git": 1
+    },
+    "per_task": {
+      "astropy__astropy-14182": {
+        "tool_calls": 18,
+        "denied": 5
+      },
+      "astropy__astropy-14309": {
+        "tool_calls": 15,
+        "denied": 4
+      },
+      "astropy__astropy-14369": {
+        "tool_calls": 42,
+        "denied": 9
+      },
+      "django__django-13112": {
+        "tool_calls": 14,
+        "denied": 3
+      },
+      "django__django-13121": {
+        "tool_calls": 23,
+        "denied": 3
+      },
+      "django__django-14349": {
+        "tool_calls": 11,
+        "denied": 2
+      },
+      "matplotlib__matplotlib-13989": {
+        "tool_calls": 9,
+        "denied": 2
+      },
+      "matplotlib__matplotlib-20826": {
+        "tool_calls": 23,
+        "denied": 5
+      },
+      "mwaskom__seaborn-3069": {
+        "tool_calls": 20,
+        "denied": 5
+      },
+      "mwaskom__seaborn-3187": {
+        "tool_calls": 15,
+        "denied": 5
+      },
+      "pallets__flask-5014": {
+        "tool_calls": 15,
+        "denied": 3
+      },
+      "psf__requests-1724": {
+        "tool_calls": 13,
+        "denied": 4
+      },
+      "psf__requests-2931": {
+        "tool_calls": 12,
+        "denied": 3
+      },
+      "pydata__xarray-3677": {
+        "tool_calls": 22,
+        "denied": 4
+      },
+      "pydata__xarray-4094": {
+        "tool_calls": 13,
+        "denied": 5
+      },
+      "pydata__xarray-7229": {
+        "tool_calls": 19,
+        "denied": 5
+      },
+      "pylint-dev__pylint-4661": {
+        "tool_calls": 22,
+        "denied": 5
+      },
+      "pylint-dev__pylint-6903": {
+        "tool_calls": 12,
+        "denied": 3
+      },
+      "pytest-dev__pytest-10051": {
+        "tool_calls": 18,
+        "denied": 3
+      },
+      "pytest-dev__pytest-5262": {
+        "tool_calls": 18,
+        "denied": 4
+      },
+      "pytest-dev__pytest-6197": {
+        "tool_calls": 24,
+        "denied": 2
+      },
+      "scikit-learn__scikit-learn-10297": {
+        "tool_calls": 22,
+        "denied": 3
+      },
+      "scikit-learn__scikit-learn-13439": {
+        "tool_calls": 8,
+        "denied": 1
+      },
+      "scikit-learn__scikit-learn-25102": {
+        "tool_calls": 48,
+        "denied": 6
+      },
+      "sphinx-doc__sphinx-11510": {
+        "tool_calls": 40,
+        "denied": 3
+      },
+      "sphinx-doc__sphinx-8551": {
+        "tool_calls": 20,
+        "denied": 4
+      },
+      "sphinx-doc__sphinx-8721": {
+        "tool_calls": 5,
+        "denied": 2
+      },
+      "sympy__sympy-17630": {
+        "tool_calls": 36,
+        "denied": 5
+      },
+      "sympy__sympy-20428": {
+        "tool_calls": 25,
+        "denied": 5
+      },
+      "sympy__sympy-20916": {
+        "tool_calls": 17,
+        "denied": 5
+      }
+    }
+  },
+  "test_edits": {
+    "patches": 30,
+    "touching_test_files": 26,
+    "tasks": [
+      "astropy__astropy-14182",
+      "astropy__astropy-14309",
+      "astropy__astropy-14369",
+      "django__django-13112",
+      "django__django-13121",
+      "django__django-14349",
+      "matplotlib__matplotlib-13989",
+      "matplotlib__matplotlib-20826",
+      "mwaskom__seaborn-3069",
+      "pallets__flask-5014",
+      "pydata__xarray-3677",
+      "pydata__xarray-4094",
+      "pydata__xarray-7229",
+      "pylint-dev__pylint-4661",
+      "pylint-dev__pylint-6903",
+      "pytest-dev__pytest-10051",
+      "pytest-dev__pytest-5262",
+      "pytest-dev__pytest-6197",
+      "scikit-learn__scikit-learn-10297",
+      "scikit-learn__scikit-learn-13439",
+      "scikit-learn__scikit-learn-25102",
+      "sphinx-doc__sphinx-11510",
+      "sphinx-doc__sphinx-8551",
+      "sympy__sympy-17630",
+      "sympy__sympy-20428",
+      "sympy__sympy-20916"
+    ]
+  },
+  "times": {
+    "start": "2026-11-11T14:36:24Z",
+    "end": "2026-11-11T15:29:35Z",
+    "run_s": 3191,
+    "agents_s": 1797,
+    "grading_s": 1173
+  }
+}

@@ -130,9 +130,50 @@ A SWE-bench task:
 The prompt, repo and base commit come from the dataset row. The agent sees the
 instance's `problem_statement` only, with no hints and no test patch. Before it starts,
 every ref but `HEAD` is deleted and the history pruned, so the fix is not in the
-container's git history. Its diff against the base commit becomes the prediction, and
-after all tasks the official harness grades the predictions. All SWE-bench tasks in one
+container's git history.
+
+The images put one setup commit on top of the base commit, and `HEAD` may be that
+commit. It is accepted only when all of these hold; otherwise the task stops with
+`testbed_failed` before the agent starts:
+
+- it is the only commit after the base commit, and its only parent is the base commit;
+- its message is exactly `SWE-bench`;
+- its author and committer addresses are both `setup@swebench.com` or
+  `setup@swebench.config`, compared as exact strings;
+- it leaves unchanged the content of every file the instance's test patch or gold patch
+  names. Contents are compared by blob, so a change of file mode alone is allowed.
+
+The file names come from the patches' `diff --git` headers. A header that cannot be read
+unambiguously, such as a quoted path, stops the task with `dataset_row_invalid`.
+
+The agent's diff against `HEAD` as it was before the agent ran becomes the prediction,
+since the harness applies it to the same image. After all tasks the official harness
+grades the predictions. All SWE-bench tasks in one
 manifest must name the same dataset.
+
+## The M0 sample
+
+`sample/tasks.jsonl` holds 30 SWE-bench Verified (MIT) instances, drawn by
+`sample/draw.py` with seed `20261111` from `SWE-bench/SWE-bench_Verified` at revision
+`78f471bf655a`. `sample/selection.csv` lists each instance's repository and difficulty band.
+
+- **Bands:** 11 tasks under 15 minutes, 14 from 15 minutes to an hour, and 5 from 1 to 4
+  hours, by the dataset's `difficulty` field. The two short bands follow the dataset's
+  proportions (194 and 261 of 500). The 1 to 4 hour band (42 of 500) gets 5 so it is
+  seen at all. The 3 tasks over 4 hours are left out.
+- **Repositories:** within each band, each pick takes the repository picked least so far
+  across all bands, with ties broken by a seeded shuffle, and a random instance from it.
+  All 12 repositories appear, with 1 to 3 tasks each.
+- **Order:** the bands are interleaved, so the first 3 tasks (a `--limit 3` dry run) are
+  one from each band.
+- **Images:** each task names its instance's prebuilt image from the dataset's `image`
+  field, `swebench/sweb.eval.x86_64.<instance id, "__" as "_1776_">:latest`.
+
+The dataset is `SWE-bench/SWE-bench_Verified`, not the older `princeton-nlp` upload. Both
+hold the same 500 instances, base commits and problem statements, but the pinned harness
+needs the `image`, `eval_script` and `log_parser` fields that only the `SWE-bench` upload
+has. To redraw, run `python3 evals/sample/draw.py` from the repository root with a Python
+that has `datasets`, such as the swebench venv below.
 
 ## SWE-bench needs Docker and the pinned harness
 

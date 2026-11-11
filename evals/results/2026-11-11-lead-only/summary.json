@@ -1,0 +1,11 @@
+{
+  "arm": "lead-only",
+  "n": 30,
+  "resolved": 22,
+  "resolve_rate": 0.7333333333333333,
+  "total_cost_usd": 7.3488344,
+  "mean_cost_usd": 0.24496114666666666,
+  "median_wall_clock_s": 49.011508021,
+  "as_of": "2026-11-11T15:29:35Z",
+  "note": "small sample: shows large problems, not small differences"
+}
