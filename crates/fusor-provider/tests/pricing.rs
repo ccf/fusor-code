@@ -41,12 +41,12 @@ impl Drop for Scratch {
 #[test]
 fn builtin_table_has_the_dated_source_and_exact_rates() {
     let t = builtin();
-    assert_eq!(t.as_of, date(2026, 11, 7));
+    assert_eq!(t.as_of, date(2026, 11, 11));
     assert_eq!(
         t.source,
         "https://platform.claude.com/docs/en/about-claude/pricing"
     );
-    assert_eq!(t.models.len(), 2);
+    assert_eq!(t.models.len(), 5);
 
     let opus = t.lookup("claude-opus-5-5").unwrap();
     assert_eq!(opus.base.input, d("4.00"));
@@ -69,6 +69,35 @@ fn builtin_table_has_the_dated_source_and_exact_rates() {
     assert_eq!(tier.cache_read, d("0.05"));
     assert_eq!(tier.cache_write_5m, d("0.625"));
     assert_eq!(tier.cache_write_1h, d("1.00"));
+
+    // (model, input, output, cache read, 5m write, 1h write); none has a long-prompt tier.
+    for (id, input, output, read, w5, w1) in [
+        ("claude-sonnet-5-5", "2.00", "10.00", "0.10", "2.50", "4.00"),
+        (
+            "claude-fable-5-2",
+            "8.00",
+            "40.00",
+            "0.20",
+            "10.00",
+            "16.00",
+        ),
+        (
+            "claude-fable-5-1",
+            "10.00",
+            "50.00",
+            "0.25",
+            "12.50",
+            "20.00",
+        ),
+    ] {
+        let p = t.lookup(id).unwrap();
+        assert_eq!(p.base.input, d(input), "{id}");
+        assert_eq!(p.base.output, d(output), "{id}");
+        assert_eq!(p.base.cache_read, d(read), "{id}");
+        assert_eq!(p.base.cache_write_5m, d(w5), "{id}");
+        assert_eq!(p.base.cache_write_1h, d(w1), "{id}");
+        assert!(p.long_prompt.is_none(), "{id}");
+    }
 }
 
 #[test]
@@ -173,7 +202,7 @@ fn override_file_replaces_model_entry() {
     // New ids are added.
     assert!(t.lookup("my-local-model").is_some());
     // The table keeps the built-in date and source.
-    assert_eq!(t.as_of, date(2026, 11, 7));
+    assert_eq!(t.as_of, date(2026, 11, 11));
 }
 
 #[test]
@@ -181,7 +210,7 @@ fn absent_override_file_is_ignored() {
     let dir = Scratch::new("absent");
     let path = dir.0.join("prices.json");
     let t = load_price_table(BUILTIN_PRICES, Some(&path)).unwrap();
-    assert_eq!(t.models.len(), 2);
+    assert_eq!(t.models.len(), 5);
 }
 
 #[test]
@@ -221,10 +250,10 @@ fn unknown_model_requires_override() {
 #[test]
 fn table_is_stale_after_60_days() {
     let t = builtin();
-    assert_eq!(t.as_of, date(2026, 11, 7));
-    assert!(!t.is_stale(date(2026, 11, 7)));
-    assert!(!t.is_stale(date(2027, 1, 6)));
-    assert!(t.is_stale(date(2027, 1, 7)));
+    assert_eq!(t.as_of, date(2026, 11, 11));
+    assert!(!t.is_stale(date(2026, 11, 11)));
+    assert!(!t.is_stale(date(2027, 1, 10)));
+    assert!(t.is_stale(date(2027, 1, 11)));
 }
 
 fn rates_json(rate: &str) -> String {
