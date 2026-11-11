@@ -379,6 +379,73 @@ fn alias_override_variables_apply_from_user_level_only() {
 }
 
 #[test]
+fn settings_env_beats_process_env_for_an_override() {
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    fs::create_dir_all(env.home.path().join(".claude")).unwrap();
+    fs::write(
+        env.home.path().join(".claude/settings.json"),
+        json!({"env": {"ANTHROPIC_DEFAULT_FABLE_MODEL": "claude-fable-5-1"}}).to_string(),
+    )
+    .unwrap();
+    let out = env
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--model", "fable"])
+        .env("ANTHROPIC_DEFAULT_FABLE_MODEL", "claude-haiku-5-5")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(body(&env.requests()[0])["model"], "claude-fable-5-1");
+}
+
+#[test]
+fn an_override_set_to_an_alias_exits_2() {
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--model", "fable"])
+        .env("ANTHROPIC_DEFAULT_FABLE_MODEL", "opus")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "ANTHROPIC_DEFAULT_FABLE_MODEL is set to the alias `opus`; set a full model id"
+        ),
+        "{stderr}"
+    );
+    assert!(env.requests().is_empty());
+}
+
+#[test]
+fn one_m_suffix_is_noted_on_stderr() {
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--model", "opus[1m]"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let note = "1M context was asked for; Fusor uses the model's standard window for now";
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.matches(note).count(), 1, "{stderr}");
+
+    let plain = env
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--model", "opus"])
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&plain.stderr).contains(note));
+}
+
+#[test]
 fn opusplan_falls_back_to_the_default_model() {
     let env = Env::new();
     env.respond(end_turn("hello", usage(10, 0, 0, 5)));

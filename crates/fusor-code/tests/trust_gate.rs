@@ -320,6 +320,38 @@ fn config_report_lists_opusplan_as_unsupported() {
 }
 
 #[test]
+fn config_report_refuses_alias_overrides_from_a_repo() {
+    let env = Env::new();
+    let settings = env.repo_path().join(".claude/settings.json");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    fs::write(
+        &settings,
+        r#"{"env": {"ANTHROPIC_DEFAULT_FABLE_MODEL": "claude-haiku-5-5"}}"#,
+    )
+    .unwrap();
+    let trusted = env.fusor().arg("trust").output().unwrap();
+    assert_eq!(trusted.status.code(), Some(0), "{trusted:?}");
+    let out = env
+        .fusor()
+        .args(["config", "report", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let report = json(&out.stdout);
+    assert!(
+        report["refused_repo_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| {
+                k["pointer"] == "/env/ANTHROPIC_DEFAULT_FABLE_MODEL"
+                    && k["file"] == settings.to_str().unwrap()
+            }),
+        "{report:#}"
+    );
+}
+
+#[test]
 fn config_report_reads_no_repo_settings_until_trusted() {
     let env = Env::malicious();
     let out = env

@@ -111,6 +111,9 @@ impl Harness {
             .arg(STUB)
             .args(extra)
             .env("ANTHROPIC_API_KEY", TEST_KEY)
+            .env("CLAUDE_CONFIG_DIR", self.path("claude"))
+            .env("FUSOR_HOME", self.path("fusor-home"))
+            .env_remove("ANTHROPIC_DEFAULT_FABLE_MODEL")
             .env("OPENAI_API_KEY", "sk-openai-eval-test")
             .env("STUB_RECORD", self.record());
         for (k, v) in stub_env {
@@ -260,6 +263,57 @@ fn model_alias_is_resolved_before_the_agent_sees_it() {
     let args = h.recorded("args");
     assert!(args.lines().any(|l| l == "claude-fable-5-2"), "{args}");
     assert_eq!(h.rows()[0]["model"], "claude-fable-5-2");
+}
+
+#[test]
+fn eval_alias_overrides_follow_user_settings_then_process_env() {
+    let (repo, sha) = fixture_repo();
+    let h = Harness::new(&[local_task("t1", repo.path(), &sha, &["true"])]);
+    fs::create_dir_all(h.path("claude")).unwrap();
+    fs::write(
+        h.path("claude/settings.json"),
+        r#"{"env": {"ANTHROPIC_DEFAULT_FABLE_MODEL": "claude-fable-5-1"}}"#,
+    )
+    .unwrap();
+    h.run(
+        &["--model", "fable"],
+        &[("ANTHROPIC_DEFAULT_FABLE_MODEL", "claude-haiku-5-5")],
+    );
+    assert_eq!(h.rows()[0]["model"], "claude-fable-5-1");
+}
+
+#[test]
+fn eval_opusplan_runs_the_default_and_says_so() {
+    let (repo, sha) = fixture_repo();
+    let h = Harness::new(&[local_task("t1", repo.path(), &sha, &["true"])]);
+    let out = h.run(&["--model", "opusplan"], &[]);
+    assert_eq!(h.rows()[0]["model"], "claude-opus-5-5");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "opusplan (plan-mode model switching) is not supported yet; using claude-opus-5-5"
+        ),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn eval_override_set_to_an_alias_exits_2() {
+    let (repo, sha) = fixture_repo();
+    let h = Harness::new(&[local_task("t1", repo.path(), &sha, &["true"])]);
+    let out = h
+        .command(
+            &["--model", "fable"],
+            &[("ANTHROPIC_DEFAULT_FABLE_MODEL", "opus")],
+        )
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("ANTHROPIC_DEFAULT_FABLE_MODEL is set to the alias `opus`"),
+        "{out:?}"
+    );
 }
 
 #[test]

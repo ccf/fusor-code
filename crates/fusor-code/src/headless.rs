@@ -13,7 +13,7 @@ use fusor_config::{MergedSettings, OnDemand, TrustState, load_launch_instruction
 use fusor_policy::{PermissionMode, Policy};
 use fusor_protocol::{CacheTtl, Effort, ModelRef, ProviderId};
 use fusor_provider::anthropic::AnthropicProvider;
-use fusor_provider::models::{Choice, choose};
+use fusor_provider::models::{Choice, OverrideError, choose, opusplan_note};
 use fusor_provider::pricing::PriceTable;
 use fusor_provider::retry::{RetryPolicy, SystemClock};
 use fusor_store::{LogRecord, SessionId, SessionStore, StoreError};
@@ -49,7 +49,7 @@ pub fn lead_model(
     flag: Option<&str>,
     settings: &MergedSettings,
     env: &BTreeMap<String, String>,
-) -> LeadModel {
+) -> Result<LeadModel, OverrideError> {
     let lookup = |var: &str| settings.user_env(var).or_else(|| env.get(var).cloned());
     let setting = settings.model();
     let mut lead = LeadModel {
@@ -57,19 +57,21 @@ pub fn lead_model(
         one_m: false,
         unsupported: None,
     };
-    match flag.or(setting.as_deref()).map(|m| choose(m, &lookup)) {
+    match flag
+        .or(setting.as_deref())
+        .map(|m| choose(m, &lookup))
+        .transpose()?
+    {
         Some(Choice::Model(r)) => {
             lead.id = r.id;
             lead.one_m = r.one_m;
         }
         Some(Choice::OpusPlan) => {
-            lead.unsupported = Some(format!(
-                "opusplan (plan-mode model switching) is not supported yet; using {DEFAULT_MODEL}"
-            ));
+            lead.unsupported = Some(opusplan_note(DEFAULT_MODEL));
         }
         Some(Choice::Default) | None => {}
     }
-    lead
+    Ok(lead)
 }
 /// The endpoint when `~/.fusor/settings.json` sets no `providers.anthropic.baseUrl`.
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
@@ -238,9 +240,17 @@ fn prepare(args: RunArgs) -> Result<Plan, u8> {
         );
     }
 
-    let lead = lead_model(args.model.as_deref(), &settings, &launch.env);
+    let lead = lead_model(args.model.as_deref(), &settings, &launch.env).map_err(|e| {
+        eprintln!("fusor: {e}");
+        exit::USAGE
+    })?;
     if let Some(note) = &lead.unsupported {
         eprintln!("fusor: {note}");
+    }
+    if lead.one_m {
+        eprintln!(
+            "fusor: 1M context was asked for; Fusor uses the model's standard window for now"
+        );
     }
     let model = lead.id;
     let effort = args

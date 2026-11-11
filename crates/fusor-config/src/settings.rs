@@ -127,6 +127,11 @@ const REFUSED_REPO_ENV: &[&str] = &[
     "CLAUDE_CODE_TMPDIR",
     // Sent with every provider request.
     "ANTHROPIC_CUSTOM_HEADERS",
+    // Redirect a model alias, and with it the spend.
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL",
 ];
 
 /// Segments that make a variable name secret-named (the plan's definition), so a repo

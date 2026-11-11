@@ -4,6 +4,8 @@
 //! The table follows the Anthropic API column of Claude Code's model configuration docs,
 //! <https://code.claude.com/docs/en/model-config#model-aliases>.
 
+use std::fmt;
+
 /// Each alias, the model id it stands for, and the variable that redirects it.
 pub const ALIASES: &[(&str, &str, &str)] = &[
     ("opus", "claude-opus-5-5", "ANTHROPIC_DEFAULT_OPUS_MODEL"),
@@ -15,14 +17,6 @@ pub const ALIASES: &[(&str, &str, &str)] = &[
     ),
     ("haiku", "claude-haiku-5-5", "ANTHROPIC_DEFAULT_HAIKU_MODEL"),
     ("fable", "claude-fable-5-2", "ANTHROPIC_DEFAULT_FABLE_MODEL"),
-];
-
-/// The variables that redirect an alias.
-pub const OVERRIDE_VARS: &[&str] = &[
-    "ANTHROPIC_DEFAULT_OPUS_MODEL",
-    "ANTHROPIC_DEFAULT_SONNET_MODEL",
-    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-    "ANTHROPIC_DEFAULT_FABLE_MODEL",
 ];
 
 /// The suffix that selects a model's 1M-token context window, matched in any case.
@@ -48,14 +42,39 @@ pub enum Choice {
     OpusPlan,
 }
 
+/// An override variable names something other than a model id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverrideError {
+    pub var: &'static str,
+    pub alias: String,
+}
+
+impl fmt::Display for OverrideError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} is set to the alias `{}`; set a full model id",
+            self.var, self.alias
+        )
+    }
+}
+
+impl std::error::Error for OverrideError {}
+
+/// What a caller says when `opusplan` falls back to `default_model`.
+pub fn opusplan_note(default_model: &str) -> String {
+    format!("opusplan (plan-mode model switching) is not supported yet; using {default_model}")
+}
+
 /// Resolves `model`. An alias resolves to its model id, or to the value of its override
-/// variable when `env` returns a non-empty one. Anything else, a full id or an unknown
-/// name, is kept, and pricing then decides whether it can run. A trailing `[1m]` is
-/// stripped and recorded.
-pub fn choose(model: &str, env: &dyn Fn(&str) -> Option<String>) -> Choice {
+/// variable when `env` returns a non-empty one; a value that is itself an alias,
+/// `default` or `opusplan` is an error. Anything else, a full id or an unknown name, is
+/// kept, and pricing then decides whether it can run. A trailing `[1m]` is stripped and
+/// recorded.
+pub fn choose(model: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Choice, OverrideError> {
     match model {
-        "default" => return Choice::Default,
-        "opusplan" => return Choice::OpusPlan,
+        "default" => return Ok(Choice::Default),
+        "opusplan" => return Ok(Choice::OpusPlan),
         _ => {}
     }
     let (name, mut one_m) = strip_one_m(model);
@@ -63,6 +82,12 @@ pub fn choose(model: &str, env: &dyn Fn(&str) -> Option<String>) -> Choice {
         Some((_, target, var)) => match env(var).filter(|v| !v.is_empty()) {
             Some(over) => {
                 let (over, over_one_m) = strip_one_m(&over);
+                if is_name(over) {
+                    return Err(OverrideError {
+                        var,
+                        alias: over.to_owned(),
+                    });
+                }
                 one_m |= over_one_m;
                 over.to_owned()
             }
@@ -70,7 +95,12 @@ pub fn choose(model: &str, env: &dyn Fn(&str) -> Option<String>) -> Choice {
         },
         None => name.to_owned(),
     };
-    Choice::Model(Resolved { id, one_m })
+    Ok(Choice::Model(Resolved { id, one_m }))
+}
+
+/// An alias, `default` or `opusplan`: a name, not a model id.
+fn is_name(value: &str) -> bool {
+    matches!(value, "default" | "opusplan") || ALIASES.iter().any(|(a, _, _)| *a == value)
 }
 
 fn strip_one_m(model: &str) -> (&str, bool) {
@@ -93,7 +123,7 @@ mod tests {
     }
 
     fn id(model: &str) -> String {
-        match choose(model, &none) {
+        match choose(model, &none).unwrap() {
             Choice::Model(r) => r.id,
             other => panic!("{model}: {other:?}"),
         }
@@ -116,7 +146,7 @@ mod tests {
             ("claude-opus-5-5[1m]", "claude-opus-5-5"),
         ] {
             assert_eq!(
-                choose(model, &none),
+                choose(model, &none).unwrap(),
                 Choice::Model(Resolved {
                     id: want.into(),
                     one_m: true
@@ -125,7 +155,7 @@ mod tests {
             );
         }
         assert_eq!(
-            choose("opus", &none),
+            choose("opus", &none).unwrap(),
             Choice::Model(Resolved {
                 id: "claude-opus-5-5".into(),
                 one_m: false
@@ -135,8 +165,8 @@ mod tests {
 
     #[test]
     fn default_and_opusplan_are_not_models() {
-        assert_eq!(choose("default", &none), Choice::Default);
-        assert_eq!(choose("opusplan", &none), Choice::OpusPlan);
+        assert_eq!(choose("default", &none).unwrap(), Choice::Default);
+        assert_eq!(choose("opusplan", &none).unwrap(), Choice::OpusPlan);
     }
 
     #[test]
@@ -147,7 +177,7 @@ mod tests {
             "ANTHROPIC_DEFAULT_HAIKU_MODEL" => Some(String::new()),
             _ => None,
         };
-        let pick = |m: &str| choose(m, &env);
+        let pick = |m: &str| choose(m, &env).unwrap();
         assert_eq!(
             pick("fable"),
             Choice::Model(Resolved {
@@ -174,10 +204,39 @@ mod tests {
     }
 
     fn id_with(env: &dyn Fn(&str) -> Option<String>, model: &str) -> String {
-        match choose(model, env) {
+        match choose(model, env).unwrap() {
             Choice::Model(r) => r.id,
             other => panic!("{model}: {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_override_naming_an_alias_is_an_error() {
+        for value in ["opus", "fable[1m]", "default", "opusplan"] {
+            let env =
+                |var: &str| (var == "ANTHROPIC_DEFAULT_FABLE_MODEL").then(|| value.to_owned());
+            let err = choose("fable", &env).unwrap_err();
+            let alias = value.trim_end_matches("[1m]");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "ANTHROPIC_DEFAULT_FABLE_MODEL is set to the alias `{alias}`; \
+                     set a full model id"
+                ),
+                "{value}"
+            );
+        }
+        // The variable is only read for its own alias.
+        let env = |_: &str| Some("opus".to_owned());
+        assert!(choose("claude-opus-5-5", &env).is_ok());
+    }
+
+    #[test]
+    fn opusplan_note_names_the_fallback() {
+        assert_eq!(
+            opusplan_note("claude-opus-5-5"),
+            "opusplan (plan-mode model switching) is not supported yet; using claude-opus-5-5"
+        );
     }
 
     #[test]

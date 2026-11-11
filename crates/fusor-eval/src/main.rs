@@ -1,11 +1,13 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use fusor_config::{ConfigPaths, StdFs, TrustState, load_settings};
 use fusor_eval::manifest::MAX_TIMEOUT_S;
 use fusor_eval::runner::{INTERRUPTED_EXIT, RunConfig, run};
-use fusor_provider::models::{Choice, choose};
+use fusor_provider::models::{Choice, OverrideError, choose, opusplan_note};
 use rust_decimal::Decimal;
 
 /// Runs Fusor over a sample task set and records the outcome and cost of each task.
@@ -70,13 +72,27 @@ struct RunArgs {
 /// The lead model when `--model` names none.
 const DEFAULT_MODEL: &str = "claude-opus-5-5";
 
-/// The full model id for `--model`: an alias is resolved, honouring its override
-/// variable in this process's environment; `default` and `opusplan` give the default.
-fn lead_model(model: &str) -> String {
-    match choose(model, &|var| std::env::var(var).ok()) {
+/// The full model id for `--model`, as `fusor -p` resolves it: an alias's override
+/// variable comes from the user-level settings `env`, then this process's environment.
+/// `default` and `opusplan` give the default.
+fn lead_model(model: &str) -> Result<String, OverrideError> {
+    let env: BTreeMap<String, String> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect();
+    let fs = StdFs::new(&env);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let paths = ConfigPaths::from_env(&env, &cwd, &fs);
+    // Untrusted: no repo file is read, only user-level and managed ones.
+    let (settings, _) = load_settings(&paths, &fs, TrustState::Untrusted, None);
+    let lookup = |var: &str| settings.user_env(var).or_else(|| env.get(var).cloned());
+    Ok(match choose(model, &lookup)? {
         Choice::Model(r) => r.id,
-        Choice::Default | Choice::OpusPlan => DEFAULT_MODEL.to_owned(),
-    }
+        Choice::Default => DEFAULT_MODEL.to_owned(),
+        Choice::OpusPlan => {
+            eprintln!("fusor-eval: {}", opusplan_note(DEFAULT_MODEL));
+            DEFAULT_MODEL.to_owned()
+        }
+    })
 }
 
 fn parse_budget(s: &str) -> Result<Decimal, String> {
@@ -131,6 +147,13 @@ fn main() -> ExitCode {
     } else {
         a.python
     };
+    let model = match lead_model(&a.model) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("fusor-eval: {e}");
+            return ExitCode::from(2);
+        }
+    };
     let cfg = RunConfig {
         tasks: a.tasks,
         arm: a.arm.name().to_owned(),
@@ -142,7 +165,7 @@ fn main() -> ExitCode {
         task_timeout: Duration::from_secs(a.task_timeout_s),
         task_budget_usd: a.task_budget_usd,
         python: python.to_string_lossy().into_owned(),
-        model: lead_model(&a.model),
+        model,
         effort: a.effort,
     };
     match run(&cfg) {
