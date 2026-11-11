@@ -1,0 +1,123 @@
+//! `fusor-sbx`: Spike 18 prototype of Fusor's optional OS sandbox.
+//!
+//! ```text
+//! fusor-sbx run --task DIR [--read DIR]... [--cache DIR]... [--allow HOST]... -- CMD [ARGS]...
+//! ```
+//!
+//! - reads: the task directory, `--read` toolchain directories, `--cache`
+//!   directories and a fixed set of system paths;
+//! - writes: the task directory only;
+//! - network: none, except an HTTP CONNECT proxy owned by this process that
+//!   admits only `--allow` hosts on port 443.
+//!
+//! macOS runs the command under Seatbelt (`sandbox-exec`). Linux runs it under
+//! bubblewrap, with a seccomp filter installed by `fusor-sbx __inner` inside
+//! the sandbox just before the command starts.
+
+mod proxy;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+pub struct Spec {
+    pub task: PathBuf,
+    pub reads: Vec<PathBuf>,
+    pub caches: Vec<PathBuf>,
+    pub allow: Vec<String>,
+    pub cmd: Vec<String>,
+}
+
+fn usage() -> ExitCode {
+    eprintln!(
+        "usage: fusor-sbx run --task DIR [--read DIR]... [--cache DIR]... [--allow HOST]... -- CMD [ARGS]..."
+    );
+    ExitCode::from(2)
+}
+
+fn canon(p: &str) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|e| {
+        eprintln!("fusor-sbx: {p}: {e}");
+        std::process::exit(2)
+    })
+}
+
+fn parse_run(args: &[String]) -> Option<Spec> {
+    let mut spec = Spec {
+        task: PathBuf::new(),
+        reads: vec![],
+        caches: vec![],
+        allow: vec![],
+        cmd: vec![],
+    };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--task" => spec.task = canon(it.next()?),
+            "--read" => spec.reads.push(canon(it.next()?)),
+            "--cache" => spec.caches.push(canon(it.next()?)),
+            "--allow" => spec.allow.push(it.next()?.clone()),
+            "--" => {
+                spec.cmd = it.cloned().collect();
+                break;
+            }
+            _ => return None,
+        }
+    }
+    (!spec.task.as_os_str().is_empty() && !spec.cmd.is_empty()).then_some(spec)
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("run") => match parse_run(&args[1..]) {
+            Some(spec) => run(spec),
+            None => usage(),
+        },
+        #[cfg(target_os = "linux")]
+        Some("__inner") => linux::inner(&args[1..]),
+        _ => usage(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run(spec: Spec) -> ExitCode {
+    macos::run(spec)
+}
+
+#[cfg(target_os = "linux")]
+fn run(spec: Spec) -> ExitCode {
+    linux::run(spec)
+}
+
+/// Environment for the sandboxed command: nothing inherited but `PATH`,
+/// `TERM` and `LANG`, so provider keys and other secrets never cross over.
+pub fn child_env(spec: &Spec, proxy_url: &str) -> Vec<(String, String)> {
+    let mut env = vec![
+        ("HOME".into(), spec.task.display().to_string()),
+        (
+            "TMPDIR".into(),
+            spec.task.join(".tmp").display().to_string(),
+        ),
+    ];
+    for k in ["PATH", "TERM", "LANG"] {
+        if let Ok(v) = std::env::var(k) {
+            env.push((k.into(), v));
+        }
+    }
+    for k in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        env.push((k.into(), proxy_url.into()));
+    }
+    env
+}
