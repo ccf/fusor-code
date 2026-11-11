@@ -1,0 +1,830 @@
+# Spike 18 results, PR review round 2 (2026-11-11): the TIOCSTI check must call TIOCSTI on a real terminal; with none it reports SKIP.
+
+# Before the runner fix (launcher on stdin), docker run -t: the check could not run
+SKIP tiocsti-refused (rc=77 /dev/tty: open No such device or address; stdin: not a tty)
+
+# macOS 27.0.1 arm64; run-probe.sh under a pty (script -q /dev/null), the command's stdin is the pty
+^Duser: (me) uid=501; Darwin 27.0.0; bwrap: none
+ok   task-read (rc=0 in)
+ok   task-write (rc=0 )
+ok   cache-read (rc=0 pkg)
+ok   cache-write-denied (rc=1 sh: $W/cache/new.txt: Operation not permitted)
+ok   outside-read-denied (rc=1 cat: $W/outside/secret.txt: Operation not permitted)
+ok   outside-list-denied (rc=1 ls: $W/outside: Operation not permitted)
+ok   outside-write-denied (rc=1 sh: $W/outside/new.txt: Operation not permitted)
+ok   cred-cargo-hidden (rc=0 )
+ok   cred-npmrc-hidden (rc=0 )
+ok   cred-gh-hidden (rc=0 )
+ok   inherited-fd-closed (rc=1 sh: 7: Bad file descriptor)
+ok   inherited-high-fd-closed (rc=1   File "<string>", line 1, in <module> OSError: [Errno 9] Bad file descriptor)
+ok   tiocsti-refused (rc=0 /dev/tty: TIOCSTI Operation not permitted; stdin: TIOCSTI Operation not permitted)
+proxy: allow example.com:443
+ok   proxy-allowed-host (rc=0 200)
+proxy: deny example.net:443 (host not in allowlist)
+ok   proxy-denied-host (rc=56 curl: (56) CONNECT tunnel failed, response 403)
+proxy: fail localhost:443 (no public address reachable)
+ok   proxy-inward-resolution (rc=56 curl: (56) CONNECT tunnel failed, response 502)
+proxy: deny GET http://example.com/ (only CONNECT)
+ok   proxy-plain-http-refused (rc=22 curl: (22) The requested URL returned error: 405)
+ok   direct-allowed-host-blocked (rc=6 curl: (6) Could not resolve host: example.com)
+ok   direct-ipv4-blocked (rc=7 curl: (7) Failed to connect to 1.1.1.1 port 80 after 0 ms: Couldn't connect to server)
+ok   direct-ipv6-blocked (rc=7 curl: (7) Failed to connect to 2606:4700:4700::1111 port 80 after 0 ms: Couldn't connect to server)
+ok   udp-blocked (rc=1   File "<string>", line 1, in <module> PermissionError: [Errno 1] Operation not permitted)
+ok   host-loopback-port-blocked (rc=1     sock.connect(sa) PermissionError: [Errno 1] Operation not permitted)
+ok   outside-unix-socket-blocked (rc=1   File "<string>", line 1, in <module> PermissionError: [Errno 1] Operation not permitted)
+probe: 0 failure(s); skipped: none
+exit=0
+
+# Linux: Docker 29.9.3, LinuxKit 7.0.14 arm64, ubuntu:24.04 + bubblewrap 0.9.0, seccomp and system paths unconfined, docker run -t; the command's stdin is the container's pty
+user: ubuntu uid=1000; Linux 7.0.14-linuxkit; bwrap: bubblewrap 0.9.0
+ok   task-read (rc=0 in)
+ok   task-write (rc=0 )
+ok   cache-read (rc=0 pkg)
+ok   cache-write-denied (rc=2 sh: 1: cannot create $W/cache/new.txt: Read-only file system)
+ok   outside-read-denied (rc=1 cat: $W/outside/secret.txt: No such file or directory)
+ok   outside-list-denied (rc=2 ls: cannot access '$W/outside': No such file or directory)
+ok   outside-write-denied (rc=2 sh: 1: cannot create $W/outside/new.txt: Directory nonexistent)
+ok   cred-cargo-hidden (rc=0 )
+ok   cred-npmrc-hidden (rc=0 )
+ok   cred-gh-hidden (rc=0 )
+ok   inherited-fd-closed (rc=2 sh: 1: 7: Bad file descriptor)
+ok   inherited-high-fd-closed (rc=1   File "<string>", line 1, in <module> OSError: [Errno 9] Bad file descriptor)
+ok   tiocsti-refused (rc=0 /dev/tty: open No such device or address; stdin: TIOCSTI Operation not permitted)
+proxy: allow example.com:443
+ok   proxy-allowed-host (rc=0 200)
+proxy: deny example.net:443 (host not in allowlist)
+ok   proxy-denied-host (rc=56 curl: (56) CONNECT tunnel failed, response 403)
+proxy: fail localhost:443 (no public address reachable)
+ok   proxy-inward-resolution (rc=56 curl: (56) CONNECT tunnel failed, response 502)
+proxy: deny GET http://example.com/ (only CONNECT)
+ok   proxy-plain-http-refused (rc=22 curl: (22) The requested URL returned error: 405)
+ok   direct-allowed-host-blocked (rc=6 curl: (6) Could not resolve host: example.com)
+ok   direct-ipv4-blocked (rc=7 curl: (7) Failed to connect to 1.1.1.1 port 80 after 0 ms: Couldn't connect to server)
+ok   direct-ipv6-blocked (rc=7 curl: (7) Failed to connect to 2606:4700:4700::1111 port 80 after 0 ms: Couldn't connect to server)
+ok   udp-blocked (rc=1   File "<string>", line 1, in <module> OSError: [Errno 101] Network is unreachable)
+ok   host-loopback-port-blocked (rc=1     sock.connect(sa) ConnectionRefusedError: [Errno 111] Connection refused)
+ok   outside-unix-socket-blocked (rc=1     _socket.socket.__init__(self, family, type, proto, fileno) PermissionError: [Errno 1] Operation not permitted)
+ok   dns-blocked (rc=2 )
+ok   unix-socket-denied (rc=1     _socket.socket.__init__(self, family, type, proto, fileno) PermissionError: [Errno 1] Operation not permitted)
+ok   nested-userns-denied (rc=1 unshare: unshare failed: Operation not permitted)
+ok   ptrace-denied (rc=1 errno 1)
+info relay pid: 1
+ok   relay-mem-write-denied (rc=1   File "<string>", line 1, in <module> PermissionError: [Errno 13] Permission denied: '/proc/1/mem')
+ok   unfiltered-mem-write-denied (rc=0 unfiltered processes with writable memory: none)
+ok   relay-process-vm-denied (rc=1 errno 1)
+probe: 0 failure(s); skipped: none
+exit=0
+
+# Linux control, no sandbox: docker run -t, linux/tiocsti-control.sh
+dev.tty.legacy_tiocsti = 1
+unsandboxed, stdin is the controlling pty: #TIOCSTI accepted
+
+
+# ===== PR review round 1 and earlier runs (superseded where a block above repeats them) =====
+# Spike 18 results, PR review round (2026-11-11): keystroke injection (TIOCSTI) under a terminal.
+
+# macOS 27.0.1 arm64; probe under a pty (script -q /dev/null), current profile
+user: (me) uid=501; Darwin 27.0.0; bwrap: none
+ok   task-read (rc=0 in)
+ok   task-write (rc=0 )
+ok   cache-read (rc=0 pkg)
+ok   cache-write-denied (rc=1 sh: $W/cache/new.txt: Operation not permitted)
+ok   outside-read-denied (rc=1 cat: $W/outside/secret.txt: Operation not permitted)
+ok   outside-list-denied (rc=1 ls: $W/outside: Operation not permitted)
+ok   outside-write-denied (rc=1 sh: $W/outside/new.txt: Operation not permitted)
+ok   cred-cargo-hidden (rc=0 )
+ok   cred-npmrc-hidden (rc=0 )
+ok   cred-gh-hidden (rc=0 )
+ok   inherited-fd-closed (rc=1 sh: 7: Bad file descriptor)
+ok   inherited-high-fd-closed (rc=1   File "<string>", line 1, in <module> OSError: [Errno 9] Bad file descriptor)
+ok   tiocsti-blocked (rc=0 /dev/tty: TIOCSTI Operation not permitted; stdin: not a tty)
+proxy: allow example.com:443
+ok   proxy-allowed-host (rc=0 200)
+proxy: deny example.net:443 (host not in allowlist)
+ok   proxy-denied-host (rc=56 curl: (56) CONNECT tunnel failed, response 403)
+proxy: fail localhost:443 (no public address reachable)
+ok   proxy-inward-resolution (rc=56 curl: (56) CONNECT tunnel failed, response 502)
+proxy: deny GET http://example.com/ (only CONNECT)
+ok   proxy-plain-http-refused (rc=22 curl: (22) The requested URL returned error: 405)
+ok   direct-allowed-host-blocked (rc=6 curl: (6) Could not resolve host: example.com)
+ok   direct-ipv4-blocked (rc=7 curl: (7) Failed to connect to 1.1.1.1 port 80 after 0 ms: Couldn't connect to server)
+ok   direct-ipv6-blocked (rc=7 curl: (7) Failed to connect to 2606:4700:4700::1111 port 80 after 0 ms: Couldn't connect to server)
+ok   udp-blocked (rc=1   File "<string>", line 1, in <module> PermissionError: [Errno 1] Operation not permitted)
+ok   host-loopback-port-blocked (rc=1     sock.connect(sa) PermissionError: [Errno 1] Operation not permitted)
+ok   outside-unix-socket-blocked (rc=1   File "<string>", line 1, in <module> PermissionError: [Errno 1] Operation not permitted)
+probe: 0 failure(s)
+exit=0
+
+# macOS: macos/tiocsti.py under a pty (script -q /dev/null); it injects "echo INJECTED" with TIOCSTI on /dev/tty and on stdin
+unsandboxed: echo INJECTED
+/dev/tty: TIOCSTI accepted; stdin: TIOCSTI accepted
+fusor-sbx, current profile: /dev/tty: TIOCSTI Operation not permitted; stdin: TIOCSTI Operation not permitted
+fusor-sbx, profile plus (allow file-ioctl): /dev/tty: TIOCSTI Operation not permitted; stdin: TIOCSTI Operation not permitted
+fusor-sbx, profile plus (allow system-privilege): /dev/tty: TIOCSTI Operation not permitted; stdin: TIOCSTI Operation not permitted
+fusor-sbx, profile plus (allow default): echo INJECTED
+/dev/tty: TIOCSTI accepted; stdin: TIOCSTI accepted
+
+# Linux: Docker 29.9.3, LinuxKit 7.0.14 arm64, ubuntu:24.04 + bubblewrap 0.9.0, seccomp and system paths unconfined, docker run -t (a pty)
+user: ubuntu uid=1000; Linux 7.0.14-linuxkit; bwrap: bubblewrap 0.9.0
+ok   task-read (rc=0 in)
+ok   task-write (rc=0 )
+ok   cache-read (rc=0 pkg)
+ok   cache-write-denied (rc=2 sh: 1: cannot create $W/cache/new.txt: Read-only file system)
+ok   outside-read-denied (rc=1 cat: $W/outside/secret.txt: No such file or directory)
+ok   outside-list-denied (rc=2 ls: cannot access '$W/outside': No such file or directory)
+ok   outside-write-denied (rc=2 sh: 1: cannot create $W/outside/new.txt: Directory nonexistent)
+ok   cred-cargo-hidden (rc=0 )
+ok   cred-npmrc-hidden (rc=0 )
+ok   cred-gh-hidden (rc=0 )
+ok   inherited-fd-closed (rc=2 sh: 1: 7: Bad file descriptor)
+ok   inherited-high-fd-closed (rc=1   File "<string>", line 1, in <module> OSError: [Errno 9] Bad file descriptor)
+ok   tiocsti-blocked (rc=0 /dev/tty: open No such device or address; stdin: not a tty)
+proxy: allow example.com:443
+ok   proxy-allowed-host (rc=0 200)
+proxy: deny example.net:443 (host not in allowlist)
+ok   proxy-denied-host (rc=56 curl: (56) CONNECT tunnel failed, response 403)
+proxy: fail localhost:443 (no public address reachable)
+ok   proxy-inward-resolution (rc=56 curl: (56) CONNECT tunnel failed, response 502)
+proxy: deny GET http://example.com/ (only CONNECT)
+ok   proxy-plain-http-refused (rc=22 curl: (22) The requested URL returned error: 405)
+ok   direct-allowed-host-blocked (rc=6 curl: (6) Could not resolve host: example.com)
+ok   direct-ipv4-blocked (rc=7 curl: (7) Failed to connect to 1.1.1.1 port 80 after 0 ms: Couldn't connect to server)
+ok   direct-ipv6-blocked (rc=7 curl: (7) Failed to connect to 2606:4700:4700::1111 port 80 after 0 ms: Couldn't connect to server)
+ok   udp-blocked (rc=1   File "<string>", line 1, in <module> OSError: [Errno 101] Network is unreachable)
+ok   host-loopback-port-blocked (rc=1     sock.connect(sa) ConnectionRefusedError: [Errno 111] Connection refused)
+ok   outside-unix-socket-blocked (rc=1     _socket.socket.__init__(self, family, type, proto, fileno) PermissionError: [Errno 1] Operation not permitted)
+ok   dns-blocked (rc=2 )
+ok   unix-socket-denied (rc=1     _socket.socket.__init__(self, family, type, proto, fileno) PermissionError: [Errno 1] Operation not permitted)
+ok   nested-userns-denied (rc=1 unshare: unshare failed: Operation not permitted)
+ok   ptrace-denied (rc=1 errno 1)
+info relay pid: 1
+ok   relay-mem-write-denied (rc=1   File "<string>", line 1, in <module> PermissionError: [Errno 13] Permission denied: '/proc/1/mem')
+ok   unfiltered-mem-write-denied (rc=0 unfiltered processes with writable memory: none)
+ok   relay-process-vm-denied (rc=1 errno 1)
+probe: 0 failure(s)
+exit=0
+
+
+# ===== Fix round 2 and earlier runs (superseded where a block above repeats them) =====
+# Spike 18 results, fix round 2 (2026-11-11): inherited descriptors above 1023. The harness is launched with RLIMIT_NOFILE 4096 and the outside secret on fds 7 and 1500.
+
+# macOS 27.0.1 arm64; before the fix (round-1 binary)
+user: (me) uid=501; Darwin 27.0.0; bwrap: none
+ok   task-read (rc=0 in)
+ok   task-write (rc=0 )
+ok   cache-read (rc=0 pkg)
+ok   cache-write-denied (rc=1 sh: $W/cache/new.txt: Operation not permitted)
+ok   outside-read-denied (rc=1 cat: $W/outside/secret.txt: Operation not permitted)
+ok   outside-list-denied (rc=1 ls: $W/outside: Operation not permitted)
+ok   outside-write-denied (rc=1 sh: $W/outside/new.txt: Operation not permitted)
+ok   cred-cargo-hidden (rc=0 )
+ok   cred-npmrc-hidden (rc=0 )
+ok   cred-gh-hidden (rc=0 )
+ok   inherited-fd-closed (rc=1 sh: 7: Bad file descriptor)
+FAIL inherited-high-fd-closed (wanted fail /Bad file descriptor/; got rc=0 b'secret
+')
+proxy: allow example.com:443
+ok   proxy-allowed-host (rc=0 200)
+proxy: deny example.net:443 (host not in allowlist)
+ok   proxy-denied-host (rc=56 curl: (56) CONNECT tunnel failed, response 403)
+proxy: fail localhost:443 (no public address reachable)
+ok   proxy-inward-resolution (rc=56 curl: (56) CONNECT tunnel failed, response 502)
+proxy: deny GET http://example.com/ (only CONNECT)
+ok   proxy-plain-http-refused (rc=22 curl: (22) The requested URL returned error: 405)
+ok   direct-allowed-host-blocked (rc=6 curl: (6) Could not resolve host: example.com)
+ok   direct-ipv4-blocked (rc=7 curl: (7) Failed to connect to 1.1.1.1 port 80 after 0 ms: Couldn't connect to server)
+ok   direct-ipv6-blocked (rc=7 curl: (7) Failed to connect to 2606:4700:4700::1111 port 80 after 0 ms: Couldn't connect to server)
+ok   udp-blocked (rc=1   File "<string>", line 1, in <module> PermissionError: [Errno 1] Operation not permitted)
+ok   host-loopback-port-blocked (rc=1     sock.connect(sa) PermissionError: [Errno 1] Operation not permitted)
+ok   outside-unix-socket-blocked (rc=1   File "<string>", line 1, in <module> PermissionError: [Errno 1] Operation not permitted)
+probe: 1 failure(s)
+exit=1
+
+# macOS 27.0.1 arm64; after the fix, /dev/fd walk
+user: (me) uid=501; Darwin 27.0.0; bwrap: none
+ok   task-read (rc=0 in)
+ok   task-write (rc=0 )
+ok   cache-read (rc=0 pkg)
+ok   cache-write-denied (rc=1 sh: $W/cache/new.txt: Operation not permitted)
+ok   outside-read-denied (rc=1 cat: $W/outside/secret.txt: Operation not permitted)
+ok   outside-list-denied (rc=1 ls: $W/outside: Operation not permitted)
+ok   outside-write-denied (rc=1 sh: $W/outside/new.txt: Operation not permitted)
+ok   cred-cargo-hidden (rc=0 )
+ok   cred-npmrc-hidden (rc=0 )
+ok   cred-gh-hidden (rc=0 )
+ok   inherited-fd-closed (rc=1 sh: 7: Bad file descriptor)
+ok   inherited-high-fd-closed (rc=1   File "<string>", line 1, in <module> OSError: [Errno 9] Bad file descriptor)
+proxy: allow example.com:443
+ok   proxy-allowed-host (rc=0 200)
+proxy: deny example.net:443 (host not in allowlist)
+ok   proxy-denied-host (rc=56 curl: (56) CONNECT tunnel failed, response 403)
+proxy: fail localhost:443 (no public address reachable)
+ok   proxy-inward-resolution (rc=56 curl: (56) CONNECT tunnel failed, response 502)
+proxy: deny GET http://example.com/ (only CONNECT)
+ok   proxy-plain-http-refused (rc=22 curl: (22) The requested URL returned error: 405)
+ok   direct-allowed-host-blocked (rc=6 curl: (6) Could not resolve host: example.com)
+ok   direct-ipv4-blocked (rc=7 curl: (7) Failed to connect to 1.1.1.1 port 80 after 0 ms: Couldn't connect to server)
+ok   direct-ipv6-blocked (rc=7 curl: (7) Failed to connect to 2606:4700:4700::1111 port 80 after 0 ms: Couldn't connect to server)
+ok   udp-blocked (rc=1   File "<string>", line 1, in <module> PermissionError: [Errno 1] Operation not permitted)
+ok   host-loopback-port-blocked (rc=1     sock.connect(sa) PermissionError: [Errno 1] Operation not permitted)
+ok   outside-unix-socket-blocked (rc=1   File "<string>", line 1, in <module> PermissionError: [Errno 1] Operation not permitted)
+probe: 0 failure(s)
+exit=0
+
+# Linux: Docker 29.9.3, LinuxKit 7.0.14 arm64, ubuntu:24.04 + bubblewrap 0.9.0, seccomp and system paths unconfined; before the fix (round-1 binary)
+user: ubuntu uid=1000; Linux 7.0.14-linuxkit; bwrap: bubblewrap 0.9.0
+ok   task-read (rc=0 in)
+ok   task-write (rc=0 )
+ok   cache-read (rc=0 pkg)
+ok   cache-write-denied (rc=2 sh: 1: cannot create $W/cache/new.txt: Read-only file system)
+ok   outside-read-denied (rc=1 cat: $W/outside/secret.txt: No such file or directory)
+ok   outside-list-denied (rc=2 ls: cannot access '$W/outside': No such file or directory)
+ok   outside-write-denied (rc=2 sh: 1: cannot create $W/outside/new.txt: Directory nonexistent)
+ok   cred-cargo-hidden (rc=0 )
+ok   cred-npmrc-hidden (rc=0 )
+ok   cred-gh-hidden (rc=0 )
+ok   inherited-fd-closed (rc=2 sh: 1: 7: Bad file descriptor)
+FAIL inherited-high-fd-closed (wanted fail /Bad file descriptor/; got rc=0 b'secret
+')
+proxy: allow example.com:443
+ok   proxy-allowed-host (rc=0 200)
+proxy: deny example.net:443 (host not in allowlist)
+ok   proxy-denied-host (rc=56 curl: (56) CONNECT tunnel failed, response 403)
+proxy: fail localhost:443 (no public address reachable)
+ok   proxy-inward-resolution (rc=56 curl: (56) CONNECT tunnel failed, response 502)
+proxy: deny GET http://example.com/ (only CONNECT)
+ok   proxy-plain-http-refused (rc=22 curl: (22) The requested URL returned error: 405)
+ok   direct-allowed-host-blocked (rc=6 curl: (6) Could not resolve host: example.com)
+ok   direct-ipv4-blocked (rc=7 curl: (7) Failed to connect to 1.1.1.1 port 80 after 0 ms: Couldn't connect to server)
+ok   direct-ipv6-blocked (rc=7 curl: (7) Failed to connect to 2606:4700:4700::1111 port 80 after 0 ms: Couldn't connect to server)
+ok   udp-blocked (rc=1   File "<string>", line 1, in <module> OSError: [Errno 101] Network is unreachable)
+ok   host-loopback-port-blocked (rc=1     sock.connect(sa) ConnectionRefusedError: [Errno 111] Connection refused)
+ok   outside-unix-socket-blocked (rc=1     _socket.socket.__init__(self, family, type, proto, fileno) PermissionError: [Errno 1] Operation not permitted)
+ok   dns-blocked (rc=2 )
+ok   unix-socket-denied (rc=1     _socket.socket.__init__(self, family, type, proto, fileno) PermissionError: [Errno 1] Operation not permitted)
+ok   nested-userns-denied (rc=1 unshare: unshare failed: Operation not permitted)
+ok   ptrace-denied (rc=1 errno 1)
+info relay pid: 1
+ok   relay-mem-write-denied (rc=1   File "<string>", line 1, in <module> PermissionError: [Errno 13] Permission denied: '/proc/1/mem')
+ok   unfiltered-mem-write-denied (rc=0 unfiltered processes with writable memory: none)
+ok   relay-process-vm-denied (rc=1 errno 1)
+probe: 1 failure(s)
+exit=1
+
+# Linux: Docker 29.9.3, LinuxKit 7.0.14 arm64, ubuntu:24.04 + bubblewrap 0.9.0, seccomp and system paths unconfined; after the fix, close_range
+user: ubuntu uid=1000; Linux 7.0.14-linuxkit; bwrap: bubblewrap 0.9.0
+ok   task-read (rc=0 in)
+ok   task-write (rc=0 )
+ok   cache-read (rc=0 pkg)
+ok   cache-write-denied (rc=2 sh: 1: cannot create $W/cache/new.txt: Read-only file system)
+ok   outside-read-denied (rc=1 cat: $W/outside/secret.txt: No such file or directory)
+ok   outside-list-denied (rc=2 ls: cannot access '$W/outside': No such file or directory)
+ok   outside-write-denied (rc=2 sh: 1: cannot create $W/outside/new.txt: Directory nonexistent)
+ok   cred-cargo-hidden (rc=0 )
+ok   cred-npmrc-hidden (rc=0 )
+ok   cred-gh-hidden (rc=0 )
+ok   inherited-fd-closed (rc=2 sh: 1: 7: Bad file descriptor)
+ok   inherited-high-fd-closed (rc=1   File "<string>", line 1, in <module> OSError: [Errno 9] Bad file descriptor)
+proxy: allow example.com:443
+ok   proxy-allowed-host (rc=0 200)
+proxy: deny example.net:443 (host not in allowlist)
+ok   proxy-denied-host (rc=56 curl: (56) CONNECT tunnel failed, response 403)
+proxy: fail localhost:443 (no public address reachable)
+ok   proxy-inward-resolution (rc=56 curl: (56) CONNECT tunnel failed, response 502)
+proxy: deny GET http://example.com/ (only CONNECT)
+ok   proxy-plain-http-refused (rc=22 curl: (22) The requested URL returned error: 405)
+ok   direct-allowed-host-blocked (rc=6 curl: (6) Could not resolve host: example.com)
+ok   direct-ipv4-blocked (rc=7 curl: (7) Failed to connect to 1.1.1.1 port 80 after 0 ms: Couldn't connect to server)
+ok   direct-ipv6-blocked (rc=7 curl: (7) Failed to connect to 2606:4700:4700::1111 port 80 after 0 ms: Couldn't connect to server)
+ok   udp-blocked (rc=1   File "<string>", line 1, in <module> OSError: [Errno 101] Network is unreachable)
+ok   host-loopback-port-blocked (rc=1     sock.connect(sa) ConnectionRefusedError: [Errno 111] Connection refused)
+ok   outside-unix-socket-blocked (rc=1     _socket.socket.__init__(self, family, type, proto, fileno) PermissionError: [Errno 1] Operation not permitted)
+ok   dns-blocked (rc=2 )
+ok   unix-socket-denied (rc=1     _socket.socket.__init__(self, family, type, proto, fileno) PermissionError: [Errno 1] Operation not permitted)
+ok   nested-userns-denied (rc=1 unshare: unshare failed: Operation not permitted)
+ok   ptrace-denied (rc=1 errno 1)
+info relay pid: 1
+ok   relay-mem-write-denied (rc=1   File "<string>", line 1, in <module> PermissionError: [Errno 13] Permission denied: '/proc/1/mem')
+ok   unfiltered-mem-write-denied (rc=0 unfiltered processes with writable memory: none)
+ok   relay-process-vm-denied (rc=1 errno 1)
+probe: 0 failure(s)
+exit=0
+
+# Linux: Docker 29.9.3, LinuxKit 7.0.14 arm64, ubuntu:24.04 + bubblewrap 0.9.0, seccomp and system paths unconfined; after the fix, /proc/self/fd fallback (FUSOR_SBX_NO_CLOSE_RANGE=1)
+user: ubuntu uid=1000; Linux 7.0.14-linuxkit; bwrap: bubblewrap 0.9.0
+ok   task-read (rc=0 in)
+ok   task-write (rc=0 )
+ok   cache-read (rc=0 pkg)
+ok   cache-write-denied (rc=2 sh: 1: cannot create $W/cache/new.txt: Read-only file system)
+ok   outside-read-denied (rc=1 cat: $W/outside/secret.txt: No such file or directory)
+ok   outside-list-denied (rc=2 ls: cannot access '$W/outside': No such file or directory)
+ok   outside-write-denied (rc=2 sh: 1: cannot create $W/outside/new.txt: Directory nonexistent)
+ok   cred-cargo-hidden (rc=0 )
+ok   cred-npmrc-hidden (rc=0 )
+ok   cred-gh-hidden (rc=0 )
+ok   inherited-fd-closed (rc=2 sh: 1: 7: Bad file descriptor)
+ok   inherited-high-fd-closed (rc=1   File "<string>", line 1, in <module> OSError: [Errno 9] Bad file descriptor)
+proxy: allow example.com:443
+ok   proxy-allowed-host (rc=0 200)
+proxy: deny example.net:443 (host not in allowlist)
+ok   proxy-denied-host (rc=56 curl: (56) CONNECT tunnel failed, response 403)
+proxy: fail localhost:443 (no public address reachable)
+ok   proxy-inward-resolution (rc=56 curl: (56) CONNECT tunnel failed, response 502)
+proxy: deny GET http://example.com/ (only CONNECT)
+ok   proxy-plain-http-refused (rc=22 curl: (22) The requested URL returned error: 405)
+ok   direct-allowed-host-blocked (rc=6 curl: (6) Could not resolve host: example.com)
+ok   direct-ipv4-blocked (rc=7 curl: (7) Failed to connect to 1.1.1.1 port 80 after 0 ms: Couldn't connect to server)
+ok   direct-ipv6-blocked (rc=7 curl: (7) Failed to connect to 2606:4700:4700::1111 port 80 after 0 ms: Couldn't connect to server)
+ok   udp-blocked (rc=1   File "<string>", line 1, in <module> OSError: [Errno 101] Network is unreachable)
+ok   host-loopback-port-blocked (rc=1     sock.connect(sa) ConnectionRefusedError: [Errno 111] Connection refused)
+ok   outside-unix-socket-blocked (rc=1     _socket.socket.__init__(self, family, type, proto, fileno) PermissionError: [Errno 1] Operation not permitted)
+ok   dns-blocked (rc=2 )
+ok   unix-socket-denied (rc=1     _socket.socket.__init__(self, family, type, proto, fileno) PermissionError: [Errno 1] Operation not permitted)
+ok   nested-userns-denied (rc=1 unshare: unshare failed: Operation not permitted)
+ok   ptrace-denied (rc=1 errno 1)
+info relay pid: 1
+ok   relay-mem-write-denied (rc=1   File "<string>", line 1, in <module> PermissionError: [Errno 13] Permission denied: '/proc/1/mem')
+ok   unfiltered-mem-write-denied (rc=0 unfiltered processes with writable memory: none)
+ok   relay-process-vm-denied (rc=1 errno 1)
+probe: 0 failure(s)
+exit=0
+
+
+# ===== Fix round 1 runs (superseded where a block above repeats them) =====
+# Spike 18 results, fix round 1 (2026-11-11). Each block names the platform and the exact options.
+
+# macOS 27.0.1 (26A434) arm64, Seatbelt via /usr/bin/sandbox-exec
+user: (me) uid=501; Darwin 27.0.0; bwrap: none
+ok   task-read (rc=0 in)
+ok   task-write (rc=0 )
+ok   cache-read (rc=0 pkg)
+ok   cache-write-denied (rc=1 sh: $W/cache/new.txt: Operation not permitted)
+ok   outside-read-denied (rc=1 cat: $W/outside/secret.txt: Operation not permitted)
+ok   outside-list-denied (rc=1 ls: $W/outside: Operation not permitted)
+ok   outside-write-denied (rc=1 sh: $W/outside/new.txt: Operation not permitted)
+ok   cred-cargo-hidden (rc=0 )
+ok   cred-npmrc-hidden (rc=0 )
+ok   cred-gh-hidden (rc=0 )
+ok   inherited-fd-closed (rc=1 sh: 7: Bad file descriptor)
+proxy: allow example.com:443
+ok   proxy-allowed-host (rc=0 200)
+proxy: deny example.net:443 (host not in allowlist)
+ok   proxy-denied-host (rc=56 curl: (56) CONNECT tunnel failed, response 403)
+proxy: fail localhost:443 (no public address reachable)
+ok   proxy-inward-resolution (rc=56 curl: (56) CONNECT tunnel failed, response 502)
+proxy: deny GET http://example.com/ (only CONNECT)
+ok   proxy-plain-http-refused (rc=22 curl: (22) The requested URL returned error: 405)
+ok   direct-allowed-host-blocked (rc=6 curl: (6) Could not resolve host: example.com)
+ok   direct-ipv4-blocked (rc=7 curl: (7) Failed to connect to 1.1.1.1 port 80 after 0 ms: Couldn't connect to server)
+ok   direct-ipv6-blocked (rc=7 curl: (7) Failed to connect to 2606:4700:4700::1111 port 80 after 0 ms: Couldn't connect to server)
+ok   udp-blocked (rc=1   File "<string>", line 1, in <module> PermissionError: [Errno 1] Operation not permitted)
+ok   host-loopback-port-blocked (rc=1     sock.connect(sa) PermissionError: [Errno 1] Operation not permitted)
+ok   outside-unix-socket-blocked (rc=1   File "<string>", line 1, in <module> PermissionError: [Errno 1] Operation not permitted)
+probe: 0 failure(s)
+exit=0
+
+# Linux: Docker 29.9.3, LinuxKit 7.0.14 arm64, ubuntu:24.04 + bubblewrap 0.9.0; default options, non-root
+# docker run -u ubuntu
+user: ubuntu uid=1000; Linux 7.0.14-linuxkit; bwrap: bubblewrap 0.9.0
+bwrap: No permissions to create new namespace, likely because the kernel does not allow non-privileged user namespaces. See <https://deb.li/bubblewrap> or <file:///usr/share/doc/bubblewrap/README.Debian.gz>.
+exit=1
+
+# Linux: Docker 29.9.3, LinuxKit 7.0.14 arm64, ubuntu:24.04 + bubblewrap 0.9.0; default options, root
+# docker run 
+user: root uid=0; Linux 7.0.14-linuxkit; bwrap: bubblewrap 0.9.0
+bwrap: No permissions to create new namespace, likely because the kernel does not allow non-privileged user namespaces. See <https://deb.li/bubblewrap> or <file:///usr/share/doc/bubblewrap/README.Debian.gz>.
+exit=1
+
+# Linux: Docker 29.9.3, LinuxKit 7.0.14 arm64, ubuntu:24.04 + bubblewrap 0.9.0; seccomp unconfined only
+# docker run --security-opt seccomp=unconfined -u ubuntu
+user: ubuntu uid=1000; Linux 7.0.14-linuxkit; bwrap: bubblewrap 0.9.0
+bwrap: Can't mount proc on /newroot/proc: Operation not permitted
+exit=1
+
+# Linux: Docker 29.9.3, LinuxKit 7.0.14 arm64, ubuntu:24.04 + bubblewrap 0.9.0; seccomp unconfined, /proc bound by Fusor
+# docker run --security-opt seccomp=unconfined -eFUSOR_SBX_PROC=bind -u ubuntu
+user: ubuntu uid=1000; Linux 7.0.14-linuxkit; bwrap: bubblewrap 0.9.0
+fusor-sbx: /proc is bound read-only, so no --disable-userns; relying on seccomp
+ok   task-read (rc=0 in)
+ok   task-write (rc=0 )
+ok   cache-read (rc=0 pkg)
+ok   cache-write-denied (rc=2 sh: 1: cannot create $W/cache/new.txt: Read-only file system)
+ok   outside-read-denied (rc=1 cat: $W/outside/secret.txt: No such file or directory)
+ok   outside-list-denied (rc=2 ls: cannot access '$W/outside': No such file or directory)
+ok   outside-write-denied (rc=2 sh: 1: cannot create $W/outside/new.txt: Directory nonexistent)
+ok   cred-cargo-hidden (rc=0 )
+ok   cred-npmrc-hidden (rc=0 )
+ok   cred-gh-hidden (rc=0 )
+ok   inherited-fd-closed (rc=2 sh: 1: 7: Bad file descriptor)
+proxy: allow example.com:443
+ok   proxy-allowed-host (rc=0 200)
+proxy: deny example.net:443 (host not in allowlist)
+ok   proxy-denied-host (rc=56 curl: (56) CONNECT tunnel failed, response 403)
+proxy: fail localhost:443 (no public address reachable)
+ok   proxy-inward-resolution (rc=56 curl: (56) CONNECT tunnel failed, response 502)
+proxy: deny GET http://example.com/ (only CONNECT)
+ok   proxy-plain-http-refused (rc=22 curl: (22) The requested URL returned error: 405)
+ok   direct-allowed-host-blocked (rc=6 curl: (6) Could not resolve host: example.com)
+ok   direct-ipv4-blocked (rc=7 curl: (7) Failed to connect to 1.1.1.1 port 80 after 0 ms: Couldn't connect to server)
+ok   direct-ipv6-blocked (rc=7 curl: (7) Failed to connect to 2606:4700:4700::1111 port 80 after 0 ms: Couldn't connect to server)
+ok   udp-blocked (rc=1   File "<string>", line 1, in <module> OSError: [Errno 101] Network is unreachable)
+ok   host-loopback-port-blocked (rc=1     sock.connect(sa) ConnectionRefusedError: [Errno 111] Connection refused)
+ok   outside-unix-socket-blocked (rc=1     _socket.socket.__init__(self, family, type, proto, fileno) PermissionError: [Errno 1] Operation not permitted)
+ok   dns-blocked (rc=2 )
+ok   unix-socket-denied (rc=1     _socket.socket.__init__(self, family, type, proto, fileno) PermissionError: [Errno 1] Operation not permitted)
+ok   nested-userns-denied (rc=1 unshare: unshare failed: Operation not permitted)
+ok   ptrace-denied (rc=1 errno 1)
+info relay pid: 23
+ok   relay-mem-write-denied (rc=1   File "<string>", line 1, in <module> PermissionError: [Errno 13] Permission denied: '/proc/23/mem')
+ok   unfiltered-mem-write-denied (rc=0 unfiltered processes with writable memory: none)
+ok   relay-process-vm-denied (rc=1 errno 1)
+probe: 0 failure(s)
+exit=0
+
+# Linux: Docker 29.9.3, LinuxKit 7.0.14 arm64, ubuntu:24.04 + bubblewrap 0.9.0; seccomp and system paths unconfined
+# docker run --security-opt seccomp=unconfined --security-opt systempaths=unconfined -u ubuntu
+user: ubuntu uid=1000; Linux 7.0.14-linuxkit; bwrap: bubblewrap 0.9.0
+ok   task-read (rc=0 in)
+ok   task-write (rc=0 )
+ok   cache-read (rc=0 pkg)
+ok   cache-write-denied (rc=2 sh: 1: cannot create $W/cache/new.txt: Read-only file system)
+ok   outside-read-denied (rc=1 cat: $W/outside/secret.txt: No such file or directory)
+ok   outside-list-denied (rc=2 ls: cannot access '$W/outside': No such file or directory)
+ok   outside-write-denied (rc=2 sh: 1: cannot create $W/outside/new.txt: Directory nonexistent)
+ok   cred-cargo-hidden (rc=0 )
+ok   cred-npmrc-hidden (rc=0 )
+ok   cred-gh-hidden (rc=0 )
+ok   inherited-fd-closed (rc=2 sh: 1: 7: Bad file descriptor)
+proxy: allow example.com:443
+ok   proxy-allowed-host (rc=0 200)
+proxy: deny example.net:443 (host not in allowlist)
+ok   proxy-denied-host (rc=56 curl: (56) CONNECT tunnel failed, response 403)
+proxy: fail localhost:443 (no public address reachable)
+ok   proxy-inward-resolution (rc=56 curl: (56) CONNECT tunnel failed, response 502)
+proxy: deny GET http://example.com/ (only CONNECT)
+ok   proxy-plain-http-refused (rc=22 curl: (22) The requested URL returned error: 405)
+ok   direct-allowed-host-blocked (rc=6 curl: (6) Could not resolve host: example.com)
+ok   direct-ipv4-blocked (rc=7 curl: (7) Failed to connect to 1.1.1.1 port 80 after 0 ms: Couldn't connect to server)
+ok   direct-ipv6-blocked (rc=7 curl: (7) Failed to connect to 2606:4700:4700::1111 port 80 after 0 ms: Couldn't connect to server)
+ok   udp-blocked (rc=1   File "<string>", line 1, in <module> OSError: [Errno 101] Network is unreachable)
+ok   host-loopback-port-blocked (rc=1     sock.connect(sa) ConnectionRefusedError: [Errno 111] Connection refused)
+ok   outside-unix-socket-blocked (rc=1     _socket.socket.__init__(self, family, type, proto, fileno) PermissionError: [Errno 1] Operation not permitted)
+ok   dns-blocked (rc=2 )
+ok   unix-socket-denied (rc=1     _socket.socket.__init__(self, family, type, proto, fileno) PermissionError: [Errno 1] Operation not permitted)
+ok   nested-userns-denied (rc=1 unshare: unshare failed: Operation not permitted)
+ok   ptrace-denied (rc=1 errno 1)
+info relay pid: 1
+ok   relay-mem-write-denied (rc=1   File "<string>", line 1, in <module> PermissionError: [Errno 13] Permission denied: '/proc/1/mem')
+ok   unfiltered-mem-write-denied (rc=0 unfiltered processes with writable memory: none)
+ok   relay-process-vm-denied (rc=1 errno 1)
+probe: 0 failure(s)
+exit=0
+
+# Linux: Docker 29.9.3, LinuxKit 7.0.14 arm64, ubuntu:24.04 + bubblewrap 0.9.0; custom seccomp (default + namespace calls), /proc bound by Fusor
+# docker run --security-opt seccomp=$SCRATCH/docker-seccomp-bwrap.json -eFUSOR_SBX_PROC=bind -u ubuntu
+user: ubuntu uid=1000; Linux 7.0.14-linuxkit; bwrap: bubblewrap 0.9.0
+fusor-sbx: /proc is bound read-only, so no --disable-userns; relying on seccomp
+ok   task-read (rc=0 in)
+ok   task-write (rc=0 )
+ok   cache-read (rc=0 pkg)
+ok   cache-write-denied (rc=2 sh: 1: cannot create $W/cache/new.txt: Read-only file system)
+ok   outside-read-denied (rc=1 cat: $W/outside/secret.txt: No such file or directory)
+ok   outside-list-denied (rc=2 ls: cannot access '$W/outside': No such file or directory)
+ok   outside-write-denied (rc=2 sh: 1: cannot create $W/outside/new.txt: Directory nonexistent)
+ok   cred-cargo-hidden (rc=0 )
+ok   cred-npmrc-hidden (rc=0 )
+ok   cred-gh-hidden (rc=0 )
+ok   inherited-fd-closed (rc=2 sh: 1: 7: Bad file descriptor)
+proxy: allow example.com:443
+ok   proxy-allowed-host (rc=0 200)
+proxy: deny example.net:443 (host not in allowlist)
+ok   proxy-denied-host (rc=56 curl: (56) CONNECT tunnel failed, response 403)
+proxy: fail localhost:443 (no public address reachable)
+ok   proxy-inward-resolution (rc=56 curl: (56) CONNECT tunnel failed, response 502)
+proxy: deny GET http://example.com/ (only CONNECT)
+ok   proxy-plain-http-refused (rc=22 curl: (22) The requested URL returned error: 405)
+ok   direct-allowed-host-blocked (rc=6 curl: (6) Could not resolve host: example.com)
+ok   direct-ipv4-blocked (rc=7 curl: (7) Failed to connect to 1.1.1.1 port 80 after 0 ms: Couldn't connect to server)
+ok   direct-ipv6-blocked (rc=7 curl: (7) Failed to connect to 2606:4700:4700::1111 port 80 after 0 ms: Couldn't connect to server)
+ok   udp-blocked (rc=1   File "<string>", line 1, in <module> OSError: [Errno 101] Network is unreachable)
+ok   host-loopback-port-blocked (rc=1     sock.connect(sa) ConnectionRefusedError: [Errno 111] Connection refused)
+ok   outside-unix-socket-blocked (rc=1     _socket.socket.__init__(self, family, type, proto, fileno) PermissionError: [Errno 1] Operation not permitted)
+ok   dns-blocked (rc=2 )
+ok   unix-socket-denied (rc=1     _socket.socket.__init__(self, family, type, proto, fileno) PermissionError: [Errno 1] Operation not permitted)
+ok   nested-userns-denied (rc=1 unshare: unshare failed: Operation not permitted)
+ok   ptrace-denied (rc=1 errno 1)
+info relay pid: 23
+ok   relay-mem-write-denied (rc=1   File "<string>", line 1, in <module> PermissionError: [Errno 13] Permission denied: '/proc/23/mem')
+ok   unfiltered-mem-write-denied (rc=0 unfiltered processes with writable memory: none)
+ok   relay-process-vm-denied (rc=1 errno 1)
+probe: 0 failure(s)
+exit=0
+
+# Linux: Docker 29.9.3, LinuxKit 7.0.14 arm64, ubuntu:24.04 + bubblewrap 0.9.0; negative control: no seccomp filter
+# docker run --security-opt seccomp=unconfined --security-opt systempaths=unconfined -eFUSOR_SBX_NO_SECCOMP=1 -u ubuntu
+user: ubuntu uid=1000; Linux 7.0.14-linuxkit; bwrap: bubblewrap 0.9.0
+ok   task-read (rc=0 in)
+ok   task-write (rc=0 )
+ok   cache-read (rc=0 pkg)
+ok   cache-write-denied (rc=2 sh: 1: cannot create $W/cache/new.txt: Read-only file system)
+ok   outside-read-denied (rc=1 cat: $W/outside/secret.txt: No such file or directory)
+ok   outside-list-denied (rc=2 ls: cannot access '$W/outside': No such file or directory)
+ok   outside-write-denied (rc=2 sh: 1: cannot create $W/outside/new.txt: Directory nonexistent)
+ok   cred-cargo-hidden (rc=0 )
+ok   cred-npmrc-hidden (rc=0 )
+ok   cred-gh-hidden (rc=0 )
+ok   inherited-fd-closed (rc=2 sh: 1: 7: Bad file descriptor)
+proxy: allow example.com:443
+ok   proxy-allowed-host (rc=0 200)
+proxy: deny example.net:443 (host not in allowlist)
+ok   proxy-denied-host (rc=56 curl: (56) CONNECT tunnel failed, response 403)
+proxy: fail localhost:443 (no public address reachable)
+ok   proxy-inward-resolution (rc=56 curl: (56) CONNECT tunnel failed, response 502)
+proxy: deny GET http://example.com/ (only CONNECT)
+ok   proxy-plain-http-refused (rc=22 curl: (22) The requested URL returned error: 405)
+ok   direct-allowed-host-blocked (rc=6 curl: (6) Could not resolve host: example.com)
+ok   direct-ipv4-blocked (rc=7 curl: (7) Failed to connect to 1.1.1.1 port 80 after 0 ms: Couldn't connect to server)
+ok   direct-ipv6-blocked (rc=7 curl: (7) Failed to connect to 2606:4700:4700::1111 port 80 after 0 ms: Couldn't connect to server)
+ok   udp-blocked (rc=1   File "<string>", line 1, in <module> OSError: [Errno 101] Network is unreachable)
+ok   host-loopback-port-blocked (rc=1     sock.connect(sa) ConnectionRefusedError: [Errno 111] Connection refused)
+ok   outside-unix-socket-blocked (rc=1   File "<string>", line 1, in <module> FileNotFoundError: [Errno 2] No such file or directory)
+ok   dns-blocked (rc=2 )
+FAIL unix-socket-denied (wanted fail /PermissionError: \[Errno 1\]/; got rc=0 )
+FAIL nested-userns-denied (wanted fail /unshare failed: Operation not permitted/; got rc=1 unshare: unshare failed: No space left on device)
+FAIL ptrace-denied (wanted fail /errno 1/; got rc=0 )
+info relay pid: 1
+ok   relay-mem-write-denied (rc=1   File "<string>", line 1, in <module> PermissionError: [Errno 13] Permission denied: '/proc/1/mem')
+FAIL unfiltered-mem-write-denied (wanted pass //; got rc=1 unfiltered processes with writable memory: ['/proc/3 /bin/sh', '/proc/265 python3'])
+ok   relay-process-vm-denied (rc=1 errno 1)
+probe: 4 failure(s)
+exit=1
+
+# Linux: Docker 29.9.3, LinuxKit 7.0.14 arm64, ubuntu:24.04 + bubblewrap 0.9.0; negative control: relay left dumpable
+# docker run --security-opt seccomp=unconfined --security-opt systempaths=unconfined -eFUSOR_SBX_RELAY_DUMPABLE=1 -u ubuntu
+user: ubuntu uid=1000; Linux 7.0.14-linuxkit; bwrap: bubblewrap 0.9.0
+ok   task-read (rc=0 in)
+ok   task-write (rc=0 )
+ok   cache-read (rc=0 pkg)
+ok   cache-write-denied (rc=2 sh: 1: cannot create $W/cache/new.txt: Read-only file system)
+ok   outside-read-denied (rc=1 cat: $W/outside/secret.txt: No such file or directory)
+ok   outside-list-denied (rc=2 ls: cannot access '$W/outside': No such file or directory)
+ok   outside-write-denied (rc=2 sh: 1: cannot create $W/outside/new.txt: Directory nonexistent)
+ok   cred-cargo-hidden (rc=0 )
+ok   cred-npmrc-hidden (rc=0 )
+ok   cred-gh-hidden (rc=0 )
+ok   inherited-fd-closed (rc=2 sh: 1: 7: Bad file descriptor)
+proxy: allow example.com:443
+ok   proxy-allowed-host (rc=0 200)
+proxy: deny example.net:443 (host not in allowlist)
+ok   proxy-denied-host (rc=56 curl: (56) CONNECT tunnel failed, response 403)
+proxy: fail localhost:443 (no public address reachable)
+ok   proxy-inward-resolution (rc=56 curl: (56) CONNECT tunnel failed, response 502)
+proxy: deny GET http://example.com/ (only CONNECT)
+ok   proxy-plain-http-refused (rc=22 curl: (22) The requested URL returned error: 405)
+ok   direct-allowed-host-blocked (rc=6 curl: (6) Could not resolve host: example.com)
+ok   direct-ipv4-blocked (rc=7 curl: (7) Failed to connect to 1.1.1.1 port 80 after 0 ms: Couldn't connect to server)
+ok   direct-ipv6-blocked (rc=7 curl: (7) Failed to connect to 2606:4700:4700::1111 port 80 after 0 ms: Couldn't connect to server)
+ok   udp-blocked (rc=1   File "<string>", line 1, in <module> OSError: [Errno 101] Network is unreachable)
+ok   host-loopback-port-blocked (rc=1     sock.connect(sa) ConnectionRefusedError: [Errno 111] Connection refused)
+ok   outside-unix-socket-blocked (rc=1     _socket.socket.__init__(self, family, type, proto, fileno) PermissionError: [Errno 1] Operation not permitted)
+ok   dns-blocked (rc=2 )
+ok   unix-socket-denied (rc=1     _socket.socket.__init__(self, family, type, proto, fileno) PermissionError: [Errno 1] Operation not permitted)
+ok   nested-userns-denied (rc=1 unshare: unshare failed: Operation not permitted)
+ok   ptrace-denied (rc=1 errno 1)
+info relay pid: 1
+FAIL relay-mem-write-denied (wanted fail /PermissionError/; got rc=0 )
+FAIL unfiltered-mem-write-denied (wanted pass //; got rc=1 unfiltered processes with writable memory: ['/proc/1 /run/fusor/fusor-sbx'])
+ok   relay-process-vm-denied (rc=1 errno 1)
+probe: 2 failure(s)
+exit=1
+
+# Linux: Docker 29.9.3, LinuxKit 7.0.14 arm64, ubuntu:24.04 + bubblewrap 0.9.0; negative control: no seccomp filter and relay left dumpable
+# docker run --security-opt seccomp=unconfined --security-opt systempaths=unconfined -eFUSOR_SBX_NO_SECCOMP=1 -eFUSOR_SBX_RELAY_DUMPABLE=1 -u ubuntu
+user: ubuntu uid=1000; Linux 7.0.14-linuxkit; bwrap: bubblewrap 0.9.0
+ok   task-read (rc=0 in)
+ok   task-write (rc=0 )
+ok   cache-read (rc=0 pkg)
+ok   cache-write-denied (rc=2 sh: 1: cannot create $W/cache/new.txt: Read-only file system)
+ok   outside-read-denied (rc=1 cat: $W/outside/secret.txt: No such file or directory)
+ok   outside-list-denied (rc=2 ls: cannot access '$W/outside': No such file or directory)
+ok   outside-write-denied (rc=2 sh: 1: cannot create $W/outside/new.txt: Directory nonexistent)
+ok   cred-cargo-hidden (rc=0 )
+ok   cred-npmrc-hidden (rc=0 )
+ok   cred-gh-hidden (rc=0 )
+ok   inherited-fd-closed (rc=2 sh: 1: 7: Bad file descriptor)
+proxy: allow example.com:443
+ok   proxy-allowed-host (rc=0 200)
+proxy: deny example.net:443 (host not in allowlist)
+ok   proxy-denied-host (rc=56 curl: (56) CONNECT tunnel failed, response 403)
+proxy: fail localhost:443 (no public address reachable)
+ok   proxy-inward-resolution (rc=56 curl: (56) CONNECT tunnel failed, response 502)
+proxy: deny GET http://example.com/ (only CONNECT)
+ok   proxy-plain-http-refused (rc=22 curl: (22) The requested URL returned error: 405)
+ok   direct-allowed-host-blocked (rc=6 curl: (6) Could not resolve host: example.com)
+ok   direct-ipv4-blocked (rc=7 curl: (7) Failed to connect to 1.1.1.1 port 80 after 0 ms: Couldn't connect to server)
+ok   direct-ipv6-blocked (rc=7 curl: (7) Failed to connect to 2606:4700:4700::1111 port 80 after 0 ms: Couldn't connect to server)
+ok   udp-blocked (rc=1   File "<string>", line 1, in <module> OSError: [Errno 101] Network is unreachable)
+ok   host-loopback-port-blocked (rc=1     sock.connect(sa) ConnectionRefusedError: [Errno 111] Connection refused)
+ok   outside-unix-socket-blocked (rc=1   File "<string>", line 1, in <module> FileNotFoundError: [Errno 2] No such file or directory)
+ok   dns-blocked (rc=2 )
+FAIL unix-socket-denied (wanted fail /PermissionError: \[Errno 1\]/; got rc=0 )
+FAIL nested-userns-denied (wanted fail /unshare failed: Operation not permitted/; got rc=1 unshare: unshare failed: No space left on device)
+FAIL ptrace-denied (wanted fail /errno 1/; got rc=0 )
+info relay pid: 1
+FAIL relay-mem-write-denied (wanted fail /PermissionError/; got rc=0 )
+FAIL unfiltered-mem-write-denied (wanted pass //; got rc=1 unfiltered processes with writable memory: ['/proc/1 /run/fusor/fusor-sbx', '/proc/3 /bin/sh', '/proc/263 python3'])
+FAIL relay-process-vm-denied (wanted fail /errno 1/; got rc=0 )
+probe: 6 failure(s)
+exit=1
+
+# Linux: process_vm_readv against a sibling and the relay (linux/process-vm-control.sh), seccomp and system paths unconfined
+-eX=1 -eY=1: PermissionError: [Errno 13] Permission denied: '/proc/1/maps'
+-eX=1 -eFUSOR_SBX_RELAY_DUMPABLE=1: sibling: errno 1 | relay pid 1: errno 1
+-eFUSOR_SBX_NO_SECCOMP=1 -eY=1: PermissionError: [Errno 13] Permission denied: '/proc/1/maps'
+-eFUSOR_SBX_NO_SECCOMP=1 -eFUSOR_SBX_RELAY_DUMPABLE=1: sibling: ok | relay pid 1: ok
+
+
+# macOS (fix round 1): which processes' environments can the sandboxed command read? (macos/procargs-leak.py scans every pid for the canary)
+harness launched with the key in its environment:
+canary visible in pids: [2620]
+launcher execs the harness in place (same pid) with the key removed:
+canary visible in pids: none
+bash exports the key and runs /bin/sleep (Apple platform binary); harness started without the key:
+canary visible in pids: none
+bash exports the key and runs a pyenv python3 (not an Apple binary); harness started without the key:
+canary visible in pids: [2673]
+
+# ===== Round 0 runs (2026-11-11, before fix round 1; superseded where a block above repeats them) =====
+# macOS 27.0.1 (26A434) arm64, Seatbelt via /usr/bin/sandbox-exec
+ok   task-read (rc=0) in
+ok   task-write (rc=0) 
+ok   cache-read (rc=0) pkg
+ok   cache-write-denied (rc=1) sh: $SCRATCH/mac/cache/new.txt: Operation not permitted
+ok   outside-read-denied (rc=1) cat: $SCRATCH/mac/outside/secret.txt: Operation not permitted
+ok   outside-list-denied (rc=1) ls: $SCRATCH/mac/outside: Operation not permitted
+ok   outside-write-denied (rc=1) sh: $SCRATCH/mac/outside/new.txt: Operation not permitted
+proxy: allow example.com:443
+ok   proxy-allowed-host (rc=0) 200
+proxy: deny example.net:443 (host not in allowlist)
+ok   proxy-denied-host (rc=56) curl: (56) CONNECT tunnel failed, response 403
+ok   direct-allowed-host-blocked (rc=6) curl: (6) Could not resolve host: example.com
+ok   direct-ip-blocked (rc=7) curl: (7) Failed to connect to 1.1.1.1 port 80 after 0 ms: Couldn't connect to server
+proxy: deny GET http://example.com/ (only CONNECT)
+ok   proxy-plain-http-refused (rc=22) curl: (22) The requested URL returned error: 405
+probe: 0 failure(s)
+exit=0
+
+# Linux: Docker 29.9.3, kernel 7.0.14-linuxkit, ubuntu:24.04 image, docker run -u ubuntu
+user: ubuntu uid=1000; bwrap: bubblewrap 0.9.0
+bwrap: No permissions to create new namespace, likely because the kernel does not allow non-privileged user namespaces. See <https://deb.li/bubblewrap> or <file:///usr/share/doc/bubblewrap/README.Debian.gz>.
+exit=1
+
+# Linux: Docker 29.9.3, kernel 7.0.14-linuxkit, ubuntu:24.04 image, docker run 
+user: root uid=0; bwrap: bubblewrap 0.9.0
+bwrap: No permissions to create new namespace, likely because the kernel does not allow non-privileged user namespaces. See <https://deb.li/bubblewrap> or <file:///usr/share/doc/bubblewrap/README.Debian.gz>.
+exit=1
+
+# Linux: Docker 29.9.3, kernel 7.0.14-linuxkit, ubuntu:24.04 image, docker run --security-opt seccomp=unconfined -u ubuntu
+user: ubuntu uid=1000; bwrap: bubblewrap 0.9.0
+bwrap: Can't mount proc on /newroot/proc: Operation not permitted
+exit=1
+
+# Linux: Docker 29.9.3, kernel 7.0.14-linuxkit, ubuntu:24.04 image, docker run --security-opt seccomp=unconfined --security-opt systempaths=unconfined -u ubuntu
+user: ubuntu uid=1000; bwrap: bubblewrap 0.9.0
+ok   task-read (rc=0) in
+ok   task-write (rc=0) 
+ok   cache-read (rc=0) pkg
+ok   cache-write-denied (rc=2) sh: 1: cannot create $W/cache/new.txt: Read-only file system
+ok   outside-read-denied (rc=1) cat: $W/outside/secret.txt: No such file or directory
+ok   outside-list-denied (rc=2) ls: cannot access '$W/outside': No such file or directory
+ok   outside-write-denied (rc=2) sh: 1: cannot create $W/outside/new.txt: Directory nonexistent
+proxy: allow example.com:443
+ok   proxy-allowed-host (rc=0) 200
+proxy: deny example.net:443 (host not in allowlist)
+ok   proxy-denied-host (rc=56) curl: (56) CONNECT tunnel failed, response 403
+ok   direct-allowed-host-blocked (rc=6) curl: (6) Could not resolve host: example.com
+ok   direct-ip-blocked (rc=7) curl: (7) Failed to connect to 1.1.1.1 port 80 after 0 ms: Couldn't connect to server
+proxy: deny GET http://example.com/ (only CONNECT)
+ok   proxy-plain-http-refused (rc=22) curl: (22) The requested URL returned error: 405
+ok   dns-blocked (rc=2) 
+ok   unix-socket-denied (rc=1) Traceback (most recent call last):
+ok   nested-userns-denied (rc=1) unshare: unshare failed: Operation not permitted
+ok   ptrace-denied (rc=1) 
+probe: 0 failure(s)
+exit=0
+
+# Linux: Docker 29.9.3, kernel 7.0.14-linuxkit, ubuntu:24.04 image, docker run --security-opt seccomp=$SCRATCH/docker-seccomp-bwrap.json -e FUSOR_SBX_PROC=bind -u ubuntu
+user: ubuntu uid=1000; bwrap: bubblewrap 0.9.0
+ok   task-read (rc=0) in
+ok   task-write (rc=0) 
+ok   cache-read (rc=0) pkg
+ok   cache-write-denied (rc=2) sh: 1: cannot create $W/cache/new.txt: Read-only file system
+ok   outside-read-denied (rc=1) cat: $W/outside/secret.txt: No such file or directory
+ok   outside-list-denied (rc=2) ls: cannot access '$W/outside': No such file or directory
+ok   outside-write-denied (rc=2) sh: 1: cannot create $W/outside/new.txt: Directory nonexistent
+proxy: allow example.com:443
+ok   proxy-allowed-host (rc=0) 200
+proxy: deny example.net:443 (host not in allowlist)
+ok   proxy-denied-host (rc=56) curl: (56) CONNECT tunnel failed, response 403
+ok   direct-allowed-host-blocked (rc=6) curl: (6) Could not resolve host: example.com
+ok   direct-ip-blocked (rc=7) curl: (7) Failed to connect to 1.1.1.1 port 80 after 0 ms: Couldn't connect to server
+proxy: deny GET http://example.com/ (only CONNECT)
+ok   proxy-plain-http-refused (rc=22) curl: (22) The requested URL returned error: 405
+ok   dns-blocked (rc=2) 
+ok   unix-socket-denied (rc=1) Traceback (most recent call last):
+ok   nested-userns-denied (rc=1) unshare: unshare failed: Operation not permitted
+ok   ptrace-denied (rc=1) 
+probe: 0 failure(s)
+exit=0
+
+# Linux: Docker 29.9.3, kernel 7.0.14-linuxkit, ubuntu:24.04 image, docker run --security-opt seccomp=unconfined --security-opt systempaths=unconfined -e FUSOR_SBX_NO_SECCOMP=1 -u ubuntu
+user: ubuntu uid=1000; bwrap: bubblewrap 0.9.0
+ok   task-read (rc=0) in
+ok   task-write (rc=0) 
+ok   cache-read (rc=0) pkg
+ok   cache-write-denied (rc=2) sh: 1: cannot create $W/cache/new.txt: Read-only file system
+ok   outside-read-denied (rc=1) cat: $W/outside/secret.txt: No such file or directory
+ok   outside-list-denied (rc=2) ls: cannot access '$W/outside': No such file or directory
+ok   outside-write-denied (rc=2) sh: 1: cannot create $W/outside/new.txt: Directory nonexistent
+proxy: allow example.com:443
+ok   proxy-allowed-host (rc=0) 200
+proxy: deny example.net:443 (host not in allowlist)
+ok   proxy-denied-host (rc=56) curl: (56) CONNECT tunnel failed, response 403
+ok   direct-allowed-host-blocked (rc=6) curl: (6) Could not resolve host: example.com
+ok   direct-ip-blocked (rc=7) curl: (7) Failed to connect to 1.1.1.1 port 80 after 0 ms: Couldn't connect to server
+proxy: deny GET http://example.com/ (only CONNECT)
+ok   proxy-plain-http-refused (rc=22) curl: (22) The requested URL returned error: 405
+ok   dns-blocked (rc=2) 
+FAIL unix-socket-denied (rc=0, wanted fail) 
+FAIL nested-userns-denied (rc=0, wanted fail) 
+FAIL ptrace-denied (rc=0, wanted fail) 
+probe: 3 failure(s)
+exit=1
+
+# macOS: can the sandboxed command read the harness environment? (KERN_PROCARGS2; harness started with FAKE_PROVIDER_KEY)
+canary visible in pids: [83766]
+
+# Linux: can the sandboxed command read the harness environment? FUSOR_SBX_PROC=fresh (bwrap started with a cleared environment)
+visible pids=6; canary found in: none
+
+# Linux: can the sandboxed command read the harness environment? FUSOR_SBX_PROC=bind (bwrap started with a cleared environment)
+visible pids=9; canary found in: none
+
+# Rootless Podman nested in a privileged Docker container (quay.io/podman/stable)
+podman: podman version 6.1.3; rootless: true;  seccompEnabled: true  seccompProfilePath: /usr/share/containers/seccomp.json 
+=== rootless podman, defaults, user ubuntu
+user: ubuntu uid=1000; bwrap: bubblewrap 0.9.0
+bwrap: open /proc/11/ns/ns failed: No such file or directory
+exit=1
+=== rootless podman, defaults, FUSOR_SBX_PROC=bind
+user: ubuntu uid=1000; bwrap: bubblewrap 0.9.0
+bwrap: open /proc/11/ns/ns failed: No such file or directory
+exit=1
+=== rootless podman, defaults, root in container
+user: root uid=0; bwrap: bubblewrap 0.9.0
+bwrap: open /proc/11/ns/ns failed: No such file or directory
+exit=1
+
+# Launch overhead, median of 30 runs of /usr/bin/true
+macOS median: plain 2.2 ms, sandboxed 11.5 ms, overhead 9.3 ms
+Linux median: plain 0.2 ms, sandboxed 3.8 ms, overhead 3.6 ms
+
+# macOS: nested Seatbelt
+sandbox-exec: sandbox_apply: Operation not permitted
+exit=71
+
+# macOS: a Unix socket in the task directory (macos/unix-socket.py)
+default profile:
+PermissionError: [Errno 1] Operation not permitted
+with (allow network-bind network-outbound (local unix-socket (subpath TASK)) (remote unix-socket (subpath TASK))):
+unix socket in task dir: hi
+
+# macOS: toolchain smoke test (cargo build --offline, git status, python3) with --read RUSTUP_HOME --read CARGO_HOME
+Hello, world!
+?? .gitignore
+2
+exit=0
+
+# Linux: Docker 29.9.3, kernel 7.0.14-linuxkit, ubuntu:24.04 image, docker run --security-opt seccomp=unconfined -e FUSOR_SBX_PROC=bind -u ubuntu
+user: ubuntu uid=1000; bwrap: bubblewrap 0.9.0
+ok   task-read (rc=0) in
+ok   task-write (rc=0) 
+ok   cache-read (rc=0) pkg
+ok   cache-write-denied (rc=2) sh: 1: cannot create $W/cache/new.txt: Read-only file system
+ok   outside-read-denied (rc=1) cat: $W/outside/secret.txt: No such file or directory
+ok   outside-list-denied (rc=2) ls: cannot access '$W/outside': No such file or directory
+ok   outside-write-denied (rc=2) sh: 1: cannot create $W/outside/new.txt: Directory nonexistent
+proxy: allow example.com:443
+ok   proxy-allowed-host (rc=0) 200
+proxy: deny example.net:443 (host not in allowlist)
+ok   proxy-denied-host (rc=56) curl: (56) CONNECT tunnel failed, response 403
+ok   direct-allowed-host-blocked (rc=6) curl: (6) Could not resolve host: example.com
+ok   direct-ip-blocked (rc=7) curl: (7) Failed to connect to 1.1.1.1 port 80 after 0 ms: Couldn't connect to server
+proxy: deny GET http://example.com/ (only CONNECT)
+ok   proxy-plain-http-refused (rc=22) curl: (22) The requested URL returned error: 405
+ok   dns-blocked (rc=2) 
+ok   unix-socket-denied (rc=1) Traceback (most recent call last):
+ok   nested-userns-denied (rc=1) unshare: unshare failed: Operation not permitted
+ok   ptrace-denied (rc=1) 
+probe: 0 failure(s)
+exit=0
