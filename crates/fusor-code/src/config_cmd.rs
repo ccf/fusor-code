@@ -8,7 +8,7 @@ use fusor_config::{KeyRef, ParseReport, TrustState, load_launch_instructions, lo
 use fusor_policy::{PermissionMode, Policy, RuleError};
 use serde_json::{Value, json};
 
-use crate::{Launch, exit, trust_cmd};
+use crate::{Launch, exit, headless, trust_cmd};
 
 pub fn run(as_json: bool) -> u8 {
     let launch = match Launch::here() {
@@ -39,11 +39,36 @@ pub fn run(as_json: bool) -> u8 {
         &paths.fusor_dir,
     );
     let trusted = state == TrustState::Trusted;
+    // A run with this config would stop on a bad override variable; the report says why.
+    let (lead, model_error) = match headless::lead_model(None, &settings, &launch.env) {
+        Ok(lead) => (Some(lead), None),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    // An unsupported model mode is listed with the unsupported keys, at the `model` key.
+    let unsupported_model = lead
+        .as_ref()
+        .and_then(|l| l.unsupported.as_ref())
+        .map(|note| {
+            let file = settings
+                .model_source()
+                .map(Path::to_path_buf)
+                .unwrap_or_default();
+            (file, note.clone())
+        });
 
     if as_json {
         let mut doc = report_json(&report, &policy.invalid_rules);
         doc["project_root"] = json!(root);
         doc["trusted"] = json!(trusted);
+        doc["model"] = json!(lead.as_ref().map(|l| &l.id));
+        doc["model_1m"] = json!(lead.as_ref().is_some_and(|l| l.one_m));
+        doc["model_error"] = json!(model_error);
+        if let Some((file, note)) = &unsupported_model {
+            doc["unsupported"]
+                .as_array_mut()
+                .expect("`unsupported` is a list")
+                .push(json!({"file": file, "pointer": "/model", "note": note}));
+        }
         doc["trust_error"] = json!(trust_error);
         println!("{doc:#}");
     } else {
@@ -55,6 +80,21 @@ pub fn run(as_json: bool) -> u8 {
         }
         if let Some(e) = trust_error {
             println!("Trust store: {e}");
+        }
+        match (&lead, &model_error) {
+            (Some(lead), _) => {
+                let one_m = if lead.one_m {
+                    " (1M context asked for)"
+                } else {
+                    ""
+                };
+                println!("Model: {}{one_m}", lead.id);
+            }
+            (None, Some(e)) => println!("Model: none, since {e}"),
+            (None, None) => {}
+        }
+        if let Some((file, note)) = &unsupported_model {
+            println!("Not supported yet: {} /model: {note}", file.display());
         }
         let text = report_text(&report, &policy.invalid_rules);
         if text.is_empty() {

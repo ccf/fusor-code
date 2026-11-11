@@ -115,7 +115,7 @@ fn json_output_has_cost_and_per_model_usage() {
     assert_eq!(model["output"], 50);
     assert_eq!(model["cost_usd"], "0.0094");
     assert_eq!(f["total_cost_usd"], "0.0094");
-    assert_eq!(f["prices"]["as_of"], "2026-11-07");
+    assert_eq!(f["prices"]["as_of"], "2026-11-11");
     assert!(f["prices"]["stale"].is_boolean());
     assert_eq!(f["outcome"]["kind"], "completed");
     assert!(f["outcome"].get("error_class").is_none());
@@ -299,6 +299,171 @@ fn missing_price_blocks_unattended_run() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("no price"));
     assert!(env.requests().is_empty());
     assert!(env.sessions().is_empty());
+}
+
+#[test]
+fn model_alias_in_settings_resolves_and_is_priced() {
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    fs::create_dir_all(env.home.path().join(".claude")).unwrap();
+    fs::write(
+        env.home.path().join(".claude/settings.json"),
+        json!({"model": "fable"}).to_string(),
+    )
+    .unwrap();
+    let out = env.fusor().args(RUN).arg("--trust").output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(body(&env.requests()[0])["model"], "claude-fable-5-2");
+
+    // `--model` takes an alias too, and the `[1m]` suffix is dropped.
+    let flag = Env::new();
+    flag.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = flag
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--model", "sonnet[1m]"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(body(&flag.requests()[0])["model"], "claude-sonnet-5-5");
+
+    // `default` clears the choice: Fusor's own default runs.
+    let default = Env::new();
+    default.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = default
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--model", "default"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(body(&default.requests()[0])["model"], "claude-opus-5-5");
+}
+
+#[test]
+fn alias_override_variables_apply_from_user_level_only() {
+    // The user's settings `env` redirects `fable`; the process env redirects `sonnet`.
+    let env = Env::new();
+    fs::create_dir_all(env.home.path().join(".claude")).unwrap();
+    fs::write(
+        env.home.path().join(".claude/settings.json"),
+        json!({"env": {"ANTHROPIC_DEFAULT_FABLE_MODEL": "claude-fable-5-1"}}).to_string(),
+    )
+    .unwrap();
+    // A trusted repo cannot redirect an alias.
+    fs::create_dir_all(env.repo.path().join(".claude")).unwrap();
+    fs::write(
+        env.repo.path().join(".claude/settings.json"),
+        json!({"env": {"ANTHROPIC_DEFAULT_FABLE_MODEL": "claude-haiku-5-5",
+                       "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-haiku-5-5"}})
+        .to_string(),
+    )
+    .unwrap();
+    for (model, want) in [
+        ("fable", "claude-fable-5-1"),
+        ("sonnet", "claude-haiku-5-5"),
+        ("opus", "claude-opus-5-5"),
+    ] {
+        env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+        let out = env
+            .fusor()
+            .args(RUN)
+            .args(["--trust", "--model", model])
+            .env("ANTHROPIC_DEFAULT_SONNET_MODEL", "claude-haiku-5-5")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{model}: {out:?}");
+        let requests = env.requests();
+        assert_eq!(body(requests.last().unwrap())["model"], want, "{model}");
+    }
+}
+
+#[test]
+fn settings_env_beats_process_env_for_an_override() {
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    fs::create_dir_all(env.home.path().join(".claude")).unwrap();
+    fs::write(
+        env.home.path().join(".claude/settings.json"),
+        json!({"env": {"ANTHROPIC_DEFAULT_FABLE_MODEL": "claude-fable-5-1"}}).to_string(),
+    )
+    .unwrap();
+    let out = env
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--model", "fable"])
+        .env("ANTHROPIC_DEFAULT_FABLE_MODEL", "claude-haiku-5-5")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(body(&env.requests()[0])["model"], "claude-fable-5-1");
+}
+
+#[test]
+fn an_override_set_to_an_alias_exits_2() {
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--model", "fable"])
+        .env("ANTHROPIC_DEFAULT_FABLE_MODEL", "opus")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "ANTHROPIC_DEFAULT_FABLE_MODEL is set to the alias `opus`; set a full model id"
+        ),
+        "{stderr}"
+    );
+    assert!(env.requests().is_empty());
+}
+
+#[test]
+fn one_m_suffix_is_noted_on_stderr() {
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--model", "opus[1m]"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let note = "1M context was asked for; Fusor uses the model's standard window for now";
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.matches(note).count(), 1, "{stderr}");
+
+    let plain = env
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--model", "opus"])
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&plain.stderr).contains(note));
+}
+
+#[test]
+fn opusplan_falls_back_to_the_default_model() {
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--model", "opusplan"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(body(&env.requests()[0])["model"], "claude-opus-5-5");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "opusplan (plan-mode model switching) is not supported yet; using claude-opus-5-5"
+        ),
+        "{stderr}"
+    );
 }
 
 #[test]

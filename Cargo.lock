@@ -560,6 +560,7 @@ version = "0.0.1"
 dependencies = [
  "chrono",
  "clap",
+ "fusor-config",
  "fusor-protocol",
  "fusor-provider",
  "fusor-store",

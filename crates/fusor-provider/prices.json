@@ -1,7 +1,25 @@
 {
-  "as_of": "2026-11-07",
+  "as_of": "2026-11-11",
   "source": "https://platform.claude.com/docs/en/about-claude/pricing",
   "models": {
+    "claude-fable-5-2": {
+      "base": {
+        "input": "8.00",
+        "output": "40.00",
+        "cache_read": "0.20",
+        "cache_write_5m": "10.00",
+        "cache_write_1h": "16.00"
+      }
+    },
+    "claude-fable-5-1": {
+      "base": {
+        "input": "10.00",
+        "output": "50.00",
+        "cache_read": "0.25",
+        "cache_write_5m": "12.50",
+        "cache_write_1h": "20.00"
+      }
+    },
     "claude-opus-5-5": {
       "base": {
         "input": "4.00",
@@ -9,6 +27,15 @@
         "cache_read": "0.20",
         "cache_write_5m": "5.00",
         "cache_write_1h": "8.00"
+      }
+    },
+    "claude-sonnet-5-5": {
+      "base": {
+        "input": "2.00",
+        "output": "10.00",
+        "cache_read": "0.10",
+        "cache_write_5m": "2.50",
+        "cache_write_1h": "4.00"
       }
     },
     "claude-haiku-5-5": {

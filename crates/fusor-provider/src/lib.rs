@@ -2,6 +2,7 @@
 
 pub mod anthropic;
 pub mod errors;
+pub mod models;
 pub mod pricing;
 mod provider;
 pub mod retry;

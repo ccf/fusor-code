@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 chrono.workspace = true
 clap.workspace = true
+fusor-config.workspace = true
 fusor-protocol.workspace = true
 fusor-provider.workspace = true
 fusor-store.workspace = true
