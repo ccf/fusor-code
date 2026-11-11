@@ -21,6 +21,6 @@ pub use paths::ConfigPaths;
 pub use report::{KeyRef, ParseReport};
 pub use settings::{
     DEFAULT_CAP_CHARS, FUSOR_KEYS, MergedSettings, PermissionSettings, RuleOrigin, Scope,
-    TrustState, load_settings,
+    TrustState, is_secret_name, load_settings,
 };
 pub use trust::{ContentKind, TrustError, TrustStore, TrustView, too_broad};

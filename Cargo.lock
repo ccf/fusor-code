@@ -638,6 +638,7 @@ version = "0.0.1"
 dependencies = [
  "async-trait",
  "chrono",
+ "fusor-config",
  "fusor-policy",
  "fusor-protocol",
  "fusor-store",

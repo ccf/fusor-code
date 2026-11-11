@@ -135,7 +135,7 @@ const REFUSED_REPO_ENV: &[&str] = &[
 ];
 
 /// Segments that make a variable name secret-named (the plan's definition), so a repo
-/// cannot swap in its own provider key.
+/// cannot swap in its own provider key and a child process never inherits one.
 const SECRET_SEGMENTS: &[&str] = &[
     "KEY",
     "SECRET",
@@ -146,6 +146,19 @@ const SECRET_SEGMENTS: &[&str] = &[
     "CREDENTIALS",
     "PRIVATE",
 ];
+
+/// Whether the environment variable `name` is secret-named: any `_`-separated segment of
+/// its uppercased form is `KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PASSWD`, `CREDENTIAL`,
+/// `CREDENTIALS` or `PRIVATE`, or it ends in `APIKEY` or `_HEADERS` (header variables such
+/// as `ANTHROPIC_CUSTOM_HEADERS` and `OTEL_EXPORTER_OTLP_HEADERS` carry credentials).
+///
+/// The one definition: repo settings refuse these names and child processes never get them.
+pub fn is_secret_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.ends_with("APIKEY")
+        || upper.ends_with("_HEADERS")
+        || upper.split('_').any(|s| SECRET_SEGMENTS.contains(&s))
+}
 
 /// Keys that must hold a list of strings.
 const RULE_LISTS: &[&str] = &[
@@ -741,8 +754,7 @@ fn is_refused_repo_env(name: &str) -> bool {
         || name.ends_with("BASE_URL")
         || name.ends_with("API_BASE")
         || name.contains("ENDPOINT_URL")
-        || name.ends_with("APIKEY")
-        || name.split('_').any(|seg| SECRET_SEGMENTS.contains(&seg))
+        || is_secret_name(&name)
 }
 
 /// Splits a dotted key-list entry into segments. Settings keys never contain `.`, so a

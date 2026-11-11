@@ -3,10 +3,13 @@
 
 use std::collections::BTreeMap;
 
+pub use fusor_config::is_secret_name;
+
 /// Provider credentials, removed whatever their names.
-const PROVIDER_KEYS: [&str; 5] = [
+const PROVIDER_KEYS: [&str; 6] = [
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_CUSTOM_HEADERS",
     "OPENAI_API_KEY",
     "OPENROUTER_API_KEY",
     "CLAUDE_CODE_OAUTH_TOKEN",
@@ -14,18 +17,6 @@ const PROVIDER_KEYS: [&str; 5] = [
 
 /// Files bash or sh source on startup, which could re-export what was removed.
 const STARTUP_FILES: [&str; 2] = ["BASH_ENV", "ENV"];
-
-/// Name segments that mark a variable secret.
-const SECRET_SEGMENTS: [&str; 8] = [
-    "KEY",
-    "SECRET",
-    "TOKEN",
-    "PASSWORD",
-    "PASSWD",
-    "CREDENTIAL",
-    "CREDENTIALS",
-    "PRIVATE",
-];
 
 /// Git configuration added at command-line scope, which repository config cannot override.
 /// `safe.bareRepository=explicit` stops git from using a bare repository planted in the
@@ -35,14 +26,6 @@ const GIT_GUARD: [(&str, &str); 1] = [("safe.bareRepository", "explicit")];
 /// `GIT_GUARD` in git's own quoting for `GIT_CONFIG_PARAMETERS`, which git reads after the
 /// `GIT_CONFIG_COUNT` entries, so an inherited value there would otherwise win.
 const GIT_GUARD_PARAMETERS: &str = "'safe.bareRepository'='explicit'";
-
-/// Whether `name` is secret-named: any `_`-separated segment of its uppercased form is
-/// `KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PASSWD`, `CREDENTIAL`, `CREDENTIALS` or
-/// `PRIVATE`, or it ends in `APIKEY`.
-pub fn is_secret_name(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    upper.ends_with("APIKEY") || upper.split('_').any(|s| SECRET_SEGMENTS.contains(&s))
-}
 
 /// The environment for a child process, from the parent's.
 ///

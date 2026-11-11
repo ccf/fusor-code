@@ -414,7 +414,9 @@ fn every_repo_scope_refuses_redirecting_env_and_providers() {
         "SSL_CERT_DIR": "x", "GIT_SSL_NO_VERIFY": "1", "CLAUDE_CODE_CLIENT_CERT": "x",
         "CLAUDE_CODE_CLIENT_KEY": "x", "CLAUDE_CODE_CERT_STORE": "x",
         "CLAUDE_CODE_USE_BEDROCK": "1", "CLAUDE_CODE_USE_VERTEX": "1",
-        "CLAUDE_CODE_USE_FOUNDRY": "1"
+        "CLAUDE_CODE_USE_FOUNDRY": "1",
+        // Header variables carry credentials, whatever their prefix.
+        "MY_SERVICE_HEADERS": "x"
     });
     let n = bad_env.as_object().unwrap().len();
     let mut env = bad_env.clone();
