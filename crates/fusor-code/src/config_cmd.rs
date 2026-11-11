@@ -39,13 +39,28 @@ pub fn run(as_json: bool) -> u8 {
         &paths.fusor_dir,
     );
     let trusted = state == TrustState::Trusted;
-    let model = headless::lead_model(None, settings.model());
+    let lead = headless::lead_model(None, &settings, &launch.env);
+    // An unsupported model mode is listed with the unsupported keys, at the `model` key.
+    let unsupported_model = lead.unsupported.as_ref().map(|note| {
+        let file = settings
+            .model_source()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        (file, note.clone())
+    });
 
     if as_json {
         let mut doc = report_json(&report, &policy.invalid_rules);
         doc["project_root"] = json!(root);
         doc["trusted"] = json!(trusted);
-        doc["model"] = json!(model);
+        doc["model"] = json!(lead.id);
+        doc["model_1m"] = json!(lead.one_m);
+        if let Some((file, note)) = &unsupported_model {
+            doc["unsupported"]
+                .as_array_mut()
+                .expect("`unsupported` is a list")
+                .push(json!({"file": file, "pointer": "/model", "note": note}));
+        }
         doc["trust_error"] = json!(trust_error);
         println!("{doc:#}");
     } else {
@@ -58,7 +73,15 @@ pub fn run(as_json: bool) -> u8 {
         if let Some(e) = trust_error {
             println!("Trust store: {e}");
         }
-        println!("Model: {model}");
+        let one_m = if lead.one_m {
+            " (1M context asked for)"
+        } else {
+            ""
+        };
+        println!("Model: {}{one_m}", lead.id);
+        if let Some((file, note)) = &unsupported_model {
+            println!("Not supported yet: {} /model: {note}", file.display());
+        }
         let text = report_text(&report, &policy.invalid_rules);
         if text.is_empty() {
             println!("Nothing was skipped.");

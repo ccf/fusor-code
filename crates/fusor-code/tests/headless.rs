@@ -341,6 +341,65 @@ fn model_alias_in_settings_resolves_and_is_priced() {
 }
 
 #[test]
+fn alias_override_variables_apply_from_user_level_only() {
+    // The user's settings `env` redirects `fable`; the process env redirects `sonnet`.
+    let env = Env::new();
+    fs::create_dir_all(env.home.path().join(".claude")).unwrap();
+    fs::write(
+        env.home.path().join(".claude/settings.json"),
+        json!({"env": {"ANTHROPIC_DEFAULT_FABLE_MODEL": "claude-fable-5-1"}}).to_string(),
+    )
+    .unwrap();
+    // A trusted repo cannot redirect an alias.
+    fs::create_dir_all(env.repo.path().join(".claude")).unwrap();
+    fs::write(
+        env.repo.path().join(".claude/settings.json"),
+        json!({"env": {"ANTHROPIC_DEFAULT_FABLE_MODEL": "claude-haiku-5-5",
+                       "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-haiku-5-5"}})
+        .to_string(),
+    )
+    .unwrap();
+    for (model, want) in [
+        ("fable", "claude-fable-5-1"),
+        ("sonnet", "claude-haiku-5-5"),
+        ("opus", "claude-opus-5-5"),
+    ] {
+        env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+        let out = env
+            .fusor()
+            .args(RUN)
+            .args(["--trust", "--model", model])
+            .env("ANTHROPIC_DEFAULT_SONNET_MODEL", "claude-haiku-5-5")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{model}: {out:?}");
+        let requests = env.requests();
+        assert_eq!(body(requests.last().unwrap())["model"], want, "{model}");
+    }
+}
+
+#[test]
+fn opusplan_falls_back_to_the_default_model() {
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--model", "opusplan"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(body(&env.requests()[0])["model"], "claude-opus-5-5");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "opusplan (plan-mode model switching) is not supported yet; using claude-opus-5-5"
+        ),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn invalid_permission_mode_exits_2() {
     let env = Env::new();
     env.respond(end_turn("hello", usage(10, 0, 0, 5)));

@@ -446,6 +446,9 @@ pub struct MergedSettings {
     /// names the highest scope that contributed to it.
     pub sources: BTreeMap<String, (Scope, PathBuf)>,
     permissions: PermissionSettings,
+    /// The string `env` entries of the user-level files, `~/.fusor` over `~/.claude`.
+    /// A repo entry of the same name shadows these in `value` but not here.
+    user_env: BTreeMap<String, String>,
 }
 
 impl MergedSettings {
@@ -468,6 +471,17 @@ impl MergedSettings {
             .flatten()
             .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
             .collect()
+    }
+
+    /// One `env` entry as the user-level files (`~/.fusor`, then `~/.claude`) set it,
+    /// whatever a repo or managed file sets for the same name.
+    pub fn user_env(&self, name: &str) -> Option<String> {
+        self.user_env.get(name).cloned()
+    }
+
+    /// The file the `model` setting came from.
+    pub fn model_source(&self) -> Option<&Path> {
+        self.sources.get("/model").map(|(_, file)| file.as_path())
     }
 
     pub fn model(&self) -> Option<String> {
@@ -968,6 +982,7 @@ fn merge(layers: Vec<Layer>) -> MergedSettings {
     let mut value = Map::new();
     let mut sources = BTreeMap::new();
     let mut permissions = PermissionSettings::default();
+    let mut user_env = BTreeMap::new();
     for layer in layers {
         let origin = RuleOrigin {
             scope: layer.scope,
@@ -995,6 +1010,14 @@ fn merge(layers: Vec<Layer>) -> MergedSettings {
                 }
             }
         }
+        if matches!(layer.scope, Scope::User | Scope::FusorUser) {
+            let entries = layer.value.get("env").and_then(Value::as_object);
+            for (k, v) in entries.into_iter().flatten() {
+                if let Some(v) = v.as_str() {
+                    user_env.entry(k.clone()).or_insert_with(|| v.to_owned());
+                }
+            }
+        }
         let source = (layer.scope, layer.file);
         merge_object(&mut value, layer.value, "", &source, &mut sources);
     }
@@ -1002,6 +1025,7 @@ fn merge(layers: Vec<Layer>) -> MergedSettings {
         value: Value::Object(value),
         sources,
         permissions,
+        user_env,
     }
 }
 
@@ -1080,7 +1104,44 @@ mod tests {
             value: serde_json::json!({ "providers": { "anthropic": { "baseUrl": "https://x.example" } } }),
             sources: BTreeMap::from([(pointer, (scope, PathBuf::from("/f")))]),
             permissions: PermissionSettings::default(),
+            user_env: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn user_env_reads_only_user_level_entries() {
+        let layer = |scope: Scope, env: Value| Layer {
+            scope,
+            file: PathBuf::from(format!("/{scope:?}")),
+            base_dir: PathBuf::from("/"),
+            value: serde_json::json!({ "env": env })
+                .as_object()
+                .unwrap()
+                .clone(),
+        };
+        const FABLE: &str = "ANTHROPIC_DEFAULT_FABLE_MODEL";
+        const OPUS: &str = "ANTHROPIC_DEFAULT_OPUS_MODEL";
+        const HAIKU: &str = "ANTHROPIC_DEFAULT_HAIKU_MODEL";
+        // Highest precedence first, as `load_settings` orders them.
+        let merged = merge(vec![
+            layer(Scope::Managed, serde_json::json!({ HAIKU: "managed" })),
+            layer(
+                Scope::Project,
+                serde_json::json!({ FABLE: "repo", OPUS: "repo" }),
+            ),
+            layer(Scope::FusorUser, serde_json::json!({ OPUS: "fusor-user" })),
+            layer(
+                Scope::User,
+                serde_json::json!({ FABLE: "user", OPUS: "user" }),
+            ),
+        ]);
+        // A repo value that shadows the user's in the merged `env` does not hide it.
+        assert_eq!(merged.env()[FABLE], "repo");
+        assert_eq!(merged.user_env(FABLE), Some("user".to_owned()));
+        // ~/.fusor outranks ~/.claude.
+        assert_eq!(merged.user_env(OPUS), Some("fusor-user".to_owned()));
+        // Nothing user-level set it.
+        assert_eq!(merged.user_env(HAIKU), None);
     }
 
     #[test]

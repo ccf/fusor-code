@@ -5,7 +5,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand, ValueEnum};
 use fusor_eval::manifest::MAX_TIMEOUT_S;
 use fusor_eval::runner::{INTERRUPTED_EXIT, RunConfig, run};
-use fusor_provider::models::resolve_model;
+use fusor_provider::models::{Choice, choose};
 use rust_decimal::Decimal;
 
 /// Runs Fusor over a sample task set and records the outcome and cost of each task.
@@ -59,12 +59,24 @@ struct RunArgs {
     task_budget_usd: Decimal,
     /// The lead model, passed to every task. An alias such as `fable` is resolved to its
     /// full model id first.
-    #[arg(long, default_value = "claude-opus-5-5")]
+    #[arg(long, default_value = DEFAULT_MODEL)]
     model: String,
     /// Reasoning effort, passed to every task.
     #[arg(long, default_value = "medium",
           value_parser = ["low", "medium", "high", "xhigh", "max"])]
     effort: String,
+}
+
+/// The lead model when `--model` names none.
+const DEFAULT_MODEL: &str = "claude-opus-5-5";
+
+/// The full model id for `--model`: an alias is resolved, honouring its override
+/// variable in this process's environment; `default` and `opusplan` give the default.
+fn lead_model(model: &str) -> String {
+    match choose(model, &|var| std::env::var(var).ok()) {
+        Choice::Model(r) => r.id,
+        Choice::Default | Choice::OpusPlan => DEFAULT_MODEL.to_owned(),
+    }
 }
 
 fn parse_budget(s: &str) -> Result<Decimal, String> {
@@ -130,7 +142,7 @@ fn main() -> ExitCode {
         task_timeout: Duration::from_secs(a.task_timeout_s),
         task_budget_usd: a.task_budget_usd,
         python: python.to_string_lossy().into_owned(),
-        model: resolve_model(&a.model),
+        model: lead_model(&a.model),
         effort: a.effort,
     };
     match run(&cfg) {

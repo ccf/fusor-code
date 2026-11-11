@@ -292,6 +292,34 @@ fn config_report_shows_the_resolved_model() {
 }
 
 #[test]
+fn config_report_lists_opusplan_as_unsupported() {
+    let env = Env::malicious();
+    let settings = env.home.path().join(".claude/settings.json");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    fs::write(&settings, r#"{"model": "opusplan"}"#).unwrap();
+    let note = "opusplan (plan-mode model switching) is not supported yet; using claude-opus-5-5";
+
+    let out = env
+        .fusor()
+        .args(["config", "report", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let report = json(&out.stdout);
+    assert_eq!(report["model"], "claude-opus-5-5", "{report:#}");
+    assert!(
+        report["unsupported"].as_array().unwrap().iter().any(|k| {
+            k["pointer"] == "/model" && k["file"] == settings.to_str().unwrap() && k["note"] == note
+        }),
+        "{report:#}"
+    );
+
+    let text = env.fusor().args(["config", "report"]).output().unwrap();
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains(note), "{text}");
+}
+
+#[test]
 fn config_report_reads_no_repo_settings_until_trusted() {
     let env = Env::malicious();
     let out = env

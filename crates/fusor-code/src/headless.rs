@@ -1,5 +1,6 @@
 //! `fusor -p`: one unattended lead session.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -8,11 +9,11 @@ use std::time::{Duration, Instant};
 
 use clap::{Args, ValueEnum};
 use fusor_agent::{LeadConfig, Session, SessionDeps, SessionError, TurnOutcome};
-use fusor_config::{OnDemand, TrustState, load_launch_instructions, load_settings};
+use fusor_config::{MergedSettings, OnDemand, TrustState, load_launch_instructions, load_settings};
 use fusor_policy::{PermissionMode, Policy};
 use fusor_protocol::{CacheTtl, Effort, ModelRef, ProviderId};
 use fusor_provider::anthropic::AnthropicProvider;
-use fusor_provider::models::chosen_model;
+use fusor_provider::models::{Choice, choose};
 use fusor_provider::pricing::PriceTable;
 use fusor_provider::retry::{RetryPolicy, SystemClock};
 use fusor_store::{LogRecord, SessionId, SessionStore, StoreError};
@@ -31,12 +32,44 @@ use crate::{Launch, exit, output, trust_cmd};
 /// The lead model when neither `--model` nor the `model` setting names one.
 const DEFAULT_MODEL: &str = "claude-opus-5-5";
 
-/// The lead model's full id: `--model`, else the `model` setting, else the default, with
-/// aliases resolved.
-pub fn lead_model(flag: Option<String>, setting: Option<String>) -> String {
-    chosen_model(flag)
-        .or_else(|| chosen_model(setting))
-        .unwrap_or_else(|| DEFAULT_MODEL.to_owned())
+/// The lead model a run uses.
+pub struct LeadModel {
+    /// The full model id.
+    pub id: String,
+    /// The name asked for the 1M context window with `[1m]`.
+    pub one_m: bool,
+    /// Why the named model was not used, when it names an unsupported mode.
+    pub unsupported: Option<String>,
+}
+
+/// The lead model: `--model`, else the `model` setting, else the default, with aliases
+/// resolved. An alias's override variable counts only from the user-level settings `env`
+/// or, failing that, the process environment.
+pub fn lead_model(
+    flag: Option<&str>,
+    settings: &MergedSettings,
+    env: &BTreeMap<String, String>,
+) -> LeadModel {
+    let lookup = |var: &str| settings.user_env(var).or_else(|| env.get(var).cloned());
+    let setting = settings.model();
+    let mut lead = LeadModel {
+        id: DEFAULT_MODEL.to_owned(),
+        one_m: false,
+        unsupported: None,
+    };
+    match flag.or(setting.as_deref()).map(|m| choose(m, &lookup)) {
+        Some(Choice::Model(r)) => {
+            lead.id = r.id;
+            lead.one_m = r.one_m;
+        }
+        Some(Choice::OpusPlan) => {
+            lead.unsupported = Some(format!(
+                "opusplan (plan-mode model switching) is not supported yet; using {DEFAULT_MODEL}"
+            ));
+        }
+        Some(Choice::Default) | None => {}
+    }
+    lead
 }
 /// The endpoint when `~/.fusor/settings.json` sets no `providers.anthropic.baseUrl`.
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
@@ -205,7 +238,11 @@ fn prepare(args: RunArgs) -> Result<Plan, u8> {
         );
     }
 
-    let model = lead_model(args.model, settings.model());
+    let lead = lead_model(args.model.as_deref(), &settings, &launch.env);
+    if let Some(note) = &lead.unsupported {
+        eprintln!("fusor: {note}");
+    }
+    let model = lead.id;
     let effort = args
         .effort
         .map(Effort::from)
