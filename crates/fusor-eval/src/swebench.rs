@@ -230,7 +230,11 @@ pub fn run_instance(
     // touches.
     let protected = match (row_str(row, "test_patch"), row_str(row, "patch")) {
         (Ok(test), Ok(gold)) => patch_files(&format!("{test}\n{gold}")),
-        (Err(e), _) | (_, Err(e)) => {
+        (Err(e), _) | (_, Err(e)) => Err(e),
+    };
+    let protected = match protected {
+        Ok(files) => files,
+        Err(e) => {
             eprintln!("fusor-eval: {}: {e}", task.id);
             failed_before_agent(&mut r, "dataset_row_invalid");
             return r;
@@ -310,22 +314,63 @@ fn testbed_head(tb: &dyn Testbed) -> Result<String, String> {
     }
 }
 
-/// The paths a git patch changes, before and after, from its `diff --git a/X b/Y` lines.
-pub fn patch_files(patch: &str) -> Vec<String> {
-    let mut files = Vec::new();
-    for line in patch.lines() {
-        let Some(rest) = line.strip_prefix("diff --git a/") else {
+/// The paths a git patch changes, before and after. Fails rather than guess: a header it
+/// cannot read unambiguously is an error, so no protected file is silently dropped.
+///
+/// A `diff --git a/X b/X` header names one path; a path holding ` b/` is read by requiring
+/// both sides to be equal, and more than one way to split is an error. A header whose sides
+/// differ is a rename or copy, read from its `rename from`/`rename to` (or `copy`) lines,
+/// which must match the header exactly. Quoted paths are an error.
+pub fn patch_files(patch: &str) -> Result<Vec<String>, String> {
+    let lines: Vec<&str> = patch.lines().collect();
+    let mut files: Vec<String> = Vec::new();
+    let mut add = |f: &str| {
+        if !files.iter().any(|x| x == f) {
+            files.push(f.to_owned());
+        }
+    };
+    for (i, line) in lines.iter().enumerate() {
+        let Some(rest) = line.strip_prefix("diff --git ") else {
             continue;
         };
-        if let Some((a, b)) = rest.split_once(" b/") {
-            for f in [a, b] {
-                if !files.iter().any(|x| x == f) {
-                    files.push(f.to_owned());
+        let bad = || format!("cannot read the patch header {line:?}");
+        let sides = rest.strip_prefix("a/").ok_or_else(bad)?;
+        let same: Vec<&str> = sides
+            .match_indices(" b/")
+            .map(|(at, _)| (&sides[..at], &sides[at + 3..]))
+            .filter(|(a, b)| a == b)
+            .map(|(a, _)| a)
+            .collect();
+        match same.as_slice() {
+            [path] => add(path),
+            [] => {
+                // A rename or copy: its extended headers, before the hunks, name both paths.
+                let headers = lines[i + 1..]
+                    .iter()
+                    .take_while(|l| !l.starts_with("diff --git ") && !l.starts_with("--- "));
+                let (mut from, mut to) = (None, None);
+                for h in headers {
+                    for kind in ["rename", "copy"] {
+                        if let Some(f) = h.strip_prefix(&format!("{kind} from ")) {
+                            from = Some(f);
+                        }
+                        if let Some(t) = h.strip_prefix(&format!("{kind} to ")) {
+                            to = Some(t);
+                        }
+                    }
+                }
+                match (from, to) {
+                    (Some(f), Some(t)) if format!("{f} b/{t}") == sides => {
+                        add(f);
+                        add(t);
+                    }
+                    _ => return Err(bad()),
                 }
             }
+            _ => return Err(bad()),
         }
     }
-    files
+    Ok(files)
 }
 
 /// A SWE-bench instance's prebuilt image, running with the Linux `fusor` build mounted.

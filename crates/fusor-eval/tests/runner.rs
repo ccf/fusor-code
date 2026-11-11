@@ -941,6 +941,62 @@ fn swebench_setup_commit_touching_the_rows_gold_patch_is_refused() {
     assert!(!work.path().join("prompt").exists(), "the agent ran");
 }
 
+#[test]
+fn patch_files_reads_plain_headers() {
+    let patch = "diff --git a/src/x.py b/src/x.py\n--- a/src/x.py\n+++ b/src/x.py\n\
+                 @@ -1 +1 @@\n-a\n+b\ndiff --git a/t.py b/t.py\nnew file mode 100644\n";
+    assert_eq!(swebench::patch_files(patch).unwrap(), ["src/x.py", "t.py"]);
+}
+
+#[test]
+fn patch_files_reads_a_path_holding_b_slash() {
+    let patch = "diff --git a/x b/y b/x b/y\n--- a/x b/y\n+++ b/x b/y\n";
+    assert_eq!(swebench::patch_files(patch).unwrap(), ["x b/y"]);
+}
+
+#[test]
+fn patch_files_reads_a_rename_from_its_extended_headers() {
+    let patch = "diff --git a/old.py b/new.py\nsimilarity index 90%\n\
+                 rename from old.py\nrename to new.py\n--- a/old.py\n+++ b/new.py\n";
+    assert_eq!(swebench::patch_files(patch).unwrap(), ["old.py", "new.py"]);
+}
+
+#[test]
+fn patch_files_refuses_a_quoted_header() {
+    let patch = "diff --git \"a/sp\\303\\251c.py\" \"b/sp\\303\\251c.py\"\n";
+    assert!(swebench::patch_files(patch).is_err());
+}
+
+#[test]
+fn patch_files_refuses_differing_paths_without_rename_headers() {
+    let patch = "diff --git a/old.py b/new.py\n--- a/old.py\n+++ b/new.py\n";
+    assert!(swebench::patch_files(patch).is_err());
+}
+
+#[test]
+fn unreadable_test_patch_stops_the_task_before_the_agent() {
+    let (repo, base) = fixture_repo();
+    let (task, mut row, spec) = swebench_case(&base);
+    row["test_patch"] = json!("diff --git \"a/t\\303.txt\" \"b/t\\303.txt\"\n");
+    let work = TempDir::new().unwrap();
+    let mut tb = LocalTestbed::with_env(repo.path(), stub_env(work.path()));
+    let r = swebench::run_instance(
+        &spec,
+        "lead-only",
+        &task,
+        &row,
+        &mut tb,
+        &work.path().join("logs"),
+        &work.path().join("predictions.jsonl"),
+    );
+    assert_eq!(
+        r.error_class.as_deref(),
+        Some("dataset_row_invalid"),
+        "{r:?}"
+    );
+    assert!(!work.path().join("prompt").exists(), "the agent ran");
+}
+
 /// A local testbed whose `git rev-parse` of `HEAD` fails.
 struct NoHead(LocalTestbed);
 
