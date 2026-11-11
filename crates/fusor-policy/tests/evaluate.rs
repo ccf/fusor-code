@@ -291,6 +291,35 @@ fn secret_paths_denied_for_read_and_bash_reads() {
 }
 
 #[test]
+fn fusor_config_dir_is_secret() {
+    let p = policy(
+        allow(&["Bash(cat *)", "Read(**)"]),
+        PermissionMode::Default,
+        false,
+    );
+    for path in [
+        "~/.config/fusor/anthropic-api-key",
+        "/hm/u/.config/fusor/anthropic-api-key",
+    ] {
+        assert_eq!(
+            kind(&call(&p, "Read", json!({ "file_path": path }))),
+            "deny",
+            "{path}"
+        );
+    }
+    assert_bash(&p, "cat ~/.config/fusor/anthropic-api-key", "deny");
+    // Other ~/.config entries stay readable.
+    assert_eq!(
+        kind(&call(
+            &p,
+            "Read",
+            json!({ "file_path": "/hm/u/.config/fusorx/a" })
+        )),
+        "allow"
+    );
+}
+
+#[test]
 fn protected_path_edit_asks_attended_denies_unattended() {
     let edit = |p: &Policy, path: &str| kind(&call(p, "Edit", json!({ "file_path": path })));
     let p = policy(allow(&["Edit(**)"]), PermissionMode::Default, false);
