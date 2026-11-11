@@ -636,3 +636,21 @@ fn alive(pid: u32) -> bool {
         .unwrap()
         .success()
 }
+
+#[test]
+fn non_utf8_environment_variable_does_not_panic() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env
+        .fusor()
+        .env("BADVAR", OsStr::from_bytes(b"\xff\xfe"))
+        .args(RUN)
+        .arg("--trust")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "hello\n");
+}

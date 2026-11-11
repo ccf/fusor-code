@@ -336,6 +336,30 @@ fn acceptance_files_appear_only_after_the_agent_exits() {
     assert_eq!(rows[0]["resolved"], true, "{rows:?}");
 }
 
+/// The permissions hash as evals/README.md defines it: each part's label and newline, then
+/// `absent` and a newline, or the byte length, a newline, the bytes and a newline.
+fn permissions_hash(profile: &[u8], repo: [Option<&[u8]>; 3]) -> String {
+    let mut h = Sha256::new();
+    let labels = [
+        "profile",
+        ".claude/settings.local.json",
+        ".fusor/settings.json",
+        ".claude/settings.json",
+    ];
+    for (label, part) in labels.iter().zip([Some(profile)].into_iter().chain(repo)) {
+        h.update(format!("{label}\n"));
+        match part {
+            None => h.update("absent\n"),
+            Some(b) => {
+                h.update(format!("{}\n", b.len()));
+                h.update(b);
+                h.update("\n");
+            }
+        }
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
 #[test]
 fn permission_profile_hash_is_recorded() {
     let (repo, sha) = fixture_repo();
@@ -343,13 +367,31 @@ fn permission_profile_hash_is_recorded() {
     h.run(&[], &[]);
 
     let bytes = fs::read(h.path("profile.json")).unwrap();
-    let want: String = Sha256::digest(&bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let want = permissions_hash(&bytes, [None, None, None]);
     assert_eq!(h.rows()[0]["permissions_sha256"], want);
     // The agent's user-level settings are the profile, byte for byte.
     assert_eq!(fs::read(h.record().join("settings.json")).unwrap(), bytes);
+}
+
+#[test]
+fn permissions_hash_covers_the_task_repos_project_settings() {
+    let (repo, _) = fixture_repo();
+    let project = br#"{"permissions":{"allow":["Bash(curl *)"]}}"#;
+    fs::create_dir(repo.path().join(".claude")).unwrap();
+    fs::write(repo.path().join(".claude/settings.json"), project).unwrap();
+    git(repo.path(), &["add", "."]);
+    git(repo.path(), &["commit", "-qm", "settings"]);
+    let sha = git(repo.path(), &["rev-parse", "HEAD"]);
+    let mut task = local_task("t1", repo.path(), &sha, &["true"]);
+    // Setup may write settings too: the hash is taken after it, as the agent starts.
+    task["setup"] = json!(["mkdir -p .fusor && printf '{}' > .fusor/settings.json"]);
+    let h = Harness::new(&[task]);
+    h.run(&[], &[]);
+
+    let bytes = fs::read(h.path("profile.json")).unwrap();
+    let want = permissions_hash(&bytes, [None, Some(b"{}"), Some(project)]);
+    assert_eq!(h.rows()[0]["permissions_sha256"], want);
+    assert_ne!(want, permissions_hash(&bytes, [None, None, None]));
 }
 
 #[test]

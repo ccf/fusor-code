@@ -25,6 +25,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use fusor_config::PROJECT_SETTINGS_FILES;
 use fusor_protocol::LogEvent;
 use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table, turn_cost};
 use fusor_store::{SessionId, SessionStore};
@@ -353,20 +354,75 @@ pub struct AgentSpec {
     pub budget_usd: Decimal,
 }
 
-impl AgentSpec {
-    pub fn profile_sha256(&self) -> String {
-        Sha256::digest(&self.profile)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
-    }
+/// A project settings file as the agent would find it in the task repo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepoFile {
+    Absent,
+    /// There, but it could not be read; Fusor skips such a file.
+    Unreadable,
+    Bytes(Vec<u8>),
+}
 
-    /// A not-yet-run row for task `id` with this spec's settings.
+/// The SHA-256 of everything that sets the agent's permissions: the profile, then each of
+/// [`PROJECT_SETTINGS_FILES`] in that order, since `--trust` makes Fusor load them from the
+/// task repo. Each part is its label (`profile` or the repo-relative path) and a newline,
+/// then `absent` or `unreadable` and a newline, or the byte length, a newline, the bytes
+/// and a newline. `repo` holds the files in [`PROJECT_SETTINGS_FILES`] order.
+pub fn permissions_sha256(profile: &[u8], repo: &[RepoFile]) -> String {
+    let mut h = Sha256::new();
+    let mut part = |label: &str, file: &RepoFile| {
+        h.update(format!("{label}\n"));
+        match file {
+            RepoFile::Absent => h.update("absent\n"),
+            RepoFile::Unreadable => h.update("unreadable\n"),
+            RepoFile::Bytes(b) => {
+                h.update(format!("{}\n", b.len()));
+                h.update(b);
+                h.update("\n");
+            }
+        }
+    };
+    part("profile", &RepoFile::Bytes(profile.to_vec()));
+    for ((_, rel), file) in PROJECT_SETTINGS_FILES.iter().zip(repo) {
+        part(rel, file);
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Each of [`PROJECT_SETTINGS_FILES`] as the testbed's repo holds it now.
+fn repo_settings(tb: &dyn Testbed) -> Vec<RepoFile> {
+    // Exit 3 marks a missing file (a dangling link too, which Fusor finds missing as well).
+    const READ: &str = r#"[ -e "$1" ] || exit 3; exec cat -- "$1""#;
+    PROJECT_SETTINGS_FILES
+        .iter()
+        .map(|(_, rel)| {
+            let argv = ["/bin/sh", "-c", READ, "sh", rel].map(str::to_owned);
+            match tb
+                .command(&argv, &[], &[])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+            {
+                Ok(o) if o.status.success() => RepoFile::Bytes(o.stdout),
+                Ok(o) if o.status.code() == Some(3) => RepoFile::Absent,
+                _ => RepoFile::Unreadable,
+            }
+        })
+        .collect()
+}
+
+impl AgentSpec {
+    /// A not-yet-run row for task `id` with this spec's settings. Its permissions hash is
+    /// the profile's with no repo settings; [`run_agent`] replaces it with the repo's own
+    /// as the agent starts.
     pub fn row(&self, id: &str, arm: &str) -> ResultRow {
         let mut r = ResultRow::new(id, arm);
         r.model = self.model.clone();
         r.effort = self.effort.clone();
-        r.permissions_sha256 = self.profile_sha256();
+        r.permissions_sha256 = permissions_sha256(
+            &self.profile,
+            &vec![RepoFile::Absent; PROJECT_SETTINGS_FILES.len()],
+        );
         r
     }
 
@@ -419,6 +475,8 @@ pub fn run_agent(
         row.fusor_version = Some(v);
         row.fusor_git_sha = Some(sha);
     }
+    // After setup, which may have written settings, and before the agent can change them.
+    row.permissions_sha256 = permissions_sha256(&spec.profile, &repo_settings(tb));
     let home = match tb.install_home(&spec.profile) {
         Ok(h) => h,
         Err(e) => {

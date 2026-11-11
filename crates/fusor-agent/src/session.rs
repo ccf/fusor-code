@@ -212,7 +212,13 @@ impl Session {
             store: deps.store,
             price,
             on_demand: deps.on_demand,
-            fs: StdFs::new(&std::env::vars().collect()),
+            // `vars()` panics on an entry that is not UTF-8; such entries are skipped, as
+            // at launch.
+            fs: StdFs::new(
+                &std::env::vars_os()
+                    .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+                    .collect(),
+            ),
             groups: deps.groups,
             clock: deps.clock,
             cwd: deps.cwd,

@@ -7,8 +7,9 @@ use std::path::{Component, Path, PathBuf};
 
 use globset::GlobBuilder;
 
-/// Directories under home whose contents are secret.
-const SECRET_DIRS: &[&str] = &[".ssh", ".aws", ".gnupg", ".config/gcloud"];
+/// Directories under home whose contents are secret. `.config/fusor` holds fusor's own
+/// provider key file.
+const SECRET_DIRS: &[&str] = &[".ssh", ".aws", ".gnupg", ".config/gcloud", ".config/fusor"];
 /// Files under home that are secret.
 const SECRET_FILES: &[&str] = &[
     ".kube/config",

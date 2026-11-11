@@ -135,7 +135,7 @@ const REFUSED_REPO_ENV: &[&str] = &[
 ];
 
 /// Segments that make a variable name secret-named (the plan's definition), so a repo
-/// cannot swap in its own provider key.
+/// cannot swap in its own provider key and a child process never inherits one.
 const SECRET_SEGMENTS: &[&str] = &[
     "KEY",
     "SECRET",
@@ -146,6 +146,19 @@ const SECRET_SEGMENTS: &[&str] = &[
     "CREDENTIALS",
     "PRIVATE",
 ];
+
+/// Whether the environment variable `name` is secret-named: any `_`-separated segment of
+/// its uppercased form is `KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PASSWD`, `CREDENTIAL`,
+/// `CREDENTIALS` or `PRIVATE`, or it ends in `APIKEY` or `_HEADERS` (header variables such
+/// as `ANTHROPIC_CUSTOM_HEADERS` and `OTEL_EXPORTER_OTLP_HEADERS` carry credentials).
+///
+/// The one definition: repo settings refuse these names and child processes never get them.
+pub fn is_secret_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.ends_with("APIKEY")
+        || upper.ends_with("_HEADERS")
+        || upper.split('_').any(|s| SECRET_SEGMENTS.contains(&s))
+}
 
 /// Keys that must hold a list of strings.
 const RULE_LISTS: &[&str] = &[
@@ -525,6 +538,14 @@ struct Layer {
     value: Map<String, Value>,
 }
 
+/// The settings files a trusted project root contributes, relative to it, in the order
+/// [`load_settings`] reads them (highest precedence first).
+pub const PROJECT_SETTINGS_FILES: [(Scope, &str); 3] = [
+    (Scope::Local, ".claude/settings.local.json"),
+    (Scope::FusorProject, ".fusor/settings.json"),
+    (Scope::Project, ".claude/settings.json"),
+];
+
 /// Reads, sanitises and merges every settings file. Nothing here fails: unreadable files
 /// and dropped keys go in the report and the other layers still apply.
 pub fn load_settings(
@@ -557,21 +578,9 @@ pub fn load_settings(
     }
     let root = &paths.project_root;
     if trust == TrustState::Trusted {
-        files.push((
-            Scope::Local,
-            root.join(".claude/settings.local.json"),
-            root.clone(),
-        ));
-        files.push((
-            Scope::FusorProject,
-            root.join(".fusor/settings.json"),
-            root.clone(),
-        ));
-        files.push((
-            Scope::Project,
-            root.join(".claude/settings.json"),
-            root.clone(),
-        ));
+        for (scope, rel) in PROJECT_SETTINGS_FILES {
+            files.push((scope, root.join(rel), root.clone()));
+        }
     }
     files.push((
         Scope::FusorUser,
@@ -741,8 +750,7 @@ fn is_refused_repo_env(name: &str) -> bool {
         || name.ends_with("BASE_URL")
         || name.ends_with("API_BASE")
         || name.contains("ENDPOINT_URL")
-        || name.ends_with("APIKEY")
-        || name.split('_').any(|seg| SECRET_SEGMENTS.contains(&seg))
+        || is_secret_name(&name)
 }
 
 /// Splits a dotted key-list entry into segments. Settings keys never contain `.`, so a

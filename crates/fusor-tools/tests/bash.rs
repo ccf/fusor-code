@@ -19,6 +19,42 @@ fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
 }
 
 #[test]
+fn child_env_strips_header_variables_and_shares_the_config_rule() {
+    let stripped = [
+        "ANTHROPIC_CUSTOM_HEADERS",
+        "OTEL_EXPORTER_OTLP_HEADERS",
+        "my_service_headers",
+    ];
+    let mut parent = map(&[("HEADERS", "kept"), ("HEADER_SIZE", "kept")]);
+    for n in stripped {
+        parent.insert(n.to_string(), format!("value of {n}"));
+    }
+    let child = child_env(&parent);
+    for n in stripped {
+        assert!(!child.contains_key(n), "{n} reached the child");
+        assert!(is_secret_name(n), "{n} is secret-named");
+    }
+    for n in ["HEADERS", "HEADER_SIZE"] {
+        assert_eq!(
+            child.get(n).map(String::as_str),
+            Some("kept"),
+            "{n} was dropped"
+        );
+    }
+    // One definition: the tools crate re-exports the config crate's rule.
+    let same: fn(&str) -> bool = fusor_config::is_secret_name;
+    for n in [
+        "GITHUB_TOKEN",
+        "FOOAPIKEY",
+        "X_HEADERS",
+        "TOKENIZER",
+        "PATH",
+    ] {
+        assert_eq!(is_secret_name(n), same(n), "{n}");
+    }
+}
+
+#[test]
 fn child_env_strips_provider_keys_and_secret_names() {
     let stripped = [
         "ANTHROPIC_API_KEY",

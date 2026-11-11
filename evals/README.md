@@ -213,8 +213,19 @@ tools, without the key.
 
 `profiles/permissions.json` allows common build and test commands, `python` and
 `python3`, and accepts edits. It denies `git push`, publishing and network deploy tools.
-Every arm uses the same profile, and each result row records its SHA-256 in
-`permissions_sha256`.
+Every arm uses the same profile.
+
+`--trust` also makes Fusor load the task repo's project settings:
+`.claude/settings.local.json`, `.fusor/settings.json` and `.claude/settings.json`, in
+that order. Each result row's `permissions_sha256` covers the profile and those three
+files, read from the repo after `setup` and just before the agent starts, so rows that
+share a hash ran under the same permission settings. The hash is the SHA-256 of four
+parts in that fixed order, the profile first. Each part is its label (`profile`, or the
+file's repo-relative path) and a newline, followed by either `absent` or `unreadable`
+and a newline, or the content's length in bytes, a newline, the bytes and a newline. A
+row whose agent never started carries the hash with all three repo files absent.
+Hashes from before this format (the profile's bytes alone, as in the 2026-11-11 results)
+are not comparable with hashes in this format.
 
 ## What the runner does not isolate
 
@@ -227,7 +238,7 @@ M0 has no sandbox; the M1 sandbox closes these gaps. Until then:
   history strip cleans the clone, but the agent can read the source directly.
 - `setup` and `acceptance` commands run as you, with your real `HOME`.
 - `--trust` makes Fusor load the task repo's own settings, so a repo's
-  `.claude/settings.json` can add allow rules. `permissions_sha256` identifies the
-  profile, not the whole policy the agent ran under.
+  `.claude/settings.json` can add allow rules. `permissions_sha256` covers those files,
+  but not managed settings on the host, which apply to every arm alike.
 - Manifests and task repos are trusted code: `setup`, `acceptance` and anything the repo
   configures run on your machine.
