@@ -224,6 +224,8 @@ parts in that fixed order, the profile first. Each part is its label (`profile`,
 file's repo-relative path) and a newline, followed by either `absent` or `unreadable`
 and a newline, or the content's length in bytes, a newline, the bytes and a newline. A
 row whose agent never started carries the hash with all three repo files absent.
+Hashes from before this format (the profile's bytes alone, as in the 2026-11-11 results)
+are not comparable with hashes in this format.
 
 ## What the runner does not isolate
 
