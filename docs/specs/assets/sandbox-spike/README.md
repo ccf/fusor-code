@@ -18,6 +18,7 @@ Prototype for [the sandbox spike](../../2026-11-11-sandbox-spike.md). It is not 
 | `linux/Dockerfile.ubuntu` | Ubuntu 24.04 with `bubblewrap`, `curl` and `python3` |
 | `linux/docker-seccomp-bwrap.py` | Docker's default seccomp profile plus one rule for bubblewrap |
 | `linux/environ-leak.sh`, `macos/procargs-leak.py` | Can the sandboxed command read the harness's environment? |
+| `macos/tiocsti.py` | Tries to inject keystrokes into the controlling terminal with `TIOCSTI`; run it under a pty |
 | `linux/podman-rows.sh` | The rootless Podman runs (round 0; uses the round-0 runner) |
 | `linux/process-vm-control.sh` | `process_vm_readv` against a sibling and the relay, with and without the filter |
 | `results.txt` | Output of every run the spike documents |

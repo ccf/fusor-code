@@ -4,7 +4,7 @@
 //! `CONNECT host:port`, checks the host against the allowlist, resolves the
 //! name itself and dials only global unicast addresses, so an allowed name
 //! that resolves inward cannot reach the host's own services. It bounds every
-//! connection: a total deadline for the request head, an idle timeout on the tunnel
+//! connection: a total deadline for the request head, one idle timeout shared by both directions of the tunnel
 //! and a cap on concurrent connections (two threads each). Plain-HTTP
 //! forwarding is out of scope for the spike.
 
@@ -15,7 +15,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -132,9 +132,13 @@ trait Duplex: Read + Write + Send {
     fn clone_box(&self) -> io::Result<Box<dyn Duplex>>;
     fn close_write(&self);
     fn set_deadline(&self, t: Duration);
+    fn close_both(&self);
 }
 
 impl Duplex for TcpStream {
+    fn close_both(&self) {
+        let _ = self.shutdown(Shutdown::Both);
+    }
     fn clone_box(&self) -> io::Result<Box<dyn Duplex>> {
         Ok(Box::new(self.try_clone()?))
     }
@@ -147,6 +151,9 @@ impl Duplex for TcpStream {
 }
 
 impl Duplex for UnixStream {
+    fn close_both(&self) {
+        let _ = self.shutdown(Shutdown::Both);
+    }
     fn clone_box(&self) -> io::Result<Box<dyn Duplex>> {
         Ok(Box::new(self.try_clone()?))
     }
@@ -270,24 +277,93 @@ fn handle(mut conn: Box<dyn Duplex>, allow: &Allowlist, limits: Limits) {
     };
     eprintln!("proxy: allow {host}:{port}");
     reply(conn.as_mut(), "200 Connection Established", "allowed");
-    // An idle tunnel ends after the idle timeout in either direction.
-    conn.set_deadline(limits.idle_timeout);
-    Duplex::set_deadline(&upstream, limits.idle_timeout);
-    pipe(conn, Box::new(upstream));
+    pipe(conn, Box::new(upstream), limits.idle_timeout);
 }
 
-fn pipe(a: Box<dyn Duplex>, b: Box<dyn Duplex>) {
-    let (Ok(mut a2), Ok(mut b2)) = (a.clone_box(), b.clone_box()) else {
+/// Relay both directions until each side has finished, or until neither side
+/// has sent anything for `idle`. Activity in either direction resets the one
+/// shared idle clock, so a long download with a silent client stays open.
+fn pipe(a: Box<dyn Duplex>, b: Box<dyn Duplex>, idle: Duration) {
+    // Reads wake up this often to look at the shared clock.
+    let poll = (idle / 4).max(Duration::from_millis(10));
+    a.set_deadline(poll);
+    b.set_deadline(poll);
+    let (Ok(a2), Ok(b2)) = (a.clone_box(), b.clone_box()) else {
         return;
     };
-    let (mut a, mut b) = (a, b);
-    let t = thread::spawn(move || {
-        let _ = io::copy(&mut a2, &mut b2);
-        b2.close_write();
-    });
-    let _ = io::copy(&mut b, &mut a);
-    a.close_write();
+    let clock = Arc::new(IdleClock::new(idle));
+    let c2 = clock.clone();
+    let t = thread::spawn(move || copy_half(a2, b2, &c2));
+    copy_half(b, a, &clock);
     let _ = t.join();
+}
+
+/// When anything last moved through the tunnel, and whether it has expired.
+struct IdleClock {
+    start: Instant,
+    idle: Duration,
+    last_ms: AtomicU64,
+    expired: AtomicBool,
+}
+
+impl IdleClock {
+    fn new(idle: Duration) -> Self {
+        IdleClock {
+            start: Instant::now(),
+            idle,
+            last_ms: AtomicU64::new(0),
+            expired: AtomicBool::new(false),
+        }
+    }
+    fn touch(&self) {
+        self.last_ms
+            .store(self.start.elapsed().as_millis() as u64, Ordering::SeqCst);
+    }
+    /// True once the tunnel has been idle too long, as seen by either side.
+    fn expired(&self) -> bool {
+        if self.expired.load(Ordering::SeqCst) {
+            return true;
+        }
+        let last = Duration::from_millis(self.last_ms.load(Ordering::SeqCst));
+        let idle_for = self.start.elapsed().saturating_sub(last);
+        if idle_for >= self.idle {
+            self.expired.store(true, Ordering::SeqCst);
+        }
+        self.expired.load(Ordering::SeqCst)
+    }
+}
+
+/// Copy one direction. On EOF, pass the half-close on and return. On idle
+/// expiry, close both ends of both streams so the other direction stops too.
+fn copy_half(mut from: Box<dyn Duplex>, mut to: Box<dyn Duplex>, clock: &IdleClock) {
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match from.read(&mut buf) {
+            Ok(0) => {
+                to.close_write();
+                return;
+            }
+            Ok(n) => {
+                if to.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+                clock.touch();
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                if clock.expired() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    from.close_both();
+    to.close_both();
 }
 
 #[cfg(test)]
@@ -396,6 +472,69 @@ mod tests {
             std::thread::sleep(Duration::from_millis(150));
         }
         assert!(dropped, "proxy kept a trickling client for 3 s");
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    }
+
+    /// A connected pair of TCP streams on loopback.
+    fn tcp_pair() -> (TcpStream, TcpStream) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        (a, l.accept().unwrap().0)
+    }
+
+    /// Tunnel between a client pair and an upstream pair, as `handle` does.
+    fn tunnel(idle: Duration) -> (TcpStream, TcpStream) {
+        let (client, proxy_client_side) = tcp_pair();
+        let (proxy_upstream_side, server) = tcp_pair();
+        thread::spawn(move || {
+            pipe(
+                Box::new(proxy_client_side),
+                Box::new(proxy_upstream_side),
+                idle,
+            )
+        });
+        (client, server)
+    }
+
+    #[test]
+    fn one_way_stream_outlives_the_idle_timeout() {
+        // The server streams for 4 idle periods; the client sends nothing.
+        let (mut client, mut server) = tunnel(Duration::from_millis(300));
+        let mut server_reader = server.try_clone().unwrap();
+        let eof_seen = thread::spawn(move || {
+            let t = std::time::Instant::now();
+            let mut b = [0u8; 1];
+            let _ = server_reader.read(&mut b); // EOF when the proxy gives up
+            t.elapsed()
+        });
+        for _ in 0..12 {
+            server.write_all(b"x").unwrap();
+            thread::sleep(Duration::from_millis(100));
+        }
+        server.shutdown(Shutdown::Write).unwrap();
+        let mut got = Vec::new();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client.read_to_end(&mut got).unwrap();
+        assert_eq!(got.len(), 12, "client got {} of 12 bytes", got.len());
+        drop(client);
+        let elapsed = eof_seen.join().unwrap();
+        assert!(
+            elapsed >= Duration::from_millis(1100),
+            "upstream half-closed after {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn fully_idle_tunnel_closes_after_the_idle_timeout() {
+        let (mut client, _server) = tunnel(Duration::from_millis(300));
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let t = std::time::Instant::now();
+        let mut b = [0u8; 1];
+        assert_eq!(client.read(&mut b).unwrap(), 0);
         assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
     }
 

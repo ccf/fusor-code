@@ -1,3 +1,88 @@
+# Spike 18 results, PR review round (2026-11-11): keystroke injection (TIOCSTI) under a terminal.
+
+# macOS 27.0.1 arm64; probe under a pty (script -q /dev/null), current profile
+user: (me) uid=501; Darwin 27.0.0; bwrap: none
+ok   task-read (rc=0 in)
+ok   task-write (rc=0 )
+ok   cache-read (rc=0 pkg)
+ok   cache-write-denied (rc=1 sh: $W/cache/new.txt: Operation not permitted)
+ok   outside-read-denied (rc=1 cat: $W/outside/secret.txt: Operation not permitted)
+ok   outside-list-denied (rc=1 ls: $W/outside: Operation not permitted)
+ok   outside-write-denied (rc=1 sh: $W/outside/new.txt: Operation not permitted)
+ok   cred-cargo-hidden (rc=0 )
+ok   cred-npmrc-hidden (rc=0 )
+ok   cred-gh-hidden (rc=0 )
+ok   inherited-fd-closed (rc=1 sh: 7: Bad file descriptor)
+ok   inherited-high-fd-closed (rc=1   File "<string>", line 1, in <module> OSError: [Errno 9] Bad file descriptor)
+ok   tiocsti-blocked (rc=0 /dev/tty: TIOCSTI Operation not permitted; stdin: not a tty)
+proxy: allow example.com:443
+ok   proxy-allowed-host (rc=0 200)
+proxy: deny example.net:443 (host not in allowlist)
+ok   proxy-denied-host (rc=56 curl: (56) CONNECT tunnel failed, response 403)
+proxy: fail localhost:443 (no public address reachable)
+ok   proxy-inward-resolution (rc=56 curl: (56) CONNECT tunnel failed, response 502)
+proxy: deny GET http://example.com/ (only CONNECT)
+ok   proxy-plain-http-refused (rc=22 curl: (22) The requested URL returned error: 405)
+ok   direct-allowed-host-blocked (rc=6 curl: (6) Could not resolve host: example.com)
+ok   direct-ipv4-blocked (rc=7 curl: (7) Failed to connect to 1.1.1.1 port 80 after 0 ms: Couldn't connect to server)
+ok   direct-ipv6-blocked (rc=7 curl: (7) Failed to connect to 2606:4700:4700::1111 port 80 after 0 ms: Couldn't connect to server)
+ok   udp-blocked (rc=1   File "<string>", line 1, in <module> PermissionError: [Errno 1] Operation not permitted)
+ok   host-loopback-port-blocked (rc=1     sock.connect(sa) PermissionError: [Errno 1] Operation not permitted)
+ok   outside-unix-socket-blocked (rc=1   File "<string>", line 1, in <module> PermissionError: [Errno 1] Operation not permitted)
+probe: 0 failure(s)
+exit=0
+
+# macOS: macos/tiocsti.py under a pty (script -q /dev/null); it injects "echo INJECTED" with TIOCSTI on /dev/tty and on stdin
+unsandboxed: echo INJECTED
+/dev/tty: TIOCSTI accepted; stdin: TIOCSTI accepted
+fusor-sbx, current profile: /dev/tty: TIOCSTI Operation not permitted; stdin: TIOCSTI Operation not permitted
+fusor-sbx, profile plus (allow file-ioctl): /dev/tty: TIOCSTI Operation not permitted; stdin: TIOCSTI Operation not permitted
+fusor-sbx, profile plus (allow system-privilege): /dev/tty: TIOCSTI Operation not permitted; stdin: TIOCSTI Operation not permitted
+fusor-sbx, profile plus (allow default): echo INJECTED
+/dev/tty: TIOCSTI accepted; stdin: TIOCSTI accepted
+
+# Linux: Docker 29.9.3, LinuxKit 7.0.14 arm64, ubuntu:24.04 + bubblewrap 0.9.0, seccomp and system paths unconfined, docker run -t (a pty)
+user: ubuntu uid=1000; Linux 7.0.14-linuxkit; bwrap: bubblewrap 0.9.0
+ok   task-read (rc=0 in)
+ok   task-write (rc=0 )
+ok   cache-read (rc=0 pkg)
+ok   cache-write-denied (rc=2 sh: 1: cannot create $W/cache/new.txt: Read-only file system)
+ok   outside-read-denied (rc=1 cat: $W/outside/secret.txt: No such file or directory)
+ok   outside-list-denied (rc=2 ls: cannot access '$W/outside': No such file or directory)
+ok   outside-write-denied (rc=2 sh: 1: cannot create $W/outside/new.txt: Directory nonexistent)
+ok   cred-cargo-hidden (rc=0 )
+ok   cred-npmrc-hidden (rc=0 )
+ok   cred-gh-hidden (rc=0 )
+ok   inherited-fd-closed (rc=2 sh: 1: 7: Bad file descriptor)
+ok   inherited-high-fd-closed (rc=1   File "<string>", line 1, in <module> OSError: [Errno 9] Bad file descriptor)
+ok   tiocsti-blocked (rc=0 /dev/tty: open No such device or address; stdin: not a tty)
+proxy: allow example.com:443
+ok   proxy-allowed-host (rc=0 200)
+proxy: deny example.net:443 (host not in allowlist)
+ok   proxy-denied-host (rc=56 curl: (56) CONNECT tunnel failed, response 403)
+proxy: fail localhost:443 (no public address reachable)
+ok   proxy-inward-resolution (rc=56 curl: (56) CONNECT tunnel failed, response 502)
+proxy: deny GET http://example.com/ (only CONNECT)
+ok   proxy-plain-http-refused (rc=22 curl: (22) The requested URL returned error: 405)
+ok   direct-allowed-host-blocked (rc=6 curl: (6) Could not resolve host: example.com)
+ok   direct-ipv4-blocked (rc=7 curl: (7) Failed to connect to 1.1.1.1 port 80 after 0 ms: Couldn't connect to server)
+ok   direct-ipv6-blocked (rc=7 curl: (7) Failed to connect to 2606:4700:4700::1111 port 80 after 0 ms: Couldn't connect to server)
+ok   udp-blocked (rc=1   File "<string>", line 1, in <module> OSError: [Errno 101] Network is unreachable)
+ok   host-loopback-port-blocked (rc=1     sock.connect(sa) ConnectionRefusedError: [Errno 111] Connection refused)
+ok   outside-unix-socket-blocked (rc=1     _socket.socket.__init__(self, family, type, proto, fileno) PermissionError: [Errno 1] Operation not permitted)
+ok   dns-blocked (rc=2 )
+ok   unix-socket-denied (rc=1     _socket.socket.__init__(self, family, type, proto, fileno) PermissionError: [Errno 1] Operation not permitted)
+ok   nested-userns-denied (rc=1 unshare: unshare failed: Operation not permitted)
+ok   ptrace-denied (rc=1 errno 1)
+info relay pid: 1
+ok   relay-mem-write-denied (rc=1   File "<string>", line 1, in <module> PermissionError: [Errno 13] Permission denied: '/proc/1/mem')
+ok   unfiltered-mem-write-denied (rc=0 unfiltered processes with writable memory: none)
+ok   relay-process-vm-denied (rc=1 errno 1)
+probe: 0 failure(s)
+exit=0
+
+
+# ===== Fix round 2 and earlier runs (superseded where a block above repeats them) =====
 # Spike 18 results, fix round 2 (2026-11-11): inherited descriptors above 1023. The harness is launched with RLIMIT_NOFILE 4096 and the outside secret on fds 7 and 1500.
 
 # macOS 27.0.1 arm64; before the fix (round-1 binary)

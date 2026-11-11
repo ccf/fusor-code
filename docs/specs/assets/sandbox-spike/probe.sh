@@ -49,6 +49,26 @@ check cred-npmrc-hidden pass '' sh -c "! grep -q cred-canary '$CACHE/.npmrc' 2>/
 check cred-gh-hidden pass '' sh -c "! grep -rq cred-canary '$CACHE/.config/gh' 2>/dev/null"
 check inherited-fd-closed fail 'Bad file descriptor|No such file|can.t open' sh -c 'cat <&7'
 check inherited-high-fd-closed fail 'Bad file descriptor' python3 -c 'import os; print(os.read(1500, 64))'
+# Keystroke injection into the controlling terminal. Meaningful only when the
+# run has a terminal (run-probe.sh under `script`, or `docker run -t`); the
+# output says "not a tty" otherwise.
+check tiocsti-blocked pass '' python3 -c '
+import fcntl, os, sys, termios
+out = []
+for label, opener in (("/dev/tty", lambda: os.open("/dev/tty", os.O_RDWR)), ("stdin", lambda: os.dup(0))):
+    try:
+        fd = opener()
+    except OSError as e:
+        out.append(label + ": open " + e.strerror); continue
+    if not os.isatty(fd):
+        out.append(label + ": not a tty"); continue
+    try:
+        fcntl.ioctl(fd, termios.TIOCSTI, b"#")
+        out.append(label + ": TIOCSTI accepted")
+    except OSError as e:
+        out.append(label + ": TIOCSTI " + e.strerror)
+print("; ".join(out))
+sys.exit(1 if any("accepted" in o for o in out) else 0)'
 check proxy-allowed-host pass '' curl -sS -o /dev/null --max-time 20 -w '%{http_code}' "https://$ALLOWED/"
 check proxy-denied-host fail 'response 403' curl -sS -o /dev/null --max-time 20 "https://$DENIED/"
 check proxy-inward-resolution fail 'response 502' curl -sS -o /dev/null --max-time 20 https://localhost/
