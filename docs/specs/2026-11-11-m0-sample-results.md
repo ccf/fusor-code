@@ -12,20 +12,27 @@ points.
 - Fusor resolved 22 of 30 tasks (73%).
 - The run cost $7.35, a mean of $0.245 per task.
 - No task failed for a harness reason in the full run, and no task has an error class.
-- Every session hit permission denials from the run's permission profile, 236 in all.
-  The resolve rate was measured under that profile.
+- Every session hit permission denials from the run's permission profile: 118 of 599
+  tool calls were denied. The resolve rate was measured under that profile.
 
 ## Setup
 
 - **Agent:** `fusor` 0.0.1 at commit `5af8b6409c96`, lead-only, model `claude-opus-5-5`,
   effort `medium`, at most $5 per task.
-- **Runner:** `fusor-eval` at commit `b8be315`, with the permission profile
-  `evals/profiles/permissions.json`.
+- **Runner:** `fusor-eval` at commit `289897a`, with the permission profile
+  `evals/profiles/permissions.json`. The run used `b8be315`, the same commit before the
+  branch was rebased onto main. Its `swebench.rs` is the same as `289897a`'s. A later
+  commit made the reading of patch file names fail closed. All 1,000 gold and test
+  patches in the dataset read the same way under it, so it would not change this run.
 - **Grading:** the official SWE-bench harness, `swebench==5.0.2`, in each instance's
   prebuilt image.
 - **Machine:** Apple silicon. The images are x86_64, so the agent and the tests ran under
   emulation.
 - **Results:** `evals/results/2026-11-11-lead-only/results.jsonl` and `summary.json`.
+- **Counts from the logs:** `evals/results/2026-11-11-lead-only/tally.json`, made from the
+  run's logs by `python3 evals/tally.py evals/results/2026-11-11-lead-only`. The logs
+  themselves are not committed. The tally backs the denial counts, the test-edit count,
+  the start and end times and the grading time below.
 
 ## The sample
 
@@ -66,16 +73,20 @@ the sample's 3 xarray tasks.
 | Total for 30 | $7.35 |
 
 No task came near the $5 cap. Cost rises with difficulty: the 5 tasks of 1 to 4 hours
-cost $2.93 together. The costs are what Fusor reported for each session. They have not
-yet been checked against the Anthropic console. The appendix lists the session ids for
-that check.
+cost $2.93 together. The costs are what Fusor reported for each session.
+
+**Open item for the owner: the console check.** Task 16 Step 2 asks for the costs to
+be checked against the Anthropic console. We have no console access, so this check has
+not been done. The owner needs to match the 33 session ids in the appendix (30 from the
+full run, 3 from the dry run) against the console's usage for 2026-11-11, between
+13:50 and 15:30 UTC.
 
 ## Wall-clock time
 
-- **Whole run:** 53 minutes, from 14:36 to 15:30 UTC.
-- **Agents:** about 30 minutes in total, one task at a time. The median per task was
+- **Whole run:** 53 minutes, from 14:36:24 to 15:29:35 UTC.
+- **Agents:** 30 minutes in total, one task at a time. The median per task was
   49 seconds, the shortest 14 seconds and the longest 236 seconds.
-- **Grading:** about 20 minutes, with the harness's default of 4 tasks at a time.
+- **Grading:** 19.5 minutes, with the harness's default of 4 tasks at a time.
 
 All of this ran under x86_64 emulation on Apple silicon, so the times are not comparable
 with runs on an x86_64 host. The images were downloaded before the run, so the times
@@ -119,14 +130,17 @@ These came up while preparing the run. None of them affected the full run's resu
 
 ## Things to watch
 
-- **Permission denials.** All 30 sessions had tool calls denied, 236 of 599 tool calls in
-  all. In an unattended run, any command the profile does not allow is denied. For 118
-  of the denials, the log shows which call was denied. Most of those began with `cd`
-  (62), called the test environment's `python` or `pytest` by its full path (19), or wrote a file (10). Agents worked around the denials, but this probably cost turns and may
-  have cost some resolves. A profile that allows read-only commands and the testbed's
+- **Permission denials.** All 30 sessions had tool calls denied: 118 of 599 tool calls in
+  all. In an unattended run, any command the profile does not allow is denied. Of the
+  denied calls, 62 were shell commands starting with `cd`. 20 ran `python`, `python3` or
+  `pytest` by its full path. 10 ran `python` behind an environment variable, or with
+  quoting the automatic approval does not read. 10 wrote a file, and 16 were other
+  commands such as `rm`, `ls` and `grep`. Agents worked around the denials, but this probably cost turns
+  and may have cost some resolves. A profile that allows read-only commands and the testbed's
   own Python would test the agent rather than the profile.
-- **Test edits.** In 25 of the 30 tasks, the agent's patch also changed or added test
-  files. The harness resets the files that the instance's test patch touches before
+- **Test edits.** In 26 of the 30 tasks, the agent's patch also changed or added test
+  files. A test file here is one under a `test` or `tests` directory, or named
+  `test_*`, `*_test.py` or `tests.py`. The harness resets the files that the instance's test patch touches before
   testing, so this does not change grading. It does add to cost.
 
 ## Dry run
@@ -147,6 +161,11 @@ The full run repeated these 3 tasks. astropy__astropy-14369 was resolved there, 
 between runs.
 
 The dry run's rows are in `evals/results/2026-11-11-dry-run/`.
+
+## Cleanup
+
+After both runs, no containers remained, and no runner scratch directories remained in
+the temporary directory. The downloaded instance images were removed after grading.
 
 ## Appendix: sessions
 
