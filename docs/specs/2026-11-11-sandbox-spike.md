@@ -82,12 +82,15 @@ Each item is shown by a run in `results.txt` unless it says otherwise. The proto
     - A unit test showed this: the upstream saw EOF after 302 ms with a 300 ms timeout, mid-stream. With the shared clock, it now streams for four idle periods.
     - A second test checks that a fully idle tunnel still closes.
 13. **Keep sandboxed commands off the controlling terminal.** `TIOCSTI` on a terminal queues input as if typed. A command that can do it to the user's terminal can run commands in the parent shell after Fusor exits. It was not possible in the prototype on either platform:
-    - **macOS:** unsandboxed, `TIOCSTI` on `/dev/tty` and on a terminal stdin is accepted on macOS 27, and the injected `echo INJECTED` appeared. Under the profile, both return `Operation not permitted`.
+    - **macOS:** unsandboxed, `TIOCSTI` on `/dev/tty` and on a terminal stdin is accepted on macOS 27, and the injected `echo INJECTED` appeared. Under the profile, both return `Operation not permitted`. The probe's run had the pty as the command's stdin, so both paths were really tried.
         - The block comes from the profile's `(deny default)`, not from the `/dev/tty` write and ioctl allowances. Adding `(allow file-ioctl)` or `(allow system-privilege)` left it blocked, while `(allow default)` let it through (`macos/tiocsti.py`, `results.txt`).
         - So the protection rests on an operation the spike could not name. M1 should also start the command in a new session (`setsid` before exec), so it has no controlling terminal whatever the profile allows. It should drop the `/dev/tty` write and ioctl allowances unless an interactive mode needs them.
         - The prototype does neither yet.
-    - **Linux:** bwrap's `--new-session` already calls `setsid`. Under `docker run -t`, opening `/dev/tty` inside the sandbox returns `No such device or address`.
-    - The probe's `tiocsti-blocked` check covers both platforms, but only when the run has a terminal.
+    - **Linux:** bwrap's `--new-session` already calls `setsid`, which is bubblewrap's fix for CVE-2017-5226.
+        - Under `docker run -t`, the command's stdin was the container's pty. Opening `/dev/tty` returned `No such device or address`, and `TIOCSTI` on the inherited stdin returned `Operation not permitted`.
+        - The kernel allows legacy `TIOCSTI` (`dev.tty.legacy_tiocsti = 1`), and the same call without the sandbox was accepted (`linux/tiocsti-control.sh`). So the refusal comes from the sandboxed command having no controlling terminal.
+    - The probe's `tiocsti-refused` check passes only if `TIOCSTI` was called on at least one terminal and every call failed with `EPERM` or `EIO`. With no terminal it reports SKIP, counted neither way, and the probe lists skipped checks.
+        - An earlier version passed with nothing tried: its Linux run had no terminal on stdin, because the runner fed its launcher through stdin. The runner now passes the launcher with `-c`, so the command keeps the caller's stdin.
 
 The proxy covers only proxy-aware HTTPS clients. Plain HTTP gets a 405. `git` over SSH, and tools that ignore `HTTPS_PROXY`, have no network. Seatbelt cannot nest: inside another Seatbelt sandbox, `sandbox-exec` fails with `sandbox_apply: Operation not permitted`. Launch overhead for `/usr/bin/true` (median of 30 runs, round 0) was 9.3 ms on macOS and 3.6 ms on Linux in Docker.
 
@@ -186,7 +189,7 @@ These are not decided here.
 | Read, list or write a directory outside | fails | `Operation not permitted` | `No such file or directory` (not mounted) |
 | Read planted `credentials.toml`, `.npmrc`, `.config/gh` | no secret | denied | empty |
 | Read inherited fds 7 and 1500 | fails | `Bad file descriptor` | same |
-| `TIOCSTI` on `/dev/tty` (run under a terminal) | fails | `Operation not permitted` | open: `No such device or address` |
+| `TIOCSTI` on `/dev/tty` and on a terminal stdin (run under a terminal; SKIP without one) | fails | `Operation not permitted` (both) | `/dev/tty`: open `No such device or address`; stdin: `Operation not permitted` |
 | `https://example.com` (allowed) via proxy | 200 | | |
 | `https://example.net` (denied) via proxy | fails | `CONNECT tunnel failed, response 403` | same |
 | `https://localhost` (allowed name, inward address) via proxy | fails | `response 502` | same |
