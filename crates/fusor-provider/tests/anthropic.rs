@@ -617,6 +617,159 @@ async fn live_call_records_fixture() {
     assert!(!message.content.is_empty());
 }
 
+/// The conversation the agent sends after a tool call loads nested instructions: the
+/// tool-result user turn, then a system-role message carrying them, ending the request.
+fn mid_conversation_system_request() -> ModelRequest {
+    ModelRequest {
+        model: "claude-haiku-5-5".to_owned(),
+        system: vec![SystemBlock {
+            text: "You are a test assistant.".to_owned(),
+            cache: false,
+        }],
+        messages: vec![
+            user("Read notes.txt, then tell me what it says."),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: "toolu_01".to_owned(),
+                    name: "read".to_owned(),
+                    input: json!({"path": "notes.txt"}),
+                    extra: Map::new(),
+                }],
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "toolu_01".to_owned(),
+                    content: "The meeting is at noon.".to_owned(),
+                    is_error: false,
+                    extra: Map::new(),
+                }],
+            },
+            Message {
+                role: Role::System,
+                content: vec![text("Answer in exactly three words.")],
+            },
+        ],
+        tools: vec![tool("read")],
+        max_tokens: 256,
+        effort: Effort::Low,
+        cache_ttl: CacheTtl::FiveMinutes,
+    }
+}
+
+#[test]
+fn system_message_follows_the_tool_result_turn() {
+    // The live API accepts `role: "system"` only after a user message (or an assistant
+    // message ending in a server tool result); this is the position the agent uses.
+    let b = build_body(&mid_conversation_system_request());
+    assert_eq!(b["messages"][2]["role"], "user");
+    assert_eq!(b["messages"][2]["content"][0]["type"], "tool_result");
+    assert_eq!(
+        b["messages"][3],
+        json!({"role": "system", "content": [
+            {"type": "text", "text": "Answer in exactly three words."}
+        ]})
+    );
+    assert_eq!(b["messages"].as_array().unwrap().len(), 4);
+}
+
+/// The follow-up request: the first one's history, the assistant's reply to it and a new
+/// user turn, so the system-role message sits in the middle of the history.
+fn mid_conversation_follow_up(reply: Message) -> ModelRequest {
+    let mut r = mid_conversation_system_request();
+    r.messages.push(reply);
+    r.messages.push(user("And when is the meeting?"));
+    r
+}
+
+/// The final message of a recorded stream.
+async fn recorded_reply(name: &str) -> (StopReason, Message) {
+    let events = run_with(sse(fixture(name))).await.unwrap();
+    let Some(Ok(StreamEvent::Done { message, stop, .. })) = events.last() else {
+        panic!("{events:?}");
+    };
+    (stop.clone(), message.clone())
+}
+
+fn has_text(m: &Message) -> bool {
+    m.content
+        .iter()
+        .any(|b| matches!(b, ContentBlock::Text { .. }))
+}
+
+#[tokio::test]
+async fn recorded_mid_conversation_system_replies_parse() {
+    let (stop, first) = recorded_reply("live_mid_conversation_system.sse").await;
+    assert_eq!(stop, StopReason::EndTurn);
+    assert!(has_text(&first), "{first:?}");
+    let (stop, second) = recorded_reply("live_mid_conversation_system_follow_up.sse").await;
+    assert_eq!(stop, StopReason::EndTurn);
+    assert!(has_text(&second), "{second:?}");
+
+    // The follow-up replays the system message between the tool-result turn and the
+    // assistant's reply, as the agent's history holds it.
+    let b = build_body(&mid_conversation_follow_up(first));
+    let roles: Vec<&str> = b["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        roles,
+        ["user", "assistant", "user", "system", "assistant", "user"]
+    );
+}
+
+/// Posts `r` to the live API and returns the raw stream; fails on an error status.
+async fn post_live(r: &ModelRequest) -> String {
+    let resp = reqwest::Client::new()
+        .post("https://api.anthropic.com/v1/messages")
+        .header(
+            "x-api-key",
+            secrecy::ExposeSecret::expose_secret(&live_key()),
+        )
+        .header("anthropic-version", "2026-10-21")
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(&build_body(r)).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let raw = resp.text().await.unwrap();
+    assert!(status.is_success(), "{status}: {raw}");
+    raw
+}
+
+/// Writes `raw`, scrubbed, as fixture `name` and returns the reply it holds, from the
+/// unscrubbed stream so a thinking signature stays valid for a follow-up.
+async fn record_live(raw: String, name: &str) -> Message {
+    let out: PathBuf = [env!("CARGO_MANIFEST_DIR"), "tests/fixtures/anthropic", name]
+        .iter()
+        .collect();
+    std::fs::write(&out, scrub(&raw)).unwrap();
+    let events = run_with(sse(raw)).await.unwrap();
+    let Some(Ok(StreamEvent::Done { usage, message, .. })) = events.last() else {
+        panic!("{events:?}");
+    };
+    eprintln!("recorded {} ; usage {usage:?}", out.display());
+    message.clone()
+}
+
+#[tokio::test]
+#[ignore = "calls the live Anthropic API; needs ANTHROPIC_API_KEY"]
+async fn live_mid_conversation_system_message() {
+    let r = mid_conversation_system_request();
+    let reply = record_live(post_live(&r).await, "live_mid_conversation_system.sse").await;
+    let r = mid_conversation_follow_up(reply);
+    record_live(
+        post_live(&r).await,
+        "live_mid_conversation_system_follow_up.sse",
+    )
+    .await;
+}
+
 #[tokio::test]
 #[ignore = "calls the live Anthropic API; needs ANTHROPIC_API_KEY"]
 async fn live_effort_change_keeps_cache() {
