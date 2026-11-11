@@ -117,7 +117,9 @@ pub fn run(spec: Spec) -> ExitCode {
             cmd.args(["--unshare-user", "--disable-userns"]);
         }
         Some(v) if v >= DISABLE_USERNS_SINCE => {
-            eprintln!("fusor-sbx: /proc is bound read-only, so no --disable-userns; relying on seccomp")
+            eprintln!(
+                "fusor-sbx: /proc is bound read-only, so no --disable-userns; relying on seccomp"
+            )
         }
         v => eprintln!("fusor-sbx: bwrap {v:?} lacks --disable-userns; relying on seccomp"),
     }
