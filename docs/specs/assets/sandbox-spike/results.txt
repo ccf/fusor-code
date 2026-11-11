@@ -291,6 +291,16 @@ exit=1
 -eFUSOR_SBX_NO_SECCOMP=1 -eFUSOR_SBX_RELAY_DUMPABLE=1: sibling: ok | relay pid 1: ok
 
 
+# macOS (fix round 1): which processes' environments can the sandboxed command read? (macos/procargs-leak.py scans every pid for the canary)
+harness launched with the key in its environment:
+canary visible in pids: [2620]
+launcher execs the harness in place (same pid) with the key removed:
+canary visible in pids: none
+bash exports the key and runs /bin/sleep (Apple platform binary); harness started without the key:
+canary visible in pids: none
+bash exports the key and runs a pyenv python3 (not an Apple binary); harness started without the key:
+canary visible in pids: [2673]
+
 # ===== Round 0 runs (2026-11-11, before fix round 1; superseded where a block above repeats them) =====
 # macOS 27.0.1 (26A434) arm64, Seatbelt via /usr/bin/sandbox-exec
 ok   task-read (rc=0) in
