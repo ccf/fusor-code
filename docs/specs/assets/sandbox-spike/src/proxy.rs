@@ -2,19 +2,40 @@
 //!
 //! The proxy runs in the harness process, outside the sandbox. It accepts only
 //! `CONNECT host:port`, checks the host against the allowlist, resolves the
-//! name itself and refuses addresses on loopback, private or link-local
-//! networks, so an allowed name that resolves inward cannot reach the host's
-//! own services. Plain-HTTP forwarding is out of scope for the spike.
+//! name itself and dials only global unicast addresses, so an allowed name
+//! that resolves inward cannot reach the host's own services. It bounds every
+//! connection: a deadline for the request head, an idle timeout on the tunnel
+//! and a cap on concurrent connections (two threads each). Plain-HTTP
+//! forwarding is out of scope for the spike.
 
 use std::io::{self, Read, Write};
-#[cfg(target_os = "macos")]
 use std::net::TcpListener;
-use std::net::{IpAddr, Shutdown, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, TcpStream, ToSocketAddrs};
 #[cfg(target_os = "linux")]
 use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
+
+/// Bounds on what one sandbox can make the proxy hold open.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub max_conns: usize,
+    pub head_timeout: Duration,
+    pub idle_timeout: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            max_conns: 64,
+            head_timeout: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(300),
+        }
+    }
+}
 
 /// One allowlist entry: `example.com` matches that name only, and
 /// `*.example.com` matches its subdomains but not the apex.
@@ -56,30 +77,61 @@ fn normalize(h: &str) -> String {
     h.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
-fn is_inward(ip: IpAddr) -> bool {
+/// True only for addresses a public service can have. This is an allow test:
+/// anything not known to be global unicast is refused.
+fn is_global(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64 // 100.64/10
-        }
-        IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7
-                || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10
-                || v6.to_ipv4_mapped().is_some_and(|v4| is_inward(IpAddr::V4(v4)))
-        }
+        IpAddr::V4(v4) => is_global_v4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => is_global_v4(v4),
+            None => is_global_v6(v6),
+        },
     }
+}
+
+fn is_global_v4(ip: Ipv4Addr) -> bool {
+    let n = u32::from(ip);
+    // (network, prefix length) blocks that are not global unicast.
+    const NOT_GLOBAL: &[(u32, u32)] = &[
+        (0x0000_0000, 8),  // 0/8 "this network"
+        (0x0a00_0000, 8),  // 10/8 private
+        (0x6440_0000, 10), // 100.64/10 shared address space (CGNAT)
+        (0x7f00_0000, 8),  // 127/8 loopback
+        (0xa9fe_0000, 16), // 169.254/16 link-local
+        (0xac10_0000, 12), // 172.16/12 private
+        (0xc000_0000, 24), // 192.0.0/24 IETF protocol assignments
+        (0xc000_0200, 24), // 192.0.2/24 documentation
+        (0xc058_6300, 24), // 192.88.99/24 6to4 relay anycast
+        (0xc0a8_0000, 16), // 192.168/16 private
+        (0xc612_0000, 15), // 198.18/15 benchmarking
+        (0xc633_6400, 24), // 198.51.100/24 documentation
+        (0xcb00_7100, 24), // 203.0.113/24 documentation
+        (0xe000_0000, 4),  // 224/4 multicast
+        (0xf000_0000, 4),  // 240/4 reserved, broadcast included
+    ];
+    !NOT_GLOBAL
+        .iter()
+        .any(|&(net, len)| n >> (32 - len) == net >> (32 - len))
+}
+
+fn is_global_v6(ip: Ipv6Addr) -> bool {
+    let n = u128::from(ip);
+    let in_block = |net: u128, len: u32| n >> (128 - len) == net >> (128 - len);
+    // Global unicast is 2000::/3. That excludes ::/96 (IPv4-compatible),
+    // 64:ff9b::/96 and 64:ff9b:1::/48 (NAT64), fc00::/7, fe80::/10,
+    // fec0::/10 and ff00::/8 by construction. Inside 2000::/3, drop the blocks
+    // that embed or reach other addresses, or are for documentation.
+    in_block(0x2000 << 112, 3)
+        && !in_block(0x2001_0000 << 96, 32) // Teredo
+        && !in_block(0x2001_0db8 << 96, 32) // documentation
+        && !in_block(0x2002 << 112, 16) // 6to4
 }
 
 /// A byte stream the proxy can serve: TCP on macOS, a Unix socket on Linux.
 trait Duplex: Read + Write + Send {
     fn clone_box(&self) -> io::Result<Box<dyn Duplex>>;
     fn close_write(&self);
+    fn set_deadline(&self, t: Duration);
 }
 
 impl Duplex for TcpStream {
@@ -88,6 +140,9 @@ impl Duplex for TcpStream {
     }
     fn close_write(&self) {
         let _ = self.shutdown(Shutdown::Write);
+    }
+    fn set_deadline(&self, t: Duration) {
+        let _ = self.set_read_timeout(Some(t));
     }
 }
 
@@ -98,27 +153,53 @@ impl Duplex for UnixStream {
     fn close_write(&self) {
         let _ = self.shutdown(Shutdown::Write);
     }
+    fn set_deadline(&self, t: Duration) {
+        let _ = self.set_read_timeout(Some(t));
+    }
 }
 
-#[cfg(target_os = "macos")]
 /// Serve on a TCP listener (macOS: Seatbelt allows only this localhost port).
-pub fn serve_tcp(listener: TcpListener, allow: Allowlist) {
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub fn serve_tcp(listener: TcpListener, allow: Allowlist, limits: Limits) {
+    let live = Arc::new(AtomicUsize::new(0));
     thread::spawn(move || {
         for conn in listener.incoming().flatten() {
-            let allow = allow.clone();
-            thread::spawn(move || handle(Box::new(conn), &allow));
+            admit(Box::new(conn), &allow, limits, &live);
         }
     });
 }
 
-#[cfg(target_os = "linux")]
 /// Serve on a Unix socket (Linux: the socket is bind-mounted into bwrap).
-pub fn serve_unix(listener: UnixListener, allow: Allowlist) {
+#[cfg(target_os = "linux")]
+pub fn serve_unix(listener: UnixListener, allow: Allowlist, limits: Limits) {
+    let live = Arc::new(AtomicUsize::new(0));
     thread::spawn(move || {
         for conn in listener.incoming().flatten() {
-            let allow = allow.clone();
-            thread::spawn(move || handle(Box::new(conn), &allow));
+            admit(Box::new(conn), &allow, limits, &live);
         }
+    });
+}
+
+/// Start a handler thread for the connection, or refuse it when the cap is
+/// reached. The accept loop itself never blocks on a client.
+fn admit(mut conn: Box<dyn Duplex>, allow: &Allowlist, limits: Limits, live: &Arc<AtomicUsize>) {
+    if live.fetch_add(1, Ordering::SeqCst) >= limits.max_conns {
+        live.fetch_sub(1, Ordering::SeqCst);
+        eprintln!(
+            "proxy: refuse connection (cap of {} reached)",
+            limits.max_conns
+        );
+        reply(
+            conn.as_mut(),
+            "503 Service Unavailable",
+            "connection cap reached",
+        );
+        return;
+    }
+    let (allow, live) = (allow.clone(), live.clone());
+    thread::spawn(move || {
+        handle(conn, &allow, limits);
+        live.fetch_sub(1, Ordering::SeqCst);
     });
 }
 
@@ -141,7 +222,8 @@ fn reply(conn: &mut dyn Duplex, status: &str, reason: &str) {
     );
 }
 
-fn handle(mut conn: Box<dyn Duplex>, allow: &Allowlist) {
+fn handle(mut conn: Box<dyn Duplex>, allow: &Allowlist, limits: Limits) {
+    conn.set_deadline(limits.head_timeout);
     let Ok(head) = read_head(conn.as_mut()) else {
         return;
     };
@@ -164,7 +246,7 @@ fn handle(mut conn: Box<dyn Duplex>, allow: &Allowlist) {
         return;
     }
     let addrs: Vec<_> = match (host, port).to_socket_addrs() {
-        Ok(a) => a.filter(|a| !is_inward(a.ip())).collect(),
+        Ok(a) => a.filter(|a| is_global(a.ip())).collect(),
         Err(_) => Vec::new(),
     };
     let upstream = addrs
@@ -181,6 +263,9 @@ fn handle(mut conn: Box<dyn Duplex>, allow: &Allowlist) {
     };
     eprintln!("proxy: allow {host}:{port}");
     reply(conn.as_mut(), "200 Connection Established", "allowed");
+    // An idle tunnel ends after the idle timeout in either direction.
+    conn.set_deadline(limits.idle_timeout);
+    Duplex::set_deadline(&upstream, limits.idle_timeout);
     pipe(conn, Box::new(upstream));
 }
 
@@ -216,18 +301,87 @@ mod tests {
     }
 
     #[test]
-    fn inward_addresses_are_refused() {
+    fn only_global_unicast_addresses_are_dialled() {
         for ip in [
-            "127.0.0.1",
+            "0.1.2.3",
             "10.0.0.1",
+            "100.64.0.1",
+            "127.0.0.1",
             "169.254.169.254",
+            "172.16.0.1",
+            "192.0.0.8",
+            "192.0.2.1",
+            "192.88.99.1",
             "192.168.1.1",
+            "198.18.0.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
             "::1",
-            "fd00::1",
+            "::10.0.0.1",
             "::ffff:10.0.0.1",
+            "64:ff9b::a00:1",
+            "64:ff9b:1::1",
+            "2001::1",
+            "2001:db8::1",
+            "2002:a00:1::1",
+            "fc00::1",
+            "fd00::1",
+            "fe80::1",
+            "fec0::1",
+            "ff02::1",
         ] {
-            assert!(is_inward(ip.parse().unwrap()), "{ip}");
+            assert!(!is_global(ip.parse().unwrap()), "{ip} should be refused");
         }
-        assert!(!is_inward("93.184.215.14".parse().unwrap()));
+        for ip in [
+            "93.184.215.14",
+            "1.1.1.1",
+            "2606:4700:4700::1111",
+            "::ffff:1.1.1.1",
+        ] {
+            assert!(is_global(ip.parse().unwrap()), "{ip} should be allowed");
+        }
+    }
+
+    #[test]
+    fn silent_client_is_dropped_after_head_timeout() {
+        use std::net::TcpListener;
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let limits = Limits {
+            max_conns: 4,
+            head_timeout: Duration::from_millis(200),
+            idle_timeout: Duration::from_secs(1),
+        };
+        serve_tcp(l, Allowlist::new(&[]), limits);
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let t = std::time::Instant::now();
+        let mut buf = [0u8; 1];
+        // The proxy closes the connection: read returns EOF, not a timeout.
+        assert_eq!(c.read(&mut buf).unwrap(), 0);
+        assert!(t.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn connections_over_the_cap_get_503() {
+        use std::net::TcpListener;
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let limits = Limits {
+            max_conns: 2,
+            head_timeout: Duration::from_secs(5),
+            idle_timeout: Duration::from_secs(5),
+        };
+        serve_tcp(l, Allowlist::new(&[]), limits);
+        let _held: Vec<_> = (0..2).map(|_| TcpStream::connect(addr).unwrap()).collect();
+        std::thread::sleep(Duration::from_millis(200));
+        let mut c = TcpStream::connect(addr).unwrap();
+        let mut s = String::new();
+        c.read_to_string(&mut s).unwrap();
+        assert!(s.starts_with("HTTP/1.1 503"), "{s}");
     }
 }

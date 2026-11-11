@@ -9,6 +9,9 @@
 //! relays each connection to the proxy socket. It then starts the command
 //! with `PR_SET_NO_NEW_PRIVS` and the seccomp filter below. The relay itself
 //! is not filtered, because it must open Unix sockets; the command cannot.
+//! The relay marks itself non-dumpable first: otherwise the command, which
+//! runs as the same uid, could write the relay's memory through
+//! `/proc/<pid>/mem` and run code outside the filter.
 
 use crate::{Spec, child_env, proxy};
 use std::io;
@@ -37,6 +40,40 @@ const SYSTEM_READS: &[&str] = &[
     "/etc/localtime",
 ];
 
+/// `--disable-userns` arrived in bubblewrap 0.8.0.
+const DISABLE_USERNS_SINCE: (u32, u32) = (0, 8);
+
+fn bwrap_version(bwrap: &Path) -> Option<(u32, u32)> {
+    let out = Command::new(bwrap)
+        .arg("--version")
+        .env_clear()
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut nums = text.split_whitespace().last()?.split('.');
+    Some((nums.next()?.parse().ok()?, nums.next()?.parse().ok()?))
+}
+
+/// A fresh private directory: mode 0700, a name nobody chose before us.
+/// `mkdtemp` fails rather than reuse an existing path.
+fn private_rundir() -> PathBuf {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let template = CString::new(base.join("fusor-sbx-XXXXXX").as_os_str().as_bytes()).unwrap();
+    let raw = template.into_raw();
+    // SAFETY: raw is a NUL-terminated buffer we own; mkdtemp edits it in place.
+    let made = unsafe { libc::mkdtemp(raw) };
+    let path = unsafe { CString::from_raw(raw) };
+    if made.is_null() {
+        panic!("mkdtemp: {}", io::Error::last_os_error());
+    }
+    PathBuf::from(std::ffi::OsStr::from_bytes(path.as_bytes()))
+}
+
 fn bwrap_path() -> PathBuf {
     std::env::var_os("FUSOR_BWRAP")
         .map(PathBuf::from)
@@ -44,15 +81,19 @@ fn bwrap_path() -> PathBuf {
 }
 
 pub fn run(spec: Spec) -> ExitCode {
-    let rundir = std::env::temp_dir().join(format!("fusor-sbx-{}", std::process::id()));
-    std::fs::create_dir_all(&rundir).expect("create runtime dir");
+    let rundir = private_rundir();
     let sock = rundir.join("proxy.sock");
     let listener = UnixListener::bind(&sock).expect("bind proxy socket");
-    proxy::serve_unix(listener, proxy::Allowlist::new(&spec.allow));
+    proxy::serve_unix(
+        listener,
+        proxy::Allowlist::new(&spec.allow),
+        proxy::Limits::default(),
+    );
     let _ = std::fs::create_dir_all(spec.task.join(".tmp"));
     let me = std::env::current_exe().expect("current exe");
 
-    let mut cmd = Command::new(bwrap_path());
+    let bwrap = bwrap_path();
+    let mut cmd = Command::new(&bwrap);
     // bwrap becomes PID 1 of the sandbox's PID namespace, and its environment
     // is readable there through /proc/1/environ, so it must not inherit the
     // harness environment (provider keys included).
@@ -62,7 +103,24 @@ pub fn run(spec: Spec) -> ExitCode {
         "--die-with-parent",
         "--new-session",
         "--clearenv",
+        // No bwrap init process inside the sandbox: it would run outside the
+        // seccomp filter with memory the command could write. The relay is
+        // PID 1 instead, and it is non-dumpable.
+        "--as-pid-1",
     ]);
+    // Stop the sandbox from making nested user namespaces, where the seccomp
+    // filter's namespace rules would be the only barrier.
+    // It writes /proc/sys/user/max_user_namespaces, so it needs a fresh /proc.
+    let bind_proc = std::env::var("FUSOR_SBX_PROC").as_deref() == Ok("bind");
+    match bwrap_version(&bwrap) {
+        Some(v) if v >= DISABLE_USERNS_SINCE && !bind_proc => {
+            cmd.args(["--unshare-user", "--disable-userns"]);
+        }
+        Some(v) if v >= DISABLE_USERNS_SINCE => {
+            eprintln!("fusor-sbx: /proc is bound read-only, so no --disable-userns; relying on seccomp")
+        }
+        v => eprintln!("fusor-sbx: bwrap {v:?} lacks --disable-userns; relying on seccomp"),
+    }
     for p in SYSTEM_READS {
         cmd.args(["--ro-bind-try", p, p]);
     }
@@ -79,7 +137,7 @@ pub fn run(spec: Spec) -> ExitCode {
     }
     // Spike switch: a container whose /proc has masked paths refuses a fresh
     // procfs mount; FUSOR_SBX_PROC=bind reuses the outer /proc read-only.
-    if std::env::var("FUSOR_SBX_PROC").as_deref() == Ok("bind") {
+    if bind_proc {
         cmd.args(["--ro-bind", "/proc", "/proc"]);
     } else {
         cmd.args(["--proc", "/proc"]);
@@ -87,6 +145,15 @@ pub fn run(spec: Spec) -> ExitCode {
     cmd.args(["--dev", "/dev", "--tmpfs", "/tmp"]);
     for p in spec.reads.iter().chain(&spec.caches) {
         cmd.arg("--ro-bind").arg(p).arg(p);
+    }
+    // Credential files inside the read set: empty file over a file, empty
+    // tmpfs over a directory.
+    for p in crate::credential_paths(spec.reads.iter().chain(&spec.caches)) {
+        if p.is_dir() {
+            cmd.arg("--tmpfs").arg(&p);
+        } else {
+            cmd.arg("--ro-bind").arg("/dev/null").arg(&p);
+        }
     }
     cmd.arg("--bind").arg(&spec.task).arg(&spec.task);
     cmd.args(["--dir", IN_DIR]);
@@ -101,6 +168,10 @@ pub fn run(spec: Spec) -> ExitCode {
     // seccomp filter, to show which probe checks the filter is responsible for.
     if std::env::var_os("FUSOR_SBX_NO_SECCOMP").is_some() {
         cmd.arg("--no-seccomp");
+    }
+    // Spike switch for the /proc/<relay>/mem check: leave the relay dumpable.
+    if std::env::var_os("FUSOR_SBX_RELAY_DUMPABLE").is_some() {
+        cmd.arg("--dumpable");
     }
     cmd.arg("--").args(&spec.cmd);
 
@@ -122,6 +193,14 @@ pub fn inner(args: &[String]) -> ExitCode {
     let Some((prog, rest)) = cmd.split_first() else {
         return ExitCode::from(2);
     };
+    let flags: Vec<&String> = args.iter().take_while(|a| *a != "--").collect();
+    if !flags.iter().any(|a| *a == "--dumpable") {
+        // SAFETY: plain prctl call. Children get a fresh dumpable flag at exec.
+        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+            eprintln!("fusor-sbx: PR_SET_DUMPABLE: {}", io::Error::last_os_error());
+            return ExitCode::from(126);
+        }
+    }
     let listener = TcpListener::bind(("127.0.0.1", IN_PORT)).expect("bind relay");
     thread::spawn(move || {
         for conn in listener.incoming().flatten() {
@@ -146,11 +225,7 @@ pub fn inner(args: &[String]) -> ExitCode {
     let filter = seccomp::program();
     let mut child = Command::new(prog);
     child.args(rest);
-    if !args
-        .iter()
-        .take_while(|a| *a != "--")
-        .any(|a| a == "--no-seccomp")
-    {
+    if !flags.iter().any(|a| *a == "--no-seccomp") {
         // SAFETY: only async-signal-safe calls (prctl) run between fork and exec.
         unsafe {
             child.pre_exec(move || seccomp::install(&filter));
@@ -172,11 +247,16 @@ pub fn inner(args: &[String]) -> ExitCode {
 /// - New namespaces fail with EPERM (`unshare`, `setns`, `clone` with a
 ///   namespace flag); `clone3` fails with ENOSYS so libc falls back to
 ///   `clone`, whose flags the filter can see.
-/// - `ptrace`, mounts, the keyring, `bpf`, `perf_event_open`, `userfaultfd`
-///   and `io_uring` fail with EPERM. `io_uring` could open sockets without
+/// - `ptrace`, `process_vm_readv`/`writev`, `pidfd_getfd` and `kcmp` fail
+///   with EPERM, so the command cannot reach into the unfiltered relay.
+/// - Mounts, the keyring, `bpf`, `perf_event_open`, `userfaultfd` and
+///   `io_uring` fail with EPERM. `io_uring` could open sockets without
 ///   passing through the `socket` check.
-/// - Any other architecture is killed, so a 32-bit syscall table cannot be
-///   used to step around the numbers above.
+/// - Any other audit architecture is killed, so the 32-bit table cannot be
+///   used to step around the numbers above. On x86_64 the x32 ABI shares
+///   `AUDIT_ARCH_X86_64` and marks its numbers with bit 30, so numbers at or
+///   above 0x4000_0000 are killed too. That branch is untested: the spike ran
+///   only on arm64.
 mod seccomp {
     use libc::{sock_filter, sock_fprog};
     use std::io;
@@ -184,6 +264,8 @@ mod seccomp {
     const LD_W_ABS: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
     const JEQ_K: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
     const JSET_K: u16 = 0x45; // BPF_JMP | BPF_JSET | BPF_K
+    #[cfg_attr(not(any(test, target_arch = "x86_64")), allow(dead_code))]
+    const JGE_K: u16 = 0x35; // BPF_JMP | BPF_JGE | BPF_K
     const RET_K: u16 = 0x06; // BPF_RET | BPF_K
 
     const RET_ALLOW: u32 = 0x7fff_0000;
@@ -209,6 +291,10 @@ mod seccomp {
 
     const DENY_EPERM: &[libc::c_long] = &[
         libc::SYS_ptrace,
+        libc::SYS_process_vm_readv,
+        libc::SYS_process_vm_writev,
+        libc::SYS_pidfd_getfd,
+        libc::SYS_kcmp,
         libc::SYS_unshare,
         libc::SYS_setns,
         libc::SYS_mount,
@@ -232,6 +318,8 @@ mod seccomp {
         Enosys,
         Sock,
         Clone,
+        #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+        Kill,
     }
 
     struct Asm(Vec<(u16, To, To, u32)>);
@@ -252,6 +340,11 @@ mod seccomp {
         let arch_check = a.0.len() - 1;
         a.op(RET_K, RET_KILL);
         a.op(LD_W_ABS, OFF_NR);
+        #[cfg(target_arch = "x86_64")]
+        {
+            // x32: same audit arch, numbers with __X32_SYSCALL_BIT set.
+            a.jump(JGE_K, 0x4000_0000, To::Kill, To::Next);
+        }
         for nr in DENY_EPERM {
             a.jump(JEQ_K, *nr as u32, To::Eperm, To::Next);
         }
@@ -272,6 +365,8 @@ mod seccomp {
         a.op(RET_K, RET_ERRNO | libc::EPERM as u32);
         let enosys = a.0.len();
         a.op(RET_K, RET_ERRNO | libc::ENOSYS as u32);
+        let kill = a.0.len();
+        a.op(RET_K, RET_KILL);
 
         let target = |to: To| match to {
             To::Next => None,
@@ -279,6 +374,7 @@ mod seccomp {
             To::Enosys => Some(enosys),
             To::Sock => Some(sock),
             To::Clone => Some(clone),
+            To::Kill => Some(kill),
         };
         a.0.iter()
             .enumerate()
@@ -318,5 +414,82 @@ mod seccomp {
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Run the filter the way the kernel does, for the opcodes it uses.
+        fn eval(prog: &[sock_filter], arch: u32, nr: u32, arg0: u32) -> u32 {
+            let (mut acc, mut pc) = (0u32, 0usize);
+            loop {
+                let f = prog[pc];
+                pc += 1;
+                match f.code {
+                    LD_W_ABS => {
+                        acc = match f.k {
+                            OFF_NR => nr,
+                            OFF_ARCH => arch,
+                            OFF_ARG0 => arg0,
+                            k => panic!("load at {k}"),
+                        }
+                    }
+                    JEQ_K | JSET_K | JGE_K => {
+                        let hit = match f.code {
+                            JEQ_K => acc == f.k,
+                            JSET_K => acc & f.k != 0,
+                            _ => acc >= f.k,
+                        };
+                        pc += if hit { f.jt } else { f.jf } as usize;
+                    }
+                    RET_K => return f.k,
+                    c => panic!("opcode {c:#x}"),
+                }
+            }
+        }
+
+        const EPERM: u32 = RET_ERRNO | libc::EPERM as u32;
+
+        #[test]
+        fn cross_process_memory_and_fd_calls_are_denied() {
+            let p = program();
+            for nr in [
+                libc::SYS_process_vm_readv,
+                libc::SYS_process_vm_writev,
+                libc::SYS_pidfd_getfd,
+                libc::SYS_kcmp,
+                libc::SYS_ptrace,
+            ] {
+                assert_eq!(eval(&p, ARCH, nr as u32, 0), EPERM, "syscall {nr}");
+            }
+        }
+
+        #[test]
+        fn sockets_and_clone_flags() {
+            let p = program();
+            let socket = libc::SYS_socket as u32;
+            assert_eq!(eval(&p, ARCH, socket, libc::AF_UNIX as u32), EPERM);
+            assert_eq!(eval(&p, ARCH, socket, libc::AF_VSOCK as u32), EPERM);
+            assert_eq!(eval(&p, ARCH, socket, libc::AF_INET as u32), RET_ALLOW);
+            let clone = libc::SYS_clone as u32;
+            assert_eq!(eval(&p, ARCH, clone, libc::CLONE_NEWUSER as u32), EPERM);
+            assert_eq!(eval(&p, ARCH, clone, libc::CLONE_THREAD as u32), RET_ALLOW);
+            assert_eq!(eval(&p, ARCH, libc::SYS_read as u32, 0), RET_ALLOW);
+            assert_eq!(eval(&p, 0x4000_0003, libc::SYS_read as u32, 0), RET_KILL);
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[test]
+        fn x32_syscall_numbers_are_refused() {
+            let p = program();
+            // x32 shares AUDIT_ARCH_X86_64 and sets bit 30 in the number.
+            let x32_process_vm_writev = 0x4000_0000 | 541;
+            assert_ne!(eval(&p, ARCH, x32_process_vm_writev, 0), RET_ALLOW);
+            assert_ne!(
+                eval(&p, ARCH, 0x4000_0000 | libc::SYS_read as u32, 0),
+                RET_ALLOW
+            );
+        }
     }
 }

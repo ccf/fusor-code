@@ -71,7 +71,42 @@ fn parse_run(args: &[String]) -> Option<Spec> {
     (!spec.task.as_os_str().is_empty() && !spec.cmd.is_empty()).then_some(spec)
 }
 
+/// Mark every descriptor above stderr close-on-exec, so nothing the harness
+/// inherited (an open secret file, a socket) reaches the sandboxed command.
+/// Descriptors the harness opens later are close-on-exec already.
+fn close_inherited_fds() {
+    for fd in 3..1024 {
+        // SAFETY: fcntl on a descriptor number; an unused number just fails.
+        unsafe {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+    }
+}
+
+/// Credential files and directories that toolchain and cache roots can hold:
+/// registry tokens for cargo, npm and PyPI, and the GitHub CLI's login.
+const CREDENTIAL_NAMES: &[&str] = &[
+    "credentials.toml",
+    "credentials",
+    ".cargo/credentials.toml",
+    ".cargo/credentials",
+    ".npmrc",
+    ".pypirc",
+    ".config/gh",
+    "gh/hosts.yml",
+];
+
+/// The credential paths that exist under the given read roots. The backends
+/// hide them: Seatbelt denies them, bubblewrap mounts over them.
+pub fn credential_paths<'a>(roots: impl Iterator<Item = &'a PathBuf>) -> Vec<PathBuf> {
+    roots
+        .flat_map(|r| CREDENTIAL_NAMES.iter().map(move |n| r.join(n)))
+        .filter(|p| p.exists())
+        .collect()
+}
+
 fn main() -> ExitCode {
+    close_inherited_fds();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("run") => match parse_run(&args[1..]) {

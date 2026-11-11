@@ -48,6 +48,14 @@ pub fn profile(spec: &Spec, proxy_port: u16) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     let task = quote(&spec.task);
+    // Later rules win in SBPL, so these denials override the reads above.
+    let creds: String = crate::credential_paths(spec.reads.iter().chain(&spec.caches))
+        .iter()
+        .map(|p| {
+            let kind = if p.is_dir() { "subpath" } else { "literal" };
+            format!("(deny file-read* ({kind} {}))\n", quote(p))
+        })
+        .collect();
     format!(
         r#"(version 1)
 (deny default)
@@ -66,6 +74,8 @@ pub fn profile(spec: &Spec, proxy_port: u16) -> String {
 (allow file-read*
 {reads})
 
+; credential files inside the read set
+{creds}
 (allow file-write*
   (subpath {task})
   (literal "/dev/null")
@@ -91,7 +101,11 @@ pub fn profile(spec: &Spec, proxy_port: u16) -> String {
 pub fn run(spec: Spec) -> ExitCode {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy");
     let port = listener.local_addr().expect("proxy addr").port();
-    proxy::serve_tcp(listener, proxy::Allowlist::new(&spec.allow));
+    proxy::serve_tcp(
+        listener,
+        proxy::Allowlist::new(&spec.allow),
+        proxy::Limits::default(),
+    );
     let _ = std::fs::create_dir_all(spec.task.join(".tmp"));
 
     let mut profile = profile(&spec, port);
