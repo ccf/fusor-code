@@ -130,8 +130,11 @@ A SWE-bench task:
 The prompt, repo and base commit come from the dataset row. The agent sees the
 instance's `problem_statement` only, with no hints and no test patch. Before it starts,
 every ref but `HEAD` is deleted and the history pruned, so the fix is not in the
-container's git history. Its diff against the base commit becomes the prediction, and
-after all tasks the official harness grades the predictions. All SWE-bench tasks in one
+container's git history. The images put a setup commit (author `setup@swebench.com`) on
+top of the base commit, and `HEAD` may be that commit; any other commit after the base
+commit stops the task with `testbed_failed`. The agent's diff against `HEAD` as it was
+before the agent ran becomes the prediction, since the harness applies it to the same
+image. After all tasks the official harness grades the predictions. All SWE-bench tasks in one
 manifest must name the same dataset.
 
 ## SWE-bench needs Docker and the pinned harness

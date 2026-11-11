@@ -671,6 +671,72 @@ fn predictions_written_from_diff() {
     git(fresh.path(), &["apply", "--check", "p.diff"]);
 }
 
+/// Adds a commit on `fixture_repo`'s base as the SWE-bench images do (author
+/// `setup@swebench.com`), changing `setup.cfg`; returns that commit.
+fn add_setup_commit(dir: &Path, email: &str) -> String {
+    fs::write(dir.join("setup.cfg"), "pinned\n").unwrap();
+    git(dir, &["add", "setup.cfg"]);
+    git(
+        dir,
+        &[
+            "commit",
+            "-qm",
+            "SWE-bench",
+            &format!("--author=SWE-bench <{email}>"),
+        ],
+    );
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+#[test]
+fn swebench_setup_commit_after_base_is_kept_and_not_in_the_prediction() {
+    let (repo, base) = fixture_repo();
+    let tip = add_setup_commit(repo.path(), "setup@swebench.com");
+    let (task, row, spec) = swebench_case(&base);
+    let work = TempDir::new().unwrap();
+    let predictions = work.path().join("predictions.jsonl");
+    let mut tb = LocalTestbed::with_env(repo.path(), stub_env(work.path()));
+    let r = swebench::run_instance(
+        &spec,
+        "lead-only",
+        &task,
+        &row,
+        &mut tb,
+        &work.path().join("logs"),
+        &predictions,
+    );
+    assert_eq!(r.error_class, None, "{r:?}");
+    // What the agent saw: history ending at the image's setup commit.
+    assert_eq!(
+        fs::read_to_string(work.path().join("log-all"))
+            .unwrap()
+            .trim(),
+        format!("{tip}\n{base}")
+    );
+
+    let text = fs::read_to_string(&predictions).unwrap();
+    let p: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    let patch = p["model_patch"].as_str().unwrap();
+    assert!(patch.contains("+fixed"), "{patch}");
+    assert!(!patch.contains("setup.cfg"), "{patch}");
+
+    // The patch applies where the harness applies it: the image's HEAD, setup commit included.
+    let (fresh, _) = fixture_repo();
+    add_setup_commit(fresh.path(), "setup@swebench.com");
+    fs::write(fresh.path().join("p.diff"), patch).unwrap();
+    git(fresh.path(), &["apply", "--check", "p.diff"]);
+}
+
+#[test]
+fn other_commits_after_base_are_refused() {
+    let (repo, base) = fixture_repo();
+    add_setup_commit(repo.path(), "someone@example.com");
+    let tb = LocalTestbed::new(repo.path());
+    let log = TempDir::new().unwrap();
+    let err = swebench::prepare_history(&tb, &base, &log.path().join("prepare.log")).unwrap_err();
+    assert!(err.contains("not the SWE-bench setup commit"), "{err}");
+}
+
 #[test]
 fn local_git_history_ends_at_base() {
     let (repo, base) = fixture_repo();

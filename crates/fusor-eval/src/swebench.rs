@@ -38,12 +38,14 @@ pub const PLATFORM: &str = "linux/amd64";
 /// The agent's home inside the container, outside `/testbed` so it is not in the diff.
 const CONTAINER_HOME: &str = "/tmp/fusor-eval";
 
-/// Removes every ref but a detached `HEAD` at the base commit, the remotes, stale worktree
+/// Removes every ref but a detached `HEAD` at the testbed's tip, the remotes, stale worktree
 /// records and the rerere cache, expires the reflog and prunes, so the fix cannot be found
-/// in git history; then checks that `git log --all` ends at the base commit. A repo that
-/// borrows objects through alternates is refused, since pruning cannot remove what another
-/// repo holds. `$1` is the base commit: a sha, abbreviated or not, or any
-/// name git resolves to one.
+/// in git history; then checks that `git log --all` ends at the tip. The tip is `HEAD`, which
+/// must be the base commit or, as in the SWE-bench images, the base commit followed only by
+/// the image's setup commits (author [`SETUP_AUTHOR`]); any other commit after the base
+/// is refused. A repo that borrows objects through alternates is refused, since pruning
+/// cannot remove what another repo holds. `$1` is the base commit: a sha, abbreviated or
+/// not, or any name git resolves to one; `$2` is [`SETUP_AUTHOR`].
 const PREPARE_HISTORY: &str = r#"set -eu
 base=$(git rev-parse --verify --quiet "$1^{commit}") || {
     echo "$1 is not a commit in this repo" >&2
@@ -57,30 +59,42 @@ if [ -s "$alternates" ]; then
 fi
 head=$(git rev-parse HEAD)
 if [ "$head" != "$base" ]; then
-    echo "HEAD is $head, not the base commit $base" >&2
-    exit 1
+    if ! git merge-base --is-ancestor "$base" "$head"; then
+        echo "HEAD is $head, not the base commit $base or a commit after it" >&2
+        exit 1
+    fi
+    others=$(git log --format='%H %ae' "$base..$head" | awk -v setup="$2" '$2 != setup')
+    if [ -n "$others" ]; then
+        echo "HEAD is $head, and a commit after the base commit $base is not the" \
+            "SWE-bench setup commit: $(echo $others)" >&2
+        exit 1
+    fi
 fi
 for r in $(git remote); do git remote remove "$r"; done
 git worktree prune
-git update-ref --no-deref HEAD "$base"
+git update-ref --no-deref HEAD "$head"
 git for-each-ref --format='%(refname)' | while read -r ref; do git update-ref -d "$ref"; done
 gitdir=$(git rev-parse --git-dir)
 rm -f "$gitdir/ORIG_HEAD" "$gitdir/FETCH_HEAD" "$gitdir/MERGE_HEAD" "$gitdir/CHERRY_PICK_HEAD"
 rm -rf "$gitdir/rr-cache"
 git reflog expire --expire=now --all
 git gc --prune=now --quiet
-if [ -n "$(git rev-list --all --not "$base")" ]; then
-    echo "commits after the base commit remain" >&2
+if [ -n "$(git rev-list --all --not "$head")" ]; then
+    echo "commits after $head remain" >&2
     exit 1
 fi
 last=$(git log --all -1 --format=%H)
-if [ "$last" != "$base" ]; then
-    echo "git log --all ends at $last, not the base commit $base" >&2
+if [ "$last" != "$head" ]; then
+    echo "git log --all ends at $last, not $head" >&2
     exit 1
 fi
 "#;
 
-/// Every change in the work tree against the base commit (`$1`), new and binary files
+/// The author email of the setup commits SWE-bench images add on top of the base commit.
+pub const SETUP_AUTHOR: &str = "setup@swebench.com";
+
+/// Every change in the work tree against `$1`, the testbed's tip before the agent ran, new
+/// and binary files
 /// included, in a form `git apply` takes whatever the user's git config says.
 const DIFF: &str = r#"set -eu
 git add -A
@@ -124,7 +138,7 @@ fn row_str<'a>(row: &'a Value, field: &str) -> Result<&'a str, String> {
 /// output appended to `log`. It runs in its own process group and stops when the run is
 /// interrupted; the caller tells that apart with [`crate::runner::interrupted`].
 pub fn prepare_history(tb: &dyn Testbed, base: &str, log: &Path) -> Result<(), String> {
-    let cmd = tb.command(&sh(PREPARE_HISTORY, &[base]), &[], &[]);
+    let cmd = tb.command(&sh(PREPARE_HISTORY, &[base, SETUP_AUTHOR]), &[], &[]);
     match run_to_files(cmd, log, log, STEP_TIMEOUT) {
         Exit::Exited(Some(0)) => Ok(()),
         Exit::Interrupted => Err("interrupted while preparing the history".into()),
@@ -182,13 +196,23 @@ pub fn run_instance(
         failed_before_agent(&mut r, failure_class("testbed_failed"));
         return r;
     }
+    // The prediction is diffed against the tip the harness applies it to: the base commit,
+    // or the image's setup commit after it.
+    let tip = match testbed_head(tb) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("fusor-eval: {}: {e}", task.id);
+            failed_before_agent(&mut r, failure_class("testbed_failed"));
+            return r;
+        }
+    };
     if !run_agent(spec, tb, &prompt, logs, &mut r) {
         return r;
     }
     let patch_path = logs.join("model.patch");
     let _ = fs::remove_file(&patch_path);
     let diff = run_to_files(
-        tb.command(&sh(DIFF, &[&base]), &[], &[]),
+        tb.command(&sh(DIFF, &[&tip]), &[], &[]),
         &patch_path,
         &logs.join("diff.log"),
         STEP_TIMEOUT,
@@ -220,6 +244,25 @@ pub fn run_instance(
         r.error_class = Some("diff_failed".into());
     }
     r
+}
+
+/// The full sha of the testbed's `HEAD`.
+fn testbed_head(tb: &dyn Testbed) -> Result<String, String> {
+    let argv: Vec<String> = ["git", "rev-parse", "--verify", "HEAD^{commit}"]
+        .map(str::to_owned)
+        .into();
+    let out = tb
+        .command(&argv, &[], &[])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let full = matches!(sha.len(), 40 | 64) && sha.bytes().all(|c| c.is_ascii_hexdigit());
+    if out.status.success() && full {
+        Ok(sha)
+    } else {
+        Err(format!("cannot read the testbed's HEAD: {:?}", out.status))
+    }
 }
 
 /// A SWE-bench instance's prebuilt image, running with the Linux `fusor` build mounted.
