@@ -837,7 +837,9 @@ fn setup_commit_changing_only_a_protected_files_mode_is_kept() {
     git(dir, &["add", "test.txt"]);
     let out = Command::new("git")
         .args(["-c", "commit.gpgsign=false", "commit", "-qm", "SWE-bench"])
+        .env("GIT_AUTHOR_NAME", "SWE-bench")
         .env("GIT_AUTHOR_EMAIL", "setup@swebench.com")
+        .env("GIT_COMMITTER_NAME", "SWE-bench")
         .env("GIT_COMMITTER_EMAIL", "setup@swebench.com")
         .current_dir(dir)
         .output()
