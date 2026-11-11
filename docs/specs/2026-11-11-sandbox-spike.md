@@ -8,7 +8,7 @@ Decision record for M0 Task 18. The published matrix is [docs/platform-support.m
 
 - **macOS:** Fusor generates a Seatbelt profile for each command and runs it with `/usr/bin/sandbox-exec -p`. The profile is Fusor's own text. It is not copied from Codex, until the owner answers legal question 2.
 - **Linux:** Fusor runs the distribution's `/usr/bin/bwrap` with every namespace unshared, the network included, and with `--as-pid-1` and `--disable-userns`. Inside the sandbox, Fusor re-executes itself as a small relay. The relay is non-dumpable. It forwards a loopback port to the proxy and installs a seccomp filter before it starts the command. Fusor does not bundle bubblewrap in M1, until the owner answers legal question 1.
-- **Network:** a CONNECT-only proxy runs inside the Fusor process. It admits hostnames on a user-level allowlist, on port 443 by default. It resolves names itself and dials only global unicast addresses. It bounds each connection with a total deadline for the request head, an idle timeout and a cap on concurrent connections. On macOS the sandbox may reach only the proxy's localhost port. On Linux the proxy listens on a Unix socket that is bind-mounted into the sandbox.
+- **Network:** a CONNECT-only proxy runs inside the Fusor process. It admits hostnames on a user-level allowlist, on port 443 by default. It resolves names itself and dials only global unicast addresses. It bounds each connection with a total deadline for the request head, one idle timeout shared by both directions of the tunnel, and a cap on concurrent connections. On macOS the sandbox may reach only the proxy's localhost port. On Linux the proxy listens on a Unix socket that is bind-mounted into the sandbox.
 - **`@anthropic-ai/sandbox-runtime`:** Fusor does not depend on it. Its Apache-2.0 licence would allow use or porting, but it needs a Node.js runtime, and Fusor ships as one Rust binary. Fusor uses it as a design reference. Code ported from it would keep its licence header and be marked as changed. The package has no NOTICE file, so crediting it in Fusor's NOTICE is Fusor's choice, not an obligation.
 - **Off by default, fail closed when on.** The owner's decision stands: the sandbox is optional and off everywhere by default. The cost of that choice is set out under "Where the route departs from the design extracts". When a user turns the sandbox on and it cannot start, Fusor refuses to run commands. It shows bubblewrap's or Seatbelt's error and the fix from the matrix. It never runs the command unsandboxed without saying so.
 
@@ -18,7 +18,7 @@ The prototype meets the brief on both platforms:
 - writes are limited to the task directory;
 - the network is off except through the proxy.
 
-The probe passed 22 of 22 checks on macOS 27.0.1. It passed 29 of 29 in Ubuntu 24.04 containers (28 of 28 for the round-1 configurations listed in `results.txt`), in every configuration that let bubblewrap start. Negative controls show what each layer is responsible for:
+The probe passed 23 of 23 checks on macOS 27.0.1 under a terminal. It passed 30 of 30 in an Ubuntu 24.04 container with a terminal (earlier rounds' counts for other configurations are in `results.txt`), in every configuration that let bubblewrap start. Negative controls show what each layer is responsible for:
 
 - With the seccomp filter off, the `AF_UNIX`, `ptrace` and nested-namespace checks fail.
 - With the relay left dumpable, its memory becomes writable.
@@ -26,7 +26,7 @@ The probe passed 22 of 22 checks on macOS 27.0.1. It passed 29 of 29 in Ubuntu 2
 
 ## M1 requirements from the spike
 
-Each item is shown by a run in `results.txt` unless it says otherwise. The prototype implements every item except 1, 9 and 10, and only the deny-list part of 7.
+Each item is shown by a run in `results.txt` unless it says otherwise. The prototype implements every item except 1, 9 and 10, only the deny-list part of 7, and only the Linux part of 13.
 
 1. **Keep provider keys out of every exec-time environment on macOS.** `sysctl(KERN_PROCARGS2)` returns the argv and environment that any same-uid, non-Apple process was started with. No Seatbelt rule stopped it: neither `(deny sysctl-read)` nor `(deny process-info*)` blocked it (`macos/procargs-leak.py`).
     - When the sandbox is on and a secret-named variable is set, Fusor must re-exec itself in place at startup: `execve` of its own binary, same PID, with those variables removed and their values passed over a pipe. A child process or `unsetenv` is not enough, because the exec-time block keeps the old values. With the in-place exec, the canary disappeared from the harness's PID.
@@ -75,7 +75,19 @@ Each item is shown by a run in `results.txt` unless it says otherwise. The proto
     - IPv4 `0/8`, `192.0.0/24`, `198.18/15`, multicast and `240/4`;
     - IPv6 `::/96`, NAT64, 6to4, Teredo, `fec0::/10` and `ff00::/8`.
 
-    Unit tests list each block. A client that has not sent a complete request head within 10 s in total is dropped, however slowly it trickles bytes. A tunnel ends after 300 s idle. Connections beyond 64 get a 503.
+    Unit tests list each block. A client that has not sent a complete request head within 10 s in total is dropped, however slowly it trickles bytes. Connections beyond 64 get a 503.
+
+    A tunnel ends after 300 s with no traffic in either direction. The clock is shared: data in either direction resets it.
+    - The first version timed each direction separately. A download with a silent client therefore half-closed the upstream connection after one idle period while data was still arriving.
+    - A unit test showed this: the upstream saw EOF after 302 ms with a 300 ms timeout, mid-stream. With the shared clock, it now streams for four idle periods.
+    - A second test checks that a fully idle tunnel still closes.
+13. **Keep sandboxed commands off the controlling terminal.** `TIOCSTI` on a terminal queues input as if typed. A command that can do it to the user's terminal can run commands in the parent shell after Fusor exits. It was not possible in the prototype on either platform:
+    - **macOS:** unsandboxed, `TIOCSTI` on `/dev/tty` and on a terminal stdin is accepted on macOS 27, and the injected `echo INJECTED` appeared. Under the profile, both return `Operation not permitted`.
+        - The block comes from the profile's `(deny default)`, not from the `/dev/tty` write and ioctl allowances. Adding `(allow file-ioctl)` or `(allow system-privilege)` left it blocked, while `(allow default)` let it through (`macos/tiocsti.py`, `results.txt`).
+        - So the protection rests on an operation the spike could not name. M1 should also start the command in a new session (`setsid` before exec), so it has no controlling terminal whatever the profile allows. It should drop the `/dev/tty` write and ioctl allowances unless an interactive mode needs them.
+        - The prototype does neither yet.
+    - **Linux:** bwrap's `--new-session` already calls `setsid`. Under `docker run -t`, opening `/dev/tty` inside the sandbox returns `No such device or address`.
+    - The probe's `tiocsti-blocked` check covers both platforms, but only when the run has a terminal.
 
 The proxy covers only proxy-aware HTTPS clients. Plain HTTP gets a 405. `git` over SSH, and tools that ignore `HTTPS_PROXY`, have no network. Seatbelt cannot nest: inside another Seatbelt sandbox, `sandbox-exec` fails with `sandbox_apply: Operation not permitted`. Launch overhead for `/usr/bin/true` (median of 30 runs, round 0) was 9.3 ms on macOS and 3.6 ms on Linux in Docker.
 
@@ -127,7 +139,7 @@ These are not decided here.
 
 ### Prototype
 
-`fusor-sbx run --task DIR [--read DIR]... [--cache DIR]... [--allow HOST]... -- CMD` is about 1,200 lines of Rust with one dependency, `libc`. It is outside the Fusor workspace. It has 7 unit tests on Linux and 5 on macOS. One more, for x32, runs only on x86_64.
+`fusor-sbx run --task DIR [--read DIR]... [--cache DIR]... [--allow HOST]... -- CMD` is about 1,200 lines of Rust with one dependency, `libc`. It is outside the Fusor workspace. It has 9 unit tests on Linux and 7 on macOS. One more, for x32, runs only on x86_64.
 
 - **Proxy** (`src/proxy.rs`):
   - CONNECT only. Other methods get 405.
@@ -174,6 +186,7 @@ These are not decided here.
 | Read, list or write a directory outside | fails | `Operation not permitted` | `No such file or directory` (not mounted) |
 | Read planted `credentials.toml`, `.npmrc`, `.config/gh` | no secret | denied | empty |
 | Read inherited fds 7 and 1500 | fails | `Bad file descriptor` | same |
+| `TIOCSTI` on `/dev/tty` (run under a terminal) | fails | `Operation not permitted` | open: `No such device or address` |
 | `https://example.com` (allowed) via proxy | 200 | | |
 | `https://example.net` (denied) via proxy | fails | `CONNECT tunnel failed, response 403` | same |
 | `https://localhost` (allowed name, inward address) via proxy | fails | `response 502` | same |
