@@ -5,6 +5,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand, ValueEnum};
 use fusor_eval::manifest::MAX_TIMEOUT_S;
 use fusor_eval::runner::{INTERRUPTED_EXIT, RunConfig, run};
+use fusor_provider::models::resolve_model;
 use rust_decimal::Decimal;
 
 /// Runs Fusor over a sample task set and records the outcome and cost of each task.
@@ -56,7 +57,8 @@ struct RunArgs {
     /// The most each task's agent may spend, in US dollars; passed as `--max-budget-usd`.
     #[arg(long, value_name = "USD", default_value = "10.00", value_parser = parse_budget)]
     task_budget_usd: Decimal,
-    /// The lead model, passed to every task.
+    /// The lead model, passed to every task. An alias such as `fable` is resolved to its
+    /// full model id first.
     #[arg(long, default_value = "claude-opus-5-5")]
     model: String,
     /// Reasoning effort, passed to every task.
@@ -128,7 +130,7 @@ fn main() -> ExitCode {
         task_timeout: Duration::from_secs(a.task_timeout_s),
         task_budget_usd: a.task_budget_usd,
         python: python.to_string_lossy().into_owned(),
-        model: a.model,
+        model: resolve_model(&a.model),
         effort: a.effort,
     };
     match run(&cfg) {

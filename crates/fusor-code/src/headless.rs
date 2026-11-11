@@ -12,6 +12,7 @@ use fusor_config::{OnDemand, TrustState, load_launch_instructions, load_settings
 use fusor_policy::{PermissionMode, Policy};
 use fusor_protocol::{CacheTtl, Effort, ModelRef, ProviderId};
 use fusor_provider::anthropic::AnthropicProvider;
+use fusor_provider::models::chosen_model;
 use fusor_provider::pricing::PriceTable;
 use fusor_provider::retry::{RetryPolicy, SystemClock};
 use fusor_store::{LogRecord, SessionId, SessionStore, StoreError};
@@ -29,6 +30,14 @@ use crate::{Launch, exit, output, trust_cmd};
 
 /// The lead model when neither `--model` nor the `model` setting names one.
 const DEFAULT_MODEL: &str = "claude-opus-5-5";
+
+/// The lead model's full id: `--model`, else the `model` setting, else the default, with
+/// aliases resolved.
+pub fn lead_model(flag: Option<String>, setting: Option<String>) -> String {
+    chosen_model(flag)
+        .or_else(|| chosen_model(setting))
+        .unwrap_or_else(|| DEFAULT_MODEL.to_owned())
+}
 /// The endpoint when `~/.fusor/settings.json` sets no `providers.anthropic.baseUrl`.
 const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 /// How often `stream-json` checks the log for new events.
@@ -196,10 +205,7 @@ fn prepare(args: RunArgs) -> Result<Plan, u8> {
         );
     }
 
-    let model = args
-        .model
-        .or_else(|| settings.model())
-        .unwrap_or_else(|| DEFAULT_MODEL.to_owned());
+    let model = lead_model(args.model, settings.model());
     let effort = args
         .effort
         .map(Effort::from)

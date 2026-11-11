@@ -253,6 +253,16 @@ fn resolved_when_all_acceptance_commands_pass() {
 }
 
 #[test]
+fn model_alias_is_resolved_before_the_agent_sees_it() {
+    let (repo, sha) = fixture_repo();
+    let h = Harness::new(&[local_task("t1", repo.path(), &sha, &["true"])]);
+    h.run(&["--model", "fable"], &[]);
+    let args = h.recorded("args");
+    assert!(args.lines().any(|l| l == "claude-fable-5-2"), "{args}");
+    assert_eq!(h.rows()[0]["model"], "claude-fable-5-2");
+}
+
+#[test]
 fn acceptance_files_appear_only_after_the_agent_exits() {
     let (repo, sha) = fixture_repo();
     let mut task = local_task("t1", repo.path(), &sha, &["sh tests/check.sh"]);

@@ -8,7 +8,7 @@ use fusor_config::{KeyRef, ParseReport, TrustState, load_launch_instructions, lo
 use fusor_policy::{PermissionMode, Policy, RuleError};
 use serde_json::{Value, json};
 
-use crate::{Launch, exit, trust_cmd};
+use crate::{Launch, exit, headless, trust_cmd};
 
 pub fn run(as_json: bool) -> u8 {
     let launch = match Launch::here() {
@@ -39,11 +39,13 @@ pub fn run(as_json: bool) -> u8 {
         &paths.fusor_dir,
     );
     let trusted = state == TrustState::Trusted;
+    let model = headless::lead_model(None, settings.model());
 
     if as_json {
         let mut doc = report_json(&report, &policy.invalid_rules);
         doc["project_root"] = json!(root);
         doc["trusted"] = json!(trusted);
+        doc["model"] = json!(model);
         doc["trust_error"] = json!(trust_error);
         println!("{doc:#}");
     } else {
@@ -56,6 +58,7 @@ pub fn run(as_json: bool) -> u8 {
         if let Some(e) = trust_error {
             println!("Trust store: {e}");
         }
+        println!("Model: {model}");
         let text = report_text(&report, &policy.invalid_rules);
         if text.is_empty() {
             println!("Nothing was skipped.");

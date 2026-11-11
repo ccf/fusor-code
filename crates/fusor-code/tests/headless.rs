@@ -115,7 +115,7 @@ fn json_output_has_cost_and_per_model_usage() {
     assert_eq!(model["output"], 50);
     assert_eq!(model["cost_usd"], "0.0094");
     assert_eq!(f["total_cost_usd"], "0.0094");
-    assert_eq!(f["prices"]["as_of"], "2026-11-07");
+    assert_eq!(f["prices"]["as_of"], "2026-11-11");
     assert!(f["prices"]["stale"].is_boolean());
     assert_eq!(f["outcome"]["kind"], "completed");
     assert!(f["outcome"].get("error_class").is_none());
@@ -299,6 +299,45 @@ fn missing_price_blocks_unattended_run() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("no price"));
     assert!(env.requests().is_empty());
     assert!(env.sessions().is_empty());
+}
+
+#[test]
+fn model_alias_in_settings_resolves_and_is_priced() {
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    fs::create_dir_all(env.home.path().join(".claude")).unwrap();
+    fs::write(
+        env.home.path().join(".claude/settings.json"),
+        json!({"model": "fable"}).to_string(),
+    )
+    .unwrap();
+    let out = env.fusor().args(RUN).arg("--trust").output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(body(&env.requests()[0])["model"], "claude-fable-5-2");
+
+    // `--model` takes an alias too, and the `[1m]` suffix is dropped.
+    let flag = Env::new();
+    flag.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = flag
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--model", "sonnet[1m]"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(body(&flag.requests()[0])["model"], "claude-sonnet-5-5");
+
+    // `default` clears the choice: Fusor's own default runs.
+    let default = Env::new();
+    default.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = default
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--model", "default"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(body(&default.requests()[0])["model"], "claude-opus-5-5");
 }
 
 #[test]

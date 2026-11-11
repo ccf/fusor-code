@@ -269,6 +269,29 @@ fn config_report_lists_unsupported_hooks_key() {
 }
 
 #[test]
+fn config_report_shows_the_resolved_model() {
+    let env = Env::malicious();
+    fs::create_dir_all(env.home.path().join(".claude")).unwrap();
+    fs::write(
+        env.home.path().join(".claude/settings.json"),
+        r#"{"model": "fable"}"#,
+    )
+    .unwrap();
+    let out = env
+        .fusor()
+        .args(["config", "report", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let report = json(&out.stdout);
+    assert_eq!(report["model"], "claude-fable-5-2", "{report:#}");
+
+    let text = env.fusor().args(["config", "report"]).output().unwrap();
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("Model: claude-fable-5-2"), "{text}");
+}
+
+#[test]
 fn config_report_reads_no_repo_settings_until_trusted() {
     let env = Env::malicious();
     let out = env
