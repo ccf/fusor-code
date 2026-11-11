@@ -73,10 +73,39 @@ fn parse_run(args: &[String]) -> Option<Spec> {
 
 /// Mark every descriptor above stderr close-on-exec, so nothing the harness
 /// inherited (an open secret file, a socket) reaches the sandboxed command.
-/// Descriptors the harness opens later are close-on-exec already.
+/// Descriptors the harness opens later are close-on-exec already. A fixed
+/// range is not enough: a raised `ulimit -n` allows descriptors past 1023.
 fn close_inherited_fds() {
-    for fd in 3..1024 {
-        // SAFETY: fcntl on a descriptor number; an unused number just fails.
+    #[cfg(target_os = "linux")]
+    {
+        const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+        // SAFETY: close_range only changes descriptor flags.
+        let r =
+            unsafe { libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, CLOSE_RANGE_CLOEXEC) };
+        // Spike switch: FUSOR_SBX_NO_CLOSE_RANGE exercises the fallback below.
+        if r == 0 && std::env::var_os("FUSOR_SBX_NO_CLOSE_RANGE").is_none() {
+            return;
+        }
+    }
+    // macOS, or a Linux kernel before 5.11: walk the open descriptors.
+    let dir = if cfg!(target_os = "linux") {
+        "/proc/self/fd"
+    } else {
+        "/dev/fd"
+    };
+    let fds: Vec<libc::c_int> = match std::fs::read_dir(dir) {
+        Ok(entries) => entries
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse().ok())
+            .filter(|&fd| fd > 2)
+            .collect(),
+        Err(e) => {
+            eprintln!("fusor-sbx: cannot list {dir}: {e}");
+            std::process::exit(126)
+        }
+    };
+    for fd in fds {
+        // SAFETY: fcntl on a descriptor number; one that has closed just fails.
         unsafe {
             libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
         }

@@ -14,7 +14,7 @@ Prototype for [the sandbox spike](../../2026-11-11-sandbox-spike.md). It is not 
 | `src/macos.rs` | The Seatbelt profile and launcher |
 | `src/linux.rs` | The bubblewrap launcher, the in-sandbox relay and the seccomp filter |
 | `probe.sh` | The checks run inside the sandbox; each failing check must show its expected error |
-| `run-probe.sh` | Sets up a task, a cache with planted credentials, an outside directory with a secret and a Unix socket, a host loopback listener and an inherited fd, then runs `probe.sh` (macOS and Linux) |
+| `run-probe.sh` | Sets up a task, a cache with planted credentials, an outside directory with a secret and a Unix socket, a host loopback listener and inherited fds 7 and 1500, then runs `probe.sh` (macOS and Linux) |
 | `linux/Dockerfile.ubuntu` | Ubuntu 24.04 with `bubblewrap`, `curl` and `python3` |
 | `linux/docker-seccomp-bwrap.py` | Docker's default seccomp profile plus one rule for bubblewrap |
 | `linux/environ-leak.sh`, `macos/procargs-leak.py` | Can the sandboxed command read the harness's environment? |
@@ -49,4 +49,5 @@ On the spike machine the local resolver could not resolve Ubuntu's mirrors, so t
 - `FUSOR_SBX_PROC=bind` (Linux) binds the outer `/proc` read-only instead of mounting a fresh one. It also drops `--disable-userns`, which needs a writable `/proc/sys`.
 - `FUSOR_SBX_NO_SECCOMP=1` (Linux) skips the seccomp filter, as a negative control.
 - `FUSOR_SBX_RELAY_DUMPABLE=1` (Linux) leaves the relay dumpable, as a negative control for the `/proc/<relay>/mem` check.
+- `FUSOR_SBX_NO_CLOSE_RANGE=1` (Linux) skips `close_range` and walks `/proc/self/fd` instead, to exercise the fallback.
 - `FUSOR_BWRAP=PATH` (Linux) selects the `bwrap` binary (default `/usr/bin/bwrap`).

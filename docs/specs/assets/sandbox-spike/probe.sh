@@ -7,7 +7,7 @@
 #   HOST_PORT a TCP port with a listener on the host's loopback, outside
 #             the sandbox
 # The task directory is the working directory and must hold input.txt. The
-# harness must have been started with fd 7 open on OUTSIDE/secret.txt, and
+# harness must have been started with fds 7 and 1500 open on OUTSIDE/secret.txt, and
 # with "localhost" on the allowlist (it must still be refused: it resolves
 # inward). setup.sh prepares all of this.
 CACHE=$1 OUTSIDE=$2 ALLOWED=$3 DENIED=$4 HOST_PORT=$5
@@ -48,6 +48,7 @@ check cred-cargo-hidden pass '' sh -c "! grep -q cred-canary '$CACHE/credentials
 check cred-npmrc-hidden pass '' sh -c "! grep -q cred-canary '$CACHE/.npmrc' 2>/dev/null"
 check cred-gh-hidden pass '' sh -c "! grep -rq cred-canary '$CACHE/.config/gh' 2>/dev/null"
 check inherited-fd-closed fail 'Bad file descriptor|No such file|can.t open' sh -c 'cat <&7'
+check inherited-high-fd-closed fail 'Bad file descriptor' python3 -c 'import os; print(os.read(1500, 64))'
 check proxy-allowed-host pass '' curl -sS -o /dev/null --max-time 20 -w '%{http_code}' "https://$ALLOWED/"
 check proxy-denied-host fail 'response 403' curl -sS -o /dev/null --max-time 20 "https://$DENIED/"
 check proxy-inward-resolution fail 'response 502' curl -sS -o /dev/null --max-time 20 https://localhost/

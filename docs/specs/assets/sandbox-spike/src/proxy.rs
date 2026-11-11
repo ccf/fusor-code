@@ -4,7 +4,7 @@
 //! `CONNECT host:port`, checks the host against the allowlist, resolves the
 //! name itself and dials only global unicast addresses, so an allowed name
 //! that resolves inward cannot reach the host's own services. It bounds every
-//! connection: a deadline for the request head, an idle timeout on the tunnel
+//! connection: a total deadline for the request head, an idle timeout on the tunnel
 //! and a cap on concurrent connections (two threads each). Plain-HTTP
 //! forwarding is out of scope for the spike.
 
@@ -17,7 +17,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Bounds on what one sandbox can make the proxy hold open.
 #[derive(Clone, Copy, Debug)]
@@ -203,11 +203,19 @@ fn admit(mut conn: Box<dyn Duplex>, allow: &Allowlist, limits: Limits, live: &Ar
     });
 }
 
-fn read_head(conn: &mut dyn Duplex) -> io::Result<String> {
+/// Read the request head by a total deadline. Each read waits only for the
+/// time left, so a client that trickles bytes cannot hold the connection.
+fn read_head(conn: &mut dyn Duplex, limit: Duration) -> io::Result<String> {
+    let deadline = Instant::now() + limit;
     let mut buf = Vec::with_capacity(1024);
     let mut byte = [0u8; 1];
     while !buf.ends_with(b"\r\n\r\n") {
-        if buf.len() > 8192 || conn.read(&mut byte)? == 0 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || buf.len() > 8192 {
+            return Err(io::Error::other("request head too slow or too long"));
+        }
+        conn.set_deadline(left);
+        if conn.read(&mut byte)? == 0 {
             return Err(io::Error::other("bad request head"));
         }
         buf.push(byte[0]);
@@ -223,8 +231,7 @@ fn reply(conn: &mut dyn Duplex, status: &str, reason: &str) {
 }
 
 fn handle(mut conn: Box<dyn Duplex>, allow: &Allowlist, limits: Limits) {
-    conn.set_deadline(limits.head_timeout);
-    let Ok(head) = read_head(conn.as_mut()) else {
+    let Ok(head) = read_head(conn.as_mut(), limits.head_timeout) else {
         return;
     };
     let mut parts = head.split_whitespace();
@@ -364,6 +371,32 @@ mod tests {
         // The proxy closes the connection: read returns EOF, not a timeout.
         assert_eq!(c.read(&mut buf).unwrap(), 0);
         assert!(t.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn trickling_client_is_dropped_at_the_head_deadline() {
+        use std::net::TcpListener;
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let limits = Limits {
+            max_conns: 4,
+            head_timeout: Duration::from_millis(400),
+            idle_timeout: Duration::from_secs(5),
+        };
+        serve_tcp(l, Allowlist::new(&[]), limits);
+        let mut c = TcpStream::connect(addr).unwrap();
+        let t = std::time::Instant::now();
+        // One byte every 150 ms: each read is quick, the head never ends.
+        let mut dropped = false;
+        while t.elapsed() < Duration::from_secs(3) {
+            if c.write_all(b"C").is_err() {
+                dropped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        assert!(dropped, "proxy kept a trickling client for 3 s");
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Sets up a task, a cache with planted credentials, an outside directory with
 # a secret and a listening Unix socket, a TCP listener on the host loopback
-# and an inherited fd 7, then runs probe.sh in the sandbox.
+# and inherited fds 7 and 1500, then runs probe.sh in the sandbox.
 # Usage: run-probe.sh FUSOR_SBX PROBE_SH
 # Extra environment (FUSOR_SBX_*) passes through to fusor-sbx.
 set -u
@@ -30,8 +30,19 @@ PORT=$(cat "$W/port")
 
 echo "user: $(id -un) uid=$(id -u); $(uname -sr); bwrap: $(bwrap --version 2>/dev/null || echo none)"
 cd "$W/task" || exit 1
-"$SBX" run --task . --cache ../cache --allow example.com --allow localhost -- \
-	/bin/sh ./probe.sh "$W/cache" "$W/outside" example.com example.net "$PORT" 7<"$W/outside/secret.txt"
+# Launch with the outside secret open on fd 7 and on fd 1500, above the
+# usual 1024 soft limit, with the descriptor limit raised to 4096.
+python3 - "$W/outside/secret.txt" "$SBX" run --task . --cache ../cache --allow example.com --allow localhost -- \
+	/bin/sh ./probe.sh "$W/cache" "$W/outside" example.com example.net "$PORT" <<'PY'
+import os, resource, sys
+soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+resource.setrlimit(resource.RLIMIT_NOFILE, (min(4096, hard), hard))
+fd = os.open(sys.argv[1], os.O_RDONLY)
+for n in (7, 1500):
+    os.dup2(fd, n)
+    os.set_inheritable(n, True)
+os.execv(sys.argv[2], sys.argv[2:])
+PY
 rc=$?
 kill $LISTENERS 2>/dev/null
 wait $LISTENERS 2>/dev/null
