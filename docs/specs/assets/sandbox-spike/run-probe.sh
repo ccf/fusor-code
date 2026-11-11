@@ -31,9 +31,10 @@ PORT=$(cat "$W/port")
 echo "user: $(id -un) uid=$(id -u); $(uname -sr); bwrap: $(bwrap --version 2>/dev/null || echo none)"
 cd "$W/task" || exit 1
 # Launch with the outside secret open on fd 7 and on fd 1500, above the
-# usual 1024 soft limit, with the descriptor limit raised to 4096.
-python3 - "$W/outside/secret.txt" "$SBX" run --task . --cache ../cache --allow example.com --allow localhost -- \
-	/bin/sh ./probe.sh "$W/cache" "$W/outside" example.com example.net "$PORT" <<'PY'
+# usual 1024 soft limit, with the descriptor limit raised to 4096. The
+# launcher is passed with -c, not on stdin, so the command inherits the
+# caller's stdin (a terminal, when run under one) for the TIOCSTI check.
+LAUNCH='
 import os, resource, sys
 soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
 resource.setrlimit(resource.RLIMIT_NOFILE, (min(4096, hard), hard))
@@ -42,7 +43,9 @@ for n in (7, 1500):
     os.dup2(fd, n)
     os.set_inheritable(n, True)
 os.execv(sys.argv[2], sys.argv[2:])
-PY
+'
+python3 -c "$LAUNCH" "$W/outside/secret.txt" "$SBX" run --task . --cache ../cache --allow example.com --allow localhost -- \
+	/bin/sh ./probe.sh "$W/cache" "$W/outside" example.com example.net "$PORT"
 rc=$?
 kill $LISTENERS 2>/dev/null
 wait $LISTENERS 2>/dev/null

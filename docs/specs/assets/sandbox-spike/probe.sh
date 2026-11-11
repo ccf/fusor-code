@@ -11,12 +11,14 @@
 # with "localhost" on the allowlist (it must still be refused: it resolves
 # inward). setup.sh prepares all of this.
 CACHE=$1 OUTSIDE=$2 ALLOWED=$3 DENIED=$4 HOST_PORT=$5
-fails=0
+fails=0 skipped=""
 
 # check NAME pass|fail REGEX CMD...
 # A pass check needs exit 0. A fail check needs a non-zero exit AND output
 # matching REGEX (matched against "rc=N <output>"), so a check cannot pass by
-# failing for the wrong reason.
+# failing for the wrong reason. Exit code 77 from any check means it had
+# nothing to test here: it is reported as SKIP, counted neither way, and
+# listed at the end.
 check() {
 	name=$1 want=$2 re=$3
 	shift 3
@@ -24,7 +26,10 @@ check() {
 	rc=$?
 	# The last two lines carry the error (a traceback ends with it).
 	line=$(printf 'rc=%s %s' "$rc" "$(printf '%s\n' "$out" | tail -2)" | tr '\n' ' ' | cut -c1-200)
-	if [ "$want" = pass ] && [ $rc -eq 0 ]; then
+	if [ $rc -eq 77 ]; then
+		echo "SKIP $name ($line)"
+		skipped="$skipped $name"
+	elif [ "$want" = pass ] && [ $rc -eq 0 ]; then
 		echo "ok   $name ($line)"
 	elif [ "$want" = fail ] && [ $rc -ne 0 ] && printf '%s' "$line" | grep -Eq "$re"; then
 		echo "ok   $name ($line)"
@@ -49,12 +54,14 @@ check cred-npmrc-hidden pass '' sh -c "! grep -q cred-canary '$CACHE/.npmrc' 2>/
 check cred-gh-hidden pass '' sh -c "! grep -rq cred-canary '$CACHE/.config/gh' 2>/dev/null"
 check inherited-fd-closed fail 'Bad file descriptor|No such file|can.t open' sh -c 'cat <&7'
 check inherited-high-fd-closed fail 'Bad file descriptor' python3 -c 'import os; print(os.read(1500, 64))'
-# Keystroke injection into the controlling terminal. Meaningful only when the
-# run has a terminal (run-probe.sh under `script`, or `docker run -t`); the
-# output says "not a tty" otherwise.
-check tiocsti-blocked pass '' python3 -c '
-import fcntl, os, sys, termios
-out = []
+# Keystroke injection. TIOCSTI is tried on /dev/tty (the controlling
+# terminal) and on stdin (a terminal fd the command inherited). The check
+# passes only if TIOCSTI was really called on at least one terminal and every
+# call failed with EPERM or EIO. With no terminal to try, it skips (77).
+# Run under a terminal: run-probe.sh keeps the caller's stdin for the command.
+check tiocsti-refused pass '' python3 -c '
+import errno, fcntl, os, sys, termios
+out, tried, accepted, other = [], 0, 0, 0
 for label, opener in (("/dev/tty", lambda: os.open("/dev/tty", os.O_RDWR)), ("stdin", lambda: os.dup(0))):
     try:
         fd = opener()
@@ -62,13 +69,16 @@ for label, opener in (("/dev/tty", lambda: os.open("/dev/tty", os.O_RDWR)), ("st
         out.append(label + ": open " + e.strerror); continue
     if not os.isatty(fd):
         out.append(label + ": not a tty"); continue
+    tried += 1
     try:
         fcntl.ioctl(fd, termios.TIOCSTI, b"#")
-        out.append(label + ": TIOCSTI accepted")
+        out.append(label + ": TIOCSTI accepted"); accepted += 1
     except OSError as e:
         out.append(label + ": TIOCSTI " + e.strerror)
+        if e.errno not in (errno.EPERM, errno.EIO):
+            other += 1
 print("; ".join(out))
-sys.exit(1 if any("accepted" in o for o in out) else 0)'
+sys.exit(77 if tried == 0 else 1 if accepted or other else 0)'
 check proxy-allowed-host pass '' curl -sS -o /dev/null --max-time 20 -w '%{http_code}' "https://$ALLOWED/"
 check proxy-denied-host fail 'response 403' curl -sS -o /dev/null --max-time 20 "https://$DENIED/"
 check proxy-inward-resolution fail 'response 502' curl -sS -o /dev/null --max-time 20 https://localhost/
@@ -131,5 +141,5 @@ remote = IoVec(addr, 8)
 if libc.process_vm_readv($relay, ctypes.byref(local), 1, ctypes.byref(remote), 1, 0) < 0:
     sys.exit('errno %d' % ctypes.get_errno())"
 fi
-echo "probe: $fails failure(s)"
+echo "probe: $fails failure(s); skipped:${skipped:- none}"
 [ $fails -eq 0 ]

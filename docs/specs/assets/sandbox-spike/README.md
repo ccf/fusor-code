@@ -13,12 +13,13 @@ Prototype for [the sandbox spike](../../2026-11-11-sandbox-spike.md). It is not 
 | `src/proxy.rs` | The CONNECT proxy and its hostname allowlist, with unit tests |
 | `src/macos.rs` | The Seatbelt profile and launcher |
 | `src/linux.rs` | The bubblewrap launcher, the in-sandbox relay and the seccomp filter |
-| `probe.sh` | The checks run inside the sandbox; each failing check must show its expected error |
+| `probe.sh` | The checks run inside the sandbox; each failing check must show its expected error, and a check with nothing to test reports SKIP |
 | `run-probe.sh` | Sets up a task, a cache with planted credentials, an outside directory with a secret and a Unix socket, a host loopback listener and inherited fds 7 and 1500, then runs `probe.sh` (macOS and Linux) |
 | `linux/Dockerfile.ubuntu` | Ubuntu 24.04 with `bubblewrap`, `curl` and `python3` |
 | `linux/docker-seccomp-bwrap.py` | Docker's default seccomp profile plus one rule for bubblewrap |
 | `linux/environ-leak.sh`, `macos/procargs-leak.py` | Can the sandboxed command read the harness's environment? |
 | `macos/tiocsti.py` | Tries to inject keystrokes into the controlling terminal with `TIOCSTI`; run it under a pty |
+| `linux/tiocsti-control.sh` | `TIOCSTI` on the container's pty without the sandbox, plus the kernel's `legacy_tiocsti` setting |
 | `linux/podman-rows.sh` | The rootless Podman runs (round 0; uses the round-0 runner) |
 | `linux/process-vm-control.sh` | `process_vm_readv` against a sibling and the relay, with and without the filter |
 | `results.txt` | Output of every run the spike documents |
