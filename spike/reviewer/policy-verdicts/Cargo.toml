@@ -1,0 +1,13 @@
+[package]
+name = "policy-verdicts"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Spike prototype, kept out of the Fusor workspace.
+[workspace]
+
+[dependencies]
+fusor-policy = { path = "../../../crates/fusor-policy" }
+fusor-protocol = { path = "../../../crates/fusor-protocol" }
+serde_json = "1"
