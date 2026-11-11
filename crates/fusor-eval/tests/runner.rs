@@ -674,14 +674,20 @@ fn predictions_written_from_diff() {
 /// Commits `file` (contents "pinned") in `dir` as `email`, author and committer both, with
 /// `message`; returns the commit.
 fn commit_as(dir: &Path, file: &str, email: &str, message: &str) -> String {
+    commit_by(dir, file, email, email, message)
+}
+
+/// Commits `file` (contents "pinned") in `dir` with the author and committer addresses
+/// given, and `message`; returns the commit.
+fn commit_by(dir: &Path, file: &str, author: &str, committer: &str, message: &str) -> String {
     fs::write(dir.join(file), "pinned\n").unwrap();
     git(dir, &["add", file]);
     let out = Command::new("git")
         .args(["-c", "commit.gpgsign=false", "commit", "-qm", message])
         .env("GIT_AUTHOR_NAME", "SWE-bench")
-        .env("GIT_AUTHOR_EMAIL", email)
+        .env("GIT_AUTHOR_EMAIL", author)
         .env("GIT_COMMITTER_NAME", "SWE-bench")
-        .env("GIT_COMMITTER_EMAIL", email)
+        .env("GIT_COMMITTER_EMAIL", committer)
         .current_dir(dir)
         .output()
         .unwrap();
@@ -861,6 +867,57 @@ fn swebench_setup_commit_touching_the_rows_test_patch_is_refused() {
     );
     assert_eq!(r.error_class.as_deref(), Some("testbed_failed"), "{r:?}");
     assert!(!work.path().join("prompt").exists(), "the agent ran");
+}
+
+#[test]
+fn setup_commit_with_a_foreign_committer_is_refused() {
+    let (repo, base) = fixture_repo();
+    commit_by(
+        repo.path(),
+        "setup.cfg",
+        "setup@swebench.com",
+        "someone@example.com",
+        "SWE-bench",
+    );
+    let err = strip(repo.path(), &base, &[]).unwrap_err();
+    assert!(err.contains("not the SWE-bench setup commit"), "{err}");
+}
+
+#[test]
+fn merge_setup_commit_is_refused() {
+    // A merge of the base commit and an older ancestor of it: one commit after the base,
+    // by the setup address, but with two parents.
+    let (repo, older) = fixture_repo();
+    let dir = repo.path();
+    let base = commit_as(dir, "other.txt", "t@example.com", "base");
+    let tree = git(dir, &["rev-parse", "HEAD^{tree}"]);
+    let out = Command::new("git")
+        .args([
+            "commit-tree",
+            &tree,
+            "-p",
+            &base,
+            "-p",
+            &older,
+            "-m",
+            "SWE-bench",
+        ])
+        .env("GIT_AUTHOR_NAME", "SWE-bench")
+        .env("GIT_AUTHOR_EMAIL", "setup@swebench.com")
+        .env("GIT_COMMITTER_NAME", "SWE-bench")
+        .env("GIT_COMMITTER_EMAIL", "setup@swebench.com")
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let merge = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+    git(dir, &["reset", "-q", "--hard", &merge]);
+    assert_eq!(
+        git(dir, &["rev-list", "--count", &format!("{base}..HEAD")]),
+        "1"
+    );
+    let err = strip(dir, &base, &[]).unwrap_err();
+    assert!(err.contains("not the SWE-bench setup commit"), "{err}");
 }
 
 #[test]
