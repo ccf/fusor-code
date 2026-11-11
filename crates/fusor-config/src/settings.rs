@@ -538,6 +538,14 @@ struct Layer {
     value: Map<String, Value>,
 }
 
+/// The settings files a trusted project root contributes, relative to it, in the order
+/// [`load_settings`] reads them (highest precedence first).
+pub const PROJECT_SETTINGS_FILES: [(Scope, &str); 3] = [
+    (Scope::Local, ".claude/settings.local.json"),
+    (Scope::FusorProject, ".fusor/settings.json"),
+    (Scope::Project, ".claude/settings.json"),
+];
+
 /// Reads, sanitises and merges every settings file. Nothing here fails: unreadable files
 /// and dropped keys go in the report and the other layers still apply.
 pub fn load_settings(
@@ -570,21 +578,9 @@ pub fn load_settings(
     }
     let root = &paths.project_root;
     if trust == TrustState::Trusted {
-        files.push((
-            Scope::Local,
-            root.join(".claude/settings.local.json"),
-            root.clone(),
-        ));
-        files.push((
-            Scope::FusorProject,
-            root.join(".fusor/settings.json"),
-            root.clone(),
-        ));
-        files.push((
-            Scope::Project,
-            root.join(".claude/settings.json"),
-            root.clone(),
-        ));
+        for (scope, rel) in PROJECT_SETTINGS_FILES {
+            files.push((scope, root.join(rel), root.clone()));
+        }
     }
     files.push((
         Scope::FusorUser,
