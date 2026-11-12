@@ -744,18 +744,24 @@ impl Landing<'_> {
                     blocker,
                 } => {
                     check_dev(&deepest, &parent[..at], &f.path)?;
-                    if let Some(st) = blocker
-                        && !is_deleted(&st, &rel(&parent[..=at]))
-                    {
+                    let absent = match blocker {
+                        Blocker::Missing => true,
+                        // A directory the add would need already answers to another
+                        // spelling: it cannot be made under this name.
+                        Blocker::Folded => false,
+                        Blocker::Entry(st) => is_deleted(&st, &rel(&parent[..=at])),
+                    };
+                    if !absent {
                         moved.push(f.path.clone());
                     }
                 }
                 Parent::Open(dir) => {
                     check_dev(&dir, parent, &f.path)?;
-                    let st = match dir.lstat(&last[0]) {
-                        Ok(st) => st,
-                        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
-                        Err(e) => return Err(LandError::Io(e)),
+                    // An entry under another spelling must be one of the plan's deletions (a
+                    // case-only rename), as an entry under this one must.
+                    let st = match look(&dir, &last[0]).map_err(io)? {
+                        Look::Missing => continue,
+                        Look::Folded(st) | Look::Exact(st) => st,
                     };
                     let absent = if st.kind == Kind::Dir {
                         let sub = dir.open_dir(&last[0]).map_err(io)?;
@@ -829,10 +835,10 @@ impl Landing<'_> {
             let Some(dir) = make_parents(self.root, parent)? else {
                 return Err(Stop::Moved(f.path.clone()));
             };
-            let now = match dir.lstat(&last[0]) {
-                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => None,
-                Err(e) => return Err(e.into()),
-                Ok(_) => match entry(&dir, &last[0], format)? {
+            let now = match look(&dir, &last[0])? {
+                Look::Missing => None,
+                Look::Folded(_) => return Err(Stop::Moved(f.path.clone())),
+                Look::Exact(_) => match entry(&dir, &last[0], format)? {
                     Found::Entry { mode, id, .. } => Some((mode, id)),
                     _ => return Err(Stop::Moved(f.path.clone())),
                 },
@@ -889,37 +895,70 @@ fn only_deletions(
 enum Parent {
     /// Every component is a real directory, and this is the parent.
     Open(Dir),
-    /// Component `at` is missing (`blocker` `None`) or not a directory (its `lstat`);
-    /// `deepest` is the last directory reached.
+    /// Component `at` is not a real directory of that exact name; `deepest` is the last
+    /// directory reached.
     Short {
         at: usize,
         deepest: Dir,
-        blocker: Option<Stat>,
+        blocker: Blocker,
     },
 }
 
-/// Opens `comps` from `root`, one component at a time, with `O_NOFOLLOW`.
+/// What stops a parent walk.
+enum Blocker {
+    /// Nothing has the name.
+    Missing,
+    /// Only an entry whose name differs in case (or Unicode form) answers to the name: a
+    /// case-insensitive filesystem's match, which is not the path asked for.
+    Folded,
+    /// A non-directory has the exact name.
+    Entry(Stat),
+}
+
+/// What answers to a name in a directory.
+enum Look {
+    Missing,
+    /// An entry whose on-disk name is not byte for byte the name asked for.
+    Folded(Stat),
+    Exact(Stat),
+}
+
+/// `lstat` of `name` in `dir`, and whether the entry's on-disk name is exactly `name`. A
+/// case-insensitive (or normalising) filesystem answers to other spellings; only the exact
+/// one is the path a plan names.
+fn look(dir: &Dir, name: &[u8]) -> io::Result<Look> {
+    let st = match dir.lstat(name) {
+        Ok(st) => st,
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(Look::Missing),
+        Err(e) => return Err(e),
+    };
+    let names = dir.names(usize::MAX - 1)?;
+    if names.binary_search_by(|n| n.as_slice().cmp(name)).is_ok() {
+        Ok(Look::Exact(st))
+    } else {
+        Ok(Look::Folded(st))
+    }
+}
+
+/// Opens `comps` from `root`, one component at a time, with `O_NOFOLLOW`, each by its exact
+/// name.
 fn open_parent(root: &Dir, comps: &[Vec<u8>]) -> io::Result<Parent> {
     let mut cur = root.open_dir(b".")?;
     for (at, c) in comps.iter().enumerate() {
-        let st = match cur.lstat(c) {
-            Ok(st) => st,
-            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
-                return Ok(Parent::Short {
-                    at,
-                    deepest: cur,
-                    blocker: None,
-                });
-            }
-            Err(e) => return Err(e),
+        let blocker = match look(&cur, c)? {
+            Look::Missing => Some(Blocker::Missing),
+            Look::Folded(_) => Some(Blocker::Folded),
+            Look::Exact(st) if st.kind != Kind::Dir => Some(Blocker::Entry(st)),
+            Look::Exact(_) => None,
         };
-        if st.kind != Kind::Dir {
+        if let Some(blocker) = blocker {
             return Ok(Parent::Short {
                 at,
                 deepest: cur,
-                blocker: Some(st),
+                blocker,
             });
         }
+        let st = cur.lstat(c)?;
         let next = cur.open_dir(c)?;
         if !next.stat()?.same_file(&st) {
             return Err(io::Error::other("a directory changed while it was opened"));
@@ -930,21 +969,24 @@ fn open_parent(root: &Dir, comps: &[Vec<u8>]) -> io::Result<Parent> {
 }
 
 /// Opens `comps` from `root`, making each missing directory (`0777` under the umask). `None`
-/// if a component is not a directory.
+/// if a component is not a directory of exactly that name.
 fn make_parents(root: &Dir, comps: &[Vec<u8>]) -> io::Result<Option<Dir>> {
     let mut cur = root.open_dir(b".")?;
     for c in comps {
-        let st = match cur.lstat(c) {
-            Ok(st) => st,
-            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+        let st = match look(&cur, c)? {
+            Look::Exact(st) => st,
+            Look::Folded(_) => return Ok(None),
+            Look::Missing => {
                 match mkdirat(&cur, c, 0o777) {
                     Ok(()) => {}
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                     Err(e) => return Err(e),
                 }
-                cur.lstat(c)?
+                match look(&cur, c)? {
+                    Look::Exact(st) => st,
+                    _ => return Ok(None),
+                }
             }
-            Err(e) => return Err(e),
         };
         if st.kind != Kind::Dir {
             return Ok(None);
@@ -973,12 +1015,12 @@ enum Found {
 }
 
 /// Reads `name` in `dir` without following a link: a file is opened `O_NOFOLLOW` and hashed
-/// through its descriptor, a link's target is hashed as its content.
+/// through its descriptor, a link's target is hashed as its content. An entry whose on-disk
+/// name is not exactly `name` is not this path: `Absent`.
 fn entry(dir: &Dir, name: &[u8], format: ObjectFormat) -> io::Result<Found> {
-    let st = match dir.lstat(name) {
-        Ok(st) => st,
-        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(Found::Absent),
-        Err(e) => return Err(e),
+    let st = match look(dir, name)? {
+        Look::Exact(st) => st,
+        Look::Missing | Look::Folded(_) => return Ok(Found::Absent),
     };
     match st.kind {
         Kind::Dir => Ok(Found::Dir),

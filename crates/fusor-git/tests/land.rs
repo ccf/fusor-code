@@ -1199,3 +1199,79 @@ fn a_parent_the_user_cannot_write_fails_before_any_write() {
     assert_eq!(env.read("a.txt"), b"a\n");
     assert!(!env.stage_exists());
 }
+
+#[test]
+fn case_only_rename_after_a_partial_rolls_forward_and_keeps_the_file() {
+    // Review finding 1: on a case-insensitive filesystem `Foo.rs` must not read as the landed
+    // `foo.rs`, or settle calls it pending and the roll-forward deletes the landed file.
+    let env = setup(&[("Foo.rs", FILE, b"same\n"), ("zzz.txt", FILE, b"z\n")]);
+    if !case_insensitive(&env.dir) {
+        eprintln!("skipped: the temp filesystem is case-sensitive");
+        return;
+    }
+    let files = vec![
+        env.change("Foo.rs", Some((FILE, b"same\n")), None),
+        env.change("foo.rs", None, Some((FILE, b"same\n"))),
+        env.change("zzz.txt", Some((FILE, b"z\n")), Some((FILE, b"zz\n"))),
+    ];
+    let hooks = LandHooks {
+        before_rename: fail_on(
+            |p: &Path| p == Path::new("zzz.txt"),
+            || std::io::Error::other("injected"),
+        ),
+        ..LandHooks::default()
+    };
+    match env.apply_hooked(&files, &hooks) {
+        Err(LandError::Partial { renamed, .. }) => {
+            assert_eq!(renamed, paths(&["Foo.rs", "foo.rs"]))
+        }
+        other => panic!("expected Partial, got {other:?}"),
+    }
+    let settled = env.settle(&files);
+    assert_eq!(settled.state, Settle::Pending(vec![files[2].clone()]));
+    let Settle::Pending(rest) = settled.state else {
+        unreachable!()
+    };
+    env.apply(&rest).unwrap();
+    let names: Vec<_> = fs::read_dir(&env.dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|n| n.eq_ignore_ascii_case("foo.rs"))
+        .collect();
+    assert_eq!(names, vec![OsStr::new("foo.rs").to_owned()]);
+    assert_eq!(env.read("foo.rs"), b"same\n");
+    assert_eq!(env.settle(&files).state, Settle::AllAfter);
+}
+
+#[test]
+fn a_complete_case_only_landing_settles_all_after() {
+    let env = setup(&[("Foo.rs", FILE, b"old\n")]);
+    if !case_insensitive(&env.dir) {
+        eprintln!("skipped: the temp filesystem is case-sensitive");
+        return;
+    }
+    let files = vec![
+        env.change("Foo.rs", Some((FILE, b"old\n")), None),
+        env.change("foo.rs", None, Some((FILE, b"new\n"))),
+    ];
+    env.apply(&files).unwrap();
+    assert_eq!(env.settle(&files).state, Settle::AllAfter);
+}
+
+#[test]
+fn a_path_present_only_in_another_case_is_not_the_target() {
+    // `a.txt` to modify, but the tree holds `A.txt`: that is not the planned file.
+    let env = setup(&[("A.txt", FILE, b"a\n")]);
+    if !case_insensitive(&env.dir) {
+        eprintln!("skipped: the temp filesystem is case-sensitive");
+        return;
+    }
+    let files = vec![env.change("a.txt", Some((FILE, b"a\n")), Some((FILE, b"a2\n")))];
+    match env.apply(&files) {
+        Err(LandError::Moved { paths: p }) => assert_eq!(p, paths(&["a.txt"])),
+        other => panic!("expected Moved, got {other:?}"),
+    }
+    assert_eq!(env.read("A.txt"), b"a\n");
+    // To settle, a.txt is absent: at neither side here.
+    assert!(matches!(env.settle(&files).state, Settle::Moved { .. }));
+}
