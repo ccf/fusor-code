@@ -289,10 +289,12 @@ impl HarnessGit {
 
     /// Runs `git --git-dir=<git_dir> <args>`; a non-zero exit is an error.
     ///
-    /// `args` must start with the subcommand, so a caller cannot pass a global option (a second
-    /// `--git-dir`, `--work-tree`, `-C`, `-c`, `--exec-path`, `--namespace`) that would point
-    /// git elsewhere; those names are refused anywhere in `args`. The environment is cleared,
-    /// so no `GIT_*` variable overrides `git_dir` either.
+    /// `args` must start with a subcommand on [`HARNESS_SUBCOMMANDS`], so a caller cannot pass
+    /// a global option (a second `--git-dir`, `--work-tree`, `-C`, `-c`, `--exec-path`) that
+    /// would point git elsewhere, nor `push` into another repo. `--git-dir`, `--work-tree`,
+    /// `--exec-path` and `--namespace` are refused anywhere in `args`, and `fetch` may not name
+    /// a program to run (`--upload-pack`, `-u`, `--receive-pack`, `--exec`). The environment
+    /// is cleared, so no `GIT_*` variable overrides `git_dir` either.
     pub fn run(&self, args: &[&OsStr], stdin: Option<&[u8]>) -> Result<Output, GitError> {
         refuse_global_options(args)?;
         let mut cmd = base_command(&self.git_dir);
@@ -309,14 +311,38 @@ impl HarnessGit {
     }
 }
 
-/// Global options that would move git off the harness repo.
-const REDIRECTING_OPTIONS: [&str; 5] = [
-    "--git-dir",
-    "--work-tree",
-    "--exec-path",
-    "--namespace",
-    "-C",
+/// The subcommands harness git may run: the plumbing Fusor runs today (`config`, `rev-parse`,
+/// `update-ref`, `cat-file`, `ls-tree`, `fetch`) and the bare-repo plumbing plan 1's capture,
+/// merge and landing are specified to run (`for-each-ref`, `hash-object`, `fast-import`,
+/// `merge-tree`, `commit-tree`, `diff-tree`). Anything else, `push` included, is refused.
+pub const HARNESS_SUBCOMMANDS: [&str; 12] = [
+    "config",
+    "rev-parse",
+    "update-ref",
+    "cat-file",
+    "ls-tree",
+    "fetch",
+    "for-each-ref",
+    "hash-object",
+    "fast-import",
+    "merge-tree",
+    "commit-tree",
+    "diff-tree",
 ];
+
+/// Options that would move git off the harness repo, refused anywhere in `args`. (`-C` is
+/// not here: after the subcommand it is a subcommand's own option, such as `diff-tree -C`.)
+const REDIRECTING_OPTIONS: [&str; 4] = ["--git-dir", "--work-tree", "--exec-path", "--namespace"];
+
+/// `fetch` options that name a program for git to run.
+fn names_a_program(arg: &[u8]) -> bool {
+    let long = ["--upload-pack", "--receive-pack", "--exec"]
+        .iter()
+        .any(|o| arg.starts_with(o.as_bytes()));
+    // `-u <cmd>`, `-u<cmd>` and bundled short options such as `-qu<cmd>`.
+    let short = arg.starts_with(b"-") && !arg.starts_with(b"--") && arg.contains(&b'u');
+    long || short
+}
 
 fn refuse_global_options(args: &[&OsStr]) -> Result<(), GitError> {
     let shown = || {
@@ -329,6 +355,23 @@ fn refuse_global_options(args: &[&OsStr]) -> Result<(), GitError> {
     if first.is_none_or(|a| a.is_empty() || a.starts_with(b"-")) {
         return Err(GitError::Refused(format!(
             "harness git must start with a subcommand: git {}",
+            shown()
+        )));
+    }
+    let sub = first.unwrap_or_default();
+    if !HARNESS_SUBCOMMANDS.iter().any(|s| s.as_bytes() == sub) {
+        return Err(GitError::Refused(format!(
+            "harness git does not run this subcommand: git {}",
+            shown()
+        )));
+    }
+    if sub == b"fetch"
+        && args[1..]
+            .iter()
+            .any(|a| names_a_program(a.as_encoded_bytes()))
+    {
+        return Err(GitError::Refused(format!(
+            "harness git refuses a fetch that names a program: git {}",
             shown()
         )));
     }

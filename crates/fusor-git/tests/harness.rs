@@ -88,21 +88,24 @@ fn harness_repo_never_autogc() {
 #[test]
 fn harness_git_ignores_global_config() {
     let fx = Fixture::new();
-    let alias = "[alias]\n\tfusorprobe = rev-parse HEAD\n";
-    fx.global_config(alias);
+    let probe = "[fusor]\n\tprobe = global\n";
+    fx.global_config(probe);
     let repo = fx.user_repo("u");
-    assert!(fx.git_output(&repo, &["fusorprobe"]).status.success());
+    assert_eq!(fx.git(&repo, &["config", "--get", "fusor.probe"]), "global");
     let h = harness(&fx, &fx.discover(&repo));
 
-    // Plant the alias wherever a HOME-relative global config could be read from.
+    // Plant the setting wherever a HOME-relative global config could be read from.
     let home = h.git().empty_home().to_path_buf();
-    fs::write(home.join(".gitconfig"), alias).unwrap();
+    fs::write(home.join(".gitconfig"), probe).unwrap();
     fs::create_dir_all(home.join(".config/git")).unwrap();
-    fs::write(home.join(".config/git/config"), alias).unwrap();
+    fs::write(home.join(".config/git/config"), probe).unwrap();
 
-    let err = h.git().run(&os(&["fusorprobe"]), None).unwrap_err();
+    let err = h
+        .git()
+        .run(&os(&["config", "--get", "fusor.probe"]), None)
+        .unwrap_err();
     assert!(
-        err.to_string().contains("fusorprobe"),
+        err.to_string().contains("fusor.probe"),
         "the error names the argv: {err}"
     );
     assert!(h.git().run(&os(&["rev-parse", "HEAD"]), None).is_ok());
@@ -894,7 +897,11 @@ fn runners_ignore_the_parent_git_environment() {
         assert_eq!(user.root(), repo.as_path());
         assert_eq!(user.head().unwrap(), fx.head(&repo));
         let (user, h) = fed_harness(&fx, &repo);
-        assert!(h.git().run(&os(&["fusorprobe"]), None).is_err());
+        assert!(
+            h.git()
+                .run(&os(&["config", "--get", "fusor.probe"]), None)
+                .is_err()
+        );
         let base = user.head().unwrap();
         let b = build(&fx, &h, "t1", BASE_PIN, &base);
         assert_eq!(fx.git(b.dir(), &["rev-parse", "HEAD"]), base.as_str());
@@ -912,8 +919,8 @@ fn runners_ignore_the_parent_git_environment() {
             ("GIT_WORK_TREE", victim.clone().into()),
             ("GIT_INDEX_FILE", victim.join(".git/index").into()),
             ("GIT_CONFIG_COUNT", "1".into()),
-            ("GIT_CONFIG_KEY_0", "alias.fusorprobe".into()),
-            ("GIT_CONFIG_VALUE_0", "rev-parse HEAD".into()),
+            ("GIT_CONFIG_KEY_0", "fusor.probe".into()),
+            ("GIT_CONFIG_VALUE_0", "injected".into()),
         ],
     );
     assert_eq!(fs::read(victim.join(".git/HEAD")).unwrap(), victim_head);
@@ -1079,4 +1086,49 @@ fn program_paths_find_scripts_in_quotes_and_shell_punctuation() {
         );
     }
     assert!(program_keys(&paths, "alias.h").is_empty(), "{paths:?}");
+}
+
+#[test]
+fn harness_git_runs_only_allowed_subcommands() {
+    let fx = Fixture::new();
+    let victim = fx.user_repo("victim");
+    let victim_refs = fx.refs(&victim.join(".git"));
+    let repo = fx.user_repo("u");
+    let h = harness(&fx, &fx.discover(&repo));
+    let victim_git = victim.join(".git");
+    let victim_s = victim_git.to_str().unwrap();
+    let marker = fx.root.join("marker");
+    let upload = format!("--upload-pack=touch {}; git-upload-pack", marker.display());
+    let upload_short = format!("-utouch {}; git-upload-pack", marker.display());
+    for args in [
+        vec!["push", victim_s, "HEAD:refs/heads/pushed"],
+        vec!["fetch", upload.as_str(), victim_s, "+HEAD:refs/fusor/x"],
+        vec!["fetch", "--upload-pack", "touch x", victim_s],
+        vec!["fetch", upload_short.as_str(), victim_s],
+        vec!["fetch", "-u", "touch x", victim_s],
+        vec!["fetch", "--receive-pack=touch x", victim_s],
+        vec!["fetch", "--exec=touch x", victim_s],
+        vec!["gc"],
+        vec!["status"],
+        vec!["fusorprobe"],
+    ] {
+        match h.git().run(&os(&args), None) {
+            Err(GitError::Refused(_)) => {}
+            other => panic!("{args:?} was not refused: {other:?}"),
+        }
+    }
+    assert!(!marker.exists());
+    assert_eq!(fx.refs(&victim_git), victim_refs);
+}
+
+#[test]
+fn harness_git_allows_subcommand_options_named_like_global_ones() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    fx.commit(&repo, "copy.txt", "hello\n");
+    let (_, h) = fed_harness(&fx, &repo);
+    // `-C` after the subcommand is diff-tree's copy detection, not git's `-C <dir>`.
+    h.git()
+        .run(&os(&["diff-tree", "-C", "-r", "HEAD"]), None)
+        .unwrap();
 }
