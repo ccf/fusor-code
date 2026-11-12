@@ -1205,7 +1205,7 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
   - `StepClock`, which runs only in the states Ruling 44 lists, pauses while an approval is pending, and backs each sidekick's `timeout_cap`.
   - The supervisor wraps the session approver for each sidekick, so a pending ask stops the step clock and carries `Asker::Sidekick`. A `No` from `AnswerSource::Reviewer` counts toward the denial limits. Reaching them parks the task, or, attended, switches that task's asks to the user channel.
   - Policy-file hashes are re-checked at each lead safe point and before each sidekick request. A mismatch applies the `Hazard` event to every live task (Parked with reason `policy_changed` in both modes, Ruling 87) and tells the lead which file changed, and that attended it can cancel or restart each task.
-  - **Restart (Ruling 87).** `TaskReview rebrief` with no `brief` on a task Parked through `Hazard`, attended only: `machine::next` with `cx.parked_by_hazard`, then the policy is rebuilt through `SupervisorDeps.reload_policy: Arc<dyn Fn() -> Result<Policy, String> + Send + Sync>` (supplied by whoever builds `base_policy`), `admit_brief` with the task's own brief, `TaskRestarted` journalled with `hash_policy_files` (Task 7), the old task killed, reaped, its directory removed and then its base pin and capture refs deleted, and the new task claimed at the integration tip with the step's attempt count.
+  - **Restart (Ruling 87).** `TaskReview rebrief` with no `brief` on a task Parked through `Hazard`, attended only: `machine::next` with `cx.parked_by_hazard`, then the policy is rebuilt through `SupervisorDeps.reload_policy: Arc<dyn Fn() -> Result<Policy, String> + Send + Sync>` (supplied by Task 21's `prepare` from the closure that builds `base_policy`), `admit_brief` with the task's own brief, `TaskRestarted` journalled with `hash_policy_files` (Task 7), the old task killed, reaped, its directory removed and then its base pin and capture refs deleted, and the new task claimed at the integration tip with the step's attempt count.
 
 - [ ] **Step 1: Write the failing tests:**
 
@@ -1473,6 +1473,7 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
     - New flags: `--no-delegate`, `--sidekick-model <id>` and `--approve-exec-config` (Ruling 68; no M0 flag clashes with it). The sidekick model needs a price, as the lead's does. `--approve-exec-config` without `-p` is a usage error (exit 2) with its own message, "--approve-exec-config needs -p", checked before M0's no-subcommand message. With `-p` it sets the lead's `SessionMeta.approve_exec_config` before `create_session` and `SupervisorDeps.approve_exec_config`; with `--no-delegate` it is still recorded and has no effect, because nothing merges.
     - With delegation on, `prepare` runs `reconcile` with `finish_queue`, creates the lead session, builds the `Supervisor`, appends `lead_tools()` to the registry, sets `LeadConfig.delegation`, passes the supervisor's `Inbox`, `stored`, `nonces` and the session (Ruling 65), and calls `record_human_message` with the prompt.
     - **Fallback (Ruling 77).** When `UserRepo::discover` fails or refuses the repo, `HarnessRepo::open_or_create` fails (Ruling 91), or `Supervisor::start` returns `SupervisorError::Snapshot`, `prepare` runs as `--no-delegate`, prints one stderr line, "fusor: delegation off: <reason>", and records the reason. A misplaced tasks root is not a fallback: it exits 2 naming the setting (Ruling 76). `-p` passes the policy's existing unattended Deny, and its approver is a `ChannelApprover` whose receiver is dropped.
+    - **Policy reload (Ruling 87).** `headless::policy_loader(paths: &ConfigPaths, project_root: &Path) -> Arc<dyn Fn() -> Result<Policy, String> + Send + Sync>` reads the settings files and builds the policy each time it is called. `prepare` builds `SupervisorDeps.base_policy` by calling it once and passes the same closure as `SupervisorDeps.reload_policy`, so a restart's policy is built exactly as the first one was.
     - After `run` returns, `headless` calls `end_run` with `Done`, `Limit` (budget, wall clock, max turns) or `Interrupted`. The signal handler cancels the shared token, so the supervisor cascades (Ruling 64) before exit 130.
   - The `-p` `json` result's `total_cost_usd` and `fusor.total_cost_usd` come from `Summary::from_session` (lead plus children), and `fusor.sidekick_usd`, `fusor.approve_exec_config` (always present, `false` by default) and `fusor.delegation` (`"on"`, `"off: --no-delegate"` or `"off: <reason>"`) are added.
   - `stats.rs`:
@@ -1513,6 +1514,8 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
 #[test] fn p_budget_hit_with_task_in_review_finishes_queue_and_parks()  // exit 7; merged work landed or held per --land; parked listed
 #[test] fn p_sigint_cancels_running_sidekick_and_journals_it()          // exit 130; TaskMoved Cancelled "interrupted"; child SessionEnded
 #[test] fn p_result_cost_includes_sidekick_spend()        // total_cost_usd == lead + sidekick ModelTurn costs; fusor.sidekick_usd set
+#[test] fn p_reload_policy_reads_changed_settings()      // -p fixture: prepare's deps; add deny rule Bash(sh check.sh) to the
+                                                          // settings file → base_policy allows it, reload_policy() denies it
 
 // crates/fusor-code/tests/stats.rs
 #[test] fn stats_sum_sidekick_sessions_and_report_wasted_spend()
@@ -1588,6 +1591,7 @@ Each line names the interface plan 1 leaves open and the plan that fills it.
   - The Linux cgroup for task processes "where Linux allows it" (Security model, Process cleanup), behind a capability probe, next to the sandbox's process control.
   - `.fusorignore` and the secret scanner extend `secret::is_secret_name` and the walk's ignore sources.
   - The hardlink regression probe and the read-only `.git/hooks` and `.git/config` inside task checkouts are plan 2's.
+  - The lead's own policy is not rebuilt on a Hazard; plan 2 decides whether the lead pauses or reloads.
   - Takeover reads (Ruling 79): the lead's `Read`, `Grep` and `Bash` output from a task's `work/` is raw sidekick text. The injection suite measures it, and the sandbox confines what the lead's git and Bash can do there.
 - **Plan 3 (providers and cost):**
   - The sidekick's `Provider` is per `SidekickConfig.model.provider`, and OpenAI and OpenRouter plug in there.
