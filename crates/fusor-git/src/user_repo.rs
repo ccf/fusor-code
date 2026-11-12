@@ -315,18 +315,21 @@ impl UserRepo {
         pathlike.then_some(rel)
     }
 
-    /// Ruling 48: of `paths`, those whose attributes at `HEAD` (and in `info/attributes`) make
-    /// git convert content (a `filter`, `ident` or `working-tree-encoding`, or `eol=crlf`),
-    /// each with the attributes that did, such as `filter=lfs`.
+    /// Ruling 48: of `paths`, those whose attributes at commit `source` (and in
+    /// `info/attributes`) make git convert content (a `filter`, `ident` or
+    /// `working-tree-encoding`, or `eol=crlf`), each with the attributes that did, such as
+    /// `filter=lfs`. A snapshot passes the `HEAD` it fed, so a commit made since cannot change
+    /// which paths keep their base.
     pub fn conversion_attrs(
         &self,
         paths: &[PathBuf],
+        source: &GitSha,
     ) -> Result<BTreeMap<PathBuf, String>, GitError> {
         let mut found: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
         if paths.is_empty() {
             return Ok(BTreeMap::new());
         }
-        for (path, attr, value) in self.git.check_attr(&CONVERSION_ATTRS, paths)? {
+        for (path, attr, value) in self.git.check_attr(&CONVERSION_ATTRS, paths, source)? {
             let converts = match attr.as_str() {
                 "eol" => value == "crlf",
                 "text" => false,

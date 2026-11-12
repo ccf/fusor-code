@@ -19,6 +19,8 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use fusor_protocol::task::GitSha;
+
 /// `-c` hardening every runner passes before the subcommand.
 pub(crate) const HARDENING: [&str; 4] = [
     "-c",
@@ -579,16 +581,19 @@ impl UserGit {
         Ok(entries)
     }
 
-    /// `git check-attr --source=HEAD -z --stdin <attrs>` for `paths`, as
-    /// `(path, attribute, value)`.
+    /// `git check-attr --source=<source> -z --stdin <attrs>` for `paths`, as
+    /// `(path, attribute, value)`. `source` is a commit ID, never a ref the user can move.
     pub fn check_attr(
         &self,
         attrs: &[&str],
         paths: &[PathBuf],
+        source: &GitSha,
     ) -> Result<Vec<(PathBuf, String, String)>, GitError> {
         use std::os::unix::ffi::{OsStrExt, OsStringExt};
         let mut cmd = self.command("check-attr");
-        cmd.args(["--source=HEAD", "-z", "--stdin"]).args(attrs);
+        cmd.arg(format!("--source={source}"))
+            .args(["-z", "--stdin"])
+            .args(attrs);
         let mut input = Vec::new();
         for p in paths {
             input.extend_from_slice(p.as_os_str().as_bytes());

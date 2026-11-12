@@ -30,8 +30,9 @@ pub struct Snapshot {
 /// 1. `feed` (Ruling 33), so a commit the user made mid-session is in the harness repo. The
 ///    base is the `HEAD` that feed fetched, so a commit landing between the feed and the walk
 ///    cannot name a base the harness repo lacks.
-/// 2. The conversion attributes of the base's paths (Ruling 48): those paths keep the base's
-///    entry and are flagged `Filtered`.
+/// 2. The conversion attributes of the base's paths, read at the base commit itself
+///    (`check-attr --source=<base>`, Ruling 48): those paths keep the base's entry and are
+///    flagged `Filtered`.
 /// 3. The capture walk over the work tree under `caps` (Ruling 17), with the user's ignore
 ///    sources plus [`STAGE_PATTERN`] (Ruling 26).
 ///
@@ -49,7 +50,7 @@ pub fn take(
         .resolve(&format!("{head_ref}^{{commit}}"))?
         .ok_or_else(|| GitError::Refused(format!("the user's HEAD was not fed to {head_ref}")))?;
     let paths: Vec<PathBuf> = h.ls_tree(&base)?.into_iter().map(|e| e.path).collect();
-    let keep_base = user.conversion_attrs(&paths)?;
+    let keep_base = user.conversion_attrs(&paths, &base)?;
     let mut src = user.ignore_sources()?;
     src.extra.push(STAGE_PATTERN.to_owned());
     let c = capture(
