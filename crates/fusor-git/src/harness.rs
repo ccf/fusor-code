@@ -93,6 +93,7 @@ impl HarnessRepo {
         runner::require_git_version()?;
         let repos = create_repos_dir(fusor_dir)?.canonicalize()?;
         let fusor_dir = repos.parent().unwrap_or(&repos).to_path_buf();
+        refuse_a_borrower(&repos, user)?;
         let hash = user.repo_hash();
         let path = repos.join(format!("{hash}.git"));
         if path.exists() {
@@ -261,6 +262,26 @@ impl HarnessRepo {
         }
         Ok(entries)
     }
+}
+
+/// Refuses a "user repo" that borrows objects from a harness repo: a task or gate checkout.
+/// Its `.git` is the agent's to rewrite (rule 3), so it is never cloned or fed from.
+fn refuse_a_borrower(repos: &Path, user: &UserRepo) -> Result<(), GitError> {
+    let alternates = user.common_dir().join("objects/info/alternates");
+    let Ok(text) = fs::read_to_string(&alternates) else {
+        return Ok(());
+    };
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let line = Path::new(line);
+        let target = line.canonicalize().unwrap_or_else(|_| line.to_path_buf());
+        if target.starts_with(repos) {
+            return Err(GitError::Refused(format!(
+                "{} borrows objects from a harness repo; it is a Fusor checkout, not a user repo",
+                user.root().display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn check_pin_name(name: &str) -> Result<(), GitError> {

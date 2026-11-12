@@ -468,14 +468,14 @@ fn ignore_sources_read_global_excludes_file() {
         excludes.display()
     ));
     let repo = fx.user_repo("u");
-    let s = fx.discover(&repo).ignore_sources();
+    let s = fx.discover(&repo).ignore_sources().unwrap();
     assert_eq!(s.excludes_file, Some(excludes));
     assert_eq!(s.info_exclude, vec![repo.join(".git/info/exclude")]);
     assert!(s.extra.is_empty());
 
     // `~/` is expanded against the user's HOME.
     fx.global_config("[core]\n\texcludesFile = ~/global-ignore\n");
-    let s = fx.discover(&repo).ignore_sources();
+    let s = fx.discover(&repo).ignore_sources().unwrap();
     assert_eq!(s.excludes_file, Some(fx.home.join("global-ignore")));
 }
 
@@ -980,4 +980,67 @@ fn a_pin_in_use_is_never_replaced_or_removed() {
     assert_eq!(fx.git_dir(h.path(), &["rev-parse", pin]), first.as_str());
     assert!(h.pin(pin, &second).is_err());
     assert_eq!(fx.git_dir(h.path(), &["rev-parse", pin]), first.as_str());
+}
+
+#[test]
+fn a_repo_with_no_commits_is_refused() {
+    let fx = Fixture::new();
+    let repo = fx.root.join("empty");
+    fx.git(&fx.root, &["init", "-q", repo.to_str().unwrap()]);
+    assert_refused(&fx, &repo, "no commits");
+}
+
+#[test]
+fn user_env_keeps_the_users_git_config_variables() {
+    const NAME: &str = "user_env_keeps_the_users_git_config_variables";
+    if common::is_child() {
+        let fx = Fixture::new();
+        let repo = fx.user_repo("u");
+        let paths = UserRepo::discover(&repo).unwrap().program_paths().unwrap();
+        assert!(
+            paths.contains(&("core.hookspath".into(), PathBuf::from(".cfghooks"))),
+            "{paths:?}"
+        );
+        assert!(
+            paths.contains(&("merge.m.driver".into(), PathBuf::from("tools/merge.sh"))),
+            "{paths:?}"
+        );
+        return;
+    }
+    let fx = Fixture::new();
+    let global = fx.root.join("dotfiles-gitconfig");
+    fs::write(&global, "[core]\n\thooksPath = .cfghooks\n").unwrap();
+    common::rerun_in_child(
+        NAME,
+        &[
+            ("HOME", fx.home.clone().into()),
+            ("GIT_CONFIG_NOSYSTEM", "1".into()),
+            ("GIT_CONFIG_GLOBAL", global.into()),
+            ("GIT_CONFIG_COUNT", "1".into()),
+            ("GIT_CONFIG_KEY_0", "merge.m.driver".into()),
+            ("GIT_CONFIG_VALUE_0", "tools/merge.sh %A".into()),
+        ],
+    );
+}
+
+#[test]
+fn ignore_sources_report_an_unreadable_config() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    let user = fx.discover(&repo);
+    fx.global_config("[core\n\texcludesFile = x\n");
+    assert!(user.ignore_sources().is_err());
+}
+
+#[test]
+fn a_borrower_is_refused_as_a_user_repo() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    let (user, h) = fed_harness(&fx, &repo);
+    let b = build(&fx, &h, "t1", BASE_PIN, &user.head().unwrap());
+    let inner = fx.discover(b.dir());
+    match HarnessRepo::open_or_create(&fx.fusor, &inner) {
+        Err(GitError::Refused(msg)) => assert!(msg.contains("borrows"), "{msg}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
 }

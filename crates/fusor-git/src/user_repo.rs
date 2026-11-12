@@ -96,7 +96,7 @@ impl UserRepo {
     }
 
     /// Ruling 40: partial clones, sparse checkouts and `core.autocrlf=true` are refused until
-    /// tested.
+    /// tested. A repo with no commits is refused too, since nothing can be fed from it.
     fn refuse_unsupported(&self) -> Result<(), GitError> {
         let refuse = |what: &str| {
             Err(GitError::Refused(format!(
@@ -104,6 +104,16 @@ impl UserRepo {
                 self.root.display()
             )))
         };
+        if self
+            .git
+            .rev_parse(&["--verify", "-q", "HEAD^{commit}"])
+            .is_err()
+        {
+            return Err(GitError::Refused(format!(
+                "{} has no commits yet; delegation needs a commit to start from",
+                self.root.display()
+            )));
+        }
         let promisor = self
             .git
             .config_get_regexp(r"^remote\..*\.promisor$")?
@@ -179,22 +189,23 @@ impl UserRepo {
 
     /// The user's ignore sources: `info/exclude`, `core.excludesFile` (or git's default,
     /// `$XDG_CONFIG_HOME/git/ignore` or `~/.config/git/ignore`, when unset) and
-    /// `core.ignorecase`, with `extra` empty. A setting that cannot be read counts as unset.
-    pub fn ignore_sources(&self) -> IgnoreSources {
-        let excludes_file = match self.git.config_get("core.excludesFile", Some("path")) {
-            Ok(Some(v)) => Some(self.root.join(v)),
-            _ => self.default_excludes_file(),
+    /// `core.ignorecase`, with `extra` empty. A config that cannot be read is an error, not
+    /// "unset": dropping the user's ignore rules would capture files they ignore.
+    pub fn ignore_sources(&self) -> Result<IgnoreSources, GitError> {
+        let excludes_file = match self.git.config_get("core.excludesFile", Some("path"))? {
+            Some(v) => Some(self.root.join(v)),
+            None => self.default_excludes_file(),
         };
-        let ignorecase = matches!(
-            self.git.config_get("core.ignorecase", Some("bool")),
-            Ok(Some(v)) if v == "true"
-        );
-        IgnoreSources {
+        let ignorecase = self
+            .git
+            .config_get("core.ignorecase", Some("bool"))?
+            .is_some_and(|v| v == "true");
+        Ok(IgnoreSources {
             info_exclude: vec![self.common_dir.join("info").join("exclude")],
             excludes_file,
             ignorecase,
             extra: Vec::new(),
-        }
+        })
     }
 
     fn default_excludes_file(&self) -> Option<PathBuf> {

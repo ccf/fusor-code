@@ -143,6 +143,15 @@ pub(crate) fn check_git_version(output: &str) -> Result<(), String> {
     }
 }
 
+/// Whether a config entry is one of [`HARDENING`]'s own values.
+fn is_hardening(scope: &str, key: &str, value: &str) -> bool {
+    scope == "command"
+        && matches!(
+            (key, value),
+            ("core.hookspath", "/dev/null") | ("core.fsmonitor", "false")
+        )
+}
+
 /// A git command with a cleared environment (only `PATH` kept), no prompts, the hardening
 /// flags, and `cwd` as its working directory.
 pub(crate) fn base_command(cwd: &Path) -> Command {
@@ -360,53 +369,82 @@ pub(crate) fn empty_home(fusor_dir: &Path) -> io::Result<PathBuf> {
 /// [`UserRepo::discover`](crate::UserRepo::discover); tests pass an isolated one.
 #[derive(Debug, Clone)]
 pub struct UserEnv {
-    home: Option<OsString>,
-    xdg_config_home: Option<OsString>,
-    no_system: bool,
+    /// `HOME`, `XDG_CONFIG_HOME` and the user's git config variables, as set.
+    vars: Vec<(OsString, OsString)>,
 }
 
+/// The variables that decide which config the user's own git reads. Everything else, such as
+/// `GIT_DIR`, `GIT_WORK_TREE` or `GIT_INDEX_FILE`, is cleared.
+const USER_CONFIG_VARS: [&str; 6] = [
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_CONFIG_PARAMETERS",
+];
+
 impl UserEnv {
-    /// The process's own `HOME` and `XDG_CONFIG_HOME`, with system config.
+    /// The process's `HOME`, `XDG_CONFIG_HOME` and git config variables (`GIT_CONFIG_GLOBAL`,
+    /// `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_PARAMETERS` and
+    /// `GIT_CONFIG_COUNT` with its keys and values), so Fusor reads the config the user's own
+    /// git reads.
     pub fn from_process() -> UserEnv {
-        UserEnv {
-            home: std::env::var_os("HOME"),
-            xdg_config_home: std::env::var_os("XDG_CONFIG_HOME"),
-            no_system: false,
+        let mut vars: Vec<(OsString, OsString)> = USER_CONFIG_VARS
+            .iter()
+            .filter_map(|k| std::env::var_os(k).map(|v| (OsString::from(k), v)))
+            .collect();
+        if let Some(count) = std::env::var_os("GIT_CONFIG_COUNT") {
+            let n = count
+                .to_str()
+                .and_then(|c| c.parse::<usize>().ok())
+                .unwrap_or(0);
+            vars.push(("GIT_CONFIG_COUNT".into(), count));
+            for i in 0..n {
+                for k in [
+                    format!("GIT_CONFIG_KEY_{i}"),
+                    format!("GIT_CONFIG_VALUE_{i}"),
+                ] {
+                    if let Some(v) = std::env::var_os(&k) {
+                        vars.push((k.into(), v));
+                    }
+                }
+            }
         }
+        UserEnv { vars }
     }
 
     /// `home` as `HOME`, no `XDG_CONFIG_HOME` and no system config, for tests.
     #[cfg(any(test, feature = "test-util"))]
     pub fn isolated(home: &Path) -> UserEnv {
         UserEnv {
-            home: Some(home.as_os_str().to_owned()),
-            xdg_config_home: None,
-            no_system: true,
+            vars: vec![
+                ("HOME".into(), home.as_os_str().to_owned()),
+                ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+            ],
         }
     }
 
+    fn var(&self, key: &str) -> Option<&OsStr> {
+        self.vars
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_os_str())
+    }
+
     pub(crate) fn home(&self) -> Option<&Path> {
-        self.home.as_deref().map(Path::new)
+        self.var("HOME").map(Path::new)
     }
 
     /// `XDG_CONFIG_HOME`, ignored when relative, as the XDG spec says.
     pub(crate) fn xdg_config_home(&self) -> Option<&Path> {
-        self.xdg_config_home
-            .as_deref()
+        self.var("XDG_CONFIG_HOME")
             .map(Path::new)
             .filter(|p| p.is_absolute())
     }
 
     fn apply(&self, cmd: &mut Command) {
-        if let Some(h) = &self.home {
-            cmd.env("HOME", h);
-        }
-        if let Some(x) = &self.xdg_config_home {
-            cmd.env("XDG_CONFIG_HOME", x);
-        }
-        if self.no_system {
-            cmd.env("GIT_CONFIG_NOSYSTEM", "1");
-        }
+        cmd.envs(self.vars.iter().map(|(k, v)| (k, v)));
     }
 }
 
@@ -472,7 +510,7 @@ impl UserGit {
     /// `git config [--type=<ty>] --get <key>`: `None` when unset. The value is the last one
     /// git finds across system, global, repo and worktree config. For `core.hooksPath` and
     /// `core.fsmonitor` that is the runner's own `-c` value; read those with
-    /// [`UserGit::config_get_regexp`], which leaves the command scope out.
+    /// [`UserGit::config_get_regexp`], which leaves those values out.
     pub fn config_get(&self, key: &str, ty: Option<&str>) -> Result<Option<String>, GitError> {
         let mut cmd = self.command("config");
         if let Some(ty) = ty {
@@ -489,7 +527,8 @@ impl UserGit {
     }
 
     /// `git config --null --show-scope --get-regexp <regex>` as `(scope, key, value)`, leaving
-    /// out the `command` scope, which holds only the runner's own hardening flags.
+    /// out the runner's own `-c` hardening values but keeping the user's own command-scope
+    /// settings (from `GIT_CONFIG_COUNT` or `GIT_CONFIG_PARAMETERS`).
     pub fn config_get_regexp(
         &self,
         regex: &str,
@@ -508,7 +547,7 @@ impl UserGit {
         let mut entries = Vec::new();
         while let (Some(scope), Some(kv)) = (fields.next(), fields.next()) {
             let (key, value) = kv.split_once('\n').unwrap_or((kv, ""));
-            if scope != "command" {
+            if !is_hardening(scope, key, value) {
                 entries.push((scope.to_owned(), key.to_owned(), value.to_owned()));
             }
         }
