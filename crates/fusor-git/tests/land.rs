@@ -1445,24 +1445,56 @@ fn the_atomic_calls_run_where_the_filesystem_has_them() {
 
 #[test]
 fn without_the_atomic_calls_the_fallback_still_lands_and_says_so() {
-    let env = setup(&[("a.txt", FILE, b"a\n")]);
+    let env = setup(&[("a.txt", FILE, b"a\n"), ("gone", FILE, b"g\n")]);
     let files = vec![
         env.change("a.txt", Some((FILE, b"a\n")), Some((FILE, b"a2\n"))),
+        env.change("gone", Some((FILE, b"g\n")), None),
         env.change("new.txt", None, Some((FILE, b"n\n"))),
     ];
     let ran = RefCell::new(Vec::new());
     let hooks = LandHooks {
         force_fallback: true,
-        wrote: Some(Box::new(|_: &Path, how: &str| {
-            ran.borrow_mut().push(how.to_owned())
+        wrote: Some(Box::new(|p: &Path, how: &str| {
+            ran.borrow_mut().push((p.to_path_buf(), how.to_owned()))
         })),
         ..LandHooks::default()
     };
     env.apply_hooked(&files, &hooks).unwrap();
     drop(hooks);
-    assert_eq!(ran.into_inner(), vec!["restat-rename", "restat-rename"]);
+    let mut ran = ran.into_inner();
+    ran.sort();
+    assert_eq!(
+        ran,
+        vec![
+            ("a.txt".into(), "restat-rename".to_owned()),
+            ("gone".into(), "restat-rename".to_owned()),
+            ("new.txt".into(), "restat-rename".to_owned()),
+        ]
+    );
     assert_eq!(env.read("a.txt"), b"a2\n");
+    assert!(!env.exists("gone"));
     assert_eq!(env.read("new.txt"), b"n\n");
+    assert!(!env.stage_exists());
+}
+
+#[test]
+fn on_the_fallback_an_edit_before_a_delete_is_kept_and_named_truly() {
+    let env = setup(&[("gone", FILE, b"g\n")]);
+    let files = vec![env.change("gone", Some((FILE, b"g\n")), None)];
+    let dir = env.dir.clone();
+    let hooks = LandHooks {
+        force_fallback: true,
+        at_write: Some(Box::new(move |_: &Path| {
+            fs::write(dir.join("gone"), b"G\n")
+        })),
+        ..LandHooks::default()
+    };
+    match env.apply_hooked(&files, &hooks) {
+        Err(LandError::Moved { paths: p }) => assert_eq!(p, paths(&["gone"])),
+        other => panic!("expected Moved, got {other:?}"),
+    }
+    assert_eq!(env.read("gone"), b"G\n");
+    assert!(!env.stage_exists());
 }
 
 // Crash points with an original held in the stage.

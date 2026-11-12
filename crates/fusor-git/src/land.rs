@@ -774,7 +774,8 @@ fn clear_slot(
     match look(&dir, &last[0])? {
         Look::Missing => match rename_noreplace(sd, slot, &dir, &last[0], true)? {
             Atomic::Done => Ok(()),
-            Atomic::Unsupported => Err(io::Error::other("cannot put it back atomically here")),
+            // Without the atomic call, onto the name just seen free.
+            Atomic::Unsupported => renameat(sd, slot, &dir, &last[0]),
         },
         _ => Err(io::Error::other("its path holds something else now")),
     }
@@ -1033,13 +1034,35 @@ impl Landing<'_> {
             };
             let slot = slot_name(&f.path);
             self.hooks.at_write(&f.path)?;
-            match rename_noreplace(&dir, &last[0], self.stage, slot.as_bytes(), atomic) {
-                Ok(_) => {}
+            let moved_in =
+                match rename_noreplace(&dir, &last[0], self.stage, slot.as_bytes(), atomic) {
+                    Ok(Atomic::Done) => Ok("stage-then-unlink"),
+                    Ok(Atomic::Unsupported) => {
+                        // The narrowed check: re-read, and it must be the file checked above,
+                        // unchanged; then a plain rename into its slot, which is this landing's own.
+                        match entry(&dir, &last[0], format)? {
+                            Found::Entry { mode, id, stat }
+                                if is_side(mode, &id, &f.before) && stat.unchanged(&pre) => {}
+                            _ => return Err(Stop::Moved(f.path.clone())),
+                        }
+                        if !matches!(look(self.stage, slot.as_bytes())?, Look::Missing) {
+                            return Err(Stop::Io(io::Error::other(format!(
+                                "the stage slot for {} is already in use",
+                                f.path.display()
+                            ))));
+                        }
+                        renameat(&dir, &last[0], self.stage, slot.as_bytes())
+                            .map(|()| "restat-rename")
+                    }
+                    Err(e) => Err(e),
+                };
+            let how = match moved_in {
+                Ok(how) => how,
                 Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
                     return Err(Stop::Moved(f.path.clone()));
                 }
                 Err(e) => return Err(e.into()),
-            }
+            };
             touched.add(rel(parent), &dir)?;
             touched.add(stage_rel.clone(), self.stage)?;
             self.hooks.after_swap(&f.path)?;
@@ -1047,7 +1070,7 @@ impl Landing<'_> {
                 return Err(self.put_back(&dir, &last[0], &slot, &f.path, false));
             }
             unlinkat(self.stage, slot.as_bytes(), false)?;
-            self.hooks.wrote(&f.path, "stage-then-unlink");
+            self.hooks.wrote(&f.path, how);
             done.push(f.path.clone());
         }
         // Directories an add goes into keep their inode and mode: never removed and remade.
@@ -1182,13 +1205,23 @@ impl Landing<'_> {
         let back = if exchanged {
             exchange(self.stage, slot.as_bytes(), dir, name, true)
         } else {
-            rename_noreplace(self.stage, slot.as_bytes(), dir, name, true)
+            match rename_noreplace(self.stage, slot.as_bytes(), dir, name, true) {
+                // Without the atomic call: back only onto a name still free.
+                Ok(Atomic::Unsupported) => match look(dir, name) {
+                    Ok(Look::Missing) => {
+                        renameat(self.stage, slot.as_bytes(), dir, name).map(|()| Atomic::Done)
+                    }
+                    Ok(_) => Ok(Atomic::Unsupported),
+                    Err(e) => Err(e),
+                },
+                other => other,
+            }
         };
         match back {
             Ok(Atomic::Done) => Stop::Moved(path.to_path_buf()),
             Ok(Atomic::Unsupported) => Stop::Io(io::Error::other(format!(
-                "{} changed as it was written, and could not be put back; its content is kept \
-                 in {}/{slot}",
+                "{} changed as it was written, and could not be put back, since its path holds \
+                 something new or cannot be exchanged here; its content is kept in {}/{slot}",
                 path.display(),
                 self.stage_path.display()
             ))),
