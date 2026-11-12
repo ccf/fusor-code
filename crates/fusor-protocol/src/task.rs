@@ -2,9 +2,10 @@
 //! the runtime writes, with the IDs, flags and states that go with them.
 //!
 //! The model-written types (`TaskBrief` and what it holds, `SidekickReport`, `Finding`) derive
-//! `JsonSchema` and refuse unknown fields, because they arrive as tool inputs. Runtime-written
-//! types stay open, so a newer journal still reads: a field added to one needs
-//! `#[serde(default)]`.
+//! `JsonSchema`, and their schemas are closed (`additionalProperties: false`). Their serde
+//! impls stay open, because they are also journalled and an older binary must still read a
+//! newer journal. Model input is parsed only through [`parse_model_input`], which refuses an
+//! unknown field at any depth. A field added to any type here needs `#[serde(default)]`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -13,6 +14,7 @@ use std::str::FromStr;
 
 use schemars::JsonSchema;
 use schemars::generate::SchemaSettings;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -179,7 +181,7 @@ pub enum TaskKind {
 
 /// A task brief, written by the lead.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
 pub struct TaskBrief {
     pub kind: TaskKind,
     /// One sentence: the outcome, not the steps.
@@ -203,7 +205,7 @@ pub struct TaskBrief {
 
 /// A command whose success shows an Edit task is done.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
 pub struct AcceptanceCommand {
     pub command: String,
     pub timeout_s: u32,
@@ -211,7 +213,7 @@ pub struct AcceptanceCommand {
 
 /// A step's budget, across all its attempts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
 pub struct Budget {
     pub usd_cents: u32,
     pub wall_clock_s: u32,
@@ -219,7 +221,7 @@ pub struct Budget {
 
 /// Narrowing of the sidekick's policy. It carries no allow rules, so it can only narrow.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
 pub struct Capabilities {
     /// Extra deny rules, in permission-rule syntax.
     #[serde(default)]
@@ -261,6 +263,47 @@ fn strip_titles(schema: &mut Value) {
     }
 }
 
+/// Model-written input that does not parse.
+#[derive(Debug)]
+pub enum ModelInputError {
+    /// The value does not fit the type.
+    Invalid(serde_json::Error),
+    /// Fields the type does not have, as dotted paths such as `acceptance.0.cwd`.
+    UnknownFields(Vec<String>),
+}
+
+impl fmt::Display for ModelInputError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(e) => write!(f, "{e}"),
+            Self::UnknownFields(paths) => write!(f, "unknown fields: {}", paths.join(", ")),
+        }
+    }
+}
+
+impl std::error::Error for ModelInputError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Invalid(e) => Some(e),
+            Self::UnknownFields(_) => None,
+        }
+    }
+}
+
+/// Parses model-written input, such as a brief or a report, refusing any field the type does
+/// not have, at any depth. The types themselves accept unknown fields so journals stay
+/// readable across versions; this is the strict path for tool inputs.
+pub fn parse_model_input<T: DeserializeOwned>(input: Value) -> Result<T, ModelInputError> {
+    let mut unknown = Vec::new();
+    let parsed = serde_ignored::deserialize(input, |path| unknown.push(path.to_string()))
+        .map_err(ModelInputError::Invalid)?;
+    if unknown.is_empty() {
+        Ok(parsed)
+    } else {
+        Err(ModelInputError::UnknownFields(unknown))
+    }
+}
+
 /// Wraps the brief; written by the runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskEnvelope {
@@ -279,6 +322,7 @@ pub enum ClaimedStatus {
 
 /// A Query task's citation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub struct Finding {
     pub path: PathBuf,
     pub start_line: u32,
@@ -289,7 +333,7 @@ pub struct Finding {
 
 /// A sidekick's report, written by the model and always untrusted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
 pub struct SidekickReport {
     pub claimed_status: ClaimedStatus,
     /// Query: path, line range and quoted text.

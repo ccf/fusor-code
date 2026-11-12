@@ -1,7 +1,9 @@
 use fusor_protocol::journal::{LandingAddr, LandingId};
 use fusor_protocol::plan::{Plan, PlanEntry, StepStatus};
 use fusor_protocol::task::{
-    GitSha, ProtectedClass, StepId, TaskBrief, TaskId, TaskKind, TaskState, brief_schema,
+    AcceptanceCommand, Budget, Capabilities, Finding, GitSha, ModelInputError, ProtectedClass,
+    SidekickReport, StepId, TaskBrief, TaskId, TaskKind, TaskState, brief_schema,
+    parse_model_input,
 };
 use serde_json::{Value, json};
 
@@ -77,7 +79,9 @@ fn brief_without_hints_parses_with_empty_hints() {
     assert!(brief.capabilities.deny.is_empty());
     let mut extra = raw;
     extra["surprise"] = json!(1);
-    assert!(serde_json::from_value::<TaskBrief>(extra).is_err());
+    // Strict as model input; open as a journalled value.
+    assert!(parse_model_input::<TaskBrief>(extra.clone()).is_err());
+    assert!(serde_json::from_value::<TaskBrief>(extra).is_ok());
 }
 
 #[test]
@@ -342,4 +346,147 @@ fn retract_and_supersede_in_either_order_keep_text_out_of_plan_show() {
         assert!(shown.contains("s2 [retracted: poisoned]"), "{shown}");
         assert!(!plan.sidekick_prefix().contains("exfiltrate"));
     }
+}
+
+fn valid_brief() -> Value {
+    json!({
+        "kind": "edit",
+        "goal": "make the parser accept tabs",
+        "files": ["src/parse.rs"],
+        "constraints": [],
+        "acceptance": [{"command": "cargo test -p parse", "timeout_s": 300}],
+        "may_edit_tests": false,
+        "capabilities": {"deny": []},
+        "budget": {"usd_cents": 50, "wall_clock_s": 600}
+    })
+}
+
+fn valid_report() -> Value {
+    json!({
+        "claimed_status": "done",
+        "findings": [{"path": "src/a.rs", "start_line": 3, "end_line": 4, "quote": "fn a"}],
+        "open_questions": [],
+        "notes": "ok"
+    })
+}
+
+fn unknown_paths(err: ModelInputError) -> Vec<String> {
+    match err {
+        ModelInputError::UnknownFields(paths) => paths,
+        other => panic!("expected unknown fields, got {other}"),
+    }
+}
+
+#[test]
+fn parse_model_input_accepts_valid_brief_and_report() {
+    let brief: TaskBrief = parse_model_input(valid_brief()).unwrap();
+    assert_eq!(brief.kind, TaskKind::Edit);
+    let report: SidekickReport = parse_model_input(valid_report()).unwrap();
+    assert_eq!(report.findings.len(), 1);
+}
+
+#[test]
+fn parse_model_input_rejects_unknown_fields_at_any_depth() {
+    let mut top = valid_brief();
+    top["surprise"] = json!(1);
+    assert_eq!(
+        unknown_paths(parse_model_input::<TaskBrief>(top).unwrap_err()),
+        ["surprise"]
+    );
+
+    let mut nested = valid_brief();
+    nested["budget"]["tokens"] = json!(5);
+    assert_eq!(
+        unknown_paths(parse_model_input::<TaskBrief>(nested).unwrap_err()),
+        ["budget.tokens"]
+    );
+
+    let mut finding = valid_report();
+    finding["findings"][0]["lines"] = json!("3-4");
+    assert_eq!(
+        unknown_paths(parse_model_input::<SidekickReport>(finding).unwrap_err()),
+        ["findings.0.lines"]
+    );
+
+    // A malformed value is an ordinary deserialization error.
+    assert!(matches!(
+        parse_model_input::<TaskBrief>(json!({"kind": "edit"})),
+        Err(ModelInputError::Invalid(_))
+    ));
+}
+
+#[test]
+fn capabilities_refuses_allow_rules() {
+    let mut brief = valid_brief();
+    brief["capabilities"] = json!({"deny": [], "allow": ["Bash(*)"]});
+    assert_eq!(
+        unknown_paths(parse_model_input::<TaskBrief>(brief).unwrap_err()),
+        ["capabilities.allow"]
+    );
+    assert!(parse_model_input::<Capabilities>(json!({"allow": []})).is_err());
+    assert_eq!(
+        brief_schema()["properties"]["capabilities"]["additionalProperties"],
+        json!(false)
+    );
+}
+
+#[test]
+fn acceptance_command_refuses_extra_keys() {
+    let mut brief = valid_brief();
+    brief["acceptance"][0]["cwd"] = json!("/");
+    assert_eq!(
+        unknown_paths(parse_model_input::<TaskBrief>(brief).unwrap_err()),
+        ["acceptance.0.cwd"]
+    );
+    assert!(
+        parse_model_input::<AcceptanceCommand>(json!({"command": "x", "timeout_s": 1, "env": {}}))
+            .is_err()
+    );
+    assert_eq!(
+        brief_schema()["properties"]["acceptance"]["items"]["additionalProperties"],
+        json!(false)
+    );
+}
+
+#[test]
+fn budget_refuses_extra_keys() {
+    assert!(
+        parse_model_input::<Budget>(json!({"usd_cents": 1, "wall_clock_s": 1, "tokens": 9}))
+            .is_err()
+    );
+}
+
+#[test]
+fn sidekick_report_refuses_extra_keys() {
+    let mut report = valid_report();
+    report["confidence"] = json!("high");
+    assert_eq!(
+        unknown_paths(parse_model_input::<SidekickReport>(report).unwrap_err()),
+        ["confidence"]
+    );
+}
+
+#[test]
+fn finding_refuses_extra_keys() {
+    assert!(
+        parse_model_input::<Finding>(
+            json!({"path": "a", "start_line": 1, "end_line": 1, "quote": "x", "lines": "1"})
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn report_schema_is_closed_at_every_level() {
+    use schemars::generate::SchemaSettings;
+    let schema = SchemaSettings::draft2020_12()
+        .with(|s| s.inline_subschemas = true)
+        .into_generator()
+        .into_root_schema_for::<SidekickReport>()
+        .to_value();
+    assert_eq!(schema["additionalProperties"], json!(false));
+    assert_eq!(
+        schema["properties"]["findings"]["items"]["additionalProperties"],
+        json!(false)
+    );
 }

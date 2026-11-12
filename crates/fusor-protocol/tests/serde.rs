@@ -569,3 +569,34 @@ fn old_journal_lines_without_defaulted_fields_still_read() {
         JournalEntry::Approval { exec_key: None, .. }
     ));
 }
+
+#[test]
+fn newer_journal_lines_with_unknown_contract_fields_still_read() {
+    use fusor_protocol::journal::JournalEntry;
+    let fixture = include_str!("fixtures/journal.jsonl");
+    let line = |tag: &str| -> Value {
+        fixture
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .find(|v| v["type"] == json!(tag))
+            .unwrap()
+    };
+
+    let mut claimed = line("task_claimed");
+    claimed["brief"]["capabilities"]["network_hosts"] = json!(["example.com"]);
+    claimed["brief"]["acceptance"][0]["cwd"] = json!("sub");
+    claimed["brief"]["budget"]["tokens"] = json!(5);
+    claimed["brief"]["future"] = json!(true);
+    assert!(matches!(
+        serde_json::from_value::<JournalEntry>(claimed).unwrap(),
+        JournalEntry::TaskClaimed { .. }
+    ));
+
+    let mut result = line("task_result");
+    result["result"]["report"]["future"] = json!(1);
+    result["result"]["report"]["findings"][0]["column"] = json!(4);
+    assert!(matches!(
+        serde_json::from_value::<JournalEntry>(result).unwrap(),
+        JournalEntry::TaskResult { .. }
+    ));
+}
