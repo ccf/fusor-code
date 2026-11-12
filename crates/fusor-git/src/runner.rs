@@ -94,22 +94,22 @@ impl From<io::Error> for GitError {
 /// The oldest git Fusor's delegation runs on: `check-attr --source` arrived in 2.40.
 pub const MIN_GIT_VERSION: (u32, u32) = (2, 40);
 
-/// Refuses a git older than [`MIN_GIT_VERSION`]. `git --version` runs once per process; the
-/// verdict is kept.
+/// Refuses a git older than [`MIN_GIT_VERSION`]. The verdict of the first `git --version`
+/// that runs and prints a version is kept for the process; a failure to run it is not, so a
+/// transient error is retried next time.
 pub(crate) fn require_git_version() -> Result<(), GitError> {
     static VERDICT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
-    VERDICT
-        .get_or_init(|| {
-            let mut cmd = Command::new("git");
-            cmd.env_clear().arg("--version");
-            if let Some(path) = std::env::var_os("PATH") {
-                cmd.env("PATH", path);
-            }
-            let out = run_checked(cmd, None).map_err(|e| e.to_string())?;
-            check_git_version(&String::from_utf8_lossy(&out.stdout))
-        })
-        .clone()
-        .map_err(GitError::Refused)
+    if let Some(verdict) = VERDICT.get() {
+        return verdict.clone().map_err(GitError::Refused);
+    }
+    let mut cmd = Command::new("git");
+    cmd.env_clear().arg("--version");
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    }
+    let out = run_checked(cmd, None)?;
+    let verdict = VERDICT.get_or_init(|| check_git_version(&String::from_utf8_lossy(&out.stdout)));
+    verdict.clone().map_err(GitError::Refused)
 }
 
 /// Checks `git --version` output, such as `git version 2.54.0 (Apple Git-157)` or
@@ -658,6 +658,7 @@ mod tests {
         for ok in [
             "git version 2.54.0 (Apple Git-157)\n",
             "git version 2.40.0.windows.1",
+            "git version 2.41.0 (Apple Git-146)",
             "git version 2.40.0",
             "git version 3.0.0",
         ] {

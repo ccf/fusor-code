@@ -7,7 +7,7 @@ use fusor_protocol::journal::BranchState;
 use fusor_protocol::task::GitSha;
 use sha2::{Digest, Sha256};
 
-use crate::runner::{GitError, UserEnv, UserGit};
+use crate::runner::{self, GitError, UserEnv, UserGit};
 
 /// The ignore sources a capture or snapshot walk applies on top of each directory's
 /// `.gitignore`. [`UserRepo::ignore_sources`] fills the user repo's; callers push more (a task
@@ -51,7 +51,8 @@ pub struct UserRepo {
 
 impl UserRepo {
     /// Finds the repo holding `project_root`, with the process's `HOME`, `XDG_CONFIG_HOME` and
-    /// system config, and refuses the repos in Ruling 40.
+    /// git config variables, and refuses the repos in Ruling 40. A git older than
+    /// [`MIN_GIT_VERSION`](crate::MIN_GIT_VERSION) is refused first.
     pub fn discover(project_root: &Path) -> Result<UserRepo, GitError> {
         Self::discover_in(project_root, UserEnv::from_process())
     }
@@ -63,6 +64,9 @@ impl UserRepo {
     }
 
     fn discover_in(project_root: &Path, env: UserEnv) -> Result<UserRepo, GitError> {
+        // Before discovery, whose `rev-parse --path-format` needs git 2.31, so an old git
+        // gets the version message rather than "not a work tree".
+        runner::require_git_version()?;
         let out = UserGit::discovery(
             &env,
             project_root,
