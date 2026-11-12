@@ -51,6 +51,18 @@ impl SessionStore {
         now: DateTime<Utc>,
         after_scan: impl FnOnce(),
     ) -> Result<GcReport, StoreError> {
+        self.gc_with_hooks(max_age, now, after_scan, || {})
+    }
+
+    /// `gc_with`, also running `before_remove` just before each removal, with the session's
+    /// locks held, so tests can probe them.
+    pub(crate) fn gc_with_hooks(
+        &self,
+        max_age: Duration,
+        now: DateTime<Utc>,
+        after_scan: impl FnOnce(),
+        mut before_remove: impl FnMut(),
+    ) -> Result<GcReport, StoreError> {
         let age = Age {
             max: TimeDelta::from_std(max_age).unwrap_or(TimeDelta::MAX),
             now,
@@ -62,7 +74,8 @@ impl SessionStore {
         // unseen, and whether any was live.
         let mut pinned: Vec<Flock> = Vec::new();
         let mut unreadable_live = false;
-        // Every session the scan saw, unreadable ones included: those are pinned or held back.
+        // Every session whose meta the scan read, or found unreadable (those are pinned or held
+        // back). One with no meta yet is left out, so the rescan looks at it again.
         let mut scanned: HashSet<SessionId> = HashSet::new();
         for entry in fs::read_dir(self.root.join("sessions"))? {
             let entry = entry?;
@@ -74,21 +87,21 @@ impl SessionStore {
                 continue;
             };
             let dir = entry.path();
-            scanned.insert(id);
             // Who is whose parent, from each session's meta. A session whose meta cannot be
             // read may be the child of a live lead, so it is kept and reported. One with no
             // meta at all is a creation that crashed before writing it.
             if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
                 match read_meta(&dir) {
-                    Ok(meta) => {
-                        if let Some(p) = meta
-                            .and_then(|m| m.parent)
-                            .and_then(|p| p.session.parse().ok())
-                        {
+                    // A directory with no meta yet stays unscanned, so the rescan reads it again.
+                    Ok(None) => {}
+                    Ok(Some(meta)) => {
+                        scanned.insert(id);
+                        if let Some(p) = meta.parent.and_then(|p| p.session.parse().ok()) {
                             parents.insert(id, p);
                         }
                     }
                     Err(e) => {
+                        scanned.insert(id);
                         let e = match try_lock(&dir.join("live.lock")) {
                             Ok(Probe::Free(f)) => {
                                 pinned.extend(f);
@@ -127,7 +140,13 @@ impl SessionStore {
             let hold_back = unreadable_live && may_be_a_parent;
             let mut related: Vec<SessionId> = parents.get(&id).copied().into_iter().collect();
             related.extend(children.get(&id).into_iter().flatten().copied());
-            match self.collect(id, &dir, &related, &scanned, hold_back, age) {
+            let candidate = Candidate {
+                id,
+                dir: &dir,
+                related: &related,
+                hold_back,
+            };
+            match self.collect(&candidate, &scanned, age, &mut before_remove) {
                 Ok(Collected::Kept) => {}
                 Ok(Collected::Live) => report.kept_live.push(id),
                 Ok(Collected::Removed(bytes)) => {
@@ -144,17 +163,21 @@ impl SessionStore {
         Ok(report)
     }
 
-    /// Removes one session if it is old and neither it nor a `related` session (its parent and
-    /// its children) is live. `hold_back` counts an old session as live regardless.
+    /// Removes one session if it is old and neither it nor a related session (its parent and
+    /// its children, known or created since the scan) is live.
     fn collect(
         &self,
-        id: SessionId,
-        dir: &Path,
-        related: &[SessionId],
+        candidate: &Candidate<'_>,
         scanned: &HashSet<SessionId>,
-        hold_back: bool,
         age: Age,
+        before_remove: &mut dyn FnMut(),
     ) -> io::Result<Collected> {
+        let Candidate {
+            id,
+            dir,
+            related,
+            hold_back,
+        } = *candidate;
         if !fs::symlink_metadata(dir)?.is_dir() || age.now - last_activity(dir)? <= age.max {
             return Ok(Collected::Kept);
         }
@@ -175,7 +198,8 @@ impl SessionStore {
             }
         }
         // A child created since the scan was created under this session's lock, which is now
-        // ours, so the children are final: look for any the scan missed.
+        // ours, so the children are final: look for any the scan missed. This reads the
+        // sessions directory once per removal, O(N^2) over a pass.
         for (_, child_dir) in self.unscanned(scanned)? {
             match read_meta(&child_dir) {
                 Ok(Some(m))
@@ -185,14 +209,19 @@ impl SessionStore {
                 {
                     continue;
                 }
-                // Not yet written, or unreadable: it may be a child, so keep.
-                Ok(_) | Err(_) => {}
+                // No meta: a creation still writing it, which cannot be a child of ours, since
+                // a child is created whole under our lock. Neither keep nor lock it, so its
+                // creator never waits on gc.
+                Ok(None) => continue,
+                // Unreadable, or naming us: it may be a running child.
+                Ok(Some(_)) | Err(_) => {}
             }
             match try_lock(&child_dir.join("live.lock"))? {
                 Probe::Free(f) => held.extend(f),
                 Probe::Held => return Ok(Collected::Live),
             }
         }
+        before_remove();
         let bytes = dir_size(dir)?;
         fs::remove_dir_all(dir)?;
         self.logs().remove(&id);
@@ -221,6 +250,16 @@ impl SessionStore {
         }
         Ok(out)
     }
+}
+
+/// A session gc may remove.
+struct Candidate<'a> {
+    id: SessionId,
+    dir: &'a Path,
+    /// Its parent and its known children.
+    related: &'a [SessionId],
+    /// Count it as live if it is old, because an unreadable live session may be its child.
+    hold_back: bool,
 }
 
 /// How old a session must be for gc to remove it: last activity more than `max` before `now`.

@@ -249,6 +249,16 @@ impl SessionStore {
     }
 
     fn create(&self, meta: &SessionMeta) -> Result<(SessionId, LiveLock), StoreError> {
+        self.create_with(meta, |_| {})
+    }
+
+    /// `create`, running `after_open` with the new lock file's path before it is locked, so
+    /// tests can take it first.
+    fn create_with(
+        &self,
+        meta: &SessionMeta,
+        after_open: impl FnOnce(&Path),
+    ) -> Result<(SessionId, LiveLock), StoreError> {
         let id = SessionId::new();
         let dir = self.session_dir(&id);
         create_private_dir(&dir)?;
@@ -259,7 +269,19 @@ impl SessionStore {
             .create_new(true)
             .mode(0o600)
             .open(dir.join("live.lock"))?;
-        file.lock()?;
+        after_open(&dir.join("live.lock"));
+        // Never wait: the file is brand new, so a holder is gc probing it, and a creator must
+        // not stall behind gc.
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(StoreError::Io(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!("the new session {id}'s lock was taken before its creator took it"),
+                )));
+            }
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+        }
         let json = serde_json::to_vec_pretty(meta)
             .map_err(|e| StoreError::Corrupt(format!("serializing session meta: {e}")))?;
         write_atomic(&dir.join("meta.json"), &json)?;
@@ -659,6 +681,136 @@ mod tests {
         // Free at scan time, so the lead is not held back, and the pin ends with the pass.
         assert_eq!(report.removed, vec![lead]);
         assert!(store.lock_session(&child).unwrap().is_some());
+    }
+
+    /// Finishes by hand a child creation whose directory already exists: the child's lock,
+    /// taken and returned, then its meta.
+    fn finish_child(store: &SessionStore, child: &SessionId, lead: &SessionId) -> File {
+        let dir = store.session_dir(child);
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join("live.lock"))
+            .unwrap();
+        lock.try_lock().unwrap();
+        let meta = serde_json::to_vec(&test_meta(OLD, Some(lead))).unwrap();
+        fs::write(dir.join("meta.json"), meta).unwrap();
+        lock
+    }
+
+    #[test]
+    fn a_child_whose_directory_predates_the_scan_keeps_its_parent() {
+        // The scan sees the child's directory before its meta is written. The creation then
+        // finishes and the lead lets go: the rescan must still find the running child.
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(tmp.path()).unwrap();
+        let (lead, lead_lock) = store.create_session(&test_meta(OLD, None)).unwrap();
+        let child = SessionId::new();
+        fs::create_dir(store.session_dir(&child)).unwrap();
+        let mut child_lock = None;
+        let mut lead_lock = Some(lead_lock);
+        let report = store
+            .gc_with(MONTH, later(), || {
+                child_lock = Some(finish_child(&store, &child, &lead));
+                drop(lead_lock.take());
+            })
+            .unwrap();
+        assert!(store.session_dir(&lead).exists(), "{report:?}");
+        assert!(report.kept_live.contains(&lead), "{report:?}");
+        drop(child_lock);
+    }
+
+    #[test]
+    fn rescan_ignores_a_new_session_without_meta() {
+        // Under the candidate's lock no child of it can be mid-creation, so a session dir
+        // with no meta yet (another lead being created) neither keeps the candidate nor is
+        // locked by gc.
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(tmp.path()).unwrap();
+        let lead = old_idle_lead(&store);
+        let other = SessionId::new();
+        let mut other_lock = None;
+        let report = store
+            .gc_with(MONTH, later(), || {
+                let dir = store.session_dir(&other);
+                fs::create_dir(&dir).unwrap();
+                let f = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(dir.join("live.lock"))
+                    .unwrap();
+                f.try_lock().unwrap();
+                other_lock = Some(f);
+            })
+            .unwrap();
+        assert_eq!(report.removed, vec![lead]);
+        drop(other_lock);
+
+        // And gc does not take a free one's lock either: its creator is never kept waiting.
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(tmp.path()).unwrap();
+        let lead = old_idle_lead(&store);
+        let fresh = SessionId::new();
+        let report = store
+            .gc_with(MONTH, later(), || {
+                let dir = store.session_dir(&fresh);
+                fs::create_dir(&dir).unwrap();
+                fs::write(dir.join("live.lock"), b"").unwrap();
+            })
+            .unwrap();
+        assert_eq!(report.removed, vec![lead]);
+    }
+
+    #[test]
+    fn rescan_does_not_lock_a_directory_without_meta() {
+        // Probe gc's locks while it removes the candidate.
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(tmp.path()).unwrap();
+        let _lead = old_idle_lead(&store);
+        let fresh = SessionId::new();
+        let lock_path = store.session_dir(&fresh).join("live.lock");
+        let mut probed = None;
+        store
+            .gc_with_hooks(
+                MONTH,
+                later(),
+                || {
+                    fs::create_dir(store.session_dir(&fresh)).unwrap();
+                    fs::write(&lock_path, b"").unwrap();
+                },
+                || probed = Some(lock_is_held(&lock_path)),
+            )
+            .unwrap();
+        assert_eq!(probed, Some(false), "gc held a meta-less session's lock");
+    }
+
+    #[test]
+    fn create_fails_rather_than_waits_when_its_new_lock_is_taken() {
+        // Not scoped: if create blocks, the test fails on the timeout instead of hanging.
+        let tmp = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(SessionStore::open(tmp.path()).unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let creator = std::sync::Arc::clone(&store);
+        std::thread::spawn(move || {
+            let mut taken = None;
+            let r = creator.create_with(&test_meta(OLD, None), |path| {
+                let f = File::open(path).unwrap();
+                f.try_lock().unwrap();
+                taken = Some(f);
+            });
+            tx.send(r.map(|(id, _)| id)).unwrap();
+        });
+        let r = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("create blocked on a taken lock");
+        assert!(
+            matches!(r, Err(StoreError::Io(ref e)) if e.kind() == io::ErrorKind::WouldBlock),
+            "{r:?}"
+        );
     }
 
     #[test]
