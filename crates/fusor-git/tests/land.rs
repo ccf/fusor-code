@@ -1928,3 +1928,69 @@ fn on_a_folding_directory_found_by_probe_a_case_only_landing_settles_all_after()
         assert_eq!(env.settle(&files).state, Settle::AllAfter);
     });
 }
+
+// ---------------------------------------------------------------------------------------------
+// A restore never overwrites (re-review round 2, finding 3): without the no-replace rename, a
+// taken original stays in its slot, reported, rather than being renamed back by a plain
+// renameat that could land on a file created in between.
+
+#[test]
+fn without_no_replace_settle_keeps_a_taken_original_in_its_slot() {
+    let env = setup(&[("gone", FILE, b"g\n")]);
+    let files = vec![env.change("gone", Some((FILE, b"g\n")), None)];
+    let dir = env.dir.clone();
+    let hooks = LandHooks {
+        at_write: Some(Box::new(move |_: &Path| {
+            fs::write(dir.join("gone"), b"user\n")
+        })),
+        after_swap: Some(Box::new(|_: &Path| panic!("crash after the move"))),
+        ..LandHooks::default()
+    };
+    env.apply_crashing(&files, &hooks);
+    let slot = env.stage().path.join(land::slot_name(Path::new("gone")));
+    let no_atomic = land::TestFs {
+        no_atomic_calls: true,
+        ..land::TestFs::default()
+    };
+    let settled = land::with_test_fs(no_atomic, || env.settle(&files));
+    match &settled.stage {
+        StageStatus::NotRemoved { reason } => {
+            assert!(
+                reason.contains(&land::slot_name(Path::new("gone"))),
+                "{reason}"
+            )
+        }
+        other => panic!("expected NotRemoved, got {other:?}"),
+    }
+    assert!(
+        !env.exists("gone"),
+        "settle renamed back without no-replace"
+    );
+    assert_eq!(fs::read(&slot).unwrap(), b"user\n");
+    // With the call available, the next settle puts it back.
+    let settled = env.settle(&files);
+    assert_eq!(settled.stage, StageStatus::Removed);
+    assert_eq!(env.read("gone"), b"user\n");
+}
+
+#[test]
+fn without_no_replace_apply_keeps_a_taken_original_in_its_slot() {
+    let env = setup(&[("gone", FILE, b"g\n")]);
+    let files = vec![env.change("gone", Some((FILE, b"g\n")), None)];
+    let slot = env.stage().path.join(land::slot_name(Path::new("gone")));
+    let s2 = slot.clone();
+    let hooks = LandHooks {
+        force_fallback: true,
+        // What was moved in is not what was checked: it must go back, and cannot.
+        after_swap: Some(Box::new(move |_: &Path| fs::write(&s2, b"user\n"))),
+        ..LandHooks::default()
+    };
+    match env.apply_hooked(&files, &hooks) {
+        Err(LandError::Io(e)) => {
+            assert!(e.to_string().contains(&*slot.to_string_lossy()), "{e}")
+        }
+        other => panic!("expected Io, got {other:?}"),
+    }
+    assert!(!env.exists("gone"));
+    assert_eq!(fs::read(&slot).unwrap(), b"user\n");
+}

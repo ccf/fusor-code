@@ -806,8 +806,11 @@ fn clear_slot(
     match look(&dir, &last[0])? {
         Look::Missing => match rename_noreplace(sd, slot, &dir, &last[0], true)? {
             Atomic::Done => Ok(()),
-            // Without the atomic call, onto the name just seen free.
-            Atomic::Unsupported => renameat(sd, slot, &dir, &last[0]),
+            // A plain rename could land on a file made since the name was seen free: a
+            // restore never overwrites, so without the no-replace call the slot is kept.
+            Atomic::Unsupported => Err(io::Error::other(
+                "no no-replace rename here to put it back without overwriting",
+            )),
         },
         _ => Err(io::Error::other("its path holds something else now")),
     }
@@ -1251,26 +1254,18 @@ impl Landing<'_> {
     /// back (`exchanged`) or by a no-replace rename. Returns the error to stop with: Moved when
     /// it is back, or an error naming the slot that keeps it.
     fn put_back(&self, dir: &Dir, name: &[u8], slot: &str, path: &Path, exchanged: bool) -> Stop {
+        // A restore never overwrites: without the atomic call it stays in its slot.
+        let atomic = self.hooks.atomic_calls();
         let back = if exchanged {
-            exchange(self.stage, slot.as_bytes(), dir, name, true)
+            exchange(self.stage, slot.as_bytes(), dir, name, atomic)
         } else {
-            match rename_noreplace(self.stage, slot.as_bytes(), dir, name, true) {
-                // Without the atomic call: back only onto a name still free.
-                Ok(Atomic::Unsupported) => match look(dir, name) {
-                    Ok(Look::Missing) => {
-                        renameat(self.stage, slot.as_bytes(), dir, name).map(|()| Atomic::Done)
-                    }
-                    Ok(_) => Ok(Atomic::Unsupported),
-                    Err(e) => Err(e),
-                },
-                other => other,
-            }
+            rename_noreplace(self.stage, slot.as_bytes(), dir, name, atomic)
         };
         match back {
             Ok(Atomic::Done) => Stop::Moved(path.to_path_buf()),
             Ok(Atomic::Unsupported) => Stop::Io(io::Error::other(format!(
-                "{} changed as it was written, and could not be put back, since its path holds \
-                 something new or cannot be exchanged here; its content is kept in {}/{slot}",
+                "{} changed as it was written, and could not be put back without the atomic \
+                 call that never overwrites; its content is kept in {}/{slot}",
                 path.display(),
                 self.stage_path.display()
             ))),
@@ -1861,7 +1856,7 @@ fn rename_flags(
     atomic: bool,
     kind: RenameKind,
 ) -> io::Result<Atomic> {
-    if !atomic {
+    if !atomic || test_fs().1 {
         return Ok(Atomic::Unsupported);
     }
     let (f, t) = (cstr(from_name)?, cstr(to_name)?);
