@@ -173,6 +173,7 @@ pub fn capture(
         msg,
         &mut |_| {},
         None,
+        &BTreeSet::new(),
         None,
     )
 }
@@ -182,7 +183,9 @@ pub fn capture(
 pub type NewFileAttrs<'a> = dyn FnMut(&Path) -> Result<Option<String>, GitError> + 'a;
 
 /// [`capture`] with `new_file` asked about every regular file not in the base, before it is
-/// read (Ruling 48). A file it names an attribute for is never read or streamed: it is left out
+/// read (Ruling 48), and with each directory's `.gitattributes` checked by the walk: one that
+/// is new or changed and may convert content fails closed for its subtree. `redefined` are the
+/// attribute names some macro in force redefines, which such a file may not set either. A file it names an attribute for is never read or streamed: it is left out
 /// of the commit and flagged [`Flag::Filtered`]. An error from `new_file` fails the capture.
 #[allow(clippy::too_many_arguments)]
 pub fn capture_with_attrs(
@@ -195,6 +198,7 @@ pub fn capture_with_attrs(
     caps: Caps,
     msg: &str,
     new_file: &mut NewFileAttrs<'_>,
+    redefined: &BTreeSet<String>,
 ) -> Result<Capture, CaptureError> {
     run(
         h,
@@ -207,6 +211,7 @@ pub fn capture_with_attrs(
         msg,
         &mut |_| {},
         Some(new_file),
+        redefined,
         None,
     )
 }
@@ -229,7 +234,18 @@ pub fn capture_with_hook(
     hook: &mut dyn FnMut(&Path),
 ) -> Result<Capture, CaptureError> {
     run(
-        h, tree_root, base, to_ref, src, keep_base, caps, msg, hook, None, None,
+        h,
+        tree_root,
+        base,
+        to_ref,
+        src,
+        keep_base,
+        caps,
+        msg,
+        hook,
+        None,
+        &BTreeSet::new(),
+        None,
     )
 }
 
@@ -245,6 +261,7 @@ fn run(
     msg: &str,
     hook: &mut dyn FnMut(&Path),
     new_file: Option<&mut NewFileAttrs<'_>>,
+    redefined: &BTreeSet<String>,
     // Tests only: the device the walk takes as the root's.
     root_dev: Option<u64>,
 ) -> Result<Capture, CaptureError> {
@@ -301,6 +318,7 @@ fn run(
         hook,
         new_file,
         guard_attrs,
+        redefined: redefined.clone(),
         attrs_taint: Vec::new(),
     };
     let walked = w
@@ -787,6 +805,8 @@ struct Walker<'a, 'h> {
     new_file: &'h mut NewFileAttrs<'h>,
     /// Whether changed `.gitattributes` are guarded against ([`capture_with_attrs`]).
     guard_attrs: bool,
+    /// Attribute names some macro redefines, which no changed `.gitattributes` may set.
+    redefined: BTreeSet<String>,
     /// Why the directories being walked fail closed, outermost first: each a changed or new
     /// `.gitattributes` whose rules may convert content. While any is set, no new file is read
     /// and no changed tracked file is streamed.
@@ -830,19 +850,49 @@ const HARMLESS_ATTRS: [&str; 10] = [
     "lockable",
 ];
 
-/// Why a `.gitattributes` text may make git convert content, or `None` if every line only
-/// sets, unsets or unspecifies attributes in [`HARMLESS_ATTRS`] (or `linguist-*`). A macro
-/// definition (`[attr]`), a line that does not parse and an attribute not known to be harmless
-/// are all reasons.
-pub(crate) fn risky_attributes(data: &[u8]) -> Option<String> {
+/// Git's blanks in an attributes file: a form feed or other ASCII white space is not one.
+fn attr_blank(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+/// The lines of an attributes file as git reads them: each with its leading blanks gone, and
+/// comments and empty lines left out.
+fn attr_lines(data: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
     let data = data.strip_prefix("\u{feff}".as_bytes()).unwrap_or(data);
-    for (n, line) in data.split(|b| *b == b'\n').enumerate() {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        let line = line.trim_ascii_start();
-        if line.is_empty() || line[0] == b'#' {
-            continue;
-        }
-        let at = |why: String| Some(format!("line {} {why}", n + 1));
+    data.split(|b| *b == b'\n')
+        .enumerate()
+        .map(|(n, line)| {
+            let start = line
+                .iter()
+                .position(|b| !attr_blank(*b))
+                .unwrap_or(line.len());
+            (n + 1, &line[start..])
+        })
+        .filter(|(_, line)| !line.is_empty() && line[0] != b'#')
+}
+
+/// The names that `[attr]<name>` lines in `data` define as macros.
+pub(crate) fn macro_names(data: &[u8]) -> Vec<String> {
+    attr_lines(data)
+        .filter_map(|(_, line)| line.strip_prefix(b"[attr]"))
+        .map(|rest| {
+            let end = rest
+                .iter()
+                .position(|b| attr_blank(*b))
+                .unwrap_or(rest.len());
+            String::from_utf8_lossy(&rest[..end]).into_owned()
+        })
+        .collect()
+}
+
+/// Why a `.gitattributes` text may make git convert content, or `None` if every line only
+/// sets, unsets or unspecifies attributes in [`HARMLESS_ATTRS`] (or `linguist-*`) that no
+/// macro in `redefined` has redefined. A macro definition (`[attr]`), a line that does not
+/// parse and an attribute not known to be harmless are all reasons. Blanks are git's
+/// (`[ \t\r\n]`).
+pub(crate) fn risky_attributes(data: &[u8], redefined: &BTreeSet<String>) -> Option<String> {
+    for (n, line) in attr_lines(data) {
+        let at = |why: String| Some(format!("line {n} {why}"));
         if line.starts_with(b"[attr]") {
             return at("defines an attribute macro".into());
         }
@@ -860,14 +910,11 @@ pub(crate) fn risky_attributes(data: &[u8]) -> Option<String> {
         } else {
             let end = line
                 .iter()
-                .position(|b| *b == b' ' || *b == b'\t')
+                .position(|b| attr_blank(*b))
                 .unwrap_or(line.len());
             &line[end..]
         };
-        for token in rest
-            .split(|b| *b == b' ' || *b == b'\t')
-            .filter(|t| !t.is_empty())
-        {
+        for token in rest.split(|b| attr_blank(*b)).filter(|t| !t.is_empty()) {
             let token = token
                 .strip_prefix(b"-")
                 .or_else(|| token.strip_prefix(b"!"))
@@ -885,6 +932,9 @@ pub(crate) fn risky_attributes(data: &[u8]) -> Option<String> {
                 ));
             }
             let name = std::str::from_utf8(name).unwrap_or_default();
+            if redefined.contains(name) {
+                return at(format!("sets {name}, which a macro redefines"));
+            }
             if !(HARMLESS_ATTRS.contains(&name) || name.starts_with("linguist-")) {
                 return at(format!("sets or unsets {name}, which may convert content"));
             }
@@ -1244,7 +1294,7 @@ impl Walker<'_, '_> {
             {
                 return Ok(None);
             }
-            Ok(risky_attributes(&data))
+            Ok(risky_attributes(&data, &self.redefined))
         })();
         match read {
             Ok(None) => Ok(None),
@@ -1548,7 +1598,7 @@ impl Walker<'_, '_> {
 mod device_tests {
     //! The mount-point rule, with the root's device faked, since a test cannot mount.
 
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
     use std::process::Command;
 
@@ -1615,6 +1665,7 @@ mod device_tests {
             "m",
             &mut |_| {},
             None,
+            &BTreeSet::new(),
             Some(u64::MAX),
         )
         .unwrap();
@@ -1646,6 +1697,7 @@ mod device_tests {
             "m",
             &mut |_| {},
             None,
+            &BTreeSet::new(),
             None,
         )
         .unwrap();
@@ -1686,6 +1738,7 @@ mod device_tests {
             "m",
             &mut |_| {},
             None,
+            &BTreeSet::new(),
             Some(u64::MAX),
         );
         std::fs::set_permissions(&rules, std::os::unix::fs::PermissionsExt::from_mode(0o644))
@@ -1709,7 +1762,9 @@ mod tests {
 
     #[test]
     fn only_display_and_merge_attributes_are_harmless() {
-        use super::risky_attributes as risky;
+        use super::risky_attributes;
+        let none = std::collections::BTreeSet::new();
+        let risky = |d: &[u8]| risky_attributes(d, &none);
         for ok in [
             &b""[..],
             b"# comment\n\n",
@@ -1733,6 +1788,8 @@ mod tests {
             b"\"unterminated diff\n",
             b"*.x -\n",
             b"*.x na\xffme\n",
+            b"*\rfilter=x diff\n",
+            b"\x0c#\tfilter=x\n",
         ] {
             assert!(risky(bad).is_some(), "{}", String::from_utf8_lossy(bad));
         }

@@ -6,7 +6,9 @@ use std::path::PathBuf;
 
 use fusor_protocol::task::{Flag, GitSha};
 
-use crate::capture::{Caps, CaptureError, capture_with_attrs};
+use std::collections::BTreeSet;
+
+use crate::capture::{Caps, CaptureError, capture_with_attrs, macro_names};
 use crate::harness::HarnessRepo;
 use crate::lock::LandingLock;
 use crate::runner::GitError;
@@ -55,7 +57,36 @@ pub fn take(
     let base = h
         .resolve(&format!("{head_ref}^{{commit}}"))?
         .ok_or_else(|| GitError::Refused(format!("the user's HEAD was not fed to {head_ref}")))?;
-    let paths: Vec<PathBuf> = h.ls_tree(&base)?.into_iter().map(|e| e.path).collect();
+    let entries = h.ls_tree(&base)?;
+    // Every macro name in force may stand for any attribute, so a changed `.gitattributes`
+    // may not set one: the base's root `.gitattributes`, the work tree's, `info/attributes`
+    // and the user's global attributes file.
+    let mut redefined = BTreeSet::new();
+    if let Some(e) = entries
+        .iter()
+        .find(|e| e.path.as_os_str() == ".gitattributes")
+    {
+        redefined.extend(macro_names(&h.read_blob(&e.sha)?));
+    }
+    let mut sources = vec![user.root().join(".gitattributes")];
+    sources.extend(user.attribute_files()?);
+    for file in sources {
+        // git reads none of these through a link.
+        match std::fs::symlink_metadata(&file) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(CaptureError::Io(e)),
+        }
+        let data = std::fs::read(&file).map_err(|e| {
+            CaptureError::Io(std::io::Error::new(
+                e.kind(),
+                format!("{}: {e}", file.display()),
+            ))
+        })?;
+        redefined.extend(macro_names(&data));
+    }
+    let paths: Vec<PathBuf> = entries.into_iter().map(|e| e.path).collect();
     let keep_base = user.conversion_attrs(&paths, &base)?;
     let mut src = user.ignore_sources()?;
     src.extra.push(STAGE_PATTERN.to_owned());
@@ -72,6 +103,7 @@ pub fn take(
         caps,
         "fusor: snapshot of the user's tree\n",
         &mut |p| attrs.check(p),
+        &redefined,
     )?;
     Ok(Snapshot {
         commit: c.commit,

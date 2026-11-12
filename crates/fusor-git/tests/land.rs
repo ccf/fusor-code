@@ -2356,3 +2356,31 @@ fn an_over_cap_changed_gitattributes_fails_closed() {
     assert!(in_tree(&env, &snap, "d/new.txt").is_none());
     assert!(filtered(&snap, "d/new.txt"), "{:?}", snap.flags);
 }
+
+#[test]
+fn a_macro_redefining_an_allowlisted_name_fails_closed() {
+    // PR #33 re-review: `[attr]delta filter=fake` makes `* delta` set a filter.
+    let env = setup(&[(".gitattributes", FILE, b"[attr]delta filter=fake\n")]);
+    put(&env.dir, "vault/.gitattributes", FILE, b"* delta\n");
+    put(&env.dir, "vault/token", FILE, b"TOKEN\n");
+    let snap = env.snapshot();
+    assert!(in_tree(&env, &snap, "vault/token").is_none());
+    assert!(filtered(&snap, "vault/token"), "{:?}", snap.flags);
+    assert!(!in_harness(&env, b"TOKEN\n"));
+}
+
+#[test]
+fn a_macro_in_the_global_attributes_file_also_counts() {
+    let env = setup(&[]);
+    let global = env.fx.root.join("attrs");
+    fs::write(&global, b"[attr]binary filter=fake\n").unwrap();
+    env.fx.global_config(&format!(
+        "[core]\n\tattributesFile = {}\n",
+        global.display()
+    ));
+    put(&env.dir, "vault/.gitattributes", FILE, b"* binary\n");
+    put(&env.dir, "vault/token", FILE, b"TOKEN2\n");
+    let snap = env.snapshot();
+    assert!(in_tree(&env, &snap, "vault/token").is_none());
+    assert!(filtered(&snap, "vault/token"), "{:?}", snap.flags);
+}

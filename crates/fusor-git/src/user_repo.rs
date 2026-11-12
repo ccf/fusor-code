@@ -212,6 +212,24 @@ impl UserRepo {
         })
     }
 
+    /// The attribute files that apply outside the tree: the repo's `info/attributes` and the
+    /// user's `core.attributesFile` (or git's default, `$XDG_CONFIG_HOME/git/attributes` or
+    /// `~/.config/git/attributes`). A config that cannot be read is an error.
+    pub fn attribute_files(&self) -> Result<Vec<PathBuf>, GitError> {
+        let mut files = vec![self.common_dir.join("info").join("attributes")];
+        match self.git.config_get("core.attributesFile", Some("path"))? {
+            Some(v) => files.push(self.root.join(v)),
+            None => {
+                let base = match self.git.env().xdg_config_home() {
+                    Some(x) => Some(x.to_path_buf()),
+                    None => self.git.env().home().map(|h| h.join(".config")),
+                };
+                files.extend(base.map(|b| b.join("git").join("attributes")));
+            }
+        }
+        Ok(files)
+    }
+
     fn default_excludes_file(&self) -> Option<PathBuf> {
         let base = match self.git.env().xdg_config_home() {
             Some(x) => x.to_path_buf(),
