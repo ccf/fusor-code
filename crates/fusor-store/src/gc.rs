@@ -1,8 +1,9 @@
 //! Removal of old sessions.
 
-use std::fs::{self, OpenOptions};
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -15,7 +16,8 @@ use crate::{SessionId, SessionStore, StoreError};
 pub struct GcReport {
     /// Sessions removed, in id (creation) order.
     pub removed: Vec<SessionId>,
-    /// Sessions old enough to remove but kept because their live lock is held.
+    /// Sessions old enough to remove but kept because they are live: their own lock is held,
+    /// or, for a child session, its parent's, or, for a parent, a child's.
     pub kept_live: Vec<SessionId>,
     pub bytes_freed: u64,
     /// Sessions skipped because of an error, as (directory name, error message).
@@ -23,8 +25,9 @@ pub struct GcReport {
 }
 
 impl SessionStore {
-    /// Removes sessions whose last activity is more than `max_age` before `now`, except those
-    /// whose live lock is held.
+    /// Removes sessions whose last activity is more than `max_age` before `now`, except live
+    /// ones. A session is live while its lock is held; a child session is also live while its
+    /// parent's lock is held, and a parent is kept while any child is live.
     ///
     /// Last activity is the latest of `meta.created_at` and the modification times of the
     /// session directory and its log. Entries in `sessions/` that are not session ids in
@@ -33,20 +36,32 @@ impl SessionStore {
     pub fn gc(&self, max_age: Duration, now: DateTime<Utc>) -> Result<GcReport, StoreError> {
         let max_age = TimeDelta::from_std(max_age).unwrap_or(TimeDelta::MAX);
         let mut report = GcReport::default();
+        let mut found: Vec<(String, SessionId, PathBuf)> = Vec::new();
         for entry in fs::read_dir(self.root.join("sessions"))? {
             let entry = entry?;
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
             // Only the canonical form the store writes, so other names are never removed.
-            let Some(id) = name
-                .parse::<SessionId>()
-                .ok()
-                .filter(|id| id.to_string() == name)
-            else {
+            let Some(id) = SessionId::from_dir_name(&name) else {
                 continue;
             };
-            match self.collect(id, &entry.path(), max_age, now) {
+            found.push((name, id, entry.path()));
+        }
+        // Who is whose parent, from each session's meta. A meta that does not read is a
+        // session with no known parent.
+        let parents: HashMap<SessionId, SessionId> = found
+            .iter()
+            .filter_map(|(_, id, dir)| Some((*id, parent_of(dir)?)))
+            .collect();
+        let mut children: HashMap<SessionId, Vec<SessionId>> = HashMap::new();
+        for (child, parent) in &parents {
+            children.entry(*parent).or_default().push(*child);
+        }
+        for (name, id, dir) in found {
+            let mut related: Vec<SessionId> = parents.get(&id).copied().into_iter().collect();
+            related.extend(children.get(&id).into_iter().flatten().copied());
+            match self.collect(id, &dir, &related, max_age, now) {
                 Ok(Collected::Kept) => {}
                 Ok(Collected::Live) => report.kept_live.push(id),
                 Ok(Collected::Removed(bytes)) => {
@@ -62,39 +77,66 @@ impl SessionStore {
         Ok(report)
     }
 
-    /// Removes one session if it is old and not live.
+    /// Removes one session if it is old and neither it nor a `related` session (its parent and
+    /// its children) is live.
     fn collect(
         &self,
         id: SessionId,
         dir: &Path,
+        related: &[SessionId],
         max_age: TimeDelta,
         now: DateTime<Utc>,
     ) -> io::Result<Collected> {
         if !fs::symlink_metadata(dir)?.is_dir() || now - last_activity(dir)? <= max_age {
             return Ok(Collected::Kept);
         }
-        // Holding the lock while removing keeps the session from being reopened mid-way.
-        let lock = match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(dir.join("live.lock"))
-        {
-            Ok(f) => Some(f),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
-        if let Some(f) = &lock {
-            match f.try_lock() {
-                Ok(()) => {}
-                Err(fs::TryLockError::WouldBlock) => return Ok(Collected::Live),
-                Err(fs::TryLockError::Error(e)) => return Err(e),
+        // Holding the locks while removing keeps the session from being reopened mid-way, and
+        // its parent or a child from starting meanwhile.
+        let mut held = Vec::new();
+        for lock in std::iter::once(dir.join("live.lock")).chain(
+            related
+                .iter()
+                .map(|r| self.session_dir(r).join("live.lock")),
+        ) {
+            match try_lock(&lock)? {
+                Probe::Free(f) => held.extend(f),
+                Probe::Held => return Ok(Collected::Live),
             }
         }
         let bytes = dir_size(dir)?;
         fs::remove_dir_all(dir)?;
         self.logs().remove(&id);
+        self.journals().remove(&id);
+        drop(held);
         Ok(Collected::Removed(bytes))
     }
+}
+
+enum Probe {
+    /// Not held by anyone else: the file, now locked by us, or `None` if there is none.
+    Free(Option<File>),
+    Held,
+}
+
+/// Takes the lock at `path` if it is free.
+fn try_lock(path: &Path) -> io::Result<Probe> {
+    let f = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Probe::Free(None)),
+        Err(e) => return Err(e),
+    };
+    match f.try_lock() {
+        Ok(()) => Ok(Probe::Free(Some(f))),
+        Err(fs::TryLockError::WouldBlock) => Ok(Probe::Held),
+        Err(fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// The parent session named in the session's meta, if any.
+fn parent_of(dir: &Path) -> Option<SessionId> {
+    let meta =
+        serde_json::from_slice::<SessionMeta>(&fs::read(dir.join("meta.json")).ok()?).ok()?;
+    meta.parent?.session.parse().ok()
 }
 
 enum Collected {
@@ -105,8 +147,10 @@ enum Collected {
 
 fn last_activity(dir: &Path) -> io::Result<DateTime<Utc>> {
     let mut last: DateTime<Utc> = fs::metadata(dir)?.modified()?.into();
-    if let Ok(m) = fs::metadata(dir.join("log.jsonl")) {
-        last = last.max(m.modified()?.into());
+    for file in ["log.jsonl", "journal.jsonl"] {
+        if let Ok(m) = fs::metadata(dir.join(file)) {
+            last = last.max(m.modified()?.into());
+        }
     }
     if let Some(meta) = fs::read(dir.join("meta.json"))
         .ok()

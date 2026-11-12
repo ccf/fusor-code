@@ -15,6 +15,7 @@ impl SessionStore {
     /// Stores `bytes` in the locked session under their SHA-256. Storing the same bytes again
     /// is a no-op.
     pub fn put_blob(&self, lock: &LiveLock, bytes: &[u8]) -> Result<BlobRef, StoreError> {
+        self.check_lock(lock)?;
         let r = BlobRef {
             sha256: hex(&Sha256::digest(bytes)),
             len: bytes.len() as u64,
@@ -32,6 +33,7 @@ impl SessionStore {
     /// Stores the contents of the file at `path` as a blob, streaming it. The source file is
     /// left in place.
     pub fn put_blob_from_file(&self, lock: &LiveLock, path: &Path) -> Result<BlobRef, StoreError> {
+        self.check_lock(lock)?;
         let mut src = File::open(path)?;
         let dir = self.blobs_dir(lock.id());
         let (mut file, tmp) = create_temp_file(&dir, ".tmp-")?;
@@ -102,6 +104,7 @@ impl SessionStore {
 
     /// Creates a new, empty mode 0600 file under the locked session's `spill/`.
     pub fn spill_file(&self, lock: &LiveLock) -> Result<(File, PathBuf), StoreError> {
+        self.check_lock(lock)?;
         Ok(create_temp_file(
             &self.session_dir(lock.id()).join("spill"),
             "",

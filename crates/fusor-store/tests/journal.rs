@@ -1,0 +1,479 @@
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::fd::BorrowedFd;
+use std::path::Path;
+use std::time::Duration;
+
+use chrono::{DateTime, TimeZone, Utc};
+use fusor_protocol::ParentRef;
+use fusor_protocol::journal::JournalEntry;
+use fusor_protocol::{
+    AgentRole, CacheTtl, Effort, LogEvent, ModelRef, ProviderId, SessionMeta, SessionOutcome,
+};
+use fusor_store::{SCHEMA_VERSION, SessionId, SessionStore, StoreError};
+
+fn meta(created_at: DateTime<Utc>) -> SessionMeta {
+    SessionMeta {
+        created_at,
+        cwd: "/work".into(),
+        project_root: "/work".into(),
+        model: ModelRef {
+            provider: ProviderId::Anthropic,
+            model: "claude-opus-5-5".into(),
+        },
+        effort: Effort::Medium,
+        cache_ttl: CacheTtl::OneHour,
+        unattended: true,
+        fusor_version: "0.0.1".into(),
+        parent: None,
+        role: AgentRole::Lead,
+        approve_exec_config: false,
+    }
+}
+
+fn child_meta(created_at: DateTime<Utc>, parent: &SessionId) -> SessionMeta {
+    SessionMeta {
+        parent: Some(ParentRef {
+            session: parent.to_string(),
+            task: "t1".parse().unwrap(),
+            attempt: 1,
+        }),
+        role: AgentRole::Sidekick,
+        ..meta(created_at)
+    }
+}
+
+fn msg(text: &str) -> JournalEntry {
+    JournalEntry::HumanMessage { text: text.into() }
+}
+
+fn session_file(root: &Path, id: &SessionId, name: &str) -> std::path::PathBuf {
+    root.join("sessions").join(id.to_string()).join(name)
+}
+
+#[test]
+fn journal_round_trips_in_order_with_its_own_seq() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    // The log has its own sequence: a log record first must not shift the journal's seqs.
+    store
+        .append(
+            &lock,
+            &LogEvent::SessionEnded {
+                outcome: SessionOutcome::Completed,
+            },
+        )
+        .unwrap();
+    let log_before = fs::read(session_file(tmp.path(), &id, "log.jsonl")).unwrap();
+
+    let entries = [msg("one"), msg("two"), msg("three")];
+    let seqs: Vec<u64> = entries
+        .iter()
+        .map(|e| store.journal_append(&lock, e).unwrap())
+        .collect();
+    assert_eq!(seqs, vec![0, 1, 2]);
+
+    let records = store.read_journal(&id).unwrap();
+    assert_eq!(records.len(), 3);
+    for (i, (rec, e)) in records.iter().zip(&entries).enumerate() {
+        assert_eq!(rec.seq, i as u64);
+        assert_eq!(rec.schema, SCHEMA_VERSION);
+        assert_eq!(&rec.entry, e);
+    }
+    assert_eq!(
+        fs::read(session_file(tmp.path(), &id, "log.jsonl")).unwrap(),
+        log_before
+    );
+    assert_eq!(store.read_log(&id).unwrap().len(), 1);
+
+    // Each line is a `{seq, ts, schema, entry}` record.
+    let text = fs::read_to_string(session_file(tmp.path(), &id, "journal.jsonl")).unwrap();
+    let first: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    let keys: Vec<&str> = first
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(keys.len(), 4);
+    for k in ["seq", "ts", "schema", "entry"] {
+        assert!(keys.contains(&k), "{k} missing from {first}");
+    }
+
+    // A restarted process reads the same journal and continues its sequence.
+    let reopened = SessionStore::open(tmp.path()).unwrap();
+    assert_eq!(reopened.read_journal(&id).unwrap(), records);
+    assert_eq!(reopened.journal_append(&lock, &msg("four")).unwrap(), 3);
+}
+
+#[test]
+fn journal_of_a_session_without_one_is_empty() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let (id, _lock) = store.create_session(&meta(Utc::now())).unwrap();
+    assert!(store.read_journal(&id).unwrap().is_empty());
+}
+
+#[test]
+fn journal_torn_tail_is_dropped_and_truncated() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    store.journal_append(&lock, &msg("a")).unwrap();
+    store.journal_append(&lock, &msg("b")).unwrap();
+    let path = session_file(tmp.path(), &id, "journal.jsonl");
+
+    let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+    f.write_all(b"{\"seq\":2,\"en").unwrap();
+    drop(f);
+    assert_eq!(store.read_journal(&id).unwrap().len(), 2);
+    // The same store notices the torn tail rather than gluing onto it.
+    assert_eq!(store.journal_append(&lock, &msg("c")).unwrap(), 2);
+    let records = store.read_journal(&id).unwrap();
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[2].entry, msg("c"));
+
+    // A restarted process recovers the same way, and a tail longer than the next record is
+    // cut off rather than overwritten.
+    let long_tail = [b"{\"seq\":3,\"en".as_slice(), &[b'x'; 4096]].concat();
+    let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+    f.write_all(&long_tail).unwrap();
+    drop(f);
+    let reopened = SessionStore::open(tmp.path()).unwrap();
+    assert_eq!(reopened.read_journal(&id).unwrap().len(), 3);
+    assert_eq!(reopened.journal_append(&lock, &msg("d")).unwrap(), 3);
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("xxx"));
+    assert!(text.ends_with('\n'));
+    assert_eq!(text.lines().count(), 4);
+    for line in text.lines() {
+        serde_json::from_str::<serde_json::Value>(line).unwrap();
+    }
+}
+
+#[test]
+fn journal_committed_newer_schema_line_is_refused_not_dropped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    store.journal_append(&lock, &msg("a")).unwrap();
+    let path = session_file(tmp.path(), &id, "journal.jsonl");
+    let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+    f.write_all(
+        br#"{"seq":1,"ts":"2026-11-12T00:00:00Z","schema":3,"entry":{"type":"future_thing"}}"#,
+    )
+    .unwrap();
+    f.write_all(b"\n").unwrap();
+    drop(f);
+    let before = fs::read(&path).unwrap();
+    assert!(matches!(
+        store.read_journal(&id),
+        Err(StoreError::NewerSchema {
+            found: 3,
+            supported: 2
+        })
+    ));
+    assert!(matches!(
+        store.journal_append(&lock, &msg("b")),
+        Err(StoreError::NewerSchema { .. })
+    ));
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn journal_record_with_unknown_fields_still_reads() {
+    // A newer binary may add fields to a record of this schema; an older one keeps reading.
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let path = session_file(tmp.path(), &id, "journal.jsonl");
+    fs::write(
+        &path,
+        concat!(
+            r#"{"seq":0,"ts":"2026-11-12T00:00:00Z","schema":2,"extra":1,"#,
+            r#""entry":{"type":"human_message","text":"hi","later":true}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let records = store.read_journal(&id).unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].entry, msg("hi"));
+    assert_eq!(store.journal_append(&lock, &msg("next")).unwrap(), 1);
+}
+
+#[test]
+fn v1_store_migrates_to_v2() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("store.json"), br#"{"schema":1}"#).unwrap();
+    SessionStore::open(tmp.path()).unwrap();
+    let store_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(tmp.path().join("store.json")).unwrap()).unwrap();
+    assert_eq!(store_json, serde_json::json!({ "schema": 2 }));
+}
+
+#[test]
+fn new_store_writes_v2_without_migrating() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("home");
+    SessionStore::open(&root).unwrap();
+    let store_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("store.json")).unwrap()).unwrap();
+    assert_eq!(store_json, serde_json::json!({ "schema": 2 }));
+    // Opening it again is a no-op.
+    SessionStore::open(&root).unwrap();
+    assert_eq!(
+        fs::read(root.join("store.json")).unwrap(),
+        br#"{"schema":2}"#
+    );
+}
+
+#[test]
+fn store_with_schema_0_is_refused_not_migrated() {
+    // No store was ever written at schema 0, so the v0 step must never run quietly.
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("store.json"), br#"{"schema":0}"#).unwrap();
+    assert!(SessionStore::open(tmp.path()).is_err());
+    assert_eq!(
+        fs::read(tmp.path().join("store.json")).unwrap(),
+        br#"{"schema":0}"#
+    );
+}
+
+/// The bytes an M0 binary wrote: schema-1 `store.json`, `meta.json` without the M1 fields and
+/// schema-1 log records.
+fn write_m0_store(root: &Path) -> SessionId {
+    let id: SessionId = "019a7a3c-1f00-7000-8000-0123456789ab".parse().unwrap();
+    let dir = root.join("sessions").join(id.to_string());
+    fs::create_dir_all(dir.join("blobs")).unwrap();
+    fs::create_dir_all(dir.join("spill")).unwrap();
+    fs::write(root.join("store.json"), br#"{"schema":1}"#).unwrap();
+    fs::write(
+        dir.join("meta.json"),
+        r#"{
+  "created_at": "2026-11-01T10:00:00Z",
+  "cwd": "/work",
+  "project_root": "/work",
+  "model": { "provider": "anthropic", "model": "claude-opus-5-5" },
+  "effort": "medium",
+  "cache_ttl": "1h",
+  "unattended": true,
+  "fusor_version": "0.0.1"
+}"#,
+    )
+    .unwrap();
+    fs::write(dir.join("live.lock"), b"").unwrap();
+    fs::write(
+        dir.join("log.jsonl"),
+        concat!(
+            r#"{"seq":0,"ts":"2026-11-01T10:00:00Z","schema":1,"event":{"type":"session_ended","outcome":"completed"}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    id
+}
+
+#[test]
+fn m0_store_stays_readable_after_migration() {
+    let tmp = tempfile::tempdir().unwrap();
+    let id = write_m0_store(tmp.path());
+    let store = SessionStore::open(tmp.path()).unwrap();
+
+    let log = store.read_log(&id).unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].schema, 1);
+    let sessions = store.sessions().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].0, id);
+    assert_eq!(sessions[0].1.parent, None);
+    assert_eq!(sessions[0].1.role, AgentRole::Lead);
+    assert_eq!(store.latest_lead().unwrap(), Some(id));
+    assert!(store.read_journal(&id).unwrap().is_empty());
+
+    // The session can be locked and written to again; old and new records coexist.
+    let lock = store.lock_session(&id).unwrap().expect("lock is free");
+    assert_eq!(
+        store
+            .append(
+                &lock,
+                &LogEvent::SessionEnded {
+                    outcome: SessionOutcome::Interrupted
+                }
+            )
+            .unwrap(),
+        1
+    );
+    assert_eq!(store.journal_append(&lock, &msg("m1")).unwrap(), 0);
+    let log = store.read_log(&id).unwrap();
+    assert_eq!(
+        log.iter().map(|r| r.schema).collect::<Vec<_>>(),
+        vec![1, SCHEMA_VERSION]
+    );
+}
+
+#[test]
+fn lock_session_returns_none_while_held_and_some_after_drop() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    assert!(store.lock_session(&id).unwrap().is_none());
+    drop(lock);
+    let again = store.lock_session(&id).unwrap().expect("lock is free");
+    assert_eq!(again.id(), &id);
+    assert!(store.lock_session(&id).unwrap().is_none());
+    // The relocked session can be written to.
+    store.journal_append(&again, &msg("resumed")).unwrap();
+}
+
+#[test]
+fn lock_session_rechecks_the_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    drop(lock);
+    let dir = tmp.path().join("sessions").join(id.to_string());
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(matches!(
+        store.lock_session(&id),
+        Err(StoreError::Corrupt(_))
+    ));
+    // Nothing was recreated in its place.
+    assert!(!dir.exists());
+}
+
+#[test]
+fn lock_from_another_root_cannot_write() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = SessionStore::open(&tmp.path().join("a")).unwrap();
+    let b = SessionStore::open(&tmp.path().join("b")).unwrap();
+    let (id, lock_a) = a.create_session(&meta(Utc::now())).unwrap();
+    // The same session id under the other root.
+    let src = tmp.path().join("a").join("sessions").join(id.to_string());
+    let dst = tmp.path().join("b").join("sessions").join(id.to_string());
+    fs::create_dir(&dst).unwrap();
+    fs::copy(src.join("meta.json"), dst.join("meta.json")).unwrap();
+    fs::create_dir(dst.join("blobs")).unwrap();
+    fs::create_dir(dst.join("spill")).unwrap();
+
+    assert!(b.journal_append(&lock_a, &msg("x")).is_err());
+    assert!(
+        b.append(
+            &lock_a,
+            &LogEvent::SessionEnded {
+                outcome: SessionOutcome::Completed
+            }
+        )
+        .is_err()
+    );
+    assert!(b.put_blob(&lock_a, b"x").is_err());
+    assert!(b.spill_file(&lock_a).is_err());
+    assert!(!dst.join("journal.jsonl").exists());
+    assert!(!dst.join("log.jsonl").exists());
+    assert_eq!(fs::read_dir(dst.join("blobs")).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(dst.join("spill")).unwrap().count(), 0);
+    // Its own store still accepts it.
+    a.journal_append(&lock_a, &msg("x")).unwrap();
+}
+
+#[test]
+fn gc_keeps_children_of_a_live_parent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let old = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let now = Utc::now() + chrono::Duration::days(365);
+    let max_age = Duration::from_secs(30 * 24 * 3600);
+
+    // A live lead with an idle child: the child is kept while the lead runs.
+    let (lead, lead_lock) = store.create_session(&meta(old)).unwrap();
+    let (child, child_lock) = store.create_session(&child_meta(old, &lead)).unwrap();
+    drop(child_lock);
+
+    // An idle lead with a live child: the lead is kept while the child runs.
+    let (lead2, lead2_lock) = store.create_session(&meta(old)).unwrap();
+    drop(lead2_lock);
+    let (child2, child2_lock) = store.create_session(&child_meta(old, &lead2)).unwrap();
+
+    // An idle lead with an idle child: both go.
+    let (lead3, lead3_lock) = store.create_session(&meta(old)).unwrap();
+    drop(lead3_lock);
+    let (child3, child3_lock) = store.create_session(&child_meta(old, &lead3)).unwrap();
+    drop(child3_lock);
+
+    let report = store.gc(max_age, now).unwrap();
+    let mut removed = vec![lead3, child3];
+    removed.sort();
+    assert_eq!(report.removed, removed);
+    let mut kept = vec![lead, child, lead2, child2];
+    kept.sort();
+    assert_eq!(report.kept_live, kept);
+    for id in [lead, child, lead2, child2] {
+        assert!(tmp.path().join("sessions").join(id.to_string()).exists());
+    }
+
+    // Once the lead stops, its idle child goes with it.
+    drop(lead_lock);
+    drop(child2_lock);
+    let report = store.gc(max_age, now).unwrap();
+    let mut removed = vec![lead, child, lead2, child2];
+    removed.sort();
+    assert_eq!(report.removed, removed);
+}
+
+#[test]
+fn latest_lead_skips_child_sessions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    assert_eq!(store.latest_lead().unwrap(), None);
+    let (old_lead, _l0) = store.create_session(&meta(Utc::now())).unwrap();
+    let (lead, _l1) = store.create_session(&meta(Utc::now())).unwrap();
+    let (c1, _l2) = store
+        .create_session(&child_meta(Utc::now(), &lead))
+        .unwrap();
+    let (c2, _l3) = store
+        .create_session(&child_meta(Utc::now(), &lead))
+        .unwrap();
+    assert_eq!(store.latest_lead().unwrap(), Some(lead));
+
+    let mut children = store.children(&lead).unwrap();
+    children.sort();
+    assert_eq!(children, vec![c1, c2]);
+    assert!(store.children(&old_lead).unwrap().is_empty());
+    let ids: Vec<SessionId> = store.sessions().unwrap().into_iter().map(|s| s.0).collect();
+    assert_eq!(ids, vec![old_lead, lead, c1, c2]);
+}
+
+#[test]
+fn sessions_skips_a_directory_without_meta() {
+    // A session being created has its directory before its meta.json.
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let (lead, _l) = store.create_session(&meta(Utc::now())).unwrap();
+    let half: SessionId = "019a7a3c-1f00-7000-8000-0123456789ab".parse().unwrap();
+    fs::create_dir(tmp.path().join("sessions").join(half.to_string())).unwrap();
+    let ids: Vec<SessionId> = store.sessions().unwrap().into_iter().map(|s| s.0).collect();
+    assert_eq!(ids, vec![lead]);
+}
+
+#[test]
+fn session_tag_is_the_last_12_hex_characters() {
+    let id: SessionId = "019a7a3c-1f00-7000-8000-0123456789ab".parse().unwrap();
+    assert_eq!(id.tag(), "0123456789ab");
+}
+
+#[test]
+fn live_lock_unlocks_even_when_its_fd_was_duplicated() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    // A duplicate shares the open file description, and so the flock, as a forked child's
+    // inherited descriptor would.
+    let dup = unsafe { BorrowedFd::borrow_raw(lock.as_raw_fd()) }
+        .try_clone_to_owned()
+        .unwrap();
+    drop(lock);
+    let other = SessionStore::open(tmp.path()).unwrap();
+    assert!(other.lock_session(&id).unwrap().is_some());
+    drop(dup);
+}

@@ -9,13 +9,31 @@ use serde::{Deserialize, Serialize};
 use crate::{StoreError, write_atomic};
 
 /// The schema this build reads and writes, recorded in `store.json` and in every log record.
-pub const SCHEMA_VERSION: u32 = 1;
+///
+/// Schema 2 adds the journal and child sessions (Ruling 35). Nothing on disk changes, but an
+/// M0 binary refuses a schema-2 store rather than listing sidekick sessions as its own.
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// One migration step over the store root. `steps[v]` migrates schema `v` to `v + 1`.
 pub type Migration = fn(&Path) -> io::Result<()>;
 
-/// The production migrations, indexed by source version. Empty in M0.
-const MIGRATIONS: &[Migration] = &[];
+/// The production migrations, indexed by source version.
+const MIGRATIONS: &[Migration] = &[no_store_has_v0, v1_to_v2];
+
+/// Index 0 is never run: a new store is written at the current schema directly, so no store
+/// is at schema 0. A `store.json` that says 0 was not written by Fusor.
+fn no_store_has_v0(root: &Path) -> io::Result<()> {
+    Err(io::Error::other(format!(
+        "{}: no Fusor store has schema 0",
+        root.join("store.json").display()
+    )))
+}
+
+/// Schema 2 adds `journal.jsonl` and `SessionMeta.parent`, both absent from M0 sessions, which
+/// read as having no journal and no parent. Only the recorded version changes.
+fn v1_to_v2(_root: &Path) -> io::Result<()> {
+    Ok(())
+}
 
 #[derive(Serialize, Deserialize)]
 struct StoreFile {

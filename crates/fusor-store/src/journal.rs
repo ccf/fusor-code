@@ -1,0 +1,53 @@
+//! The supervisor's journal, `sessions/<id>/journal.jsonl`: a second append-only file per
+//! session with its own seq, the same record shape as the log and the same torn-tail
+//! recovery (see `jsonl`).
+
+use chrono::{DateTime, Utc};
+use fusor_protocol::journal::JournalEntry;
+use serde::{Deserialize, Serialize};
+
+use crate::jsonl::{self, Record};
+use crate::{LiveLock, SessionId, SessionStore, StoreError};
+
+/// One line of the journal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalRecord {
+    pub seq: u64,
+    pub ts: DateTime<Utc>,
+    pub schema: u32,
+    pub entry: JournalEntry,
+}
+
+impl Record for JournalRecord {
+    type Body = JournalEntry;
+    const BODY: &'static str = "entry";
+    const WHAT: &'static str = "journal entry";
+
+    fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    fn schema(&self) -> u32 {
+        self.schema
+    }
+}
+
+impl SessionStore {
+    /// Appends one entry to the locked session's journal, syncs it to disk and returns its seq.
+    /// The caller must not start the effect the entry describes until this returns `Ok`.
+    pub fn journal_append(&self, lock: &LiveLock, e: &JournalEntry) -> Result<u64, StoreError> {
+        self.check_lock(lock)?;
+        let id = lock.id();
+        jsonl::append(&mut self.journals(), id, &self.journal_path(id), e)
+    }
+
+    /// Reads the session's journal. A torn final line is dropped; any other bad line is an
+    /// error. A session that never journalled has an empty journal.
+    pub fn read_journal(&self, id: &SessionId) -> Result<Vec<JournalRecord>, StoreError> {
+        jsonl::read_all(&self.journal_path(id), &self.session_dir(id))
+    }
+
+    fn journal_path(&self, id: &SessionId) -> std::path::PathBuf {
+        self.session_dir(id).join("journal.jsonl")
+    }
+}

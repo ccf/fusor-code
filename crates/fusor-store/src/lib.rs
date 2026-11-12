@@ -7,6 +7,7 @@
 //! sessions/<id>/meta.json          SessionMeta
 //! sessions/<id>/live.lock          advisory lock held while the session runs
 //! sessions/<id>/log.jsonl          one LogRecord per line
+//! sessions/<id>/journal.jsonl      one JournalRecord per line
 //! sessions/<id>/blobs/<sha256>     content-addressed blobs
 //! sessions/<id>/spill/<uuid>       spill files for captured tool output
 //! ```
@@ -15,14 +16,16 @@
 
 mod blob;
 mod gc;
+mod journal;
+mod jsonl;
 mod log;
 mod schema;
 
 use std::collections::HashMap;
 use std::fmt;
-use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard};
@@ -31,6 +34,7 @@ use fusor_protocol::SessionMeta;
 use uuid::Uuid;
 
 pub use gc::GcReport;
+pub use journal::JournalRecord;
 pub use log::LogRecord;
 pub use schema::{Migration, SCHEMA_VERSION, migrate};
 
@@ -41,6 +45,21 @@ pub struct SessionId(Uuid);
 impl SessionId {
     fn new() -> Self {
         SessionId(Uuid::now_v7())
+    }
+
+    /// The last 12 hex characters of the id: its 48 random bits, so sessions started in the
+    /// same millisecond still have different tags (Ruling 75). Landing addresses and temp
+    /// names use it.
+    pub fn tag(&self) -> String {
+        let simple = self.0.simple().to_string();
+        simple[simple.len() - 12..].to_owned()
+    }
+
+    /// Parses a directory name, accepting only the canonical form the store writes.
+    fn from_dir_name(name: &str) -> Option<Self> {
+        name.parse::<SessionId>()
+            .ok()
+            .filter(|id| id.to_string() == name)
     }
 }
 
@@ -100,7 +119,8 @@ impl From<io::Error> for StoreError {
 }
 
 /// The advisory lock on `sessions/<id>/live.lock`, held while the session runs.
-/// Dropping it releases the lock.
+/// Dropping it releases the lock with an explicit `flock(LOCK_UN)`, so a descriptor duplicated
+/// from it (as a forked child inherits one) does not keep the session locked (Ruling 88).
 ///
 /// Every write to a session takes its `LiveLock`, so nothing can write to a session that gc
 /// may remove: gc removes only sessions whose lock it can take itself. Reads take the id.
@@ -123,16 +143,33 @@ impl From<io::Error> for StoreError {
 /// store.read_log(&id).unwrap();
 /// # }
 /// ```
+///
+/// A lock records its session directory, and a store refuses a lock taken under another root.
 #[derive(Debug)]
 pub struct LiveLock {
     id: SessionId,
-    _file: File,
+    dir: PathBuf,
+    file: File,
 }
 
 impl LiveLock {
     /// The session this lock is held on.
     pub fn id(&self) -> &SessionId {
         &self.id
+    }
+
+    /// The lock's descriptor, for tests that duplicate it.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        std::os::fd::AsRawFd::as_raw_fd(&self.file)
+    }
+}
+
+impl Drop for LiveLock {
+    fn drop(&mut self) {
+        // The flock belongs to the open file description, which any duplicate of the
+        // descriptor shares; closing ours alone would not release it.
+        let _ = self.file.unlock();
     }
 }
 
@@ -141,7 +178,9 @@ impl LiveLock {
 pub struct SessionStore {
     root: PathBuf,
     /// Open logs, keyed by session, with the next seq and the end of the last good record.
-    logs: Mutex<HashMap<SessionId, log::Writer>>,
+    logs: Mutex<HashMap<SessionId, jsonl::Writer<LogRecord>>>,
+    /// Open journals, kept the same way.
+    journals: Mutex<HashMap<SessionId, jsonl::Writer<JournalRecord>>>,
 }
 
 impl SessionStore {
@@ -162,6 +201,7 @@ impl SessionStore {
         Ok(SessionStore {
             root: root.to_path_buf(),
             logs: Mutex::new(HashMap::new()),
+            journals: Mutex::new(HashMap::new()),
         })
     }
 
@@ -185,16 +225,143 @@ impl SessionStore {
         create_private_dir(&dir.join("spill"))?;
         fsync_dir(&dir)?;
         fsync_dir(&self.root.join("sessions"))?;
-        Ok((id, LiveLock { id, _file: file }))
+        Ok((id, LiveLock { id, dir, file }))
+    }
+
+    /// Takes the live lock of an existing session, to write to it again. `None` when another
+    /// holder has it.
+    ///
+    /// gc removes a session while holding its lock, so once the lock is taken this checks
+    /// that the lock file is still the one in the session directory; a session removed
+    /// meanwhile is `Corrupt`, as is one with no lock file.
+    pub fn lock_session(&self, id: &SessionId) -> Result<Option<LiveLock>, StoreError> {
+        self.lock_session_with(id, || {})
+    }
+
+    /// `lock_session`, running `between` after the lock file is opened and before it is
+    /// locked, so tests can race it.
+    fn lock_session_with(
+        &self,
+        id: &SessionId,
+        between: impl FnOnce(),
+    ) -> Result<Option<LiveLock>, StoreError> {
+        let dir = self.session_dir(id);
+        let path = dir.join("live.lock");
+        let file = match OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(StoreError::Corrupt(format!(
+                    "session {id} has no lock file at {}",
+                    path.display()
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        between();
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+        }
+        let held = file.metadata()?;
+        match fs::metadata(&path) {
+            Ok(m) if m.dev() == held.dev() && m.ino() == held.ino() => {}
+            Ok(_) => {
+                return Err(StoreError::Corrupt(format!(
+                    "session {id} was replaced while it was being locked"
+                )));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(StoreError::Corrupt(format!(
+                    "session {id} was removed while it was being locked"
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        }
+        Ok(Some(LiveLock { id: *id, dir, file }))
+    }
+
+    /// Every session with a `meta.json`, in id (creation) order. Directories that are not
+    /// canonical session ids, and sessions still being created, are skipped.
+    pub fn sessions(&self) -> Result<Vec<(SessionId, SessionMeta)>, StoreError> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(self.root.join("sessions"))? {
+            let entry = entry?;
+            let Some(id) = entry
+                .file_name()
+                .to_str()
+                .and_then(SessionId::from_dir_name)
+            else {
+                continue;
+            };
+            let path = entry.path().join("meta.json");
+            let bytes = match fs::read(&path) {
+                Ok(b) => b,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let meta = serde_json::from_slice::<SessionMeta>(&bytes)
+                .map_err(|e| StoreError::Corrupt(format!("{}: {e}", path.display())))?;
+            out.push((id, meta));
+        }
+        out.sort_by_key(|(id, _)| *id);
+        Ok(out)
+    }
+
+    /// The child sessions (sidekick attempts) of `parent`, in id order.
+    pub fn children(&self, parent: &SessionId) -> Result<Vec<SessionId>, StoreError> {
+        let parent = parent.to_string();
+        Ok(self
+            .sessions()?
+            .into_iter()
+            .filter(|(_, m)| m.parent.as_ref().is_some_and(|p| p.session == parent))
+            .map(|(id, _)| id)
+            .collect())
+    }
+
+    /// The newest session with no parent: what "the latest session" means (Ruling 35).
+    pub fn latest_lead(&self) -> Result<Option<SessionId>, StoreError> {
+        Ok(self
+            .sessions()?
+            .into_iter()
+            .rev()
+            .find(|(_, m)| m.parent.is_none())
+            .map(|(id, _)| id))
     }
 
     fn session_dir(&self, id: &SessionId) -> PathBuf {
         self.root.join("sessions").join(id.to_string())
     }
 
-    fn logs(&self) -> MutexGuard<'_, HashMap<SessionId, log::Writer>> {
+    /// Refuses a lock taken on a session directory outside this store's root.
+    fn check_lock(&self, lock: &LiveLock) -> Result<(), StoreError> {
+        let ours = self.session_dir(&lock.id);
+        if lock.dir == ours || same_dir(&lock.dir, &ours) {
+            return Ok(());
+        }
+        Err(StoreError::Corrupt(format!(
+            "the lock on session {} was taken in {}, not in this store at {}",
+            lock.id,
+            lock.dir.display(),
+            self.root.display()
+        )))
+    }
+
+    fn logs(&self) -> MutexGuard<'_, HashMap<SessionId, jsonl::Writer<LogRecord>>> {
         // A panic mid-append leaves at worst a stale entry, which the length check catches.
         self.logs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn journals(&self) -> MutexGuard<'_, HashMap<SessionId, jsonl::Writer<JournalRecord>>> {
+        self.journals.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Whether two paths name the same existing directory, however they are spelled.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.is_dir() && a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
     }
 }
 
@@ -241,4 +408,58 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Syncs a directory so entries just created or renamed in it survive a crash.
 fn fsync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tags_of_ids_made_in_the_same_millisecond_differ() {
+        let ms = |id: &SessionId| id.to_string()[..13].to_owned();
+        let (a, b) = loop {
+            let a = SessionId::new();
+            let b = SessionId::new();
+            if ms(&a) == ms(&b) {
+                break (a, b);
+            }
+        };
+        assert_ne!(a, b);
+        assert_ne!(a.tag(), b.tag());
+        assert_eq!(a.tag().len(), 12);
+        assert!(a.to_string().ends_with(&a.tag()));
+    }
+
+    #[test]
+    fn lock_session_rechecks_a_directory_removed_while_locking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(tmp.path()).unwrap();
+        let meta: SessionMeta = serde_json::from_value(serde_json::json!({
+            "created_at": "2026-11-12T00:00:00Z",
+            "cwd": "/work",
+            "project_root": "/work",
+            "model": { "provider": "anthropic", "model": "m" },
+            "effort": "medium",
+            "cache_ttl": "1h",
+            "unattended": true,
+            "fusor_version": "0.0.1"
+        }))
+        .unwrap();
+        let (id, lock) = store.create_session(&meta).unwrap();
+        drop(lock);
+        let dir = store.session_dir(&id);
+        // gc took the lock, removed the session and let go, all after our open.
+        let r = store.lock_session_with(&id, || fs::remove_dir_all(&dir).unwrap());
+        assert!(matches!(r, Err(StoreError::Corrupt(_))), "{r:?}");
+
+        // Removed and recreated in place: the lock we hold is on the old file.
+        let (id, lock) = store.create_session(&meta).unwrap();
+        drop(lock);
+        let path = store.session_dir(&id).join("live.lock");
+        let r = store.lock_session_with(&id, || {
+            fs::remove_file(&path).unwrap();
+            fs::write(&path, b"").unwrap();
+        });
+        assert!(matches!(r, Err(StoreError::Corrupt(_))), "{r:?}");
+    }
 }
