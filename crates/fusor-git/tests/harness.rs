@@ -666,3 +666,70 @@ fn checkout_factory_builds_a_borrower() {
     assert_eq!(b.base(), &base);
     assert!(b.dir().join("src/lib.rs").exists());
 }
+
+#[test]
+fn feed_survives_a_branch_replaced_by_a_subpath() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    fx.git(&repo, &["branch", "feature"]);
+    let wt = fx.root.join("wt");
+    fx.git(
+        &repo,
+        &["worktree", "add", "-q", "-b", "side", wt.to_str().unwrap()],
+    );
+    let (_, h) = fed_harness(&fx, &wt);
+    let (user, h) = {
+        drop(h);
+        fed_harness(&fx, &repo)
+    };
+    let base = user.head().unwrap();
+    build(&fx, &h, "t1", BASE_PIN, &base);
+    h.git()
+        .run(
+            &os(&["update-ref", "refs/fusor/integration/s1", base.as_str()]),
+            None,
+        )
+        .unwrap();
+    let heads_before = fx
+        .refs(h.path())
+        .into_iter()
+        .filter(|l| l.contains(" refs/fusor/user/head/"))
+        .count();
+    assert_eq!(heads_before, 2);
+
+    // `feature` becomes `feature/x`, and `main` moves on.
+    fx.git(&repo, &["branch", "-D", "feature"]);
+    fx.git(&repo, &["branch", "feature/x"]);
+    let lock = LandingLock::for_tests(&fx.fusor, &user).unwrap();
+    h.feed(&user, &lock).unwrap();
+    let new_head = fx.commit(&repo, "next.txt", "next\n");
+    h.feed(&user, &lock).unwrap();
+
+    let refs = fx.refs(h.path());
+    let has = |r: &str| refs.iter().any(|l| l.ends_with(&format!(" {r}")));
+    assert!(has("refs/fusor/user/heads/feature/x"), "{refs:?}");
+    assert!(!has("refs/fusor/user/heads/feature"), "{refs:?}");
+    assert_eq!(
+        fx.git_dir(h.path(), &["rev-parse", "refs/fusor/user/heads/main"]),
+        new_head.as_str()
+    );
+    // The prune never touches pins, integration refs or the other work tree's HEAD.
+    assert!(has(BASE_PIN), "{refs:?}");
+    assert!(has("refs/fusor/integration/s1"), "{refs:?}");
+    let heads_after = refs
+        .iter()
+        .filter(|l| l.contains(" refs/fusor/user/head/"))
+        .count();
+    assert_eq!(heads_after, 2, "{refs:?}");
+}
+
+#[test]
+fn harness_repo_never_auto_maintains() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    let h = harness(&fx, &fx.discover(&repo));
+    assert_eq!(
+        fx.git_dir(h.path(), &["config", "--get", "maintenance.auto"]),
+        "false"
+    );
+}

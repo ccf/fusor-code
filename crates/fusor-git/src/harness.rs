@@ -68,7 +68,8 @@ impl HarnessRepo {
     /// Opens the harness repo for `user`, creating it if needed. Creation checks free space on
     /// `fusor_dir`'s filesystem against the user's object size plus 1 GiB, removes temp clones
     /// left by dead processes, clones into a temp directory under `repos/`, sets `gc.auto 0`
-    /// there and renames it into place; a rename that loses a race opens the winner.
+    /// and `maintenance.auto false` there and renames it into place; a rename that loses a
+    /// race opens the winner.
     pub fn open_or_create(fusor_dir: &Path, user: &UserRepo) -> Result<HarnessRepo, GitError> {
         Self::create_with(fusor_dir, user, free_bytes)
     }
@@ -113,7 +114,9 @@ impl HarnessRepo {
             fastrand::u64(..)
         ));
         let made = clone_into(&fusor_dir, user, &tmp).and_then(|()| {
-            HarnessGit::new(&fusor_dir, &tmp)?.run_str(&["config", "gc.auto", "0"])?;
+            let git = HarnessGit::new(&fusor_dir, &tmp)?;
+            git.run_str(&["config", "gc.auto", "0"])?;
+            git.run_str(&["config", "maintenance.auto", "false"])?;
             Ok(())
         });
         if let Err(e) = made {
@@ -170,13 +173,18 @@ impl HarnessRepo {
         self.object_format
     }
 
-    /// Fetches the user's branches to `refs/fusor/user/heads/*` and this work tree's `HEAD` to
-    /// `refs/fusor/user/head/<worktree-hash>` (Ruling 91). Feeding needs the landing lock
+    /// Fetches the user's branches to `refs/fusor/user/heads/*`, pruning deleted ones, and
+    /// this work tree's `HEAD` to `refs/fusor/user/head/<worktree-hash>` (Ruling 91). Feeding needs the landing lock
     /// (Ruling 33). The fetch reads the user's git dir and never touches its index.
     pub fn feed(&self, user: &UserRepo, _lock: &LandingLock) -> Result<(), GitError> {
         let head = format!("+HEAD:refs/fusor/user/head/{}", user.worktree_hash());
-        let args: [&OsStr; 7] = [
+        // `--prune` drops branches the user deleted, so `feature` becoming `feature/x` cannot
+        // block every later feed. It prunes only the destinations of these refspecs, so pins,
+        // integration refs and other work trees' `HEAD`s are never touched.
+        let args: [&OsStr; 9] = [
             OsStr::new("fetch"),
+            OsStr::new("--prune"),
+            OsStr::new("--no-auto-maintenance"),
             OsStr::new("--no-tags"),
             OsStr::new("--no-write-fetch-head"),
             OsStr::new("--no-recurse-submodules"),
