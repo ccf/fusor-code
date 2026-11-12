@@ -36,7 +36,10 @@ pub struct Snapshot {
 /// 3. The capture walk over the work tree under `caps` (Ruling 17), with the user's ignore
 ///    sources plus [`STAGE_PATTERN`] (Ruling 26). Each new file (not in the base) is checked
 ///    against the base's attributes before it is read, through one `check-attr --stdin`; one
-///    git would convert is left out, flagged `Filtered`, and never streamed.
+///    git would convert is left out, flagged `Filtered`, and never streamed. Rules that are not
+///    committed are read by the walk itself: a directory whose `.gitattributes` is new or
+///    changed, and may convert content (or cannot be read), fails closed for its subtree: no
+///    new file there is read, and no changed tracked file is streamed; each is flagged.
 ///
 /// A [`CaptureError`] is returned to the caller (Ruling 85).
 pub fn take(

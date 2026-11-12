@@ -2208,3 +2208,151 @@ fn a_crash_before_the_rmdir_of_a_case_only_directory_rename_rolls_forward() {
     assert_eq!(env.read("dir/x"), b"x2\n");
     assert_eq!(env.settle(&files).state, Settle::AllAfter);
 }
+
+/// Whether `bytes` are a blob in the harness repo.
+fn in_harness(env: &Env, bytes: &[u8]) -> bool {
+    let out = std::process::Command::new("git")
+        .args(["hash-object", "--no-filters", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut c| {
+            use std::io::Write;
+            c.stdin.take().unwrap().write_all(bytes)?;
+            c.wait_with_output()
+        })
+        .unwrap();
+    let sha = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+    env.fx
+        .git_output(
+            &env.fx.root,
+            &[
+                &format!("--git-dir={}", env.h.path().display()),
+                "cat-file",
+                "-e",
+                &sha,
+            ],
+        )
+        .status
+        .success()
+}
+
+fn filtered(snap: &Snapshot, path: &str) -> bool {
+    snap.flags
+        .iter()
+        .any(|f| matches!(f, Flag::Filtered { path: p, .. } if p == Path::new(path)))
+}
+
+fn in_tree(env: &Env, snap: &Snapshot, path: &str) -> Option<String> {
+    env.tree(&snap.tree)
+        .into_iter()
+        .find(|(p, ..)| p == Path::new(path))
+        .map(|(_, _, id)| id)
+}
+
+#[test]
+fn a_new_gitattributes_with_a_filter_keeps_its_subtree_out() {
+    // PR #33 re-review: git-crypt's pre-commit layout, a new vault/.gitattributes with a
+    // filter, is read by no committed rule.
+    let env = setup(&[]);
+    put(
+        &env.dir,
+        "vault/.gitattributes",
+        FILE,
+        b"* filter=fake diff=fake\n",
+    );
+    let secret = b"TOKEN PLAINTEXT\n";
+    put(&env.dir, "vault/token", FILE, secret);
+    put(&env.dir, "elsewhere.txt", FILE, b"fine\n");
+    let snap = env.snapshot();
+    assert!(in_tree(&env, &snap, "vault/token").is_none());
+    assert!(filtered(&snap, "vault/token"), "{:?}", snap.flags);
+    assert!(
+        !in_harness(&env, secret),
+        "the plaintext blob is in the harness repo"
+    );
+    assert!(in_tree(&env, &snap, "elsewhere.txt").is_some());
+}
+
+#[test]
+fn a_harmless_gitattributes_edit_blocks_nothing() {
+    let env = setup(&[(".gitattributes", FILE, b"*.md diff\n")]);
+    let edited = b"*.md diff\n*.md linguist-documentation\n# note\n";
+    put(&env.dir, ".gitattributes", FILE, edited);
+    put(&env.dir, "docs/new.md", FILE, b"new\n");
+    let snap = env.snapshot();
+    assert!(
+        in_tree(&env, &snap, "docs/new.md").is_some(),
+        "{:?}",
+        snap.flags
+    );
+    assert!(snap.flags.is_empty(), "{:?}", snap.flags);
+    assert_eq!(
+        in_tree(&env, &snap, ".gitattributes"),
+        Some(env.h.hash_blob(edited).unwrap().to_string())
+    );
+}
+
+#[test]
+fn a_changed_root_gitattributes_with_a_filter_covers_the_whole_tree() {
+    let env = setup(&[(".gitattributes", FILE, b"*.md diff\n")]);
+    put(
+        &env.dir,
+        ".gitattributes",
+        FILE,
+        b"*.md diff\nsecret/** filter=git-crypt\n",
+    );
+    put(&env.dir, "secret/key", FILE, b"KEY\n");
+    put(&env.dir, "anywhere/new.txt", FILE, b"NEW\n");
+    put(&env.dir, "README.md", FILE, b"edited readme\n");
+    let base_readme = env.h.hash_blob(b"hello\n").unwrap().to_string();
+    let snap = env.snapshot();
+    for p in ["secret/key", "anywhere/new.txt"] {
+        assert!(in_tree(&env, &snap, p).is_none(), "{p}");
+        assert!(filtered(&snap, p), "{p}: {:?}", snap.flags);
+    }
+    // A tracked file under the changed rules keeps its base, flagged; never streamed.
+    assert_eq!(in_tree(&env, &snap, "README.md"), Some(base_readme));
+    assert!(filtered(&snap, "README.md"), "{:?}", snap.flags);
+    assert!(!in_harness(&env, b"edited readme\n"));
+    assert!(!in_harness(&env, b"KEY\n"));
+}
+
+#[test]
+fn a_rule_in_info_attributes_keeps_a_new_file_out() {
+    // info/attributes is read live by check-attr, --source or not.
+    let env = setup(&[]);
+    fs::write(
+        env.dir.join(".git/info/attributes"),
+        b"*.secret filter=crypt\n",
+    )
+    .unwrap();
+    put(&env.dir, "a.secret", FILE, b"S\n");
+    let snap = env.snapshot();
+    assert!(in_tree(&env, &snap, "a.secret").is_none());
+    assert!(filtered(&snap, "a.secret"));
+}
+
+#[test]
+fn an_over_cap_changed_gitattributes_fails_closed() {
+    let env = setup(&[]);
+    let mut big = b"*.md diff\n".to_vec();
+    big.extend(std::iter::repeat_n(b'#', 200));
+    big.push(b'\n');
+    put(&env.dir, "d/.gitattributes", FILE, &big);
+    put(&env.dir, "d/new.txt", FILE, b"small\n");
+    let caps = Caps {
+        per_file: 100,
+        ..Caps::default()
+    };
+    let snap = snapshot::take(
+        &env.h,
+        &env.user,
+        &env.lock,
+        "refs/fusor/snapshot/s1/77",
+        caps,
+    )
+    .unwrap();
+    assert!(in_tree(&env, &snap, "d/new.txt").is_none());
+    assert!(filtered(&snap, "d/new.txt"), "{:?}", snap.flags);
+}

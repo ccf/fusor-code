@@ -172,7 +172,7 @@ pub fn capture(
         caps,
         msg,
         &mut |_| {},
-        &mut |_| Ok(None),
+        None,
         None,
     )
 }
@@ -206,7 +206,7 @@ pub fn capture_with_attrs(
         caps,
         msg,
         &mut |_| {},
-        new_file,
+        Some(new_file),
         None,
     )
 }
@@ -229,17 +229,7 @@ pub fn capture_with_hook(
     hook: &mut dyn FnMut(&Path),
 ) -> Result<Capture, CaptureError> {
     run(
-        h,
-        tree_root,
-        base,
-        to_ref,
-        src,
-        keep_base,
-        caps,
-        msg,
-        hook,
-        &mut |_| Ok(None),
-        None,
+        h, tree_root, base, to_ref, src, keep_base, caps, msg, hook, None, None,
     )
 }
 
@@ -254,10 +244,18 @@ fn run(
     caps: Caps,
     msg: &str,
     hook: &mut dyn FnMut(&Path),
-    new_file: &mut NewFileAttrs<'_>,
+    new_file: Option<&mut NewFileAttrs<'_>>,
     // Tests only: the device the walk takes as the root's.
     root_dev: Option<u64>,
 ) -> Result<Capture, CaptureError> {
+    // Only a capture that checks new files' attributes guards against changed
+    // `.gitattributes` too (the snapshot of the user's tree).
+    let guard_attrs = new_file.is_some();
+    let mut no_check = |_: &Path| Ok(None);
+    let new_file: &mut NewFileAttrs<'_> = match new_file {
+        Some(f) => f,
+        None => &mut no_check,
+    };
     check_capture_ref(to_ref)?;
     if h.resolve(&format!("{base}^{{commit}}"))?.as_ref() != Some(base) {
         return Err(
@@ -302,6 +300,8 @@ fn run(
         root_dev,
         hook,
         new_file,
+        guard_attrs,
+        attrs_taint: Vec::new(),
     };
     let walked = w
         .keep_base_paths(keep_base)
@@ -785,6 +785,12 @@ struct Walker<'a, 'h> {
     root_dev: u64,
     hook: &'h mut dyn FnMut(&Path),
     new_file: &'h mut NewFileAttrs<'h>,
+    /// Whether changed `.gitattributes` are guarded against ([`capture_with_attrs`]).
+    guard_attrs: bool,
+    /// Why the directories being walked fail closed, outermost first: each a changed or new
+    /// `.gitattributes` whose rules may convert content. While any is set, no new file is read
+    /// and no changed tracked file is streamed.
+    attrs_taint: Vec<String>,
 }
 
 /// The path a flag names, if any.
@@ -805,6 +811,86 @@ fn flag_path(f: &Flag) -> Option<&Path> {
 /// Whether an entry lies on another filesystem than the tree's root.
 fn crosses_device(root_dev: u64, st: &Stat) -> bool {
     st.dev != root_dev
+}
+
+/// Attributes git uses only to show, diff, merge or archive content, never to convert it.
+/// `binary` is the built-in macro for `-diff -merge -text`, and unsetting `text` turns
+/// conversion off. Anything else, `text`, `eol`, `crlf`, `filter`, `ident` and
+/// `working-tree-encoding` included, may convert content.
+const HARMLESS_ATTRS: [&str; 10] = [
+    "diff",
+    "merge",
+    "export-ignore",
+    "export-subst",
+    "delta",
+    "whitespace",
+    "binary",
+    "conflict-marker-size",
+    "encoding",
+    "lockable",
+];
+
+/// Why a `.gitattributes` text may make git convert content, or `None` if every line only
+/// sets, unsets or unspecifies attributes in [`HARMLESS_ATTRS`] (or `linguist-*`). A macro
+/// definition (`[attr]`), a line that does not parse and an attribute not known to be harmless
+/// are all reasons.
+pub(crate) fn risky_attributes(data: &[u8]) -> Option<String> {
+    let data = data.strip_prefix("\u{feff}".as_bytes()).unwrap_or(data);
+    for (n, line) in data.split(|b| *b == b'\n').enumerate() {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let line = line.trim_ascii_start();
+        if line.is_empty() || line[0] == b'#' {
+            continue;
+        }
+        let at = |why: String| Some(format!("line {} {why}", n + 1));
+        if line.starts_with(b"[attr]") {
+            return at("defines an attribute macro".into());
+        }
+        // The pattern: a C-quoted string, or everything up to the first blank.
+        let rest = if line[0] == b'"' {
+            let mut i = 1;
+            loop {
+                match line.get(i) {
+                    None => return at("has an unterminated quoted pattern".into()),
+                    Some(b'\\') => i += 2,
+                    Some(b'"') => break &line[i + 1..],
+                    Some(_) => i += 1,
+                }
+            }
+        } else {
+            let end = line
+                .iter()
+                .position(|b| *b == b' ' || *b == b'\t')
+                .unwrap_or(line.len());
+            &line[end..]
+        };
+        for token in rest
+            .split(|b| *b == b' ' || *b == b'\t')
+            .filter(|t| !t.is_empty())
+        {
+            let token = token
+                .strip_prefix(b"-")
+                .or_else(|| token.strip_prefix(b"!"))
+                .unwrap_or(token);
+            let name = token.split(|b| *b == b'=').next().unwrap_or_default();
+            let valid = !name.is_empty()
+                && name[0] != b'-'
+                && name
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(b));
+            if !valid {
+                return at(format!(
+                    "does not parse ({:?})",
+                    String::from_utf8_lossy(token)
+                ));
+            }
+            let name = std::str::from_utf8(name).unwrap_or_default();
+            if !(HARMLESS_ATTRS.contains(&name) || name.starts_with("linguist-")) {
+                return at(format!("sets or unsets {name}, which may convert content"));
+            }
+        }
+    }
+    None
 }
 
 fn path_buf(p: &[u8]) -> PathBuf {
@@ -966,7 +1052,23 @@ impl Walker<'_, '_> {
                 }
             }
         }
+        let mut tainted = false;
+        if self.guard_attrs {
+            for name in names
+                .iter()
+                .filter(|n| n.eq_ignore_ascii_case(b".gitattributes"))
+            {
+                if let Some(reason) = self.check_attributes(dir, prefix, name)? {
+                    self.attrs_taint.push(reason);
+                    tainted = true;
+                    break;
+                }
+            }
+        }
         let result = self.walk_names(dir, prefix, &names, in_ignored, depth);
+        if tainted {
+            self.attrs_taint.pop();
+        }
         if pushed {
             self.ignore.dirs.pop();
         }
@@ -1094,6 +1196,64 @@ impl Walker<'_, '_> {
         }
     }
 
+    /// Reads `<prefix><name>` (a `.gitattributes`) as data through `dir`, the way
+    /// [`Self::read_gitignore`] reads ignore rules, and says why its directory must fail closed:
+    /// it is new or differs from the base's blob, and a line may make git convert content
+    /// ([`risky_attributes`]), or it cannot be read safely. Committed rules need no answer
+    /// here: `check-attr --source=<base>` applies them. A symlinked one is not followed by git
+    /// either, and leaves the base's rules in force.
+    fn check_attributes(
+        &mut self,
+        dir: &Dir,
+        prefix: &[u8],
+        name: &[u8],
+    ) -> Result<Option<String>, Fatal> {
+        let path = join(prefix, name);
+        let shown = String::from_utf8_lossy(&path).into_owned();
+        let cap = self.caps.per_file.min(MAX_IGNORE_FILE);
+        let read = (|| -> Result<Option<String>, Skip> {
+            let st = dir.lstat(name)?;
+            if crosses_device(self.root_dev, &st) {
+                return Err(Skip::Refuse("is on another filesystem".into()));
+            }
+            match st.kind {
+                Kind::File => {}
+                Kind::Symlink => return Ok(None),
+                _ => return Err(Skip::Refuse("is not a regular file".into())),
+            }
+            if st.size > cap {
+                return Err(Skip::Refuse(format!("is over {cap} bytes")));
+            }
+            let f = dir.open_file(name)?;
+            let fst = walk::fstat(&f)?;
+            if !fst.same_file(&st) || fst.size > cap {
+                return Err(Skip::Refuse("changed while being read".into()));
+            }
+            let mut data = Vec::new();
+            if !read_exact_len(&f, fst.size, |b| {
+                data.extend_from_slice(b);
+                Ok(())
+            })? {
+                return Err(Skip::Refuse("changed while being read".into()));
+            }
+            let mut h = Hasher::blob(self.format, data.len() as u64);
+            h.update(&data);
+            if self
+                .base_blob(&path)
+                .is_some_and(|b| b.as_str() == h.finish())
+            {
+                return Ok(None);
+            }
+            Ok(risky_attributes(&data))
+        })();
+        match read {
+            Ok(None) => Ok(None),
+            Ok(Some(why)) => Ok(Some(format!("{shown} is not committed and {why}"))),
+            Err(Skip::Refuse(why)) => Ok(Some(format!("{shown} {why}"))),
+            Err(Skip::Fatal(f)) => Err(f),
+        }
+    }
+
     fn entry(
         &mut self,
         dir: &Dir,
@@ -1154,6 +1314,18 @@ impl Walker<'_, '_> {
                     return Ok(());
                 }
                 let untracked = base.is_none();
+                if untracked
+                    && st.kind == Kind::File
+                    && let Some(why) = self.attrs_taint.last()
+                {
+                    // Under rules no committed attribute covers: never read.
+                    let attr = format!("unchecked attributes: {why}");
+                    self.flag(Flag::Filtered {
+                        path: path_buf(path),
+                        attr,
+                    });
+                    return Ok(());
+                }
                 if untracked && st.kind == Kind::File {
                     // Ruling 48 for a new file: one git would convert is never read.
                     let attr = (self.new_file)(&path_buf(path))
@@ -1322,6 +1494,20 @@ impl Walker<'_, '_> {
                     return Err(Skip::Refuse("changed during capture".into()));
                 }
                 let id = h.finish();
+                if base.as_str() != id
+                    && let Some(why) = self.attrs_taint.last()
+                {
+                    // Changed under rules no committed attribute covers: kept at base.
+                    let attr = format!("unchecked attributes: {why}");
+                    let e = &self.base.entries[path];
+                    let (bmode, bsha) = (e.mode, e.sha.clone());
+                    self.add(bmode, DataRef::Object(bsha), path);
+                    self.flag(Flag::Filtered {
+                        path: path_buf(path),
+                        attr,
+                    });
+                    return Ok(None);
+                }
                 if base.as_str() == id {
                     // Same content; a mode change (the exec bit, or a link that became a
                     // file) is still a change.
@@ -1428,7 +1614,7 @@ mod device_tests {
             Caps::default(),
             "m",
             &mut |_| {},
-            &mut |_| Ok(None),
+            None,
             Some(u64::MAX),
         )
         .unwrap();
@@ -1459,7 +1645,7 @@ mod device_tests {
             Caps::default(),
             "m",
             &mut |_| {},
-            &mut |_| Ok(None),
+            None,
             None,
         )
         .unwrap();
@@ -1499,7 +1685,7 @@ mod device_tests {
             Caps::default(),
             "m",
             &mut |_| {},
-            &mut |_| Ok(None),
+            None,
             Some(u64::MAX),
         );
         std::fs::set_permissions(&rules, std::os::unix::fs::PermissionsExt::from_mode(0o644))
@@ -1520,6 +1706,37 @@ mod device_tests {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_display_and_merge_attributes_are_harmless() {
+        use super::risky_attributes as risky;
+        for ok in [
+            &b""[..],
+            b"# comment\n\n",
+            b"*.md diff linguist-documentation\n",
+            b"*.png binary -delta\n",
+            b"\"with space/*\" export-ignore !merge whitespace=-trailing-space\n",
+            b"\xef\xbb\xbf*.c diff=cpp\r\n",
+        ] {
+            assert_eq!(risky(ok), None, "{}", String::from_utf8_lossy(ok));
+        }
+        for bad in [
+            &b"* filter=git-crypt\n"[..],
+            b"*.txt text\n",
+            b"*.txt -text\n",
+            b"*.bat eol=crlf\n",
+            b"* crlf\n",
+            b"*.c ident\n",
+            b"*.x working-tree-encoding=UTF-16\n",
+            b"[attr]secret filter=x\n",
+            b"*.x custom-thing\n",
+            b"\"unterminated diff\n",
+            b"*.x -\n",
+            b"*.x na\xffme\n",
+        ] {
+            assert!(risky(bad).is_some(), "{}", String::from_utf8_lossy(bad));
+        }
+    }
     use super::{DataRef, FileLine, Stream, check_capture_ref, quote};
     use crate::harness::check_fast_import_stream;
     use fusor_protocol::task::GitSha;
