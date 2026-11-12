@@ -1,0 +1,8 @@
+{"kind":"bare","repo":"cargo","mode":"copy","seconds":0.199}
+{"kind":"bare","repo":"cargo","mode":"hardlink","seconds":0.109}
+{"kind":"bare","repo":"axios","mode":"copy","seconds":0.145}
+{"kind":"bare","repo":"axios","mode":"hardlink","seconds":0.108}
+{"kind":"bare","repo":"fusor","mode":"copy","seconds":0.108}
+{"kind":"bare","repo":"fusor","mode":"hardlink","seconds":0.106}
+{"kind":"bare","repo":"linux","mode":"copy","seconds":8.358}
+{"kind":"bare","repo":"linux","mode":"hardlink","seconds":0.119}

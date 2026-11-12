@@ -1,0 +1,42 @@
+{"kind": "bare", "repo": "cargo", "seconds": 2.682, "new_mb": 91.1, "du_mb": 91.1}
+{"kind": "feed", "repo": "cargo", "seconds": 0.065}
+{"kind": "clone", "repo": "cargo", "method": "local-hardlink", "rep": 0, "clone_s": 0.038, "checkout_s": 0.312, "total_s": 0.349, "gitdir_new_mb": 0.1, "checkout_new_mb": 29.1, "gitdir_exclusive_du_mb": 0.5}
+{"kind": "clone", "repo": "cargo", "method": "local-hardlink", "rep": 1, "clone_s": 0.039, "checkout_s": 0.312, "total_s": 0.351, "gitdir_new_mb": 1.2, "checkout_new_mb": 28.9, "gitdir_exclusive_du_mb": 0.5}
+{"kind": "clone", "repo": "cargo", "method": "local-hardlink", "rep": 2, "clone_s": 0.037, "checkout_s": 0.318, "total_s": 0.355, "gitdir_new_mb": 0.1, "checkout_new_mb": 28.9, "gitdir_exclusive_du_mb": 0.5}
+{"kind": "clone", "repo": "cargo", "method": "local-copy", "rep": 0, "clone_s": 0.182, "checkout_s": 0.316, "total_s": 0.498, "gitdir_new_mb": 85.7, "checkout_new_mb": 28.9, "gitdir_exclusive_du_mb": 86.1}
+{"kind": "clone", "repo": "cargo", "method": "local-copy", "rep": 1, "clone_s": 0.184, "checkout_s": 0.324, "total_s": 0.508, "gitdir_new_mb": 85.8, "checkout_new_mb": 29.9, "gitdir_exclusive_du_mb": 86.1}
+{"kind": "clone", "repo": "cargo", "method": "local-copy", "rep": 2, "clone_s": 0.11, "checkout_s": 0.321, "total_s": 0.432, "gitdir_new_mb": 85.7, "checkout_new_mb": 28.9, "gitdir_exclusive_du_mb": 86.1}
+{"kind": "clone", "repo": "cargo", "method": "shared", "rep": 0, "clone_s": 0.036, "checkout_s": 0.317, "total_s": 0.353, "gitdir_new_mb": 0.1, "checkout_new_mb": 28.8, "gitdir_exclusive_du_mb": 0.5}
+{"kind": "clone", "repo": "cargo", "method": "shared", "rep": 1, "clone_s": 0.034, "checkout_s": 0.31, "total_s": 0.344, "gitdir_new_mb": 0.1, "checkout_new_mb": 28.9, "gitdir_exclusive_du_mb": 0.5}
+{"kind": "clone", "repo": "cargo", "method": "shared", "rep": 2, "clone_s": 0.034, "checkout_s": 0.322, "total_s": 0.356, "gitdir_new_mb": 0.1, "checkout_new_mb": 28.9, "gitdir_exclusive_du_mb": 0.5}
+{"kind": "clone", "repo": "cargo", "method": "no-local", "rep": 0, "clone_s": 2.325, "checkout_s": 0.327, "total_s": 2.652, "gitdir_new_mb": 90.7, "checkout_new_mb": 28.8, "gitdir_exclusive_du_mb": 91.0}
+{"kind": "clone", "repo": "cargo", "method": "no-local", "rep": 1, "clone_s": 2.345, "checkout_s": 0.318, "total_s": 2.662, "gitdir_new_mb": 91.0, "checkout_new_mb": 28.9, "gitdir_exclusive_du_mb": 91.5}
+{"kind": "clone", "repo": "cargo", "method": "no-local", "rep": 2, "clone_s": 2.301, "checkout_s": 0.326, "total_s": 2.627, "gitdir_new_mb": 91.3, "checkout_new_mb": 28.9, "gitdir_exclusive_du_mb": 91.7}
+{"kind": "bare", "repo": "axios", "seconds": 0.624, "new_mb": 30.6, "du_mb": 30.6}
+{"kind": "feed", "repo": "axios", "seconds": 0.051}
+{"kind": "clone", "repo": "axios", "method": "local-hardlink", "rep": 0, "clone_s": 0.036, "checkout_s": 0.069, "total_s": 0.105, "gitdir_new_mb": 0.1, "checkout_new_mb": 6.5, "gitdir_exclusive_du_mb": 0.2}
+{"kind": "clone", "repo": "axios", "method": "local-hardlink", "rep": 1, "clone_s": 0.035, "checkout_s": 0.069, "total_s": 0.104, "gitdir_new_mb": 0.1, "checkout_new_mb": 6.5, "gitdir_exclusive_du_mb": 0.2}
+{"kind": "clone", "repo": "axios", "method": "local-hardlink", "rep": 2, "clone_s": 0.033, "checkout_s": 0.066, "total_s": 0.099, "gitdir_new_mb": 0.1, "checkout_new_mb": 6.5, "gitdir_exclusive_du_mb": 0.2}
+{"kind": "clone", "repo": "axios", "method": "local-copy", "rep": 0, "clone_s": 0.062, "checkout_s": 0.067, "total_s": 0.129, "gitdir_new_mb": 30.8, "checkout_new_mb": 6.5, "gitdir_exclusive_du_mb": 30.8}
+{"kind": "clone", "repo": "axios", "method": "local-copy", "rep": 1, "clone_s": 0.061, "checkout_s": 0.066, "total_s": 0.127, "gitdir_new_mb": 30.8, "checkout_new_mb": 6.5, "gitdir_exclusive_du_mb": 30.8}
+{"kind": "clone", "repo": "axios", "method": "local-copy", "rep": 2, "clone_s": 0.065, "checkout_s": 0.066, "total_s": 0.131, "gitdir_new_mb": 30.8, "checkout_new_mb": 6.5, "gitdir_exclusive_du_mb": 30.8}
+{"kind": "clone", "repo": "axios", "method": "shared", "rep": 0, "clone_s": 0.031, "checkout_s": 0.068, "total_s": 0.099, "gitdir_new_mb": 0.1, "checkout_new_mb": 6.5, "gitdir_exclusive_du_mb": 0.2}
+{"kind": "clone", "repo": "axios", "method": "shared", "rep": 1, "clone_s": 0.033, "checkout_s": 0.067, "total_s": 0.1, "gitdir_new_mb": 0.1, "checkout_new_mb": 6.6, "gitdir_exclusive_du_mb": 0.2}
+{"kind": "clone", "repo": "axios", "method": "shared", "rep": 2, "clone_s": 0.033, "checkout_s": 0.068, "total_s": 0.101, "gitdir_new_mb": 0.1, "checkout_new_mb": 8.6, "gitdir_exclusive_du_mb": 0.2}
+{"kind": "clone", "repo": "axios", "method": "no-local", "rep": 0, "clone_s": 0.49, "checkout_s": 0.064, "total_s": 0.554, "gitdir_new_mb": 30.6, "checkout_new_mb": 6.6, "gitdir_exclusive_du_mb": 30.7}
+{"kind": "clone", "repo": "axios", "method": "no-local", "rep": 1, "clone_s": 0.484, "checkout_s": 0.064, "total_s": 0.548, "gitdir_new_mb": 30.7, "checkout_new_mb": 6.5, "gitdir_exclusive_du_mb": 30.7}
+{"kind": "clone", "repo": "axios", "method": "no-local", "rep": 2, "clone_s": 0.479, "checkout_s": 0.065, "total_s": 0.544, "gitdir_new_mb": 30.6, "checkout_new_mb": 6.4, "gitdir_exclusive_du_mb": 30.7}
+{"kind": "bare", "repo": "fusor", "seconds": 0.076, "new_mb": 1.3, "du_mb": 1.2}
+{"kind": "feed", "repo": "fusor", "seconds": 0.046}
+{"kind": "clone", "repo": "fusor", "method": "local-hardlink", "rep": 0, "clone_s": 0.031, "checkout_s": 0.031, "total_s": 0.062, "gitdir_new_mb": 0.3, "checkout_new_mb": 2.6, "gitdir_exclusive_du_mb": 0.1}
+{"kind": "clone", "repo": "fusor", "method": "local-hardlink", "rep": 1, "clone_s": 0.037, "checkout_s": 0.032, "total_s": 0.069, "gitdir_new_mb": -0.9, "checkout_new_mb": 2.6, "gitdir_exclusive_du_mb": 0.1}
+{"kind": "clone", "repo": "fusor", "method": "local-hardlink", "rep": 2, "clone_s": 0.03, "checkout_s": 0.031, "total_s": 0.061, "gitdir_new_mb": -0.2, "checkout_new_mb": 3.7, "gitdir_exclusive_du_mb": 0.1}
+{"kind": "clone", "repo": "fusor", "method": "local-copy", "rep": 0, "clone_s": 0.033, "checkout_s": 0.031, "total_s": 0.064, "gitdir_new_mb": 1.2, "checkout_new_mb": 2.7, "gitdir_exclusive_du_mb": 1.2}
+{"kind": "clone", "repo": "fusor", "method": "local-copy", "rep": 1, "clone_s": 0.031, "checkout_s": 0.03, "total_s": 0.062, "gitdir_new_mb": 1.3, "checkout_new_mb": 2.6, "gitdir_exclusive_du_mb": 1.2}
+{"kind": "clone", "repo": "fusor", "method": "local-copy", "rep": 2, "clone_s": 0.031, "checkout_s": 0.031, "total_s": 0.062, "gitdir_new_mb": 0.5, "checkout_new_mb": 2.6, "gitdir_exclusive_du_mb": 1.2}
+{"kind": "clone", "repo": "fusor", "method": "shared", "rep": 0, "clone_s": 0.031, "checkout_s": 0.032, "total_s": 0.063, "gitdir_new_mb": -3.9, "checkout_new_mb": 2.8, "gitdir_exclusive_du_mb": 0.1}
+{"kind": "clone", "repo": "fusor", "method": "shared", "rep": 1, "clone_s": 0.029, "checkout_s": 0.031, "total_s": 0.06, "gitdir_new_mb": -0.0, "checkout_new_mb": 2.8, "gitdir_exclusive_du_mb": 0.1}
+{"kind": "clone", "repo": "fusor", "method": "shared", "rep": 2, "clone_s": 0.032, "checkout_s": 0.034, "total_s": 0.065, "gitdir_new_mb": 0.1, "checkout_new_mb": 2.7, "gitdir_exclusive_du_mb": 0.1}
+{"kind": "clone", "repo": "fusor", "method": "no-local", "rep": 0, "clone_s": 0.069, "checkout_s": 0.034, "total_s": 0.103, "gitdir_new_mb": 1.2, "checkout_new_mb": 2.8, "gitdir_exclusive_du_mb": 1.2}
+{"kind": "clone", "repo": "fusor", "method": "no-local", "rep": 1, "clone_s": 0.096, "checkout_s": 0.032, "total_s": 0.128, "gitdir_new_mb": 3.4, "checkout_new_mb": 2.7, "gitdir_exclusive_du_mb": 1.2}
+{"kind": "clone", "repo": "fusor", "method": "no-local", "rep": 2, "clone_s": 0.066, "checkout_s": 0.033, "total_s": 0.099, "gitdir_new_mb": 1.1, "checkout_new_mb": 3.1, "gitdir_exclusive_du_mb": 1.2}

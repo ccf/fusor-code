@@ -1,0 +1,32 @@
+git: git version 2.43.0
+
+== Control: linked worktree (what ADR-002 rules out) ==
+user repo fingerprint before=63057fd09e51 after-agent=69dff9dc3c1e
+stash entries left in user repo: 0
+markers: fsmonitor-ran post-merge-ran 
+
+== Per-task clone: harness bare repo fed with --no-local, task clone --shared, no remote ==
+user repo fingerprint before=1b41bfef0581 after-agent=1b41bfef0581
+agent's 'git push' with no remote: fatal: No configured push destination.
+markers after agent: 
+harness fetch from task clone: exit 0 ; markers: 
+harness repo config/hooks/refs before=5d1b7fec91e8 after=5d1b7fec91e8 (task ref excluded)
+stash entries left in user repo: 1
+user merged agent.txt: yes
+markers after user acts: 
+the harness running porcelain git in the task clone with its own config (no -c override):
+  markers: fsmonitor-ran 
+
+== Push by path: no remote is not a boundary without a sandbox ==
+push to user repo by path: exit 0 ; user branches: main pushed-by-agent 
+
+== Hardlinked objects: an in-place write through the task clone ==
+clone --local straight from the user repo: 10 object files share an inode with the user repo
+  user repo fsck after the agent's write: CORRUPT
+clone --local from the harness repo: 3 object files share an inode with the harness repo
+  harness repo fsck: CORRUPT; user repo fsck: clean
+clone --shared from the harness repo: 0 shared inodes; objects borrowed through /mnt/fs/attacks/repos/u5.git/objects
+
+== Hazard of --shared: the harness repo prunes what a task clone borrows ==
+unpinned task clone after harness gc: BROKEN
+pinned task clone after harness gc:   clean
