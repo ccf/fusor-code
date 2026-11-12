@@ -224,15 +224,25 @@ impl UserRepo {
     /// repo (system, global and repo config), plus the known hook managers. Paths are relative
     /// to the root.
     ///
-    /// A command is read conservatively, twice. First every word of it (or the part after `=` in a word
-    /// such as `--config=conf/x`) that holds a `/` or names an existing in-tree path counts, so
+    /// A command is read conservatively, twice. First every word of it counts if it holds a
+    /// `/` or names an existing in-tree path, as does the part after `=` in a word such as
+    /// `--config=conf/x` and the value glued to a short option (`-Itools/inc`); so
     /// `python3 tools/clean.py %f` flags `tools/clean.py`. Then every run of path characters in
-    /// the raw value, so a script inside quotes (`sh -c 'python3 tools/a.py'`), after shell
-    /// punctuation (`f() { ./tools/b.sh; }`) or after a `$(...)`, `${...}`, `$VAR` or backtick
-    /// prefix (`$(git rev-parse --show-toplevel)/tools/d.sh`) is found too. A missed path would let a change to
-    /// that program land unheld; a false one only asks for approval. A value that resolves
-    /// outside the work tree, or a bare name found on `PATH`, is left out, because no merge can
-    /// change it.
+    /// the raw value counts the same way, so a script inside quotes
+    /// (`sh -c 'python3 tools/a.py'`), after shell punctuation (`f() { ./tools/b.sh; }`) or
+    /// after a `$(...)`, `${...}`, `$VAR` or backtick prefix
+    /// (`$(git rev-parse --show-toplevel)/tools/d.sh`) is found too. A `-m a.b` module flags
+    /// both `a/b.py` and `a/b`.
+    ///
+    /// A missed path would let a change to that program land unheld; a false one only asks
+    /// for approval. A value that resolves outside the work tree, or a bare name found on
+    /// `PATH`, is left out, because no merge can change it.
+    ///
+    /// A flagged directory stands for every path under it: some commands are caught only as
+    /// the directory they `cd` into or glob (`cd tools && ./x.sh`, `tools/*.sh`), so the flag
+    /// check must match by prefix. Known limit of rule 4: an indirect runner (`make`,
+    /// `npm run`, `cargo run`) runs programs its own files name, which no scan of the setting
+    /// can see.
     pub fn program_paths(&self) -> Result<Vec<(String, PathBuf)>, GitError> {
         let mut found = BTreeSet::new();
         for (_, key, value) in self.git.config_get_regexp(PROGRAM_SETTINGS)? {
@@ -253,12 +263,23 @@ impl UserRepo {
             let Some(command) = command else { continue };
             // The word scan reads the command as a shell would; the raw scan finds paths that
             // quotes, `$(...)` or punctuation hide from it. Either one flags.
-            let words = shell_words(command).into_iter().map(|w| (w, false));
-            for (word, from_raw_prefix) in words.chain(raw_path_runs(command)) {
-                for candidate in path_candidates(&word) {
-                    if let Some(rel) = self.in_tree(candidate, from_raw_prefix) {
+            let words: Vec<(String, bool)> = shell_words(command)
+                .into_iter()
+                .map(|w| (w, false))
+                .chain(raw_path_runs(command))
+                .collect();
+            for (word, from_raw_prefix) in &words {
+                for candidate in path_candidates(word) {
+                    if let Some(rel) = self.in_tree(candidate, *from_raw_prefix) {
                         found.insert((key.clone(), rel));
                     }
+                }
+            }
+            // `python -m a.b` runs `a/b.py` or the package `a/b/`; both are flagged, whether
+            // or not the base has them, since a result could add either.
+            for module in module_paths(words.iter().map(|(w, _)| w.as_str())) {
+                if let Some(rel) = self.in_tree(&module, true) {
+                    found.insert((key.clone(), rel));
                 }
             }
         }
@@ -426,16 +447,48 @@ fn raw_path_runs(command: &str) -> Vec<(String, bool)> {
     runs
 }
 
-/// The parts of a command word that may name a program or script: the word itself, or, for a
-/// word holding `=` (`--config=conf/x`, `VAR=tools/x`), the part after the last `=`. Options
-/// without a value are skipped.
+/// The parts of a command word that may name a program or script: the word itself; for a
+/// word holding `=` (`--config=conf/x`, `VAR=tools/x`), the part after the last `=`; and for a
+/// short option with its value glued on (`-Itools/inc`), the part after the option letter.
+/// Long options without a value are skipped.
 fn path_candidates(word: &str) -> Vec<&str> {
     match word.rsplit_once('=') {
         Some((_, rhs)) if !rhs.is_empty() => vec![rhs],
         Some(_) => Vec::new(),
-        None if word.starts_with('-') => Vec::new(),
+        None if word.starts_with("--") => Vec::new(),
+        None if word.starts_with('-') => {
+            let mut chars = word.char_indices().skip(2);
+            chars
+                .next()
+                .map_or_else(Vec::new, |(i, _)| vec![&word[i..]])
+        }
         None => vec![word],
     }
+}
+
+/// For each `-m <module>` or `-m<module>` among `words`, the module's file and package paths
+/// (`a.b` gives `a/b.py` and `a/b`). Only dotted names of word characters count.
+fn module_paths<'a>(words: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let words: Vec<&str> = words.collect();
+    let mut modules = Vec::new();
+    for (i, w) in words.iter().enumerate() {
+        let module = match w.strip_prefix("-m") {
+            Some("") => words.get(i + 1).copied(),
+            Some(glued) => Some(glued),
+            None => None,
+        };
+        let Some(module) = module else { continue };
+        let valid = !module.starts_with('.')
+            && module
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '.');
+        if valid && !module.is_empty() {
+            let path = module.replace('.', "/");
+            modules.push(format!("{path}.py"));
+            modules.push(path);
+        }
+    }
+    modules
 }
 
 /// Removes `.` and resolves `..` lexically.

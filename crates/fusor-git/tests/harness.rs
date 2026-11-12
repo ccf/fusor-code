@@ -1152,3 +1152,33 @@ fn fast_import_streams_cannot_set_options() {
     }
     assert!(!out.exists());
 }
+
+#[test]
+fn program_paths_find_python_modules_and_glued_options() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    fs::create_dir_all(repo.join("tools/pkg")).unwrap();
+    fs::write(repo.join("tools/clean.py"), "").unwrap();
+    for (key, value) in [
+        ("filter.m.clean", "python3 -m tools.clean"),
+        ("filter.p.clean", "python3 -mtools.pkg --x"),
+        ("filter.n.clean", "sh -c 'python3 -m tools.newmod'"),
+        ("filter.i.clean", "python3 -Itools/inc x.py"),
+    ] {
+        fx.git(&repo, &["config", key, value]);
+    }
+    let paths = fx.discover(&repo).program_paths().unwrap();
+    for (key, path) in [
+        ("filter.m.clean", "tools/clean.py"),
+        ("filter.p.clean", "tools/pkg"),
+        // A module not in the base yet is flagged in both forms a result could add.
+        ("filter.n.clean", "tools/newmod.py"),
+        ("filter.n.clean", "tools/newmod"),
+        ("filter.i.clean", "tools/inc"),
+    ] {
+        assert!(
+            program_keys(&paths, key).contains(&PathBuf::from(path)),
+            "{key} should flag {path}: {paths:?}"
+        );
+    }
+}
