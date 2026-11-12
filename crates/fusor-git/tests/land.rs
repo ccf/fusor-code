@@ -470,7 +470,7 @@ fn edit_between_snapshot_and_write_is_tree_moved() {
     put(&env.dir, "a.txt", FILE, b"user edit\n");
     let before = env.tree_state();
     match env.apply(&files) {
-        Err(LandError::Moved { paths: p }) => assert_eq!(p, paths(&["a.txt"])),
+        Err(LandError::Moved { paths: p, .. }) => assert_eq!(p, paths(&["a.txt"])),
         other => panic!("expected Moved, got {other:?}"),
     }
     assert_eq!(env.read("a.txt"), b"user edit\n");
@@ -493,7 +493,7 @@ fn edit_after_temps_are_written_is_tree_moved() {
         ..LandHooks::default()
     };
     match env.apply_hooked(&files, &hooks) {
-        Err(LandError::Moved { paths: p }) => assert_eq!(p, paths(&["b.txt"])),
+        Err(LandError::Moved { paths: p, .. }) => assert_eq!(p, paths(&["b.txt"])),
         other => panic!("expected Moved, got {other:?}"),
     }
     assert_eq!(env.read("a.txt"), b"a\n");
@@ -556,7 +556,7 @@ fn edit_just_before_its_own_rename_is_never_overwritten() {
             ..LandHooks::default()
         };
         match (env.apply_hooked(&files, &hooks), expect_partial) {
-            (Err(LandError::Moved { paths: p }), false) => assert_eq!(p, paths(&["f1"])),
+            (Err(LandError::Moved { paths: p, .. }), false) => assert_eq!(p, paths(&["f1"])),
             (Err(LandError::Partial { renamed, .. }), true) => assert_eq!(renamed, paths(&["f1"])),
             (other, _) => panic!("{target}: got {other:?}"),
         }
@@ -580,7 +580,7 @@ fn edit_just_before_its_unlink_is_never_deleted() {
         ..LandHooks::default()
     };
     match env.apply_hooked(&files, &hooks) {
-        Err(LandError::Moved { paths: p }) => assert_eq!(p, paths(&["gone"])),
+        Err(LandError::Moved { paths: p, .. }) => assert_eq!(p, paths(&["gone"])),
         other => panic!("expected Moved, got {other:?}"),
     }
     assert_eq!(env.read("gone"), b"kept\n");
@@ -631,7 +631,7 @@ fn landing_never_writes_through_symlinked_parent() {
         env.change("target/x", None, Some((FILE, b"x\n"))),
     ];
     match env.apply(&files) {
-        Err(LandError::Moved { paths: p }) => assert_eq!(p, paths(&["target/x"])),
+        Err(LandError::Moved { paths: p, .. }) => assert_eq!(p, paths(&["target/x"])),
         other => panic!("expected Moved, got {other:?}"),
     }
     assert_eq!(
@@ -767,7 +767,7 @@ fn directory_with_unplanned_content_is_not_replaced() {
     ];
     let before = env.tree_state();
     match env.apply(&files) {
-        Err(LandError::Moved { paths: p }) => assert_eq!(p, paths(&["x"])),
+        Err(LandError::Moved { paths: p, .. }) => assert_eq!(p, paths(&["x"])),
         other => panic!("expected Moved, got {other:?}"),
     }
     assert_eq!(env.tree_state(), before);
@@ -788,7 +788,7 @@ fn a_symlink_or_file_in_the_way_of_an_addition_is_tree_moved() {
         env.change("z", None, Some((FILE, b"z\n"))),
     ];
     match env.apply(&files) {
-        Err(LandError::Moved { paths: p }) => assert_eq!(p, paths(&["x/y", "z"])),
+        Err(LandError::Moved { paths: p, .. }) => assert_eq!(p, paths(&["x/y", "z"])),
         other => panic!("expected Moved, got {other:?}"),
     }
     assert_eq!(env.read("x"), b"untracked\n");
@@ -978,7 +978,7 @@ fn branch_change_before_the_first_rename_writes_nothing() {
         ..LandHooks::default()
     };
     match env.apply_hooked(&files, &hooks) {
-        Err(LandError::BranchChanged) => {}
+        Err(LandError::BranchChanged { .. }) => {}
         other => panic!("expected BranchChanged, got {other:?}"),
     }
     assert_eq!(env.tree_state(), before);
@@ -1012,7 +1012,7 @@ fn branch_switch_after_a_crash_is_branch_changed() {
     };
     let before = env.tree_state();
     match land::apply(&env.user, &env.h, &env.lock, &rest, &env.stage(), &branch) {
-        Err(LandError::BranchChanged) => {}
+        Err(LandError::BranchChanged { .. }) => {}
         other => panic!("expected BranchChanged, got {other:?}"),
     }
     assert_eq!(env.tree_state(), before);
@@ -1275,7 +1275,7 @@ fn a_path_present_only_in_another_case_is_not_the_target() {
     }
     let files = vec![env.change("a.txt", Some((FILE, b"a\n")), Some((FILE, b"a2\n")))];
     match env.apply(&files) {
-        Err(LandError::Moved { paths: p }) => assert_eq!(p, paths(&["a.txt"])),
+        Err(LandError::Moved { paths: p, .. }) => assert_eq!(p, paths(&["a.txt"])),
         other => panic!("expected Moved, got {other:?}"),
     }
     assert_eq!(env.read("A.txt"), b"a\n");
@@ -1364,7 +1364,7 @@ fn a_file_created_at_an_added_path_at_the_last_moment_is_kept() {
         ..LandHooks::default()
     };
     match env.apply_hooked(&files, &hooks) {
-        Err(LandError::Moved { paths: p }) => assert_eq!(p, paths(&["new.txt"])),
+        Err(LandError::Moved { paths: p, .. }) => assert_eq!(p, paths(&["new.txt"])),
         other => panic!("expected Moved, got {other:?}"),
     }
     assert_eq!(env.read("new.txt"), b"user\n");
@@ -1385,7 +1385,7 @@ fn an_edit_at_the_last_moment_before_a_modify_is_swapped_back() {
         ..LandHooks::default()
     };
     match env.apply_hooked(&files, &hooks) {
-        Err(LandError::Moved { paths: p }) => assert_eq!(p, paths(&["a.txt"])),
+        Err(LandError::Moved { paths: p, .. }) => assert_eq!(p, paths(&["a.txt"])),
         other => panic!("expected Moved, got {other:?}"),
     }
     assert_eq!(env.read("a.txt"), b"user\n");
@@ -1404,7 +1404,7 @@ fn an_edit_at_the_last_moment_before_a_delete_is_put_back() {
         ..LandHooks::default()
     };
     match env.apply_hooked(&files, &hooks) {
-        Err(LandError::Moved { paths: p }) => assert_eq!(p, paths(&["gone"])),
+        Err(LandError::Moved { paths: p, .. }) => assert_eq!(p, paths(&["gone"])),
         other => panic!("expected Moved, got {other:?}"),
     }
     assert_eq!(env.read("gone"), b"G\n");
@@ -1501,7 +1501,7 @@ fn on_the_fallback_an_edit_before_a_delete_is_kept_and_named_truly() {
         ..LandHooks::default()
     };
     match env.apply_hooked(&files, &hooks) {
-        Err(LandError::Moved { paths: p }) => assert_eq!(p, paths(&["gone"])),
+        Err(LandError::Moved { paths: p, .. }) => assert_eq!(p, paths(&["gone"])),
         other => panic!("expected Moved, got {other:?}"),
     }
     assert_eq!(env.read("gone"), b"G\n");
@@ -1860,7 +1860,7 @@ fn a_folded_parent_with_unplanned_content_is_tree_moved() {
     ];
     let before = env.tree_state();
     match env.apply(&files) {
-        Err(LandError::Moved { paths: p }) => assert_eq!(p, paths(&["dir/x"])),
+        Err(LandError::Moved { paths: p, .. }) => assert_eq!(p, paths(&["dir/x"])),
         other => panic!("expected Moved, got {other:?}"),
     }
     assert_eq!(env.tree_state(), before);
@@ -2022,4 +2022,55 @@ fn a_stage_kept_after_a_successful_landing_is_reported() {
     }
     assert_eq!(env.read("a.txt"), b"a2\n");
     assert_eq!(fs::read(stage.join("foreign")).unwrap(), b"not ours\n");
+}
+
+#[test]
+fn a_stage_kept_after_a_tree_moved_landing_is_reported() {
+    // Final review: a foreign file in the stage, and an edit that makes the landing Moved.
+    let env = setup(&[("a.txt", FILE, b"a\n")]);
+    let files = vec![env.change("a.txt", Some((FILE, b"a\n")), Some((FILE, b"a2\n")))];
+    let (stage, dir) = (env.stage().path, env.dir.clone());
+    let s2 = stage.clone();
+    let hooks = LandHooks {
+        after_temps: Some(Box::new(move || {
+            fs::write(s2.join("notes.txt"), b"mine\n")?;
+            fs::write(dir.join("a.txt"), b"edited\n")
+        })),
+        ..LandHooks::default()
+    };
+    match env.apply_hooked(&files, &hooks) {
+        Err(LandError::Moved {
+            paths: p,
+            stage: kept,
+        }) => {
+            assert_eq!(p, paths(&["a.txt"]));
+            match kept {
+                StageStatus::NotRemoved { reason } => {
+                    assert!(reason.contains("notes.txt"), "{reason}")
+                }
+                other => panic!("expected NotRemoved, got {other:?}"),
+            }
+        }
+        other => panic!("expected Moved, got {other:?}"),
+    }
+    assert_eq!(env.read("a.txt"), b"edited\n");
+    assert_eq!(fs::read(stage.join("notes.txt")).unwrap(), b"mine\n");
+}
+
+#[test]
+fn a_branch_changed_landing_reports_its_stage() {
+    let env = setup(&[("a.txt", FILE, b"a\n")]);
+    let files = vec![env.change("a.txt", Some((FILE, b"a\n")), Some((FILE, b"a2\n")))];
+    let (fx, dir) = (&env.fx, env.dir.clone());
+    let hooks = LandHooks {
+        after_temps: Some(Box::new(move || {
+            fx.git(&dir, &["checkout", "-q", "-b", "other"]);
+            Ok(())
+        })),
+        ..LandHooks::default()
+    };
+    match env.apply_hooked(&files, &hooks) {
+        Err(LandError::BranchChanged { stage }) => assert_eq!(stage, StageStatus::Removed),
+        other => panic!("expected BranchChanged, got {other:?}"),
+    }
 }

@@ -83,16 +83,21 @@ pub struct Stage {
 #[derive(Debug)]
 pub enum LandError {
     /// A target no longer holds `before`, or sits under a symlinked or non-directory parent.
-    /// Nothing was renamed or deleted.
-    Moved { paths: Vec<PathBuf> },
+    /// Nothing was renamed or deleted. `stage` is what became of the stage: anything but
+    /// `Removed` or `Absent` means it is still in the tree, and the caller reports it.
+    Moved {
+        paths: Vec<PathBuf>,
+        stage: StageStatus,
+    },
     /// An error after at least one path was written (renamed into place or deleted), with
     /// those paths in plan order. The caller settles at once (Ruling 74).
     Partial {
         renamed: Vec<PathBuf>,
         error: io::Error,
     },
-    /// The user's branch is not the intent's. Nothing was written to the tree.
-    BranchChanged,
+    /// The user's branch is not the intent's. Nothing was written to the tree. `stage` is as
+    /// for `Moved`.
+    BranchChanged { stage: StageStatus },
     /// An error before anything was written to the tree, such as a stage that already exists or
     /// a target on another filesystem.
     Io(io::Error),
@@ -101,17 +106,19 @@ pub enum LandError {
 impl fmt::Display for LandError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            LandError::Moved { paths } => {
+            LandError::Moved { paths, stage } => {
                 write!(f, "the tree moved under the landing: ")?;
-                write_paths(f, paths)
+                write_paths(f, paths)?;
+                write_kept(f, stage)
             }
             LandError::Partial { renamed, error } => write!(
                 f,
                 "the landing stopped after writing {} path(s): {error}",
                 renamed.len()
             ),
-            LandError::BranchChanged => {
-                f.write_str("the user's branch changed since the session started")
+            LandError::BranchChanged { stage } => {
+                f.write_str("the user's branch changed since the session started")?;
+                write_kept(f, stage)
             }
             LandError::Io(e) => write!(f, "{e}"),
         }
@@ -119,6 +126,15 @@ impl fmt::Display for LandError {
 }
 
 impl std::error::Error for LandError {}
+
+fn write_kept(f: &mut fmt::Formatter<'_>, stage: &StageStatus) -> fmt::Result {
+    match stage {
+        StageStatus::Unowned { reason } | StageStatus::NotRemoved { reason } => {
+            write!(f, "; the landing stage is kept: {reason}")
+        }
+        _ => Ok(()),
+    }
+}
 
 fn write_paths(f: &mut fmt::Formatter<'_>, paths: &[PathBuf]) -> fmt::Result {
     for (i, p) in paths.iter().enumerate() {
@@ -484,9 +500,24 @@ fn run(
     }
 }
 
-/// Adds to an `Io` or `Partial` error that the stage was kept, and why, so the caller's record
-/// names it (Ruling 85). The error's kind stays; other errors carry no message to add to.
+/// Records what became of the stage on an error, so the caller's record names a kept stage
+/// (Ruling 85): in `Moved` and `BranchChanged` as their `stage`, and added to an `Io` or
+/// `Partial` error's message, whose kind stays.
 fn with_kept_stage(e: LandError, status: &StageStatus, stage: &Path) -> LandError {
+    let e = match e {
+        LandError::Moved { paths, .. } => {
+            return LandError::Moved {
+                paths,
+                stage: status.clone(),
+            };
+        }
+        LandError::BranchChanged { .. } => {
+            return LandError::BranchChanged {
+                stage: status.clone(),
+            };
+        }
+        other => other,
+    };
     let reason = match status {
         StageStatus::Absent | StageStatus::Removed | StageStatus::RemovedEmpty => return e,
         StageStatus::Unowned { reason } | StageStatus::NotRemoved { reason } => reason,
@@ -916,7 +947,9 @@ impl Landing<'_> {
 
         let now = self.user.branch().map_err(|e| LandError::Io(git_io(e)))?;
         if now != *branch {
-            return Err(LandError::BranchChanged);
+            return Err(LandError::BranchChanged {
+                stage: StageStatus::Absent,
+            });
         }
 
         let mut done = Vec::new();
@@ -924,7 +957,10 @@ impl Landing<'_> {
         self.write(&mut done, &mut fallback)
             .map(|()| fallback)
             .map_err(|stop| match (done.is_empty(), stop) {
-                (true, Stop::Moved(p)) => LandError::Moved { paths: vec![p] },
+                (true, Stop::Moved(p)) => LandError::Moved {
+                    paths: vec![p],
+                    stage: StageStatus::Absent,
+                },
                 (true, Stop::Io(e)) => LandError::Io(e),
                 (false, Stop::Moved(p)) => LandError::Partial {
                     renamed: done.clone(),
@@ -1077,7 +1113,10 @@ impl Landing<'_> {
 
         if !moved.is_empty() {
             moved.dedup();
-            return Err(LandError::Moved { paths: moved });
+            return Err(LandError::Moved {
+                paths: moved,
+                stage: StageStatus::Absent,
+            });
         }
         if let Some(e) = denied.or(exdev) {
             return Err(LandError::Io(e));
