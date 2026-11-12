@@ -2,12 +2,15 @@
 
 use std::fmt::Write as _;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::task::StepId;
 
-/// One plan entry. Reversals are appended, never edits.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One plan entry. Reversals are appended, never edits. It derives `JsonSchema` because the
+/// lead writes plan entries through a tool, parsed with `task::parse_model_input`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum PlanEntry {
     Add {

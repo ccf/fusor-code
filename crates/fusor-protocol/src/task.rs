@@ -4,8 +4,9 @@
 //! The model-written types (`TaskBrief` and what it holds, `SidekickReport`, `Finding`) derive
 //! `JsonSchema`, and their schemas are closed (`additionalProperties: false`). Their serde
 //! impls stay open, because they are also journalled and an older binary must still read a
-//! newer journal. Model input is parsed only through [`parse_model_input`], which refuses an
-//! unknown field at any depth. A field added to any type here needs `#[serde(default)]`.
+//! newer journal. Model input is parsed only through [`parse_model_input`], which validates
+//! it against that closed schema first. A field added to any type here needs
+//! `#[serde(default)]`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -14,11 +15,11 @@ use std::str::FromStr;
 
 use schemars::JsonSchema;
 use schemars::generate::SchemaSettings;
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::event::BlobRef;
+pub use crate::model_input::{ModelInputError, parse_model_input};
 
 /// A short ID made of a fixed prefix and a decimal number, such as `t3`. Shown, parsed and
 /// serialized in that form; only the canonical form parses (no sign, no leading zeros).
@@ -59,6 +60,19 @@ macro_rules! short_id {
         impl From<$name> for String {
             fn from(id: $name) -> String {
                 id.to_string()
+            }
+        }
+
+        impl schemars::JsonSchema for $name {
+            fn schema_name() -> std::borrow::Cow<'static, str> {
+                stringify!($name).into()
+            }
+
+            fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+                schemars::json_schema!({
+                    "type": "string",
+                    "pattern": concat!("^", $prefix, "(0|[1-9][0-9]*)$"),
+                })
             }
         }
     };
@@ -263,47 +277,6 @@ fn strip_titles(schema: &mut Value) {
     }
 }
 
-/// Model-written input that does not parse.
-#[derive(Debug)]
-pub enum ModelInputError {
-    /// The value does not fit the type.
-    Invalid(serde_json::Error),
-    /// Fields the type does not have, as dotted paths such as `acceptance.0.cwd`.
-    UnknownFields(Vec<String>),
-}
-
-impl fmt::Display for ModelInputError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Invalid(e) => write!(f, "{e}"),
-            Self::UnknownFields(paths) => write!(f, "unknown fields: {}", paths.join(", ")),
-        }
-    }
-}
-
-impl std::error::Error for ModelInputError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Invalid(e) => Some(e),
-            Self::UnknownFields(_) => None,
-        }
-    }
-}
-
-/// Parses model-written input, such as a brief or a report, refusing any field the type does
-/// not have, at any depth. The types themselves accept unknown fields so journals stay
-/// readable across versions; this is the strict path for tool inputs.
-pub fn parse_model_input<T: DeserializeOwned>(input: Value) -> Result<T, ModelInputError> {
-    let mut unknown = Vec::new();
-    let parsed = serde_ignored::deserialize(input, |path| unknown.push(path.to_string()))
-        .map_err(ModelInputError::Invalid)?;
-    if unknown.is_empty() {
-        Ok(parsed)
-    } else {
-        Err(ModelInputError::UnknownFields(unknown))
-    }
-}
-
 /// Wraps the brief; written by the runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskEnvelope {
@@ -437,7 +410,7 @@ pub struct Omitted {
 }
 
 /// The kinds of protected path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ProtectedClass {
     Tests,
@@ -460,8 +433,10 @@ impl ProtectedClass {
     }
 }
 
-/// Something about a result that the runtime raises for review.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Something about a result that the runtime raises for review. It derives `JsonSchema` so
+/// a lead tool can take flags as input through [`parse_model_input`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Flag {
     ProtectedPath {

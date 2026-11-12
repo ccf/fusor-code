@@ -6,6 +6,7 @@
 mod event;
 pub mod journal;
 mod message;
+mod model_input;
 pub mod plan;
 pub mod task;
 mod usage;
