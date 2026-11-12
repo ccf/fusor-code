@@ -134,3 +134,49 @@ async fn bash_keeps_a_shorter_timeout_under_the_cap() {
         .await;
     assert!(out.content.contains("timed out after 300 ms"), "{out:?}");
 }
+
+#[test]
+fn sidekick_env_strips_credential_handles_whatever_keep_remote() {
+    let names = [
+        "PGPASSWORD",
+        "MYSQL_PWD",
+        "NPM_AUTHTOKEN",
+        "ngrok_authtoken",
+        "NPM_CONFIG__AUTH",
+        "npm_config__authToken",
+        "Npm_Config__Auth_Ident",
+        "DOCKER_AUTH_CONFIG",
+        "BW_SESSION",
+        "OP_SESSION_my",
+        "GPG_AGENT_INFO",
+        "KRB5CCNAME",
+        "DOCKER_HOST",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "NETRC",
+        "HTTP_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+    ];
+    let mut parent: BTreeMap<String, String> = names
+        .iter()
+        .map(|k| (k.to_string(), "http://user:pass@proxy:3128".to_string()))
+        .collect();
+    // A proxy without credentials is kept.
+    parent.insert("http_proxy".into(), "http://proxy:3128".into());
+    parent.insert("HTTPS_PROXY".into(), "proxy.internal:3128/path@x".into());
+    parent.insert("all_proxy".into(), "socks5://u@proxy:1080".into());
+    parent.insert("NO_PROXY".into(), "localhost".into());
+    for keep in [false, true] {
+        let env = sidekick_env(&parent, Path::new("/run"), "s/t1", keep);
+        for k in names {
+            assert!(!env.contains_key(k), "{k} kept (keep_remote {keep})");
+        }
+        assert_eq!(env["http_proxy"], "http://proxy:3128");
+        assert_eq!(env["HTTPS_PROXY"], "proxy.internal:3128/path@x");
+        assert!(
+            !env.contains_key("all_proxy"),
+            "userinfo without a password"
+        );
+        assert_eq!(env["NO_PROXY"], "localhost");
+    }
+}
