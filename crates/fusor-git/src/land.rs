@@ -387,6 +387,7 @@ pub fn settle(
             reason: e.to_string(),
         },
     };
+    let _names = NameCache::begin();
     let (mut pending, mut moved, mut landed) = (Vec::new(), Vec::new(), Vec::new());
     for f in files {
         let now = components(&f.path)
@@ -894,6 +895,7 @@ impl Landing<'_> {
     /// Checks every target against `before`, taking the plan's deletions into account, and
     /// every target's nearest existing ancestor against the stage's device.
     fn verify(&self) -> Result<(), LandError> {
+        let _names = NameCache::begin();
         let format = self.h.hash_object_format();
         let io = LandError::Io;
         let stage_dev = self.stage.stat().map_err(io)?.dev;
@@ -1369,16 +1371,98 @@ enum Look {
     Exact(Stat),
 }
 
+/// Directory listings by directory identity `(st_dev, st_ino)`.
+type Listings = HashMap<(u64, u64), std::rc::Rc<Vec<Vec<u8>>>>;
+
+thread_local! {
+    /// The directory listings of the current read-only phase.
+    static NAMES: std::cell::RefCell<Option<Listings>> = const { std::cell::RefCell::new(None) };
+    #[cfg(test)]
+    static LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// While held, [`look`] lists each directory once. Only for a phase that writes nothing
+/// (verify, and settle's reading of the targets), since a write would make a listing stale.
+struct NameCache;
+
+impl NameCache {
+    fn begin() -> NameCache {
+        NAMES.with(|c| *c.borrow_mut() = Some(HashMap::new()));
+        NameCache
+    }
+}
+
+impl Drop for NameCache {
+    fn drop(&mut self) {
+        NAMES.with(|c| *c.borrow_mut() = None);
+    }
+}
+
+/// Whether a lookup of `name` must list its directory to learn the on-disk spelling. Linux
+/// looks names up exactly. On macOS a case-insensitive volume folds case, and even a
+/// case-sensitive APFS volume treats Unicode normalisation forms as one name, which can only
+/// differ in a name with non-ASCII bytes.
+fn needs_listing(case_sensitive: bool, name: &[u8]) -> bool {
+    cfg!(target_os = "macos") && (!case_sensitive || !name.is_ascii())
+}
+
+/// Whether `dir`'s filesystem tells names apart by case (`_PC_CASE_SENSITIVE` on macOS; an
+/// answer it cannot give counts as folding, which only costs a listing).
+fn case_sensitive(dir: &Dir) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: the descriptor is open.
+        unsafe { libc::fpathconf(dir.as_raw_fd(), libc::_PC_CASE_SENSITIVE) == 1 }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = dir;
+        true
+    }
+}
+
 /// `lstat` of `name` in `dir`, and whether the entry's on-disk name is exactly `name`. A
 /// case-insensitive (or normalising) filesystem answers to other spellings; only the exact
-/// one is the path a plan names.
+/// one is the path a plan names. The directory is listed only where spellings can differ
+/// ([`needs_listing`]), once per [`NameCache`] phase, and a directory of more than
+/// `MAX_ENTRIES` entries is an error rather than a guess.
 fn look(dir: &Dir, name: &[u8]) -> io::Result<Look> {
+    look_capped(dir, name, MAX_ENTRIES)
+}
+
+fn look_capped(dir: &Dir, name: &[u8], cap: usize) -> io::Result<Look> {
     let st = match dir.lstat(name) {
         Ok(st) => st,
         Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(Look::Missing),
         Err(e) => return Err(e),
     };
-    let names = dir.names(usize::MAX - 1)?;
+    if !needs_listing(case_sensitive(dir), name) {
+        return Ok(Look::Exact(st));
+    }
+    let id = dir.stat()?;
+    let key = (id.dev, id.ino);
+    let cached = NAMES.with(|c| c.borrow().as_ref().and_then(|m| m.get(&key).cloned()));
+    let names = match cached {
+        Some(n) => n,
+        None => {
+            #[cfg(test)]
+            LISTINGS.with(|c| c.set(c.get() + 1));
+            let n = dir.names(cap)?;
+            if n.len() > cap {
+                return Err(io::Error::other(format!(
+                    "a directory holds more than {cap} entries, too many to check a name's \
+                     spelling against"
+                )));
+            }
+            let n = std::rc::Rc::new(n);
+            NAMES.with(|c| {
+                if let Some(m) = c.borrow_mut().as_mut() {
+                    m.insert(key, n.clone());
+                }
+            });
+            n
+        }
+    };
     if names.binary_search_by(|n| n.as_slice().cmp(name)).is_ok() {
         Ok(Look::Exact(st))
     } else {
@@ -1753,6 +1837,74 @@ mod tests {
     use super::{Found, entry_hooked};
     use crate::harness::ObjectFormat;
     use crate::walk::Dir;
+
+    use super::{Look, NameCache, look, look_capped, needs_listing};
+
+    fn listings() -> usize {
+        super::LISTINGS.with(|c| c.get())
+    }
+
+    /// Whether `dir`'s filesystem folds case.
+    fn folds(dir: &std::path::Path) -> bool {
+        std::fs::write(dir.join("Probe"), b"").unwrap();
+        let folded = dir.join("probe").exists();
+        std::fs::remove_file(dir.join("Probe")).unwrap();
+        folded
+    }
+
+    #[test]
+    fn a_folding_directory_is_listed_once_per_phase() {
+        let tmp = tempfile::tempdir().unwrap();
+        if !folds(tmp.path()) {
+            eprintln!("skipped: the temp filesystem does not fold case");
+            return;
+        }
+        for n in ["a", "b", "c"] {
+            std::fs::write(tmp.path().join(n), b"").unwrap();
+        }
+        let d = Dir::open_root(tmp.path()).unwrap();
+        let start = listings();
+        for n in [&b"a"[..], b"b", b"c"] {
+            assert!(matches!(look(&d, n).unwrap(), Look::Exact(_)));
+        }
+        assert_eq!(listings() - start, 3, "uncached, each lookup lists");
+        let start = listings();
+        {
+            let _phase = NameCache::begin();
+            for n in [&b"a"[..], b"b", b"c", b"A"] {
+                look(&d, n).unwrap();
+            }
+            assert!(matches!(look(&d, b"A").unwrap(), Look::Folded(_)));
+        }
+        assert_eq!(listings() - start, 1, "a phase lists a directory once");
+    }
+
+    #[test]
+    fn a_listing_past_the_cap_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        if !folds(tmp.path()) {
+            eprintln!("skipped: the temp filesystem does not fold case");
+            return;
+        }
+        for i in 0..6 {
+            std::fs::write(tmp.path().join(format!("f{i}")), b"").unwrap();
+        }
+        let d = Dir::open_root(tmp.path()).unwrap();
+        assert!(look_capped(&d, b"f1", 6).is_ok());
+        assert!(look_capped(&d, b"f1", 5).is_err());
+    }
+
+    #[test]
+    fn only_a_folding_or_normalising_lookup_lists() {
+        // A case-sensitive filesystem lists only for a name with non-ASCII bytes on macOS,
+        // where APFS still folds Unicode forms; Linux never lists.
+        assert!(!needs_listing(true, b"plain.rs"));
+        assert_eq!(
+            needs_listing(true, "caf\u{e9}.rs".as_bytes()),
+            cfg!(target_os = "macos")
+        );
+        assert_eq!(needs_listing(false, b"plain.rs"), cfg!(target_os = "macos"));
+    }
 
     fn is_entry(f: &Found) -> bool {
         matches!(f, Found::Entry { .. })
