@@ -1,6 +1,6 @@
 # M1 Plan 1: Core Delegation
 
-> **Execution:** tasks run in order unless a task says otherwise. Each task is one branch and one pull request from an up-to-date `main`, merged only after the PR review loop is clean. Steps use checkbox (`- [ ]`) syntax. Every assertion written as a comment in a test sketch must become a real `assert!` in the implementation. Tasks 3, 6, 7 and 8 depend only on Tasks 1 and 2 and may run in parallel. Tasks 4 and 5 follow Task 3, and everything from Task 9 on runs in order. Each task's Step 4 also runs `cargo build --workspace --tests`, so a new field or variant that breaks a struct literal or an exhaustive match in another crate fails that task, not CI.
+> **Execution:** tasks run in order unless a task says otherwise. Each task is one branch and one pull request from an up-to-date `main`, merged only after the PR review loop is clean. Steps use checkbox (`- [ ]`) syntax. Every assertion written as a comment in a test sketch must become a real `assert!` in the implementation. Tasks 3, 6, 7 and 8 depend only on Tasks 1 and 2 and may run in parallel. Task 4 follows Task 3, Task 5 follows Task 4, and everything from Task 9 on runs in order. Each task's Step 4 also runs `cargo build --workspace --tests`, so a new field or variant that breaks a struct literal or an exhaustive match in another crate fails that task, not CI.
 
 **Goal:** the lead hands a step to one sidekick through a typed contract. The supervisor drives the task through the state machine, the runtime gates and packages the result, the lead reviews it, a serial merge queue puts it on a session-unique integration branch in a harness-owned repo, and landing brings it into the user's tree without ever overwriting silently. Every merge, landing, human message and plan change is journalled, and any landing reverts with one command.
 
@@ -45,7 +45,7 @@ Everything in the M0 plan's Global Constraints still holds. In addition:
 
 ## Rulings
 
-Each ruling resolves a gap or conflict in the spec, so a reviewer can reject it explicitly. "Cost if wrong" says what changes if a later finding overturns it. Rulings 45 to 67 come from the first independent review; where its findings disagreed with each other, the ruling says which way it went and why. Rulings marked **Owner-approved 2026-11-12** carry the owner's binding answers of that date (compaction, `--approve-exec-config`, the tasks root and the envelope's delimiter, and restart after a policy change in Ruling 87); Ruling 68 is new with them. Rulings 69 to 82 come from the second independent review, which checked coverage, interfaces and failure modes; Ruling 82 records where its findings disagreed and which way each went. Rulings 83 to 91 come from the third independent review, which checked the second round's fixes, interfaces and failure modes; Ruling 92 records where its findings disagreed.
+Each ruling resolves a gap or conflict in the spec, so a reviewer can reject it explicitly. "Cost if wrong" says what changes if a later finding overturns it. Rulings 45 to 67 come from the first independent review; where its findings disagreed with each other, the ruling says which way it went and why. Rulings marked **Owner-approved 2026-11-12** carry the owner's binding answers of that date (compaction, `--approve-exec-config`, the tasks root and the envelope's delimiter, and restart after a policy change in Ruling 87); Ruling 68 is new with them. Rulings 69 to 82 come from the second independent review, which checked coverage, interfaces and failure modes; Ruling 82 records where its findings disagreed and which way each went. Rulings 83 to 91 come from the third independent review, which checked the second round's fixes, interfaces and failure modes; Ruling 92 records where its findings disagreed. The pre-flight rulings after Ruling 92 record the fixes from the pre-flight scan, one line per issue.
 
 **Contract and plan**
 
@@ -86,7 +86,7 @@ Each ruling resolves a gap or conflict in the spec, so a reviewer can reject it 
 | Circuit breaker | 3 takeovers of one `TaskKind` in a session stop delegation of that kind | ruled |
 | Hard diff limit | 3,000 changed lines or 1 MiB of patch | ruled |
 | Random full-packet sample | 10% of Edit results, drawn with a session-seeded RNG; each draw is journalled | ruled |
-| Capture caps | 100 MiB per file, read or not; 1 GiB of bytes streamed to `fast-import` per capture (Ruling 49) | ruled |
+| Capture caps | 100 MiB per file, read or not; 1 GiB of bytes streamed to `fast-import` per capture (Ruling 49). Held as `Limits.capture: Caps` and passed to every snapshot and capture | ruled |
 | "Once more" counters | One per attempt for each of Running, Gates and Merge queue, reset when a new attempt starts | ruled |
 | Review packet inline size | 20,000 characters of hunks; the rest by `ReadDiff` | ruled |
 | Final-gate fix rounds | 1 (Ruling 54) | ruled |
@@ -122,7 +122,7 @@ Each ruling resolves a gap or conflict in the spec, so a reviewer can reject it 
 35. **The journal** is a second append-only file per session, `sessions/<id>/journal.jsonl`. Records have the same `{seq, ts, schema, entry}` shape and the same torn-tail recovery as `log.jsonl`. The log stays the conversation (one linear request history per session), and the journal is the supervisor's source of truth. Each sidekick attempt is its own child session (`SessionMeta.parent`), so `rebuild_requests` and the cache-miss logic stay linear per log. Anything that means "the latest session" picks the newest session with no parent, and anything that reports a session's spend sums it with its children (Task 21). The store schema goes to 2, with a no-op 1→2 migration, so an M0 binary refuses an M1 store instead of listing sidekick sessions as top-level sessions.
 36. **The whole table is implemented, with later plans' rows dormant.** `fusor-supervisor::machine` implements every row of the State machine table as a pure function, tested row by row. The plan-1 supervisor never emits the events of rows owned by later plans: Setup (plan 4), Waiting and Paused (plan 3; M0's retry driver still waits inside a request), and Parked answered from the review queue (M2). The run-budget row is live for the lead's own end (Ruling 55). Parked is reachable now: an unattended gate override, an unattended "needs a person", unattended executable config without `--approve-exec-config` (Rulings 53 and 68; **owner-approved 2026-11-12**), an unattended `foreign_process` (Ruling 87), reviewer denials (stub), a policy-file hash mismatch (the `Hazard` event, Ruling 87), the run limit, a restart (through the `Orphaned` event, Ruling 80), or tasks left waiting on a lead that ended its turn twice. `-p` reports parked tasks at the end and exits 7.
 37. **Extra rows.** If the merge-queue rebase changes the patch ID, the task goes Merge queue → Review, because the Review packet section says the lead reviews again; the table has no row for this. A sidekick that ends its turn without a valid `Report` is "malformed": "Running once more" is one nudge in the same context, and a second is Lead decision. A crash or provider failure gets one fresh session in the same attempt.
-38. **Restart (plan 1 scope).** At the start of `fusor -p` and every `fusor land` command, `reconcile` runs over this repo's sessions whose live lock is free. It settles landing intents (roll forward, or Tree moved) and revert intents (Ruling 31), removes landing temp files, settles merge intents by checking the tip, kills every process marked for the session (Ruling 73), wherever its working directory, reports unmarked ones in a task directory or a gate run directory without killing them, removes leftover gate run directories under `<session>/.gates/` and drops their `refs/fusor/gate/<session>/*` pins before any queue entry is finished (Ruling 83), and reports. Tasks in Merge queue keep their state; `fusor -p` then finishes their queue entries (approval, rebase, gate and advance, keyed by patch ID, with no model call; Ruling 70), and each merge it finishes is recorded as a Held landing in its own session with reason `Reconciled`. The `fusor land apply` and `revert` commands do not run gates and only report those entries; `fusor land list` reads the journals and runs no reconcile at all. Every other non-terminal task takes the machine's `Orphaned` event to Parked with reason `orphaned` (Ruling 80), keeping its directory and pin, so plan 5's resume can return it to its saved state. *Cost if wrong:* a crash parks in-flight tasks instead of resuming them. Their work stays on disk.
+38. **Restart (plan 1 scope).** At the start of `fusor -p` and every `fusor land apply` and `revert` command, `reconcile` runs over this repo's sessions whose live lock is free. It settles landing intents (roll forward, or Tree moved) and revert intents (Ruling 31), removes landing temp files, settles merge intents by checking the tip, kills every process marked for the session (Ruling 73), wherever its working directory, reports unmarked ones in a task directory or a gate run directory without killing them, removes leftover gate run directories under `<session>/.gates/` and drops their `refs/fusor/gate/<session>/*` pins before any queue entry is finished (Ruling 83), and reports. Tasks in Merge queue keep their state; `fusor -p` then finishes their queue entries (approval, rebase, gate and advance, keyed by patch ID, with no model call; Ruling 70), and each merge it finishes is recorded as a Held landing in its own session with reason `Reconciled`. The `fusor land apply` and `revert` commands do not run gates and only report those entries; `fusor land list` reads the journals and runs no reconcile at all. Every other non-terminal task takes the machine's `Orphaned` event to Parked with reason `orphaned` (Ruling 80), keeping its directory and pin, so plan 5's resume can return it to its saved state. *Cost if wrong:* a crash parks in-flight tasks instead of resuming them. Their work stays on disk.
 39. **Process lifetime.** Every sidekick and gate command starts as the leader of a new process group with a guard. The guard is a forked child that first closes every inherited descriptor (Ruling 88), then calls `setsid()` and ignores `SIGHUP`, `SIGINT`, `SIGTERM` and `SIGPIPE` (resetting any handler inherited from the runtime), so killing Fusor's group or closing its terminal does not take the guard with it. It makes only raw syscalls: it watches Fusor's pid (macOS `kqueue` `EVFILT_PROC`/`NOTE_EXIT`, Linux `pidfd_open` and `poll`), sends `SIGKILL` to the group when Fusor dies, and exits once the group is empty. Before any capture, `processes_in(task_dir)` must come back empty. Anything marked for the task, wherever it runs, is killed and journalled as `ProcessLeftover`; anything unmarked is journalled and left alone (Rulings 73 and 87); and if the scan is still not empty after the kill, the capture is refused. The Linux cgroup is plan 2's (see "Left for later plans").
 40. **Repos that delegation refuses.** A shallow user repo makes every borrower copy the harness repo's `shallow` file. These are refused for delegation with a clear message until tested: a partial clone (`extensions.partialClone` or any `remote.*.promisor`), a sparse checkout (`core.sparseCheckout`, or `extensions.worktreeConfig` with sparse settings), and `core.autocrlf=true`. A sparse checkout would otherwise snapshot every skip-worktree file as a deletion.
 41. **Task directories.** **Owner-approved 2026-11-12.** Tasks live under the tasks root, `ConfigPaths.tasks_dir`: `$FUSOR_TASKS_DIR`, else `$XDG_STATE_HOME/fusor/tasks`, else `~/.local/state/fusor/tasks`, never under `~/.fusor`. A repo's settings may not set `FUSOR_TASKS_DIR`, as for `FUSOR_HOME`. Each task gets `<tasks root>/<session>/<task>/` with `work/` (the checkout, which is the sidekick's project root and the only tree captured), `tmp/`, `cache/` and `notes/` (transcripts and gate logs the sidekick may read). Gate runs live outside it, under `<tasks root>/<session>/.gates/<n>/` (Rulings 71 and 83). Modes and placement checks are Ruling 76. Outside `~/.fusor`, M0's protection of everything under `fusor_dir` and the sidekick's never-write list both stay as they are, and plan 2's sandbox can deny `~/.fusor` whole. Merged and Delivered tasks delete their directory and drop their pin. Cancelled, Abandoned and Parked tasks keep both, as the spec requires. Retention of kept directories is M2 (fleet limits). The harness repo never runs gc in plan 1 (`gc.auto 0`), so all pins stay valid.
@@ -183,7 +183,7 @@ Each ruling resolves a gap or conflict in the spec, so a reviewer can reject it 
 71. **Gate runs and harness writes stay out of sidekick reach.** A sidekick, or an acceptance command it can influence, can write its own task directory before the harness builds a gate checkout or writes a log there. A planted `gates/<n>/work/.git` with a `commondir` into the user's repo would make `BorrowerGit` act on the user's repo, Spike 17 rule 3's attack. Ruled:
     - Gate run directories are `<tasks root>/<session>/.gates/<n>/` (Ruling 83), outside every task directory, so the sidekick's `never_write` already denies them.
     - `FreshBorrower::build` creates its directory with `mkdirat` under parents opened with `O_NOFOLLOW`, and fails on `EEXIST`.
-    - Every file the harness writes inside a task directory (gate logs and retry notes in `notes/`, copied transcripts) is opened with `O_CREAT | O_EXCL | O_NOFOLLOW` under a parent opened with `O_NOFOLLOW`; a planted file or link refuses the write, and the step goes to Lead decision as `Infra`. The harness never writes the same name twice (Ruling 83 names every file), so an `EEXIST` can only come from a planted file.
+    - Every file the harness writes inside a task directory (gate logs and retry notes in `notes/`, copied transcripts) is opened with `O_CREAT | O_EXCL | O_NOFOLLOW` under a parent opened with `O_NOFOLLOW`; a planted file or link refuses the write, and the check is `Infra` (Ruling 22). The harness never writes the same name twice (Ruling 83 names every file), so an `EEXIST` can only come from a planted file.
 72. **Who may apply a held landing.** `Landings::resolve(id, Resolution, Resolver { User, Lead })`. The lead's `Landing retry` is `Resolver::Lead`, which may resolve only a Tree-moved, branch-changed, write-failed or snapshot-failed landing (Ruling 85); on a Held one (`Flagged`, `GateOverride`, `Requested`, `Reconciled`) it is refused with "only the user approves a held landing". The hold check runs first, before the branch check and the snapshot (Task 18 step 1), so every landing that reaches Tree moved, branch changed, write failed or snapshot failed has already passed it, and no resolver needs to repeat it. A Held landing records the flags that held it, and `fusor land list` and `apply` show them, so `Resolver::User` (the TUI and `fusor land apply`) is the user's approval of named flags. *Third review:* the earlier order (hold check after `land::plan`) let a Tree-moved landing reach the user's apply without its flags ever being shown.
 73. **Only Fusor's processes are killed.** `sidekick_env` sets `FUSOR_TASK=<session>/<task>` in every sidekick process, and `<session>/g<n>` in every process of gate run `<n>` (Ruling 83). `reap::processes_in` returns each process with `marked: Option<String>`, its `FUSOR_TASK` value read from the process environment (`/proc/<pid>/environ` on Linux, `sysctl` `KERN_PROCARGS2` on macOS), and `reap::kill_marked` kills only processes carrying the given mark, wherever they run, so a marked process that `setsid`s and `chdir`s away is still found. An unmarked process in a task directory (a user's shell or editor in a kept task, or a process that scrubbed its environment) is journalled as `ProcessLeftover` with `marked: false` and never killed; before a capture it refuses the capture, and Ruling 87 says where the task goes. `fusor land list` runs no reconcile, so it never kills anything.
 74. **Partial landings.** `land::apply` writes every temp, then re-hashes every target, then renames, re-checking each target with `fstat` and its hash just before its own rename. An error before the first rename is `LandError::Moved` or `Io`, with nothing renamed. An error after it is `LandError::Partial { renamed, error }`; the landing calls `settle` at once and never retries in the session. `settle` reports `Moved { moved, landed }` when any path is at neither side, and `Pending(rest)` when every path is at `before` or `after`. Ruling 85 maps each outcome to its journal record (`Landed`, `TreeMoved { paths, landed_paths }` or `WriteFailed { error, paths, landed_paths }`), and revert restores `landed_paths` under the same "content still equals `after`" rule (Ruling 31), so a rejected landing never leaves part of itself in the tree unreported.
@@ -204,7 +204,7 @@ Each ruling resolves a gap or conflict in the spec, so a reviewer can reject it 
 **Third review rulings**
 
 83. **Gate runs: identity, logs and cleanup.** Moving gate runs out of the task directory (Ruling 71) left them unnamed and outside every scan. Ruled:
-    - **Identity.** Every gate run (a task's baseline and head runs, the Flaky re-run, "Gates once more", Takeover gates, merge-queue gates and final gates) draws `<n>` from one per-session counter that is never reused. The supervisor journals `GateRun { n, task: Option<TaskId>, commit }` before creating anything, and after a restart the next `n` is one more than the highest journalled. The run directory is `<tasks root>/<session>/.gates/<n>/`, the pin `refs/fusor/gate/<session>/<n>`, and the process mark `FUSOR_TASK=<session>/g<n>`. Final gates journal `task: None`.
+    - **Identity.** Every gate run (a task's baseline and head runs, "Gates once more", Takeover gates, merge-queue gates and final gates) draws `<n>` from one per-session counter that is never reused. The supervisor journals `GateRun { n, task: Option<TaskId>, commit }` before creating anything, and after a restart the next `n` is one more than the highest journalled. The run directory is `<tasks root>/<session>/.gates/<n>/`, the pin `refs/fusor/gate/<session>/<n>`, and the process mark `FUSOR_TASK=<session>/g<n>`. Final gates journal `task: None`. A baseline is its own run at its baseline commit, with its own `<n>`; the Flaky re-run (Ruling 22) stays inside the run whose command failed, as `<try>` 2.
     - **Logs.** A run with a task writes `notes/gate-<n>-<i>-<try>.log` in that task's directory (`<i>` the command's index in the gate set, `<try>` 1 or 2) through `task_fs::write_new`; a merge-queue run writes to the queue entry's task. Final gates have no task directory: each log is stored in the lead session as a blob labelled `gate_log` (Ruling 69). Retry notes are `notes/retry-<attempt>.md`. No name is ever written twice.
     - **Cleanup.** After every run, before its directory and pin are removed, `reap::kill_marked(<session>/g<n>)` kills every process carrying the run's mark, wherever it runs, and each is journalled as `ProcessLeftover`. Reconcile (Ruling 38) kills every process marked `<session>/…`, removes every leftover `.gates/<n>/` and drops every `refs/fusor/gate/<session>/*` pin before it finishes any queue entry.
     - *Cost if wrong:* one journal line per gate run.
@@ -236,6 +236,45 @@ Each ruling resolves a gap or conflict in the spec, so a reviewer can reject it 
     - *A conflicting `-p` sync.* Skip it, or make it a Tree-moved Final landing with its own ID. Ruled skip, which gives the outcome the Done-when test pins without a second landing kind (Ruling 86).
     - *An over-long line.* Cut with a marker, as M0's `Read` does, or split with a column. Ruled split, because the plan's tests require joined pages to equal the input (Ruling 84).
 
+**Pre-flight rulings (2026-11-12)**
+
+A pre-flight scan of task pairs, task self-consistency and order hazards against the M0 code found 34 issues (I1 to I35; I32 was merged into I31). Each is applied as below; the controller ruled on I3, I21, I25 and I34.
+
+- **I1.** `ReadDiff`'s schema (Task 12) gains `start_column?`, as Ruling 84 says.
+- **I2.** New journal entry `LandingQueued { landing, kind }` (Task 1), journalled at every enqueue (Task 18) and before each `Reconciled` hold (Task 19), so `Landings::open` can rebuild a landing held before its intent.
+- **I3.** `snapshot::take` gains `caps: Caps`, fed from `Limits.capture` (Ruling 17, Task 10). The binary-level fallback test becomes a `headless.rs` unit test that passes lowered `Limits` to `start_delegation` (Task 21); the binary has no test knob.
+- **I4.** `IgnoreSources` is defined in full in Task 3, with `info_exclude: Vec<PathBuf>` and `extra: Vec<String>`.
+- **I5.** A baseline is its own gate run with its own `<n>`, and the Flaky re-run stays in its run as `<try>` 2 (Ruling 83, Task 11's `Baseline` and `gate_logs_never_reuse_a_name`).
+- **I6.** `LogSink::LeadBlobs` holds an `Arc<dyn LogBlobs>` that stores the blob (Task 11).
+- **I7.** `SupervisorDeps.session_meter`; the same `Arc` is the lead's `SessionDeps.meter` (Task 12).
+- **I8.** Task 16's Files list `tests/common/mod.rs` for its `SupervisorDeps` literal.
+- **I9.** `p_reload_policy_reads_changed_settings` becomes the `headless.rs` unit test `reload_policy_reads_changed_settings` (Task 21).
+- **I10.** Task 22's revert test expects a `Supersede` entry, then `LandingReverted`, as Ruling 31 orders them.
+- **I11.** The header says Task 5 follows Task 4.
+- **I12.** `p_sync_conflict_is_skipped_once_and_delegation_proceeds` moves from Task 12 to Task 19's `end_run.rs`.
+- **I13.** Task 12's `sidekick_never_sees_a_nonce` runs one attempt; Task 13's `gate_failure_retries_with_fresh_context_and_hints` adds the retry leg.
+- **I14.** Task 12 creates `clock.rs` with `StepClock` for Running and Gates; Task 16 modifies it to pause on approvals.
+- **I15.** Task 13's test becomes `superseded_step_result_needs_keep_superseded_to_enter_the_queue` and asserts transitions only.
+- **I16.** Files lists name the crate roots (`lib.rs`), crate manifests and root `[workspace.dependencies]` entries each task touches (Tasks 3 to 7 and 10 to 19).
+- **I17.** `fusor-store` and `fusor-git` gain `test-util` features, as `fusor-provider` has: `LiveLock::as_raw_fd` (Task 2), `LandingLock::for_tests` and `open_or_create_with_probe` (Task 3), and `land::apply_with_hooks` (Task 5).
+- **I18.** `Exec` is an `#[async_trait]` trait (Task 6).
+- **I19.** A `Delegate start` result that carries Ruling 86's `paths` envelope sets `untrusted = "paths"` (Task 12).
+- **I20.** A failed branch check at landing step 2 journals `BranchChanged { landed_paths: [] }`; step 5 maps `LandError::BranchChanged`; the test is `changed_branch_holds_as_branch_changed` (Task 18).
+- **I21.** `GatesOverridden` is also valid from a Lead decision entered from Gates (→ Review) or Merge queue (→ Merge queue), Parked unattended, through `Cx.entered_from`; the row test keeps the spec's Gates row (Task 10).
+- **I22.** Ruling 71: a refused harness write makes the check `Infra` (Ruling 22).
+- **I23.** Ruling 38: reconcile runs at `fusor land apply` and `revert`, not every `fusor land` command.
+- **I24.** `finish_pending` and `reconcile::run` take `QueueDeps` (Tasks 17, 19, 21 and 22).
+- **I25.** Task 20 keeps its tests and says its PR body states it adds regression coverage only.
+- **I26.** `task_fs` moves from `fusor-tools` (Task 6) to `fusor-git` (Task 3), with its two tests; Review Focus 11 now cites Task 3.
+- **I27.** Task 2 drops `schema_3_is_refused`, which duplicated the bumped M0 test.
+- **I28.** `sidekick_prefix_is_byte_identical_for_two_briefs` moves from Task 9 to Task 12, over two real `Delegate start`s.
+- **I29.** `lead_edits_reach_tip_as_ungated_commit_before_delegation` moves from Task 18 to Task 12.
+- **I30.** The lead's meter is the only budget the session reads; the caller builds it from `budget_usd` (Task 9).
+- **I31.** Task 14's Files list `events.rs`; Tasks 21 and 22 list `crates/fusor-code/tests/common/mod.rs`.
+- **I33.** New machine event `MergeGatesFailed` (Merge queue → Lead decision) for a new failure against the tip's baseline (Tasks 10 and 17).
+- **I34.** Lead decisions that count toward the cap are `Answer`, `RaiseBudget`, `Split`, `Rebrief`, `KeepSuperseded` and `GatesOverridden`; `Accept` and `Reject` do not; `TakeOver` and `GiveUp` are always allowed; pinned by `only_lead_decision_events_count_toward_the_cap` (Task 10).
+- **I35.** Acceptance admission asks with `Asker::Lead` (Task 12).
+
 ## Review Focus
 
 These inputs follow from the spec but no task's core tests exercise them, so each line names the test that pins it.
@@ -250,7 +289,7 @@ These inputs follow from the spec but no task's core tests exercise them, so eac
 8. **The lead ends its turn with a task in Review:** the run neither hangs nor lands. Pinned by `lead_ending_turn_with_task_in_review_does_not_hang` (Task 12).
 9. **The user commits mid-session:** the next delegation and landing still work. Pinned by `snapshot_after_user_commit_mid_session_succeeds` (Task 5).
 10. **An enveloped result is larger than the output cap, or `output.capChars` is set low:** every page the lead reads, and every pointer it follows, is wrapped with a matching closing tag. Pinned by `labelled_read_over_the_cap_is_paged_not_cut`, `labelled_read_is_wrapped_under_a_low_cap` (Task 8), `enveloped_result_skips_the_output_cap` (Task 9) and `takeover_transcripts_read_inside_envelopes` (Task 15).
-11. **A sidekick pre-plants a gate checkout or a log path in its task directory:** no harness git touches the user's repo, and no harness write follows a link. Pinned by `borrower_build_refuses_an_existing_dir` (Task 3), `write_new_refuses_a_planted_symlink_or_file` (Task 6) and `planted_gate_dir_is_infra_and_user_repo_untouched` (Task 11).
+11. **A sidekick pre-plants a gate checkout or a log path in its task directory:** no harness git touches the user's repo, and no harness write follows a link. Pinned by `borrower_build_refuses_an_existing_dir` (Task 3), `write_new_refuses_a_planted_symlink_or_file` (Task 3) and `planted_gate_dir_is_infra_and_user_repo_untouched` (Task 11).
 12. **A session crashes with an executable-config change in Merge queue before its approval:** reconcile parks it and merges nothing. Pinned by `reconcile_never_merges_unapproved_exec_config` (Task 17).
 13. **A gate command starts a daemon that `setsid`s and `cd /`s (`pg_ctl start`):** it is killed and journalled when the run ends, and after a crash reconcile kills it and removes the run directory. Pinned by `gate_escapee_is_killed_after_the_run` (Task 11) and `reconcile_cleans_leftover_gate_runs` (Task 19).
 14. **A diff, transcript or log holds one line longer than a page:** every page fits the cap, every call makes progress, and the joined pages equal the input. Pinned by `page_splits_a_line_longer_than_the_budget` (Task 8) and `read_diff_pages_a_single_huge_line` (Task 11).
@@ -291,6 +330,7 @@ These inputs follow from the spec but no task's core tests exercise them, so eac
   - `MergeIntent { task, tip_before: GitSha, commit: GitSha, patch_id: String }` and `Merged { task, commit }`
   - `GateRun { n: u32, task: Option<TaskId>, commit: GitSha }`, journalled before each gate run (Ruling 83), and `FinalGates { tip: GitSha, passed: bool, checks: BTreeMap<String, CheckOutcome> }`
   - `SyncSkipped { paths: Vec<PathBuf> }` (Ruling 86)
+  - `LandingQueued { landing: LandingId, kind: LandingKind }`, journalled when a landing is enqueued, before any hold check, so a landing held before its intent still records the merge or `Final` tip it lands, and `Landings::open` can rebuild it (Task 18)
   - `LandingIntent { landing: LandingId, kind: LandingKind, files: Vec<FileChange>, stage: PathBuf, stage_nonce: String, branch: BranchState }` (temps are `<stage>/<i>`, Rulings 30 and 61), `Landed { landing }`, `LandingHeld { landing, reason: HoldReason }` and `LandingReverted { landing, superseding: GitSha, #[serde(default)] unrestored: Vec<PathBuf> }` (`unrestored`: landed paths the revert could not restore, Ruling 31)
   - `ProcessLeftover { task: Option<TaskId>, pid: i32, cmd: String, marked: bool }` (Ruling 73)
   - `Parked { task, reason: String }`, `Reconciled { report: String }` and `SupervisorStopped { reason: String }`
@@ -342,7 +382,7 @@ These inputs follow from the spec but no task's core tests exercise them, so eac
 
 **Files:**
 - Create: `crates/fusor-store/src/{jsonl.rs,journal.rs}`
-- Modify: `crates/fusor-store/src/{lib.rs,log.rs,schema.rs,gc.rs}`
+- Modify: `crates/fusor-store/src/{lib.rs,log.rs,schema.rs,gc.rs}`, `crates/fusor-store/Cargo.toml` (a `test-util` feature and the self dev-dependency that enables it, as `fusor-provider` does)
 - Test: `crates/fusor-store/tests/{store.rs,journal.rs}`
 
 **Interfaces:**
@@ -352,7 +392,7 @@ These inputs follow from the spec but no task's core tests exercise them, so eac
   - `pub const SCHEMA_VERSION: u32 = 2`, and `MIGRATIONS = &[no_store_has_v0, v1_to_v2]`. The table stays indexed by source version, as `migrate` documents: index 0 is never run, because a new store writes the current version directly, and `no_store_has_v0` returns an error if it ever is. `v1_to_v2` changes nothing on disk except the recorded version.
   - `SessionStore::journal_append(&self, lock: &LiveLock, e: &JournalEntry) -> Result<u64, StoreError>` and `read_journal(&self, id: &SessionId) -> Result<Vec<JournalRecord>, StoreError>`, with `struct JournalRecord { seq: u64, ts: DateTime<Utc>, schema: u32, entry: JournalEntry }`.
   - `SessionStore::lock_session(&self, id: &SessionId) -> Result<Option<LiveLock>, StoreError>`: `None` when another process holds the lock. After taking the lock it re-checks that the session directory still exists, and returns `Corrupt` if gc removed it meanwhile (ledger item).
-  - `LiveLock` records its session directory, and every write checks that the directory is under this store's root (ledger item). Its `Drop` calls `flock(LOCK_UN)` before the file closes (Ruling 88).
+  - `LiveLock` records its session directory, and every write checks that the directory is under this store's root (ledger item). Its `Drop` calls `flock(LOCK_UN)` before the file closes (Ruling 88). `LiveLock::as_raw_fd` exists only under `#[cfg(any(test, feature = "test-util"))]`, for the duplicated-descriptor test.
   - `SessionId::tag(&self) -> String`: the last 12 hex characters of the ID (Ruling 75).
   - `SessionStore::sessions(&self) -> Result<Vec<(SessionId, SessionMeta)>, StoreError>`, `children(&self, parent: &SessionId) -> Result<Vec<SessionId>, StoreError>` and `latest_lead(&self) -> Result<Option<SessionId>, StoreError>`, the newest session whose `meta.parent` is `None` (Ruling 35).
   - gc counts a child as live while its parent's lock is held, and never removes a parent whose child is live.
@@ -364,7 +404,6 @@ These inputs follow from the spec but no task's core tests exercise them, so eac
 #[test] fn journal_torn_tail_is_dropped_and_truncated()      // same contract as the log's truncated-line test
 #[test] fn v1_store_migrates_to_v2()                          // store.json {"schema":1} → open Ok, file says 2
 #[test] fn new_store_writes_v2_without_migrating()
-#[test] fn schema_3_is_refused()                              // NewerSchema{found:3,supported:2}
 #[test] fn lock_session_returns_none_while_held_and_some_after_drop()
 #[test] fn lock_session_rechecks_the_directory()               // remove the dir between open and lock → Err(Corrupt)
 #[test] fn lock_from_another_root_cannot_write()               // same id in two roots → Err on append
@@ -388,8 +427,9 @@ In `fusor-store/tests/store.rs`, bump the version assertion at lines 64-65 to 2,
 ### Task 3: Harness repo and hand-built checkouts
 
 **Files:**
-- Create: `crates/fusor-git/{Cargo.toml,src/lib.rs,src/runner.rs,src/harness.rs,src/borrower.rs,src/user_repo.rs,src/lock.rs}`
-- Test: `crates/fusor-git/tests/{harness.rs,common/mod.rs}`
+- Create: `crates/fusor-git/{Cargo.toml,src/lib.rs,src/runner.rs,src/harness.rs,src/borrower.rs,src/user_repo.rs,src/lock.rs,src/task_fs.rs}`. Its `Cargo.toml` has a `test-util` feature and the self dev-dependency that enables it, as `fusor-provider` does
+- Modify: `Cargo.toml` (`fusor-git` in `[workspace.dependencies]`)
+- Test: `crates/fusor-git/tests/{harness.rs,task_fs.rs,common/mod.rs}`
 
 **Interfaces:**
 - Produces (Ruling 47):
@@ -398,21 +438,22 @@ In `fusor-store/tests/store.rs`, bump the version assertion at lines 64-65 to 2,
     - `pub(crate) struct BorrowerGit { dir: PathBuf, empty_home: PathBuf }`, constructible only inside `borrower.rs`. It runs with `--git-dir=<dir>/.git --work-tree=<dir>`, the same config isolation as `HarnessGit`, and `-c core.protectHFS=true -c core.protectNTFS=true`; `init` runs as `git init --template= --object-format=<format> <dir>`, with the harness repo's `object_format` and neither `-c` flag, because a borrower in the other format cannot read its alternates.
     - `struct UserGit { git_dir: PathBuf }`. It keeps `HOME`, `XDG_CONFIG_HOME` and system config, so global settings count, passes `--git-dir=<git_dir>`, never `--work-tree`, and runs from `git_dir`. It exposes only the plumbing the Global Constraints allow.
   - `struct HarnessRepo { path: PathBuf, git: HarnessGit, object_format: ObjectFormat, shallow: bool }`, with `object_format` read by `rev-parse --show-object-format` when the repo opens:
-    - `fn open_or_create(fusor_dir: &Path, user_repo: &UserRepo) -> Result<HarnessRepo, GitError>`. The path is `repos/<hash>.git`, keyed by the canonical `--git-common-dir` (Rulings 32 and 91). Before cloning it checks free space on `fusor_dir`'s filesystem against `count-objects -v` (`size-pack` plus `size`) plus 1 GiB, and removes any `repos/.tmp-*-<pid>-*` whose pid is no longer running. It is created with `git clone --bare --local --no-hardlinks` into `repos/.tmp-<hash>-<pid>-<random>`, set to `gc.auto 0` there, and renamed into place; a rename that loses the race removes its temp copy and opens the winner.
-    - `fn feed(&self, user: &UserRepo, _lock: &LandingLock) -> Result<(), GitError>`: `git fetch --no-tags <user repo> +refs/heads/*:refs/fusor/user/heads/* +HEAD:refs/fusor/user/head/<worktree-hash>` (Ruling 91). The lock argument makes feeding under the landing lock a type rule (Ruling 33); This task defines the `LandingLock` type in `lock.rs` with a blocking test-only constructor; Task 5 adds its acquisition.
+    - `fn open_or_create(fusor_dir: &Path, user_repo: &UserRepo) -> Result<HarnessRepo, GitError>`. The path is `repos/<hash>.git`, keyed by the canonical `--git-common-dir` (Rulings 32 and 91). Before cloning it checks free space on `fusor_dir`'s filesystem against `count-objects -v` (`size-pack` plus `size`) plus 1 GiB, and removes any `repos/.tmp-*-<pid>-*` whose pid is no longer running. Under `test-util`, `open_or_create_with_probe(.., free_bytes: fn(&Path) -> io::Result<u64>)` takes the free-space probe that `open_or_create` fills with the real one. It is created with `git clone --bare --local --no-hardlinks` into `repos/.tmp-<hash>-<pid>-<random>`, set to `gc.auto 0` there, and renamed into place; a rename that loses the race removes its temp copy and opens the winner.
+    - `fn feed(&self, user: &UserRepo, _lock: &LandingLock) -> Result<(), GitError>`: `git fetch --no-tags <user repo> +refs/heads/*:refs/fusor/user/heads/* +HEAD:refs/fusor/user/head/<worktree-hash>` (Ruling 91). The lock argument makes feeding under the landing lock a type rule (Ruling 33); this task defines the `LandingLock` type in `lock.rs` with a blocking constructor, `LandingLock::for_tests`, under `#[cfg(any(test, feature = "test-util"))]` so integration tests can call it; Task 5 adds its acquisition.
     - `fn pin(&self, name: &str, sha: &GitSha)`, `fn unpin(&self, name: &str)`, `fn read_blob`, `fn ls_tree(&self, tree: &GitSha) -> Result<Vec<TreeEntry>, GitError>` (`-r -z --full-tree`) and `fn hash_object_format(&self) -> ObjectFormat`
   - `struct UserRepo { root: PathBuf, git: UserGit }`:
     - `fn discover(project_root: &Path) -> Result<UserRepo, GitError>`, which refuses the repos in Ruling 40
     - `fn branch(&self) -> Result<BranchState, GitError>`
     - `fn head(&self) -> Result<GitSha, GitError>`
-    - `fn ignore_sources(&self) -> IgnoreSources` (the `info/exclude` path, `core.excludesFile` from any config level, `core.ignorecase`)
+    - `fn ignore_sources(&self) -> IgnoreSources`, with `struct IgnoreSources { info_exclude: Vec<PathBuf>, excludes_file: Option<PathBuf>, ignorecase: bool, extra: Vec<String> }`. It returns the user repo's `info/exclude` path, `core.excludesFile` from any config level and `core.ignorecase`, with `extra` empty. Callers push more: a task capture adds the harness repo's `info/exclude` to `info_exclude`, and a snapshot adds the landing stage pattern to `extra` (Tasks 4 and 5)
     - `fn program_paths(&self) -> Result<Vec<(String, PathBuf)>, GitError>`: rule 4's command-valued settings from system, global and repo config, resolved against the work tree, plus `.husky/`, `lefthook.yml` and `.pre-commit-config.yaml`. Paths are returned relative to the repo root, as `FileChange` paths are; a value that resolves outside the work tree is left out, because no merge can change it
     - `fn conversion_attrs(&self, paths: &[PathBuf]) -> Result<BTreeMap<PathBuf, String>, GitError>` (Ruling 48)
   - `struct FreshBorrower` and `struct Borrower { dir: PathBuf, base: GitSha }`:
-    - `fn build(harness: &HarnessRepo, dir: &Path, pin: &str, at: &GitSha) -> Result<FreshBorrower, GitError>` first creates `dir` with `mkdirat` under parents opened with `O_NOFOLLOW` and fails if it exists (Ruling 71), then runs Spike 17's recipe in order: pin (through `HarnessGit`), then, through a `BorrowerGit` on `dir`, `init --template= --object-format=<harness.object_format>`, the alternates line, the `shallow` copy if needed, `update-ref refs/heads/task`, `symbolic-ref HEAD refs/heads/task`, `checkout -f task`.
+    - `fn build(harness: &HarnessRepo, dir: &Path, pin: &str, at: &GitSha) -> Result<FreshBorrower, GitError>` first creates `dir` with `task_fs::create_private_dir`, which fails if it exists (Ruling 71), then runs Spike 17's recipe in order: pin (through `HarnessGit`), then, through a `BorrowerGit` on `dir`, `init --template= --object-format=<harness.object_format>`, the alternates line, the `shallow` copy if needed, `update-ref refs/heads/task`, `symbolic-ref HEAD refs/heads/task`, `checkout -f task`.
     - Only `FreshBorrower::hand_over(self) -> Borrower` produces a `Borrower`, and it consumes the `BorrowerGit`. `Borrower` has no method that runs git, which is rule 3 enforced by type.
     - `fn case_collisions(&self) -> Vec<Vec<PathBuf>>` lists base paths that collide on a case-insensitive filesystem, reported as a repo problem.
   - `trait CheckoutFactory: Send + Sync { fn checkout(&self, at: &GitSha, dir: &Path, pin: &str) -> Result<Borrower, GitError>; }`, implemented by `BorrowerFactory`; it is held as `Arc<dyn CheckoutFactory>` across awaits. This is the seam for plan 4's snapshots.
+  - `task_fs.rs` (Rulings 71 and 76): `fn create_private_dir(parent: &Path, name: &str) -> io::Result<PathBuf>` (`mkdirat`, mode 0700, parent opened `O_NOFOLLOW`, fails on `EEXIST`) and `fn write_new(dir: &Path, rel: &Path, bytes: &[u8]) -> io::Result<()>` (every component opened `O_NOFOLLOW`, the file `O_CREAT | O_EXCL | O_NOFOLLOW`, mode 0600). Every harness write under the tasks root goes through these. It lives here, not in `fusor-tools`, because its callers are the borrower and the supervisor.
 
 - [ ] **Step 1: Write the failing tests** (real git, fixture repos built in a temp dir; global config comes from a fixture `HOME` with its own `.gitconfig`):
 
@@ -448,7 +489,11 @@ In `fusor-store/tests/store.rs`, bump the version assertion at lines 64-65 to 2,
 #[test] fn linked_worktree_shares_the_harness_repo()          // `git worktree add` → open_or_create from each gives one path;
                                                                 // feed from each keeps both HEADs under refs/fusor/user/head/
 #[test] fn stale_temp_clone_is_removed()                       // repos/.tmp-<hash>-<dead pid>-x present → removed by open_or_create
-#[test] fn low_disk_refuses_the_harness_clone()               // free-space probe stubbed below the object size → Err naming both
+#[test] fn low_disk_refuses_the_harness_clone()               // open_or_create_with_probe, probe below the object size → Err naming both
+
+// crates/fusor-git/tests/task_fs.rs
+#[test] fn write_new_refuses_a_planted_symlink_or_file()       // notes/log -> /tmp/x, and an existing notes/log → Err; target untouched
+#[test] fn private_dirs_and_files_have_modes_0700_and_0600()
 ```
 
 - [ ] **Step 2:** Run `cargo test -p fusor-git`. Expected: FAIL.
@@ -462,6 +507,7 @@ In `fusor-store/tests/store.rs`, bump the version assertion at lines 64-65 to 2,
 
 **Files:**
 - Create: `crates/fusor-git/src/{walk.rs,gitname.rs,secret.rs,capture.rs}`
+- Modify: `crates/fusor-git/src/lib.rs`, `crates/fusor-git/Cargo.toml` (`ignore`)
 - Test: `crates/fusor-git/tests/{capture.rs,gitname.rs}`
 
 **Interfaces:**
@@ -470,7 +516,7 @@ In `fusor-store/tests/store.rs`, bump the version assertion at lines 64-65 to 2,
   - `gitname::classify(name: &[u8]) -> GitName { Exact, Variant, Gitmodules, No }`. This is the union of git's HFS rules (case-insensitive, ignorable code points) and NTFS rules (`git~1`, trailing dots and spaces, `:` streams), applied on every platform.
   - `secret::is_secret_name(path: &Path) -> bool`, using Spike 17's list.
   - `struct Caps { per_file: u64, total_streamed: u64 }`, defaulting to 100 MiB and 1 GiB (Ruling 49).
-  - `fn capture(h: &HarnessRepo, tree_root: &Path, base: &GitSha, to_ref: &str, src: &IgnoreSources, keep_base: &BTreeMap<PathBuf, String>, caps: Caps, msg: &str) -> Result<Capture, CaptureError>`, with `struct Capture { commit: GitSha, tree: GitSha, flags: Vec<Flag>, bytes_streamed: u64 }`. `CaptureError::TotalCap`, `::FastImport` and `::Io` all leave no ref behind. `src` may carry extra exclude patterns (Task 5 passes the landing temp pattern). Each path in `keep_base` keeps its base entry without being read, and is flagged `Filtered` with the attribute given (Task 5 passes Ruling 48's paths; a task capture passes none).
+  - `fn capture(h: &HarnessRepo, tree_root: &Path, base: &GitSha, to_ref: &str, src: &IgnoreSources, keep_base: &BTreeMap<PathBuf, String>, caps: Caps, msg: &str) -> Result<Capture, CaptureError>`, with `struct Capture { commit: GitSha, tree: GitSha, flags: Vec<Flag>, bytes_streamed: u64 }`. `CaptureError::TotalCap`, `::FastImport` and `::Io` all leave no ref behind. `src.extra` carries extra exclude patterns (Task 5 passes the landing temp pattern). Each path in `keep_base` keeps its base entry without being read, and is flagged `Filtered` with the attribute given (Task 5 passes Ruling 48's paths; a task capture passes none).
   - Behaviour, all from rule 2 with R4-1 and R4-2 applied:
     - **Opening.** Entries are opened relative to the parent's descriptor with `O_NOFOLLOW`. Regular files open non-blocking and are re-checked with `fstat`. An entry that changes type between the `lstat` and the open is flagged `CaptureRefused`.
     - **Entry types.** Symlinks are captured as mode `120000` links. The executable bit comes from the owner's bit. FIFOs, sockets and devices are skipped and flagged.
@@ -521,7 +567,7 @@ In `fusor-store/tests/store.rs`, bump the version assertion at lines 64-65 to 2,
 
 **Files:**
 - Create: `crates/fusor-git/src/{merge.rs,diff.rs,snapshot.rs,land.rs}`
-- Modify: `crates/fusor-git/src/lock.rs`
+- Modify: `crates/fusor-git/src/{lock.rs,lib.rs}`
 - Test: `crates/fusor-git/tests/{merge.rs,land.rs}`
 
 **Interfaces:**
@@ -532,11 +578,11 @@ In `fusor-store/tests/store.rs`, bump the version assertion at lines 64-65 to 2,
   - `diff::patch(h, from, to) -> Vec<u8>`, `diff::patch_id(h, from, to) -> String` (`patch-id --stable`), `diff::stat(h, from, to) -> Vec<DiffStat>` and `diff::changes(h, from, to) -> Vec<FileChange>`.
   - `lock::LandingLock`:
     - `async fn acquire(fusor_dir, user: &UserRepo, on_wait: impl FnOnce()) -> io::Result<LandingLock>` tries `LOCK_NB` first; if another holder has it, it calls `on_wait` (the supervisor tells the lead "waiting for another session's landing") and then takes the blocking `flock` inside `spawn_blocking`. Released on drop with an explicit `flock(LOCK_UN)` (Ruling 88).
-  - `snapshot::take(h, user: &UserRepo, lock: &LandingLock, to_ref: &str) -> Result<Snapshot, CaptureError>`: `feed` first (Ruling 33), then `conversion_attrs` for `HEAD`'s paths (Ruling 48), then Task 4's walk over the user's work tree, with the user's ignore sources plus the landing stage pattern (`.fusor-*.stage/`), its `HEAD` as base (Ruling 26), and the conversion-attribute paths as `keep_base`, so they keep `HEAD`'s entry. `to_ref` is `refs/fusor/snapshot/<session>/<n>`, with `<n>` a per-session counter (Ruling 2). `struct Snapshot { commit, tree, flags }`. A `CaptureError` is returned to the caller, which Ruling 85 handles.
+  - `snapshot::take(h, user: &UserRepo, lock: &LandingLock, to_ref: &str, caps: Caps) -> Result<Snapshot, CaptureError>`: `feed` first (Ruling 33), then `conversion_attrs` for `HEAD`'s paths (Ruling 48), then Task 4's walk over the user's work tree under `caps`, with the user's ignore sources plus the landing stage pattern (`.fusor-*.stage/`) in `extra`, its `HEAD` as base (Ruling 26), and the conversion-attribute paths as `keep_base`, so they keep `HEAD`'s entry. The supervisor passes `Limits.capture` (Ruling 17). `to_ref` is `refs/fusor/snapshot/<session>/<n>`, with `<n>` a per-session counter (Ruling 2). `struct Snapshot { commit, tree, flags }`. A `CaptureError` is returned to the caller, which Ruling 85 handles.
   - `land::plan(h, user, ours: &Snapshot, merge_base: &GitSha, theirs: &GitSha) -> Result<LandPlan, GitError>`, where `LandPlan { Clean { files: Vec<FileChange> }, TreeMoved { paths } }`.
   - `land::stage_dir(user_root: &Path, session_tag: &str, landing: LandingId) -> PathBuf` (Rulings 61 and 75).
   - `struct Stage { path: PathBuf, nonce: String }`, both from the intent.
-  - `land::apply(user: &UserRepo, h: &HarnessRepo, files: &[FileChange], stage: &Stage, branch: &BranchState) -> Result<(), LandError>`. It creates the stage and its `.owner` marker and writes every `after` there as `<i>` (Ruling 61), then opens each existing parent from `user.root` with `openat` and `O_NOFOLLOW` and verifies every target against `before` (absent, or same mode and blob hash) and its device against the stage's, then re-checks the branch against `branch` (Ruling 30), then applies in Ruling 90's order: deletions, each re-checked just before its `unlinkat`; `rmdir` of emptied directories; `mkdirat` of missing parents; then additions and modifications, re-checking each target with `fstat` and its hash just before its own rename (Ruling 74). The verify step takes the plan's deletions into account: a target counts as absent when the only thing at it is a path the same plan deletes and that path is still at `before`, and a directory target only when every entry under it is one (Ruling 90). `LandError::Moved { paths }` means nothing was renamed, including a symlinked parent. `LandError::Partial { renamed: Vec<PathBuf>, error }` means a rename-phase error after at least one rename; the caller settles at once. `LandError::BranchChanged` means nothing was written to the tree. On any error, an owned stage's temps, marker and then the stage are removed; an unowned one is left as it is (Ruling 61).
+  - `land::apply(user: &UserRepo, h: &HarnessRepo, files: &[FileChange], stage: &Stage, branch: &BranchState) -> Result<(), LandError>`. It creates the stage and its `.owner` marker and writes every `after` there as `<i>` (Ruling 61), then opens each existing parent from `user.root` with `openat` and `O_NOFOLLOW` and verifies every target against `before` (absent, or same mode and blob hash) and its device against the stage's, then re-checks the branch against `branch` (Ruling 30), then applies in Ruling 90's order: deletions, each re-checked just before its `unlinkat`; `rmdir` of emptied directories; `mkdirat` of missing parents; then additions and modifications, re-checking each target with `fstat` and its hash just before its own rename (Ruling 74). The verify step takes the plan's deletions into account: a target counts as absent when the only thing at it is a path the same plan deletes and that path is still at `before`, and a directory target only when every entry under it is one (Ruling 90). `LandError::Moved { paths }` means nothing was renamed, including a symlinked parent. `LandError::Partial { renamed: Vec<PathBuf>, error }` means a rename-phase error after at least one rename; the caller settles at once. `LandError::BranchChanged` means nothing was written to the tree. On any error, an owned stage's temps, marker and then the stage are removed; an unowned one is left as it is (Ruling 61). Under `#[cfg(any(test, feature = "test-util"))]`, `land::apply_with_hooks(.., hooks: &LandHooks)` runs the same code with `LandHooks` callbacks after the temps are written, before each temp write, rename and unlink (which may fail it or stop the process there), and for the `st_dev` read; `apply` calls it with no hooks. The "test hook" tests below use it.
   - `land::settle(user_root, h, files, stage: &Stage) -> Settle { AllAfter, Pending(Vec<FileChange>), Moved { moved: Vec<PathBuf>, landed: Vec<PathBuf> } }`, for restart and for `Partial`. It first checks the stage's marker and removes the temps, marker and stage only when it matches; an unowned stage is reported and left. `Pending` is returned only when every path is at `before` or `after`; any path at neither gives `Moved`, with the paths already at `after` in `landed`, and nothing more is written (Rulings 61 and 74).
 
 - [ ] **Step 1: Write the failing tests:**
@@ -597,9 +643,9 @@ In `fusor-store/tests/store.rs`, bump the version assertion at lines 64-65 to 2,
 ### Task 6: Task processes, guard and environment
 
 **Files:**
-- Create: `crates/fusor-tools/src/{guard.rs,reap.rs,task_env.rs,task_fs.rs}`
-- Modify: `crates/fusor-tools/src/{process.rs,bash.rs,lib.rs}`
-- Test: `crates/fusor-tools/tests/{guard.rs,task_env.rs,task_fs.rs}`
+- Create: `crates/fusor-tools/src/{guard.rs,reap.rs,task_env.rs}`
+- Modify: `crates/fusor-tools/src/{process.rs,bash.rs,lib.rs}`, `crates/fusor-tools/Cargo.toml` (the `rustix` features the guard and reaper need)
+- Test: `crates/fusor-tools/tests/{guard.rs,task_env.rs}`
 
 **Interfaces:**
 - Produces:
@@ -608,8 +654,7 @@ In `fusor-store/tests/store.rs`, bump the version assertion at lines 64-65 to 2,
   - `reap::kill_marked(mark: &str) -> Vec<Found>` scans every process of the current user, wherever its working directory, and sends `SIGKILL` to each whose `FUSOR_TASK` equals `mark`, or starts with it when `mark` ends in `/` (reconcile's `<session>/`), then re-scans until none is left; it returns the killed ones (Rulings 73 and 83).
   - `reap::kill_marked_in(dir: &Path, mark: &str) -> Reaped { killed: Vec<Found>, spared: Vec<Found> }` is `kill_marked(mark)` followed by `processes_in(dir)`: what is left in `dir`, unmarked or marked for something else, is returned in `spared` and never signalled.
   - `task_env::sidekick_env(parent: &BTreeMap<String, String>, run_dir: &Path, mark: &str, keep_remote: bool) -> BTreeMap<String, String>`: Ruling 16 on top of `child_env`, with `tmp/` and `cache/` under `run_dir` (the task directory for a sidekick, the gate run directory for a gate; Ruling 66), and `FUSOR_TASK=<mark>` (`<session>/<task>` for a sidekick, `<session>/g<n>` for a gate run; Ruling 83).
-  - `task_fs.rs` (Rulings 71 and 76): `fn create_private_dir(parent: &Path, name: &str) -> io::Result<PathBuf>` (`mkdirat`, mode 0700, parent opened `O_NOFOLLOW`, fails on `EEXIST`) and `fn write_new(dir: &Path, rel: &Path, bytes: &[u8]) -> io::Result<()>` (every component opened `O_NOFOLLOW`, the file `O_CREAT | O_EXCL | O_NOFOLLOW`, mode 0600). Every harness write under the tasks root goes through these.
-  - `trait Exec: Send + Sync { async fn run(&self, spec: ExecSpec, groups: &ProcessGroups) -> ExecOutcome; }`, with `ExecSpec { argv, cwd, env, timeout: Duration, stdout: PathBuf, stderr: PathBuf }`, `ExecOutcome { Exited(i32), TimedOut, Signalled(i32), SpawnFailed(String) }` and `LocalExec`. Gates use `Exec`, and plan 2 wraps it with the sandbox.
+  - `#[async_trait] trait Exec: Send + Sync { async fn run(&self, spec: ExecSpec, groups: &ProcessGroups) -> ExecOutcome; }`, with `ExecSpec { argv, cwd, env, timeout: Duration, stdout: PathBuf, stderr: PathBuf }`, `ExecOutcome { Exited(i32), TimedOut, Signalled(i32), SpawnFailed(String) }` and `LocalExec`. Gates use `Exec`, and plan 2 wraps it with the sandbox.
   - `ToolCtx::with_timeout_cap(Arc<dyn Fn() -> Option<Duration> + Send + Sync>)`: Bash caps each call's timeout to this value (Ruling 44).
 
 - [ ] **Step 1: Write the failing tests:**
@@ -632,13 +677,11 @@ In `fusor-store/tests/store.rs`, bump the version assertion at lines 64-65 to 2,
 #[test] fn processes_in_skips_fusor_and_its_guards()          // test process cwd in dir, a guard started → neither listed
 #[test] fn sidekick_env_strips_remote_credentials()       // each Ruling 16 name absent; with keep_remote → present
 #[test] fn sidekick_env_points_tmp_and_caches_into_run_dir()   // and sets FUSOR_TASK
-#[test] fn write_new_refuses_a_planted_symlink_or_file()       // notes/log -> /tmp/x, and an existing notes/log → Err; target untouched
-#[test] fn private_dirs_and_files_have_modes_0700_and_0600()
 #[tokio::test] async fn local_exec_times_out_and_kills_group()
 #[tokio::test] async fn bash_timeout_is_capped_by_ctx()   // cap 1 s, command `sleep 5` with timeout 600000 → timed out near 1 s
 ```
 
-- [ ] **Step 2:** Run `cargo test -p fusor-tools --test guard --test task_env --test task_fs`. Expected: FAIL.
+- [ ] **Step 2:** Run `cargo test -p fusor-tools --test guard --test task_env`. Expected: FAIL.
 - [ ] **Step 3:** Implement. The forked guard calls only async-signal-safe functions.
 - [ ] **Step 4:** Run the tests and `cargo test -p fusor-tools`. Expected: PASS.
 - [ ] **Step 5:** Commit: `feat(tools): guarded task processes, reaper and sidekick environment`.
@@ -649,7 +692,7 @@ In `fusor-store/tests/store.rs`, bump the version assertion at lines 64-65 to 2,
 
 **Files:**
 - Create: `crates/fusor-policy/src/{worker.rs,overlay.rs}`
-- Modify: `crates/fusor-policy/src/{evaluate.rs,lib.rs}`, `crates/fusor-config/src/{paths.rs,settings.rs}`, and the struct literals the new fields break: `crates/fusor-agent/tests/lead_loop.rs` (its `Policy` and `ConfigPaths` literals), `crates/fusor-config/tests/{instructions.rs,settings.rs}` (their `ConfigPaths` literals)
+- Modify: `crates/fusor-policy/src/{evaluate.rs,lib.rs}`, `crates/fusor-policy/Cargo.toml` (`sha2`), `crates/fusor-config/src/{paths.rs,settings.rs}`, and the struct literals the new fields break: `crates/fusor-agent/tests/lead_loop.rs` (its `Policy` and `ConfigPaths` literals), `crates/fusor-config/tests/{instructions.rs,settings.rs}` (their `ConfigPaths` literals)
 - Test: `crates/fusor-policy/tests/worker.rs`, `crates/fusor-config/tests/paths.rs`
 
 **Interfaces:**
@@ -807,7 +850,7 @@ In `fusor-store/tests/store.rs`, bump the version assertion at lines 64-65 to 2,
   - Session behaviour:
     - **Enveloped results (Ruling 69).** A result with `untrusted` set never goes through `cap_output`. One over `page_cap(cap_chars)` anyway (Ruling 84) is stored whole as a blob registered with that label, and the lead gets a trusted notice naming the pointer. A `debug_assert!` fails when a result's content contains `<untrusted-data id=` and `untrusted` is `None`.
     - **On a tool call:** the policy for the call is `overlay.apply(&policy, task)`. A remaining `Ask` goes to `approver.ask`. `Yes` runs the call. `YesRule` calls `overlay.add_exact` and runs it. `No` returns `"denied by the user: <comment>; do not retry this command"`. A `Deny` never reaches the approver.
-    - **Budget.** The session charges `meter`. The M0 `budget_usd` check becomes `meter.exhausted()`, and `LeadConfig.budget_usd` sets the lead meter's limit.
+    - **Budget.** The session charges `meter`. The M0 `budget_usd` check becomes `meter.exhausted()`, and the session reads only the meter: the caller builds the lead's meter with `LeadConfig.budget_usd` as its limit, and the meter's limit wins.
     - **Safe points.** Before each request after the first, `at_safe_point` runs, and its events go after the tool results in the same user message: human events as plain text, others as given. `deadline: true` acts as `Pause::Deadline`.
     - **Pauses.** On end of turn, a successful `final_tool` call, budget exhaustion or a deadline, a session with an inbox calls `wait`. `Some(events)` continues with those events. After a `final_tool` call, the next user message starts with that call's `tool_result` ("report received") and the events follow it (Ruling 67). `None` ends the run with the matching outcome.
     - **`Role::System` guard (ledger item).** A system message is appended only directly after a user message. Otherwise its text joins the next user message as a text block.
@@ -842,7 +885,6 @@ In `fusor-store/tests/store.rs`, bump the version assertion at lines 64-65 to 2,
 #[test] fn delegation_prompt_states_the_nonce_rule_and_holds_no_nonce()  // delegation.md names the matching-id closing tag;
                                                                           // no 32-hex run; with delegation it is the second block
 #[test] fn system_message_never_follows_an_assistant_turn()
-#[test] fn sidekick_prefix_is_byte_identical_for_two_briefs()         // same plan and files → equal system blocks and tools
 ```
 
 Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper and must pass unchanged in behaviour, `run_future_is_send` included.
@@ -857,23 +899,26 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
 ### Task 10: The task state machine
 
 **Files:**
-- Create: `crates/fusor-supervisor/{Cargo.toml,src/lib.rs,src/machine.rs,src/limits.rs}`
+- Create: `crates/fusor-supervisor/{Cargo.toml,src/lib.rs,src/machine.rs,src/limits.rs}`. Its `Cargo.toml` depends on `fusor-protocol` and `fusor-git` (for `Caps`)
+- Modify: `Cargo.toml` (`fusor-supervisor` in `[workspace.dependencies]`)
 - Test: `crates/fusor-supervisor/tests/machine.rs`
 
 **Interfaces:**
-- Consumes: `TaskState`, `TaskKind` (Task 1).
+- Consumes: `TaskState`, `TaskKind` (Task 1); `Caps` (Task 4).
 - Produces:
-  - `limits.rs`: `struct Limits`, holding Ruling 17's values, with `Default`.
+  - `limits.rs`: `struct Limits`, holding Ruling 17's values, with `Default`. The capture caps are `capture: Caps`.
   - `machine.rs`:
-    - `enum Event`, one variant per row of the spec's table: `SlotFree`, `SetupNeeded`, `SetupDone`, `SetupFailed`, `ReportDone`, `ReportBlocked`, `BudgetEnded`, `Crashed`, `Malformed`, `Answer`, `RaiseBudget`, `Split`, `Rebrief`, `KeepSuperseded`, `TakeOver`, `GiveUp`, `GatesFailed`, `GatesFlaky`, `GatesOverridden`, `GatesPassed`, `Superseded`, `Accept`, `Reject`, `DiffTooLarge`, `MergedGatesPass`, `MergeFlaky`, `MergeConflict`, `PatchChanged`, `TakeoverDone`, `TakeoverCannot`, `TakeoverGatesPass`, `TakeoverGatesFail`, `NoGate`, `ProviderLimit`, `ProviderPause`, `NeedsPerson`, `DenialLimit`, `LimitLifted`, `UserAnswered`, `UserCancelled`, `UserAbandoned`, `Cancel`, `RunLimit`, `Restart`, `Orphaned`, `CitationsChecked`, `ExecutableConfigRefused`, `ForeignProcess`, `Hazard`
+    - `enum Event`, one variant per row of the spec's table: `SlotFree`, `SetupNeeded`, `SetupDone`, `SetupFailed`, `ReportDone`, `ReportBlocked`, `BudgetEnded`, `Crashed`, `Malformed`, `Answer`, `RaiseBudget`, `Split`, `Rebrief`, `KeepSuperseded`, `TakeOver`, `GiveUp`, `GatesFailed`, `GatesFlaky`, `GatesOverridden`, `GatesPassed`, `Superseded`, `Accept`, `Reject`, `DiffTooLarge`, `MergedGatesPass`, `MergeFlaky`, `MergeConflict`, `MergeGatesFailed`, `PatchChanged`, `TakeoverDone`, `TakeoverCannot`, `TakeoverGatesPass`, `TakeoverGatesFail`, `NoGate`, `ProviderLimit`, `ProviderPause`, `NeedsPerson`, `DenialLimit`, `LimitLifted`, `UserAnswered`, `UserCancelled`, `UserAbandoned`, `Cancel`, `RunLimit`, `Restart`, `Orphaned`, `CitationsChecked`, `ExecutableConfigRefused`, `ForeignProcess`, `Hazard`
     - `NeedsPerson` is the spec's unattended row and is `Invalid` when `cx.unattended` is false. `ForeignProcess` goes from Running to Lead decision, attended only (an unattended foreign process is `NeedsPerson`). `Hazard` goes from every non-terminal state to Parked in both modes (Ruling 87). `Rebrief` is valid from Lead decision, as the spec's row says, and also from Parked when `cx.parked_by_hazard` is set and `cx.unattended` is not (restart, Ruling 87); from Parked it goes to Cancelled, uses no attempt and counts no lead decision.
     - `Superseded` is valid from Queued and Running (→ Cancelled) and from Gates, Review and Merge queue (→ Lead decision), as the table's rows say (Ruling 52).
+    - `MergeConflict` is the Merge queue row's conflict and `MergeGatesFailed` its "new failure against the tip's baseline"; both go to Lead decision.
+    - `GatesOverridden` keeps the spec's Gates row (→ Review; Parked if unattended), which the row test asserts. Because a failing gate leaves Gates at once and `override_gate` is a lead action, it is also valid from Lead decision when `cx.entered_from` is Gates (→ Review) or Merge queue (→ Merge queue, where the queue counts the checks named in the task's `GateOverride` entry as passing for that attempt); unattended, both go to Parked.
     - `RunLimit` goes to Merge queue's own path from Merge queue and to Parked from every other non-terminal state (Ruling 55). `Restart` is the spec's row as written: back to `cx.saved`, and from Running it consumes the "Running once more" counter, then Lead decision. `Orphaned` (plan 1's reconcile) goes from every non-terminal state except Merge queue to Parked. `LimitLifted` goes from Waiting to `cx.saved` (Ruling 80).
     - `struct Counters { step: StepCounters { decisions: u8, raised: bool, takeovers: u8 }, task: TaskCounters { attempt: u8, once: Once { running: bool, gates: bool, merge: bool } } }` (Ruling 57). The supervisor owns one `StepCounters` per `StepId` and passes it by `&mut` with the task's own counters.
-    - `struct Cx { kind: TaskKind, unattended: bool, saved: Option<TaskState>, parked_by_hazard: bool }`
+    - `struct Cx { kind: TaskKind, unattended: bool, saved: Option<TaskState>, parked_by_hazard: bool, entered_from: Option<TaskState> }`, where `entered_from` is the state the task left when it entered Lead decision
     - `fn next(from: TaskState, ev: &Event, c: &mut Counters, cx: &Cx, l: &Limits) -> Result<Step, Invalid>`, with `Step { to: TaskState, uses_attempt: bool, new_attempt: bool }`. A new attempt resets `once`.
   - Caps:
-    - A fourth lead decision on the step is `Invalid` unless it is `TakeOver` or `GiveUp`. User answers do not count. `SetupFailed` does not count, and neither does a sidekick's Blocked for a full context window (the event carries `window: bool`).
+    - The events that count as lead decisions are those valid from Lead decision: `Answer`, `RaiseBudget`, `Split`, `Rebrief`, `KeepSuperseded` and `GatesOverridden`. `Accept` and `Reject` in Review do not count. A fourth lead decision on the step is `Invalid`; `TakeOver` and `GiveUp` are always allowed. User answers do not count. `SetupFailed` does not count, and neither does a sidekick's Blocked for a full context window (the event carries `window: bool`).
     - A second `RaiseBudget` on the step is `Invalid`.
     - A takeover over the step's cap goes to `Abandoned`.
 
@@ -887,6 +932,12 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
 #[test] fn review_reject_shares_the_retry_path()                   // gate fail then review reject → Takeover
 #[test] fn once_more_then_lead_decision()                          // Crashed, Crashed → Running, LeadDecision
 #[test] fn fourth_decision_must_take_over_or_give_up()
+#[test] fn only_lead_decision_events_count_toward_the_cap()      // Answer, RaiseBudget, Split, Rebrief, KeepSuperseded and
+                                                                   // GatesOverridden from Lead decision each add one; Accept and
+                                                                   // Reject in Review add none; TakeOver and GiveUp valid after 3
+#[test] fn gate_override_is_valid_from_a_lead_decision_after_gates() // entered_from Gates → Review; Merge queue → MergeQueue;
+                                                                   // unattended → Parked; entered_from Running → Invalid
+#[test] fn new_merged_tree_failure_goes_to_lead_decision()       // MergeGatesFailed from MergeQueue → LeadDecision
 #[test] fn decision_cap_is_shared_by_tasks_of_a_step()             // 2 decisions on t1, 1 on t2 (same StepCounters) → t2's next Invalid
 #[test] fn budget_raise_only_once_per_step()
 #[test] fn unattended_gate_override_parks()
@@ -918,10 +969,11 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
 
 **Files:**
 - Create: `crates/fusor-supervisor/src/{gates.rs,flags.rs,packet.rs,protected.rs}`
+- Modify: `crates/fusor-supervisor/src/lib.rs`, `crates/fusor-supervisor/Cargo.toml` (`fusor-tools`, `async-trait`, `tokio`)
 - Test: `crates/fusor-supervisor/tests/{gates.rs,packet.rs}`
 
 **Interfaces:**
-- Consumes: `Exec`, `sidekick_env`, `task_fs`, `reap` (Task 6), `CheckoutFactory`, `diff`, `program_paths` (Tasks 3 and 5), `Flag`, `ProtectedClass`, `ReviewPacket` (Task 1), `envelope::page` (Task 8).
+- Consumes: `Exec`, `sidekick_env`, `reap` (Task 6), `task_fs` (Task 3), `CheckoutFactory`, `diff`, `program_paths` (Tasks 3 and 5), `Flag`, `ProtectedClass`, `ReviewPacket` (Task 1), `envelope::page` (Task 8).
 - Produces:
   - `protected::classify(path: &Path) -> Option<ProtectedClass>`. Classes and patterns, as one table:
     - **Tests:** `test/`, `tests/`, `__tests__/`, `spec/`, `*_test.*`, `test_*.py`, `*.test.*`, `*.spec.*`
@@ -940,10 +992,10 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
   - `gates.rs`:
     - `struct GateSet { acceptance: Vec<AcceptanceCommand>, standard: Vec<AcceptanceCommand> }`; `standard` stays empty until plan 4.
     - `fn gate_commit(h, base, head, may_edit_tests) -> GitSha` (Ruling 21).
-    - `async fn run_gates(set, at: &GitSha, baseline: &mut Baseline, f: &dyn CheckoutFactory, exec: &dyn Exec, run: &GateRun) -> GateReport`, with `struct GateRun { n: u32, mark: String, parent_env: BTreeMap<String, String>, keep_remote: bool, run_dir: PathBuf, pin: String, logs: LogSink { TaskNotes(PathBuf), LeadBlobs } }` (Ruling 83) and `GateReport { checks: BTreeMap<String, CheckOutcome>, logs: Vec<GateLog { command: String, try_no: u8, at: LogAt { File(PathBuf), Blob(BlobRef) } }>, leftovers: Vec<Found>, verdict: GateVerdict { Pass, Fail, Retry } }`. The supervisor builds each `GateRun` from the next `<n>`, after journalling `GateRun`, and journals each `leftovers` entry as `ProcessLeftover`.
-    - `Baseline` caches each command's outcome at a commit.
+    - `async fn run_gates(set, at: &GitSha, baseline: &mut Baseline, f: &dyn CheckoutFactory, exec: &dyn Exec, run: &GateRun) -> GateReport`, with `struct GateRun { n: u32, mark: String, parent_env: BTreeMap<String, String>, keep_remote: bool, run_dir: PathBuf, pin: String, logs: LogSink { TaskNotes(PathBuf), LeadBlobs(Arc<dyn LogBlobs>) } }` (Ruling 83) and `trait LogBlobs: Send + Sync { fn store(&self, bytes: &[u8], source: &str) -> io::Result<BlobRef>; }`, which the supervisor implements over the lead session's store, `LiveLock` and `StoredBlobs` and `GateReport { checks: BTreeMap<String, CheckOutcome>, logs: Vec<GateLog { command: String, try_no: u8, at: LogAt { File(PathBuf), Blob(BlobRef) } }>, leftovers: Vec<Found>, verdict: GateVerdict { Pass, Fail, Retry } }`. The supervisor builds each `GateRun` from the next `<n>`, after journalling `GateRun`, and journals each `leftovers` entry as `ProcessLeftover`.
+    - `Baseline { at: GitSha, outcomes }` holds each command's outcome at its baseline commit (`base_sha` for a task, the tip for merge-queue gates). A `run_gates` call with `at == baseline.at` fills it; a call at any other commit compares with it. The supervisor makes the baseline call as its own gate run, with its own `GateRun` and `<n>`, before the first head run that needs it (Ruling 83).
     - Ruling 22 applies for Flaky, Timeout and Infra.
-    - `run_dir` is `<tasks root>/<session>/.gates/<n>/`, outside the task directory (Rulings 71 and 83), created with `task_fs::create_private_dir`. Each command runs through `sh -c` in a fresh checkout at `<run_dir>/work`, pinned as `pin` (`refs/fusor/gate/<session>/<n>`), with `sidekick_env(parent_env, run_dir, mark, keep_remote)` (Ruling 66) and `mark` = `<session>/g<n>`. After the last command, `reap::kill_marked(mark)` kills what the run left behind, wherever it runs, and the killed processes go in `leftovers`; then the run directory and its pin are removed. With `TaskNotes(dir)`, each log is written as `gate-<n>-<i>-<try>.log` in that `notes/` with `task_fs::write_new`, and a refused write is `Infra`; with `LeadBlobs` (final gates), each log is stored in the lead session as a blob labelled `gate_log`.
+    - `run_dir` is `<tasks root>/<session>/.gates/<n>/`, outside the task directory (Rulings 71 and 83), created with `task_fs::create_private_dir`. Each command runs through `sh -c` in a fresh checkout at `<run_dir>/work`, pinned as `pin` (`refs/fusor/gate/<session>/<n>`), with `sidekick_env(parent_env, run_dir, mark, keep_remote)` (Ruling 66) and `mark` = `<session>/g<n>`. After the last command, `reap::kill_marked(mark)` kills what the run left behind, wherever it runs, and the killed processes go in `leftovers`; then the run directory and its pin are removed. With `TaskNotes(dir)`, each log is written as `gate-<n>-<i>-<try>.log` in that `notes/` with `task_fs::write_new`, and a refused write is `Infra`; with `LeadBlobs` (final gates), each log is stored through `LogBlobs::store` as a blob labelled `gate_log`, and a failed store is `Infra`.
   - `packet.rs`: `fn build(h, base, head, brief, flags: &[Flag], sample: bool, limits: &Limits) -> Result<(ReviewPacket, Vec<u8>), TooLarge>`, returning the packet with `patch: None` and the patch bytes.
     - Hunks of flagged paths and `brief.files` come first, up to the inline size, and the rest go in `omitted`.
     - A flag or a sample draw makes it `full`, which inlines every hunk not generated or a lockfile.
@@ -974,8 +1026,9 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
 #[tokio::test] async fn gate_pins_live_in_their_own_namespace()  // pin refs/fusor/gate/<s>/1 alongside refs/fusor/base/<s>/t1 → Ok
 #[tokio::test] async fn gate_escapee_is_killed_after_the_run()    // Review Focus 13: command runs `setsid sh -c 'cd /; exec sleep 60' &`
                                                                   // → in leftovers, process gone, run dir and pin removed
-#[tokio::test] async fn gate_logs_never_reuse_a_name()            // fail then pass (Flaky), then a second run of the same set → four
-                                                                  // distinct gate-<n>-<i>-<try>.log files; no Infra
+#[tokio::test] async fn gate_logs_never_reuse_a_name()            // baseline run, then a head run that fails then passes (Flaky,
+                                                                  // try 1 and 2 in one run), then a second head run → distinct
+                                                                  // gate-<n>-<i>-<try>.log files, one <n> per run; no Infra
 #[tokio::test] async fn final_gate_logs_go_to_lead_blobs()       // LogSink::LeadBlobs → logs are BlobRefs; no task notes/ touched
 #[tokio::test] async fn fail_then_pass_is_flaky_and_retries()
 #[tokio::test] async fn timeout_is_timeout()
@@ -998,26 +1051,28 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
 ### Task 12: Supervisor start, `Plan` and `Delegate`, the sidekick run and result events
 
 **Files:**
-- Create: `crates/fusor-supervisor/src/{supervisor.rs,task.rs,tools.rs,events.rs,admit.rs,base_fs.rs}`
+- Create: `crates/fusor-supervisor/src/{supervisor.rs,task.rs,tools.rs,events.rs,admit.rs,base_fs.rs,clock.rs}`
+- Modify: `crates/fusor-supervisor/src/lib.rs`, `crates/fusor-supervisor/Cargo.toml` (`fusor-agent`, `fusor-store`, `fusor-config`, `fusor-policy`, `fusor-provider`, and `fusor-provider` with `test-util` as a dev-dependency for `FakeProvider`)
 - Test: `crates/fusor-supervisor/tests/{supervisor.rs,common/mod.rs}`
 
 **Interfaces:**
 - Consumes: Tasks 1 to 11.
 - Produces:
-  - `struct SupervisorDeps { store, lead: CreatedSession, harness: HarnessRepo, user: UserRepo, paths: ConfigPaths, provider: Arc<dyn Provider>, prices, base_policy: Policy, lead_overlay: Arc<PolicyOverlay>, approver: Arc<dyn Approver>, exec: Arc<dyn Exec>, checkouts: Arc<dyn CheckoutFactory>, clock: Arc<dyn Clock>, limits: Limits, sidekick: SidekickConfig { model: ModelRef, effort: Effort, keep_remote: bool }, attended: bool, land: LandMode, approve_exec_config: bool, nonces: Arc<Nonces>, stored: Arc<StoredBlobs>, rng_seed: u64, cancel: CancellationToken }`. `nonces` wraps `OsNonces` outside tests (Ruling 59). `nonces` and `stored` are the same handles the lead's `Session` gets through `SessionDeps`, so every nonce drawn by the lead's tools is recorded too, and labelled blobs reach the lead's `ReadStored` (Ruling 69).
-  - **Construction order (Ruling 65).** The caller builds the lead's `SessionMeta`, calls `store.create_session`, then `Supervisor::start(deps)`, then `ToolRegistry::m0_default()` plus `lead_tools()`, then `Session::new` with `session: Some(lead)`, `LeadConfig.delegation = true`, the shared `stored` and `nonces`, and the supervisor's `Inbox`.
-  - `Supervisor::start(deps) -> Result<(Arc<Supervisor>, Arc<dyn Inbox>), SupervisorError>`. It refuses `approve_exec_config` with `attended` (`SupervisorError::UpFrontApprovalAttended`, Ruling 68), and a misplaced tasks root through `ConfigPaths::check_tasks_dir` (`SupervisorError::TasksDir`, Ruling 76). It creates the tasks root and the session's directory with mode 0700. Under the landing lock it feeds the harness repo and takes the first snapshot (a `CaptureError` there is `SupervisorError::Snapshot`, which `-p` treats as Ruling 77's fallback), then creates `refs/fusor/integration/<session>` (Ruling 91), and journals `SessionInit`, including the policy hashes and `approve_exec_config`, into the lead's session.
+  - `struct SupervisorDeps { store, lead: CreatedSession, harness: HarnessRepo, user: UserRepo, paths: ConfigPaths, provider: Arc<dyn Provider>, prices, base_policy: Policy, lead_overlay: Arc<PolicyOverlay>, approver: Arc<dyn Approver>, exec: Arc<dyn Exec>, checkouts: Arc<dyn CheckoutFactory>, clock: Arc<dyn Clock>, limits: Limits, sidekick: SidekickConfig { model: ModelRef, effort: Effort, keep_remote: bool }, attended: bool, land: LandMode, approve_exec_config: bool, nonces: Arc<Nonces>, stored: Arc<StoredBlobs>, session_meter: Arc<SpendMeter>, rng_seed: u64, cancel: CancellationToken }`. `nonces` wraps `OsNonces` outside tests (Ruling 59). `nonces` and `stored` are the same handles the lead's `Session` gets through `SessionDeps`, so every nonce drawn by the lead's tools is recorded too, and labelled blobs reach the lead's `ReadStored` (Ruling 69). `session_meter` is the session ceiling's meter (Ruling 17), the end of every sidekick meter chain.
+  - **Construction order (Ruling 65).** The caller builds the lead's `SessionMeta`, calls `store.create_session`, builds the session meter, then calls `Supervisor::start(deps)`, then `ToolRegistry::m0_default()` plus `lead_tools()`, then `Session::new` with `session: Some(lead)`, `LeadConfig.delegation = true`, the shared `stored` and `nonces`, the same `session_meter` `Arc` as `SessionDeps.meter`, and the supervisor's `Inbox`.
+  - `Supervisor::start(deps) -> Result<(Arc<Supervisor>, Arc<dyn Inbox>), SupervisorError>`. It refuses `approve_exec_config` with `attended` (`SupervisorError::UpFrontApprovalAttended`, Ruling 68), and a misplaced tasks root through `ConfigPaths::check_tasks_dir` (`SupervisorError::TasksDir`, Ruling 76). It creates the tasks root and the session's directory with mode 0700. Under the landing lock it feeds the harness repo and takes the first snapshot under `limits.capture` (a `CaptureError` there is `SupervisorError::Snapshot`, which `-p` treats as Ruling 77's fallback), then creates `refs/fusor/integration/<session>` (Ruling 91), and journals `SessionInit`, including the policy hashes and `approve_exec_config`, into the lead's session.
   - `Supervisor::lead_tools(self: &Arc<Self>) -> Vec<Box<dyn Tool>>` returns `Plan`, `Delegate`, `TaskReview` and `ReadDiff`, in that order; Task 18 appends `Landing`. Schemas follow Ruling 50:
     - `Plan`: `action` in `add` (`text`, `security_sensitive?`), `supersede` (`step`, `text?`, `reason`), `retract` (`step`, `reason`) or `show`
     - `Delegate`: `action` in `start` (`step`, `brief`), `status` (`task?`) or `cancel` (`task`, `reason`)
     - `TaskReview`: `action` and `task`, plus the fields Task 13 lists
-    - `ReadDiff`: `task`, `path`, `start_line?`, `end_line?`
+    - `ReadDiff`: `task`, `path`, `start_line?`, `start_column?`, `end_line?` (Ruling 84)
   - `Supervisor::record_human_message(&self, text: &str)` journals a `HumanMessage` only; `-p` calls it with the prompt, which the lead already gets as its first user message. `Supervisor::human_message(&self, text: &str)` journals one and queues it as a human `LeadEvent`, for messages typed mid-session (plan 5).
-  - `admit.rs`: `async fn admit_brief(&self, step: StepId, brief: &TaskBrief) -> Result<(), Refusal>` (Ruling 62); it awaits `Approver::ask` for acceptance admission.
+  - `admit.rs`: `async fn admit_brief(&self, step: StepId, brief: &TaskBrief) -> Result<(), Refusal>` (Ruling 62); it awaits `Approver::ask` for acceptance admission, with `Asker::Lead`.
+  - `clock.rs`: `StepClock`, which runs only while the task is Running or in Gates (Ruling 44) and backs `Delegate status`'s elapsed time and each sidekick's `timeout_cap`. Task 16 adds the pause while an approval is pending.
   - `base_fs.rs`: `struct BaseTreeFs` implements `ReadFs` over `ls_tree` and `read_blob` at `base_sha`, mapping `work/` paths to tree paths, for the sidekick's instruction files and `OnDemand` (Ruling 65).
   - Behaviour:
     - **Lead text bound for a sidekick (Ruling 78).** `Plan add` and `supersede` text and every brief are checked with `Nonces::find_issued` before anything is journalled; a match is a tool error, "quote the content without its untrusted-data tags". `admit_brief` runs the brief check, so rebrief and split get it too.
-    - **Start.** `Delegate start` calls `admit_brief`, then takes the pre-delegation snapshot and sync (Ruling 33). A snapshot that fails refuses the start with the reason and claims nothing (Ruling 85). A conflicting sync waits when attended (Ruling 33) and, in `-p`, is skipped and journalled as `SyncSkipped`, with one trusted note on the result the first time those paths conflict (Ruling 86). It then clamps the budget, and journals `TaskClaimed` before creating the task directory under `tasks_dir`. It returns `{task, state: "queued"}` at once.
+    - **Start.** `Delegate start` calls `admit_brief`, then takes the pre-delegation snapshot and sync (Ruling 33). A snapshot that fails refuses the start with the reason and claims nothing (Ruling 85). A conflicting sync waits when attended (Ruling 33) and, in `-p`, is skipped and journalled as `SyncSkipped`, with one trusted note on the result the first time those paths conflict (Ruling 86). A result that carries that note's `paths` envelope sets `untrusted = "paths"` and is sized under `page_cap` (Ruling 69). It then clamps the budget, and journals `TaskClaimed` before creating the task directory under `tasks_dir`. It returns `{task, state: "queued"}` at once.
     - **Status.** `Delegate status` returns each task's state, attempt, step spend and, for a live task, the elapsed step clock; with `task`, only that task.
     - **Running.** A sidekick runs as a child `Session`, built through the session seam:
       - meta with role `Sidekick` and `parent` set; tools `sidekick_default()` plus `Report`; `final_tool = "Report"`
@@ -1058,8 +1113,9 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
     // opening tag and the closing tag with the same nonce; every opening nonce has exactly one closing tag; the header
     // holds no path or hunk text
 #[tokio::test] async fn sidekick_never_sees_a_nonce()
-    // t1 reports, fails its gate, retries (attempt 2) and reports again; collect every nonce from the lead's log →
-    // none occurs in any sidekick request (system, messages, tools), in any file under the task dir, or in sidekick_env
+    // t1 reports, fails its gate and its result reaches the lead (one attempt; Task 13 adds the retry leg); collect every
+    // nonce from the lead's log → none occurs in any sidekick request (system, messages, tools), in any file under the
+    // task dir, or in sidekick_env
 #[tokio::test] async fn lead_text_quoting_an_envelope_is_refused()
     // the FakeProvider lead copies a whole enveloped result, tags and nonce, into Plan add text and into a Delegate brief's
     // constraints → each a tool error naming the rule; nothing journalled; then the same text without the tags → accepted
@@ -1087,13 +1143,13 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
 #[tokio::test] async fn foreign_process_at_report_done()                    // an unmarked `sleep` with cwd in work/: attended → LeadDecision,
                                                                              // event names the pid, command enveloped; unattended → Parked
                                                                              // "foreign_process"; no capture ref either way
-#[tokio::test] async fn p_sync_conflict_is_skipped_once_and_delegation_proceeds()
-    // -p, no max-turns: t1 merges a.txt line 1; the lead edits a.txt line 1, then Delegate start t2 → SyncSkipped{[a.txt]},
-    // t2 based on the tip, one trusted note on the result; a third Delegate start with the same conflict adds no note;
-    // the whole run ends within a 10 s tokio timeout
-#[tokio::test] async fn snapshot_failure_refuses_delegate_start()          // capture cap lowered below the untracked bytes → tool error
+#[tokio::test] async fn snapshot_failure_refuses_delegate_start()          // Limits.capture lowered below the untracked bytes → tool error
                                                                              // naming the cap; no TaskClaimed; no task dir
 #[tokio::test] async fn first_snapshot_failure_fails_start()               // same cap at start → Err(Snapshot), no SessionInit
+#[tokio::test] async fn sidekick_prefix_is_byte_identical_for_two_briefs()  // two Delegate starts on one plan with different briefs →
+                                                                             // the two sidekicks' first requests have equal system
+                                                                             // blocks and tools
+#[tokio::test] async fn lead_edits_reach_tip_as_ungated_commit_before_delegation()
 ```
 
 - [ ] **Step 2:** Run `cargo test -p fusor-supervisor --test supervisor`. Expected: FAIL.
@@ -1107,13 +1163,13 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
 
 **Files:**
 - Create: `crates/fusor-supervisor/src/review.rs`
-- Modify: `crates/fusor-supervisor/src/{supervisor.rs,tools.rs,task.rs}`
+- Modify: `crates/fusor-supervisor/src/{supervisor.rs,tools.rs,task.rs,lib.rs}`
 - Test: `crates/fusor-supervisor/tests/review.rs`
 
 **Interfaces:**
 - Consumes: Task 12.
 - Produces:
-  - `TaskReview` actions, each calling `machine::next` and then acting: `accept`, `reject` (`hints`), `answer` (`text`), `raise_budget`, `rebrief` (`brief`; Task 16 adds the restart form with no `brief`), `split` (`briefs`), `take_over`, `give_up`, `keep_superseded`, `override_gate` (`reason`) and `finish_takeover` (Task 15). An action that is invalid in the task's state returns an error naming the valid actions. `override_gate` journals its own `GateOverride { task, reason, checks }` entry, which plan 5 shows to the user as a labelled event, and the lead also gets a `LeadEvent` with `human: false`, kind `gate_override`. `reject` hints and `answer` text are checked with `Nonces::find_issued` before anything is journalled, as Task 12 does for briefs (Ruling 78).
+  - `TaskReview` actions, each calling `machine::next` and then acting: `accept`, `reject` (`hints`), `answer` (`text`), `raise_budget`, `rebrief` (`brief`; Task 16 adds the restart form with no `brief`), `split` (`briefs`), `take_over`, `give_up`, `keep_superseded`, `override_gate` (`reason`) and `finish_takeover` (Task 15). An action that is invalid in the task's state returns an error naming the valid actions. `override_gate` is valid from a Lead decision entered from Gates or Merge queue (Task 10's `GatesOverridden`). It journals its own `GateOverride { task, reason, checks }` entry, which plan 5 shows to the user as a labelled event, and the lead also gets a `LeadEvent` with `human: false`, kind `gate_override`. `reject` hints and `answer` text are checked with `Nonces::find_issued` before anything is journalled, as Task 12 does for briefs (Ruling 78).
   - **Retry.** A retry is a new child session in the same `work/`, with the failure output, the hints and the path of the prior transcript, written to `notes/retry-<attempt>.md` with `task_fs::write_new` (Rulings 71 and 83). An answered Blocked is `Some(answer)` from the sidekick's inbox, in the same context, after the `Report` call's `tool_result` (Ruling 67).
   - **Rebrief and split** call `admit_brief` for each brief (Ruling 62), cancel the old task, and divide the step as Ruling 57 says.
   - **Supersede and retract.** `Plan supersede` and `Plan retract` apply `Superseded` to the step's live tasks (Ruling 8), Merge queue included unless kept after the supersede (Ruling 52). `Plan retract` also sends the lead a trusted runtime event: "step s<n> was retracted (<reason>); disregard its text and anything derived from it". `Plan show` uses `Plan::render`.
@@ -1121,7 +1177,9 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
 - [ ] **Step 1: Write the failing tests:**
 
 ```rust
-#[tokio::test] async fn gate_failure_retries_with_fresh_context_and_hints()  // second child session; first user message holds failure + hints
+#[tokio::test] async fn gate_failure_retries_with_fresh_context_and_hints()  // second child session; first user message holds failure + hints;
+                                                                             // no nonce from the lead's log occurs in attempt 2's requests,
+                                                                             // its task dir files or its sidekick_env (Review Focus 6)
 #[tokio::test] async fn answered_blocked_resumes_same_context()             // same child session id, next request carries the answer
                                                                              // after the Report tool_result; assert_tool_pairing
 #[tokio::test] async fn over_budget_keeps_partial_work_and_asks_lead()      // status OverBudget, head_sha Some, state LeadDecision
@@ -1138,7 +1196,9 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
 #[tokio::test] async fn retract_cancels_running_task_and_drops_step_from_prefix()
 #[tokio::test] async fn retract_sends_lead_a_disregard_notice()             // runtime event, outside any envelope, naming the step
 #[tokio::test] async fn plan_show_redacts_retracted_steps()
-#[tokio::test] async fn superseded_step_result_needs_keep_superseded_to_merge()
+#[tokio::test] async fn superseded_step_result_needs_keep_superseded_to_enter_the_queue()
+    // t1 in Review, its step superseded → LeadDecision; keep_superseded → MergeQueue state (the merge itself is Task 17's
+    // built_on_superseded_step_needs_keep_superseded)
 ```
 
 - [ ] **Step 2:** Run `cargo test -p fusor-supervisor --test review`. Expected: FAIL.
@@ -1152,7 +1212,7 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
 
 **Files:**
 - Create: `crates/fusor-supervisor/src/citations.rs`
-- Modify: `crates/fusor-supervisor/src/task.rs`
+- Modify: `crates/fusor-supervisor/src/{task.rs,events.rs,lib.rs}` (`events.rs` for the dropped count in the header)
 - Test: `crates/fusor-supervisor/tests/query.rs`
 
 **Interfaces:**
@@ -1181,7 +1241,7 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
 
 **Files:**
 - Create: `crates/fusor-supervisor/src/takeover.rs`
-- Modify: `crates/fusor-supervisor/src/{supervisor.rs,review.rs}`
+- Modify: `crates/fusor-supervisor/src/{supervisor.rs,review.rs,lib.rs}`
 - Test: `crates/fusor-supervisor/tests/takeover.rs`
 
 **Interfaces:**
@@ -1215,14 +1275,14 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
 ### Task 16: Approver wrapping, clocks, denial limits and policy-hash parking
 
 **Files:**
-- Create: `crates/fusor-supervisor/src/{clock.rs,approvals.rs}`
-- Modify: `crates/fusor-supervisor/src/{supervisor.rs,task.rs,review.rs}`
+- Create: `crates/fusor-supervisor/src/approvals.rs`
+- Modify: `crates/fusor-supervisor/src/{supervisor.rs,task.rs,review.rs,clock.rs,lib.rs}`, `crates/fusor-supervisor/tests/common/mod.rs` (its `SupervisorDeps` literal gains `reload_policy`)
 - Test: `crates/fusor-supervisor/tests/approvals.rs`
 
 **Interfaces:**
 - Consumes: Tasks 12 to 15.
 - Produces:
-  - `StepClock`, which runs only in the states Ruling 44 lists, pauses while an approval is pending, and backs each sidekick's `timeout_cap`.
+  - `StepClock` (Task 12) also pauses while an approval is pending, so it runs only as Ruling 44 says.
   - The supervisor wraps the session approver for each sidekick, so a pending ask stops the step clock and carries `Asker::Sidekick`. A `No` from `AnswerSource::Reviewer` counts toward the denial limits. Reaching them parks the task, or, attended, switches that task's asks to the user channel.
   - Policy-file hashes are re-checked at each lead safe point and before each sidekick request. A mismatch applies the `Hazard` event to every live task (Parked with reason `policy_changed` in both modes, Ruling 87) and tells the lead which file changed, and that attended it can cancel or restart each task.
   - **Restart (Ruling 87).** `TaskReview rebrief` with no `brief` on a task Parked through `Hazard`, attended only: `machine::next` with `cx.parked_by_hazard`, then the policy is rebuilt through `SupervisorDeps.reload_policy: Arc<dyn Fn() -> Result<Policy, String> + Send + Sync>` (supplied by Task 21's `prepare` from the closure that builds `base_policy`), `admit_brief` with the task's own brief, `TaskRestarted` journalled with `hash_policy_files` (Task 7), the old task killed, reaped, its directory removed and then its base pin and capture refs deleted, and the new task claimed at the integration tip with the step's attempt count.
@@ -1261,7 +1321,7 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
 
 **Files:**
 - Create: `crates/fusor-supervisor/src/queue.rs`
-- Modify: `crates/fusor-supervisor/src/{supervisor.rs,review.rs}` (`Accept`, `KeepSuperseded` and `finish_takeover` feed the queue)
+- Modify: `crates/fusor-supervisor/src/{supervisor.rs,review.rs,lib.rs}` (`Accept`, `KeepSuperseded` and `finish_takeover` feed the queue)
 - Test: `crates/fusor-supervisor/tests/queue.rs`
 
 **Interfaces:**
@@ -1271,17 +1331,18 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
   1. Rebase in the bare repo: `three_way(base_sha, tip, head)`. A conflict raises `MergeConflict`.
   2. Commit with parent `tip`, the message `fusor: <task> <goal>` and the trailers `Fusor-Task: <session>/<task>` and `Fusor-Patch-Id: <id>`.
   3. If the new patch ID differs from the reviewed one, raise `PatchChanged`, which goes back to Review with a fresh packet.
-  4. Run the merged-tree gates (Ruling 19) against the baseline at `tip`, as a gate run with the next `<n>` and its logs in this entry's task `notes/` (Ruling 83).
+  4. Run the merged-tree gates (Ruling 19) against the baseline at `tip` (itself a gate run with its own `<n>`), as a gate run with the next `<n>` and its logs in this entry's task `notes/` (Ruling 83). A new failure against the baseline raises `MergeGatesFailed`; Flaky, Timeout or Infra raise `MergeFlaky`. Checks named in a `GateOverride` for this attempt count as passing (Task 10).
   5. Re-check the step's status from the journal fold, and compute `BuiltOnSuperseded` (Ruling 52). A superseded step, or a result built on one, raises `Superseded` unless the task holds a `keep_superseded` given after that supersede.
   6. Journal `MergeIntent`, then `advance` the integration ref from `tip`. A moved ref restarts the entry from step 1.
   7. Journal `Merged`, delete the task directory, drop its pin, and hand the merge to landing (Task 18).
-- `async fn MergeQueue::finish_pending(session)`, used by reconcile (Rulings 38 and 70), runs steps 0 to 7 for entries journalled in Merge queue, keyed by patch ID, with no model call and no approver. Step 0 uses only that session's journal: a recorded `Yes` for the key, or `UpFront` when that session's `SessionInit.approve_exec_config` is set (journalled into that session). The reconciling run's own flag never counts. Without either, the task is Parked with reason `exec_config`. Every other non-merge outcome (conflict, changed patch ID, superseded or built on a superseded step, failing or flaky gates) parks the task with a reason naming the event. Each completed merge is returned for Task 19 to record as `LandingHeld { reason: Reconciled { flags } }`.
+- `async fn MergeQueue::finish_pending(session, deps: &QueueDeps)`, with `struct QueueDeps { store, harness: HarnessRepo, exec: Arc<dyn Exec>, checkouts: Arc<dyn CheckoutFactory>, limits: Limits }` for step 4's gates, used by reconcile (Rulings 38 and 70), runs steps 0 to 7 for entries journalled in Merge queue, keyed by patch ID, with no model call and no approver. Step 0 uses only that session's journal: a recorded `Yes` for the key, or `UpFront` when that session's `SessionInit.approve_exec_config` is set (journalled into that session). The reconciling run's own flag never counts. Without either, the task is Parked with reason `exec_config`. Every other non-merge outcome (conflict, changed patch ID, superseded or built on a superseded step, failing or flaky gates) parks the task with a reason naming the event. Each completed merge is returned for Task 19 to record as `LandingHeld { reason: Reconciled { flags } }`.
 
 - [ ] **Step 1: Write the failing tests:**
 
 ```rust
 #[tokio::test] async fn merges_are_serial_and_fast_forward()
-#[tokio::test] async fn two_green_tasks_that_break_together_are_caught()   // each passes alone; merged-tree gate of t1's command fails after t2 → LeadDecision
+#[tokio::test] async fn two_green_tasks_that_break_together_are_caught()   // each passes alone; merged-tree gate of t1's command fails after t2 →
+                                                                             // MergeGatesFailed → LeadDecision
 #[tokio::test] async fn conflict_goes_to_lead_decision()
 #[tokio::test] async fn changed_patch_id_goes_back_to_review()
 #[tokio::test] async fn merge_flaky_retries_once_then_lead_decision()
@@ -1318,20 +1379,20 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
 
 **Files:**
 - Create: `crates/fusor-supervisor/src/landing.rs`
-- Modify: `crates/fusor-supervisor/src/{supervisor.rs,tools.rs,events.rs}`
+- Modify: `crates/fusor-supervisor/src/{supervisor.rs,tools.rs,events.rs,lib.rs}`
 - Test: `crates/fusor-supervisor/tests/landing.rs`
 
 **Interfaces:**
 - Consumes: `land`, `snapshot`, `LandingLock` (Task 5), the journal (Task 2), the merge queue (Task 17), `envelope` (Task 8).
 - Produces:
-  - `struct Landings`, an ordered queue of `LandingId`s per session. The live supervisor owns one; `Landings::open(store, lock: &LiveLock, h, user, session) -> Result<Landings, LandingError>` rebuilds one from an ended session's journal for `fusor land` (Task 22).
-    - Attended, each `Merged` enqueues a `Merge` landing at once. `-p` enqueues one `Final` landing at the end of the run (Ruling 34; Task 19).
+  - `struct Landings`, an ordered queue of `LandingId`s per session. The live supervisor owns one; `Landings::open(store, lock: &LiveLock, h, user, session) -> Result<Landings, LandingError>` rebuilds one from an ended session's journal for `fusor land` (Task 22), taking each landing's kind from its `LandingQueued` entry.
+    - Attended, each `Merged` enqueues a `Merge` landing at once. `-p` enqueues one `Final` landing at the end of the run (Ruling 34; Task 19). Every enqueue journals `LandingQueued { landing, kind }` first.
     - A landing runs only at the lead's next safe point or inside its `wait`, under `LandingLock`. Its steps:
       1. Hold the landing, `Flagged` with the flags that met the set, if its flags meet Ruling 28's set (attended) or Ruling 53's (`-p` `Final`, over the union of the merged tasks' flags, narrowed by Ruling 68 under `approve_exec_config`). This runs first, so every later outcome has passed it (Ruling 72).
-      2. Check the branch.
+      2. Check the branch. A mismatch journals `LandingHeld { BranchChanged { landed_paths: [] } }` (Ruling 85).
       3. Take a snapshot. A `CaptureError` journals `LandingHeld { SnapshotFailed { reason } }` (Ruling 85).
       4. `land::plan`.
-      5. Otherwise journal `LandingIntent` with its stage, call `land::apply`, and journal `Landed`. Every error journals one terminal record, as Ruling 85 maps it: `Moved` → `TreeMoved`; `Io` → `WriteFailed` with every path; `Partial` → `land::settle` at once, then `Landed` for `AllAfter`, `WriteFailed { paths: <pending>, landed_paths }` for `Pending`, or `TreeMoved { paths: moved, landed_paths: landed }` for `Moved`.
+      5. Otherwise journal `LandingIntent` with its stage, call `land::apply`, and journal `Landed`. Every error journals one terminal record, as Ruling 85 maps it: `Moved` → `TreeMoved`; `BranchChanged` → `BranchChanged { landed_paths }` from `settle` (Ruling 30); `Io` → `WriteFailed` with every path; `Partial` → `land::settle` at once, then `Landed` for `AllAfter`, `WriteFailed { paths: <pending>, landed_paths }` for `Pending`, or `TreeMoved { paths: moved, landed_paths: landed }` for `Moved`.
       6. Send the lead an event: files changed with the paths when Landed; landing, reason and paths when Held, Tree moved, write failed or snapshot failed, plus a lead-owned step for Tree moved (Ruling 54). Paths go inside an envelope with `source="paths"`, and the event is bounded as Ruling 89 says.
     - A landing in any `LandingHeld` state blocks every later one, which waits in order.
   - `async fn Landings::resolve(&self, id, r: Resolution::{Apply, Revert}, by: Resolver::{User, Lead}) -> Result<LandingOutcome, LandingError>` (Ruling 72); it awaits `LandingLock::acquire`. `Apply` runs steps 2 to 6 against a fresh snapshot. `Resolver::Lead` may apply only a Tree-moved, branch-changed, write-failed or snapshot-failed landing and may not revert. `Resolver::User` is the user's approval, of the recorded flags when the landing was Held. `Revert` follows Ruling 31. Plan 5's TUI and Task 22's CLI call it with `Resolver::User`.
@@ -1347,7 +1408,7 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
 #[tokio::test] async fn symlink_and_mode_change_hold_attended()
 #[tokio::test] async fn held_and_tree_moved_landings_notify_the_lead()          // event names landing, reason; paths inside an envelope
 #[tokio::test] async fn three_way_conflict_is_tree_moved_with_no_markers()
-#[tokio::test] async fn changed_branch_is_tree_moved()
+#[tokio::test] async fn changed_branch_holds_as_branch_changed()
 #[tokio::test] async fn apply_after_user_resolves_lands_and_next_proceeds()
 #[tokio::test] async fn lead_resolves_tree_moved_as_new_step()                  // lead-owned step added; lead writes the change into the
                                                                                  // tree; Landing retry → Landed, later landings proceed
@@ -1361,7 +1422,7 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
 #[tokio::test] async fn io_error_before_any_rename_is_write_failed()            // temp write fails after LandingIntent → WriteFailed with
                                                                                  // every path, landed_paths empty; no temp left; Landing
                                                                                  // retry after the fix → Landed
-#[tokio::test] async fn landing_snapshot_failure_holds_it()                      // capture cap lowered → SnapshotFailed; tree untouched
+#[tokio::test] async fn landing_snapshot_failure_holds_it()                      // Limits.capture lowered → SnapshotFailed; tree untouched
 #[tokio::test] async fn landing_show_over_the_cap_stays_wrapped()               // 400 landings of 80-char paths, cap 30,000 → each
                                                                                  // result <= cap, untrusted "paths", one matching closing
                                                                                  // tag; following `from` lists every landing once
@@ -1370,7 +1431,6 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
 #[tokio::test] async fn revert_of_final_supersedes_each_of_its_steps()          // Final over t1 (s1) and t2 (s2) → Supersede s1, s2
 #[tokio::test] async fn revert_older_landing_overlapping_later_landing_reports_conflict()  // nothing written; names the later landing
 #[tokio::test] async fn revert_on_changed_branch_is_tree_moved()
-#[tokio::test] async fn lead_edits_reach_tip_as_ungated_commit_before_delegation()
 #[tokio::test] async fn landing_after_user_commit_on_same_branch_lands()
 #[tokio::test] async fn two_sessions_use_distinct_branches_and_serialize_landings()
 ```
@@ -1386,7 +1446,7 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
 
 **Files:**
 - Create: `crates/fusor-supervisor/src/{end_run.rs,reconcile.rs}`
-- Modify: `crates/fusor-supervisor/src/{supervisor.rs,landing.rs}`
+- Modify: `crates/fusor-supervisor/src/{supervisor.rs,landing.rs,lib.rs}`
 - Test: `crates/fusor-supervisor/tests/{end_run.rs,reconcile.rs}`
 
 **Interfaces:**
@@ -1396,7 +1456,7 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
     - The end-of-run sequence of Rulings 34 and 54, run from the lead's `wait` in `-p`: sync (a conflict is skipped and journalled as `SyncSkipped`, and never wakes the lead; Ruling 86), final gates as a gate run with the next `<n>`, `task: None` and `LogSink::LeadBlobs` (journal `GateRun`, then `FinalGates`; Ruling 83), on failure one lead fix round, then the `Final` landing (or Held `Requested` for `--land hold`).
     - `async fn Supervisor::end_run(&self, why: RunEnd { Done, Limit, Interrupted }) -> RunReport`, which the CLI calls after the lead's `run` returns. It is idempotent. `Limit` applies Ruling 55, and `Interrupted` Ruling 64.
     - `struct RunReport { parked: Vec<TaskId>, held: Vec<LandingId>, tree_moved: Vec<LandingId>, final_gates_failed: bool, stopped: bool }`, with `fn needs_you(&self) -> bool`.
-  - `async fn reconcile::run(store, paths, user: &UserRepo, finish_queue: bool) -> ReconcileReport`, which covers Ruling 38 for every session in this repo whose lock `lock_session` can take. It kills only processes marked `<session>/` (`kill_marked`), and reports unmarked ones in task directories and `.gates/` (Ruling 73). It removes every leftover `<session>/.gates/<n>/` and drops every `refs/fusor/gate/<session>/*` pin before finishing any queue entry (Ruling 83). Every non-terminal task outside Merge queue takes `Orphaned` (Ruling 80). With `finish_queue`, it calls `MergeQueue::finish_pending` and records each merge as `LandingHeld { reason: Reconciled { flags } }` in its session (Ruling 70).
+  - `async fn reconcile::run(store, paths, user: &UserRepo, finish_queue: Option<&QueueDeps>) -> ReconcileReport` (`QueueDeps`, Task 17; `None` finishes no queue entry), which covers Ruling 38 for every session in this repo whose lock `lock_session` can take. It kills only processes marked `<session>/` (`kill_marked`), and reports unmarked ones in task directories and `.gates/` (Ruling 73). It removes every leftover `<session>/.gates/<n>/` and drops every `refs/fusor/gate/<session>/*` pin before finishing any queue entry (Ruling 83). Every non-terminal task outside Merge queue takes `Orphaned` (Ruling 80). With `finish_queue`, it calls `MergeQueue::finish_pending` and records each merge in its session as `LandingQueued { landing, kind: Merge { task, commit } }` followed by `LandingHeld { reason: Reconciled { flags } }` (Ruling 70).
 
 - [ ] **Step 1: Write the failing tests:**
 
@@ -1415,6 +1475,10 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
     // -p, no max-turns: t1 merges a.txt line 1; the lead edits a.txt line 1 and ends its turn → SyncSkipped{[a.txt]}; the
     // final gates run on the tip; Final L1 TreeMoved{[a.txt]}; the lead is not woken for the sync; within a 10 s tokio timeout
 #[tokio::test] async fn final_gates_have_their_own_run_and_logs()               // GateRun{task: None} journalled; logs are lead blobs
+#[tokio::test] async fn p_sync_conflict_is_skipped_once_and_delegation_proceeds()
+    // -p, no max-turns: t1 merges a.txt line 1; the lead edits a.txt line 1, then Delegate start t2 → SyncSkipped{[a.txt]},
+    // t2 based on the tip, one trusted note on the result; a third Delegate start with the same conflict adds no note;
+    // the whole run ends within a 10 s tokio timeout
 
 // reconcile.rs
 #[tokio::test] async fn restart_never_applies_a_merge_twice()                    // Review Focus 5
@@ -1457,7 +1521,7 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
 - Test: `crates/fusor-supervisor/tests/{done_when.rs,attended.rs}`
 
 **Interfaces:**
-- Consumes: everything above. This task adds tests only. Any fix it needs goes in as its own commit, test first.
+- Consumes: everything above. This task adds tests only. Any fix it needs goes in as its own commit, test first. Its tests are expected to pass when written, so its PR body states that it adds regression coverage only, by design.
 
 - [ ] **Step 1: Write the tests:**
 
@@ -1496,7 +1560,7 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
 
 **Files:**
 - Modify: `crates/fusor-code/src/{main.rs,headless.rs,output.rs,stats.rs}`, `crates/fusor-code/Cargo.toml` (add `fusor-supervisor` and `fusor-git`), `crates/fusor-config/src/settings.rs` (Fusor keys `sidekick.model` and `sidekick.keepRemoteCredentials`, the second honoured only from `Scope::FusorUser`, Ruling 16), `crates/fusor-eval/src/{runner.rs,results.rs}`
-- Test: `crates/fusor-code/tests/{delegation.rs,stats.rs,headless.rs}`, `crates/fusor-eval/tests/runner.rs`, `crates/fusor-config/tests/settings.rs`
+- Test: `crates/fusor-code/tests/{delegation.rs,stats.rs,headless.rs,common/mod.rs}` (`common/mod.rs` gains a fixture with a real git repo and `FUSOR_TASKS_DIR`, beside M0's empty-`.git` one), unit tests in `crates/fusor-code/src/headless.rs`, `crates/fusor-eval/tests/runner.rs`, `crates/fusor-config/tests/settings.rs`
 
 **Interfaces:**
 - Produces:
@@ -1504,8 +1568,8 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
   - `RunArgs`:
     - `--land` accepts `in-place` and `hold`; anything else is a usage error that lists both.
     - New flags: `--no-delegate`, `--sidekick-model <id>` and `--approve-exec-config` (Ruling 68; no M0 flag clashes with it). The sidekick model needs a price, as the lead's does. `--approve-exec-config` without `-p` is a usage error (exit 2) with its own message, "--approve-exec-config needs -p", checked before M0's no-subcommand message. With `-p` it sets the lead's `SessionMeta.approve_exec_config` before `create_session` and `SupervisorDeps.approve_exec_config`; with `--no-delegate` it is still recorded and has no effect, because nothing merges.
-    - With delegation on, `prepare` runs `reconcile` with `finish_queue`, creates the lead session, builds the `Supervisor`, appends `lead_tools()` to the registry, sets `LeadConfig.delegation`, passes the supervisor's `Inbox`, `stored`, `nonces` and the session (Ruling 65), and calls `record_human_message` with the prompt.
-    - **Fallback (Ruling 77).** When `UserRepo::discover` fails or refuses the repo, `HarnessRepo::open_or_create` fails (Ruling 91), or `Supervisor::start` returns `SupervisorError::Snapshot`, `prepare` runs as `--no-delegate`, prints one stderr line, "fusor: delegation off: <reason>", and records the reason. A misplaced tasks root is not a fallback: it exits 2 naming the setting (Ruling 76). `-p` passes the policy's existing unattended Deny, and its approver is a `ChannelApprover` whose receiver is dropped.
+    - With delegation on, `prepare` runs `reconcile` with `finish_queue` (a `QueueDeps` built from the same harness repo, `LocalExec`, `BorrowerFactory` and `Limits`), creates the lead session, builds the session meter from `--max-budget-usd`, builds the `Supervisor`, appends `lead_tools()` to the registry, sets `LeadConfig.delegation`, passes the supervisor's `Inbox`, `stored`, `nonces` and the session (Ruling 65), and calls `record_human_message` with the prompt.
+    - **Fallback (Ruling 77).** When `UserRepo::discover` fails or refuses the repo, `HarnessRepo::open_or_create` fails (Ruling 91), or `Supervisor::start` returns `SupervisorError::Snapshot`, `prepare` runs as `--no-delegate`, prints one stderr line, "fusor: delegation off: <reason>", and records the reason. `prepare` gets its `Limits` from a private `start_delegation(.., limits: Limits)` step, which production calls with `Limits::default()`, so a unit test can lower `limits.capture` without any knob in the shipped binary. A misplaced tasks root is not a fallback: it exits 2 naming the setting (Ruling 76). `-p` passes the policy's existing unattended Deny, and its approver is a `ChannelApprover` whose receiver is dropped.
     - **Policy reload (Ruling 87).** `headless::policy_loader(paths: &ConfigPaths, project_root: &Path) -> Arc<dyn Fn() -> Result<Policy, String> + Send + Sync>` reads the settings files and builds the policy each time it is called. `prepare` builds `SupervisorDeps.base_policy` by calling it once and passes the same closure as `SupervisorDeps.reload_policy`, so a restart's policy is built exactly as the first one was.
     - After `run` returns, `headless` calls `end_run` with `Done`, `Limit` (budget, wall clock, max turns) or `Interrupted`. The signal handler cancels the shared token, so the supervisor cascades (Ruling 64) before exit 130.
   - The `-p` `json` result's `total_cost_usd` and `fusor.total_cost_usd` come from `Summary::from_session` (lead plus children), and `fusor.sidekick_usd`, `fusor.approve_exec_config` (always present, `false` by default) and `fusor.delegation` (`"on"`, `"off: --no-delegate"` or `"off: <reason>"`) are added.
@@ -1529,8 +1593,6 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
 #[test] fn p_in_non_git_dir_runs_without_delegation()     // no .git → M0 tools and system; one stderr notice; exit 0;
                                                           // fusor.delegation starts "off: "
 #[test] fn p_in_autocrlf_repo_runs_without_delegation()   // core.autocrlf=true → same, the reason names autocrlf
-#[test] fn p_runs_without_delegation_when_the_first_snapshot_fails()  // capture cap below the untracked bytes → M0 tools;
-                                                          // fusor.delegation "off: <reason naming the cap>"; exit 0
 #[test] fn p_with_tasks_dir_in_repo_exits_2()             // FUSOR_TASKS_DIR inside the repo → exit 2 naming FUSOR_TASKS_DIR
 #[test] fn p_prompt_reaches_the_lead_once()               // the prompt text occurs once across the lead's first two requests;
                                                           // the journal holds one HumanMessage
@@ -1547,8 +1609,12 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
 #[test] fn p_budget_hit_with_task_in_review_finishes_queue_and_parks()  // exit 7; merged work landed or held per --land; parked listed
 #[test] fn p_sigint_cancels_running_sidekick_and_journals_it()          // exit 130; TaskMoved Cancelled "interrupted"; child SessionEnded
 #[test] fn p_result_cost_includes_sidekick_spend()        // total_cost_usd == lead + sidekick ModelTurn costs; fusor.sidekick_usd set
-#[test] fn p_reload_policy_reads_changed_settings()      // -p fixture: prepare's deps; add deny rule Bash(sh check.sh) to the
-                                                          // settings file → base_policy allows it, reload_policy() denies it
+
+// crates/fusor-code/src/headless.rs, in its test module (the crate is binary-only, so tests/ cannot reach prepare)
+#[test] fn falls_back_without_delegation_when_the_first_snapshot_fails()  // start_delegation with limits.capture below the
+                                                          // untracked bytes → delegation off, M0 tools, reason naming the cap
+#[test] fn reload_policy_reads_changed_settings()         // policy_loader over a fixture: add deny rule Bash(sh check.sh) to the
+                                                          // settings file → the first policy allows it, a second call denies it
 
 // crates/fusor-code/tests/stats.rs
 #[test] fn stats_sum_sidekick_sessions_and_report_wasted_spend()
@@ -1567,7 +1633,7 @@ M0's `p_without_land_flag_exits_2` in `headless.rs` stays and must still pass. M
 #[test] fn keep_remote_credentials_is_ignored_from_a_project()  // .fusor/settings.json true → false; ~/.fusor/settings.json true → true
 ```
 
-- [ ] **Step 2:** Run `cargo test -p fusor-code --test delegation --test stats`, `cargo test -p fusor-eval` and `cargo test -p fusor-config --test settings`. Expected: FAIL.
+- [ ] **Step 2:** Run `cargo test -p fusor-code --test delegation --test stats`, `cargo test -p fusor-code --bin fusor headless`, `cargo test -p fusor-eval` and `cargo test -p fusor-config --test settings`. Expected: FAIL.
 - [ ] **Step 3:** Implement. Update `README.md`'s usage section for `--land`, `--no-delegate`, `--sidekick-model`, `--approve-exec-config` (what it approves, what it leaves alone, and that it is for eval and CI only), exit code 7 and `FUSOR_TASKS_DIR`.
 - [ ] **Step 4:** Run `cargo test --workspace`, because this task touches config loading and the CLI. Expected: PASS.
 - [ ] **Step 5:** Commit: `feat(code): -p delegation, sidekick spend in stats, the result and the eval`.
@@ -1579,13 +1645,13 @@ M0's `p_without_land_flag_exits_2` in `headless.rs` stays and must still pass. M
 **Files:**
 - Create: `crates/fusor-code/src/land_cmd.rs`
 - Modify: `crates/fusor-code/src/main.rs`
-- Test: `crates/fusor-code/tests/land.rs`
+- Test: `crates/fusor-code/tests/{land.rs,common/mod.rs}` (`land.rs` uses Task 21's real-repo fixture from `common/mod.rs`, which gains any helper it needs)
 
 **Interfaces:**
 - Produces:
   - `fusor land list [--json]` lists this repo's landings across sessions, addressed as `<session-tag>/L<n>` (Rulings 60 and 75), with their state. It reads the journals only: it runs no reconcile and kills nothing, and a session with an unsettled intent shows as "needs reconcile". A Held landing shows its reason and the flags that held it, and a write-failed or tree-moved one its paths and landed paths (Ruling 72).
   - `fusor land apply <landing>` and `fusor land revert [<landing>]` take the session's lock with `lock_session`. A live session is refused with "resolve it in the running session". A bare `L<n>` that more than one session has, or a tag that matches more than one session, is refused with the candidates. Revert with no argument follows Ruling 60. Both build `Landings::open` on the session and call `Landings::resolve` with `Resolver::User`; `apply` on a Held landing first prints the flags it approves.
-  - `apply` and `revert` first run `reconcile` without `finish_queue`.
+  - `apply` and `revert` first run `reconcile` without `finish_queue` (`None`).
 
 - [ ] **Step 1: Write the failing tests:**
 
@@ -1595,8 +1661,8 @@ M0's `p_without_land_flag_exits_2` in `headless.rs` stays and must still pass. M
     // t1 merges; the end-of-run sync conflicts and is skipped (Ruling 86); the Final landing is Tree moved → event to the lead,
     // which ends its turn → exit 7; a.txt holds the lead's line;
     // no conflict markers; `fusor land list --json` shows <tag>/L1 tree_moved; `fusor land revert` → exit 0;
-    // harness tip tree has a.txt at base content; the journal ends with a Supersede plan entry for t1's step (one per step
-    // of the Final landing); `fusor land list --json` shows L1 reverted
+    // harness tip tree has a.txt at base content; the journal holds a Supersede plan entry for t1's step (one per step
+    // of the Final landing), then LandingReverted(L1) (Ruling 31's order); `fusor land list --json` shows L1 reverted
 }
 #[test] fn land_apply_lands_a_held_final()                // after --land hold: `fusor land apply <tag>/L1` → exit 0, file changed
 #[test] fn land_revert_refuses_a_live_session()
