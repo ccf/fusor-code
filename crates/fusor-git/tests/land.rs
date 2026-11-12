@@ -1111,3 +1111,23 @@ async fn landing_lock_waits_off_the_runtime() {
     ticker.abort();
     drop(second);
 }
+
+#[test]
+fn a_plan_path_inside_any_stage_is_refused_in_any_case() {
+    // On a case-insensitive filesystem `.FUSOR-…STAGE/0` is the live stage's temp.
+    let env = setup(&[]);
+    for path in [
+        ".fusor-9f3c2a71d0e4-L1.stage/0",
+        ".FUSOR-9f3c2a71d0e4-L1.STAGE/0",
+        ".Fusor-other-L7.Stage/x",
+    ] {
+        let files = vec![env.change(path, None, Some((FILE, b"x\n")))];
+        match env.apply(&files) {
+            Err(LandError::Io(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{path}: {e}")
+            }
+            other => panic!("{path}: expected Io, got {other:?}"),
+        }
+        assert!(!env.stage_exists());
+    }
+}

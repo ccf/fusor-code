@@ -371,7 +371,8 @@ fn stage_name(root: &Path, stage: &Stage) -> io::Result<Vec<u8>> {
         .file_name()
         .map(|n| n.as_bytes().to_vec())
         .unwrap_or_default();
-    if !is_stage_name(&name) {
+    // Exactly as `stage_dir` spells it, so the snapshot's exclude pattern always matches.
+    if !is_stage_name(&name) || !name.starts_with(b".fusor-") || !name.ends_with(b".stage") {
         return Err(refuse("its name is not .fusor-*.stage"));
     }
     if stage.nonce.is_empty() || stage.nonce.as_bytes().contains(&0) {
@@ -380,11 +381,14 @@ fn stage_name(root: &Path, stage: &Stage) -> io::Result<Vec<u8>> {
     Ok(name)
 }
 
+/// Whether `name` is a landing stage's name, `.fusor-*.stage`, in any ASCII case: a
+/// case-insensitive filesystem resolves `.FUSOR-…STAGE` to the same directory.
 fn is_stage_name(name: &[u8]) -> bool {
-    name.len() > b".fusor-.stage".len()
-        && name.starts_with(b".fusor-")
-        && name.ends_with(b".stage")
-        && !name.contains(&b'/')
+    let n = name.to_ascii_lowercase();
+    n.len() > b".fusor-.stage".len()
+        && n.starts_with(b".fusor-")
+        && n.ends_with(b".stage")
+        && !n.contains(&b'/')
 }
 
 /// Each file's path as components, refusing an absolute or non-normal path, a `.git` name, a
@@ -400,7 +404,7 @@ fn check_files(files: &[FileChange], stage: &[u8]) -> io::Result<Vec<Vec<Vec<u8>
                 format!("cannot land {}: {why}", f.path.display()),
             )
         };
-        if comps[0] == stage || is_stage_name(&comps[0]) {
+        if comps[0].eq_ignore_ascii_case(stage) || is_stage_name(&comps[0]) {
             return Err(refuse("it is inside a landing stage"));
         }
         if !seen.insert(f.path.clone()) {
