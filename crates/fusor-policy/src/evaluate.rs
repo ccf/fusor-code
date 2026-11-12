@@ -2342,41 +2342,206 @@ fn harness_tool(p: &Policy, call: &ToolCall) -> Outcome {
     }
 }
 
-/// The words of `c` that may name paths: every argument, every suffix of a short option
-/// or cluster, which may carry a value (`-C<dir>`, `-cvf<file>`), the part after an `=` (`--manifest-path=DIR`) and each
-/// of its `:` and `,` parts, assignment values, and the command name when it has a `/`.
-fn path_words(c: &SimpleCommand) -> Vec<&str> {
+/// The shapes a path may take inside one word: as written, without surrounding quotes
+/// (`"<dir>"`), and after a leading `@` (`@<file>`, a response or data file).
+fn shapes(w: &str) -> Vec<&str> {
+    fn unquote(s: &str) -> Option<&str> {
+        ['"', '\'']
+            .iter()
+            .find_map(|q| s.strip_prefix(*q).and_then(|r| r.strip_suffix(*q)))
+    }
+    let mut out = vec![w];
+    let unquoted = unquote(w);
+    out.extend(unquoted);
+    for s in [Some(w), unquoted].into_iter().flatten() {
+        if let Some(rest) = s.strip_prefix('@') {
+            out.push(rest);
+            out.extend(unquote(rest));
+        }
+    }
+    out.retain(|s| !s.is_empty());
+    out
+}
+
+/// The words of `c` that may name paths: every argument other than those in `skip`
+/// (indexes into `c.argv`), every suffix of a short option or cluster, which may carry a
+/// value (`-C<dir>`, `-cvf<file>`), the part after an `=` and each of its `:` and `,`
+/// parts and the text after an `=` inside one (`type=bind,source=<dir>`), assignment
+/// values, and the command name when it has a `/`; each in every [`shapes`] form.
+fn path_words<'c>(c: &'c SimpleCommand, skip: &[usize]) -> Vec<&'c str> {
     let mut out = Vec::new();
     if let Some(name) = c.argv.first().filter(|n| n.contains('/')) {
         out.push(name.as_str());
     }
-    for w in c
+    let args = c
         .argv
         .iter()
+        .enumerate()
         .skip(1)
-        .chain(c.assignments.iter().map(|(_, v)| v))
-    {
+        .filter(|(i, _)| !skip.contains(i))
+        .map(|(_, w)| w);
+    for w in args.chain(c.assignments.iter().map(|(_, v)| v)) {
         let w = w.as_str();
-        out.push(w);
+        out.extend(shapes(w));
         // A value may be glued on after any letter of a cluster (`-cvf<file>`), so every
         // suffix counts.
         if !w.starts_with("--")
             && let Some(rest) = w.strip_prefix('-')
         {
-            out.extend(rest.char_indices().skip(1).map(|(i, _)| &rest[i..]));
+            for (i, _) in rest.char_indices().skip(1) {
+                out.extend(shapes(&rest[i..]));
+            }
         }
         if let Some((_, value)) = w.split_once('=')
             && !value.is_empty()
         {
-            out.push(value);
-            out.extend(
-                value
-                    .split([':', ','])
-                    .filter(|v| !v.is_empty() && *v != value),
-            );
+            out.extend(shapes(value));
+            for part in value.split([':', ',']).filter(|v| *v != value) {
+                out.extend(shapes(part));
+                if let Some((_, inner)) = part.split_once('=') {
+                    out.extend(shapes(inner));
+                }
+            }
         }
     }
+    out.retain(|s| !s.is_empty());
     out
+}
+
+/// Indexes into `c.argv` of the words that are not paths: program text (a sed script, an
+/// awk program, inline interpreter code), a search pattern (the first operand of grep, rg
+/// and `git grep` when no `-e` or `-f` gives one, and each `-e`/`--regexp` value), and
+/// every argument of `echo` and `printf`. Also why the program text may write or run
+/// something.
+fn non_path_words(c: &SimpleCommand) -> (Vec<usize>, Option<String>) {
+    let stripped = strip_wrappers(&c.argv, Strip::All);
+    let offset = c.argv.len() - stripped.len();
+    let Some((name, args)) = stripped.split_first() else {
+        return (Vec::new(), None);
+    };
+    let base = offset + 1;
+    let tool = basename(name);
+    if matches!(tool.as_str(), "echo" | "printf") {
+        return ((base..c.argv.len()).collect(), None);
+    }
+    if let Some(prog) = crate::program::program(name, args) {
+        return (prog.words.iter().map(|i| base + i).collect(), prog.hazard);
+    }
+    let (args, base, tool) = if tool == "git" {
+        match git_args(args).sub {
+            Some(i) if args[i] == "grep" => (&args[i + 1..], base + i + 1, "git-grep".to_owned()),
+            _ => return (Vec::new(), None),
+        }
+    } else {
+        (args, base, tool)
+    };
+    let (valued_short, valued_long): (&str, &[&str]) = match tool.as_str() {
+        "grep" | "egrep" | "fgrep" => (
+            "efmABCdD",
+            &[
+                "--regexp",
+                "--file",
+                "--max-count",
+                "--label",
+                "--binary-files",
+                "--before-context",
+                "--after-context",
+                "--devices",
+                "--directories",
+                "--include",
+                "--exclude",
+                "--exclude-dir",
+                "--exclude-from",
+            ],
+        ),
+        "rg" => (
+            "efABCmMtTrjEdg",
+            &[
+                "--regexp",
+                "--file",
+                "--after-context",
+                "--before-context",
+                "--context",
+                "--max-count",
+                "--max-columns",
+                "--type",
+                "--type-not",
+                "--replace",
+                "--threads",
+                "--encoding",
+                "--max-depth",
+                "--glob",
+                "--iglob",
+                "--colors",
+                "--sort",
+                "--sortr",
+                "--path-separator",
+                "--engine",
+                "--pre",
+                "--pre-glob",
+                "--ignore-file",
+                "--max-filesize",
+            ],
+        ),
+        "git-grep" => (
+            "efmABC",
+            &[
+                "--max-depth",
+                "--threads",
+                "--max-count",
+                "--context",
+                "--after-context",
+                "--before-context",
+            ],
+        ),
+        _ => return (Vec::new(), None),
+    };
+    let abbrev = |w: &str, full: &str| w.len() > 2 && full.starts_with(w);
+    let mut skip = Vec::new();
+    let mut pattern_given = false;
+    let mut after_dashes = false;
+    let mut first_operand = None;
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        if after_dashes || a == "-" || !a.starts_with('-') {
+            first_operand.get_or_insert(i);
+        } else if a == "--" {
+            after_dashes = true;
+        } else if a.starts_with("--") {
+            let (word, attached) = match a.split_once('=') {
+                Some((w, _)) => (w, true),
+                None => (a.as_str(), false),
+            };
+            let regexp = abbrev(word, "--regexp");
+            pattern_given |= regexp || abbrev(word, "--file");
+            if regexp {
+                skip.push(if attached { i } else { i + 1 });
+            }
+            // A `--file` value is a path and stays.
+            if !attached && valued_long.contains(&word) {
+                i += 1;
+            }
+        } else {
+            for (k, flag) in a[1..].char_indices() {
+                let last = k + flag.len_utf8() == a.len() - 1;
+                if matches!(flag, 'e' | 'f') {
+                    pattern_given = true;
+                }
+                if valued_short.contains(flag) {
+                    if flag == 'e' {
+                        skip.push(if last { i + 1 } else { i });
+                    }
+                    i += usize::from(last);
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    if !pattern_given && let Some(f) = first_operand {
+        skip.push(f);
+    }
+    (skip.into_iter().map(|i| base + i).collect(), None)
 }
 
 /// Commands that write or remove every operand they name.
@@ -2406,9 +2571,10 @@ fn recursive_writer(c: &SimpleCommand) -> bool {
 }
 
 /// Whether a word's value is known only at run time: a variable, a substitution, `~+`,
-/// `~-`, or (when the parse found one) a glob.
+/// `~-` or a glob, in a command the parse found a run-time word in (a single-quoted `$`
+/// is literal).
 fn run_time_word(c: &SimpleCommand, w: &str) -> bool {
-    has_expansion(w) || (c.non_literal && is_dynamic(w))
+    c.non_literal && (has_expansion(w) || is_dynamic(w))
 }
 
 /// A worker's Bash limits (Ruling 15), which hold in every mode. Returns a Deny for a
@@ -2475,7 +2641,11 @@ fn worker_bash(
                 }
             }
         }
-        let words = path_words(c);
+        let (skip, program_hazard) = non_path_words(c);
+        if let Some(reason) = program_hazard {
+            asks.push((AskKind::Sticky, format!("`{}`: {reason}", show(c))));
+        }
+        let words = path_words(c, &skip);
         if writes {
             if let Some(cwd) = cwds.iter().find(|cwd| w.never_write(cwd).is_some()) {
                 return deny(cwd);

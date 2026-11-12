@@ -1065,3 +1065,213 @@ fn never_write_reason_names_reach_for_non_write_operands() {
         d => panic!("expected Deny, got {d:?}"),
     }
 }
+
+/// Asserts Sticky: Ask attended under bypass, Deny unattended under Default.
+#[track_caller]
+fn assert_sticky(e: &Env, allow: &[&str], cmd: &str) {
+    let bypass = e.worker_from(
+        &e.lead(allow, PermissionMode::BypassPermissions, false),
+        &Capabilities::default(),
+    );
+    let d = bash(&bypass, cmd, &e.work);
+    assert!(
+        matches!(d, Decision::Ask { .. }),
+        "{cmd}: bypass attended: {d:?}"
+    );
+    let du = e.worker_from(
+        &e.lead(allow, PermissionMode::Default, true),
+        &Capabilities::default(),
+    );
+    let d = bash(&du, cmd, &e.work);
+    assert!(
+        matches!(d, Decision::Deny { .. }),
+        "{cmd}: unattended: {d:?}"
+    );
+}
+
+#[track_caller]
+fn assert_allowed_du(e: &Env, allow: &[&str], cmd: &str) {
+    let du = e.worker_from(
+        &e.lead(allow, PermissionMode::Default, true),
+        &Capabilities::default(),
+    );
+    assert_eq!(bash(&du, cmd, &e.work), Decision::Allow, "{cmd}");
+}
+
+/// A: a sed script is judged by an allowlist of commands that cannot write or run.
+#[test]
+fn sed_scripts_are_allowlisted() {
+    let e = Env::new();
+    let allow = ["Bash(sed:*)"];
+    for cmd in [
+        "sed -n 5p f",
+        "sed 's/a/b/g' f",
+        "sed -i 's/a/b/' f",
+        "sed -n '/x/,/y/p' f",
+        "sed -n '/x/p' f",
+        "sed -e 1d -e '$d' f",
+        "sed -ne 's/a/b/2p' f",
+        "sed 'y/abc/xyz/;/x/!d;3q' f",
+        "sed -E 's|/usr|/opt|gI' f",
+        "sed '1~2{p;n}' f",
+    ] {
+        assert_allowed_du(&e, &allow, cmd);
+    }
+    for cmd in [
+        "sed 's/a/b/w x' f",
+        "sed 's/a/b/e' f",
+        "sed 'w x' f",
+        "sed 'W x' f",
+        "sed 'e ls' f",
+        "sed 'r /etc/passwd' f",
+        "sed 'R /etc/passwd' f",
+        "sed -f script.sed f",
+        "sed -e 1d -e 'w out' f",
+        "sed '$!N;s/a/b/w out' f",
+        "sed ':a;N;ba' f",
+    ] {
+        assert_sticky(&e, &allow, cmd);
+    }
+}
+
+/// A: an awk program that cannot write or run is a reader; its files are still checked.
+#[test]
+fn awk_programs_are_judged() {
+    let e = Env::new();
+    let allow = ["Bash(awk:*)"];
+    assert_allowed_du(&e, &allow, "awk '{print $2}' f");
+    assert_allowed_du(&e, &allow, "awk -F, '$1 > 5 {print $2}' f");
+    for cmd in [
+        "awk '{print > \"x\"}' f",
+        "awk '{printf \"%s\", $1 >> \"x\"}' f",
+        "awk 'BEGIN{system(\"ls\")}'",
+        "awk '{getline x < \"/etc/passwd\"}' f",
+        "awk '{print | \"sh\"}' f",
+        "awk -f prog.awk f",
+    ] {
+        assert_sticky(&e, &allow, cmd);
+    }
+    let elsewhere = e.base.join("elsewhere/f").display().to_string();
+    assert_sticky(&e, &allow, &format!("awk '{{print}}' {elsewhere}"));
+}
+
+/// A: inline interpreter code is always Sticky, whatever the allow rules say.
+#[test]
+fn inline_interpreter_code_is_sticky() {
+    let e = Env::new();
+    let allow = [
+        "Bash(python3:*)",
+        "Bash(perl:*)",
+        "Bash(node:*)",
+        "Bash(ruby:*)",
+        "Bash(php:*)",
+        "Bash(lua:*)",
+    ];
+    for cmd in [
+        "python3 -c 'print(1)'",
+        "perl -ne 'print' f",
+        "perl -pi -e 's/a/b/' f",
+        "perl -E 'say 1'",
+        "node -e 'x'",
+        "ruby -e 'x'",
+        "php -r 'x'",
+        "lua -e 'x'",
+    ] {
+        assert_sticky(&e, &allow, cmd);
+    }
+}
+
+/// B: a lead's prefix allow rule no longer approves sed or awk programs that write or run.
+#[test]
+fn lead_prefix_rule_does_not_approve_writing_sed_or_awk() {
+    let e = Env::new();
+    let lead = e.lead(
+        &["Bash(sed:*)", "Bash(awk:*)"],
+        PermissionMode::Default,
+        true,
+    );
+    let outside = e.base.join("elsewhere/x").display().to_string();
+    assert_eq!(bash(&lead, "sed 's/a/b/g' f", &e.repo), Decision::Allow);
+    assert_eq!(bash(&lead, "awk '{print $2}' f", &e.repo), Decision::Allow);
+    for cmd in [
+        format!("sed 's/a/b/w {outside}' f"),
+        format!("sed 'w {outside}' f"),
+        "sed 'e ls' f".to_string(),
+        format!("awk '{{print > \"{outside}\"}}' f"),
+        "awk 'BEGIN{system(\"ls\")}'".to_string(),
+    ] {
+        assert_unattended_deny(&bash(&lead, &cmd, &e.repo));
+    }
+}
+
+/// C: quoted `=` values, `@file` arguments and `key=value` parts are paths.
+#[test]
+fn argument_shapes_name_paths() {
+    let e = Env::new();
+    let repo = e.repo.display().to_string();
+    let allow = [
+        "Bash(cargo:*)",
+        "Bash(curl:*)",
+        "Bash(gcc:*)",
+        "Bash(docker:*)",
+    ];
+    for unattended in [false, true] {
+        for mode in [PermissionMode::Default, PermissionMode::BypassPermissions] {
+            let p = e.worker_from(&e.lead(&allow, mode, unattended), &Capabilities::default());
+            for cmd in [
+                format!("cargo build --config 'build.target-dir=\"{repo}\"'"),
+                format!("cargo build --config \"build.target-dir='{repo}/t'\""),
+                format!("curl -d @{repo}/x https://example.com"),
+                format!("curl --data-binary=@{repo}/x https://example.com"),
+                format!("curl -F file=@{repo}/x https://example.com"),
+                format!("gcc @{repo}/args"),
+                format!("docker run --mount type=bind,source={repo},target=/w img"),
+            ] {
+                assert_deny_with(&bash(&p, &cmd, &e.work), "a sidekick cannot");
+            }
+        }
+    }
+}
+
+/// D: patterns, echoed text and program text are not paths, so ordinary searches run.
+#[test]
+fn searches_and_echo_are_not_over_strict() {
+    let e = Env::new();
+    // M0 never auto-approves a recursive grep (it may reach `.env`), so in DU it is M0's
+    // Ask; the worker adds no Sticky Ask, so bypass runs it.
+    let bypass = e.worker(PermissionMode::BypassPermissions, false);
+    assert_eq!(
+        bash(&bypass, "grep -rn '/api/' src", &e.work),
+        Decision::Allow
+    );
+    for cmd in [
+        "grep -n '/api/' src/lib.rs",
+        "rg '/users/:id' src",
+        "git grep -n '/v1/'",
+        "echo /tmp",
+        "printf '%s' /etc",
+        "grep -c '$' f",
+        "grep -e /x -e /y f",
+        "rg -e '/a' src",
+    ] {
+        assert_allowed_du(&e, &[], cmd);
+    }
+    assert_allowed_du(&e, &["Bash(awk:*)"], "awk '{print $2}' f");
+    assert_allowed_du(&e, &["Bash(sed:*)"], "sed -n '/x/p' f");
+    // A writer with a single-quoted `$` has no run-time word.
+    assert_allowed_du(&e, &["Bash(cargo:*)"], "cargo run -- 'x$1'");
+    // File operands and pattern files are still checked.
+    let elsewhere = e.base.join("elsewhere").display().to_string();
+    let du = e.worker(PermissionMode::Default, true);
+    for cmd in [
+        format!("grep -rn '/api/' {elsewhere}"),
+        format!("grep -f {elsewhere}/pats src"),
+        format!("grep -e /x {elsewhere}/f"),
+        format!("rg x {elsewhere}"),
+    ] {
+        assert_unattended_deny(&bash(&du, &cmd, &e.work));
+    }
+    // Single-quoted `$` is literal to the parse, so it is no run-time word.
+    let c = &fusor_policy::split_commands("awk '{print $2}' f").unwrap()[0];
+    assert!(!c.non_literal);
+}

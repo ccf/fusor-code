@@ -153,6 +153,7 @@ mod git;
 mod lexer;
 mod overlay;
 mod paths;
+mod program;
 mod readonly;
 mod rule;
 mod shell;
