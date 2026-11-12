@@ -239,3 +239,21 @@ async fn bash_installs_the_task_marker() {
     assert!(!out.is_error, "{out:?}");
     assert_eq!(out.content.trim(), "s/t1");
 }
+
+#[tokio::test]
+async fn guard_setup_comes_out_of_the_capped_time() {
+    let mut f = fixture();
+    // A guard that takes 1.5 s to report in, under a 1 s cap: the command's wait must end
+    // at the cap's deadline, not 1 s after the setup.
+    let groups = fusor_tools::ProcessGroups::guarded()
+        .before_guard(Arc::new(|| std::thread::sleep(Duration::from_millis(1500))));
+    f.ctx = f
+        .ctx
+        .with_groups(Arc::new(groups))
+        .with_timeout_cap(Arc::new(|| Some(Duration::from_secs(1))));
+    let start = Instant::now();
+    let out = f.call("Bash", json!({"command": "sleep 5"})).await;
+    let took = start.elapsed();
+    assert!(out.content.contains("timed out after 1000 ms"), "{out:?}");
+    assert!(took < Duration::from_millis(2200), "{took:?}");
+}

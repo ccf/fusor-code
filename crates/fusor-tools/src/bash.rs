@@ -115,7 +115,10 @@ impl Tool for Bash {
                 timeout = cap;
             }
         }
-        match run(&input.command, timeout, ctx, &mut notes).await {
+        // The deadline is fixed here, so setting the command up (its guard included) comes
+        // out of its time rather than adding to the step's.
+        let deadline = tokio::time::Instant::now() + timeout;
+        match run(&input.command, timeout, deadline, ctx, &mut notes).await {
             Ok(mut out) => {
                 if let Some(r) = &out.pointer {
                     ctx.remember_blob(r);
@@ -147,6 +150,7 @@ enum End {
 async fn run(
     command: &str,
     timeout: Duration,
+    deadline: tokio::time::Instant,
     ctx: &ToolCtx,
     notes: &mut Vec<String>,
 ) -> io::Result<ToolOutput> {
@@ -209,7 +213,7 @@ async fn run(
     let mut eof = false;
     let mut status: Option<ExitStatus> = None;
     let mut linger: Option<Pin<Box<Sleep>>> = None;
-    let deadline = sleep(timeout);
+    let deadline = tokio::time::sleep_until(deadline);
     tokio::pin!(deadline);
     let end = loop {
         if eof && status.is_some() {

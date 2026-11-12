@@ -43,6 +43,18 @@ pub struct ProcessGroups {
     guarded: bool,
     /// The guard of each registered group, when guarded.
     guards: Mutex<HashMap<Pid, Pid>>,
+    /// Runs before each guard starts (tests).
+    before_guard: Option<Hook>,
+}
+
+/// A hook run while a group is registered.
+#[derive(Clone)]
+struct Hook(Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for Hook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hook")
+    }
 }
 
 impl ProcessGroups {
@@ -57,13 +69,24 @@ impl ProcessGroups {
             groups: Mutex::default(),
             guarded: true,
             guards: Mutex::default(),
+            before_guard: None,
         }
+    }
+
+    /// Runs `hook` before each guard starts, standing in for a slow guard (tests).
+    #[doc(hidden)]
+    pub fn before_guard(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.before_guard = Some(Hook(hook));
+        self
     }
 
     /// Tracks group `pgid` and, in a guarded set, starts its guard. If the guard cannot be
     /// started the group is killed and not tracked, so no guarded group runs unguarded.
     pub fn register(&self, pgid: Pid) -> io::Result<()> {
         if self.guarded {
+            if let Some(Hook(hook)) = &self.before_guard {
+                hook();
+            }
             match crate::guard::spawn_guard(getpid(), pgid) {
                 Ok(guard) => {
                     lock(&self.guards).insert(pgid, guard);
