@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::message::Message;
+use crate::task::TaskId;
 use crate::usage::{Effort, ModelRef, StopReason, Usage};
 
 /// A content-addressed blob in the session store, displayed as `fusor://blob/<sha256>`.
@@ -82,6 +83,31 @@ pub struct SessionMeta {
     pub cache_ttl: CacheTtl,
     pub unattended: bool,
     pub fusor_version: String,
+    /// The task a sidekick session works on; `None` for a lead.
+    #[serde(default)]
+    pub parent: Option<ParentRef>,
+    #[serde(default)]
+    pub role: AgentRole,
+    /// Whether the run approved executable-config changes up front (`--approve-exec-config`).
+    #[serde(default)]
+    pub approve_exec_config: bool,
+}
+
+/// The lead session, task and attempt a sidekick session belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParentRef {
+    pub session: String,
+    pub task: TaskId,
+    pub attempt: u8,
+}
+
+/// Which side of a delegation a session is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRole {
+    #[default]
+    Lead,
+    Sidekick,
 }
 
 /// How a session ended. Mirrors the agent's turn outcome without its text.
@@ -93,9 +119,15 @@ pub enum SessionOutcome {
     Refused,
     MaxTurns,
     BudgetReached,
-    Paused { class: ErrorClass },
-    Failed { class: ErrorClass },
+    Paused {
+        class: ErrorClass,
+    },
+    Failed {
+        class: ErrorClass,
+    },
     Interrupted,
+    /// A sidekick ended its session by reporting.
+    Reported,
 }
 
 /// One line of the session log.

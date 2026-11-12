@@ -1,9 +1,11 @@
 use std::time::Duration;
 
 use chrono::{TimeZone, Utc};
+use fusor_protocol::task::TaskId;
 use fusor_protocol::{
-    BlobRef, CacheTtl, ContentBlock, Decision, Effort, ErrorClass, LogEvent, Message, ModelRef,
-    ProviderId, RequestMeta, Role, SessionMeta, SessionOutcome, StopReason, Usage,
+    AgentRole, BlobRef, CacheTtl, ContentBlock, Decision, Effort, ErrorClass, LogEvent, Message,
+    ModelRef, ParentRef, ProviderId, RequestMeta, Role, SessionMeta, SessionOutcome, StopReason,
+    Usage,
 };
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
@@ -242,6 +244,13 @@ fn log_events_match_golden_lines() {
                 cache_ttl: CacheTtl::OneHour,
                 unattended: true,
                 fusor_version: "0.0.1".into(),
+                parent: Some(ParentRef {
+                    session: "0190c3a2-7b1e-7c00-9f3c-9f3c2a71d0e4".into(),
+                    task: TaskId(2),
+                    attempt: 1,
+                }),
+                role: AgentRole::Sidekick,
+                approve_exec_config: false,
             },
         },
         LogEvent::HistoryMessage {
@@ -400,4 +409,124 @@ fn object_without_string_type_is_an_error() {
     for raw in ["{}", r#"{"type":5}"#, r#"{"text":"hi"}"#] {
         assert!(serde_json::from_str::<ContentBlock>(raw).is_err(), "{raw}");
     }
+}
+
+#[test]
+fn journal_fixture_round_trips_every_variant() {
+    use fusor_protocol::journal::JournalEntry;
+    // Exhaustive, so a new variant fails to compile until the fixture covers it.
+    fn name(e: &JournalEntry) -> &'static str {
+        match e {
+            JournalEntry::SessionInit { .. } => "session_init",
+            JournalEntry::HumanMessage { .. } => "human_message",
+            JournalEntry::Plan { .. } => "plan",
+            JournalEntry::Snapshot { .. } => "snapshot",
+            JournalEntry::TaskClaimed { .. } => "task_claimed",
+            JournalEntry::TaskMoved { .. } => "task_moved",
+            JournalEntry::TaskResult { .. } => "task_result",
+            JournalEntry::StepSpend { .. } => "step_spend",
+            JournalEntry::Approval { .. } => "approval",
+            JournalEntry::GateOverride { .. } => "gate_override",
+            JournalEntry::SampleDraw { .. } => "sample_draw",
+            JournalEntry::MergeIntent { .. } => "merge_intent",
+            JournalEntry::Merged { .. } => "merged",
+            JournalEntry::GateRun { .. } => "gate_run",
+            JournalEntry::FinalGates { .. } => "final_gates",
+            JournalEntry::SyncSkipped { .. } => "sync_skipped",
+            JournalEntry::LandingQueued { .. } => "landing_queued",
+            JournalEntry::LandingIntent { .. } => "landing_intent",
+            JournalEntry::Landed { .. } => "landed",
+            JournalEntry::LandingHeld { .. } => "landing_held",
+            JournalEntry::LandingReverted { .. } => "landing_reverted",
+            JournalEntry::ProcessLeftover { .. } => "process_leftover",
+            JournalEntry::Parked { .. } => "parked",
+            JournalEntry::Reconciled { .. } => "reconciled",
+            JournalEntry::SupervisorStopped { .. } => "supervisor_stopped",
+            JournalEntry::TaskRestarted { .. } => "task_restarted",
+        }
+    }
+    const ALL: [&str; 26] = [
+        "session_init",
+        "human_message",
+        "plan",
+        "snapshot",
+        "task_claimed",
+        "task_moved",
+        "task_result",
+        "step_spend",
+        "approval",
+        "gate_override",
+        "sample_draw",
+        "merge_intent",
+        "merged",
+        "gate_run",
+        "final_gates",
+        "sync_skipped",
+        "landing_queued",
+        "landing_intent",
+        "landed",
+        "landing_held",
+        "landing_reverted",
+        "process_leftover",
+        "parked",
+        "reconciled",
+        "supervisor_stopped",
+        "task_restarted",
+    ];
+    let mut seen = std::collections::BTreeSet::new();
+    for line in include_str!("fixtures/journal.jsonl").lines() {
+        let entry: JournalEntry =
+            serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}"));
+        assert_eq!(serde_json::to_string(&entry).unwrap(), line);
+        let tag = name(&entry);
+        assert_eq!(
+            serde_json::from_str::<Value>(line).unwrap()["type"],
+            json!(tag)
+        );
+        seen.insert(tag);
+    }
+    let missing: Vec<&str> = ALL.into_iter().filter(|n| !seen.contains(n)).collect();
+    assert!(missing.is_empty(), "fixture lacks {missing:?}");
+}
+
+#[test]
+fn m0_session_meta_still_parses() {
+    let meta: SessionMeta = serde_json::from_str(include_str!("fixtures/m0_meta.json")).unwrap();
+    assert_eq!(meta.parent, None);
+    assert_eq!(meta.role, AgentRole::Lead);
+    assert!(!meta.approve_exec_config);
+}
+
+#[test]
+fn m1_session_init_without_approve_flag_parses() {
+    use fusor_protocol::journal::JournalEntry;
+    let sha = "a".repeat(40);
+    let line = json!({
+        "type": "session_init",
+        "repo": "/repo",
+        "harness_repo": "/home/u/.fusor/repos/r1",
+        "integration_ref": "refs/fusor/integration/s",
+        "base": sha,
+        "branch": {"branch": "main"},
+        "attended": true,
+        "land": "attended",
+        "policy_hashes": {}
+    });
+    let entry: JournalEntry = serde_json::from_value(line).unwrap();
+    assert!(matches!(
+        entry,
+        JournalEntry::SessionInit {
+            approve_exec_config: false,
+            attended: true,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn session_outcome_reported_serializes_snake_case() {
+    assert_eq!(
+        serde_json::to_value(SessionOutcome::Reported).unwrap(),
+        json!("reported")
+    );
 }

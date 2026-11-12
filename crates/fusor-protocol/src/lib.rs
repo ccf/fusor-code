@@ -1,13 +1,18 @@
-//! Protocol types shared across Fusor crates: messages, content blocks and events.
+//! Protocol types shared across Fusor crates: messages, content blocks and events, and the
+//! delegation types in `task`, `plan` and `journal`.
 //!
 //! This is the leaf crate: it depends on no other workspace crate.
 
 mod event;
+pub mod journal;
 mod message;
+pub mod plan;
+pub mod task;
 mod usage;
 
 pub use event::{
-    BlobRef, CacheTtl, Decision, ErrorClass, LogEvent, RequestMeta, SessionMeta, SessionOutcome,
+    AgentRole, BlobRef, CacheTtl, Decision, ErrorClass, LogEvent, ParentRef, RequestMeta,
+    SessionMeta, SessionOutcome,
 };
 pub use message::{ContentBlock, Message, Role, ToolSpec};
 pub use usage::{Effort, ModelRef, ProviderId, StopReason, Usage};

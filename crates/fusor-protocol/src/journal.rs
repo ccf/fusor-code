@@ -1,0 +1,355 @@
+//! The supervisor's journal: one record per line, written before the effect it describes.
+//!
+//! Journals are read back by later versions: a field added to any variant needs
+//! `#[serde(default)]` so old journals still parse.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::PathBuf;
+use std::str::FromStr;
+
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+
+use crate::plan::PlanEntry;
+use crate::task::{
+    CheckOutcome, Flag, GitSha, ParseIdError, StepId, TaskBrief, TaskEnvelope, TaskId, TaskResult,
+    TaskState, short_id,
+};
+
+short_id!(
+    /// A landing in the user's tree, sequential per session, shown as `L<n>`.
+    LandingId,
+    "L"
+);
+
+/// A landing addressed from outside its session: `<session-tag>/L<n>`, or a bare `L<n>`.
+/// The tag is the last 12 hex characters of the session ID (`SessionId::tag()`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct LandingAddr {
+    pub session_tag: Option<String>,
+    pub id: LandingId,
+}
+
+impl fmt::Display for LandingAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.session_tag {
+            Some(tag) => write!(f, "{tag}/{}", self.id),
+            None => write!(f, "{}", self.id),
+        }
+    }
+}
+
+/// A landing address that did not parse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseAddrError(pub String);
+
+impl fmt::Display for ParseAddrError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{:?} is not a landing address (L<n> or <12-hex session tag>/L<n>)",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for ParseAddrError {}
+
+impl From<ParseIdError> for ParseAddrError {
+    fn from(e: ParseIdError) -> Self {
+        ParseAddrError(e.input)
+    }
+}
+
+impl FromStr for LandingAddr {
+    type Err = ParseAddrError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let err = || ParseAddrError(s.to_owned());
+        match s.split_once('/') {
+            None => Ok(LandingAddr {
+                session_tag: None,
+                id: s.parse().map_err(|_| err())?,
+            }),
+            Some((tag, id)) => {
+                let is_tag = tag.len() == 12
+                    && tag
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+                if !is_tag {
+                    return Err(err());
+                }
+                Ok(LandingAddr {
+                    session_tag: Some(tag.to_owned()),
+                    id: id.parse().map_err(|_| err())?,
+                })
+            }
+        }
+    }
+}
+
+impl TryFrom<String> for LandingAddr {
+    type Error = ParseAddrError;
+
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        s.parse()
+    }
+}
+
+impl From<LandingAddr> for String {
+    fn from(addr: LandingAddr) -> String {
+        addr.to_string()
+    }
+}
+
+/// The user's checkout as read at session start: a branch's symbolic ref, or a detached
+/// `HEAD`'s commit.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchState {
+    Branch(String),
+    Detached(GitSha),
+}
+
+/// How merged work lands in the user's tree (`--land`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LandMode {
+    Attended,
+    InPlace,
+    Hold,
+}
+
+/// What a landing writes into the user's tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LandingKind {
+    /// One task's merge.
+    Merge { task: TaskId, commit: GitSha },
+    /// A `-p` run's end-of-run landing of the integration tip.
+    Final { tip: GitSha, tasks: Vec<TaskId> },
+    /// Undoes landing `of`. Its intent carries `landing: of`, and its files are the
+    /// restores: `before` the landed `after`, `after` the original `before`.
+    Revert {
+        of: LandingId,
+        tip_before: GitSha,
+        superseding: GitSha,
+    },
+}
+
+/// One file a landing changes. Each side is `(mode, object ID)`; `None` is absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileChange {
+    pub path: PathBuf,
+    pub before: Option<(u32, String)>,
+    pub after: Option<(u32, String)>,
+}
+
+/// Why a landing is held. `landed_paths` are the paths already at `after`, which a later
+/// revert restores.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldReason {
+    Flagged(Vec<Flag>),
+    GateOverride,
+    TreeMoved {
+        paths: Vec<PathBuf>,
+        #[serde(default)]
+        landed_paths: Vec<PathBuf>,
+    },
+    WriteFailed {
+        error: String,
+        paths: Vec<PathBuf>,
+        landed_paths: Vec<PathBuf>,
+    },
+    SnapshotFailed {
+        reason: String,
+    },
+    BranchChanged {
+        #[serde(default)]
+        landed_paths: Vec<PathBuf>,
+    },
+    Requested,
+    Reconciled {
+        flags: Vec<Flag>,
+    },
+}
+
+/// A journalled answer to an approval prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRecord {
+    pub answer: RecordedAnswer,
+    pub source: AnswerSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordedAnswer {
+    Yes,
+    /// Yes, and a rule that answers the same prompt within `scope`.
+    YesRule {
+        scope: RecordedScope,
+    },
+    No {
+        comment: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordedScope {
+    Task(TaskId),
+    Session,
+}
+
+/// Who answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnswerSource {
+    User,
+    Reviewer,
+    /// `--approve-exec-config`.
+    UpFront,
+}
+
+/// One journal record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum JournalEntry {
+    SessionInit {
+        repo: PathBuf,
+        harness_repo: PathBuf,
+        integration_ref: String,
+        base: GitSha,
+        branch: BranchState,
+        attended: bool,
+        land: LandMode,
+        #[serde(default)]
+        approve_exec_config: bool,
+        policy_hashes: BTreeMap<PathBuf, String>,
+    },
+    HumanMessage {
+        text: String,
+    },
+    Plan {
+        entry: PlanEntry,
+    },
+    Snapshot {
+        commit: GitSha,
+        synced_tree: GitSha,
+        ungated_commit: Option<GitSha>,
+    },
+    TaskClaimed {
+        task: TaskId,
+        envelope: TaskEnvelope,
+        brief: TaskBrief,
+    },
+    TaskMoved {
+        task: TaskId,
+        from: TaskState,
+        to: TaskState,
+        event: String,
+        attempt: u8,
+    },
+    TaskResult {
+        task: TaskId,
+        result: TaskResult,
+    },
+    StepSpend {
+        step: StepId,
+        usd: Decimal,
+    },
+    /// `exec_key` is set only on merge-time approvals.
+    Approval {
+        task: Option<TaskId>,
+        command: String,
+        answer: ApprovalRecord,
+        #[serde(default)]
+        exec_key: Option<String>,
+    },
+    GateOverride {
+        task: TaskId,
+        reason: String,
+        checks: BTreeMap<String, CheckOutcome>,
+    },
+    SampleDraw {
+        task: TaskId,
+        drawn: bool,
+    },
+    MergeIntent {
+        task: TaskId,
+        tip_before: GitSha,
+        commit: GitSha,
+        patch_id: String,
+    },
+    Merged {
+        task: TaskId,
+        commit: GitSha,
+    },
+    /// Journalled before gate run `n` starts.
+    GateRun {
+        n: u32,
+        task: Option<TaskId>,
+        commit: GitSha,
+    },
+    FinalGates {
+        tip: GitSha,
+        passed: bool,
+        checks: BTreeMap<String, CheckOutcome>,
+    },
+    /// A `-p` sync that conflicted on `paths` and was skipped.
+    SyncSkipped {
+        paths: Vec<PathBuf>,
+    },
+    /// Journalled when a landing is enqueued, before any hold check.
+    LandingQueued {
+        landing: LandingId,
+        kind: LandingKind,
+    },
+    /// Temps are written as `<stage>/<i>`, `i` the index in `files`.
+    LandingIntent {
+        landing: LandingId,
+        kind: LandingKind,
+        files: Vec<FileChange>,
+        stage: PathBuf,
+        stage_nonce: String,
+        branch: BranchState,
+    },
+    Landed {
+        landing: LandingId,
+    },
+    LandingHeld {
+        landing: LandingId,
+        reason: HoldReason,
+    },
+    /// `unrestored`: landed paths the revert could not restore.
+    LandingReverted {
+        landing: LandingId,
+        superseding: GitSha,
+        #[serde(default)]
+        unrestored: Vec<PathBuf>,
+    },
+    ProcessLeftover {
+        task: Option<TaskId>,
+        pid: i32,
+        cmd: String,
+        marked: bool,
+    },
+    Parked {
+        task: TaskId,
+        reason: String,
+    },
+    Reconciled {
+        report: String,
+    },
+    SupervisorStopped {
+        reason: String,
+    },
+    TaskRestarted {
+        task: TaskId,
+        new_task: TaskId,
+        policy_hashes: BTreeMap<PathBuf, String>,
+    },
+}
