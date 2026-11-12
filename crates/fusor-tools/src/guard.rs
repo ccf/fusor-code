@@ -8,7 +8,11 @@
 //! Fusor, so a guard that unwound would release Fusor's locks.
 //!
 //! The guard is the grandchild of the caller (the child forks it and exits at once), so init
-//! reaps it and Fusor never accumulates zombies.
+//! reaps it and Fusor never accumulates zombies. That needs a PID 1 that reaps orphans: in a
+//! container, run with `docker run --init` (or an equivalent init). Under a PID 1 that does
+//! not reap, such as `sleep infinity`, exited guards and killed escapees stay zombies, a group
+//! whose members are zombies still counts as alive, and every group kill waits out its full
+//! grace period.
 
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;

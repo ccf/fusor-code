@@ -379,6 +379,25 @@ pub struct DockerTestbed {
     host: BTreeMap<String, String>,
 }
 
+/// The `docker run` arguments for a testbed. `--init` gives the container a PID 1 that reaps
+/// orphans: Fusor's process guards are orphaned on purpose (they are double-forked so that
+/// init reaps them), and under `sleep infinity` as PID 1 they would stay zombies, and every
+/// group kill would wait out its full grace period.
+fn run_args(image: &str, platform: Option<&str>, src: &str, name: &str) -> Vec<String> {
+    let mut args: Vec<String> = ["run", "-d", "--init", "--name", name]
+        .map(String::from)
+        .to_vec();
+    if let Some(p) = platform {
+        args.extend(["--platform".into(), p.into()]);
+    }
+    args.push("--mount".into());
+    args.push(format!(
+        "type=bind,src={src},dst={CONTAINER_FUSOR},readonly"
+    ));
+    args.extend(["--entrypoint", "sleep", image, "infinity"].map(String::from));
+    args
+}
+
 impl DockerTestbed {
     /// Starts `image` as container `name`, idle, with `fusor_bin` mounted read-only at
     /// [`CONTAINER_FUSOR`].
@@ -392,19 +411,11 @@ impl DockerTestbed {
             .map_err(|e| format!("cannot find {}: {e}", fusor_bin.display()))?;
         let host = crate::runner::host_env();
         let mut cmd = docker(&host);
-        cmd.args(["run", "-d", "--name", name]);
-        if let Some(p) = platform {
-            cmd.args(["--platform", p]);
-        }
         let src = bin.to_string_lossy();
         if src.contains(',') {
             return Err(format!("{src} cannot be mounted: its path holds a ','"));
         }
-        cmd.arg("--mount")
-            .arg(format!(
-                "type=bind,src={src},dst={CONTAINER_FUSOR},readonly"
-            ))
-            .args(["--entrypoint", "sleep", image, "infinity"]);
+        cmd.args(run_args(image, platform, &src, name));
         // From here the container may exist, so dropping the testbed removes it.
         let tb = Self {
             container: name.to_owned(),
@@ -712,5 +723,19 @@ fn remove_run_containers(run_id: &str, host: &BTreeMap<String, String>) {
             .args(&ids)
             .stdin(Stdio::null())
             .output();
+    }
+}
+
+#[cfg(test)]
+mod run_args_tests {
+    use super::*;
+
+    #[test]
+    fn testbed_runs_with_an_init_that_reaps_orphans() {
+        let args = run_args("img", Some("linux/amd64"), "/bin/fusor", "tb");
+        let init = args.iter().position(|a| a == "--init").expect("no --init");
+        let image = args.iter().position(|a| a == "img").unwrap();
+        assert!(init < image, "{args:?}");
+        assert_eq!(&args[image..], ["img", "infinity"]);
     }
 }
