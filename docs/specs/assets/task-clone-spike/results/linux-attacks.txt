@@ -1,16 +1,16 @@
 git: git version 2.43.0
 
 == Control: linked worktree (what ADR-002 rules out) ==
-user repo fingerprint before=3a4ae5f49476 after-agent=9d6b48591738
+user repo fingerprint before=e93e5fd9e6df after-agent=a9c6bfb9339a
 stash entries left in user repo: 0
 markers: fsmonitor-ran post-merge-ran 
 
 == Per-task clone: harness bare repo fed with --no-local, task clone --shared, no remote ==
-user repo fingerprint before=3a44b21b66fe after-agent=3a44b21b66fe
+user repo fingerprint before=c6ca6b79f609 after-agent=c6ca6b79f609
 agent's 'git push' with no remote: fatal: No configured push destination.
 markers after agent: 
 harness fetch from task clone: exit 0 ; markers: 
-harness repo config/hooks/refs before=4f1f7730c956 after=4f1f7730c956 (task ref excluded)
+harness repo config/hooks/refs before=24c170fe5b24 after=24c170fe5b24 (task ref excluded)
 stash entries left in user repo: 1
 user merged agent.txt: yes
 markers after user acts: 
@@ -73,3 +73,4 @@ after the user's rewrite, tag delete and a harness gc: old command fsck: BROKEN;
 lstat check (real directory, not a symlink): passes
 git in the task resolves to: /tmp/a/u21/.git
 harness-repo capture: user HEAD moved: no; captured agent.txt: agent; captured .git: 0
+explicit --git-dir=<task>/.git commit: user HEAD moved: YES

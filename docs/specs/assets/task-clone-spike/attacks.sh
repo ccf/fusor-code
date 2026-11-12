@@ -334,3 +334,7 @@ GIT_INDEX_FILE=$idx hgit --git-dir="$B21" --work-tree="$W/t21" read-tree refs/fu
 GIT_INDEX_FILE=$idx hgit --git-dir="$B21" --work-tree="$W/t21" add -A
 tree=$(GIT_INDEX_FILE=$idx hgit --git-dir="$B21" write-tree)
 say "harness-repo capture: user HEAD moved: $(test "$(git -C "$W/u21" rev-parse HEAD)" = "$user_head" && echo no || echo YES); captured agent.txt: $(git --git-dir="$B21" cat-file -p "$tree:agent.txt" 2>/dev/null || echo missing); captured .git: $(git --git-dir="$B21" ls-tree --name-only "$tree" | grep -c '^\.git$')"
+# For contrast: an explicit --git-dir aimed at the task's own .git still follows commondir.
+GIT_INDEX_FILE=$W/idx21b hgit --git-dir="$W/t21/.git" --work-tree="$W/t21" add -A 2>/dev/null
+hgit --git-dir="$W/t21/.git" --work-tree="$W/t21" commit -qm "capture via task git dir" 2>/dev/null
+say "explicit --git-dir=<task>/.git commit: user HEAD moved: $(test "$(git -C "$W/u21" rev-parse HEAD)" = "$user_head" && echo no || echo YES)"
