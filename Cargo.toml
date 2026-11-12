@@ -42,6 +42,8 @@ serde_ignored = "0.1.14"
 secrecy = "0.10.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
+# The capture walk hashes blobs in a SHA-1 harness repo's format.
+sha1 = "0.11"
 sha2 = "0.11.1"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }

@@ -8,12 +8,14 @@ repository.workspace = true
 
 [dependencies]
 fastrand.workspace = true
+ignore.workspace = true
 fusor-protocol.workspace = true
 libc.workspace = true
+sha1.workspace = true
 sha2.workspace = true
 
 [features]
-# Exposes `LandingLock::for_tests`, `HarnessRepo::open_or_create_with_probe` and
+# Exposes `LandingLock::for_tests`, `capture_with_hook`, `HarnessRepo::open_or_create_with_probe` and
 # `UserRepo::discover_with` to tests.
 test-util = []
 

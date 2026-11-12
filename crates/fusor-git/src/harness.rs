@@ -439,8 +439,43 @@ impl HarnessRepo {
     /// name a marks or pack-edges file, and so is a `commit` or `reset` of a ref outside
     /// `refs/fusor/` and any `tag` (which writes `refs/tags/`). Callers still own the rest of the framing (C-quoted
     /// paths in `M` lines, exact `data` lengths).
+    ///
+    /// It runs with `--done`, and `done` is written after `stream`, so a stream cut short
+    /// fails rather than committing what it holds. A failed run's crash report is removed.
     pub fn fast_import(&self, stream: &[u8]) -> Result<(), GitError> {
         check_fast_import_stream(stream)?;
+        let mut p = self.fast_import_process()?;
+        let written = p.input().write_all(stream).and_then(|()| {
+            let end: &[u8] = if stream.is_empty() || stream.ends_with(b"\n") {
+                b"done\n"
+            } else {
+                b"\ndone\n"
+            };
+            p.input().write_all(end)
+        });
+        // A write error means git stopped reading; its exit says why.
+        p.finish()?;
+        written.map_err(GitError::Io)
+    }
+
+    /// Deletes unreachable loose objects, and temp packs left by killed `fast-import` runs,
+    /// older than `expire_secs` (`git prune --expire`). It removes loose objects only:
+    /// unreachable objects inside a finished pack stay until a `git repack -ad`. Crate-private,
+    /// for later tasks: run it only when nothing else writes the harness repo (no capture,
+    /// fetch or import in flight) and with every borrower's pin in place, or it deletes objects
+    /// a running writer has not yet referenced.
+    #[allow(dead_code)]
+    pub(crate) fn prune_unreachable(&self, expire_secs: u64) -> Result<(), GitError> {
+        let expire = format!("--expire={expire_secs}.seconds.ago");
+        self.git.run_str(&["prune", "--no-progress", &expire])?;
+        Ok(())
+    }
+
+    /// Starts `git fast-import --quiet --done`, with `core.protectHFS` and `core.protectNTFS`
+    /// on, for a caller in this crate that writes its stream as it goes and ends it with
+    /// `done`. Unlike [`HarnessRepo::fast_import`], nothing checks the stream: the caller builds
+    /// every line itself. A failed run's crash report is removed from the harness repo.
+    pub(crate) fn fast_import_process(&self) -> Result<FastImport, GitError> {
         let args = [
             "-c",
             "core.protectHFS=true",
@@ -448,10 +483,33 @@ impl HarnessRepo {
             "core.protectNTFS=true",
             "fast-import",
             "--quiet",
+            // A stream must end with `done`; one cut short fails and writes no ref.
+            "--done",
         ]
         .map(OsStr::new);
-        self.git.run(&args, Some(stream))?;
-        Ok(())
+        let mut child = self.git.spawn(&args)?;
+        let stdin = child.stdin.take().map(std::io::BufWriter::new);
+        let stderr = child.stderr.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+                buf
+            })
+        });
+        Ok(FastImport {
+            child: Some(child),
+            stdin,
+            stderr,
+            git_dir: self.path.clone(),
+            closed: NoInput,
+        })
+    }
+
+    /// The ID `bytes` would have as a blob, without writing it.
+    #[cfg(test)]
+    pub(crate) fn hash_object_id(&self, bytes: &[u8]) -> GitSha {
+        let args = ["hash-object", "--no-filters", "--stdin"].map(OsStr::new);
+        parse_sha(&self.git.run(&args, Some(bytes)).unwrap(), "hash-object").unwrap()
     }
 
     /// The content of the blob `sha`.
@@ -501,6 +559,104 @@ impl HarnessRepo {
     }
 }
 
+/// A running `git fast-import` (see [`HarnessRepo::fast_import_process`]). Dropping it without
+/// [`FastImport::finish`] kills it, like [`FastImport::kill`].
+pub(crate) struct FastImport {
+    child: Option<std::process::Child>,
+    stdin: Option<std::io::BufWriter<std::process::ChildStdin>>,
+    stderr: Option<std::thread::JoinHandle<Vec<u8>>>,
+    git_dir: PathBuf,
+    closed: NoInput,
+}
+
+impl FastImport {
+    /// The process's input. A write error means it has stopped reading; [`FastImport::finish`]
+    /// then says why.
+    pub(crate) fn input(&mut self) -> &mut dyn std::io::Write {
+        match self.stdin.as_mut() {
+            Some(w) => w,
+            None => &mut self.closed,
+        }
+    }
+
+    /// Ends the input and waits. A non-zero exit is [`GitError::Failed`] with git's stderr,
+    /// and its crash report is removed.
+    pub(crate) fn finish(mut self) -> Result<(), GitError> {
+        let flushed = match self.stdin.take() {
+            Some(mut w) => std::io::Write::flush(&mut w),
+            None => Ok(()),
+        };
+        let (status, stderr) = self.wait()?;
+        if !status.success() {
+            return Err(GitError::Failed {
+                argv: vec!["fast-import".into()],
+                code: status.code(),
+                stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            });
+        }
+        flushed.map_err(GitError::Io)
+    }
+
+    /// Kills the process before it can finish, so it keeps nothing it was sent: it writes its
+    /// pack to a temp file and makes it part of the repo only at a clean end, and a kill leaves
+    /// no ref. What a kill can leave is that temp file (`objects/pack/tmp_pack_*`), which
+    /// [`HarnessRepo::prune_unreachable`] removes. (Closing the input instead would not do: on
+    /// a stream without `done`, fast-import dies but still keeps the objects it was sent.)
+    pub(crate) fn kill(mut self) {
+        self.kill_now();
+    }
+
+    fn kill_now(&mut self) {
+        // Kill first: closing the input first would let fast-import see EOF and keep what it
+        // has before the signal lands.
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+        }
+        drop(self.stdin.take());
+        let _ = self.wait();
+    }
+
+    /// Closes the input and reaps the process, removing any crash report it left.
+    fn wait(&mut self) -> Result<(std::process::ExitStatus, Vec<u8>), GitError> {
+        drop(self.stdin.take());
+        let Some(mut child) = self.child.take() else {
+            return Err(GitError::Refused("fast-import already finished".into()));
+        };
+        let status = child.wait();
+        let stderr = self
+            .stderr
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        // git names the report after the process, in the repo it was importing into.
+        let _ = fs::remove_file(
+            self.git_dir
+                .join(format!("fast_import_crash_{}", child.id())),
+        );
+        Ok((status?, stderr))
+    }
+}
+
+impl Drop for FastImport {
+    fn drop(&mut self) {
+        if self.child.is_some() {
+            self.kill_now();
+        }
+    }
+}
+
+/// The input of a [`FastImport`] whose input is already closed.
+struct NoInput;
+
+impl std::io::Write for NoInput {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn parse_sha(out: &std::process::Output, what: &str) -> Result<GitSha, GitError> {
     let line = runner::stdout_line(out, what)?;
     GitSha::parse(&line).map_err(|_| GitError::Output {
@@ -512,7 +668,7 @@ fn parse_sha(out: &std::process::Output, what: &str) -> Result<GitSha, GitError>
 /// Refuses an `option` or `feature` command, a `tag`, and a `commit` or `reset` of a ref
 /// outside `refs/fusor/`, anywhere outside `data` payloads. Payloads are skipped by
 /// their framing: `data <n>` skips `n` bytes, `data <<END` skips to the `END` line.
-fn check_fast_import_stream(stream: &[u8]) -> Result<(), GitError> {
+pub(crate) fn check_fast_import_stream(stream: &[u8]) -> Result<(), GitError> {
     let refuse = |detail: &str| {
         Err(GitError::Refused(format!(
             "a fast-import stream may not {detail}"
@@ -800,6 +956,104 @@ mod tests {
             let err = stderr_of(&h, &["fetch", url, "HEAD"]);
             assert!(err.contains("not allowed"), "{url}: {err}");
         }
+    }
+
+    #[test]
+    fn a_failed_streamed_fast_import_leaves_no_crash_report_or_ref() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tmp.path().canonicalize().unwrap();
+        let h = harness(&tmp);
+        let missing = "1".repeat(40);
+        let mut fi = h.fast_import_process().unwrap();
+        // `from` a commit that does not exist: fast-import dies mid-stream, after its crash
+        // handler is in place, so it writes a report.
+        write!(
+            fi.input(),
+            "commit refs/fusor/x\ncommitter a <a@b> 0 +0000\ndata 0\nfrom {missing}\n\n"
+        )
+        .unwrap();
+        let err = fi.finish().unwrap_err();
+        assert!(err.to_string().contains("not a valid commit"), "{err}");
+        let crashes: Vec<_> = std::fs::read_dir(h.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("fast_import_crash"))
+            .collect();
+        assert!(crashes.is_empty(), "{crashes:?}");
+        assert_eq!(h.resolve("refs/fusor/x").unwrap(), None);
+    }
+
+    fn files_named(dir: &Path, prefix: &str) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(prefix))
+            .collect()
+    }
+
+    #[test]
+    fn a_truncated_stream_writes_no_ref() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tmp.path().canonicalize().unwrap();
+        let h = harness(&tmp);
+        let head = h.resolve("HEAD").unwrap().unwrap();
+        // A whole commit, cut off before `done`: without `--done` git would commit it.
+        let stream = format!(
+            "commit refs/fusor/cut\ncommitter a <a@b> 0 +0000\ndata 0\nfrom {head}\n\
+             M 100644 inline f\ndata 2\nx\n\n"
+        );
+        let mut fi = h.fast_import_process().unwrap();
+        fi.input().write_all(stream.as_bytes()).unwrap();
+        let err = fi.finish().unwrap_err();
+        assert!(err.to_string().contains("stream ends early"), "{err}");
+        assert_eq!(h.resolve("refs/fusor/cut").unwrap(), None);
+        assert!(files_named(h.path(), "fast_import_crash").is_empty());
+        // The checked entry point ends the stream itself, so the same stream commits there.
+        h.fast_import(stream.as_bytes()).unwrap();
+        assert!(h.resolve("refs/fusor/cut").unwrap().is_some());
+        // A checked stream that fails mid-way leaves no crash report either.
+        let bad = format!(
+            "commit refs/fusor/bad\ncommitter a <a@b> 0 +0000\ndata 0\nfrom {}\n\n",
+            "1".repeat(head.as_str().len())
+        );
+        assert!(h.fast_import(bad.as_bytes()).is_err());
+        assert!(files_named(h.path(), "fast_import_crash").is_empty());
+    }
+
+    #[test]
+    fn a_killed_import_keeps_nothing_and_prune_removes_its_leftovers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tmp.path().canonicalize().unwrap();
+        let h = harness(&tmp);
+        let mut fi = h.fast_import_process().unwrap();
+        fi.input()
+            .write_all(b"blob\nmark :1\ndata 7\nkilled\n\n")
+            .unwrap();
+        fi.input().flush().unwrap();
+        // Let fast-import read the blob before the kill.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        fi.kill();
+        let killed = h.hash_object_id(b"killed\n");
+        assert!(
+            h.read_blob(&killed).is_err(),
+            "the killed import's blob was kept"
+        );
+        let orphan = h.hash_blob(b"orphan\n").unwrap();
+        let pack = h.path().join("objects/pack");
+        assert!(
+            !files_named(&pack, "tmp_pack_").is_empty(),
+            "no temp pack to prune"
+        );
+        h.prune_unreachable(0).unwrap();
+        assert!(
+            h.read_blob(&orphan).is_err(),
+            "the orphan blob survived the prune"
+        );
+        assert!(files_named(&pack, "tmp_pack_").is_empty());
+        let head = h.resolve("HEAD").unwrap().unwrap();
+        h.ls_tree(&head).unwrap();
     }
 
     #[test]
