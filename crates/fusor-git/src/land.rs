@@ -958,10 +958,19 @@ impl Landing<'_> {
                     check_dev(&deepest, &parent[..at], &f.path)?;
                     let absent = match blocker {
                         Blocker::Missing => true,
-                        // A directory the add would need already answers to another
-                        // spelling: it cannot be made under this name.
-                        Blocker::Folded => false,
-                        Blocker::Entry(st) => is_deleted(&st, &rel(&parent[..=at])),
+                        // Another spelling answers to a directory the add needs (a case-only
+                        // directory rename): absent only if everything under it is a checked
+                        // deletion or an empty directory, so the rmdir pass removes it and
+                        // the exact name can be made.
+                        Blocker::Folded(st) if st.kind == Kind::Dir => {
+                            let sub = deepest.open_dir(&parent[at]).map_err(io)?;
+                            sub.stat().map_err(io)?.same_file(&st)
+                                && only_deletions(&sub, &rel(&parent[..=at]), &is_deleted, 0)
+                                    .map_err(io)?
+                        }
+                        Blocker::Folded(st) | Blocker::Entry(st) => {
+                            is_deleted(&st, &rel(&parent[..=at]))
+                        }
                     };
                     if !absent {
                         moved.push(f.path.clone());
@@ -1328,7 +1337,7 @@ enum Blocker {
     Missing,
     /// Only an entry whose name differs in case (or Unicode form) answers to the name: a
     /// case-insensitive filesystem's match, which is not the path asked for.
-    Folded,
+    Folded(Stat),
     /// A non-directory has the exact name.
     Entry(Stat),
 }
@@ -1365,7 +1374,7 @@ fn open_parent(root: &Dir, comps: &[Vec<u8>]) -> io::Result<Parent> {
     for (at, c) in comps.iter().enumerate() {
         let blocker = match look(&cur, c)? {
             Look::Missing => Some(Blocker::Missing),
-            Look::Folded(_) => Some(Blocker::Folded),
+            Look::Folded(st) => Some(Blocker::Folded(st)),
             Look::Exact(st) if st.kind != Kind::Dir => Some(Blocker::Entry(st)),
             Look::Exact(_) => None,
         };

@@ -1811,3 +1811,46 @@ fn settling_with_a_shorter_list_keeps_the_slots_it_cannot_map() {
     // The full list maps every slot, and clears the stage.
     assert_eq!(env.settle(&files).stage, StageStatus::Removed);
 }
+
+#[test]
+fn case_only_directory_rename_lands() {
+    // Re-review round 1, finding 3: `Dir/x` becomes `dir/x`.
+    let env = setup(&[("Dir/x", FILE, b"x\n")]);
+    if !case_insensitive(&env.dir) {
+        eprintln!("skipped: the temp filesystem is case-sensitive");
+        return;
+    }
+    let files = vec![
+        env.change("Dir/x", Some((FILE, b"x\n")), None),
+        env.change("dir/x", None, Some((FILE, b"x2\n"))),
+    ];
+    env.apply(&files).unwrap();
+    let names: Vec<_> = fs::read_dir(&env.dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|n| n.eq_ignore_ascii_case("dir"))
+        .collect();
+    assert_eq!(names, vec![OsStr::new("dir").to_owned()]);
+    assert_eq!(env.read("dir/x"), b"x2\n");
+    assert_eq!(env.settle(&files).state, Settle::AllAfter);
+}
+
+#[test]
+fn a_folded_parent_with_unplanned_content_is_tree_moved() {
+    let env = setup(&[("Dir/x", FILE, b"x\n")]);
+    if !case_insensitive(&env.dir) {
+        eprintln!("skipped: the temp filesystem is case-sensitive");
+        return;
+    }
+    put(&env.dir, "Dir/z", FILE, b"untracked\n");
+    let files = vec![
+        env.change("Dir/x", Some((FILE, b"x\n")), None),
+        env.change("dir/x", None, Some((FILE, b"x2\n"))),
+    ];
+    let before = env.tree_state();
+    match env.apply(&files) {
+        Err(LandError::Moved { paths: p }) => assert_eq!(p, paths(&["dir/x"])),
+        other => panic!("expected Moved, got {other:?}"),
+    }
+    assert_eq!(env.tree_state(), before);
+}
