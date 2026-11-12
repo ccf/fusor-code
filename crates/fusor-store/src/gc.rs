@@ -9,7 +9,7 @@ use std::time::Duration;
 use chrono::{DateTime, TimeDelta, Utc};
 use fusor_protocol::SessionMeta;
 
-use crate::{SessionId, SessionStore, StoreError};
+use crate::{SessionId, SessionStore, StoreError, read_meta};
 
 /// What a gc pass did.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -37,6 +37,7 @@ impl SessionStore {
         let max_age = TimeDelta::from_std(max_age).unwrap_or(TimeDelta::MAX);
         let mut report = GcReport::default();
         let mut found: Vec<(String, SessionId, PathBuf)> = Vec::new();
+        let mut parents: HashMap<SessionId, SessionId> = HashMap::new();
         for entry in fs::read_dir(self.root.join("sessions"))? {
             let entry = entry?;
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -46,14 +47,28 @@ impl SessionStore {
             let Some(id) = SessionId::from_dir_name(&name) else {
                 continue;
             };
-            found.push((name, id, entry.path()));
+            let dir = entry.path();
+            // Who is whose parent, from each session's meta. A session whose meta cannot be
+            // read may be the child of a live lead, so it is kept and reported. One with no
+            // meta at all is a creation that crashed before writing it.
+            if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+                match read_meta(&dir) {
+                    Ok(meta) => {
+                        if let Some(p) = meta
+                            .and_then(|m| m.parent)
+                            .and_then(|p| p.session.parse().ok())
+                        {
+                            parents.insert(id, p);
+                        }
+                    }
+                    Err(e) => {
+                        report.errors.push((name, e));
+                        continue;
+                    }
+                }
+            }
+            found.push((name, id, dir));
         }
-        // Who is whose parent, from each session's meta. A meta that does not read is a
-        // session with no known parent.
-        let parents: HashMap<SessionId, SessionId> = found
-            .iter()
-            .filter_map(|(_, id, dir)| Some((*id, parent_of(dir)?)))
-            .collect();
         let mut children: HashMap<SessionId, Vec<SessionId>> = HashMap::new();
         for (child, parent) in &parents {
             children.entry(*parent).or_default().push(*child);
@@ -130,13 +145,6 @@ fn try_lock(path: &Path) -> io::Result<Probe> {
         Err(fs::TryLockError::WouldBlock) => Ok(Probe::Held),
         Err(fs::TryLockError::Error(e)) => Err(e),
     }
-}
-
-/// The parent session named in the session's meta, if any.
-fn parent_of(dir: &Path) -> Option<SessionId> {
-    let meta =
-        serde_json::from_slice::<SessionMeta>(&fs::read(dir.join("meta.json")).ok()?).ok()?;
-    meta.parent?.session.parse().ok()
 }
 
 enum Collected {

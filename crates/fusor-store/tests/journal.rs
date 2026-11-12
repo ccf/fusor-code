@@ -284,7 +284,9 @@ fn m0_store_stays_readable_after_migration() {
     let log = store.read_log(&id).unwrap();
     assert_eq!(log.len(), 1);
     assert_eq!(log[0].schema, 1);
-    let sessions = store.sessions().unwrap();
+    let list = store.sessions().unwrap();
+    assert!(list.unreadable.is_empty());
+    let sessions = list.sessions;
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].0, id);
     assert_eq!(sessions[0].1.parent, None);
@@ -436,11 +438,11 @@ fn latest_lead_skips_child_sessions() {
         .unwrap();
     assert_eq!(store.latest_lead().unwrap(), Some(lead));
 
-    let mut children = store.children(&lead).unwrap();
-    children.sort();
-    assert_eq!(children, vec![c1, c2]);
-    assert!(store.children(&old_lead).unwrap().is_empty());
-    let ids: Vec<SessionId> = store.sessions().unwrap().into_iter().map(|s| s.0).collect();
+    let children = store.children(&lead).unwrap();
+    assert_eq!(children.ids, vec![c1, c2]);
+    assert!(children.unreadable.is_empty());
+    assert!(store.children(&old_lead).unwrap().ids.is_empty());
+    let ids = session_ids(&store);
     assert_eq!(ids, vec![old_lead, lead, c1, c2]);
 }
 
@@ -452,8 +454,155 @@ fn sessions_skips_a_directory_without_meta() {
     let (lead, _l) = store.create_session(&meta(Utc::now())).unwrap();
     let half: SessionId = "019a7a3c-1f00-7000-8000-0123456789ab".parse().unwrap();
     fs::create_dir(tmp.path().join("sessions").join(half.to_string())).unwrap();
-    let ids: Vec<SessionId> = store.sessions().unwrap().into_iter().map(|s| s.0).collect();
+    let ids = session_ids(&store);
     assert_eq!(ids, vec![lead]);
+}
+
+fn session_ids(store: &SessionStore) -> Vec<SessionId> {
+    let list = store.sessions().unwrap();
+    assert!(list.unreadable.is_empty(), "{:?}", list.unreadable);
+    list.sessions.into_iter().map(|s| s.0).collect()
+}
+
+fn damage_meta(root: &Path, id: &SessionId) {
+    fs::write(session_file(root, id, "meta.json"), b"{").unwrap();
+}
+
+#[test]
+fn sessions_skips_and_reports_an_unreadable_meta() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let (bad, _l0) = store.create_session(&meta(Utc::now())).unwrap();
+    let (good, _l1) = store.create_session(&meta(Utc::now())).unwrap();
+    damage_meta(tmp.path(), &bad);
+    let list = store.sessions().unwrap();
+    assert_eq!(
+        list.sessions.iter().map(|s| s.0).collect::<Vec<_>>(),
+        vec![good]
+    );
+    assert_eq!(list.unreadable.len(), 1);
+    assert_eq!(list.unreadable[0].0, bad.to_string());
+    assert!(list.unreadable[0].1.contains("meta.json"));
+}
+
+#[test]
+fn latest_lead_skips_a_corrupt_older_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let (old, _l0) = store.create_session(&meta(Utc::now())).unwrap();
+    let (lead, _l1) = store.create_session(&meta(Utc::now())).unwrap();
+    damage_meta(tmp.path(), &old);
+    assert_eq!(store.latest_lead().unwrap(), Some(lead));
+}
+
+#[test]
+fn latest_lead_refuses_when_a_newer_session_is_unreadable() {
+    // The unreadable session may be the real latest lead: resuming an older one silently
+    // would be worse than failing.
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let (_lead, _l0) = store.create_session(&meta(Utc::now())).unwrap();
+    let (newer, _l1) = store.create_session(&meta(Utc::now())).unwrap();
+    damage_meta(tmp.path(), &newer);
+    match store.latest_lead() {
+        Err(StoreError::Corrupt(msg)) => assert!(msg.contains(&newer.to_string()), "{msg}"),
+        other => panic!("expected Corrupt, got {other:?}"),
+    }
+
+    // With no readable lead at all, any unreadable entry may be it.
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let (only, _l) = store.create_session(&meta(Utc::now())).unwrap();
+    damage_meta(tmp.path(), &only);
+    assert!(matches!(store.latest_lead(), Err(StoreError::Corrupt(_))));
+}
+
+#[test]
+fn a_stray_file_named_like_a_session_is_unreadable_not_fatal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let stray: SessionId = "019a7a3c-1f00-7000-8000-0123456789ab".parse().unwrap();
+    fs::write(tmp.path().join("sessions").join(stray.to_string()), b"x").unwrap();
+    // Older than any session made now, so the lead is still found.
+    let (lead, _l) = store.create_session(&meta(Utc::now())).unwrap();
+    let list = store.sessions().unwrap();
+    assert_eq!(
+        list.sessions.iter().map(|s| s.0).collect::<Vec<_>>(),
+        vec![lead]
+    );
+    assert_eq!(list.unreadable.len(), 1);
+    assert_eq!(list.unreadable[0].0, stray.to_string());
+    assert_eq!(store.latest_lead().unwrap(), Some(lead));
+}
+
+#[test]
+fn children_report_unreadable_sessions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let (lead, _l0) = store.create_session(&meta(Utc::now())).unwrap();
+    let (c1, _l1) = store
+        .create_session(&child_meta(Utc::now(), &lead))
+        .unwrap();
+    let (c2, _l2) = store
+        .create_session(&child_meta(Utc::now(), &lead))
+        .unwrap();
+    damage_meta(tmp.path(), &c2);
+    let children = store.children(&lead).unwrap();
+    assert_eq!(children.ids, vec![c1]);
+    assert_eq!(children.unreadable, vec![c2]);
+}
+
+#[test]
+fn gc_keeps_and_reports_a_session_whose_meta_is_unreadable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let old = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let now = Utc::now() + chrono::Duration::days(365);
+    let (lead, _lead_lock) = store.create_session(&meta(old)).unwrap();
+    let (child, child_lock) = store.create_session(&child_meta(old, &lead)).unwrap();
+    drop(child_lock);
+    damage_meta(tmp.path(), &child);
+
+    let report = store.gc(Duration::from_secs(30 * 24 * 3600), now).unwrap();
+    assert!(report.removed.is_empty(), "{report:?}");
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(report.errors[0].0, child.to_string());
+    assert!(tmp.path().join("sessions").join(child.to_string()).exists());
+}
+
+#[test]
+fn gc_counts_a_fresh_journal_as_activity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let old = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let (id, lock) = store.create_session(&meta(old)).unwrap();
+    store.journal_append(&lock, &msg("recent")).unwrap();
+    drop(lock);
+    let dir = tmp.path().join("sessions").join(id.to_string());
+    let old_time = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_767_225_600);
+    fs::File::open(&dir)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    // Measured from shortly after the journal write, everything but the journal is old.
+    let now = Utc::now() + chrono::Duration::hours(1);
+    let report = store.gc(Duration::from_secs(24 * 3600), now).unwrap();
+    assert!(report.removed.is_empty(), "{report:?}");
+    assert!(dir.exists());
+
+    // Control: once the journal is old too, the session goes.
+    fs::File::options()
+        .write(true)
+        .open(dir.join("journal.jsonl"))
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    fs::File::open(&dir)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    let report = store.gc(Duration::from_secs(24 * 3600), now).unwrap();
+    assert_eq!(report.removed, vec![id]);
 }
 
 #[test]

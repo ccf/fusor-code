@@ -47,9 +47,9 @@ impl SessionId {
         SessionId(Uuid::now_v7())
     }
 
-    /// The last 12 hex characters of the id: its 48 random bits, so sessions started in the
-    /// same millisecond still have different tags (Ruling 75). Landing addresses and temp
-    /// names use it.
+    /// The last 12 hex characters of the id: its low 48 bits, which are random bits and the
+    /// low bits of the per-millisecond counter, so they differ even within a millisecond
+    /// (Ruling 75). Landing addresses and temp names use it.
     pub fn tag(&self) -> String {
         let simple = self.0.simple().to_string();
         simple[simple.len() - 12..].to_owned()
@@ -281,52 +281,71 @@ impl SessionStore {
         Ok(Some(LiveLock { id: *id, dir, file }))
     }
 
-    /// Every session with a `meta.json`, in id (creation) order. Directories that are not
-    /// canonical session ids, and sessions still being created, are skipped.
-    pub fn sessions(&self) -> Result<Vec<(SessionId, SessionMeta)>, StoreError> {
-        let mut out = Vec::new();
+    /// Every session with a `meta.json`, in id (creation) order, and the entries whose meta
+    /// could not be read. Names in `sessions/` that are not canonical session ids, and
+    /// sessions still being created (no `meta.json` yet), are skipped.
+    pub fn sessions(&self) -> Result<SessionList, StoreError> {
+        let mut list = SessionList::default();
         for entry in fs::read_dir(self.root.join("sessions"))? {
             let entry = entry?;
-            let Some(id) = entry
-                .file_name()
-                .to_str()
-                .and_then(SessionId::from_dir_name)
-            else {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            let path = entry.path().join("meta.json");
-            let bytes = match fs::read(&path) {
-                Ok(b) => b,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.into()),
+            let Some(id) = SessionId::from_dir_name(&name) else {
+                continue;
             };
-            let meta = serde_json::from_slice::<SessionMeta>(&bytes)
-                .map_err(|e| StoreError::Corrupt(format!("{}: {e}", path.display())))?;
-            out.push((id, meta));
+            match read_meta(&entry.path()) {
+                Ok(Some(meta)) => list.sessions.push((id, meta)),
+                Ok(None) => {}
+                Err(e) => list.unreadable.push((name, e)),
+            }
         }
-        out.sort_by_key(|(id, _)| *id);
-        Ok(out)
+        list.sessions.sort_by_key(|(id, _)| *id);
+        list.unreadable.sort();
+        Ok(list)
     }
 
-    /// The child sessions (sidekick attempts) of `parent`, in id order.
-    pub fn children(&self, parent: &SessionId) -> Result<Vec<SessionId>, StoreError> {
+    /// The child sessions (sidekick attempts) of `parent`, in id order, and the sessions whose
+    /// meta could not be read, any of which may be a child too.
+    pub fn children(&self, parent: &SessionId) -> Result<Children, StoreError> {
+        let list = self.sessions()?;
         let parent = parent.to_string();
-        Ok(self
-            .sessions()?
-            .into_iter()
-            .filter(|(_, m)| m.parent.as_ref().is_some_and(|p| p.session == parent))
-            .map(|(id, _)| id)
-            .collect())
+        let unreadable = list.unreadable_ids();
+        Ok(Children {
+            ids: list
+                .sessions
+                .into_iter()
+                .filter(|(_, m)| m.parent.as_ref().is_some_and(|p| p.session == parent))
+                .map(|(id, _)| id)
+                .collect(),
+            unreadable,
+        })
     }
 
     /// The newest session with no parent: what "the latest session" means (Ruling 35).
+    ///
+    /// Unreadable sessions are skipped, unless one is newer than the lead found (or there is
+    /// no lead): it may be the real latest lead, and silently resuming an older session is
+    /// worse than failing, so that is `Corrupt`.
     pub fn latest_lead(&self) -> Result<Option<SessionId>, StoreError> {
-        Ok(self
-            .sessions()?
-            .into_iter()
+        let list = self.sessions()?;
+        let lead = list
+            .sessions
+            .iter()
             .rev()
             .find(|(_, m)| m.parent.is_none())
-            .map(|(id, _)| id))
+            .map(|(id, _)| *id);
+        if let Some((name, err)) = list
+            .unreadable
+            .iter()
+            .rev()
+            .find(|(name, _)| SessionId::from_dir_name(name).is_some_and(|u| Some(u) > lead))
+        {
+            return Err(StoreError::Corrupt(format!(
+                "session {name}, newer than any readable lead session, cannot be read: {err}"
+            )));
+        }
+        Ok(lead)
     }
 
     fn session_dir(&self, id: &SessionId) -> PathBuf {
@@ -355,6 +374,47 @@ impl SessionStore {
     fn journals(&self) -> MutexGuard<'_, HashMap<SessionId, jsonl::Writer<JournalRecord>>> {
         self.journals.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
+
+/// The sessions `SessionStore::sessions` could read, and the ones it could not.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SessionList {
+    /// In id (creation) order.
+    pub sessions: Vec<(SessionId, SessionMeta)>,
+    /// Entries whose meta could not be read, as (directory name, error message).
+    pub unreadable: Vec<(String, String)>,
+}
+
+impl SessionList {
+    fn unreadable_ids(&self) -> Vec<SessionId> {
+        self.unreadable
+            .iter()
+            .filter_map(|(name, _)| SessionId::from_dir_name(name))
+            .collect()
+    }
+}
+
+/// A session's children, and the sessions whose meta could not be read, so a caller summing
+/// over the children can say how many it could not check.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Children {
+    /// In id (creation) order.
+    pub ids: Vec<SessionId>,
+    pub unreadable: Vec<SessionId>,
+}
+
+/// Reads a session directory's `meta.json`: `None` if it has none yet, an error message if it
+/// cannot be read or parsed (a stray file named like a session included).
+fn read_meta(dir: &Path) -> Result<Option<SessionMeta>, String> {
+    let path = dir.join("meta.json");
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Whether two paths name the same existing directory, however they are spelled.
