@@ -733,3 +733,110 @@ fn harness_repo_never_auto_maintains() {
         "false"
     );
 }
+
+fn program_keys(paths: &[(String, PathBuf)], key: &str) -> Vec<PathBuf> {
+    paths
+        .iter()
+        .filter(|(k, _)| k == key)
+        .map(|(_, p)| p.clone())
+        .collect()
+}
+
+#[test]
+fn program_paths_flag_scripts_run_through_an_interpreter() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    fs::write(repo.join("run.sh"), "#!/bin/sh\n").unwrap();
+    for (key, value) in [
+        ("filter.x.clean", "python3 tools/clean.py %f"),
+        (
+            "merge.m.driver",
+            "node --no-warnings scripts/merge.js %O %A %B",
+        ),
+        ("diff.y.textconv", "sh run.sh"),
+        ("filter.z.smudge", "git-lfs smudge --config=conf/lfs.cfg %f"),
+        ("filter.n.clean", "cat"),
+        ("filter.n.smudge", "tr -d '\\r'"),
+    ] {
+        fx.git(&repo, &["config", key, value]);
+    }
+    let paths = fx.discover(&repo).program_paths().unwrap();
+    assert_eq!(
+        program_keys(&paths, "filter.x.clean"),
+        vec![PathBuf::from("tools/clean.py")]
+    );
+    assert_eq!(
+        program_keys(&paths, "merge.m.driver"),
+        vec![PathBuf::from("scripts/merge.js")]
+    );
+    assert_eq!(
+        program_keys(&paths, "diff.y.textconv"),
+        vec![PathBuf::from("run.sh")]
+    );
+    assert_eq!(
+        program_keys(&paths, "filter.z.smudge"),
+        vec![PathBuf::from("conf/lfs.cfg")]
+    );
+    assert!(
+        program_keys(&paths, "filter.n.clean").is_empty(),
+        "{paths:?}"
+    );
+    assert!(
+        program_keys(&paths, "filter.n.smudge").is_empty(),
+        "{paths:?}"
+    );
+}
+
+#[test]
+fn program_paths_cover_other_command_settings() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    for (key, value) in [
+        ("diff.y.command", "./tools/diffy"),
+        ("gpg.program", "./tools/sign"),
+        ("gpg.ssh.program", "tools/ssh-sign"),
+        ("core.sshCommand", "ssh -F conf/ssh_config"),
+        ("credential.helper", "!tools/cred.sh get"),
+        ("core.editor", "tools/edit"),
+        ("core.pager", "tools/page"),
+        ("sequence.editor", "tools/seq"),
+        ("alias.x", "!scripts/x.sh"),
+        ("alias.st", "status tools/not-a-program"),
+    ] {
+        fx.git(&repo, &["config", key, value]);
+    }
+    let paths = fx.discover(&repo).program_paths().unwrap();
+    for (key, path) in [
+        ("diff.y.command", "tools/diffy"),
+        ("gpg.program", "tools/sign"),
+        ("gpg.ssh.program", "tools/ssh-sign"),
+        ("core.sshcommand", "conf/ssh_config"),
+        ("credential.helper", "tools/cred.sh"),
+        ("core.editor", "tools/edit"),
+        ("core.pager", "tools/page"),
+        ("sequence.editor", "tools/seq"),
+        ("alias.x", "scripts/x.sh"),
+    ] {
+        assert_eq!(
+            program_keys(&paths, key),
+            vec![PathBuf::from(path)],
+            "{key}: {paths:?}"
+        );
+    }
+    assert!(program_keys(&paths, "alias.st").is_empty(), "{paths:?}");
+}
+
+#[test]
+fn program_paths_keep_an_in_tree_link_that_points_out() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    let outside = fx.root.join("outside-hooks");
+    fs::create_dir_all(&outside).unwrap();
+    symlink(&outside, repo.join(".githooks")).unwrap();
+    fx.git(&repo, &["config", "core.hooksPath", ".githooks"]);
+    let paths = fx.discover(&repo).program_paths().unwrap();
+    assert_eq!(
+        program_keys(&paths, "core.hookspath"),
+        vec![PathBuf::from(".githooks")]
+    );
+}

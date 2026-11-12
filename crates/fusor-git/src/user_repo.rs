@@ -20,8 +20,20 @@ pub struct IgnoreSources {
     pub extra: Vec<String>,
 }
 
-/// Rule 4's command-valued settings, as `git config --get-regexp` patterns.
-const PROGRAM_SETTINGS: &str = r"^(core\.hookspath|core\.fsmonitor|filter\..*\.(clean|smudge|process)|diff\..*\.textconv|diff\.external|merge\..*\.driver)$";
+/// Rule 4's command-valued settings, as one `git config --get-regexp` pattern: rule 4's list,
+/// plus the settings of the same kind that run on the user's ordinary git use (`diff.*.command`,
+/// the signing programs, the SSH command, credential helpers, editors, the pager and `!`
+/// aliases).
+const PROGRAM_SETTINGS: &str = concat!(
+    r"^(core\.(hookspath|fsmonitor|sshcommand|editor|pager)",
+    r"|filter\..*\.(clean|smudge|process)",
+    r"|diff\..*\.(textconv|command)|diff\.external",
+    r"|merge\..*\.driver",
+    r"|gpg\.program|gpg\..*\.program",
+    r"|credential\.helper|credential\..*\.helper",
+    r"|sequence\.editor",
+    r"|alias\..*)$",
+);
 
 /// Known hook managers, flagged whether or not the base has them, since a result may add one.
 const HOOK_MANAGERS: [&str; 3] = [".husky", "lefthook.yml", ".pre-commit-config.yaml"];
@@ -195,20 +207,34 @@ impl UserRepo {
 
     /// Rule 4: the in-tree program paths of every command-valued git setting in effect for the
     /// repo (system, global and repo config), plus the known hook managers. Paths are relative
-    /// to the root; a value that resolves outside the work tree, or names a program found on
-    /// `PATH`, is left out, because no merge can change it.
+    /// to the root.
+    ///
+    /// A command is read conservatively: every word of it (or the part after `=` in a word
+    /// such as `--config=conf/x`) that holds a `/` or names an existing in-tree path counts, so
+    /// `python3 tools/clean.py %f` flags `tools/clean.py`. A missed path would let a change to
+    /// that program land unheld; a false one only asks for approval. A value that resolves
+    /// outside the work tree, or a bare name found on `PATH`, is left out, because no merge can
+    /// change it.
     pub fn program_paths(&self) -> Result<Vec<(String, PathBuf)>, GitError> {
         let mut found = BTreeSet::new();
         for (_, key, value) in self.git.config_get_regexp(PROGRAM_SETTINGS)? {
-            let path = if key == "core.hookspath" {
-                Some(value.as_str())
+            let words: Vec<String> = if key == "core.hookspath" {
+                vec![value]
             } else if key == "core.fsmonitor" && (truthy(&value) || falsy(&value)) {
-                None
+                Vec::new()
+            } else if key.starts_with("alias.") {
+                // Only a `!` alias runs a program; any other names a git subcommand.
+                value.strip_prefix('!').map(shell_words).unwrap_or_default()
             } else {
-                program_of(&value)
+                shell_words(value.strip_prefix('!').unwrap_or(&value))
             };
-            if let Some(rel) = path.and_then(|p| self.in_tree(p)) {
-                found.insert((key, rel));
+            let force = key == "core.hookspath";
+            for word in &words {
+                for candidate in path_candidates(word) {
+                    if let Some(rel) = self.in_tree(candidate, force) {
+                        found.insert((key.clone(), rel));
+                    }
+                }
             }
         }
         for m in HOOK_MANAGERS {
@@ -217,18 +243,30 @@ impl UserRepo {
         Ok(found.into_iter().collect())
     }
 
-    /// Resolves a setting's path against the work tree root (expanding `~/`) and returns it
-    /// relative to the root, or `None` if it lies outside.
-    fn in_tree(&self, value: &str) -> Option<PathBuf> {
-        let expanded = match value.strip_prefix("~/") {
+    /// Resolves a setting's word against the work tree root (expanding `~/`) and returns it
+    /// relative to the root, or `None` if it lies outside. A word without a `/` counts only if
+    /// `force` is set or it names an existing in-tree path. The lexical form decides first, so
+    /// an in-tree link that points out of the tree is still listed (a merge can change the
+    /// link); the canonical form is tried after, to see through aliases such as `/tmp`.
+    fn in_tree(&self, word: &str, force: bool) -> Option<PathBuf> {
+        let expanded = match word.strip_prefix("~/") {
             Some(rest) => self.git.env().home()?.join(rest),
-            None => PathBuf::from(value),
+            None => PathBuf::from(word),
         };
-        let abs = normalize(&self.root.join(expanded));
-        // An existing path is compared canonically, so a link or `/tmp` alias cannot hide it.
-        let abs = abs.canonicalize().unwrap_or(abs);
-        let rel = abs.strip_prefix(&self.root).ok()?;
-        (!rel.as_os_str().is_empty()).then(|| rel.to_path_buf())
+        let abs = normalize(&self.root.join(&expanded));
+        let rel = match abs.strip_prefix(&self.root) {
+            Ok(rel) => rel.to_path_buf(),
+            Err(_) => {
+                let canonical = abs.canonicalize().ok()?;
+                canonical.strip_prefix(&self.root).ok()?.to_path_buf()
+            }
+        };
+        if rel.as_os_str().is_empty() {
+            return None;
+        }
+        let pathlike =
+            force || word.contains('/') || self.root.join(&rel).symlink_metadata().is_ok();
+        pathlike.then_some(rel)
     }
 
     /// Ruling 48: of `paths`, those whose attributes at `HEAD` (and in `info/attributes`) make
@@ -279,15 +317,58 @@ fn falsy(v: &str) -> bool {
     )
 }
 
-/// The program a shell command runs: its first word, unquoted, if it names a path (holds a
-/// `/` or starts with `~/`). A bare name is looked up on `PATH`, so it is not in the tree.
-fn program_of(command: &str) -> Option<&str> {
-    let command = command.trim_start();
-    let word = match command.chars().next()? {
-        q @ ('"' | '\'') => command[1..].split(q).next()?,
-        _ => command.split_whitespace().next()?,
-    };
-    word.contains('/').then_some(word)
+/// Splits a shell command into words, honouring single and double quotes and backslashes.
+/// It is a reading aid, not a shell: anything it gets wrong errs towards more words.
+fn shell_words(command: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' | '"' => {
+                in_word = true;
+                for q in chars.by_ref() {
+                    if q == c {
+                        break;
+                    }
+                    word.push(q);
+                }
+            }
+            '\\' => {
+                in_word = true;
+                if let Some(n) = chars.next() {
+                    word.push(n);
+                }
+            }
+            c if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            c => {
+                in_word = true;
+                word.push(c);
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    words
+}
+
+/// The parts of a command word that may name a program or script: the word itself, or, for a
+/// word holding `=` (`--config=conf/x`, `VAR=tools/x`), the part after the last `=`. Options
+/// without a value are skipped.
+fn path_candidates(word: &str) -> Vec<&str> {
+    match word.rsplit_once('=') {
+        Some((_, rhs)) if !rhs.is_empty() => vec![rhs],
+        Some(_) => Vec::new(),
+        None if word.starts_with('-') => Vec::new(),
+        None => vec![word],
+    }
 }
 
 /// Removes `.` and resolves `..` lexically.
