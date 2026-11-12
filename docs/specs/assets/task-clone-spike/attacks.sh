@@ -280,3 +280,57 @@ say "harness runs fetch INSIDE the task clone: $(markers)"
 rm -f "$M"/*
 hgit -C "$W/repos/u18.git" push -q "$W/t18" main:refs/heads/pushed-in 2>/dev/null
 say "harness pushes INTO the task clone: $(markers)"
+
+# ---- Fix round 2 cases ----
+say
+say "== M1 task clone, built by hand: survives a user rewrite plus harness gc =="
+make_user "$W/u20"
+git -C "$W/u20" tag v1 main
+hgit clone -q --bare --local --no-hardlinks "$W/u20" "$W/repos/u20.git"
+B20=$W/repos/u20.git
+# The old decision command, for contrast: clone, then remove origin.
+hgit clone -q --shared --no-checkout --no-tags --single-branch "$B20" "$W/t20old"
+hgit -C "$W/t20old" remote remove origin
+say "old command (clone --single-branch, remote remove): fresh fsck: $(fsck "$W/t20old")"
+# The M1 command: no clone, no copied refs. Pin first, then point a new repo at the pin.
+base=$(git -C "$B20" rev-parse main~1)
+hgit -C "$B20" update-ref refs/fusor/base/t20 "$base"
+make_task() {  # make_task HARNESS_REPO TASK_DIR BASE_SHA
+    git init -q --template= "$2"
+    echo "$1/objects" > "$2/.git/objects/info/alternates"
+    [ -f "$1/shallow" ] && cp "$1/shallow" "$2/.git/shallow"
+    hgit -C "$2" update-ref refs/heads/task "$3"
+    hgit -C "$2" symbolic-ref HEAD refs/heads/task
+    hgit -C "$2" checkout -q -f task
+}
+make_task "$B20" "$W/t20" "$base"
+say "M1 command: refs in the task: $(git -C "$W/t20" for-each-ref --format='%(refname)' | tr '\n' ' ')"
+say "M1 command: fresh fsck: $(fsck "$W/t20"); status lines: $(git -C "$W/t20" status --porcelain | wc -l | tr -d ' ')"
+root=$(echo rewritten | git -C "$B20" commit-tree "$(git -C "$B20" mktree < /dev/null)")
+hgit -C "$B20" update-ref refs/heads/main "$root"
+hgit -C "$B20" tag -d v1 > /dev/null
+hgit -C "$B20" reflog expire --expire=now --all
+hgit -C "$B20" gc -q --prune=now
+say "after the user's rewrite, tag delete and a harness gc: old command fsck: $(fsck "$W/t20old"); M1 command fsck: $(fsck "$W/t20")"
+say
+
+say "== A real .git directory that redirects through commondir =="
+make_user "$W/u21"
+hgit clone -q --bare --local --no-hardlinks "$W/u21" "$W/repos/u21.git"
+B21=$W/repos/u21.git
+base=$(git -C "$B21" rev-parse main)
+hgit -C "$B21" update-ref refs/fusor/base/t21 "$base"
+make_task "$B21" "$W/t21" "$base"
+echo agent > "$W/t21/agent.txt"
+rm -rf "$W/t21/.git" && mkdir "$W/t21/.git"
+echo 'ref: refs/heads/main' > "$W/t21/.git/HEAD"
+echo "$W/u21/.git" > "$W/t21/.git/commondir"
+user_head=$(git -C "$W/u21" rev-parse HEAD)
+say "lstat check (real directory, not a symlink): $(check_gitdir "$W/t21" && echo passes || echo refuses)"
+say "git in the task resolves to: $(git -C "$W/t21" rev-parse --git-common-dir)"
+# The capture the M1 rule allows: harness repo as git dir, task dir as work tree, harness index.
+idx=$W/idx21
+GIT_INDEX_FILE=$idx hgit --git-dir="$B21" --work-tree="$W/t21" read-tree refs/fusor/base/t21
+GIT_INDEX_FILE=$idx hgit --git-dir="$B21" --work-tree="$W/t21" add -A
+tree=$(GIT_INDEX_FILE=$idx hgit --git-dir="$B21" write-tree)
+say "harness-repo capture: user HEAD moved: $(test "$(git -C "$W/u21" rev-parse HEAD)" = "$user_head" && echo no || echo YES); captured agent.txt: $(git --git-dir="$B21" cat-file -p "$tree:agent.txt" 2>/dev/null || echo missing); captured .git: $(git --git-dir="$B21" ls-tree --name-only "$tree" | grep -c '^\.git$')"

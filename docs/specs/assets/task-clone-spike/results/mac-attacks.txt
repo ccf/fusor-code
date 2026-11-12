@@ -1,16 +1,16 @@
 git: git version 2.54.0 (Apple Git-157)
 
 == Control: linked worktree (what ADR-002 rules out) ==
-user repo fingerprint before=3c053c8ae9c9 after-agent=fa3f01b13d58
+user repo fingerprint before=aca67138b988 after-agent=e9d83de436c2
 stash entries left in user repo: 0
 markers: fsmonitor-ran post-merge-ran 
 
 == Per-task clone: harness bare repo fed with --no-local, task clone --shared, no remote ==
-user repo fingerprint before=1c878fda0ec4 after-agent=1c878fda0ec4
+user repo fingerprint before=6696e6c64889 after-agent=6696e6c64889
 agent's 'git push' with no remote: fatal: No configured push destination.
 markers after agent: 
 harness fetch from task clone: exit 0 ; markers: 
-harness repo config/hooks/refs before=1c82e505713c after=1c82e505713c (task ref excluded)
+harness repo config/hooks/refs before=3b6eb7975ef2 after=3b6eb7975ef2 (task ref excluded)
 stash entries left in user repo: 1
 user merged agent.txt: yes
 markers after user acts: 
@@ -25,7 +25,7 @@ clone --local straight from the user repo: 10 object files share an inode with t
   user repo fsck after the agent's write: CORRUPT
 clone --local from the harness repo: 3 object files share an inode with the harness repo
   harness repo fsck: CORRUPT; user repo fsck: clean
-clone --shared from the harness repo: 0 shared inodes; objects borrowed through /private/tmp/claude-501/-Users-ccf-git-fusor-code/8ebe48c5-c6d8-4f55-9470-e34e45da2240/scratchpad/s17r1/repos/u5.git/objects
+clone --shared from the harness repo: 0 shared inodes; objects borrowed through /private/tmp/claude-501/-Users-ccf-git-fusor-code/8ebe48c5-c6d8-4f55-9470-e34e45da2240/scratchpad/s17r2/repos/u5.git/objects
 
 == Hazard of --shared: the harness repo prunes what a task clone borrows ==
 unpinned task clone after harness gc: BROKEN
@@ -62,3 +62,14 @@ pinned template, --no-tags: template clean, copy clean
 harness fetches FROM the task clone: 
 harness runs fetch INSIDE the task clone: altrefs-ran 
 harness pushes INTO the task clone: altrefs-ran 
+
+== M1 task clone, built by hand: survives a user rewrite plus harness gc ==
+old command (clone --single-branch, remote remove): fresh fsck: BROKEN
+M1 command: refs in the task: refs/heads/task 
+M1 command: fresh fsck: clean; status lines: 0
+after the user's rewrite, tag delete and a harness gc: old command fsck: BROKEN; M1 command fsck: clean
+
+== A real .git directory that redirects through commondir ==
+lstat check (real directory, not a symlink): passes
+git in the task resolves to: /private/tmp/claude-501/-Users-ccf-git-fusor-code/8ebe48c5-c6d8-4f55-9470-e34e45da2240/scratchpad/s17r2/u21/.git
+harness-repo capture: user HEAD moved: no; captured agent.txt: agent; captured .git: 0

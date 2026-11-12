@@ -1,16 +1,16 @@
 git: git version 2.43.0
 
 == Control: linked worktree (what ADR-002 rules out) ==
-user repo fingerprint before=9b86e04d952d after-agent=7d9aa14af9af
+user repo fingerprint before=3a4ae5f49476 after-agent=9d6b48591738
 stash entries left in user repo: 0
 markers: fsmonitor-ran post-merge-ran 
 
 == Per-task clone: harness bare repo fed with --no-local, task clone --shared, no remote ==
-user repo fingerprint before=01267ad948f2 after-agent=01267ad948f2
+user repo fingerprint before=3a44b21b66fe after-agent=3a44b21b66fe
 agent's 'git push' with no remote: fatal: No configured push destination.
 markers after agent: 
 harness fetch from task clone: exit 0 ; markers: 
-harness repo config/hooks/refs before=059afe6bd588 after=059afe6bd588 (task ref excluded)
+harness repo config/hooks/refs before=4f1f7730c956 after=4f1f7730c956 (task ref excluded)
 stash entries left in user repo: 1
 user merged agent.txt: yes
 markers after user acts: 
@@ -62,3 +62,14 @@ pinned template, --no-tags: template clean, copy clean
 harness fetches FROM the task clone: 
 harness runs fetch INSIDE the task clone: altrefs-ran 
 harness pushes INTO the task clone: altrefs-ran 
+
+== M1 task clone, built by hand: survives a user rewrite plus harness gc ==
+old command (clone --single-branch, remote remove): fresh fsck: BROKEN
+M1 command: refs in the task: refs/heads/task 
+M1 command: fresh fsck: clean; status lines: 0
+after the user's rewrite, tag delete and a harness gc: old command fsck: BROKEN; M1 command fsck: clean
+
+== A real .git directory that redirects through commondir ==
+lstat check (real directory, not a symlink): passes
+git in the task resolves to: /tmp/a/u21/.git
+harness-repo capture: user HEAD moved: no; captured agent.txt: agent; captured .git: 0

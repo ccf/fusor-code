@@ -1,0 +1,7 @@
+files: 100000
+fresh index, capture 1: 11.069 s
+fresh index, capture 2: 6.111 s
+fresh index, capture 3: 7.756 s
+persistent index, capture 1: 10.788 s
+persistent index, capture 2: 0.471 s
+persistent index, capture 3: 0.277 s
