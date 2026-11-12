@@ -45,7 +45,31 @@ pub struct TreeEntry {
     pub path: PathBuf,
 }
 
-/// The harness repo. All git on it runs through its [`HarnessGit`].
+/// The author and committer of every commit the harness writes.
+pub const HARNESS_IDENT: (&str, &str) = ("Fusor", "fusor@localhost");
+
+/// A change between two trees, from `diff-tree --raw`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeChange {
+    pub old_mode: u32,
+    pub new_mode: u32,
+    pub old_sha: GitSha,
+    pub new_sha: GitSha,
+    /// `A`, `D`, `M` or `T`.
+    pub status: char,
+    pub path: PathBuf,
+}
+
+/// The result of [`HarnessRepo::merge_tree`]: the merged tree, and the paths that conflicted
+/// (empty for a clean merge).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeTree {
+    pub tree: GitSha,
+    pub conflicts: Vec<PathBuf>,
+}
+
+/// The harness repo. All git on it runs through its [`HarnessGit`], and other crates reach it
+/// only through the typed operations below, which build their own argv.
 #[derive(Debug)]
 pub struct HarnessRepo {
     path: PathBuf,
@@ -203,17 +227,220 @@ impl HarnessRepo {
     /// borrower relies on stay reachable. A pin is created only if absent: a name already in
     /// use is an error, so a reused name fails loudly rather than moving another borrower's base.
     pub fn pin(&self, name: &str, sha: &GitSha) -> Result<(), GitError> {
-        check_pin_name(name)?;
-        let absent = "0".repeat(sha.as_str().len());
-        self.git
-            .run_str(&["update-ref", name, sha.as_str(), &absent])?;
+        self.update_ref(name, sha, None)
+    }
+
+    /// Deletes the harness ref `name` (under `refs/fusor/`).
+    pub fn unpin(&self, name: &str) -> Result<(), GitError> {
+        check_ref_name(name)?;
+        self.git.run_str(&["update-ref", "-d", name])?;
         Ok(())
     }
 
-    /// Deletes the harness ref `name`.
-    pub fn unpin(&self, name: &str) -> Result<(), GitError> {
-        check_pin_name(name)?;
-        self.git.run_str(&["update-ref", "-d", name])?;
+    /// Points the harness ref `name` (under `refs/fusor/`) at `new`, only if it is now at
+    /// `old`, or, with `old` `None`, only if it does not exist yet. An `Err` means the ref was
+    /// elsewhere and nothing changed.
+    pub fn update_ref(
+        &self,
+        name: &str,
+        new: &GitSha,
+        old: Option<&GitSha>,
+    ) -> Result<(), GitError> {
+        check_ref_name(name)?;
+        let absent = "0".repeat(new.as_str().len());
+        let old = old.map_or(absent.as_str(), GitSha::as_str);
+        self.git.run_str(&["update-ref", name, new.as_str(), old])?;
+        Ok(())
+    }
+
+    /// The object `rev` names (`rev-parse --verify`), or `None` if it names nothing. `rev` is a
+    /// ref name or revision expression and may not start with `-`.
+    pub fn resolve(&self, rev: &str) -> Result<Option<GitSha>, GitError> {
+        if rev.is_empty() || rev.starts_with('-') {
+            return Err(GitError::Refused(format!("{rev:?} is not a revision")));
+        }
+        let args = ["rev-parse", "--verify", "-q", "--end-of-options", rev].map(OsStr::new);
+        let out = self.git.output(&args, None)?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let line = runner::stdout_line(&out, "rev-parse")?;
+        GitSha::parse(&line)
+            .map(Some)
+            .map_err(|_| GitError::Output {
+                argv: vec!["rev-parse".into(), rev.into()],
+                detail: line,
+            })
+    }
+
+    /// Every ref under `prefix` (which must start with `refs/`), as `(name, object)`.
+    pub fn for_each_ref(&self, prefix: &str) -> Result<Vec<(String, GitSha)>, GitError> {
+        if !prefix.starts_with("refs/") {
+            return Err(GitError::Refused(format!("{prefix:?} is not a ref prefix")));
+        }
+        let out = self.git.run_str(&[
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            "--end-of-options",
+            prefix,
+        ])?;
+        out.lines()
+            .map(|l| {
+                let parsed = l
+                    .split_once(' ')
+                    .and_then(|(sha, name)| Some((name.to_owned(), GitSha::parse(sha).ok()?)));
+                parsed.ok_or_else(|| GitError::Output {
+                    argv: vec!["for-each-ref".into(), prefix.into()],
+                    detail: l.to_owned(),
+                })
+            })
+            .collect()
+    }
+
+    /// Writes `bytes` as a blob (`hash-object -w --no-filters --stdin`) and returns its ID,
+    /// in the harness repo's format.
+    pub fn hash_blob(&self, bytes: &[u8]) -> Result<GitSha, GitError> {
+        let args = ["hash-object", "-w", "--no-filters", "--stdin"].map(OsStr::new);
+        let out = self.git.run(&args, Some(bytes))?;
+        parse_sha(&out, "hash-object")
+    }
+
+    /// A three-way merge of trees in the harness repo (`merge-tree --write-tree` with
+    /// `base` as the merge base). The result's tree holds conflict markers where `conflicts`
+    /// is non-empty.
+    pub fn merge_tree(
+        &self,
+        base: &GitSha,
+        ours: &GitSha,
+        theirs: &GitSha,
+    ) -> Result<MergeTree, GitError> {
+        let base_arg = format!("--merge-base={base}");
+        let args = [
+            "merge-tree",
+            "--write-tree",
+            "-z",
+            "--name-only",
+            "--no-messages",
+            &base_arg,
+            ours.as_str(),
+            theirs.as_str(),
+        ]
+        .map(OsStr::new);
+        let out = self.git.output(&args, None)?;
+        // Exit 0 is clean, 1 is conflicted; anything else failed.
+        if !matches!(out.status.code(), Some(0 | 1)) {
+            return Err(runner::failed(
+                args.iter()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect(),
+                &out,
+            ));
+        }
+        let mut fields = out.stdout.split(|b| *b == 0);
+        let tree = fields.next().unwrap_or_default();
+        let tree = std::str::from_utf8(tree)
+            .ok()
+            .and_then(|t| GitSha::parse(t).ok())
+            .ok_or_else(|| GitError::Output {
+                argv: vec!["merge-tree".into()],
+                detail: String::from_utf8_lossy(&out.stdout).into_owned(),
+            })?;
+        let mut conflicts: Vec<PathBuf> = fields
+            .filter(|f| !f.is_empty())
+            .map(|f| PathBuf::from(OsStr::from_bytes(f)))
+            .collect();
+        conflicts.dedup();
+        Ok(MergeTree { tree, conflicts })
+    }
+
+    /// The entries that differ between trees (or commits) `old` and `new`, recursively and
+    /// without rename or copy detection (`diff-tree -r -z --no-renames --raw`).
+    pub fn diff_tree(&self, old: &GitSha, new: &GitSha) -> Result<Vec<TreeChange>, GitError> {
+        let args = [
+            "diff-tree",
+            "-r",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--raw",
+            old.as_str(),
+            new.as_str(),
+        ]
+        .map(OsStr::new);
+        let out = self.git.run(&args, None)?;
+        let bad = |detail: &[u8]| GitError::Output {
+            argv: vec!["diff-tree".into()],
+            detail: String::from_utf8_lossy(detail).into_owned(),
+        };
+        let mut changes = Vec::new();
+        let mut fields = out.stdout.split(|b| *b == 0).filter(|f| !f.is_empty());
+        while let Some(meta) = fields.next() {
+            let path = fields.next().ok_or_else(|| bad(meta))?;
+            let meta = std::str::from_utf8(meta).map_err(|_| bad(meta))?;
+            let parts: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
+            let [old_mode, new_mode, old_sha, new_sha, status] = parts[..] else {
+                return Err(bad(meta.as_bytes()));
+            };
+            let mode = |m: &str| u32::from_str_radix(m, 8).map_err(|_| bad(meta.as_bytes()));
+            let sha = |s: &str| GitSha::parse(s).map_err(|_| bad(meta.as_bytes()));
+            changes.push(TreeChange {
+                old_mode: mode(old_mode)?,
+                new_mode: mode(new_mode)?,
+                old_sha: sha(old_sha)?,
+                new_sha: sha(new_sha)?,
+                status: status.chars().next().ok_or_else(|| bad(meta.as_bytes()))?,
+                path: PathBuf::from(OsStr::from_bytes(path)),
+            });
+        }
+        Ok(changes)
+    }
+
+    /// Writes an unsigned commit of `tree` with `parents` and `message`, authored and
+    /// committed by [`HARNESS_IDENT`], and returns its ID.
+    pub fn commit_tree(
+        &self,
+        tree: &GitSha,
+        parents: &[GitSha],
+        message: &str,
+    ) -> Result<GitSha, GitError> {
+        let (name, email) = HARNESS_IDENT;
+        let name = format!("user.name={name}");
+        let email = format!("user.email={email}");
+        let mut args: Vec<&str> = vec![
+            "-c",
+            &name,
+            "-c",
+            &email,
+            "commit-tree",
+            "--no-gpg-sign",
+            tree.as_str(),
+        ];
+        for p in parents {
+            args.extend(["-p", p.as_str()]);
+        }
+        let args: Vec<&OsStr> = args.into_iter().map(OsStr::new).collect();
+        let out = self.git.run(&args, Some(message.as_bytes()))?;
+        parse_sha(&out, "commit-tree")
+    }
+
+    /// Runs `git fast-import --quiet` on `stream`, with `core.protectHFS` and
+    /// `core.protectNTFS` on. The stream may not set options: an `option` or `feature`
+    /// command anywhere outside a `data` payload is refused before git runs, so a stream cannot
+    /// name a marks or pack-edges file. Callers still own the rest of the framing (C-quoted
+    /// paths in `M` lines, exact `data` lengths).
+    pub fn fast_import(&self, stream: &[u8]) -> Result<(), GitError> {
+        check_fast_import_stream(stream)?;
+        let args = [
+            "-c",
+            "core.protectHFS=true",
+            "-c",
+            "core.protectNTFS=true",
+            "fast-import",
+            "--quiet",
+        ]
+        .map(OsStr::new);
+        self.git.run(&args, Some(stream))?;
         Ok(())
     }
 
@@ -264,6 +491,61 @@ impl HarnessRepo {
     }
 }
 
+fn parse_sha(out: &std::process::Output, what: &str) -> Result<GitSha, GitError> {
+    let line = runner::stdout_line(out, what)?;
+    GitSha::parse(&line).map_err(|_| GitError::Output {
+        argv: vec![what.to_owned()],
+        detail: line,
+    })
+}
+
+/// Refuses an `option` or `feature` command outside `data` payloads. Payloads are skipped by
+/// their framing: `data <n>` skips `n` bytes, `data <<END` skips to the `END` line.
+fn check_fast_import_stream(stream: &[u8]) -> Result<(), GitError> {
+    let refuse = |detail: &str| {
+        Err(GitError::Refused(format!(
+            "a fast-import stream may not {detail}"
+        )))
+    };
+    let mut rest = stream;
+    while !rest.is_empty() {
+        let end = rest.iter().position(|b| *b == b'\n').unwrap_or(rest.len());
+        let line = &rest[..end];
+        rest = rest.get(end + 1..).unwrap_or_default();
+        let word = line.split(|b| *b == b' ').next().unwrap_or_default();
+        if word == b"option" || word == b"feature" {
+            return refuse("set options or features");
+        }
+        let Some(len) = line.strip_prefix(b"data ") else {
+            continue;
+        };
+        if let Some(delim) = len.strip_prefix(b"<<") {
+            // Skip lines up to and including the delimiter line.
+            loop {
+                if rest.is_empty() {
+                    return refuse("end inside a data block");
+                }
+                let end = rest.iter().position(|b| *b == b'\n').unwrap_or(rest.len());
+                let found = &rest[..end] == delim;
+                rest = rest.get(end + 1..).unwrap_or_default();
+                if found {
+                    break;
+                }
+            }
+        } else {
+            let n: usize = match std::str::from_utf8(len).ok().and_then(|n| n.parse().ok()) {
+                Some(n) => n,
+                None => return refuse("hold a malformed data length"),
+            };
+            if n > rest.len() {
+                return refuse("end inside a data block");
+            }
+            rest = &rest[n..];
+        }
+    }
+    Ok(())
+}
+
 /// Refuses a "user repo" that borrows objects from a harness repo: a task or gate checkout.
 /// Its `.git` is the agent's to rewrite (rule 3), so it is never cloned or fed from.
 fn refuse_a_borrower(repos: &Path, user: &UserRepo) -> Result<(), GitError> {
@@ -285,7 +567,7 @@ fn refuse_a_borrower(repos: &Path, user: &UserRepo) -> Result<(), GitError> {
     Ok(())
 }
 
-fn check_pin_name(name: &str) -> Result<(), GitError> {
+fn check_ref_name(name: &str) -> Result<(), GitError> {
     if name.starts_with("refs/fusor/") {
         Ok(())
     } else {
@@ -354,4 +636,107 @@ fn free_bytes(path: &Path) -> io::Result<u64> {
     }
     #[allow(clippy::useless_conversion)]
     Ok(u64::from(st.f_bavail) * u64::from(st.f_frsize))
+}
+
+#[cfg(test)]
+mod tests {
+    //! The hardening on harness git that only crate-private calls can probe.
+
+    use std::ffi::OsStr;
+    use std::path::Path;
+    use std::process::Command;
+
+    use super::HarnessRepo;
+    use crate::runner::UserEnv;
+    use crate::user_repo::UserRepo;
+
+    fn git(dir: &Path, home: &Path, args: &[&str]) {
+        let ok = Command::new("git")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "A")
+            .env("GIT_AUTHOR_EMAIL", "a@example.com")
+            .env("GIT_COMMITTER_NAME", "A")
+            .env("GIT_COMMITTER_EMAIL", "a@example.com")
+            .current_dir(dir)
+            .args(args)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    /// A harness repo fed from a one-commit user repo, under `tmp`.
+    fn harness(tmp: &Path) -> HarnessRepo {
+        let home = tmp.join("home");
+        let repo = tmp.join("u");
+        std::fs::create_dir_all(&home).unwrap();
+        git(tmp, &home, &["init", "-q", "u"]);
+        git(
+            &repo,
+            &home,
+            &["commit", "-q", "--allow-empty", "-m", "first"],
+        );
+        let user = UserRepo::discover_with(&repo, UserEnv::isolated(&home)).unwrap();
+        HarnessRepo::open_or_create(&tmp.join("fusor"), &user).unwrap()
+    }
+
+    fn stderr_of(h: &HarnessRepo, args: &[&str]) -> String {
+        let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+        let out = h.git.output(&args, None).unwrap();
+        assert!(!out.status.success(), "{args:?} succeeded");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    }
+
+    #[test]
+    fn harness_git_allows_no_transport_but_local_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tmp.path().canonicalize().unwrap();
+        let h = harness(&tmp);
+        for url in [
+            "https://example.invalid/x.git",
+            "ssh://example.invalid/x.git",
+            "probe::anything",
+            "ext::sh -c touch% /tmp/fusor-ext-probe",
+        ] {
+            let err = stderr_of(&h, &["fetch", url, "HEAD"]);
+            assert!(err.contains("not allowed"), "{url}: {err}");
+        }
+    }
+
+    #[test]
+    fn harness_commits_are_never_signed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tmp.path().canonicalize().unwrap();
+        let h = harness(&tmp);
+        // Even with signing asked for in the harness repo's own config, and a marker
+        // program as gpg, commit_tree writes an unsigned commit and runs nothing.
+        let marker = tmp.join("gpg-ran");
+        let gpg = tmp.join("gpg");
+        std::fs::write(
+            &gpg,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &gpg,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+        )
+        .unwrap();
+        h.git
+            .run_str(&["config", "commit.gpgSign", "true"])
+            .unwrap();
+        h.git
+            .run_str(&["config", "gpg.program", gpg.to_str().unwrap()])
+            .unwrap();
+        let head = h.resolve("HEAD").unwrap().unwrap();
+        let tree = h.resolve(&format!("{head}^{{tree}}")).unwrap().unwrap();
+        h.commit_tree(&tree, &[head], "unsigned\n").unwrap();
+        // A signed commit-tree, if anything asked for one, runs the inert program instead.
+        let err = stderr_of(&h, &["commit-tree", "-S", tree.as_str()]);
+        assert!(err.contains("gpg"), "{err}");
+        assert!(!marker.exists(), "the configured gpg ran");
+    }
 }

@@ -28,7 +28,7 @@ pub mod task_fs;
 mod user_repo;
 
 pub use borrower::{Borrower, BorrowerFactory, CheckoutFactory, FreshBorrower};
-pub use harness::{HarnessRepo, ObjectFormat, TreeEntry};
+pub use harness::{HARNESS_IDENT, HarnessRepo, MergeTree, ObjectFormat, TreeChange, TreeEntry};
 pub use lock::LandingLock;
-pub use runner::{GitError, HARNESS_SUBCOMMANDS, HarnessGit, MIN_GIT_VERSION, UserEnv, UserGit};
+pub use runner::{GitError, HarnessGit, MIN_GIT_VERSION, UserEnv, UserGit};
 pub use user_repo::{IgnoreSources, UserRepo};

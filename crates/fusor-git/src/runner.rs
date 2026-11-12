@@ -167,11 +167,36 @@ pub(crate) fn base_command(cwd: &Path) -> Command {
 }
 
 /// No system or global config, and an empty `HOME` (Spike 17, "Git's side").
+///
+/// Also passes [`ISOLATED_HARDENING`]: no transport but local files (so no remote helper,
+/// `ssh` or `ext::` command can run) and no signing (so no `gpg` runs). Command-line `-c`
+/// values outrank every config file, so repo config cannot undo them.
 pub(crate) fn isolate(cmd: &mut Command, empty_home: &Path) {
     cmd.env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("HOME", empty_home);
+        .env("HOME", empty_home)
+        .args(ISOLATED_HARDENING);
 }
+
+/// `-c` hardening for the isolated runners (`HarnessGit`, `BorrowerGit` and the clone).
+pub(crate) const ISOLATED_HARDENING: [&str; 16] = [
+    "-c",
+    "protocol.allow=never",
+    "-c",
+    "protocol.file.allow=always",
+    "-c",
+    "commit.gpgSign=false",
+    "-c",
+    "tag.gpgSign=false",
+    "-c",
+    "gpg.program=false",
+    "-c",
+    "gpg.ssh.program=false",
+    "-c",
+    "gpg.x509.program=false",
+    "-c",
+    "core.sshCommand=false",
+];
 
 fn argv(cmd: &Command) -> Vec<String> {
     cmd.get_args()
@@ -246,6 +271,17 @@ pub(crate) fn stdout_line(out: &Output, what: &str) -> Result<String, GitError> 
 
 /// Runs git against one harness repo: `--git-dir=<git_dir>`, no system or global config, an
 /// empty `HOME`, and `git_dir` as the working directory.
+///
+/// Its `run` is crate-private: other crates reach the harness repo only through
+/// [`HarnessRepo`](crate::HarnessRepo)'s typed operations, each of which builds its own argv,
+/// so no caller can pass an option, refspec or URL that makes git run a program or write
+/// outside the harness repo.
+///
+/// ```compile_fail
+/// # fn f(h: &fusor_git::HarnessRepo) {
+/// h.git().run(&[std::ffi::OsStr::new("push")], None); // `run` is not public
+/// # }
+/// ```
 #[derive(Debug, Clone)]
 pub struct HarnessGit {
     git_dir: PathBuf,
@@ -287,20 +323,22 @@ impl HarnessGit {
         &self.empty_home
     }
 
-    /// Runs `git --git-dir=<git_dir> <args>`; a non-zero exit is an error.
-    ///
-    /// `args` must start with a subcommand on [`HARNESS_SUBCOMMANDS`], so a caller cannot pass
-    /// a global option (a second `--git-dir`, `--work-tree`, `-C`, `-c`, `--exec-path`) that
-    /// would point git elsewhere, nor `push` into another repo. `--git-dir`, `--work-tree`,
-    /// `--exec-path` and `--namespace` are refused anywhere in `args`, and `fetch` may not name
-    /// a program to run (`--upload-pack`, `-u`, `--receive-pack`, `--exec`). The environment
-    /// is cleared, so no `GIT_*` variable overrides `git_dir` either.
-    pub fn run(&self, args: &[&OsStr], stdin: Option<&[u8]>) -> Result<Output, GitError> {
-        refuse_global_options(args)?;
+    fn command(&self, args: &[&OsStr]) -> Command {
         let mut cmd = base_command(&self.git_dir);
         isolate(&mut cmd, &self.empty_home);
         cmd.arg(git_dir_arg(&self.git_dir)).args(args);
-        run_checked(cmd, stdin)
+        cmd
+    }
+
+    /// Runs `git --git-dir=<git_dir> <args>`; a non-zero exit is an error. Crate-private:
+    /// callers in this crate pass only argv they built themselves.
+    pub(crate) fn run(&self, args: &[&OsStr], stdin: Option<&[u8]>) -> Result<Output, GitError> {
+        run_checked(self.command(args), stdin)
+    }
+
+    /// As [`HarnessGit::run`], but returns the output whatever the exit status.
+    pub(crate) fn output(&self, args: &[&OsStr], stdin: Option<&[u8]>) -> Result<Output, GitError> {
+        output(self.command(args), stdin)
     }
 
     /// [`HarnessGit::run`] with string arguments, returning trimmed stdout.
@@ -309,86 +347,6 @@ impl HarnessGit {
         let out = self.run(&args, None)?;
         stdout_line(&out, args.first().map_or("", |a| a.to_str().unwrap_or("")))
     }
-}
-
-/// The subcommands harness git may run: the plumbing Fusor runs today (`config`, `rev-parse`,
-/// `update-ref`, `cat-file`, `ls-tree`, `fetch`) and the bare-repo plumbing plan 1's capture,
-/// merge and landing are specified to run (`for-each-ref`, `hash-object`, `fast-import`,
-/// `merge-tree`, `commit-tree`, `diff-tree`). Anything else, `push` included, is refused.
-pub const HARNESS_SUBCOMMANDS: [&str; 12] = [
-    "config",
-    "rev-parse",
-    "update-ref",
-    "cat-file",
-    "ls-tree",
-    "fetch",
-    "for-each-ref",
-    "hash-object",
-    "fast-import",
-    "merge-tree",
-    "commit-tree",
-    "diff-tree",
-];
-
-/// Options that would move git off the harness repo, refused anywhere in `args`. (`-C` is
-/// not here: after the subcommand it is a subcommand's own option, such as `diff-tree -C`.)
-const REDIRECTING_OPTIONS: [&str; 4] = ["--git-dir", "--work-tree", "--exec-path", "--namespace"];
-
-/// `fetch` options that name a program for git to run.
-fn names_a_program(arg: &[u8]) -> bool {
-    let long = ["--upload-pack", "--receive-pack", "--exec"]
-        .iter()
-        .any(|o| arg.starts_with(o.as_bytes()));
-    // `-u <cmd>`, `-u<cmd>` and bundled short options such as `-qu<cmd>`.
-    let short = arg.starts_with(b"-") && !arg.starts_with(b"--") && arg.contains(&b'u');
-    long || short
-}
-
-fn refuse_global_options(args: &[&OsStr]) -> Result<(), GitError> {
-    let shown = || {
-        args.iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    let first = args.first().map(|a| a.as_encoded_bytes());
-    if first.is_none_or(|a| a.is_empty() || a.starts_with(b"-")) {
-        return Err(GitError::Refused(format!(
-            "harness git must start with a subcommand: git {}",
-            shown()
-        )));
-    }
-    let sub = first.unwrap_or_default();
-    if !HARNESS_SUBCOMMANDS.iter().any(|s| s.as_bytes() == sub) {
-        return Err(GitError::Refused(format!(
-            "harness git does not run this subcommand: git {}",
-            shown()
-        )));
-    }
-    if sub == b"fetch"
-        && args[1..]
-            .iter()
-            .any(|a| names_a_program(a.as_encoded_bytes()))
-    {
-        return Err(GitError::Refused(format!(
-            "harness git refuses a fetch that names a program: git {}",
-            shown()
-        )));
-    }
-    for a in args {
-        let a = a.as_encoded_bytes();
-        let redirects = REDIRECTING_OPTIONS.iter().any(|o| {
-            a.strip_prefix(o.as_bytes())
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"="))
-        });
-        if redirects {
-            return Err(GitError::Refused(format!(
-                "harness git refuses an option that would leave the harness repo: git {}",
-                shown()
-            )));
-        }
-    }
-    Ok(())
 }
 
 pub(crate) fn git_dir_arg(dir: &Path) -> OsString {

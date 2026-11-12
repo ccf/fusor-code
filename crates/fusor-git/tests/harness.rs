@@ -2,7 +2,6 @@
 
 mod common;
 
-use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -60,10 +59,6 @@ fn fsck(fx: &Fixture, git_dir: &Path) {
     fx.git_dir(git_dir, &["fsck", "--strict"]);
 }
 
-fn os<'a>(args: &[&'a str]) -> Vec<&'a OsStr> {
-    args.iter().map(|a| OsStr::new(*a)).collect()
-}
-
 #[test]
 fn harness_repo_has_no_user_hooks_or_config() {
     let fx = Fixture::new();
@@ -88,11 +83,10 @@ fn harness_repo_never_autogc() {
 #[test]
 fn harness_git_ignores_global_config() {
     let fx = Fixture::new();
-    let probe = "[fusor]\n\tprobe = global\n";
+    let probe = "[i18n]\n\tcommitEncoding = ISO-8859-1\n";
     fx.global_config(probe);
     let repo = fx.user_repo("u");
-    assert_eq!(fx.git(&repo, &["config", "--get", "fusor.probe"]), "global");
-    let h = harness(&fx, &fx.discover(&repo));
+    let (user, h) = fed_harness(&fx, &repo);
 
     // Plant the setting wherever a HOME-relative global config could be read from.
     let home = h.git().empty_home().to_path_buf();
@@ -100,17 +94,12 @@ fn harness_git_ignores_global_config() {
     fs::create_dir_all(home.join(".config/git")).unwrap();
     fs::write(home.join(".config/git/config"), probe).unwrap();
 
-    let err = h
-        .git()
-        .run(&os(&["config", "--get", "fusor.probe"]), None)
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("fusor.probe"),
-        "the error names the argv: {err}"
-    );
-    assert!(h.git().run(&os(&["rev-parse", "HEAD"]), None).is_ok());
+    let head = user.head().unwrap();
+    let tree = h.resolve(&format!("{head}^{{tree}}")).unwrap().unwrap();
+    let commit = h.commit_tree(&tree, &[head], "probe\n").unwrap();
+    let text = fx.git_dir(h.path(), &["cat-file", "commit", commit.as_str()]);
+    assert!(!text.contains("encoding"), "global config was read: {text}");
 }
-
 #[test]
 fn harness_git_refuses_a_dir_outside_repos() {
     let fx = Fixture::new();
@@ -536,11 +525,7 @@ fn user_branch_named_fusor_does_not_block_integration_refs() {
     fx.git(&repo, &["branch", "fusor"]);
     let (user, h) = fed_harness(&fx, &repo);
     let head = user.head().unwrap();
-    h.git()
-        .run(
-            &os(&["update-ref", "refs/fusor/integration/s1", head.as_str()]),
-            None,
-        )
+    h.update_ref("refs/fusor/integration/s1", &head, None)
         .unwrap();
     assert_eq!(
         fx.git_dir(h.path(), &["rev-parse", "refs/fusor/integration/s1"]),
@@ -687,11 +672,7 @@ fn feed_survives_a_branch_replaced_by_a_subpath() {
     };
     let base = user.head().unwrap();
     build(&fx, &h, "t1", BASE_PIN, &base);
-    h.git()
-        .run(
-            &os(&["update-ref", "refs/fusor/integration/s1", base.as_str()]),
-            None,
-        )
+    h.update_ref("refs/fusor/integration/s1", &base, None)
         .unwrap();
     let heads_before = fx
         .refs(h.path())
@@ -845,47 +826,6 @@ fn program_paths_keep_an_in_tree_link_that_points_out() {
 }
 
 #[test]
-fn harness_git_refuses_caller_global_options() {
-    let fx = Fixture::new();
-    let victim = fx.user_repo("victim");
-    let victim_refs = fx.refs(&victim.join(".git"));
-    let repo = fx.user_repo("u");
-    let h = harness(&fx, &fx.discover(&repo));
-    let victim_dir = format!("--git-dir={}", victim.join(".git").display());
-    let victim_tree = format!("--work-tree={}", victim.display());
-    let victim_c = victim.to_str().unwrap();
-    for args in [
-        vec![
-            victim_dir.as_str(),
-            "update-ref",
-            "refs/heads/pwned",
-            "HEAD",
-        ],
-        vec![
-            "--git-dir",
-            victim_c,
-            "update-ref",
-            "refs/heads/pwned",
-            "HEAD",
-        ],
-        vec![victim_tree.as_str(), "status"],
-        vec!["-C", victim_c, "update-ref", "refs/heads/pwned", "HEAD"],
-        vec!["--exec-path=/tmp", "status"],
-        vec!["-c", "alias.x=!touch pwned", "x"],
-        vec!["--namespace=x", "update-ref", "refs/heads/pwned", "HEAD"],
-        vec!["update-ref", "--git-dir=x", "refs/heads/pwned", "HEAD"],
-        vec![],
-    ] {
-        match h.git().run(&os(&args), None) {
-            Err(GitError::Refused(_)) => {}
-            other => panic!("{args:?} was not refused: {other:?}"),
-        }
-    }
-    assert_eq!(fx.refs(&victim.join(".git")), victim_refs);
-    assert!(h.git().run(&os(&["rev-parse", "HEAD"]), None).is_ok());
-}
-
-#[test]
 fn runners_ignore_the_parent_git_environment() {
     const NAME: &str = "runners_ignore_the_parent_git_environment";
     if common::is_child() {
@@ -897,12 +837,14 @@ fn runners_ignore_the_parent_git_environment() {
         assert_eq!(user.root(), repo.as_path());
         assert_eq!(user.head().unwrap(), fx.head(&repo));
         let (user, h) = fed_harness(&fx, &repo);
-        assert!(
-            h.git()
-                .run(&os(&["config", "--get", "fusor.probe"]), None)
-                .is_err()
-        );
         let base = user.head().unwrap();
+        let tree = h.resolve(&format!("{base}^{{tree}}")).unwrap().unwrap();
+        let probe = h.commit_tree(&tree, &[], "probe\n").unwrap();
+        let text = fx.git_dir(h.path(), &["cat-file", "commit", probe.as_str()]);
+        assert!(
+            !text.contains("encoding"),
+            "injected config was read: {text}"
+        );
         let b = build(&fx, &h, "t1", BASE_PIN, &base);
         assert_eq!(fx.git(b.dir(), &["rev-parse", "HEAD"]), base.as_str());
         return;
@@ -919,8 +861,8 @@ fn runners_ignore_the_parent_git_environment() {
             ("GIT_WORK_TREE", victim.clone().into()),
             ("GIT_INDEX_FILE", victim.join(".git/index").into()),
             ("GIT_CONFIG_COUNT", "1".into()),
-            ("GIT_CONFIG_KEY_0", "fusor.probe".into()),
-            ("GIT_CONFIG_VALUE_0", "injected".into()),
+            ("GIT_CONFIG_KEY_0", "i18n.commitEncoding".into()),
+            ("GIT_CONFIG_VALUE_0", "ISO-8859-1".into()),
         ],
     );
     assert_eq!(fs::read(victim.join(".git/HEAD")).unwrap(), victim_head);
@@ -1089,51 +1031,6 @@ fn program_paths_find_scripts_in_quotes_and_shell_punctuation() {
 }
 
 #[test]
-fn harness_git_runs_only_allowed_subcommands() {
-    let fx = Fixture::new();
-    let victim = fx.user_repo("victim");
-    let victim_refs = fx.refs(&victim.join(".git"));
-    let repo = fx.user_repo("u");
-    let h = harness(&fx, &fx.discover(&repo));
-    let victim_git = victim.join(".git");
-    let victim_s = victim_git.to_str().unwrap();
-    let marker = fx.root.join("marker");
-    let upload = format!("--upload-pack=touch {}; git-upload-pack", marker.display());
-    let upload_short = format!("-utouch {}; git-upload-pack", marker.display());
-    for args in [
-        vec!["push", victim_s, "HEAD:refs/heads/pushed"],
-        vec!["fetch", upload.as_str(), victim_s, "+HEAD:refs/fusor/x"],
-        vec!["fetch", "--upload-pack", "touch x", victim_s],
-        vec!["fetch", upload_short.as_str(), victim_s],
-        vec!["fetch", "-u", "touch x", victim_s],
-        vec!["fetch", "--receive-pack=touch x", victim_s],
-        vec!["fetch", "--exec=touch x", victim_s],
-        vec!["gc"],
-        vec!["status"],
-        vec!["fusorprobe"],
-    ] {
-        match h.git().run(&os(&args), None) {
-            Err(GitError::Refused(_)) => {}
-            other => panic!("{args:?} was not refused: {other:?}"),
-        }
-    }
-    assert!(!marker.exists());
-    assert_eq!(fx.refs(&victim_git), victim_refs);
-}
-
-#[test]
-fn harness_git_allows_subcommand_options_named_like_global_ones() {
-    let fx = Fixture::new();
-    let repo = fx.user_repo("u");
-    fx.commit(&repo, "copy.txt", "hello\n");
-    let (_, h) = fed_harness(&fx, &repo);
-    // `-C` after the subcommand is diff-tree's copy detection, not git's `-C <dir>`.
-    h.git()
-        .run(&os(&["diff-tree", "-C", "-r", "HEAD"]), None)
-        .unwrap();
-}
-
-#[test]
 fn a_relative_alternates_into_repos_is_refused() {
     let fx = Fixture::new();
     let repo = fx.user_repo("u");
@@ -1152,4 +1049,106 @@ fn a_relative_alternates_into_repos_is_refused() {
         Err(GitError::Refused(msg)) => assert!(msg.contains("borrows"), "{msg}"),
         other => panic!("expected a refusal, got {other:?}"),
     }
+}
+
+#[test]
+fn typed_operations_work_end_to_end() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    let base = fx.head(&repo);
+    let ours = fx.commit(&repo, "README.md", "ours\n");
+    fx.git(&repo, &["checkout", "-q", "-b", "other", base.as_str()]);
+    let theirs = fx.commit(&repo, "README.md", "theirs\n");
+    fx.git(&repo, &["checkout", "-q", "-b", "side", base.as_str()]);
+    let side = fx.commit(&repo, "side.txt", "side\n");
+    fx.git(&repo, &["checkout", "-q", "main"]);
+    let (_, h) = fed_harness(&fx, &repo);
+
+    // update_ref: create-only, then compare-and-swap.
+    let r = "refs/fusor/integration/s1";
+    h.update_ref(r, &base, None).unwrap();
+    assert!(h.update_ref(r, &ours, None).is_err());
+    assert!(h.update_ref(r, &ours, Some(&theirs)).is_err());
+    h.update_ref(r, &ours, Some(&base)).unwrap();
+    assert_eq!(h.resolve(r).unwrap(), Some(ours.clone()));
+    assert_eq!(h.resolve("refs/fusor/none").unwrap(), None);
+    assert!(h.resolve("--all").is_err());
+    assert!(h.update_ref("refs/heads/x", &base, None).is_err());
+
+    // for_each_ref
+    let refs = h.for_each_ref("refs/fusor/integration/").unwrap();
+    assert_eq!(refs, vec![(r.to_owned(), ours.clone())]);
+    assert!(h.for_each_ref("--format=x").is_err());
+
+    // hash_blob and read_blob
+    let blob = h.hash_blob(b"bytes\n").unwrap();
+    assert_eq!(h.read_blob(&blob).unwrap(), b"bytes\n");
+
+    // diff_tree
+    let changes = h.diff_tree(&base, &ours).unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].path, PathBuf::from("README.md"));
+    assert_eq!(changes[0].status, 'M');
+
+    // merge_tree: a clean merge and a conflict.
+    let clean = h.merge_tree(&base, &ours, &side).unwrap();
+    assert!(clean.conflicts.is_empty());
+    let entries = h.ls_tree(&clean.tree).unwrap();
+    assert!(entries.iter().any(|e| e.path == Path::new("side.txt")));
+    let conflict = h.merge_tree(&base, &ours, &theirs).unwrap();
+    assert_eq!(conflict.conflicts, vec![PathBuf::from("README.md")]);
+
+    // commit_tree: unsigned, by the harness identity, with the given parents.
+    let commit = h
+        .commit_tree(&clean.tree, &[ours.clone(), side.clone()], "merge\n")
+        .unwrap();
+    let text = fx.git_dir(h.path(), &["cat-file", "commit", commit.as_str()]);
+    assert!(text.contains(&format!("parent {ours}")) && text.contains(&format!("parent {side}")));
+    assert!(text.contains("author Fusor <fusor@localhost>"), "{text}");
+    assert!(!text.contains("gpgsig"), "{text}");
+
+    // fast_import: a blob and a commit onto a harness ref.
+    let stream = format!(
+        "blob\nmark :1\ndata 6\noption\ncommit refs/fusor/capture/s1/t1\n\
+         committer Fusor <fusor@localhost> 0 +0000\ndata <<END\noption git x=y\nEND\n\
+         from {base}\nM 100644 :1 notes.txt\n\n"
+    );
+    h.fast_import(stream.as_bytes()).unwrap();
+    let captured = h.resolve("refs/fusor/capture/s1/t1").unwrap().unwrap();
+    let entries = h.ls_tree(&captured).unwrap();
+    let notes = entries
+        .iter()
+        .find(|e| e.path == Path::new("notes.txt"))
+        .unwrap();
+    assert_eq!(h.read_blob(&notes.sha).unwrap(), b"option");
+}
+
+#[test]
+fn fast_import_streams_cannot_set_options() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    let (_, h) = fed_harness(&fx, &repo);
+    let out = fx.root.join("edges");
+    for stream in [
+        format!("option git export-pack-edges={}\n", out.display()),
+        format!("feature export-marks={}\n", out.display()),
+        format!(
+            "blob\ndata 1\nx\noption git export-pack-edges={}\n",
+            out.display()
+        ),
+        // A name a sidekick chose, unquoted, smuggling a line in.
+        format!(
+            "commit refs/fusor/capture/s1/t1\ncommitter A <a@b> 0 +0000\ndata 0\n\
+             M 100644 inline x\noption git export-pack-edges={}\ndata 0\n",
+            out.display()
+        ),
+        "blob\ndata 99\nshort\n".to_owned(),
+        "blob\ndata <<END\nno end\n".to_owned(),
+    ] {
+        match h.fast_import(stream.as_bytes()) {
+            Err(GitError::Refused(_)) => {}
+            other => panic!("{stream:?} was not refused: {other:?}"),
+        }
+    }
+    assert!(!out.exists());
 }
