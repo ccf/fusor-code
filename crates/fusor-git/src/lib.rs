@@ -24,11 +24,15 @@
 
 mod borrower;
 mod capture;
+pub mod diff;
 pub mod gitname;
 mod harness;
+pub mod land;
 mod lock;
+pub mod merge;
 mod runner;
 pub mod secret;
+pub mod snapshot;
 pub mod task_fs;
 mod user_repo;
 mod walk;

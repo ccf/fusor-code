@@ -55,6 +55,8 @@ pub(crate) struct Stat {
     pub size: u64,
     pub dev: u64,
     pub ino: u64,
+    /// The hard-link count.
+    pub nlink: u64,
 }
 
 impl Stat {
@@ -76,6 +78,7 @@ impl Stat {
             size: u64::try_from(st.st_size).unwrap_or(0),
             dev: st.st_dev as u64,
             ino: st.st_ino as u64,
+            nlink: st.st_nlink as u64,
         }
     }
 

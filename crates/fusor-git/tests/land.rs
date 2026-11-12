@@ -1,0 +1,1113 @@
+//! Snapshots of the user's tree and file-level landing (Rulings 26, 30, 33, 48, 61, 74 and 90),
+//! against real git and throwaway user repos with a fixture `HOME`. Crash points are simulated
+//! with `apply_with_hooks`: a hook that panics stops the landing where it stands, as a killed
+//! process would, and the test then looks at what was left.
+
+mod common;
+
+use std::cell::{Cell, RefCell};
+use std::ffi::OsStr;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use common::Fixture;
+use fusor_git::land::{self, LandError, LandHooks, LandPlan, Settle, Settled, Stage, StageStatus};
+use fusor_git::snapshot::{self, Snapshot};
+use fusor_git::{Caps, CaptureError, HarnessRepo, LandingLock, UserRepo};
+use fusor_protocol::journal::{BranchState, FileChange, LandingId};
+use fusor_protocol::task::{Flag, GitSha};
+
+const FILE: u32 = 0o100644;
+const EXEC: u32 = 0o100755;
+const LINK: u32 = 0o120000;
+
+struct Env {
+    fx: Fixture,
+    dir: PathBuf,
+    user: UserRepo,
+    h: HarnessRepo,
+    lock: LandingLock,
+    n: Cell<u32>,
+}
+
+/// A user repo holding `README.md`, `src/lib.rs` and `files` (`(path, mode, bytes)`, with
+/// `LINK` for a symlink whose bytes are its target), committed, and its harness repo.
+fn setup_with(files: &[(&str, u32, &[u8])], init_args: &[&str]) -> Env {
+    let fx = Fixture::new();
+    let dir = fx.user_repo_with("u", init_args);
+    for (path, mode, data) in files {
+        put(&dir, path, *mode, data);
+    }
+    fx.git(&dir, &["add", "-A", "-f"]);
+    fx.git(&dir, &["commit", "-q", "--allow-empty", "-m", "base"]);
+    let user = fx.discover(&dir);
+    let h = HarnessRepo::open_or_create(&fx.fusor, &user).unwrap();
+    let lock = LandingLock::for_tests(&fx.fusor, &user).unwrap();
+    Env {
+        fx,
+        dir,
+        user,
+        h,
+        lock,
+        n: Cell::new(0),
+    }
+}
+
+fn setup(files: &[(&str, u32, &[u8])]) -> Env {
+    setup_with(files, &[])
+}
+
+/// Writes `data` at `root/path` with `mode`, making parents.
+fn put(root: &Path, path: &str, mode: u32, data: &[u8]) {
+    let p = root.join(path);
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    if mode == LINK {
+        symlink(OsStr::from_bytes(data), &p).unwrap();
+    } else {
+        fs::write(&p, data).unwrap();
+        let perm = if mode == EXEC { 0o755 } else { 0o644 };
+        fs::set_permissions(&p, fs::Permissions::from_mode(perm)).unwrap();
+    }
+}
+
+impl Env {
+    fn snapshot(&self) -> Snapshot {
+        self.try_snapshot().unwrap()
+    }
+
+    fn try_snapshot(&self) -> Result<Snapshot, CaptureError> {
+        let n = self.n.get() + 1;
+        self.n.set(n);
+        snapshot::take(
+            &self.h,
+            &self.user,
+            &self.lock,
+            &format!("refs/fusor/snapshot/s1/{n}"),
+            Caps::default(),
+        )
+    }
+
+    /// A commit in the harness repo on `parent` that writes each `(path, mode, Some(bytes))`
+    /// and deletes each `(path, _, None)`: the merged work a landing brings in.
+    fn theirs(&self, parent: &GitSha, files: &[(&str, u32, Option<&[u8]>)]) -> GitSha {
+        let n = self.n.get() + 1;
+        self.n.set(n);
+        let name = format!("refs/fusor/test/{n}");
+        let mut s = format!(
+            "commit {name}\ncommitter T <t@example.com> 0 +0000\ndata 1\n\nfrom {parent}\n"
+        )
+        .into_bytes();
+        for (path, mode, data) in files {
+            match data {
+                Some(d) => {
+                    s.extend_from_slice(
+                        format!("M {mode:o} inline {path}\ndata {}\n", d.len()).as_bytes(),
+                    );
+                    s.extend_from_slice(d);
+                    s.push(b'\n');
+                }
+                None => s.extend_from_slice(format!("D {path}\n").as_bytes()),
+            }
+        }
+        self.h.fast_import(&s).unwrap();
+        self.h.resolve(&name).unwrap().unwrap()
+    }
+
+    /// `(mode, object)` for `bytes` as a blob in the harness repo.
+    fn side(&self, mode: u32, bytes: &[u8]) -> Option<(u32, String)> {
+        Some((mode, self.h.hash_blob(bytes).unwrap().to_string()))
+    }
+
+    fn change(
+        &self,
+        path: &str,
+        before: Option<(u32, &[u8])>,
+        after: Option<(u32, &[u8])>,
+    ) -> FileChange {
+        FileChange {
+            path: path.into(),
+            before: before.and_then(|(m, b)| self.side(m, b)),
+            after: after.and_then(|(m, b)| self.side(m, b)),
+        }
+    }
+
+    fn stage(&self) -> Stage {
+        Stage {
+            path: land::stage_dir(&self.dir, "9f3c2a71d0e4", LandingId(1)),
+            nonce: "nonce-1".into(),
+        }
+    }
+
+    fn branch(&self) -> BranchState {
+        self.user.branch().unwrap()
+    }
+
+    fn apply(&self, files: &[FileChange]) -> Result<(), LandError> {
+        land::apply(&self.user, &self.h, files, &self.stage(), &self.branch())
+    }
+
+    fn apply_hooked(&self, files: &[FileChange], hooks: &LandHooks) -> Result<(), LandError> {
+        land::apply_with_hooks(
+            &self.user,
+            &self.h,
+            files,
+            &self.stage(),
+            &self.branch(),
+            hooks,
+        )
+    }
+
+    /// Runs `apply_with_hooks` where one hook panics, as a killed process stops, and returns
+    /// once it has stopped.
+    fn apply_crashing(&self, files: &[FileChange], hooks: &LandHooks) {
+        let r = catch_unwind(AssertUnwindSafe(|| self.apply_hooked(files, hooks)));
+        assert!(r.is_err(), "the landing did not stop at the crash hook");
+    }
+
+    fn settle(&self, files: &[FileChange]) -> Settled {
+        land::settle(&self.dir, &self.h, files, &self.stage())
+    }
+
+    fn read(&self, path: &str) -> Vec<u8> {
+        fs::read(self.dir.join(path)).unwrap()
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        self.dir.join(path).symlink_metadata().is_ok()
+    }
+
+    fn stage_exists(&self) -> bool {
+        self.stage().path.symlink_metadata().is_ok()
+    }
+
+    /// Every path under the user's tree except `.git`, with its bytes (or link target, or
+    /// `None` for a directory) and permission bits.
+    fn tree_state(&self) -> Vec<(PathBuf, Option<Vec<u8>>, u32)> {
+        fn walk(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, Option<Vec<u8>>, u32)>) {
+            let mut names: Vec<_> = fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            names.sort();
+            for p in names {
+                if p.file_name() == Some(OsStr::new(".git")) {
+                    continue;
+                }
+                let md = p.symlink_metadata().unwrap();
+                let rel = p.strip_prefix(root).unwrap().to_path_buf();
+                if md.file_type().is_symlink() {
+                    let t = fs::read_link(&p).unwrap();
+                    out.push((rel, Some(t.as_os_str().as_bytes().to_vec()), md.mode()));
+                } else if md.is_dir() {
+                    out.push((rel, None, md.mode()));
+                    walk(root, &p, out);
+                } else {
+                    out.push((rel, Some(fs::read(&p).unwrap()), md.mode()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.dir, &self.dir, &mut out);
+        out
+    }
+
+    /// The user tree's paths at `tree` in the harness repo: `path -> (mode, object)`.
+    fn tree(&self, tree: &GitSha) -> Vec<(PathBuf, u32, String)> {
+        self.h
+            .ls_tree(tree)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.path, e.mode, e.sha.to_string()))
+            .collect()
+    }
+
+    fn head(&self) -> GitSha {
+        self.fx.head(&self.dir)
+    }
+}
+
+fn paths(v: &[&str]) -> Vec<PathBuf> {
+    v.iter().map(PathBuf::from).collect()
+}
+
+fn mode_of(p: &Path) -> u32 {
+    p.symlink_metadata().unwrap().mode() & 0o777
+}
+
+/// A hook that fails `pred`'s matching call with `err` and passes every other one.
+type Hook<'a, T> = Option<Box<dyn Fn(&T) -> std::io::Result<()> + 'a>>;
+
+/// Fails `pred`'s matching call with `err`, passing every other one.
+fn fail_on<'a, T: ?Sized + 'a>(
+    pred: impl Fn(&T) -> bool + 'a,
+    err: impl Fn() -> std::io::Error + 'a,
+) -> Hook<'a, T> {
+    Some(Box::new(
+        move |x: &T| if pred(x) { Err(err()) } else { Ok(()) },
+    ))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Snapshots
+
+#[test]
+fn snapshot_takes_dirty_tree_without_touching_index() {
+    let env = setup(&[("a.txt", FILE, b"a\n")]);
+    let index = env.dir.join(".git/index");
+    let (bytes, mtime) = (
+        fs::read(&index).unwrap(),
+        fs::metadata(&index).unwrap().modified().unwrap(),
+    );
+    put(&env.dir, "a.txt", FILE, b"edited\n");
+    put(&env.dir, "new/b.txt", EXEC, b"b\n");
+    fs::remove_file(env.dir.join("README.md")).unwrap();
+
+    let snap = env.snapshot();
+    let tree = env.tree(&snap.tree);
+    let get = |p: &str| tree.iter().find(|(q, ..)| q == Path::new(p)).cloned();
+    assert_eq!(
+        get("a.txt").unwrap().2,
+        env.h.hash_blob(b"edited\n").unwrap().to_string()
+    );
+    assert_eq!(get("new/b.txt").unwrap().1, EXEC);
+    assert!(get("README.md").is_none());
+    assert_eq!(
+        env.h.resolve(&format!("{}^", snap.commit)).unwrap(),
+        Some(env.head())
+    );
+
+    assert_eq!(fs::read(&index).unwrap(), bytes, "the user's index changed");
+    assert_eq!(fs::metadata(&index).unwrap().modified().unwrap(), mtime);
+}
+
+#[test]
+fn snapshot_refuses_untracked_dotenv() {
+    let env = setup(&[]);
+    put(&env.dir, ".env", FILE, b"SECRET=1\n");
+    let snap = env.snapshot();
+    assert!(
+        env.tree(&snap.tree)
+            .iter()
+            .all(|(p, ..)| p != Path::new(".env"))
+    );
+    assert!(
+        snap.flags.contains(&Flag::SecretName {
+            path: ".env".into()
+        }),
+        "{:?}",
+        snap.flags
+    );
+}
+
+#[test]
+fn snapshot_after_user_commit_mid_session_succeeds() {
+    let env = setup(&[("a.txt", FILE, b"a\n")]);
+    let first = env.snapshot();
+    assert_eq!(
+        env.h.resolve(&format!("{}^", first.commit)).unwrap(),
+        Some(env.head())
+    );
+    // The user commits after the session opened; the next snapshot builds on that commit.
+    let new_head = env.fx.commit(&env.dir, "a.txt", "committed\n");
+    put(&env.dir, "a.txt", FILE, b"dirty again\n");
+    let snap = env.snapshot();
+    assert_eq!(
+        env.h.resolve(&format!("{}^", snap.commit)).unwrap(),
+        Some(new_head)
+    );
+    let a = env
+        .tree(&snap.tree)
+        .into_iter()
+        .find(|(p, ..)| p == Path::new("a.txt"))
+        .unwrap();
+    assert_eq!(a.2, env.h.hash_blob(b"dirty again\n").unwrap().to_string());
+}
+
+#[test]
+fn filtered_paths_keep_head_blob_in_snapshot() {
+    let env = setup(&[
+        (".gitattributes", FILE, b"*.bin filter=fake\n"),
+        ("a.bin", FILE, b"stored\n"),
+    ]);
+    // The filter is configured only now, so committing the fixture never ran it either.
+    let marker = env.fx.root.join("filter-ran");
+    let script = env.fx.root.join("clean.sh");
+    fs::write(
+        &script,
+        format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    env.fx.global_config(&format!(
+        "[filter \"fake\"]\n\tclean = {}\n\tsmudge = {}\n",
+        script.display(),
+        script.display()
+    ));
+    let head_blob = env.h.hash_blob(b"stored\n").unwrap().to_string();
+    put(&env.dir, "a.bin", FILE, b"edited\n");
+
+    let snap = env.snapshot();
+    let a = env
+        .tree(&snap.tree)
+        .into_iter()
+        .find(|(p, ..)| p == Path::new("a.bin"))
+        .unwrap();
+    assert_eq!(a.2, head_blob, "the filtered path did not keep HEAD's blob");
+    assert!(
+        snap.flags
+            .iter()
+            .any(|f| matches!(f, Flag::Filtered { path, .. } if path == Path::new("a.bin"))),
+        "{:?}",
+        snap.flags
+    );
+    assert!(!marker.exists(), "the filter ran");
+}
+
+#[test]
+fn snapshot_excludes_landing_temp_files() {
+    let env = setup(&[]);
+    let stage = land::stage_dir(&env.dir, "9f3c2a71d0e4", LandingId(3));
+    assert_eq!(stage, env.dir.join(".fusor-9f3c2a71d0e4-L3.stage"));
+    fs::create_dir(&stage).unwrap();
+    fs::write(stage.join("0"), b"temp\n").unwrap();
+    fs::write(stage.join(".owner"), b"n").unwrap();
+    let snap = env.snapshot();
+    let names: Vec<_> = env.tree(&snap.tree).into_iter().map(|(p, ..)| p).collect();
+    assert!(
+        names
+            .iter()
+            .all(|p| !p.starts_with(".fusor-9f3c2a71d0e4-L3.stage")),
+        "{names:?}"
+    );
+    assert!(snap.flags.is_empty(), "{:?}", snap.flags);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Plans and landing
+
+#[test]
+fn land_apply_writes_changes_deletes_and_modes() {
+    let env = setup(&[
+        ("a.txt", FILE, b"a\n"),
+        ("gone.txt", FILE, b"gone\n"),
+        ("run.sh", FILE, b"#!/bin/sh\n"),
+        ("old/only.txt", FILE, b"only\n"),
+    ]);
+    let ours = env.snapshot();
+    let base = env.head();
+    let theirs = env.theirs(
+        &base,
+        &[
+            ("a.txt", FILE, Some(b"a changed\n")),
+            ("gone.txt", FILE, None),
+            ("old/only.txt", FILE, None),
+            ("run.sh", EXEC, Some(b"#!/bin/sh\n")),
+            ("new/deep/b.txt", FILE, Some(b"b\n")),
+            ("link", LINK, Some(b"a.txt")),
+        ],
+    );
+    let LandPlan::Clean { files } = land::plan(&env.h, &env.user, &ours, &base, &theirs).unwrap()
+    else {
+        panic!("expected a clean plan");
+    };
+    assert_eq!(files.len(), 6, "{files:?}");
+    env.apply(&files).unwrap();
+
+    assert_eq!(env.read("a.txt"), b"a changed\n");
+    assert!(!env.exists("gone.txt"));
+    assert!(!env.exists("old"), "the emptied directory was left");
+    assert_eq!(mode_of(&env.dir.join("run.sh")) & 0o100, 0o100);
+    assert_eq!(env.read("new/deep/b.txt"), b"b\n");
+    assert_eq!(
+        fs::read_link(env.dir.join("link")).unwrap(),
+        Path::new("a.txt")
+    );
+    assert!(!env.stage_exists());
+    // The tree now snapshots to the merged tree.
+    let after = env.snapshot();
+    let merged = env
+        .h
+        .resolve(&format!("{theirs}^{{tree}}"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.tree, merged);
+}
+
+#[test]
+fn edit_between_snapshot_and_write_is_tree_moved() {
+    let env = setup(&[("a.txt", FILE, b"a\n"), ("b.txt", FILE, b"b\n")]);
+    let ours = env.snapshot();
+    let base = env.head();
+    let theirs = env.theirs(
+        &base,
+        &[
+            ("a.txt", FILE, Some(b"theirs\n")),
+            ("b.txt", FILE, Some(b"b2\n")),
+        ],
+    );
+    let LandPlan::Clean { files } = land::plan(&env.h, &env.user, &ours, &base, &theirs).unwrap()
+    else {
+        panic!("expected a clean plan");
+    };
+    // The user edits a.txt after the landing's snapshot.
+    put(&env.dir, "a.txt", FILE, b"user edit\n");
+    let before = env.tree_state();
+    match env.apply(&files) {
+        Err(LandError::Moved { paths: p }) => assert_eq!(p, paths(&["a.txt"])),
+        other => panic!("expected Moved, got {other:?}"),
+    }
+    assert_eq!(env.read("a.txt"), b"user edit\n");
+    assert_eq!(env.tree_state(), before, "something was written");
+}
+
+#[test]
+fn edit_after_temps_are_written_is_tree_moved() {
+    let env = setup(&[("a.txt", FILE, b"a\n"), ("b.txt", FILE, b"b\n")]);
+    let files = vec![
+        env.change("a.txt", Some((FILE, b"a\n")), Some((FILE, b"a2\n"))),
+        env.change("b.txt", Some((FILE, b"b\n")), Some((FILE, b"b2\n"))),
+    ];
+    let dir = env.dir.clone();
+    let hooks = LandHooks {
+        after_temps: Some(Box::new(move || {
+            // Same size, so only the hash can tell.
+            fs::write(dir.join("b.txt"), b"B\n")
+        })),
+        ..LandHooks::default()
+    };
+    match env.apply_hooked(&files, &hooks) {
+        Err(LandError::Moved { paths: p }) => assert_eq!(p, paths(&["b.txt"])),
+        other => panic!("expected Moved, got {other:?}"),
+    }
+    assert_eq!(env.read("a.txt"), b"a\n");
+    assert_eq!(env.read("b.txt"), b"B\n");
+    assert!(!env.stage_exists(), "a temp was left");
+}
+
+#[test]
+fn rename_failure_mid_landing_is_partial() {
+    let env = setup(&[
+        ("f1", FILE, b"1\n"),
+        ("f2", FILE, b"2\n"),
+        ("f3", FILE, b"3\n"),
+    ]);
+    let files = vec![
+        env.change("f1", Some((FILE, b"1\n")), Some((FILE, b"one\n"))),
+        env.change("f2", Some((FILE, b"2\n")), Some((FILE, b"two\n"))),
+        env.change("f3", Some((FILE, b"3\n")), Some((FILE, b"three\n"))),
+    ];
+    let hooks = LandHooks {
+        before_rename: fail_on(
+            |p: &Path| p == Path::new("f2"),
+            || std::io::Error::other("injected"),
+        ),
+        ..LandHooks::default()
+    };
+    match env.apply_hooked(&files, &hooks) {
+        Err(LandError::Partial { renamed, error }) => {
+            assert_eq!(renamed, paths(&["f1"]));
+            assert!(error.to_string().contains("injected"), "{error}");
+        }
+        other => panic!("expected Partial, got {other:?}"),
+    }
+    assert_eq!(env.read("f1"), b"one\n");
+    assert_eq!(env.read("f2"), b"2\n");
+    assert!(!env.stage_exists(), "a temp was left");
+    let settled = env.settle(&files);
+    assert_eq!(settled.state, Settle::Pending(files[1..].to_vec()));
+    assert_eq!(settled.stage, StageStatus::Absent);
+}
+
+#[test]
+fn edit_just_before_its_own_rename_is_never_overwritten() {
+    // Each target is checked again right before its rename (Ruling 74), so an edit after the
+    // verify step still stops the landing there.
+    let env = setup(&[("f1", FILE, b"1\n"), ("f2", FILE, b"2\n")]);
+    let files = vec![
+        env.change("f1", Some((FILE, b"1\n")), Some((FILE, b"one\n"))),
+        env.change("f2", Some((FILE, b"2\n")), Some((FILE, b"two\n"))),
+    ];
+    for (target, expect_partial) in [("f1", false), ("f2", true)] {
+        let dir = env.dir.clone();
+        let hooks = LandHooks {
+            before_rename: Some(Box::new(move |p: &Path| {
+                if p == Path::new(target) {
+                    fs::write(dir.join(target), b"user\n")?;
+                }
+                Ok(())
+            })),
+            ..LandHooks::default()
+        };
+        match (env.apply_hooked(&files, &hooks), expect_partial) {
+            (Err(LandError::Moved { paths: p }), false) => assert_eq!(p, paths(&["f1"])),
+            (Err(LandError::Partial { renamed, .. }), true) => assert_eq!(renamed, paths(&["f1"])),
+            (other, _) => panic!("{target}: got {other:?}"),
+        }
+        assert_eq!(env.read(target), b"user\n", "{target} was overwritten");
+        assert!(!env.stage_exists());
+        // Back to `before` for the next round.
+        put(&env.dir, "f1", FILE, b"1\n");
+        put(&env.dir, "f2", FILE, b"2\n");
+    }
+}
+
+#[test]
+fn edit_just_before_its_unlink_is_never_deleted() {
+    let env = setup(&[("gone", FILE, b"g\n")]);
+    let files = vec![env.change("gone", Some((FILE, b"g\n")), None)];
+    let dir = env.dir.clone();
+    let hooks = LandHooks {
+        before_unlink: Some(Box::new(move |_: &Path| {
+            fs::write(dir.join("gone"), b"kept\n")
+        })),
+        ..LandHooks::default()
+    };
+    match env.apply_hooked(&files, &hooks) {
+        Err(LandError::Moved { paths: p }) => assert_eq!(p, paths(&["gone"])),
+        other => panic!("expected Moved, got {other:?}"),
+    }
+    assert_eq!(env.read("gone"), b"kept\n");
+    assert!(!env.stage_exists());
+}
+
+#[test]
+fn land_apply_writes_no_conflict_markers() {
+    let env = setup(&[("a.txt", FILE, b"1\n2\n3\n"), ("b.txt", FILE, b"b\n")]);
+    put(&env.dir, "a.txt", FILE, b"1\nuser\n3\n");
+    let ours = env.snapshot();
+    let base = env.head();
+    let theirs = env.theirs(
+        &base,
+        &[
+            ("a.txt", FILE, Some(b"1\ntask\n3\n")),
+            ("b.txt", FILE, Some(b"b2\n")),
+        ],
+    );
+    let before = env.tree_state();
+    let plan = land::plan(&env.h, &env.user, &ours, &base, &theirs).unwrap();
+    assert_eq!(
+        plan,
+        LandPlan::TreeMoved {
+            paths: paths(&["a.txt"])
+        }
+    );
+    assert_eq!(env.tree_state(), before);
+    for (path, data, _) in env.tree_state() {
+        if let Some(d) = data {
+            assert!(
+                !d.windows(7).any(|w| w == b"<<<<<<<"),
+                "{} holds a marker",
+                path.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn landing_never_writes_through_symlinked_parent() {
+    let env = setup(&[(".gitignore", FILE, b"target\n")]);
+    let elsewhere = env.fx.root.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    symlink(&elsewhere, env.dir.join("target")).unwrap();
+    let files = vec![
+        env.change("ok.txt", None, Some((FILE, b"ok\n"))),
+        env.change("target/x", None, Some((FILE, b"x\n"))),
+    ];
+    match env.apply(&files) {
+        Err(LandError::Moved { paths: p }) => assert_eq!(p, paths(&["target/x"])),
+        other => panic!("expected Moved, got {other:?}"),
+    }
+    assert_eq!(
+        fs::read_dir(&elsewhere).unwrap().count(),
+        0,
+        "wrote through the link"
+    );
+    assert!(!env.exists("ok.txt"));
+    assert!(!env.stage_exists());
+}
+
+#[test]
+fn failed_write_leaves_no_temp_files() {
+    let env = setup(&[("a.txt", FILE, b"a\n")]);
+    let files = vec![
+        env.change("a.txt", Some((FILE, b"a\n")), Some((FILE, b"a2\n"))),
+        env.change("b.txt", None, Some((FILE, b"b\n"))),
+        env.change("c.txt", None, Some((FILE, b"c\n"))),
+    ];
+    let before = env.tree_state();
+    let hooks = LandHooks {
+        before_temp: fail_on(
+            |i: &usize| *i == 1,
+            || std::io::Error::from_raw_os_error(libc::ENOSPC),
+        ),
+        ..LandHooks::default()
+    };
+    match env.apply_hooked(&files, &hooks) {
+        Err(LandError::Io(e)) => assert_eq!(e.raw_os_error(), Some(libc::ENOSPC), "{e}"),
+        other => panic!("expected Io, got {other:?}"),
+    }
+    assert_eq!(env.tree_state(), before);
+    assert!(!env.stage_exists());
+}
+
+#[test]
+fn target_on_another_filesystem_fails_before_any_rename() {
+    let env = setup(&[("a.txt", FILE, b"a\n"), ("sub/s.txt", FILE, b"s\n")]);
+    let files = vec![
+        env.change("a.txt", Some((FILE, b"a\n")), Some((FILE, b"a2\n"))),
+        env.change("sub/new/x.txt", None, Some((FILE, b"x\n"))),
+    ];
+    let before = env.tree_state();
+    let seen = RefCell::new(Vec::new());
+    let hooks = LandHooks {
+        st_dev: Some(Box::new(|p: &Path, dev: u64| {
+            seen.borrow_mut().push(p.to_path_buf());
+            if p == Path::new("sub") { dev + 1 } else { dev }
+        })),
+        ..LandHooks::default()
+    };
+    match env.apply_hooked(&files, &hooks) {
+        Err(LandError::Io(e)) => {
+            assert_eq!(e.kind(), std::io::ErrorKind::CrossesDevices, "{e}");
+            assert!(e.to_string().contains("sub/new/x.txt"), "{e}");
+        }
+        other => panic!("expected Io(EXDEV), got {other:?}"),
+    }
+    // The nearest existing ancestor of sub/new/x.txt is sub.
+    assert!(
+        seen.borrow().contains(&PathBuf::from("sub")),
+        "{:?}",
+        seen.borrow()
+    );
+    assert_eq!(env.tree_state(), before);
+    assert!(!env.stage_exists());
+}
+
+/// Whether `dir`'s filesystem folds case.
+fn case_insensitive(dir: &Path) -> bool {
+    let probe = dir.join("CaseProbe");
+    fs::write(&probe, b"").unwrap();
+    let folded = dir.join("caseprobe").exists();
+    fs::remove_file(probe).unwrap();
+    folded
+}
+
+#[test]
+fn case_only_rename_lands_on_a_case_insensitive_fs() {
+    let env = setup(&[("Foo.rs", FILE, b"old\n")]);
+    if !case_insensitive(&env.dir) {
+        eprintln!("skipped: the temp filesystem is case-sensitive");
+        return;
+    }
+    let files = vec![
+        env.change("Foo.rs", Some((FILE, b"old\n")), None),
+        env.change("foo.rs", None, Some((FILE, b"new\n"))),
+    ];
+    env.apply(&files).unwrap();
+    let names: Vec<_> = fs::read_dir(&env.dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|n| n.eq_ignore_ascii_case("foo.rs"))
+        .collect();
+    assert_eq!(names, vec![OsStr::new("foo.rs").to_owned()]);
+    assert_eq!(env.read("foo.rs"), b"new\n");
+    assert!(!env.stage_exists());
+}
+
+#[test]
+fn file_replaced_by_a_directory_lands() {
+    let env = setup(&[("x", FILE, b"file\n")]);
+    let files = vec![
+        env.change("x", Some((FILE, b"file\n")), None),
+        env.change("x/y", None, Some((FILE, b"y\n"))),
+    ];
+    env.apply(&files).unwrap();
+    assert!(env.dir.join("x").is_dir());
+    assert_eq!(env.read("x/y"), b"y\n");
+    assert!(!env.stage_exists());
+}
+
+#[test]
+fn directory_replaced_by_a_file_lands() {
+    let env = setup(&[("x/y", FILE, b"y\n")]);
+    let files = vec![
+        env.change("x/y", Some((FILE, b"y\n")), None),
+        env.change("x", None, Some((FILE, b"file\n"))),
+    ];
+    env.apply(&files).unwrap();
+    assert!(env.dir.join("x").is_file());
+    assert_eq!(env.read("x"), b"file\n");
+    assert!(!env.stage_exists());
+}
+
+#[test]
+fn directory_with_unplanned_content_is_not_replaced() {
+    let env = setup(&[("x/y", FILE, b"y\n")]);
+    put(&env.dir, "x/z", FILE, b"untracked\n");
+    let files = vec![
+        env.change("x/y", Some((FILE, b"y\n")), None),
+        env.change("x", None, Some((FILE, b"file\n"))),
+    ];
+    let before = env.tree_state();
+    match env.apply(&files) {
+        Err(LandError::Moved { paths: p }) => assert_eq!(p, paths(&["x"])),
+        other => panic!("expected Moved, got {other:?}"),
+    }
+    assert_eq!(env.tree_state(), before);
+    assert_eq!(env.read("x/y"), b"y\n");
+    assert_eq!(env.read("x/z"), b"untracked\n");
+    assert!(!env.stage_exists());
+}
+
+#[test]
+fn a_symlink_or_file_in_the_way_of_an_addition_is_tree_moved() {
+    // An untracked file where the plan needs a directory, and an untracked file at an added
+    // path, are both content the plan did not check.
+    let env = setup(&[]);
+    put(&env.dir, "x", FILE, b"untracked\n");
+    put(&env.dir, "z", FILE, b"untracked\n");
+    let files = vec![
+        env.change("x/y", None, Some((FILE, b"y\n"))),
+        env.change("z", None, Some((FILE, b"z\n"))),
+    ];
+    match env.apply(&files) {
+        Err(LandError::Moved { paths: p }) => assert_eq!(p, paths(&["x/y", "z"])),
+        other => panic!("expected Moved, got {other:?}"),
+    }
+    assert_eq!(env.read("x"), b"untracked\n");
+    assert_eq!(env.read("z"), b"untracked\n");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Crashes and settling
+
+#[test]
+fn crash_after_the_temps_settles_pending_and_rolls_forward() {
+    let env = setup(&[("a.txt", FILE, b"a\n")]);
+    let files = vec![
+        env.change("a.txt", Some((FILE, b"a\n")), Some((FILE, b"a2\n"))),
+        env.change("b.txt", None, Some((FILE, b"b\n"))),
+    ];
+    let hooks = LandHooks {
+        after_temps: Some(Box::new(|| panic!("crash after the temps"))),
+        ..LandHooks::default()
+    };
+    env.apply_crashing(&files, &hooks);
+    assert!(env.stage_exists(), "a crash leaves the stage");
+    assert_eq!(env.read("a.txt"), b"a\n");
+    let settled = env.settle(&files);
+    assert_eq!(settled.state, Settle::Pending(files.clone()));
+    assert_eq!(settled.stage, StageStatus::Removed);
+    assert!(!env.stage_exists());
+    let Settle::Pending(rest) = settled.state else {
+        unreachable!()
+    };
+    env.apply(&rest).unwrap();
+    assert_eq!(env.read("a.txt"), b"a2\n");
+    assert_eq!(env.read("b.txt"), b"b\n");
+    assert_eq!(env.settle(&files).state, Settle::AllAfter);
+}
+
+#[test]
+fn crash_between_delete_and_add_settles_pending() {
+    let env = setup(&[("x", FILE, b"file\n")]);
+    let files = vec![
+        env.change("x", Some((FILE, b"file\n")), None),
+        env.change("x/y", None, Some((FILE, b"y\n"))),
+    ];
+    let hooks = LandHooks {
+        before_rename: Some(Box::new(|_: &Path| panic!("crash before the add"))),
+        ..LandHooks::default()
+    };
+    env.apply_crashing(&files, &hooks);
+    assert!(!env.exists("x"), "x was not deleted before the crash");
+    let settled = env.settle(&files);
+    assert_eq!(settled.state, Settle::Pending(vec![files[1].clone()]));
+    let Settle::Pending(rest) = settled.state else {
+        unreachable!()
+    };
+    env.apply(&rest).unwrap();
+    assert_eq!(env.read("x/y"), b"y\n");
+    assert_eq!(env.settle(&files).state, Settle::AllAfter);
+}
+
+#[test]
+fn settle_classifies_partial_landing() {
+    let env = setup(&[
+        ("f1", FILE, b"1\n"),
+        ("f2", FILE, b"2\n"),
+        ("f3", FILE, b"3\n"),
+        ("f4", FILE, b"4\n"),
+    ]);
+    let files: Vec<_> = (1..=4)
+        .map(|i| {
+            let b = format!("{i}\n");
+            let a = format!("{i}{i}\n");
+            env.change(
+                &format!("f{i}"),
+                Some((FILE, b.as_bytes())),
+                Some((FILE, a.as_bytes())),
+            )
+        })
+        .collect();
+    let hooks = LandHooks {
+        before_rename: Some(Box::new(|p: &Path| {
+            if p == Path::new("f3") {
+                panic!("crash mid-rename");
+            }
+            Ok(())
+        })),
+        ..LandHooks::default()
+    };
+    env.apply_crashing(&files, &hooks);
+    assert_eq!(env.read("f2"), b"22\n");
+    assert_eq!(env.read("f3"), b"3\n");
+    let settled = env.settle(&files);
+    assert_eq!(settled.state, Settle::Pending(files[2..].to_vec()));
+    assert_eq!(settled.stage, StageStatus::Removed);
+}
+
+#[test]
+fn settle_removes_the_stage() {
+    let env = setup(&[("a.txt", FILE, b"a\n")]);
+    let files = vec![env.change("a.txt", Some((FILE, b"a\n")), Some((FILE, b"a2\n")))];
+    let hooks = LandHooks {
+        before_rename: Some(Box::new(|_: &Path| panic!("crash"))),
+        ..LandHooks::default()
+    };
+    env.apply_crashing(&files, &hooks);
+    let stage = env.stage().path;
+    let mut names: Vec<_> = fs::read_dir(&stage)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![OsStr::new(".owner").to_owned(), OsStr::new("0").to_owned()]
+    );
+    assert_eq!(fs::read(stage.join(".owner")).unwrap(), b"nonce-1");
+    assert_eq!(mode_of(&stage), 0o700);
+    let settled = env.settle(&files);
+    assert_eq!(settled.stage, StageStatus::Removed);
+    assert!(!env.stage_exists());
+    // A second settle finds no stage.
+    assert_eq!(env.settle(&files).stage, StageStatus::Absent);
+}
+
+#[test]
+fn foreign_stage_directory_is_left_untouched() {
+    let env = setup(&[("a.txt", FILE, b"a\n")]);
+    let stage = env.stage().path;
+    fs::create_dir(&stage).unwrap();
+    fs::write(stage.join("0"), b"user file\n").unwrap();
+    let before = env.tree_state();
+    let files = vec![env.change("a.txt", Some((FILE, b"a\n")), Some((FILE, b"a2\n")))];
+    match env.apply(&files) {
+        Err(LandError::Io(e)) => {
+            assert!(e.to_string().contains(&*stage.to_string_lossy()), "{e}");
+        }
+        other => panic!("expected Io, got {other:?}"),
+    }
+    assert_eq!(env.tree_state(), before);
+    assert_eq!(fs::read(stage.join("0")).unwrap(), b"user file\n");
+}
+
+#[test]
+fn settle_never_removes_from_an_unowned_stage() {
+    let env = setup(&[("a.txt", FILE, b"a\n"), ("b.txt", FILE, b"b\n")]);
+    let files = vec![
+        env.change("a.txt", Some((FILE, b"a\n")), Some((FILE, b"a2\n"))),
+        env.change("b.txt", Some((FILE, b"b\n")), Some((FILE, b"b2\n"))),
+    ];
+    let stage = env.stage().path;
+    fs::create_dir(&stage).unwrap();
+    fs::write(stage.join("0"), b"zero\n").unwrap();
+    fs::write(stage.join("1"), b"one\n").unwrap();
+    for marker in [None, Some(&b"another nonce"[..])] {
+        if let Some(m) = marker {
+            fs::write(stage.join(".owner"), m).unwrap();
+        }
+        let before = env.tree_state();
+        let settled = env.settle(&files);
+        assert_eq!(settled.state, Settle::Pending(files.clone()));
+        assert!(
+            matches!(settled.stage, StageStatus::Unowned { .. }),
+            "{:?}",
+            settled.stage
+        );
+        assert_eq!(env.tree_state(), before, "settle removed something");
+    }
+}
+
+#[test]
+fn branch_change_before_the_first_rename_writes_nothing() {
+    let env = setup(&[("a.txt", FILE, b"a\n"), ("gone.txt", FILE, b"g\n")]);
+    let files = vec![
+        env.change("a.txt", Some((FILE, b"a\n")), Some((FILE, b"a2\n"))),
+        env.change("gone.txt", Some((FILE, b"g\n")), None),
+    ];
+    let before = env.tree_state();
+    let (fx, dir) = (&env.fx, env.dir.clone());
+    let hooks = LandHooks {
+        after_temps: Some(Box::new(move || {
+            // Same contents, another branch.
+            fx.git(&dir, &["checkout", "-q", "-b", "other"]);
+            Ok(())
+        })),
+        ..LandHooks::default()
+    };
+    match env.apply_hooked(&files, &hooks) {
+        Err(LandError::BranchChanged) => {}
+        other => panic!("expected BranchChanged, got {other:?}"),
+    }
+    assert_eq!(env.tree_state(), before);
+    assert!(!env.stage_exists());
+}
+
+#[test]
+fn branch_switch_after_a_crash_is_branch_changed() {
+    let env = setup(&[("f1", FILE, b"1\n"), ("f2", FILE, b"2\n")]);
+    let files = vec![
+        env.change("f1", Some((FILE, b"1\n")), Some((FILE, b"one\n"))),
+        env.change("f2", Some((FILE, b"2\n")), Some((FILE, b"two\n"))),
+    ];
+    let branch = env.branch();
+    let hooks = LandHooks {
+        before_rename: Some(Box::new(|p: &Path| {
+            if p == Path::new("f2") {
+                panic!("crash mid-rename");
+            }
+            Ok(())
+        })),
+        ..LandHooks::default()
+    };
+    env.apply_crashing(&files, &hooks);
+    // The user switches branch before the restart, with f1 already landed.
+    env.fx.git(&env.dir, &["checkout", "-q", "-b", "other"]);
+    let settled = env.settle(&files);
+    assert_eq!(settled.state, Settle::Pending(vec![files[1].clone()]));
+    let Settle::Pending(rest) = settled.state else {
+        unreachable!()
+    };
+    let before = env.tree_state();
+    match land::apply(&env.user, &env.h, &rest, &env.stage(), &branch) {
+        Err(LandError::BranchChanged) => {}
+        other => panic!("expected BranchChanged, got {other:?}"),
+    }
+    assert_eq!(env.tree_state(), before);
+    assert_eq!(env.read("f1"), b"one\n");
+}
+
+#[test]
+fn settle_with_a_moved_path_writes_nothing_more() {
+    let env = setup(&[("a.txt", FILE, b"a\n"), ("b.txt", FILE, b"b\n")]);
+    let files = vec![
+        env.change("a.txt", Some((FILE, b"a\n")), Some((FILE, b"a2\n"))),
+        env.change("b.txt", Some((FILE, b"b\n")), Some((FILE, b"b2\n"))),
+    ];
+    put(&env.dir, "b.txt", FILE, b"neither\n");
+    let before = env.tree_state();
+    let settled = env.settle(&files);
+    assert_eq!(
+        settled.state,
+        Settle::Moved {
+            moved: paths(&["b.txt"]),
+            landed: vec![]
+        }
+    );
+    assert_eq!(env.tree_state(), before);
+    assert_eq!(env.read("a.txt"), b"a\n");
+}
+
+#[test]
+fn settle_reports_paths_already_landed() {
+    let env = setup(&[("a.txt", FILE, b"a\n"), ("b.txt", FILE, b"b\n")]);
+    let files = vec![
+        env.change("a.txt", Some((FILE, b"a\n")), Some((FILE, b"a2\n"))),
+        env.change("b.txt", Some((FILE, b"b\n")), Some((FILE, b"b2\n"))),
+    ];
+    put(&env.dir, "a.txt", FILE, b"a2\n");
+    put(&env.dir, "b.txt", FILE, b"neither\n");
+    let settled = env.settle(&files);
+    assert_eq!(
+        settled.state,
+        Settle::Moved {
+            moved: paths(&["b.txt"]),
+            landed: paths(&["a.txt"])
+        }
+    );
+}
+
+#[test]
+fn settle_reads_modes_and_links() {
+    // A mode-only change and a link: settle compares mode as well as content.
+    let env = setup(&[("run.sh", FILE, b"#!/bin/sh\n"), ("l", LINK, b"a")]);
+    let files = vec![
+        env.change(
+            "run.sh",
+            Some((FILE, b"#!/bin/sh\n")),
+            Some((EXEC, b"#!/bin/sh\n")),
+        ),
+        env.change("l", Some((LINK, b"a")), Some((LINK, b"b"))),
+    ];
+    assert_eq!(env.settle(&files).state, Settle::Pending(files.clone()));
+    env.apply(&files).unwrap();
+    assert_eq!(fs::read_link(env.dir.join("l")).unwrap(), Path::new("b"));
+    assert_eq!(env.settle(&files).state, Settle::AllAfter);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The landing lock
+
+#[tokio::test]
+async fn landing_lock_waits_off_the_runtime() {
+    let env = setup(&[]);
+    drop(env.lock);
+    let (fusor, user) = (env.fx.fusor.clone(), env.user.clone());
+    let first = LandingLock::acquire(&fusor, &user, || panic!("the first acquire waited"))
+        .await
+        .unwrap();
+
+    let waited = Arc::new(AtomicBool::new(false));
+    let w = waited.clone();
+    let (f2, u2) = (fusor.clone(), user.clone());
+    let second = tokio::spawn(async move {
+        LandingLock::acquire(&f2, &u2, move || w.store(true, Ordering::SeqCst)).await
+    });
+    let ticks = Arc::new(AtomicU64::new(0));
+    let t = ticks.clone();
+    let ticker = tokio::spawn(async move {
+        loop {
+            t.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+        }
+    });
+    // This is a current-thread runtime: if the second acquire blocked it, nothing below runs.
+    while !waited.load(Ordering::SeqCst) {
+        tokio::task::yield_now().await;
+    }
+    let at_wait = ticks.load(Ordering::SeqCst);
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        ticks.load(Ordering::SeqCst) > at_wait,
+        "other tasks stopped running"
+    );
+    assert!(!second.is_finished(), "the second acquire did not wait");
+
+    drop(first);
+    let second = tokio::time::timeout(std::time::Duration::from_secs(10), second)
+        .await
+        .expect("the second acquire never got the lock")
+        .unwrap()
+        .unwrap();
+    ticker.abort();
+    drop(second);
+}

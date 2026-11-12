@@ -1,0 +1,1100 @@
+//! File-level landing (Rulings 30, 61, 74 and 90): the only code in Fusor that writes into the
+//! user's real work tree. It never runs git there, and it never overwrites what it has not
+//! checked: every target must still hold the content the plan recorded for it, or the landing
+//! is Tree moved and nothing is written.
+//!
+//! [`apply`] works in fixed phases:
+//!
+//! 1. **Stage.** `mkdirat` of `.fusor-<session-tag>-L<n>.stage/` at the top of the tree (mode
+//!    0700, failing if it exists), its `.owner` marker holding the intent's nonce, then every
+//!    `after` written there as `<i>`, its index in the plan.
+//! 2. **Verify.** Each target's parent is opened from the root with `openat` and `O_NOFOLLOW`,
+//!    and each target is checked against `before`: absent, or the same mode and blob ID. The
+//!    plan's own deletions count (Ruling 90): an added path is absent when all that is there is
+//!    a path the plan deletes, still at `before`, and a directory only when every entry under it
+//!    is one. Each target's nearest existing ancestor must be on the stage's filesystem.
+//! 3. **Branch.** The user's branch is read again and compared with the intent's (Ruling 30).
+//! 4. **Write.** Deletions, each re-checked just before its `unlinkat`; `rmdir` of the
+//!    directories they emptied; `mkdirat` of missing parents; then each addition and
+//!    modification, re-checked just before its own `renameat` (Ruling 74).
+//!
+//! Only an owned stage is ever removed: through its descriptor, after its marker matched, by
+//! unlinking the named temps and the marker and then `rmdir` of the stage. Nothing here deletes
+//! recursively, and a directory goes only by `rmdir`, so no content the plan did not check is
+//! ever removed.
+
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::fmt;
+use std::fs::File;
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileExt;
+use std::path::{Component, Path, PathBuf};
+
+use fusor_protocol::journal::{BranchState, FileChange, LandingId};
+use fusor_protocol::task::GitSha;
+
+use crate::capture::Hasher;
+use crate::diff;
+use crate::gitname::{self, GitName};
+use crate::harness::{HarnessRepo, ObjectFormat};
+use crate::merge::{self, MergeOutcome};
+use crate::runner::GitError;
+use crate::snapshot::Snapshot;
+use crate::user_repo::UserRepo;
+use crate::walk::{Dir, Kind, Stat};
+
+const MODE_FILE: u32 = 0o100644;
+const MODE_EXEC: u32 = 0o100755;
+const MODE_LINK: u32 = 0o120000;
+
+/// The stage's ownership marker.
+const MARKER: &[u8] = b".owner";
+/// The most bytes of a marker that are read.
+const MAX_MARKER: usize = 4096;
+/// The deepest directory a target check descends into, and the most entries it lists in one.
+const MAX_DEPTH: usize = 128;
+const MAX_ENTRIES: usize = 100_000;
+const CHUNK: usize = 1 << 20;
+
+/// A landing's stage directory and its owner nonce, both from the `LandingIntent`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stage {
+    pub path: PathBuf,
+    pub nonce: String,
+}
+
+/// Why [`apply`] wrote nothing, or stopped part-way.
+#[derive(Debug)]
+pub enum LandError {
+    /// A target no longer holds `before`, or sits under a symlinked or non-directory parent.
+    /// Nothing was renamed or deleted.
+    Moved { paths: Vec<PathBuf> },
+    /// An error after at least one path was written (renamed into place or deleted), with
+    /// those paths in plan order. The caller settles at once (Ruling 74).
+    Partial {
+        renamed: Vec<PathBuf>,
+        error: io::Error,
+    },
+    /// The user's branch is not the intent's. Nothing was written to the tree.
+    BranchChanged,
+    /// An error before anything was written to the tree, such as a stage that already exists or
+    /// a target on another filesystem.
+    Io(io::Error),
+}
+
+impl fmt::Display for LandError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LandError::Moved { paths } => {
+                write!(f, "the tree moved under the landing: ")?;
+                write_paths(f, paths)
+            }
+            LandError::Partial { renamed, error } => write!(
+                f,
+                "the landing stopped after writing {} path(s): {error}",
+                renamed.len()
+            ),
+            LandError::BranchChanged => {
+                f.write_str("the user's branch changed since the session started")
+            }
+            LandError::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for LandError {}
+
+fn write_paths(f: &mut fmt::Formatter<'_>, paths: &[PathBuf]) -> fmt::Result {
+    for (i, p) in paths.iter().enumerate() {
+        if i > 0 {
+            f.write_str(", ")?;
+        }
+        write!(f, "{}", p.display())?;
+    }
+    Ok(())
+}
+
+/// What a landing would write into the user's tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LandPlan {
+    /// The changes from the user's snapshot to the merged tree.
+    Clean { files: Vec<FileChange> },
+    /// The merge conflicted on these paths; nothing may be written.
+    TreeMoved { paths: Vec<PathBuf> },
+}
+
+/// Where a landing's files stand, from [`settle`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Settle {
+    /// Every path is at `after`.
+    AllAfter,
+    /// Every path is at `before` or `after`; these are the ones still at `before`.
+    Pending(Vec<FileChange>),
+    /// Some path is at neither: `moved` are those, and `landed` the paths at `after`.
+    Moved {
+        moved: Vec<PathBuf>,
+        landed: Vec<PathBuf>,
+    },
+}
+
+/// What [`settle`] did with the landing's stage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StageStatus {
+    /// There was no stage.
+    Absent,
+    /// The stage held this landing's marker, and it and its temps are gone.
+    Removed,
+    /// The stage has no marker, or another nonce, or is not a directory: it was left as it is.
+    Unowned { reason: String },
+    /// The stage is this landing's but could not be removed, for the reason given.
+    NotRemoved { reason: String },
+}
+
+/// [`settle`]'s report: where the files stand, and what became of the stage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settled {
+    pub state: Settle,
+    pub stage: StageStatus,
+}
+
+/// `<user_root>/.fusor-<session_tag>-L<n>.stage` (Rulings 61 and 75).
+pub fn stage_dir(user_root: &Path, session_tag: &str, landing: LandingId) -> PathBuf {
+    user_root.join(format!(".fusor-{session_tag}-{landing}.stage"))
+}
+
+/// Plans a landing of `theirs` onto the user's tree as snapshotted in `ours`: a three-way
+/// merge with `merge_base` as base. A clean merge lands the changes from the snapshot's tree
+/// to the merged tree; a conflict is Tree moved with the conflicted paths (Ruling 30). `user`
+/// is the repo the landing writes to; the plan itself reads only the harness repo.
+pub fn plan(
+    h: &HarnessRepo,
+    _user: &UserRepo,
+    ours: &Snapshot,
+    merge_base: &GitSha,
+    theirs: &GitSha,
+) -> Result<LandPlan, GitError> {
+    match merge::three_way(h, merge_base, &ours.commit, theirs)? {
+        MergeOutcome::Conflict { paths } => Ok(LandPlan::TreeMoved { paths }),
+        MergeOutcome::Clean { tree } => Ok(LandPlan::Clean {
+            files: diff::changes(h, &ours.tree, &tree)?,
+        }),
+    }
+}
+
+/// Writes `files` into `user`'s work tree through `stage`, as the module docs describe, after
+/// checking the branch is still `branch`. On any error an owned stage's temps, marker and then
+/// the stage are removed; a stage that already existed is never touched.
+pub fn apply(
+    user: &UserRepo,
+    h: &HarnessRepo,
+    files: &[FileChange],
+    stage: &Stage,
+    branch: &BranchState,
+) -> Result<(), LandError> {
+    run(user, h, files, stage, branch, &NoHooks)
+}
+
+/// Test hooks for [`apply_with_hooks`]. A hook that returns an error fails the landing at that
+/// point, as the same error from the filesystem would; a hook that panics stops it where it
+/// stands, as a killed process would, with nothing cleaned up.
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Default)]
+#[allow(clippy::type_complexity)]
+pub struct LandHooks<'a> {
+    /// Before temp `<i>` is written.
+    pub before_temp: Option<Box<dyn Fn(&usize) -> io::Result<()> + 'a>>,
+    /// After every temp is written, before the targets are verified.
+    pub after_temps: Option<Box<dyn Fn() -> io::Result<()> + 'a>>,
+    /// Before the deletion of a target.
+    pub before_unlink: Option<Box<dyn Fn(&Path) -> io::Result<()> + 'a>>,
+    /// Before the rename onto a target.
+    pub before_rename: Option<Box<dyn Fn(&Path) -> io::Result<()> + 'a>>,
+    /// The `st_dev` read for a target's nearest existing ancestor (a path relative to the
+    /// root, empty for the root): returns the device to use in its place.
+    pub st_dev: Option<Box<dyn Fn(&Path, u64) -> u64 + 'a>>,
+}
+
+/// [`apply`] with test hooks.
+#[cfg(any(test, feature = "test-util"))]
+pub fn apply_with_hooks(
+    user: &UserRepo,
+    h: &HarnessRepo,
+    files: &[FileChange],
+    stage: &Stage,
+    branch: &BranchState,
+    hooks: &LandHooks,
+) -> Result<(), LandError> {
+    run(user, h, files, stage, branch, hooks)
+}
+
+/// The points [`run`] calls out at; all no-ops outside tests.
+trait Hooks {
+    fn before_temp(&self, _i: usize) -> io::Result<()> {
+        Ok(())
+    }
+    fn after_temps(&self) -> io::Result<()> {
+        Ok(())
+    }
+    fn before_unlink(&self, _path: &Path) -> io::Result<()> {
+        Ok(())
+    }
+    fn before_rename(&self, _path: &Path) -> io::Result<()> {
+        Ok(())
+    }
+    fn st_dev(&self, _dir: &Path, dev: u64) -> u64 {
+        dev
+    }
+}
+
+struct NoHooks;
+
+impl Hooks for NoHooks {}
+
+#[cfg(any(test, feature = "test-util"))]
+impl Hooks for LandHooks<'_> {
+    fn before_temp(&self, i: usize) -> io::Result<()> {
+        self.before_temp.as_ref().map_or(Ok(()), |f| f(&i))
+    }
+    fn after_temps(&self) -> io::Result<()> {
+        self.after_temps.as_ref().map_or(Ok(()), |f| f())
+    }
+    fn before_unlink(&self, path: &Path) -> io::Result<()> {
+        self.before_unlink.as_ref().map_or(Ok(()), |f| f(path))
+    }
+    fn before_rename(&self, path: &Path) -> io::Result<()> {
+        self.before_rename.as_ref().map_or(Ok(()), |f| f(path))
+    }
+    fn st_dev(&self, dir: &Path, dev: u64) -> u64 {
+        self.st_dev.as_ref().map_or(dev, |f| f(dir, dev))
+    }
+}
+
+/// Settles a landing after a crash or a `Partial` (Rulings 61 and 74). It first removes the
+/// stage if, and only if, its marker holds `stage.nonce`, then reads every target. It writes
+/// nothing else, and matching contents never licenses a write: rolling forward goes through
+/// [`apply`] again.
+pub fn settle(user_root: &Path, h: &HarnessRepo, files: &[FileChange], stage: &Stage) -> Settled {
+    let root = match Dir::open_root(user_root) {
+        Ok(r) => r,
+        Err(e) => {
+            return Settled {
+                state: Settle::Moved {
+                    moved: files.iter().map(|f| f.path.clone()).collect(),
+                    landed: Vec::new(),
+                },
+                stage: StageStatus::NotRemoved {
+                    reason: format!("{}: {e}", user_root.display()),
+                },
+            };
+        }
+    };
+    let stage_status = match stage_name(user_root, stage) {
+        Ok(name) => remove_stage(&root, &name, &stage.nonce, files.len()),
+        Err(e) => StageStatus::Unowned {
+            reason: e.to_string(),
+        },
+    };
+    let format = h.hash_object_format();
+    let (mut pending, mut moved, mut landed) = (Vec::new(), Vec::new(), Vec::new());
+    for f in files {
+        let now = components(&f.path)
+            .ok()
+            .and_then(|c| current(&root, &c, format));
+        match now {
+            Some(now) if now == f.after => landed.push(f.path.clone()),
+            Some(now) if now == f.before => pending.push(f.clone()),
+            _ => moved.push(f.path.clone()),
+        }
+    }
+    let state = if !moved.is_empty() {
+        Settle::Moved { moved, landed }
+    } else if pending.is_empty() {
+        Settle::AllAfter
+    } else {
+        Settle::Pending(pending)
+    };
+    Settled {
+        state,
+        stage: stage_status,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// apply
+
+fn run(
+    user: &UserRepo,
+    h: &HarnessRepo,
+    files: &[FileChange],
+    stage: &Stage,
+    branch: &BranchState,
+    hooks: &dyn Hooks,
+) -> Result<(), LandError> {
+    let name = stage_name(user.root(), stage).map_err(LandError::Io)?;
+    let targets = check_files(files, &name).map_err(LandError::Io)?;
+    let root = Dir::open_root(user.root()).map_err(LandError::Io)?;
+    let sd = create_stage(&root, &name, stage).map_err(LandError::Io)?;
+    let landing = Landing {
+        user,
+        h,
+        files,
+        targets: &targets,
+        root: &root,
+        stage: &sd,
+        stage_path: &stage.path,
+        hooks,
+    };
+    let result = landing.run(branch);
+    drop(sd);
+    // On success and on every error alike. A crash never gets here, and `settle` removes it.
+    let _ = remove_stage(&root, &name, &stage.nonce, files.len());
+    result
+}
+
+/// The name of the stage under the root, refusing anything but a direct child of `root`
+/// named `.fusor-*.stage`, or an empty nonce.
+fn stage_name(root: &Path, stage: &Stage) -> io::Result<Vec<u8>> {
+    let refuse = |why: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a landing stage: {why}", stage.path.display()),
+        )
+    };
+    if stage.path.parent() != Some(root) {
+        return Err(refuse("it is not at the top of the tree"));
+    }
+    let name = stage
+        .path
+        .file_name()
+        .map(|n| n.as_bytes().to_vec())
+        .unwrap_or_default();
+    if !is_stage_name(&name) {
+        return Err(refuse("its name is not .fusor-*.stage"));
+    }
+    if stage.nonce.is_empty() || stage.nonce.as_bytes().contains(&0) {
+        return Err(refuse("its nonce is empty"));
+    }
+    Ok(name)
+}
+
+fn is_stage_name(name: &[u8]) -> bool {
+    name.len() > b".fusor-.stage".len()
+        && name.starts_with(b".fusor-")
+        && name.ends_with(b".stage")
+        && !name.contains(&b'/')
+}
+
+/// Each file's path as components, refusing an absolute or non-normal path, a `.git` name, a
+/// path inside a landing stage, a repeated path and a mode a landing cannot write (a gitlink).
+fn check_files(files: &[FileChange], stage: &[u8]) -> io::Result<Vec<Vec<Vec<u8>>>> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::with_capacity(files.len());
+    for f in files {
+        let comps = components(&f.path)?;
+        let refuse = |why: &str| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("cannot land {}: {why}", f.path.display()),
+            )
+        };
+        if comps[0] == stage || is_stage_name(&comps[0]) {
+            return Err(refuse("it is inside a landing stage"));
+        }
+        if !seen.insert(f.path.clone()) {
+            return Err(refuse("the plan names it twice"));
+        }
+        if f.before.is_none() && f.after.is_none() {
+            return Err(refuse("the plan changes nothing there"));
+        }
+        for (mode, id) in f.before.iter().chain(&f.after) {
+            if ![MODE_FILE, MODE_EXEC, MODE_LINK].contains(mode) {
+                return Err(refuse(&format!("mode {mode:o} is not a file or a symlink")));
+            }
+            GitSha::parse(id).map_err(|_| refuse(&format!("{id:?} is not an object ID")))?;
+        }
+        out.push(comps);
+    }
+    Ok(out)
+}
+
+/// `path`'s components, refusing anything but a relative path of plain names, and `.git`
+/// names in any form git refuses.
+fn components(path: &Path) -> io::Result<Vec<Vec<u8>>> {
+    let bad = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a plain relative path", path.display()),
+        )
+    };
+    let mut comps = Vec::new();
+    for c in path.components() {
+        let Component::Normal(name) = c else {
+            return Err(bad());
+        };
+        let name = name.as_bytes();
+        if name.contains(&0) || matches!(gitname::classify(name), GitName::Exact | GitName::Variant)
+        {
+            return Err(bad());
+        }
+        comps.push(name.to_vec());
+    }
+    if comps.is_empty() {
+        return Err(bad());
+    }
+    Ok(comps)
+}
+
+fn rel(comps: &[Vec<u8>]) -> PathBuf {
+    let mut p = PathBuf::new();
+    for c in comps {
+        p.push(std::ffi::OsStr::from_bytes(c));
+    }
+    p
+}
+
+/// Makes the stage (mode 0700, failing if anything is there) and writes its marker.
+fn create_stage(root: &Dir, name: &[u8], stage: &Stage) -> io::Result<Dir> {
+    match mkdirat(root, name, 0o700) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "the landing stage {} already exists and is not this landing's; it is left \
+                     as it is",
+                    stage.path.display()
+                ),
+            ));
+        }
+        Err(e) => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("{}: {e}", stage.path.display()),
+            ));
+        }
+    }
+    let made = root.open_dir(name).and_then(|sd| {
+        let mut marker = create_excl(&sd, MARKER, 0o600)?;
+        let written = marker
+            .write_all(stage.nonce.as_bytes())
+            .and_then(|()| marker.sync_all());
+        if let Err(e) = written {
+            let _ = unlinkat(&sd, MARKER, false);
+            return Err(e);
+        }
+        Ok(sd)
+    });
+    if made.is_err() {
+        // Only an empty directory goes, so this can remove nothing but what was just made.
+        let _ = unlinkat(root, name, true);
+    }
+    made
+}
+
+/// Removes the stage `name` under `root` if its marker holds `nonce`: temps `0` to `n - 1`, the
+/// marker, then `rmdir` of the stage. Anything else is left as it is.
+fn remove_stage(root: &Dir, name: &[u8], nonce: &str, n: usize) -> StageStatus {
+    let sd = match root.open_dir(name) {
+        Ok(d) => d,
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return StageStatus::Absent,
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+            return StageStatus::Unowned {
+                reason: "the stage is not a directory".into(),
+            };
+        }
+        Err(e) => {
+            return StageStatus::NotRemoved {
+                reason: e.to_string(),
+            };
+        }
+    };
+    match read_marker(&sd) {
+        Ok(Some(m)) if m == nonce.as_bytes() => {}
+        Ok(Some(_)) => {
+            return StageStatus::Unowned {
+                reason: "the stage's marker holds another nonce".into(),
+            };
+        }
+        Ok(None) => {
+            return StageStatus::Unowned {
+                reason: "the stage has no owner marker".into(),
+            };
+        }
+        Err(e) => {
+            return StageStatus::Unowned {
+                reason: format!("the stage's marker cannot be read: {e}"),
+            };
+        }
+    }
+    for i in 0..n {
+        match unlinkat(&sd, i.to_string().as_bytes(), false) {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
+            Err(e) => {
+                return StageStatus::NotRemoved {
+                    reason: format!("temp {i}: {e}"),
+                };
+            }
+        }
+    }
+    if let Err(e) = unlinkat(&sd, MARKER, false) {
+        return StageStatus::NotRemoved {
+            reason: format!("the marker: {e}"),
+        };
+    }
+    drop(sd);
+    match unlinkat(root, name, true) {
+        Ok(()) => StageStatus::Removed,
+        Err(e) => StageStatus::NotRemoved {
+            reason: format!("the stage holds files this landing did not write: {e}"),
+        },
+    }
+}
+
+/// The marker's bytes, or `None` if there is no marker. A marker that is not a regular file
+/// reads as an error.
+fn read_marker(sd: &Dir) -> io::Result<Option<Vec<u8>>> {
+    let st = match sd.lstat(MARKER) {
+        Ok(st) => st,
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if st.kind != Kind::File {
+        return Err(io::Error::other("the marker is not a regular file"));
+    }
+    let f = sd.open_file(MARKER)?;
+    if !crate::walk::fstat(&f)?.same_file(&st) {
+        return Err(io::Error::other("the marker changed while it was read"));
+    }
+    let mut buf = vec![0u8; MAX_MARKER];
+    let n = f.read_at(&mut buf, 0)?;
+    buf.truncate(n);
+    Ok(Some(buf))
+}
+
+/// One landing in progress.
+struct Landing<'a> {
+    user: &'a UserRepo,
+    h: &'a HarnessRepo,
+    files: &'a [FileChange],
+    targets: &'a [Vec<Vec<u8>>],
+    root: &'a Dir,
+    stage: &'a Dir,
+    stage_path: &'a Path,
+    hooks: &'a dyn Hooks,
+}
+
+/// What stopped the write phase.
+enum Stop {
+    Moved(PathBuf),
+    Io(io::Error),
+}
+
+impl From<io::Error> for Stop {
+    fn from(e: io::Error) -> Self {
+        Stop::Io(e)
+    }
+}
+
+impl Landing<'_> {
+    fn run(&self, branch: &BranchState) -> Result<(), LandError> {
+        for (i, f) in self.files.iter().enumerate() {
+            let Some((mode, id)) = &f.after else {
+                continue;
+            };
+            self.hooks.before_temp(i).map_err(LandError::Io)?;
+            self.write_temp(i, *mode, id).map_err(LandError::Io)?;
+        }
+        fsync(self.stage).map_err(LandError::Io)?;
+        self.hooks.after_temps().map_err(LandError::Io)?;
+
+        self.verify()?;
+
+        let now = self.user.branch().map_err(|e| LandError::Io(git_io(e)))?;
+        if now != *branch {
+            return Err(LandError::BranchChanged);
+        }
+
+        let mut done = Vec::new();
+        self.write(&mut done)
+            .map_err(|stop| match (done.is_empty(), stop) {
+                (true, Stop::Moved(p)) => LandError::Moved { paths: vec![p] },
+                (true, Stop::Io(e)) => LandError::Io(e),
+                (false, Stop::Moved(p)) => LandError::Partial {
+                    renamed: done.clone(),
+                    error: io::Error::other(format!("{} changed before its write", p.display())),
+                },
+                (false, Stop::Io(error)) => LandError::Partial {
+                    renamed: done.clone(),
+                    error,
+                },
+            })
+    }
+
+    /// Writes `after` for file `i` to temp `<i>` in the stage, synced. A file is created
+    /// `0666` or `0777` under the process umask, as git checks files out.
+    fn write_temp(&self, i: usize, mode: u32, id: &str) -> io::Result<()> {
+        let sha = GitSha::parse(id)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let bytes = self.h.read_blob(&sha).map_err(git_io)?;
+        let name = i.to_string();
+        if mode == MODE_LINK {
+            return symlinkat(&bytes, self.stage, name.as_bytes());
+        }
+        let perm = if mode == MODE_EXEC { 0o777 } else { 0o666 };
+        let mut f = create_excl(self.stage, name.as_bytes(), perm)?;
+        f.write_all(&bytes)?;
+        f.sync_all()
+    }
+
+    /// Checks every target against `before`, taking the plan's deletions into account, and
+    /// every target's nearest existing ancestor against the stage's device.
+    fn verify(&self) -> Result<(), LandError> {
+        let format = self.h.hash_object_format();
+        let io = LandError::Io;
+        let stage_dev = self.stage.stat().map_err(io)?.dev;
+        let mut moved: Vec<PathBuf> = Vec::new();
+        let mut exdev: Option<io::Error> = None;
+        let mut check_dev = |dir: &Dir, at: &[Vec<u8>], path: &Path| -> Result<(), LandError> {
+            let dev = self
+                .hooks
+                .st_dev(&rel(at), dir.stat().map_err(LandError::Io)?.dev);
+            if dev != stage_dev && exdev.is_none() {
+                exdev = Some(io::Error::new(
+                    io::ErrorKind::CrossesDevices,
+                    format!(
+                        "{} is on another filesystem than the landing stage {}, so it cannot \
+                         be renamed into place",
+                        path.display(),
+                        self.stage_path.display()
+                    ),
+                ));
+            }
+            Ok(())
+        };
+        // The deletions found at `before`, by identity, with their paths.
+        let mut deleted: HashMap<(u64, u64), PathBuf> = HashMap::new();
+
+        for (f, comps) in self.files.iter().zip(self.targets) {
+            let Some(before) = &f.before else { continue };
+            let (parent, last) = comps.split_at(comps.len() - 1);
+            match open_parent(self.root, parent).map_err(io)? {
+                Parent::Open(dir) => {
+                    check_dev(&dir, parent, &f.path)?;
+                    match entry(&dir, &last[0], format).map_err(io)? {
+                        Found::Entry { mode, id, stat }
+                            if (mode, id.as_str()) == (before.0, before.1.as_str()) =>
+                        {
+                            if f.after.is_none() {
+                                deleted.insert((stat.dev, stat.ino), f.path.clone());
+                            }
+                        }
+                        _ => moved.push(f.path.clone()),
+                    }
+                }
+                Parent::Short { .. } => moved.push(f.path.clone()),
+            }
+        }
+
+        // An entry counts as one of the plan's deletions if it is the same file: at the same
+        // path, or, for a file with one link, at a path that names it another way (a case-only
+        // rename on a case-insensitive filesystem).
+        let is_deleted = |st: &Stat, path: &Path| {
+            deleted
+                .get(&(st.dev, st.ino))
+                .is_some_and(|p| p == path || st.nlink == 1)
+        };
+        for (f, comps) in self.files.iter().zip(self.targets) {
+            if f.before.is_some() {
+                continue;
+            }
+            let (parent, last) = comps.split_at(comps.len() - 1);
+            match open_parent(self.root, parent).map_err(io)? {
+                Parent::Short {
+                    at,
+                    deepest,
+                    blocker,
+                } => {
+                    check_dev(&deepest, &parent[..at], &f.path)?;
+                    if let Some(st) = blocker
+                        && !is_deleted(&st, &rel(&parent[..=at]))
+                    {
+                        moved.push(f.path.clone());
+                    }
+                }
+                Parent::Open(dir) => {
+                    check_dev(&dir, parent, &f.path)?;
+                    let st = match dir.lstat(&last[0]) {
+                        Ok(st) => st,
+                        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
+                        Err(e) => return Err(LandError::Io(e)),
+                    };
+                    let absent = if st.kind == Kind::Dir {
+                        let sub = dir.open_dir(&last[0]).map_err(io)?;
+                        sub.stat().map_err(io)?.same_file(&st)
+                            && only_deletions(&sub, &f.path, &is_deleted, 0).map_err(io)?
+                    } else {
+                        is_deleted(&st, &f.path)
+                    };
+                    if !absent {
+                        moved.push(f.path.clone());
+                    }
+                }
+            }
+        }
+
+        if !moved.is_empty() {
+            moved.dedup();
+            return Err(LandError::Moved { paths: moved });
+        }
+        if let Some(e) = exdev {
+            return Err(LandError::Io(e));
+        }
+        Ok(())
+    }
+
+    /// The write phase: deletions, `rmdir` of the directories they emptied, then additions and
+    /// modifications with their missing parents made. Each path written is pushed to `done`.
+    fn write(&self, done: &mut Vec<PathBuf>) -> Result<(), Stop> {
+        let format = self.h.hash_object_format();
+        let deletions: Vec<(&FileChange, &Vec<Vec<u8>>)> = self
+            .files
+            .iter()
+            .zip(self.targets)
+            .filter(|(f, _)| f.after.is_none())
+            .collect();
+        for (f, comps) in &deletions {
+            self.hooks.before_unlink(&f.path)?;
+            let (parent, last) = comps.split_at(comps.len() - 1);
+            let Parent::Open(dir) = open_parent(self.root, parent)? else {
+                return Err(Stop::Moved(f.path.clone()));
+            };
+            match entry(&dir, &last[0], format)? {
+                Found::Entry { mode, id, .. }
+                    if f.before
+                        .as_ref()
+                        .is_some_and(|(m, i)| *m == mode && *i == id) => {}
+                _ => return Err(Stop::Moved(f.path.clone())),
+            }
+            unlinkat(&dir, &last[0], false)?;
+            done.push(f.path.clone());
+        }
+        for (_, comps) in &deletions {
+            // From the deepest parent up, stopping at the first that is not empty.
+            for k in (1..comps.len()).rev() {
+                let (parent, last) = comps[..k].split_at(k - 1);
+                let Ok(Parent::Open(dir)) = open_parent(self.root, parent) else {
+                    break;
+                };
+                if unlinkat(&dir, &last[0], true).is_err() {
+                    break;
+                }
+            }
+        }
+
+        for (i, (f, comps)) in self.files.iter().zip(self.targets).enumerate() {
+            if f.after.is_none() {
+                continue;
+            }
+            self.hooks.before_rename(&f.path)?;
+            let (parent, last) = comps.split_at(comps.len() - 1);
+            let Some(dir) = make_parents(self.root, parent)? else {
+                return Err(Stop::Moved(f.path.clone()));
+            };
+            let now = match dir.lstat(&last[0]) {
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => None,
+                Err(e) => return Err(e.into()),
+                Ok(_) => match entry(&dir, &last[0], format)? {
+                    Found::Entry { mode, id, .. } => Some((mode, id)),
+                    _ => return Err(Stop::Moved(f.path.clone())),
+                },
+            };
+            if now != f.before {
+                return Err(Stop::Moved(f.path.clone()));
+            }
+            renameat(self.stage, i.to_string().as_bytes(), &dir, &last[0])?;
+            done.push(f.path.clone());
+        }
+        let _ = fsync(self.root);
+        Ok(())
+    }
+}
+
+/// Whether every entry under `dir`, at any depth, is one of the plan's deletions, and there is
+/// at least one. An empty directory, or one holding anything else, is content the plan did not
+/// check.
+fn only_deletions(
+    dir: &Dir,
+    path: &Path,
+    is_deleted: &dyn Fn(&Stat, &Path) -> bool,
+    depth: usize,
+) -> io::Result<bool> {
+    if depth > MAX_DEPTH {
+        return Ok(false);
+    }
+    let names = dir.names(MAX_ENTRIES)?;
+    if names.is_empty() || names.len() > MAX_ENTRIES {
+        return Ok(false);
+    }
+    for name in names {
+        let p = path.join(std::ffi::OsStr::from_bytes(&name));
+        let st = dir.lstat(&name)?;
+        let ok = if st.kind == Kind::Dir {
+            !matches!(gitname::classify(&name), GitName::Exact | GitName::Variant) && {
+                let sub = dir.open_dir(&name)?;
+                sub.stat()?.same_file(&st) && only_deletions(&sub, &p, is_deleted, depth + 1)?
+            }
+        } else {
+            is_deleted(&st, &p)
+        };
+        if !ok {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reading the tree
+
+/// Where a target's parent stands.
+enum Parent {
+    /// Every component is a real directory, and this is the parent.
+    Open(Dir),
+    /// Component `at` is missing (`blocker` `None`) or not a directory (its `lstat`);
+    /// `deepest` is the last directory reached.
+    Short {
+        at: usize,
+        deepest: Dir,
+        blocker: Option<Stat>,
+    },
+}
+
+/// Opens `comps` from `root`, one component at a time, with `O_NOFOLLOW`.
+fn open_parent(root: &Dir, comps: &[Vec<u8>]) -> io::Result<Parent> {
+    let mut cur = root.open_dir(b".")?;
+    for (at, c) in comps.iter().enumerate() {
+        let st = match cur.lstat(c) {
+            Ok(st) => st,
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                return Ok(Parent::Short {
+                    at,
+                    deepest: cur,
+                    blocker: None,
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        if st.kind != Kind::Dir {
+            return Ok(Parent::Short {
+                at,
+                deepest: cur,
+                blocker: Some(st),
+            });
+        }
+        let next = cur.open_dir(c)?;
+        if !next.stat()?.same_file(&st) {
+            return Err(io::Error::other("a directory changed while it was opened"));
+        }
+        cur = next;
+    }
+    Ok(Parent::Open(cur))
+}
+
+/// Opens `comps` from `root`, making each missing directory (`0777` under the umask). `None`
+/// if a component is not a directory.
+fn make_parents(root: &Dir, comps: &[Vec<u8>]) -> io::Result<Option<Dir>> {
+    let mut cur = root.open_dir(b".")?;
+    for c in comps {
+        let st = match cur.lstat(c) {
+            Ok(st) => st,
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                match mkdirat(&cur, c, 0o777) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e),
+                }
+                cur.lstat(c)?
+            }
+            Err(e) => return Err(e),
+        };
+        if st.kind != Kind::Dir {
+            return Ok(None);
+        }
+        let next = cur.open_dir(c)?;
+        if !next.stat()?.same_file(&st) {
+            return Ok(None);
+        }
+        cur = next;
+    }
+    Ok(Some(cur))
+}
+
+/// What is at a name.
+enum Found {
+    Absent,
+    Dir,
+    /// A regular file or symlink, as its git mode and blob ID in the harness repo's format.
+    Entry {
+        mode: u32,
+        id: String,
+        stat: Stat,
+    },
+    /// A FIFO, socket or device, or a file that changed while it was read.
+    Other,
+}
+
+/// Reads `name` in `dir` without following a link: a file is opened `O_NOFOLLOW` and hashed
+/// through its descriptor, a link's target is hashed as its content.
+fn entry(dir: &Dir, name: &[u8], format: ObjectFormat) -> io::Result<Found> {
+    let st = match dir.lstat(name) {
+        Ok(st) => st,
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(Found::Absent),
+        Err(e) => return Err(e),
+    };
+    match st.kind {
+        Kind::Dir => Ok(Found::Dir),
+        Kind::Other => Ok(Found::Other),
+        Kind::Symlink => {
+            let target = dir.readlink(name)?;
+            let mut h = Hasher::blob(format, target.len() as u64);
+            h.update(&target);
+            Ok(Found::Entry {
+                mode: MODE_LINK,
+                id: h.finish(),
+                stat: st,
+            })
+        }
+        Kind::File => {
+            let f = dir.open_file(name)?;
+            let now = crate::walk::fstat(&f)?;
+            if !now.same_file(&st) {
+                return Ok(Found::Other);
+            }
+            let Some(id) = hash_file(&f, now.size, format)? else {
+                return Ok(Found::Other);
+            };
+            let mode = if now.owner_exec { MODE_EXEC } else { MODE_FILE };
+            Ok(Found::Entry {
+                mode,
+                id,
+                stat: now,
+            })
+        }
+    }
+}
+
+/// The blob ID of `f`'s `len` bytes, or `None` if it does not hold exactly `len` bytes (it
+/// changed while being read).
+fn hash_file(f: &File, len: u64, format: ObjectFormat) -> io::Result<Option<String>> {
+    let mut h = Hasher::blob(format, len);
+    let mut buf = vec![0u8; CHUNK.min(usize::try_from(len).unwrap_or(CHUNK)).max(1)];
+    let mut off = 0u64;
+    while off < len {
+        let want = usize::try_from(len - off)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        let n = match f.read_at(&mut buf[..want], off) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if n == 0 {
+            return Ok(None);
+        }
+        h.update(&buf[..n]);
+        off += n as u64;
+    }
+    let mut one = [0u8; 1];
+    if f.read_at(&mut one, len)? != 0 {
+        return Ok(None);
+    }
+    Ok(Some(h.finish()))
+}
+
+/// The path's current side for [`settle`]: `Some(None)` when no file or link is there (missing,
+/// a directory, or under a non-directory), `Some(Some(..))` for a file or link, and `None` when
+/// it cannot be read or is something else, which matches neither side.
+fn current(root: &Dir, comps: &[Vec<u8>], format: ObjectFormat) -> Option<Option<(u32, String)>> {
+    let (parent, last) = comps.split_at(comps.len() - 1);
+    match open_parent(root, parent).ok()? {
+        Parent::Short { .. } => Some(None),
+        Parent::Open(dir) => match entry(&dir, &last[0], format).ok()? {
+            Found::Absent | Found::Dir => Some(None),
+            Found::Entry { mode, id, .. } => Some(Some((mode, id))),
+            Found::Other => None,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Descriptor-relative writes
+
+fn cstr(bytes: &[u8]) -> io::Result<CString> {
+    CString::new(bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in name"))
+}
+
+fn check(ret: libc::c_int) -> io::Result<libc::c_int> {
+    if ret < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(ret)
+    }
+}
+
+fn mkdirat(dir: &Dir, name: &[u8], mode: libc::mode_t) -> io::Result<()> {
+    let c = cstr(name)?;
+    // SAFETY: `c` is NUL-terminated and the descriptor is open.
+    check(unsafe { libc::mkdirat(dir.as_raw_fd(), c.as_ptr(), mode) })?;
+    Ok(())
+}
+
+/// Creates `name` in `dir` for writing: never an existing entry, never through a link.
+fn create_excl(dir: &Dir, name: &[u8], mode: libc::c_uint) -> io::Result<File> {
+    let c = cstr(name)?;
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `c` is NUL-terminated and the descriptor is open.
+    let fd = check(unsafe { libc::openat(dir.as_raw_fd(), c.as_ptr(), flags, mode) })?;
+    // SAFETY: `fd` was just returned by `openat` and is owned by nothing else.
+    Ok(File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+fn symlinkat(target: &[u8], dir: &Dir, name: &[u8]) -> io::Result<()> {
+    let (t, c) = (cstr(target)?, cstr(name)?);
+    // SAFETY: both strings are NUL-terminated and the descriptor is open.
+    check(unsafe { libc::symlinkat(t.as_ptr(), dir.as_raw_fd(), c.as_ptr()) })?;
+    Ok(())
+}
+
+/// `unlinkat`, or with `rmdir` an `unlinkat(AT_REMOVEDIR)`, which removes only an empty
+/// directory.
+fn unlinkat(dir: &Dir, name: &[u8], rmdir: bool) -> io::Result<()> {
+    let c = cstr(name)?;
+    let flags = if rmdir { libc::AT_REMOVEDIR } else { 0 };
+    // SAFETY: `c` is NUL-terminated and the descriptor is open.
+    check(unsafe { libc::unlinkat(dir.as_raw_fd(), c.as_ptr(), flags) })?;
+    Ok(())
+}
+
+fn renameat(from: &Dir, from_name: &[u8], to: &Dir, to_name: &[u8]) -> io::Result<()> {
+    let (f, t) = (cstr(from_name)?, cstr(to_name)?);
+    // SAFETY: both strings are NUL-terminated and both descriptors are open.
+    check(unsafe { libc::renameat(from.as_raw_fd(), f.as_ptr(), to.as_raw_fd(), t.as_ptr()) })?;
+    Ok(())
+}
+
+fn fsync(dir: &Dir) -> io::Result<()> {
+    // SAFETY: the descriptor is open.
+    check(unsafe { libc::fsync(dir.as_raw_fd()) })?;
+    Ok(())
+}
+
+fn git_io(e: GitError) -> io::Error {
+    match e {
+        GitError::Io(e) => e,
+        other => io::Error::other(other.to_string()),
+    }
+}

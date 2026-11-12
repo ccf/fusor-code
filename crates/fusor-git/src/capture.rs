@@ -657,13 +657,13 @@ impl<'a> Stream<'a> {
 }
 
 /// A blob hash in the harness repo's object format.
-enum Hasher {
+pub(crate) enum Hasher {
     Sha1(sha1::Sha1),
     Sha256(sha2::Sha256),
 }
 
 impl Hasher {
-    fn blob(format: ObjectFormat, len: u64) -> Hasher {
+    pub(crate) fn blob(format: ObjectFormat, len: u64) -> Hasher {
         let mut h = match format {
             ObjectFormat::Sha1 => Hasher::Sha1(sha1::Sha1::new()),
             ObjectFormat::Sha256 => Hasher::Sha256(sha2::Sha256::new()),
@@ -672,14 +672,14 @@ impl Hasher {
         h
     }
 
-    fn update(&mut self, b: &[u8]) {
+    pub(crate) fn update(&mut self, b: &[u8]) {
         match self {
             Hasher::Sha1(h) => h.update(b),
             Hasher::Sha256(h) => h.update(b),
         }
     }
 
-    fn finish(self) -> String {
+    pub(crate) fn finish(self) -> String {
         let bytes: Vec<u8> = match self {
             Hasher::Sha1(h) => h.finalize().to_vec(),
             Hasher::Sha256(h) => h.finalize().to_vec(),
