@@ -387,12 +387,29 @@ struct Ignore {
     excludes_file: Gitignore,
 }
 
+/// Bytes as text the `ignore` crate can take. Its matcher works on bytes, so valid UTF-8 is
+/// kept as it is and matches byte for byte, as in git. Only a byte that is not part of valid
+/// UTF-8 is replaced, by its own code point in a private-use block, the same way in patterns
+/// and in paths, so a rule naming such a byte matches exactly that byte (not the U+FFFD a lossy
+/// decode would give every such byte). Limits, against git: a `?` or a bracket class does not
+/// match such a byte, and globset's classes match ASCII only.
+fn rule_text(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        out.push_str(chunk.valid());
+        for &b in chunk.invalid() {
+            out.push(char::from_u32(0xF700 + u32::from(b)).unwrap_or(char::REPLACEMENT_CHARACTER));
+        }
+    }
+    out
+}
+
 fn add_lines(b: &mut GitignoreBuilder, data: &[u8]) {
     let data = data.strip_prefix("\u{feff}".as_bytes()).unwrap_or(data);
     for line in data.split(|c| *c == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         // A pattern that does not parse matches nothing, as in git.
-        let _ = b.add_line(None, &String::from_utf8_lossy(line));
+        let _ = b.add_line(None, &rule_text(line));
     }
 }
 
@@ -438,13 +455,14 @@ impl Ignore {
     }
 
     fn builder(&self, dir: &Path) -> GitignoreBuilder {
-        let mut b = GitignoreBuilder::new(dir);
+        let mut b = GitignoreBuilder::new(rule_text(dir.as_os_str().as_bytes()));
         let _ = b.case_insensitive(self.icase);
         b
     }
 
     fn ignored(&self, path: &[u8], is_dir: bool) -> bool {
         let full = self.root.join(OsStr::from_bytes(path));
+        let full = PathBuf::from(rule_text(full.as_os_str().as_bytes()));
         let sets = std::iter::once(&self.extra)
             .chain(self.dirs.iter().rev())
             .chain([&self.info_exclude, &self.excludes_file]);
@@ -463,6 +481,15 @@ impl Ignore {
 
 fn build(b: &GitignoreBuilder) -> Gitignore {
     b.build().unwrap_or_else(|_| Gitignore::empty())
+}
+
+/// What a directory's `.gitignore` gives the walk.
+enum Rules {
+    Read(Gitignore),
+    /// None (a symlinked `.gitignore`, which git does not follow either).
+    None,
+    /// Unreadable rules: the directory keeps its base.
+    KeepBase,
 }
 
 /// A file entry of the commit: its mode, where its content is, and its path.
@@ -867,12 +894,18 @@ impl Walker<'_, '_> {
             }));
         }
         let mut pushed = false;
-        if !in_ignored
-            && names.iter().any(|n| n == b".gitignore")
-            && let Some(gi) = self.read_gitignore(dir, prefix)?
-        {
-            self.ignore.dirs.push(gi);
-            pushed = true;
+        if !in_ignored && names.iter().any(|n| n == b".gitignore") {
+            match self.read_gitignore(dir, prefix)? {
+                Rules::Read(gi) => {
+                    self.ignore.dirs.push(gi);
+                    pushed = true;
+                }
+                Rules::None => {}
+                Rules::KeepBase => {
+                    self.keep_base_under(prefix.strip_suffix(b"/").unwrap_or(prefix));
+                    return Ok(());
+                }
+            }
         }
         let result = self.walk_names(dir, prefix, &names, in_ignored, depth);
         if pushed {
@@ -930,25 +963,46 @@ impl Walker<'_, '_> {
 
     /// Reads `<prefix>.gitignore` as data through `dir`. Like git, never through a link: a
     /// symlinked one is flagged and not followed (the link itself is captured as a link).
-    fn read_gitignore(&mut self, dir: &Dir, prefix: &[u8]) -> Result<Option<Gitignore>, Fatal> {
+    /// Reads `<prefix>.gitignore` as data through `dir`. Like git, never through a link: a
+    /// symlinked one is flagged and not followed (the link itself is captured as a link), and
+    /// the directory is walked without it. Rules that cannot be read safely (on another device,
+    /// over the size cap, not a regular file, changed or unreadable) are never read and keep
+    /// the whole directory at its base: walking it without them could capture what they ignore.
+    fn read_gitignore(&mut self, dir: &Dir, prefix: &[u8]) -> Result<Rules, Fatal> {
         let path = join(prefix, b".gitignore");
+        let cap = self.caps.per_file.min(MAX_IGNORE_FILE);
         let refuse = |r: &str| Skip::Refuse(r.to_owned());
         // `Skip::from` makes running out of descriptors fatal; anything else refuses the rules.
-        let read = (|| -> Result<Option<Vec<u8>>, Skip> {
+        let read = (|| -> Result<Rules, Skip> {
+            // Everything is decided from the `lstat` before the file is opened.
             let st = dir.lstat(b".gitignore")?;
+            if crosses_device(self.root_dev, &st) {
+                self.flag(Flag::CrossDevice {
+                    path: path_buf(&path),
+                });
+                return Ok(Rules::KeepBase);
+            }
             match st.kind {
                 Kind::File => {}
-                Kind::Symlink => return Ok(None),
+                Kind::Symlink => {
+                    self.flag(Flag::Symlink {
+                        path: path_buf(&path),
+                    });
+                    return Ok(Rules::None);
+                }
                 _ => return Err(refuse("not a regular file")),
+            }
+            if st.size > cap {
+                self.flag(Flag::Oversize {
+                    path: path_buf(&path),
+                });
+                return Ok(Rules::KeepBase);
             }
             (self.hook)(&path_buf(&path));
             let f = dir.open_file(b".gitignore")?;
             let fst = walk::fstat(&f)?;
-            if !fst.same_file(&st) {
+            if !fst.same_file(&st) || fst.size > cap {
                 return Err(refuse("changed during capture"));
-            }
-            if fst.size > MAX_IGNORE_FILE {
-                return Err(refuse(&format!("larger than {MAX_IGNORE_FILE} bytes")));
             }
             let mut data = Vec::new();
             let ok = read_exact_len(&f, fst.size, |b| {
@@ -958,25 +1012,20 @@ impl Walker<'_, '_> {
             if !ok {
                 return Err(refuse("changed during capture"));
             }
-            Ok(Some(data))
+            let mut b = self
+                .ignore
+                .builder(&self.ignore.root.join(OsStr::from_bytes(prefix)));
+            add_lines(&mut b, &data);
+            Ok(Rules::Read(build(&b)))
         })();
         match read {
-            Ok(Some(data)) => {
-                let mut b = self
-                    .ignore
-                    .builder(&self.ignore.root.join(OsStr::from_bytes(prefix)));
-                add_lines(&mut b, &data);
-                Ok(Some(build(&b)))
-            }
-            Ok(None) => {
-                self.flag(Flag::Symlink {
-                    path: path_buf(&path),
-                });
-                Ok(None)
-            }
+            Ok(rules) => Ok(rules),
             Err(Skip::Refuse(reason)) => {
-                self.refuse(&path, &format!("ignore rules not read: {reason}"));
-                Ok(None)
+                self.refuse(
+                    &path,
+                    &format!("ignore rules not read: {reason}; directory kept at base"),
+                );
+                Ok(Rules::KeepBase)
             }
             Err(Skip::Fatal(f)) => Err(f),
         }
@@ -1030,6 +1079,9 @@ impl Walker<'_, '_> {
             Kind::Symlink if gitname::classify(name) == GitName::Gitmodules => Err(Skip::Refuse(
                 "a symlink named as .gitmodules, which git refuses".into(),
             )),
+            Kind::Symlink | Kind::File if self.keeps_under(path) => Err(Skip::Refuse(
+                "would replace a directory holding a path kept at its base; base kept".into(),
+            )),
             Kind::Symlink | Kind::File => {
                 let secret = is_secret_name(&path_buf(path));
                 if secret && base.is_none() {
@@ -1039,12 +1091,12 @@ impl Walker<'_, '_> {
                     return Ok(());
                 }
                 let changed = if st.kind == Kind::Symlink {
-                    self.symlink(dir, name, path)?
+                    self.symlink(dir, name, path, &st)?
                 } else {
-                    match self.file(dir, name, path, &st)? {
-                        Some(changed) => changed,
-                        None => return Ok(()),
-                    }
+                    self.file(dir, name, path, &st)?
+                };
+                let Some(changed) = changed else {
+                    return Ok(());
                 };
                 if secret && changed {
                     self.flag(Flag::SecretName {
@@ -1074,6 +1126,16 @@ impl Walker<'_, '_> {
         Ok(())
     }
 
+    /// Whether a `keep_base` path lies under `path`, so writing `path` as a file or link would
+    /// erase it.
+    fn keeps_under(&self, path: &[u8]) -> bool {
+        let under = join(path, b"/");
+        self.keep
+            .range(under.clone()..)
+            .next()
+            .is_some_and(|k| k.starts_with(&under))
+    }
+
     /// The base entry's ID if `path` was a blob in the base.
     fn base_blob(&self, path: &[u8]) -> Option<&GitSha> {
         self.base
@@ -1084,14 +1146,31 @@ impl Walker<'_, '_> {
     }
 
     /// Returns whether the link differs from its base entry.
-    fn symlink(&mut self, dir: &Dir, name: &[u8], path: &[u8]) -> Result<bool, Skip> {
+    /// Captures a link. Returns whether it differs from its base entry, in content or mode,
+    /// or `None` if its target is over the per-file cap and it was not stored.
+    fn symlink(
+        &mut self,
+        dir: &Dir,
+        name: &[u8],
+        path: &[u8],
+        st: &Stat,
+    ) -> Result<Option<bool>, Skip> {
+        if st.size > self.caps.per_file {
+            self.oversize(path);
+            return Ok(None);
+        }
         let target = dir.readlink(name)?;
+        if target.len() as u64 > self.caps.per_file {
+            self.oversize(path);
+            return Ok(None);
+        }
         let mut h = Hasher::blob(self.format, target.len() as u64);
         h.update(&target);
         let id = h.finish();
         if let Some(sha) = self.base_blob(path).filter(|s| s.as_str() == id).cloned() {
+            let changed = self.base.entries[path].mode != MODE_LINK;
             self.add(MODE_LINK, DataRef::Object(sha), path);
-            return Ok(false);
+            return Ok(Some(changed));
         }
         let len = target.len() as u64;
         self.reserve(path, len)?;
@@ -1103,7 +1182,7 @@ impl Walker<'_, '_> {
         })()
         .map_err(|e| Skip::Fatal(Fatal::Write(e)))?;
         self.add(MODE_LINK, DataRef::Mark(mark), path);
-        Ok(true)
+        Ok(Some(true))
     }
 
     /// Counts `len` content bytes, and the blob's line, toward the total cap, refusing the
@@ -1168,8 +1247,11 @@ impl Walker<'_, '_> {
                 }
                 let id = h.finish();
                 if base.as_str() == id {
+                    // Same content; a mode change (the exec bit, or a link that became a
+                    // file) is still a change.
+                    let changed = self.base.entries[path].mode != mode;
                     self.add(mode, DataRef::Object(base), path);
-                    return Ok(Some(false));
+                    return Ok(Some(changed));
                 }
                 Some(id)
             }
@@ -1306,6 +1388,52 @@ mod device_tests {
         assert!(c.flags.is_empty(), "{:?}", c.flags);
         assert_ne!(c.tree, base_tree);
     }
+
+    #[test]
+    fn a_gitignore_on_another_device_is_never_read_and_keeps_its_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tmp.path().canonicalize().unwrap();
+        let home = tmp.join("home");
+        let repo = tmp.join("u");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(repo.join(".gitignore"), b"*.log\n").unwrap();
+        std::fs::write(repo.join("a.txt"), b"a\n").unwrap();
+        git(&repo, &home, &["init", "-q"]);
+        git(&repo, &home, &["add", "-A"]);
+        git(&repo, &home, &["commit", "-q", "-m", "base"]);
+        let user = UserRepo::discover_with(&repo, UserEnv::isolated(&home)).unwrap();
+        let h = HarnessRepo::open_or_create(&tmp.join("fusor"), &user).unwrap();
+        let base = h.resolve("HEAD").unwrap().unwrap();
+        std::fs::write(repo.join("a.txt"), b"changed\n").unwrap();
+        // Unreadable, so an attempt to read the rules would show up as a different flag.
+        let rules = repo.join(".gitignore");
+        std::fs::set_permissions(&rules, std::os::unix::fs::PermissionsExt::from_mode(0o000))
+            .unwrap();
+        let c = run(
+            &h,
+            &repo,
+            &base,
+            "refs/fusor/capture/x",
+            &IgnoreSources::default(),
+            &BTreeMap::new(),
+            Caps::default(),
+            "m",
+            &mut |_| {},
+            Some(u64::MAX),
+        )
+        .unwrap();
+        std::fs::set_permissions(&rules, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+            .unwrap();
+        let base_tree = h.resolve(&format!("{base}^{{tree}}")).unwrap().unwrap();
+        assert_eq!(c.tree, base_tree);
+        assert_eq!(
+            c.flags,
+            vec![Flag::CrossDevice {
+                path: ".gitignore".into()
+            }]
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1419,6 +1547,23 @@ mod tests {
         s.payload(b"abcdef").unwrap();
         s.end_blob().unwrap();
         assert_eq!(out, b"blob\nmark :1\ndata 2\nab\n");
+    }
+
+    #[test]
+    fn ignore_rules_match_bytes_not_their_lossy_text() {
+        use super::{Ignore, add_lines, build};
+        let root = std::path::Path::new("/r\u{e9}");
+        let mut ig = Ignore::new(root, &crate::user_repo::IgnoreSources::default()).unwrap();
+        let mut b = ig.builder(root);
+        add_lines(&mut b, "private\u{fffd}.never\ncaf\u{e9}.tmp\n".as_bytes());
+        add_lines(&mut b, b"private\xff.log\n");
+        ig.dirs.push(build(&b));
+        assert!(ig.ignored(b"private\xff.log", false));
+        assert!(!ig.ignored("private\u{fffd}.log".as_bytes(), false));
+        assert!(!ig.ignored(b"private\xfe.log", false));
+        // Valid UTF-8 is matched byte for byte, as globset and git both do.
+        assert!(ig.ignored("caf\u{e9}.tmp".as_bytes(), false));
+        assert!(!ig.ignored(b"cafe.tmp", false));
     }
 
     #[test]

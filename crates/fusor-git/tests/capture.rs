@@ -1227,3 +1227,159 @@ fn descriptor_exhaustion_reading_a_gitignore_is_fatal() {
     }
     assert!(!env.ref_exists());
 }
+
+fn capture_keep(env: &Env, keep: &BTreeMap<PathBuf, String>) -> Capture {
+    capture(
+        &env.h,
+        &env.dir,
+        &env.base,
+        REF,
+        &env.src(),
+        keep,
+        Caps::default(),
+        "m",
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_kept_path_survives_its_parent_becoming_a_file_or_a_link() {
+    for link in [false, true] {
+        let env = setup(&[
+            ("dir/data.bin", 0o644, b"stored\n"),
+            ("dir/other", 0o644, b"o\n"),
+        ]);
+        fs::remove_dir_all(env.dir.join("dir")).unwrap();
+        if link {
+            symlink("/etc", env.dir.join("dir")).unwrap();
+        } else {
+            env.write("dir", b"now a file\n");
+        }
+        let keep = BTreeMap::from([(PathBuf::from("dir/data.bin"), "filter".to_owned())]);
+        let c = capture_keep(&env, &keep);
+        let base = env.tree(&env.base_tree());
+        let t = env.tree(&c.tree);
+        assert_eq!(
+            t[Path::new("dir/data.bin")],
+            base[Path::new("dir/data.bin")],
+            "link={link}"
+        );
+        assert_eq!(
+            t[Path::new("dir/other")],
+            base[Path::new("dir/other")],
+            "link={link}"
+        );
+        assert!(!t.contains_key(Path::new("dir")), "link={link}");
+        assert!(refused(&c, "dir"), "link={link}: {:?}", c.flags);
+    }
+}
+
+#[test]
+fn an_over_cap_symlink_target_is_never_stored() {
+    let env = setup(&[("tracked-link", 0o120000, b"short")]);
+    let long = "x".repeat(200);
+    fs::remove_file(env.dir.join("tracked-link")).unwrap();
+    symlink(&long, env.dir.join("tracked-link")).unwrap();
+    symlink(&long, env.dir.join("new-link")).unwrap();
+    let caps = Caps {
+        per_file: 100,
+        ..Caps::default()
+    };
+    let c = env.capture_caps(caps).unwrap();
+    let base = env.tree(&env.base_tree());
+    let t = env.tree(&c.tree);
+    assert_eq!(
+        t[Path::new("tracked-link")],
+        base[Path::new("tracked-link")]
+    );
+    assert!(!t.contains_key(Path::new("new-link")));
+    for p in ["tracked-link", "new-link"] {
+        assert!(
+            matches!(&flagged(&c, p)[..], [Flag::Oversize { .. }]),
+            "{p}: {:?}",
+            c.flags
+        );
+    }
+}
+
+#[test]
+fn an_over_cap_gitignore_keeps_its_directory_at_base() {
+    let env = setup(&[("sub/a.txt", 0o644, b"a\n")]);
+    env.write(
+        "sub/.gitignore",
+        format!("{}\n", "x".repeat(200)).as_bytes(),
+    );
+    env.write("sub/a.txt", b"changed\n");
+    env.write("sub/new.txt", b"new\n");
+    env.write("top.txt", b"top\n");
+    let caps = Caps {
+        per_file: 100,
+        ..Caps::default()
+    };
+    let c = env.capture_caps(caps).unwrap();
+    let base = env.tree(&env.base_tree());
+    let t = env.tree(&c.tree);
+    assert_eq!(t[Path::new("sub/a.txt")], base[Path::new("sub/a.txt")]);
+    assert!(!t.contains_key(Path::new("sub/new.txt")));
+    assert!(!t.contains_key(Path::new("sub/.gitignore")));
+    assert!(t.contains_key(Path::new("top.txt")));
+    assert!(
+        matches!(&flagged(&c, "sub/.gitignore")[..], [Flag::Oversize { .. }]),
+        "{:?}",
+        c.flags
+    );
+}
+
+#[test]
+fn a_tracked_secret_changing_only_its_mode_is_flagged() {
+    let env = setup(&[(".env", 0o644, b"TOKEN"), ("deploy.key", 0o644, b"k\n")]);
+    // Same blob, now a link: only the mode differs.
+    fs::remove_file(env.dir.join(".env")).unwrap();
+    symlink("TOKEN", env.dir.join(".env")).unwrap();
+    fs::set_permissions(
+        env.dir.join("deploy.key"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let c = env.capture();
+    let t = env.tree(&c.tree);
+    assert_eq!(t[Path::new(".env")].0, 0o120000);
+    assert_eq!(t[Path::new("deploy.key")].0, 0o100755);
+    for p in [".env", "deploy.key"] {
+        assert!(
+            matches!(&flagged(&c, p)[..], [Flag::SecretName { .. }]),
+            "{p}: {:?}",
+            c.flags
+        );
+    }
+}
+
+#[test]
+fn utf8_ignore_patterns_match_byte_for_byte() {
+    let env = setup(&[]);
+    env.write(".gitignore", "caf\u{e9}-*.log\n".as_bytes());
+    env.write("caf\u{e9}-1.log", b"x\n");
+    env.write("cafe-1.log", b"x\n");
+    let names = paths(&env.capture(), &env);
+    assert!(!names.contains(&"caf\u{e9}-1.log".to_owned()), "{names:?}");
+    assert!(names.contains(&"cafe-1.log".to_owned()), "{names:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_non_utf8_ignore_pattern_matches_those_exact_bytes() {
+    let env = setup(&[]);
+    env.write(".gitignore", b"private\xff.log\n");
+    let bad = OsStr::from_bytes(b"private\xff.log");
+    fs::write(env.dir.join(bad), b"x\n").unwrap();
+    // The lossy form of the pattern, which must not match.
+    env.write("private\u{fffd}.log", b"x\n");
+    let c = env.capture();
+    let t = env.tree(&c.tree);
+    assert!(
+        !t.contains_key(Path::new(bad)),
+        "{:?}",
+        t.keys().collect::<Vec<_>>()
+    );
+    assert!(t.contains_key(Path::new("private\u{fffd}.log")));
+}
