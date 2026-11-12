@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use fusor_protocol::{BlobRef, ToolSpec};
@@ -19,11 +19,14 @@ mod edit;
 mod env;
 mod glob;
 mod grep;
+pub mod guard;
 mod process;
 mod read;
 mod read_stored;
+pub mod reap;
 mod registry;
 mod replace;
+pub mod task_env;
 mod walk;
 mod write;
 
@@ -31,7 +34,7 @@ pub(crate) use replace::replace_file;
 
 pub use cap::{Captured, cap_output};
 pub use env::{child_env, is_secret_name};
-pub use process::ProcessGroups;
+pub use process::{Exec, ExecOutcome, ExecSpec, LocalExec, ProcessGroups};
 pub use registry::ToolRegistry;
 
 /// The most characters one tool result holds by default (`output.capChars`).
@@ -68,7 +71,14 @@ pub struct ToolCtx {
     /// The environment Bash's child environment is built from; `None` for the process
     /// environment, read at each call.
     parent_env: Option<Arc<BTreeMap<String, String>>>,
+    /// The most time one Bash call may take: the step's remaining wall clock (Ruling 44).
+    timeout_cap: Option<TimeoutCap>,
+    /// The task's marker, installed in every Bash command of a sidekick (Ruling 73).
+    task_mark: Option<Arc<reap::TaskMark>>,
 }
+
+/// Reads the step's remaining time at each Bash call; `None` for no cap.
+pub type TimeoutCap = Arc<dyn Fn() -> Option<Duration> + Send + Sync>;
 
 impl ToolCtx {
     /// A context whose working directory starts at `project_root`, with nothing read yet.
@@ -102,6 +112,8 @@ impl ToolCtx {
             stored: Arc::new(Mutex::new(HashMap::new())),
             store_limit: cap::STORE_LIMIT,
             parent_env: None,
+            timeout_cap: None,
+            task_mark: None,
         }
     }
 
@@ -121,6 +133,30 @@ impl ToolCtx {
     pub fn with_parent_env(mut self, env: BTreeMap<String, String>) -> Self {
         self.parent_env = Some(Arc::new(env));
         self
+    }
+
+    /// Caps each Bash call's timeout to what `cap` returns at the call (Ruling 44). A cap of
+    /// zero refuses the call.
+    pub fn with_timeout_cap(mut self, cap: TimeoutCap) -> Self {
+        self.timeout_cap = Some(cap);
+        self
+    }
+
+    /// Installs `mark` on [`reap::MARK_FD`] in every Bash command, so everything a sidekick
+    /// starts carries its task's descriptor mark (Ruling 73).
+    pub fn with_task_mark(mut self, mark: Arc<reap::TaskMark>) -> Self {
+        self.task_mark = Some(mark);
+        self
+    }
+
+    /// The descriptor of the task's marker, if any.
+    pub(crate) fn task_mark_fd(&self) -> Option<std::os::fd::RawFd> {
+        self.task_mark.as_ref().map(|m| m.raw_fd())
+    }
+
+    /// The cap on this Bash call's timeout, if any.
+    pub(crate) fn timeout_cap(&self) -> Option<Duration> {
+        self.timeout_cap.as_ref().and_then(|cap| cap())
     }
 
     /// The environment Bash's child environment is built from.

@@ -16,7 +16,7 @@ run)
             --name) name="$2"; shift 2 ;;
             --mount) src="${2#*src=}"; src="${src%%,*}"; shift 2 ;;
             --platform | --entrypoint) shift 2 ;;
-            -d) shift ;;
+            -d | --init) shift ;;
             *) break ;;
         esac
     done
