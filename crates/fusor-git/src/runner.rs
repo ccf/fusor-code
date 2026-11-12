@@ -614,6 +614,32 @@ impl UserGit {
         Ok(result)
     }
 
+    /// A running `git check-attr --source=<source> -z --stdin <attrs>` that answers one path
+    /// at a time, for a caller that learns its paths as it goes (the snapshot walk's new files).
+    /// `GIT_FLUSH=1` makes git answer each path as soon as it is read.
+    pub fn attr_checker(&self, attrs: &[&str], source: &GitSha) -> Result<AttrChecker, GitError> {
+        let mut cmd = self.command("check-attr");
+        cmd.arg(format!("--source={source}"))
+            .args(["-z", "--stdin"])
+            .args(attrs)
+            .env("GIT_FLUSH", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let argv = vec!["check-attr".to_owned(), "--stdin".to_owned()];
+        let mut child = cmd
+            .spawn()
+            .map_err(|source| GitError::Spawn { argv, source })?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().map(std::io::BufReader::new);
+        Ok(AttrChecker {
+            child,
+            stdin,
+            stdout,
+            n_attrs: attrs.len(),
+        })
+    }
+
     /// `git count-objects -v`: the loose and packed object sizes in bytes (`size` plus
     /// `size-pack`, which git reports in KiB).
     pub fn object_bytes(&self) -> Result<u64, GitError> {
@@ -633,6 +659,62 @@ impl UserGit {
             }
         }
         Ok(kib * 1024)
+    }
+}
+
+/// A running `git check-attr --stdin` (see [`UserGit::attr_checker`]). Dropping it closes its
+/// input and reaps it.
+pub struct AttrChecker {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    stdout: Option<std::io::BufReader<std::process::ChildStdout>>,
+    n_attrs: usize,
+}
+
+impl AttrChecker {
+    /// The attributes of `path`, as `(attribute, value)` for each attribute asked for.
+    pub fn check(&mut self, path: &Path) -> Result<Vec<(String, String)>, GitError> {
+        use std::io::BufRead;
+        use std::os::unix::ffi::OsStrExt;
+        let bad = |detail: String| GitError::Output {
+            argv: vec!["check-attr".into(), "--stdin".into()],
+            detail,
+        };
+        let (Some(input), Some(output)) = (self.stdin.as_mut(), self.stdout.as_mut()) else {
+            return Err(bad("the process has stopped".into()));
+        };
+        let mut line = path.as_os_str().as_bytes().to_vec();
+        line.push(0);
+        input.write_all(&line)?;
+        input.flush()?;
+        let mut out = Vec::with_capacity(self.n_attrs);
+        for _ in 0..self.n_attrs {
+            let mut field = |what: &str| -> Result<Vec<u8>, GitError> {
+                let mut buf = Vec::new();
+                output.read_until(0, &mut buf)?;
+                if buf.pop() != Some(0) {
+                    return Err(bad(format!("check-attr stopped before the {what}")));
+                }
+                Ok(buf)
+            };
+            let echoed = field("path")?;
+            if echoed != path.as_os_str().as_bytes() {
+                return Err(bad(String::from_utf8_lossy(&echoed).into_owned()));
+            }
+            let attr = String::from_utf8_lossy(&field("attribute")?).into_owned();
+            let value = String::from_utf8_lossy(&field("value")?).into_owned();
+            out.push((attr, value));
+        }
+        Ok(out)
+    }
+}
+
+impl Drop for AttrChecker {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        drop(self.stdout.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 

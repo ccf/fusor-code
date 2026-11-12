@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use fusor_protocol::task::{Flag, GitSha};
 
-use crate::capture::{Caps, CaptureError, capture};
+use crate::capture::{Caps, CaptureError, capture_with_attrs};
 use crate::harness::HarnessRepo;
 use crate::lock::LandingLock;
 use crate::runner::GitError;
@@ -34,7 +34,9 @@ pub struct Snapshot {
 ///    (`check-attr --source=<base>`, Ruling 48): those paths keep the base's entry and are
 ///    flagged `Filtered`.
 /// 3. The capture walk over the work tree under `caps` (Ruling 17), with the user's ignore
-///    sources plus [`STAGE_PATTERN`] (Ruling 26).
+///    sources plus [`STAGE_PATTERN`] (Ruling 26). Each new file (not in the base) is checked
+///    against the base's attributes before it is read, through one `check-attr --stdin`; one
+///    git would convert is left out, flagged `Filtered`, and never streamed.
 ///
 /// A [`CaptureError`] is returned to the caller (Ruling 85).
 pub fn take(
@@ -54,7 +56,10 @@ pub fn take(
     let keep_base = user.conversion_attrs(&paths, &base)?;
     let mut src = user.ignore_sources()?;
     src.extra.push(STAGE_PATTERN.to_owned());
-    let c = capture(
+    // New files are asked about too, before they are read: one under a filter rule (an
+    // untracked file in a git-crypt directory) is left out and flagged, never streamed.
+    let mut attrs = user.conversion_checker(&base)?;
+    let c = capture_with_attrs(
         h,
         user.root(),
         &base,
@@ -63,6 +68,7 @@ pub fn take(
         &keep_base,
         caps,
         "fusor: snapshot of the user's tree\n",
+        &mut |p| attrs.check(p),
     )?;
     Ok(Snapshot {
         commit: c.commit,

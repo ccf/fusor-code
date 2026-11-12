@@ -330,12 +330,7 @@ impl UserRepo {
             return Ok(BTreeMap::new());
         }
         for (path, attr, value) in self.git.check_attr(&CONVERSION_ATTRS, paths, source)? {
-            let converts = match attr.as_str() {
-                "eol" => value == "crlf",
-                "text" => false,
-                _ => value != "unspecified" && value != "unset",
-            };
-            if converts {
+            if converts(&attr, &value) {
                 found
                     .entry(path)
                     .or_default()
@@ -343,6 +338,44 @@ impl UserRepo {
             }
         }
         Ok(found.into_iter().map(|(p, v)| (p, v.join(" "))).collect())
+    }
+
+    /// A [`ConversionChecker`] at commit `source`: Ruling 48 for paths not in that commit,
+    /// such as a snapshot's new files, asked one at a time from one `check-attr --stdin`.
+    pub fn conversion_checker(&self, source: &GitSha) -> Result<ConversionChecker, GitError> {
+        Ok(ConversionChecker {
+            attrs: self.git.attr_checker(&CONVERSION_ATTRS, source)?,
+        })
+    }
+}
+
+/// Whether attribute `attr` with `value` makes git convert content (Ruling 48).
+fn converts(attr: &str, value: &str) -> bool {
+    match attr {
+        "eol" => value == "crlf",
+        "text" => false,
+        _ => value != "unspecified" && value != "unset",
+    }
+}
+
+/// Answers Ruling 48's question for paths learnt one at a time, at one commit (see
+/// [`UserRepo::conversion_checker`]).
+pub struct ConversionChecker {
+    attrs: crate::runner::AttrChecker,
+}
+
+impl ConversionChecker {
+    /// The attributes that make git convert `path`'s content, such as `filter=git-crypt`, or
+    /// `None` if it would be stored as it is.
+    pub fn check(&mut self, path: &Path) -> Result<Option<String>, GitError> {
+        let found: Vec<String> = self
+            .attrs
+            .check(path)?
+            .into_iter()
+            .filter(|(a, v)| converts(a, v))
+            .map(|(a, v)| format!("{a}={v}"))
+            .collect();
+        Ok((!found.is_empty()).then(|| found.join(" ")))
     }
 }
 

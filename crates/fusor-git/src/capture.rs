@@ -172,6 +172,41 @@ pub fn capture(
         caps,
         msg,
         &mut |_| {},
+        &mut |_| Ok(None),
+        None,
+    )
+}
+
+/// The attributes that make git convert a file not in the base: for a path, the attribute
+/// text (such as `filter=git-crypt`) or `None` when it is stored as it is.
+pub type NewFileAttrs<'a> = dyn FnMut(&Path) -> Result<Option<String>, GitError> + 'a;
+
+/// [`capture`] with `new_file` asked about every regular file not in the base, before it is
+/// read (Ruling 48). A file it names an attribute for is never read or streamed: it is left out
+/// of the commit and flagged [`Flag::Filtered`]. An error from `new_file` fails the capture.
+#[allow(clippy::too_many_arguments)]
+pub fn capture_with_attrs(
+    h: &HarnessRepo,
+    tree_root: &Path,
+    base: &GitSha,
+    to_ref: &str,
+    src: &IgnoreSources,
+    keep_base: &BTreeMap<PathBuf, String>,
+    caps: Caps,
+    msg: &str,
+    new_file: &mut NewFileAttrs<'_>,
+) -> Result<Capture, CaptureError> {
+    run(
+        h,
+        tree_root,
+        base,
+        to_ref,
+        src,
+        keep_base,
+        caps,
+        msg,
+        &mut |_| {},
+        new_file,
         None,
     )
 }
@@ -194,7 +229,17 @@ pub fn capture_with_hook(
     hook: &mut dyn FnMut(&Path),
 ) -> Result<Capture, CaptureError> {
     run(
-        h, tree_root, base, to_ref, src, keep_base, caps, msg, hook, None,
+        h,
+        tree_root,
+        base,
+        to_ref,
+        src,
+        keep_base,
+        caps,
+        msg,
+        hook,
+        &mut |_| Ok(None),
+        None,
     )
 }
 
@@ -209,6 +254,7 @@ fn run(
     caps: Caps,
     msg: &str,
     hook: &mut dyn FnMut(&Path),
+    new_file: &mut NewFileAttrs<'_>,
     // Tests only: the device the walk takes as the root's.
     root_dev: Option<u64>,
 ) -> Result<Capture, CaptureError> {
@@ -255,6 +301,7 @@ fn run(
         entries_seen: 0,
         root_dev,
         hook,
+        new_file,
     };
     let walked = w
         .keep_base_paths(keep_base)
@@ -737,6 +784,7 @@ struct Walker<'a, 'h> {
     entries_seen: u64,
     root_dev: u64,
     hook: &'h mut dyn FnMut(&Path),
+    new_file: &'h mut NewFileAttrs<'h>,
 }
 
 /// The path a flag names, if any.
@@ -1105,6 +1153,19 @@ impl Walker<'_, '_> {
                     });
                     return Ok(());
                 }
+                let untracked = base.is_none();
+                if untracked && st.kind == Kind::File {
+                    // Ruling 48 for a new file: one git would convert is never read.
+                    let attr = (self.new_file)(&path_buf(path))
+                        .map_err(|e| Skip::Fatal(Fatal::Capture(CaptureError::Git(e))))?;
+                    if let Some(attr) = attr {
+                        self.flag(Flag::Filtered {
+                            path: path_buf(path),
+                            attr,
+                        });
+                        return Ok(());
+                    }
+                }
                 let changed = if st.kind == Kind::Symlink {
                     self.symlink(dir, name, path, &st)?
                 } else {
@@ -1367,6 +1428,7 @@ mod device_tests {
             Caps::default(),
             "m",
             &mut |_| {},
+            &mut |_| Ok(None),
             Some(u64::MAX),
         )
         .unwrap();
@@ -1397,6 +1459,7 @@ mod device_tests {
             Caps::default(),
             "m",
             &mut |_| {},
+            &mut |_| Ok(None),
             None,
         )
         .unwrap();
@@ -1436,6 +1499,7 @@ mod device_tests {
             Caps::default(),
             "m",
             &mut |_| {},
+            &mut |_| Ok(None),
             Some(u64::MAX),
         );
         std::fs::set_permissions(&rules, std::os::unix::fs::PermissionsExt::from_mode(0o644))

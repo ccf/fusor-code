@@ -40,9 +40,12 @@ mod walk;
 pub use borrower::{Borrower, BorrowerFactory, CheckoutFactory, FreshBorrower};
 #[cfg(any(test, feature = "test-util"))]
 pub use capture::capture_with_hook;
-pub use capture::{Caps, Capture, CaptureError, LINE_OVERHEAD, MAX_FLAGS, capture};
+pub use capture::{
+    Caps, Capture, CaptureError, LINE_OVERHEAD, MAX_FLAGS, NewFileAttrs, capture,
+    capture_with_attrs,
+};
 pub use harness::{HARNESS_IDENT, HarnessRepo, MergeTree, ObjectFormat, TreeChange, TreeEntry};
 pub use lock::LandingLock;
-pub use runner::{GitError, HarnessGit, MIN_GIT_VERSION, UserEnv, UserGit};
+pub use runner::{AttrChecker, GitError, HarnessGit, MIN_GIT_VERSION, UserEnv, UserGit};
 pub use task_fs::TasksRoot;
-pub use user_repo::{IgnoreSources, UserRepo};
+pub use user_repo::{ConversionChecker, IgnoreSources, UserRepo};

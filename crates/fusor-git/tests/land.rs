@@ -2074,3 +2074,57 @@ fn a_branch_changed_landing_reports_its_stage() {
         other => panic!("expected BranchChanged, got {other:?}"),
     }
 }
+
+#[test]
+fn a_new_file_under_a_filter_rule_is_never_streamed_into_the_snapshot() {
+    // Greptile on PR #33: attributes were read only for HEAD's paths, so a new untracked file
+    // under `private/** filter=git-crypt` went into the harness repo as plaintext.
+    let env = setup(&[
+        (".gitattributes", FILE, b"private/** filter=git-crypt\n"),
+        ("private/old.txt", FILE, b"ciphertext\n"),
+    ]);
+    let secret = b"PLAINTEXT THE USER ENCRYPTS\n";
+    put(&env.dir, "private/new.txt", FILE, secret);
+    put(&env.dir, "public.txt", FILE, b"fine\n");
+    let snap = env.snapshot();
+    let tree = env.tree(&snap.tree);
+    assert!(
+        tree.iter().all(|(p, ..)| p != Path::new("private/new.txt")),
+        "{tree:?}"
+    );
+    assert!(tree.iter().any(|(p, ..)| p == Path::new("public.txt")));
+    assert!(
+        snap.flags
+            .iter()
+            .any(|f| matches!(f, Flag::Filtered { path, attr }
+            if path == Path::new("private/new.txt") && attr.contains("filter=git-crypt"))),
+        "{:?}",
+        snap.flags
+    );
+    // The bytes never reached the harness repo.
+    let out = std::process::Command::new("git")
+        .args(["hash-object", "--no-filters", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut c| {
+            use std::io::Write;
+            c.stdin.take().unwrap().write_all(secret)?;
+            c.wait_with_output()
+        })
+        .unwrap();
+    let sha = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+    let present = env.fx.git_output(
+        &env.fx.root,
+        &[
+            &format!("--git-dir={}", env.h.path().display()),
+            "cat-file",
+            "-e",
+            &sha,
+        ],
+    );
+    assert!(
+        !present.status.success(),
+        "the plaintext blob is in the harness repo"
+    );
+}
