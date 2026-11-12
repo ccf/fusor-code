@@ -220,8 +220,14 @@ pub fn plan(
 }
 
 /// Writes `files` into `user`'s work tree through `stage`, as the module docs describe, after
-/// checking the branch is still `branch`. On any error an owned stage's temps, marker and then
-/// the stage are removed; a stage that already existed is never touched.
+/// checking the branch is still `branch`, under `lock`, which must be this repo's landing lock.
+/// On success it returns the paths written by the fallback (see [`Landed`]).
+///
+/// On success and on any error, the owned stage is cleared by content (see [`settle`]): what is
+/// left of the plan's own temps and originals goes, then the marker and the stage. A slot that
+/// still holds something else, which a write took from the tree and could not put back, is
+/// kept, and so is the stage; the error (`Io` or `Partial`) names that slot, and the caller
+/// must report it. A stage that already existed is never touched.
 pub fn apply(
     user: &UserRepo,
     h: &HarnessRepo,
@@ -353,10 +359,23 @@ impl Hooks for LandHooks<'_> {
     }
 }
 
-/// Settles a landing after a crash or a `Partial` (Rulings 61 and 74). It first removes the
-/// stage if, and only if, its marker holds `stage.nonce`, then reads every target. It writes
-/// nothing else, and matching contents never licenses a write: rolling forward goes through
-/// [`apply`] again.
+/// Settles a landing after a crash or a `Partial` (Rulings 61 and 74), under `lock`.
+///
+/// First the stage, and only if its marker holds `stage.nonce` (or it is empty, or holds only
+/// a marker with a prefix of the nonce, [`StageStatus::RemovedEmpty`]). Each slot is mapped to
+/// its file by [`slot_name`]:
+///
+/// - A slot holding the plan's own content is removed: an unused temp (`after`), or an original
+///   (`before`) whose path holds `after`.
+/// - A slot holding anything else is content a write took from the tree in a race, and settle
+///   restores it to the file its name maps to, and only that file: exchanged back when the path
+///   holds `after`, renamed back (no-replace) when the path is absent.
+/// - A slot it cannot map to any path in `files`, or cannot put back, is kept with the stage
+///   ([`StageStatus::NotRemoved`], naming it).
+///
+/// Then it reads every target. Those restores are the only writes it makes, and they never
+/// overwrite anything. Matching contents never licenses a landing write: rolling forward goes
+/// through [`apply`] again.
 pub fn settle(
     user_root: &Path,
     h: &HarnessRepo,
