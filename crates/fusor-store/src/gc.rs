@@ -29,15 +29,35 @@ impl SessionStore {
     /// ones. A session is live while its lock is held; a child session is also live while its
     /// parent's lock is held, and a parent is kept while any child is live.
     ///
+    /// gc holds the store's gc lock exclusively for the whole pass, so no child session is
+    /// created between its scan and its removals. A session whose meta cannot be read is
+    /// kept and reported; while one is live, its parent is unknown, so no session that could
+    /// be its parent (any session not known to be a child) is removed.
+    ///
     /// Last activity is the latest of `meta.created_at` and the modification times of the
-    /// session directory and its log. Entries in `sessions/` that are not session ids in
+    /// session directory, its log and its journal. Entries in `sessions/` that are not session ids in
     /// canonical form are left alone. An error on one session skips it, records it in
     /// `GcReport::errors` and moves on.
     pub fn gc(&self, max_age: Duration, now: DateTime<Utc>) -> Result<GcReport, StoreError> {
+        self.gc_with(max_age, now, || {})
+    }
+
+    /// `gc`, running `after_scan` between the scan and the removals, so tests can race it.
+    pub(crate) fn gc_with(
+        &self,
+        max_age: Duration,
+        now: DateTime<Utc>,
+        after_scan: impl FnOnce(),
+    ) -> Result<GcReport, StoreError> {
+        let _gc_hold = self.gc_lock(true)?;
         let max_age = TimeDelta::from_std(max_age).unwrap_or(TimeDelta::MAX);
         let mut report = GcReport::default();
         let mut found: Vec<(String, SessionId, PathBuf)> = Vec::new();
         let mut parents: HashMap<SessionId, SessionId> = HashMap::new();
+        // Locks of unreadable sessions that were free, held for the pass so none becomes live
+        // unseen, and whether any was live.
+        let mut pinned: Vec<File> = Vec::new();
+        let mut unreadable_live = false;
         for entry in fs::read_dir(self.root.join("sessions"))? {
             let entry = entry?;
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -62,6 +82,20 @@ impl SessionStore {
                         }
                     }
                     Err(e) => {
+                        let e = match try_lock(&dir.join("live.lock")) {
+                            Ok(Probe::Free(f)) => {
+                                pinned.extend(f);
+                                e
+                            }
+                            Ok(Probe::Held) => {
+                                unreadable_live = true;
+                                format!(
+                                    "{e}; the session is live, so no session that may be its \
+                                     parent is removed"
+                                )
+                            }
+                            Err(lock_err) => format!("{e}; its lock: {lock_err}"),
+                        };
                         report.errors.push((name, e));
                         continue;
                     }
@@ -73,10 +107,13 @@ impl SessionStore {
         for (child, parent) in &parents {
             children.entry(*parent).or_default().push(*child);
         }
+        after_scan();
         for (name, id, dir) in found {
+            let may_be_a_parent = !parents.contains_key(&id);
+            let hold_back = unreadable_live && may_be_a_parent;
             let mut related: Vec<SessionId> = parents.get(&id).copied().into_iter().collect();
             related.extend(children.get(&id).into_iter().flatten().copied());
-            match self.collect(id, &dir, &related, max_age, now) {
+            match self.collect(id, &dir, &related, hold_back, max_age, now) {
                 Ok(Collected::Kept) => {}
                 Ok(Collected::Live) => report.kept_live.push(id),
                 Ok(Collected::Removed(bytes)) => {
@@ -89,21 +126,26 @@ impl SessionStore {
         report.removed.sort();
         report.kept_live.sort();
         report.errors.sort();
+        drop(pinned);
         Ok(report)
     }
 
     /// Removes one session if it is old and neither it nor a `related` session (its parent and
-    /// its children) is live.
+    /// its children) is live. `hold_back` counts an old session as live regardless.
     fn collect(
         &self,
         id: SessionId,
         dir: &Path,
         related: &[SessionId],
+        hold_back: bool,
         max_age: TimeDelta,
         now: DateTime<Utc>,
     ) -> io::Result<Collected> {
         if !fs::symlink_metadata(dir)?.is_dir() || now - last_activity(dir)? <= max_age {
             return Ok(Collected::Kept);
+        }
+        if hold_back {
+            return Ok(Collected::Live);
         }
         // Holding the locks while removing keeps the session from being reopened mid-way, and
         // its parent or a child from starting meanwhile.

@@ -571,6 +571,42 @@ fn gc_keeps_and_reports_a_session_whose_meta_is_unreadable() {
 }
 
 #[test]
+fn gc_keeps_every_possible_parent_while_an_unreadable_session_is_live() {
+    // A live child whose meta is damaged names no parent gc can see, so no lead may go.
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let old = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let now = Utc::now() + chrono::Duration::days(365);
+    let (lead, lead_lock) = store.create_session(&meta(old)).unwrap();
+    drop(lead_lock);
+    let (child, _child_lock) = store.create_session(&child_meta(old, &lead)).unwrap();
+    damage_meta(tmp.path(), &child);
+    // An unrelated old child with a readable meta still goes: its parent is known.
+    let (other_lead, other_lock) = store.create_session(&meta(old)).unwrap();
+    let (known_child, known_lock) = store.create_session(&child_meta(old, &other_lead)).unwrap();
+    drop(known_lock);
+
+    let report = store.gc(Duration::from_secs(30 * 24 * 3600), now).unwrap();
+    assert!(
+        tmp.path().join("sessions").join(lead.to_string()).exists(),
+        "{report:?}"
+    );
+    assert!(report.kept_live.contains(&lead));
+    assert!(!report.removed.contains(&lead));
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(report.errors[0].0, child.to_string());
+    assert!(
+        report.errors[0].1.contains("live"),
+        "{}",
+        report.errors[0].1
+    );
+    // other_lead is live itself, and its known child is kept with it.
+    assert!(report.kept_live.contains(&other_lead));
+    assert!(report.kept_live.contains(&known_child));
+    drop(other_lock);
+}
+
+#[test]
 fn gc_counts_a_fresh_journal_as_activity() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
