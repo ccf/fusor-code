@@ -2237,7 +2237,7 @@ fn read(cx: &Ctx, call: &ToolCall) -> Outcome {
         };
         if let Some(path) = paths.iter().find(|path| !allowed(path)) {
             return Outcome::Ask(
-                AskKind::Plain,
+                AskKind::Sticky,
                 format!(
                     "{} reads {}, outside the task directory",
                     call.tool,
@@ -2296,20 +2296,28 @@ fn edit(cx: &Ctx, call: &ToolCall) -> Outcome {
     }
     // A sidekick edits its own `work/` without a prompt; allow rules match only inside its
     // task directory (Ruling 15).
+    // Anything else needs a person in every mode: an allow rule approves an edit only from
+    // a cwd in the task directory, to a path in it.
     if let Some(w) = &cx.worker {
         if paths.iter().all(|path| w.inside_work(path)) {
             return Outcome::Allow;
         }
-        if !w.inside_task(call.cwd) || !paths.iter().all(|path| w.inside_task(path)) {
-            return Outcome::Ask(
-                AskKind::Plain,
-                format!(
-                    "{} changes {}, outside the task's work directory",
-                    call.tool,
-                    paths[0].display()
-                ),
-            );
+        if w.inside_task(call.cwd)
+            && paths.iter().all(|path| {
+                w.inside_task(path)
+                    && path_rule(p, RuleKind::Allow, call.tool, path, call.cwd).is_some()
+            })
+        {
+            return Outcome::Allow;
         }
+        return Outcome::Ask(
+            AskKind::Sticky,
+            format!(
+                "{} changes {}, outside the task's work directory",
+                call.tool,
+                paths[0].display()
+            ),
+        );
     }
     if paths
         .iter()
@@ -2334,8 +2342,9 @@ fn harness_tool(p: &Policy, call: &ToolCall) -> Outcome {
     }
 }
 
-/// The words of `c` that may name paths: every argument, the part after an `=`
-/// (`--manifest-path=DIR`), assignment values, and the command name when it has a `/`.
+/// The words of `c` that may name paths: every argument, the value attached to a short
+/// option (`-C<dir>`, `-o<file>`), the part after an `=` (`--manifest-path=DIR`) and each
+/// of its `:` and `,` parts, assignment values, and the command name when it has a `/`.
 fn path_words(c: &SimpleCommand) -> Vec<&str> {
     let mut out = Vec::new();
     if let Some(name) = c.argv.first().filter(|n| n.contains('/')) {
@@ -2347,21 +2356,62 @@ fn path_words(c: &SimpleCommand) -> Vec<&str> {
         .skip(1)
         .chain(c.assignments.iter().map(|(_, v)| v))
     {
-        out.push(w.as_str());
+        let w = w.as_str();
+        out.push(w);
+        if !w.starts_with("--")
+            && let Some(rest) = w.strip_prefix('-')
+            && let Some((i, _)) = rest.char_indices().nth(1)
+        {
+            out.push(&rest[i..]);
+        }
         if let Some((_, value)) = w.split_once('=')
             && !value.is_empty()
         {
             out.push(value);
+            out.extend(
+                value
+                    .split([':', ','])
+                    .filter(|v| !v.is_empty() && *v != value),
+            );
         }
     }
     out
 }
 
-/// A worker's Bash limits (Ruling 15). Returns a Deny for a write under a never-write
-/// path: a redirect to one, or a command that is not read-only naming one, naming a
-/// directory above one, or running in one. Adds an Ask for a working directory outside
-/// the task directory, and for any word that resolves outside it (a read-only command may
-/// also name the toolchain), so no allow rule or read-only check approves those.
+/// Whether `c` writes everything below a directory it names: `rm -r`, `chmod -R`,
+/// `chown -R`, `chgrp -R`, `find ... -delete` and `rsync --delete`.
+fn recursive_writer(c: &SimpleCommand) -> bool {
+    let argv = strip_wrappers(&c.argv, Strip::All);
+    let Some((name, args)) = argv.split_first() else {
+        return false;
+    };
+    let cluster_has = |flag: char| {
+        args.iter()
+            .any(|a| !a.starts_with("--") && a.starts_with('-') && a[1..].contains(flag))
+    };
+    let long = |prefix: &str| args.iter().any(|a| a.starts_with(prefix));
+    match basename(name).as_str() {
+        "rm" => cluster_has('r') || cluster_has('R') || long("--recursive"),
+        "chmod" | "chown" | "chgrp" => cluster_has('R') || long("--recursive"),
+        "find" => args.iter().any(|a| a == "-delete"),
+        "rsync" => long("--delete") || long("--del"),
+        _ => false,
+    }
+}
+
+/// Whether a word's value is known only at run time: a variable, a substitution, `~+`,
+/// `~-`, or (when the parse found one) a glob.
+fn run_time_word(c: &SimpleCommand, w: &str) -> bool {
+    has_expansion(w) || (c.non_literal && is_dynamic(w))
+}
+
+/// A worker's Bash limits (Ruling 15), which hold in every mode. Returns a Deny for a
+/// write under a never-write path: a redirect to one, a command that is not read-only
+/// naming one or running in one, or a recursive writer naming a directory above one. Adds
+/// a Sticky Ask for a write-position word known only at run time, for a working directory
+/// outside the task directory, and for any word that resolves outside it (a read-only
+/// command may also name the toolchain). A directory above a never-write path is always
+/// outside the task directory, so any other command naming one gets that Ask.
 fn worker_bash(
     cx: &Ctx,
     w: &WorkerCx,
@@ -2382,7 +2432,20 @@ fn worker_bash(
             .first()
             .is_some_and(|n| matches!(basename(n).as_str(), "cd" | "pushd" | "popd"));
         let writes = !moves && !is_read_only(c);
-        for target in c.redirects.iter().filter_map(|r| r.output_file()) {
+        for r in c.redirects.iter().filter(|r| !r.is_data()) {
+            let Some(target) = r.output_file() else {
+                continue;
+            };
+            if r.is_risky() {
+                asks.push((
+                    AskKind::Sticky,
+                    format!(
+                        "`{}` writes to {}, a path known only at run time, which may be outside the task directory",
+                        show(c),
+                        r.target
+                    ),
+                ));
+            }
             for path in cwds.iter().flat_map(|cwd| resolve(target, cwd, &p.home)) {
                 if w.never_write(&path).is_some() {
                     return deny(&path);
@@ -2394,9 +2457,19 @@ fn worker_bash(
             if let Some(cwd) = cwds.iter().find(|cwd| w.never_write(cwd).is_some()) {
                 return deny(cwd);
             }
+            let recursive = recursive_writer(c);
             for word in &words {
+                if run_time_word(c, word) {
+                    asks.push((
+                        AskKind::Sticky,
+                        format!(
+                            "`{}` names {word}, a path known only at run time, which may be outside the task directory",
+                            show(c)
+                        ),
+                    ));
+                }
                 for path in cwds.iter().flat_map(|cwd| resolve(word, cwd, &p.home)) {
-                    if w.never_write(&path).is_some() || w.holds_never_write(&path) {
+                    if w.never_write(&path).is_some() || (recursive && w.holds_never_write(&path)) {
                         return deny(&path);
                     }
                 }
@@ -2404,7 +2477,7 @@ fn worker_bash(
         }
         if let Some(cwd) = cwds.iter().find(|cwd| !w.inside_task(cwd)) {
             asks.push((
-                AskKind::Plain,
+                AskKind::Sticky,
                 format!(
                     "`{}` runs in {}, outside the task directory",
                     show(c),
@@ -2415,7 +2488,7 @@ fn worker_bash(
         let targets = c
             .redirects
             .iter()
-            .filter(|r| !r.op.starts_with("<<"))
+            .filter(|r| !r.is_data())
             .filter_map(|r| r.output_file().or(r.input_file()));
         for word in words.into_iter().chain(targets) {
             let outside = cwds
@@ -2424,7 +2497,7 @@ fn worker_bash(
                 .find(|path| !w.inside_task(path) && (writes || !w.toolchain_read(path)));
             if let Some(path) = outside {
                 asks.push((
-                    AskKind::Plain,
+                    AskKind::Sticky,
                     format!(
                         "`{}` names {}, outside the task directory",
                         show(c),

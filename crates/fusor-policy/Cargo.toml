@@ -15,6 +15,7 @@ serde_json.workspace = true
 sha2.workspace = true
 tree-sitter.workspace = true
 tree-sitter-bash.workspace = true
+unicode-normalization.workspace = true
 
 [dev-dependencies]
 # Pins the toolchain secret names to Spike 17's list.

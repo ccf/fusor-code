@@ -3,28 +3,38 @@
 //!
 //! A worker policy is the lead's policy with `project_root` moved to the task's `work/`, so
 //! M0's outside-project rules escalate everything else and its protected names apply
-//! relative to `work/`. [`WorkerLimits`] adds what M0 has no notion of:
+//! relative to `work/`. [`WorkerLimits`] adds what M0 has no notion of. Its limits hold in
+//! every mode, `bypassPermissions` included, because the spec's path limits hold whatever
+//! the sandbox state:
 //!
-//! - a hard Deny on any write, by a file tool or a parsed command, under `~/.fusor`,
-//!   `~/.claude`, the user repo and its `.git`, and the tasks root except the worker's own
-//!   task directory, in every mode;
+//! - a Deny on any write under `~/.fusor`, the Claude config directory, the user repo and
+//!   its `.git`, and the tasks root except the worker's own task directory: by a file tool,
+//!   a redirect, or a command that is not read-only naming such a path or running in one,
+//!   and by a known recursive writer (`rm -r`, `chmod -R`, `find -delete`, `rsync --delete`
+//!   and the like) naming a directory above one. Paths are compared as written and with
+//!   their links resolved, case-folded and in Unicode NFC;
 //! - no prompt for reads anywhere in the task directory, or for file-tool edits inside
 //!   `work/` that M0 does not protect, in every mode but `plan`;
-//! - reads under the toolchain directories, except secret paths;
-//! - an Ask for anything else outside the task directory: no allow rule, read-only command
-//!   or file-tool read approves a working directory or a path outside it.
+//! - no prompt for reads under the toolchain directories, except secret paths;
+//! - a Sticky Ask, which no mode approves and an unattended run denies, for anything else
+//!   outside the task directory (a working directory, a path a command names, a file-tool
+//!   read or edit, a file-tool edit outside `work/`), for a command that is not read-only
+//!   naming a directory above a never-write path, and for a write-position word whose value
+//!   is known only at run time (a variable, a substitution, `~+`, `~-`, a glob).
 //!
 //! Bash writes inside `work/` get no exception: a redirect to a file asks as M0's lexer gate
 //! says. This guards against accidents, not a hostile agent.
 
 use std::path::{Path, PathBuf};
 
-use fusor_config::{RuleOrigin, Scope};
+use std::fmt;
+
+use fusor_config::{ConfigPaths, RuleOrigin, Scope};
 use fusor_protocol::task::Capabilities;
 
 use crate::evaluate::Policy;
 use crate::paths::{fold, forms, has_broken_link, has_unresolved_link, secret_file_name};
-use crate::rule::parse_rule;
+use crate::rule::{RuleError, parse_rule};
 
 /// The lead's harness tools: Allow for a lead unless a deny or ask rule names them, Deny
 /// for a sidekick (Ruling 46).
@@ -73,47 +83,76 @@ pub struct WorkerLimits {
     pub toolchain_dirs: Vec<PathBuf>,
 }
 
+/// Capability deny rules that do not parse. A dropped deny would widen the sidekick's
+/// policy, so the brief that carries them is refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityRuleError(pub Vec<RuleError>);
+
+impl fmt::Display for CapabilityRuleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "capability deny rules that do not parse: ")?;
+        for (i, e) in self.0.iter().enumerate() {
+            if i > 0 {
+                write!(f, "; ")?;
+            }
+            write!(f, "{e}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for CapabilityRuleError {}
+
 impl Policy {
     /// A sidekick's policy built from the lead's `base`: `project_root` is `work_dir`, the
-    /// never-write list is Ruling 15's (`fusor_dir`, `~/.claude`, the user repo and its
-    /// `.git`, and `tasks_dir`, which does not cover `task_dir`), the capability deny rules
-    /// are added to the base's rules, and the mode and `unattended` are the base's. A
-    /// capability rule that does not parse goes to `invalid_rules`, as M0 does with
-    /// settings.
+    /// never-write list is Ruling 15's (`paths.fusor_dir`, `paths.claude_dir`, the user repo
+    /// and its `.git`, and `paths.tasks_dir`, which does not cover `task_dir`), the
+    /// capability deny rules are added to the base's rules, and the mode and `unattended`
+    /// are the base's. Any capability rule that does not parse refuses the whole policy.
     pub fn for_worker(
         base: &Policy,
         task_dir: &Path,
         work_dir: &Path,
-        tasks_dir: &Path,
+        paths: &ConfigPaths,
         user_repo: &Path,
         caps: &Capabilities,
-    ) -> Policy {
+    ) -> Result<Policy, CapabilityRuleError> {
         let mut p = base.clone();
         p.project_root = work_dir.to_path_buf();
         p.extra_write_roots = Vec::new();
-        p.tasks_dir = Some(tasks_dir.to_path_buf());
+        p.tasks_dir = Some(paths.tasks_dir.clone());
         let origin = RuleOrigin {
             scope: Scope::Flag,
             base_dir: work_dir.to_path_buf(),
         };
+        let mut invalid = Vec::new();
         for text in &caps.deny {
             match parse_rule(text, origin.clone()) {
                 Ok(rule) => p.deny.push(rule),
-                Err(e) => p.invalid_rules.push(e),
+                Err(e) => invalid.push(e),
             }
         }
+        if !invalid.is_empty() {
+            return Err(CapabilityRuleError(invalid));
+        }
+        let mut never_write = vec![paths.fusor_dir.clone(), paths.claude_dir.clone()];
+        // `base` was built from the same paths; keep its anchors too if they differ.
+        for extra in [&base.fusor_dir, &base.home.join(".claude")] {
+            if !never_write.contains(extra) {
+                never_write.push(extra.clone());
+            }
+        }
+        never_write.extend([
+            user_repo.to_path_buf(),
+            user_repo.join(".git"),
+            paths.tasks_dir.clone(),
+        ]);
         p.worker = Some(WorkerLimits {
             task_dir: task_dir.to_path_buf(),
-            never_write: vec![
-                base.fusor_dir.clone(),
-                base.home.join(".claude"),
-                user_repo.to_path_buf(),
-                user_repo.join(".git"),
-                tasks_dir.to_path_buf(),
-            ],
+            never_write,
             toolchain_dirs: toolchain_dirs(&base.home),
         });
-        p
+        Ok(p)
     }
 }
 
@@ -199,8 +238,8 @@ impl WorkerCx {
 
     /// The never-write entry a write to `path` (joined, not normalized) falls under, if
     /// any. A path through a link loop or an unreadable link may lead anywhere, so it
-    /// counts as under the first entry. Names are compared case-folded, the exemption for
-    /// the task directory exactly, so folding can only deny more.
+    /// counts as under the first entry. Names are compared case-folded and in NFC, the
+    /// exemption for the task directory exactly, so folding can only deny more.
     pub(crate) fn never_write(&self, path: &Path) -> Option<&Path> {
         if has_broken_link(path) {
             return self.never.first().map(|(e, _, _)| e.as_path());
@@ -219,7 +258,7 @@ impl WorkerCx {
     }
 
     /// Whether some never-write entry lies under `path`, so writing all of `path` (`rm -rf`)
-    /// writes it. Compared case-folded, as M0 compares protected names.
+    /// writes it. Compared case-folded and in NFC.
     pub(crate) fn holds_never_write(&self, path: &Path) -> bool {
         let path_forms: Vec<PathBuf> = forms(path).iter().map(|f| folded(f)).collect();
         self.never.iter().any(|(_, entry_forms, _)| {
@@ -252,6 +291,10 @@ fn within(path: &Path, anchors: &[PathBuf]) -> bool {
             .all(|f| anchors.iter().any(|a| f.starts_with(a)))
 }
 
+/// `p` case-folded and in Unicode NFC, so `ö` and `o` with a combining diaeresis compare
+/// equal, as APFS compares names. Used only where matching more denies more.
 fn folded(p: &Path) -> PathBuf {
-    PathBuf::from(fold(&p.to_string_lossy()))
+    use unicode_normalization::UnicodeNormalization;
+    let decomposed: String = p.to_string_lossy().nfd().collect();
+    PathBuf::from(fold(&decomposed).nfc().collect::<String>())
 }

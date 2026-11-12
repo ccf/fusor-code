@@ -166,5 +166,6 @@ pub use readonly::is_read_only;
 pub use rule::{Rule, RuleError, RuleKind, parse_rule};
 pub use shell::{Redirect, SimpleCommand, Unparseable, split_commands};
 pub use worker::{
-    LEAD_TOOLS, TOOLCHAIN_DIRS, WORKER_TOOLS, WorkerLimits, is_toolchain_secret, toolchain_dirs,
+    CapabilityRuleError, LEAD_TOOLS, TOOLCHAIN_DIRS, WORKER_TOOLS, WorkerLimits,
+    is_toolchain_secret, toolchain_dirs,
 };

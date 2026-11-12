@@ -182,11 +182,16 @@ fn exact_rule(c: &SimpleCommand) -> Result<Rule, String> {
 }
 
 /// The SHA-256 (lowercase hex) of every file a policy is built from: the managed settings
-/// file and its drop-ins, the project's settings files under `project_root`, Fusor's and
-/// Claude's user settings, and the trust file. A missing file maps to `absent` and one that
+/// file and its drop-ins, the `--settings` flag file (relative to `paths.cwd`, as the loader
+/// reads it), the project's settings files under `project_root`, Fusor's and Claude's user
+/// settings, and the trust file. A missing file maps to `absent` and one that
 /// cannot be read to `unreadable: <error>`, so creating, changing or deleting any of them
 /// changes the map.
-pub fn hash_policy_files(paths: &ConfigPaths, project_root: &Path) -> BTreeMap<PathBuf, String> {
+pub fn hash_policy_files(
+    paths: &ConfigPaths,
+    project_root: &Path,
+    flag_file: Option<&Path>,
+) -> BTreeMap<PathBuf, String> {
     let mut files = Vec::new();
     if let Some(dir) = &paths.managed_dir {
         files.push(dir.join("managed-settings.json"));
@@ -197,6 +202,9 @@ pub fn hash_policy_files(paths: &ConfigPaths, project_root: &Path) -> BTreeMap<P
                         .is_some_and(|n| !n.to_string_lossy().starts_with('.'))
             }));
         }
+    }
+    if let Some(flag) = flag_file {
+        files.push(paths.cwd.join(flag));
     }
     files.extend(
         PROJECT_SETTINGS_FILES
