@@ -56,6 +56,9 @@ use crate::snapshot::Snapshot;
 use crate::user_repo::UserRepo;
 use crate::walk::{Dir, Kind, Stat};
 
+/// How the fallback write is named to the `wrote` hook.
+const FALLBACK: &str = "restat-rename";
+
 const MODE_FILE: u32 = 0o100644;
 const MODE_EXEC: u32 = 0o100755;
 const MODE_LINK: u32 = 0o120000;
@@ -125,6 +128,15 @@ fn write_paths(f: &mut fmt::Formatter<'_>, paths: &[PathBuf]) -> fmt::Result {
         write!(f, "{}", p.display())?;
     }
     Ok(())
+}
+
+/// A landing that wrote every file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Landed {
+    /// The paths written by the fallback, without an atomic call (the filesystem or kernel
+    /// lacks `renameat2` or `renameatx_np`): checked by a stat-bracketed re-read just before a
+    /// plain rename. Empty when every write was atomic. Callers journal it.
+    pub fallback: Vec<PathBuf>,
 }
 
 /// What a landing would write into the user's tree.
@@ -217,7 +229,7 @@ pub fn apply(
     files: &[FileChange],
     stage: &Stage,
     branch: &BranchState,
-) -> Result<(), LandError> {
+) -> Result<Landed, LandError> {
     run(user, h, lock, files, stage, branch, &NoHooks)
 }
 
@@ -265,7 +277,7 @@ pub fn apply_with_hooks(
     stage: &Stage,
     branch: &BranchState,
     hooks: &LandHooks,
-) -> Result<(), LandError> {
+) -> Result<Landed, LandError> {
     run(user, h, lock, files, stage, branch, hooks)
 }
 
@@ -410,7 +422,7 @@ fn run(
     stage: &Stage,
     branch: &BranchState,
     hooks: &dyn Hooks,
-) -> Result<(), LandError> {
+) -> Result<Landed, LandError> {
     lock.check(h, Some(user)).map_err(LandError::Io)?;
     let name = stage_name(user.root(), stage).map_err(LandError::Io)?;
     let targets = check_files(files, &name).map_err(LandError::Io)?;
@@ -827,7 +839,7 @@ impl From<io::Error> for Stop {
 }
 
 impl Landing<'_> {
-    fn run(&self, branch: &BranchState) -> Result<(), LandError> {
+    fn run(&self, branch: &BranchState) -> Result<Landed, LandError> {
         for (i, f) in self.files.iter().enumerate() {
             let Some((mode, id)) = &f.after else {
                 continue;
@@ -846,7 +858,9 @@ impl Landing<'_> {
         }
 
         let mut done = Vec::new();
-        self.write(&mut done)
+        let mut fallback = Vec::new();
+        self.write(&mut done, &mut fallback)
+            .map(|()| Landed { fallback })
             .map_err(|stop| match (done.is_empty(), stop) {
                 (true, Stop::Moved(p)) => LandError::Moved { paths: vec![p] },
                 (true, Stop::Io(e)) => LandError::Io(e),
@@ -1023,7 +1037,7 @@ impl Landing<'_> {
     /// Without those calls (`EINVAL`, `ENOTSUP` or `ENOSYS`), each target is re-read with its
     /// stat checked around the hash just before a plain `renameat` (`restat-rename`): the
     /// window is then the time between that last `lstat` and the rename.
-    fn write(&self, done: &mut Vec<PathBuf>) -> Result<(), Stop> {
+    fn write(&self, done: &mut Vec<PathBuf>, fallback: &mut Vec<PathBuf>) -> Result<(), Stop> {
         let format = self.h.hash_object_format();
         let atomic = self.hooks.atomic_calls();
         let stage_rel = PathBuf::from(self.stage_path.file_name().unwrap_or_default());
@@ -1060,8 +1074,7 @@ impl Landing<'_> {
                                 f.path.display()
                             ))));
                         }
-                        renameat(&dir, &last[0], self.stage, slot.as_bytes())
-                            .map(|()| "restat-rename")
+                        renameat(&dir, &last[0], self.stage, slot.as_bytes()).map(|()| FALLBACK)
                     }
                     Err(e) => Err(e),
                 };
@@ -1080,6 +1093,9 @@ impl Landing<'_> {
             }
             unlinkat(self.stage, slot.as_bytes(), false)?;
             self.hooks.wrote(&f.path, how);
+            if how == FALLBACK {
+                fallback.push(f.path.clone());
+            }
             done.push(f.path.clone());
         }
         // Directories an add goes into keep their inode and mode: never removed and remade.
@@ -1143,7 +1159,7 @@ impl Landing<'_> {
                                 return Err(Stop::Moved(f.path.clone()));
                             }
                             renameat(self.stage, slot.as_bytes(), &dir, &last[0])?;
-                            "restat-rename"
+                            FALLBACK
                         }
                         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                             return Err(Stop::Moved(f.path.clone()));
@@ -1175,7 +1191,7 @@ impl Landing<'_> {
                                 _ => return Err(Stop::Moved(f.path.clone())),
                             }
                             renameat(self.stage, slot.as_bytes(), &dir, &last[0])?;
-                            "restat-rename"
+                            FALLBACK
                         }
                         Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
                             return Err(Stop::Moved(f.path.clone()));
@@ -1188,6 +1204,9 @@ impl Landing<'_> {
             touched.add(rel(parent), &dir)?;
             touched.add(stage_rel.clone(), self.stage)?;
             self.hooks.wrote(&f.path, how);
+            if how == FALLBACK {
+                fallback.push(f.path.clone());
+            }
             done.push(f.path.clone());
         }
         // Each directory whose entries changed, once: without this a power loss could undo a

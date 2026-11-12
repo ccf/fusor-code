@@ -16,7 +16,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use common::Fixture;
-use fusor_git::land::{self, LandError, LandHooks, LandPlan, Settle, Settled, Stage, StageStatus};
+use fusor_git::land::{
+    self, LandError, LandHooks, LandPlan, Landed, Settle, Settled, Stage, StageStatus,
+};
 use fusor_git::snapshot::{self, Snapshot};
 use fusor_git::{Caps, CaptureError, HarnessRepo, LandingLock, UserRepo};
 use fusor_protocol::journal::{BranchState, FileChange, LandingId};
@@ -149,7 +151,7 @@ impl Env {
         self.user.branch().unwrap()
     }
 
-    fn apply(&self, files: &[FileChange]) -> Result<(), LandError> {
+    fn apply(&self, files: &[FileChange]) -> Result<Landed, LandError> {
         land::apply(
             &self.user,
             &self.h,
@@ -160,7 +162,7 @@ impl Env {
         )
     }
 
-    fn apply_hooked(&self, files: &[FileChange], hooks: &LandHooks) -> Result<(), LandError> {
+    fn apply_hooked(&self, files: &[FileChange], hooks: &LandHooks) -> Result<Landed, LandError> {
         land::apply_with_hooks(
             &self.user,
             &self.h,
@@ -1424,7 +1426,8 @@ fn the_atomic_calls_run_where_the_filesystem_has_them() {
         })),
         ..LandHooks::default()
     };
-    env.apply_hooked(&files, &hooks).unwrap();
+    let landed = env.apply_hooked(&files, &hooks).unwrap();
+    assert_eq!(landed, Landed { fallback: vec![] });
     drop(hooks);
     let ran = ran.into_inner();
     eprintln!("write paths: {ran:?}");
@@ -1459,7 +1462,9 @@ fn without_the_atomic_calls_the_fallback_still_lands_and_says_so() {
         })),
         ..LandHooks::default()
     };
-    env.apply_hooked(&files, &hooks).unwrap();
+    let mut landed = env.apply_hooked(&files, &hooks).unwrap();
+    landed.fallback.sort();
+    assert_eq!(landed.fallback, paths(&["a.txt", "gone", "new.txt"]));
     drop(hooks);
     let mut ran = ran.into_inner();
     ran.sort();
