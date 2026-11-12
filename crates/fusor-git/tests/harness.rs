@@ -29,10 +29,16 @@ fn fed_harness(fx: &Fixture, repo: &Path) -> (UserRepo, HarnessRepo) {
     (user, h)
 }
 
+/// The fixture's tasks root, created if missing.
+fn tasks(fx: &Fixture) -> PathBuf {
+    let root = fx.root.join("tasks");
+    fs::create_dir_all(&root).unwrap();
+    root
+}
+
 fn build(fx: &Fixture, h: &HarnessRepo, name: &str, pin: &str, at: &GitSha) -> Borrower {
-    let parent = fx.root.join("tasks");
-    fs::create_dir_all(&parent).unwrap();
-    FreshBorrower::build(h, &parent.join(name), pin, at)
+    let root = tasks(fx);
+    FreshBorrower::build(h, &root, &root.join(name), pin, at)
         .unwrap()
         .hand_over()
 }
@@ -422,7 +428,8 @@ fn borrower_build_refuses_an_existing_dir() {
     fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
 
     let base = user.head().unwrap();
-    let err = FreshBorrower::build(&h, &dir, "refs/fusor/gate/s1/1", &base).unwrap_err();
+    let err =
+        FreshBorrower::build(&h, &tasks(&fx), &dir, "refs/fusor/gate/s1/1", &base).unwrap_err();
     assert!(err.to_string().contains("exists"), "{err}");
     assert_eq!(fs::read(victim.join(".git/HEAD")).unwrap(), victim_head);
     assert_eq!(fx.refs(&victim.join(".git")), victim_refs);
@@ -438,15 +445,21 @@ fn borrower_build_refuses_a_symlinked_parent() {
     let fx = Fixture::new();
     let repo = fx.user_repo("u");
     let (user, h) = fed_harness(&fx, &repo);
+    let root = tasks(&fx);
     let real = fx.root.join("real");
-    fs::create_dir_all(&real).unwrap();
-    let link = fx.root.join("link");
-    symlink(&real, &link).unwrap();
+    fs::create_dir_all(real.join("g")).unwrap();
     let refs_before = fx.refs(h.path());
-
     let base = user.head().unwrap();
-    assert!(FreshBorrower::build(&h, &link.join("t1"), BASE_PIN, &base).is_err());
-    assert!(!real.join("t1").exists());
+
+    // The parent itself is a link.
+    symlink(&real, root.join("link")).unwrap();
+    assert!(FreshBorrower::build(&h, &root, &root.join("link/t1"), BASE_PIN, &base).is_err());
+    // A link earlier in the path, before the final directory.
+    symlink(&real, root.join("s1")).unwrap();
+    assert!(FreshBorrower::build(&h, &root, &root.join("s1/g/t1"), BASE_PIN, &base).is_err());
+    // A path outside the tasks root.
+    assert!(FreshBorrower::build(&h, &root, &real.join("t1"), BASE_PIN, &base).is_err());
+    assert!(!real.join("t1").exists() && !real.join("g/t1").exists());
     assert_eq!(fx.refs(h.path()), refs_before);
 }
 
@@ -645,7 +658,7 @@ fn checkout_factory_builds_a_borrower() {
     let fx = Fixture::new();
     let repo = fx.user_repo("u");
     let (user, h) = fed_harness(&fx, &repo);
-    let factory: Arc<dyn CheckoutFactory> = Arc::new(BorrowerFactory::new(Arc::new(h)));
+    let factory: Arc<dyn CheckoutFactory> = Arc::new(BorrowerFactory::new(Arc::new(h), tasks(&fx)));
     let base = user.head().unwrap();
     fs::create_dir_all(fx.root.join("tasks")).unwrap();
     let b = factory
@@ -907,7 +920,7 @@ fn borrower_refuses_a_tree_with_an_hfs_git_name() {
     let parent = fx.root.join("tasks");
     fs::create_dir_all(&parent).unwrap();
     let at = GitSha::parse(&commit).unwrap();
-    assert!(FreshBorrower::build(&h, &parent.join("t1"), BASE_PIN, &at).is_err());
+    assert!(FreshBorrower::build(&h, &parent, &parent.join("t1"), BASE_PIN, &at).is_err());
     // A failed build leaves no directory and no pin.
     assert!(!parent.join("t1").exists());
     assert_eq!(fx.refs(h.path()), refs_before);
@@ -924,7 +937,7 @@ fn a_pin_in_use_is_never_replaced_or_removed() {
     build(&fx, &h, "a", pin, &first);
 
     let parent = fx.root.join("tasks");
-    assert!(FreshBorrower::build(&h, &parent.join("b"), pin, &second).is_err());
+    assert!(FreshBorrower::build(&h, &parent, &parent.join("b"), pin, &second).is_err());
     assert!(!parent.join("b").exists());
     assert_eq!(fx.git_dir(h.path(), &["rev-parse", pin]), first.as_str());
     assert!(h.pin(pin, &second).is_err());

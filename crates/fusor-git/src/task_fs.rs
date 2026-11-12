@@ -1,11 +1,12 @@
 //! Harness writes under the tasks root (Rulings 71 and 76).
 //!
 //! A sidekick, or an acceptance command it can influence, can write its own task directory
-//! before the harness writes there. So every directory the harness creates is made with
-//! `mkdirat` under a parent opened with `O_NOFOLLOW` and fails if the name exists, and every file
-//! it writes is opened with `O_CREAT | O_EXCL | O_NOFOLLOW` under parents each opened with
-//! `O_NOFOLLOW`. A planted file or link refuses the write. Directories are mode 0700 and files
-//! 0600.
+//! before the harness writes there. So every path is walked from the tasks root, which must be
+//! canonical (Ruling 76), one component at a time with `O_NOFOLLOW`: a link anywhere below the
+//! root refuses the operation, and so does a path that is not under the root. Every directory
+//! the harness creates is made with `mkdirat` and fails if the name exists, and every file it
+//! writes is opened with `O_CREAT | O_EXCL | O_NOFOLLOW`. A planted file or link refuses the
+//! write. Directories are mode 0700 and files 0600.
 
 use std::ffi::CString;
 use std::fs::File;
@@ -61,11 +62,44 @@ fn single_name(name: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Creates `parent/name` with `mkdirat`, mode 0700, under `parent` opened with `O_NOFOLLOW`.
-/// Fails if `name` exists in any form, link included, or if `parent` is a link.
-pub fn create_private_dir(parent: &Path, name: &str) -> io::Result<PathBuf> {
+fn invalid(msg: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg)
+}
+
+/// Opens `dir` by walking from `root`: `root` must be absolute and canonical (no link anywhere
+/// in it), and `dir` must lie under it, each component below the root opened with
+/// `O_NOFOLLOW`. A link at any component refuses the walk.
+fn open_under(root: &Path, dir: &Path) -> io::Result<OwnedFd> {
+    if !root.is_absolute() || root.canonicalize()? != root {
+        return Err(invalid(format!(
+            "{} is not a canonical tasks root",
+            root.display()
+        )));
+    }
+    let rel = dir
+        .strip_prefix(root)
+        .map_err(|_| invalid(format!("{} is not under {}", dir.display(), root.display())))?;
+    let mut at = open_dir(root)?;
+    for c in rel.components() {
+        let Component::Normal(name) = c else {
+            return Err(invalid(format!(
+                "{} is not a plain path under {}",
+                dir.display(),
+                root.display()
+            )));
+        };
+        at = open_dir_at(&at, name.as_bytes())?;
+    }
+    Ok(at)
+}
+
+/// Creates `parent/name` with `mkdirat`, mode 0700. `parent` is opened by walking from the
+/// canonical tasks root `root` with `O_NOFOLLOW` at every component. Fails if `name` exists in
+/// any form, link included, if any directory from `root` down to `parent` is a link, or if
+/// `parent` is not under `root`.
+pub fn create_private_dir(root: &Path, parent: &Path, name: &str) -> io::Result<PathBuf> {
     single_name(name.as_bytes())?;
-    let dir = open_dir(parent)?;
+    let dir = open_under(root, parent)?;
     let c = cstr(name.as_bytes())?;
     // SAFETY: `c` is NUL-terminated and `dir` is an open directory descriptor.
     check(unsafe { libc::mkdirat(dir.as_raw_fd(), c.as_ptr(), 0o700) })?;
@@ -76,11 +110,12 @@ pub fn create_private_dir(parent: &Path, name: &str) -> io::Result<PathBuf> {
     Ok(parent.join(name))
 }
 
-/// Writes `bytes` to a new file `dir/rel`, mode 0600. `dir` and every directory in `rel` are
-/// opened with `O_NOFOLLOW`, and the file with `O_CREAT | O_EXCL | O_NOFOLLOW`, so an existing
-/// name or a link anywhere on the path refuses the write. `rel` must be relative with plain
+/// Writes `bytes` to a new file `dir/rel`, mode 0600. `dir` is opened by walking from the
+/// canonical tasks root `root`, and it and every directory in `rel` are opened with
+/// `O_NOFOLLOW`, and the file with `O_CREAT | O_EXCL | O_NOFOLLOW`, so an existing name or a
+/// link anywhere below the root refuses the write. `rel` must be relative with plain
 /// components; missing directories are not created.
-pub fn write_new(dir: &Path, rel: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn write_new(root: &Path, dir: &Path, rel: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut names = Vec::new();
     for c in rel.components() {
         match c {
@@ -96,7 +131,7 @@ pub fn write_new(dir: &Path, rel: &Path, bytes: &[u8]) -> io::Result<()> {
     let Some((file, parents)) = names.split_last() else {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty path"));
     };
-    let mut at = open_dir(dir)?;
+    let mut at = open_under(root, dir)?;
     for p in parents {
         at = open_dir_at(&at, p)?;
     }

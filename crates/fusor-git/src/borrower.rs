@@ -77,14 +77,16 @@ pub struct Borrower {
 }
 
 impl FreshBorrower {
-    /// Builds a checkout of `at` in the new directory `dir`. `dir` is created with
-    /// [`task_fs::create_private_dir`], which fails if it exists in any form and refuses a
-    /// symlinked parent (Ruling 71). Then, in Spike 17's order: pin `at` as `pin` in the harness
+    /// Builds a checkout of `at` in the new directory `dir`, under the canonical tasks root
+    /// `root`. `dir` is created with [`task_fs::create_private_dir`], which fails if it exists
+    /// in any form, if any directory between `root` and it is a link, or if it is not under
+    /// `root` (Rulings 71 and 76). Then, in Spike 17's order: pin `at` as `pin` in the harness
     /// repo; `init` with the harness repo's object format; the alternates line; the `shallow`
     /// copy if the harness repo is shallow; `update-ref refs/heads/task`; `symbolic-ref HEAD`;
     /// `checkout -f task`. A failure after the directory is made removes it and the pin.
     pub fn build(
         harness: &HarnessRepo,
+        root: &Path,
         dir: &Path,
         pin: &str,
         at: &GitSha,
@@ -96,7 +98,7 @@ impl FreshBorrower {
                 dir.display()
             )));
         };
-        let dir = task_fs::create_private_dir(parent, name).map_err(|e| {
+        let dir = task_fs::create_private_dir(root, parent, name).map_err(|e| {
             GitError::Refused(format!(
                 "cannot create checkout directory {}: {e}{}",
                 dir.display(),
@@ -119,13 +121,14 @@ impl FreshBorrower {
             git.init(harness.hash_object_format())?;
             let alternates = format!("{}\n", harness.path().join("objects").display());
             task_fs::write_new(
+                root,
                 &dir,
                 Path::new(".git/objects/info/alternates"),
                 alternates.as_bytes(),
             )?;
             if harness.is_shallow() {
                 let shallow = fs::read(harness.path().join("shallow"))?;
-                task_fs::write_new(&dir, Path::new(".git/shallow"), &shallow)?;
+                task_fs::write_new(root, &dir, Path::new(".git/shallow"), &shallow)?;
             }
             git.run(&["update-ref", "refs/heads/task", at.as_str()])?;
             git.run(&["symbolic-ref", "HEAD", "refs/heads/task"])?;
@@ -218,17 +221,22 @@ pub trait CheckoutFactory: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct BorrowerFactory {
     harness: Arc<HarnessRepo>,
+    tasks_root: PathBuf,
 }
 
 impl BorrowerFactory {
-    pub fn new(harness: Arc<HarnessRepo>) -> BorrowerFactory {
-        BorrowerFactory { harness }
+    /// A factory building under the canonical tasks root `tasks_root`.
+    pub fn new(harness: Arc<HarnessRepo>, tasks_root: PathBuf) -> BorrowerFactory {
+        BorrowerFactory {
+            harness,
+            tasks_root,
+        }
     }
 }
 
 impl CheckoutFactory for BorrowerFactory {
     fn checkout(&self, at: &GitSha, dir: &Path, pin: &str) -> Result<Borrower, GitError> {
-        Ok(FreshBorrower::build(&self.harness, dir, pin, at)?.hand_over())
+        Ok(FreshBorrower::build(&self.harness, &self.tasks_root, dir, pin, at)?.hand_over())
     }
 }
 
