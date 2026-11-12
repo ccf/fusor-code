@@ -53,6 +53,7 @@ impl Tree {
             managed_dir: Some(self.managed.clone()),
             cwd: self.repo.clone(),
             project_root: self.repo.clone(),
+            tasks_dir: self.home.join(".local/state/fusor/tasks"),
         }
     }
 
@@ -402,7 +403,7 @@ fn repo_settings_cannot_set_base_url_env_or_sandbox() {
 fn every_repo_scope_refuses_redirecting_env_and_providers() {
     let t = Tree::new();
     let bad_env = json!({
-        "CLAUDE_CONFIG_DIR": "x", "FUSOR_HOME": "x", "HOME": "x", "TMPDIR": "x",
+        "CLAUDE_CONFIG_DIR": "x", "FUSOR_HOME": "x", "FUSOR_TASKS_DIR": "x", "HOME": "x", "TMPDIR": "x",
         "TMP": "x", "TEMP": "x", "XDG_CONFIG_HOME": "x", "OPENAI_BASE_URL": "x",
         "anthropic_base_url": "x", "ANTHROPIC_API_KEY": "x", "HTTPS_PROXY": "x",
         "https_proxy": "x", "ALL_PROXY": "x", "SSL_CERT_FILE": "x",

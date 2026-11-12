@@ -58,6 +58,7 @@ impl Tree {
             managed_dir: Some(self.managed.clone()),
             cwd: cwd.to_path_buf(),
             project_root: self.repo.clone(),
+            tasks_dir: self.home.join(".local/state/fusor/tasks"),
         }
     }
 

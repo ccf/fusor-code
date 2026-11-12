@@ -12,8 +12,11 @@ fusor-protocol.workspace = true
 globset.workspace = true
 caseless.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tree-sitter.workspace = true
 tree-sitter-bash.workspace = true
 
 [dev-dependencies]
+# Pins the toolchain secret names to Spike 17's list.
+fusor-git.workspace = true
 tempfile.workspace = true

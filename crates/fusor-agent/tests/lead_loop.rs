@@ -84,17 +84,13 @@ fn price() -> ModelPrice {
 }
 
 fn policy(e: &Env, mode: PermissionMode, unattended: bool) -> Policy {
-    Policy {
-        deny: vec![],
-        ask: vec![],
-        allow: vec![],
+    Policy::new(
         mode,
         unattended,
-        project_root: e.root.clone(),
-        home: e.base.join("home"),
-        fusor_dir: e.base.join("fusor"),
-        invalid_rules: vec![],
-    }
+        &e.root,
+        &e.base.join("home"),
+        &e.base.join("fusor"),
+    )
 }
 
 fn cfg() -> LeadConfig {
@@ -854,6 +850,7 @@ fn on_demand(e: &Env, launched: &[InstructionFile]) -> OnDemand {
         managed_dir: None,
         cwd: e.root.clone(),
         project_root: e.root.clone(),
+        tasks_dir: e.base.join("tasks"),
     };
     OnDemand::new(&paths, launched, &StdFs::new(&BTreeMap::new()))
 }

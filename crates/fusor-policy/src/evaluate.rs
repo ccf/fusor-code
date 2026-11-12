@@ -21,6 +21,7 @@ use crate::shell::{
     is_short_cluster, nested_script, reads_script_from_stdin, shell_args, split_commands,
     strip_wrappers,
 };
+use crate::worker::{LEAD_TOOLS, WORKER_TOOLS, WorkerCx, WorkerLimits, is_toolchain_secret};
 
 /// Prefixed to the reason when an unattended run turns an Ask into a Deny.
 pub const UNATTENDED_PREFIX: &str = "no one can approve this in an unattended run; do not retry: ";
@@ -62,7 +63,7 @@ impl PermissionMode {
 
 /// Rules, mode and the paths the policy needs. Rules that do not parse are left out of the
 /// lists and recorded in `invalid_rules`, so the caller can report them.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Policy {
     pub deny: Vec<Rule>,
     pub ask: Vec<Rule>,
@@ -75,6 +76,14 @@ pub struct Policy {
     pub fusor_dir: PathBuf,
     /// Rules that did not parse, deny list first, then ask, then allow.
     pub invalid_rules: Vec<RuleError>,
+    /// Set for a sidekick: its path limits (Ruling 15, [`Policy::for_worker`]).
+    pub worker: Option<WorkerLimits>,
+    /// Directories that count as inside the project root, for allow rules and
+    /// `acceptEdits`; M0's protected names apply relative to each (Ruling 42).
+    pub extra_write_roots: Vec<PathBuf>,
+    /// The tasks root. For a lead, a git command that runs in it needs a person, whatever
+    /// `extra_write_roots` holds (Ruling 79).
+    pub tasks_dir: Option<PathBuf>,
 }
 
 impl Policy {
@@ -108,7 +117,29 @@ impl Policy {
             project_root: project_root.to_path_buf(),
             home: home.to_path_buf(),
             fusor_dir: fusor_dir.to_path_buf(),
+            worker: None,
+            extra_write_roots: Vec::new(),
+            tasks_dir: None,
         }
+    }
+
+    /// A policy with no rules, for struct literals outside the crate
+    /// (`Policy { allow, ..Policy::new(..) }`).
+    pub fn new(
+        mode: PermissionMode,
+        unattended: bool,
+        project_root: &Path,
+        home: &Path,
+        fusor_dir: &Path,
+    ) -> Self {
+        Self::from_settings(
+            &PermissionSettings::default(),
+            mode,
+            unattended,
+            project_root,
+            home,
+            fusor_dir,
+        )
     }
 
     fn rules(&self, kind: RuleKind) -> &[Rule] {
@@ -129,6 +160,10 @@ struct Ctx<'a> {
     roots: Vec<PathBuf>,
     /// The `core.hooksPath` directories, in all their forms.
     hooks: Vec<PathBuf>,
+    /// A worker's limits, resolved.
+    worker: Option<WorkerCx>,
+    /// The tasks root, in all its forms; empty for a worker, whose own limits cover it.
+    tasks: Vec<PathBuf>,
 }
 
 impl<'a> Ctx<'a> {
@@ -137,12 +172,28 @@ impl<'a> Ctx<'a> {
             p,
             homes: forms(&p.home),
             fusor_dirs: forms(&p.fusor_dir),
-            roots: forms(&p.project_root),
+            roots: std::iter::once(&p.project_root)
+                .chain(&p.extra_write_roots)
+                .flat_map(|r| forms(r))
+                .collect(),
             hooks: hooks_paths(&p.project_root, &p.home)
                 .iter()
                 .flat_map(|h| forms(h))
                 .collect(),
+            worker: WorkerCx::new(p),
+            tasks: match (&p.worker, &p.tasks_dir) {
+                (None, Some(t)) => forms(t),
+                _ => Vec::new(),
+            },
         }
+    }
+
+    /// For a lead, whether `dir` lies in the tasks root, as written or with its links
+    /// resolved.
+    fn in_tasks_dir(&self, dir: &Path) -> bool {
+        forms(dir)
+            .iter()
+            .any(|f| self.tasks.iter().any(|t| f.starts_with(t)))
     }
 
     /// Whether `path` (joined but not normalized) is a secret, read lexically and with its
@@ -349,10 +400,18 @@ pub fn evaluate(p: &Policy, call: &ToolCall) -> Decision {
         "Read" | "Glob" | "Grep" | "LSP" => read(&cx, call),
         "Edit" | "Write" | "NotebookEdit" => edit(&cx, call),
         // Reads only this session's own stored tool output.
-        "ReadStored" => match other(p, call) {
-            Outcome::Ask(AskKind::Plain, _) => Outcome::Allow,
-            decided => decided,
-        },
+        "ReadStored" => harness_tool(p, call),
+        // The runtime does its own checks inside these (Ruling 46).
+        t if LEAD_TOOLS.contains(&t) => {
+            if p.worker.is_some() {
+                Outcome::Deny(format!(
+                    "a sidekick cannot delegate: {t} is the lead's tool"
+                ))
+            } else {
+                harness_tool(p, call)
+            }
+        }
+        t if WORKER_TOOLS.contains(&t) && p.worker.is_some() => harness_tool(p, call),
         _ => other(p, call),
     };
     let (kind, reason) = match outcome {
@@ -478,6 +537,11 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     cwds.extend(git_runs_in);
     let mut seen = std::collections::HashSet::new();
     cwds.retain(|d| seen.insert(d.clone()));
+    if let Some(w) = &cx.worker
+        && let Some(denied) = worker_bash(cx, w, &cmds, &cwds, &mut asks)
+    {
+        return denied;
+    }
     // `git fetch PATH` and `git pull PATH` read another repository on this machine: one
     // outside the project loses rule approval, and one holding a secret (a home-rooted
     // dotfiles repository) needs a person.
@@ -596,6 +660,24 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
             format!(
                 "git would run in or above {}, which may be a repository planted in the project, or is outside it",
                 repo.display()
+            ),
+        ));
+    }
+    // A lead's git in a task directory loads a `.git/config` a sidekick wrote, so M0's
+    // read-only git set never runs there unasked, write root or not (Ruling 79).
+    if runs_git
+        && let Some(dir) = cwds
+            .iter()
+            .chain(&git_runs_in_raw)
+            .chain(&cd_raw)
+            .chain([&call.cwd.to_path_buf()])
+            .find(|d| cx.in_tasks_dir(d))
+    {
+        asks.push((
+            AskKind::Sticky,
+            format!(
+                "git would run in {}, a task directory whose git config a sidekick wrote",
+                dir.display()
             ),
         ));
     }
@@ -2142,6 +2224,28 @@ fn read(cx: &Ctx, call: &ToolCall) -> Outcome {
             );
         }
     }
+    // A sidekick reads its task directory and the toolchain without a prompt (Ruling 15).
+    if let Some(w) = &cx.worker {
+        let recursive = matches!(call.tool, "Glob" | "Grep");
+        let allowed = |path: &PathBuf| {
+            w.inside_task(path)
+                || (w.toolchain_read(path)
+                    && !(recursive
+                        && scan_for_secrets(path, true, false, &|f| {
+                            is_toolchain_secret(f) || cx.secrecy(f) != Secrecy::Not
+                        })))
+        };
+        if let Some(path) = paths.iter().find(|path| !allowed(path)) {
+            return Outcome::Ask(
+                AskKind::Plain,
+                format!(
+                    "{} reads {}, outside the task directory",
+                    call.tool,
+                    path.display()
+                ),
+            );
+        }
+    }
     Outcome::Allow
 }
 
@@ -2168,6 +2272,11 @@ fn edit(cx: &Ctx, call: &ToolCall) -> Outcome {
             ));
         }
     }
+    if let Some(w) = &cx.worker
+        && let Some(path) = paths.iter().find(|path| w.never_write(path).is_some())
+    {
+        return Outcome::Deny(format!("a sidekick cannot write {}", path.display()));
+    }
     if p.mode == PermissionMode::Plan {
         return Outcome::Deny("plan mode does not change files".into());
     }
@@ -2185,6 +2294,23 @@ fn edit(cx: &Ctx, call: &ToolCall) -> Outcome {
             format!("{} is a protected path", path.display()),
         );
     }
+    // A sidekick edits its own `work/` without a prompt; allow rules match only inside its
+    // task directory (Ruling 15).
+    if let Some(w) = &cx.worker {
+        if paths.iter().all(|path| w.inside_work(path)) {
+            return Outcome::Allow;
+        }
+        if !w.inside_task(call.cwd) || !paths.iter().all(|path| w.inside_task(path)) {
+            return Outcome::Ask(
+                AskKind::Plain,
+                format!(
+                    "{} changes {}, outside the task's work directory",
+                    call.tool,
+                    paths[0].display()
+                ),
+            );
+        }
+    }
     if paths
         .iter()
         .all(|path| path_rule(p, RuleKind::Allow, call.tool, path, call.cwd).is_some())
@@ -2198,6 +2324,117 @@ fn edit(cx: &Ctx, call: &ToolCall) -> Outcome {
         AskKind::Plain,
         format!("{} changes {}", call.tool, paths[0].display()),
     )
+}
+
+/// A harness tool: Allow unless a deny or ask rule names it.
+fn harness_tool(p: &Policy, call: &ToolCall) -> Outcome {
+    match other(p, call) {
+        Outcome::Ask(AskKind::Plain, _) => Outcome::Allow,
+        decided => decided,
+    }
+}
+
+/// The words of `c` that may name paths: every argument, the part after an `=`
+/// (`--manifest-path=DIR`), assignment values, and the command name when it has a `/`.
+fn path_words(c: &SimpleCommand) -> Vec<&str> {
+    let mut out = Vec::new();
+    if let Some(name) = c.argv.first().filter(|n| n.contains('/')) {
+        out.push(name.as_str());
+    }
+    for w in c
+        .argv
+        .iter()
+        .skip(1)
+        .chain(c.assignments.iter().map(|(_, v)| v))
+    {
+        out.push(w.as_str());
+        if let Some((_, value)) = w.split_once('=')
+            && !value.is_empty()
+        {
+            out.push(value);
+        }
+    }
+    out
+}
+
+/// A worker's Bash limits (Ruling 15). Returns a Deny for a write under a never-write
+/// path: a redirect to one, or a command that is not read-only naming one, naming a
+/// directory above one, or running in one. Adds an Ask for a working directory outside
+/// the task directory, and for any word that resolves outside it (a read-only command may
+/// also name the toolchain), so no allow rule or read-only check approves those.
+fn worker_bash(
+    cx: &Ctx,
+    w: &WorkerCx,
+    cmds: &[SimpleCommand],
+    cwds: &[PathBuf],
+    asks: &mut Vec<(AskKind, String)>,
+) -> Option<Outcome> {
+    let p = cx.p;
+    let deny = |path: &Path| {
+        Some(Outcome::Deny(format!(
+            "a sidekick cannot write {}",
+            path.display()
+        )))
+    };
+    for c in cmds {
+        // `cd` moves the shell and writes nothing; where it moves to is in `cwds`.
+        let moves = strip_wrappers(&c.argv, Strip::All)
+            .first()
+            .is_some_and(|n| matches!(basename(n).as_str(), "cd" | "pushd" | "popd"));
+        let writes = !moves && !is_read_only(c);
+        for target in c.redirects.iter().filter_map(|r| r.output_file()) {
+            for path in cwds.iter().flat_map(|cwd| resolve(target, cwd, &p.home)) {
+                if w.never_write(&path).is_some() {
+                    return deny(&path);
+                }
+            }
+        }
+        let words = path_words(c);
+        if writes {
+            if let Some(cwd) = cwds.iter().find(|cwd| w.never_write(cwd).is_some()) {
+                return deny(cwd);
+            }
+            for word in &words {
+                for path in cwds.iter().flat_map(|cwd| resolve(word, cwd, &p.home)) {
+                    if w.never_write(&path).is_some() || w.holds_never_write(&path) {
+                        return deny(&path);
+                    }
+                }
+            }
+        }
+        if let Some(cwd) = cwds.iter().find(|cwd| !w.inside_task(cwd)) {
+            asks.push((
+                AskKind::Plain,
+                format!(
+                    "`{}` runs in {}, outside the task directory",
+                    show(c),
+                    cwd.display()
+                ),
+            ));
+        }
+        let targets = c
+            .redirects
+            .iter()
+            .filter(|r| !r.op.starts_with("<<"))
+            .filter_map(|r| r.output_file().or(r.input_file()));
+        for word in words.into_iter().chain(targets) {
+            let outside = cwds
+                .iter()
+                .flat_map(|cwd| resolve(word, cwd, &p.home))
+                .find(|path| !w.inside_task(path) && (writes || !w.toolchain_read(path)));
+            if let Some(path) = outside {
+                asks.push((
+                    AskKind::Plain,
+                    format!(
+                        "`{}` names {}, outside the task directory",
+                        show(c),
+                        path.display()
+                    ),
+                ));
+            }
+        }
+    }
+    None
 }
 
 fn other(p: &Policy, call: &ToolCall) -> Outcome {
