@@ -7,7 +7,8 @@
 //!
 //! 1. **Stage.** `mkdirat` of `.fusor-<session-tag>-L<n>.stage/` at the top of the tree (mode
 //!    0700, failing if it exists), its `.owner` marker holding the intent's nonce, then every
-//!    `after` written there as `<i>`, its index in the plan.
+//!    `after` written there in its file's slot, named by [`slot_name`] from the path, so a slot
+//!    means the same file whatever list a roll-forward or settle is given.
 //! 2. **Verify.** Each target's parent is opened from the root with `openat` and `O_NOFOLLOW`,
 //!    and each target is checked against `before`: absent, or the same mode and blob ID. The
 //!    plan's own deletions count (Ruling 90): an added path is absent when all that is there is
@@ -17,7 +18,7 @@
 //! 4. **Write.** Deletions, then `rmdir` of the directories they emptied (except those an add
 //!    goes into), then `mkdirat` of missing parents and each addition and modification, each
 //!    target re-checked just before its write (Ruling 74). Each write is one atomic call: a
-//!    deletion moves the target into its stage slot `<i>`, checks it there and only then
+//!    deletion moves the target into its stage slot, checks it there and only then
 //!    unlinks it; an addition is a no-replace rename; a modification exchanges the temp with
 //!    the target and checks the original it swapped out. A mismatch puts the original back.
 //!    Every directory touched is synced once at the end.
@@ -173,6 +174,15 @@ pub struct Settled {
     pub stage: StageStatus,
 }
 
+/// The name of `path`'s slot in a landing stage: the first 32 hex characters of the SHA-256
+/// of the path's bytes. A slot names its file whatever list `apply` or `settle` is given, so a
+/// roll-forward over part of a plan and a settle over all of it agree on every slot.
+pub fn slot_name(path: &Path) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(path.as_os_str().as_bytes());
+    digest[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// `<user_root>/.fusor-<session_tag>-L<n>.stage` (Rulings 61 and 75).
 pub fn stage_dir(user_root: &Path, session_tag: &str, landing: LandingId) -> PathBuf {
     user_root.join(format!(".fusor-{session_tag}-{landing}.stage"))
@@ -218,7 +228,7 @@ pub fn apply(
 #[derive(Default)]
 #[allow(clippy::type_complexity)]
 pub struct LandHooks<'a> {
-    /// Before temp `<i>` is written.
+    /// Before file `i`'s temp is written (`i` its index in the list given).
     pub before_temp: Option<Box<dyn Fn(&usize) -> io::Result<()> + 'a>>,
     /// After every temp is written, before the targets are verified.
     pub after_temps: Option<Box<dyn Fn() -> io::Result<()> + 'a>>,
@@ -471,6 +481,7 @@ fn is_stage_name(name: &[u8]) -> bool {
 /// path inside a landing stage, a repeated path and a mode a landing cannot write (a gitlink).
 fn check_files(files: &[FileChange], stage: &[u8]) -> io::Result<Vec<Vec<Vec<u8>>>> {
     let mut seen = std::collections::BTreeSet::new();
+    let mut slots = std::collections::BTreeSet::new();
     let mut out = Vec::with_capacity(files.len());
     for f in files {
         let comps = components(&f.path)?;
@@ -483,8 +494,10 @@ fn check_files(files: &[FileChange], stage: &[u8]) -> io::Result<Vec<Vec<Vec<u8>
         if comps[0].eq_ignore_ascii_case(stage) || is_stage_name(&comps[0]) {
             return Err(refuse("it is inside a landing stage"));
         }
-        if !seen.insert(f.path.clone()) {
-            return Err(refuse("the plan names it twice"));
+        if !seen.insert(f.path.clone()) || !slots.insert(slot_name(&f.path)) {
+            return Err(refuse(
+                "the plan names it twice, or another path has its stage slot",
+            ));
         }
         if f.before.is_none() && f.after.is_none() {
             return Err(refuse("the plan changes nothing there"));
@@ -574,9 +587,10 @@ fn create_stage(root: &Dir, name: &[u8], stage: &Stage) -> io::Result<Dir> {
     made
 }
 
-/// Clears the stage `name` under `root` if its marker holds `nonce`. Slot `<i>` holds file
-/// `i`'s temp (its `after`) or, once a modify's exchange or a delete's move has run, its
-/// original. A slot is removed only when it holds the plan's own content:
+/// Clears the stage `name` under `root` if its marker holds `nonce`. Each entry is mapped to a
+/// file of `files` by [`slot_name`]; an entry no file maps to is kept, with the stage. A file's
+/// slot holds its temp (its `after`) or, once a modify's exchange or a delete's move has run,
+/// its original. A slot is removed only when it holds the plan's own content:
 ///
 /// - `after`: an unused temp;
 /// - `before`, with the path at `after`: an original whose replacement or deletion is done.
@@ -624,11 +638,34 @@ fn clear_stage(
             };
         }
     }
+    // Every entry is mapped to its file by its name; one no file in `files` maps to is kept,
+    // since what it holds and where it belongs cannot be known from this list.
+    let by_slot: HashMap<String, &FileChange> =
+        files.iter().map(|f| (slot_name(&f.path), f)).collect();
+    let names = match sd.names(MAX_ENTRIES) {
+        Ok(n) if n.len() <= MAX_ENTRIES => n,
+        Ok(_) => {
+            return StageStatus::NotRemoved {
+                reason: "the stage holds too many entries to check".into(),
+            };
+        }
+        Err(e) => {
+            return StageStatus::NotRemoved {
+                reason: e.to_string(),
+            };
+        }
+    };
     let mut kept = Vec::new();
-    for (i, f) in files.iter().enumerate() {
-        let slot = i.to_string();
-        if let Err(e) = clear_slot(root, &sd, slot.as_bytes(), f, format, restore) {
-            kept.push(format!("{i} ({}): {e}", f.path.display()));
+    for slot in names.iter().filter(|n| n.as_slice() != MARKER) {
+        let shown = String::from_utf8_lossy(slot);
+        let Some(f) = std::str::from_utf8(slot).ok().and_then(|s| by_slot.get(s)) else {
+            kept.push(format!(
+                "{shown}: no path in this landing's list maps to it"
+            ));
+            continue;
+        };
+        if let Err(e) = clear_slot(root, &sd, slot, f, format, restore) {
+            kept.push(format!("{shown} ({}): {e}", f.path.display()));
         }
     }
     if !kept.is_empty() {
@@ -795,7 +832,7 @@ impl Landing<'_> {
                 continue;
             };
             self.hooks.before_temp(i).map_err(LandError::Io)?;
-            self.write_temp(i, *mode, id).map_err(LandError::Io)?;
+            self.write_temp(&f.path, *mode, id).map_err(LandError::Io)?;
         }
         fsync(self.stage).map_err(LandError::Io)?;
         self.hooks.after_temps().map_err(LandError::Io)?;
@@ -823,13 +860,13 @@ impl Landing<'_> {
             })
     }
 
-    /// Writes `after` for file `i` to temp `<i>` in the stage, synced. A file is created
-    /// `0666` or `0777` under the process umask, as git checks files out.
-    fn write_temp(&self, i: usize, mode: u32, id: &str) -> io::Result<()> {
+    /// Writes `after` for `path` to its slot in the stage, synced. A file is created `0666` or
+    /// `0777` under the process umask, as git checks files out.
+    fn write_temp(&self, path: &Path, mode: u32, id: &str) -> io::Result<()> {
         let sha = GitSha::parse(id)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         let bytes = self.h.read_blob(&sha).map_err(git_io)?;
-        let name = i.to_string();
+        let name = slot_name(path);
         if mode == MODE_LINK {
             return symlinkat(&bytes, self.stage, name.as_bytes());
         }
@@ -981,7 +1018,7 @@ impl Landing<'_> {
         let atomic = self.hooks.atomic_calls();
         let stage_rel = PathBuf::from(self.stage_path.file_name().unwrap_or_default());
         let mut touched = Touched::default();
-        for (i, (f, comps)) in self.files.iter().zip(self.targets).enumerate() {
+        for (f, comps) in self.files.iter().zip(self.targets) {
             if f.after.is_some() {
                 continue;
             }
@@ -994,7 +1031,7 @@ impl Landing<'_> {
                 Found::Entry { mode, id, stat } if is_side(mode, &id, &f.before) => stat,
                 _ => return Err(Stop::Moved(f.path.clone())),
             };
-            let slot = i.to_string();
+            let slot = slot_name(&f.path);
             self.hooks.at_write(&f.path)?;
             match rename_noreplace(&dir, &last[0], self.stage, slot.as_bytes(), atomic) {
                 Ok(_) => {}
@@ -1043,7 +1080,7 @@ impl Landing<'_> {
             }
         }
 
-        for (i, (f, comps)) in self.files.iter().zip(self.targets).enumerate() {
+        for (f, comps) in self.files.iter().zip(self.targets) {
             if f.after.is_none() {
                 continue;
             }
@@ -1063,7 +1100,7 @@ impl Landing<'_> {
                 }
                 found = look(&dir, &last[0])?;
             }
-            let slot = i.to_string();
+            let slot = slot_name(&f.path);
             let how = match (&f.before, found) {
                 (None, Look::Missing) => {
                     self.hooks.at_write(&f.path)?;

@@ -25,6 +25,8 @@ use fusor_protocol::task::{Flag, GitSha};
 const FILE: u32 = 0o100644;
 const EXEC: u32 = 0o100755;
 const LINK: u32 = 0o120000;
+/// The file whose stage slot the crash tests read.
+const SLOT_FILE: &str = "a.txt";
 
 struct Env {
     fx: Fixture,
@@ -897,7 +899,10 @@ fn settle_removes_the_stage() {
     names.sort();
     assert_eq!(
         names,
-        vec![OsStr::new(".owner").to_owned(), OsStr::new("0").to_owned()]
+        vec![
+            OsStr::new(".owner").to_owned(),
+            land::slot_name(Path::new("a.txt")).into()
+        ]
     );
     assert_eq!(fs::read(stage.join(".owner")).unwrap(), b"nonce-1");
     assert_eq!(mode_of(&stage), 0o700);
@@ -1472,7 +1477,10 @@ fn crash_after_a_modify_swap_settles_landed() {
     };
     env.apply_crashing(&files, &hooks);
     assert_eq!(env.read("a.txt"), b"a2\n");
-    assert_eq!(fs::read(env.stage().path.join("0")).unwrap(), b"a\n");
+    assert_eq!(
+        fs::read(env.stage().path.join(land::slot_name(Path::new(SLOT_FILE)))).unwrap(),
+        b"a\n"
+    );
     let settled = env.settle(&files);
     assert_eq!(settled.state, Settle::AllAfter);
     assert_eq!(settled.stage, StageStatus::Removed);
@@ -1491,7 +1499,10 @@ fn crash_after_swapping_out_a_user_edit_puts_the_edit_back() {
         ..LandHooks::default()
     };
     env.apply_crashing(&files, &hooks);
-    assert_eq!(fs::read(env.stage().path.join("0")).unwrap(), b"user\n");
+    assert_eq!(
+        fs::read(env.stage().path.join(land::slot_name(Path::new(SLOT_FILE)))).unwrap(),
+        b"user\n"
+    );
     let settled = env.settle(&files);
     assert_eq!(
         settled.state,
@@ -1566,7 +1577,10 @@ fn settle_keeps_an_original_it_cannot_put_back() {
         "{:?}",
         settled.stage
     );
-    assert_eq!(fs::read(env.stage().path.join("0")).unwrap(), b"user\n");
+    assert_eq!(
+        fs::read(env.stage().path.join(land::slot_name(Path::new(SLOT_FILE)))).unwrap(),
+        b"user\n"
+    );
     assert_eq!(env.read("a.txt"), b"later\n");
     assert!(matches!(settled.state, Settle::Moved { .. }));
 }
@@ -1660,4 +1674,108 @@ fn a_failed_directory_sync_after_the_renames_is_partial() {
         }
         other => panic!("expected Partial, got {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stage slots are named for their file (re-review round 1, finding 1).
+
+#[test]
+fn a_second_crash_in_a_roll_forward_settles_every_slot_into_its_own_file() {
+    // The reviewer's sequence: A lands, the landing stops at B; settle says B and C are
+    // pending; the roll-forward over [B, C] stops after B's swap. Settling over the full list
+    // must not read B's original as A's, nor C's temp as B's.
+    let env = setup(&[
+        ("A", FILE, b"a\n"),
+        ("B", FILE, b"b\n"),
+        ("C", FILE, b"c\n"),
+    ]);
+    let files = vec![
+        env.change("A", Some((FILE, b"a\n")), Some((FILE, b"A2\n"))),
+        env.change("B", Some((FILE, b"b\n")), Some((FILE, b"B2\n"))),
+        env.change("C", Some((FILE, b"c\n")), Some((FILE, b"C2\n"))),
+    ];
+    let stop_at_b = LandHooks {
+        before_rename: Some(Box::new(|p: &Path| {
+            if p == Path::new("B") {
+                panic!("first crash");
+            }
+            Ok(())
+        })),
+        ..LandHooks::default()
+    };
+    env.apply_crashing(&files, &stop_at_b);
+    let first = env.settle(&files);
+    assert_eq!(first.state, Settle::Pending(files[1..].to_vec()));
+    let Settle::Pending(rest) = first.state else {
+        unreachable!()
+    };
+    let after_b_swap = LandHooks {
+        after_swap: Some(Box::new(|p: &Path| {
+            if p == Path::new("B") {
+                panic!("second crash");
+            }
+            Ok(())
+        })),
+        ..LandHooks::default()
+    };
+    env.apply_crashing(&rest, &after_b_swap);
+    let second = env.settle(&files);
+    assert_eq!(env.read("A"), b"A2\n");
+    assert!(
+        [&b"b\n"[..], b"B2\n"].contains(&env.read("B").as_slice()),
+        "{:?}",
+        env.read("B")
+    );
+    assert!(
+        [&b"c\n"[..], b"C2\n"].contains(&env.read("C").as_slice()),
+        "{:?}",
+        env.read("C")
+    );
+    assert_eq!(second.stage, StageStatus::Removed);
+    assert_eq!(second.state, Settle::Pending(vec![files[2].clone()]));
+    let Settle::Pending(rest) = second.state else {
+        unreachable!()
+    };
+    env.apply(&rest).unwrap();
+    assert_eq!(env.settle(&files).state, Settle::AllAfter);
+}
+
+#[test]
+fn settling_with_a_shorter_list_keeps_the_slots_it_cannot_map() {
+    let env = setup(&[
+        ("A", FILE, b"a\n"),
+        ("B", FILE, b"b\n"),
+        ("C", FILE, b"c\n"),
+    ]);
+    let files = vec![
+        env.change("A", Some((FILE, b"a\n")), Some((FILE, b"A2\n"))),
+        env.change("B", Some((FILE, b"b\n")), Some((FILE, b"B2\n"))),
+        env.change("C", Some((FILE, b"c\n")), Some((FILE, b"C2\n"))),
+    ];
+    let hooks = LandHooks {
+        after_temps: Some(Box::new(|| panic!("crash after the temps"))),
+        ..LandHooks::default()
+    };
+    env.apply_crashing(&files, &hooks);
+    // Only B is named: A's and C's temps are not this list's, so they and the stage stay.
+    let short = vec![files[1].clone()];
+    let settled = env.settle(&short);
+    assert_eq!(settled.state, Settle::Pending(short.clone()));
+    match &settled.stage {
+        StageStatus::NotRemoved { reason } => {
+            for p in ["A", "C"] {
+                let slot = land::slot_name(Path::new(p));
+                assert!(reason.contains(&slot), "{reason}");
+            }
+        }
+        other => panic!("expected NotRemoved, got {other:?}"),
+    }
+    let stage = env.stage().path;
+    assert!(stage.join(land::slot_name(Path::new("A"))).exists());
+    assert!(stage.join(land::slot_name(Path::new("C"))).exists());
+    assert!(!stage.join(land::slot_name(Path::new("B"))).exists());
+    assert_eq!(env.read("A"), b"a\n");
+    assert_eq!(env.read("B"), b"b\n");
+    // The full list maps every slot, and clears the stage.
+    assert_eq!(env.settle(&files).stage, StageStatus::Removed);
 }
