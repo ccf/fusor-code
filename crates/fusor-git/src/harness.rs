@@ -198,11 +198,14 @@ impl HarnessRepo {
         Ok(())
     }
 
-    /// Points the harness ref `name` (under `refs/fusor/`) at `sha`, so the objects a borrower
-    /// relies on stay reachable.
+    /// Creates the harness ref `name` (under `refs/fusor/`) at `sha`, so the objects a
+    /// borrower relies on stay reachable. A pin is created only if absent: a name already in
+    /// use is an error, so a reused name fails loudly rather than moving another borrower's base.
     pub fn pin(&self, name: &str, sha: &GitSha) -> Result<(), GitError> {
         check_pin_name(name)?;
-        self.git.run_str(&["update-ref", name, sha.as_str()])?;
+        let absent = "0".repeat(sha.as_str().len());
+        self.git
+            .run_str(&["update-ref", name, sha.as_str(), &absent])?;
         Ok(())
     }
 

@@ -963,3 +963,21 @@ fn borrower_refuses_a_tree_with_an_hfs_git_name() {
     assert!(!parent.join("t1").exists());
     assert_eq!(fx.refs(h.path()), refs_before);
 }
+
+#[test]
+fn a_pin_in_use_is_never_replaced_or_removed() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    let first = fx.head(&repo);
+    let second = fx.commit(&repo, "next.txt", "next\n");
+    let (_, h) = fed_harness(&fx, &repo);
+    let pin = "refs/fusor/gate/s1/1";
+    build(&fx, &h, "a", pin, &first);
+
+    let parent = fx.root.join("tasks");
+    assert!(FreshBorrower::build(&h, &parent.join("b"), pin, &second).is_err());
+    assert!(!parent.join("b").exists());
+    assert_eq!(fx.git_dir(h.path(), &["rev-parse", pin]), first.as_str());
+    assert!(h.pin(pin, &second).is_err());
+    assert_eq!(fx.git_dir(h.path(), &["rev-parse", pin]), first.as_str());
+}
