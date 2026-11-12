@@ -55,8 +55,12 @@ pub struct Caps {
     pub entries: u64,
 }
 
-/// The bytes charged to [`Caps::total_streamed`] for each stream line, on top of its path.
+/// The bytes charged to [`Caps::total_streamed`] for each stream line or flag, on top of its
+/// path.
 pub const LINE_OVERHEAD: u64 = 64;
+
+/// The most flags one capture lists; any more are collapsed into one summary flag.
+pub const MAX_FLAGS: usize = 10_000;
 
 impl Default for Caps {
     /// 100 MiB per file, 1 GiB streamed and 1,000,000 entries (the Linux kernel has about
@@ -166,8 +170,9 @@ pub fn capture(
 }
 
 /// [`capture`] with `hook` called with each entry's path after its `lstat` and before it is
-/// opened, and with the empty path after the root is opened and before it is listed, so a test
-/// can change the entry in between.
+/// opened, with the empty path after the root is opened and before it is listed, and with a
+/// directory's `.gitignore` path before that file is opened for its rules, so a test can
+/// change the entry in between.
 #[cfg(any(test, feature = "test-util"))]
 #[allow(clippy::too_many_arguments)]
 pub fn capture_with_hook(
@@ -237,6 +242,7 @@ fn run(
         files: Vec::new(),
         accounted: BTreeSet::new(),
         flags: Vec::new(),
+        flags_dropped: 0,
         streamed: 0,
         charged: 0,
         entries_seen: 0,
@@ -267,7 +273,16 @@ fn run(
             .and_then(|()| w.stream.out.flush())
             .map_err(Fatal::Write)
     });
-    let (flags, streamed) = (std::mem::take(&mut w.flags), w.streamed);
+    let (mut flags, streamed) = (std::mem::take(&mut w.flags), w.streamed);
+    if w.flags_dropped > 0 {
+        flags.push(Flag::CaptureRefused {
+            path: PathBuf::new(),
+            reason: format!(
+                "{} more flags not listed (at most {MAX_FLAGS} are)",
+                w.flags_dropped
+            ),
+        });
+    }
     drop(w);
     match walked {
         Ok(()) => {}
@@ -685,6 +700,8 @@ struct Walker<'a, 'h> {
     /// Base paths the commit already accounts for; the rest are deleted.
     accounted: BTreeSet<Vec<u8>>,
     flags: Vec<Flag>,
+    /// Flags past [`MAX_FLAGS`], counted but not kept.
+    flags_dropped: u64,
     /// Content bytes streamed.
     streamed: u64,
     /// Bytes charged to the total cap: content plus each line's path and overhead.
@@ -692,6 +709,21 @@ struct Walker<'a, 'h> {
     entries_seen: u64,
     root_dev: u64,
     hook: &'h mut dyn FnMut(&Path),
+}
+
+/// The path a flag names, if any.
+fn flag_path(f: &Flag) -> Option<&Path> {
+    match f {
+        Flag::CaptureRefused { path, .. }
+        | Flag::SecretName { path }
+        | Flag::Symlink { path }
+        | Flag::Oversize { path }
+        | Flag::CrossDevice { path }
+        | Flag::EmbeddedRepo { path }
+        | Flag::Submodule { path }
+        | Flag::Filtered { path, .. } => Some(path),
+        _ => None,
+    }
 }
 
 /// Whether an entry lies on another filesystem than the tree's root.
@@ -711,8 +743,20 @@ fn join(prefix: &[u8], name: &[u8]) -> Vec<u8> {
 }
 
 impl Walker<'_, '_> {
+    /// Records a flag, charging its path and [`LINE_OVERHEAD`] to the total cap like a stream
+    /// line. Past [`MAX_FLAGS`] a flag is only counted, for one summary at the end.
+    fn flag(&mut self, f: Flag) {
+        let len = flag_path(&f).map_or(0, |p| quoted_len(p.as_os_str().as_bytes()));
+        self.charged = self.charged.saturating_add(len + LINE_OVERHEAD);
+        if self.flags.len() < MAX_FLAGS {
+            self.flags.push(f);
+        } else {
+            self.flags_dropped += 1;
+        }
+    }
+
     fn refuse(&mut self, path: &[u8], reason: &str) {
-        self.flags.push(Flag::CaptureRefused {
+        self.flag(Flag::CaptureRefused {
             path: path_buf(path),
             reason: reason.to_owned(),
         });
@@ -775,7 +819,7 @@ impl Walker<'_, '_> {
                 let (mode, sha) = (e.mode, e.sha.clone());
                 self.add(mode, DataRef::Object(sha), p);
             }
-            self.flags.push(Flag::Filtered {
+            self.flag(Flag::Filtered {
                 path: path.clone(),
                 attr: attr.clone(),
             });
@@ -819,7 +863,7 @@ impl Walker<'_, '_> {
         let mut pushed = false;
         if !in_ignored
             && names.iter().any(|n| n == b".gitignore")
-            && let Some(gi) = self.read_gitignore(dir, prefix)
+            && let Some(gi) = self.read_gitignore(dir, prefix)?
         {
             self.ignore.dirs.push(gi);
             pushed = true;
@@ -871,7 +915,7 @@ impl Walker<'_, '_> {
             }
         }
         if embedded && !prefix.is_empty() {
-            self.flags.push(Flag::EmbeddedRepo {
+            self.flag(Flag::EmbeddedRepo {
                 path: path_buf(prefix.strip_suffix(b"/").unwrap_or(prefix)),
             });
         }
@@ -880,31 +924,33 @@ impl Walker<'_, '_> {
 
     /// Reads `<prefix>.gitignore` as data through `dir`. Like git, never through a link: a
     /// symlinked one is flagged and not followed (the link itself is captured as a link).
-    fn read_gitignore(&mut self, dir: &Dir, prefix: &[u8]) -> Option<Gitignore> {
+    fn read_gitignore(&mut self, dir: &Dir, prefix: &[u8]) -> Result<Option<Gitignore>, Fatal> {
         let path = join(prefix, b".gitignore");
-        let read = (|| -> Result<Option<Vec<u8>>, String> {
-            let st = dir.lstat(b".gitignore").map_err(|e| e.to_string())?;
+        let refuse = |r: &str| Skip::Refuse(r.to_owned());
+        // `Skip::from` makes running out of descriptors fatal; anything else refuses the rules.
+        let read = (|| -> Result<Option<Vec<u8>>, Skip> {
+            let st = dir.lstat(b".gitignore")?;
             match st.kind {
                 Kind::File => {}
                 Kind::Symlink => return Ok(None),
-                _ => return Err("not a regular file".into()),
+                _ => return Err(refuse("not a regular file")),
             }
-            let f = dir.open_file(b".gitignore").map_err(|e| e.to_string())?;
-            let fst = walk::fstat(&f).map_err(|e| e.to_string())?;
+            (self.hook)(&path_buf(&path));
+            let f = dir.open_file(b".gitignore")?;
+            let fst = walk::fstat(&f)?;
             if !fst.same_file(&st) {
-                return Err("changed during capture".into());
+                return Err(refuse("changed during capture"));
             }
             if fst.size > MAX_IGNORE_FILE {
-                return Err(format!("larger than {MAX_IGNORE_FILE} bytes"));
+                return Err(refuse(&format!("larger than {MAX_IGNORE_FILE} bytes")));
             }
             let mut data = Vec::new();
             let ok = read_exact_len(&f, fst.size, |b| {
                 data.extend_from_slice(b);
                 Ok(())
-            })
-            .map_err(|_| "unreadable".to_owned())?;
+            })?;
             if !ok {
-                return Err("changed during capture".into());
+                return Err(refuse("changed during capture"));
             }
             Ok(Some(data))
         })();
@@ -914,18 +960,19 @@ impl Walker<'_, '_> {
                     .ignore
                     .builder(&self.ignore.root.join(OsStr::from_bytes(prefix)));
                 add_lines(&mut b, &data);
-                Some(build(&b))
+                Ok(Some(build(&b)))
             }
             Ok(None) => {
-                self.flags.push(Flag::Symlink {
+                self.flag(Flag::Symlink {
                     path: path_buf(&path),
                 });
-                None
+                Ok(None)
             }
-            Err(reason) => {
+            Err(Skip::Refuse(reason)) => {
                 self.refuse(&path, &format!("ignore rules not read: {reason}"));
-                None
+                Ok(None)
             }
+            Err(Skip::Fatal(f)) => Err(f),
         }
     }
 
@@ -939,21 +986,22 @@ impl Walker<'_, '_> {
     ) -> Result<(), Skip> {
         let st = dir.lstat(name)?;
         (self.hook)(&path_buf(path));
-        // A mount point inside the tree (a FUSE or bind mount) is never entered or read: its
-        // reads can block, and it can serve content from outside the tree.
-        if crosses_device(self.root_dev, &st) {
-            self.flags.push(Flag::CrossDevice {
-                path: path_buf(path),
-            });
-            self.keep_base_under(path);
-            return Ok(());
-        }
         let base = self.base.entries.get(path);
         let base_gitlink = base.is_some_and(|e| e.mode == MODE_GITLINK);
         let is_dir = st.kind == Kind::Dir;
         let tracked = self.base.tracked(path);
         let ignored = in_ignored || self.ignore.ignored(path, is_dir);
         if ignored && !tracked {
+            return Ok(());
+        }
+        // A mount point inside the tree (a FUSE or bind mount) is never entered or read: its
+        // reads can block, and it can serve content from outside the tree. An ignored one
+        // (a `node_modules` volume) was left out above without a flag.
+        if crosses_device(self.root_dev, &st) {
+            self.flag(Flag::CrossDevice {
+                path: path_buf(path),
+            });
+            self.keep_base_under(path);
             return Ok(());
         }
         match st.kind {
@@ -979,7 +1027,7 @@ impl Walker<'_, '_> {
             Kind::Symlink | Kind::File => {
                 let secret = is_secret_name(&path_buf(path));
                 if secret && base.is_none() {
-                    self.flags.push(Flag::SecretName {
+                    self.flag(Flag::SecretName {
                         path: path_buf(path),
                     });
                     return Ok(());
@@ -993,7 +1041,7 @@ impl Walker<'_, '_> {
                     }
                 };
                 if secret && changed {
-                    self.flags.push(Flag::SecretName {
+                    self.flag(Flag::SecretName {
                         path: path_buf(path),
                     });
                 }
@@ -1013,7 +1061,7 @@ impl Walker<'_, '_> {
             return Err(Skip::Refuse("changed during capture".into()));
         }
         if !sub.names(0)?.is_empty() {
-            self.flags.push(Flag::Submodule {
+            self.flag(Flag::Submodule {
                 path: path_buf(path),
             });
         }
@@ -1071,7 +1119,7 @@ impl Walker<'_, '_> {
     }
 
     fn oversize(&mut self, path: &[u8]) {
-        self.flags.push(Flag::Oversize {
+        self.flag(Flag::Oversize {
             path: path_buf(path),
         });
         self.keep_base_under(path);
@@ -1198,12 +1246,20 @@ mod device_tests {
         // Changes the walk must not see.
         std::fs::write(repo.join("a.txt"), b"changed\n").unwrap();
         std::fs::write(repo.join("src/new.rs"), b"new\n").unwrap();
+        // An ignored, untracked mount (a `node_modules` volume) is left out unflagged; an
+        // ignored but tracked one is still flagged.
+        std::fs::create_dir_all(repo.join("build")).unwrap();
+        std::fs::write(repo.join("build/out"), b"o\n").unwrap();
+        let src = IgnoreSources {
+            extra: vec!["build/".into(), "src/".into()],
+            ..IgnoreSources::default()
+        };
         let c = run(
             &h,
             &repo,
             &base,
             "refs/fusor/capture/x",
-            &IgnoreSources::default(),
+            &src,
             &BTreeMap::new(),
             Caps::default(),
             "m",
@@ -1220,6 +1276,13 @@ mod device_tests {
                 c.flags
             );
         }
+        assert!(
+            !c.flags
+                .iter()
+                .any(|f| matches!(f, Flag::CrossDevice { path } if path.as_os_str() == "build")),
+            "{:?}",
+            c.flags
+        );
         // The real root device crosses nothing.
         let c = run(
             &h,

@@ -993,7 +993,7 @@ fn descriptor_exhaustion_is_fatal_not_a_refusal() {
     }
     let env = setup(&[]);
     let mut p = env.dir.clone();
-    for _ in 0..64 {
+    for _ in 0..128 {
         p.push("d");
     }
     fs::create_dir_all(&p).unwrap();
@@ -1007,7 +1007,7 @@ fn descriptor_exhaustion_is_fatal_not_a_refusal() {
     // SAFETY: `old` is a valid out pointer.
     assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut old) }, 0);
     let low = libc::rlimit {
-        rlim_cur: lowest + 24,
+        rlim_cur: lowest + 48,
         rlim_max: old.rlim_max,
     };
     // SAFETY: `low` is a valid limit no higher than the hard limit.
@@ -1133,4 +1133,92 @@ fn each_swap_defence_holds_on_its_own() {
         assert!(refused(&c, p), "{p}: {:?}", c.flags);
         assert_eq!(t[Path::new(p)], base[Path::new(p)], "{p}");
     }
+}
+
+#[test]
+fn flagged_paths_count_toward_the_total_cap() {
+    let env = setup(&[]);
+    for i in 0..300 {
+        env.write(&format!("{i:0>200}.pem"), b"");
+    }
+    let caps = Caps {
+        total_streamed: 20_000,
+        ..Caps::default()
+    };
+    let err = env.capture_caps(caps).unwrap_err();
+    assert!(matches!(err, CaptureError::TotalCap { .. }), "{err:?}");
+    assert!(!env.ref_exists());
+}
+
+#[test]
+fn flags_past_the_flag_cap_collapse_into_one_summary() {
+    let env = setup(&[]);
+    let n = fusor_git::MAX_FLAGS + 5;
+    for i in 0..n {
+        env.write(&format!("k/{i}.pem"), b"");
+    }
+    let c = env.capture();
+    assert_eq!(c.flags.len(), fusor_git::MAX_FLAGS + 1);
+    assert!(
+        matches!(c.flags.last(), Some(Flag::CaptureRefused { reason, .. }) if reason.contains("5 more flags")),
+        "{:?}",
+        c.flags.last()
+    );
+}
+
+#[test]
+fn descriptor_exhaustion_reading_a_gitignore_is_fatal() {
+    const NAME: &str = "descriptor_exhaustion_reading_a_gitignore_is_fatal";
+    if !common::is_child() {
+        common::rerun_in_child(NAME, &[]);
+        return;
+    }
+    let env = setup(&[]);
+    env.write(".gitignore", b"*.log\n");
+    // SAFETY: plain old data, read then written back by the calls below.
+    let mut old: libc::rlimit = unsafe { std::mem::zeroed() };
+    // SAFETY: `old` is a valid out pointer.
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut old) }, 0);
+    let probe = fs::File::open("/dev/null").unwrap();
+    let lowest = std::os::fd::AsRawFd::as_raw_fd(&probe) as libc::rlim_t;
+    drop(probe);
+    let low = libc::rlimit {
+        rlim_cur: lowest + 48,
+        rlim_max: old.rlim_max,
+    };
+    // SAFETY: `low` is a valid limit no higher than the hard limit.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &low) }, 0);
+    // Just before the root's `.gitignore` is opened for its rules, use up every descriptor;
+    // give them back at the next entry, so only that read runs short.
+    let mut held = Vec::new();
+    let mut calls = 0;
+    let mut hook = |p: &Path| {
+        calls += 1;
+        if p == Path::new(".gitignore") && calls == 2 {
+            while let Ok(f) = fs::File::open("/dev/null") {
+                held.push(f);
+            }
+        } else {
+            held.clear();
+        }
+    };
+    let r = capture_with_hook(
+        &env.h,
+        &env.dir,
+        &env.base,
+        REF,
+        &env.src(),
+        &BTreeMap::new(),
+        Caps::default(),
+        "m",
+        &mut hook,
+    );
+    drop(held);
+    // SAFETY: restores the limit read above.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &old) }, 0);
+    match r {
+        Err(CaptureError::Io(e)) => assert_eq!(e.raw_os_error(), Some(libc::EMFILE), "{e}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(!env.ref_exists());
 }

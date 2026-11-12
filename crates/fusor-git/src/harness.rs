@@ -458,11 +458,12 @@ impl HarnessRepo {
         written.map_err(GitError::Io)
     }
 
-    /// Deletes objects no ref reaches, and temp packs left by killed `fast-import` runs, older
-    /// than `expire_secs` (`git prune --expire`). Crate-private, for later tasks: run it only
-    /// when nothing else writes the harness repo (no capture, fetch or import in flight) and
-    /// with every borrower's pin in place, or it deletes objects a running writer has not yet
-    /// referenced.
+    /// Deletes unreachable loose objects, and temp packs left by killed `fast-import` runs,
+    /// older than `expire_secs` (`git prune --expire`). It removes loose objects only:
+    /// unreachable objects inside a finished pack stay until a `git repack -ad`. Crate-private,
+    /// for later tasks: run it only when nothing else writes the harness repo (no capture,
+    /// fetch or import in flight) and with every borrower's pin in place, or it deletes objects
+    /// a running writer has not yet referenced.
     #[allow(dead_code)]
     pub(crate) fn prune_unreachable(&self, expire_secs: u64) -> Result<(), GitError> {
         let expire = format!("--expire={expire_secs}.seconds.ago");
@@ -606,10 +607,12 @@ impl FastImport {
     }
 
     fn kill_now(&mut self) {
-        drop(self.stdin.take());
+        // Kill first: closing the input first would let fast-import see EOF and keep what it
+        // has before the signal lands.
         if let Some(child) = self.child.as_mut() {
             let _ = child.kill();
         }
+        drop(self.stdin.take());
         let _ = self.wait();
     }
 
