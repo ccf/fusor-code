@@ -2173,3 +2173,38 @@ fn a_failure_right_after_a_change_is_partial_for_every_kind() {
         assert!(!env.stage_exists(), "{kind}");
     }
 }
+
+#[test]
+fn a_crash_before_the_rmdir_of_a_case_only_directory_rename_rolls_forward() {
+    // Greptile on PR #33: `Dir/x` is gone but the emptied `Dir` is not, so the roll-forward
+    // over `[dir/x add]` met a folded, empty `Dir` and was Moved on every retry.
+    let env = setup(&[("Dir/x", FILE, b"x\n")]);
+    if !case_insensitive(&env.dir) {
+        eprintln!("skipped: the temp filesystem is case-sensitive");
+        return;
+    }
+    let files = vec![
+        env.change("Dir/x", Some((FILE, b"x\n")), None),
+        env.change("dir/x", None, Some((FILE, b"x2\n"))),
+    ];
+    let hooks = LandHooks {
+        after_swap: Some(Box::new(|_: &Path| panic!("crash before the rmdir pass"))),
+        ..LandHooks::default()
+    };
+    env.apply_crashing(&files, &hooks);
+    let settled = env.settle(&files);
+    assert_eq!(settled.state, Settle::Pending(vec![files[1].clone()]));
+    assert!(env.dir.join("Dir").is_dir());
+    let Settle::Pending(rest) = settled.state else {
+        unreachable!()
+    };
+    env.apply(&rest).unwrap();
+    let names: Vec<_> = fs::read_dir(&env.dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|n| n.eq_ignore_ascii_case("dir"))
+        .collect();
+    assert_eq!(names, vec![OsStr::new("dir").to_owned()]);
+    assert_eq!(env.read("dir/x"), b"x2\n");
+    assert_eq!(env.settle(&files).state, Settle::AllAfter);
+}

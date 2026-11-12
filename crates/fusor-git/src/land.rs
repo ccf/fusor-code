@@ -1730,7 +1730,21 @@ fn open_parent(root: &Dir, comps: &[Vec<u8>]) -> io::Result<Parent> {
 fn make_parents(root: &Dir, comps: &[Vec<u8>], touched: &mut Touched) -> io::Result<Option<Dir>> {
     let mut cur = root.open_dir(b".")?;
     for (k, c) in comps.iter().enumerate() {
-        let st = match look(&cur, c)? {
+        let mut found = look(&cur, c)?;
+        if let Look::Folded(st) = &found
+            && st.kind == Kind::Dir
+        {
+            // A parent present only under another spelling, which verify found to hold
+            // nothing but checked deletions and empty directories: with the deletions done (in
+            // this landing, or in one a crash stopped before its rmdir pass) it goes by rmdir
+            // alone, so the exact name can be made. Anything else in it stops the landing.
+            if rmdir_tree(&cur, c, 0).is_err() {
+                return Ok(None);
+            }
+            touched.add(rel(&comps[..k]), &cur)?;
+            found = look(&cur, c)?;
+        }
+        let st = match found {
             Look::Exact(st) => st,
             Look::Folded(_) => return Ok(None),
             Look::Missing => {
