@@ -6,7 +6,7 @@
 //! checkout over consumes it, so no harness git can run on a directory another process has
 //! touched (rule 3).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -183,19 +183,30 @@ impl Borrower {
 
 /// Groups `at`'s paths by their case-folded form, read from the harness repo.
 fn case_collisions(harness: &HarnessRepo, at: &GitSha) -> Result<Vec<Vec<PathBuf>>, GitError> {
-    let mut groups: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
-    for e in harness.ls_tree(at)? {
-        let folded = e.path.to_string_lossy().to_lowercase();
-        groups.entry(folded).or_default().push(e.path);
+    Ok(collisions_of(
+        harness.ls_tree(at)?.into_iter().map(|e| e.path),
+    ))
+}
+
+/// Groups `paths` and their directory prefixes by case-folded form and returns each group of
+/// more than one distinct name, sorted. Prefixes count because a file `Foo` and a directory
+/// `foo/` collide too.
+fn collisions_of(paths: impl IntoIterator<Item = PathBuf>) -> Vec<Vec<PathBuf>> {
+    let mut groups: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
+    for path in paths {
+        for prefix in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+            let folded = prefix.to_string_lossy().to_lowercase();
+            groups
+                .entry(folded)
+                .or_default()
+                .insert(prefix.to_path_buf());
+        }
     }
-    Ok(groups
+    groups
         .into_values()
         .filter(|g| g.len() > 1)
-        .map(|mut g| {
-            g.sort();
-            g
-        })
-        .collect())
+        .map(|g| g.into_iter().collect())
+        .collect()
 }
 
 /// Builds checkouts for tasks and gate runs. Plan 4 replaces it with snapshot copies.
@@ -218,5 +229,29 @@ impl BorrowerFactory {
 impl CheckoutFactory for BorrowerFactory {
     fn checkout(&self, at: &GitSha, dir: &Path, pin: &str) -> Result<Borrower, GitError> {
         Ok(FreshBorrower::build(&self.harness, dir, pin, at)?.hand_over())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::collisions_of;
+
+    fn paths(names: &[&str]) -> Vec<PathBuf> {
+        names.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn a_file_colliding_with_a_directory_is_reported() {
+        assert_eq!(
+            collisions_of(paths(&["Foo", "foo/bar", "src/lib.rs"])),
+            vec![paths(&["Foo", "foo"])]
+        );
+        assert_eq!(
+            collisions_of(paths(&["README", "readme", "docs/a"])),
+            vec![paths(&["README", "readme"])]
+        );
+        assert!(collisions_of(paths(&["a/b", "a/c", "b"])).is_empty());
     }
 }
