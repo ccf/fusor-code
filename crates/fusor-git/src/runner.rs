@@ -91,6 +91,58 @@ impl From<io::Error> for GitError {
     }
 }
 
+/// The oldest git Fusor's delegation runs on: `check-attr --source` arrived in 2.40.
+pub const MIN_GIT_VERSION: (u32, u32) = (2, 40);
+
+/// Refuses a git older than [`MIN_GIT_VERSION`]. `git --version` runs once per process; the
+/// verdict is kept.
+pub(crate) fn require_git_version() -> Result<(), GitError> {
+    static VERDICT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    VERDICT
+        .get_or_init(|| {
+            let mut cmd = Command::new("git");
+            cmd.env_clear().arg("--version");
+            if let Some(path) = std::env::var_os("PATH") {
+                cmd.env("PATH", path);
+            }
+            let out = run_checked(cmd, None).map_err(|e| e.to_string())?;
+            check_git_version(&String::from_utf8_lossy(&out.stdout))
+        })
+        .clone()
+        .map_err(GitError::Refused)
+}
+
+/// Checks `git --version` output, such as `git version 2.54.0 (Apple Git-157)` or
+/// `git version 2.40.0.windows.1`, against [`MIN_GIT_VERSION`].
+pub(crate) fn check_git_version(output: &str) -> Result<(), String> {
+    let (min_major, min_minor) = MIN_GIT_VERSION;
+    let version = output
+        .trim()
+        .strip_prefix("git version ")
+        .and_then(|v| v.split_whitespace().next())
+        .unwrap_or("");
+    let mut parts = version.split('.').map(|p| p.parse::<u32>());
+    let found = match (parts.next(), parts.next()) {
+        (Some(Ok(major)), Some(Ok(minor))) => (major, minor),
+        _ => {
+            return Err(format!(
+                "cannot read the git version from {:?}; delegation needs git {min_major}.{min_minor} \
+                 or newer",
+                output.trim()
+            ));
+        }
+    };
+    if found >= MIN_GIT_VERSION {
+        Ok(())
+    } else {
+        Err(format!(
+            "git {version} is too old: delegation needs git {min_major}.{min_minor} or newer. \
+             Install a newer git (from https://git-scm.com/downloads, or your package manager's \
+             backports, such as the git-core PPA on Ubuntu) and put it first on PATH"
+        ))
+    }
+}
+
 /// A git command with a cleared environment (only `PATH` kept), no prompts, the hardening
 /// flags, and `cwd` as its working directory.
 pub(crate) fn base_command(cwd: &Path) -> Command {
@@ -467,5 +519,32 @@ impl UserGit {
             }
         }
         Ok(kib * 1024)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_git_version;
+
+    #[test]
+    fn git_version_parses_each_vendor_form() {
+        for ok in [
+            "git version 2.54.0 (Apple Git-157)\n",
+            "git version 2.40.0.windows.1",
+            "git version 2.40.0",
+            "git version 3.0.0",
+        ] {
+            assert!(check_git_version(ok).is_ok(), "{ok}");
+        }
+        for old in [
+            "git version 2.39.5",
+            "git version 2.34.1",
+            "git version 1.99.0",
+        ] {
+            let msg = check_git_version(old).unwrap_err();
+            assert!(msg.contains("2.40") && msg.contains("too old"), "{msg}");
+        }
+        assert!(check_git_version("hub version 1").is_err());
+        assert!(check_git_version("").is_err());
     }
 }

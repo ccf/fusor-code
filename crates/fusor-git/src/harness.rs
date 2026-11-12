@@ -65,7 +65,8 @@ pub(crate) fn create_repos_dir(fusor_dir: &Path) -> io::Result<PathBuf> {
 }
 
 impl HarnessRepo {
-    /// Opens the harness repo for `user`, creating it if needed. Creation checks free space on
+    /// Opens the harness repo for `user`, creating it if needed. It first refuses a git older
+    /// than [`MIN_GIT_VERSION`](crate::MIN_GIT_VERSION), checked once per process. Creation checks free space on
     /// `fusor_dir`'s filesystem against the user's object size plus 1 GiB, removes temp clones
     /// left by dead processes, clones into a temp directory under `repos/`, sets `gc.auto 0`
     /// and `maintenance.auto false` there and renames it into place; a rename that loses a
@@ -89,6 +90,7 @@ impl HarnessRepo {
         user: &UserRepo,
         free_bytes: fn(&Path) -> io::Result<u64>,
     ) -> Result<HarnessRepo, GitError> {
+        runner::require_git_version()?;
         let repos = create_repos_dir(fusor_dir)?.canonicalize()?;
         let fusor_dir = repos.parent().unwrap_or(&repos).to_path_buf();
         let hash = user.repo_hash();

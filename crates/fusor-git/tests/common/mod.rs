@@ -132,3 +132,29 @@ impl Fixture {
         self.git(&self.root, &all)
     }
 }
+
+/// Set in a test binary re-run by [`rerun_in_child`].
+pub const CHILD_ENV: &str = "FUSOR_GIT_TEST_CHILD";
+
+/// True in the child process that [`rerun_in_child`] starts.
+pub fn is_child() -> bool {
+    std::env::var_os(CHILD_ENV).is_some()
+}
+
+/// Re-runs this test binary's test `name` alone in a child process with `env` added, so a
+/// test can run the crate under a process environment (`GIT_DIR`, `PATH`) that threads of one
+/// binary cannot safely set. Panics if the child's test fails.
+pub fn rerun_in_child(name: &str, env: &[(&str, std::ffi::OsString)]) {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .env(CHILD_ENV, "1")
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+        "child test {name} failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
