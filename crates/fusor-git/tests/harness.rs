@@ -840,3 +840,44 @@ fn program_paths_keep_an_in_tree_link_that_points_out() {
         vec![PathBuf::from(".githooks")]
     );
 }
+
+#[test]
+fn harness_git_refuses_caller_global_options() {
+    let fx = Fixture::new();
+    let victim = fx.user_repo("victim");
+    let victim_refs = fx.refs(&victim.join(".git"));
+    let repo = fx.user_repo("u");
+    let h = harness(&fx, &fx.discover(&repo));
+    let victim_dir = format!("--git-dir={}", victim.join(".git").display());
+    let victim_tree = format!("--work-tree={}", victim.display());
+    let victim_c = victim.to_str().unwrap();
+    for args in [
+        vec![
+            victim_dir.as_str(),
+            "update-ref",
+            "refs/heads/pwned",
+            "HEAD",
+        ],
+        vec![
+            "--git-dir",
+            victim_c,
+            "update-ref",
+            "refs/heads/pwned",
+            "HEAD",
+        ],
+        vec![victim_tree.as_str(), "status"],
+        vec!["-C", victim_c, "update-ref", "refs/heads/pwned", "HEAD"],
+        vec!["--exec-path=/tmp", "status"],
+        vec!["-c", "alias.x=!touch pwned", "x"],
+        vec!["--namespace=x", "update-ref", "refs/heads/pwned", "HEAD"],
+        vec!["update-ref", "--git-dir=x", "refs/heads/pwned", "HEAD"],
+        vec![],
+    ] {
+        match h.git().run(&os(&args), None) {
+            Err(GitError::Refused(_)) => {}
+            other => panic!("{args:?} was not refused: {other:?}"),
+        }
+    }
+    assert_eq!(fx.refs(&victim.join(".git")), victim_refs);
+    assert!(h.git().run(&os(&["rev-parse", "HEAD"]), None).is_ok());
+}

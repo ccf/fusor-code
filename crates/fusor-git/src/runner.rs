@@ -279,7 +279,13 @@ impl HarnessGit {
     }
 
     /// Runs `git --git-dir=<git_dir> <args>`; a non-zero exit is an error.
+    ///
+    /// `args` must start with the subcommand, so a caller cannot pass a global option (a second
+    /// `--git-dir`, `--work-tree`, `-C`, `-c`, `--exec-path`, `--namespace`) that would point
+    /// git elsewhere; those names are refused anywhere in `args`. The environment is cleared,
+    /// so no `GIT_*` variable overrides `git_dir` either.
     pub fn run(&self, args: &[&OsStr], stdin: Option<&[u8]>) -> Result<Output, GitError> {
+        refuse_global_options(args)?;
         let mut cmd = base_command(&self.git_dir);
         isolate(&mut cmd, &self.empty_home);
         cmd.arg(git_dir_arg(&self.git_dir)).args(args);
@@ -292,6 +298,45 @@ impl HarnessGit {
         let out = self.run(&args, None)?;
         stdout_line(&out, args.first().map_or("", |a| a.to_str().unwrap_or("")))
     }
+}
+
+/// Global options that would move git off the harness repo.
+const REDIRECTING_OPTIONS: [&str; 5] = [
+    "--git-dir",
+    "--work-tree",
+    "--exec-path",
+    "--namespace",
+    "-C",
+];
+
+fn refuse_global_options(args: &[&OsStr]) -> Result<(), GitError> {
+    let shown = || {
+        args.iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let first = args.first().map(|a| a.as_encoded_bytes());
+    if first.is_none_or(|a| a.is_empty() || a.starts_with(b"-")) {
+        return Err(GitError::Refused(format!(
+            "harness git must start with a subcommand: git {}",
+            shown()
+        )));
+    }
+    for a in args {
+        let a = a.as_encoded_bytes();
+        let redirects = REDIRECTING_OPTIONS.iter().any(|o| {
+            a.strip_prefix(o.as_bytes())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"="))
+        });
+        if redirects {
+            return Err(GitError::Refused(format!(
+                "harness git refuses an option that would leave the harness repo: git {}",
+                shown()
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn git_dir_arg(dir: &Path) -> OsString {
