@@ -1044,3 +1044,39 @@ fn a_borrower_is_refused_as_a_user_repo() {
         other => panic!("expected a refusal, got {other:?}"),
     }
 }
+
+#[test]
+fn program_paths_find_scripts_in_quotes_and_shell_punctuation() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    for (key, value) in [
+        ("alias.a", "!sh -c 'python3 tools/a.py'"),
+        ("alias.b", "!f() { ./tools/b.sh; }; f"),
+        (
+            "alias.d",
+            "!\"$(git rev-parse --show-toplevel)/tools/d.sh\"",
+        ),
+        ("alias.e", "!bash -c \"node scripts/e.js --flag\""),
+        ("filter.f.clean", "cd . && ./tools/f1.sh;tools/f2.sh|cat"),
+        ("alias.g", "!`git rev-parse --show-toplevel`/tools/g.sh"),
+        ("alias.h", "!echo hello; true"),
+    ] {
+        fx.git(&repo, &["config", key, value]);
+    }
+    let paths = fx.discover(&repo).program_paths().unwrap();
+    for (key, path) in [
+        ("alias.a", "tools/a.py"),
+        ("alias.b", "tools/b.sh"),
+        ("alias.d", "tools/d.sh"),
+        ("alias.e", "scripts/e.js"),
+        ("filter.f.clean", "tools/f1.sh"),
+        ("filter.f.clean", "tools/f2.sh"),
+        ("alias.g", "tools/g.sh"),
+    ] {
+        assert!(
+            program_keys(&paths, key).contains(&PathBuf::from(path)),
+            "{key} should flag {path}: {paths:?}"
+        );
+    }
+    assert!(program_keys(&paths, "alias.h").is_empty(), "{paths:?}");
+}

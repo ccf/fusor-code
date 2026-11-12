@@ -220,29 +220,39 @@ impl UserRepo {
     /// repo (system, global and repo config), plus the known hook managers. Paths are relative
     /// to the root.
     ///
-    /// A command is read conservatively: every word of it (or the part after `=` in a word
+    /// A command is read conservatively, twice. First every word of it (or the part after `=` in a word
     /// such as `--config=conf/x`) that holds a `/` or names an existing in-tree path counts, so
-    /// `python3 tools/clean.py %f` flags `tools/clean.py`. A missed path would let a change to
+    /// `python3 tools/clean.py %f` flags `tools/clean.py`. Then every run of path characters in
+    /// the raw value, so a script inside quotes (`sh -c 'python3 tools/a.py'`), after shell
+    /// punctuation (`f() { ./tools/b.sh; }`) or after a `$(...)`, `${...}`, `$VAR` or backtick
+    /// prefix (`$(git rev-parse --show-toplevel)/tools/d.sh`) is found too. A missed path would let a change to
     /// that program land unheld; a false one only asks for approval. A value that resolves
     /// outside the work tree, or a bare name found on `PATH`, is left out, because no merge can
     /// change it.
     pub fn program_paths(&self) -> Result<Vec<(String, PathBuf)>, GitError> {
         let mut found = BTreeSet::new();
         for (_, key, value) in self.git.config_get_regexp(PROGRAM_SETTINGS)? {
-            let words: Vec<String> = if key == "core.hookspath" {
-                vec![value]
-            } else if key == "core.fsmonitor" && (truthy(&value) || falsy(&value)) {
-                Vec::new()
+            if key == "core.hookspath" {
+                if let Some(rel) = self.in_tree(&value, true) {
+                    found.insert((key, rel));
+                }
+                continue;
+            }
+            let command = if key == "core.fsmonitor" && (truthy(&value) || falsy(&value)) {
+                None
             } else if key.starts_with("alias.") {
                 // Only a `!` alias runs a program; any other names a git subcommand.
-                value.strip_prefix('!').map(shell_words).unwrap_or_default()
+                value.strip_prefix('!')
             } else {
-                shell_words(value.strip_prefix('!').unwrap_or(&value))
+                Some(value.strip_prefix('!').unwrap_or(&value))
             };
-            let force = key == "core.hookspath";
-            for word in &words {
-                for candidate in path_candidates(word) {
-                    if let Some(rel) = self.in_tree(candidate, force) {
+            let Some(command) = command else { continue };
+            // The word scan reads the command as a shell would; the raw scan finds paths that
+            // quotes, `$(...)` or punctuation hide from it. Either one flags.
+            let words = shell_words(command).into_iter().map(|w| (w, false));
+            for (word, from_raw_prefix) in words.chain(raw_path_runs(command)) {
+                for candidate in path_candidates(&word) {
+                    if let Some(rel) = self.in_tree(candidate, from_raw_prefix) {
                         found.insert((key.clone(), rel));
                     }
                 }
@@ -368,6 +378,48 @@ fn shell_words(command: &str) -> Vec<String> {
         words.push(word);
     }
     words
+}
+
+/// Characters a path, or an option holding one, may be made of in the raw scan.
+fn is_path_char(c: char) -> bool {
+    c.is_alphanumeric() || "._~/+@%=,:-".contains(c)
+}
+
+/// Every maximal run of path characters in `command`. A run right after `)`, `}`, `` ` `` or
+/// `$` follows a substitution or variable (`$(git rev-parse --show-toplevel)/tools/x`,
+/// `$HOME/x`), so everything up to and including its first `/` is dropped, and the rest is
+/// marked as a path (`true`) even without a `/` of its own; a run after one with no `/` is
+/// dropped.
+fn raw_path_runs(command: &str) -> Vec<(String, bool)> {
+    let mut runs = Vec::new();
+    let mut prev = None;
+    let mut chars = command.char_indices().peekable();
+    while let Some((start, c)) = chars.next() {
+        if !is_path_char(c) {
+            prev = Some(c);
+            continue;
+        }
+        let mut end = start + c.len_utf8();
+        while let Some(&(i, n)) = chars.peek() {
+            if !is_path_char(n) {
+                break;
+            }
+            end = i + n.len_utf8();
+            chars.next();
+        }
+        let run = &command[start..end];
+        if matches!(prev, Some(')' | '}' | '`' | '$')) {
+            if let Some((_, rest)) = run.split_once('/')
+                && !rest.is_empty()
+            {
+                runs.push((rest.to_owned(), true));
+            }
+        } else {
+            runs.push((run.to_owned(), false));
+        }
+        prev = None;
+    }
+    runs
 }
 
 /// The parts of a command word that may name a program or script: the word itself, or, for a
