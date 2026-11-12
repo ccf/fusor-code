@@ -9,22 +9,21 @@ use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use fusor_protocol::ToolSpec;
-use rustix::process::{Pid, Signal, kill_process_group};
+use rustix::process::Pid;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::net::unix::pipe;
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio::time::{Sleep, sleep};
 
 use crate::cap::{Captured, cap_output};
 use crate::env::child_env;
-use crate::process::{GRACE, POLL, ProcessGroups, alive, terminate};
+use crate::process::{Running, alive};
 use crate::{Tool, ToolCtx, ToolOutput, lock, parse};
 
 /// The timeout when none is given, in milliseconds.
@@ -102,14 +101,21 @@ impl Tool for Bash {
             }
             Some(t) => t,
         };
-        match run(
-            &input.command,
-            Duration::from_millis(timeout_ms),
-            ctx,
-            &mut notes,
-        )
-        .await
-        {
+        let mut timeout = Duration::from_millis(timeout_ms);
+        // The step's remaining wall-clock time (Ruling 44), so expiry lands at a safe point.
+        if let Some(cap) = ctx.timeout_cap() {
+            if cap.is_zero() {
+                return ToolOutput::error("Bash: the step's time has run out; nothing was run");
+            }
+            if cap < timeout {
+                notes.push(format!(
+                    "[timeout reduced to {} ms, the step's remaining time]",
+                    cap.as_millis()
+                ));
+                timeout = cap;
+            }
+        }
+        match run(&input.command, timeout, ctx, &mut notes).await {
             Ok(mut out) => {
                 if let Some(r) = &out.pointer {
                     ctx.remember_blob(r);
@@ -189,7 +195,7 @@ async fn run(
         .id()
         .and_then(|id| Pid::from_raw(id as i32))
         .ok_or_else(|| io::Error::other("the shell has no process id"))?;
-    let group = Group::new(ctx.groups.clone(), pgid);
+    let group = Running::new(&ctx.groups, pgid)?;
     let mut rx = pipe::Receiver::from_owned_fd(OwnedFd::from(reader))?;
 
     let mut captured =
@@ -309,57 +315,6 @@ async fn drain(rx: &mut pipe::Receiver, buf: &mut [u8], captured: &mut Captured)
             Ok(Ok(n)) => captured.write(&buf[..n])?,
             Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {}
             Ok(Err(e)) => return Err(e),
-        }
-    }
-}
-
-/// A command's process group, registered with the session while it may be running. If the
-/// call is dropped before it ends, the group is killed at once.
-struct Group {
-    groups: Arc<ProcessGroups>,
-    pgid: Pid,
-    armed: bool,
-}
-
-impl Group {
-    fn new(groups: Arc<ProcessGroups>, pgid: Pid) -> Self {
-        groups.register(pgid);
-        Self {
-            groups,
-            pgid,
-            armed: true,
-        }
-    }
-
-    /// SIGTERM and SIGCONT, up to 2 seconds for the group to exit while reaping the shell,
-    /// then SIGKILL.
-    async fn kill(&self, child: &mut Child) {
-        terminate(&[self.pgid]);
-        let end = Instant::now() + GRACE;
-        while Instant::now() < end {
-            // An exited shell stays a zombie, and keeps the group alive, until reaped.
-            let _ = child.try_wait();
-            if !alive(self.pgid) {
-                return;
-            }
-            sleep(POLL).await;
-        }
-        let _ = kill_process_group(self.pgid, Signal::KILL);
-        let _ = child.wait().await;
-    }
-
-    /// The command has ended and its group has been stopped.
-    fn done(mut self) {
-        self.armed = false;
-        self.groups.unregister(self.pgid);
-    }
-}
-
-impl Drop for Group {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = kill_process_group(self.pgid, Signal::KILL);
-            self.groups.unregister(self.pgid);
         }
     }
 }

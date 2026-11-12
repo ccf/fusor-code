@@ -415,7 +415,7 @@ async fn session_end_kills_leftover_groups() {
         .as_raw_nonzero()
         .get();
     assert!(!group_gone(pgid, Duration::ZERO));
-    groups.register(Pid::from_raw(pgid).unwrap());
+    groups.register(Pid::from_raw(pgid).unwrap()).unwrap();
 
     // A command still running through Bash when the session ends.
     let mut f = fixture();
@@ -440,6 +440,13 @@ async fn session_end_kills_leftover_groups() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
+    // Bash's group, taken from the set: the shell may be killed before it prints its pid.
+    let bash_group = groups
+        .registered()
+        .into_iter()
+        .find(|g| g.as_raw_nonzero().get() != pgid)
+        .unwrap();
+
     let start = Instant::now();
     let g = groups.clone();
     tokio::task::spawn_blocking(move || g.kill_all())
@@ -461,7 +468,10 @@ async fn session_end_kills_leftover_groups() {
         .expect("Bash did not return after kill_all")
         .unwrap();
     assert!(out.is_error, "{out:?}");
-    assert!(group_gone(first_pid(&out.content), Duration::from_secs(3)));
+    assert!(group_gone(
+        bash_group.as_raw_nonzero().get(),
+        Duration::from_secs(3)
+    ));
     assert!(groups.is_empty());
 }
 
@@ -658,7 +668,7 @@ fn dropping_groups_does_not_block() {
         .unwrap()
         .as_raw_nonzero()
         .get();
-    groups.register(Pid::from_raw(pgid).unwrap());
+    groups.register(Pid::from_raw(pgid).unwrap()).unwrap();
 
     let start = Instant::now();
     drop(groups);

@@ -1,11 +1,19 @@
 //! The process groups a session's commands run in, so every one can be stopped.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
+use std::io;
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use rustix::io::Errno;
-use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
+use rustix::process::{Pid, Signal, getpid, kill_process_group, test_kill_process_group};
+use tokio::process::{Child, Command};
 
 use crate::lock;
 
@@ -22,23 +30,67 @@ pub(crate) const POLL: Duration = Duration::from_millis(20);
 /// only as a best-effort fallback.
 ///
 /// Only the group is signalled. A process that leaves it with `setsid` or `setpgid` is not
-/// reached; the OS sandbox, not this, is what contains such a process.
+/// reached; the task's mark ([`crate::reap::kill_marked`]) and the OS sandbox are what reach
+/// such a process.
+///
+/// A set built with [`ProcessGroups::guarded`] also starts a guard for each group, which kills
+/// the group if Fusor dies (Ruling 39). Sidekick and gate groups are guarded; the lead's stay
+/// unguarded, as in M0.
 #[derive(Debug, Default)]
 pub struct ProcessGroups {
     groups: Mutex<HashSet<Pid>>,
+    guarded: bool,
+    /// The guard of each registered group, when guarded.
+    guards: Mutex<HashMap<Pid, Pid>>,
 }
 
 impl ProcessGroups {
+    /// A set whose groups have no guard: the lead's.
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn register(&self, pgid: Pid) {
-        lock(&self.groups).insert(pgid);
+    /// A set that starts a guard for every group it registers: a sidekick's or the gates'.
+    pub fn guarded() -> Self {
+        Self {
+            groups: Mutex::default(),
+            guarded: true,
+            guards: Mutex::default(),
+        }
     }
 
+    /// Tracks group `pgid` and, in a guarded set, starts its guard. If the guard cannot be
+    /// started the group is killed and not tracked, so no guarded group runs unguarded.
+    pub fn register(&self, pgid: Pid) -> io::Result<()> {
+        if self.guarded {
+            match crate::guard::spawn_guard(getpid(), pgid) {
+                Ok(guard) => {
+                    lock(&self.guards).insert(pgid, guard);
+                }
+                Err(e) => {
+                    let _ = kill_process_group(pgid, Signal::KILL);
+                    return Err(e);
+                }
+            }
+        }
+        lock(&self.groups).insert(pgid);
+        Ok(())
+    }
+
+    /// Stops tracking `pgid`. Its guard, if any, exits by itself once the group is empty.
     pub fn unregister(&self, pgid: Pid) {
         lock(&self.groups).remove(&pgid);
+        lock(&self.guards).remove(&pgid);
+    }
+
+    /// The groups registered now.
+    pub fn registered(&self) -> Vec<Pid> {
+        lock(&self.groups).iter().copied().collect()
+    }
+
+    /// The guards of the groups registered now.
+    pub fn guards(&self) -> Vec<Pid> {
+        lock(&self.guards).values().copied().collect()
     }
 
     /// How many groups are registered.
@@ -55,6 +107,7 @@ impl ProcessGroups {
     /// this; dropping the set is only a fallback.
     pub fn kill_all(&self) {
         let groups: Vec<Pid> = lock(&self.groups).drain().collect();
+        lock(&self.guards).clear();
         if groups.is_empty() {
             return;
         }
@@ -70,6 +123,7 @@ impl Drop for ProcessGroups {
     /// process exits within the grace period, so a group that ignores SIGTERM survives.
     fn drop(&mut self) {
         let groups: Vec<Pid> = lock(&self.groups).drain().collect();
+        lock(&self.guards).clear();
         if groups.is_empty() {
             return;
         }
@@ -108,6 +162,184 @@ pub(crate) fn terminate(groups: &[Pid]) {
 /// counts as alive.
 pub(crate) fn alive(pgid: Pid) -> bool {
     !matches!(test_kill_process_group(pgid), Err(Errno::SRCH))
+}
+
+/// A command's process group, registered while it may be running. If dropped before
+/// [`Running::done`], the group is killed at once.
+pub(crate) struct Running<'a> {
+    groups: &'a ProcessGroups,
+    pgid: Pid,
+    armed: bool,
+}
+
+impl<'a> Running<'a> {
+    /// Registers `pgid` with `groups` (starting its guard in a guarded set).
+    pub(crate) fn new(groups: &'a ProcessGroups, pgid: Pid) -> io::Result<Self> {
+        groups.register(pgid)?;
+        Ok(Self {
+            groups,
+            pgid,
+            armed: true,
+        })
+    }
+
+    /// SIGTERM and SIGCONT, up to [`GRACE`] for the group to exit while reaping `child`, then
+    /// SIGKILL.
+    pub(crate) async fn kill(&self, child: &mut Child) {
+        terminate(&[self.pgid]);
+        let end = Instant::now() + GRACE;
+        while Instant::now() < end {
+            // An exited leader stays a zombie, and keeps the group alive, until reaped.
+            let _ = child.try_wait();
+            if !alive(self.pgid) {
+                return;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+        let _ = kill_process_group(self.pgid, Signal::KILL);
+        let _ = child.wait().await;
+    }
+
+    /// The command has ended and its group has been stopped.
+    pub(crate) fn done(mut self) {
+        self.armed = false;
+        self.groups.unregister(self.pgid);
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = kill_process_group(self.pgid, Signal::KILL);
+            self.groups.unregister(self.pgid);
+        }
+    }
+}
+
+/// One command for [`Exec::run`]: gates use it, and plan 2 wraps it with the sandbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecSpec {
+    /// The program and its arguments; the program is looked up on the `PATH` in `env`.
+    pub argv: Vec<String>,
+    pub cwd: PathBuf,
+    /// The whole environment: nothing else is inherited.
+    pub env: BTreeMap<String, String>,
+    /// How long before the command's group is killed.
+    pub timeout: Duration,
+    /// Where stdout goes: a new file, created with `O_EXCL | O_NOFOLLOW` and mode 0600.
+    pub stdout: PathBuf,
+    /// Where stderr goes, created the same way; the same path as `stdout` shares the file.
+    pub stderr: PathBuf,
+}
+
+/// How a command ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecOutcome {
+    Exited(i32),
+    /// The timeout passed, and the command's group was killed.
+    TimedOut,
+    /// The command was killed by this signal.
+    Signalled(i32),
+    /// The command never ran: an empty `argv`, a log that could not be created, a program
+    /// that could not be started, or a guard that could not be started.
+    SpawnFailed(String),
+}
+
+/// Runs one command as the leader of a new process group registered in `groups`.
+#[async_trait]
+pub trait Exec: Send + Sync {
+    async fn run(&self, spec: ExecSpec, groups: &ProcessGroups) -> ExecOutcome;
+}
+
+/// [`Exec`] on this machine, with no sandbox. The command runs in a new session, so its group
+/// id is its pid. Whatever it leaves running in its group when it exits is killed with it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LocalExec;
+
+/// A new log file at `p`, never through a link and never over an existing file.
+fn create_log(p: &Path) -> io::Result<File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(p)
+}
+
+#[async_trait]
+impl Exec for LocalExec {
+    async fn run(&self, spec: ExecSpec, groups: &ProcessGroups) -> ExecOutcome {
+        let Some((program, args)) = spec.argv.split_first() else {
+            return ExecOutcome::SpawnFailed("no program given".into());
+        };
+        let logs = create_log(&spec.stdout).and_then(|out| {
+            let err = if spec.stderr == spec.stdout {
+                out.try_clone()?
+            } else {
+                create_log(&spec.stderr)?
+            };
+            Ok((out, err))
+        });
+        let (out, err) = match logs {
+            Ok(l) => l,
+            Err(e) => return ExecOutcome::SpawnFailed(format!("log: {e}")),
+        };
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .current_dir(&spec.cwd)
+            .env_clear()
+            .envs(&spec.env)
+            .stdin(Stdio::null())
+            .stdout(out)
+            .stderr(err)
+            .kill_on_drop(true);
+        // A new session: its process group id is the command's pid.
+        // SAFETY: setsid is async-signal-safe and touches no memory of the parent.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => return ExecOutcome::SpawnFailed(format!("{program}: {e}")),
+        };
+        drop(cmd);
+        let Some(pgid) = child.id().and_then(|id| Pid::from_raw(id as i32)) else {
+            return ExecOutcome::SpawnFailed("the command has no process id".into());
+        };
+        let running = match Running::new(groups, pgid) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = child.wait().await;
+                return ExecOutcome::SpawnFailed(format!("guard: {e}"));
+            }
+        };
+        let outcome = match tokio::time::timeout(spec.timeout, child.wait()).await {
+            Err(_) => {
+                running.kill(&mut child).await;
+                ExecOutcome::TimedOut
+            }
+            Ok(waited) => {
+                if alive(pgid) {
+                    running.kill(&mut child).await;
+                }
+                match waited {
+                    Ok(s) => match (s.code(), s.signal()) {
+                        (Some(code), _) => ExecOutcome::Exited(code),
+                        (None, Some(sig)) => ExecOutcome::Signalled(sig),
+                        (None, None) => ExecOutcome::SpawnFailed(format!("odd status {s}")),
+                    },
+                    Err(e) => ExecOutcome::SpawnFailed(format!("wait: {e}")),
+                }
+            }
+        };
+        running.done();
+        outcome
+    }
 }
 
 #[cfg(test)]

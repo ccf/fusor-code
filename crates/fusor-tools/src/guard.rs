@@ -1,0 +1,440 @@
+//! The guard: a forked watcher that kills a task's process group when Fusor dies (Ruling 39).
+//!
+//! The guard is forked without an exec, from a process that runs many threads, so between
+//! the fork and its `_exit` it calls only async-signal-safe functions, through `libc`. It
+//! never returns into the caller's frames: it leaves only through `_exit`, so no destructor
+//! of the parent's runs in it. That matters because `LiveLock` and `LandingLock` call
+//! `flock(LOCK_UN)` in `Drop`, which acts on the open file description the guard shares with
+//! Fusor, so a guard that unwound would release Fusor's locks.
+//!
+//! The guard is the grandchild of the caller (the child forks it and exits at once), so init
+//! reaps it and Fusor never accumulates zombies.
+
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
+
+use rustix::process::Pid;
+
+/// How often, in milliseconds, the guard checks whether its group is empty.
+const TICK_MS: i32 = 100;
+
+/// The guard's exit status when something in it panicked.
+const PANICKED: i32 = 101;
+
+/// Forks a guard over process group `pgid` that sends it `SIGKILL` when `fusor_pid` exits, and
+/// returns the guard's pid once the guard has closed every inherited descriptor.
+///
+/// The guard first closes every descriptor from 3 up and opens `/dev/null` on 0 to 2
+/// (Ruling 88), then calls `setsid()` and ignores `SIGHUP`, `SIGINT`, `SIGTERM` and `SIGPIPE`,
+/// so killing Fusor's group or closing its terminal leaves it running. It watches `fusor_pid`
+/// (`kqueue` `EVFILT_PROC`/`NOTE_EXIT` on macOS, `pidfd_open` and `poll` on Linux) and exits
+/// once the group is empty. [`crate::reap::processes_in`] skips every guard started here.
+pub fn spawn_guard(fusor_pid: Pid, pgid: Pid) -> io::Result<Pid> {
+    let guard = fork_guard(fusor_pid, pgid, None)?;
+    crate::reap::remember_guard(guard);
+    Ok(guard)
+}
+
+/// [`spawn_guard`] without recording the guard, with `hook` run first in the guard (tests).
+pub(crate) fn fork_guard(fusor_pid: Pid, pgid: Pid, hook: Option<fn()>) -> io::Result<Pid> {
+    let fusor = fusor_pid.as_raw_nonzero().get();
+    let pgid = pgid.as_raw_nonzero().get();
+    let mut fds = FdList::new();
+    let (mut reader, writer) = io::pipe()?;
+    let w = writer.as_raw_fd();
+
+    // Every signal is blocked across the fork, so none reaches the guard before it has set
+    // its own dispositions; the guard unblocks them once they are ignored.
+    // SAFETY: plain libc calls on locals; the forked children run only async-signal-safe
+    // code and leave through `_exit`.
+    let mid = unsafe {
+        let mut all: libc::sigset_t = std::mem::zeroed();
+        let mut old: libc::sigset_t = std::mem::zeroed();
+        libc::sigfillset(&mut all);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &all, &mut old);
+        let mid = libc::fork();
+        if mid == 0 {
+            let g = libc::fork();
+            if g == 0 {
+                guard_main(fusor, pgid, w, &mut fds, hook);
+            }
+            libc::_exit(if g == -1 { 1 } else { 0 });
+        }
+        let err = io::Error::last_os_error();
+        libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+        if mid == -1 {
+            return Err(err);
+        }
+        mid
+    };
+    drop(writer);
+    wait_for(mid);
+    // The guard writes its pid only after closing every other descriptor, so on return it
+    // holds no lock of Fusor's.
+    let mut buf = [0u8; 4];
+    reader
+        .read_exact(&mut buf)
+        .map_err(|e| io::Error::other(format!("the guard did not start: {e}")))?;
+    Pid::from_raw(i32::from_ne_bytes(buf)).ok_or_else(|| io::Error::other("the guard sent pid 0"))
+}
+
+/// Reaps child `pid`.
+fn wait_for(pid: libc::pid_t) {
+    let mut status = 0;
+    // SAFETY: waitpid on our own child.
+    while unsafe { libc::waitpid(pid, &mut status, 0) } == -1 && errno() == libc::EINTR {}
+}
+
+/// What the guard needs to close its descriptors without allocating: the descriptor limit,
+/// and on macOS a buffer for the list of its open descriptors, both made before the fork.
+struct FdList {
+    max_fd: libc::c_int,
+    #[cfg(target_os = "macos")]
+    buf: Vec<libc::proc_fdinfo>,
+}
+
+impl FdList {
+    fn new() -> Self {
+        Self {
+            max_fd: max_fd(),
+            #[cfg(target_os = "macos")]
+            buf: {
+                // SAFETY: a null buffer asks for the size of the list.
+                let bytes = unsafe {
+                    libc::proc_pidinfo(
+                        libc::getpid(),
+                        libc::PROC_PIDLISTFDS,
+                        0,
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                };
+                let n =
+                    usize::try_from(bytes).unwrap_or(0) / std::mem::size_of::<libc::proc_fdinfo>();
+                // Room for descriptors other threads open before the fork.
+                Vec::with_capacity(n + 256)
+            },
+        }
+    }
+}
+
+/// The descriptor limit: `RLIMIT_NOFILE`, read before the fork.
+fn max_fd() -> libc::c_int {
+    // SAFETY: getrlimit into a local.
+    let mut lim: libc::rlimit = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
+        return 1 << 16;
+    }
+    libc::c_int::try_from(lim.rlim_cur).unwrap_or(libc::c_int::MAX)
+}
+
+/// The guard's whole life. Never returns, and never unwinds into the caller's frames.
+fn guard_main(fusor: i32, pgid: i32, w: libc::c_int, fds: &mut FdList, hook: Option<fn()>) -> ! {
+    // Nothing is observed after a panic: the guard exits at once.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(hook) = hook {
+            hook();
+        }
+        // SAFETY: async-signal-safe calls only.
+        unsafe { guard_body(fusor, pgid, w, fds) }
+    }));
+    // SAFETY: _exit runs no destructors and no atexit handlers.
+    unsafe { libc::_exit(PANICKED) }
+}
+
+/// # Safety
+/// Only in the forked guard.
+unsafe fn guard_body(fusor: i32, pgid: i32, w: libc::c_int, fds: &mut FdList) -> ! {
+    unsafe {
+        close_from_3_except(w, fds);
+        let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
+        if null >= 0 {
+            for fd in 0..=2 {
+                if fd != null {
+                    libc::dup2(null, fd);
+                }
+            }
+            if null > 2 {
+                libc::close(null);
+            }
+        }
+        libc::setsid();
+        for sig in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM, libc::SIGPIPE] {
+            libc::signal(sig, libc::SIG_IGN);
+        }
+        let mut none: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut none);
+        libc::pthread_sigmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+
+        let me = libc::getpid().to_ne_bytes();
+        libc::write(w, me.as_ptr().cast(), me.len());
+        libc::close(w);
+
+        // Returns only once Fusor has exited; an empty group ends the guard inside.
+        watch_fusor(fusor, pgid);
+        libc::kill(-pgid, libc::SIGKILL);
+        libc::_exit(0)
+    }
+}
+
+/// `errno`, read without allocating.
+fn errno() -> i32 {
+    io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+/// Whether no process is left in group `pgid`.
+fn group_empty(pgid: i32) -> bool {
+    // SAFETY: signal 0 only checks.
+    unsafe { libc::kill(-pgid, 0) == -1 && errno() == libc::ESRCH }
+}
+
+/// Closes every descriptor from 3 up except `keep`: those `proc_pidinfo(PROC_PIDLISTFDS)`
+/// lists, or, if the list may be cut short, a `close` loop to `RLIMIT_NOFILE`. The list is the
+/// guard's own, taken after the fork, so it is complete; it spares a million `close` calls
+/// when the limit is that high.
+///
+/// # Safety
+/// Only in the forked guard.
+#[cfg(target_os = "macos")]
+unsafe fn close_from_3_except(keep: libc::c_int, fds: &mut FdList) {
+    let per = std::mem::size_of::<libc::proc_fdinfo>();
+    let cap = fds.buf.capacity();
+    unsafe {
+        let bytes = libc::proc_pidinfo(
+            libc::getpid(),
+            libc::PROC_PIDLISTFDS,
+            0,
+            fds.buf.as_mut_ptr().cast(),
+            (cap * per) as libc::c_int,
+        );
+        if bytes > 0 && (bytes as usize) < cap * per {
+            for i in 0..bytes as usize / per {
+                let fd = (*fds.buf.as_ptr().add(i)).proc_fd;
+                if fd > 2 && fd != keep {
+                    libc::close(fd);
+                }
+            }
+            return;
+        }
+        for fd in 3..fds.max_fd {
+            if fd != keep {
+                libc::close(fd);
+            }
+        }
+    }
+}
+
+/// Closes every descriptor from 3 up except `keep`: `close_range` around it, or a loop to
+/// `RLIMIT_NOFILE` on a kernel without `close_range`.
+///
+/// # Safety
+/// Only in the forked guard.
+#[cfg(target_os = "linux")]
+unsafe fn close_from_3_except(keep: libc::c_int, fds: &mut FdList) {
+    let range = |first: libc::c_int, last: libc::c_uint| unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            first as libc::c_uint,
+            last,
+            0 as libc::c_uint,
+        ) == 0
+    };
+    let ok =
+        (keep <= 3 || range(3, (keep - 1) as libc::c_uint)) && range(keep + 1, libc::c_uint::MAX);
+    if !ok {
+        for fd in 3..fds.max_fd {
+            if fd != keep {
+                unsafe { libc::close(fd) };
+            }
+        }
+    }
+}
+
+/// Returns once process `fusor` has exited; exits the guard instead once group `pgid` is
+/// empty.
+///
+/// # Safety
+/// Only in the forked guard.
+#[cfg(target_os = "macos")]
+unsafe fn watch_fusor(fusor: i32, pgid: i32) {
+    unsafe {
+        let kq = libc::kqueue();
+        if kq >= 0 {
+            let mut ev: libc::kevent = std::mem::zeroed();
+            ev.ident = fusor as libc::uintptr_t;
+            ev.filter = libc::EVFILT_PROC;
+            ev.flags = libc::EV_ADD;
+            ev.fflags = libc::NOTE_EXIT;
+            if libc::kevent(kq, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) == -1 {
+                // ESRCH: Fusor is already gone or exiting.
+                if errno() == libc::ESRCH {
+                    return;
+                }
+            } else {
+                let tick = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: TICK_MS as libc::c_long * 1_000_000,
+                };
+                loop {
+                    let mut out: libc::kevent = std::mem::zeroed();
+                    let n = libc::kevent(kq, std::ptr::null(), 0, &mut out, 1, &tick);
+                    if n > 0 {
+                        return;
+                    }
+                    if group_empty(pgid) {
+                        libc::_exit(0);
+                    }
+                }
+            }
+        }
+        poll_fusor(fusor, pgid)
+    }
+}
+
+/// As the macOS form, with `pidfd_open` and `poll`.
+///
+/// # Safety
+/// Only in the forked guard.
+#[cfg(target_os = "linux")]
+unsafe fn watch_fusor(fusor: i32, pgid: i32) {
+    unsafe {
+        let pfd = libc::syscall(libc::SYS_pidfd_open, fusor, 0 as libc::c_uint) as libc::c_int;
+        if pfd < 0 {
+            if errno() == libc::ESRCH {
+                return;
+            }
+            return poll_fusor(fusor, pgid);
+        }
+        loop {
+            let mut p = libc::pollfd {
+                fd: pfd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            if libc::poll(&mut p, 1, TICK_MS) > 0 {
+                return;
+            }
+            if group_empty(pgid) {
+                libc::_exit(0);
+            }
+        }
+    }
+}
+
+/// The fallback when the kernel offers no exit notification: `kill(fusor, 0)` each tick.
+///
+/// # Safety
+/// Only in the forked guard.
+unsafe fn poll_fusor(fusor: i32, pgid: i32) {
+    unsafe {
+        let tick = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: TICK_MS as libc::c_long * 1_000_000,
+        };
+        loop {
+            if libc::kill(fusor, 0) == -1 && errno() == libc::ESRCH {
+                return;
+            }
+            if group_empty(pgid) {
+                libc::_exit(0);
+            }
+            libc::nanosleep(&tick, std::ptr::null_mut());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+    use std::os::fd::IntoRawFd;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    use super::*;
+
+    /// The write end the panicking hook reports its pid on.
+    static HOOK_FD: AtomicI32 = AtomicI32::new(-1);
+
+    fn panicking_hook() {
+        let fd = HOOK_FD.load(Ordering::SeqCst);
+        // SAFETY: getpid and a write to a descriptor this process inherited.
+        unsafe {
+            let me = libc::getpid().to_ne_bytes();
+            libc::write(fd, me.as_ptr().cast(), me.len());
+        }
+        panic!("a panic inside the guard");
+    }
+
+    /// The parent's lock, released in `Drop` as `LiveLock` and `LandingLock` do.
+    struct Unlocks(File);
+
+    impl Drop for Unlocks {
+        fn drop(&mut self) {
+            // SAFETY: flock on a descriptor we own.
+            unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
+
+    #[test]
+    fn a_panic_in_the_guard_does_not_release_the_parents_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+        let held = Unlocks(File::create(&path).unwrap());
+        // SAFETY: as above.
+        assert_eq!(unsafe { libc::flock(held.0.as_raw_fd(), libc::LOCK_EX) }, 0);
+        let (mut reader, writer) = io::pipe().unwrap();
+        HOOK_FD.store(writer.into_raw_fd(), Ordering::SeqCst);
+        let mut task = Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pgid = Pid::from_raw(task.id() as i32).unwrap();
+
+        // On its own thread, which owns the lock as the code starting a guard may: a guard
+        // that unwound would drop the lock in the child and never return here.
+        let fork = std::thread::spawn(move || {
+            let started = fork_guard(rustix::process::getpid(), pgid, Some(panicking_hook));
+            (started, held)
+        });
+        let mut me = [0u8; 4];
+        reader.read_exact(&mut me).unwrap();
+        let child = i32::from_ne_bytes(me);
+        // SAFETY: closing our copy of the hook's write end, taken above.
+        unsafe { libc::close(HOOK_FD.load(Ordering::SeqCst)) };
+
+        // The guard must exit by itself, and the lock must stay held throughout.
+        let lock_free = || {
+            let again = File::open(&path).unwrap();
+            // SAFETY: flock on a descriptor we own.
+            unsafe { libc::flock(again.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+        };
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let (mut released, mut exited) = (false, false);
+        while !released && !exited && std::time::Instant::now() < end {
+            released = lock_free();
+            // SAFETY: signal 0 only checks; init reaps the orphaned guard.
+            exited = unsafe { libc::kill(child, 0) } == -1 && errno() == libc::ESRCH;
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        released |= lock_free();
+        if !exited {
+            // SAFETY: the stray guard is ours.
+            unsafe { libc::kill(child, libc::SIGKILL) };
+        }
+        let (started, held) = fork.join().unwrap();
+        let _ = task.kill();
+        let _ = task.wait();
+
+        assert!(
+            !released,
+            "the guard's unwinding released the parent's lock"
+        );
+        assert!(exited, "the guard did not exit after its panic");
+        assert!(started.is_err(), "the guard started despite the panic");
+        drop(held);
+    }
+}
