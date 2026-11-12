@@ -162,3 +162,121 @@ hgit -C "$W/repos/u7.git" reflog expire --expire=now --all
 hgit -C "$W/repos/u7.git" gc -q --prune=now
 say "unpinned task clone after harness gc: $(git -C "$W/t7" fsck --full --no-progress > /dev/null 2>&1 && echo clean || echo BROKEN)"
 say "pinned task clone after harness gc:   $(git -C "$W/t8" fsck --full --no-progress > /dev/null 2>&1 && echo clean || echo BROKEN)"
+
+# ---- Fix round 1 cases ----
+say
+say "== In-tree hooks: the result's content carries hooks to the user (core.hooksPath in the tree) =="
+make_user "$W/u10"
+git -C "$W/u10" config core.hooksPath .hooks   # the user's repo runs hooks from the tree
+hgit clone -q --bare --local --no-hardlinks "$W/u10" "$W/repos/u10.git"
+hgit clone -q --shared "$W/repos/u10.git" "$W/t10"
+hgit -C "$W/t10" remote remove origin
+mkdir "$W/t10/.hooks"
+for h in post-checkout post-merge; do
+    printf '#!/bin/sh\ntouch %s/user-side-%s-ran\n' "$M" "$h" > "$W/t10/.hooks/$h"
+    chmod +x "$W/t10/.hooks/$h"
+done
+git -C "$W/t10" add .hooks && git -C "$W/t10" commit -qm "agent adds hooks"
+hgit -C "$W/repos/u10.git" fetch -q "$W/t10" "+HEAD:refs/fusor/tasks/t10"
+say "harness diff names a hook path: $(hgit -C "$W/repos/u10.git" diff --name-only main refs/fusor/tasks/t10 | tr '\n' ' ')"
+git -C "$W/u10" fetch -q "$W/repos/u10.git" refs/fusor/tasks/t10:refs/heads/review
+git -C "$W/u10" checkout -q review > /dev/null 2>&1
+say "after the user checks out the result: $(markers)"
+git -C "$W/u10" checkout -q main > /dev/null 2>&1
+git -C "$W/u10" merge -q --no-edit review > /dev/null 2>&1
+say "after the user merges it: $(markers)"
+rm -f "$M"/*
+say
+
+say "== Capturing uncommitted work: a planted filter driver =="
+make_user "$W/u11"
+hgit clone -q --bare --local --no-hardlinks "$W/u11" "$W/repos/u11.git"
+hgit clone -q --shared "$W/repos/u11.git" "$W/t11"
+hgit -C "$W/t11" remote remove origin
+echo '* filter=evil' > "$W/t11/.git/info/attributes"
+git -C "$W/t11" config filter.evil.clean "touch $M/clean-ran; cat"
+echo change >> "$W/t11/file"        # uncommitted work the harness must capture
+hgit -C "$W/t11" add -A
+say "harness 'git -c hooksPath -c fsmonitor add -A' in the task clone: $(markers)"
+rm -f "$M"/*
+idx=$W/idx11
+GIT_INDEX_FILE=$idx hgit --git-dir="$W/repos/u11.git" --work-tree="$W/t11" read-tree main
+GIT_INDEX_FILE=$idx hgit --git-dir="$W/repos/u11.git" --work-tree="$W/t11" add -A
+tree=$(GIT_INDEX_FILE=$idx hgit --git-dir="$W/repos/u11.git" write-tree)
+say "capture through the harness repo with a harness index: markers: $(markers)"
+say "  captured tree has the change: $(git --git-dir="$W/repos/u11.git" cat-file -p "$tree:file" | tail -1)"
+rm -f "$M"/*
+say
+
+say "== Replacing .git with a gitfile redirects a discovering harness =="
+make_user "$W/u12"
+hgit clone -q --bare --local --no-hardlinks "$W/u12" "$W/repos/u12.git"
+hgit clone -q --shared "$W/repos/u12.git" "$W/t12"
+hgit -C "$W/t12" remote remove origin
+echo agent > "$W/t12/agent.txt"
+mv "$W/t12/.git" "$W/t12/.git-orig"
+echo "gitdir: $W/u12/.git" > "$W/t12/.git"
+user_head=$(git -C "$W/u12" rev-parse HEAD)
+check_gitdir() { [ -d "$1/.git" ] && [ ! -L "$1/.git" ]; }
+say "lstat check on the task's .git: $(check_gitdir "$W/t12" && echo 'real directory' || echo 'refused: not a real directory')"
+hgit -C "$W/repos/u12.git" fetch -q "$W/t12" "+HEAD:refs/fusor/tasks/t12"
+say "harness fetch from the task got the user's own HEAD: $(test "$(git -C "$W/repos/u12.git" rev-parse refs/fusor/tasks/t12)" = "$user_head" && echo yes || echo no)"
+hgit -C "$W/t12" add -A && hgit -C "$W/t12" commit -qm "capture task result"
+say "after a discovering 'git -C task add -A; commit': user HEAD moved: $(test "$(git -C "$W/u12" rev-parse HEAD)" = "$user_head" && echo no || echo YES)"
+say
+
+say "== Shallow user repo: --shared silently becomes a full copy =="
+make_user "$W/u14"
+git clone -q --depth 1 "file://$W/u14" "$W/u14s"
+hgit clone -q --bare --local --no-hardlinks "$W/u14s" "$W/repos/u14s.git" 2>&1 | sed 's/^/  clone says: /'
+say "harness repo shallow: $(git -C "$W/repos/u14s.git" rev-parse --is-shallow-repository)"
+out=$(hgit clone -q --shared --no-checkout "$W/repos/u14s.git" "$W/t14" 2>&1)
+say "clone --shared output: '${out}'; alternates file: $(test -f "$W/t14/.git/objects/info/alternates" && echo yes || echo none); task shallow: $(git -C "$W/t14" rev-parse --is-shallow-repository)"
+# A hand-built borrower: an empty repo that points at the harness objects and copies its shallow list.
+git init -q "$W/t15"
+echo "$W/repos/u14s.git/objects" > "$W/t15/.git/objects/info/alternates"
+cp "$W/repos/u14s.git/shallow" "$W/t15/.git/shallow"
+git -C "$W/t15" update-ref refs/heads/main "$(git -C "$W/repos/u14s.git" rev-parse main)"
+hgit -C "$W/t15" checkout -q main
+say "hand-built borrower: objects of its own: $(find "$W/t15/.git/objects" -type f ! -path '*/info/*' | wc -l | tr -d ' '); fsck: $(git -C "$W/t15" fsck --full --no-progress > /dev/null 2>&1 && echo clean || echo BROKEN); status lines: $(git -C "$W/t15" status --porcelain | wc -l | tr -d ' ')"
+say
+
+say "== Pins: templates and the tags copied into each clone =="
+make_user "$W/u16"
+git -C "$W/u16" tag v2 main                    # a tag on a commit the template does not start from
+hgit clone -q --bare --local --no-hardlinks "$W/u16" "$W/repos/u16.git"
+B16=$W/repos/u16.git
+hgit -C "$B16" branch -q tbase main~1
+hgit clone -q --shared --branch tbase "$B16" "$W/tpl16"            # default: tags come along
+hgit -C "$W/tpl16" remote remove origin
+hgit clone -q --shared --no-tags --single-branch --branch tbase "$B16" "$W/tpl17"
+hgit -C "$W/tpl17" remote remove origin
+say "tags in template (default clone): $(git -C "$W/tpl16" tag | wc -l | tr -d ' '); with --no-tags: $(git -C "$W/tpl17" tag | wc -l | tr -d ' ')"
+hgit -C "$B16" update-ref refs/fusor/template/tpl16 tbase   # the template's base, pinned for its life
+cp -R -p "$W/tpl16" "$W/copy16"                              # a task's snapshot copy
+cp -R -p "$W/tpl17" "$W/copy17"
+# The user rewrites history and deletes the tag; the feed mirrors that; the harness runs gc.
+root=$(echo rewritten | git -C "$B16" commit-tree "$(git -C "$B16" mktree < /dev/null)")
+hgit -C "$B16" update-ref refs/heads/main "$root"
+hgit -C "$B16" branch -q -D tbase
+hgit -C "$B16" tag -d v2 > /dev/null
+hgit -C "$B16" reflog expire --expire=now --all
+hgit -C "$B16" gc -q --prune=now
+fsck() { git -C "$1" fsck --full --no-progress > /dev/null 2>&1 && echo clean || echo BROKEN; }
+say "pinned template with tags: template $(fsck "$W/tpl16"), copy $(fsck "$W/copy16")"
+say "pinned template, --no-tags: template $(fsck "$W/tpl17"), copy $(fsck "$W/copy17")"
+say
+
+say "== core.alternateRefsCommand: which harness operations run it =="
+make_user "$W/u18"
+hgit clone -q --bare --local --no-hardlinks "$W/u18" "$W/repos/u18.git"
+hgit clone -q --shared "$W/repos/u18.git" "$W/t18"
+hgit -C "$W/t18" remote remove origin
+git -C "$W/t18" config core.alternateRefsCommand "touch $M/altrefs-ran; true"
+hgit -C "$W/repos/u18.git" fetch -q "$W/t18" "+HEAD:refs/fusor/tasks/t18"
+say "harness fetches FROM the task clone: $(markers)"
+hgit -C "$W/t18" fetch -q "$W/repos/u18.git" main:refs/heads/from-harness 2>/dev/null
+say "harness runs fetch INSIDE the task clone: $(markers)"
+rm -f "$M"/*
+hgit -C "$W/repos/u18.git" push -q "$W/t18" main:refs/heads/pushed-in 2>/dev/null
+say "harness pushes INTO the task clone: $(markers)"

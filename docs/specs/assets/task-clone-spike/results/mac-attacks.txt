@@ -1,16 +1,16 @@
 git: git version 2.54.0 (Apple Git-157)
 
 == Control: linked worktree (what ADR-002 rules out) ==
-user repo fingerprint before=73434184145f after-agent=310b622c6a8d
+user repo fingerprint before=3c053c8ae9c9 after-agent=fa3f01b13d58
 stash entries left in user repo: 0
 markers: fsmonitor-ran post-merge-ran 
 
 == Per-task clone: harness bare repo fed with --no-local, task clone --shared, no remote ==
-user repo fingerprint before=5dd7f6ca5e5b after-agent=5dd7f6ca5e5b
+user repo fingerprint before=1c878fda0ec4 after-agent=1c878fda0ec4
 agent's 'git push' with no remote: fatal: No configured push destination.
 markers after agent: 
 harness fetch from task clone: exit 0 ; markers: 
-harness repo config/hooks/refs before=0b1610a2b536 after=0b1610a2b536 (task ref excluded)
+harness repo config/hooks/refs before=1c82e505713c after=1c82e505713c (task ref excluded)
 stash entries left in user repo: 1
 user merged agent.txt: yes
 markers after user acts: 
@@ -25,8 +25,40 @@ clone --local straight from the user repo: 10 object files share an inode with t
   user repo fsck after the agent's write: CORRUPT
 clone --local from the harness repo: 3 object files share an inode with the harness repo
   harness repo fsck: CORRUPT; user repo fsck: clean
-clone --shared from the harness repo: 0 shared inodes; objects borrowed through /private/tmp/claude-501/-Users-ccf-git-fusor-code/8ebe48c5-c6d8-4f55-9470-e34e45da2240/scratchpad/spike17/attacks-mac/repos/u5.git/objects
+clone --shared from the harness repo: 0 shared inodes; objects borrowed through /private/tmp/claude-501/-Users-ccf-git-fusor-code/8ebe48c5-c6d8-4f55-9470-e34e45da2240/scratchpad/s17r1/repos/u5.git/objects
 
 == Hazard of --shared: the harness repo prunes what a task clone borrows ==
 unpinned task clone after harness gc: BROKEN
 pinned task clone after harness gc:   clean
+
+== In-tree hooks: the result's content carries hooks to the user (core.hooksPath in the tree) ==
+harness diff names a hook path: .hooks/post-checkout .hooks/post-merge 
+after the user checks out the result: user-side-post-checkout-ran 
+after the user merges it: user-side-post-checkout-ran user-side-post-merge-ran 
+
+== Capturing uncommitted work: a planted filter driver ==
+harness 'git -c hooksPath -c fsmonitor add -A' in the task clone: clean-ran 
+capture through the harness repo with a harness index: markers: 
+  captured tree has the change: change
+
+== Replacing .git with a gitfile redirects a discovering harness ==
+lstat check on the task's .git: refused: not a real directory
+harness fetch from the task got the user's own HEAD: yes
+after a discovering 'git -C task add -A; commit': user HEAD moved: YES
+
+== Shallow user repo: --shared silently becomes a full copy ==
+  clone says: warning: source repository is shallow, ignoring --local
+  clone says: warning: --local is ignored
+harness repo shallow: true
+clone --shared output: ''; alternates file: none; task shallow: true
+hand-built borrower: objects of its own: 0; fsck: clean; status lines: 0
+
+== Pins: templates and the tags copied into each clone ==
+tags in template (default clone): 1; with --no-tags: 0
+pinned template with tags: template BROKEN, copy BROKEN
+pinned template, --no-tags: template clean, copy clean
+
+== core.alternateRefsCommand: which harness operations run it ==
+harness fetches FROM the task clone: 
+harness runs fetch INSIDE the task clone: altrefs-ran 
+harness pushes INTO the task clone: altrefs-ran 

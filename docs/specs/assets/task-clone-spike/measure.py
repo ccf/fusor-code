@@ -76,9 +76,11 @@ def make_bare(work, user_repo):
         return bare, None
     os.makedirs(os.path.dirname(bare), exist_ok=True)
     f0 = free_bytes(work)
-    # Either way the harness repo shares no inodes with the user's repo: "copy" copies
-    # the object files as they are, "no-local" re-packs them through the pack protocol.
-    flags = ["--local", "--no-hardlinks"] if BARE_MODE == "copy" else ["--no-local"]
+    # "copy" copies the object files as they are and "no-local" re-packs them through the
+    # pack protocol; neither shares an inode with the user's repo. "hardlink" does, and is
+    # measured only for comparison.
+    flags = {"copy": ["--local", "--no-hardlinks"], "hardlink": ["--local"],
+             "no-local": ["--no-local"]}[BARE_MODE]
     t = run(GIT + ["clone", "--quiet", "--bare", *flags, user_repo, bare])
     run(GIT + ["-C", bare, "config", "gc.auto", "0"])
     return bare, dict(seconds=round(t, 3), new_mb=round((f0 - free_bytes(work)) / 1e6, 1),
@@ -225,7 +227,7 @@ if __name__ == "__main__":
     p.add_argument("--methods", default="")
     p.add_argument("--minimal-stat", action="store_true")
     p.add_argument("--clonefile-bin", default="")
-    p.add_argument("--bare-mode", choices=["no-local", "copy"], default="no-local")
+    p.add_argument("--bare-mode", choices=["no-local", "copy", "hardlink"], default="no-local")
     a = p.parse_args()
     BARE_MODE = a.bare_mode
     os.makedirs(a.work, exist_ok=True)
