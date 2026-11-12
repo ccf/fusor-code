@@ -1275,3 +1275,68 @@ fn a_path_present_only_in_another_case_is_not_the_target() {
     // To settle, a.txt is absent: at neither side here.
     assert!(matches!(env.settle(&files).state, Settle::Moved { .. }));
 }
+
+#[test]
+fn crash_between_an_unlink_and_the_rmdir_pass_still_rolls_forward() {
+    // Review finding 2: x/y is gone but its emptied directory x is still there when the
+    // landing stops; the roll-forward must take the empty x as absent.
+    let env = setup(&[("x/y", FILE, b"y\n"), ("zz", FILE, b"z\n")]);
+    let files = vec![
+        env.change("x", None, Some((FILE, b"file\n"))),
+        env.change("x/y", Some((FILE, b"y\n")), None),
+        env.change("zz", Some((FILE, b"z\n")), None),
+    ];
+    let hooks = LandHooks {
+        before_unlink: Some(Box::new(|p: &Path| {
+            if p == Path::new("zz") {
+                panic!("crash before the second unlink");
+            }
+            Ok(())
+        })),
+        ..LandHooks::default()
+    };
+    env.apply_crashing(&files, &hooks);
+    assert!(env.dir.join("x").is_dir());
+    assert!(!env.exists("x/y"));
+    let settled = env.settle(&files);
+    assert_eq!(
+        settled.state,
+        Settle::Pending(vec![files[0].clone(), files[2].clone()])
+    );
+    let Settle::Pending(rest) = settled.state else {
+        unreachable!()
+    };
+    env.apply(&rest).unwrap();
+    assert_eq!(env.read("x"), b"file\n");
+    assert!(!env.exists("zz"));
+    assert_eq!(env.settle(&files).state, Settle::AllAfter);
+}
+
+#[test]
+fn a_directory_of_empty_directories_and_deletions_is_replaced() {
+    let env = setup(&[("x/y", FILE, b"y\n")]);
+    fs::create_dir_all(env.dir.join("x/e/f")).unwrap();
+    let files = vec![
+        env.change("x/y", Some((FILE, b"y\n")), None),
+        env.change("x", None, Some((FILE, b"file\n"))),
+    ];
+    env.apply(&files).unwrap();
+    assert_eq!(env.read("x"), b"file\n");
+}
+
+#[test]
+fn a_directory_a_later_add_needs_keeps_its_inode_and_mode() {
+    // Review finding 6: x is emptied by the deletion of x/y and refilled by x/z.
+    let env = setup(&[("x/y", FILE, b"y\n")]);
+    let x = env.dir.join("x");
+    fs::set_permissions(&x, fs::Permissions::from_mode(0o700)).unwrap();
+    let ino = x.metadata().unwrap().ino();
+    let files = vec![
+        env.change("x/y", Some((FILE, b"y\n")), None),
+        env.change("x/z", None, Some((FILE, b"z\n"))),
+    ];
+    env.apply(&files).unwrap();
+    assert_eq!(env.read("x/z"), b"z\n");
+    assert_eq!(x.metadata().unwrap().ino(), ino);
+    assert_eq!(mode_of(&x), 0o700);
+}

@@ -813,9 +813,20 @@ impl Landing<'_> {
             unlinkat(&dir, &last[0], false)?;
             done.push(f.path.clone());
         }
+        // Directories an add goes into keep their inode and mode: never removed and remade.
+        let needed: std::collections::BTreeSet<&[Vec<u8>]> = self
+            .files
+            .iter()
+            .zip(self.targets)
+            .filter(|(f, _)| f.after.is_some())
+            .flat_map(|(_, comps)| (1..comps.len()).map(move |k| &comps[..k]))
+            .collect();
         for (_, comps) in &deletions {
-            // From the deepest parent up, stopping at the first that is not empty.
+            // From the deepest parent up, stopping at the first that is not empty or is needed.
             for k in (1..comps.len()).rev() {
+                if needed.contains(&comps[..k]) {
+                    break;
+                }
                 let (parent, last) = comps[..k].split_at(k - 1);
                 let Ok(Parent::Open(dir)) = open_parent(self.root, parent) else {
                     break;
@@ -835,7 +846,18 @@ impl Landing<'_> {
             let Some(dir) = make_parents(self.root, parent)? else {
                 return Err(Stop::Moved(f.path.clone()));
             };
-            let now = match look(&dir, &last[0])? {
+            let mut found = look(&dir, &last[0])?;
+            if f.before.is_none()
+                && let Look::Exact(st) = &found
+                && st.kind == Kind::Dir
+            {
+                // Verified to hold only empty directories and deletions, which are done.
+                if rmdir_tree(&dir, &last[0], 0).is_err() {
+                    return Err(Stop::Moved(f.path.clone()));
+                }
+                found = look(&dir, &last[0])?;
+            }
+            let now = match found {
                 Look::Missing => None,
                 Look::Folded(_) => return Err(Stop::Moved(f.path.clone())),
                 Look::Exact(_) => match entry(&dir, &last[0], format)? {
@@ -854,9 +876,9 @@ impl Landing<'_> {
     }
 }
 
-/// Whether every entry under `dir`, at any depth, is one of the plan's deletions, and there is
-/// at least one. An empty directory, or one holding anything else, is content the plan did not
-/// check.
+/// Whether every entry under `dir`, at any depth, is an empty directory or one of the plan's
+/// deletions: then the directory holds nothing the plan did not check, and once the deletions
+/// are done it goes by `rmdir` alone (Ruling 90).
 fn only_deletions(
     dir: &Dir,
     path: &Path,
@@ -867,7 +889,7 @@ fn only_deletions(
         return Ok(false);
     }
     let names = dir.names(MAX_ENTRIES)?;
-    if names.is_empty() || names.len() > MAX_ENTRIES {
+    if names.len() > MAX_ENTRIES {
         return Ok(false);
     }
     for name in names {
@@ -886,6 +908,23 @@ fn only_deletions(
         }
     }
     Ok(true)
+}
+
+/// Removes the directory `name` in `dir` and the directories under it, by `rmdir` alone: it
+/// fails at the first entry that is not a directory, and so never removes content.
+fn rmdir_tree(dir: &Dir, name: &[u8], depth: usize) -> io::Result<()> {
+    if depth > MAX_DEPTH {
+        return Err(io::Error::other("too deep"));
+    }
+    let sub = dir.open_dir(name)?;
+    for n in sub.names(MAX_ENTRIES)? {
+        if sub.lstat(&n)?.kind != Kind::Dir {
+            return Err(io::Error::from_raw_os_error(libc::ENOTEMPTY));
+        }
+        rmdir_tree(&sub, &n, depth + 1)?;
+    }
+    drop(sub);
+    unlinkat(dir, name, true)
 }
 
 // ---------------------------------------------------------------------------------------------
