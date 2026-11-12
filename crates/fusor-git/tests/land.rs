@@ -1570,3 +1570,31 @@ fn settle_keeps_an_original_it_cannot_put_back() {
     assert_eq!(env.read("a.txt"), b"later\n");
     assert!(matches!(settled.state, Settle::Moved { .. }));
 }
+
+#[test]
+fn settle_removes_an_empty_stage_a_crash_left_before_its_marker() {
+    // Review finding 7: a crash right after the stage's mkdirat (or after the marker was
+    // created and before its nonce was written) left a stage no apply can reuse.
+    let env = setup(&[("a.txt", FILE, b"a\n")]);
+    let files = vec![env.change("a.txt", Some((FILE, b"a\n")), Some((FILE, b"a2\n")))];
+    let stage = env.stage().path;
+    for marker in [None, Some(&b""[..]), Some(&b"nonce"[..])] {
+        fs::create_dir(&stage).unwrap();
+        if let Some(m) = marker {
+            fs::write(stage.join(".owner"), m).unwrap();
+        }
+        let settled = env.settle(&files);
+        assert_eq!(settled.stage, StageStatus::RemovedEmpty, "{marker:?}");
+        assert!(!env.stage_exists());
+    }
+    env.apply(&files).unwrap();
+    assert_eq!(env.read("a.txt"), b"a2\n");
+    // A marker that is not a prefix of this nonce is someone else's: left alone.
+    fs::create_dir(&stage).unwrap();
+    fs::write(stage.join(".owner"), b"other").unwrap();
+    assert!(matches!(
+        env.settle(&files).stage,
+        StageStatus::Unowned { .. }
+    ));
+    assert!(env.stage_exists());
+}

@@ -148,6 +148,10 @@ pub enum StageStatus {
     Absent,
     /// The stage held this landing's marker, and it and its temps are gone.
     Removed,
+    /// The stage held nothing, or only a marker holding a prefix of this landing's nonce: a
+    /// crash between its `mkdirat` and the end of the marker's write. It was removed with
+    /// `rmdir` (and the marker with `unlinkat`).
+    RemovedEmpty,
     /// The stage has no marker, or another nonce, or is not a directory: it was left as it is.
     Unowned { reason: String },
     /// The stage is this landing's but could not be removed, for the reason given.
@@ -588,16 +592,15 @@ fn clear_stage(
     };
     match read_marker(&sd) {
         Ok(Some(m)) if m == nonce.as_bytes() => {}
+        Ok(Some(m)) if nonce.as_bytes().starts_with(&m) => {
+            return clear_unmarked(root, &sd, name, true);
+        }
         Ok(Some(_)) => {
             return StageStatus::Unowned {
                 reason: "the stage's marker holds another nonce".into(),
             };
         }
-        Ok(None) => {
-            return StageStatus::Unowned {
-                reason: "the stage has no owner marker".into(),
-            };
-        }
+        Ok(None) => return clear_unmarked(root, &sd, name, false),
         Err(e) => {
             return StageStatus::Unowned {
                 reason: format!("the stage's marker cannot be read: {e}"),
@@ -629,6 +632,40 @@ fn clear_stage(
         Ok(()) => StageStatus::Removed,
         Err(e) => StageStatus::NotRemoved {
             reason: format!("the stage holds files this landing did not write: {e}"),
+        },
+    }
+}
+
+/// A stage with no marker, or (`marker`) one whose marker holds a prefix of this landing's
+/// nonce: removed only if nothing else is in it, since then it holds nothing of anyone's.
+fn clear_unmarked(root: &Dir, sd: &Dir, name: &[u8], marker: bool) -> StageStatus {
+    let names = match sd.names(2) {
+        Ok(n) => n,
+        Err(e) => {
+            return StageStatus::NotRemoved {
+                reason: e.to_string(),
+            };
+        }
+    };
+    let expect: &[&[u8]] = if marker { &[MARKER] } else { &[] };
+    if names.len() != expect.len() || names.iter().zip(expect).any(|(a, b)| a != b) {
+        return StageStatus::Unowned {
+            reason: if marker {
+                "the stage holds files but no complete marker".into()
+            } else {
+                "the stage has no owner marker".into()
+            },
+        };
+    }
+    if marker && let Err(e) = unlinkat(sd, MARKER, false) {
+        return StageStatus::NotRemoved {
+            reason: format!("the marker: {e}"),
+        };
+    }
+    match unlinkat(root, name, true) {
+        Ok(()) => StageStatus::RemovedEmpty,
+        Err(e) => StageStatus::NotRemoved {
+            reason: e.to_string(),
         },
     }
 }
