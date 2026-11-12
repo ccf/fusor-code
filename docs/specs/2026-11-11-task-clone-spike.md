@@ -104,7 +104,7 @@ The kernel was first cloned shallow, but git ignores `--local` and `--shared` fo
 
 **What "space" means.** On Linux, space is the drop in free space after a sync, on an otherwise idle loop filesystem. On the Mac, free space moved by up to 1 GB at idle, because other work shares the disk. Mac git-dir sizes therefore come from `du` with the harness repo counted once, which counts a hardlinked file once. Mac snapshot space is the free-space drop, and it is only meaningful well above 100 MB. Btrfs reports no free-space drop for reflinks and snapshots, because it allocates metadata in large chunks.
 
-**Scripts** are in `docs/specs/assets/task-clone-spike/`:
+**Scripts** are not merged. They are kept under the git tag `spike-17-clone-prototype`, in `docs/specs/assets/task-clone-spike/` (for example `git show spike-17-clone-prototype:docs/specs/assets/task-clone-spike/capture.py`). Script names in this record refer to that tag:
 
 - `measure.py` takes the clone and snapshot measurements and prints JSON lines;
 - `clonefile-dir.c` makes the one-call directory clone on macOS;
@@ -116,7 +116,7 @@ The kernel was first cloned shallow, but git ignores `--local` and `--shared` fo
 - `attacks.sh` runs the attacks;
 - `summarize.py` prints medians.
 
-The raw results are in `results/` there. Every figure below is the median of three runs unless it says n=1. Single runs: all of the harness-repo table, the feed times and every "minimal stat" first-status figure.
+The raw results are merged, in [assets/task-clone-spike/results/](assets/task-clone-spike/results/), and the tag holds the same files. Every figure below is the median of three runs unless it says n=1. Single runs: all of the harness-repo table, the feed times and every "minimal stat" first-status figure.
 
 ## Harness repo: creating and feeding it
 
