@@ -633,6 +633,7 @@ version = "0.0.1"
 dependencies = [
  "chrono",
  "fusor-protocol",
+ "fusor-store",
  "serde",
  "serde_json",
  "sha2",

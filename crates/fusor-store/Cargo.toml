@@ -14,5 +14,11 @@ serde_json.workspace = true
 sha2.workspace = true
 uuid.workspace = true
 
+[features]
+# Exposes `LiveLock::as_raw_fd` to tests.
+test-util = []
+
 [dev-dependencies]
+# Self-dependency so this crate's own integration tests get `test-util`.
+fusor-store = { path = ".", features = ["test-util"] }
 tempfile.workspace = true
