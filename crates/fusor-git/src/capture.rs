@@ -59,7 +59,8 @@ pub struct Caps {
 /// path.
 pub const LINE_OVERHEAD: u64 = 64;
 
-/// The most flags one capture lists; any more are collapsed into one summary flag.
+/// The most flags one capture may raise; one more refuses the capture
+/// ([`CaptureError::TooManyFlags`]).
 pub const MAX_FLAGS: usize = 10_000;
 
 impl Default for Caps {
@@ -91,6 +92,9 @@ pub enum CaptureError {
     TotalCap { path: PathBuf, cap: u64 },
     /// The tree holds more entries than [`Caps::entries`]; the whole capture is refused.
     EntryCap { cap: u64 },
+    /// The capture raised more than [`MAX_FLAGS`] flags. Dropping any could hide one that holds
+    /// the result, so the whole capture is refused.
+    TooManyFlags { cap: usize },
     /// `fast-import` failed, with its message. Its crash report has been removed.
     FastImport(String),
     /// The tree's root or a trusted ignore source could not be read, or the process ran out of
@@ -108,6 +112,9 @@ impl fmt::Display for CaptureError {
                 "capture refused: {} would pass the {cap}-byte total cap",
                 path.display()
             ),
+            CaptureError::TooManyFlags { cap } => {
+                write!(f, "capture refused: it raised more than {cap} flags")
+            }
             CaptureError::EntryCap { cap } => {
                 write!(f, "capture refused: the tree holds more than {cap} entries")
             }
@@ -242,7 +249,7 @@ fn run(
         files: Vec::new(),
         accounted: BTreeSet::new(),
         flags: Vec::new(),
-        flags_dropped: 0,
+        too_many_flags: false,
         streamed: 0,
         charged: 0,
         entries_seen: 0,
@@ -273,16 +280,7 @@ fn run(
             .and_then(|()| w.stream.out.flush())
             .map_err(Fatal::Write)
     });
-    let (mut flags, streamed) = (std::mem::take(&mut w.flags), w.streamed);
-    if w.flags_dropped > 0 {
-        flags.push(Flag::CaptureRefused {
-            path: PathBuf::new(),
-            reason: format!(
-                "{} more flags not listed (at most {MAX_FLAGS} are)",
-                w.flags_dropped
-            ),
-        });
-    }
+    let (flags, streamed) = (std::mem::take(&mut w.flags), w.streamed);
     drop(w);
     match walked {
         Ok(()) => {}
@@ -700,8 +698,8 @@ struct Walker<'a, 'h> {
     /// Base paths the commit already accounts for; the rest are deleted.
     accounted: BTreeSet<Vec<u8>>,
     flags: Vec<Flag>,
-    /// Flags past [`MAX_FLAGS`], counted but not kept.
-    flags_dropped: u64,
+    /// A flag past [`MAX_FLAGS`] was raised.
+    too_many_flags: bool,
     /// Content bytes streamed.
     streamed: u64,
     /// Bytes charged to the total cap: content plus each line's path and overhead.
@@ -744,14 +742,15 @@ fn join(prefix: &[u8], name: &[u8]) -> Vec<u8> {
 
 impl Walker<'_, '_> {
     /// Records a flag, charging its path and [`LINE_OVERHEAD`] to the total cap like a stream
-    /// line. Past [`MAX_FLAGS`] a flag is only counted, for one summary at the end.
+    /// line. Past [`MAX_FLAGS`] it is not kept but marks the capture for refusal, which
+    /// [`Walker::check_charged`] enforces with the total cap.
     fn flag(&mut self, f: Flag) {
         let len = flag_path(&f).map_or(0, |p| quoted_len(p.as_os_str().as_bytes()));
         self.charged = self.charged.saturating_add(len + LINE_OVERHEAD);
         if self.flags.len() < MAX_FLAGS {
             self.flags.push(f);
         } else {
-            self.flags_dropped += 1;
+            self.too_many_flags = true;
         }
     }
 
@@ -770,7 +769,14 @@ impl Walker<'_, '_> {
             .saturating_add(quoted_len(path) + LINE_OVERHEAD);
     }
 
+    /// Refuses the capture once the total cap is passed, by stream lines, content or flags, or
+    /// once more than [`MAX_FLAGS`] flags are raised.
     fn check_charged(&self, path: &[u8]) -> Result<(), Skip> {
+        if self.too_many_flags {
+            return Err(Skip::Fatal(Fatal::Capture(CaptureError::TooManyFlags {
+                cap: MAX_FLAGS,
+            })));
+        }
         if self.charged > self.caps.total_streamed {
             return Err(Skip::Fatal(Fatal::Capture(CaptureError::TotalCap {
                 path: path_buf(path),

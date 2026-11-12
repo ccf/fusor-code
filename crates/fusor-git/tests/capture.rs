@@ -1135,6 +1135,8 @@ fn each_swap_defence_holds_on_its_own() {
     }
 }
 
+/// The files are untracked secrets, so they stream nothing: only their flags' charges cross
+/// the cap.
 #[test]
 fn flagged_paths_count_toward_the_total_cap() {
     let env = setup(&[]);
@@ -1150,20 +1152,23 @@ fn flagged_paths_count_toward_the_total_cap() {
     assert!(!env.ref_exists());
 }
 
+/// A flood of cheap flags must not push a hold-class flag out of the list, so going past
+/// `MAX_FLAGS` refuses the whole capture.
 #[test]
-fn flags_past_the_flag_cap_collapse_into_one_summary() {
+fn more_flags_than_the_flag_cap_refuse_the_capture_without_ref() {
     let env = setup(&[]);
-    let n = fusor_git::MAX_FLAGS + 5;
-    for i in 0..n {
+    for i in 0..=fusor_git::MAX_FLAGS {
         env.write(&format!("k/{i}.pem"), b"");
     }
-    let c = env.capture();
-    assert_eq!(c.flags.len(), fusor_git::MAX_FLAGS + 1);
+    let err = env.capture_caps(Caps::default()).unwrap_err();
     assert!(
-        matches!(c.flags.last(), Some(Flag::CaptureRefused { reason, .. }) if reason.contains("5 more flags")),
-        "{:?}",
-        c.flags.last()
+        matches!(err, CaptureError::TooManyFlags { cap } if cap == fusor_git::MAX_FLAGS),
+        "{err:?}"
     );
+    assert!(!env.ref_exists());
+    // Exactly at the cap is fine.
+    fs::remove_file(env.dir.join("k/0.pem")).unwrap();
+    assert_eq!(env.capture().flags.len(), fusor_git::MAX_FLAGS);
 }
 
 #[test]
