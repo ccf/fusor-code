@@ -2,17 +2,20 @@
 //! tree, committed in the harness repo on top of the user's `HEAD`. The user's index is never
 //! read or written, and git is never given the work tree.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use fusor_protocol::task::{Flag, GitSha};
 
 use std::collections::BTreeSet;
 
-use crate::capture::{Caps, CaptureError, capture_with_attrs, macro_names};
+use crate::capture::{
+    Caps, CaptureError, capture_with_attrs, macro_names, read_rules_at, read_rules_file, rules_cap,
+};
 use crate::harness::HarnessRepo;
 use crate::lock::LandingLock;
 use crate::runner::GitError;
 use crate::user_repo::UserRepo;
+use crate::walk::Dir;
 
 /// The landing stages at the top of the user's tree (Ruling 61), which no snapshot holds.
 /// Anchored at the root, where [`crate::land::stage_dir`] puts them.
@@ -68,23 +71,30 @@ pub fn take(
     {
         redefined.extend(macro_names(&h.read_blob(&e.sha)?));
     }
-    let mut sources = vec![user.root().join(".gitattributes")];
-    sources.extend(user.attribute_files()?);
-    for file in sources {
-        // git reads none of these through a link.
-        match std::fs::symlink_metadata(&file) {
-            Ok(m) if m.is_file() => {}
-            Ok(_) => continue,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(CaptureError::Io(e)),
-        }
-        let data = std::fs::read(&file).map_err(|e| {
-            CaptureError::Io(std::io::Error::new(
-                e.kind(),
-                format!("{}: {e}", file.display()),
-            ))
-        })?;
+    // Each is read bounded and without blocking; one that cannot be read safely fails the
+    // snapshot, naming it, as an unreadable root `.gitignore` does: its macros cannot be
+    // known, so no changed `.gitattributes` could be judged.
+    let cap = rules_cap(caps);
+    let refused = |file: &Path, e: std::io::Error| {
+        CaptureError::Io(std::io::Error::new(
+            e.kind(),
+            format!(
+                "{} {e}; its attribute macros cannot be checked, so nothing was captured",
+                file.display()
+            ),
+        ))
+    };
+    let root_attrs = user.root().join(".gitattributes");
+    let root = Dir::open_root(user.root()).map_err(CaptureError::Io)?;
+    if let Some(data) =
+        read_rules_at(&root, b".gitattributes", cap).map_err(|e| refused(&root_attrs, e))?
+    {
         redefined.extend(macro_names(&data));
+    }
+    for file in user.attribute_files()? {
+        if let Some(data) = read_rules_file(&file, cap).map_err(|e| refused(&file, e))? {
+            redefined.extend(macro_names(&data));
+        }
     }
     let paths: Vec<PathBuf> = entries.into_iter().map(|e| e.path).collect();
     let keep_base = user.conversion_attrs(&paths, &base)?;

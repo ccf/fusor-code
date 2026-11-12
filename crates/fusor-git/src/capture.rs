@@ -850,6 +850,82 @@ const HARMLESS_ATTRS: [&str; 10] = [
     "lockable",
 ];
 
+/// The most bytes of an ignore or attributes file that are read, under `caps`.
+pub(crate) fn rules_cap(caps: Caps) -> u64 {
+    caps.per_file.min(MAX_IGNORE_FILE)
+}
+
+/// Reads all `len` bytes of `f`, or fails if it holds a different number (it changed).
+fn read_whole(f: &File, len: u64) -> io::Result<Vec<u8>> {
+    let mut data = vec![0u8; usize::try_from(len).map_err(io::Error::other)?];
+    let mut off = 0;
+    while off < data.len() {
+        match f.read_at(&mut data[off..], off as u64) {
+            Ok(0) => return Err(io::Error::other("changed while being read")),
+            Ok(n) => off += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let mut one = [0u8; 1];
+    if f.read_at(&mut one, len)? != 0 {
+        return Err(io::Error::other("changed while being read"));
+    }
+    Ok(data)
+}
+
+/// Reads the rules file `name` in the tree directory `dir` as the walk reads a `.gitignore`:
+/// never through a link (git does not follow one either: `None`), opened `O_NOFOLLOW |
+/// O_NONBLOCK | O_NOCTTY` so a FIFO cannot block, checked with `fstat` to be the regular file
+/// the `lstat` saw, and at most `cap` bytes. `None` if there is none; an error says why it
+/// cannot be read safely.
+pub(crate) fn read_rules_at(dir: &Dir, name: &[u8], cap: u64) -> io::Result<Option<Vec<u8>>> {
+    let st = match dir.lstat(name) {
+        Ok(st) => st,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    match st.kind {
+        Kind::File => {}
+        Kind::Symlink => return Ok(None),
+        _ => return Err(io::Error::other("is not a regular file")),
+    }
+    if st.size > cap {
+        return Err(io::Error::other(format!("is over {cap} bytes")));
+    }
+    let f = dir.open_file(name)?;
+    let fst = walk::fstat(&f)?;
+    if !fst.same_file(&st) || fst.size > cap {
+        return Err(io::Error::other("changed while being read"));
+    }
+    read_whole(&f, fst.size).map(Some)
+}
+
+/// Reads a rules file outside the tree (`info/attributes`, the user's global attributes
+/// file), which git follows through a link: opened `O_NONBLOCK | O_NOCTTY`, so a FIFO cannot
+/// block, then required by `fstat` to be a regular file of at most `cap` bytes. `None` if
+/// there is none.
+pub(crate) fn read_rules_file(path: &Path, cap: u64) -> io::Result<Option<Vec<u8>>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let st = walk::fstat(&f)?;
+    if st.kind != Kind::File {
+        return Err(io::Error::other("is not a regular file"));
+    }
+    if st.size > cap {
+        return Err(io::Error::other(format!("is over {cap} bytes")));
+    }
+    read_whole(&f, st.size).map(Some)
+}
+
 /// Git's blanks in an attributes file: a form feed or other ASCII white space is not one.
 fn attr_blank(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\r' | b'\n')

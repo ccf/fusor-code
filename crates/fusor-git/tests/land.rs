@@ -2406,3 +2406,71 @@ fn a_macro_redefining_a_linguist_name_fails_closed() {
     assert!(filtered(&snap, "vault/token"), "{:?}", snap.flags);
     assert!(!in_harness(&env, b"TOKEN3\n"));
 }
+
+/// Runs `f` on its own thread and fails if it has not returned within 20 seconds, so a read
+/// that blocks fails the test instead of hanging it.
+fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the snapshot blocked")
+}
+
+fn make_fifo(path: &Path) {
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c` is NUL-terminated.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+}
+
+/// The error of a snapshot of a repo set up by `prepare`, as text.
+fn snapshot_error(prepare: impl FnOnce(&Env) + Send + 'static) -> String {
+    within(move || {
+        let env = setup(&[]);
+        prepare(&env);
+        match env.try_snapshot() {
+            Ok(s) => format!("unexpectedly Ok: {:?}", s.flags),
+            Err(e) => e.to_string(),
+        }
+    })
+}
+
+#[test]
+fn an_oversize_root_gitattributes_fails_the_snapshot() {
+    let err = snapshot_error(|env| {
+        let mut big = b"*.md diff\n".to_vec();
+        big.resize((1 << 20) + 10, b'#');
+        fs::write(env.dir.join(".gitattributes"), big).unwrap();
+    });
+    assert!(!err.starts_with("unexpectedly Ok"), "{err}");
+    assert!(
+        err.contains(".gitattributes") && err.contains("over"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_fifo_root_gitattributes_fails_the_snapshot_without_blocking() {
+    let err = snapshot_error(|env| make_fifo(&env.dir.join(".gitattributes")));
+    assert!(!err.starts_with("unexpectedly Ok"), "{err}");
+    assert!(
+        err.contains(".gitattributes") && err.contains("regular file"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_fifo_global_attributes_file_fails_the_snapshot_without_blocking() {
+    let err = snapshot_error(|env| {
+        let fifo = env.fx.root.join("attrs.fifo");
+        make_fifo(&fifo);
+        env.fx
+            .global_config(&format!("[core]\n\tattributesFile = {}\n", fifo.display()));
+    });
+    assert!(!err.starts_with("unexpectedly Ok"), "{err}");
+    assert!(
+        err.contains("attrs.fifo") && err.contains("regular file"),
+        "{err}"
+    );
+}
