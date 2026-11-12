@@ -24,7 +24,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use fusor_git::TasksRoot;
 use fusor_git::task_fs::{create_new, open_read};
@@ -185,13 +185,53 @@ pub struct Found {
     start: u64,
 }
 
+/// A process of the current user whose open files (and so its working directory and marks)
+/// cannot be read: on Linux, a non-dumpable process. Whether it is a task's cannot be shown,
+/// so it is never killed; a capture that finds one started since the task began is refused
+/// as for an unmarked process (Rulings 73 and 87). A non-dumpable child still in its task's
+/// process group is reached by the group kill; only one that has also left the group is
+/// merely reported, until plan 2's Linux cgroup contains it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unreadable {
+    pub pid: Pid,
+    /// When it started.
+    pub start: SystemTime,
+}
+
+/// What [`processes_in`] found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InDir {
+    /// Processes whose working directory or an open file is inside the directory.
+    pub found: Vec<Found>,
+    /// Processes of the current user that may or may not be inside it.
+    pub unreadable: Vec<Unreadable>,
+}
+
+/// What [`kill_marked`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Kills {
+    /// Processes sent `SIGKILL`.
+    pub killed: Vec<Found>,
+    /// Processes whose signal could not be sent, with the reason.
+    pub failed: Vec<(Found, String)>,
+    /// Processes that changed between the scan and the kill (their start time or mark), or
+    /// were gone: not signalled.
+    pub skipped: Vec<Found>,
+    /// Processes of the current user whose marks could not be read: not signalled.
+    pub unreadable: Vec<Unreadable>,
+}
+
 /// What [`kill_marked_in`] killed, and what it found in the directory and left alone.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Reaped {
     pub killed: Vec<Found>,
+    pub failed: Vec<(Found, String)>,
+    pub skipped: Vec<Found>,
     /// Processes still in the directory: unmarked, marked for something else, or a marked one
     /// that would not die. None of them was signalled.
     pub spared: Vec<Found>,
+    /// Processes of the current user whose marks or directory could not be read.
+    pub unreadable: Vec<Unreadable>,
 }
 
 /// The guards this process started, by pid and start time, so a reused pid is not mistaken
@@ -214,14 +254,16 @@ fn live_guards() -> HashSet<i32> {
 }
 
 /// Every process whose working directory or an open file is inside `dir`, with its mark, the
-/// descriptor mark read against `markers`. Fusor's own pid and every guard it started are
-/// skipped (Ruling 88), as are zombies. It reads every process's details, so it blocks; call
-/// it from a blocking context.
-pub fn processes_in(dir: &Path, markers: &[&TaskMark]) -> Vec<Found> {
+/// descriptor mark read against `markers`, and every process of the current user whose open
+/// files cannot be read at all, so whether it is inside `dir` is unknown (Linux non-dumpable
+/// processes). Fusor's own pid and every guard it started are skipped (Ruling 88), as are
+/// zombies. It reads every process's details, so it blocks; call it from a blocking context.
+pub fn processes_in(dir: &Path, markers: &[&TaskMark]) -> InDir {
     let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let skip = skipped();
+    let uid = rustix::process::geteuid().as_raw();
     let mut scan = os::Scanner::new();
-    let mut out = Vec::new();
+    let mut out = InDir::default();
     for pid in os::all_pids() {
         if skip.contains(&pid) {
             continue;
@@ -229,7 +271,10 @@ pub fn processes_in(dir: &Path, markers: &[&TaskMark]) -> Vec<Found> {
         let Some(info) = os::info(pid).filter(|i| !i.zombie) else {
             continue;
         };
-        let files = os::open_files(pid);
+        let Some(files) = os::open_files(pid) else {
+            out.unreadable.extend(unreadable(pid, &info, uid));
+            continue;
+        };
         let touches = os::cwd(pid).is_some_and(|c| c.starts_with(&dir))
             || files
                 .iter()
@@ -242,7 +287,7 @@ pub fn processes_in(dir: &Path, markers: &[&TaskMark]) -> Vec<Found> {
             .iter()
             .find(|m| files.iter().any(|(_, id)| *id == m.id))
             .map(|m| m.mark.clone());
-        out.extend(Pid::from_raw(pid).map(|p| Found {
+        out.found.extend(Pid::from_raw(pid).map(|p| Found {
             pid: p,
             cmd,
             marked: env_mark.or(fd_mark),
@@ -252,19 +297,34 @@ pub fn processes_in(dir: &Path, markers: &[&TaskMark]) -> Vec<Found> {
     out
 }
 
+/// `pid` as unreadable, if it belongs to the current user and is still the process `info`
+/// describes (not one that exited while it was read).
+fn unreadable(pid: i32, info: &Info, uid: u32) -> Option<Unreadable> {
+    if info.uid != uid || os::info(pid).is_none_or(|now| now.start != info.start || now.zombie) {
+        return None;
+    }
+    Some(Unreadable {
+        pid: Pid::from_raw(pid)?,
+        start: os::start_wall(info.start),
+    })
+}
+
 /// Sends `SIGKILL` to every process of the current user that carries a mark equal to `mark`,
 /// or starting with it when `mark` ends in `/`, wherever it runs, and re-scans until none is
 /// left (or [`KILL_WAIT`] passes). A process carries the environment mark it was started
-/// with, and the mark of each of `markers` it holds a descriptor on. Returns the processes it
-/// killed. An empty mark matches nothing.
+/// with, and the mark of each of `markers` it holds a descriptor on. An empty mark matches
+/// nothing.
 ///
 /// Before each kill the process's start time and mark are read again, so a pid reused since
 /// the scan is not signalled; on Linux the check and the signal go through a pidfd, which
-/// closes the gap between them. It blocks between passes; call it from a blocking context.
-pub fn kill_marked(mark: &str, markers: &[&TaskMark]) -> Vec<Found> {
-    let mut killed: Vec<Found> = Vec::new();
+/// closes the gap between them. Only signals that were sent count as killed. A process of the
+/// current user whose marks cannot be read is never signalled, since it cannot be shown to be
+/// the task's: it is reported in [`Kills::unreadable`]. It blocks between passes; call it
+/// from a blocking context.
+pub fn kill_marked(mark: &str, markers: &[&TaskMark]) -> Kills {
+    let mut kills = Kills::default();
     if mark.is_empty() {
-        return killed;
+        return kills;
     }
     // Only markers whose own mark matches can make a process a target.
     let markers: Vec<&TaskMark> = markers
@@ -275,25 +335,62 @@ pub fn kill_marked(mark: &str, markers: &[&TaskMark]) -> Vec<Found> {
     let mut scan = os::Scanner::new();
     let end = Instant::now() + KILL_WAIT;
     loop {
-        let found = targets(&mut scan, mark, &markers);
+        let (found, unread) = targets(&mut scan, mark, &markers);
+        for u in unread {
+            if !kills.unreadable.iter().any(|k| k.pid == u.pid) {
+                kills.unreadable.push(u);
+            }
+        }
+        // A kill that failed is not tried again.
+        let found: Vec<Found> = found
+            .into_iter()
+            .filter(|f| !kills.failed.iter().any(|(k, _)| k.pid == f.pid))
+            .collect();
         if found.is_empty() {
             break;
         }
         for f in found {
             let pid = f.pid.as_raw_nonzero().get();
-            os::kill_if(pid, || {
+            let outcome = os::kill_if(pid, || {
                 still_target(&mut scan, pid, f.start, mark, &markers)
             });
-            if !killed.iter().any(|k| k.pid == f.pid) {
-                killed.push(f);
-            }
+            record(&mut kills, f, outcome);
         }
         if Instant::now() >= end {
             break;
         }
         std::thread::sleep(KILL_PASS);
     }
-    killed
+    kills
+}
+
+/// How one kill went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KillOutcome {
+    Signalled,
+    /// The check failed just before the kill, or the process was gone: not signalled.
+    Skipped,
+    /// The signal could not be sent.
+    Failed(String),
+}
+
+/// Files `f` under the list its kill's `outcome` belongs to, once per pid.
+fn record(kills: &mut Kills, f: Found, outcome: KillOutcome) {
+    let seen = |list: &[Found], f: &Found| list.iter().any(|k| k.pid == f.pid);
+    match outcome {
+        KillOutcome::Signalled => {
+            kills.skipped.retain(|k| k.pid != f.pid);
+            if !seen(&kills.killed, &f) {
+                kills.killed.push(f);
+            }
+        }
+        KillOutcome::Skipped => {
+            if !seen(&kills.killed, &f) && !seen(&kills.skipped, &f) {
+                kills.skipped.push(f);
+            }
+        }
+        KillOutcome::Failed(why) => kills.failed.push((f, why)),
+    }
 }
 
 /// Whether `pid` is still the process a scan found, started at `start`, and still carries
@@ -312,9 +409,21 @@ fn still_target(
 /// [`kill_marked`]`(mark, markers)`, then [`processes_in`]`(dir, markers)`: what is left in
 /// `dir` is returned in `spared` and never signalled.
 pub fn kill_marked_in(dir: &Path, mark: &str, markers: &[&TaskMark]) -> Reaped {
-    let killed = kill_marked(mark, markers);
-    let spared = processes_in(dir, markers);
-    Reaped { killed, spared }
+    let kills = kill_marked(mark, markers);
+    let left = processes_in(dir, markers);
+    let mut unreadable = kills.unreadable;
+    for u in left.unreadable {
+        if !unreadable.iter().any(|k| k.pid == u.pid) {
+            unreadable.push(u);
+        }
+    }
+    Reaped {
+        killed: kills.killed,
+        failed: kills.failed,
+        skipped: kills.skipped,
+        spared: left.found,
+        unreadable,
+    }
 }
 
 /// Whether a process's mark `value` is matched by `mark`.
@@ -326,12 +435,16 @@ fn matches(value: &str, mark: &str) -> bool {
     }
 }
 
-/// The live processes of the current user carrying `mark`, except Fusor and its guards.
-/// `markers` are those whose mark matches.
-fn targets(scan: &mut os::Scanner, mark: &str, markers: &[&TaskMark]) -> Vec<Found> {
+/// The live processes of the current user carrying `mark`, except Fusor and its guards, and
+/// those whose marks cannot be read. `markers` are those whose mark matches.
+fn targets(
+    scan: &mut os::Scanner,
+    mark: &str,
+    markers: &[&TaskMark],
+) -> (Vec<Found>, Vec<Unreadable>) {
     let skip = skipped();
     let uid = rustix::process::geteuid().as_raw();
-    let mut out = Vec::new();
+    let (mut out, mut unread) = (Vec::new(), Vec::new());
     for pid in os::all_pids() {
         if skip.contains(&pid) {
             continue;
@@ -339,6 +452,10 @@ fn targets(scan: &mut os::Scanner, mark: &str, markers: &[&TaskMark]) -> Vec<Fou
         let Some(info) = os::info(pid).filter(|i| !i.zombie && i.uid == uid) else {
             continue;
         };
+        if os::open_files(pid).is_none() {
+            unread.extend(unreadable(pid, &info, uid));
+            continue;
+        }
         if let Some((cmd, marked)) = carries(scan, pid, mark, markers) {
             out.extend(Pid::from_raw(pid).map(|p| Found {
                 pid: p,
@@ -348,7 +465,7 @@ fn targets(scan: &mut os::Scanner, mark: &str, markers: &[&TaskMark]) -> Vec<Fou
             }));
         }
     }
-    out
+    (out, unread)
 }
 
 /// `pid`'s command line and the mark it carries that `mark` matches: its environment mark,
@@ -366,7 +483,7 @@ fn carries(
     if markers.is_empty() {
         return None;
     }
-    let files = os::open_files(pid);
+    let files = os::open_files(pid)?;
     markers
         .iter()
         .find(|m| files.iter().any(|(_, id)| *id == m.id))
@@ -410,7 +527,9 @@ mod os {
     use std::mem::{size_of, zeroed};
     use std::path::PathBuf;
 
-    use super::{FileId, Info, mark_in};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use super::{FileId, Info, KillOutcome, mark_in};
 
     /// `PROC_PIDFDVNODEPATHINFO` from `<sys/proc_info.h>`, which `libc` lacks.
     const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
@@ -501,13 +620,17 @@ mod os {
         path_of(&vp.pvi_cdir.vip_path)
     }
 
-    /// The files `pid` holds open: each vnode descriptor's path and identity.
-    pub(super) fn open_files(pid: i32) -> Vec<(Option<PathBuf>, FileId)> {
-        // SAFETY: a null buffer asks for the size.
-        let need =
-            unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+    /// The files `pid` holds open: each vnode descriptor's path and identity, or `None` when
+    /// the kernel refuses to list them.
+    pub(super) fn open_files(pid: i32) -> Option<Vec<(Option<PathBuf>, FileId)>> {
+        // SAFETY: errno is this thread's; a null buffer asks for the size.
+        let need = unsafe {
+            *libc::__error() = 0;
+            libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0)
+        };
         if need <= 0 {
-            return Vec::new();
+            let refused = std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+            return (!refused).then(Vec::new);
         }
         let per = size_of::<libc::proc_fdinfo>();
         let mut fds: Vec<libc::proc_fdinfo> = Vec::with_capacity(need as usize / per + 32);
@@ -517,11 +640,12 @@ mod os {
             libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(), cap)
         };
         if got <= 0 {
-            return Vec::new();
+            return Some(Vec::new());
         }
         // SAFETY: the kernel filled `got` bytes of whole entries.
         unsafe { fds.set_len(got as usize / per) };
-        fds.iter()
+        let files = fds
+            .iter()
             .filter(|f| f.proc_fdtype == libc::PROX_FDTYPE_VNODE as u32)
             .filter_map(|f| {
                 // SAFETY: proc_pidfdinfo writes at most the size given.
@@ -545,16 +669,30 @@ mod os {
                     (path_of(&info.pvip.vip_path), id)
                 })
             })
-            .collect()
+            .collect();
+        Some(files)
+    }
+
+    /// A start time as wall-clock time.
+    pub(super) fn start_wall(start: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_micros(start)
     }
 
     /// Sends `SIGKILL` to `pid` if `check` still holds just before. macOS has no pidfd, so a
     /// pid reused between the check and the signal is not excluded; the check narrows that to
     /// microseconds.
-    pub(super) fn kill_if(pid: i32, check: impl FnOnce() -> bool) {
-        if check() {
-            // SAFETY: a signal to a process we just checked.
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+    pub(super) fn kill_if(pid: i32, check: impl FnOnce() -> bool) -> KillOutcome {
+        if !check() {
+            return KillOutcome::Skipped;
+        }
+        // SAFETY: a signal to a process we just checked.
+        if unsafe { libc::kill(pid, libc::SIGKILL) } == 0 {
+            return KillOutcome::Signalled;
+        }
+        let e = std::io::Error::last_os_error();
+        match e.raw_os_error() {
+            Some(libc::ESRCH) => KillOutcome::Skipped,
+            _ => KillOutcome::Failed(e.to_string()),
         }
     }
 
@@ -652,7 +790,9 @@ mod os {
     use std::os::unix::fs::MetadataExt;
     use std::path::PathBuf;
 
-    use super::{FileId, Info, mark_in};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use super::{FileId, Info, KillOutcome, mark_in};
 
     pub(super) fn all_pids() -> Vec<i32> {
         let Ok(dir) = std::fs::read_dir("/proc") else {
@@ -683,16 +823,36 @@ mod os {
 
     /// The files `pid` holds open: each descriptor's link text and the identity of what it
     /// names, read by `stat` through the descriptor's link.
-    pub(super) fn open_files(pid: i32) -> Vec<(Option<PathBuf>, FileId)> {
-        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
-            return Vec::new();
-        };
-        fds.filter_map(Result::ok)
+    /// `None` when the descriptors cannot be listed: a non-dumpable process, or one that has
+    /// exited (callers tell the two apart by its start time).
+    pub(super) fn open_files(pid: i32) -> Option<Vec<(Option<PathBuf>, FileId)>> {
+        let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+        let files = fds
+            .filter_map(Result::ok)
             .filter_map(|e| {
                 let m = std::fs::metadata(e.path()).ok()?;
                 Some((std::fs::read_link(e.path()).ok(), FileId::of(&m)))
             })
-            .collect()
+            .collect();
+        Some(files)
+    }
+
+    /// A start time in clock ticks since boot as wall-clock time, from the boot time in
+    /// `/proc/stat`.
+    pub(super) fn start_wall(start: u64) -> SystemTime {
+        let btime: u64 = std::fs::read_to_string("/proc/stat")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find_map(|l| l.strip_prefix("btime ")?.trim().parse().ok())
+            })
+            .unwrap_or(0);
+        // SAFETY: sysconf only reads a configuration value.
+        let hz = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) })
+            .ok()
+            .filter(|&h| h > 0)
+            .unwrap_or(100);
+        UNIX_EPOCH + Duration::from_secs(btime) + Duration::from_millis(start * 1000 / hz)
     }
 
     fn errno() -> i32 {
@@ -702,18 +862,35 @@ mod os {
     /// Sends `SIGKILL` to `pid` if `check` still holds. With a pidfd open first, the check and
     /// the signal reach the same process even if the pid is reused in between. Without
     /// `pidfd_open` (kernels before 5.3) the signal goes by pid straight after the check.
-    pub(super) fn kill_if(pid: i32, check: impl FnOnce() -> bool) {
+    pub(super) fn kill_if(pid: i32, check: impl FnOnce() -> bool) -> KillOutcome {
+        let failed = |e: std::io::Error| match e.raw_os_error() {
+            Some(libc::ESRCH) => KillOutcome::Skipped,
+            _ => KillOutcome::Failed(e.to_string()),
+        };
+        let by_pid = || {
+            // SAFETY: a signal to a process we just checked.
+            if unsafe { libc::kill(pid, libc::SIGKILL) } == 0 {
+                KillOutcome::Signalled
+            } else {
+                failed(std::io::Error::last_os_error())
+            }
+        };
         // SAFETY: pidfd_open takes a pid and flags and returns a descriptor we own.
         let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0 as libc::c_uint) };
         if pidfd < 0 {
-            if errno() != libc::ESRCH && check() {
-                // SAFETY: a signal to a process we just checked.
-                unsafe { libc::kill(pid, libc::SIGKILL) };
+            if errno() == libc::ESRCH {
+                return KillOutcome::Skipped;
             }
-            return;
+            return if check() {
+                by_pid()
+            } else {
+                KillOutcome::Skipped
+            };
         }
         let pidfd = pidfd as libc::c_int;
-        if check() {
+        let outcome = if !check() {
+            KillOutcome::Skipped
+        } else {
             // SAFETY: a signal through the pidfd we hold, with no siginfo.
             let r = unsafe {
                 libc::syscall(
@@ -724,13 +901,17 @@ mod os {
                     0 as libc::c_uint,
                 )
             };
-            if r == -1 && errno() == libc::ENOSYS {
-                // SAFETY: as above, by pid.
-                unsafe { libc::kill(pid, libc::SIGKILL) };
+            if r == 0 {
+                KillOutcome::Signalled
+            } else if errno() == libc::ENOSYS {
+                by_pid()
+            } else {
+                failed(std::io::Error::last_os_error())
             }
-        }
+        };
         // SAFETY: closing the pidfd we opened.
         unsafe { libc::close(pidfd) };
+        outcome
     }
 
     pub(super) struct Scanner;
@@ -780,7 +961,7 @@ mod tests {
 
     #[test]
     fn an_empty_mark_kills_nothing() {
-        assert!(kill_marked("", &[]).is_empty());
+        assert_eq!(kill_marked("", &[]), Kills::default());
     }
 
     #[test]
@@ -799,10 +980,12 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = child.id() as i32;
-        os::kill_if(pid, || false);
+        let skipped = os::kill_if(pid, || false);
         let alive = child.try_wait().unwrap().is_none();
-        os::kill_if(pid, || true);
+        let signalled = os::kill_if(pid, || true);
         let status = child.wait().unwrap();
+        assert_eq!(skipped, KillOutcome::Skipped);
+        assert_eq!(signalled, KillOutcome::Signalled);
         assert!(alive, "signalled although the check failed");
         assert_eq!(
             std::os::unix::process::ExitStatusExt::signal(&status),
@@ -819,9 +1002,10 @@ mod tests {
             .unwrap();
         let pid = child.id() as i32;
         let start = os::info(pid).unwrap().start;
-        os::kill_if(pid, || {
+        let outcome = os::kill_if(pid, || {
             os::info(pid).is_some_and(|i| i.start == start.wrapping_add(1))
         });
+        assert_eq!(outcome, KillOutcome::Skipped);
         let alive = child.try_wait().unwrap().is_none();
         let _ = child.kill();
         let _ = child.wait();
@@ -870,5 +1054,36 @@ mod tests {
         assert!(real, "the recorded process is no longer a target");
         assert!(!later, "a process with another start time is a target");
         assert!(!other, "a process without the mark is a target");
+    }
+
+    #[test]
+    fn only_sent_signals_count_as_killed() {
+        let f = |p: i32| Found {
+            pid: Pid::from_raw(p).unwrap(),
+            cmd: "x".into(),
+            marked: Some("s/t1".into()),
+            start: 1,
+        };
+        let mut k = Kills::default();
+        record(&mut k, f(10), KillOutcome::Signalled);
+        record(&mut k, f(11), KillOutcome::Skipped);
+        record(
+            &mut k,
+            f(12),
+            KillOutcome::Failed("Operation not permitted".into()),
+        );
+        // A process skipped once and killed on a later pass counts as killed only.
+        record(&mut k, f(13), KillOutcome::Skipped);
+        record(&mut k, f(13), KillOutcome::Signalled);
+        let pids = |l: &[Found]| {
+            l.iter()
+                .map(|f| f.pid.as_raw_nonzero().get())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pids(&k.killed), [10, 13]);
+        assert_eq!(pids(&k.skipped), [11]);
+        assert_eq!(k.failed.len(), 1);
+        assert_eq!(k.failed[0].0.pid.as_raw_nonzero().get(), 12);
+        assert_eq!(k.failed[0].1, "Operation not permitted");
     }
 }

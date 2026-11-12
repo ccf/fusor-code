@@ -280,7 +280,7 @@ fn processes_in_finds_cwd_and_open_file() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let found = processes_in(&dir, &[]);
+    let found = processes_in(&dir, &[]).found;
     kill_reap(&mut by_cwd);
     kill_reap(&mut by_file);
     for c in [&by_cwd, &by_file] {
@@ -322,6 +322,8 @@ const ESCAPEE_READY: &str = "FUSOR_TEST_ESCAPEE_READY";
 const ESCAPEE_CHDIR: &str = "FUSOR_TEST_ESCAPEE_CHDIR";
 /// Set to make the escapee close its descriptor mark.
 const ESCAPEE_CLOSE_MARK: &str = "FUSOR_TEST_ESCAPEE_CLOSE_MARK";
+/// Set to make the escapee non-dumpable (Linux).
+const ESCAPEE_NODUMP: &str = "FUSOR_TEST_ESCAPEE_NODUMP";
 
 /// A helper, not a test: when [`ESCAPEE_READY`] is set, this run of the binary leaves its
 /// session with `setsid`, closes [`MARK_FD`] if [`ESCAPEE_CLOSE_MARK`] is set, moves to
@@ -338,6 +340,11 @@ fn escapee() {
         return;
     };
     rustix::process::setsid().unwrap();
+    #[cfg(target_os = "linux")]
+    if std::env::var_os(ESCAPEE_NODUMP).is_some() {
+        // SAFETY: prctl on this process's own dumpable flag.
+        assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) }, 0);
+    }
     if std::env::var_os(ESCAPEE_CLOSE_MARK).is_some() {
         // SAFETY: closing a descriptor this process inherited and does not otherwise use.
         unsafe { libc::close(MARK_FD) };
@@ -358,6 +365,8 @@ struct Escape<'a> {
     scrub: bool,
     /// Closes its descriptor mark.
     close_mark: bool,
+    /// Makes itself non-dumpable (Linux).
+    nodump: bool,
 }
 
 /// Starts this binary as an escapee through [`LocalExec`]: a shell in `run` with `env` and
@@ -376,6 +385,9 @@ fn spawn_escapee(
     }
     if how.close_mark {
         vars += &format!(" {ESCAPEE_CLOSE_MARK}=1");
+    }
+    if how.nodump {
+        vars += &format!(" {ESCAPEE_NODUMP}=1");
     }
     let launcher = if how.scrub { "env -i" } else { "env" };
     let exe = std::env::current_exe().unwrap();
@@ -412,7 +424,7 @@ fn setsid_escapee_is_found_and_killed_before_capture() {
     let env = sidekick_env(&process_env(), &run, &mark, false);
     let p = spawn_escapee(&run, &env, Some(&m), Escape::default());
 
-    let found = processes_in(&run, &[&m]);
+    let found = processes_in(&run, &[&m]).found;
     let f = found.iter().find(|f| raw(f.pid) == p).cloned();
     let reaped = kill_marked_in(&run, &mark, &[&m]);
     let _ = kill_process(pid(p), Signal::KILL);
@@ -420,7 +432,7 @@ fn setsid_escapee_is_found_and_killed_before_capture() {
     assert_eq!(f.marked.as_deref(), Some(mark.as_str()));
     assert!(reaped.killed.iter().any(|f| raw(f.pid) == p), "{reaped:?}");
     assert!(reaped.spared.is_empty(), "{reaped:?}");
-    assert!(processes_in(&run, &[&m]).is_empty());
+    assert!(processes_in(&run, &[&m]).found.is_empty());
     assert!(gone(p, Duration::from_secs(2)));
 }
 
@@ -452,7 +464,7 @@ fn platform_binary_escapee_is_killed_by_its_descriptor_mark() {
     assert_eq!(outcome, ExecOutcome::Exited(0), "{text}");
     let p: i32 = text.trim().parse().unwrap();
 
-    let killed = kill_marked(&mark, &[&m]);
+    let killed = kill_marked(&mark, &[&m]).killed;
     let _ = kill_process(pid(p), Signal::KILL);
     assert!(killed.iter().any(|f| raw(f.pid) == p), "{killed:?}");
     assert!(gone(p, Duration::from_secs(2)));
@@ -491,7 +503,7 @@ fn env_scrubbed_escapee_keeps_its_descriptor_mark_and_is_killed() {
     };
     let p = spawn_escapee(&run, &env, Some(&m), how);
 
-    let found = processes_in(&run, &[&m]);
+    let found = processes_in(&run, &[&m]).found;
     let reaped = kill_marked_in(&run, &mark, &[&m]);
     let _ = kill_process(pid(p), Signal::KILL);
     let f = found
@@ -557,13 +569,14 @@ fn marked_escapee_outside_the_dir_is_killed() {
     };
     let p2 = spawn_escapee(&g2_dir, &process_env(), Some(&m2), scrubbed_away);
     let in_g1 = processes_in(&g1_dir, &[&m2])
+        .found
         .iter()
         .any(|f| raw(f.pid) == p1);
 
-    let killed = kill_marked(&g1, &[&m2]);
+    let killed = kill_marked(&g1, &[&m2]).killed;
     let other_alive = !gone(p2, Duration::ZERO);
     // Reconcile's `<session>/` reaches every mark of the session.
-    let rest = kill_marked(&format!("{session}/"), &[&m2]);
+    let rest = kill_marked(&format!("{session}/"), &[&m2]).killed;
     let _ = kill_process(pid(p1), Signal::KILL);
     let _ = kill_process(pid(p2), Signal::KILL);
 
@@ -593,7 +606,7 @@ fn descriptor_mark_alone_finds_the_escapee() {
         ..Escape::default()
     };
     let p = spawn_escapee(&run, &process_env(), Some(&m), how);
-    let killed = kill_marked(&mark, &[&m]);
+    let killed = kill_marked(&mark, &[&m]).killed;
     let _ = kill_process(pid(p), Signal::KILL);
     assert!(killed.iter().any(|f| raw(f.pid) == p), "{killed:?}");
     assert!(gone(p, Duration::from_secs(2)));
@@ -703,6 +716,45 @@ fn a_spawn_error_is_reported_when_the_spawn_pipe_lands_on_250() {
     }
 }
 
+/// A non-dumpable process hides its descriptors, working directory and environment. It is
+/// reported as unreadable by both scans and never killed, since it cannot be shown to be the
+/// task's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_non_dumpable_process_is_reported_unreadable_not_killed() {
+    let _s = serial();
+    let (_t, root, run) = tasks_root("t1");
+    let mark = format!("{}/t1", unique_session());
+    let m = Arc::new(TaskMark::create(&root, &run, &mark).unwrap());
+    let env = sidekick_env(&process_env(), &run, &mark, false);
+    let before = std::time::SystemTime::now() - Duration::from_secs(2);
+    let how = Escape {
+        nodump: true,
+        ..Escape::default()
+    };
+    let p = spawn_escapee(&run, &env, Some(&m), how);
+
+    let scan = processes_in(&run, &[&m]);
+    let kills = kill_marked(&mark, &[&m]);
+    let alive = !gone(p, Duration::ZERO);
+    let _ = kill_process(pid(p), Signal::KILL);
+
+    let u = scan
+        .unreadable
+        .iter()
+        .find(|u| raw(u.pid) == p)
+        .unwrap_or_else(|| panic!("{p} not reported: {scan:?}"));
+    assert!(u.start >= before, "{u:?}");
+    assert!(!scan.found.iter().any(|f| raw(f.pid) == p), "{scan:?}");
+    assert!(
+        kills.unreadable.iter().any(|u| raw(u.pid) == p),
+        "{kills:?}"
+    );
+    assert!(!kills.killed.iter().any(|f| raw(f.pid) == p), "{kills:?}");
+    assert!(alive, "an unreadable process was killed");
+    assert!(gone(p, Duration::from_secs(2)));
+}
+
 #[test]
 fn processes_in_resolves_a_linked_dir() {
     let _s = serial();
@@ -710,7 +762,7 @@ fn processes_in_resolves_a_linked_dir() {
     fs::create_dir_all(base.join("real/task")).unwrap();
     std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
     let mut user = sleeper_group(&base.join("real/task"));
-    let found = processes_in(&base.join("link/task"), &[]);
+    let found = processes_in(&base.join("link/task"), &[]).found;
     kill_reap(&mut user);
     assert!(
         found.iter().any(|f| raw(f.pid) == user.id() as i32),
@@ -727,7 +779,7 @@ fn processes_in_skips_fusor_and_its_guards() {
     // The test process's cwd is in `dir`; the guard starts from it.
     let mut task = sleeper_group(Path::new("/"));
     let guard = spawn_guard(getpid(), pid(task.id() as i32));
-    let found = processes_in(&dir, &[]);
+    let found = processes_in(&dir, &[]).found;
     std::env::set_current_dir(before).unwrap();
     kill_reap(&mut task);
     let guard = guard.unwrap();
