@@ -1,0 +1,40 @@
+{"type":"session_init","repo":"/repo","harness_repo":"/home/u/.fusor/repos/r1","integration_ref":"refs/fusor/integration/s","base":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","branch":{"branch":"refs/heads/main"},"attended":false,"land":"in_place","approve_exec_config":true,"policy_hashes":{"/repo/.fusor/settings.json":"ab12"}}
+{"type":"human_message","text":"add tab support"}
+{"type":"plan","entry":{"op":"add","step":"s1","text":"accept tabs","security_sensitive":false,"lead_owned":false}}
+{"type":"plan","entry":{"op":"supersede","step":"s1","by":"s2","reason":"split"}}
+{"type":"plan","entry":{"op":"retract","step":"s2","reason":"poisoned"}}
+{"type":"snapshot","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","synced_tree":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","ungated_commit":null}
+{"type":"task_claimed","task":"t1","envelope":{"task_id":"t1","base_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","plan_ref":{"step":"s1","version":2}},"brief":{"kind":"edit","goal":"accept tabs in the parser","files":["src/parse.rs"],"constraints":["no public API changes"],"acceptance":[{"command":"cargo test -p parse","timeout_s":300}],"may_edit_tests":false,"capabilities":{"deny":["Bash(curl:*)"]},"budget":{"usd_cents":50,"wall_clock_s":600},"hints":[]}}
+{"type":"task_moved","task":"t1","from":"queued","to":"setup","event":"start","attempt":1}
+{"type":"task_result","task":"t1","result":{"task_id":"t1","base_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","head_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","plan_ref":{"step":"s1","version":2},"status":"over_budget","review":{"diffstat":[{"path":"src/parse.rs","added":3,"removed":1,"change":"modified"},{"path":"old.rs","added":0,"removed":9,"change":"deleted"},{"path":"new.rs","added":4,"removed":0,"change":"added"},{"path":"l","added":0,"removed":0,"change":"type_changed"}],"hunks":[{"path":"src/parse.rs","header":"@@ -1,2 +1,4 @@","text":"+tab","why":"flagged"},{"path":"src/parse.rs","header":"@@ -9 +11 @@","text":"-x","why":"in_brief"},{"path":"new.rs","header":"@@ -0,0 +1,4 @@","text":"+y","why":"full"}],"omitted":[{"path":"gen.rs","lines":900}],"full":false,"sampled":true,"patch":{"sha256":"00ff","len":42},"patch_id":"deadbeef","logs":{"cargo test":{"sha256":"00ff","len":42}}},"checks":{"acceptance:0":"pass","build":"fail","fmt":"timeout","lint":"infra","test":"flaky"},"flags":[{"kind":"protected_path","path":"build.rs","class":"build_scripts"},{"kind":"removed_test","path":"tests/a.rs"},{"kind":"outside_brief","path":"src/x.rs"},{"kind":"in_tree_program","path":".husky/pre-commit","setting":"core.hooksPath"},{"kind":"secret_name","path":".env"},{"kind":"symlink","path":"link"},{"kind":"mode_change","path":"run.sh"},{"kind":"lockfile_changed","path":"Cargo.lock"},{"kind":"capture_refused","path":"big.bin","reason":"unmarked process"},{"kind":"oversize","path":"data.json"},{"kind":"embedded_repo","path":"vendor/x"},{"kind":"submodule","path":"sub"},{"kind":"case_collision","paths":["README","readme"]},{"kind":"filtered","path":"a.txt","attr":"filter=lfs"},{"kind":"acceptance_passes_on_base","command":"cargo test"},{"kind":"notes_truncated"},{"kind":"self_reviewed"},{"kind":"ungated"},{"kind":"gate_override"},{"kind":"built_on_superseded","step":"s1"}],"report":{"claimed_status":"done","findings":[{"path":"src/parse.rs","start_line":3,"end_line":4,"quote":"fn parse"}],"open_questions":["keep CRLF?"],"notes":"done"}}}
+{"type":"step_spend","step":"s1","usd":"0.4200"}
+{"type":"approval","task":"t1","command":"merge t1","answer":{"answer":"yes","source":"up_front"},"exec_key":"k1"}
+{"type":"approval","task":null,"command":"cargo build","answer":{"answer":{"yes_rule":{"scope":{"task":"t1"}}},"source":"user"},"exec_key":null}
+{"type":"approval","task":null,"command":"rm -rf x","answer":{"answer":{"no":{"comment":"too broad"}},"source":"reviewer"},"exec_key":null}
+{"type":"approval","task":null,"command":"ls","answer":{"answer":{"yes_rule":{"scope":"session"}},"source":"user"},"exec_key":null}
+{"type":"gate_override","task":"t1","reason":"flaky network test","checks":{"test":"flaky"}}
+{"type":"sample_draw","task":"t1","drawn":true}
+{"type":"merge_intent","task":"t1","tip_before":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","commit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","patch_id":"deadbeef"}
+{"type":"merged","task":"t1","commit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+{"type":"gate_run","n":3,"task":"t1","commit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+{"type":"gate_run","n":4,"task":null,"commit":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
+{"type":"final_gates","tip":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","passed":false,"checks":{"build":"pass","test":"fail"}}
+{"type":"sync_skipped","paths":["src/parse.rs"]}
+{"type":"landing_queued","landing":"L1","kind":{"merge":{"task":"t1","commit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}}
+{"type":"landing_queued","landing":"L2","kind":{"final":{"tip":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","tasks":["t1","t2"]}}}
+{"type":"landing_intent","landing":"L1","kind":{"revert":{"of":"L1","tip_before":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","superseding":"cccccccccccccccccccccccccccccccccccccccc"}},"files":[{"path":"src/parse.rs","before":[33188,"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"after":[33261,"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]},{"path":"new.rs","before":null,"after":[33188,"cccccccccccccccccccccccccccccccccccccccc"]},{"path":"old.rs","before":[33188,"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"after":null}],"stage":"/repo/.fusor-9f3c2a71d0e4-L1.stage","stage_nonce":"n0nce","branch":{"detached":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+{"type":"landed","landing":"L1"}
+{"type":"landing_held","landing":"L1","reason":{"flagged":[{"kind":"symlink","path":"link"}]}}
+{"type":"landing_held","landing":"L1","reason":"gate_override"}
+{"type":"landing_held","landing":"L1","reason":{"tree_moved":{"paths":["a"],"landed_paths":["b"]}}}
+{"type":"landing_held","landing":"L1","reason":{"write_failed":{"error":"EXDEV","paths":["a"],"landed_paths":[]}}}
+{"type":"landing_held","landing":"L1","reason":{"snapshot_failed":{"reason":"walk failed"}}}
+{"type":"landing_held","landing":"L1","reason":{"branch_changed":{"landed_paths":["b"]}}}
+{"type":"landing_held","landing":"L1","reason":"requested"}
+{"type":"landing_held","landing":"L1","reason":{"reconciled":{"flags":[{"kind":"ungated"}]}}}
+{"type":"landing_reverted","landing":"L1","superseding":"cccccccccccccccccccccccccccccccccccccccc","unrestored":["a"]}
+{"type":"process_leftover","task":"t1","pid":4242,"cmd":"vim a.rs","marked":false}
+{"type":"parked","task":"t1","reason":"exec_config"}
+{"type":"reconciled","report":"1 landing settled"}
+{"type":"supervisor_stopped","reason":"end of run"}
+{"type":"task_restarted","task":"t1","new_task":"t2","policy_hashes":{"/repo/.fusor/settings.json":"cd34"}}

@@ -488,6 +488,9 @@ fn session_store_with_turns(dir: &Path, costs: &[Decimal]) {
         cache_ttl: CacheTtl::OneHour,
         unattended: true,
         fusor_version: "0.0.1".into(),
+        parent: None,
+        role: fusor_protocol::AgentRole::Lead,
+        approve_exec_config: false,
     };
     let (id, lock) = store.create_session(&meta).unwrap();
     drop(lock);

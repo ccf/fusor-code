@@ -24,6 +24,9 @@ fn meta(created_at: DateTime<Utc>) -> SessionMeta {
         cache_ttl: CacheTtl::OneHour,
         unattended: true,
         fusor_version: "0.0.1".into(),
+        parent: None,
+        role: fusor_protocol::AgentRole::Lead,
+        approve_exec_config: false,
     }
 }
 

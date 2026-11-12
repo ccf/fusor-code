@@ -9,8 +9,8 @@ use std::time::Instant;
 use fusor_config::{InstructionFile, OnDemand, ParseReport, StdFs};
 use fusor_policy::{Policy, ToolCall, evaluate};
 use fusor_protocol::{
-    CacheTtl, ContentBlock, Decision, Effort, ErrorClass, LogEvent, Message, ModelRef, RequestMeta,
-    Role, SessionMeta, SessionOutcome, StopReason, ToolSpec, Usage,
+    AgentRole, CacheTtl, ContentBlock, Decision, Effort, ErrorClass, LogEvent, Message, ModelRef,
+    RequestMeta, Role, SessionMeta, SessionOutcome, StopReason, ToolSpec, Usage,
 };
 use fusor_provider::anthropic::{INVALID_JSON_KEY, prefix_bytes};
 use fusor_provider::errors::{RetryAction, retry_action};
@@ -187,6 +187,9 @@ impl Session {
             cache_ttl: cfg.cache_ttl,
             unattended: deps.policy.unattended,
             fusor_version: env!("CARGO_PKG_VERSION").to_owned(),
+            parent: None,
+            role: AgentRole::Lead,
+            approve_exec_config: false,
         };
         let (_, lock) = deps.store.create_session(&meta)?;
         let lock = Arc::new(lock);
