@@ -1427,7 +1427,13 @@ fn the_atomic_calls_run_where_the_filesystem_has_them() {
         ..LandHooks::default()
     };
     let landed = env.apply_hooked(&files, &hooks).unwrap();
-    assert_eq!(landed, Landed { fallback: vec![] });
+    assert_eq!(
+        landed,
+        Landed {
+            fallback: vec![],
+            stage: StageStatus::Removed
+        }
+    );
     drop(hooks);
     let ran = ran.into_inner();
     eprintln!("write paths: {ran:?}");
@@ -1993,4 +1999,27 @@ fn without_no_replace_apply_keeps_a_taken_original_in_its_slot() {
     }
     assert!(!env.exists("gone"));
     assert_eq!(fs::read(&slot).unwrap(), b"user\n");
+}
+
+#[test]
+fn a_stage_kept_after_a_successful_landing_is_reported() {
+    // Re-review round 2: a foreign file dropped into the stage keeps it, and the landing's
+    // own result says so.
+    let env = setup(&[("a.txt", FILE, b"a\n")]);
+    let files = vec![env.change("a.txt", Some((FILE, b"a\n")), Some((FILE, b"a2\n")))];
+    let stage = env.stage().path;
+    let s2 = stage.clone();
+    let hooks = LandHooks {
+        after_temps: Some(Box::new(move || {
+            fs::write(s2.join("foreign"), b"not ours\n")
+        })),
+        ..LandHooks::default()
+    };
+    let landed = env.apply_hooked(&files, &hooks).unwrap();
+    match &landed.stage {
+        StageStatus::NotRemoved { reason } => assert!(reason.contains("foreign"), "{reason}"),
+        other => panic!("expected NotRemoved, got {other:?}"),
+    }
+    assert_eq!(env.read("a.txt"), b"a2\n");
+    assert_eq!(fs::read(stage.join("foreign")).unwrap(), b"not ours\n");
 }

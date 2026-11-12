@@ -131,12 +131,16 @@ fn write_paths(f: &mut fmt::Formatter<'_>, paths: &[PathBuf]) -> fmt::Result {
 }
 
 /// A landing that wrote every file.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Landed {
     /// The paths written by the fallback, without an atomic call (the filesystem or kernel
     /// lacks `renameat2` or `renameatx_np`): checked by a stat-bracketed re-read just before a
     /// plain rename. Empty when every write was atomic. Callers journal it.
     pub fallback: Vec<PathBuf>,
+    /// What became of the stage: `Removed` normally. Anything else (an entry the landing did
+    /// not write, or an error removing the marker or the stage) means the stage is still in
+    /// the tree, and the caller reports it; it never removes the stage itself.
+    pub stage: StageStatus,
 }
 
 /// What a landing would write into the user's tree.
@@ -221,12 +225,14 @@ pub fn plan(
 
 /// Writes `files` into `user`'s work tree through `stage`, as the module docs describe, after
 /// checking the branch is still `branch`, under `lock`, which must be this repo's landing lock.
-/// On success it returns the paths written by the fallback (see [`Landed`]).
+/// On success it returns the paths written by the fallback and what became of the stage
+/// (see [`Landed`]).
 ///
 /// On success and on any error, the owned stage is cleared by content (see [`settle`]): what is
-/// left of the plan's own temps and originals goes, then the marker and the stage. A slot that
-/// still holds something else, which a write took from the tree and could not put back, is
-/// kept, and so is the stage; the error (`Io` or `Partial`) names that slot, and the caller
+/// left of the plan's own temps and originals goes, then the marker and the stage. Anything
+/// else in it (a slot holding what a write took from the tree and could not put back, or an
+/// entry the landing did not write) is kept, and so is the stage: on success
+/// [`Landed::stage`] says so, and an `Io` or `Partial` error's message names it. The caller
 /// must report it. A stage that already existed is never touched.
 pub fn apply(
     user: &UserRepo,
@@ -460,8 +466,8 @@ fn run(
     };
     let result = landing.run(branch);
     drop(sd);
-    // On success and on every error alike. A crash never gets here, and `settle` removes it.
-    let _ = clear_stage(
+    // On success and on every error alike. A crash never gets here, and `settle` clears it.
+    let status = clear_stage(
         &root,
         &name,
         &stage.nonce,
@@ -469,7 +475,39 @@ fn run(
         h.hash_object_format(),
         false,
     );
-    result
+    match result {
+        Ok(fallback) => Ok(Landed {
+            fallback,
+            stage: status,
+        }),
+        Err(e) => Err(with_kept_stage(e, &status, &stage.path)),
+    }
+}
+
+/// Adds to an `Io` or `Partial` error that the stage was kept, and why, so the caller's record
+/// names it (Ruling 85). The error's kind stays; other errors carry no message to add to.
+fn with_kept_stage(e: LandError, status: &StageStatus, stage: &Path) -> LandError {
+    let reason = match status {
+        StageStatus::Absent | StageStatus::Removed | StageStatus::RemovedEmpty => return e,
+        StageStatus::Unowned { reason } | StageStatus::NotRemoved { reason } => reason,
+    };
+    let add = |e: io::Error| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "{e}; the landing stage {} is kept: {reason}",
+                stage.display()
+            ),
+        )
+    };
+    match e {
+        LandError::Io(e) => LandError::Io(add(e)),
+        LandError::Partial { renamed, error } => LandError::Partial {
+            renamed,
+            error: add(error),
+        },
+        other => other,
+    }
 }
 
 /// The name of the stage under the root, refusing anything but a direct child of `root`
@@ -862,7 +900,8 @@ impl From<io::Error> for Stop {
 }
 
 impl Landing<'_> {
-    fn run(&self, branch: &BranchState) -> Result<Landed, LandError> {
+    /// The landing's phases; on success, the paths the fallback wrote.
+    fn run(&self, branch: &BranchState) -> Result<Vec<PathBuf>, LandError> {
         for (i, f) in self.files.iter().enumerate() {
             let Some((mode, id)) = &f.after else {
                 continue;
@@ -883,7 +922,7 @@ impl Landing<'_> {
         let mut done = Vec::new();
         let mut fallback = Vec::new();
         self.write(&mut done, &mut fallback)
-            .map(|()| Landed { fallback })
+            .map(|()| fallback)
             .map_err(|stop| match (done.is_empty(), stop) {
                 (true, Stop::Moved(p)) => LandError::Moved { paths: vec![p] },
                 (true, Stop::Io(e)) => LandError::Io(e),
