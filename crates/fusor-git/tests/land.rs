@@ -1991,11 +1991,16 @@ fn without_no_replace_apply_keeps_a_taken_original_in_its_slot() {
         after_swap: Some(Box::new(move |_: &Path| fs::write(&s2, b"user\n"))),
         ..LandHooks::default()
     };
+    // The target changed (its content is in the slot), so this is Partial, naming the slot.
     match env.apply_hooked(&files, &hooks) {
-        Err(LandError::Io(e)) => {
-            assert!(e.to_string().contains(&*slot.to_string_lossy()), "{e}")
+        Err(LandError::Partial { renamed, error }) => {
+            assert_eq!(renamed, paths(&["gone"]));
+            assert!(
+                error.to_string().contains(&*slot.to_string_lossy()),
+                "{error}"
+            )
         }
-        other => panic!("expected Io, got {other:?}"),
+        other => panic!("expected Partial, got {other:?}"),
     }
     assert!(!env.exists("gone"));
     assert_eq!(fs::read(&slot).unwrap(), b"user\n");
@@ -2127,4 +2132,44 @@ fn a_new_file_under_a_filter_rule_is_never_streamed_into_the_snapshot() {
         !present.status.success(),
         "the plaintext blob is in the harness repo"
     );
+}
+
+#[test]
+fn a_failure_right_after_a_change_is_partial_for_every_kind() {
+    // Greptile on PR #33: a path whose target had changed was recorded only after later
+    // fallible steps, so an error there read as "nothing written".
+    for (kind, files_at, change) in [
+        ("add", &[][..], ("new.txt", None, Some(&b"n\n"[..]))),
+        (
+            "modify",
+            &[("a.txt", FILE, &b"a\n"[..])][..],
+            ("a.txt", Some(&b"a\n"[..]), Some(&b"a2\n"[..])),
+        ),
+        (
+            "delete",
+            &[("gone", FILE, &b"g\n"[..])][..],
+            ("gone", Some(&b"g\n"[..]), None),
+        ),
+    ] {
+        let env = setup(files_at);
+        let (path, before, after) = change;
+        let files = vec![env.change(path, before.map(|b| (FILE, b)), after.map(|a| (FILE, a)))];
+        let hooks = LandHooks {
+            after_change: fail_on(
+                |_: &Path| true,
+                || std::io::Error::from_raw_os_error(libc::EMFILE),
+            ),
+            ..LandHooks::default()
+        };
+        match env.apply_hooked(&files, &hooks) {
+            Err(LandError::Partial { renamed, error }) => {
+                assert_eq!(renamed, paths(&[path]), "{kind}");
+                assert_eq!(error.raw_os_error(), Some(libc::EMFILE), "{kind}: {error}");
+            }
+            other => panic!("{kind}: expected Partial, got {other:?}"),
+        }
+        let settled = env.settle(&files);
+        assert_eq!(settled.state, Settle::AllAfter, "{kind}");
+        assert!(!env.stage_exists(), "{kind}");
+    }
 }

@@ -285,6 +285,8 @@ pub struct LandHooks<'a> {
     /// Just after a target's original entered the stage (a modify's exchange or a delete's
     /// move), before it is checked there.
     pub after_swap: Option<Box<dyn Fn(&Path) -> io::Result<()> + 'a>>,
+    /// Right after the call that changed a target (any kind), before anything else.
+    pub after_change: Option<Box<dyn Fn(&Path) -> io::Result<()> + 'a>>,
     /// Treat the atomic calls (exchange and no-replace rename) as unsupported.
     pub force_fallback: bool,
     /// After each target is written, with how: `exchange`, `no-replace`, `stage-then-unlink`
@@ -332,6 +334,9 @@ trait Hooks {
     fn after_swap(&self, _path: &Path) -> io::Result<()> {
         Ok(())
     }
+    fn after_change(&self, _path: &Path) -> io::Result<()> {
+        Ok(())
+    }
     fn atomic_calls(&self) -> bool {
         true
     }
@@ -367,6 +372,9 @@ impl Hooks for LandHooks<'_> {
     }
     fn after_swap(&self, path: &Path) -> io::Result<()> {
         self.after_swap.as_ref().map_or(Ok(()), |f| f(path))
+    }
+    fn after_change(&self, path: &Path) -> io::Result<()> {
+        self.after_change.as_ref().map_or(Ok(()), |f| f(path))
     }
     fn atomic_calls(&self) -> bool {
         !self.force_fallback
@@ -1187,18 +1195,21 @@ impl Landing<'_> {
                 }
                 Err(e) => return Err(e.into()),
             };
+            // The target has changed: recorded before any step that can fail, so an error
+            // from here on is Partial and settles.
+            done.push(f.path.clone());
+            self.hooks.after_change(&f.path)?;
             touched.add(rel(parent), &dir)?;
             touched.add(stage_rel.clone(), self.stage)?;
             self.hooks.after_swap(&f.path)?;
             if !self.slot_holds(&slot, &pre, &f.before) {
-                return Err(self.put_back(&dir, &last[0], &slot, &f.path, false));
+                return Err(self.put_back_recorded(&dir, &last[0], &slot, &f.path, false, done));
             }
             unlinkat(self.stage, slot.as_bytes(), false)?;
             self.hooks.wrote(&f.path, how);
             if how == FALLBACK {
                 fallback.push(f.path.clone());
             }
-            done.push(f.path.clone());
         }
         // Directories an add goes into keep their inode and mode: never removed and remade.
         let needed: std::collections::BTreeSet<&[Vec<u8>]> = self
@@ -1255,12 +1266,16 @@ impl Landing<'_> {
                 (None, Look::Missing) => {
                     self.hooks.at_write(&f.path)?;
                     match rename_noreplace(self.stage, slot.as_bytes(), &dir, &last[0], atomic) {
-                        Ok(Atomic::Done) => "no-replace",
+                        Ok(Atomic::Done) => {
+                            done.push(f.path.clone());
+                            "no-replace"
+                        }
                         Ok(Atomic::Unsupported) => {
                             if !matches!(look(&dir, &last[0])?, Look::Missing) {
                                 return Err(Stop::Moved(f.path.clone()));
                             }
                             renameat(self.stage, slot.as_bytes(), &dir, &last[0])?;
+                            done.push(f.path.clone());
                             FALLBACK
                         }
                         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -1277,9 +1292,13 @@ impl Landing<'_> {
                     self.hooks.at_write(&f.path)?;
                     match exchange(self.stage, slot.as_bytes(), &dir, &last[0], atomic) {
                         Ok(Atomic::Done) => {
+                            done.push(f.path.clone());
+                            self.hooks.after_change(&f.path)?;
                             self.hooks.after_swap(&f.path)?;
                             if !self.slot_holds(&slot, &pre, &f.before) {
-                                return Err(self.put_back(&dir, &last[0], &slot, &f.path, true));
+                                return Err(self.put_back_recorded(
+                                    &dir, &last[0], &slot, &f.path, true, done,
+                                ));
                             }
                             unlinkat(self.stage, slot.as_bytes(), false)?;
                             "exchange"
@@ -1293,6 +1312,7 @@ impl Landing<'_> {
                                 _ => return Err(Stop::Moved(f.path.clone())),
                             }
                             renameat(self.stage, slot.as_bytes(), &dir, &last[0])?;
+                            done.push(f.path.clone());
                             FALLBACK
                         }
                         Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
@@ -1303,13 +1323,15 @@ impl Landing<'_> {
                 }
                 _ => return Err(Stop::Moved(f.path.clone())),
             };
+            if how != "exchange" {
+                self.hooks.after_change(&f.path)?;
+            }
             touched.add(rel(parent), &dir)?;
             touched.add(stage_rel.clone(), self.stage)?;
             self.hooks.wrote(&f.path, how);
             if how == FALLBACK {
                 fallback.push(f.path.clone());
             }
-            done.push(f.path.clone());
         }
         // Each directory whose entries changed, once: without this a power loss could undo a
         // rename the journal goes on to record.
@@ -1326,6 +1348,24 @@ impl Landing<'_> {
             Ok(Found::Entry { mode, id, stat }) => stat.same_file(pre) && Some((mode, id)) == *side,
             _ => false,
         }
+    }
+
+    /// [`Self::put_back`] for a path already recorded in `done`: if it is back, it is taken off
+    /// again, since the tree holds what it held before.
+    fn put_back_recorded(
+        &self,
+        dir: &Dir,
+        name: &[u8],
+        slot: &str,
+        path: &Path,
+        exchanged: bool,
+        done: &mut Vec<PathBuf>,
+    ) -> Stop {
+        let stop = self.put_back(dir, name, slot, path, exchanged);
+        if matches!(stop, Stop::Moved(_)) && done.last().map(PathBuf::as_path) == Some(path) {
+            done.pop();
+        }
+        stop
     }
 
     /// Puts back what a write took into slot `slot` from `name` in `dir`: by exchanging it
