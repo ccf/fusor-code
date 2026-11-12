@@ -282,6 +282,18 @@ pub(crate) fn stdout_line(out: &Output, what: &str) -> Result<String, GitError> 
 /// h.git().run(&[std::ffi::OsStr::new("push")], None); // `run` is not public
 /// # }
 /// ```
+///
+/// ```compile_fail
+/// # fn f(h: &fusor_git::HarnessRepo) {
+/// h.git().output(&[std::ffi::OsStr::new("push")], None); // `output` is not public
+/// # }
+/// ```
+///
+/// ```compile_fail
+/// # fn f(h: &fusor_git::HarnessRepo) {
+/// h.git().run_str(&["push"]); // `run_str` is not public
+/// # }
+/// ```
 #[derive(Debug, Clone)]
 pub struct HarnessGit {
     git_dir: PathBuf,

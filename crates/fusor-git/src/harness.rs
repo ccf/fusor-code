@@ -427,7 +427,8 @@ impl HarnessRepo {
     /// Runs `git fast-import --quiet` on `stream`, with `core.protectHFS` and
     /// `core.protectNTFS` on. The stream may not set options: an `option` or `feature`
     /// command anywhere outside a `data` payload is refused before git runs, so a stream cannot
-    /// name a marks or pack-edges file. Callers still own the rest of the framing (C-quoted
+    /// name a marks or pack-edges file, and so is a `commit` or `reset` of a ref outside
+    /// `refs/fusor/` and any `tag` (which writes `refs/tags/`). Callers still own the rest of the framing (C-quoted
     /// paths in `M` lines, exact `data` lengths).
     pub fn fast_import(&self, stream: &[u8]) -> Result<(), GitError> {
         check_fast_import_stream(stream)?;
@@ -499,7 +500,8 @@ fn parse_sha(out: &std::process::Output, what: &str) -> Result<GitSha, GitError>
     })
 }
 
-/// Refuses an `option` or `feature` command outside `data` payloads. Payloads are skipped by
+/// Refuses an `option` or `feature` command, a `tag`, and a `commit` or `reset` of a ref
+/// outside `refs/fusor/`, anywhere outside `data` payloads. Payloads are skipped by
 /// their framing: `data <n>` skips `n` bytes, `data <<END` skips to the `END` line.
 fn check_fast_import_stream(stream: &[u8]) -> Result<(), GitError> {
     let refuse = |detail: &str| {
@@ -515,6 +517,15 @@ fn check_fast_import_stream(stream: &[u8]) -> Result<(), GitError> {
         let word = line.split(|b| *b == b' ').next().unwrap_or_default();
         if word == b"option" || word == b"feature" {
             return refuse("set options or features");
+        }
+        // `tag <name>` always writes `refs/tags/<name>`, outside `refs/fusor/`.
+        if word == b"tag" {
+            return refuse("write a tag");
+        }
+        if (word == b"commit" || word == b"reset")
+            && !line[word.len()..].starts_with(b" refs/fusor/")
+        {
+            return refuse("write a ref outside refs/fusor/");
         }
         let Some(len) = line.strip_prefix(b"data ") else {
             continue;

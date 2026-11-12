@@ -1182,3 +1182,28 @@ fn program_paths_find_python_modules_and_glued_options() {
         );
     }
 }
+
+#[test]
+fn fast_import_writes_only_harness_refs() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    let (_, h) = fed_harness(&fx, &repo);
+    let refs_before = fx.refs(h.path());
+    let head_before = fs::read(h.path().join("HEAD")).unwrap();
+    for target in ["HEAD", "refs/heads/main", "refs/fusorx/y", "refs/tags/v1"] {
+        for stream in [
+            format!("commit {target}\ncommitter A <a@b> 0 +0000\ndata 0\n\n"),
+            format!("reset {target}\n\n"),
+            format!(
+                "tag {target}\nfrom refs/fusor/user/heads/main\ntagger A <a@b> 0 +0000\ndata 0\n\n"
+            ),
+        ] {
+            match h.fast_import(stream.as_bytes()) {
+                Err(GitError::Refused(_)) => {}
+                other => panic!("{stream:?} was not refused: {other:?}"),
+            }
+        }
+    }
+    assert_eq!(fx.refs(h.path()), refs_before);
+    assert_eq!(fs::read(h.path().join("HEAD")).unwrap(), head_before);
+}
