@@ -1207,3 +1207,48 @@ fn fast_import_writes_only_harness_refs() {
     assert_eq!(fx.refs(h.path()), refs_before);
     assert_eq!(fs::read(h.path().join("HEAD")).unwrap(), head_before);
 }
+
+#[test]
+fn harness_repo_owns_objects_a_shared_user_clone_borrows() {
+    let fx = Fixture::new();
+    let third = fx.user_repo("third");
+    let repo = fx.root.join("u");
+    fx.git(
+        &fx.root,
+        &[
+            "clone",
+            "-q",
+            "--shared",
+            third.to_str().unwrap(),
+            repo.to_str().unwrap(),
+        ],
+    );
+    assert!(repo.join(".git/objects/info/alternates").exists());
+    let (user, h) = fed_harness(&fx, &repo);
+    assert!(
+        !h.path().join("objects/info/alternates").exists(),
+        "the harness repo borrows objects"
+    );
+    let base = user.head().unwrap();
+    build(&fx, &h, "t1", BASE_PIN, &base);
+
+    // The third repo rewrites its history and prunes the objects the user repo borrowed.
+    fx.git(&third, &["checkout", "-q", "--orphan", "fresh"]);
+    fx.git(&third, &["commit", "-q", "-m", "rewrite"]);
+    fx.git(&third, &["branch", "-D", "main"]);
+    fx.git(&third, &["reflog", "expire", "--expire=now", "--all"]);
+    fx.git(&third, &["gc", "-q", "--prune=now"]);
+    let gone = fx.git_output(&third, &["cat-file", "-e", base.as_str()]);
+    assert!(
+        !gone.status.success(),
+        "the third repo still holds the base"
+    );
+
+    fsck(&fx, h.path());
+    let again = build(&fx, &h, "t2", "refs/fusor/base/s1/t2", &base);
+    fsck(&fx, &again.dir().join(".git"));
+    assert_eq!(
+        fs::read_to_string(again.dir().join("README.md")).unwrap(),
+        "hello\n"
+    );
+}

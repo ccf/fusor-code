@@ -144,7 +144,7 @@ impl HarnessRepo {
             let git = HarnessGit::new(&fusor_dir, &tmp)?;
             git.run_str(&["config", "gc.auto", "0"])?;
             git.run_str(&["config", "maintenance.auto", "false"])?;
-            Ok(())
+            require_self_contained(&git)
         });
         if let Err(e) = made {
             let _ = fs::remove_dir_all(&tmp);
@@ -592,17 +592,47 @@ fn check_ref_name(name: &str) -> Result<(), GitError> {
     }
 }
 
-/// `git clone --bare --local --no-hardlinks <user common dir> <tmp>`, isolated like
-/// [`HarnessGit`]: a byte copy of the user's objects that shares no inode with them and copies
-/// neither the user's hooks nor their config.
+/// `git clone --bare --local --no-hardlinks --dissociate <user common dir> <tmp>`, isolated
+/// like [`HarnessGit`]: a byte copy of the user's objects that shares no inode with them and
+/// copies neither the user's hooks nor their config. A user repo made with `clone --shared`
+/// borrows objects through its own alternates, which a local clone would inherit; pins could
+/// not keep those alive against a prune in the repo they come from. `--dissociate` copies them
+/// in and drops the alternates.
 fn clone_into(fusor_dir: &Path, user: &UserRepo, tmp: &Path) -> Result<(), GitError> {
     let repos = tmp.parent().unwrap_or(tmp);
     let mut cmd = runner::base_command(repos);
     runner::isolate(&mut cmd, &runner::empty_home(fusor_dir)?);
-    cmd.args(["clone", "--bare", "--local", "--no-hardlinks", "--quiet"])
-        .arg(user.common_dir())
-        .arg(tmp);
+    cmd.args([
+        "clone",
+        "--bare",
+        "--local",
+        "--no-hardlinks",
+        "--dissociate",
+        "--quiet",
+    ])
+    .arg(user.common_dir())
+    .arg(tmp);
     runner::run_checked(cmd, None)?;
+    Ok(())
+}
+
+/// Checks that a new harness repo borrows no objects: it has no `objects/info/alternates`,
+/// and every object reachable from its refs is its own (`fsck --connectivity-only`, which
+/// walks the graph without re-hashing every blob, once per harness repo).
+fn require_self_contained(git: &HarnessGit) -> Result<(), GitError> {
+    let alternates = git.git_dir().join("objects/info/alternates");
+    if alternates.exists() {
+        return Err(GitError::Refused(format!(
+            "the new harness repo still borrows objects ({})",
+            alternates.display()
+        )));
+    }
+    git.run_str(&[
+        "fsck",
+        "--connectivity-only",
+        "--no-dangling",
+        "--no-progress",
+    ])?;
     Ok(())
 }
 
