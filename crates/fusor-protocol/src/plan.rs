@@ -7,8 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::task::StepId;
 
-/// One plan entry. Reversals are appended, never edits. It derives `JsonSchema` because the
-/// lead writes plan entries through a tool, parsed with `task::parse_model_input`.
+/// One plan entry. Reversals are appended, never edits. The runtime writes entries and sets
+/// their step IDs and `lead_owned`. It derives a closed `JsonSchema` only so that
+/// `task::parse_model_input` can check it and tests can exercise the walk on an internally
+/// tagged enum.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 #[serde(tag = "op", rename_all = "snake_case")]

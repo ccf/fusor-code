@@ -433,8 +433,9 @@ impl ProtectedClass {
     }
 }
 
-/// Something about a result that the runtime raises for review. It derives `JsonSchema` so
-/// a lead tool can take flags as input through [`parse_model_input`].
+/// Something about a result that the runtime raises for review; only the runtime sets flags.
+/// It derives a closed `JsonSchema` only so that [`parse_model_input`] can check it and tests
+/// can exercise the walk on an internally tagged enum.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 #[serde(tag = "kind", rename_all = "snake_case")]

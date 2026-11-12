@@ -111,6 +111,9 @@ fn check_closed(schema: &Value, at: &mut String) -> Result<(), ModelInputError> 
     Ok(())
 }
 
+/// Walks input against a schema. Choosing a `oneOf`/`anyOf` branch walks each fitting branch,
+/// so a recursive type with optional or enum-valued recursion can cost time exponential in
+/// depth; no contract type is recursive.
 struct Walk<'a> {
     root: &'a Value,
 }
@@ -177,8 +180,9 @@ impl<'a> Walk<'a> {
     }
 
     /// For a `oneOf` or `anyOf` schema, the branch `value` fits. Among branches whose
-    /// types, constants and required keys fit, one that names every key is preferred, so an
-    /// unknown key is reported against the branch the input was meant for.
+    /// types, constants and required keys fit, the one naming the most of its keys is chosen
+    /// (the first on a tie), so an unknown key is reported against the branch the input was
+    /// meant for.
     fn branch(
         &self,
         schema: &'a Value,
@@ -191,7 +195,7 @@ impl<'a> Walk<'a> {
         else {
             return Ok(None);
         };
-        let mut first_fit = None;
+        let mut best: Option<(usize, &'a Value)> = None;
         for branch in branches {
             if !self.fits(branch, value)? {
                 continue;
@@ -201,8 +205,11 @@ impl<'a> Walk<'a> {
             if unknown.is_empty() {
                 return Ok(Some(branch));
             }
-            first_fit.get_or_insert(branch);
+            if best.is_none_or(|(fewest, _)| unknown.len() < fewest) {
+                best = Some((unknown.len(), branch));
+            }
         }
+        let first_fit = best.map(|(_, branch)| branch);
         // No branch fits: an empty object schema names no keys and leaves the error to serde.
         static NONE: Value = Value::Null;
         Ok(Some(first_fit.unwrap_or(&NONE)))

@@ -267,3 +267,62 @@ fn type_errors_are_invalid_not_unknown() {
         Err(ModelInputError::Invalid(_))
     ));
 }
+
+/// A hand-written schema that combines two closed objects with `allOf`, which the walk does
+/// not follow.
+#[derive(Debug, Deserialize)]
+#[allow(dead_code)]
+struct Combined {
+    a: u32,
+    b: u32,
+}
+
+impl JsonSchema for Combined {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Combined".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "allOf": [
+                {"type": "object", "properties": {"a": {"type": "integer"}}, "additionalProperties": false},
+                {"type": "object", "properties": {"b": {"type": "integer"}}, "additionalProperties": false}
+            ]
+        })
+    }
+}
+
+#[test]
+fn a_schema_with_all_of_is_refused() {
+    let got = parse_model_input::<Combined>(json!({"a": 1, "b": 2, "z": 3}));
+    assert!(
+        matches!(got, Err(ModelInputError::OpenSchema(_))),
+        "{got:?}"
+    );
+}
+
+/// Both branches require `a`; only `B` names `b`. serde rejects `A` for `{"a": 1, ...}`
+/// because `a` is not a string there.
+#[derive(Debug, PartialEq, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+#[serde(untagged)]
+enum Overlap {
+    A { a: String },
+    B { a: u32, b: String },
+}
+
+#[test]
+fn untagged_branch_choice_prefers_the_branch_naming_every_key() {
+    // `A` fits first but does not name `b`; `B` names every key, so nothing is unknown.
+    assert_eq!(
+        parse_model_input::<Overlap>(json!({"a": 1, "b": "x"})).unwrap(),
+        Overlap::B {
+            a: 1,
+            b: "x".into()
+        }
+    );
+    // When no branch names every key, the unknown keys are those of the branch naming the
+    // most: `b` is not reported, because `B` names it.
+    assert_eq!(unknown::<Overlap>(json!({"a": "s", "z": 1})), ["z"]);
+    assert_eq!(unknown::<Overlap>(json!({"a": 1, "b": "x", "z": 1})), ["z"]);
+}
