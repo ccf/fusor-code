@@ -10,6 +10,8 @@
 //! - **The user's repo** is read only through [`UserGit`] plumbing that loads no work tree, and
 //!   fed into the harness repo by a fetch that [`HarnessGit`] runs.
 //! - **Harness writes under the tasks root** go through [`task_fs`] (Rulings 71 and 76).
+//! - **Git is never given a work tree (rule 2).** [`capture`] walks a tree itself and hands
+//!   git only a `fast-import` stream.
 //!
 //! Layout under `fusor_dir`:
 //!
@@ -21,13 +23,20 @@
 //! ```
 
 mod borrower;
+mod capture;
+pub mod gitname;
 mod harness;
 mod lock;
 mod runner;
+pub mod secret;
 pub mod task_fs;
 mod user_repo;
+mod walk;
 
 pub use borrower::{Borrower, BorrowerFactory, CheckoutFactory, FreshBorrower};
+#[cfg(any(test, feature = "test-util"))]
+pub use capture::capture_with_hook;
+pub use capture::{Caps, Capture, CaptureError, capture};
 pub use harness::{HARNESS_IDENT, HarnessRepo, MergeTree, ObjectFormat, TreeChange, TreeEntry};
 pub use lock::LandingLock;
 pub use runner::{GitError, HarnessGit, MIN_GIT_VERSION, UserEnv, UserGit};

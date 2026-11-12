@@ -1,0 +1,109 @@
+//! The harness's secret-name rule (Spike 17 rule 2, "Secret rule"): whatever the ignore rules
+//! say, a capture refuses an untracked file whose name looks like a secret, and flags a change
+//! to a tracked one. A name rule finds no secret written into any other file.
+
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path};
+
+/// Extensions of key and credential files, compared case-insensitively.
+const SECRET_EXTENSIONS: [&str; 8] = [
+    "pem", "key", "p12", "pfx", "jks", "keystore", "ppk", "tfvars",
+];
+
+/// Exact names, compared case-insensitively.
+const SECRET_NAMES: [&str; 8] = [
+    ".env",
+    ".envrc",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".git-credentials",
+    "credentials",
+    "credentials.json",
+];
+
+/// Private SSH key names; `<name>.pub` is the public half and is not a secret.
+const SSH_KEYS: [&str; 4] = ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
+
+/// Directories everything under which is secret, compared case-insensitively.
+const SECRET_DIRS: [&str; 4] = [".ssh", ".gnupg", ".aws", ".docker"];
+
+fn secret_file_name(name: &str) -> bool {
+    if SECRET_NAMES.contains(&name) || name.starts_with(".env.") {
+        return true;
+    }
+    if SSH_KEYS.iter().any(|k| name.starts_with(k)) && !name.ends_with(".pub") {
+        return true;
+    }
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| SECRET_EXTENSIONS.contains(&ext))
+}
+
+/// Whether `path` (relative to the tree's root) is named like a secret: by its file name, or
+/// by lying under a secret directory at any depth.
+pub fn is_secret_name(path: &Path) -> bool {
+    let mut parts: Vec<String> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some(String::from_utf8_lossy(n.as_bytes()).to_lowercase()),
+            _ => None,
+        })
+        .collect();
+    let Some(name) = parts.pop() else {
+        return false;
+    };
+    secret_file_name(&name) || parts.iter().any(|d| SECRET_DIRS.contains(&d.as_str()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::is_secret_name;
+
+    #[test]
+    fn spike_17_list() {
+        for p in [
+            ".env",
+            "a/.ENV",
+            ".env.local",
+            ".envrc",
+            "certs/server.pem",
+            ".pem",
+            "x.KEY",
+            "a.p12",
+            "a.pfx",
+            "a.jks",
+            "a.keystore",
+            "a.ppk",
+            "prod.tfvars",
+            "id_rsa",
+            "home/id_ed25519",
+            "id_ecdsa_work",
+            ".netrc",
+            ".npmrc",
+            ".pypirc",
+            ".git-credentials",
+            "credentials",
+            "aws/credentials.json",
+            "h/.ssh/config",
+            "h/.gnupg/pubring.kbx",
+            ".aws/config",
+            "x/.docker/config.json",
+        ] {
+            assert!(is_secret_name(Path::new(p)), "{p}");
+        }
+        for p in [
+            "id_rsa.pub",
+            "id_ed25519.pub",
+            "src/env.rs",
+            "environment",
+            "README.md",
+            "keys/readme.md",
+            "ssh/config",
+            "monkey",
+        ] {
+            assert!(!is_secret_name(Path::new(p)), "{p}");
+        }
+    }
+}

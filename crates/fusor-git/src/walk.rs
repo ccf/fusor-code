@@ -1,0 +1,237 @@
+//! Descriptor-relative file access for the capture walk (Spike 17 rule 2, "Opening").
+//!
+//! The sidekick controls every name, type and byte under the tree, and may change them while
+//! the walk runs. So every entry is reached from its parent directory's descriptor, never by a
+//! path: `fstatat` with `AT_SYMLINK_NOFOLLOW`, then `openat` with `O_NOFOLLOW`. A regular file is
+//! opened `O_NONBLOCK`, so a FIFO swapped in after the `lstat` cannot block the open, and the
+//! caller re-checks what it opened with `fstat`.
+
+use std::ffi::CString;
+use std::fs::File;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
+fn cstr(bytes: &[u8]) -> io::Result<CString> {
+    CString::new(bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in name"))
+}
+
+fn check(ret: libc::c_int) -> io::Result<libc::c_int> {
+    if ret < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(ret)
+    }
+}
+
+const DIR_FLAGS: libc::c_int =
+    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+const FILE_FLAGS: libc::c_int =
+    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
+
+/// The kind of a directory entry, from its mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    File,
+    Dir,
+    Symlink,
+    /// A FIFO, socket or device.
+    Other,
+}
+
+/// The parts of a `stat` the walk uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Stat {
+    pub kind: Kind,
+    /// Whether the owner's execute bit is set.
+    pub owner_exec: bool,
+    pub size: u64,
+    pub dev: u64,
+    pub ino: u64,
+}
+
+impl Stat {
+    fn from_raw(st: &libc::stat) -> Stat {
+        let fmt = st.st_mode & libc::S_IFMT;
+        let kind = if fmt == libc::S_IFREG {
+            Kind::File
+        } else if fmt == libc::S_IFDIR {
+            Kind::Dir
+        } else if fmt == libc::S_IFLNK {
+            Kind::Symlink
+        } else {
+            Kind::Other
+        };
+        #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
+        Stat {
+            kind,
+            owner_exec: st.st_mode & libc::S_IXUSR != 0,
+            size: u64::try_from(st.st_size).unwrap_or(0),
+            dev: st.st_dev as u64,
+            ino: st.st_ino as u64,
+        }
+    }
+
+    /// Whether `other` is the same file, of the same kind.
+    pub fn same_file(&self, other: &Stat) -> bool {
+        self.kind == other.kind && self.dev == other.dev && self.ino == other.ino
+    }
+}
+
+/// `fstat` on an open descriptor.
+pub(crate) fn fstat(fd: &impl AsRawFd) -> io::Result<Stat> {
+    // SAFETY: `stat` is plain old data, so all zeroes is a valid value to be overwritten.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is an open descriptor and `st` a valid out pointer.
+    check(unsafe { libc::fstat(fd.as_raw_fd(), &mut st) })?;
+    Ok(Stat::from_raw(&st))
+}
+
+/// An open directory of the tree.
+#[derive(Debug)]
+pub(crate) struct Dir {
+    fd: OwnedFd,
+}
+
+impl Dir {
+    /// Opens the tree's root; its last component must not be a link.
+    pub fn open_root(path: &Path) -> io::Result<Dir> {
+        let c = cstr(path.as_os_str().as_bytes())?;
+        // SAFETY: `c` is NUL-terminated and the flags open nothing for writing.
+        let fd = check(unsafe { libc::open(c.as_ptr(), DIR_FLAGS) })?;
+        // SAFETY: `fd` was just returned by `open` and is owned by nothing else.
+        Ok(Dir {
+            fd: unsafe { OwnedFd::from_raw_fd(fd) },
+        })
+    }
+
+    pub fn stat(&self) -> io::Result<Stat> {
+        fstat(&self.fd)
+    }
+
+    /// `lstat` of `name` in this directory.
+    pub fn lstat(&self, name: &[u8]) -> io::Result<Stat> {
+        let c = cstr(name)?;
+        // SAFETY: as in `fstat`.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `c` is NUL-terminated, the descriptor is open and `st` a valid out pointer.
+        check(unsafe {
+            libc::fstatat(
+                self.fd.as_raw_fd(),
+                c.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        })?;
+        Ok(Stat::from_raw(&st))
+    }
+
+    fn openat(&self, name: &[u8], flags: libc::c_int) -> io::Result<OwnedFd> {
+        let c = cstr(name)?;
+        // SAFETY: `c` is NUL-terminated and the flags open nothing for writing.
+        let fd = check(unsafe { libc::openat(self.fd.as_raw_fd(), c.as_ptr(), flags) })?;
+        // SAFETY: `fd` was just returned by `openat` and is owned by nothing else.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// Opens the subdirectory `name`, refusing a link.
+    pub fn open_dir(&self, name: &[u8]) -> io::Result<Dir> {
+        Ok(Dir {
+            fd: self.openat(name, DIR_FLAGS)?,
+        })
+    }
+
+    /// Opens `name` for reading, non-blocking and refusing a link. The caller checks with
+    /// [`fstat`] that it is the regular file it expected.
+    pub fn open_file(&self, name: &[u8]) -> io::Result<File> {
+        Ok(File::from(self.openat(name, FILE_FLAGS)?))
+    }
+
+    /// The target of the link `name`, as bytes.
+    pub fn readlink(&self, name: &[u8]) -> io::Result<Vec<u8>> {
+        let c = cstr(name)?;
+        let mut buf = vec![0u8; 1024];
+        loop {
+            // SAFETY: `c` is NUL-terminated and `buf` is writable for `buf.len()` bytes.
+            let n = unsafe {
+                libc::readlinkat(
+                    self.fd.as_raw_fd(),
+                    c.as_ptr(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                )
+            };
+            if n < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let n = n as usize;
+            if n < buf.len() {
+                buf.truncate(n);
+                return Ok(buf);
+            }
+            // Possibly truncated: try again with more room.
+            if buf.len() >= 1 << 16 {
+                return Err(io::Error::other("link target too long"));
+            }
+            buf.resize(buf.len() * 4, 0);
+        }
+    }
+
+    /// The names in this directory, without `.` and `..`, sorted by bytes.
+    pub fn names(&self) -> io::Result<Vec<Vec<u8>>> {
+        // A fresh descriptor for the listing, so `closedir` owns it and this one stays open.
+        let fd = self.openat(b".", DIR_FLAGS)?;
+        let raw = fd.as_raw_fd();
+        // SAFETY: `raw` is an open directory descriptor; on success `closedir` below owns it.
+        let dir = unsafe { libc::fdopendir(raw) };
+        if dir.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        std::mem::forget(fd);
+        let mut names = Vec::new();
+        let result = loop {
+            set_errno(0);
+            // SAFETY: `dir` is a valid open stream until `closedir`.
+            let ent = unsafe { libc::readdir(dir) };
+            if ent.is_null() {
+                let e = io::Error::last_os_error();
+                break if e.raw_os_error() == Some(0) {
+                    Ok(())
+                } else {
+                    Err(e)
+                };
+            }
+            // SAFETY: `ent` points at a valid dirent whose `d_name` is NUL-terminated.
+            let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
+            if name != b"." && name != b".." {
+                names.push(name.to_vec());
+            }
+        };
+        // SAFETY: `dir` came from `fdopendir` and is closed once.
+        unsafe { libc::closedir(dir) };
+        result?;
+        names.sort();
+        Ok(names)
+    }
+}
+
+impl AsRawFd for Dir {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.fd.as_raw_fd()
+    }
+}
+
+fn set_errno(v: libc::c_int) {
+    // SAFETY: the errno location is valid for the calling thread.
+    unsafe {
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        {
+            *libc::__error() = v;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            *libc::__errno_location() = v;
+        }
+    }
+}

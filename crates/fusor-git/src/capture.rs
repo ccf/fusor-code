@@ -1,0 +1,1150 @@
+//! The capture walk (Spike 17 rule 2, with R4-1 and R4-2): Fusor walks a tree the sidekick
+//! controls and turns it into a commit in the harness repo. Git is never given the tree; it
+//! sees only a `fast-import` stream that this module writes line by line.
+//!
+//! - **Opening.** Every entry is reached from its parent's descriptor ([`crate::walk`]). An
+//!   entry whose type or identity changes between the `lstat` and the open is refused and
+//!   flagged, and the walk goes on.
+//! - **Entry types.** Symlinks are links (mode `120000`, the target as data), never followed.
+//!   The executable bit is the owner's. FIFOs, sockets and devices are skipped and flagged.
+//! - **`.git` names** ([`crate::gitname`]) are never statted, opened or listed. Any other
+//!   directory holding one is an embedded repo: captured as plain files without it, and
+//!   flagged. A base gitlink keeps its entry and is never entered.
+//! - **Ignore rules** come from each directory's `.gitignore`, read as data through its
+//!   descriptor, then the [`IgnoreSources`] passed in. Never from the tree's own `.git`.
+//! - **Tracked paths** (in the base) are captured even when ignored. One that is refused or
+//!   skipped keeps its base entry rather than being deleted (R4-1).
+//! - **Unchanged files** hash, in the harness repo's object format, to their base entry and are
+//!   written as a reference to it. Only changed bytes are streamed, and only they count toward
+//!   [`Caps::total_streamed`].
+//!
+//! The stream holds only `blob` and `commit` commands, with `M` and `D` file lines. Every path
+//! is C-quoted and every payload is framed by an exact `data <len>`, so no name or content can
+//! start a command of its own.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::fmt;
+use std::fs::File;
+use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+
+use fusor_protocol::task::{Flag, GitSha};
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use sha1::Digest;
+
+use crate::gitname::{self, GitName};
+use crate::harness::{HARNESS_IDENT, HarnessRepo, ObjectFormat};
+use crate::runner::GitError;
+use crate::secret::is_secret_name;
+use crate::user_repo::IgnoreSources;
+use crate::walk::{self, Dir, Kind, Stat};
+
+/// Size limits for one capture (Ruling 49).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Caps {
+    /// A file larger than this is never read.
+    pub per_file: u64,
+    /// The bytes streamed to `fast-import` (changed and new content) one capture may send.
+    pub total_streamed: u64,
+}
+
+impl Default for Caps {
+    /// 100 MiB per file and 1 GiB streamed.
+    fn default() -> Caps {
+        Caps {
+            per_file: 100 << 20,
+            total_streamed: 1 << 30,
+        }
+    }
+}
+
+/// A capture's result: a commit on the requested ref whose parent is the base.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Capture {
+    pub commit: GitSha,
+    pub tree: GitSha,
+    pub flags: Vec<Flag>,
+    pub bytes_streamed: u64,
+}
+
+/// Why a capture made no commit. None of these leaves the ref behind.
+#[derive(Debug)]
+pub enum CaptureError {
+    /// Streaming `path` would have passed the total cap; the whole capture is refused.
+    TotalCap { path: PathBuf, cap: u64 },
+    /// `fast-import` failed, with its message. Its crash report has been removed.
+    FastImport(String),
+    /// The tree's root or a trusted ignore source could not be read.
+    Io(io::Error),
+    /// The base or the ref was refused, or harness git failed.
+    Git(GitError),
+}
+
+impl fmt::Display for CaptureError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CaptureError::TotalCap { path, cap } => write!(
+                f,
+                "capture refused: {} would pass the {cap}-byte total cap",
+                path.display()
+            ),
+            CaptureError::FastImport(m) => write!(f, "capture failed in fast-import: {m}"),
+            CaptureError::Io(e) => write!(f, "capture failed: {e}"),
+            CaptureError::Git(e) => write!(f, "capture failed: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for CaptureError {}
+
+impl From<GitError> for CaptureError {
+    fn from(e: GitError) -> Self {
+        CaptureError::Git(e)
+    }
+}
+
+/// Directories nested deeper than this are refused: each level holds a descriptor open.
+const MAX_DEPTH: usize = 128;
+/// A `.gitignore` larger than this is not read.
+const MAX_IGNORE_FILE: u64 = 1 << 20;
+const CHUNK: usize = 1 << 20;
+
+const MODE_FILE: u32 = 0o100644;
+const MODE_EXEC: u32 = 0o100755;
+const MODE_LINK: u32 = 0o120000;
+const MODE_GITLINK: u32 = 0o160000;
+
+/// Captures the tree at `tree_root` as a commit on `to_ref` (under `refs/fusor/`, and absent or
+/// an ancestor of the new commit) whose parent is `base`, with message `msg`.
+///
+/// `src` supplies the ignore sources beyond each directory's `.gitignore`: `extra` patterns
+/// outrank every other rule, then `info_exclude` (later files outrank earlier), then
+/// `excludes_file`. Each path in `keep_base` keeps its base entry without being read and is
+/// flagged [`Flag::Filtered`] with the attribute given.
+#[allow(clippy::too_many_arguments)]
+pub fn capture(
+    h: &HarnessRepo,
+    tree_root: &Path,
+    base: &GitSha,
+    to_ref: &str,
+    src: &IgnoreSources,
+    keep_base: &BTreeMap<PathBuf, String>,
+    caps: Caps,
+    msg: &str,
+) -> Result<Capture, CaptureError> {
+    run(
+        h,
+        tree_root,
+        base,
+        to_ref,
+        src,
+        keep_base,
+        caps,
+        msg,
+        &mut |_| {},
+    )
+}
+
+/// [`capture`] with `hook` called with each entry's path after its `lstat` and before it is
+/// opened, so a test can change the entry in between.
+#[cfg(any(test, feature = "test-util"))]
+#[allow(clippy::too_many_arguments)]
+pub fn capture_with_hook(
+    h: &HarnessRepo,
+    tree_root: &Path,
+    base: &GitSha,
+    to_ref: &str,
+    src: &IgnoreSources,
+    keep_base: &BTreeMap<PathBuf, String>,
+    caps: Caps,
+    msg: &str,
+    hook: &mut dyn FnMut(&Path),
+) -> Result<Capture, CaptureError> {
+    run(h, tree_root, base, to_ref, src, keep_base, caps, msg, hook)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run(
+    h: &HarnessRepo,
+    tree_root: &Path,
+    base: &GitSha,
+    to_ref: &str,
+    src: &IgnoreSources,
+    keep_base: &BTreeMap<PathBuf, String>,
+    caps: Caps,
+    msg: &str,
+    hook: &mut dyn FnMut(&Path),
+) -> Result<Capture, CaptureError> {
+    check_capture_ref(to_ref)?;
+    if h.resolve(&format!("{base}^{{commit}}"))?.as_ref() != Some(base) {
+        return Err(
+            GitError::Refused(format!("{base} is not a commit in the harness repo")).into(),
+        );
+    }
+    let mut entries = BTreeMap::new();
+    for e in h.ls_tree(base)? {
+        entries.insert(
+            e.path.as_os_str().as_bytes().to_vec(),
+            BaseEntry {
+                mode: e.mode,
+                sha: e.sha,
+            },
+        );
+    }
+    let root = Dir::open_root(tree_root).map_err(CaptureError::Io)?;
+    let ignore = Ignore::new(tree_root, src)?;
+
+    let mut proc = h.fast_import_process()?;
+    let mut w = Walker {
+        base: Base::new(entries),
+        keep: keep_base
+            .keys()
+            .map(|p| p.as_os_str().as_bytes().to_vec())
+            .collect(),
+        ignore,
+        format: h.hash_object_format(),
+        caps,
+        stream: Stream::new(proc.input()),
+        files: Vec::new(),
+        accounted: BTreeSet::new(),
+        flags: Vec::new(),
+        streamed: 0,
+        hook,
+    };
+    let walked = w
+        .keep_base_paths(keep_base)
+        .and_then(|()| w.walk(&root, b"", false, 0));
+    let walked = walked.and_then(|()| {
+        let deletes: Vec<Vec<u8>> = w
+            .base
+            .entries
+            .keys()
+            .filter(|p| !w.accounted.contains(*p))
+            .cloned()
+            .collect();
+        let files = std::mem::take(&mut w.files);
+        w.stream
+            .commit(to_ref, msg, base, &deletes, &files)
+            .and_then(|()| w.stream.out.flush())
+            .map_err(Fatal::Write)
+    });
+    let (flags, streamed) = (std::mem::take(&mut w.flags), w.streamed);
+    drop(w);
+    match walked {
+        Ok(()) => {}
+        Err(Fatal::Capture(e)) => {
+            // No commit was sent, so closing the input leaves no ref.
+            drop(proc);
+            return Err(e);
+        }
+        Err(Fatal::Write(e)) => {
+            // fast-import stopped reading: its exit says why.
+            return Err(match proc.finish() {
+                Err(g) => fast_import_error(g),
+                Ok(()) => CaptureError::Io(e),
+            });
+        }
+    }
+    proc.finish().map_err(fast_import_error)?;
+    let commit = h
+        .resolve(to_ref)?
+        .ok_or_else(|| GitError::Refused(format!("fast-import did not write {to_ref}")))?;
+    let tree = h
+        .resolve(&format!("{commit}^{{tree}}"))?
+        .ok_or_else(|| GitError::Refused(format!("{commit} has no tree")))?;
+    Ok(Capture {
+        commit,
+        tree,
+        flags,
+        bytes_streamed: streamed,
+    })
+}
+
+fn fast_import_error(e: GitError) -> CaptureError {
+    match e {
+        GitError::Failed { stderr, .. } => {
+            CaptureError::FastImport(stderr.lines().next().unwrap_or("no message").to_owned())
+        }
+        other => CaptureError::FastImport(other.to_string()),
+    }
+}
+
+/// Refuses a ref outside `refs/fusor/` or one that is not a plain ref name, so it can go into
+/// the stream unquoted.
+fn check_capture_ref(name: &str) -> Result<(), GitError> {
+    let refuse = || GitError::Refused(format!("{name:?} is not a capture ref under refs/fusor/"));
+    let Some(rest) = name.strip_prefix("refs/fusor/") else {
+        return Err(refuse());
+    };
+    let plain = name
+        .bytes()
+        .all(|b| b.is_ascii_graphic() && !b"~^:?*[\\".contains(&b));
+    let parts_ok = rest.split('/').all(|p| {
+        !p.is_empty() && !p.starts_with('.') && !p.ends_with(".lock") && !p.ends_with('.')
+    });
+    if !plain || !parts_ok || name.contains("..") || name.contains("@{") {
+        return Err(refuse());
+    }
+    Ok(())
+}
+
+struct BaseEntry {
+    mode: u32,
+    sha: GitSha,
+}
+
+impl BaseEntry {
+    fn is_blob(&self) -> bool {
+        matches!(self.mode, MODE_FILE | MODE_EXEC | MODE_LINK)
+    }
+}
+
+/// The base tree: every non-tree entry by path, and every directory holding one.
+struct Base {
+    entries: BTreeMap<Vec<u8>, BaseEntry>,
+    dirs: BTreeSet<Vec<u8>>,
+}
+
+impl Base {
+    fn new(entries: BTreeMap<Vec<u8>, BaseEntry>) -> Base {
+        let mut dirs = BTreeSet::new();
+        for p in entries.keys() {
+            for (i, b) in p.iter().enumerate() {
+                if *b == b'/' {
+                    dirs.insert(p[..i].to_vec());
+                }
+            }
+        }
+        Base { entries, dirs }
+    }
+
+    fn tracked(&self, path: &[u8]) -> bool {
+        self.entries.contains_key(path) || self.dirs.contains(path)
+    }
+}
+
+/// The ignore rules: `extra` first, then each walked directory's `.gitignore` (deepest
+/// first), then `info_exclude`, then `excludes_file`. The first rule set with a match decides.
+struct Ignore {
+    root: PathBuf,
+    icase: bool,
+    extra: Gitignore,
+    dirs: Vec<Gitignore>,
+    info_exclude: Gitignore,
+    excludes_file: Gitignore,
+}
+
+fn add_lines(b: &mut GitignoreBuilder, data: &[u8]) {
+    let data = data.strip_prefix("\u{feff}".as_bytes()).unwrap_or(data);
+    for line in data.split(|c| *c == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        // A pattern that does not parse matches nothing, as in git.
+        let _ = b.add_line(None, &String::from_utf8_lossy(line));
+    }
+}
+
+impl Ignore {
+    fn new(root: &Path, src: &IgnoreSources) -> Result<Ignore, CaptureError> {
+        let read = |p: &Path| match std::fs::read(p) {
+            Ok(d) => Ok(Some(d)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            // Dropping the user's rules would capture files they ignore.
+            Err(e) => Err(CaptureError::Io(io::Error::new(
+                e.kind(),
+                format!("{}: {e}", p.display()),
+            ))),
+        };
+        let mut ig = Ignore {
+            root: root.to_path_buf(),
+            icase: src.ignorecase,
+            extra: Gitignore::empty(),
+            dirs: Vec::new(),
+            info_exclude: Gitignore::empty(),
+            excludes_file: Gitignore::empty(),
+        };
+        let mut b = ig.builder(root);
+        for line in &src.extra {
+            add_lines(&mut b, line.as_bytes());
+        }
+        ig.extra = build(&b);
+        let mut b = ig.builder(root);
+        for p in &src.info_exclude {
+            if let Some(d) = read(p)? {
+                add_lines(&mut b, &d);
+            }
+        }
+        ig.info_exclude = build(&b);
+        let mut b = ig.builder(root);
+        if let Some(p) = &src.excludes_file
+            && let Some(d) = read(p)?
+        {
+            add_lines(&mut b, &d);
+        }
+        ig.excludes_file = build(&b);
+        Ok(ig)
+    }
+
+    fn builder(&self, dir: &Path) -> GitignoreBuilder {
+        let mut b = GitignoreBuilder::new(dir);
+        let _ = b.case_insensitive(self.icase);
+        b
+    }
+
+    fn ignored(&self, path: &[u8], is_dir: bool) -> bool {
+        let full = self.root.join(OsStr::from_bytes(path));
+        let sets = std::iter::once(&self.extra)
+            .chain(self.dirs.iter().rev())
+            .chain([&self.info_exclude, &self.excludes_file]);
+        for set in sets {
+            let m = set.matched(&full, is_dir);
+            if m.is_ignore() {
+                return true;
+            }
+            if m.is_whitelist() {
+                return false;
+            }
+        }
+        false
+    }
+}
+
+fn build(b: &GitignoreBuilder) -> Gitignore {
+    b.build().unwrap_or_else(|_| Gitignore::empty())
+}
+
+/// A file entry of the commit: its mode, where its content is, and its path.
+struct FileLine {
+    mode: u32,
+    data: DataRef,
+    path: Vec<u8>,
+}
+
+enum DataRef {
+    Object(GitSha),
+    Mark(u64),
+}
+
+/// An error that stops the whole capture.
+enum Fatal {
+    Capture(CaptureError),
+    /// Writing to `fast-import` failed.
+    Write(io::Error),
+}
+
+/// Why one entry was not captured as it is on disk.
+enum Skip {
+    /// Refused, with the reason for its flag; a tracked path keeps its base entry.
+    Refuse(String),
+    Fatal(Fatal),
+}
+
+impl From<io::Error> for Skip {
+    fn from(e: io::Error) -> Self {
+        Skip::Refuse(e.to_string())
+    }
+}
+
+/// The `fast-import` stream. Its only commands are `blob` and `commit`, with `M` and `D` file
+/// lines; paths are always C-quoted and payloads always exactly as long as their `data` line.
+pub(crate) struct Stream<'a> {
+    out: &'a mut dyn Write,
+    next_mark: u64,
+    /// Bytes still owed to the open blob's payload.
+    owed: u64,
+}
+
+/// Appends `path` C-quoted, as `fast-import` reads it: printable ASCII as itself except `"`
+/// and `\`, everything else escaped, so the quoted form holds no control byte.
+pub(crate) fn quote(path: &[u8], out: &mut Vec<u8>) {
+    out.push(b'"');
+    for &b in path {
+        match b {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            0x20..=0x7e => out.push(b),
+            _ => out.extend_from_slice(format!("\\{b:03o}").as_bytes()),
+        }
+    }
+    out.push(b'"');
+}
+
+impl<'a> Stream<'a> {
+    pub(crate) fn new(out: &'a mut dyn Write) -> Stream<'a> {
+        Stream {
+            out,
+            next_mark: 1,
+            owed: 0,
+        }
+    }
+
+    /// Starts a blob of exactly `len` bytes and returns its mark.
+    pub(crate) fn begin_blob(&mut self, len: u64) -> io::Result<u64> {
+        debug_assert_eq!(self.owed, 0);
+        let mark = self.next_mark;
+        self.next_mark += 1;
+        write!(self.out, "blob\nmark :{mark}\ndata {len}\n")?;
+        self.owed = len;
+        Ok(mark)
+    }
+
+    /// Writes payload bytes, never more than the blob still owes.
+    pub(crate) fn payload(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let n = bytes
+            .len()
+            .min(usize::try_from(self.owed).unwrap_or(usize::MAX));
+        self.out.write_all(&bytes[..n])?;
+        self.owed -= n as u64;
+        Ok(())
+    }
+
+    /// Ends the blob, padding with zero bytes if the payload fell short, so the framing holds
+    /// whatever the file did.
+    pub(crate) fn end_blob(&mut self) -> io::Result<()> {
+        let zeros = [0u8; 8192];
+        while self.owed > 0 {
+            let n = usize::try_from(self.owed)
+                .unwrap_or(usize::MAX)
+                .min(zeros.len());
+            self.out.write_all(&zeros[..n])?;
+            self.owed -= n as u64;
+        }
+        self.out.write_all(b"\n")
+    }
+
+    /// The commit: deletions first, so a path that changed between file and directory is
+    /// removed before its replacement is written.
+    fn commit(
+        &mut self,
+        to_ref: &str,
+        msg: &str,
+        base: &GitSha,
+        deletes: &[Vec<u8>],
+        files: &[FileLine],
+    ) -> io::Result<()> {
+        let (name, email) = HARNESS_IDENT;
+        let when = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        write!(
+            self.out,
+            "commit {to_ref}\ncommitter {name} <{email}> {when} +0000\ndata {}\n",
+            msg.len()
+        )?;
+        self.out.write_all(msg.as_bytes())?;
+        write!(self.out, "\nfrom {base}\n")?;
+        let mut line = Vec::new();
+        for path in deletes {
+            line.clear();
+            line.extend_from_slice(b"D ");
+            quote(path, &mut line);
+            line.push(b'\n');
+            self.out.write_all(&line)?;
+        }
+        for f in files {
+            line.clear();
+            match &f.data {
+                DataRef::Object(sha) => write!(line, "M {:o} {sha} ", f.mode)?,
+                DataRef::Mark(m) => write!(line, "M {:o} :{m} ", f.mode)?,
+            }
+            quote(&f.path, &mut line);
+            line.push(b'\n');
+            self.out.write_all(&line)?;
+        }
+        self.out.write_all(b"\n")
+    }
+}
+
+/// A blob hash in the harness repo's object format.
+enum Hasher {
+    Sha1(sha1::Sha1),
+    Sha256(sha2::Sha256),
+}
+
+impl Hasher {
+    fn blob(format: ObjectFormat, len: u64) -> Hasher {
+        let mut h = match format {
+            ObjectFormat::Sha1 => Hasher::Sha1(sha1::Sha1::new()),
+            ObjectFormat::Sha256 => Hasher::Sha256(sha2::Sha256::new()),
+        };
+        h.update(format!("blob {len}\0").as_bytes());
+        h
+    }
+
+    fn update(&mut self, b: &[u8]) {
+        match self {
+            Hasher::Sha1(h) => h.update(b),
+            Hasher::Sha256(h) => h.update(b),
+        }
+    }
+
+    fn finish(self) -> String {
+        let bytes: Vec<u8> = match self {
+            Hasher::Sha1(h) => h.finalize().to_vec(),
+            Hasher::Sha256(h) => h.finalize().to_vec(),
+        };
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+/// Reads exactly `len` bytes of `f` from its start, feeding each chunk to `sink`. Returns
+/// whether the file held exactly `len` bytes: a short file or one with more is inconsistent
+/// with its `fstat`, so it changed while being read.
+fn read_exact_len(
+    f: &File,
+    len: u64,
+    mut sink: impl FnMut(&[u8]) -> Result<(), Fatal>,
+) -> Result<bool, Skip> {
+    let mut buf = vec![0u8; CHUNK.min(usize::try_from(len).unwrap_or(CHUNK)).max(1)];
+    let mut off = 0u64;
+    while off < len {
+        let want = usize::try_from(len - off)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        let n = match f.read_at(&mut buf[..want], off) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if n == 0 {
+            return Ok(false);
+        }
+        sink(&buf[..n]).map_err(Skip::Fatal)?;
+        off += n as u64;
+    }
+    let mut one = [0u8; 1];
+    Ok(f.read_at(&mut one, len)? == 0)
+}
+
+struct Walker<'a, 'h> {
+    base: Base,
+    keep: BTreeSet<Vec<u8>>,
+    ignore: Ignore,
+    format: ObjectFormat,
+    caps: Caps,
+    stream: Stream<'a>,
+    files: Vec<FileLine>,
+    /// Base paths the commit already accounts for; the rest are deleted.
+    accounted: BTreeSet<Vec<u8>>,
+    flags: Vec<Flag>,
+    streamed: u64,
+    hook: &'h mut dyn FnMut(&Path),
+}
+
+fn path_buf(p: &[u8]) -> PathBuf {
+    PathBuf::from(OsStr::from_bytes(p))
+}
+
+fn join(prefix: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut p = Vec::with_capacity(prefix.len() + name.len());
+    p.extend_from_slice(prefix);
+    p.extend_from_slice(name);
+    p
+}
+
+impl Walker<'_, '_> {
+    fn refuse(&mut self, path: &[u8], reason: &str) {
+        self.flags.push(Flag::CaptureRefused {
+            path: path_buf(path),
+            reason: reason.to_owned(),
+        });
+    }
+
+    fn add(&mut self, mode: u32, data: DataRef, path: &[u8]) {
+        self.accounted.insert(path.to_vec());
+        self.files.push(FileLine {
+            mode,
+            data,
+            path: path.to_vec(),
+        });
+    }
+
+    /// R4-1: keeps the base entry at `path` and every base entry under it.
+    fn keep_base_under(&mut self, path: &[u8]) {
+        let under = join(path, b"/");
+        let kept: Vec<(Vec<u8>, u32, GitSha)> = self
+            .base
+            .entries
+            .range(path.to_vec()..)
+            .take_while(|(p, _)| p.starts_with(path))
+            .filter(|(p, _)| p.as_slice() == path || p.starts_with(&under))
+            .filter(|(p, _)| !self.accounted.contains(*p))
+            .map(|(p, e)| (p.clone(), e.mode, e.sha.clone()))
+            .collect();
+        for (p, mode, sha) in kept {
+            self.add(mode, DataRef::Object(sha), &p);
+        }
+    }
+
+    fn keep_base_paths(&mut self, keep: &BTreeMap<PathBuf, String>) -> Result<(), Fatal> {
+        for (path, attr) in keep {
+            let p = path.as_os_str().as_bytes();
+            if let Some(e) = self.base.entries.get(p) {
+                let (mode, sha) = (e.mode, e.sha.clone());
+                self.add(mode, DataRef::Object(sha), p);
+            }
+            self.flags.push(Flag::Filtered {
+                path: path.clone(),
+                attr: attr.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Walks the directory open at `dir`, whose path is `prefix` (empty, or ending in `/`).
+    /// Inside an ignored directory only tracked paths are captured.
+    fn walk(
+        &mut self,
+        dir: &Dir,
+        prefix: &[u8],
+        in_ignored: bool,
+        depth: usize,
+    ) -> Result<(), Fatal> {
+        let names = match dir.names() {
+            Ok(n) => n,
+            Err(e) => {
+                let path = prefix.strip_suffix(b"/").unwrap_or(prefix);
+                self.refuse(path, &e.to_string());
+                self.keep_base_under(path);
+                return Ok(());
+            }
+        };
+        let mut pushed = false;
+        if !in_ignored
+            && names.iter().any(|n| n == b".gitignore")
+            && let Some(gi) = self.read_gitignore(dir, prefix)
+        {
+            self.ignore.dirs.push(gi);
+            pushed = true;
+        }
+        let result = self.walk_names(dir, prefix, &names, in_ignored, depth);
+        if pushed {
+            self.ignore.dirs.pop();
+        }
+        result
+    }
+
+    fn walk_names(
+        &mut self,
+        dir: &Dir,
+        prefix: &[u8],
+        names: &[Vec<u8>],
+        in_ignored: bool,
+        depth: usize,
+    ) -> Result<(), Fatal> {
+        let mut embedded = false;
+        for name in names {
+            let path = join(prefix, name);
+            match gitname::classify(name) {
+                GitName::Exact => {
+                    embedded = true;
+                    continue;
+                }
+                GitName::Variant => {
+                    embedded = true;
+                    self.refuse(&path, "a name git treats as .git; never read");
+                    self.keep_base_under(&path);
+                    continue;
+                }
+                GitName::Gitmodules | GitName::No => {}
+            }
+            if self.keep.contains(&path) {
+                continue;
+            }
+            match self.entry(dir, name, &path, in_ignored, depth) {
+                Ok(()) => {}
+                Err(Skip::Refuse(reason)) => {
+                    self.refuse(&path, &reason);
+                    self.keep_base_under(&path);
+                }
+                Err(Skip::Fatal(f)) => return Err(f),
+            }
+        }
+        if embedded && !prefix.is_empty() {
+            self.flags.push(Flag::EmbeddedRepo {
+                path: path_buf(prefix.strip_suffix(b"/").unwrap_or(prefix)),
+            });
+        }
+        Ok(())
+    }
+
+    /// Reads `<prefix>.gitignore` as data through `dir`. Like git, never through a link: a
+    /// symlinked one is flagged and not followed (the link itself is captured as a link).
+    fn read_gitignore(&mut self, dir: &Dir, prefix: &[u8]) -> Option<Gitignore> {
+        let path = join(prefix, b".gitignore");
+        let read = (|| -> Result<Option<Vec<u8>>, String> {
+            let st = dir.lstat(b".gitignore").map_err(|e| e.to_string())?;
+            match st.kind {
+                Kind::File => {}
+                Kind::Symlink => return Ok(None),
+                _ => return Err("not a regular file".into()),
+            }
+            let f = dir.open_file(b".gitignore").map_err(|e| e.to_string())?;
+            let fst = walk::fstat(&f).map_err(|e| e.to_string())?;
+            if !fst.same_file(&st) {
+                return Err("changed during capture".into());
+            }
+            if fst.size > MAX_IGNORE_FILE {
+                return Err(format!("larger than {MAX_IGNORE_FILE} bytes"));
+            }
+            let mut data = Vec::new();
+            let ok = read_exact_len(&f, fst.size, |b| {
+                data.extend_from_slice(b);
+                Ok(())
+            })
+            .map_err(|_| "unreadable".to_owned())?;
+            if !ok {
+                return Err("changed during capture".into());
+            }
+            Ok(Some(data))
+        })();
+        match read {
+            Ok(Some(data)) => {
+                let mut b = self
+                    .ignore
+                    .builder(&self.ignore.root.join(OsStr::from_bytes(prefix)));
+                add_lines(&mut b, &data);
+                Some(build(&b))
+            }
+            Ok(None) => {
+                self.flags.push(Flag::Symlink {
+                    path: path_buf(&path),
+                });
+                None
+            }
+            Err(reason) => {
+                self.refuse(&path, &format!("ignore rules not read: {reason}"));
+                None
+            }
+        }
+    }
+
+    fn entry(
+        &mut self,
+        dir: &Dir,
+        name: &[u8],
+        path: &[u8],
+        in_ignored: bool,
+        depth: usize,
+    ) -> Result<(), Skip> {
+        let st = dir.lstat(name)?;
+        (self.hook)(&path_buf(path));
+        let base = self.base.entries.get(path);
+        let base_gitlink = base.is_some_and(|e| e.mode == MODE_GITLINK);
+        let is_dir = st.kind == Kind::Dir;
+        let tracked = self.base.tracked(path);
+        let ignored = in_ignored || self.ignore.ignored(path, is_dir);
+        if ignored && !tracked {
+            return Ok(());
+        }
+        match st.kind {
+            Kind::Dir if base_gitlink => self.gitlink(dir, name, path, &st),
+            Kind::Dir => {
+                if depth >= MAX_DEPTH {
+                    return Err(Skip::Refuse(format!(
+                        "directories nested too deep (over {MAX_DEPTH})"
+                    )));
+                }
+                let sub = dir.open_dir(name)?;
+                if !sub.stat()?.same_file(&st) {
+                    return Err(Skip::Refuse("changed during capture".into()));
+                }
+                let prefix = join(path, b"/");
+                self.walk(&sub, &prefix, ignored, depth + 1)
+                    .map_err(Skip::Fatal)
+            }
+            Kind::Other => Err(Skip::Refuse("not a file, directory or symlink".into())),
+            Kind::Symlink if gitname::classify(name) == GitName::Gitmodules => Err(Skip::Refuse(
+                "a symlink named as .gitmodules, which git refuses".into(),
+            )),
+            Kind::Symlink | Kind::File => {
+                let secret = is_secret_name(&path_buf(path));
+                if secret && base.is_none() {
+                    self.flags.push(Flag::SecretName {
+                        path: path_buf(path),
+                    });
+                    return Ok(());
+                }
+                let changed = if st.kind == Kind::Symlink {
+                    self.symlink(dir, name, path)?
+                } else {
+                    match self.file(dir, name, path, &st)? {
+                        Some(changed) => changed,
+                        None => return Ok(()),
+                    }
+                };
+                if secret && changed {
+                    self.flags.push(Flag::SecretName {
+                        path: path_buf(path),
+                    });
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// A base gitlink keeps its entry; the directory is listed only to see if it holds
+    /// anything, and never entered.
+    fn gitlink(&mut self, dir: &Dir, name: &[u8], path: &[u8], st: &Stat) -> Result<(), Skip> {
+        let e = &self.base.entries[path];
+        let (mode, sha) = (e.mode, e.sha.clone());
+        self.add(mode, DataRef::Object(sha), path);
+        let sub = dir.open_dir(name)?;
+        if !sub.stat()?.same_file(st) {
+            return Err(Skip::Refuse("changed during capture".into()));
+        }
+        if !sub.names()?.is_empty() {
+            self.flags.push(Flag::Submodule {
+                path: path_buf(path),
+            });
+        }
+        Ok(())
+    }
+
+    /// The base entry's ID if `path` was a blob in the base.
+    fn base_blob(&self, path: &[u8]) -> Option<&GitSha> {
+        self.base
+            .entries
+            .get(path)
+            .filter(|e| e.is_blob())
+            .map(|e| &e.sha)
+    }
+
+    /// Returns whether the link differs from its base entry.
+    fn symlink(&mut self, dir: &Dir, name: &[u8], path: &[u8]) -> Result<bool, Skip> {
+        let target = dir.readlink(name)?;
+        let mut h = Hasher::blob(self.format, target.len() as u64);
+        h.update(&target);
+        let id = h.finish();
+        if let Some(sha) = self.base_blob(path).filter(|s| s.as_str() == id).cloned() {
+            self.add(MODE_LINK, DataRef::Object(sha), path);
+            return Ok(false);
+        }
+        let len = target.len() as u64;
+        self.reserve(path, len)?;
+        let mark = (|| {
+            let mark = self.stream.begin_blob(len)?;
+            self.stream.payload(&target)?;
+            self.stream.end_blob()?;
+            Ok(mark)
+        })()
+        .map_err(|e| Skip::Fatal(Fatal::Write(e)))?;
+        self.add(MODE_LINK, DataRef::Mark(mark), path);
+        Ok(true)
+    }
+
+    /// Counts `len` bytes toward the total cap, refusing the capture if it would pass it.
+    fn reserve(&mut self, path: &[u8], len: u64) -> Result<(), Skip> {
+        if self.streamed.saturating_add(len) > self.caps.total_streamed {
+            return Err(Skip::Fatal(Fatal::Capture(CaptureError::TotalCap {
+                path: path_buf(path),
+                cap: self.caps.total_streamed,
+            })));
+        }
+        self.streamed += len;
+        Ok(())
+    }
+
+    fn oversize(&mut self, path: &[u8]) {
+        self.flags.push(Flag::Oversize {
+            path: path_buf(path),
+        });
+        self.keep_base_under(path);
+    }
+
+    /// Captures a regular file. Returns whether it differs from its base entry, or `None` if
+    /// it was left out (over the per-file cap).
+    fn file(
+        &mut self,
+        dir: &Dir,
+        name: &[u8],
+        path: &[u8],
+        st: &Stat,
+    ) -> Result<Option<bool>, Skip> {
+        if st.size > self.caps.per_file {
+            self.oversize(path);
+            return Ok(None);
+        }
+        let f = dir.open_file(name)?;
+        let fst = walk::fstat(&f)?;
+        if !fst.same_file(st) {
+            return Err(Skip::Refuse("changed during capture".into()));
+        }
+        if fst.size > self.caps.per_file {
+            self.oversize(path);
+            return Ok(None);
+        }
+        let mode = if fst.owner_exec { MODE_EXEC } else { MODE_FILE };
+        let len = fst.size;
+        let format = self.format;
+        // A tracked file is hashed first, so an unchanged one streams nothing.
+        let first = match self.base_blob(path).cloned() {
+            Some(base) => {
+                let mut h = Hasher::blob(format, len);
+                if !read_exact_len(&f, len, |b| {
+                    h.update(b);
+                    Ok(())
+                })? {
+                    return Err(Skip::Refuse("changed during capture".into()));
+                }
+                let id = h.finish();
+                if base.as_str() == id {
+                    self.add(mode, DataRef::Object(base), path);
+                    return Ok(Some(false));
+                }
+                Some(id)
+            }
+            None => None,
+        };
+        self.reserve(path, len)?;
+        let mark = self
+            .stream
+            .begin_blob(len)
+            .map_err(|e| Skip::Fatal(Fatal::Write(e)))?;
+        let mut h = Hasher::blob(format, len);
+        let stream = &mut self.stream;
+        let read = read_exact_len(&f, len, |b| {
+            h.update(b);
+            stream.payload(b).map_err(Fatal::Write)
+        });
+        // Whatever happened, the payload is completed to its declared length.
+        stream
+            .end_blob()
+            .map_err(|e| Skip::Fatal(Fatal::Write(e)))?;
+        let consistent = read? && first.is_none_or(|id| id == h.finish());
+        if !consistent {
+            // The streamed blob is left unreferenced.
+            return Err(Skip::Refuse("changed during capture".into()));
+        }
+        self.add(mode, DataRef::Mark(mark), path);
+        Ok(Some(true))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DataRef, FileLine, Stream, check_capture_ref, quote};
+    use crate::harness::check_fast_import_stream;
+    use fusor_protocol::task::GitSha;
+
+    /// The command word of every line outside `data` payloads.
+    fn command_words(stream: &[u8]) -> Vec<String> {
+        let mut words = Vec::new();
+        let mut rest = stream;
+        while !rest.is_empty() {
+            let end = rest.iter().position(|b| *b == b'\n').unwrap_or(rest.len());
+            let line = &rest[..end];
+            rest = rest.get(end + 1..).unwrap_or_default();
+            let word = line.split(|b| *b == b' ').next().unwrap_or_default();
+            words.push(String::from_utf8_lossy(word).into_owned());
+            if let Some(n) = line.strip_prefix(b"data ") {
+                let n: usize = std::str::from_utf8(n).unwrap().parse().unwrap();
+                rest = &rest[n..];
+            }
+        }
+        words
+    }
+
+    fn hostile_stream() -> Vec<u8> {
+        let mut out = Vec::new();
+        let names: [&[u8]; 5] = [
+            b"evil\noption git export-marks=/tmp/x\n",
+            b"a\"b\\c\td\re",
+            b"\x01\x7f\xff\xfe",
+            b"tag v1\nreset refs/heads/main",
+            b"\"quoted\"",
+        ];
+        let base = GitSha::parse(&"a".repeat(40)).unwrap();
+        let mut s = Stream::new(&mut out);
+        let mut files = Vec::new();
+        for n in names {
+            let mark = s.begin_blob(3).unwrap();
+            // A short payload is padded, so the framing still holds.
+            s.payload(b"x").unwrap();
+            s.end_blob().unwrap();
+            files.push(FileLine {
+                mode: 0o100644,
+                data: DataRef::Mark(mark),
+                path: n.to_vec(),
+            });
+        }
+        let deletes: Vec<Vec<u8>> = names.iter().map(|n| n.to_vec()).collect();
+        s.commit(
+            "refs/fusor/capture/s/t/1",
+            "msg\noption x\n",
+            &base,
+            &deletes,
+            &files,
+        )
+        .unwrap();
+        out
+    }
+
+    #[test]
+    fn hostile_names_cannot_add_stream_commands() {
+        let out = hostile_stream();
+        check_fast_import_stream(&out).unwrap();
+        let words = command_words(&out);
+        for w in &words {
+            assert!(
+                [
+                    "blob",
+                    "mark",
+                    "data",
+                    "commit",
+                    "committer",
+                    "from",
+                    "M",
+                    "D",
+                    ""
+                ]
+                .contains(&w.as_str()),
+                "{w:?} in {}",
+                String::from_utf8_lossy(&out)
+            );
+        }
+        assert_eq!(words.iter().filter(|w| *w == "M").count(), 5);
+        assert_eq!(words.iter().filter(|w| *w == "D").count(), 5);
+    }
+
+    #[test]
+    fn every_path_is_quoted_without_control_bytes() {
+        let mut q = Vec::new();
+        quote(b"a\nb\"c\\d\x01\xff", &mut q);
+        assert_eq!(q, b"\"a\\nb\\\"c\\\\d\\001\\377\"");
+        assert!(q.iter().all(|b| (0x20..0x7f).contains(b)));
+    }
+
+    #[test]
+    fn payload_never_exceeds_its_data_length() {
+        let mut out = Vec::new();
+        let mut s = Stream::new(&mut out);
+        s.begin_blob(2).unwrap();
+        s.payload(b"abcdef").unwrap();
+        s.end_blob().unwrap();
+        assert_eq!(out, b"blob\nmark :1\ndata 2\nab\n");
+    }
+
+    #[test]
+    fn capture_refs_are_plain_names_under_refs_fusor() {
+        check_capture_ref("refs/fusor/capture/s1/t1/1").unwrap();
+        for bad in [
+            "refs/heads/x",
+            "refs/fusor/",
+            "refs/fusor/a b",
+            "refs/fusor/a\nb",
+            "refs/fusor/a..b",
+            "refs/fusor/.a",
+            "refs/fusor/a.lock",
+            "refs/fusor/a//b",
+            "refs/fusor/a@{1}",
+            "refs/fusor/a:b",
+        ] {
+            assert!(check_capture_ref(bad).is_err(), "{bad:?}");
+        }
+    }
+}

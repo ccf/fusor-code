@@ -454,6 +454,38 @@ impl HarnessRepo {
         Ok(())
     }
 
+    /// Starts `git fast-import --quiet`, with `core.protectHFS` and `core.protectNTFS` on, for
+    /// a caller in this crate that writes its stream as it goes. Unlike
+    /// [`HarnessRepo::fast_import`], nothing checks the stream: the caller builds every line
+    /// itself. A failed run's crash report is removed from the harness repo.
+    pub(crate) fn fast_import_process(&self) -> Result<FastImport, GitError> {
+        let args = [
+            "-c",
+            "core.protectHFS=true",
+            "-c",
+            "core.protectNTFS=true",
+            "fast-import",
+            "--quiet",
+        ]
+        .map(OsStr::new);
+        let mut child = self.git.spawn(&args)?;
+        let stdin = child.stdin.take().map(std::io::BufWriter::new);
+        let stderr = child.stderr.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+                buf
+            })
+        });
+        Ok(FastImport {
+            child: Some(child),
+            stdin,
+            stderr,
+            git_dir: self.path.clone(),
+            closed: NoInput,
+        })
+    }
+
     /// The content of the blob `sha`.
     pub fn read_blob(&self, sha: &GitSha) -> Result<Vec<u8>, GitError> {
         let args = [
@@ -501,6 +533,85 @@ impl HarnessRepo {
     }
 }
 
+/// A running `git fast-import` (see [`HarnessRepo::fast_import_process`]). Dropping it without
+/// [`FastImport::finish`] closes its input and waits for it.
+pub(crate) struct FastImport {
+    child: Option<std::process::Child>,
+    stdin: Option<std::io::BufWriter<std::process::ChildStdin>>,
+    stderr: Option<std::thread::JoinHandle<Vec<u8>>>,
+    git_dir: PathBuf,
+    closed: NoInput,
+}
+
+impl FastImport {
+    /// The process's input. A write error means it has stopped reading; [`FastImport::finish`]
+    /// then says why.
+    pub(crate) fn input(&mut self) -> &mut dyn std::io::Write {
+        match self.stdin.as_mut() {
+            Some(w) => w,
+            None => &mut self.closed,
+        }
+    }
+
+    /// Ends the input and waits. A non-zero exit is [`GitError::Failed`] with git's stderr,
+    /// and its crash report is removed.
+    pub(crate) fn finish(mut self) -> Result<(), GitError> {
+        let flushed = match self.stdin.take() {
+            Some(mut w) => std::io::Write::flush(&mut w),
+            None => Ok(()),
+        };
+        let (status, stderr) = self.wait()?;
+        if !status.success() {
+            return Err(GitError::Failed {
+                argv: vec!["fast-import".into()],
+                code: status.code(),
+                stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            });
+        }
+        flushed.map_err(GitError::Io)
+    }
+
+    /// Closes the input and reaps the process, removing any crash report it left.
+    fn wait(&mut self) -> Result<(std::process::ExitStatus, Vec<u8>), GitError> {
+        drop(self.stdin.take());
+        let Some(mut child) = self.child.take() else {
+            return Err(GitError::Refused("fast-import already finished".into()));
+        };
+        let status = child.wait();
+        let stderr = self
+            .stderr
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        // git names the report after the process, in the repo it was importing into.
+        let _ = fs::remove_file(
+            self.git_dir
+                .join(format!("fast_import_crash_{}", child.id())),
+        );
+        Ok((status?, stderr))
+    }
+}
+
+impl Drop for FastImport {
+    fn drop(&mut self) {
+        if self.child.is_some() {
+            let _ = self.wait();
+        }
+    }
+}
+
+/// The input of a [`FastImport`] whose input is already closed.
+struct NoInput;
+
+impl std::io::Write for NoInput {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn parse_sha(out: &std::process::Output, what: &str) -> Result<GitSha, GitError> {
     let line = runner::stdout_line(out, what)?;
     GitSha::parse(&line).map_err(|_| GitError::Output {
@@ -512,7 +623,7 @@ fn parse_sha(out: &std::process::Output, what: &str) -> Result<GitSha, GitError>
 /// Refuses an `option` or `feature` command, a `tag`, and a `commit` or `reset` of a ref
 /// outside `refs/fusor/`, anywhere outside `data` payloads. Payloads are skipped by
 /// their framing: `data <n>` skips `n` bytes, `data <<END` skips to the `END` line.
-fn check_fast_import_stream(stream: &[u8]) -> Result<(), GitError> {
+pub(crate) fn check_fast_import_stream(stream: &[u8]) -> Result<(), GitError> {
     let refuse = |detail: &str| {
         Err(GitError::Refused(format!(
             "a fast-import stream may not {detail}"
@@ -800,6 +911,32 @@ mod tests {
             let err = stderr_of(&h, &["fetch", url, "HEAD"]);
             assert!(err.contains("not allowed"), "{url}: {err}");
         }
+    }
+
+    #[test]
+    fn a_failed_streamed_fast_import_leaves_no_crash_report_or_ref() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tmp.path().canonicalize().unwrap();
+        let h = harness(&tmp);
+        let missing = "1".repeat(40);
+        let mut fi = h.fast_import_process().unwrap();
+        // `from` a commit that does not exist: fast-import dies mid-stream, after its crash
+        // handler is in place, so it writes a report.
+        write!(
+            fi.input(),
+            "commit refs/fusor/x\ncommitter a <a@b> 0 +0000\ndata 0\nfrom {missing}\n\n"
+        )
+        .unwrap();
+        let err = fi.finish().unwrap_err();
+        assert!(err.to_string().contains("not a valid commit"), "{err}");
+        let crashes: Vec<_> = std::fs::read_dir(h.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("fast_import_crash"))
+            .collect();
+        assert!(crashes.is_empty(), "{crashes:?}");
+        assert_eq!(h.resolve("refs/fusor/x").unwrap(), None);
     }
 
     #[test]

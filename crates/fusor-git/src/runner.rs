@@ -353,6 +353,18 @@ impl HarnessGit {
         output(self.command(args), stdin)
     }
 
+    /// Starts `git --git-dir=<git_dir> <args>` with stdin and stderr piped and stdout
+    /// discarded, for a caller that streams its input. Crate-private, like `run`.
+    pub(crate) fn spawn(&self, args: &[&OsStr]) -> Result<std::process::Child, GitError> {
+        let mut cmd = self.command(args);
+        let argv = argv(&cmd);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        cmd.spawn()
+            .map_err(|source| GitError::Spawn { argv, source })
+    }
+
     /// [`HarnessGit::run`] with string arguments, returning trimmed stdout.
     pub(crate) fn run_str(&self, args: &[&str]) -> Result<String, GitError> {
         let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
