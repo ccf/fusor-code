@@ -1340,3 +1340,233 @@ fn a_directory_a_later_add_needs_keeps_its_inode_and_mode() {
     assert_eq!(x.metadata().unwrap().ino(), ino);
     assert_eq!(mode_of(&x), 0o700);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Atomic writes (review finding 4): the `at_write` hook runs after every check, just before
+// the rename, exchange or move into the stage, which is where only an atomic call is safe.
+
+#[test]
+fn a_file_created_at_an_added_path_at_the_last_moment_is_kept() {
+    let env = setup(&[]);
+    let files = vec![env.change("new.txt", None, Some((FILE, b"ours\n")))];
+    let dir = env.dir.clone();
+    let hooks = LandHooks {
+        at_write: Some(Box::new(move |_: &Path| {
+            fs::write(dir.join("new.txt"), b"user\n")
+        })),
+        ..LandHooks::default()
+    };
+    match env.apply_hooked(&files, &hooks) {
+        Err(LandError::Moved { paths: p }) => assert_eq!(p, paths(&["new.txt"])),
+        other => panic!("expected Moved, got {other:?}"),
+    }
+    assert_eq!(env.read("new.txt"), b"user\n");
+    assert!(!env.stage_exists());
+}
+
+#[test]
+fn an_edit_at_the_last_moment_before_a_modify_is_swapped_back() {
+    let env = setup(&[("a.txt", FILE, b"a\n")]);
+    let files = vec![env.change("a.txt", Some((FILE, b"a\n")), Some((FILE, b"a2\n")))];
+    let dir = env.dir.clone();
+    let hooks = LandHooks {
+        // A rename-save: a new file over the old name.
+        at_write: Some(Box::new(move |_: &Path| {
+            fs::write(dir.join("a.txt.tmp"), b"user\n")?;
+            fs::rename(dir.join("a.txt.tmp"), dir.join("a.txt"))
+        })),
+        ..LandHooks::default()
+    };
+    match env.apply_hooked(&files, &hooks) {
+        Err(LandError::Moved { paths: p }) => assert_eq!(p, paths(&["a.txt"])),
+        other => panic!("expected Moved, got {other:?}"),
+    }
+    assert_eq!(env.read("a.txt"), b"user\n");
+    assert!(!env.stage_exists());
+}
+
+#[test]
+fn an_edit_at_the_last_moment_before_a_delete_is_put_back() {
+    let env = setup(&[("gone", FILE, b"g\n")]);
+    let files = vec![env.change("gone", Some((FILE, b"g\n")), None)];
+    let dir = env.dir.clone();
+    let hooks = LandHooks {
+        at_write: Some(Box::new(move |_: &Path| {
+            fs::write(dir.join("gone"), b"G\n")
+        })),
+        ..LandHooks::default()
+    };
+    match env.apply_hooked(&files, &hooks) {
+        Err(LandError::Moved { paths: p }) => assert_eq!(p, paths(&["gone"])),
+        other => panic!("expected Moved, got {other:?}"),
+    }
+    assert_eq!(env.read("gone"), b"G\n");
+    assert!(!env.stage_exists());
+}
+
+#[test]
+fn the_atomic_calls_run_where_the_filesystem_has_them() {
+    let env = setup(&[("a.txt", FILE, b"a\n"), ("gone", FILE, b"g\n")]);
+    let files = vec![
+        env.change("a.txt", Some((FILE, b"a\n")), Some((FILE, b"a2\n"))),
+        env.change("gone", Some((FILE, b"g\n")), None),
+        env.change("new.txt", None, Some((FILE, b"n\n"))),
+    ];
+    let ran = RefCell::new(Vec::new());
+    let hooks = LandHooks {
+        wrote: Some(Box::new(|p: &Path, how: &str| {
+            ran.borrow_mut().push((p.to_path_buf(), how.to_owned()))
+        })),
+        ..LandHooks::default()
+    };
+    env.apply_hooked(&files, &hooks).unwrap();
+    drop(hooks);
+    let ran = ran.into_inner();
+    eprintln!("write paths: {ran:?}");
+    let how = |p: &str| {
+        ran.iter()
+            .find(|(q, _)| q == Path::new(p))
+            .unwrap()
+            .1
+            .clone()
+    };
+    // The temp filesystems of macOS (APFS) and Linux CI (ext4, tmpfs) all have both calls.
+    assert_eq!(how("a.txt"), "exchange");
+    assert_eq!(how("gone"), "stage-then-unlink");
+    assert_eq!(how("new.txt"), "no-replace");
+    assert_eq!(env.read("a.txt"), b"a2\n");
+    assert!(!env.exists("gone"));
+}
+
+#[test]
+fn without_the_atomic_calls_the_fallback_still_lands_and_says_so() {
+    let env = setup(&[("a.txt", FILE, b"a\n")]);
+    let files = vec![
+        env.change("a.txt", Some((FILE, b"a\n")), Some((FILE, b"a2\n"))),
+        env.change("new.txt", None, Some((FILE, b"n\n"))),
+    ];
+    let ran = RefCell::new(Vec::new());
+    let hooks = LandHooks {
+        force_fallback: true,
+        wrote: Some(Box::new(|_: &Path, how: &str| {
+            ran.borrow_mut().push(how.to_owned())
+        })),
+        ..LandHooks::default()
+    };
+    env.apply_hooked(&files, &hooks).unwrap();
+    drop(hooks);
+    assert_eq!(ran.into_inner(), vec!["restat-rename", "restat-rename"]);
+    assert_eq!(env.read("a.txt"), b"a2\n");
+    assert_eq!(env.read("new.txt"), b"n\n");
+}
+
+// Crash points with an original held in the stage.
+
+#[test]
+fn crash_after_a_modify_swap_settles_landed() {
+    let env = setup(&[("a.txt", FILE, b"a\n")]);
+    let files = vec![env.change("a.txt", Some((FILE, b"a\n")), Some((FILE, b"a2\n")))];
+    let hooks = LandHooks {
+        after_swap: Some(Box::new(|_: &Path| panic!("crash after the swap"))),
+        ..LandHooks::default()
+    };
+    env.apply_crashing(&files, &hooks);
+    assert_eq!(env.read("a.txt"), b"a2\n");
+    assert_eq!(fs::read(env.stage().path.join("0")).unwrap(), b"a\n");
+    let settled = env.settle(&files);
+    assert_eq!(settled.state, Settle::AllAfter);
+    assert_eq!(settled.stage, StageStatus::Removed);
+}
+
+#[test]
+fn crash_after_swapping_out_a_user_edit_puts_the_edit_back() {
+    let env = setup(&[("a.txt", FILE, b"a\n")]);
+    let files = vec![env.change("a.txt", Some((FILE, b"a\n")), Some((FILE, b"a2\n")))];
+    let dir = env.dir.clone();
+    let hooks = LandHooks {
+        at_write: Some(Box::new(move |_: &Path| {
+            fs::write(dir.join("a.txt"), b"user\n")
+        })),
+        after_swap: Some(Box::new(|_: &Path| panic!("crash after the swap"))),
+        ..LandHooks::default()
+    };
+    env.apply_crashing(&files, &hooks);
+    assert_eq!(fs::read(env.stage().path.join("0")).unwrap(), b"user\n");
+    let settled = env.settle(&files);
+    assert_eq!(
+        settled.state,
+        Settle::Moved {
+            moved: paths(&["a.txt"]),
+            landed: vec![]
+        }
+    );
+    assert_eq!(settled.stage, StageStatus::Removed);
+    assert_eq!(env.read("a.txt"), b"user\n");
+}
+
+#[test]
+fn crash_after_a_delete_moved_into_the_stage_settles_landed() {
+    let env = setup(&[("gone", FILE, b"g\n")]);
+    let files = vec![env.change("gone", Some((FILE, b"g\n")), None)];
+    let hooks = LandHooks {
+        after_swap: Some(Box::new(|_: &Path| panic!("crash after the move"))),
+        ..LandHooks::default()
+    };
+    env.apply_crashing(&files, &hooks);
+    assert!(!env.exists("gone"));
+    let settled = env.settle(&files);
+    assert_eq!(settled.state, Settle::AllAfter);
+    assert_eq!(settled.stage, StageStatus::Removed);
+}
+
+#[test]
+fn crash_after_moving_out_a_user_edit_puts_the_edit_back() {
+    let env = setup(&[("gone", FILE, b"g\n")]);
+    let files = vec![env.change("gone", Some((FILE, b"g\n")), None)];
+    let dir = env.dir.clone();
+    let hooks = LandHooks {
+        at_write: Some(Box::new(move |_: &Path| {
+            fs::write(dir.join("gone"), b"user\n")
+        })),
+        after_swap: Some(Box::new(|_: &Path| panic!("crash after the move"))),
+        ..LandHooks::default()
+    };
+    env.apply_crashing(&files, &hooks);
+    let settled = env.settle(&files);
+    assert_eq!(
+        settled.state,
+        Settle::Moved {
+            moved: paths(&["gone"]),
+            landed: vec![]
+        }
+    );
+    assert_eq!(settled.stage, StageStatus::Removed);
+    assert_eq!(env.read("gone"), b"user\n");
+}
+
+#[test]
+fn settle_keeps_an_original_it_cannot_put_back() {
+    // The user's edit was swapped out, and the landed file was then edited too: neither copy
+    // is the plan's, so settle writes nothing and keeps the stage.
+    let env = setup(&[("a.txt", FILE, b"a\n")]);
+    let files = vec![env.change("a.txt", Some((FILE, b"a\n")), Some((FILE, b"a2\n")))];
+    let dir = env.dir.clone();
+    let hooks = LandHooks {
+        at_write: Some(Box::new(move |_: &Path| {
+            fs::write(dir.join("a.txt"), b"user\n")
+        })),
+        after_swap: Some(Box::new(|_: &Path| panic!("crash after the swap"))),
+        ..LandHooks::default()
+    };
+    env.apply_crashing(&files, &hooks);
+    put(&env.dir, "a.txt", FILE, b"later\n");
+    let settled = env.settle(&files);
+    assert!(
+        matches!(settled.stage, StageStatus::NotRemoved { .. }),
+        "{:?}",
+        settled.stage
+    );
+    assert_eq!(fs::read(env.stage().path.join("0")).unwrap(), b"user\n");
+    assert_eq!(env.read("a.txt"), b"later\n");
+    assert!(matches!(settled.state, Settle::Moved { .. }));
+}

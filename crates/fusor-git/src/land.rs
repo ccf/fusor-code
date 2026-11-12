@@ -217,6 +217,17 @@ pub struct LandHooks<'a> {
     /// The `st_dev` read for a target's nearest existing ancestor (a path relative to the
     /// root, empty for the root): returns the device to use in its place.
     pub st_dev: Option<Box<dyn Fn(&Path, u64) -> u64 + 'a>>,
+    /// Just before the call that writes a target (the exchange, the no-replace rename, the
+    /// move into the stage, or the fallback's rename), after every check.
+    pub at_write: Option<Box<dyn Fn(&Path) -> io::Result<()> + 'a>>,
+    /// Just after a target's original entered the stage (a modify's exchange or a delete's
+    /// move), before it is checked there.
+    pub after_swap: Option<Box<dyn Fn(&Path) -> io::Result<()> + 'a>>,
+    /// Treat the atomic calls (exchange and no-replace rename) as unsupported.
+    pub force_fallback: bool,
+    /// After each target is written, with how: `exchange`, `no-replace`, `stage-then-unlink`
+    /// or `restat-rename` (the fallback without the atomic calls).
+    pub wrote: Option<Box<dyn Fn(&Path, &str) + 'a>>,
 }
 
 /// [`apply`] with test hooks.
@@ -250,6 +261,16 @@ trait Hooks {
     fn st_dev(&self, _dir: &Path, dev: u64) -> u64 {
         dev
     }
+    fn at_write(&self, _path: &Path) -> io::Result<()> {
+        Ok(())
+    }
+    fn after_swap(&self, _path: &Path) -> io::Result<()> {
+        Ok(())
+    }
+    fn atomic_calls(&self) -> bool {
+        true
+    }
+    fn wrote(&self, _path: &Path, _how: &str) {}
 }
 
 struct NoHooks;
@@ -272,6 +293,20 @@ impl Hooks for LandHooks<'_> {
     }
     fn st_dev(&self, dir: &Path, dev: u64) -> u64 {
         self.st_dev.as_ref().map_or(dev, |f| f(dir, dev))
+    }
+    fn at_write(&self, path: &Path) -> io::Result<()> {
+        self.at_write.as_ref().map_or(Ok(()), |f| f(path))
+    }
+    fn after_swap(&self, path: &Path) -> io::Result<()> {
+        self.after_swap.as_ref().map_or(Ok(()), |f| f(path))
+    }
+    fn atomic_calls(&self) -> bool {
+        !self.force_fallback
+    }
+    fn wrote(&self, path: &Path, how: &str) {
+        if let Some(f) = &self.wrote {
+            f(path, how);
+        }
     }
 }
 
@@ -300,13 +335,15 @@ pub fn settle(
             };
         }
     };
+    let format = h.hash_object_format();
+    // First the stage: what it holds is put back or removed, so the paths read below are
+    // where they will stay.
     let stage_status = match stage_name(user_root, stage) {
-        Ok(name) => remove_stage(&root, &name, &stage.nonce, files.len()),
+        Ok(name) => clear_stage(&root, &name, &stage.nonce, files, format, true),
         Err(e) => StageStatus::Unowned {
             reason: e.to_string(),
         },
     };
-    let format = h.hash_object_format();
     let (mut pending, mut moved, mut landed) = (Vec::new(), Vec::new(), Vec::new());
     for f in files {
         let now = components(&f.path)
@@ -361,7 +398,14 @@ fn run(
     let result = landing.run(branch);
     drop(sd);
     // On success and on every error alike. A crash never gets here, and `settle` removes it.
-    let _ = remove_stage(&root, &name, &stage.nonce, files.len());
+    let _ = clear_stage(
+        &root,
+        &name,
+        &stage.nonce,
+        files,
+        h.hash_object_format(),
+        false,
+    );
     result
 }
 
@@ -509,9 +553,25 @@ fn create_stage(root: &Dir, name: &[u8], stage: &Stage) -> io::Result<Dir> {
     made
 }
 
-/// Removes the stage `name` under `root` if its marker holds `nonce`: temps `0` to `n - 1`, the
-/// marker, then `rmdir` of the stage. Anything else is left as it is.
-fn remove_stage(root: &Dir, name: &[u8], nonce: &str, n: usize) -> StageStatus {
+/// Clears the stage `name` under `root` if its marker holds `nonce`. Slot `<i>` holds file
+/// `i`'s temp (its `after`) or, once a modify's exchange or a delete's move has run, its
+/// original. A slot is removed only when it holds the plan's own content:
+///
+/// - `after`: an unused temp;
+/// - `before`, with the path at `after`: an original whose replacement or deletion is done.
+///
+/// With `restore`, a slot holding anything else is content a write took from the tree in a
+/// race, and is put back: exchanged with the path when the path holds `after`, or renamed
+/// (no-replace) onto it when it is absent. Anything that cannot be removed or put back is kept,
+/// and so is the stage. Then the marker goes, then `rmdir` of the stage.
+fn clear_stage(
+    root: &Dir,
+    name: &[u8],
+    nonce: &str,
+    files: &[FileChange],
+    format: ObjectFormat,
+    restore: bool,
+) -> StageStatus {
     let sd = match root.open_dir(name) {
         Ok(d) => d,
         Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return StageStatus::Absent,
@@ -544,16 +604,20 @@ fn remove_stage(root: &Dir, name: &[u8], nonce: &str, n: usize) -> StageStatus {
             };
         }
     }
-    for i in 0..n {
-        match unlinkat(&sd, i.to_string().as_bytes(), false) {
-            Ok(()) => {}
-            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
-            Err(e) => {
-                return StageStatus::NotRemoved {
-                    reason: format!("temp {i}: {e}"),
-                };
-            }
+    let mut kept = Vec::new();
+    for (i, f) in files.iter().enumerate() {
+        let slot = i.to_string();
+        if let Err(e) = clear_slot(root, &sd, slot.as_bytes(), f, format, restore) {
+            kept.push(format!("{i} ({}): {e}", f.path.display()));
         }
+    }
+    if !kept.is_empty() {
+        return StageStatus::NotRemoved {
+            reason: format!(
+                "it holds what may be the user's content, kept: {}",
+                kept.join("; ")
+            ),
+        };
     }
     if let Err(e) = unlinkat(&sd, MARKER, false) {
         return StageStatus::NotRemoved {
@@ -566,6 +630,62 @@ fn remove_stage(root: &Dir, name: &[u8], nonce: &str, n: usize) -> StageStatus {
         Err(e) => StageStatus::NotRemoved {
             reason: format!("the stage holds files this landing did not write: {e}"),
         },
+    }
+}
+
+/// Removes or puts back slot `slot` of file `f`, as [`clear_stage`] says; an error keeps it.
+fn clear_slot(
+    root: &Dir,
+    sd: &Dir,
+    slot: &[u8],
+    f: &FileChange,
+    format: ObjectFormat,
+    restore: bool,
+) -> io::Result<()> {
+    let held = match entry(sd, slot, format)? {
+        Found::Absent => return Ok(()),
+        Found::Entry { mode, id, .. } => Some((mode, id)),
+        Found::Dir | Found::Other => None,
+    };
+    if held.is_some() && held == f.after {
+        return unlinkat(sd, slot, false);
+    }
+    let comps = components(&f.path)?;
+    let now = current(root, &comps, format);
+    if held.is_some() && held == f.before {
+        if now == Some(f.after.clone()) {
+            return unlinkat(sd, slot, false);
+        }
+        return Err(io::Error::other(
+            "the plan's original, and the path no longer holds what replaced it",
+        ));
+    }
+    // Neither side: what a write took from the tree in a race.
+    if !restore || f.before.is_none() {
+        return Err(io::Error::other("content that is not the plan's"));
+    }
+    let (parent, last) = comps.split_at(comps.len() - 1);
+    let Parent::Open(dir) = open_parent(root, parent)? else {
+        return Err(io::Error::other("its directory is gone"));
+    };
+    if f.after.is_some() && now == Some(f.after.clone()) {
+        if exchange(sd, slot, &dir, &last[0], true)? != Atomic::Done {
+            return Err(io::Error::other("cannot exchange it back atomically here"));
+        }
+        // The slot now holds `after`, which goes; the path holds what was taken.
+        return match entry(sd, slot, format)? {
+            Found::Entry { mode, id, .. } if is_side(mode, &id, &f.after) => {
+                unlinkat(sd, slot, false)
+            }
+            _ => Err(io::Error::other("the path changed while it was put back")),
+        };
+    }
+    match look(&dir, &last[0])? {
+        Look::Missing => match rename_noreplace(sd, slot, &dir, &last[0], true)? {
+            Atomic::Done => Ok(()),
+            Atomic::Unsupported => Err(io::Error::other("cannot put it back atomically here")),
+        },
+        _ => Err(io::Error::other("its path holds something else now")),
     }
 }
 
@@ -789,28 +909,50 @@ impl Landing<'_> {
 
     /// The write phase: deletions, `rmdir` of the directories they emptied, then additions and
     /// modifications with their missing parents made. Each path written is pushed to `done`.
+    ///
+    /// Every write is a single atomic call where the filesystem has one, so nothing that
+    /// appears after the last check is ever overwritten or deleted:
+    ///
+    /// - a deletion moves the target into its stage slot (no-replace), checks it there
+    ///   (identity and content) and only then unlinks it, or moves it back;
+    /// - an addition is a no-replace rename;
+    /// - a modification exchanges the temp with the target, checks the original it swapped
+    ///   out, and only then unlinks it, or exchanges back.
+    ///
+    /// Without those calls (`EINVAL`, `ENOTSUP` or `ENOSYS`), each target is re-read with its
+    /// stat checked around the hash just before a plain `renameat` (`restat-rename`): the
+    /// window is then the time between that last `lstat` and the rename.
     fn write(&self, done: &mut Vec<PathBuf>) -> Result<(), Stop> {
         let format = self.h.hash_object_format();
-        let deletions: Vec<(&FileChange, &Vec<Vec<u8>>)> = self
-            .files
-            .iter()
-            .zip(self.targets)
-            .filter(|(f, _)| f.after.is_none())
-            .collect();
-        for (f, comps) in &deletions {
+        let atomic = self.hooks.atomic_calls();
+        for (i, (f, comps)) in self.files.iter().zip(self.targets).enumerate() {
+            if f.after.is_some() {
+                continue;
+            }
             self.hooks.before_unlink(&f.path)?;
             let (parent, last) = comps.split_at(comps.len() - 1);
             let Parent::Open(dir) = open_parent(self.root, parent)? else {
                 return Err(Stop::Moved(f.path.clone()));
             };
-            match entry(&dir, &last[0], format)? {
-                Found::Entry { mode, id, .. }
-                    if f.before
-                        .as_ref()
-                        .is_some_and(|(m, i)| *m == mode && *i == id) => {}
+            let pre = match entry(&dir, &last[0], format)? {
+                Found::Entry { mode, id, stat } if is_side(mode, &id, &f.before) => stat,
                 _ => return Err(Stop::Moved(f.path.clone())),
+            };
+            let slot = i.to_string();
+            self.hooks.at_write(&f.path)?;
+            match rename_noreplace(&dir, &last[0], self.stage, slot.as_bytes(), atomic) {
+                Ok(_) => {}
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                    return Err(Stop::Moved(f.path.clone()));
+                }
+                Err(e) => return Err(e.into()),
             }
-            unlinkat(&dir, &last[0], false)?;
+            self.hooks.after_swap(&f.path)?;
+            if !self.slot_holds(&slot, &pre, &f.before) {
+                return Err(self.put_back(&dir, &last[0], &slot, &f.path, false));
+            }
+            unlinkat(self.stage, slot.as_bytes(), false)?;
+            self.hooks.wrote(&f.path, "stage-then-unlink");
             done.push(f.path.clone());
         }
         // Directories an add goes into keep their inode and mode: never removed and remade.
@@ -821,7 +963,12 @@ impl Landing<'_> {
             .filter(|(f, _)| f.after.is_some())
             .flat_map(|(_, comps)| (1..comps.len()).map(move |k| &comps[..k]))
             .collect();
-        for (_, comps) in &deletions {
+        for (_, comps) in self
+            .files
+            .iter()
+            .zip(self.targets)
+            .filter(|(f, _)| f.after.is_none())
+        {
             // From the deepest parent up, stopping at the first that is not empty or is needed.
             for k in (1..comps.len()).rev() {
                 if needed.contains(&comps[..k]) {
@@ -857,22 +1004,101 @@ impl Landing<'_> {
                 }
                 found = look(&dir, &last[0])?;
             }
-            let now = match found {
-                Look::Missing => None,
-                Look::Folded(_) => return Err(Stop::Moved(f.path.clone())),
-                Look::Exact(_) => match entry(&dir, &last[0], format)? {
-                    Found::Entry { mode, id, .. } => Some((mode, id)),
-                    _ => return Err(Stop::Moved(f.path.clone())),
-                },
+            let slot = i.to_string();
+            let how = match (&f.before, found) {
+                (None, Look::Missing) => {
+                    self.hooks.at_write(&f.path)?;
+                    match rename_noreplace(self.stage, slot.as_bytes(), &dir, &last[0], atomic) {
+                        Ok(Atomic::Done) => "no-replace",
+                        Ok(Atomic::Unsupported) => {
+                            if !matches!(look(&dir, &last[0])?, Look::Missing) {
+                                return Err(Stop::Moved(f.path.clone()));
+                            }
+                            renameat(self.stage, slot.as_bytes(), &dir, &last[0])?;
+                            "restat-rename"
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                            return Err(Stop::Moved(f.path.clone()));
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                (Some(_), Look::Exact(_)) => {
+                    let pre = match entry(&dir, &last[0], format)? {
+                        Found::Entry { mode, id, stat } if is_side(mode, &id, &f.before) => stat,
+                        _ => return Err(Stop::Moved(f.path.clone())),
+                    };
+                    self.hooks.at_write(&f.path)?;
+                    match exchange(self.stage, slot.as_bytes(), &dir, &last[0], atomic) {
+                        Ok(Atomic::Done) => {
+                            self.hooks.after_swap(&f.path)?;
+                            if !self.slot_holds(&slot, &pre, &f.before) {
+                                return Err(self.put_back(&dir, &last[0], &slot, &f.path, true));
+                            }
+                            unlinkat(self.stage, slot.as_bytes(), false)?;
+                            "exchange"
+                        }
+                        Ok(Atomic::Unsupported) => {
+                            // The narrowed check: the hash is bracketed by stats, and the
+                            // file must still be the one checked above.
+                            match entry(&dir, &last[0], format)? {
+                                Found::Entry { mode, id, stat }
+                                    if is_side(mode, &id, &f.before) && stat.unchanged(&pre) => {}
+                                _ => return Err(Stop::Moved(f.path.clone())),
+                            }
+                            renameat(self.stage, slot.as_bytes(), &dir, &last[0])?;
+                            "restat-rename"
+                        }
+                        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                            return Err(Stop::Moved(f.path.clone()));
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                _ => return Err(Stop::Moved(f.path.clone())),
             };
-            if now != f.before {
-                return Err(Stop::Moved(f.path.clone()));
-            }
-            renameat(self.stage, i.to_string().as_bytes(), &dir, &last[0])?;
+            self.hooks.wrote(&f.path, how);
             done.push(f.path.clone());
         }
         let _ = fsync(self.root);
         Ok(())
+    }
+
+    /// Whether stage slot `slot` holds the file `pre` was (same identity) with content `side`.
+    fn slot_holds(&self, slot: &str, pre: &Stat, side: &Option<(u32, String)>) -> bool {
+        match entry(self.stage, slot.as_bytes(), self.h.hash_object_format()) {
+            Ok(Found::Entry { mode, id, stat }) => stat.same_file(pre) && Some((mode, id)) == *side,
+            _ => false,
+        }
+    }
+
+    /// Puts back what a write took into slot `slot` from `name` in `dir`: by exchanging it
+    /// back (`exchanged`) or by a no-replace rename. Returns the error to stop with: Moved when
+    /// it is back, or an error naming the slot that keeps it.
+    fn put_back(&self, dir: &Dir, name: &[u8], slot: &str, path: &Path, exchanged: bool) -> Stop {
+        let back = if exchanged {
+            exchange(self.stage, slot.as_bytes(), dir, name, true)
+        } else {
+            rename_noreplace(self.stage, slot.as_bytes(), dir, name, true)
+        };
+        match back {
+            Ok(Atomic::Done) => Stop::Moved(path.to_path_buf()),
+            Ok(Atomic::Unsupported) => Stop::Io(io::Error::other(format!(
+                "{} changed as it was written, and could not be put back; its content is kept \
+                 in {}/{slot}",
+                path.display(),
+                self.stage_path.display()
+            ))),
+            Err(e) => Stop::Io(io::Error::new(
+                e.kind(),
+                format!(
+                    "{} changed as it was written, and could not be put back ({e}); its content \
+                     is kept in {}/{slot}",
+                    path.display(),
+                    self.stage_path.display()
+                ),
+            )),
+        }
     }
 }
 
@@ -1055,24 +1281,31 @@ enum Found {
 
 /// Reads `name` in `dir` without following a link: a file is opened `O_NOFOLLOW` and hashed
 /// through its descriptor, a link's target is hashed as its content. An entry whose on-disk
-/// name is not exactly `name` is not this path: `Absent`.
+/// name is not exactly `name` is not this path: `Absent`. The entry is `lstat`ed again after
+/// the read; any change to its identity, size, mtime or ctime in between makes it `Other`.
 fn entry(dir: &Dir, name: &[u8], format: ObjectFormat) -> io::Result<Found> {
+    entry_hooked(dir, name, format, &|| {})
+}
+
+/// [`entry`] with `after_read` called between the read and the second `lstat`.
+fn entry_hooked(
+    dir: &Dir,
+    name: &[u8],
+    format: ObjectFormat,
+    after_read: &dyn Fn(),
+) -> io::Result<Found> {
     let st = match look(dir, name)? {
         Look::Exact(st) => st,
         Look::Missing | Look::Folded(_) => return Ok(Found::Absent),
     };
-    match st.kind {
-        Kind::Dir => Ok(Found::Dir),
-        Kind::Other => Ok(Found::Other),
+    let (mode, id, stat) = match st.kind {
+        Kind::Dir => return Ok(Found::Dir),
+        Kind::Other => return Ok(Found::Other),
         Kind::Symlink => {
             let target = dir.readlink(name)?;
             let mut h = Hasher::blob(format, target.len() as u64);
             h.update(&target);
-            Ok(Found::Entry {
-                mode: MODE_LINK,
-                id: h.finish(),
-                stat: st,
-            })
+            (MODE_LINK, h.finish(), st)
         }
         Kind::File => {
             let f = dir.open_file(name)?;
@@ -1084,12 +1317,15 @@ fn entry(dir: &Dir, name: &[u8], format: ObjectFormat) -> io::Result<Found> {
                 return Ok(Found::Other);
             };
             let mode = if now.owner_exec { MODE_EXEC } else { MODE_FILE };
-            Ok(Found::Entry {
-                mode,
-                id,
-                stat: now,
-            })
+            (mode, id, now)
         }
+    };
+    after_read();
+    match dir.lstat(name) {
+        Ok(again) if again.unchanged(&stat) => Ok(Found::Entry { mode, id, stat }),
+        Ok(_) => Ok(Found::Other),
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(Found::Other),
+        Err(e) => Err(e),
     }
 }
 
@@ -1192,6 +1428,111 @@ fn renameat(from: &Dir, from_name: &[u8], to: &Dir, to_name: &[u8]) -> io::Resul
     Ok(())
 }
 
+/// Whether `(mode, id)` is `side`.
+fn is_side(mode: u32, id: &str, side: &Option<(u32, String)>) -> bool {
+    side.as_ref().is_some_and(|(m, i)| *m == mode && i == id)
+}
+
+/// Whether an atomic call ran, or the filesystem (or kernel) does not have it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Atomic {
+    Done,
+    Unsupported,
+}
+
+/// Whether `e` says the call itself is not available here, rather than that it failed.
+fn unsupported(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)
+    ) || e.raw_os_error() == Some(libc::EOPNOTSUPP)
+}
+
+/// Renames `from_name` to `to_name`, failing with `EEXIST` if anything is there: `renameat2
+/// (RENAME_NOREPLACE)` on Linux, `renameatx_np(RENAME_EXCL)` on macOS. `Unsupported` when the
+/// call is not available (or `atomic` is false), with nothing done.
+fn rename_noreplace(
+    from: &Dir,
+    from_name: &[u8],
+    to: &Dir,
+    to_name: &[u8],
+    atomic: bool,
+) -> io::Result<Atomic> {
+    rename_flags(from, from_name, to, to_name, atomic, RenameKind::NoReplace)
+}
+
+/// Exchanges `a_name` and `b_name` atomically, both of which must exist: `renameat2
+/// (RENAME_EXCHANGE)` on Linux, `renameatx_np(RENAME_SWAP)` on macOS.
+fn exchange(a: &Dir, a_name: &[u8], b: &Dir, b_name: &[u8], atomic: bool) -> io::Result<Atomic> {
+    rename_flags(a, a_name, b, b_name, atomic, RenameKind::Exchange)
+}
+
+#[derive(Clone, Copy)]
+enum RenameKind {
+    NoReplace,
+    Exchange,
+}
+
+#[allow(unused_variables)]
+fn rename_flags(
+    from: &Dir,
+    from_name: &[u8],
+    to: &Dir,
+    to_name: &[u8],
+    atomic: bool,
+    kind: RenameKind,
+) -> io::Result<Atomic> {
+    if !atomic {
+        return Ok(Atomic::Unsupported);
+    }
+    let (f, t) = (cstr(from_name)?, cstr(to_name)?);
+    #[cfg(target_os = "macos")]
+    let ret = {
+        let flags = match kind {
+            RenameKind::NoReplace => libc::RENAME_EXCL,
+            RenameKind::Exchange => libc::RENAME_SWAP,
+        };
+        // SAFETY: both strings are NUL-terminated and both descriptors are open.
+        unsafe {
+            libc::renameatx_np(
+                from.as_raw_fd(),
+                f.as_ptr(),
+                to.as_raw_fd(),
+                t.as_ptr(),
+                flags,
+            )
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let ret = {
+        let flags = match kind {
+            RenameKind::NoReplace => libc::RENAME_NOREPLACE,
+            RenameKind::Exchange => libc::RENAME_EXCHANGE,
+        };
+        // SAFETY: both strings are NUL-terminated and both descriptors are open; the raw
+        // syscall avoids depending on the C library's wrapper.
+        unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                from.as_raw_fd(),
+                f.as_ptr(),
+                to.as_raw_fd(),
+                t.as_ptr(),
+                flags,
+            ) as libc::c_int
+        }
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let ret: libc::c_int = {
+        return Ok(Atomic::Unsupported);
+    };
+    match check(ret) {
+        Ok(_) => Ok(Atomic::Done),
+        Err(e) if unsupported(&e) => Ok(Atomic::Unsupported),
+        Err(e) => Err(e),
+    }
+}
+
 /// Whether this process may create and remove entries in `dir` (`faccessat(W_OK)` with the
 /// effective IDs).
 fn writable(dir: &Dir) -> io::Result<()> {
@@ -1212,5 +1553,44 @@ fn git_io(e: GitError) -> io::Error {
     match e {
         GitError::Io(e) => e,
         other => io::Error::other(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Found, entry_hooked};
+    use crate::harness::ObjectFormat;
+    use crate::walk::Dir;
+
+    fn is_entry(f: &Found) -> bool {
+        matches!(f, Found::Entry { .. })
+    }
+
+    #[test]
+    fn a_change_while_a_target_is_read_makes_it_unreadable_as_either_side() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join("a"), b"same\n").unwrap();
+        let d = Dir::open_root(dir).unwrap();
+        let read = |hook: &dyn Fn()| entry_hooked(&d, b"a", ObjectFormat::Sha1, hook).unwrap();
+        assert!(is_entry(&read(&|| {})));
+        // A rename-save with the same bytes, after the hash and before the second lstat.
+        let saved = read(&|| {
+            std::fs::write(dir.join("a.tmp"), b"same\n").unwrap();
+            std::fs::rename(dir.join("a.tmp"), dir.join("a")).unwrap();
+        });
+        assert!(matches!(saved, Found::Other));
+        // An in-place write of the same size changes mtime and ctime.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let edited = read(&|| std::fs::write(dir.join("a"), b"SAME\n").unwrap());
+        assert!(matches!(edited, Found::Other));
+        // A link re-pointed in between.
+        std::os::unix::fs::symlink("x", dir.join("l")).unwrap();
+        let relinked = entry_hooked(&d, b"l", ObjectFormat::Sha1, &|| {
+            std::fs::remove_file(dir.join("l")).unwrap();
+            std::os::unix::fs::symlink("y", dir.join("l")).unwrap();
+        })
+        .unwrap();
+        assert!(matches!(relinked, Found::Other));
     }
 }

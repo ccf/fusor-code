@@ -57,6 +57,9 @@ pub(crate) struct Stat {
     pub ino: u64,
     /// The hard-link count.
     pub nlink: u64,
+    /// Modification and status-change times, as (seconds, nanoseconds).
+    pub mtime: (i64, i64),
+    pub ctime: (i64, i64),
 }
 
 impl Stat {
@@ -79,12 +82,22 @@ impl Stat {
             dev: st.st_dev as u64,
             ino: st.st_ino as u64,
             nlink: st.st_nlink as u64,
+            mtime: (st.st_mtime as i64, st.st_mtime_nsec as i64),
+            ctime: (st.st_ctime as i64, st.st_ctime_nsec as i64),
         }
     }
 
     /// Whether `other` is the same file, of the same kind.
     pub fn same_file(&self, other: &Stat) -> bool {
         self.kind == other.kind && self.dev == other.dev && self.ino == other.ino
+    }
+
+    /// Whether `other` is the same file, unchanged: same identity, size, mtime and ctime.
+    pub fn unchanged(&self, other: &Stat) -> bool {
+        self.same_file(other)
+            && self.size == other.size
+            && self.mtime == other.mtime
+            && self.ctime == other.ctime
     }
 }
 
