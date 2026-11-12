@@ -1,16 +1,16 @@
 git: git version 2.54.0 (Apple Git-157)
 
 == Control: linked worktree (what ADR-002 rules out) ==
-user repo fingerprint before=54c8d42e7754 after-agent=a9624d961f7b
+user repo fingerprint before=dcbc6021dbcf after-agent=067f34b48acd
 stash entries left in user repo: 0
 markers: fsmonitor-ran post-merge-ran 
 
 == Per-task clone: harness bare repo fed with --no-local, task clone --shared, no remote ==
-user repo fingerprint before=71f1b5787917 after-agent=71f1b5787917
+user repo fingerprint before=f4e517dab6d3 after-agent=f4e517dab6d3
 agent's 'git push' with no remote: fatal: No configured push destination.
 markers after agent: 
 harness fetch from task clone: exit 0 ; markers: 
-harness repo config/hooks/refs before=77d4c6ae1dbd after=77d4c6ae1dbd (task ref excluded)
+harness repo config/hooks/refs before=1e09d2ec5b85 after=1e09d2ec5b85 (task ref excluded)
 stash entries left in user repo: 1
 user merged agent.txt: yes
 markers after user acts: 
@@ -25,7 +25,7 @@ clone --local straight from the user repo: 10 object files share an inode with t
   user repo fsck after the agent's write: CORRUPT
 clone --local from the harness repo: 3 object files share an inode with the harness repo
   harness repo fsck: CORRUPT; user repo fsck: clean
-clone --shared from the harness repo: 0 shared inodes; objects borrowed through /private/tmp/claude-501/-Users-ccf-git-fusor-code/8ebe48c5-c6d8-4f55-9470-e34e45da2240/scratchpad/s17r4/repos/u5.git/objects
+clone --shared from the harness repo: 0 shared inodes; objects borrowed through /private/tmp/claude-501/-Users-ccf-git-fusor-code/8ebe48c5-c6d8-4f55-9470-e34e45da2240/scratchpad/spike17-r4/att/repos/u5.git/objects
 
 == Hazard of --shared: the harness repo prunes what a task clone borrows ==
 unpinned task clone after harness gc: BROKEN
@@ -71,7 +71,7 @@ after the user's rewrite, tag delete and a harness gc: old command fsck: BROKEN;
 
 == A real .git directory that redirects through commondir ==
 lstat check (real directory, not a symlink): passes
-git in the task resolves to: /private/tmp/claude-501/-Users-ccf-git-fusor-code/8ebe48c5-c6d8-4f55-9470-e34e45da2240/scratchpad/s17r4/u21/.git
+git in the task resolves to: /private/tmp/claude-501/-Users-ccf-git-fusor-code/8ebe48c5-c6d8-4f55-9470-e34e45da2240/scratchpad/spike17-r4/att/u21/.git
 harness-repo capture: user HEAD moved: no; captured agent.txt: agent; captured .git: 0
 explicit --git-dir=<task>/.git commit: user HEAD moved: YES
 
@@ -85,9 +85,17 @@ Fusor-side capture, twice: markers:
 checkout left lib as an empty directory: 0 entries
 round-2 capture, fresh index: markers: submodule-filter-ran 
 Fusor-side capture: markers: ; flag: submodule contents not captured: lib 
-  lib in the captured tree: 160000 0084b291f7af; in the base: 160000 0084b291f7af
+  lib in the captured tree: 160000 1926c8faf392; in the base: 160000 1926c8faf392
 
 == Fusor-side capture against commondir, info/attributes filter and fsmonitor ==
 planted filter and fsmonitor in the task's .git: markers: 
 commondir redirect: user HEAD moved: no; markers: 
   captured: file ends 'change'; link-out is 120000 -> /etc/hosts; .git paths: 0
+
+== Fusor-side capture: .gitignore, the harness secret rule and a case-variant .git ==
+captured paths: .gitignore file new.txt 
+  file ends 'change'; flag: refused, a secret-like name (harness rule): .env.local 
+git in the task after the rename resolves to: .git
+.GIT capture: commit made: yes; markers: ; crash reports: 0
+  .git-like paths captured: 0; flag: skipped, a name git treats as .git: .GIT flag: refused, a secret-like name (harness rule): .env.local 
+for contrast, git add -A in the task: markers: dotGIT-filter-ran dotGIT-fsmonitor-ran 

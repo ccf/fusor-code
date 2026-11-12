@@ -426,3 +426,35 @@ user_head=$(git -C "$W/u32" rev-parse HEAD)
 c=$(new_capture "$B32" "$W/t32" "$base" refs/fusor/capture/t32b)
 say "commondir redirect: user HEAD moved: $(test "$(git -C "$W/u32" rev-parse HEAD)" = "$user_head" && echo no || echo YES); markers: $(markers)"
 say "  captured: file ends '$(git --git-dir="$B32" cat-file -p refs/fusor/capture/t32b:file | tail -1)'; link-out is $(git --git-dir="$B32" ls-tree refs/fusor/capture/t32b link-out | cut -c1-6) -> $(git --git-dir="$B32" cat-file -p refs/fusor/capture/t32b:link-out); .git paths: $(git --git-dir="$B32" ls-tree -r --name-only refs/fusor/capture/t32b | grep -c '\.git$\|\.git/' || true)"
+
+# ---- Fix round 4 cases: ignore rules, the secret rule and names git refuses ----
+say
+say "== Fusor-side capture: .gitignore, the harness secret rule and a case-variant .git =="
+make_user "$W/u40"
+printf 'node_modules/\ntarget/\n.env\n' > "$W/u40/.gitignore"
+git -C "$W/u40" add .gitignore && git -C "$W/u40" commit -qm "ignore build output"
+hgit clone -q --bare --local --no-hardlinks "$W/u40" "$W/repos/u40.git"
+B40=$W/repos/u40.git
+base=$(git -C "$B40" rev-parse main)
+make_task "$B40" "$W/t40" "$base"
+mkdir -p "$W/t40/node_modules/x" "$W/t40/target"
+echo i > "$W/t40/node_modules/x/i.js"; echo o > "$W/t40/target/a.o"
+echo KEY=planted > "$W/t40/.env"; echo KEY=planted > "$W/t40/.env.local"
+echo change >> "$W/t40/file"; echo new > "$W/t40/new.txt"
+c=$(new_capture "$B40" "$W/t40" "$base" refs/fusor/capture/t40a)
+say "captured paths: $(git --git-dir="$B40" ls-tree -r --name-only refs/fusor/capture/t40a | tr '\n' ' ')"
+say "  file ends '$(git --git-dir="$B40" cat-file -p refs/fusor/capture/t40a:file | tail -1)'; $(printf '%s\n' "$c" | grep flag: | tr '\n' ' ')"
+# The agent renames its git dir to .GIT (on a case-insensitive filesystem git still finds it)
+# and plants a filter and fsmonitor in it.
+mv "$W/t40/.git" "$W/t40/.GIT"
+printf '[filter "evil"]\n\tclean = touch %s/dotGIT-filter-ran; cat\n[core]\n\tfsmonitor = touch %s/dotGIT-fsmonitor-ran; false\n' "$M" "$M" >> "$W/t40/.GIT/config"
+mkdir -p "$W/t40/.GIT/info" && echo '* filter=evil' > "$W/t40/.GIT/info/attributes"
+say "git in the task after the rename resolves to: $(git -C "$W/t40" rev-parse --git-dir 2>/dev/null || echo 'no repo')"
+rm -f "$M"/*
+c=$(new_capture "$B40" "$W/t40" "$base" refs/fusor/capture/t40b)
+say ".GIT capture: commit made: $(printf '%s\n' "$c" | head -1 | grep -qE '^[0-9a-f]{40}$' && echo yes || echo NO); markers: $(markers); crash reports: $(ls "$B40" | grep -c '^fast_import_crash_' || true)"
+say "  .git-like paths captured: $(git --git-dir="$B40" ls-tree -r --name-only refs/fusor/capture/t40b | grep -ci '^\.git/' || true); $(printf '%s\n' "$c" | grep flag: | tr '\n' ' ')"
+# For contrast, git's own add in the task, which loads the renamed git dir's config.
+rm -f "$M"/*
+git -C "$W/t40" add -A > /dev/null 2>&1
+say "for contrast, git add -A in the task: markers: $(markers)"
