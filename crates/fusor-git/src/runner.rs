@@ -590,10 +590,7 @@ impl UserGit {
         source: &GitSha,
     ) -> Result<Vec<(PathBuf, String, String)>, GitError> {
         use std::os::unix::ffi::{OsStrExt, OsStringExt};
-        let mut cmd = self.command("check-attr");
-        cmd.arg(format!("--source={source}"))
-            .args(["-z", "--stdin"])
-            .args(attrs);
+        let cmd = self.check_attr_command(attrs, source);
         let mut input = Vec::new();
         for p in paths {
             input.extend_from_slice(p.as_os_str().as_bytes());
@@ -614,15 +611,23 @@ impl UserGit {
         Ok(result)
     }
 
-    /// A running `git check-attr --source=<source> -z --stdin <attrs>` that answers one path
-    /// at a time, for a caller that learns its paths as it goes (the snapshot walk's new files).
-    /// `GIT_FLUSH=1` makes git answer each path as soon as it is read.
-    pub fn attr_checker(&self, attrs: &[&str], source: &GitSha) -> Result<AttrChecker, GitError> {
+    /// `git check-attr --source=<source> -z --stdin <attrs>`, with `GIT_NO_LAZY_FETCH=1` so a
+    /// partial clone never fetches a missing attributes blob from its promisor remote.
+    pub(crate) fn check_attr_command(&self, attrs: &[&str], source: &GitSha) -> Command {
         let mut cmd = self.command("check-attr");
         cmd.arg(format!("--source={source}"))
             .args(["-z", "--stdin"])
             .args(attrs)
-            .env("GIT_FLUSH", "1")
+            .env("GIT_NO_LAZY_FETCH", "1");
+        cmd
+    }
+
+    /// A running `git check-attr --source=<source> -z --stdin <attrs>` that answers one path
+    /// at a time, for a caller that learns its paths as it goes (the snapshot walk's new files).
+    /// `GIT_FLUSH=1` makes git answer each path as soon as it is read.
+    pub fn attr_checker(&self, attrs: &[&str], source: &GitSha) -> Result<AttrChecker, GitError> {
+        let mut cmd = self.check_attr_command(attrs, source);
+        cmd.env("GIT_FLUSH", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -721,6 +726,25 @@ impl Drop for AttrChecker {
 #[cfg(test)]
 mod tests {
     use super::check_git_version;
+
+    #[test]
+    fn check_attr_never_fetches_lazily() {
+        // A partial clone would fetch missing .gitattributes blobs from its promisor remote.
+        let tmp = tempfile::tempdir().unwrap();
+        let git = super::UserGit::new(
+            tmp.path().join(".git"),
+            super::UserEnv::isolated(tmp.path()),
+        );
+        let source = fusor_protocol::task::GitSha::parse(&"a".repeat(40)).unwrap();
+        let cmd = git.check_attr_command(&["filter"], &source);
+        let lazy = cmd
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new("GIT_NO_LAZY_FETCH"))
+            .and_then(|(_, v)| v);
+        assert_eq!(lazy, Some(std::ffi::OsStr::new("1")));
+        let args: Vec<_> = cmd.get_args().collect();
+        assert!(args.contains(&std::ffi::OsStr::new("--stdin")), "{args:?}");
+    }
 
     #[test]
     fn git_version_parses_each_vendor_form() {
