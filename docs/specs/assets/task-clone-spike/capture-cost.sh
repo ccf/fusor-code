@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Cost of capturing a task's worktree through the harness repo (rule 2), with a fresh
-# temporary index each time against a persistent harness-owned index per task.
+# Cost of capturing a task's worktree into the harness repo. The first two variants give git
+# the worktree (rule 2 as of fix round 2: a fresh or a persistent index); the last uses the
+# Fusor-side walk in capture.py, which never gives git the worktree (rule 2 since round 3).
 # Usage: capture-cost.sh WORKDIR [NFILES]   (WORKDIR must not exist; default 30000 files)
 set -euo pipefail
 W=${1:?WORKDIR} N=${2:-30000}
@@ -43,4 +44,11 @@ capture() {  # capture INDEX [fresh]
 echo "files: $N"
 for i in 1 2 3; do s=$(now); capture "$W/fresh.idx" fresh; echo "fresh index, capture $i: $(dt "$s" "$(now)") s"; done
 for i in 1 2 3; do s=$(now); capture "$W/persist.idx"; echo "persistent index, capture $i: $(dt "$s" "$(now)") s"; done
+D=$(cd "$(dirname "$0")" && pwd -P)
+walk() {  # the Fusor-side capture (rule 2 since fix round 3)
+    python3 -I "$D/capture.py" --harness-repo "$W/h.git" --task "$W/t" --base "$base" \
+        --ref refs/fusor/capture/t "$@" > /dev/null
+}
+s=$(now); walk; echo "Fusor-side walk, no stat cache: $(dt "$s" "$(now)") s"
+for i in 1 2 3; do s=$(now); walk --cache "$W/h.git/fusor-cache.json"; echo "Fusor-side walk, stat cache, capture $i: $(dt "$s" "$(now)") s"; done
 rm -rf "$W"

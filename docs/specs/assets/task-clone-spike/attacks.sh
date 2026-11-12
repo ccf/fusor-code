@@ -338,3 +338,91 @@ say "harness-repo capture: user HEAD moved: $(test "$(git -C "$W/u21" rev-parse 
 GIT_INDEX_FILE=$W/idx21b hgit --git-dir="$W/t21/.git" --work-tree="$W/t21" add -A 2>/dev/null
 hgit --git-dir="$W/t21/.git" --work-tree="$W/t21" commit -qm "capture via task git dir" 2>/dev/null
 say "explicit --git-dir=<task>/.git commit: user HEAD moved: $(test "$(git -C "$W/u21" rev-parse HEAD)" = "$user_head" && echo no || echo YES)"
+
+# ---- Fix round 3 cases: the capture itself ----
+D=$(cd "$(dirname "$0")" && pwd -P)
+old_capture() {  # old_capture HARNESS TASK BASE INDEX: rule 2 as of round 2 (git add -A over the task)
+    [ -f "$4" ] || GIT_INDEX_FILE=$4 hgit --git-dir="$1" --work-tree="$2" read-tree "$3"
+    GIT_INDEX_FILE=$4 hgit --git-dir="$1" --work-tree="$2" add -A 2>/dev/null
+    GIT_INDEX_FILE=$4 hgit --git-dir="$1" write-tree
+}
+new_capture() {  # new_capture HARNESS TASK BASE REF: the Fusor-side walk plus fast-import
+    python3 -I "$D/capture.py" --harness-repo "$1" --task "$2" --base "$3" --ref "$4" \
+        --cache "$1/fusor-capture-cache-$(basename "$2").json"
+}
+plant_nested() {  # an embedded repo with a planted filter and an index without stat data
+    git init -q "$1"
+    echo inner > "$1/inner.txt" && git -C "$1" add inner.txt && git -C "$1" commit -qm inner
+    echo '* filter=evil' > "$1/.git/info/attributes"
+    git -C "$1" config filter.evil.clean "touch $M/$2; cat"
+    git -C "$1" read-tree HEAD
+}
+rm -f "$M"/*
+say
+say "== Capture with an embedded repo in the worktree (persistent index) =="
+make_user "$W/u30"
+hgit clone -q --bare --local --no-hardlinks "$W/u30" "$W/repos/u30.git"
+B30=$W/repos/u30.git
+base=$(git -C "$B30" rev-parse main)
+make_task "$B30" "$W/t30" "$base"
+plant_nested "$W/t30/sub" nested-filter-ran
+old_capture "$B30" "$W/t30" "$base" "$W/idx30" > /dev/null
+old_capture "$B30" "$W/t30" "$base" "$W/idx30" > /dev/null
+say "round-2 capture, persistent index, second capture: markers: $(markers)"
+rm -f "$M"/*
+c=$(new_capture "$B30" "$W/t30" "$base" refs/fusor/capture/t30); c2=$(new_capture "$B30" "$W/t30" "$base" refs/fusor/capture/t30)
+say "Fusor-side capture, twice: markers: $(markers)"
+say "  $(printf '%s\n' "$c" | grep flag: | head -1)"
+say "  captured paths under sub: $(git --git-dir="$B30" ls-tree -r --name-only refs/fusor/capture/t30 -- sub | tr '\n' ' ')"
+rm -f "$M"/*
+say
+
+say "== Capture with a submodule in the base tree (fresh index) =="
+make_user "$W/u31"
+git -C "$W/u31" update-index --add --cacheinfo "160000,$(git -C "$W/u31" rev-parse main),lib"
+git -C "$W/u31" commit -qm "add submodule lib"
+hgit clone -q --bare --local --no-hardlinks "$W/u31" "$W/repos/u31.git"
+B31=$W/repos/u31.git
+base=$(git -C "$B31" rev-parse main)
+make_task "$B31" "$W/t31" "$base"
+say "checkout left lib as an empty directory: $(test -d "$W/t31/lib" && ls -A "$W/t31/lib" | wc -l | tr -d ' ') entries"
+# The agent makes lib a repo whose HEAD is the gitlink's commit, borrowing the objects through
+# the task's own alternates, then plants the filter.
+git init -q "$W/t31/lib"
+cp "$W/t31/.git/objects/info/alternates" "$W/t31/lib/.git/objects/info/alternates"
+git -C "$W/t31/lib" update-ref HEAD "$(git --git-dir="$B31" rev-parse "$base:lib")"
+git -C "$W/t31/lib" checkout -q -f HEAD -- .
+echo '* filter=evil' > "$W/t31/lib/.git/info/attributes"
+git -C "$W/t31/lib" config filter.evil.clean "touch $M/submodule-filter-ran; cat"
+git -C "$W/t31/lib" read-tree HEAD
+rm -f "$W/idx31"
+old_capture "$B31" "$W/t31" "$base" "$W/idx31" > /dev/null
+say "round-2 capture, fresh index: markers: $(markers)"
+rm -f "$M"/*
+c=$(new_capture "$B31" "$W/t31" "$base" refs/fusor/capture/t31)
+say "Fusor-side capture: markers: $(markers); $(printf '%s\n' "$c" | grep flag: | tr '\n' ' ')"
+say "  lib in the captured tree: $(git --git-dir="$B31" ls-tree refs/fusor/capture/t31 lib | cut -f1 | cut -d' ' -f1,3 | cut -c1-19); in the base: $(git --git-dir="$B31" ls-tree "$base" lib | cut -f1 | cut -d' ' -f1,3 | cut -c1-19)"
+rm -f "$M"/*
+say
+
+say "== Fusor-side capture against commondir, info/attributes filter and fsmonitor =="
+make_user "$W/u32"
+hgit clone -q --bare --local --no-hardlinks "$W/u32" "$W/repos/u32.git"
+B32=$W/repos/u32.git
+base=$(git -C "$B32" rev-parse main)
+make_task "$B32" "$W/t32" "$base"
+echo change >> "$W/t32/file"
+ln -s /etc/hosts "$W/t32/link-out"
+mkdir -p "$W/t32/.git/info" && echo '* filter=evil' > "$W/t32/.git/info/attributes"
+git -C "$W/t32" config filter.evil.clean "touch $M/filter-ran; cat"
+git -C "$W/t32" config core.fsmonitor "touch $M/fsmonitor-ran; false"
+printf '* filter=evil\n' > "$W/t32/.gitattributes"
+c=$(new_capture "$B32" "$W/t32" "$base" refs/fusor/capture/t32a)
+say "planted filter and fsmonitor in the task's .git: markers: $(markers)"
+rm -rf "$W/t32/.git" && mkdir "$W/t32/.git"
+echo 'ref: refs/heads/main' > "$W/t32/.git/HEAD"
+echo "$W/u32/.git" > "$W/t32/.git/commondir"
+user_head=$(git -C "$W/u32" rev-parse HEAD)
+c=$(new_capture "$B32" "$W/t32" "$base" refs/fusor/capture/t32b)
+say "commondir redirect: user HEAD moved: $(test "$(git -C "$W/u32" rev-parse HEAD)" = "$user_head" && echo no || echo YES); markers: $(markers)"
+say "  captured: file ends '$(git --git-dir="$B32" cat-file -p refs/fusor/capture/t32b:file | tail -1)'; link-out is $(git --git-dir="$B32" ls-tree refs/fusor/capture/t32b link-out | cut -c1-6) -> $(git --git-dir="$B32" cat-file -p refs/fusor/capture/t32b:link-out); .git paths: $(git --git-dir="$B32" ls-tree -r --name-only refs/fusor/capture/t32b | grep -c '\.git$\|\.git/' || true)"

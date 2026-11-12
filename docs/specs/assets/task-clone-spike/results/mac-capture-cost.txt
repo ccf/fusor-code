@@ -1,7 +1,11 @@
 files: 100000
-fresh index, capture 1: 11.069 s
-fresh index, capture 2: 6.111 s
-fresh index, capture 3: 7.756 s
-persistent index, capture 1: 10.788 s
-persistent index, capture 2: 0.471 s
-persistent index, capture 3: 0.277 s
+fresh index, capture 1: 11.802 s
+fresh index, capture 2: 9.796 s
+fresh index, capture 3: 11.923 s
+persistent index, capture 1: 11.069 s
+persistent index, capture 2: 0.375 s
+persistent index, capture 3: 0.273 s
+Fusor-side walk, no stat cache: 9.643 s
+Fusor-side walk, stat cache, capture 1: 19.229 s
+Fusor-side walk, stat cache, capture 2: 1.369 s
+Fusor-side walk, stat cache, capture 3: 1.289 s
