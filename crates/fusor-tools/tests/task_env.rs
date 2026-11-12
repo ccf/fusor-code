@@ -180,3 +180,20 @@ fn sidekick_env_strips_credential_handles_whatever_keep_remote() {
         assert_eq!(env["NO_PROXY"], "localhost");
     }
 }
+
+#[tokio::test]
+async fn bash_installs_the_task_marker() {
+    let mut f = fixture();
+    let root = fusor_git::TasksRoot::open(&f.base).unwrap();
+    let run = fusor_git::task_fs::create_private_dir(&root, root.path(), "t1").unwrap();
+    let mark = fusor_tools::reap::TaskMark::create(&root, &run, "s/t1").unwrap();
+    let cmd = json!({"command": format!("cat /dev/fd/{}", fusor_tools::reap::MARK_FD)});
+
+    let bare = f.call("Bash", cmd.clone()).await;
+    assert!(bare.is_error, "{bare:?}");
+
+    f.ctx = f.ctx.with_task_mark(Arc::new(mark));
+    let out = f.call("Bash", cmd).await;
+    assert!(!out.is_error, "{out:?}");
+    assert_eq!(out.content.trim(), "s/t1");
+}

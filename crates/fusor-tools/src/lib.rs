@@ -73,6 +73,8 @@ pub struct ToolCtx {
     parent_env: Option<Arc<BTreeMap<String, String>>>,
     /// The most time one Bash call may take: the step's remaining wall clock (Ruling 44).
     timeout_cap: Option<TimeoutCap>,
+    /// The task's marker, installed in every Bash command of a sidekick (Ruling 73).
+    task_mark: Option<Arc<reap::TaskMark>>,
 }
 
 /// Reads the step's remaining time at each Bash call; `None` for no cap.
@@ -111,6 +113,7 @@ impl ToolCtx {
             store_limit: cap::STORE_LIMIT,
             parent_env: None,
             timeout_cap: None,
+            task_mark: None,
         }
     }
 
@@ -137,6 +140,18 @@ impl ToolCtx {
     pub fn with_timeout_cap(mut self, cap: TimeoutCap) -> Self {
         self.timeout_cap = Some(cap);
         self
+    }
+
+    /// Installs `mark` on [`reap::MARK_FD`] in every Bash command, so everything a sidekick
+    /// starts carries its task's descriptor mark (Ruling 73).
+    pub fn with_task_mark(mut self, mark: Arc<reap::TaskMark>) -> Self {
+        self.task_mark = Some(mark);
+        self
+    }
+
+    /// The descriptor of the task's marker, if any.
+    pub(crate) fn task_mark_fd(&self) -> Option<std::os::fd::RawFd> {
+        self.task_mark.as_ref().map(|m| m.raw_fd())
     }
 
     /// The cap on this Bash call's timeout, if any.

@@ -178,11 +178,16 @@ async fn run(
     // A new session: its process group id is the shell's pid, as with `process_group(0)`, and
     // it has no controlling terminal, so a read from /dev/tty fails at once instead of
     // stopping the command.
-    // SAFETY: setsid is async-signal-safe and touches no memory of the parent.
+    // A sidekick's command also gets its task's marker (Ruling 73).
+    let mark_fd = ctx.task_mark_fd();
+    // SAFETY: setsid, dup2 and fcntl are async-signal-safe and touch no memory of the parent.
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             if libc::setsid() == -1 {
                 return Err(io::Error::last_os_error());
+            }
+            if let Some(fd) = mark_fd {
+                crate::reap::install_mark(fd)?;
             }
             Ok(())
         });

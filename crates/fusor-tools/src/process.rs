@@ -7,7 +7,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -16,6 +16,7 @@ use rustix::process::{Pid, Signal, getpid, kill_process_group, test_kill_process
 use tokio::process::{Child, Command};
 
 use crate::lock;
+use crate::reap::TaskMark;
 
 /// How long a process group has to exit after SIGTERM before it gets SIGKILL.
 pub(crate) const GRACE: Duration = Duration::from_secs(2);
@@ -226,10 +227,15 @@ pub struct ExecSpec {
     pub env: BTreeMap<String, String>,
     /// How long before the command's group is killed.
     pub timeout: Duration,
-    /// Where stdout goes: a new file, created with `O_EXCL | O_NOFOLLOW` and mode 0600.
+    /// Where stdout goes: a new file, created with `O_EXCL | O_NOFOLLOW` and mode 0600. The
+    /// create refuses only a link or an existing file at the last component; it does not walk
+    /// from the tasks root. So never point it into a task directory or anywhere else a
+    /// sidekick can write: write there afterwards through `task_fs::write_new` (Ruling 71).
     pub stdout: PathBuf,
     /// Where stderr goes, created the same way; the same path as `stdout` shares the file.
     pub stderr: PathBuf,
+    /// The run's marker, installed on [`crate::reap::MARK_FD`] in the command (Ruling 73).
+    pub mark: Option<Arc<TaskMark>>,
 }
 
 /// How a command ended.
@@ -293,12 +299,18 @@ impl Exec for LocalExec {
             .stdout(out)
             .stderr(err)
             .kill_on_drop(true);
-        // A new session: its process group id is the command's pid.
-        // SAFETY: setsid is async-signal-safe and touches no memory of the parent.
+        // A new session: its process group id is the command's pid. The run's marker goes on
+        // its fixed descriptor.
+        let mark_fd = spec.mark.as_ref().map(|m| m.raw_fd());
+        // SAFETY: setsid, dup2 and fcntl are async-signal-safe and touch no memory of the
+        // parent.
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
                 if libc::setsid() == -1 {
                     return Err(io::Error::last_os_error());
+                }
+                if let Some(fd) = mark_fd {
+                    crate::reap::install_mark(fd)?;
                 }
                 Ok(())
             });

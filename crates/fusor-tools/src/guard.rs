@@ -16,6 +16,7 @@
 
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
+use std::time::{Duration, Instant};
 
 use rustix::process::Pid;
 
@@ -25,22 +26,34 @@ const TICK_MS: i32 = 100;
 /// The guard's exit status when something in it panicked.
 const PANICKED: i32 = 101;
 
+/// How long [`spawn_guard`] waits for the guard to report in before it gives up.
+const START_WAIT: Duration = Duration::from_secs(5);
+
 /// Forks a guard over process group `pgid` that sends it `SIGKILL` when `fusor_pid` exits, and
 /// returns the guard's pid once the guard has closed every inherited descriptor.
 ///
 /// The guard first closes every descriptor from 3 up and opens `/dev/null` on 0 to 2
-/// (Ruling 88), then calls `setsid()` and ignores `SIGHUP`, `SIGINT`, `SIGTERM` and `SIGPIPE`,
+/// (Ruling 88), then calls `setsid()`, moves to `/`, names itself `task-guard` on Linux, and
+/// ignores `SIGHUP`, `SIGINT`, `SIGTERM` and `SIGPIPE`,
 /// so killing Fusor's group or closing its terminal leaves it running. It watches `fusor_pid`
 /// (`kqueue` `EVFILT_PROC`/`NOTE_EXIT` on macOS, `pidfd_open` and `poll` on Linux) and exits
-/// once the group is empty. [`crate::reap::processes_in`] skips every guard started here.
+/// once the group is empty. [`crate::reap::processes_in`] skips every guard started here. A
+/// guard that has not reported in within 5 seconds counts as not started: the error lets the
+/// caller fail closed.
 pub fn spawn_guard(fusor_pid: Pid, pgid: Pid) -> io::Result<Pid> {
-    let guard = fork_guard(fusor_pid, pgid, None)?;
+    let guard = fork_guard(fusor_pid, pgid, None, START_WAIT)?;
     crate::reap::remember_guard(guard);
     Ok(guard)
 }
 
-/// [`spawn_guard`] without recording the guard, with `hook` run first in the guard (tests).
-pub(crate) fn fork_guard(fusor_pid: Pid, pgid: Pid, hook: Option<fn()>) -> io::Result<Pid> {
+/// [`spawn_guard`] without recording the guard, with `hook` run first in the guard (tests),
+/// waiting at most `wait` for the guard to report in.
+pub(crate) fn fork_guard(
+    fusor_pid: Pid,
+    pgid: Pid,
+    hook: Option<fn()>,
+    wait: Duration,
+) -> io::Result<Pid> {
     let fusor = fusor_pid.as_raw_nonzero().get();
     let pgid = pgid.as_raw_nonzero().get();
     let mut fds = FdList::new();
@@ -76,10 +89,39 @@ pub(crate) fn fork_guard(fusor_pid: Pid, pgid: Pid, hook: Option<fn()>) -> io::R
     // The guard writes its pid only after closing every other descriptor, so on return it
     // holds no lock of Fusor's.
     let mut buf = [0u8; 4];
-    reader
-        .read_exact(&mut buf)
+    read_within(&mut reader, &mut buf, wait)
         .map_err(|e| io::Error::other(format!("the guard did not start: {e}")))?;
     Pid::from_raw(i32::from_ne_bytes(buf)).ok_or_else(|| io::Error::other("the guard sent pid 0"))
+}
+
+/// Fills `buf` from `reader` within `wait`, or fails: a guard that never reports in counts
+/// as not started, and the caller fails closed.
+fn read_within(reader: &mut io::PipeReader, buf: &mut [u8], wait: Duration) -> io::Result<()> {
+    let end = Instant::now() + wait;
+    let mut got = 0;
+    while got < buf.len() {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "no report in time"));
+        }
+        let mut p = libc::pollfd {
+            fd: reader.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = libc::c_int::try_from(left.as_millis().max(1)).unwrap_or(libc::c_int::MAX);
+        // SAFETY: poll on one descriptor we own.
+        if unsafe { libc::poll(&mut p, 1, ms) } <= 0 {
+            continue;
+        }
+        match reader.read(&mut buf[got..]) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Reaps child `pid`.
@@ -163,6 +205,12 @@ unsafe fn guard_body(fusor: i32, pgid: i32, w: libc::c_int, fds: &mut FdList) ->
             }
         }
         libc::setsid();
+        // Fusor's cwd would keep its directory busy for as long as the guard runs.
+        libc::chdir(c"/".as_ptr());
+        // A name without "fusor", so `killall fusor` and `pkill fusor` spare the guard. macOS
+        // cannot rename a process without an exec, so there the guard keeps Fusor's name.
+        #[cfg(target_os = "linux")]
+        libc::prctl(libc::PR_SET_NAME, c"task-guard".as_ptr());
         for sig in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM, libc::SIGPIPE] {
             libc::signal(sig, libc::SIG_IGN);
         }
@@ -401,7 +449,12 @@ mod tests {
         // On its own thread, which owns the lock as the code starting a guard may: a guard
         // that unwound would drop the lock in the child and never return here.
         let fork = std::thread::spawn(move || {
-            let started = fork_guard(rustix::process::getpid(), pgid, Some(panicking_hook));
+            let started = fork_guard(
+                rustix::process::getpid(),
+                pgid,
+                Some(panicking_hook),
+                START_WAIT,
+            );
             (started, held)
         });
         let mut me = [0u8; 4];
@@ -440,5 +493,60 @@ mod tests {
         assert!(exited, "the guard did not exit after its panic");
         assert!(started.is_err(), "the guard started despite the panic");
         drop(held);
+    }
+
+    /// A `sleep 60` group of ours.
+    fn sleeper() -> std::process::Child {
+        Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn the_guard_leaves_fusors_cwd_and_names_itself() {
+        let mut task = sleeper();
+        let pgid = Pid::from_raw(task.id() as i32).unwrap();
+        let guard = spawn_guard(rustix::process::getpid(), pgid).unwrap();
+        let cwd = crate::reap::cwd_of(guard.as_raw_nonzero().get());
+        #[cfg(target_os = "linux")]
+        let comm = std::fs::read_to_string(format!("/proc/{}/comm", guard.as_raw_nonzero()));
+        let _ = task.kill();
+        let _ = task.wait();
+        assert_eq!(cwd.as_deref(), Some(std::path::Path::new("/")));
+        #[cfg(target_os = "linux")]
+        assert_eq!(comm.unwrap(), "task-guard\n");
+    }
+
+    fn slow_hook() {
+        let pause = libc::timespec {
+            tv_sec: 1,
+            tv_nsec: 0,
+        };
+        // SAFETY: nanosleep on a local.
+        unsafe { libc::nanosleep(&pause, std::ptr::null_mut()) };
+    }
+
+    #[test]
+    fn a_guard_that_does_not_report_in_time_fails_closed() {
+        let mut task = sleeper();
+        let pgid = Pid::from_raw(task.id() as i32).unwrap();
+        let start = std::time::Instant::now();
+        let started = fork_guard(
+            rustix::process::getpid(),
+            pgid,
+            Some(slow_hook),
+            std::time::Duration::from_millis(100),
+        );
+        let took = start.elapsed();
+        // The late guard goes on to watch the group; ending the group ends it.
+        let _ = task.kill();
+        let _ = task.wait();
+        let e = started.unwrap_err();
+        assert!(e.to_string().contains("did not start"), "{e}");
+        assert!(took < std::time::Duration::from_millis(900), "{took:?}");
     }
 }
