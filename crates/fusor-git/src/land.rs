@@ -232,6 +232,9 @@ pub struct LandHooks<'a> {
     /// After each target is written, with how: `exchange`, `no-replace`, `stage-then-unlink`
     /// or `restat-rename` (the fallback without the atomic calls).
     pub wrote: Option<Box<dyn Fn(&Path, &str) + 'a>>,
+    /// Before each directory the write phase touched is synced, with its path relative to the
+    /// root (empty for the root).
+    pub fsync: Option<Box<dyn Fn(&Path) -> io::Result<()> + 'a>>,
 }
 
 /// [`apply`] with test hooks.
@@ -275,6 +278,9 @@ trait Hooks {
         true
     }
     fn wrote(&self, _path: &Path, _how: &str) {}
+    fn fsync(&self, _dir: &Path) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 struct NoHooks;
@@ -311,6 +317,9 @@ impl Hooks for LandHooks<'_> {
         if let Some(f) = &self.wrote {
             f(path, how);
         }
+    }
+    fn fsync(&self, dir: &Path) -> io::Result<()> {
+        self.fsync.as_ref().map_or(Ok(()), |f| f(dir))
     }
 }
 
@@ -962,6 +971,8 @@ impl Landing<'_> {
     fn write(&self, done: &mut Vec<PathBuf>) -> Result<(), Stop> {
         let format = self.h.hash_object_format();
         let atomic = self.hooks.atomic_calls();
+        let stage_rel = PathBuf::from(self.stage_path.file_name().unwrap_or_default());
+        let mut touched = Touched::default();
         for (i, (f, comps)) in self.files.iter().zip(self.targets).enumerate() {
             if f.after.is_some() {
                 continue;
@@ -984,6 +995,8 @@ impl Landing<'_> {
                 }
                 Err(e) => return Err(e.into()),
             }
+            touched.add(rel(parent), &dir)?;
+            touched.add(stage_rel.clone(), self.stage)?;
             self.hooks.after_swap(&f.path)?;
             if !self.slot_holds(&slot, &pre, &f.before) {
                 return Err(self.put_back(&dir, &last[0], &slot, &f.path, false));
@@ -1018,6 +1031,7 @@ impl Landing<'_> {
                 if unlinkat(&dir, &last[0], true).is_err() {
                     break;
                 }
+                touched.add(rel(parent), &dir)?;
             }
         }
 
@@ -1027,7 +1041,7 @@ impl Landing<'_> {
             }
             self.hooks.before_rename(&f.path)?;
             let (parent, last) = comps.split_at(comps.len() - 1);
-            let Some(dir) = make_parents(self.root, parent)? else {
+            let Some(dir) = make_parents(self.root, parent, &mut touched)? else {
                 return Err(Stop::Moved(f.path.clone()));
             };
             let mut found = look(&dir, &last[0])?;
@@ -1094,10 +1108,17 @@ impl Landing<'_> {
                 }
                 _ => return Err(Stop::Moved(f.path.clone())),
             };
+            touched.add(rel(parent), &dir)?;
+            touched.add(stage_rel.clone(), self.stage)?;
             self.hooks.wrote(&f.path, how);
             done.push(f.path.clone());
         }
-        let _ = fsync(self.root);
+        // Each directory whose entries changed, once: without this a power loss could undo a
+        // rename the journal goes on to record.
+        for (path, dir) in &touched.dirs {
+            self.hooks.fsync(path)?;
+            fsync(dir)?;
+        }
         Ok(())
     }
 
@@ -1136,6 +1157,23 @@ impl Landing<'_> {
                 ),
             )),
         }
+    }
+}
+
+/// The directories whose entries a landing changed, each once, to sync at the end.
+#[derive(Default)]
+struct Touched {
+    seen: std::collections::HashSet<(u64, u64)>,
+    dirs: Vec<(PathBuf, Dir)>,
+}
+
+impl Touched {
+    fn add(&mut self, path: PathBuf, dir: &Dir) -> io::Result<()> {
+        let st = dir.stat()?;
+        if self.seen.insert((st.dev, st.ino)) {
+            self.dirs.push((path, dir.open_dir(b".")?));
+        }
+        Ok(())
     }
 }
 
@@ -1272,15 +1310,15 @@ fn open_parent(root: &Dir, comps: &[Vec<u8>]) -> io::Result<Parent> {
 
 /// Opens `comps` from `root`, making each missing directory (`0777` under the umask). `None`
 /// if a component is not a directory of exactly that name.
-fn make_parents(root: &Dir, comps: &[Vec<u8>]) -> io::Result<Option<Dir>> {
+fn make_parents(root: &Dir, comps: &[Vec<u8>], touched: &mut Touched) -> io::Result<Option<Dir>> {
     let mut cur = root.open_dir(b".")?;
-    for c in comps {
+    for (k, c) in comps.iter().enumerate() {
         let st = match look(&cur, c)? {
             Look::Exact(st) => st,
             Look::Folded(_) => return Ok(None),
             Look::Missing => {
                 match mkdirat(&cur, c, 0o777) {
-                    Ok(()) => {}
+                    Ok(()) => touched.add(rel(&comps[..k]), &cur)?,
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                     Err(e) => return Err(e),
                 }
@@ -1580,7 +1618,18 @@ fn writable(dir: &Dir) -> io::Result<()> {
     Ok(())
 }
 
+/// Syncs a directory: `F_FULLFSYNC` on macOS, where `fsync` does not reach the disk (falling
+/// back to `fsync` on a filesystem without it), `fsync` elsewhere.
 fn fsync(dir: &Dir) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: the descriptor is open.
+        match check(unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_FULLFSYNC) }) {
+            Ok(_) => return Ok(()),
+            Err(e) if unsupported(&e) || e.raw_os_error() == Some(libc::ENOTTY) => {}
+            Err(e) => return Err(e),
+        }
+    }
     // SAFETY: the descriptor is open.
     check(unsafe { libc::fsync(dir.as_raw_fd()) })?;
     Ok(())

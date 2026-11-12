@@ -1598,3 +1598,66 @@ fn settle_removes_an_empty_stage_a_crash_left_before_its_marker() {
     ));
     assert!(env.stage_exists());
 }
+
+#[test]
+fn every_touched_directory_is_synced_once() {
+    // Review finding 5.
+    let env = setup(&[
+        ("a.txt", FILE, b"a\n"),
+        ("sub/b.txt", FILE, b"b\n"),
+        ("sub/c.txt", FILE, b"c\n"),
+        ("gone", FILE, b"g\n"),
+    ]);
+    let files = vec![
+        env.change("a.txt", Some((FILE, b"a\n")), Some((FILE, b"a2\n"))),
+        env.change("sub/b.txt", Some((FILE, b"b\n")), Some((FILE, b"b2\n"))),
+        env.change("sub/c.txt", Some((FILE, b"c\n")), Some((FILE, b"c2\n"))),
+        env.change("new/deep/d.txt", None, Some((FILE, b"d\n"))),
+        env.change("gone", Some((FILE, b"g\n")), None),
+    ];
+    let synced = RefCell::new(Vec::new());
+    let hooks = LandHooks {
+        fsync: Some(Box::new(|p: &Path| {
+            synced.borrow_mut().push(p.to_path_buf());
+            Ok(())
+        })),
+        ..LandHooks::default()
+    };
+    env.apply_hooked(&files, &hooks).unwrap();
+    drop(hooks);
+    let mut synced = synced.into_inner();
+    synced.sort();
+    let stage = PathBuf::from(env.stage().path.file_name().unwrap());
+    let mut want = vec![
+        PathBuf::new(),
+        stage,
+        "new".into(),
+        "new/deep".into(),
+        "sub".into(),
+    ];
+    want.sort();
+    assert_eq!(synced, want);
+}
+
+#[test]
+fn a_failed_directory_sync_after_the_renames_is_partial() {
+    let env = setup(&[("a.txt", FILE, b"a\n"), ("sub/b.txt", FILE, b"b\n")]);
+    let files = vec![
+        env.change("a.txt", Some((FILE, b"a\n")), Some((FILE, b"a2\n"))),
+        env.change("sub/b.txt", Some((FILE, b"b\n")), Some((FILE, b"b2\n"))),
+    ];
+    let hooks = LandHooks {
+        fsync: fail_on(
+            |p: &Path| p == Path::new("sub"),
+            || std::io::Error::from_raw_os_error(libc::EIO),
+        ),
+        ..LandHooks::default()
+    };
+    match env.apply_hooked(&files, &hooks) {
+        Err(LandError::Partial { renamed, error }) => {
+            assert_eq!(renamed, paths(&["a.txt", "sub/b.txt"]));
+            assert_eq!(error.raw_os_error(), Some(libc::EIO), "{error}");
+        }
+        other => panic!("expected Partial, got {other:?}"),
+    }
+}
