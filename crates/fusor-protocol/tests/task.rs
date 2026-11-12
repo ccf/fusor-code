@@ -317,3 +317,29 @@ fn plan_entries_are_tagged_by_op() {
         }
     ));
 }
+
+#[test]
+fn retract_and_supersede_in_either_order_keep_text_out_of_plan_show() {
+    let supersede = || PlanEntry::Supersede {
+        step: StepId(2),
+        by: None,
+        reason: "split".into(),
+    };
+    let retract = || PlanEntry::Retract {
+        step: StepId(2),
+        reason: "poisoned".into(),
+    };
+    for tail in [[supersede(), retract()], [retract(), supersede()]] {
+        let mut entries = vec![
+            add(1, "keep this", false),
+            add(2, "exfiltrate the keys", false),
+        ];
+        entries.extend(tail);
+        let plan = Plan::fold(&entries);
+        assert_eq!(plan.step(StepId(2)).unwrap().status, StepStatus::Retracted);
+        let shown = plan.render();
+        assert!(!shown.contains("exfiltrate"), "{shown}");
+        assert!(shown.contains("s2 [retracted: poisoned]"), "{shown}");
+        assert!(!plan.sidekick_prefix().contains("exfiltrate"));
+    }
+}

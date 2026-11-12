@@ -530,3 +530,42 @@ fn session_outcome_reported_serializes_snake_case() {
         json!("reported")
     );
 }
+
+#[test]
+fn old_journal_lines_without_defaulted_fields_still_read() {
+    use fusor_protocol::journal::{HoldReason, JournalEntry};
+    let sha = "c".repeat(40);
+    let reverted: JournalEntry =
+        serde_json::from_value(json!({"type":"landing_reverted","landing":"L1","superseding":sha}))
+            .unwrap();
+    assert!(
+        matches!(reverted, JournalEntry::LandingReverted { unrestored, .. } if unrestored.is_empty())
+    );
+
+    for reason in [
+        json!({"tree_moved":{"paths":["a"]}}),
+        json!({"branch_changed":{}}),
+    ] {
+        let held: JournalEntry =
+            serde_json::from_value(json!({"type":"landing_held","landing":"L1","reason":reason}))
+                .unwrap();
+        let JournalEntry::LandingHeld { reason, .. } = held else {
+            panic!("{held:?}")
+        };
+        match reason {
+            HoldReason::TreeMoved { landed_paths, .. }
+            | HoldReason::BranchChanged { landed_paths } => assert!(landed_paths.is_empty()),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    let approval: JournalEntry = serde_json::from_value(json!({
+        "type":"approval","task":"t1","command":"merge t1",
+        "answer":{"answer":"yes","source":"user"}
+    }))
+    .unwrap();
+    assert!(matches!(
+        approval,
+        JournalEntry::Approval { exec_key: None, .. }
+    ));
+}
