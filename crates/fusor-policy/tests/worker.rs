@@ -785,8 +785,12 @@ fn attached_short_option_values_are_paths() {
                 format!("cargo build --target-dir={repo}/t"),
                 format!("cargo build --out-dir=build:{repo}/t"),
                 format!("cargo build --out-dir=build,{repo}/t"),
+                // A value glued onto an option cluster.
+                format!("tar -cvf{repo}/x.tar src"),
+                format!("sort -uo{repo}/x a"),
+                format!("pip install -qt{repo}/v x"),
             ] {
-                assert_deny_with(&bash(&p, &cmd, &e.work), "a sidekick cannot write");
+                assert_deny_with(&bash(&p, &cmd, &e.work), "a sidekick cannot");
             }
             let d = bash(&p, &format!("make -C{elsewhere}"), &e.work);
             assert_ne!(d, Decision::Allow);
@@ -844,6 +848,22 @@ fn worker_limits_hold_under_bypass() {
             "cp through ~+",
         );
         check(bash(&p, "rm *.o", &e.work), "glob argument of a writer");
+        check(
+            bash(&p, "cat < ~+/../../t2/work/a", &e.work),
+            "input redirect through ~+",
+        );
+        check(
+            bash(&p, &format!("D={repo}; cat < $D/x"), &e.work),
+            "input redirect through a variable",
+        );
+        check(
+            bash(&p, "xargs touch < list.txt", &e.work),
+            "writer fed on stdin",
+        );
+        check(
+            bash(&p, &format!("xargs touch <<< {repo}/x"), &e.work),
+            "writer fed by a herestring",
+        );
         check(bash(&p, "ls", &e.base.join("elsewhere")), "cwd outside");
         check(
             bash(
@@ -1024,4 +1044,24 @@ fn worker_allow_rule_needs_cwd_inside_task() {
     let notes = e.task.join("notes/x");
     assert_eq!(write(&p, &notes, &e.work), Decision::Allow);
     assert_ask(&write(&p, &notes, &e.base.join("elsewhere")));
+}
+
+/// A path a command only reads is denied as "cannot reach", not "cannot write".
+#[test]
+fn never_write_reason_names_reach_for_non_write_operands() {
+    let e = Env::new();
+    let p = e.worker(PermissionMode::BypassPermissions, false);
+    let repo = e.repo.display().to_string();
+    match bash(&p, &format!("cat $X {repo}/a"), &e.work) {
+        Decision::Deny { reason } => {
+            assert!(reason.starts_with("a sidekick cannot reach"), "{reason}")
+        }
+        d => panic!("expected Deny, got {d:?}"),
+    }
+    match bash(&p, &format!("cp src/a {repo}/x"), &e.work) {
+        Decision::Deny { reason } => {
+            assert!(reason.starts_with("a sidekick cannot write"), "{reason}")
+        }
+        d => panic!("expected Deny, got {d:?}"),
+    }
 }

@@ -2342,8 +2342,8 @@ fn harness_tool(p: &Policy, call: &ToolCall) -> Outcome {
     }
 }
 
-/// The words of `c` that may name paths: every argument, the value attached to a short
-/// option (`-C<dir>`, `-o<file>`), the part after an `=` (`--manifest-path=DIR`) and each
+/// The words of `c` that may name paths: every argument, every suffix of a short option
+/// or cluster, which may carry a value (`-C<dir>`, `-cvf<file>`), the part after an `=` (`--manifest-path=DIR`) and each
 /// of its `:` and `,` parts, assignment values, and the command name when it has a `/`.
 fn path_words(c: &SimpleCommand) -> Vec<&str> {
     let mut out = Vec::new();
@@ -2358,11 +2358,12 @@ fn path_words(c: &SimpleCommand) -> Vec<&str> {
     {
         let w = w.as_str();
         out.push(w);
+        // A value may be glued on after any letter of a cluster (`-cvf<file>`), so every
+        // suffix counts.
         if !w.starts_with("--")
             && let Some(rest) = w.strip_prefix('-')
-            && let Some((i, _)) = rest.char_indices().nth(1)
         {
-            out.push(&rest[i..]);
+            out.extend(rest.char_indices().skip(1).map(|(i, _)| &rest[i..]));
         }
         if let Some((_, value)) = w.split_once('=')
             && !value.is_empty()
@@ -2377,6 +2378,11 @@ fn path_words(c: &SimpleCommand) -> Vec<&str> {
     }
     out
 }
+
+/// Commands that write or remove every operand they name.
+const OPERAND_WRITERS: &[&str] = &[
+    "rm", "rmdir", "unlink", "touch", "mkdir", "truncate", "chmod", "chown", "chgrp", "shred",
+];
 
 /// Whether `c` writes everything below a directory it names: `rm -r`, `chmod -R`,
 /// `chown -R`, `chgrp -R`, `find ... -delete` and `rsync --delete`.
@@ -2426,6 +2432,13 @@ fn worker_bash(
             path.display()
         )))
     };
+    // An operand not known to be written may be read: it is out of reach.
+    let unreachable = |path: &Path| {
+        Some(Outcome::Deny(format!(
+            "a sidekick cannot reach {}",
+            path.display()
+        )))
+    };
     for c in cmds {
         // `cd` moves the shell and writes nothing; where it moves to is in `cwds`.
         let moves = strip_wrappers(&c.argv, Strip::All)
@@ -2434,6 +2447,16 @@ fn worker_bash(
         let writes = !moves && !is_read_only(c);
         for r in c.redirects.iter().filter(|r| !r.is_data()) {
             let Some(target) = r.output_file() else {
+                if r.input_file().is_some() && r.is_risky() {
+                    asks.push((
+                        AskKind::Sticky,
+                        format!(
+                            "`{}` reads from {}, a path known only at run time, which may be outside the task directory",
+                            show(c),
+                            r.target
+                        ),
+                    ));
+                }
                 continue;
             };
             if r.is_risky() {
@@ -2457,7 +2480,25 @@ fn worker_bash(
             if let Some(cwd) = cwds.iter().find(|cwd| w.never_write(cwd).is_some()) {
                 return deny(cwd);
             }
+            // Arguments arriving on stdin may name any path.
+            if args_from_stdin(&c.argv) {
+                asks.push((
+                    AskKind::Sticky,
+                    format!(
+                        "`{}` takes its arguments from standard input, which may name paths outside the task directory",
+                        show(c)
+                    ),
+                ));
+            }
             let recursive = recursive_writer(c);
+            let Writes { targets, sources } = write_targets(strip_wrappers(&c.argv, Strip::All));
+            // Commands whose every operand is written, and the operands M0 knows are.
+            let operands_written = strip_wrappers(&c.argv, Strip::All)
+                .first()
+                .is_some_and(|n| OPERAND_WRITERS.contains(&basename(n).as_str()));
+            let written = |word: &str| {
+                recursive || operands_written || targets.iter().chain(&sources).any(|t| t == word)
+            };
             for word in &words {
                 if run_time_word(c, word) {
                     asks.push((
@@ -2470,7 +2511,11 @@ fn worker_bash(
                 }
                 for path in cwds.iter().flat_map(|cwd| resolve(word, cwd, &p.home)) {
                     if w.never_write(&path).is_some() || (recursive && w.holds_never_write(&path)) {
-                        return deny(&path);
+                        return if written(word) {
+                            deny(&path)
+                        } else {
+                            unreachable(&path)
+                        };
                     }
                 }
             }
