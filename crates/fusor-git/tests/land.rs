@@ -2384,3 +2384,25 @@ fn a_macro_in_the_global_attributes_file_also_counts() {
     assert!(in_tree(&env, &snap, "vault/token").is_none());
     assert!(filtered(&snap, "vault/token"), "{:?}", snap.flags);
 }
+
+#[test]
+fn a_macro_redefining_a_linguist_name_fails_closed() {
+    // Greptile on PR #33: `linguist-*` is allowed by prefix, so a macro of that name must be
+    // denied too.
+    let env = setup(&[(
+        ".gitattributes",
+        FILE,
+        b"[attr]linguist-secret filter=fake\n",
+    )]);
+    put(
+        &env.dir,
+        "vault/.gitattributes",
+        FILE,
+        b"* linguist-secret\n",
+    );
+    put(&env.dir, "vault/token", FILE, b"TOKEN3\n");
+    let snap = env.snapshot();
+    assert!(in_tree(&env, &snap, "vault/token").is_none());
+    assert!(filtered(&snap, "vault/token"), "{:?}", snap.flags);
+    assert!(!in_harness(&env, b"TOKEN3\n"));
+}
