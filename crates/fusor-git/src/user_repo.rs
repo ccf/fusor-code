@@ -212,6 +212,24 @@ impl UserRepo {
         })
     }
 
+    /// The attribute files that apply outside the tree: the repo's `info/attributes` and the
+    /// user's `core.attributesFile` (or git's default, `$XDG_CONFIG_HOME/git/attributes` or
+    /// `~/.config/git/attributes`). A config that cannot be read is an error.
+    pub fn attribute_files(&self) -> Result<Vec<PathBuf>, GitError> {
+        let mut files = vec![self.common_dir.join("info").join("attributes")];
+        match self.git.config_get("core.attributesFile", Some("path"))? {
+            Some(v) => files.push(self.root.join(v)),
+            None => {
+                let base = match self.git.env().xdg_config_home() {
+                    Some(x) => Some(x.to_path_buf()),
+                    None => self.git.env().home().map(|h| h.join(".config")),
+                };
+                files.extend(base.map(|b| b.join("git").join("attributes")));
+            }
+        }
+        Ok(files)
+    }
+
     fn default_excludes_file(&self) -> Option<PathBuf> {
         let base = match self.git.env().xdg_config_home() {
             Some(x) => x.to_path_buf(),
@@ -315,24 +333,22 @@ impl UserRepo {
         pathlike.then_some(rel)
     }
 
-    /// Ruling 48: of `paths`, those whose attributes at `HEAD` (and in `info/attributes`) make
-    /// git convert content (a `filter`, `ident` or `working-tree-encoding`, or `eol=crlf`),
-    /// each with the attributes that did, such as `filter=lfs`.
+    /// Ruling 48: of `paths`, those whose attributes at commit `source` (and in
+    /// `info/attributes`) make git convert content (a `filter`, `ident` or
+    /// `working-tree-encoding`, or `eol=crlf`), each with the attributes that did, such as
+    /// `filter=lfs`. A snapshot passes the `HEAD` it fed, so a commit made since cannot change
+    /// which paths keep their base.
     pub fn conversion_attrs(
         &self,
         paths: &[PathBuf],
+        source: &GitSha,
     ) -> Result<BTreeMap<PathBuf, String>, GitError> {
         let mut found: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
         if paths.is_empty() {
             return Ok(BTreeMap::new());
         }
-        for (path, attr, value) in self.git.check_attr(&CONVERSION_ATTRS, paths)? {
-            let converts = match attr.as_str() {
-                "eol" => value == "crlf",
-                "text" => false,
-                _ => value != "unspecified" && value != "unset",
-            };
-            if converts {
+        for (path, attr, value) in self.git.check_attr(&CONVERSION_ATTRS, paths, source)? {
+            if converts(&attr, &value) {
                 found
                     .entry(path)
                     .or_default()
@@ -340,6 +356,44 @@ impl UserRepo {
             }
         }
         Ok(found.into_iter().map(|(p, v)| (p, v.join(" "))).collect())
+    }
+
+    /// A [`ConversionChecker`] at commit `source`: Ruling 48 for paths not in that commit,
+    /// such as a snapshot's new files, asked one at a time from one `check-attr --stdin`.
+    pub fn conversion_checker(&self, source: &GitSha) -> Result<ConversionChecker, GitError> {
+        Ok(ConversionChecker {
+            attrs: self.git.attr_checker(&CONVERSION_ATTRS, source)?,
+        })
+    }
+}
+
+/// Whether attribute `attr` with `value` makes git convert content (Ruling 48).
+fn converts(attr: &str, value: &str) -> bool {
+    match attr {
+        "eol" => value == "crlf",
+        "text" => false,
+        _ => value != "unspecified" && value != "unset",
+    }
+}
+
+/// Answers Ruling 48's question for paths learnt one at a time, at one commit (see
+/// [`UserRepo::conversion_checker`]).
+pub struct ConversionChecker {
+    attrs: crate::runner::AttrChecker,
+}
+
+impl ConversionChecker {
+    /// The attributes that make git convert `path`'s content, such as `filter=git-crypt`, or
+    /// `None` if it would be stored as it is.
+    pub fn check(&mut self, path: &Path) -> Result<Option<String>, GitError> {
+        let found: Vec<String> = self
+            .attrs
+            .check(path)?
+            .into_iter()
+            .filter(|(a, v)| converts(a, v))
+            .map(|(a, v)| format!("{a}={v}"))
+            .collect();
+        Ok((!found.is_empty()).then(|| found.join(" ")))
     }
 }
 

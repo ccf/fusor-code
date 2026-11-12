@@ -60,11 +60,13 @@ pub struct TreeChange {
     pub path: PathBuf,
 }
 
-/// The result of [`HarnessRepo::merge_tree`]: the merged tree, and the paths that conflicted
-/// (empty for a clean merge).
+/// The result of [`HarnessRepo::merge_tree`]: the merged tree, whether git called the merge
+/// clean (its exit status), and the paths that conflicted: the conflicted files, then the paths
+/// git's conflict messages name. A merge that is not clean may name no path at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeTree {
     pub tree: GitSha,
+    pub clean: bool,
     pub conflicts: Vec<PathBuf>,
 }
 
@@ -311,8 +313,8 @@ impl HarnessRepo {
     }
 
     /// A three-way merge of trees in the harness repo (`merge-tree --write-tree` with
-    /// `base` as the merge base). The result's tree holds conflict markers where `conflicts`
-    /// is non-empty.
+    /// `base` as the merge base). The result's tree holds conflict markers where it is not
+    /// clean. Exit 0 is clean and exit 1 conflicted, whatever paths are listed.
     pub fn merge_tree(
         &self,
         base: &GitSha,
@@ -325,37 +327,68 @@ impl HarnessRepo {
             "--write-tree",
             "-z",
             "--name-only",
-            "--no-messages",
             &base_arg,
             ours.as_str(),
             theirs.as_str(),
         ]
         .map(OsStr::new);
         let out = self.git.output(&args, None)?;
-        // Exit 0 is clean, 1 is conflicted; anything else failed.
-        if !matches!(out.status.code(), Some(0 | 1)) {
-            return Err(runner::failed(
-                args.iter()
-                    .map(|a| a.to_string_lossy().into_owned())
-                    .collect(),
-                &out,
-            ));
-        }
+        let clean = match out.status.code() {
+            Some(0) => true,
+            Some(1) => false,
+            _ => {
+                return Err(runner::failed(
+                    args.iter()
+                        .map(|a| a.to_string_lossy().into_owned())
+                        .collect(),
+                    &out,
+                ));
+            }
+        };
+        let bad = || GitError::Output {
+            argv: vec!["merge-tree".into()],
+            detail: String::from_utf8_lossy(&out.stdout).into_owned(),
+        };
+        // `<tree> NUL`, then on a conflict the conflicted paths each `NUL`-ended and an empty
+        // field, then each message as `<n> NUL <path>... NUL <type> NUL <text> NUL`.
         let mut fields = out.stdout.split(|b| *b == 0);
         let tree = fields.next().unwrap_or_default();
         let tree = std::str::from_utf8(tree)
             .ok()
             .and_then(|t| GitSha::parse(t).ok())
-            .ok_or_else(|| GitError::Output {
-                argv: vec!["merge-tree".into()],
-                detail: String::from_utf8_lossy(&out.stdout).into_owned(),
-            })?;
-        let mut conflicts: Vec<PathBuf> = fields
-            .filter(|f| !f.is_empty())
-            .map(|f| PathBuf::from(OsStr::from_bytes(f)))
-            .collect();
+            .ok_or_else(bad)?;
+        let mut conflicts: Vec<PathBuf> = Vec::new();
+        if !clean {
+            for f in fields.by_ref() {
+                if f.is_empty() {
+                    break;
+                }
+                conflicts.push(PathBuf::from(OsStr::from_bytes(f)));
+            }
+            while let Some(n) = fields.next() {
+                if n.is_empty() {
+                    continue;
+                }
+                let n: usize = std::str::from_utf8(n)
+                    .ok()
+                    .and_then(|n| n.parse().ok())
+                    .ok_or_else(bad)?;
+                for _ in 0..n {
+                    let p = fields.next().ok_or_else(bad)?;
+                    conflicts.push(PathBuf::from(OsStr::from_bytes(p)));
+                }
+                // The conflict type and the message text.
+                fields.next().ok_or_else(bad)?;
+                fields.next().ok_or_else(bad)?;
+            }
+        }
+        conflicts.sort();
         conflicts.dedup();
-        Ok(MergeTree { tree, conflicts })
+        Ok(MergeTree {
+            tree,
+            clean,
+            conflicts,
+        })
     }
 
     /// The entries that differ between trees (or commits) `old` and `new`, recursively and

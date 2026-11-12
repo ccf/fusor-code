@@ -637,14 +637,18 @@ fn conversion_attrs_name_filtered_paths() {
         ".gitattributes",
         "*.bin filter=lfs\n*.bat eol=crlf\n*.txt text\n",
     );
+    let with_attrs = fx.head(&repo);
     let user = fx.discover(&repo);
     let attrs = user
-        .conversion_attrs(&[
-            PathBuf::from("a.bin"),
-            PathBuf::from("b.bat"),
-            PathBuf::from("c.txt"),
-            PathBuf::from("README.md"),
-        ])
+        .conversion_attrs(
+            &[
+                PathBuf::from("a.bin"),
+                PathBuf::from("b.bat"),
+                PathBuf::from("c.txt"),
+                PathBuf::from("README.md"),
+            ],
+            &with_attrs,
+        )
         .unwrap();
     assert_eq!(
         attrs.keys().collect::<Vec<_>>(),
@@ -652,6 +656,18 @@ fn conversion_attrs_name_filtered_paths() {
     );
     assert!(attrs[Path::new("a.bin")].contains("filter=lfs"));
     assert!(attrs[Path::new("b.bat")].contains("eol=crlf"));
+
+    // The attributes come from the commit asked for, not the user's live HEAD: a commit that
+    // drops the filter line does not unflag a.bin when the older commit is named.
+    fx.commit(&repo, ".gitattributes", "");
+    let now = user
+        .conversion_attrs(&[PathBuf::from("a.bin")], &fx.head(&repo))
+        .unwrap();
+    assert!(now.is_empty(), "{now:?}");
+    let then = user
+        .conversion_attrs(&[PathBuf::from("a.bin")], &with_attrs)
+        .unwrap();
+    assert!(then[Path::new("a.bin")].contains("filter=lfs"));
 }
 
 #[test]
