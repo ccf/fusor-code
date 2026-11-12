@@ -5,7 +5,8 @@ Decision record for M0 Task 17. ADR-002 runs every task in its own git clone, so
 ## Decision
 
 1. **Harness repo.** The harness keeps one bare repo per user repo at `~/.fusor/repos/<hash>.git`. It creates it once with `git clone --bare --local --no-hardlinks` (a byte copy of the object files, sharing no inode with the user's repo) and keeps it current with `git fetch` from the user's repo. Creation took 8.4 s for the full Linux history (5.7 GB) on APFS; a fetch takes 0.01 to 1.2 s.
-2. **Task clone.** Each task clone is `git clone --shared --no-checkout <harness repo> <task dir>`, then `git remote remove origin`, then a checkout or a snapshot copy. The clone borrows objects through alternates and owns none of the harness repo's files. It costs 0.01 to 0.04 s and about 10 MB (the index) for the kernel. Before the clone, the harness pins the task's base commit as `refs/fusor/base/<task>` in the harness repo. The harness repo never runs gc on its own (`gc.auto 0`); the harness runs gc only between tasks, with the pins in place.
+2. **Task clone.** Each task clone is `git clone --shared --no-checkout --no-tags --single-branch <harness repo> <task dir>`, then `git remote remove origin`, then a checkout of the pinned base or a snapshot copy. The clone borrows objects through alternates and owns none of the harness repo's files. It costs 0.01 to 0.04 s, and its `.git` holds about 10 MB for the kernel, mostly the index (see the note under Task clones for the APFS figure). `--no-tags` matters: a default clone copies every tag, and a tag whose target the harness later prunes breaks the clone. Every borrower pins its base in the harness repo for as long as it lives: a task as `refs/fusor/base/<task>`, a template as `refs/fusor/template/<template>`. A template is evicted before its pin is dropped. The harness repo never runs gc on its own (`gc.auto 0`); the harness runs gc only with all pins in place.
+   A shallow user repo needs a different path: git silently ignores `--shared` for a shallow source (see Task clones).
 3. **Rejected:** `--local` with hardlinks shares inodes, and an in-place write through the task clone corrupted the repo it came from (shown below). `--no-local` took 3.5 minutes per kernel clone on the Mac and 7 minutes in the Linux VM, so it stays in the eval runner only, where the history strip needs it.
 4. **Setup snapshots.** The harness prepares one template per base commit and setup (a task clone with `node_modules`, `target` or similar in place) and gives each task a copy of it:
 
@@ -14,12 +15,19 @@ Decision record for M0 Task 17. ADR-002 runs every task in its own git clone, so
    | APFS (macOS) | `clonefile(2)` on the whole directory, one call | 0.94 s | ~35 MB of metadata |
    | Btrfs | `btrfs subvolume snapshot` when the template is a subvolume, else `cp -a --reflink=always` | 0.004 s / 2.3 s | none visible |
    | XFS (reflink=1) | `cp -a --reflink=always` | 1.8 s | 64 MB |
-   | ext4 and anything else | **fallback:** a fresh `--shared` clone and checkout, then `cp -a` of the setup output | 4.4 s checkout | full size |
+   | ext4 and anything else | **fallback:** `cp -a` of the whole template | 2.5 s | full size, 1.95 GB |
 
    The harness probes the filesystem once per harness repo: it tries a clone or reflink of a small file in the template's directory and falls back to the plain path on `ENOTSUP`, `EXDEV` or a failed `--reflink=always`. Hardlinked copies (`cp -al`) are never a fallback, for the same reason as `--local`.
-5. **Index settings.** Every copy changes inode numbers, so git re-reads and re-hashes every tracked file on the first `git status`. The template's config sets `core.checkStat=minimal` and `core.trustctime=false`, which cut the kernel's first status after a copy from 14.8 s to 0.94 s on APFS and from 8.7 s to 0.06 s on XFS.
+5. **Index settings.** Every copy changes inode numbers, so git re-reads and re-hashes every tracked file on the first `git status`. The template's config sets `core.checkStat=minimal` and `core.trustctime=false`, which cut the kernel's first status after a copy from 14.8 s to 0.94 s on APFS and from 8.7 s to 0.06 s on XFS (single runs). The cost is a blind spot: a same-size rewrite that also restores the mtime is invisible to the task's own `git status`. The harness's capture of the result does not rely on the task's index (rule 2 below).
 
-The three ADR-002 attacks (a `post-merge` hook, `core.fsmonitor`, `git stash clear`) reached the user's repo from a linked worktree and did not reach it from a task clone, on both git versions tested. Two limits remain, and M1 must cover them. "No remote" does not stop a push by path, so the sandbox must deny writes to the user's repo and the harness repo. The harness must also never run porcelain git in a task clone with that clone's own config.
+The three ADR-002 attacks (a `post-merge` hook, `core.fsmonitor`, `git stash clear`) reached the user's repo from a linked worktree. From a task clone they did not reach it, on both git versions tested. What a task clone protects is the user's git state: config, hooks directory, refs and stash. It does not protect the user from the content of the result. **The sandbox is off by default** (`docs/specs/2026-11-11-sandbox-spike.md`). Without it, the task clone guards against accidents, not against a hostile agent, which can write to the user's `.git` by path.
+
+M1 must also follow these rules, each tested below:
+
+1. **Deny writes in the sandbox.** "No remote" does not stop a push by path. The sandbox must deny writes to the user's repo, to `~/.fusor/repos` and to the template directory, and template setup runs under the same sandbox as a task.
+2. **No unsandboxed git loads the task clone's own config, `info/attributes` or hooks.** A `-c` override list cannot be complete, because filter, diff and merge drivers are named by the agent. To capture the result, including uncommitted work, the harness runs git with the harness repo as `--git-dir`, the task directory as `--work-tree` and a harness-owned temporary index, or it runs git inside the sandbox.
+3. **No git discovery in a task directory.** The agent can replace `.git` with a gitfile pointing at the user's repo. Before any git operation on a task, the harness checks with `lstat` that `<task>/.git` is a real directory, and it never uses `git -C <task>` with discovery. It never fetches into, or pushes into, a task clone: both run the clone's `core.alternateRefsCommand`.
+4. **Hooks carried in the tree are flagged.** If the user's repo runs hooks from tracked files (a worktree-relative `core.hooksPath`, `.husky/`, `lefthook.yml`, `.pre-commit-config.yaml`), a change to those paths in a result is flagged. The result is delivered for review without a checkout in the user's worktree: as a diff, or checked out in a harness-owned directory with hooks off.
 
 ## Method
 
@@ -36,7 +44,7 @@ The three ADR-002 attacks (a `post-merge` hook, `core.fsmonitor`, `git stash cle
 | Fusor | `e8103288` (main at the spike) | 153 | 116 commits, 1.2 MB | `target/` from a debug build, 4.3 GB, 33,793 entries |
 | `axios/axios` | `4ee8d46f` (2026-11-11) | 532 | full, 2,281 commits, 30 MB | `node_modules/` from `npm ci`, 199 MB, 16,977 entries |
 
-The kernel was first cloned shallow, but git ignores `--local` and `--shared` for a shallow source, so I fetched the full history. `npm ci` ran with `--ignore-scripts` (7.3 s, warm npm cache), and no dependency code ran on the host. I did not build cargo on the host, for the same reason. The Rust setup snapshot instead uses a real `target/` from a debug build of a Fusor worktree on this machine. I copied it in rather than building it during the spike. Cargo is measured for clones only.
+The kernel was first cloned shallow, but git ignores `--local` and `--shared` for a shallow source, so I fetched the full history. What that means for shallow user repos is under Task clones. `npm ci` ran with `--ignore-scripts` (7.3 s, warm npm cache), and no dependency code ran on the host. I did not build cargo on the host, for the same reason. The Rust setup snapshot instead uses a real `target/` from a debug build of a Fusor worktree on this machine. I copied it in rather than building it during the spike. Cargo is measured for clones only.
 
 **What "space" means.** On Linux, space is the drop in free space after a sync, on an otherwise idle loop filesystem. On the Mac, free space moved by up to 1 GB at idle, because other work shares the disk. Mac git-dir sizes therefore come from `du` with the harness repo counted once, which counts a hardlinked file once. Mac snapshot space is the free-space drop, and it is only meaningful well above 100 MB. Btrfs reports no free-space drop for reflinks and snapshots, because it allocates metadata in large chunks.
 
@@ -45,12 +53,15 @@ The kernel was first cloned shallow, but git ignores `--local` and `--shared` fo
 - `measure.py` takes the clone and snapshot measurements and prints JSON lines;
 - `clonefile-dir.c` makes the one-call directory clone on macOS;
 - `linux-run.sh` is the container side;
+- `bare-modes.sh` times harness-repo creation by copy and by hardlink (`results/mac-bare-modes.jsonl`);
 - `attacks.sh` runs the attacks;
 - `summarize.py` prints medians.
 
-The raw results are in `results/` there. Every figure below is the median of three runs unless it says n=1.
+The raw results are in `results/` there. Every figure below is the median of three runs unless it says n=1. Single runs: all of the harness-repo table, the feed times and every "minimal stat" first-status figure.
 
 ## Harness repo: creating and feeding it
+
+All figures in this table are single runs (n=1).
 
 | Repo | `--no-local` (re-pack) | `--local --no-hardlinks` (copy) | `--local` (hardlinks) | Feed: one new commit |
 |---|---|---|---|---|
@@ -65,12 +76,12 @@ An option for M1, not measured as a whole: on APFS and reflink filesystems, the 
 
 ## Task clones
 
-Time is clone (no checkout) plus checkout; git dir is the space the clone's `.git` adds beyond the harness repo.
+Time is clone (no checkout) plus checkout; git dir is the space the clone's `.git` adds beyond the harness repo. The Mac task clones were taken from a harness repo made with `--no-local` (one re-packed pack). The ext4 ones were taken from the chosen copy (the user's six packs as they were). Neither `--shared` nor `--local` copies objects, so the difference shows up at most in checkout time.
 
 | Repo | Method | APFS time | ext4 time | Git dir |
 |---|---|---|---|---|
-| Linux | `--shared` | 0.04 + 11.2 s | 0.01 + 3.9 s | 10 MB (index) |
-| Linux | `--local` hardlinks | 0.04 + 9.7 s | 0.01 + 4.4 s | 10 MB, objects shared by inode |
+| Linux | `--shared` | 0.04 + 11.2 s | 0.01 + 3.9 s | 10.7 MB (ext4); 101 MB recorded on APFS, see below |
+| Linux | `--local` hardlinks | 0.04 + 9.7 s | 0.01 + 4.4 s | 10.7 MB (ext4); 101 to 112 MB recorded on APFS; objects shared by inode |
 | Linux | `--local --no-hardlinks` | 5.3 + 9.8 s | 8.6 + 5.4 s | 5.7 GB (APFS) / 6.06 GB (ext4) |
 | Linux | `--no-local` | 197.5 + 10.3 s | 422.5 + 4.7 s | 5.6 GB |
 | cargo | `--shared` | 0.03 + 0.32 s | 0.01 + 0.12 s | 0.5 MB |
@@ -80,14 +91,18 @@ Time is clone (no checkout) plus checkout; git dir is the space the clone's `.gi
 | Fusor | `--shared` | 0.03 + 0.03 s | 0.01 + 0.01 s | 0.1 MB |
 | Fusor | `--no-local` | 0.07 + 0.03 s | 0.06 + 0.01 s | 1.2 MB |
 
+**The APFS git-dir figure.** The script measures the harness repo once, then subtracts that figure from a joint `du` of the harness repo and the clone's `.git`. On ext4 this gives 10.7 MB, the size of the index. On APFS it recorded 101 MB. In a manual check during the run, a fresh `--shared` kernel clone's `.git` held a 10.5 MB index and little else. The joint `du` minus the harness repo's size *at that moment* gave 10.5 MB. By then the harness repo measured about 75 MB more than its size at creation, which most likely means APFS had not yet counted all the blocks of the just-written 5.1 GB pack. I take 10.5 MB as the real figure. The check was manual, it is not in `results/`, and the scratch is gone, so it cannot be re-run from the committed files.
+
 A kernel checkout adds 1.95 GB on both systems. `--shared` and hardlinked `--local` cost the same, so safety decides between them, and `--shared` wins (see Attacks).
 
 On case-insensitive APFS, 26 kernel paths collide in 13 pairs, and every kernel checkout shows 13 modified files at once. The cause is the default filesystem, not the clone method. M1 should report it as a repo problem rather than as the agent's change.
 
 **Rules `--shared` brings, all tested:**
 
-- **Pin base commits.** A task clone borrows objects it does not own. If the user rewrites history, the next feed and gc in the harness repo can prune the task's base commit. In the hazard test, an unpinned task clone was broken after a harness gc, and a clone whose base was pinned under `refs/fusor/base/` stayed clean. The harness drops the pin when the task's clone is deleted.
+- **Pin every borrower's base.** A task clone borrows objects it does not own. If the user rewrites history, the next feed and gc in the harness repo can prune the task's base commit. In the hazard test, an unpinned task clone was broken after a harness gc, and a clone whose base was pinned under `refs/fusor/base/` stayed clean. Templates are borrowers too, and they live longer than any task. Every snapshot copy carries the template's alternates. The harness drops a task's pin when the task's clone is deleted, and a template's pin only after the template is evicted.
+- **Clone without tags.** A default `--shared` clone copies every tag into `refs/tags/`, and `git remote remove origin` leaves them. In the test, a template whose base was pinned still failed `fsck` after the user deleted a tag and the harness ran gc, and so did its copy. With `--no-tags --single-branch`, the template and its copy stayed clean.
 - **The sandbox must allow reads** of the harness repo's `objects/` directory, which lies outside the task directory, and must deny writes to it.
+- **A shallow user repo silently defeats `--shared`.** Creating the harness repo from a depth-1 user repo printed `source repository is shallow, ignoring --local`, and the harness repo came out shallow. A `--shared` clone from it then printed nothing, wrote no `objects/info/alternates` and copied every object. That is the `--no-local` cost: 3.5 to 7 minutes per kernel-sized task. A hand-built borrower worked, with zero objects of its own and a clean `fsck` and `status`. It was made with `git init`, an `objects/info/alternates` line pointing at the harness repo, a copy of the harness repo's `shallow` file, a ref at the base and a checkout. M1 rule: check `git rev-parse --is-shallow-repository` on the user repo, and for a shallow repo build task clones by hand this way. Partial-clone user repos (`--filter`) were not tested; M1 should give them the same check, and warn or refuse until they are tested.
 - **A task can read every object in the harness repo** by hash, including results that other tasks have fetched in. All of it is the same user's code, so I rate this low, but M1 should know it.
 - **The eval runner keeps `--no-local`.** It strips history so the fix cannot be found, and pruning cannot remove objects that another repo holds. That is why it refuses alternates (`crates/fusor-eval/src/swebench.rs`). M1 tasks do not strip history, so `--shared` is safe for them. Its cost is in the table above: 3.5 to 7 minutes per kernel clone, against 0.04 s.
 
@@ -124,24 +139,39 @@ What the numbers say:
 - **APFS: clone the directory with one `clonefile` call.** It is 12 times faster than `cp -c` and 40 times faster than a plain copy for the kernel, and it uses almost no space. The kernel checkout itself is cheaper to clone from a template (0.94 s) than to check out (9.7 to 11.2 s). On APFS, then, a task should start from a template even when there is no setup step. For the setup case, npm took 7.3 s to install axios with a warm cache, against 0.2 s for the clone.
 - **Btrfs: snapshot a subvolume when the harness can.** A snapshot keeps inode numbers, so the first status stayed fast without the index settings. The spike ran as root. As far as I know, an ordinary user can create a subvolume, but deleting one needs the `user_subvol_rm_allowed` mount option or a recent kernel; this was not tested. The harness should fall back to `cp --reflink=always` when a snapshot fails.
 - **XFS: `cp --reflink=always`.** It saves the space; in this warm-cache VM it saved no time.
-- **ext4 fallback.** A plain copy is affordable on Linux here, 2.5 s for the kernel and 6.3 s for a 4.6 GB `target/`. But it costs the full size per task, and these are warm-cache figures. The fallback is therefore a fresh `--shared` clone and checkout, with only the setup output copied. A task with no setup output needs no copy at all.
+- **ext4 fallback: `cp -a` of the whole template.** A plain copy was 2.5 s for the kernel tree, against 3.9 s for a fresh `--shared` clone and checkout, and both use the same 1.95 GB. For Fusor with `target/`, both paths copy the 4.66 GB of setup output. The copy is also one step instead of two. An earlier draft chose the fresh checkout "because a copy costs the full size", but a checkout costs the same size, so that reason did not hold. Both are warm-cache figures. A cold cache would read packed objects for a checkout and 1.9 GB of loose files for a copy; that case was not measured.
 - **Hardlinked copies (`cp -al`) are fast but unsafe** (ext4: kernel 0.36 s, 27 MB). Every file in the task shares an inode with the template. An agent's in-place write, such as `>>`, a truncate or a build tool that rewrites in place, would change the template for every later task. This is the same failure as hardlinked objects, so it is not a fallback.
-- **Set the minimal stat check in the template.** After any copy except a Btrfs snapshot, the first status rehashed the whole tree: 14.8 s on APFS and 8.7 to 10.1 s after a reflink on Linux, which is slower than after a plain copy because the reflinked files' pages are not cached. With `core.checkStat=minimal` and `core.trustctime=false`, git compares only mtime and size. Clonefile, `cp -p` and `cp -a` keep mtimes, so the tree reads as clean in 0.06 to 0.94 s. git's racy-entry check still covers edits made in the same second.
+- **Set the minimal stat check in the template.** After any copy except a Btrfs snapshot, the first status rehashed the whole tree: 14.8 s on APFS and 8.7 to 10.1 s after a reflink on Linux. That is slower than after a plain copy, because the reflinked files' pages are not cached. With `core.checkStat=minimal` and `core.trustctime=false`, git compares only whole-second mtime, size and mode. Clonefile, `cp -p` and `cp -a` keep mtimes, so the tree reads as clean in 0.06 to 0.94 s (single runs). git's racy-entry check still covers edits made in the same second as the index write.
+  The limit: a rewrite that keeps the size and restores the mtime is invisible to `status` and `add` in the task. `touch -r` does this, and so do tools that preserve timestamps. Under the default settings, the changed ctime and inode would catch it. The harness therefore never captures a result through the task's own index. Rule 2 has it build a fresh index in the harness repo, which hashes every file and is not affected.
+- **Untested: whether the copied setup output still works at its new path.** The spike measured copy cost and `git status`, not a no-op build. A reviewer's check found the following:
+  - with cargo, a proper workspace copied with `cp -Rp` stayed fresh;
+  - a crate with a path dependency outside the workspace rebuilt;
+  - Python virtualenvs are known not to relocate.
+
+  M1 must check a template by re-running its setup or build command as a no-op in the first copy, and must not cache templates whose output does not relocate.
 
 ## Attacks
 
-`attacks.sh` builds every repo it touches from scratch, under its own directory, and was run on the Mac (git 2.54.0) and in the ext4 container (git 2.43.0). The results matched; the Linux run's output is in `results/linux-attacks.txt`. In each case the "agent" runs inside its checkout, and the "user" then works in their own repo as usual: `git status`, then merging the agent's work.
+`attacks.sh` builds every repo it touches from scratch, under its own directory. It was run on the Mac (git 2.54.0) and in a Linux container (Ubuntu 24.04, git 2.43.0), and the results matched. The first run of the original cases used the ext4 loop image; all cases were then re-run in a plain container after the review. The outputs are `results/mac-attacks.txt` and `results/linux-attacks.txt`. In each case the "agent" runs inside its checkout, and the "user" then works in their own repo as usual: `git status`, then merging the agent's work.
 
 | Case | Hook (`post-merge`) | `core.fsmonitor` | `git stash clear` | User repo config, hooks, refs |
 |---|---|---|---|---|
 | Linked worktree (control) | ran in the user's repo | ran on the user's `git status` | user's stash emptied | changed |
-| Task clone (`--shared` from the harness repo, no remote) | did not run | did not run | user's stash kept | unchanged |
+| Task clone (`--shared` from the harness repo, no remote) | did not run from the git dir (a hook committed in the tree did; see below) | did not run | user's stash kept | unchanged |
 
 More cases, all against scratch repos:
 
-- **Collecting the result is safe by fetch.** The agent planted `core.fsmonitor`, `uploadpack.packObjectsHook`, `core.alternateRefsCommand` and a `pre-push` hook in the task clone. The harness then fetched the task's `HEAD` into the harness repo with its own flags. Nothing ran, and the harness repo's config, hooks and refs were unchanged. The upload side ignores those settings when they come from repo config.
-- **Porcelain git in the task clone is not safe.** When the harness ran a plain `git status` in the task clone, the planted fsmonitor ran. M1 should collect results only by fetching from the task clone. Where it must inspect the tree (diff, status), it should pass `-c core.fsmonitor=false -c core.hooksPath=/dev/null` and an explicit allowlist of the other command-running keys (`diff.external`, filter drivers, `core.pager`, `gpg.program` and others), or read the tree through the harness repo.
-- **No remote does not stop a push.** `git push` with no remote fails ("No configured push destination"). But `git push /path/to/user/repo HEAD:refs/heads/x` from the task clone created a branch in the user's repo. The guard is the sandbox's write rule, which must deny the user's repo and `~/.fusor/repos`. With the sandbox off, a task clone separates git state but contains nothing, as the design review already noted for ADR-002.
+- **Fetching committed work from the task clone ran nothing.** The agent planted `core.fsmonitor`, `uploadpack.packObjectsHook`, `core.alternateRefsCommand` and a `pre-push` hook. The harness then fetched the task's `HEAD` into the harness repo with its own flags. Nothing ran, and the harness repo's config, hooks and refs were unchanged. That proves less than it seems, though:
+  - only `uploadpack.packObjectsHook` is a setting the upload side reads and refuses from repo config;
+  - fsmonitor is not used by a fetch;
+  - `pre-push` runs only on the pushing side;
+  - `core.alternateRefsCommand` is honoured from repo config, but only when the clone receives.
+
+  In a follow-up test, the harness running `git fetch` *inside* the task clone, and the harness pushing *into* it, both ran the planted `core.alternateRefsCommand`. Hence rule 3: the harness never fetches into, or pushes into, a task clone.
+- **Porcelain git in the task clone is not safe, even with overrides.** A plain `git status` by the harness in the task clone ran the planted fsmonitor. The agent then planted `* filter=evil` in `.git/info/attributes` and defined `filter.evil.clean` in the clone's config. A `git -c core.hooksPath=/dev/null -c core.fsmonitor=false add -A` in the task clone ran the filter. Capturing the same uncommitted change with the harness repo as `--git-dir`, the task directory as `--work-tree` and a harness index (`read-tree` of the base, `add -A`, `write-tree`) ran nothing, and the captured tree held the change. Hence rule 2.
+- **Replacing `.git` with a gitfile redirects a discovering harness.** The agent replaced its `.git` with `gitdir: <user repo>/.git`. A harness `git -C <task> add -A; commit`, with the hook and fsmonitor overrides, moved the user's `HEAD`. A harness fetch from the task got the user's own `HEAD` as the "result". An `lstat` check that `<task>/.git` is a real directory refused the task. Hence rule 3.
+- **Hooks carried in the tree reach the user.** The user's repo had `core.hooksPath .hooks`. The agent committed `.hooks/post-checkout` and `.hooks/post-merge` in a `--shared` task clone with no remote, and the result was fetched into the harness repo and from there by the user. The user's `git checkout` of the result ran the agent's `post-checkout`, before any review. `git merge` then ran `post-merge`. The harness's `git diff --name-only` named both paths. Fusor's own repo runs hooks this way (`.githooks`). Hence rule 4.
+- **No remote does not stop a push.** `git push` with no remote fails ("No configured push destination"). But `git push /path/to/user/repo HEAD:refs/heads/x` from the task clone created a branch in the user's repo. The guard is the sandbox's write rule, which must deny the user's repo, `~/.fusor/repos` and the template directory (rule 1). A task that can write to a template can plant config, hooks or a poisoned `node_modules` for every later task. With the sandbox off, which is the default, a task clone separates git state but contains nothing, as the design review already noted for ADR-002.
 - **Hardlinks are a write path into the source repo.** A `--local` clone of the user's repo shared 10 object files with it by inode. Making one writable and overwriting 16 bytes in place, from inside the task clone, left the user's repo failing `git fsck`. The same write through a `--local` clone of the harness repo corrupted the harness repo, and the user's repo stayed clean. A `--shared` clone shares no inode: its objects are reached only through the alternates path, outside the task directory, where the sandbox denies writes. From memory, not checked in this spike: upstream git fixed a related case for repos owned by another user in 2.45.1 (CVE-2024-32020). The same-user case shown here is how hardlinks work, and it is not a bug.
 
 ## Open items for M1
@@ -150,4 +180,18 @@ More cases, all against scratch repos:
 - How the harness delivers a task's result to the user's repo. The test merged by fetching from the harness repo. M1 should fix the ref names and say whether the user or the harness runs the merge.
 - Whether to build the harness repo by reflink on CoW filesystems (above), to save its one-time copy.
 - Creating and deleting Btrfs subvolumes as an ordinary user, on the kernels Fusor supports.
+- A relocation check for templates (re-run the setup or build command as a no-op in the first copy).
+- Partial-clone user repos (`--filter`): untested.
+- A regression check in M1's sandbox probe that a task cannot hardlink a file from the harness repo or the user's repo into its directory. A reviewer confirmed this on macOS with a Seatbelt profile; it is untested on Linux.
+- Cold-cache copy and checkout times on ext4.
 - I did not consult other harnesses' source for this spike.
+
+## Deviations
+
+- The kernel uses full history rather than shallow, because git ignores `--local` and `--shared` for a shallow source.
+- `npm ci` ran with `--ignore-scripts`, and cargo was not built. The Rust setup output is an existing Fusor `target/` copied in.
+- Clone timings on Linux come from ext4 only. Btrfs and XFS were used for the snapshot copies.
+- The Mac task-clone timings were taken against a harness repo made with `--no-local`, not the chosen copy (see Task clones).
+- `results/mac-bare-modes.jsonl` came from a shell loop that was not committed at first. It is now `bare-modes.sh`, and `measure.py --bare-mode hardlink` produces the same variant.
+- I could not read ADR-002 in the design doc from the spike session. The attack set comes from the M0 plan's task text and from the design review's quotes of ADR-002.
+- The fix-round attack cases (in-tree hooks, filter capture, gitfile redirect, shallow source, template and tag pins, `core.alternateRefsCommand`) were run once on each platform, in scratch repos.
