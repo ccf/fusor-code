@@ -30,6 +30,12 @@ const DIR_FLAGS: libc::c_int =
 const FILE_FLAGS: libc::c_int =
     libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
 
+/// Whether `e` is the process or system running out of descriptors: not the sidekick's choice,
+/// so the capture stops rather than refusing (and keeping the base of) one entry.
+pub(crate) fn exhausted(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+}
+
 /// The kind of a directory entry, from its mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -178,8 +184,10 @@ impl Dir {
         }
     }
 
-    /// The names in this directory, without `.` and `..`, sorted by bytes.
-    pub fn names(&self) -> io::Result<Vec<Vec<u8>>> {
+    /// The names in this directory, without `.` and `..`, sorted by bytes. Reading stops after
+    /// `max + 1` names, so a caller that gets more than `max` knows the directory is over its
+    /// budget without holding all of it.
+    pub fn names(&self, max: usize) -> io::Result<Vec<Vec<u8>>> {
         // A fresh descriptor for the listing, so `closedir` owns it and this one stays open.
         let fd = self.openat(b".", DIR_FLAGS)?;
         let raw = fd.as_raw_fd();
@@ -206,6 +214,9 @@ impl Dir {
             let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
             if name != b"." && name != b".." {
                 names.push(name.to_vec());
+                if names.len() > max {
+                    break Ok(());
+                }
             }
         };
         // SAFETY: `dir` came from `fdopendir` and is closed once.
@@ -233,5 +244,21 @@ fn set_errno(v: libc::c_int) {
         {
             *libc::__errno_location() = v;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Dir;
+
+    #[test]
+    fn a_listing_stops_one_past_its_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        for i in 0..100 {
+            std::fs::write(tmp.path().join(format!("f{i}")), b"").unwrap();
+        }
+        let d = Dir::open_root(tmp.path()).unwrap();
+        assert_eq!(d.names(5).unwrap().len(), 6);
+        assert_eq!(d.names(100).unwrap().len(), 100);
     }
 }

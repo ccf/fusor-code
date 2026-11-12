@@ -473,6 +473,11 @@ pub enum Flag {
     Oversize {
         path: PathBuf,
     },
+    /// A capture did not enter a directory (or read an entry) on another filesystem than the
+    /// tree's root, such as a mount point inside the tree.
+    CrossDevice {
+        path: PathBuf,
+    },
     EmbeddedRepo {
         path: PathBuf,
     },

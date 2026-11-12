@@ -608,6 +608,7 @@ fn oversize_tracked_keeps_base_oversize_untracked_left_out() {
     let caps = Caps {
         per_file: 1024,
         total_streamed: 1 << 20,
+        ..Caps::default()
     };
     let c = env.capture_caps(caps).unwrap();
     let base = env.tree(&env.base_tree());
@@ -650,6 +651,7 @@ fn total_cap_refuses_whole_capture_without_ref() {
     let caps = Caps {
         per_file: 1 << 20,
         total_streamed: 1 << 20,
+        ..Caps::default()
     };
     let err = env.capture_caps(caps).unwrap_err();
     assert!(matches!(err, CaptureError::TotalCap { .. }), "{err:?}");
@@ -663,6 +665,7 @@ fn large_unchanged_tree_captures_under_total_cap() {
     let caps = Caps {
         per_file: 4 << 20,
         total_streamed: 1 << 20,
+        ..Caps::default()
     };
     let c = env.capture_caps(caps).unwrap();
     assert_eq!(c.bytes_streamed, 0);
@@ -891,10 +894,11 @@ fn a_name_that_is_not_utf8_round_trips() {
     assert!(env.tree(&c.tree).contains_key(Path::new(name)));
 }
 
-/// A `fast-import` that fails to start (here, it cannot write its pack) leaves no ref. The
-/// removal of the crash report a mid-stream failure writes is tested in `harness.rs`.
+/// A `fast-import` that fails at start (here, it cannot write its pack) leaves no ref. It dies
+/// before it would write a crash report; the removal of the report a mid-stream failure
+/// writes is tested in `harness.rs`.
 #[test]
-fn fast_import_failure_leaves_no_ref_and_no_crash_report() {
+fn fast_import_failing_at_start_leaves_no_ref() {
     let env = setup(&[]);
     env.write("new.txt", b"new\n");
     let pack = env.h.path().join("objects/pack");
@@ -904,16 +908,6 @@ fn fast_import_failure_leaves_no_ref_and_no_crash_report() {
     let err = err.unwrap_err();
     assert!(matches!(err, CaptureError::FastImport(_)), "{err:?}");
     assert!(!env.ref_exists());
-    let crashes: Vec<_> = fs::read_dir(env.h.path())
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .starts_with("fast_import_crash")
-        })
-        .collect();
-    assert!(crashes.is_empty(), "{crashes:?}");
 }
 
 #[test]
@@ -961,4 +955,182 @@ fn deep_nesting_is_refused_not_a_crash() {
         "{:?}",
         c.flags
     );
+}
+
+#[test]
+fn a_root_whose_listing_fails_is_fatal_not_a_deletion() {
+    let env = setup(&[("a.txt", 0o644, b"a\n")]);
+    let dir = env.dir.clone();
+    // Opened, then made unlistable before the walk lists it.
+    let mut hook = |p: &Path| {
+        if p.as_os_str().is_empty() {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
+        }
+    };
+    let r = capture_with_hook(
+        &env.h,
+        &env.dir,
+        &env.base,
+        REF,
+        &env.src(),
+        &BTreeMap::new(),
+        Caps::default(),
+        "m",
+        &mut hook,
+    );
+    fs::set_permissions(&env.dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(matches!(r, Err(CaptureError::Io(_))), "{r:?}");
+    assert!(!env.ref_exists());
+}
+
+#[test]
+fn descriptor_exhaustion_is_fatal_not_a_refusal() {
+    const NAME: &str = "descriptor_exhaustion_is_fatal_not_a_refusal";
+    if !common::is_child() {
+        // The limit is per process, so it is lowered in a child running this test alone.
+        common::rerun_in_child(NAME, &[]);
+        return;
+    }
+    let env = setup(&[]);
+    let mut p = env.dir.clone();
+    for _ in 0..64 {
+        p.push("d");
+    }
+    fs::create_dir_all(&p).unwrap();
+    fs::write(p.join("leaf"), b"x\n").unwrap();
+    // The lowest free descriptor, plus room for the git processes the capture starts first.
+    let probe = fs::File::open("/dev/null").unwrap();
+    let lowest = std::os::fd::AsRawFd::as_raw_fd(&probe) as libc::rlim_t;
+    drop(probe);
+    // SAFETY: plain old data, read then written back by the calls below.
+    let mut old: libc::rlimit = unsafe { std::mem::zeroed() };
+    // SAFETY: `old` is a valid out pointer.
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut old) }, 0);
+    let low = libc::rlimit {
+        rlim_cur: lowest + 24,
+        rlim_max: old.rlim_max,
+    };
+    // SAFETY: `low` is a valid limit no higher than the hard limit.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &low) }, 0);
+    let r = env.capture_caps(Caps::default());
+    // SAFETY: restores the limit read above.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &old) }, 0);
+    match r {
+        Err(CaptureError::Io(e)) => assert_eq!(e.raw_os_error(), Some(libc::EMFILE), "{e}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(!env.ref_exists());
+}
+
+#[test]
+fn entry_cap_refuses_whole_capture_without_ref() {
+    let env = setup(&[]);
+    for i in 0..100 {
+        env.write(&format!("many/{i}"), b"");
+    }
+    let caps = Caps {
+        entries: 50,
+        ..Caps::default()
+    };
+    let err = env.capture_caps(caps).unwrap_err();
+    assert!(matches!(err, CaptureError::EntryCap { cap: 50 }), "{err:?}");
+    assert!(!env.ref_exists());
+    // The same tree fits a cap that covers it.
+    let caps = Caps {
+        entries: 200,
+        ..Caps::default()
+    };
+    env.capture_caps(caps).unwrap();
+}
+
+#[test]
+fn empty_files_with_long_names_count_toward_the_total_cap() {
+    let env = setup(&[]);
+    for i in 0..300 {
+        env.write(&format!("{i:0>200}"), b"");
+    }
+    let caps = Caps {
+        total_streamed: 20_000,
+        ..Caps::default()
+    };
+    let err = env.capture_caps(caps).unwrap_err();
+    assert!(matches!(err, CaptureError::TotalCap { .. }), "{err:?}");
+    assert!(!env.ref_exists());
+}
+
+#[test]
+fn a_refused_capture_keeps_none_of_its_streamed_blobs() {
+    let env = setup(&[]);
+    for i in 0..3 {
+        env.write(&format!("f{i}.bin"), &vec![b'a' + i as u8; 600 * 1024]);
+    }
+    let first = env.fx.root.join("first");
+    fs::write(&first, vec![b'a'; 600 * 1024]).unwrap();
+    let sha = env
+        .fx
+        .git(&env.fx.root, &["hash-object", first.to_str().unwrap()]);
+    let caps = Caps {
+        per_file: 1 << 20,
+        total_streamed: 1 << 20,
+        ..Caps::default()
+    };
+    assert!(matches!(
+        env.capture_caps(caps),
+        Err(CaptureError::TotalCap { .. })
+    ));
+    let out = env.fx.git_output(
+        &env.fx.root,
+        &[
+            &format!("--git-dir={}", env.h.path().display()),
+            "cat-file",
+            "-e",
+            &sha,
+        ],
+    );
+    assert!(!out.status.success(), "the streamed blob {sha} was kept");
+}
+
+#[test]
+fn nested_negation_outranks_the_parent_rule() {
+    let env = setup(&[]);
+    env.write(".gitignore", b"*.gen\n");
+    env.write("sub/.gitignore", b"!keep.gen\n");
+    env.write("sub/keep.gen", b"k\n");
+    env.write("sub/drop.gen", b"d\n");
+    env.write("top.gen", b"t\n");
+    let c = env.capture();
+    let names = paths(&c, &env);
+    assert!(names.contains(&"sub/keep.gen".to_owned()), "{names:?}");
+    assert!(!names.contains(&"sub/drop.gen".to_owned()), "{names:?}");
+    assert!(!names.contains(&"top.gen".to_owned()), "{names:?}");
+}
+
+/// Each swap defence on its own: a regular file swapped for another regular file is caught
+/// only by the identity check, and a file swapped for a link to itself (moved aside) is
+/// caught only by `O_NOFOLLOW`.
+#[test]
+fn each_swap_defence_holds_on_its_own() {
+    let env = setup(&[
+        ("swap-regular.txt", 0o644, b"base\n"),
+        ("swap-self-link.txt", 0o644, b"base\n"),
+    ]);
+    let dir = env.dir.clone();
+    let mut hook = |p: &Path| match p.to_str().unwrap() {
+        "swap-regular.txt" => {
+            fs::write(dir.join("other.tmp"), b"other\n").unwrap();
+            fs::rename(dir.join("other.tmp"), dir.join(p)).unwrap();
+        }
+        "swap-self-link.txt" => {
+            fs::rename(dir.join(p), dir.join("moved-aside")).unwrap();
+            symlink("moved-aside", dir.join(p)).unwrap();
+        }
+        _ => {}
+    };
+    let c = env.capture_hooked(&mut hook);
+    let base = env.tree(&env.base_tree());
+    let t = env.tree(&c.tree);
+    for p in ["swap-regular.txt", "swap-self-link.txt"] {
+        assert!(refused(&c, p), "{p}: {:?}", c.flags);
+        assert_eq!(t[Path::new(p)], base[Path::new(p)], "{p}");
+    }
 }

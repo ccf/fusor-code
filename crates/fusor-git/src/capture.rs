@@ -47,16 +47,25 @@ use crate::walk::{self, Dir, Kind, Stat};
 pub struct Caps {
     /// A file larger than this is never read.
     pub per_file: u64,
-    /// The bytes streamed to `fast-import` (changed and new content) one capture may send.
+    /// The bytes one capture may send to `fast-import`: changed and new content, plus each
+    /// stream line's C-quoted path and [`LINE_OVERHEAD`] bytes per line, so a tree of many
+    /// empty files with long names cannot grow the harness's memory without bound either.
     pub total_streamed: u64,
+    /// The directory entries one capture may list, counted as they are read.
+    pub entries: u64,
 }
 
+/// The bytes charged to [`Caps::total_streamed`] for each stream line, on top of its path.
+pub const LINE_OVERHEAD: u64 = 64;
+
 impl Default for Caps {
-    /// 100 MiB per file and 1 GiB streamed.
+    /// 100 MiB per file, 1 GiB streamed and 1,000,000 entries (the Linux kernel has about
+    /// 100,000).
     fn default() -> Caps {
         Caps {
             per_file: 100 << 20,
             total_streamed: 1 << 30,
+            entries: 1_000_000,
         }
     }
 }
@@ -67,6 +76,7 @@ pub struct Capture {
     pub commit: GitSha,
     pub tree: GitSha,
     pub flags: Vec<Flag>,
+    /// Content bytes streamed (changed and new files and links); line overhead not included.
     pub bytes_streamed: u64,
 }
 
@@ -75,9 +85,12 @@ pub struct Capture {
 pub enum CaptureError {
     /// Streaming `path` would have passed the total cap; the whole capture is refused.
     TotalCap { path: PathBuf, cap: u64 },
+    /// The tree holds more entries than [`Caps::entries`]; the whole capture is refused.
+    EntryCap { cap: u64 },
     /// `fast-import` failed, with its message. Its crash report has been removed.
     FastImport(String),
-    /// The tree's root or a trusted ignore source could not be read.
+    /// The tree's root or a trusted ignore source could not be read, or the process ran out of
+    /// file descriptors.
     Io(io::Error),
     /// The base or the ref was refused, or harness git failed.
     Git(GitError),
@@ -91,6 +104,9 @@ impl fmt::Display for CaptureError {
                 "capture refused: {} would pass the {cap}-byte total cap",
                 path.display()
             ),
+            CaptureError::EntryCap { cap } => {
+                write!(f, "capture refused: the tree holds more than {cap} entries")
+            }
             CaptureError::FastImport(m) => write!(f, "capture failed in fast-import: {m}"),
             CaptureError::Io(e) => write!(f, "capture failed: {e}"),
             CaptureError::Git(e) => write!(f, "capture failed: {e}"),
@@ -145,11 +161,13 @@ pub fn capture(
         caps,
         msg,
         &mut |_| {},
+        None,
     )
 }
 
 /// [`capture`] with `hook` called with each entry's path after its `lstat` and before it is
-/// opened, so a test can change the entry in between.
+/// opened, and with the empty path after the root is opened and before it is listed, so a test
+/// can change the entry in between.
 #[cfg(any(test, feature = "test-util"))]
 #[allow(clippy::too_many_arguments)]
 pub fn capture_with_hook(
@@ -163,7 +181,9 @@ pub fn capture_with_hook(
     msg: &str,
     hook: &mut dyn FnMut(&Path),
 ) -> Result<Capture, CaptureError> {
-    run(h, tree_root, base, to_ref, src, keep_base, caps, msg, hook)
+    run(
+        h, tree_root, base, to_ref, src, keep_base, caps, msg, hook, None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -177,6 +197,8 @@ fn run(
     caps: Caps,
     msg: &str,
     hook: &mut dyn FnMut(&Path),
+    // Tests only: the device the walk takes as the root's.
+    root_dev: Option<u64>,
 ) -> Result<Capture, CaptureError> {
     check_capture_ref(to_ref)?;
     if h.resolve(&format!("{base}^{{commit}}"))?.as_ref() != Some(base) {
@@ -195,6 +217,10 @@ fn run(
         );
     }
     let root = Dir::open_root(tree_root).map_err(CaptureError::Io)?;
+    let root_dev = match root_dev {
+        Some(d) => d,
+        None => root.stat().map_err(CaptureError::Io)?.dev,
+    };
     let ignore = Ignore::new(tree_root, src)?;
 
     let mut proc = h.fast_import_process()?;
@@ -212,6 +238,9 @@ fn run(
         accounted: BTreeSet::new(),
         flags: Vec::new(),
         streamed: 0,
+        charged: 0,
+        entries_seen: 0,
+        root_dev,
         hook,
     };
     let walked = w
@@ -225,6 +254,13 @@ fn run(
             .filter(|p| !w.accounted.contains(*p))
             .cloned()
             .collect();
+        for p in &deletes {
+            w.charge(p);
+        }
+        w.check_charged(b"").map_err(|e| match e {
+            Skip::Fatal(f) => f,
+            Skip::Refuse(r) => Fatal::Capture(CaptureError::Io(io::Error::other(r))),
+        })?;
         let files = std::mem::take(&mut w.files);
         w.stream
             .commit(to_ref, msg, base, &deletes, &files)
@@ -236,8 +272,9 @@ fn run(
     match walked {
         Ok(()) => {}
         Err(Fatal::Capture(e)) => {
-            // No commit was sent, so closing the input leaves no ref.
-            drop(proc);
+            // No `done` was sent, so the kill leaves no ref, and fast-import keeps none of
+            // the blobs it was sent (see `FastImport::kill`).
+            proc.kill();
             return Err(e);
         }
         Err(Fatal::Write(e)) => {
@@ -443,8 +480,24 @@ enum Skip {
 
 impl From<io::Error> for Skip {
     fn from(e: io::Error) -> Self {
-        Skip::Refuse(e.to_string())
+        if walk::exhausted(&e) {
+            Skip::Fatal(Fatal::Capture(CaptureError::Io(e)))
+        } else {
+            Skip::Refuse(e.to_string())
+        }
     }
+}
+
+/// The C-quoted length of `path`, as [`quote`] writes it.
+fn quoted_len(path: &[u8]) -> u64 {
+    2 + path
+        .iter()
+        .map(|b| match b {
+            b'"' | b'\\' | b'\n' | b'\t' => 2,
+            0x20..=0x7e => 1,
+            _ => 4,
+        })
+        .sum::<u64>()
 }
 
 /// The `fast-import` stream. Its only commands are `blob` and `commit`, with `M` and `D` file
@@ -555,7 +608,8 @@ impl<'a> Stream<'a> {
             line.push(b'\n');
             self.out.write_all(&line)?;
         }
-        self.out.write_all(b"\n")
+        // With `--done`, a stream that ends before this line commits nothing.
+        self.out.write_all(b"\ndone\n")
     }
 }
 
@@ -631,8 +685,18 @@ struct Walker<'a, 'h> {
     /// Base paths the commit already accounts for; the rest are deleted.
     accounted: BTreeSet<Vec<u8>>,
     flags: Vec<Flag>,
+    /// Content bytes streamed.
     streamed: u64,
+    /// Bytes charged to the total cap: content plus each line's path and overhead.
+    charged: u64,
+    entries_seen: u64,
+    root_dev: u64,
     hook: &'h mut dyn FnMut(&Path),
+}
+
+/// Whether an entry lies on another filesystem than the tree's root.
+fn crosses_device(root_dev: u64, st: &Stat) -> bool {
+    st.dev != root_dev
 }
 
 fn path_buf(p: &[u8]) -> PathBuf {
@@ -654,7 +718,26 @@ impl Walker<'_, '_> {
         });
     }
 
+    /// Charges one stream line for `path` to the total cap; [`Walker::check_charged`] enforces
+    /// it after each entry.
+    fn charge(&mut self, path: &[u8]) {
+        self.charged = self
+            .charged
+            .saturating_add(quoted_len(path) + LINE_OVERHEAD);
+    }
+
+    fn check_charged(&self, path: &[u8]) -> Result<(), Skip> {
+        if self.charged > self.caps.total_streamed {
+            return Err(Skip::Fatal(Fatal::Capture(CaptureError::TotalCap {
+                path: path_buf(path),
+                cap: self.caps.total_streamed,
+            })));
+        }
+        Ok(())
+    }
+
     fn add(&mut self, mode: u32, data: DataRef, path: &[u8]) {
+        self.charge(path);
         self.accounted.insert(path.to_vec());
         self.files.push(FileLine {
             mode,
@@ -663,9 +746,14 @@ impl Walker<'_, '_> {
         });
     }
 
-    /// R4-1: keeps the base entry at `path` and every base entry under it.
+    /// R4-1: keeps the base entry at `path` and every base entry under it. The empty path is
+    /// the root, under which every entry lies.
     fn keep_base_under(&mut self, path: &[u8]) {
-        let under = join(path, b"/");
+        let under = if path.is_empty() {
+            Vec::new()
+        } else {
+            join(path, b"/")
+        };
         let kept: Vec<(Vec<u8>, u32, GitSha)> = self
             .base
             .entries
@@ -704,8 +792,17 @@ impl Walker<'_, '_> {
         in_ignored: bool,
         depth: usize,
     ) -> Result<(), Fatal> {
-        let names = match dir.names() {
+        if prefix.is_empty() {
+            (self.hook)(Path::new(""));
+        }
+        let budget = self.caps.entries.saturating_sub(self.entries_seen);
+        let names = match dir.names(usize::try_from(budget).unwrap_or(usize::MAX)) {
             Ok(n) => n,
+            // The root unreadable, or descriptors exhausted: R4-1 cannot hold for what was not
+            // seen, so nothing is committed.
+            Err(e) if prefix.is_empty() || walk::exhausted(&e) => {
+                return Err(Fatal::Capture(CaptureError::Io(e)));
+            }
             Err(e) => {
                 let path = prefix.strip_suffix(b"/").unwrap_or(prefix);
                 self.refuse(path, &e.to_string());
@@ -713,6 +810,12 @@ impl Walker<'_, '_> {
                 return Ok(());
             }
         };
+        self.entries_seen += names.len() as u64;
+        if self.entries_seen > self.caps.entries {
+            return Err(Fatal::Capture(CaptureError::EntryCap {
+                cap: self.caps.entries,
+            }));
+        }
         let mut pushed = false;
         if !in_ignored
             && names.iter().any(|n| n == b".gitignore")
@@ -755,7 +858,10 @@ impl Walker<'_, '_> {
             if self.keep.contains(&path) {
                 continue;
             }
-            match self.entry(dir, name, &path, in_ignored, depth) {
+            let done = self
+                .entry(dir, name, &path, in_ignored, depth)
+                .and_then(|()| self.check_charged(&path));
+            match done {
                 Ok(()) => {}
                 Err(Skip::Refuse(reason)) => {
                     self.refuse(&path, &reason);
@@ -833,6 +939,15 @@ impl Walker<'_, '_> {
     ) -> Result<(), Skip> {
         let st = dir.lstat(name)?;
         (self.hook)(&path_buf(path));
+        // A mount point inside the tree (a FUSE or bind mount) is never entered or read: its
+        // reads can block, and it can serve content from outside the tree.
+        if crosses_device(self.root_dev, &st) {
+            self.flags.push(Flag::CrossDevice {
+                path: path_buf(path),
+            });
+            self.keep_base_under(path);
+            return Ok(());
+        }
         let base = self.base.entries.get(path);
         let base_gitlink = base.is_some_and(|e| e.mode == MODE_GITLINK);
         let is_dir = st.kind == Kind::Dir;
@@ -897,7 +1012,7 @@ impl Walker<'_, '_> {
         if !sub.stat()?.same_file(st) {
             return Err(Skip::Refuse("changed during capture".into()));
         }
-        if !sub.names()?.is_empty() {
+        if !sub.names(0)?.is_empty() {
             self.flags.push(Flag::Submodule {
                 path: path_buf(path),
             });
@@ -937,15 +1052,21 @@ impl Walker<'_, '_> {
         Ok(true)
     }
 
-    /// Counts `len` bytes toward the total cap, refusing the capture if it would pass it.
+    /// Counts `len` content bytes, and the blob's line, toward the total cap, refusing the
+    /// capture if they would pass it.
     fn reserve(&mut self, path: &[u8], len: u64) -> Result<(), Skip> {
-        if self.streamed.saturating_add(len) > self.caps.total_streamed {
+        let charged = self
+            .charged
+            .saturating_add(len)
+            .saturating_add(LINE_OVERHEAD);
+        if charged > self.caps.total_streamed {
             return Err(Skip::Fatal(Fatal::Capture(CaptureError::TotalCap {
                 path: path_buf(path),
                 cap: self.caps.total_streamed,
             })));
         }
         self.streamed += len;
+        self.charged = charged;
         Ok(())
     }
 
@@ -1026,6 +1147,99 @@ impl Walker<'_, '_> {
 }
 
 #[cfg(test)]
+mod device_tests {
+    //! The mount-point rule, with the root's device faked, since a test cannot mount.
+
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::process::Command;
+
+    use fusor_protocol::task::Flag;
+
+    use super::{Caps, run};
+    use crate::harness::HarnessRepo;
+    use crate::runner::UserEnv;
+    use crate::user_repo::{IgnoreSources, UserRepo};
+
+    fn git(dir: &Path, home: &Path, args: &[&str]) {
+        let ok = Command::new("git")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "A")
+            .env("GIT_AUTHOR_EMAIL", "a@example.com")
+            .env("GIT_COMMITTER_NAME", "A")
+            .env("GIT_COMMITTER_EMAIL", "a@example.com")
+            .current_dir(dir)
+            .args(args)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    #[test]
+    fn entries_on_another_device_are_never_entered_and_keep_their_base() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tmp.path().canonicalize().unwrap();
+        let home = tmp.join("home");
+        let repo = tmp.join("u");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(repo.join("a.txt"), b"a\n").unwrap();
+        std::fs::write(repo.join("src/lib.rs"), b"x\n").unwrap();
+        git(&repo, &home, &["init", "-q"]);
+        git(&repo, &home, &["add", "-A"]);
+        git(&repo, &home, &["commit", "-q", "-m", "base"]);
+        let user = UserRepo::discover_with(&repo, UserEnv::isolated(&home)).unwrap();
+        let h = HarnessRepo::open_or_create(&tmp.join("fusor"), &user).unwrap();
+        let base = h.resolve("HEAD").unwrap().unwrap();
+        // Changes the walk must not see.
+        std::fs::write(repo.join("a.txt"), b"changed\n").unwrap();
+        std::fs::write(repo.join("src/new.rs"), b"new\n").unwrap();
+        let c = run(
+            &h,
+            &repo,
+            &base,
+            "refs/fusor/capture/x",
+            &IgnoreSources::default(),
+            &BTreeMap::new(),
+            Caps::default(),
+            "m",
+            &mut |_| {},
+            Some(u64::MAX),
+        )
+        .unwrap();
+        let base_tree = h.resolve(&format!("{base}^{{tree}}")).unwrap().unwrap();
+        assert_eq!(c.tree, base_tree);
+        for p in ["a.txt", "src"] {
+            assert!(
+                c.flags.contains(&Flag::CrossDevice { path: p.into() }),
+                "{p}: {:?}",
+                c.flags
+            );
+        }
+        // The real root device crosses nothing.
+        let c = run(
+            &h,
+            &repo,
+            &base,
+            "refs/fusor/capture/y",
+            &IgnoreSources::default(),
+            &BTreeMap::new(),
+            Caps::default(),
+            "m",
+            &mut |_| {},
+            None,
+        )
+        .unwrap();
+        assert!(c.flags.is_empty(), "{:?}", c.flags);
+        assert_ne!(c.tree, base_tree);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::{DataRef, FileLine, Stream, check_capture_ref, quote};
     use crate::harness::check_fast_import_stream;
@@ -1100,6 +1314,7 @@ mod tests {
                     "from",
                     "M",
                     "D",
+                    "done",
                     ""
                 ]
                 .contains(&w.as_str()),
@@ -1109,6 +1324,14 @@ mod tests {
         }
         assert_eq!(words.iter().filter(|w| *w == "M").count(), 5);
         assert_eq!(words.iter().filter(|w| *w == "D").count(), 5);
+        assert_eq!(
+            words
+                .iter()
+                .rev()
+                .find(|w| !w.is_empty())
+                .map(String::as_str),
+            Some("done")
+        );
     }
 
     #[test]
