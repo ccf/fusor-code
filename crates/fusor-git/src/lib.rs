@@ -31,4 +31,5 @@ pub use borrower::{Borrower, BorrowerFactory, CheckoutFactory, FreshBorrower};
 pub use harness::{HARNESS_IDENT, HarnessRepo, MergeTree, ObjectFormat, TreeChange, TreeEntry};
 pub use lock::LandingLock;
 pub use runner::{GitError, HarnessGit, MIN_GIT_VERSION, UserEnv, UserGit};
+pub use task_fs::TasksRoot;
 pub use user_repo::{IgnoreSources, UserRepo};

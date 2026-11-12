@@ -17,7 +17,7 @@ use fusor_protocol::task::GitSha;
 
 use crate::harness::{HarnessRepo, ObjectFormat};
 use crate::runner::{self, GitError, git_dir_arg};
-use crate::task_fs;
+use crate::task_fs::{self, TasksRoot};
 
 /// Runs the checkout recipe in a fresh borrower directory: `--git-dir=<dir>/.git
 /// --work-tree=<dir>`, isolated like `HarnessGit`, with `core.protectHFS` and `core.protectNTFS`
@@ -77,8 +77,8 @@ pub struct Borrower {
 }
 
 impl FreshBorrower {
-    /// Builds a checkout of `at` in the new directory `dir`, under the canonical tasks root
-    /// `root`. `dir` is created with [`task_fs::create_private_dir`], which fails if it exists
+    /// Builds a checkout of `at` in the new directory `dir`, under the tasks root `root`
+    /// (build `dir` from [`TasksRoot::path`]). `dir` is created with [`task_fs::create_private_dir`], which fails if it exists
     /// in any form, if any directory between `root` and it is a link, or if it is not under
     /// `root` (Rulings 71 and 76). Then, in Spike 17's order: pin `at` as `pin` in the harness
     /// repo; `init` with the harness repo's object format; the alternates line; the `shallow`
@@ -86,7 +86,7 @@ impl FreshBorrower {
     /// `checkout -f task`. A failure after the directory is made removes it and the pin.
     pub fn build(
         harness: &HarnessRepo,
-        root: &Path,
+        root: &TasksRoot,
         dir: &Path,
         pin: &str,
         at: &GitSha,
@@ -221,15 +221,15 @@ pub trait CheckoutFactory: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct BorrowerFactory {
     harness: Arc<HarnessRepo>,
-    tasks_root: PathBuf,
+    tasks_root: TasksRoot,
 }
 
 impl BorrowerFactory {
-    /// A factory building under the canonical tasks root `tasks_root`.
-    pub fn new(harness: Arc<HarnessRepo>, tasks_root: PathBuf) -> BorrowerFactory {
+    /// A factory building under `tasks_root`.
+    pub fn new(harness: Arc<HarnessRepo>, tasks_root: &TasksRoot) -> BorrowerFactory {
         BorrowerFactory {
             harness,
-            tasks_root,
+            tasks_root: tasks_root.clone(),
         }
     }
 }
