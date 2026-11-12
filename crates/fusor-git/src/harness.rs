@@ -407,7 +407,11 @@ impl HarnessRepo {
         let (name, email) = HARNESS_IDENT;
         let name = format!("user.name={name}");
         let email = format!("user.email={email}");
+        // `useConfigOnly`: never guess an identity from the host, so this behaves the same on
+        // every machine.
         let mut args: Vec<&str> = vec![
+            "-c",
+            "user.useConfigOnly=true",
             "-c",
             &name,
             "-c",
@@ -746,7 +750,22 @@ mod tests {
         let tree = h.resolve(&format!("{head}^{{tree}}")).unwrap().unwrap();
         h.commit_tree(&tree, &[head], "unsigned\n").unwrap();
         // A signed commit-tree, if anything asked for one, runs the inert program instead.
-        let err = stderr_of(&h, &["commit-tree", "-S", tree.as_str()]);
+        // The identity is explicit, and `useConfigOnly` stops git guessing one from the host
+        // (macOS can, a CI runner cannot), so this reaches signing everywhere.
+        let err = stderr_of(
+            &h,
+            &[
+                "-c",
+                "user.useConfigOnly=true",
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@example.com",
+                "commit-tree",
+                "-S",
+                tree.as_str(),
+            ],
+        );
         assert!(err.contains("gpg"), "{err}");
         assert!(!marker.exists(), "the configured gpg ran");
     }
