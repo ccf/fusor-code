@@ -1,0 +1,27 @@
+{"kind": "bare", "repo": "linux", "mode": "copy", "seconds": 31.867, "new_mb": 6057.2, "du_mb": 6057.2}
+{"kind": "template", "repo": "linux", "files": 103738, "du_mb": 1929.3}
+{"kind": "snapshot", "repo": "linux", "method": "cp-reflink", "rep": 0, "copy_s": 2.369, "new_mb": 63.7, "first_status_s": 8.666, "dirty_lines": 0}
+{"kind": "snapshot", "repo": "linux", "method": "cp-reflink", "rep": 1, "copy_s": 1.771, "new_mb": 63.7, "first_status_s": 13.35, "dirty_lines": 0}
+{"kind": "snapshot", "repo": "linux", "method": "cp-reflink", "rep": 2, "copy_s": 1.578, "new_mb": 63.7, "first_status_s": 4.451, "dirty_lines": 0}
+{"kind": "snapshot", "repo": "linux", "method": "cp-plain", "rep": 0, "copy_s": 3.056, "new_mb": 1982.5, "first_status_s": 2.797, "dirty_lines": 0}
+{"kind": "snapshot", "repo": "linux", "method": "cp-plain", "rep": 1, "copy_s": 1.331, "new_mb": 1982.5, "first_status_s": 2.827, "dirty_lines": 0}
+{"kind": "snapshot", "repo": "linux", "method": "cp-plain", "rep": 2, "copy_s": 1.311, "new_mb": 1982.5, "first_status_s": 2.965, "dirty_lines": 0}
+{"kind": "snapshot-minimal-stat", "repo": "linux", "method": "cp-reflink", "first_status_s": 0.064}
+{"kind": "bare", "repo": "axios", "mode": "copy", "seconds": 0.037, "new_mb": 31.3, "du_mb": 31.3}
+{"kind": "template", "repo": "axios", "files": 17637, "du_mb": 211.7}
+{"kind": "snapshot", "repo": "axios", "method": "cp-reflink", "rep": 0, "copy_s": 0.234, "new_mb": 10.5, "first_status_s": 0.044, "dirty_lines": 0}
+{"kind": "snapshot", "repo": "axios", "method": "cp-reflink", "rep": 1, "copy_s": 0.206, "new_mb": 10.5, "first_status_s": 0.027, "dirty_lines": 0}
+{"kind": "snapshot", "repo": "axios", "method": "cp-reflink", "rep": 2, "copy_s": 0.211, "new_mb": 10.5, "first_status_s": 0.027, "dirty_lines": 0}
+{"kind": "snapshot", "repo": "axios", "method": "cp-plain", "rep": 0, "copy_s": 1.009, "new_mb": 220.7, "first_status_s": 0.016, "dirty_lines": 0}
+{"kind": "snapshot", "repo": "axios", "method": "cp-plain", "rep": 1, "copy_s": 0.226, "new_mb": 220.8, "first_status_s": 0.015, "dirty_lines": 0}
+{"kind": "snapshot", "repo": "axios", "method": "cp-plain", "rep": 2, "copy_s": 0.225, "new_mb": 220.7, "first_status_s": 0.015, "dirty_lines": 0}
+{"kind": "snapshot-minimal-stat", "repo": "axios", "method": "cp-reflink", "first_status_s": 0.002}
+{"kind": "bare", "repo": "fusor", "mode": "copy", "seconds": 0.008, "new_mb": 1.2, "du_mb": 1.2}
+{"kind": "template", "repo": "fusor", "files": 34040, "du_mb": 4657.6}
+{"kind": "snapshot", "repo": "fusor", "method": "cp-reflink", "rep": 0, "copy_s": 0.449, "new_mb": 20.1, "first_status_s": 0.014, "dirty_lines": 0}
+{"kind": "snapshot", "repo": "fusor", "method": "cp-reflink", "rep": 1, "copy_s": 0.41, "new_mb": 20.1, "first_status_s": 0.013, "dirty_lines": 0}
+{"kind": "snapshot", "repo": "fusor", "method": "cp-reflink", "rep": 2, "copy_s": 0.405, "new_mb": 20.1, "first_status_s": 0.013, "dirty_lines": 0}
+{"kind": "snapshot", "repo": "fusor", "method": "cp-plain", "rep": 0, "copy_s": 6.13, "new_mb": 4675.0, "first_status_s": 0.028, "dirty_lines": 0}
+{"kind": "snapshot", "repo": "fusor", "method": "cp-plain", "rep": 1, "copy_s": 3.117, "new_mb": 4675.0, "first_status_s": 0.015, "dirty_lines": 0}
+{"kind": "snapshot", "repo": "fusor", "method": "cp-plain", "rep": 2, "copy_s": 2.63, "new_mb": 4675.0, "first_status_s": 0.013, "dirty_lines": 0}
+{"kind": "snapshot-minimal-stat", "repo": "fusor", "method": "cp-reflink", "first_status_s": 0.003}

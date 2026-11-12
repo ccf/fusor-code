@@ -1,0 +1,2 @@
+fs=btrfs kernel=7.0.14-linuxkit git=2.43.0 cpus=16
+coreutils=cp (GNU coreutils) 9.4

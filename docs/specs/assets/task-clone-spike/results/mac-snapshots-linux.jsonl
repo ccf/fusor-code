@@ -1,0 +1,11 @@
+{"kind": "template", "repo": "linux", "files": 103724, "du_mb": 1918.8}
+{"kind": "snapshot", "repo": "linux", "method": "clonefile-dir", "rep": 0, "copy_s": 0.872, "new_mb": 35.5, "first_status_s": 14.815, "dirty_lines": 13}
+{"kind": "snapshot", "repo": "linux", "method": "clonefile-dir", "rep": 1, "copy_s": 0.935, "new_mb": 35.3, "first_status_s": 15.172, "dirty_lines": 13}
+{"kind": "snapshot", "repo": "linux", "method": "clonefile-dir", "rep": 2, "copy_s": 1.001, "new_mb": 35.2, "first_status_s": 14.191, "dirty_lines": 13}
+{"kind": "snapshot", "repo": "linux", "method": "cp-clone", "rep": 0, "copy_s": 11.705, "new_mb": 35.4, "first_status_s": 14.417, "dirty_lines": 13}
+{"kind": "snapshot", "repo": "linux", "method": "cp-clone", "rep": 1, "copy_s": 11.945, "new_mb": 33.8, "first_status_s": 14.766, "dirty_lines": 13}
+{"kind": "snapshot", "repo": "linux", "method": "cp-clone", "rep": 2, "copy_s": 11.883, "new_mb": 22.8, "first_status_s": 14.987, "dirty_lines": 13}
+{"kind": "snapshot", "repo": "linux", "method": "cp-plain", "rep": 0, "copy_s": 41.945, "new_mb": 1950.6, "first_status_s": 13.33, "dirty_lines": 13}
+{"kind": "snapshot", "repo": "linux", "method": "cp-plain", "rep": 1, "copy_s": 39.897, "new_mb": 1967.7, "first_status_s": 16.023, "dirty_lines": 13}
+{"kind": "snapshot", "repo": "linux", "method": "cp-plain", "rep": 2, "copy_s": 30.038, "new_mb": 1965.0, "first_status_s": 17.264, "dirty_lines": 13}
+{"kind": "snapshot-minimal-stat", "repo": "linux", "method": "clonefile-dir", "first_status_s": 0.944}

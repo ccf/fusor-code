@@ -1,0 +1,6 @@
+# Fix round 4, n=1, APFS, git 2.54.0. Task: a clonefile copy of a Fusor worktree (264 entries
+# outside target/, plus target/ from a debug build: 458 MB, 2,992 entries), with `target/` in
+# its .gitignore. Harness repo: a bare clone of the same repo. No stat cache.
+# git's own `ls-files --cached --others --exclude-standard` in that worktree lists 201 paths.
+capture.py as of round 3 (no ignore rules): 17.76 s, 2,633 paths captured, harness repo 178 MB after
+capture.py as of round 4 (ignore rules):     0.30 s, 201 paths captured
