@@ -14,14 +14,22 @@
 //!    a path the plan deletes, still at `before`, and a directory only when every entry under it
 //!    is one. Each target's nearest existing ancestor must be on the stage's filesystem.
 //! 3. **Branch.** The user's branch is read again and compared with the intent's (Ruling 30).
-//! 4. **Write.** Deletions, each re-checked just before its `unlinkat`; `rmdir` of the
-//!    directories they emptied; `mkdirat` of missing parents; then each addition and
-//!    modification, re-checked just before its own `renameat` (Ruling 74).
+//! 4. **Write.** Deletions, then `rmdir` of the directories they emptied (except those an add
+//!    goes into), then `mkdirat` of missing parents and each addition and modification, each
+//!    target re-checked just before its write (Ruling 74). Each write is one atomic call: a
+//!    deletion moves the target into its stage slot `<i>`, checks it there and only then
+//!    unlinks it; an addition is a no-replace rename; a modification exchanges the temp with
+//!    the target and checks the original it swapped out. A mismatch puts the original back.
+//!    Every directory touched is synced once at the end.
 //!
-//! Only an owned stage is ever removed: through its descriptor, after its marker matched, by
-//! unlinking the named temps and the marker and then `rmdir` of the stage. Nothing here deletes
-//! recursively, and a directory goes only by `rmdir`, so no content the plan did not check is
-//! ever removed.
+//! Names are matched byte for byte: on a case-insensitive filesystem an entry answering to
+//! another spelling is not the path a plan names.
+//!
+//! Only an owned stage is ever cleared: through its descriptor, after its marker matched. A
+//! slot goes only when it holds the plan's own content (`after`, or `before` with the path at
+//! `after`); [`settle`] puts back anything else a write took from the tree, and keeps what it
+//! cannot. Nothing here deletes recursively, and a directory goes only by `rmdir`, so no content
+//! the plan did not check is ever removed.
 
 use std::collections::HashMap;
 use std::ffi::CString;
