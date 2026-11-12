@@ -40,6 +40,7 @@ use crate::capture::Hasher;
 use crate::diff;
 use crate::gitname::{self, GitName};
 use crate::harness::{HarnessRepo, ObjectFormat};
+use crate::lock::LandingLock;
 use crate::merge::{self, MergeOutcome};
 use crate::runner::GitError;
 use crate::snapshot::Snapshot;
@@ -190,11 +191,12 @@ pub fn plan(
 pub fn apply(
     user: &UserRepo,
     h: &HarnessRepo,
+    lock: &LandingLock,
     files: &[FileChange],
     stage: &Stage,
     branch: &BranchState,
 ) -> Result<(), LandError> {
-    run(user, h, files, stage, branch, &NoHooks)
+    run(user, h, lock, files, stage, branch, &NoHooks)
 }
 
 /// Test hooks for [`apply_with_hooks`]. A hook that returns an error fails the landing at that
@@ -222,12 +224,13 @@ pub struct LandHooks<'a> {
 pub fn apply_with_hooks(
     user: &UserRepo,
     h: &HarnessRepo,
+    lock: &LandingLock,
     files: &[FileChange],
     stage: &Stage,
     branch: &BranchState,
     hooks: &LandHooks,
 ) -> Result<(), LandError> {
-    run(user, h, files, stage, branch, hooks)
+    run(user, h, lock, files, stage, branch, hooks)
 }
 
 /// The points [`run`] calls out at; all no-ops outside tests.
@@ -276,8 +279,14 @@ impl Hooks for LandHooks<'_> {
 /// stage if, and only if, its marker holds `stage.nonce`, then reads every target. It writes
 /// nothing else, and matching contents never licenses a write: rolling forward goes through
 /// [`apply`] again.
-pub fn settle(user_root: &Path, h: &HarnessRepo, files: &[FileChange], stage: &Stage) -> Settled {
-    let root = match Dir::open_root(user_root) {
+pub fn settle(
+    user_root: &Path,
+    h: &HarnessRepo,
+    lock: &LandingLock,
+    files: &[FileChange],
+    stage: &Stage,
+) -> Settled {
+    let root = match lock.check(h, None).and_then(|()| Dir::open_root(user_root)) {
         Ok(r) => r,
         Err(e) => {
             return Settled {
@@ -328,11 +337,13 @@ pub fn settle(user_root: &Path, h: &HarnessRepo, files: &[FileChange], stage: &S
 fn run(
     user: &UserRepo,
     h: &HarnessRepo,
+    lock: &LandingLock,
     files: &[FileChange],
     stage: &Stage,
     branch: &BranchState,
     hooks: &dyn Hooks,
 ) -> Result<(), LandError> {
+    lock.check(h, Some(user)).map_err(LandError::Io)?;
     let name = stage_name(user.root(), stage).map_err(LandError::Io)?;
     let targets = check_files(files, &name).map_err(LandError::Io)?;
     let root = Dir::open_root(user.root()).map_err(LandError::Io)?;
@@ -662,7 +673,17 @@ impl Landing<'_> {
         let stage_dev = self.stage.stat().map_err(io)?.dev;
         let mut moved: Vec<PathBuf> = Vec::new();
         let mut exdev: Option<io::Error> = None;
+        let mut denied: Option<io::Error> = None;
+        // Every parent a write goes through: writable, and on the stage's filesystem.
         let mut check_dev = |dir: &Dir, at: &[Vec<u8>], path: &Path| -> Result<(), LandError> {
+            if let Err(e) = writable(dir)
+                && denied.is_none()
+            {
+                denied = Some(io::Error::new(
+                    e.kind(),
+                    format!("cannot write the directory of {}: {e}", path.display()),
+                ));
+            }
             let dev = self
                 .hooks
                 .st_dev(&rel(at), dir.stat().map_err(LandError::Io)?.dev);
@@ -754,7 +775,7 @@ impl Landing<'_> {
             moved.dedup();
             return Err(LandError::Moved { paths: moved });
         }
-        if let Some(e) = exdev {
+        if let Some(e) = denied.or(exdev) {
             return Err(LandError::Io(e));
         }
         Ok(())
@@ -1087,6 +1108,16 @@ fn renameat(from: &Dir, from_name: &[u8], to: &Dir, to_name: &[u8]) -> io::Resul
     let (f, t) = (cstr(from_name)?, cstr(to_name)?);
     // SAFETY: both strings are NUL-terminated and both descriptors are open.
     check(unsafe { libc::renameat(from.as_raw_fd(), f.as_ptr(), to.as_raw_fd(), t.as_ptr()) })?;
+    Ok(())
+}
+
+/// Whether this process may create and remove entries in `dir` (`faccessat(W_OK)` with the
+/// effective IDs).
+fn writable(dir: &Dir) -> io::Result<()> {
+    // SAFETY: the path is a NUL-terminated literal and the descriptor is open.
+    check(unsafe {
+        libc::faccessat(dir.as_raw_fd(), c".".as_ptr(), libc::W_OK, libc::AT_EACCESS)
+    })?;
     Ok(())
 }
 

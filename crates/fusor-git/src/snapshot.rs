@@ -25,7 +25,7 @@ pub struct Snapshot {
 }
 
 /// Snapshots the user's work tree to `to_ref` (`refs/fusor/snapshot/<session>/<n>`, Ruling 2),
-/// under the landing lock:
+/// under the landing lock, which must be this repo's:
 ///
 /// 1. `feed` (Ruling 33), so a commit the user made mid-session is in the harness repo. The
 ///    base is the `HEAD` that feed fetched, so a commit landing between the feed and the walk
@@ -44,6 +44,7 @@ pub fn take(
     to_ref: &str,
     caps: Caps,
 ) -> Result<Snapshot, CaptureError> {
+    lock.check(h, Some(user)).map_err(CaptureError::Io)?;
     h.feed(user, lock)?;
     let head_ref = format!("refs/fusor/user/head/{}", user.worktree_hash());
     let base = h

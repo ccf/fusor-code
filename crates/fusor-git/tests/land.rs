@@ -148,13 +148,21 @@ impl Env {
     }
 
     fn apply(&self, files: &[FileChange]) -> Result<(), LandError> {
-        land::apply(&self.user, &self.h, files, &self.stage(), &self.branch())
+        land::apply(
+            &self.user,
+            &self.h,
+            &self.lock,
+            files,
+            &self.stage(),
+            &self.branch(),
+        )
     }
 
     fn apply_hooked(&self, files: &[FileChange], hooks: &LandHooks) -> Result<(), LandError> {
         land::apply_with_hooks(
             &self.user,
             &self.h,
+            &self.lock,
             files,
             &self.stage(),
             &self.branch(),
@@ -170,7 +178,7 @@ impl Env {
     }
 
     fn settle(&self, files: &[FileChange]) -> Settled {
-        land::settle(&self.dir, &self.h, files, &self.stage())
+        land::settle(&self.dir, &self.h, &self.lock, files, &self.stage())
     }
 
     fn read(&self, path: &str) -> Vec<u8> {
@@ -996,7 +1004,7 @@ fn branch_switch_after_a_crash_is_branch_changed() {
         unreachable!()
     };
     let before = env.tree_state();
-    match land::apply(&env.user, &env.h, &rest, &env.stage(), &branch) {
+    match land::apply(&env.user, &env.h, &env.lock, &rest, &env.stage(), &branch) {
         Err(LandError::BranchChanged) => {}
         other => panic!("expected BranchChanged, got {other:?}"),
     }
@@ -1130,4 +1138,64 @@ fn a_plan_path_inside_any_stage_is_refused_in_any_case() {
         }
         assert!(!env.stage_exists());
     }
+}
+
+#[test]
+fn landing_and_snapshots_need_the_lock_of_their_own_repo() {
+    let env = setup(&[("a.txt", FILE, b"a\n")]);
+    let other_dir = env.fx.user_repo("v");
+    let other = env.fx.discover(&other_dir);
+    let wrong = LandingLock::for_tests(&env.fx.fusor, &other).unwrap();
+    let files = vec![env.change("a.txt", Some((FILE, b"a\n")), Some((FILE, b"a2\n")))];
+    match land::apply(
+        &env.user,
+        &env.h,
+        &wrong,
+        &files,
+        &env.stage(),
+        &env.branch(),
+    ) {
+        Err(LandError::Io(e)) => assert!(e.to_string().contains("landing lock"), "{e}"),
+        other => panic!("expected Io, got {other:?}"),
+    }
+    assert_eq!(env.read("a.txt"), b"a\n");
+    assert!(!env.stage_exists());
+    let settled = land::settle(&env.dir, &env.h, &wrong, &files, &env.stage());
+    assert!(matches!(settled.state, Settle::Moved { .. }), "{settled:?}");
+    let snap = snapshot::take(
+        &env.h,
+        &env.user,
+        &wrong,
+        "refs/fusor/snapshot/s1/9",
+        Caps::default(),
+    );
+    assert!(snap.is_err());
+    assert_eq!(env.h.resolve("refs/fusor/snapshot/s1/9").unwrap(), None);
+}
+
+#[test]
+fn a_parent_the_user_cannot_write_fails_before_any_write() {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: root writes through any mode");
+        return;
+    }
+    let env = setup(&[("a.txt", FILE, b"a\n"), ("ro/b.txt", FILE, b"b\n")]);
+    let files = vec![
+        env.change("a.txt", Some((FILE, b"a\n")), Some((FILE, b"a2\n"))),
+        env.change("ro/b.txt", Some((FILE, b"b\n")), Some((FILE, b"b2\n"))),
+    ];
+    let ro = env.dir.join("ro");
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+    let result = env.apply(&files);
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+    match result {
+        Err(LandError::Io(e)) => {
+            assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+            assert!(e.to_string().contains("ro/b.txt"), "{e}");
+        }
+        other => panic!("expected Io, got {other:?}"),
+    }
+    assert_eq!(env.read("a.txt"), b"a\n");
+    assert!(!env.stage_exists());
 }

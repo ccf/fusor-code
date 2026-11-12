@@ -8,12 +8,16 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::UserRepo;
+use crate::harness::HarnessRepo;
 
 /// A held landing lock. Dropping it releases the lock with an explicit `flock(LOCK_UN)`, so a
 /// descriptor inherited by a forked child does not keep it held (Ruling 88).
 #[derive(Debug)]
 pub struct LandingLock {
     file: File,
+    /// The repo hash the lock belongs to, so a holder cannot pass one repo's lock as the
+    /// witness for another's landing.
+    repo_hash: String,
 }
 
 impl LandingLock {
@@ -37,7 +41,12 @@ impl LandingLock {
     ) -> io::Result<LandingLock> {
         let file = open(fusor_dir, user)?;
         match file.try_lock() {
-            Ok(()) => return Ok(LandingLock { file }),
+            Ok(()) => {
+                return Ok(LandingLock {
+                    file,
+                    repo_hash: user.repo_hash(),
+                });
+            }
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(e)) => return Err(e),
         }
@@ -45,7 +54,10 @@ impl LandingLock {
         let file = tokio::task::spawn_blocking(move || file.lock().map(|()| file))
             .await
             .map_err(io::Error::other)??;
-        Ok(LandingLock { file })
+        Ok(LandingLock {
+            file,
+            repo_hash: user.repo_hash(),
+        })
     }
 
     /// Takes the lock, blocking, for tests.
@@ -53,7 +65,32 @@ impl LandingLock {
     pub fn for_tests(fusor_dir: &Path, user: &UserRepo) -> io::Result<LandingLock> {
         let file = open(fusor_dir, user)?;
         file.lock()?;
-        Ok(LandingLock { file })
+        Ok(LandingLock {
+            file,
+            repo_hash: user.repo_hash(),
+        })
+    }
+}
+
+impl LandingLock {
+    /// Checks that this is the lock of `h`'s repo (`repos/<hash>.git`) and, when given, of
+    /// `user`'s: the witness a landing, settle or snapshot takes.
+    pub(crate) fn check(&self, h: &HarnessRepo, user: Option<&UserRepo>) -> io::Result<()> {
+        let harness = format!("{}.git", self.repo_hash);
+        let matches = h.path().file_name() == Some(std::ffi::OsStr::new(&harness))
+            && user.is_none_or(|u| u.repo_hash() == self.repo_hash);
+        if matches {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "the landing lock held is for repo {}, not {}",
+                    self.repo_hash,
+                    h.path().display()
+                ),
+            ))
+        }
     }
 }
 
