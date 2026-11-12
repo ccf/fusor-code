@@ -1252,3 +1252,27 @@ fn harness_repo_owns_objects_a_shared_user_clone_borrows() {
         "hello\n"
     );
 }
+
+#[test]
+fn program_paths_keep_script_names_holding_an_equals_sign() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    for (key, value) in [
+        ("filter.e.clean", "python3 tools/clean=v2.py %f"),
+        ("filter.q.clean", "sh -c 'python3 tools/q=1.py'"),
+        ("filter.v.clean", "X=tools/var.sh sh -c run"),
+    ] {
+        fx.git(&repo, &["config", key, value]);
+    }
+    let paths = fx.discover(&repo).program_paths().unwrap();
+    for (key, path) in [
+        ("filter.e.clean", "tools/clean=v2.py"),
+        ("filter.q.clean", "tools/q=1.py"),
+        ("filter.v.clean", "tools/var.sh"),
+    ] {
+        assert!(
+            program_keys(&paths, key).contains(&PathBuf::from(path)),
+            "{key} should flag {path}: {paths:?}"
+        );
+    }
+}

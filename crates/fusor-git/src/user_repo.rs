@@ -447,23 +447,29 @@ fn raw_path_runs(command: &str) -> Vec<(String, bool)> {
     runs
 }
 
-/// The parts of a command word that may name a program or script: the word itself; for a
-/// word holding `=` (`--config=conf/x`, `VAR=tools/x`), the part after the last `=`; and for a
+/// The parts of a command word that may name a program or script: the word itself, unless
+/// it is an option; for a word holding `=` (`--config=conf/x`, `VAR=tools/x`), also the part
+/// after each `=`, since a script's own name may hold one (`tools/clean=v2.py`); and for a
 /// short option with its value glued on (`-Itools/inc`), the part after the option letter.
-/// Long options without a value are skipped.
 fn path_candidates(word: &str) -> Vec<&str> {
-    match word.rsplit_once('=') {
-        Some((_, rhs)) if !rhs.is_empty() => vec![rhs],
-        Some(_) => Vec::new(),
-        None if word.starts_with("--") => Vec::new(),
-        None if word.starts_with('-') => {
+    let mut out = Vec::new();
+    if word.starts_with('-') {
+        if !word.starts_with("--") && !word.contains('=') {
             let mut chars = word.char_indices().skip(2);
-            chars
-                .next()
-                .map_or_else(Vec::new, |(i, _)| vec![&word[i..]])
+            if let Some((i, _)) = chars.next() {
+                out.push(&word[i..]);
+            }
         }
-        None => vec![word],
+    } else {
+        out.push(word);
     }
+    for (i, _) in word.match_indices('=') {
+        let rhs = &word[i + 1..];
+        if !rhs.is_empty() {
+            out.push(rhs);
+        }
+    }
+    out
 }
 
 /// For each `-m <module>` or `-m<module>` among `words`, the module's file and package paths
