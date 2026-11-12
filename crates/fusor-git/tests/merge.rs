@@ -231,3 +231,32 @@ fn stat_and_changes_list_each_changed_path() {
         ]
     );
 }
+
+#[test]
+fn a_conflict_git_reports_without_conflicted_files_is_still_a_conflict() {
+    // A directory-rename split: ours moves z/b to y/b and z/c to w/c, theirs adds z/d. git
+    // exits 1 and names z only in its messages; no file holds markers.
+    let env = setup();
+    let base = env.commit(&env.base, &[("z/b", Some("b\n")), ("z/c", Some("c\n"))]);
+    let ours = env.commit(
+        &base,
+        &[
+            ("z/b", None),
+            ("z/c", None),
+            ("y/b", Some("b\n")),
+            ("w/c", Some("c\n")),
+        ],
+    );
+    let theirs = env.commit(&base, &[("z/d", Some("d\n"))]);
+    let m = env.h.merge_tree(&base, &ours, &theirs).unwrap();
+    assert!(!m.clean);
+    assert_eq!(
+        merge::three_way(&env.h, &base, &ours, &theirs).unwrap(),
+        merge::MergeOutcome::Conflict {
+            paths: vec![PathBuf::from("z")]
+        }
+    );
+    // A clean merge reports clean.
+    let other = env.commit(&base, &[("e.txt", Some("e\n"))]);
+    assert!(env.h.merge_tree(&base, &other, &theirs).unwrap().clean);
+}

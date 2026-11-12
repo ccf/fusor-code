@@ -5,6 +5,7 @@
 //! `user.useConfigOnly`, so integration and landing commits read the same on every machine and
 //! never borrow an identity from the host or the user's config.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use fusor_protocol::task::GitSha;
@@ -23,7 +24,8 @@ pub enum MergeOutcome {
 }
 
 /// Merges `ours` and `theirs` (commits) with `base` as the merge base
-/// (`merge-tree --write-tree --merge-base`). It writes objects but no ref.
+/// (`merge-tree --write-tree --merge-base`). It writes objects but no ref. git's exit status
+/// decides: a merge git does not call clean is a conflict even when no file holds markers.
 pub fn three_way(
     h: &HarnessRepo,
     base: &GitSha,
@@ -31,14 +33,25 @@ pub fn three_way(
     theirs: &GitSha,
 ) -> Result<MergeOutcome, GitError> {
     let m = h.merge_tree(base, ours, theirs)?;
-    if m.conflicts.is_empty() {
-        Ok(MergeOutcome::Clean { tree: m.tree })
-    } else {
-        let mut paths = m.conflicts;
-        paths.sort();
-        paths.dedup();
-        Ok(MergeOutcome::Conflict { paths })
+    if m.clean {
+        return Ok(MergeOutcome::Clean { tree: m.tree });
     }
+    if !m.conflicts.is_empty() {
+        return Ok(MergeOutcome::Conflict { paths: m.conflicts });
+    }
+    // git called it a conflict but named no path: the paths both sides changed, or failing
+    // that every path either side changed.
+    let changed = |to: &GitSha| -> Result<BTreeSet<PathBuf>, GitError> {
+        Ok(h.diff_tree(base, to)?.into_iter().map(|c| c.path).collect())
+    };
+    let (a, b) = (changed(ours)?, changed(theirs)?);
+    let both: Vec<PathBuf> = a.intersection(&b).cloned().collect();
+    let paths = if both.is_empty() {
+        a.union(&b).cloned().collect()
+    } else {
+        both
+    };
+    Ok(MergeOutcome::Conflict { paths })
 }
 
 /// Commits `tree` with `parents` and `msg` (`commit-tree`), unsigned, as the harness identity.
