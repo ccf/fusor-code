@@ -392,7 +392,9 @@ struct Ignore {
 /// UTF-8 is replaced, by its own code point in a private-use block, the same way in patterns
 /// and in paths, so a rule naming such a byte matches exactly that byte (not the U+FFFD a lossy
 /// decode would give every such byte). Limits, against git: a `?` or a bracket class does not
-/// match such a byte, and globset's classes match ASCII only.
+/// match such a byte, and globset's classes match ASCII only. A raw byte and a real U+F780 to
+/// U+F7FF character in a name map alike, so such a pair can collide; that only adds matches
+/// (more left out), and tracked paths are captured whatever the rules say.
 fn rule_text(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
     for chunk in bytes.utf8_chunks() {
@@ -488,8 +490,9 @@ enum Rules {
     Read(Gitignore),
     /// None (a symlinked `.gitignore`, which git does not follow either).
     None,
-    /// Unreadable rules: the directory keeps its base.
-    KeepBase,
+    /// Unreadable rules, for the reason given: the directory keeps its base (at the root, the
+    /// capture fails instead).
+    KeepBase(String),
 }
 
 /// A file entry of the commit: its mode, where its content is, and its path.
@@ -901,7 +904,15 @@ impl Walker<'_, '_> {
                     pushed = true;
                 }
                 Rules::None => {}
-                Rules::KeepBase => {
+                // Keeping the whole tree at its base would look like "no changes", so at the
+                // root the capture fails, saying what to fix.
+                Rules::KeepBase(reason) if prefix.is_empty() => {
+                    return Err(Fatal::Capture(CaptureError::Io(io::Error::other(format!(
+                        "root .gitignore {reason}; its rules cannot be applied, so nothing was \
+                         captured"
+                    )))));
+                }
+                Rules::KeepBase(_) => {
                     self.keep_base_under(prefix.strip_suffix(b"/").unwrap_or(prefix));
                     return Ok(());
                 }
@@ -975,12 +986,16 @@ impl Walker<'_, '_> {
         // `Skip::from` makes running out of descriptors fatal; anything else refuses the rules.
         let read = (|| -> Result<Rules, Skip> {
             // Everything is decided from the `lstat` before the file is opened.
-            let st = dir.lstat(b".gitignore")?;
+            let unreadable = |e: io::Error| match Skip::from(e) {
+                Skip::Refuse(r) => Skip::Refuse(format!("could not be read ({r})")),
+                fatal => fatal,
+            };
+            let st = dir.lstat(b".gitignore").map_err(unreadable)?;
             if crosses_device(self.root_dev, &st) {
                 self.flag(Flag::CrossDevice {
                     path: path_buf(&path),
                 });
-                return Ok(Rules::KeepBase);
+                return Ok(Rules::KeepBase("is on another filesystem".into()));
             }
             match st.kind {
                 Kind::File => {}
@@ -990,19 +1005,19 @@ impl Walker<'_, '_> {
                     });
                     return Ok(Rules::None);
                 }
-                _ => return Err(refuse("not a regular file")),
+                _ => return Err(refuse("is not a regular file")),
             }
             if st.size > cap {
                 self.flag(Flag::Oversize {
                     path: path_buf(&path),
                 });
-                return Ok(Rules::KeepBase);
+                return Ok(Rules::KeepBase(format!("is over {cap} bytes")));
             }
             (self.hook)(&path_buf(&path));
-            let f = dir.open_file(b".gitignore")?;
-            let fst = walk::fstat(&f)?;
+            let f = dir.open_file(b".gitignore").map_err(unreadable)?;
+            let fst = walk::fstat(&f).map_err(unreadable)?;
             if !fst.same_file(&st) || fst.size > cap {
-                return Err(refuse("changed during capture"));
+                return Err(refuse("changed while being read"));
             }
             let mut data = Vec::new();
             let ok = read_exact_len(&f, fst.size, |b| {
@@ -1010,7 +1025,7 @@ impl Walker<'_, '_> {
                 Ok(())
             })?;
             if !ok {
-                return Err(refuse("changed during capture"));
+                return Err(refuse("changed while being read"));
             }
             let mut b = self
                 .ignore
@@ -1025,7 +1040,7 @@ impl Walker<'_, '_> {
                     &path,
                     &format!("ignore rules not read: {reason}; directory kept at base"),
                 );
-                Ok(Rules::KeepBase)
+                Ok(Rules::KeepBase(reason))
             }
             Err(Skip::Fatal(f)) => Err(f),
         }
@@ -1390,7 +1405,7 @@ mod device_tests {
     }
 
     #[test]
-    fn a_gitignore_on_another_device_is_never_read_and_keeps_its_directory() {
+    fn a_root_gitignore_on_another_device_is_never_read_and_fails_the_capture() {
         let tmp = tempfile::tempdir().unwrap();
         let tmp = tmp.path().canonicalize().unwrap();
         let home = tmp.join("home");
@@ -1410,7 +1425,8 @@ mod device_tests {
         let rules = repo.join(".gitignore");
         std::fs::set_permissions(&rules, std::os::unix::fs::PermissionsExt::from_mode(0o000))
             .unwrap();
-        let c = run(
+        // At the root, unread rules fail the capture rather than keep the whole tree.
+        let r = run(
             &h,
             &repo,
             &base,
@@ -1421,18 +1437,20 @@ mod device_tests {
             "m",
             &mut |_| {},
             Some(u64::MAX),
-        )
-        .unwrap();
+        );
         std::fs::set_permissions(&rules, std::os::unix::fs::PermissionsExt::from_mode(0o644))
             .unwrap();
-        let base_tree = h.resolve(&format!("{base}^{{tree}}")).unwrap().unwrap();
-        assert_eq!(c.tree, base_tree);
-        assert_eq!(
-            c.flags,
-            vec![Flag::CrossDevice {
-                path: ".gitignore".into()
-            }]
-        );
+        match r {
+            Err(super::CaptureError::Io(e)) => {
+                let m = e.to_string();
+                assert!(
+                    m.contains("root .gitignore") && m.contains("another filesystem"),
+                    "{m}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(h.resolve("refs/fusor/capture/x").unwrap(), None);
     }
 }
 

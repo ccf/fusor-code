@@ -1383,3 +1383,41 @@ fn a_non_utf8_ignore_pattern_matches_those_exact_bytes() {
     );
     assert!(t.contains_key(Path::new("private\u{fffd}.log")));
 }
+
+/// Rules at the root that cannot be read would keep the whole tree at its base, which looks
+/// like "no changes"; it fails instead, naming the file and the reason.
+#[test]
+fn an_unreadable_root_gitignore_fails_the_capture_with_its_reason() {
+    let env = setup(&[]);
+    env.write(".gitignore", format!("{}\n", "x".repeat(200)).as_bytes());
+    env.write("README.md", b"changed\n");
+    let caps = Caps {
+        per_file: 100,
+        ..Caps::default()
+    };
+    match env.capture_caps(caps) {
+        Err(CaptureError::Io(e)) => {
+            let m = e.to_string();
+            assert!(
+                m.contains("root .gitignore") && m.contains("over 100 bytes"),
+                "{m}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!env.ref_exists());
+
+    let env = setup(&[]);
+    mkfifo(&env.dir.join(".gitignore"));
+    match env.capture_caps(Caps::default()) {
+        Err(CaptureError::Io(e)) => {
+            let m = e.to_string();
+            assert!(
+                m.contains("root .gitignore") && m.contains("not a regular file"),
+                "{m}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!env.ref_exists());
+}
