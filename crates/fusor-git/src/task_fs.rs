@@ -137,12 +137,18 @@ pub fn create_private_dir(root: &TasksRoot, parent: &Path, name: &str) -> io::Re
     Ok(parent.join(name))
 }
 
-/// Writes `bytes` to a new file `dir/rel`, mode 0600. `dir` is opened by walking from `root`,
-/// and it and every directory in `rel` are opened with
-/// `O_NOFOLLOW`, and the file with `O_CREAT | O_EXCL | O_NOFOLLOW`, so an existing name or a
-/// link anywhere below the root refuses the write. `rel` must be relative with plain
-/// components; missing directories are not created.
+/// Writes `bytes` to a new file `dir/rel`, mode 0600, as [`create_new`] makes it.
 pub fn write_new(root: &TasksRoot, dir: &Path, rel: &Path, bytes: &[u8]) -> io::Result<()> {
+    create_new(root, dir, rel)?.write_all(bytes)
+}
+
+/// Creates a new file `dir/rel`, mode 0600, and returns it open for reading and writing. `dir`
+/// is opened by walking from `root`, and it and every directory in `rel` are opened with
+/// `O_NOFOLLOW`, and the file with `O_CREAT | O_EXCL | O_NOFOLLOW`, so an existing name or a
+/// link anywhere below the root refuses it. `rel` must be relative with plain components;
+/// missing directories are not created. The returned file is the one made, never one a
+/// process planted in its place.
+pub fn create_new(root: &TasksRoot, dir: &Path, rel: &Path) -> io::Result<File> {
     let mut names = Vec::new();
     for c in rel.components() {
         match c {
@@ -163,14 +169,14 @@ pub fn write_new(root: &TasksRoot, dir: &Path, rel: &Path, bytes: &[u8]) -> io::
         at = open_dir_at(&at, p)?;
     }
     let c = cstr(file)?;
-    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     // SAFETY: `c` is NUL-terminated and `at` is an open directory descriptor; the mode argument
     // is passed as the variadic `c_uint` that `openat` reads with `O_CREAT`.
     let fd =
         check(unsafe { libc::openat(at.as_raw_fd(), c.as_ptr(), flags, 0o600 as libc::c_uint) })?;
     // SAFETY: `fd` was just returned by `openat` and is owned by nothing else.
-    let mut f = unsafe { File::from_raw_fd(fd) };
+    let f = unsafe { File::from_raw_fd(fd) };
     // SAFETY: `f` holds an open descriptor.
     check(unsafe { libc::fchmod(f.as_raw_fd(), 0o600) })?;
-    f.write_all(bytes)
+    Ok(f)
 }
