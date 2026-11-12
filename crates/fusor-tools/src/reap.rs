@@ -38,7 +38,8 @@ pub const MARK_VAR: &str = "FUSOR_TASK";
 /// The descriptor a task process holds its marker on. Below 256, so it fits the common
 /// smallest descriptor limit, and not 255, which bash keeps for itself; shells move their own
 /// saved descriptors to 10 and up from the lowest free, so they do not reach it. Under a lower
-/// limit, or when Fusor holds 250 itself, the marker goes on the lowest free from 10 up.
+/// limit, or when 250 is already open in the command, the marker goes on the lowest free
+/// from 10 up.
 pub const MARK_FD: RawFd = 250;
 
 /// The marker file's name in its run directory.
@@ -142,30 +143,21 @@ impl PartialEq for TaskMark {
 
 impl Eq for TaskMark {}
 
-/// Whether a command's marker `fd` may go on [`MARK_FD`]: read in the parent before the
-/// spawn. Not when Fusor itself holds another descriptor there, which the command may
-/// inherit and must keep.
-pub(crate) fn mark_slot(fd: RawFd) -> bool {
-    // SAFETY: F_GETFD only reads the descriptor's flags.
-    fd == MARK_FD || unsafe { libc::fcntl(MARK_FD, libc::F_GETFD) } == -1
-}
-
-/// Puts the marker `fd` on [`MARK_FD`] when `fixed` (from [`mark_slot`]) and the descriptor
-/// limit allows it, and otherwise on the lowest free descriptor from 10 up, without
-/// close-on-exec either way. Matching is by the file's identity, so the number does not
-/// matter. For a `pre_exec` hook: it calls only `dup2` and `fcntl`, which are
-/// async-signal-safe.
-pub(crate) fn install_mark(fd: RawFd, fixed: bool) -> io::Result<()> {
-    // SAFETY: descriptor calls on a descriptor the child inherited.
+/// Puts the marker `fd` on [`MARK_FD`] without close-on-exec, or, when the descriptor limit
+/// does not reach 250 or 250 is already open in the child, on the lowest free descriptor from
+/// 10 up. The check runs in the child itself, just before the exec: by then 250 may hold a
+/// descriptor opened after any check in the parent, such as the spawn's own error pipe, which
+/// must not be overwritten. Matching is by the file's identity, so the number does not matter.
+/// For a `pre_exec` hook: it calls only `dup2` and `fcntl`, which are async-signal-safe.
+pub(crate) fn install_mark(fd: RawFd) -> io::Result<()> {
+    // SAFETY: descriptor calls on descriptors the child holds.
     unsafe {
-        let target = if fixed && fd == MARK_FD {
+        let target = if fd == MARK_FD {
             fd
-        } else if fixed && libc::dup2(fd, MARK_FD) != -1 {
+        } else if libc::fcntl(MARK_FD, libc::F_GETFD) == -1 && libc::dup2(fd, MARK_FD) != -1 {
             MARK_FD
-        } else if fixed && io::Error::last_os_error().raw_os_error() != Some(libc::EBADF) {
-            return Err(io::Error::last_os_error());
         } else {
-            // A limit of 250 or less, or 250 taken: the lowest free from 10 up.
+            // 250 is taken, or above the limit: the lowest free from 10 up.
             let n = libc::fcntl(fd, libc::F_DUPFD, 10);
             if n == -1 {
                 return Err(io::Error::last_os_error());
@@ -865,7 +857,7 @@ mod tests {
         let mut cmd = std::process::Command::new("sleep");
         cmd.arg("60");
         // SAFETY: install_mark is async-signal-safe.
-        unsafe { cmd.pre_exec(move || install_mark(fd, mark_slot(fd))) };
+        unsafe { cmd.pre_exec(move || install_mark(fd)) };
         let mut child = cmd.spawn().unwrap();
         let pid = child.id() as i32;
         let start = os::info(pid).unwrap().start;

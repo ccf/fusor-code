@@ -663,6 +663,47 @@ fn the_mark_moves_when_fusor_holds_descriptor_250() {
 }
 
 #[test]
+fn a_spawn_error_is_reported_when_the_spawn_pipe_lands_on_250() {
+    let _s = serial();
+    let (_t, root, run) = tasks_root("t1");
+    let m = Arc::new(TaskMark::create(&root, &run, "s/t1").unwrap());
+    // Fill every free descriptor below 250 but a window just under it, for a range of window
+    // sizes, so that for one of them the spawn's own error pipe lands on 250.
+    for window in 0..16 {
+        let mut fillers = Vec::new();
+        loop {
+            // SAFETY: opening /dev/null; every descriptor is closed below.
+            let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+            assert!(fd >= 0);
+            if fd >= MARK_FD - window {
+                // SAFETY: closing the descriptor just opened.
+                unsafe { libc::close(fd) };
+                break;
+            }
+            fillers.push(fd);
+        }
+        let log = run.parent().unwrap().join(format!("spawn-{window}"));
+        let outcome = exec(ExecSpec {
+            argv: vec![run.join("no-such-program").display().to_string()],
+            cwd: run.clone(),
+            env: process_env(),
+            timeout: Duration::from_secs(20),
+            stdout: log.clone(),
+            stderr: log,
+            mark: Some(m.clone()),
+        });
+        for fd in fillers {
+            // SAFETY: closing the fillers opened above.
+            unsafe { libc::close(fd) };
+        }
+        assert!(
+            matches!(outcome, ExecOutcome::SpawnFailed(_)),
+            "window {window}: {outcome:?}"
+        );
+    }
+}
+
+#[test]
 fn processes_in_resolves_a_linked_dir() {
     let _s = serial();
     let (_t, base) = tempdir();
