@@ -14,7 +14,7 @@ use fusor_tools::task_env::{REMOTE_CREDENTIALS, sidekick_env};
 use serde_json::json;
 
 /// The names Ruling 16 strips, spelled out here so a change to the list is a test change.
-const RULING_16: [&str; 13] = [
+const RULING_16: [&str; 18] = [
     "SSH_AUTH_SOCK",
     "SSH_AGENT_PID",
     "AWS_PROFILE",
@@ -28,6 +28,11 @@ const RULING_16: [&str; 13] = [
     "SSH_ASKPASS",
     "CLOUDSDK_CONFIG",
     "AZURE_CONFIG_DIR",
+    "DOCKER_HOST",
+    "KRB5CCNAME",
+    "GPG_AGENT_INFO",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "NETRC",
 ];
 
 fn parent() -> BTreeMap<String, String> {
@@ -136,7 +141,7 @@ async fn bash_keeps_a_shorter_timeout_under_the_cap() {
 }
 
 #[test]
-fn sidekick_env_strips_credential_handles_whatever_keep_remote() {
+fn sidekick_env_strips_secret_values_whatever_keep_remote() {
     let names = [
         "PGPASSWORD",
         "MYSQL_PWD",
@@ -148,37 +153,74 @@ fn sidekick_env_strips_credential_handles_whatever_keep_remote() {
         "DOCKER_AUTH_CONFIG",
         "BW_SESSION",
         "OP_SESSION_my",
-        "GPG_AGENT_INFO",
-        "KRB5CCNAME",
-        "DOCKER_HOST",
-        "DBUS_SESSION_BUS_ADDRESS",
-        "NETRC",
         "HTTP_PROXY",
         "https_proxy",
         "ALL_PROXY",
+        "FTP_PROXY",
+        "socks_proxy",
     ];
     let mut parent: BTreeMap<String, String> = names
         .iter()
         .map(|k| (k.to_string(), "http://user:pass@proxy:3128".to_string()))
         .collect();
-    // A proxy without credentials is kept.
+    // A proxy is stripped when its value holds `@` anywhere, and kept otherwise.
     parent.insert("http_proxy".into(), "http://proxy:3128".into());
     parent.insert("HTTPS_PROXY".into(), "proxy.internal:3128/path@x".into());
     parent.insert("all_proxy".into(), "socks5://u@proxy:1080".into());
-    parent.insert("NO_PROXY".into(), "localhost".into());
+    parent.insert("Rsync_Proxy".into(), "proxy:873".into());
+    parent.insert("NO_PROXY".into(), "user@localhost".into());
     for keep in [false, true] {
         let env = sidekick_env(&parent, Path::new("/run"), "s/t1", keep);
         for k in names {
             assert!(!env.contains_key(k), "{k} kept (keep_remote {keep})");
         }
         assert_eq!(env["http_proxy"], "http://proxy:3128");
-        assert_eq!(env["HTTPS_PROXY"], "proxy.internal:3128/path@x");
+        assert!(!env.contains_key("HTTPS_PROXY"), "an `@` after the host");
         assert!(
             !env.contains_key("all_proxy"),
             "userinfo without a password"
         );
-        assert_eq!(env["NO_PROXY"], "localhost");
+        assert_eq!(env["Rsync_Proxy"], "proxy:873");
+        // NO_PROXY lists hosts, not a proxy URL: never stripped by this rule.
+        assert_eq!(env["NO_PROXY"], "user@localhost");
     }
+}
+
+#[test]
+fn keep_remote_restores_the_remote_handles() {
+    let handles = [
+        "DOCKER_HOST",
+        "KRB5CCNAME",
+        "GPG_AGENT_INFO",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "NETRC",
+    ];
+    for h in handles {
+        assert!(REMOTE_CREDENTIALS.contains(&h), "{h}");
+    }
+    let parent: BTreeMap<String, String> = handles
+        .iter()
+        .map(|k| (k.to_string(), format!("/value/of/{k}")))
+        .collect();
+    let stripped = sidekick_env(&parent, Path::new("/run"), "s/t1", false);
+    let kept = sidekick_env(&parent, Path::new("/run"), "s/t1", true);
+    for h in handles {
+        assert!(!stripped.contains_key(h), "{h}");
+        assert_eq!(kept.get(h), Some(&format!("/value/of/{h}")), "{h}");
+    }
+}
+
+#[test]
+fn remote_credentials_are_stripped_in_any_case() {
+    let parent: BTreeMap<String, String> = [("ssh_auth_sock", "/s"), ("Kubeconfig", "/k")]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .into_iter()
+        .collect();
+    let env = sidekick_env(&parent, Path::new("/run"), "s/t1", false);
+    assert!(!env.contains_key("ssh_auth_sock"));
+    assert!(!env.contains_key("Kubeconfig"));
+    let kept = sidekick_env(&parent, Path::new("/run"), "s/t1", true);
+    assert_eq!(kept["ssh_auth_sock"], "/s");
 }
 
 #[tokio::test]

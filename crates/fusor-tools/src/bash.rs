@@ -179,15 +179,17 @@ async fn run(
     // it has no controlling terminal, so a read from /dev/tty fails at once instead of
     // stopping the command.
     // A sidekick's command also gets its task's marker (Ruling 73).
-    let mark_fd = ctx.task_mark_fd();
+    let mark_fd = ctx
+        .task_mark_fd()
+        .map(|fd| (fd, crate::reap::mark_slot(fd)));
     // SAFETY: setsid, dup2 and fcntl are async-signal-safe and touch no memory of the parent.
     unsafe {
         cmd.pre_exec(move || {
             if libc::setsid() == -1 {
                 return Err(io::Error::last_os_error());
             }
-            if let Some(fd) = mark_fd {
-                crate::reap::install_mark(fd)?;
+            if let Some((fd, fixed)) = mark_fd {
+                crate::reap::install_mark(fd, fixed)?;
             }
             Ok(())
         });

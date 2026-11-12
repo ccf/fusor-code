@@ -149,6 +149,26 @@ pub fn write_new(root: &TasksRoot, dir: &Path, rel: &Path, bytes: &[u8]) -> io::
 /// missing directories are not created. The returned file is the one made, never one a
 /// process planted in its place.
 pub fn create_new(root: &TasksRoot, dir: &Path, rel: &Path) -> io::Result<File> {
+    let flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let f = open_at(root, dir, rel, flags)?;
+    // SAFETY: `f` holds an open descriptor.
+    check(unsafe { libc::fchmod(f.as_raw_fd(), 0o600) })?;
+    Ok(f)
+}
+
+/// Opens the existing file `dir/rel` read-only, walking from `root` with `O_NOFOLLOW` at
+/// every component as [`create_new`] does, so a link anywhere below the root refuses it.
+pub fn open_read(root: &TasksRoot, dir: &Path, rel: &Path) -> io::Result<File> {
+    open_at(
+        root,
+        dir,
+        rel,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+    )
+}
+
+/// Opens `dir/rel` with `flags` (mode 0600 if it creates), walking from `root`.
+fn open_at(root: &TasksRoot, dir: &Path, rel: &Path, flags: libc::c_int) -> io::Result<File> {
     let mut names = Vec::new();
     for c in rel.components() {
         match c {
@@ -169,14 +189,10 @@ pub fn create_new(root: &TasksRoot, dir: &Path, rel: &Path) -> io::Result<File> 
         at = open_dir_at(&at, p)?;
     }
     let c = cstr(file)?;
-    let flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     // SAFETY: `c` is NUL-terminated and `at` is an open directory descriptor; the mode argument
     // is passed as the variadic `c_uint` that `openat` reads with `O_CREAT`.
     let fd =
         check(unsafe { libc::openat(at.as_raw_fd(), c.as_ptr(), flags, 0o600 as libc::c_uint) })?;
     // SAFETY: `fd` was just returned by `openat` and is owned by nothing else.
-    let f = unsafe { File::from_raw_fd(fd) };
-    // SAFETY: `f` holds an open descriptor.
-    check(unsafe { libc::fchmod(f.as_raw_fd(), 0o600) })?;
-    Ok(f)
+    Ok(unsafe { File::from_raw_fd(fd) })
 }

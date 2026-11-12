@@ -19,7 +19,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::fs::File;
-use std::io::{self, Seek, Write};
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -27,7 +27,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use fusor_git::TasksRoot;
-use fusor_git::task_fs::create_new;
+use fusor_git::task_fs::{create_new, open_read};
 use rustix::process::{Pid, getpid};
 
 use crate::lock;
@@ -35,9 +35,10 @@ use crate::lock;
 /// The variable that marks a process as a task's.
 pub const MARK_VAR: &str = "FUSOR_TASK";
 
-/// The descriptor a task process holds its marker on. Below 256, so it fits the smallest
-/// descriptor limit in use, and not 255, which bash keeps for itself; shells move their own
-/// saved descriptors to 10 and up from the lowest free, so they do not reach it.
+/// The descriptor a task process holds its marker on. Below 256, so it fits the common
+/// smallest descriptor limit, and not 255, which bash keeps for itself; shells move their own
+/// saved descriptors to 10 and up from the lowest free, so they do not reach it. Under a lower
+/// limit, or when Fusor holds 250 itself, the marker goes on the lowest free from 10 up.
 pub const MARK_FD: RawFd = 250;
 
 /// The marker file's name in its run directory.
@@ -84,16 +85,32 @@ impl TaskMark {
     /// Creates `<run_dir>/`[`MARK_FILE`] holding `mark`, through `root` with Ruling 71's
     /// create-only, no-link rules, and keeps it open. `run_dir` is the task directory for a
     /// sidekick and the gate run's directory for a gate (Ruling 66).
+    ///
+    /// Task processes get it read-only: after writing, it is reopened `O_RDONLY` through
+    /// `root`, and the reopened file must be the one created.
     pub fn create(root: &TasksRoot, run_dir: &Path, mark: &str) -> io::Result<Self> {
-        let mut file = create_new(root, run_dir, Path::new(MARK_FILE))?;
-        file.write_all(mark.as_bytes())?;
-        file.rewind()?;
-        let id = FileId::of(&file.metadata()?);
+        let mut made = create_new(root, run_dir, Path::new(MARK_FILE))?;
+        made.write_all(mark.as_bytes())?;
+        let id = FileId::of(&made.metadata()?);
+        drop(made);
+        let file = open_read(root, run_dir, Path::new(MARK_FILE))?;
+        if FileId::of(&file.metadata()?) != id {
+            return Err(io::Error::other(format!(
+                "{}: the marker was replaced as it was made",
+                run_dir.join(MARK_FILE).display()
+            )));
+        }
         Ok(Self {
             mark: mark.to_owned(),
             file,
             id,
         })
+    }
+
+    /// The marker's identity, `(device, inode)`, for the journal: reconcile after a restart
+    /// matches only this (Ruling 73).
+    pub fn id(&self) -> (u64, u64) {
+        (self.id.dev, self.id.ino)
     }
 
     /// The mark: `<session>/<task>` or `<session>/g<n>`.
@@ -125,17 +142,38 @@ impl PartialEq for TaskMark {
 
 impl Eq for TaskMark {}
 
-/// Puts the marker `fd` on [`MARK_FD`] without close-on-exec. For a `pre_exec` hook: it
-/// calls only `dup2` and `fcntl`, which are async-signal-safe.
-pub(crate) fn install_mark(fd: RawFd) -> io::Result<()> {
+/// Whether a command's marker `fd` may go on [`MARK_FD`]: read in the parent before the
+/// spawn. Not when Fusor itself holds another descriptor there, which the command may
+/// inherit and must keep.
+pub(crate) fn mark_slot(fd: RawFd) -> bool {
+    // SAFETY: F_GETFD only reads the descriptor's flags.
+    fd == MARK_FD || unsafe { libc::fcntl(MARK_FD, libc::F_GETFD) } == -1
+}
+
+/// Puts the marker `fd` on [`MARK_FD`] when `fixed` (from [`mark_slot`]) and the descriptor
+/// limit allows it, and otherwise on the lowest free descriptor from 10 up, without
+/// close-on-exec either way. Matching is by the file's identity, so the number does not
+/// matter. For a `pre_exec` hook: it calls only `dup2` and `fcntl`, which are
+/// async-signal-safe.
+pub(crate) fn install_mark(fd: RawFd, fixed: bool) -> io::Result<()> {
     // SAFETY: descriptor calls on a descriptor the child inherited.
     unsafe {
-        if fd == MARK_FD {
-            let flags = libc::fcntl(fd, libc::F_GETFD);
-            if flags == -1 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1 {
+        let target = if fixed && fd == MARK_FD {
+            fd
+        } else if fixed && libc::dup2(fd, MARK_FD) != -1 {
+            MARK_FD
+        } else if fixed && io::Error::last_os_error().raw_os_error() != Some(libc::EBADF) {
+            return Err(io::Error::last_os_error());
+        } else {
+            // A limit of 250 or less, or 250 taken: the lowest free from 10 up.
+            let n = libc::fcntl(fd, libc::F_DUPFD, 10);
+            if n == -1 {
                 return Err(io::Error::last_os_error());
             }
-        } else if libc::dup2(fd, MARK_FD) == -1 {
+            n
+        };
+        let flags = libc::fcntl(target, libc::F_GETFD);
+        if flags == -1 || libc::fcntl(target, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1 {
             return Err(io::Error::last_os_error());
         }
     }
@@ -251,11 +289,9 @@ pub fn kill_marked(mark: &str, markers: &[&TaskMark]) -> Vec<Found> {
         }
         for f in found {
             let pid = f.pid.as_raw_nonzero().get();
-            let still = || {
-                os::info(pid).is_some_and(|i| i.start == f.start && !i.zombie)
-                    && carries(&mut scan, pid, mark, &markers).is_some()
-            };
-            os::kill_if(pid, still);
+            os::kill_if(pid, || {
+                still_target(&mut scan, pid, f.start, mark, &markers)
+            });
             if !killed.iter().any(|k| k.pid == f.pid) {
                 killed.push(f);
             }
@@ -266,6 +302,19 @@ pub fn kill_marked(mark: &str, markers: &[&TaskMark]) -> Vec<Found> {
         std::thread::sleep(KILL_PASS);
     }
     killed
+}
+
+/// Whether `pid` is still the process a scan found, started at `start`, and still carries
+/// `mark`: read again just before the kill, so a pid reused since the scan is spared.
+fn still_target(
+    scan: &mut os::Scanner,
+    pid: i32,
+    start: u64,
+    mark: &str,
+    markers: &[&TaskMark],
+) -> bool {
+    os::info(pid).is_some_and(|i| i.start == start && !i.zombie)
+        && carries(scan, pid, mark, markers).is_some()
 }
 
 /// [`kill_marked`]`(mark, markers)`, then [`processes_in`]`(dir, markers)`: what is left in
@@ -785,5 +834,49 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         assert!(alive, "a process with another start time was killed");
+    }
+
+    /// A marker in a fresh tasks root, and the root's temp dir.
+    fn marker(mark: &str) -> (tempfile::TempDir, TaskMark) {
+        let t = tempfile::tempdir().unwrap();
+        let root = TasksRoot::open(t.path()).unwrap();
+        let m = TaskMark::create(&root, root.path(), mark).unwrap();
+        (t, m)
+    }
+
+    #[test]
+    fn a_task_mark_is_read_only_and_names_its_identity() {
+        let (t, m) = marker("s/t1");
+        // SAFETY: F_GETFL on a descriptor the marker owns.
+        let flags = unsafe { libc::fcntl(m.raw_fd(), libc::F_GETFL) };
+        assert_eq!(flags & libc::O_ACCMODE, libc::O_RDONLY);
+        let named = FileId::of(
+            &std::fs::metadata(t.path().canonicalize().unwrap().join(MARK_FILE)).unwrap(),
+        );
+        assert_eq!(m.id(), (named.dev, named.ino));
+    }
+
+    #[test]
+    fn still_target_rechecks_the_recorded_start_time() {
+        use std::os::unix::process::CommandExt;
+
+        let (_t, m) = marker("s/t1");
+        let fd = m.raw_fd();
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("60");
+        // SAFETY: install_mark is async-signal-safe.
+        unsafe { cmd.pre_exec(move || install_mark(fd, mark_slot(fd))) };
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id() as i32;
+        let start = os::info(pid).unwrap().start;
+        let mut scan = os::Scanner::new();
+        let real = still_target(&mut scan, pid, start, "s/t1", &[&m]);
+        let later = still_target(&mut scan, pid, start + 1, "s/t1", &[&m]);
+        let other = still_target(&mut scan, pid, start, "s/t2", &[]);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(real, "the recorded process is no longer a target");
+        assert!(!later, "a process with another start time is a target");
+        assert!(!other, "a process without the mark is a target");
     }
 }

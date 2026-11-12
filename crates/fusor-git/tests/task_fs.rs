@@ -6,7 +6,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 use fusor_git::TasksRoot;
-use fusor_git::task_fs::{create_new, create_private_dir, write_new};
+use fusor_git::task_fs::{create_new, create_private_dir, open_read, write_new};
 
 fn mode(p: &Path) -> u32 {
     fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777
@@ -151,4 +151,22 @@ fn create_new_returns_the_file_it_made_and_refuses_a_planted_one() {
     symlink(base.join("x"), task.join("link")).unwrap();
     assert!(create_new(&root, &task, Path::new("link")).is_err());
     assert!(!base.join("x").exists());
+}
+
+#[test]
+fn open_read_opens_read_only_and_refuses_a_link() {
+    use std::io::{Read, Write};
+
+    let (_tmp, base, root, rp) = root();
+    let task = create_private_dir(&root, &rp, "t1").unwrap();
+    write_new(&root, &task, Path::new("mark"), b"s/t1").unwrap();
+    let mut f = open_read(&root, &task, Path::new("mark")).unwrap();
+    let mut back = String::new();
+    f.read_to_string(&mut back).unwrap();
+    assert_eq!(back, "s/t1");
+    assert!(f.write_all(b"x").is_err(), "opened for writing");
+
+    fs::write(base.join("x"), "theirs").unwrap();
+    symlink(base.join("x"), task.join("link")).unwrap();
+    assert!(open_read(&root, &task, Path::new("link")).is_err());
 }

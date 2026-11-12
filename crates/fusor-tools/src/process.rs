@@ -301,7 +301,10 @@ impl Exec for LocalExec {
             .kill_on_drop(true);
         // A new session: its process group id is the command's pid. The run's marker goes on
         // its fixed descriptor.
-        let mark_fd = spec.mark.as_ref().map(|m| m.raw_fd());
+        let mark_fd = spec
+            .mark
+            .as_ref()
+            .map(|m| (m.raw_fd(), crate::reap::mark_slot(m.raw_fd())));
         // SAFETY: setsid, dup2 and fcntl are async-signal-safe and touch no memory of the
         // parent.
         unsafe {
@@ -309,8 +312,8 @@ impl Exec for LocalExec {
                 if libc::setsid() == -1 {
                     return Err(io::Error::last_os_error());
                 }
-                if let Some(fd) = mark_fd {
-                    crate::reap::install_mark(fd)?;
+                if let Some((fd, fixed)) = mark_fd {
+                    crate::reap::install_mark(fd, fixed)?;
                 }
                 Ok(())
             });

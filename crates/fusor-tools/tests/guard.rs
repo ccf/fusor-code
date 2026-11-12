@@ -581,6 +581,87 @@ fn marked_escapee_outside_the_dir_is_killed() {
     assert!(gone(p2, Duration::from_secs(2)));
 }
 
+/// Runs a marked escapee that has scrubbed its environment, so only the descriptor mark can
+/// find it, and checks that `kill_marked` does.
+fn descriptor_mark_alone_finds_the_escapee() {
+    let (_t, root, run) = tasks_root("t1");
+    let mark = format!("{}/t1", unique_session());
+    let m = Arc::new(TaskMark::create(&root, &run, &mark).unwrap());
+    let how = Escape {
+        scrub: true,
+        chdir: Some(Path::new("/")),
+        ..Escape::default()
+    };
+    let p = spawn_escapee(&run, &process_env(), Some(&m), how);
+    let killed = kill_marked(&mark, &[&m]);
+    let _ = kill_process(pid(p), Signal::KILL);
+    assert!(killed.iter().any(|f| raw(f.pid) == p), "{killed:?}");
+    assert!(gone(p, Duration::from_secs(2)));
+}
+
+#[test]
+fn the_mark_moves_below_a_descriptor_limit_of_250() {
+    let _s = serial();
+    // SAFETY: getrlimit and setrlimit on this process's own limit, restored below.
+    let mut lim: libc::rlimit = unsafe { std::mem::zeroed() };
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) }, 0);
+    let low = libc::rlimit {
+        rlim_cur: 200,
+        rlim_max: lim.rlim_max,
+    };
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &low) }, 0);
+    let r = std::panic::catch_unwind(descriptor_mark_alone_finds_the_escapee);
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) }, 0);
+    if let Err(e) = r {
+        std::panic::resume_unwind(e);
+    }
+}
+
+#[test]
+fn the_mark_moves_when_fusor_holds_descriptor_250() {
+    let _s = serial();
+    let held = File::open("/dev/null").unwrap();
+    // SAFETY: dup2 onto a descriptor this test checks is free, and closes below.
+    assert_eq!(
+        unsafe { libc::fcntl(MARK_FD, libc::F_GETFD) },
+        -1,
+        "250 in use"
+    );
+    assert_eq!(unsafe { libc::dup2(held.as_raw_fd(), MARK_FD) }, MARK_FD);
+    // A marked command still sees Fusor's descriptor 250 (here `/dev/null`, inherited because
+    // dup2 cleared close-on-exec), not the marker on top of it.
+    let (_t, root, run) = tasks_root("t0");
+    let m = Arc::new(TaskMark::create(&root, &run, "s/t0").unwrap());
+    let out = run.parent().unwrap().join("fd250");
+    let outcome = exec(ExecSpec {
+        argv: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!("cat /dev/fd/{MARK_FD}"),
+        ],
+        cwd: run.clone(),
+        env: process_env(),
+        timeout: Duration::from_secs(20),
+        stdout: out.clone(),
+        stderr: run.parent().unwrap().join("fd250.err"),
+        mark: Some(m),
+    });
+    let seen = fs::read_to_string(&out).unwrap();
+    let r = std::panic::catch_unwind(descriptor_mark_alone_finds_the_escapee);
+    // SAFETY: closing the descriptor dup2 made above.
+    let still = unsafe { libc::fcntl(MARK_FD, libc::F_GETFD) } != -1;
+    unsafe { libc::close(MARK_FD) };
+    if let Err(e) = r {
+        std::panic::resume_unwind(e);
+    }
+    assert!(still, "Fusor's own descriptor 250 was disturbed");
+    assert_eq!(outcome, ExecOutcome::Exited(0));
+    assert_eq!(
+        seen, "",
+        "the marker replaced descriptor 250 in the command"
+    );
+}
+
 #[test]
 fn processes_in_resolves_a_linked_dir() {
     let _s = serial();
