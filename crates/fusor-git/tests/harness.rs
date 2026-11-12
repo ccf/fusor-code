@@ -1292,3 +1292,54 @@ fn program_paths_keep_script_names_holding_an_equals_sign() {
         );
     }
 }
+
+#[test]
+fn low_disk_check_counts_borrowed_objects() {
+    let fx = Fixture::new();
+    let deep = fx.user_repo("deep");
+    // 2 MiB of incompressible bytes, so the borrowed pack is that size.
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+    let noise: Vec<u8> = (0..2 << 20)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect();
+    fs::write(deep.join("noise.bin"), &noise).unwrap();
+    fx.git(&deep, &["add", "noise.bin"]);
+    fx.git(&deep, &["commit", "-q", "-m", "noise"]);
+    fx.git(&deep, &["gc", "-q"]);
+    // A chain: the user repo borrows from `third`, which borrows the noise from `deep`.
+    let third = fx.root.join("third");
+    fx.git(
+        &fx.root,
+        &[
+            "clone",
+            "-q",
+            "--shared",
+            deep.to_str().unwrap(),
+            third.to_str().unwrap(),
+        ],
+    );
+    let repo = fx.root.join("u");
+    fx.git(
+        &fx.root,
+        &[
+            "clone",
+            "-q",
+            "--shared",
+            third.to_str().unwrap(),
+            repo.to_str().unwrap(),
+        ],
+    );
+    let user = fx.discover(&repo);
+    // Room for the user's own objects (none) plus the headroom, but not for what the clone
+    // copies in from the third repo.
+    let err =
+        HarnessRepo::open_or_create_with_probe(&fx.fusor, &user, |_| Ok((1 << 30) + (1 << 20)))
+            .unwrap_err();
+    assert!(matches!(err, GitError::Refused(_)), "{err}");
+    assert!(err.to_string().contains("borrowed"), "{err}");
+}

@@ -125,12 +125,17 @@ impl HarnessRepo {
         }
         remove_stale_temps(&repos)?;
 
-        let need = user.git().object_bytes()? + CLONE_HEADROOM;
+        // `--dissociate` copies in every object the user repo borrows, and its repack writes
+        // them into a new pack before the old ones go, so borrowed bytes count twice.
+        let own = user.git().object_bytes()?;
+        let borrowed = borrowed_object_bytes(&user.common_dir().join("objects"));
+        let need = own + 2 * borrowed + CLONE_HEADROOM;
         let free = free_bytes(&fusor_dir)?;
         if free < need {
             return Err(GitError::Refused(format!(
                 "not enough free space for the harness repo in {}: needs {need} bytes free \
-                 (the repo's objects plus 1 GiB), {free} available",
+                 (the repo's objects, {own}, plus {borrowed} borrowed through alternates, \
+                 counted twice for the repack, plus 1 GiB), {free} available",
                 repos.display()
             )));
         }
@@ -614,6 +619,52 @@ fn clone_into(fusor_dir: &Path, user: &UserRepo, tmp: &Path) -> Result<(), GitEr
     .arg(tmp);
     runner::run_checked(cmd, None)?;
     Ok(())
+}
+
+/// The bytes in every object directory `objects` borrows through `info/alternates`, following
+/// chained alternates (as git does, to a depth of 5) and counting each directory once. A
+/// relative line is read against the directory that lists it. Unreadable entries count as 0.
+fn borrowed_object_bytes(objects: &Path) -> u64 {
+    fn alternates_of(objects: &Path) -> Vec<PathBuf> {
+        let Ok(text) = fs::read_to_string(objects.join("info/alternates")) else {
+            return Vec::new();
+        };
+        text.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| {
+                let p = objects.join(l);
+                p.canonicalize().unwrap_or(p)
+            })
+            .collect()
+    }
+    fn dir_bytes(dir: &Path) -> u64 {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .map(|e| match e.file_type() {
+                Ok(t) if t.is_dir() => dir_bytes(&e.path()),
+                Ok(t) if t.is_file() => e.metadata().map_or(0, |m| m.len()),
+                _ => 0,
+            })
+            .sum()
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut frontier = alternates_of(objects);
+    let mut total = 0;
+    for _ in 0..5 {
+        let mut next = Vec::new();
+        for dir in frontier {
+            if seen.insert(dir.clone()) {
+                total += dir_bytes(&dir);
+                next.extend(alternates_of(&dir));
+            }
+        }
+        frontier = next;
+    }
+    total
 }
 
 /// Checks that a new harness repo borrows no objects: it has no `objects/info/alternates`,
