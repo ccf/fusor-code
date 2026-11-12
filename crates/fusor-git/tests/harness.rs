@@ -881,3 +881,85 @@ fn harness_git_refuses_caller_global_options() {
     assert_eq!(fx.refs(&victim.join(".git")), victim_refs);
     assert!(h.git().run(&os(&["rev-parse", "HEAD"]), None).is_ok());
 }
+
+#[test]
+fn runners_ignore_the_parent_git_environment() {
+    const NAME: &str = "runners_ignore_the_parent_git_environment";
+    if common::is_child() {
+        // GIT_DIR, GIT_WORK_TREE and an injected alias point at the victim repo; none of
+        // them may reach discovery, the harness repo, feed or a borrower build.
+        let fx = Fixture::new();
+        let repo = fx.user_repo("u");
+        let user = fx.discover(&repo);
+        assert_eq!(user.root(), repo.as_path());
+        assert_eq!(user.head().unwrap(), fx.head(&repo));
+        let (user, h) = fed_harness(&fx, &repo);
+        assert!(h.git().run(&os(&["fusorprobe"]), None).is_err());
+        let base = user.head().unwrap();
+        let b = build(&fx, &h, "t1", BASE_PIN, &base);
+        assert_eq!(fx.git(b.dir(), &["rev-parse", "HEAD"]), base.as_str());
+        return;
+    }
+    let fx = Fixture::new();
+    let victim = fx.user_repo("victim");
+    let victim_head = fs::read(victim.join(".git/HEAD")).unwrap();
+    let victim_refs = fx.refs(&victim.join(".git"));
+    let victim_index = fs::read(victim.join(".git/index")).unwrap();
+    common::rerun_in_child(
+        NAME,
+        &[
+            ("GIT_DIR", victim.join(".git").into()),
+            ("GIT_WORK_TREE", victim.clone().into()),
+            ("GIT_INDEX_FILE", victim.join(".git/index").into()),
+            ("GIT_CONFIG_COUNT", "1".into()),
+            ("GIT_CONFIG_KEY_0", "alias.fusorprobe".into()),
+            ("GIT_CONFIG_VALUE_0", "rev-parse HEAD".into()),
+        ],
+    );
+    assert_eq!(fs::read(victim.join(".git/HEAD")).unwrap(), victim_head);
+    assert_eq!(fx.refs(&victim.join(".git")), victim_refs);
+    assert_eq!(fs::read(victim.join(".git/index")).unwrap(), victim_index);
+}
+
+#[test]
+fn borrower_refuses_a_tree_with_an_hfs_git_name() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    let blob = fx.git(&repo, &["hash-object", "-w", "--stdin"]);
+    // ".git" with a zero-width non-joiner, which HFS+ ignores.
+    let tree = {
+        let out = std::process::Command::new("git")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", &fx.home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(&repo)
+            .arg("mktree")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut c| {
+                use std::io::Write;
+                c.stdin
+                    .take()
+                    .unwrap()
+                    .write_all(format!("100644 blob {blob}\t.g\u{200c}it\n").as_bytes())?;
+                c.wait_with_output()
+            })
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let commit = fx.git(&repo, &["commit-tree", &tree, "-m", "hfs"]);
+    fx.git(&repo, &["branch", "hfs", &commit]);
+    let (_, h) = fed_harness(&fx, &repo);
+    let refs_before = fx.refs(h.path());
+
+    let parent = fx.root.join("tasks");
+    fs::create_dir_all(&parent).unwrap();
+    let at = GitSha::parse(&commit).unwrap();
+    assert!(FreshBorrower::build(&h, &parent.join("t1"), BASE_PIN, &at).is_err());
+    // A failed build leaves no directory and no pin.
+    assert!(!parent.join("t1").exists());
+    assert_eq!(fx.refs(h.path()), refs_before);
+}
