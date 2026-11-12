@@ -1,0 +1,23 @@
+[package]
+name = "fusor-git"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fastrand.workspace = true
+fusor-protocol.workspace = true
+libc.workspace = true
+sha2.workspace = true
+
+[features]
+# Exposes `LandingLock::for_tests`, `HarnessRepo::open_or_create_with_probe` and
+# `UserRepo::discover_with` to tests.
+test-util = []
+
+[dev-dependencies]
+# Self-dependency so this crate's own integration tests get `test-util`.
+fusor-git = { path = ".", features = ["test-util"] }
+tempfile.workspace = true

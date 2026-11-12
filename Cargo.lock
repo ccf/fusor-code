@@ -581,6 +581,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fusor-git"
+version = "0.0.1"
+dependencies = [
+ "fastrand",
+ "fusor-git",
+ "fusor-protocol",
+ "libc",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "fusor-policy"
 version = "0.0.1"
 dependencies = [
