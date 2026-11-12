@@ -1,6 +1,6 @@
 # Sandbox spike: OS sandbox, network proxy and support matrix
 
-Decision record for M0 Task 18. The published matrix is [docs/platform-support.md](../platform-support.md). The prototype, its scripts and the output of every run are in [assets/sandbox-spike/](assets/sandbox-spike/). This version includes the fixes from the first review.
+Decision record for M0 Task 18. The published matrix is [docs/platform-support.md](../platform-support.md). The output of every run is in [assets/sandbox-spike/results.txt](assets/sandbox-spike/results.txt). The prototype and its scripts are not merged; they are kept under the git tag `spike-18-sandbox-prototype` (`git show spike-18-sandbox-prototype:docs/specs/assets/sandbox-spike/README.md`). This version includes the fixes from the first review.
 
 ## Decision: the M1 route
 
@@ -149,7 +149,7 @@ The owner decided both questions on 2026-11-11.
 
 ### Prototype
 
-`fusor-sbx run --task DIR [--read DIR]... [--cache DIR]... [--allow HOST]... -- CMD` is about 1,200 lines of Rust with one dependency, `libc`. It is outside the Fusor workspace. It has 9 unit tests on Linux and 7 on macOS. One more, for x32, runs only on x86_64.
+`fusor-sbx run --task DIR [--read DIR]... [--cache DIR]... [--allow HOST]... -- CMD` is about 1,200 lines of Rust with one dependency, `libc`. It is outside the Fusor workspace and is kept under the git tag `spike-18-sandbox-prototype`. File names in this record, such as `src/proxy.rs`, `probe.sh` and `macos/tiocsti.py`, are relative to `docs/specs/assets/sandbox-spike/` in that tag; `results.txt` is merged. It has 9 unit tests on Linux and 7 on macOS. One more, for x32, runs only on x86_64.
 
 - **Proxy** (`src/proxy.rs`):
   - CONNECT only. Other methods get 405.
