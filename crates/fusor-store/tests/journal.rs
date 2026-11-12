@@ -1,6 +1,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::fd::BorrowedFd;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -389,18 +390,24 @@ fn gc_keeps_children_of_a_live_parent() {
 
     // A live lead with an idle child: the child is kept while the lead runs.
     let (lead, lead_lock) = store.create_session(&meta(old)).unwrap();
-    let (child, child_lock) = store.create_session(&child_meta(old, &lead)).unwrap();
+    let (child, child_lock) = store
+        .create_child_session(&lead_lock, &child_meta(old, &lead))
+        .unwrap();
     drop(child_lock);
 
     // An idle lead with a live child: the lead is kept while the child runs.
     let (lead2, lead2_lock) = store.create_session(&meta(old)).unwrap();
+    let (child2, child2_lock) = store
+        .create_child_session(&lead2_lock, &child_meta(old, &lead2))
+        .unwrap();
     drop(lead2_lock);
-    let (child2, child2_lock) = store.create_session(&child_meta(old, &lead2)).unwrap();
 
     // An idle lead with an idle child: both go.
     let (lead3, lead3_lock) = store.create_session(&meta(old)).unwrap();
+    let (child3, child3_lock) = store
+        .create_child_session(&lead3_lock, &child_meta(old, &lead3))
+        .unwrap();
     drop(lead3_lock);
-    let (child3, child3_lock) = store.create_session(&child_meta(old, &lead3)).unwrap();
     drop(child3_lock);
 
     let report = store.gc(max_age, now).unwrap();
@@ -431,10 +438,10 @@ fn latest_lead_skips_child_sessions() {
     let (old_lead, _l0) = store.create_session(&meta(Utc::now())).unwrap();
     let (lead, _l1) = store.create_session(&meta(Utc::now())).unwrap();
     let (c1, _l2) = store
-        .create_session(&child_meta(Utc::now(), &lead))
+        .create_child_session(&_l1, &child_meta(Utc::now(), &lead))
         .unwrap();
     let (c2, _l3) = store
-        .create_session(&child_meta(Utc::now(), &lead))
+        .create_child_session(&_l1, &child_meta(Utc::now(), &lead))
         .unwrap();
     assert_eq!(store.latest_lead().unwrap(), Some(lead));
 
@@ -541,10 +548,10 @@ fn children_report_unreadable_sessions() {
     let store = SessionStore::open(tmp.path()).unwrap();
     let (lead, _l0) = store.create_session(&meta(Utc::now())).unwrap();
     let (c1, _l1) = store
-        .create_session(&child_meta(Utc::now(), &lead))
+        .create_child_session(&_l0, &child_meta(Utc::now(), &lead))
         .unwrap();
     let (c2, _l2) = store
-        .create_session(&child_meta(Utc::now(), &lead))
+        .create_child_session(&_l0, &child_meta(Utc::now(), &lead))
         .unwrap();
     damage_meta(tmp.path(), &c2);
     let children = store.children(&lead).unwrap();
@@ -559,7 +566,9 @@ fn gc_keeps_and_reports_a_session_whose_meta_is_unreadable() {
     let old = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
     let now = Utc::now() + chrono::Duration::days(365);
     let (lead, _lead_lock) = store.create_session(&meta(old)).unwrap();
-    let (child, child_lock) = store.create_session(&child_meta(old, &lead)).unwrap();
+    let (child, child_lock) = store
+        .create_child_session(&_lead_lock, &child_meta(old, &lead))
+        .unwrap();
     drop(child_lock);
     damage_meta(tmp.path(), &child);
 
@@ -578,12 +587,16 @@ fn gc_keeps_every_possible_parent_while_an_unreadable_session_is_live() {
     let old = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
     let now = Utc::now() + chrono::Duration::days(365);
     let (lead, lead_lock) = store.create_session(&meta(old)).unwrap();
+    let (child, _child_lock) = store
+        .create_child_session(&lead_lock, &child_meta(old, &lead))
+        .unwrap();
     drop(lead_lock);
-    let (child, _child_lock) = store.create_session(&child_meta(old, &lead)).unwrap();
     damage_meta(tmp.path(), &child);
     // An unrelated old child with a readable meta still goes: its parent is known.
     let (other_lead, other_lock) = store.create_session(&meta(old)).unwrap();
-    let (known_child, known_lock) = store.create_session(&child_meta(old, &other_lead)).unwrap();
+    let (known_child, known_lock) = store
+        .create_child_session(&other_lock, &child_meta(old, &other_lead))
+        .unwrap();
     drop(known_lock);
 
     let report = store.gc(Duration::from_secs(30 * 24 * 3600), now).unwrap();
@@ -604,6 +617,81 @@ fn gc_keeps_every_possible_parent_while_an_unreadable_session_is_live() {
     assert!(report.kept_live.contains(&other_lead));
     assert!(report.kept_live.contains(&known_child));
     drop(other_lock);
+}
+
+#[test]
+fn create_session_refuses_a_child_meta() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let (lead, _lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let before = fs::read_dir(tmp.path().join("sessions")).unwrap().count();
+    assert!(
+        store
+            .create_session(&child_meta(Utc::now(), &lead))
+            .is_err()
+    );
+    assert_eq!(
+        fs::read_dir(tmp.path().join("sessions")).unwrap().count(),
+        before
+    );
+}
+
+#[test]
+fn create_child_session_refuses_a_lock_on_another_session_or_store() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(&tmp.path().join("a")).unwrap();
+    let other = SessionStore::open(&tmp.path().join("b")).unwrap();
+    let (lead, lead_lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let (_, unrelated_lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let count = |root: &Path| fs::read_dir(root.join("sessions")).unwrap().count();
+    let before = count(&tmp.path().join("a"));
+
+    // The lock is not the session `meta.parent` names.
+    assert!(matches!(
+        store.create_child_session(&unrelated_lock, &child_meta(Utc::now(), &lead)),
+        Err(StoreError::Corrupt(_))
+    ));
+    // The meta names no parent at all.
+    assert!(matches!(
+        store.create_child_session(&lead_lock, &meta(Utc::now())),
+        Err(StoreError::Corrupt(_))
+    ));
+    // The lock belongs to another store.
+    assert!(matches!(
+        other.create_child_session(&lead_lock, &child_meta(Utc::now(), &lead)),
+        Err(StoreError::Corrupt(_))
+    ));
+    assert_eq!(count(&tmp.path().join("a")), before);
+    assert_eq!(count(&tmp.path().join("b")), 0);
+    store
+        .create_child_session(&lead_lock, &child_meta(Utc::now(), &lead))
+        .unwrap();
+}
+
+#[test]
+fn gc_keeps_possible_parents_when_an_unreadable_sessions_lock_cannot_be_probed() {
+    // Neither its parent nor whether it runs can be told: gc keeps.
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let old = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let now = Utc::now() + chrono::Duration::days(365);
+    let (lead, lead_lock) = store.create_session(&meta(old)).unwrap();
+    let (child, child_lock) = store
+        .create_child_session(&lead_lock, &child_meta(old, &lead))
+        .unwrap();
+    drop(child_lock);
+    drop(lead_lock);
+    damage_meta(tmp.path(), &child);
+    let lock_file = session_file(tmp.path(), &child, "live.lock");
+    fs::set_permissions(&lock_file, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let report = store.gc(Duration::from_secs(30 * 24 * 3600), now);
+    fs::set_permissions(&lock_file, fs::Permissions::from_mode(0o600)).unwrap();
+    let report = report.unwrap();
+    assert!(report.kept_live.contains(&lead), "{report:?}");
+    assert!(tmp.path().join("sessions").join(lead.to_string()).exists());
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(report.errors[0].0, child.to_string());
 }
 
 #[test]

@@ -4,7 +4,6 @@
 //!
 //! ```text
 //! store.json                       {"schema": N}
-//! gc.lock                          held exclusively by gc, shared while a child is created
 //! sessions/<id>/meta.json          SessionMeta
 //! sessions/<id>/live.lock          advisory lock held while the session runs
 //! sessions/<id>/log.jsonl          one LogRecord per line
@@ -208,40 +207,48 @@ impl SessionStore {
 
     /// Creates a session directory, writes its `meta.json` and takes its live lock.
     ///
-    /// A child session (`meta.parent` set) is created under a shared hold of the store's gc
-    /// lock, and only while its parent's session still exists, so gc can never remove a parent
-    /// between seeing it childless and removing it. A child of a removed parent is `Corrupt`.
+    /// A child session (`meta.parent` set) is refused: it is made by `create_child_session`.
     pub fn create_session(&self, meta: &SessionMeta) -> Result<(SessionId, LiveLock), StoreError> {
-        self.create_session_with(meta, || {})
+        if let Some(parent) = &meta.parent {
+            return Err(StoreError::Corrupt(format!(
+                "a child session of {} must be created with its parent's lock",
+                parent.session
+            )));
+        }
+        self.create(meta)
     }
 
-    /// `create_session`, running `before_create` after a child's parent is checked and before
-    /// the child is created, so tests can race it.
-    fn create_session_with(
+    /// Creates a child session (a sidekick attempt) of the session whose lock is `parent`.
+    ///
+    /// The parent's held lock is what keeps gc from removing the parent: gc removes a session
+    /// only while holding its lock, and before removing it looks again, under that lock, for
+    /// children created since its scan. So this never waits on gc. `parent` must be a lock
+    /// from this store on the session `meta.parent` names.
+    pub fn create_child_session(
         &self,
+        parent: &LiveLock,
         meta: &SessionMeta,
-        before_create: impl FnOnce(),
     ) -> Result<(SessionId, LiveLock), StoreError> {
-        let _gc_hold = match &meta.parent {
-            Some(parent) => {
-                let hold = self.gc_lock(false)?;
-                let gone = || {
-                    StoreError::Corrupt(format!(
-                        "parent session {} of a new child session does not exist",
-                        parent.session
-                    ))
-                };
-                let id = SessionId::from_dir_name(&parent.session).ok_or_else(gone)?;
-                if !fs::symlink_metadata(self.session_dir(&id).join("live.lock"))
-                    .is_ok_and(|m| m.is_file())
-                {
-                    return Err(gone());
-                }
-                Some(hold)
+        self.check_lock(parent)?;
+        match &meta.parent {
+            Some(p) if p.session == parent.id.to_string() => {}
+            Some(p) => {
+                return Err(StoreError::Corrupt(format!(
+                    "child meta names parent {}, but the lock is on session {}",
+                    p.session, parent.id
+                )));
             }
-            None => None,
-        };
-        before_create();
+            None => {
+                return Err(StoreError::Corrupt(format!(
+                    "a child session of {} needs a meta that names its parent",
+                    parent.id
+                )));
+            }
+        }
+        self.create(meta)
+    }
+
+    fn create(&self, meta: &SessionMeta) -> Result<(SessionId, LiveLock), StoreError> {
         let id = SessionId::new();
         let dir = self.session_dir(&id);
         create_private_dir(&dir)?;
@@ -383,24 +390,6 @@ impl SessionStore {
         Ok(lead)
     }
 
-    /// Takes the store's gc lock: exclusive for gc, shared while a child session is created.
-    /// Blocks until it is free.
-    fn gc_lock(&self, exclusive: bool) -> io::Result<StoreLock> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(self.root.join("gc.lock"))?;
-        if exclusive {
-            file.lock()?;
-        } else {
-            file.lock_shared()?;
-        }
-        Ok(StoreLock { file })
-    }
-
     fn session_dir(&self, id: &SessionId) -> PathBuf {
         self.root.join("sessions").join(id.to_string())
     }
@@ -429,15 +418,21 @@ impl SessionStore {
     }
 }
 
-/// A hold of the store's gc lock. Like `LiveLock`, it unlocks explicitly on drop, so a
-/// duplicated descriptor does not keep it held (Ruling 88).
-struct StoreLock {
-    file: File,
+/// An `flock` that gc holds on a session's lock file. Like `LiveLock`, it unlocks explicitly
+/// on drop, so a duplicated descriptor does not keep it held (Ruling 88).
+#[derive(Debug)]
+pub(crate) struct Flock(File);
+
+impl Flock {
+    #[cfg(test)]
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        std::os::fd::AsRawFd::as_raw_fd(&self.0)
+    }
 }
 
-impl Drop for StoreLock {
+impl Drop for Flock {
     fn drop(&mut self) {
-        let _ = self.file.unlock();
+        let _ = self.0.unlock();
     }
 }
 
@@ -582,95 +577,107 @@ mod tests {
         chrono::Utc::now() + chrono::Duration::days(365)
     }
 
-    #[test]
-    fn a_child_created_while_gc_waits_keeps_its_parent() {
-        // The child's creation has checked its parent and is about to create the child when
-        // gc runs: gc must wait, then see the child.
-        let tmp = tempfile::tempdir().unwrap();
-        let store = SessionStore::open(tmp.path()).unwrap();
+    /// An old lead, idle, with the lock released.
+    fn old_idle_lead(store: &SessionStore) -> SessionId {
         let (lead, lock) = store.create_session(&test_meta(OLD, None)).unwrap();
         drop(lock);
-        let (child, _child_lock) = std::thread::scope(|s| {
-            let created = store.create_session_with(&test_meta(OLD, Some(&lead)), || {
-                let gc = s.spawn(|| store.gc(MONTH, later()).unwrap());
-                std::thread::sleep(std::time::Duration::from_millis(300));
-                // Left running: it finishes once the creation lets go.
-                drop(gc);
-            });
-            created.unwrap()
-        });
-        assert!(store.session_dir(&lead).exists(), "gc removed the parent");
+        lead
+    }
+
+    fn lock_is_held(path: &Path) -> bool {
+        matches!(
+            File::open(path).unwrap().try_lock(),
+            Err(TryLockError::WouldBlock)
+        )
+    }
+
+    #[test]
+    fn a_child_created_after_gc_scanned_keeps_its_parent() {
+        // gc has scanned and found the lead childless. A child created now holds the lead's
+        // lock while it is created; once the lead lets go, the running child still keeps it.
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(tmp.path()).unwrap();
+        let lead = old_idle_lead(&store);
+        let mut child = None;
+        let report = store
+            .gc_with(MONTH, later(), || {
+                let lead_lock = store.lock_session(&lead).unwrap().expect("lead is idle");
+                let created = store
+                    .create_child_session(&lead_lock, &test_meta(OLD, Some(&lead)))
+                    .unwrap();
+                // The child's creation took the lead's lock: gc cannot take it meanwhile.
+                assert!(lock_is_held(&store.session_dir(&lead).join("live.lock")));
+                drop(lead_lock);
+                child = Some(created);
+            })
+            .unwrap();
+        let (child, _child_lock) = child.unwrap();
+        assert!(store.session_dir(&lead).exists(), "{report:?}");
         assert!(store.session_dir(&child).exists());
+        assert!(report.kept_live.contains(&lead), "{report:?}");
     }
 
     #[test]
-    fn a_child_cannot_be_created_between_gc_scan_and_removal() {
-        // gc has scanned and found the lead childless; a child created now must not end up
-        // with its parent removed.
+    fn a_child_cannot_be_created_for_a_removed_parent() {
+        // Creating a child needs the parent's lock, which gc held while removing it.
         let tmp = tempfile::tempdir().unwrap();
         let store = SessionStore::open(tmp.path()).unwrap();
-        let (lead, lock) = store.create_session(&test_meta(OLD, None)).unwrap();
-        drop(lock);
-        let child_meta = test_meta(OLD, Some(&lead));
-        std::thread::scope(|s| {
-            let mut creator = None;
-            store
-                .gc_with(MONTH, later(), || {
-                    creator = Some(s.spawn(|| store.create_session(&child_meta)));
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                })
-                .unwrap();
-            let created = creator.unwrap().join().unwrap();
-            match created {
-                Ok((child, _lock)) => {
-                    assert!(store.session_dir(&child).exists());
-                    assert!(store.session_dir(&lead).exists(), "child orphaned by gc");
-                }
-                Err(StoreError::Corrupt(msg)) => {
-                    assert!(!store.session_dir(&lead).exists());
-                    assert!(msg.contains(&lead.to_string()), "{msg}");
-                }
-                Err(e) => panic!("unexpected error {e:?}"),
-            }
-        });
-    }
-
-    #[test]
-    fn a_child_of_a_removed_parent_is_refused() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = SessionStore::open(tmp.path()).unwrap();
-        let (lead, lock) = store.create_session(&test_meta(OLD, None)).unwrap();
-        drop(lock);
-        fs::remove_dir_all(store.session_dir(&lead)).unwrap();
-        let before = fs::read_dir(store.root.join("sessions")).unwrap().count();
+        let lead = old_idle_lead(&store);
+        let report = store.gc(MONTH, later()).unwrap();
+        assert_eq!(report.removed, vec![lead]);
         assert!(matches!(
-            store.create_session(&test_meta(OLD, Some(&lead))),
+            store.lock_session(&lead),
             Err(StoreError::Corrupt(_))
         ));
         assert_eq!(
             fs::read_dir(store.root.join("sessions")).unwrap().count(),
-            before
+            0
         );
     }
 
     #[test]
-    fn gc_lock_unlocks_even_when_its_fd_was_duplicated() {
-        use std::os::fd::{AsRawFd, BorrowedFd};
+    fn gc_pins_an_unreadable_session_for_the_whole_pass() {
+        // A free unreadable session cannot be relocked between gc's scan and its removals,
+        // so it cannot become a live child of a lead gc is about to remove.
         let tmp = tempfile::tempdir().unwrap();
         let store = SessionStore::open(tmp.path()).unwrap();
-        let lock = store.gc_lock(true).unwrap();
-        let dup = unsafe { BorrowedFd::borrow_raw(lock.file.as_raw_fd()) }
+        let (lead, lead_lock) = store.create_session(&test_meta(OLD, None)).unwrap();
+        let (child, child_lock) = store
+            .create_child_session(&lead_lock, &test_meta(OLD, Some(&lead)))
+            .unwrap();
+        drop(child_lock);
+        drop(lead_lock);
+        fs::write(store.session_dir(&child).join("meta.json"), b"{").unwrap();
+        let mut probed = false;
+        let report = store
+            .gc_with(MONTH, later(), || {
+                assert!(store.lock_session(&child).unwrap().is_none());
+                probed = true;
+            })
+            .unwrap();
+        assert!(probed);
+        // Free at scan time, so the lead is not held back, and the pin ends with the pass.
+        assert_eq!(report.removed, vec![lead]);
+        assert!(store.lock_session(&child).unwrap().is_some());
+    }
+
+    #[test]
+    fn gc_session_locks_unlock_even_when_their_fd_was_duplicated() {
+        use std::os::fd::BorrowedFd;
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(tmp.path()).unwrap();
+        let lead = old_idle_lead(&store);
+        let path = store.session_dir(&lead).join("live.lock");
+        let held = gc::try_lock(&path).unwrap();
+        let gc::Probe::Free(Some(lock)) = held else {
+            panic!("lock is free");
+        };
+        let dup = unsafe { BorrowedFd::borrow_raw(lock.as_raw_fd()) }
             .try_clone_to_owned()
             .unwrap();
         drop(lock);
-        let f = File::open(store.root.join("gc.lock")).unwrap();
-        assert!(f.try_lock().is_ok());
-        assert_eq!(mode_of(&store.root.join("gc.lock")), 0o600);
+        assert!(!lock_is_held(&path));
         drop(dup);
-    }
-
-    fn mode_of(p: &Path) -> u32 {
-        fs::metadata(p).unwrap().permissions().mode() & 0o777
     }
 
     #[test]
