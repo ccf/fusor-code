@@ -1132,3 +1132,24 @@ fn harness_git_allows_subcommand_options_named_like_global_ones() {
         .run(&os(&["diff-tree", "-C", "-r", "HEAD"]), None)
         .unwrap();
 }
+
+#[test]
+fn a_relative_alternates_into_repos_is_refused() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    let (_, h) = fed_harness(&fx, &repo);
+    let other = fx.user_repo("v");
+    // git reads a relative line against `objects/`: v/.git/objects -> <root>.
+    let name = h.path().file_name().unwrap().to_str().unwrap();
+    fs::write(
+        other.join(".git/objects/info/alternates"),
+        format!("../../../fusor/repos/{name}/objects\n"),
+    )
+    .unwrap();
+    fx.git(&other, &["fsck"]);
+    let user = fx.discover(&other);
+    match HarnessRepo::open_or_create(&fx.fusor, &user) {
+        Err(GitError::Refused(msg)) => assert!(msg.contains("borrows"), "{msg}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}

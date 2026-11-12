@@ -272,8 +272,9 @@ fn refuse_a_borrower(repos: &Path, user: &UserRepo) -> Result<(), GitError> {
         return Ok(());
     };
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let line = Path::new(line);
-        let target = line.canonicalize().unwrap_or_else(|_| line.to_path_buf());
+        // git reads a relative line against the repo's `objects` directory.
+        let line = user.common_dir().join("objects").join(line);
+        let target = line.canonicalize().unwrap_or(line);
         if target.starts_with(repos) {
             return Err(GitError::Refused(format!(
                 "{} borrows objects from a harness repo; it is a Fusor checkout, not a user repo",
