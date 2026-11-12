@@ -1859,3 +1859,72 @@ fn a_folded_parent_with_unplanned_content_is_tree_moved() {
     }
     assert_eq!(env.tree_state(), before);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Case folding decided per directory (re-review round 2, finding 1). `probe_only` switches off
+// macOS's volume answer, as on Linux, where ext4 and f2fs casefold, vfat, exfat, ntfs3, CIFS and
+// WSL drvfs all fold case.
+
+fn probe_only() -> land::TestFs {
+    land::TestFs {
+        probe_only: true,
+        ..land::TestFs::default()
+    }
+}
+
+#[test]
+fn on_a_folding_directory_found_by_probe_a_case_only_roll_forward_keeps_the_file() {
+    let env = setup(&[("Foo.rs", FILE, b"same\n"), ("zzz.txt", FILE, b"z\n")]);
+    if !case_insensitive(&env.dir) {
+        eprintln!("skipped: the temp filesystem is case-sensitive");
+        return;
+    }
+    land::with_test_fs(probe_only(), || {
+        let files = vec![
+            env.change("Foo.rs", Some((FILE, b"same\n")), None),
+            env.change("foo.rs", None, Some((FILE, b"same\n"))),
+            env.change("zzz.txt", Some((FILE, b"z\n")), Some((FILE, b"zz\n"))),
+        ];
+        let hooks = LandHooks {
+            before_rename: fail_on(
+                |p: &Path| p == Path::new("zzz.txt"),
+                || std::io::Error::other("injected"),
+            ),
+            ..LandHooks::default()
+        };
+        assert!(matches!(
+            env.apply_hooked(&files, &hooks),
+            Err(LandError::Partial { .. })
+        ));
+        let settled = env.settle(&files);
+        assert_eq!(settled.state, Settle::Pending(vec![files[2].clone()]));
+        let Settle::Pending(rest) = settled.state else {
+            unreachable!()
+        };
+        env.apply(&rest).unwrap();
+        let names: Vec<_> = fs::read_dir(&env.dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n.eq_ignore_ascii_case("foo.rs"))
+            .collect();
+        assert_eq!(names, vec![OsStr::new("foo.rs").to_owned()]);
+        assert_eq!(env.settle(&files).state, Settle::AllAfter);
+    });
+}
+
+#[test]
+fn on_a_folding_directory_found_by_probe_a_case_only_landing_settles_all_after() {
+    let env = setup(&[("Foo.rs", FILE, b"old\n")]);
+    if !case_insensitive(&env.dir) {
+        eprintln!("skipped: the temp filesystem is case-sensitive");
+        return;
+    }
+    land::with_test_fs(probe_only(), || {
+        let files = vec![
+            env.change("Foo.rs", Some((FILE, b"old\n")), None),
+            env.change("foo.rs", None, Some((FILE, b"new\n"))),
+        ];
+        env.apply(&files).unwrap();
+        assert_eq!(env.settle(&files).state, Settle::AllAfter);
+    });
+}

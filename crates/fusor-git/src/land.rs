@@ -1396,6 +1396,9 @@ type Listings = HashMap<(u64, u64), std::rc::Rc<Vec<Vec<u8>>>>;
 thread_local! {
     /// The directory listings of the current read-only phase.
     static NAMES: std::cell::RefCell<Option<Listings>> = const { std::cell::RefCell::new(None) };
+    /// Which directories fold case, as probed in the current read-only phase.
+    static FOLDS: std::cell::RefCell<Option<HashMap<(u64, u64), bool>>> =
+        const { std::cell::RefCell::new(None) };
     #[cfg(test)]
     static LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -1407,6 +1410,7 @@ struct NameCache;
 impl NameCache {
     fn begin() -> NameCache {
         NAMES.with(|c| *c.borrow_mut() = Some(HashMap::new()));
+        FOLDS.with(|c| *c.borrow_mut() = Some(HashMap::new()));
         NameCache
     }
 }
@@ -1414,20 +1418,111 @@ impl NameCache {
 impl Drop for NameCache {
     fn drop(&mut self) {
         NAMES.with(|c| *c.borrow_mut() = None);
+        FOLDS.with(|c| *c.borrow_mut() = None);
     }
 }
 
-/// Whether a lookup of `name` must list its directory to learn the on-disk spelling. Linux
-/// looks names up exactly. On macOS a case-insensitive volume folds case, and even a
-/// case-sensitive APFS volume treats Unicode normalisation forms as one name, which can only
-/// differ in a name with non-ASCII bytes.
-fn needs_listing(case_sensitive: bool, name: &[u8]) -> bool {
-    cfg!(target_os = "macos") && (!case_sensitive || !name.is_ascii())
+/// Whether a lookup of `name` (found, with `st`) must list `dir` to learn the on-disk
+/// spelling, decided per directory:
+///
+/// - a name with non-ASCII bytes always lists: Unicode case folding (ext4 and f2fs casefold)
+///   and normalisation (APFS, even case-sensitive) cannot be probed with ASCII;
+/// - on macOS, a volume that says it is not case-sensitive lists;
+/// - otherwise the directory is probed ([`folds`]): case folding on Linux comes per directory
+///   (ext4 and f2fs casefold) or per mount (vfat, exfat, ntfs3, CIFS, WSL drvfs).
+fn needs_listing(dir: &Dir, name: &[u8], st: &Stat) -> io::Result<bool> {
+    if !name.is_ascii() || !case_sensitive(dir) {
+        return Ok(true);
+    }
+    folds(dir, name, st)
+}
+
+/// Whether `dir` folds case: `name` with its ASCII letters' case flipped answers with the same
+/// file `st`. The answer is kept for the [`NameCache`] phase. A name without letters has no
+/// other spelling, so it needs no answer.
+fn folds(dir: &Dir, name: &[u8], st: &Stat) -> io::Result<bool> {
+    let id = dir.stat()?;
+    let key = (id.dev, id.ino);
+    if let Some(known) = FOLDS.with(|c| c.borrow().as_ref().and_then(|m| m.get(&key).copied())) {
+        return Ok(known);
+    }
+    let flipped: Vec<u8> = name
+        .iter()
+        .map(|b| {
+            if b.is_ascii_lowercase() {
+                b.to_ascii_uppercase()
+            } else {
+                b.to_ascii_lowercase()
+            }
+        })
+        .collect();
+    if flipped == name {
+        return Ok(false);
+    }
+    let folded = match dir.lstat(&flipped) {
+        Ok(other) => other.dev == st.dev && other.ino == st.ino,
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => false,
+        // An answer the probe cannot give counts as folding, which only costs a listing.
+        Err(_) => true,
+    };
+    FOLDS.with(|c| {
+        if let Some(m) = c.borrow_mut().as_mut() {
+            m.insert(key, folded);
+        }
+    });
+    Ok(folded)
+}
+
+/// How the filesystem helpers behave in a test, on the calling thread only.
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TestFs {
+    /// Ignore macOS's `_PC_CASE_SENSITIVE`, as on Linux, so only the per-directory probe can
+    /// find that a directory folds case.
+    pub probe_only: bool,
+    /// Treat the atomic calls (exchange and no-replace rename) as unsupported everywhere,
+    /// `settle`'s restores included.
+    pub no_atomic_calls: bool,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+thread_local! {
+    static TEST_FS: std::cell::Cell<TestFs> = const {
+        std::cell::Cell::new(TestFs { probe_only: false, no_atomic_calls: false })
+    };
+}
+
+/// Runs `f` with the filesystem helpers behaving as `fs` says, on this thread.
+#[cfg(any(test, feature = "test-util"))]
+pub fn with_test_fs<R>(fs: TestFs, f: impl FnOnce() -> R) -> R {
+    struct Reset(TestFs);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_FS.with(|c| c.set(self.0));
+        }
+    }
+    let _reset = Reset(TEST_FS.with(|c| c.replace(fs)));
+    f()
+}
+
+fn test_fs() -> (bool, bool) {
+    #[cfg(any(test, feature = "test-util"))]
+    {
+        let fs = TEST_FS.with(|c| c.get());
+        (fs.probe_only, fs.no_atomic_calls)
+    }
+    #[cfg(not(any(test, feature = "test-util")))]
+    {
+        (false, false)
+    }
 }
 
 /// Whether `dir`'s filesystem tells names apart by case (`_PC_CASE_SENSITIVE` on macOS; an
 /// answer it cannot give counts as folding, which only costs a listing).
 fn case_sensitive(dir: &Dir) -> bool {
+    if test_fs().0 {
+        return true;
+    }
     #[cfg(target_os = "macos")]
     {
         // SAFETY: the descriptor is open.
@@ -1455,7 +1550,7 @@ fn look_capped(dir: &Dir, name: &[u8], cap: usize) -> io::Result<Look> {
         Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(Look::Missing),
         Err(e) => return Err(e),
     };
-    if !needs_listing(case_sensitive(dir), name) {
+    if !needs_listing(dir, name, &st)? {
         return Ok(Look::Exact(st));
     }
     let id = dir.stat()?;
@@ -1864,7 +1959,7 @@ mod tests {
     }
 
     /// Whether `dir`'s filesystem folds case.
-    fn folds(dir: &std::path::Path) -> bool {
+    fn folds_dir(dir: &std::path::Path) -> bool {
         std::fs::write(dir.join("Probe"), b"").unwrap();
         let folded = dir.join("probe").exists();
         std::fs::remove_file(dir.join("Probe")).unwrap();
@@ -1874,7 +1969,7 @@ mod tests {
     #[test]
     fn a_folding_directory_is_listed_once_per_phase() {
         let tmp = tempfile::tempdir().unwrap();
-        if !folds(tmp.path()) {
+        if !folds_dir(tmp.path()) {
             eprintln!("skipped: the temp filesystem does not fold case");
             return;
         }
@@ -1901,7 +1996,7 @@ mod tests {
     #[test]
     fn a_listing_past_the_cap_is_an_error() {
         let tmp = tempfile::tempdir().unwrap();
-        if !folds(tmp.path()) {
+        if !folds_dir(tmp.path()) {
             eprintln!("skipped: the temp filesystem does not fold case");
             return;
         }
@@ -1914,15 +2009,34 @@ mod tests {
     }
 
     #[test]
-    fn only_a_folding_or_normalising_lookup_lists() {
-        // A case-sensitive filesystem lists only for a name with non-ASCII bytes on macOS,
-        // where APFS still folds Unicode forms; Linux never lists.
-        assert!(!needs_listing(true, b"plain.rs"));
-        assert_eq!(
-            needs_listing(true, "caf\u{e9}.rs".as_bytes()),
-            cfg!(target_os = "macos")
+    fn the_fold_probe_decides_per_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("plain.rs"), b"").unwrap();
+        std::fs::write(tmp.path().join("caf\u{e9}.rs"), b"").unwrap();
+        std::fs::write(tmp.path().join("123"), b"").unwrap();
+        let d = Dir::open_root(tmp.path()).unwrap();
+        let folding = folds_dir(tmp.path());
+        super::with_test_fs(
+            super::TestFs {
+                probe_only: true,
+                ..Default::default()
+            },
+            || {
+                let lists = |n: &[u8]| {
+                    let st = d.lstat(n).unwrap();
+                    needs_listing(&d, n, &st).unwrap()
+                };
+                assert_eq!(lists(b"plain.rs"), folding);
+                assert!(lists("caf\u{e9}.rs".as_bytes()), "non-ASCII always lists");
+                assert!(!lists(b"123"), "no letters, no other spelling");
+            },
         );
-        assert_eq!(needs_listing(false, b"plain.rs"), cfg!(target_os = "macos"));
+        // A case-sensitive directory holding both spellings is not folding.
+        if !folding {
+            std::fs::write(tmp.path().join("PLAIN.RS"), b"").unwrap();
+            let st = d.lstat(b"plain.rs").unwrap();
+            assert!(!needs_listing(&d, b"plain.rs", &st).unwrap());
+        }
     }
 
     fn is_entry(f: &Found) -> bool {
