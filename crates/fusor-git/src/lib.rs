@@ -1,0 +1,34 @@
+//! Fusor's git layer: the harness repo, the three git runners, hand-built borrower checkouts
+//! and the harness's writes under the tasks root.
+//!
+//! The rules it enforces (Spike 17, `docs/specs/2026-11-11-task-clone-spike.md`):
+//!
+//! - **No harness git on a task (rule 3).** Harness git runs against the harness repo through
+//!   [`HarnessGit`]. The only git run on a task directory is the checkout recipe, through the
+//!   crate-private `BorrowerGit` that only a [`FreshBorrower`] holds, before the directory is
+//!   handed over as a [`Borrower`], which runs no git.
+//! - **The user's repo** is read only through [`UserGit`] plumbing that loads no work tree, and
+//!   fed into the harness repo by a fetch that [`HarnessGit`] runs.
+//! - **Harness writes under the tasks root** go through [`task_fs`] (Rulings 71 and 76).
+//!
+//! Layout under `fusor_dir`:
+//!
+//! ```text
+//! repos/<hash>.git                     the harness repo for one user repo (Ruling 91)
+//! repos/<hash>.land.lock               its landing lock (Ruling 32)
+//! repos/.tmp-<hash>-<pid>-<random>     a harness repo being cloned
+//! repos/.home                          the empty HOME of the isolated runners
+//! ```
+
+mod borrower;
+mod harness;
+mod lock;
+mod runner;
+pub mod task_fs;
+mod user_repo;
+
+pub use borrower::{Borrower, BorrowerFactory, CheckoutFactory, FreshBorrower};
+pub use harness::{HarnessRepo, ObjectFormat, TreeEntry};
+pub use lock::LandingLock;
+pub use runner::{GitError, HarnessGit, UserEnv, UserGit};
+pub use user_repo::{IgnoreSources, UserRepo};

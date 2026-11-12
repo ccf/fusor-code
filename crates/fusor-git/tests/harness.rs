@@ -1,0 +1,668 @@
+//! The harness repo, the three git runners and hand-built borrower checkouts, against real git.
+
+mod common;
+
+use std::ffi::OsStr;
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use common::Fixture;
+use fusor_git::{
+    Borrower, BorrowerFactory, CheckoutFactory, FreshBorrower, GitError, HarnessGit, HarnessRepo,
+    LandingLock, ObjectFormat, UserEnv, UserRepo,
+};
+use fusor_protocol::journal::BranchState;
+use fusor_protocol::task::GitSha;
+
+const BASE_PIN: &str = "refs/fusor/base/s1/t1";
+
+fn harness(fx: &Fixture, user: &UserRepo) -> HarnessRepo {
+    HarnessRepo::open_or_create(&fx.fusor, user).unwrap()
+}
+
+fn fed_harness(fx: &Fixture, repo: &Path) -> (UserRepo, HarnessRepo) {
+    let user = fx.discover(repo);
+    let h = harness(fx, &user);
+    let lock = LandingLock::for_tests(&fx.fusor, &user).unwrap();
+    h.feed(&user, &lock).unwrap();
+    (user, h)
+}
+
+fn build(fx: &Fixture, h: &HarnessRepo, name: &str, pin: &str, at: &GitSha) -> Borrower {
+    let parent = fx.root.join("tasks");
+    fs::create_dir_all(&parent).unwrap();
+    FreshBorrower::build(h, &parent.join(name), pin, at)
+        .unwrap()
+        .hand_over()
+}
+
+/// Every file under `dir`, relative to it.
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).unwrap() {
+            let e = e.unwrap();
+            if e.file_type().unwrap().is_dir() {
+                stack.push(e.path());
+            } else {
+                out.push(e.path().strip_prefix(dir).unwrap().to_path_buf());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn fsck(fx: &Fixture, git_dir: &Path) {
+    fx.git_dir(git_dir, &["fsck", "--strict"]);
+}
+
+fn os<'a>(args: &[&'a str]) -> Vec<&'a OsStr> {
+    args.iter().map(|a| OsStr::new(*a)).collect()
+}
+
+#[test]
+fn harness_repo_has_no_user_hooks_or_config() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    fs::write(repo.join(".git/hooks/pre-commit"), "#!/bin/sh\nexit 1\n").unwrap();
+    fx.git(&repo, &["config", "alias.userfoo", "status"]);
+    let h = harness(&fx, &fx.discover(&repo));
+
+    assert!(!h.path().join("hooks/pre-commit").exists());
+    let config = fs::read_to_string(h.path().join("config")).unwrap();
+    assert!(!config.contains("userfoo"), "{config}");
+}
+
+#[test]
+fn harness_repo_never_autogc() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    let h = harness(&fx, &fx.discover(&repo));
+    assert_eq!(fx.git_dir(h.path(), &["config", "--get", "gc.auto"]), "0");
+}
+
+#[test]
+fn harness_git_ignores_global_config() {
+    let fx = Fixture::new();
+    let alias = "[alias]\n\tfusorprobe = rev-parse HEAD\n";
+    fx.global_config(alias);
+    let repo = fx.user_repo("u");
+    assert!(fx.git_output(&repo, &["fusorprobe"]).status.success());
+    let h = harness(&fx, &fx.discover(&repo));
+
+    // Plant the alias wherever a HOME-relative global config could be read from.
+    let home = h.git().empty_home().to_path_buf();
+    fs::write(home.join(".gitconfig"), alias).unwrap();
+    fs::create_dir_all(home.join(".config/git")).unwrap();
+    fs::write(home.join(".config/git/config"), alias).unwrap();
+
+    let err = h.git().run(&os(&["fusorprobe"]), None).unwrap_err();
+    assert!(
+        err.to_string().contains("fusorprobe"),
+        "the error names the argv: {err}"
+    );
+    assert!(h.git().run(&os(&["rev-parse", "HEAD"]), None).is_ok());
+}
+
+#[test]
+fn harness_git_refuses_a_dir_outside_repos() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    fs::create_dir_all(fx.fusor.join("repos")).unwrap();
+    for bad in [
+        repo.join(".git"),
+        fx.fusor.clone(),
+        fx.fusor.join("repos"),
+        fx.fusor.join("repos/../sessions"),
+    ] {
+        assert!(
+            matches!(HarnessGit::new(&fx.fusor, &bad), Err(GitError::Refused(_))),
+            "{}",
+            bad.display()
+        );
+    }
+    // A link under repos/ that points out of it is refused too.
+    symlink(repo.join(".git"), fx.fusor.join("repos/link.git")).unwrap();
+    assert!(HarnessGit::new(&fx.fusor, &fx.fusor.join("repos/link.git")).is_err());
+}
+
+#[test]
+fn concurrent_open_or_create_yields_one_whole_repo() {
+    let fx = Arc::new(Fixture::new());
+    let repo = fx.user_repo("u");
+    let threads: Vec<_> = (0..2)
+        .map(|_| {
+            let fx = Arc::clone(&fx);
+            let repo = repo.clone();
+            std::thread::spawn(move || {
+                let user = fx.discover(&repo);
+                HarnessRepo::open_or_create(&fx.fusor, &user)
+                    .unwrap()
+                    .path()
+                    .to_path_buf()
+            })
+        })
+        .collect();
+    let paths: Vec<PathBuf> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    assert_eq!(paths[0], paths[1]);
+    fsck(&fx, &paths[0]);
+    let left: Vec<_> = fs::read_dir(fx.fusor.join("repos"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".tmp-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn borrower_borrows_objects_and_has_one_ref() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    let (user, h) = fed_harness(&fx, &repo);
+    let base = user.head().unwrap();
+    let b = build(&fx, &h, "t1", BASE_PIN, &base);
+
+    let git_dir = b.dir().join(".git");
+    assert_eq!(
+        files_under(&git_dir.join("objects")),
+        vec![PathBuf::from("info/alternates")]
+    );
+    assert_eq!(
+        fs::read_to_string(git_dir.join("objects/info/alternates")).unwrap(),
+        format!("{}\n", h.path().join("objects").display())
+    );
+    assert_eq!(fx.refs(&git_dir), vec![format!("{base} refs/heads/task")]);
+    assert_eq!(fx.git(b.dir(), &["rev-parse", "HEAD"]), base.as_str());
+    assert_eq!(
+        fs::read_to_string(b.dir().join("README.md")).unwrap(),
+        "hello\n"
+    );
+    assert_eq!(b.base(), &base);
+    fsck(&fx, &git_dir);
+}
+
+#[test]
+fn borrower_build_leaves_harness_head_and_refs_unchanged() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    let (user, h) = fed_harness(&fx, &repo);
+    let base = user.head().unwrap();
+    let head_before = fs::read(h.path().join("HEAD")).unwrap();
+    let refs_before = fx.refs(h.path());
+
+    build(&fx, &h, "t1", BASE_PIN, &base);
+
+    assert_eq!(fs::read(h.path().join("HEAD")).unwrap(), head_before);
+    let mut expected = refs_before;
+    expected.push(format!("{base} {BASE_PIN}"));
+    expected.sort_by_key(|l| l.split_once(' ').unwrap().1.to_owned());
+    assert_eq!(fx.refs(h.path()), expected);
+    let config = fs::read_to_string(h.path().join("config")).unwrap();
+    assert!(config.contains("bare = true"), "{config}");
+}
+
+#[test]
+fn borrower_base_is_pinned() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    let (user, h) = fed_harness(&fx, &repo);
+    let base = user.head().unwrap();
+    build(&fx, &h, "t1", BASE_PIN, &base);
+    assert_eq!(
+        fx.git_dir(h.path(), &["rev-parse", BASE_PIN]),
+        base.as_str()
+    );
+    h.unpin(BASE_PIN).unwrap();
+    assert!(
+        fx.git_output(
+            &fx.root,
+            &[
+                &format!("--git-dir={}", h.path().display()),
+                "rev-parse",
+                "--verify",
+                "-q",
+                BASE_PIN
+            ]
+        )
+        .stdout
+        .is_empty()
+    );
+}
+
+#[test]
+fn shallow_user_repo_copies_shallow_file() {
+    let fx = Fixture::new();
+    let upstream = fx.user_repo("upstream");
+    fx.commit(&upstream, "a.txt", "a\n");
+    fx.commit(&upstream, "b.txt", "b\n");
+    let url = format!("file://{}", upstream.display());
+    let repo = fx.root.join("u");
+    fx.git(
+        &fx.root,
+        &["clone", "-q", "--depth", "1", &url, repo.to_str().unwrap()],
+    );
+    let (user, h) = fed_harness(&fx, &repo);
+    assert!(h.is_shallow());
+    let base = user.head().unwrap();
+    let b = build(&fx, &h, "t1", BASE_PIN, &base);
+    assert_eq!(
+        fs::read(b.dir().join(".git/shallow")).unwrap(),
+        fs::read(h.path().join("shallow")).unwrap()
+    );
+    fsck(&fx, &b.dir().join(".git"));
+    assert_eq!(fx.git(b.dir(), &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn sha256_borrowers_share_the_harness_format() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo_with("u", &["--object-format=sha256"]);
+    let (user, h) = fed_harness(&fx, &repo);
+    assert_eq!(h.hash_object_format(), ObjectFormat::Sha256);
+    let base = user.head().unwrap();
+    assert_eq!(base.as_str().len(), 64);
+
+    let task = build(&fx, &h, "t1", BASE_PIN, &base);
+    let gate = build(&fx, &h, "gate1", "refs/fusor/gate/s1/1", &base);
+    for b in [&task, &gate] {
+        assert_eq!(
+            fx.git(b.dir(), &["rev-parse", "--show-object-format"]),
+            "sha256"
+        );
+        assert_eq!(fx.git(b.dir(), &["rev-parse", "HEAD"]), base.as_str());
+        fsck(&fx, &b.dir().join(".git"));
+    }
+}
+
+fn assert_refused(fx: &Fixture, repo: &Path, what: &str) {
+    match UserRepo::discover_with(repo, UserEnv::isolated(&fx.home)) {
+        Err(GitError::Refused(msg)) => assert!(msg.contains(what), "{msg}"),
+        other => panic!("expected a refusal naming {what}, got {other:?}"),
+    }
+}
+
+#[test]
+fn partial_clone_user_repo_is_refused() {
+    let fx = Fixture::new();
+    let a = fx.user_repo("a");
+    fx.git(&a, &["config", "remote.origin.promisor", "true"]);
+    assert_refused(&fx, &a, "partial clone");
+
+    let b = fx.user_repo("b");
+    fx.git(&b, &["config", "core.repositoryformatversion", "1"]);
+    fx.git(&b, &["config", "extensions.partialClone", "origin"]);
+    assert_refused(&fx, &b, "partial clone");
+}
+
+#[test]
+fn sparse_checkout_user_repo_is_refused() {
+    let fx = Fixture::new();
+    let a = fx.user_repo("a");
+    fx.git(&a, &["sparse-checkout", "set", "src"]);
+    assert_refused(&fx, &a, "sparse checkout");
+
+    let b = fx.user_repo("b");
+    fx.git(&b, &["config", "extensions.worktreeConfig", "true"]);
+    fx.git(&b, &["config", "--worktree", "core.sparseCheckout", "true"]);
+    assert_refused(&fx, &b, "sparse checkout");
+}
+
+#[test]
+fn autocrlf_true_user_repo_is_refused() {
+    let fx = Fixture::new();
+    let a = fx.user_repo("a");
+    fx.git(&a, &["config", "core.autocrlf", "true"]);
+    assert_refused(&fx, &a, "core.autocrlf");
+
+    // Set globally, it counts too.
+    let b = fx.user_repo("b");
+    fx.global_config("[core]\n\tautocrlf = true\n");
+    assert_refused(&fx, &b, "core.autocrlf");
+}
+
+#[test]
+fn branch_state_reads_symbolic_ref_and_detached_head() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    let user = fx.discover(&repo);
+    assert_eq!(
+        user.branch().unwrap(),
+        BranchState::Branch("refs/heads/main".into())
+    );
+    let head = user.head().unwrap();
+    fx.git(&repo, &["checkout", "-q", "--detach"]);
+    assert_eq!(user.branch().unwrap(), BranchState::Detached(head.clone()));
+    assert_eq!(user.head().unwrap(), head);
+}
+
+#[test]
+fn program_paths_resolve_relative_hooks_path() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    fx.git(&repo, &["config", "core.hooksPath", ".githooks"]);
+    fx.git(
+        &repo,
+        &["config", "merge.ours.driver", "./scripts/merge.sh %O %A %B"],
+    );
+    fx.git(
+        &repo,
+        &["config", "filter.lfs.clean", "git-lfs clean -- %f"],
+    );
+    let paths = fx.discover(&repo).program_paths().unwrap();
+    assert!(
+        paths.contains(&("core.hookspath".into(), PathBuf::from(".githooks"))),
+        "{paths:?}"
+    );
+    assert!(
+        paths.contains(&(
+            "merge.ours.driver".into(),
+            PathBuf::from("scripts/merge.sh")
+        )),
+        "{paths:?}"
+    );
+    // A program found on PATH is not in the tree.
+    assert!(
+        !paths.iter().any(|(k, _)| k == "filter.lfs.clean"),
+        "{paths:?}"
+    );
+    for known in [".husky", "lefthook.yml", ".pre-commit-config.yaml"] {
+        assert!(
+            paths.iter().any(|(_, p)| p == Path::new(known)),
+            "{known}: {paths:?}"
+        );
+    }
+}
+
+#[test]
+fn program_paths_read_global_hooks_path() {
+    let fx = Fixture::new();
+    fx.global_config(
+        "[core]\n\thooksPath = .hooks\n[diff \"x\"]\n\ttextconv = /opt/outside/conv\n",
+    );
+    let repo = fx.user_repo("u");
+    let paths = fx.discover(&repo).program_paths().unwrap();
+    assert!(
+        paths.contains(&("core.hookspath".into(), PathBuf::from(".hooks"))),
+        "{paths:?}"
+    );
+    assert!(
+        !paths.iter().any(|(k, _)| k == "diff.x.textconv"),
+        "{paths:?}"
+    );
+
+    // An absolute hooks path outside the repo is left out.
+    let fx = Fixture::new();
+    fx.global_config(&format!(
+        "[core]\n\thooksPath = {}\n",
+        fx.root.join("elsewhere").display()
+    ));
+    let repo = fx.user_repo("u");
+    let paths = fx.discover(&repo).program_paths().unwrap();
+    assert!(
+        !paths.iter().any(|(k, _)| k == "core.hookspath"),
+        "{paths:?}"
+    );
+}
+
+#[test]
+fn borrower_build_refuses_an_existing_dir() {
+    let fx = Fixture::new();
+    let victim = fx.user_repo("victim");
+    let victim_head = fs::read(victim.join(".git/HEAD")).unwrap();
+    let victim_refs = fx.refs(&victim.join(".git"));
+    let repo = fx.user_repo("u");
+    let (user, h) = fed_harness(&fx, &repo);
+    let refs_before = fx.refs(h.path());
+
+    // A planted checkout whose .git redirects into the victim repo.
+    let parent = fx.root.join("tasks");
+    let dir = parent.join("gate1");
+    fs::create_dir_all(dir.join(".git")).unwrap();
+    fs::write(
+        dir.join(".git/commondir"),
+        format!("{}\n", victim.join(".git").display()),
+    )
+    .unwrap();
+    fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+    let base = user.head().unwrap();
+    let err = FreshBorrower::build(&h, &dir, "refs/fusor/gate/s1/1", &base).unwrap_err();
+    assert!(err.to_string().contains("exists"), "{err}");
+    assert_eq!(fs::read(victim.join(".git/HEAD")).unwrap(), victim_head);
+    assert_eq!(fx.refs(&victim.join(".git")), victim_refs);
+    assert_eq!(fx.refs(h.path()), refs_before, "no pin is left");
+    assert!(
+        dir.join(".git/commondir").exists(),
+        "the planted dir is left alone"
+    );
+}
+
+#[test]
+fn borrower_build_refuses_a_symlinked_parent() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    let (user, h) = fed_harness(&fx, &repo);
+    let real = fx.root.join("real");
+    fs::create_dir_all(&real).unwrap();
+    let link = fx.root.join("link");
+    symlink(&real, &link).unwrap();
+    let refs_before = fx.refs(h.path());
+
+    let base = user.head().unwrap();
+    assert!(FreshBorrower::build(&h, &link.join("t1"), BASE_PIN, &base).is_err());
+    assert!(!real.join("t1").exists());
+    assert_eq!(fx.refs(h.path()), refs_before);
+}
+
+#[test]
+fn ignore_sources_read_global_excludes_file() {
+    let fx = Fixture::new();
+    let excludes = fx.home.join("global-ignore");
+    fs::write(&excludes, "*.log\n").unwrap();
+    fx.global_config(&format!(
+        "[core]\n\texcludesFile = {}\n\tignorecase = true\n",
+        excludes.display()
+    ));
+    let repo = fx.user_repo("u");
+    let s = fx.discover(&repo).ignore_sources();
+    assert_eq!(s.excludes_file, Some(excludes));
+    assert_eq!(s.info_exclude, vec![repo.join(".git/info/exclude")]);
+    assert!(s.extra.is_empty());
+
+    // `~/` is expanded against the user's HOME.
+    fx.global_config("[core]\n\texcludesFile = ~/global-ignore\n");
+    let s = fx.discover(&repo).ignore_sources();
+    assert_eq!(s.excludes_file, Some(fx.home.join("global-ignore")));
+}
+
+#[test]
+fn case_collisions_are_reported_as_repo_problem() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    // Committed through the index, so this works on a case-insensitive filesystem too.
+    let blob = fx.git(&repo, &["hash-object", "-w", "--stdin"]);
+    for name in ["README", "readme"] {
+        fx.git(
+            &repo,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("100644,{blob},{name}"),
+            ],
+        );
+    }
+    fx.git(&repo, &["commit", "-q", "-m", "collide"]);
+    let (user, h) = fed_harness(&fx, &repo);
+    let b = build(&fx, &h, "t1", BASE_PIN, &user.head().unwrap());
+    assert_eq!(
+        b.case_collisions(),
+        vec![vec![PathBuf::from("README"), PathBuf::from("readme")]]
+    );
+}
+
+#[test]
+fn user_repo_index_is_untouched_by_feed() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    let index = repo.join(".git/index");
+    let bytes = fs::read(&index).unwrap();
+    let mtime = fs::metadata(&index).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+
+    let (user, h) = fed_harness(&fx, &repo);
+    let lock = LandingLock::for_tests(&fx.fusor, &user).unwrap();
+    h.feed(&user, &lock).unwrap();
+
+    assert_eq!(fs::read(&index).unwrap(), bytes);
+    assert_eq!(fs::metadata(&index).unwrap().modified().unwrap(), mtime);
+    assert_eq!(
+        fx.git_dir(h.path(), &["rev-parse", "refs/fusor/user/heads/main"]),
+        user.head().unwrap().as_str()
+    );
+}
+
+#[test]
+fn user_branch_named_fusor_does_not_block_integration_refs() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    fx.git(&repo, &["branch", "fusor"]);
+    let (user, h) = fed_harness(&fx, &repo);
+    let head = user.head().unwrap();
+    h.git()
+        .run(
+            &os(&["update-ref", "refs/fusor/integration/s1", head.as_str()]),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        fx.git_dir(h.path(), &["rev-parse", "refs/fusor/integration/s1"]),
+        head.as_str()
+    );
+}
+
+#[test]
+fn linked_worktree_shares_the_harness_repo() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    let main_head = fx.head(&repo);
+    let wt = fx.root.join("wt");
+    fx.git(
+        &repo,
+        &["worktree", "add", "-q", "-b", "side", wt.to_str().unwrap()],
+    );
+    let wt_head = fx.commit(&wt, "side.txt", "side\n");
+    assert_ne!(main_head, wt_head);
+
+    let (u_main, h_main) = fed_harness(&fx, &repo);
+    let (u_wt, h_wt) = fed_harness(&fx, &wt);
+    assert_eq!(h_main.path(), h_wt.path());
+    assert_eq!(u_main.head().unwrap(), main_head);
+    assert_eq!(u_wt.head().unwrap(), wt_head);
+
+    let heads: Vec<String> = fx
+        .refs(h_main.path())
+        .into_iter()
+        .filter(|l| l.contains(" refs/fusor/user/head/"))
+        .map(|l| l.split_once(' ').unwrap().0.to_owned())
+        .collect();
+    assert_eq!(heads.len(), 2, "{heads:?}");
+    assert!(heads.contains(&main_head.to_string()));
+    assert!(heads.contains(&wt_head.to_string()));
+}
+
+#[test]
+fn stale_temp_clone_is_removed() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    let user = fx.discover(&repo);
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let dead = child.id();
+    child.wait().unwrap();
+    let repos = fx.fusor.join("repos");
+    let stale = repos.join(format!(".tmp-{}-{dead}-x", user.repo_hash()));
+    let live = repos.join(format!(
+        ".tmp-{}-{}-y",
+        user.repo_hash(),
+        std::process::id()
+    ));
+    fs::create_dir_all(stale.join("objects")).unwrap();
+    fs::create_dir_all(&live).unwrap();
+
+    harness(&fx, &user);
+    assert!(!stale.exists());
+    assert!(live.exists(), "a running process's temp clone is kept");
+}
+
+#[test]
+fn low_disk_refuses_the_harness_clone() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    let user = fx.discover(&repo);
+    let err = HarnessRepo::open_or_create_with_probe(&fx.fusor, &user, |_| Ok(12_345)).unwrap_err();
+    let msg = err.to_string();
+    assert!(matches!(err, GitError::Refused(_)), "{msg}");
+    assert!(msg.contains("12345"), "{msg}");
+    let counts = fx.git(&repo, &["count-objects", "-v"]);
+    let kib = |key: &str| -> u64 {
+        counts
+            .lines()
+            .find_map(|l| l.strip_prefix(key))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    let need = (kib("size:") + kib("size-pack:")) * 1024 + (1 << 30);
+    assert!(msg.contains(&need.to_string()), "{msg} should name {need}");
+    assert!(
+        !fx.fusor
+            .join(format!("repos/{}.git", user.repo_hash()))
+            .exists()
+    );
+}
+
+#[test]
+fn conversion_attrs_name_filtered_paths() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    fx.commit(
+        &repo,
+        ".gitattributes",
+        "*.bin filter=lfs\n*.bat eol=crlf\n*.txt text\n",
+    );
+    let user = fx.discover(&repo);
+    let attrs = user
+        .conversion_attrs(&[
+            PathBuf::from("a.bin"),
+            PathBuf::from("b.bat"),
+            PathBuf::from("c.txt"),
+            PathBuf::from("README.md"),
+        ])
+        .unwrap();
+    assert_eq!(
+        attrs.keys().collect::<Vec<_>>(),
+        vec![Path::new("a.bin"), Path::new("b.bat")]
+    );
+    assert!(attrs[Path::new("a.bin")].contains("filter=lfs"));
+    assert!(attrs[Path::new("b.bat")].contains("eol=crlf"));
+}
+
+#[test]
+fn checkout_factory_builds_a_borrower() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    let (user, h) = fed_harness(&fx, &repo);
+    let factory: Arc<dyn CheckoutFactory> = Arc::new(BorrowerFactory::new(Arc::new(h)));
+    let base = user.head().unwrap();
+    fs::create_dir_all(fx.root.join("tasks")).unwrap();
+    let b = factory
+        .checkout(&base, &fx.root.join("tasks/t1"), BASE_PIN)
+        .unwrap();
+    assert_eq!(b.base(), &base);
+    assert!(b.dir().join("src/lib.rs").exists());
+}

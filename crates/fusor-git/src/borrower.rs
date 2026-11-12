@@ -1,0 +1,222 @@
+//! Hand-built borrower checkouts (Spike 17, Decision 2) and the git that builds them.
+//!
+//! A borrower borrows the harness repo's objects through `objects/info/alternates`, owns none of
+//! its files and holds one ref, `refs/heads/task`, at a base pinned in the harness repo. Its git
+//! runs only here, through [`BorrowerGit`], which only a [`FreshBorrower`] holds. Handing the
+//! checkout over consumes it, so no harness git can run on a directory another process has
+//! touched (rule 3).
+
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+use fusor_protocol::task::GitSha;
+
+use crate::harness::{HarnessRepo, ObjectFormat};
+use crate::runner::{self, GitError, git_dir_arg};
+use crate::task_fs;
+
+/// Runs the checkout recipe in a fresh borrower directory: `--git-dir=<dir>/.git
+/// --work-tree=<dir>`, isolated like `HarnessGit`, with `core.protectHFS` and `core.protectNTFS`
+/// on. Crate-private, constructed only in this module, and owned by a [`FreshBorrower`].
+#[derive(Debug)]
+pub(crate) struct BorrowerGit {
+    dir: PathBuf,
+    empty_home: PathBuf,
+}
+
+impl BorrowerGit {
+    fn command(&self) -> Command {
+        let mut cmd = runner::base_command(&self.dir);
+        runner::isolate(&mut cmd, &self.empty_home);
+        cmd
+    }
+
+    /// `git init --template= --object-format=<format> <dir>`, with neither `--git-dir` nor
+    /// `--work-tree`: with `--git-dir` set, `init` would re-initialise that repo instead.
+    fn init(&self, format: ObjectFormat) -> Result<(), GitError> {
+        let mut cmd = self.command();
+        cmd.args(["init", "--quiet", "--template="])
+            .arg(format!("--object-format={}", format.as_str()))
+            .arg(&self.dir);
+        runner::run_checked(cmd, None)?;
+        Ok(())
+    }
+
+    fn run(&self, args: &[&str]) -> Result<(), GitError> {
+        let mut cmd = self.command();
+        let mut work_tree = std::ffi::OsString::from("--work-tree=");
+        work_tree.push(&self.dir);
+        cmd.args(["-c", "core.protectHFS=true", "-c", "core.protectNTFS=true"])
+            .arg(git_dir_arg(&self.dir.join(".git")))
+            .arg(work_tree)
+            .args(args.iter().map(OsStr::new));
+        runner::run_checked(cmd, None)?;
+        Ok(())
+    }
+}
+
+/// A borrower built by the harness that no other process has touched yet.
+#[derive(Debug)]
+pub struct FreshBorrower {
+    dir: PathBuf,
+    base: GitSha,
+    collisions: Vec<Vec<PathBuf>>,
+    _git: BorrowerGit,
+}
+
+/// A borrower handed over to its user. It has no method that runs git (rule 3).
+#[derive(Debug)]
+pub struct Borrower {
+    dir: PathBuf,
+    base: GitSha,
+    collisions: Vec<Vec<PathBuf>>,
+}
+
+impl FreshBorrower {
+    /// Builds a checkout of `at` in the new directory `dir`. `dir` is created with
+    /// [`task_fs::create_private_dir`], which fails if it exists in any form and refuses a
+    /// symlinked parent (Ruling 71). Then, in Spike 17's order: pin `at` as `pin` in the harness
+    /// repo; `init` with the harness repo's object format; the alternates line; the `shallow`
+    /// copy if the harness repo is shallow; `update-ref refs/heads/task`; `symbolic-ref HEAD`;
+    /// `checkout -f task`. A failure after the directory is made removes it and the pin.
+    pub fn build(
+        harness: &HarnessRepo,
+        dir: &Path,
+        pin: &str,
+        at: &GitSha,
+    ) -> Result<FreshBorrower, GitError> {
+        let (Some(parent), Some(name)) = (dir.parent(), dir.file_name().and_then(OsStr::to_str))
+        else {
+            return Err(GitError::Refused(format!(
+                "{} is not a checkout directory path",
+                dir.display()
+            )));
+        };
+        let dir = task_fs::create_private_dir(parent, name).map_err(|e| {
+            GitError::Refused(format!(
+                "cannot create checkout directory {}: {e}{}",
+                dir.display(),
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    " (it already exists)"
+                } else {
+                    ""
+                }
+            ))
+        })?;
+        let git = BorrowerGit {
+            dir: dir.clone(),
+            empty_home: harness.git().empty_home().to_path_buf(),
+        };
+        let mut pinned = false;
+        let built = (|| {
+            harness.pin(pin, at)?;
+            pinned = true;
+            let collisions = case_collisions(harness, at)?;
+            git.init(harness.hash_object_format())?;
+            let alternates = format!("{}\n", harness.path().join("objects").display());
+            task_fs::write_new(
+                &dir,
+                Path::new(".git/objects/info/alternates"),
+                alternates.as_bytes(),
+            )?;
+            if harness.is_shallow() {
+                let shallow = fs::read(harness.path().join("shallow"))?;
+                task_fs::write_new(&dir, Path::new(".git/shallow"), &shallow)?;
+            }
+            git.run(&["update-ref", "refs/heads/task", at.as_str()])?;
+            git.run(&["symbolic-ref", "HEAD", "refs/heads/task"])?;
+            git.run(&["checkout", "--quiet", "-f", "task"])?;
+            Ok(collisions)
+        })();
+        match built {
+            Ok(collisions) => Ok(FreshBorrower {
+                dir,
+                base: at.clone(),
+                collisions,
+                _git: git,
+            }),
+            Err(e) => {
+                if pinned {
+                    let _ = harness.unpin(pin);
+                }
+                let _ = fs::remove_dir_all(&dir);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Hands the checkout over, giving up its git.
+    pub fn hand_over(self) -> Borrower {
+        Borrower {
+            dir: self.dir,
+            base: self.base,
+            collisions: self.collisions,
+        }
+    }
+}
+
+impl Borrower {
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The commit the checkout was built at, pinned in the harness repo.
+    pub fn base(&self) -> &GitSha {
+        &self.base
+    }
+
+    /// Base paths that collide on a case-insensitive filesystem, each group sorted. A repo
+    /// problem, not the agent's change: on such a filesystem one of each group shows as
+    /// modified from the start.
+    pub fn case_collisions(&self) -> Vec<Vec<PathBuf>> {
+        self.collisions.clone()
+    }
+}
+
+/// Groups `at`'s paths by their case-folded form, read from the harness repo.
+fn case_collisions(harness: &HarnessRepo, at: &GitSha) -> Result<Vec<Vec<PathBuf>>, GitError> {
+    let mut groups: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    for e in harness.ls_tree(at)? {
+        let folded = e.path.to_string_lossy().to_lowercase();
+        groups.entry(folded).or_default().push(e.path);
+    }
+    Ok(groups
+        .into_values()
+        .filter(|g| g.len() > 1)
+        .map(|mut g| {
+            g.sort();
+            g
+        })
+        .collect())
+}
+
+/// Builds checkouts for tasks and gate runs. Plan 4 replaces it with snapshot copies.
+pub trait CheckoutFactory: Send + Sync {
+    fn checkout(&self, at: &GitSha, dir: &Path, pin: &str) -> Result<Borrower, GitError>;
+}
+
+/// The plan 1 factory: a fresh hand-built borrower per checkout.
+#[derive(Debug, Clone)]
+pub struct BorrowerFactory {
+    harness: Arc<HarnessRepo>,
+}
+
+impl BorrowerFactory {
+    pub fn new(harness: Arc<HarnessRepo>) -> BorrowerFactory {
+        BorrowerFactory { harness }
+    }
+}
+
+impl CheckoutFactory for BorrowerFactory {
+    fn checkout(&self, at: &GitSha, dir: &Path, pin: &str) -> Result<Borrower, GitError> {
+        Ok(FreshBorrower::build(&self.harness, dir, pin, at)?.hand_over())
+    }
+}
