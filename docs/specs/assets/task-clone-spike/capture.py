@@ -125,12 +125,16 @@ def _bracket(pat, i):
             hi, j = pat[j + 1], j + 2
             if hi == "\\" and j < n:
                 hi, j = pat[j], j + 1
-            items.append(re.escape(lo) + "-" + re.escape(hi))
+            # git's wildmatch matches a range's first character on its own before it tries
+            # the range, so an inverted range such as z-a matches only z.
+            items.append(re.escape(lo) + "-" + re.escape(hi) if lo <= hi else re.escape(lo))
         else:
             items.append(re.escape(lo))
     if j >= n:
         return None  # unterminated: wildmatch matches nothing
     body = "".join(items)
+    if not body:
+        return ("[^/]" if neg else "(?!)"), j + 1
     # A bracket expression never matches '/' when matching paths.
     return ("[^/" + body + "]" if neg else "(?!/)[" + body + "]"), j + 1
 
@@ -451,6 +455,19 @@ def read_lists(paths, icase):
     return lists
 
 
+def write_cache(path, data):
+    """Replace the cache whole: write a temporary file beside it, then rename it over it.
+    Keys hold non-UTF-8 names as lone surrogates, which json writes as \\u escapes."""
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".", dir=os.path.dirname(path) or ".")
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
 def run(a):
     """Returns (commit or None, Capture)."""
     repo = os.path.realpath(a.harness_repo)
@@ -463,13 +480,20 @@ def run(a):
                 meta, path = entry.split(b"\t", 1)
                 mode, _, sha = meta.decode().split()
                 entries[path] = (mode, sha)
-        cache = {}
+        cache, cache_flag = {}, None
         if a.cache and os.path.exists(a.cache):
-            with open(a.cache) as f:
-                cache = json.load(f)
+            try:
+                with open(a.cache, encoding="utf-8") as f:
+                    cache = json.load(f)
+                if not isinstance(cache, dict):
+                    raise ValueError("not an object")
+            except (OSError, ValueError) as e:  # ValueError covers bad JSON and bad UTF-8
+                cache, cache_flag = {}, f"stat cache unreadable, rebuilt ({type(e).__name__}): "
         # The harness repo's own info/exclude, then the harness's other lists; never the task's.
         lists = read_lists([os.path.join(repo, "info", "exclude")] + a.exclude_from, icase)
         cap = Capture(entries, cache, lists, icase, a.max_file_bytes, a.max_total_bytes)
+        if cache_flag:
+            cap.flags.append(cache_flag + a.cache)
         root = os.open(a.task, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             cap.walk(root, b"")
@@ -494,8 +518,7 @@ def run(a):
             return None, cap
         commit = harness_git(repo, empty, "rev-parse", a.ref).decode().strip()
     if a.cache:
-        with open(a.cache, "w") as f:
-            json.dump(cap.new, f)
+        write_cache(a.cache, cap.new)
     return commit, cap
 
 

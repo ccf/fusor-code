@@ -5,6 +5,7 @@ Run with `TMPDIR=<scratch> python3 -I capture_test.py`. Every repo is built unde
 git is used as an oracle only on repos these tests build, never on a task directory.
 """
 
+import json
 import os
 import shutil
 import subprocess
@@ -131,6 +132,21 @@ class IgnoreRules(Fixture):
     def test_matches_git_case_insensitive(self):
         want = self.check_against_git(icase=True)
         self.assertNotIn("Debug.LOG", want)
+
+    def test_inverted_range_matches_as_git_does(self):
+        # git's wildmatch: an inverted range such as z-a matches only its first character, and
+        # the rest of the bracket expression still applies. It must not crash the capture.
+        ignore = "[z-a]x\n[z-ab]y\n[!z-a]w\n"
+        names = ["ax", "zx", "by", "ay", "qw", "x", "y"]
+        self.make({".gitignore": ignore, "README": "r\n"})
+        for root in (self.user, self.task):
+            for n in names:
+                write(root, n, n + "\n")
+        want = git("ls-files", "-z", "--cached", "--others", "--exclude-standard",
+                   cwd=self.user).stdout.split(b"\0")
+        commit, cap = self.capture("--no-ignore-case")
+        self.assertTrue(commit, cap.flags)
+        self.assertEqual(set(self.tree()), {p.decode() for p in want if p})
 
     def test_symlinked_gitignore_is_not_followed(self):
         self.make({"README": "r\n"})
@@ -308,6 +324,50 @@ class ChangesDuringTheWalk(Fixture):
 
 
 class CacheSizeAndMode(Fixture):
+    def test_corrupt_or_empty_cache_is_rebuilt_and_flagged(self):
+        self.make({"a.txt": "a\n"})
+        cache = os.path.join(self.harness, "fusor-cache.json")
+        for bad in (b"", b'{"a.txt": [1, 2', b"\xff\xfe not json"):
+            with self.subTest(bad=bad):
+                with open(cache, "wb") as f:
+                    f.write(bad)
+                commit, cap = self.capture("--cache", cache)
+                self.assertTrue(commit, cap.flags)
+                self.assertIn("a.txt", self.tree())
+                self.assertTrue(any(f.startswith("stat cache unreadable, rebuilt") for f in cap.flags),
+                                cap.flags)
+                with open(cache) as f:
+                    self.assertIsInstance(json.load(f), dict)  # rewritten whole
+
+    def test_cache_write_is_atomic(self):
+        self.make({"a.txt": "a\n"})
+        cache = os.path.join(self.harness, "fusor-cache.json")
+        with open(cache, "w") as f:
+            f.write("{}")
+        with mock.patch.object(capture.json, "dump", side_effect=RuntimeError("disk full")):
+            with self.assertRaises(RuntimeError):
+                self.capture("--cache", cache)
+        with open(cache) as f:
+            self.assertEqual(f.read(), "{}")  # the old cache is untouched
+        self.assertEqual([n for n in os.listdir(self.harness) if n.startswith("fusor-cache.json.")], [])
+
+    def test_cache_round_trips_a_name_that_is_not_utf8(self):
+        self.make({"a.txt": "a\n"})
+        try:
+            with open(os.path.join(os.fsencode(self.task), b"bad\xffname"), "wb") as f:
+                f.write(b"b\n")
+        except OSError:
+            self.skipTest("this filesystem refuses names that are not UTF-8")
+        old = time.time() - 10
+        os.utime(os.path.join(os.fsencode(self.task), b"bad\xffname"), (old, old))
+        time.sleep(1.2)  # let ctime age past the racy window
+        cache = os.path.join(self.harness, "fusor-cache.json")
+        for _ in range(2):
+            commit, cap = self.capture("--cache", cache)
+            self.assertTrue(commit, cap.flags)
+            self.assertFalse([f for f in cap.flags if "cache" in f], cap.flags)
+        self.assertIn("bad\udcffname", cap.new)
+        self.assertIn("bad\udcffname", cap.old)  # read back from the file on the second run
     def test_racy_entries_are_not_cached(self):
         self.make({"old.txt": "o\n"})
         time.sleep(1.2)
