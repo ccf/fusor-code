@@ -932,6 +932,17 @@ async fn a_start_after_a_policy_change_runs_under_the_rebuilt_policy() {
         .collect();
     assert!(sk.contains("permission denied"), "{sk}");
     assert!(parks(&h.journal()).is_empty());
+    // The rebuild is journalled with the hashes it was built from (review m4).
+    let rebuilt: Vec<_> = h
+        .journal()
+        .into_iter()
+        .filter_map(|e| match e {
+            JournalEntry::PolicyRebuilt { policy_hashes } => Some(policy_hashes),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rebuilt.len(), 1, "{rebuilt:?}");
+    assert_ne!(rebuilt[0][&settings(&h)], "absent");
 }
 
 #[tokio::test(flavor = "multi_thread")]

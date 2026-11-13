@@ -332,6 +332,12 @@ impl Supervisor {
                 continue;
             }
             let mut st = lock(&self.state);
+            // Journalled first, so a resume compares against the files this policy was built
+            // from (review m4).
+            let e = JournalEntry::PolicyRebuilt {
+                policy_hashes: after.clone(),
+            };
+            self.append(&mut st, &e).map_err(|s| s.message())?;
             *lock(&self.base_policy) = policy;
             st.policy_hashes = after;
             st.hazard_seen = None;
