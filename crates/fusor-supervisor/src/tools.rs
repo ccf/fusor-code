@@ -248,7 +248,12 @@ impl PlanTool {
                     .map_err(stopped)?;
                     st.plan.push(entry);
                     let at = st.plan.len() - 1;
-                    let stop = sup.supersede_locked(&mut st, step, at, "retracted");
+                    let (stop, left) = sup.supersede_locked(&mut st, step, at, true);
+                    let left = if left.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\nThese tasks on it keep their state: {}.", left.join(", "))
+                    };
                     // Trusted, outside any envelope: the lead's history is not rewritten
                     // (Ruling 8).
                     sup.queue(
@@ -256,7 +261,7 @@ impl PlanTool {
                         LeadEvent::runtime(format!(
                             "<fusor_event kind=\"retracted\" step=\"{step}\">\nstep {step} was \
                              retracted ({reason}); disregard its text and anything derived from \
-                             it\n</fusor_event>"
+                             it{left}\n</fusor_event>"
                         )),
                     );
                     return Ok((ToolOutput::ok(format!("retracted {step}")), stop));
@@ -286,7 +291,7 @@ impl PlanTool {
                 .map_err(stopped)?;
                 st.plan.push(entry);
                 let at = st.plan.len() - 1;
-                let stop = sup.supersede_locked(&mut st, step, at, "superseded");
+                let (stop, _) = sup.supersede_locked(&mut st, step, at, false);
                 Ok((
                     ToolOutput::ok(match by {
                         Some(b) => format!("superseded {step} by {b}"),
@@ -434,7 +439,15 @@ pub(crate) fn valid_actions(sup: &Supervisor, st: &State, t: &Task) -> Vec<&'sta
                 step: step.counters,
                 task: t.counters,
             };
-            machine::next(t.state, &ev, &mut c, &t.cx, &sup.limits).is_ok()
+            // The machine keeps the spec's Gates row for an override, but the lead decides
+            // only on a delivered gate failure, never on gates still running; and it keeps
+            // a superseded result only once that result has reached it (ruling M1).
+            let lead_may = match *name {
+                "override_gate" => t.state != TaskState::Gates,
+                "keep_superseded" => t.delivered,
+                _ => true,
+            };
+            lead_may && machine::next(t.state, &ev, &mut c, &t.cx, &sup.limits).is_ok()
         })
         .map(|(name, _)| *name)
         .collect()

@@ -65,6 +65,12 @@ pub(crate) struct Task {
     pub kept_at: Option<usize>,
     /// Partial-work captures made in the current attempt, which name their refs.
     pub partials: u32,
+    /// The task's driver generation: bumped each time a decision starts a new driver, so a
+    /// replaced driver's idle leaves the new one's busy flag and slot alone.
+    pub generation: u64,
+    /// Whether a `TaskResult` for the task's current work has reached the lead; reset when
+    /// the task runs again. `keep_superseded` needs one (review M1).
+    pub delivered: bool,
 }
 
 impl Task {

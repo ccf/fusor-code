@@ -606,15 +606,31 @@ async fn hint_quoting_an_envelope_is_refused() {
         .map(request_text)
         .collect();
     assert!(!sk.contains(&nonce));
-    // An answer quoting it is refused the same way, before anything is journalled.
+    // An answer quoting it, to a task in a Lead decision entered by Blocked, is refused the
+    // same way, before anything is journalled, and the paused session never sees it.
+    h.router.sidekick("t2", vec![blocked("b1", "which?")]);
+    let s2 = h.add_step("another").await;
+    assert!(!h.start(&s2, &done_brief()).await.is_error);
+    let ev = one_event(&h).await;
+    assert!(header(&ev).contains("status=\"blocked\""), "{ev}");
+    assert_eq!(h.sup.task_state(TaskId(2)), Some(TaskState::LeadDecision));
     let before = h.journal().len();
-    let out = review(&h, "answer", "t1", json!({"text": quoted})).await;
+    let out = review(&h, "answer", "t2", json!({"text": quoted})).await;
     assert!(
         out.is_error && out.content.contains(QUOTES_A_NONCE),
         "{}",
         out.content
     );
     assert_eq!(h.journal().len(), before);
+    assert_eq!(h.sup.task_state(TaskId(2)), Some(TaskState::LeadDecision));
+    assert_eq!(h.router.sidekick_requests("t2").len(), 1);
+    let sk: String = h
+        .router
+        .sidekick_requests("t2")
+        .iter()
+        .map(request_text)
+        .collect();
+    assert!(!sk.contains(&nonce));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -811,4 +827,337 @@ async fn superseded_step_result_needs_keep_superseded_to_enter_the_queue() {
         ],
         "{m:?}"
     );
+}
+
+// ---- fix round 1 ----
+
+/// Waits until `f` holds, polling every 20 ms for up to 60 s.
+async fn until(what: &str, mut f: impl FnMut() -> bool) {
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    while !f() {
+        assert!(
+            std::time::Instant::now() < end,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Receives from `rx` on a blocking thread, within 60 s.
+async fn recv(rx: mpsc::Receiver<()>) {
+    tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(60)).unwrap())
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_idle_does_not_free_a_retrys_slot() {
+    let h = H::new(Opts::default()).await;
+    let mut script = writes_done("first");
+    script.extend([
+        call(
+            "w2",
+            "Write",
+            json!({"file_path": "again.txt", "content": "again\n"}),
+        ),
+        call("r2", "Report", report("second")),
+    ]);
+    h.router.sidekick("t1", script);
+    h.router.sidekick("t2", writes_done("other"));
+    // The first driver stops between delivering t1's result and going idle.
+    let (idle_in_tx, idle_in_rx) = mpsc::channel::<()>();
+    let (idle_go_tx, idle_go_rx) = mpsc::channel::<()>();
+    let gate = std::sync::Mutex::new(Some((idle_in_tx, idle_go_rx)));
+    h.sup.set_before_idle(Box::new(move |id| {
+        let taken = if id == TaskId(1) {
+            gate.lock().unwrap().take()
+        } else {
+            None
+        };
+        Box::pin(async move {
+            if let Some((tx, rx)) = taken {
+                let _ = tx.send(());
+                recv(rx).await;
+            }
+        })
+    }));
+    // The retry's first request waits until the test lets it go.
+    let (req_in_tx, req_in_rx) = mpsc::channel::<()>();
+    let (req_go_tx, req_go_rx) = mpsc::channel::<()>();
+    h.router.before("t1", 3, move || {
+        let _ = req_in_tx.send(());
+        let _ = req_go_rx.recv_timeout(Duration::from_secs(60));
+    });
+    let s1 = h.add_step("first").await;
+    let s2 = h.add_step("second").await;
+    assert!(!h.start(&s1, &done_brief()).await.is_error);
+    let ev = one_event(&h).await;
+    assert!(header(&ev).contains("state=\"review\""), "{ev}");
+    recv(idle_in_rx).await;
+    let out = review(&h, "reject", "t1", json!({"hints": ["again"]})).await;
+    assert!(!out.is_error, "{}", out.content);
+    recv(req_in_rx).await;
+    // Now the stale driver goes idle.
+    idle_go_tx.send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(h.sup.task_holds_slot(TaskId(1)), "the retry lost its slot");
+    assert!(!h.start(&s2, &done_brief()).await.is_error);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        h.router.sidekick_requests("t2").is_empty(),
+        "t2's sidekick ran while t1's retry held the slot"
+    );
+    req_go_tx.send(()).unwrap();
+    let mut got = 0;
+    while got < 2 {
+        got += h.next_events().await.unwrap().len();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gate_run_on_a_superseded_step_still_reaches_the_lead() {
+    let h = H::new(Opts::default()).await;
+    h.router.sidekick("t1", writes_done("ok"));
+    let mut b = done_brief();
+    b.acceptance[0].command = "sleep 2; test -f nope.txt".into();
+    let s = h.add_step("write done.txt").await;
+    assert!(!h.start(&s, &b).await.is_error);
+    until("t1 in Gates", || {
+        h.sup.task_state(TaskId(1)) == Some(TaskState::Gates)
+    })
+    .await;
+    // override_gate is not a decision on a task whose gates are running.
+    let out = review(&h, "override_gate", "t1", json!({"reason": "now"})).await;
+    assert!(out.is_error, "{}", out.content);
+    assert!(
+        out.content.contains("not valid for t1 in gates"),
+        "{}",
+        out.content
+    );
+    let out = h
+        .tool(
+            "Plan",
+            json!({"action": "supersede", "step": s, "reason": "a better plan"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::LeadDecision));
+    // Nothing to keep until the gate run's result is delivered.
+    let out = review(&h, "keep_superseded", "t1", json!({})).await;
+    assert!(out.is_error, "{}", out.content);
+    let mut texts = String::new();
+    while !texts.contains("status=\"failed\"") {
+        for e in h.next_events().await.expect("events") {
+            texts.push_str(&e.text);
+        }
+    }
+    assert!(
+        texts.contains("state=\"lead_decision\" status=\"failed\""),
+        "{texts}"
+    );
+    assert!(texts.contains("1=fail"), "{texts}");
+    let result = h
+        .journal()
+        .into_iter()
+        .find_map(|e| match e {
+            JournalEntry::TaskResult {
+                task: TaskId(1),
+                result,
+            } => Some(result),
+            _ => None,
+        })
+        .expect("a TaskResult");
+    assert_eq!(result.status, Status::Failed);
+    let out = review(&h, "keep_superseded", "t1", json!({})).await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::MergeQueue));
+}
+
+/// t1's step clock, with a `wall_s` budget, runs `over_s` past its start before its second
+/// request; returns once t1 is in Lead decision.
+async fn overrun(h: &H, wall_s: u32, over_s: u64) {
+    h.router.sidekick(
+        "t1",
+        vec![
+            call(
+                "w1",
+                "Write",
+                json!({"file_path": "done.txt", "content": "done\n"}),
+            ),
+            call(
+                "w2",
+                "Write",
+                json!({"file_path": "more.txt", "content": "more\n"}),
+            ),
+            call("r1", "Report", report("did it")),
+        ],
+    );
+    h.router.before("t1", 1, advance(h, over_s));
+    let mut b = done_brief();
+    b.budget.wall_clock_s = wall_s;
+    let s = h.add_step("write done.txt").await;
+    assert!(!h.start(&s, &b).await.is_error);
+    let ev = one_event(h).await;
+    assert!(header(&ev).contains("status=\"over_budget\""), "{ev}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_raise_after_a_long_overrun_still_gets_time() {
+    let h = H::new(Opts::default()).await;
+    // 1,500 s against 600: past twice the budget.
+    overrun(&h, 600, 1_500).await;
+    let out = review(&h, "raise_budget", "t1", json!({})).await;
+    assert!(!out.is_error, "{}", out.content);
+    let ev = one_event(&h).await;
+    assert!(header(&ev).contains("state=\"review\""), "{ev}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_raise_at_the_wall_clock_clamp_is_refused() {
+    let h = H::new(Opts::default()).await;
+    overrun(&h, 7_200, 7_300).await;
+    let before = h.journal().len();
+    let out = review(&h, "raise_budget", "t1", json!({})).await;
+    assert!(out.is_error, "{}", out.content);
+    assert!(out.content.contains("7200"), "{}", out.content);
+    assert_eq!(h.journal().len(), before);
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::LeadDecision));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocked_task_on_a_retracted_step_cannot_be_answered() {
+    let h = H::new(Opts::default()).await;
+    h.router.sidekick("t1", vec![blocked("r1", "which?")]);
+    let s = h.add_step("the step").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    one_event(&h).await;
+    let out = h
+        .tool(
+            "Plan",
+            json!({"action": "retract", "step": s, "reason": "poisoned"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Cancelled));
+    let out = review(&h, "answer", "t1", json!({"text": "go on"})).await;
+    assert!(out.is_error, "{}", out.content);
+    assert_eq!(h.router.sidekick_requests("t1").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_supersede_names_the_tasks_it_leaves_alone() {
+    let h = H::new(Opts::default()).await;
+    h.router.sidekick("t1", vec![blocked("r1", "which?")]);
+    let s = h.add_step("the step").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    one_event(&h).await;
+    let out = h
+        .tool(
+            "Plan",
+            json!({"action": "supersede", "step": s, "reason": "better"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::LeadDecision));
+    let ev = one_event(&h).await;
+    assert!(ev.contains("step s1 was superseded"), "{ev}");
+    assert!(ev.contains("t1 (lead_decision)"), "{ev}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_split_launch_strands_no_claim() {
+    let h = H::new(Opts::default()).await;
+    h.router.sidekick("t1", vec![blocked("r1", "split?")]);
+    h.router.sidekick("t3", writes_done("ok"));
+    let s = h.add_step("the step").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    one_event(&h).await;
+    // t2's directory cannot be created: something already holds its name.
+    std::fs::create_dir(h.task_dir(2)).unwrap();
+    let briefs = vec![
+        serde_json::to_value(done_brief()).unwrap(),
+        serde_json::to_value(done_brief()).unwrap(),
+    ];
+    let out = review(&h, "split", "t1", json!({"briefs": briefs})).await;
+    assert!(out.content.contains("t2"), "{}", out.content);
+    assert_eq!(h.sup.task_state(TaskId(2)), Some(TaskState::Cancelled));
+    // t3 still runs, and the lead's wait ends with its result, then a reminder.
+    let ev = one_event(&h).await;
+    assert!(ev.contains("task=\"t3\" state=\"review\""), "{ev}");
+    let ev = one_event(&h).await;
+    assert!(ev.contains("kind=\"waiting\" tasks=\"t3\""), "{ev}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answered_blocked_waiting_for_the_slot_spends_no_step_time() {
+    let h = H::new(Opts::default()).await;
+    h.router.sidekick(
+        "t1",
+        vec![blocked("r1", "which?"), call("r2", "Report", report("ok"))],
+    );
+    h.router.sidekick("t2", writes_done("blocker"));
+    let (in_tx, in_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    h.router.before("t2", 1, move || {
+        let _ = in_tx.send(());
+        let _ = go_rx.recv_timeout(Duration::from_secs(60));
+    });
+    let s1 = h.add_step("first").await;
+    let s2 = h.add_step("second").await;
+    assert!(!h.start(&s1, &done_brief()).await.is_error);
+    one_event(&h).await;
+    assert!(!h.start(&s2, &done_brief()).await.is_error);
+    recv(in_rx).await;
+    let out = review(&h, "answer", "t1", json!({"text": "use done.txt"})).await;
+    assert!(!out.is_error, "{}", out.content);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = status(&h, "t1").await["elapsed_s"].as_u64().unwrap();
+    fusor_provider::retry::Clock::sleep(h.clock.as_ref(), Duration::from_secs(100)).await;
+    let after = status(&h, "t1").await["elapsed_s"].as_u64().unwrap();
+    let sent = h.router.sidekick_requests("t1").len();
+    go_tx.send(()).unwrap();
+    assert_eq!(after, before, "t1's clock ran while it waited for the slot");
+    assert_eq!(sent, 1, "t1 sent a request while t2 held the slot");
+    let mut got = 0;
+    while got < 2 {
+        got += h.next_events().await.unwrap().len();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn split_gives_the_odd_cent_to_the_first_task() {
+    let h = H::new(Opts::default()).await;
+    // A Blocked report that costs nothing leaves the step's $1.21 whole.
+    let free = Ok(fusor_agent::ScriptedTurn {
+        message: fusor_protocol::Message {
+            role: Role::Assistant,
+            content: vec![tool_use(
+                "r1",
+                "Report",
+                json!({"claimed_status": "blocked", "findings": [], "open_questions": ["split?"], "notes": "big"}),
+            )],
+        },
+        usage: Usage::default(),
+        stop: StopReason::ToolUse,
+    });
+    h.router.sidekick("t1", vec![free]);
+    h.router.sidekick("t2", writes_done("a"));
+    h.router.sidekick("t3", writes_done("b"));
+    let mut b = done_brief();
+    b.budget.usd_cents = 121;
+    let s = h.add_step("the step").await;
+    assert!(!h.start(&s, &b).await.is_error);
+    one_event(&h).await;
+    let briefs = vec![
+        serde_json::to_value(done_brief()).unwrap(),
+        serde_json::to_value(done_brief()).unwrap(),
+    ];
+    let out = review(&h, "split", "t1", json!({"briefs": briefs})).await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(h.sup.task_budget(TaskId(2)), Some(Decimal::new(61, 2)));
+    assert_eq!(h.sup.task_budget(TaskId(3)), Some(Decimal::new(60, 2)));
+    let mut got = 0;
+    while got < 2 {
+        got += h.next_events().await.unwrap().len();
+    }
 }

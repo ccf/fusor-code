@@ -233,7 +233,14 @@ pub struct Supervisor {
     slots: Arc<tokio::sync::Semaphore>,
     /// The one gate run at a time, the "heavy commands" limit (Ruling 9).
     gate_slot: Arc<tokio::sync::Semaphore>,
+    /// Run by a driver before it goes idle, for tests.
+    before_idle: Mutex<Option<IdleHook>>,
 }
+
+/// A test hook run before a task's driver goes idle.
+pub type IdleHook = Box<
+    dyn Fn(TaskId) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
 
 /// Every tool call of the lead and every task driver reads and writes [`State`] through this
 /// lock; nothing holds it across an await.
@@ -358,6 +365,7 @@ impl Supervisor {
             notify: Notify::new(),
             slots: Arc::new(tokio::sync::Semaphore::new(1)),
             gate_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            before_idle: Mutex::new(None),
             lead: deps.lead,
         });
         // The lead's cancel token is the supervisor's (Ruling 64).
@@ -429,6 +437,21 @@ impl Supervisor {
             .tasks
             .get(&task)
             .and_then(|t| t.share.limit())
+    }
+
+    /// Runs `hook` before each task driver goes idle, for tests.
+    #[doc(hidden)]
+    pub fn set_before_idle(&self, hook: IdleHook) {
+        *lock(&self.before_idle) = Some(hook);
+    }
+
+    /// Whether a task holds the sidekick slot, for tests.
+    #[doc(hidden)]
+    pub fn task_holds_slot(&self, task: TaskId) -> bool {
+        lock(&self.state)
+            .tasks
+            .get(&task)
+            .is_some_and(|t| t.slot.is_some())
     }
 
     /// A task's state, if it exists.
@@ -553,6 +576,9 @@ impl Supervisor {
         // The sidekick slot is held only while Running (Ruling 9).
         if s.to != TaskState::Running {
             t.slot = None;
+        } else {
+            // New work: a result delivered before does not describe it.
+            t.delivered = false;
         }
         // A parked or waiting task returns to the state it left (Rulings 80 and 87).
         if matches!(s.to, TaskState::Parked | TaskState::Waiting) && from != s.to {
@@ -571,6 +597,13 @@ impl Supervisor {
         }
         self.notify.notify_waiters();
         Ok(s.to)
+    }
+
+    /// Whether task `id` is in a Lead decision entered by its step being superseded.
+    fn superseded_in_decision(&self, id: TaskId) -> bool {
+        lock(&self.state).tasks.get(&id).is_some_and(|t| {
+            t.state == TaskState::LeadDecision && t.cx.entered_by == Some(Event::Superseded)
+        })
     }
 
     /// Journals that `task` was parked and why.
@@ -760,6 +793,8 @@ impl Supervisor {
                 checks: BTreeMap::new(),
                 kept_at: None,
                 partials: 0,
+                generation: 0,
+                delivered: false,
                 brief,
             },
         );
@@ -769,24 +804,35 @@ impl Supervisor {
     /// Creates claimed task `id`'s directory and starts its driver.
     pub(crate) fn launch(self: &Arc<Self>, id: TaskId) -> Result<(), String> {
         if let Err(e) = create_private_dir(&self.root, &self.session_dir, &id.to_string()) {
-            let _ = self.move_task(id, Event::Cancel);
+            {
+                let mut st = lock(&self.state);
+                let _ = self.move_locked(&mut st, id, Event::Cancel);
+                // No driver will run it: the lead's wait must not count it as busy.
+                if let Some(t) = st.tasks.get_mut(&id) {
+                    t.busy = false;
+                }
+            }
+            self.notify.notify_waiters();
             return Err(format!(
                 "task {id} was claimed but its directory could not be created ({e}); it is \
                  cancelled"
             ));
         }
+        let generation = lock(&self.state).tasks.get(&id).map_or(0, |t| t.generation);
         let sup = self.clone();
         tokio::spawn(async move {
             sup.clone().drive(id).await;
-            sup.idle(id);
+            sup.idle(id, generation).await;
         });
         Ok(())
     }
 
     /// Runs task `id`, put back into Running by the lead, in a new sidekick session with
     /// `note` (a retry, or an answer or raise with no session to resume); a task sent back
-    /// to Queued (after a failed setup) runs from its setup.
-    pub(crate) fn rerun(self: &Arc<Self>, id: TaskId, note: String) {
+    /// to Queued (after a failed setup) runs from its setup. `generation` is the task's
+    /// driver generation, bumped when the lead's decision was taken: the driver that ran
+    /// before it may still be on its way to idle, and must not touch this run.
+    pub(crate) fn rerun(self: &Arc<Self>, id: TaskId, note: String, generation: u64) {
         let sup = self.clone();
         tokio::spawn(async move {
             let queued = sup.task_state(id) == Some(TaskState::Queued);
@@ -795,7 +841,7 @@ impl Supervisor {
             } else {
                 sup.run_loop(id, note, false).await;
             }
-            sup.idle(id);
+            sup.idle(id, generation).await;
         });
     }
 
@@ -1029,8 +1075,16 @@ impl Supervisor {
     }
 
     /// The task's driver has finished with it.
-    fn idle(&self, id: TaskId) {
-        if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
+    /// Only the task's current driver (`generation`) clears its busy flag and slot: a
+    /// driver the lead's decision has replaced leaves the new run alone (review B1).
+    async fn idle(&self, id: TaskId, generation: u64) {
+        let hook = lock(&self.before_idle).as_ref().map(|h| h(id));
+        if let Some(h) = hook {
+            h.await;
+        }
+        if let Some(t) = lock(&self.state).tasks.get_mut(&id)
+            && t.generation == generation
+        {
             t.busy = false;
             t.slot = None;
         }
@@ -1454,6 +1508,10 @@ impl Supervisor {
                 Err(e) => match self.move_task(id, Event::GatesFlaky) {
                     Ok(TaskState::Gates) => continue,
                     Ok(state) => break Err((state, e)),
+                    // The step was superseded meanwhile: the failure still reaches the lead.
+                    Err(_) if self.superseded_in_decision(id) => {
+                        break Err((TaskState::LeadDecision, e));
+                    }
                     Err(_) => return Next::Done,
                 },
             }
@@ -1524,7 +1582,13 @@ impl Supervisor {
                 GateVerdict::Fail => Event::GatesFailed,
                 GateVerdict::Retry => Event::GatesFlaky,
             };
-            match self.move_task(id, ev) {
+            let moved = match self.move_task(id, ev) {
+                // The step was superseded while the gates ran (ruling M1): the run's verdict,
+                // packet and result still reach the lead, with the task in Lead decision.
+                Err(_) if self.superseded_in_decision(id) => Ok(TaskState::LeadDecision),
+                m => m,
+            };
+            match moved {
                 Ok(TaskState::Gates) => continue,
                 Ok(state) => {
                     break self
@@ -1954,6 +2018,9 @@ impl Supervisor {
             .is_err()
         {
             return;
+        }
+        if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
+            t.delivered = true;
         }
         let attempt = lock(&self.state)
             .tasks

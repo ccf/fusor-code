@@ -147,13 +147,18 @@ impl Supervisor {
 
     /// Every decision but rebrief, split and finish_takeover: one move, then what it starts.
     async fn decide(self: &Arc<Self>, task: TaskId, d: Decision) -> Result<String, String> {
-        let (to, waiting, note) = {
+        let (to, waiting, note, generation) = {
             let mut st = lock(&self.state);
             let from = st
                 .tasks
                 .get(&task)
                 .map(|t| t.state)
                 .ok_or_else(|| format!("there is no task {task}"))?;
+            // The time part of a raise is checked before anything moves.
+            let secs = match &d {
+                Decision::RaiseBudget => self.raise_time(&st, task)?,
+                _ => 0,
+            };
             let to = self
                 .move_locked(&mut st, task, d.event(from))
                 .map_err(|e| self.move_error(&st, task, d.name(), e))?;
@@ -162,7 +167,7 @@ impl Supervisor {
                     "The lead answered your report:\n{text}\nGo on with the task, and call Report \
                      again when it is done or you are blocked."
                 )),
-                Decision::RaiseBudget => Some(self.raise_locked(&mut st, task)),
+                Decision::RaiseBudget => Some(self.raise_locked(&mut st, task, secs)),
                 Decision::KeepSuperseded => {
                     let at = st.plan.len();
                     if let Some(t) = st.tasks.get_mut(&task) {
@@ -185,9 +190,12 @@ impl Supervisor {
                 t.busy = true;
                 if waiting && to == TaskState::Running {
                     t.resume = note.clone();
+                } else {
+                    // A new driver runs it: the one before may not have gone idle yet.
+                    t.generation += 1;
                 }
             }
-            (to, waiting, note)
+            (to, waiting, note, t.generation)
         };
         // Wakes a session paused for this decision: it resumes, or ends if the task has
         // left Lead decision some other way.
@@ -202,9 +210,9 @@ impl Supervisor {
                     }
                     _ => note.unwrap_or_default(),
                 };
-                self.rerun(task, note);
+                self.rerun(task, note, generation);
             }
-            TaskState::Queued => self.rerun(task, String::new()),
+            TaskState::Queued => self.rerun(task, String::new(), generation),
             _ => {}
         }
         Ok(format!(
@@ -216,8 +224,8 @@ impl Supervisor {
     /// Raises the step's budget once (Ruling 17's bounded share): by `raise_pct_of_ceiling`
     /// of the session ceiling's remainder, or `raise_pct_of_budget` of the step's first
     /// budget when no ceiling is set; the wall clock by `raise_pct_of_budget` of the step's
-    /// first wall clock. Returns the note for the sidekick.
-    fn raise_locked(&self, st: &mut State, task: TaskId) -> String {
+    /// first wall clock, bounded as `raise_time` says. Returns the note for the sidekick.
+    fn raise_locked(&self, st: &mut State, task: TaskId, secs: u64) -> String {
         let Some(step) = st.tasks.get(&task).map(|t| t.step) else {
             return String::new();
         };
@@ -236,8 +244,6 @@ impl Supervisor {
                 self.limits.raise_pct_of_budget,
             ),
         };
-        let secs =
-            u64::from(s.budget.wall_clock_s) * u64::from(self.limits.raise_pct_of_budget) / 100;
         s.meter.raise(usd);
         s.clock.extend(Duration::from_secs(secs));
         // A split task's own share is raised by the same amount, so the raise reaches it.
@@ -248,6 +254,32 @@ impl Supervisor {
             "The lead raised the step's budget by ${usd} and {secs} s. Go on with the task, and \
              call Report when it is done or you are blocked."
         )
+    }
+
+    /// The seconds a raise adds to the step's wall clock (ruling m1): the new limit is
+    /// `min(step_budget_max_s, max(limit, elapsed) + first wall clock)`, so an overrun of any
+    /// length still gets time, up to the clamp. A raise that would leave the limit at or
+    /// below the time already run is refused, naming the clamp.
+    fn raise_time(&self, st: &State, task: TaskId) -> Result<u64, String> {
+        let s = st
+            .tasks
+            .get(&task)
+            .and_then(|t| st.steps.get(&t.step))
+            .ok_or_else(|| format!("there is no task {task}"))?;
+        let elapsed = s.clock.elapsed().as_secs();
+        let limit = s.clock.limit().as_secs();
+        let first =
+            u64::from(s.budget.wall_clock_s) * u64::from(self.limits.raise_pct_of_budget) / 100;
+        let clamp = u64::from(self.limits.step_budget_max_s);
+        let new = clamp.min(limit.max(elapsed) + first);
+        if new <= elapsed {
+            return Err(format!(
+                "TaskReview raise_budget refused: the step has run {elapsed} s and its wall \
+                 clock may not be raised past the {clamp} s clamp (step_budget_max_s), so a \
+                 raise would give it no time; take over, rebrief or give up"
+            ));
+        }
+        Ok(new.saturating_sub(limit))
     }
 
     /// `override_gate`: journals `GateOverride` with the last gate run's outcomes, for the
@@ -357,14 +389,17 @@ impl Supervisor {
         // The old task's session, paused or not, ends, and its processes are reaped.
         self.notify.notify_waiters();
         self.stop_processes(task).await;
-        for id in &ids {
-            self.launch(*id)?;
-        }
+        // Every claim is launched; one that cannot start is cancelled, never stranded
+        // (review m3).
+        let failed: Vec<String> = ids.iter().filter_map(|id| self.launch(*id).err()).collect();
         let new: Vec<String> = ids.iter().map(|i| format!("\"{i}\"")).collect();
         let mut text = format!(
             "{{\"task\":\"{task}\",\"state\":\"cancelled\",\"tasks\":[{}]}}",
             new.join(",")
         );
+        for f in failed {
+            text.push_str(&format!("\n[fusor: {f}]"));
+        }
         let enveloped = self.sync_note(&mut text, note);
         Ok((text, enveloped))
     }
@@ -663,15 +698,19 @@ impl Supervisor {
     /// Gates, Review and Merge queue tasks go to Lead decision with an event, except a
     /// Merge queue task the lead kept after that entry. The machine has no Superseded row
     /// for Setup, which is cancelled instead, nor for Lead decision, Takeover, Takeover
-    /// gates, Citation check, Waiting and Parked, which keep their own path. Returns the
-    /// cancelled tasks, whose processes the caller stops.
+    /// gates, Citation check, Waiting and Parked, which keep their own path. A retract
+    /// cancels Lead decision, Waiting and Parked tasks too, so a retracted step spends
+    /// nothing more (ruling m2). Returns the cancelled tasks, whose processes the caller
+    /// stops, and the tasks left in their state, as `t<n> (<state>)`; a supersede names
+    /// those in an event of its own, since the lead may keep their results.
     pub(crate) fn supersede_locked(
         &self,
         st: &mut State,
         step: StepId,
         at: usize,
-        what: &str,
-    ) -> Vec<TaskId> {
+        retract: bool,
+    ) -> (Vec<TaskId>, Vec<String>) {
+        let what = if retract { "retracted" } else { "superseded" };
         let on_step: Vec<(TaskId, TaskState, Option<usize>)> = st
             .tasks
             .values()
@@ -687,6 +726,9 @@ impl Supervisor {
                 TaskState::MergeQueue if kept.is_some_and(|k| k > at) => continue,
                 TaskState::MergeQueue => Event::Superseded,
                 TaskState::Setup => Event::Cancel,
+                TaskState::LeadDecision | TaskState::Waiting | TaskState::Parked if retract => {
+                    Event::Cancel
+                }
                 _ => continue,
             };
             match self.move_locked(st, id, ev) {
@@ -709,7 +751,24 @@ impl Supervisor {
                 _ => {}
             }
         }
-        stop
+        let left: Vec<String> = st
+            .tasks
+            .values()
+            .filter(|t| t.step == step && !t.state.is_terminal() && !stop.contains(&t.id))
+            .filter(|t| {
+                t.cx.entered_by != Some(Event::Superseded) || t.state != TaskState::LeadDecision
+            })
+            .map(|t| format!("{} ({})", t.id, events::state_name(t.state)))
+            .collect();
+        if !retract && !left.is_empty() {
+            let text = format!(
+                "<fusor_event kind=\"superseded\" step=\"{step}\">\nstep {step} was superseded; \
+                 these tasks on it keep their state: {}\n</fusor_event>",
+                left.join(", ")
+            );
+            self.queue(st, LeadEvent::runtime(text));
+        }
+        (stop, left)
     }
 }
 

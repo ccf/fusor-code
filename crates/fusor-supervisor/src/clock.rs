@@ -71,6 +71,11 @@ impl StepClock {
         (self.budget + extra).saturating_sub(self.elapsed())
     }
 
+    /// The step's budget, raises included.
+    pub fn limit(&self) -> Duration {
+        self.budget + self.lock().extra
+    }
+
     /// Adds `d` to the step's budget (a raise).
     pub fn extend(&self, d: Duration) {
         self.lock().extra += d;
