@@ -612,8 +612,10 @@ impl Supervisor {
         if s.to != TaskState::Running {
             t.slot = None;
         } else {
-            // New work: a result delivered before does not describe it.
+            // New work: a result and a capture from before do not describe it, so neither
+            // can be kept for it (Greptile PRRT_kwDOVnmkic63ELNE).
             t.delivered = false;
+            t.head = None;
         }
         // A parked or waiting task returns to the state it left (Rulings 80 and 87).
         if matches!(s.to, TaskState::Parked | TaskState::Waiting) && from != s.to {

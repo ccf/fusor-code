@@ -1438,3 +1438,67 @@ async fn a_split_siblings_gates_do_not_stop_the_running_siblings_clock() {
         got += h.next_events().await.unwrap().len();
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keep_superseded_never_keeps_an_earlier_attempts_work() {
+    let mut limits = Limits::default();
+    limits.capture.total_streamed = 4_096;
+    let h = H::new(Opts {
+        limits,
+        ..Opts::default()
+    })
+    .await;
+    // Attempt 1 captures nothing new and fails its gate; attempt 2's work is too large to
+    // capture, and its step is superseded just before the capture.
+    h.router.sidekick(
+        "t1",
+        vec![
+            call("r0", "Report", report("first")),
+            call(
+                "w1",
+                "Write",
+                json!({"file_path": "done.txt", "content": "x".repeat(20_000)}),
+            ),
+            call("r1", "Report", report("second")),
+        ],
+    );
+    let (in_tx, in_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let gate = std::sync::Mutex::new(Some((in_tx, go_rx)));
+    h.sup.set_before_capture(Box::new(move |_| {
+        let second = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1;
+        let taken = if second {
+            gate.lock().unwrap().take()
+        } else {
+            None
+        };
+        Box::pin(async move {
+            if let Some((tx, rx)) = taken {
+                let _ = tx.send(());
+                recv(rx).await;
+            }
+        })
+    }));
+    let s = h.add_step("write done.txt").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    recv(in_rx).await;
+    let out = h
+        .tool(
+            "Plan",
+            json!({"action": "supersede", "step": s, "reason": "a better plan"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    go_tx.send(()).unwrap();
+    let mut texts = String::new();
+    while !texts.contains("status=\"failed\"") {
+        for e in h.next_events().await.expect("events") {
+            texts.push_str(&e.text);
+        }
+    }
+    assert!(texts.contains("attempt=\"2\""), "{texts}");
+    let out = review(&h, "keep_superseded", "t1", json!({})).await;
+    assert!(out.is_error, "{}", out.content);
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::LeadDecision));
+}
