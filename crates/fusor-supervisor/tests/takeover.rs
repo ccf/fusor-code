@@ -405,13 +405,17 @@ async fn takeover_transcripts_read_inside_envelopes() {
         ..Opts::default()
     })
     .await;
-    // A long sidekick run: 20 large tool results of 1,000 output lines each, then Blocked.
-    // The transcript is the store's raw log, one JSON record per line, so each result is
-    // one physical line holding its output lines escaped (review m1).
-    let mut script: Vec<_> = (0..20)
-        .map(|i| call(&format!("s{i}"), "Bash", json!({"command": "seq 1 1000"})))
+    // A long sidekick run: 20 large tool results of 1,000 output lines each, called in one
+    // turn, then Blocked. The transcript is the store's raw log, one JSON record per line
+    // (Task 13's format), so the one user message carrying all 20 results is a physical
+    // line far longer than a page, and the output lines are escaped inside it (review m1).
+    let calls = (0..20)
+        .map(|i| tool_use(&format!("s{i}"), "Bash", json!({"command": "seq 1 1000"})))
         .collect();
-    script.push(blocked("rb", "how?"));
+    let script = vec![
+        turn(calls, fusor_protocol::StopReason::ToolUse),
+        blocked("rb", "how?"),
+    ];
     h.router.sidekick("t1", script);
     let s = h.add_step("a long one").await;
     assert!(!h.start(&s, &done_brief()).await.is_error);
@@ -426,8 +430,9 @@ async fn takeover_transcripts_read_inside_envelopes() {
     let ctx = h.ctx();
     let cap = fusor_tools::envelope::page_cap(ctx.cap_chars());
     let mut offset: Option<(u64, u64)> = None;
-    let mut lines = 0u64;
+    let mut joined = String::new();
     let mut pages = 0;
+    let mut split_inside_a_line = false;
     loop {
         let mut input = json!({"pointer": transcripts[0]});
         if let Some((o, c)) = offset {
@@ -454,8 +459,12 @@ async fn takeover_transcripts_read_inside_envelopes() {
         assert_eq!(c.matches("</untrusted-data id=\"").count(), 1, "{c}");
         let (body, note) = c.split_once(&close).unwrap();
         assert!(note.starts_with("\n[ReadStored: lines "), "{note}");
-        // Output lines: escaped newlines inside the JSON records.
-        lines += body.matches("\\n").count() as u64;
+        joined.push_str(
+            body.strip_prefix(&format!(
+                "<untrusted-data id=\"{nonce}\" source=\"transcript\">"
+            ))
+            .unwrap(),
+        );
         pages += 1;
         let Some(rest) = note.split("continue with offset ").nth(1) else {
             assert!(note.contains("end of the stored output"), "{note}");
@@ -464,11 +473,38 @@ async fn takeover_transcripts_read_inside_envelopes() {
         let mut it = rest.split(" and column ");
         let o: u64 = it.next().unwrap().parse().unwrap();
         let col: u64 = it.next().unwrap().trim_end_matches(']').parse().unwrap();
+        split_inside_a_line |= col > 0;
         offset = Some((o, col));
         assert!(pages < 10_000);
     }
+    assert!(pages > 1, "{pages} pages");
+    // A physical line longer than a page, so a continuation split inside it.
+    let longest = joined.lines().map(|l| l.chars().count()).max().unwrap();
+    assert!(
+        longest > cap,
+        "the longest line is {longest} characters, cap {cap}"
+    );
+    assert!(split_inside_a_line);
+    // The pages joined are the stored blob, byte for byte.
+    let sha = transcripts[0].trim_start_matches("fusor://blob/");
+    let (r, label) = h.stored.get(sha).unwrap();
+    assert_eq!(label.as_deref(), Some("transcript"));
+    let blob = h.repo.store.get_blob(h.lead.id(), &r, None).unwrap();
+    assert_eq!(joined.as_bytes(), blob.as_slice());
+    // Decoded, the records hold at least 3,000 output lines: newlines inside their strings.
+    fn newlines(v: &Value) -> usize {
+        match v {
+            Value::String(s) => s.matches('\n').count(),
+            Value::Array(a) => a.iter().map(newlines).sum(),
+            Value::Object(o) => o.values().map(newlines).sum(),
+            _ => 0,
+        }
+    }
+    let lines: usize = joined
+        .lines()
+        .map(|l| newlines(&serde_json::from_str::<Value>(l).unwrap()))
+        .sum();
     assert!(lines >= 3_000, "{lines} output lines in {pages} pages");
-    assert!(pages > 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
