@@ -1374,3 +1374,67 @@ async fn a_replaced_driver_moves_and_delivers_nothing() {
         "{m:?}"
     );
 }
+
+// ---- PR #43 ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_split_siblings_gates_do_not_stop_the_running_siblings_clock() {
+    let h = H::new(Opts::default()).await;
+    h.router.sidekick("t1", vec![blocked("r1", "split?")]);
+    h.router.sidekick("t2", writes_done("a"));
+    h.router.sidekick("t3", writes_done("b"));
+    // Each sibling's first request waits until the test lets it go.
+    let (in_tx, in_rx) = mpsc::channel::<&'static str>();
+    let mut go = std::collections::HashMap::new();
+    for t in ["t2", "t3"] {
+        let (tx, rx) = mpsc::channel::<()>();
+        go.insert(t, tx);
+        let in_tx = in_tx.clone();
+        h.router.before(t, 1, move || {
+            let _ = in_tx.send(t);
+            let _ = rx.recv_timeout(Duration::from_secs(60));
+        });
+    }
+    let s = h.add_step("the step").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    one_event(&h).await;
+    let briefs = vec![
+        serde_json::to_value(done_brief()).unwrap(),
+        serde_json::to_value(done_brief()).unwrap(),
+    ];
+    let out = review(&h, "split", "t1", json!({"briefs": briefs})).await;
+    assert!(!out.is_error, "{}", out.content);
+    let first = tokio::task::spawn_blocking(move || {
+        let a = in_rx.recv_timeout(Duration::from_secs(60)).unwrap();
+        (a, in_rx)
+    })
+    .await
+    .unwrap();
+    let (a, in_rx) = first;
+    let b = if a == "t2" { "t3" } else { "t2" };
+    // The first sibling runs to Review; the second takes the slot and waits mid-request.
+    go[a].send(()).unwrap();
+    tokio::task::spawn_blocking(move || {
+        assert_eq!(in_rx.recv_timeout(Duration::from_secs(60)).unwrap(), b);
+    })
+    .await
+    .unwrap();
+    let a_id: TaskId = a.parse().unwrap();
+    until("the first sibling in Review", || {
+        h.sup.task_state(a_id) == Some(TaskState::Review)
+    })
+    .await;
+    let before = status(&h, b).await["elapsed_s"].as_u64().unwrap();
+    fusor_provider::retry::Clock::sleep(h.clock.as_ref(), Duration::from_secs(100)).await;
+    let after = status(&h, b).await["elapsed_s"].as_u64().unwrap();
+    go[b].send(()).unwrap();
+    assert_eq!(
+        after,
+        before + 100,
+        "the step clock stopped while {b} was running"
+    );
+    let mut got = 0;
+    while got < 2 {
+        got += h.next_events().await.unwrap().len();
+    }
+}

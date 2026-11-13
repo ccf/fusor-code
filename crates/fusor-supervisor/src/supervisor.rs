@@ -622,10 +622,17 @@ impl Supervisor {
         // The clock runs in Running only once the task holds the sidekick slot: a task that
         // enters Running (a retry, an answer) and waits for the slot spends nothing (review
         // N2); `hold_slot` starts it when the slot comes.
-        let holds_slot = st.tasks.get(&task).is_some_and(|t| t.slot.is_some());
+        // The clock is the step's, shared by every task on it (Ruling 57): it runs while any
+        // of them is in Gates, or Running with the slot, not just the task that moved
+        // (Greptile PRRT_kwDOVnmkic63ELM-).
+        let runs = st.tasks.values().any(|t| {
+            t.step == step_id
+                && (t.state == TaskState::Gates
+                    || (t.state == TaskState::Running && t.slot.is_some()))
+        });
         let step = st.steps.get_mut(&step_id).ok_or(MoveError::NoTask)?;
         step.counters = c.step;
-        if s.to == TaskState::Gates || (s.to == TaskState::Running && holds_slot) {
+        if runs {
             step.clock.start();
         } else {
             step.clock.stop();
