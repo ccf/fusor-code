@@ -1716,6 +1716,8 @@ async fn gate_sleeping(h: &H, exec: &Arc<common::hooks::HookExec>) -> std::path:
     h.router.sidekick("t1", writes_done("ok"));
     let mut b = done_brief();
     b.acceptance[0].command = "sleep 300".into();
+    // Long enough that only the cancel or the stop can end it within the test's wait.
+    b.acceptance[0].timeout_s = 300;
     let s = h.add_step("x").await;
     assert!(!h.start(&s, &b).await.is_error);
     tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(60)).unwrap())
@@ -1734,7 +1736,7 @@ async fn gate_sleeping(h: &H, exec: &Arc<common::hooks::HookExec>) -> std::path:
 }
 
 async fn gone(dir: &std::path::Path) {
-    let end = std::time::Instant::now() + Duration::from_secs(30);
+    let end = std::time::Instant::now() + Duration::from_secs(20);
     while !reap::processes_in(dir, &[]).found.is_empty() {
         assert!(std::time::Instant::now() < end, "a gate process survived");
         tokio::time::sleep(Duration::from_millis(50)).await;

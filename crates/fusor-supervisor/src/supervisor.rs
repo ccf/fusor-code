@@ -1600,8 +1600,8 @@ impl Supervisor {
 
     /// One gate run for task `id`, under the gate slot (Ruling 9), journalled first: a
     /// journal failure returns `None` before anything runs. A cancel of the task, or a stop,
-    /// kills the run's `g<n>`-marked processes until it ends. Its leftovers, failed kills and
-    /// cleanup errors are journalled after.
+    /// kills the run's `g<n>`-marked processes through `GateRun.cancel`. Its leftovers, failed
+    /// kills and cleanup errors are journalled after.
     async fn one_gate_run(
         &self,
         id: TaskId,
@@ -1643,8 +1643,10 @@ impl Supervisor {
             logs: LogSink::TaskNotes(self.task_dir(id).join("notes")),
             mode,
             log_bytes: self.limits.gate_log_bytes,
+            // A cancel or a stop kills the run's processes by its mark (review M4).
+            cancel: Some(token.clone()),
         };
-        let fut = run_gates(
+        let r = run_gates(
             set,
             at,
             baseline,
@@ -1652,23 +1654,8 @@ impl Supervisor {
             self.checkouts.clone(),
             self.exec.as_ref(),
             &run,
-        );
-        tokio::pin!(fut);
-        let r = loop {
-            tokio::select! {
-                r = &mut fut => break r,
-                _ = token.cancelled() => {
-                    // Kill what the run started, again until it ends, since a run moves on to
-                    // its next command once one is killed.
-                    let m = mark.clone();
-                    let _ = blocking(move || reap::kill_marked(&m, &[])).await;
-                    tokio::select! {
-                        r = &mut fut => break r,
-                        _ = tokio::time::sleep(Duration::from_millis(100)) => {}
-                    }
-                }
-            }
-        };
+        )
+        .await;
         if token.is_cancelled() {
             return None;
         }

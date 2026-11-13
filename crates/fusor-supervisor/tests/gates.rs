@@ -38,6 +38,7 @@ fn gate_run(fx: &Fx, n: u32, logs: LogSink) -> GateRun {
         logs,
         mode: GateMode::Compare,
         log_bytes: Limits::default().gate_log_bytes,
+        cancel: None,
     }
 }
 
