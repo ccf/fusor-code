@@ -124,10 +124,13 @@ fn settings(h: &H) -> PathBuf {
     h.repo.fusor.join("settings.json")
 }
 
-/// Writes the policy file with `deny` as its deny rules.
+/// Writes the policy file with `deny` as its deny rules, whole: through a temporary file and
+/// a rename, so no check reads it half written.
 fn write_settings(path: &std::path::Path, deny: &[&str]) {
     let v = json!({"permissions": {"deny": deny}});
-    std::fs::write(path, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    std::fs::rename(&tmp, path).unwrap();
 }
 
 /// A reload that rebuilds `base` with the deny rules of `~/.fusor/settings.json`, as Task 21's
@@ -1416,4 +1419,43 @@ async fn a_task_whose_policy_cannot_be_rebuilt_is_cancelled() {
         e,
         JournalEntry::Reconciled { report } if report.contains("t1") && report.contains("policy")
     )));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_that_fails_while_the_files_change_is_tried_again() {
+    // The first reload reads the file half written and fails; the file is whole by the time
+    // it is hashed again, so the rebuild is tried again rather than failed.
+    let repo = Repo::new();
+    let base = repo.policy(true, &Opts::default().allow);
+    let path = repo.fusor.join("settings.json");
+    let calls = Arc::new(Mutex::new(0));
+    let c = calls.clone();
+    let reload: ReloadPolicy = Arc::new(move || {
+        let n = {
+            let mut c = c.lock().unwrap();
+            *c += 1;
+            *c
+        };
+        if n == 1 {
+            write_settings(&path, &["Bash(cat whole.txt)"]);
+            return Err("EOF while parsing a value at line 1 column 0".into());
+        }
+        Ok(base.clone())
+    });
+    let h = H::try_new(
+        repo,
+        Opts {
+            reload_policy: Some(reload),
+            ..Opts::default()
+        },
+    )
+    .await
+    .unwrap();
+    write_settings(&settings(&h), &[]);
+    let point = h.inbox.at_safe_point().await;
+    let ev: String = point.events.iter().map(|e| e.text.clone()).collect();
+    assert!(ev.contains("kind=\"policy_changed\""), "{ev}");
+    assert!(!ev.contains("policy_rebuild_failed"), "{ev}");
+    assert_eq!(*calls.lock().unwrap(), 2);
+    assert_eq!(rebuilds(&h).len(), 1);
 }

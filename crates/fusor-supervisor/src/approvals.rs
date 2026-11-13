@@ -248,7 +248,19 @@ impl Supervisor {
     async fn rebuild(&self, mut before: PolicyHashes) -> Result<Vec<TaskId>, String> {
         let what = "the policy could not be rebuilt from them";
         for _ in 0..REBUILD_TRIES {
-            let mut policy = (self.reload_policy)().map_err(|e| self.wrapped_error(what, &e))?;
+            let mut policy = match (self.reload_policy)() {
+                Ok(p) => p,
+                Err(e) => {
+                    // A file read half written fails the reload: if the files changed
+                    // meanwhile, the next try reads them whole.
+                    let after = self.policy_hashes_now().await?;
+                    if after != before {
+                        before = after;
+                        continue;
+                    }
+                    return Err(self.wrapped_error(what, &e));
+                }
+            };
             Self::pin_approval(&lock(&self.base_policy), &mut policy);
             let after = self.policy_hashes_now().await?;
             if after != before {
