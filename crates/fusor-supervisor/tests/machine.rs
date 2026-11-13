@@ -816,6 +816,7 @@ fn fixed_target(from: S, ev: E) -> Option<S> {
         (S::Takeover, TakeoverCannot) => S::Abandoned,
         (S::TakeoverGates, TakeoverGatesPass | NoGate) => S::MergeQueue,
         (S::TakeoverGates, TakeoverGatesInfra) => S::Takeover,
+        (S::TakeoverGates, TakeoverCannot) => S::Abandoned,
         (S::Running | S::LeadDecision | S::Review | S::Takeover, ProviderLimit) => S::Waiting,
         (S::Running | S::LeadDecision | S::Review | S::Takeover, ProviderPause) => from,
         (S::Parked, UserCancelled) => S::Cancelled,
@@ -886,7 +887,7 @@ fn valid_somewhere(from: S, ev: E) -> bool {
         S::Takeover => matches!(ev, TakeoverDone | TakeoverCannot),
         S::TakeoverGates => matches!(
             ev,
-            TakeoverGatesPass | TakeoverGatesFail | TakeoverGatesInfra | NoGate
+            TakeoverGatesPass | TakeoverGatesFail | TakeoverGatesInfra | NoGate | TakeoverCannot
         ),
         S::Waiting => ev == LimitLifted,
         S::Parked => matches!(ev, UserAnswered | UserCancelled | UserAbandoned | Rebrief),
@@ -1404,6 +1405,25 @@ fn unattended_gate_override_parks() {
             .to,
         S::Parked
     );
+}
+
+/// A takeover whose budget is spent while its gates run is abandoned, whatever they say
+/// (PRRT_kwDOVnmkic63JT0s, plan amendment to the limits table).
+#[test]
+fn takeover_gates_past_the_budget_abandon() {
+    for n in [1, 2] {
+        let mut c = takeovers(n);
+        let s = next(
+            S::TakeoverGates,
+            &E::TakeoverCannot,
+            &mut c,
+            &EDIT,
+            &Limits::default(),
+        )
+        .unwrap();
+        assert_eq!(s.to, S::Abandoned);
+        assert_eq!(c, takeovers(n));
+    }
 }
 
 /// Takeover gates that could not run (a second Infra or Flaky run) go back to Takeover

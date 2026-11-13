@@ -470,6 +470,39 @@ async fn a_fail_back_past_the_budget_is_one_abandon_event() {
     assert!(h.inbox.at_safe_point().await.events.is_empty());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn passing_gates_past_the_budget_abandon_the_step() {
+    let h = H::new(Opts::default()).await;
+    h.router.sidekick("t1", vec![blocked("r1", "how?")]);
+    let s = h.add_step("slow gate").await;
+    let mut b = done_brief();
+    b.acceptance[0].command = "sleep 2; test -f done.txt".into();
+    assert!(!h.start(&s, &b).await.is_error);
+    one_event(&h).await;
+    take_over(&h, "t1").await;
+    fs::write(work(&h, 1).join("done.txt"), "done\n").unwrap();
+    assert!(
+        !review(&h, "finish_takeover", "t1", json!({}))
+            .await
+            .is_error
+    );
+    // The budget is spent while the gates run; they pass (PRRT_kwDOVnmkic63JT0s).
+    h.meter.charge("1.10".parse().unwrap());
+    let ev = h.next_events().await.unwrap();
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    let text = &ev[0].text;
+    assert!(
+        header(text).contains("task=\"t1\" state=\"abandoned\""),
+        "{text}"
+    );
+    assert!(header(text).contains("used its budget"), "{text}");
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Abandoned));
+    assert!(h.overlay.write_roots().is_empty());
+    let m = moves(&h.journal());
+    assert!(!m.iter().any(|x| x.2 == TaskState::MergeQueue), "{m:?}");
+    assert_eq!(m.last().unwrap().3, "TakeoverCannot", "{m:?}");
+}
+
 // ---- transcripts and gate logs ----
 
 #[tokio::test(flavor = "multi_thread")]

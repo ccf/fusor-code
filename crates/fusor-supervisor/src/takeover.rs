@@ -131,21 +131,7 @@ impl Supervisor {
             .tasks
             .values()
             .filter(|t| t.state == TaskState::Takeover)
-            .filter_map(|t| {
-                let m = st.steps.get(&t.step)?.takeover.as_ref()?;
-                m.exhausted().then(|| {
-                    (
-                        t.id,
-                        format!(
-                            "${} of ${} and {} s of {} s",
-                            m.spent.round_dp(4),
-                            m.limit,
-                            m.clock.elapsed().as_secs(),
-                            m.clock.limit().as_secs()
-                        ),
-                    )
-                })
-            })
+            .filter_map(|t| Some((t.id, self.budget_spent(st, t.id)?)))
             .collect();
         let mut done = Vec::new();
         for (id, used) in over {
@@ -165,6 +151,21 @@ impl Supervisor {
             done.push((id, used));
         }
         done
+    }
+
+    /// What task `id`'s takeover used, when its step's takeover budget is spent.
+    fn budget_spent(&self, st: &State, id: TaskId) -> Option<String> {
+        let t = st.tasks.get(&id)?;
+        let m = st.steps.get(&t.step)?.takeover.as_ref()?;
+        m.exhausted().then(|| {
+            format!(
+                "${} of ${} and {} s of {} s",
+                m.spent.round_dp(4),
+                m.limit,
+                m.clock.elapsed().as_secs(),
+                m.clock.limit().as_secs()
+            )
+        })
     }
 
     /// Sets the lead's extra write roots to the `work/` of every task in Takeover, none once
@@ -399,6 +400,19 @@ impl Supervisor {
                 }
             }
         };
+        // A takeover whose budget was spent while its gates ran never reaches the merge
+        // queue, whatever they say (PRRT_kwDOVnmkic63JT0s).
+        let over = {
+            let mut st = lock(&self.state);
+            self.charge_takeovers(&mut st);
+            self.budget_spent(&st, id)
+        };
+        let (ev, over) = match over {
+            Some(used) if matches!(ev, Event::TakeoverGatesPass | Event::NoGate) => {
+                (Event::TakeoverCannot, Some(used))
+            }
+            _ => (ev, None),
+        };
         let passed = matches!(ev, Event::TakeoverGatesPass | Event::NoGate);
         if passed {
             flags.insert(0, Flag::SelfReviewed);
@@ -410,7 +424,7 @@ impl Supervisor {
             return;
         };
         // A fail-back past the takeover budget is abandoned here, in this one result.
-        let mut spent = None;
+        let mut spent = over;
         if state == TaskState::Takeover {
             let mut st = lock(&self.state);
             if let Some((_, used)) = self
@@ -446,7 +460,7 @@ impl Supervisor {
             notes.insert(
                 0,
                 format!(
-                    "the gates failed and the takeover of {id} has used its budget ({used}: \
+                    "the takeover of {id} has used its budget ({used}: \
                      the step's original budget), so the task is abandoned and its checkout \
                      is no longer writable"
                 ),
