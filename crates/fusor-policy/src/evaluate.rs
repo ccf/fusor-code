@@ -2655,6 +2655,21 @@ fn worker_bash(
                     .flat_map(|cwd| resolve(word, cwd, &p.home))
                     .collect()
             };
+            // BSD sed would run this operand as a script, which sed refuses to compile
+            // unless it is one; it is harmless only as an existing file of the task.
+            if let Some(file) = &prog.bsd_file
+                && !resolved(file)
+                    .iter()
+                    .all(|path| w.inside_task(path) && path.is_file())
+            {
+                asks.push((
+                    AskKind::Sticky,
+                    format!(
+                        "`{}`: BSD sed would run {file:?} as its script, and it is not a file of the task",
+                        show(c)
+                    ),
+                ));
+            }
             if let Some(script) = &prog.script
                 && !resolved(script).iter().all(|path| w.inside_work(path))
             {

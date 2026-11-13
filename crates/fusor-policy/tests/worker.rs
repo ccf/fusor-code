@@ -54,6 +54,8 @@ impl Env {
         ] {
             fs::create_dir_all(d).unwrap();
         }
+        // The file most commands below operate on.
+        fs::write(work.join("f"), "x").unwrap();
         Self {
             _dir: dir,
             base,
@@ -1415,4 +1417,84 @@ fn awk_options_extensions_and_or() {
         assert_sticky(&e, &allow, cmd);
         assert_unattended_deny(&bash(&lead, cmd, &e.repo));
     }
+}
+
+/// Round 5 B1: a bracket expression may hold the delimiter, so `[/]` cannot hide a `w`;
+/// and a BSD-reading script that sed would refuse passes only as an existing task file.
+#[test]
+fn sed_bracket_expressions_and_bsd_invalid_candidates() {
+    let e = Env::new();
+    fs::write(e.work.join("f"), "x").unwrap();
+    let allow = ["Bash(sed:*)"];
+    let repo = e.repo.display().to_string();
+    let lead = e.lead(&allow, PermissionMode::Default, true);
+    for cmd in [
+        format!("sed -i '' 's/[/]/X/;w {repo}/x' f"),
+        format!("sed -i '' '/[/]/w {repo}/x' f"),
+        format!("sed -i '' 's/[^/]/X/;w {repo}/x' f"),
+        format!("sed -i '' 's/[]/]/X/;w {repo}/x' f"),
+        format!("sed -i '' 's/[[:alpha:]/]/X/;w {repo}/x' f"),
+    ] {
+        assert_sticky(&e, &allow, &cmd);
+        assert_unattended_deny(&bash(&lead, &cmd, &e.repo));
+    }
+    assert_allowed_du(&e, &allow, "sed -i '' 's/a/b/g' f");
+    assert_allowed_du(&e, &allow, "sed -i 's/[/]/X/g' f");
+    // GNU reading: the script is safe and `f` an existing file; BSD reading: `f` is no
+    // script. A non-script BSD candidate that is not an existing task file asks.
+    assert_allowed_du(&e, &allow, "sed -i 's/a/b/' f");
+    assert_sticky(&e, &allow, "sed -i 's/a/b/' missing");
+}
+
+/// Round 5 B2: gawk's indirect call (`@f(...)`) and any other `@` outside a string.
+#[test]
+fn awk_at_outside_strings_is_a_hazard() {
+    let e = Env::new();
+    let allow = ["Bash(awk:*)"];
+    let cmd = r#"awk 'BEGIN{f="sys" "tem"; @f("touch x")}'"#;
+    assert_sticky(&e, &allow, cmd);
+    let lead = e.lead(&allow, PermissionMode::Default, true);
+    assert_unattended_deny(&bash(&lead, cmd, &e.repo));
+    assert_allowed_du(&e, &allow, r#"awk '{print "a@b"}' f"#);
+}
+
+/// Round 5 N1 and N2: runners, refused modules and more interpreters.
+#[test]
+fn runners_modules_and_more_interpreters() {
+    let e = Env::new();
+    fs::write(e.work.join("t.py"), "x").unwrap();
+    let allow = [
+        "Bash(uv:*)",
+        "Bash(poetry:*)",
+        "Bash(pipx:*)",
+        "Bash(python3:*)",
+        "Bash(pypy3:*)",
+        "Bash(ipython:*)",
+    ];
+    for cmd in [
+        "uv run python -c 'print(1)'",
+        "poetry run python3 -c x",
+        "pipx run --spec x python -c y",
+        "python3 -m timeit 1",
+        "python3 -mpdb t.py",
+        "python3 -m code",
+        "python3 -m cProfile t.py",
+        "python3 -m profile t.py",
+        "pypy3 -c x",
+        "ipython -c x",
+        "ipython",
+    ] {
+        assert_sticky(&e, &allow, cmd);
+    }
+    for cmd in [
+        "uv run python t.py",
+        "poetry run pytest",
+        "pypy3 t.py",
+        "python3 -m pytest",
+    ] {
+        assert_allowed_du(&e, &allow, cmd);
+    }
+    let lead = e.lead(&allow, PermissionMode::Default, true);
+    assert_unattended_deny(&bash(&lead, "uv run python -c x", &e.repo));
+    assert_unattended_deny(&bash(&lead, "python3 -m timeit 1", &e.repo));
 }

@@ -22,6 +22,10 @@ pub(crate) struct Program {
     pub hazard: Option<String>,
     /// The program file operand, which must lie in `work/`.
     pub script: Option<String>,
+    /// A sed operand that BSD's reading of a bare `-i` would run as a script but that sed
+    /// would refuse to compile: harmless only if it is an existing file in the task
+    /// directory, which the caller checks.
+    pub bsd_file: Option<String>,
 }
 
 /// The program of `name args`, or `None` for a command that takes none.
@@ -30,9 +34,36 @@ pub(crate) fn program(name: &str, args: &[String]) -> Option<Program> {
     match name.as_str() {
         "sed" | "gsed" => Some(sed(args)),
         "awk" | "gawk" | "mawk" | "nawk" => Some(awk(args)),
+        "uv" | "poetry" | "pipx" if args.first().is_some_and(|a| a == "run") => {
+            runner(&name, &args[1..])
+        }
         n => interpreter(n, args),
     }
 }
+
+/// `uv run`, `poetry run` and `pipx run`: what follows is judged as its own command. An
+/// option before it (`--with PKG`, `--spec PKG`) may take a value, so where the command
+/// starts cannot be told: a hazard.
+fn runner(name: &str, rest: &[String]) -> Option<Program> {
+    let (cmd, args) = rest.split_first()?;
+    if cmd.starts_with('-') {
+        return Some(Program {
+            hazard: Some(format!(
+                "{name} run takes {cmd} before its command, so the command cannot be found"
+            )),
+            ..Program::default()
+        });
+    }
+    let mut prog = program(cmd, args)?;
+    // Indexes are into the runner's arguments: `run` and the command come first.
+    for w in &mut prog.words {
+        *w += 2;
+    }
+    Some(prog)
+}
+
+/// Python modules that run code given on the command line or read it interactively.
+const PYTHON_CODE_MODULES: &[&str] = &["timeit", "code", "pdb", "cProfile", "profile"];
 
 /// The interpreter families, by how their options are judged.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,7 +73,7 @@ enum Family {
     PerlRuby,
     /// `deno run FILE` and `bun run FILE`.
     RunFile,
-    /// No options at all: php, lua, Rscript, tclsh, osascript and the shells.
+    /// No options at all: php, lua, Rscript, tclsh, osascript, pypy, ipython and the shells.
     Bare,
 }
 
@@ -62,6 +93,8 @@ fn family(name: &str) -> Option<Family> {
     } else if matches!(name, "deno" | "bun") {
         Some(Family::RunFile)
     } else if versioned("php")
+        || name.starts_with("pypy")
+        || name == "ipython"
         || name.starts_with("lua")
         || versioned("tclsh")
         || matches!(name, "Rscript" | "osascript" | "fish")
@@ -104,6 +137,16 @@ fn interpreter(name: &str, args: &[String]) -> Option<Program> {
         let ok = match family {
             Family::Python => {
                 if a == "-m" || (a.starts_with("-m") && !a.starts_with("--")) {
+                    let module = if a == "-m" {
+                        args.get(i + 1).map(String::as_str).unwrap_or("")
+                    } else {
+                        &a[2..]
+                    };
+                    if PYTHON_CODE_MODULES.contains(&module) {
+                        return Some(hazard(format!(
+                            "runs the module {module}, which runs code given on the command line"
+                        )));
+                    }
                     // A module: the rest of the words are its arguments.
                     return Some(prog);
                 }
@@ -267,6 +310,7 @@ fn sed(args: &[String]) -> Program {
         words.push(f);
         scripts.push(&args[f]);
     }
+    let mut bsd_file = None;
     if hazard.is_none() {
         hazard = scripts
             .iter()
@@ -275,10 +319,14 @@ fn sed(args: &[String]) -> Program {
                 .as_ref()
                 .filter(|s| sed_verdict(s) == SedVerdict::Hazard))
             .map(|s| format!("the sed script {s:?} may write a file or run a command"));
+        bsd_file = bsd_script
+            .filter(|s| sed_verdict(s) == SedVerdict::Invalid)
+            .map(str::to_owned);
     }
     Program {
         words,
         hazard,
+        bsd_file,
         ..Program::default()
     }
 }
@@ -301,12 +349,41 @@ fn sed_verdict(script: &str) -> SedVerdict {
     let b: Vec<char> = script.chars().collect();
     let mut i = 0;
     let blank = |c: char| c == ' ' || c == '\t';
-    // A regex delimited by `d`, with `\` escaping; returns the index after the closing `d`.
-    let regex = |mut i: usize, d: char| -> Option<usize> {
+    // A bracket expression starting at `[` (index `i`): `[^...]`, a leading `]` taken
+    // literally, and `[:class:]`, `[=x=]` and `[.x.]` inside. Returns the index after the
+    // closing `]`. The delimiter and `\` are literal inside.
+    let bracket = |i: usize| -> Option<usize> {
+        let mut j = i + 1;
+        if b.get(j) == Some(&'^') {
+            j += 1;
+        }
+        if b.get(j) == Some(&']') {
+            j += 1;
+        }
+        loop {
+            match *b.get(j)? {
+                '[' if matches!(b.get(j + 1), Some(':' | '=' | '.')) => {
+                    let kind = b[j + 1];
+                    j += 2;
+                    while !(b.get(j)? == &kind && b.get(j + 1) == Some(&']')) {
+                        j += 1;
+                    }
+                    j += 2;
+                }
+                ']' => return Some(j + 1),
+                '\n' => return None,
+                _ => j += 1,
+            }
+        }
+    };
+    // A regex (or, without `brackets`, a replacement or `y` list) delimited by `d`, with
+    // `\` escaping; returns the index after the closing `d`.
+    let regex = |mut i: usize, d: char, brackets: bool| -> Option<usize> {
         while i < b.len() {
             match b[i] {
                 '\\' => i += 2,
                 '\n' => return None,
+                '[' if brackets => i = bracket(i)?,
                 c if c == d => return Some(i + 1),
                 _ => i += 1,
             }
@@ -327,13 +404,13 @@ fn sed_verdict(script: &str) -> SedVerdict {
                 }
             }
             '$' => i += 1,
-            '/' => i = regex(i + 1, '/')?,
+            '/' => i = regex(i + 1, '/', true)?,
             '\\' => {
                 let d = *b.get(i + 1)?;
                 if d == '\n' || d == '\\' {
                     return None;
                 }
-                i = regex(i + 2, d)?;
+                i = regex(i + 2, d, true)?;
             }
             _ => return Some(i),
         }
@@ -398,10 +475,10 @@ fn sed_verdict(script: &str) -> SedVerdict {
                 if d == '\\' || d == '\n' {
                     return SedVerdict::Invalid;
                 }
-                let Some(mid) = regex(i + 1, d) else {
+                let Some(mid) = regex(i + 1, d, cmd == 's') else {
                     return SedVerdict::Invalid;
                 };
-                let Some(end) = regex(mid, d) else {
+                let Some(end) = regex(mid, d, false) else {
                     return SedVerdict::Invalid;
                 };
                 i = end;
@@ -486,16 +563,15 @@ fn awk(args: &[String]) -> Program {
 }
 
 /// Whether an awk program has no `system`, no `getline`, no pipe (`|` or `|&`, but `||`
-/// is a logical or), no `>` after a `print` or `printf`, and no gawk `@include`, `@load`
-/// or `@namespace`.
+/// is a logical or), no `>` after a `print` or `printf`, and no `@` outside a string
+/// literal: every `@` syntax is gawk's (`@include`, `@load`, `@namespace`, and the
+/// indirect call `@f()`, which can call `system` by a name built at run time).
 pub(crate) fn awk_program_safe(program: &str) -> bool {
     let without_or = program.replace("||", "");
     if program.contains("system")
         || program.contains("getline")
         || without_or.contains('|')
-        || ["@include", "@load", "@namespace"]
-            .iter()
-            .any(|k| program.contains(k))
+        || at_outside_strings(program)
     {
         return false;
     }
@@ -503,6 +579,23 @@ pub(crate) fn awk_program_safe(program: &str) -> bool {
         Some(at) => !program[at..].contains('>'),
         None => true,
     }
+}
+
+/// Whether `program` has an `@` outside a `"..."` string literal.
+fn at_outside_strings(program: &str) -> bool {
+    let mut in_string = false;
+    let mut chars = program.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if in_string => {
+                chars.next();
+            }
+            '"' => in_string = !in_string,
+            '@' if !in_string => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 #[cfg(test)]
