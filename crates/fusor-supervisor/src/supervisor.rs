@@ -414,6 +414,12 @@ impl Supervisor {
         )
     }
 
+    /// The state a parked or waiting task returns to (`Cx.saved`), for tests.
+    #[doc(hidden)]
+    pub fn task_saved_state(&self, task: TaskId) -> Option<TaskState> {
+        lock(&self.state).tasks.get(&task).and_then(|t| t.cx.saved)
+    }
+
     /// A task's state, if it exists.
     pub fn task_state(&self, task: TaskId) -> Option<TaskState> {
         lock(&self.state).tasks.get(&task).map(|t| t.state)

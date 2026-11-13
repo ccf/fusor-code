@@ -1154,6 +1154,10 @@ async fn review_then_end_turns(attended: bool) {
         TaskState::Parked
     };
     assert_eq!(h.sup.task_state(TaskId(1)), Some(want));
+    if !attended {
+        // NeedsPerson from Review saves Review, the state the task returns to.
+        assert_eq!(h.sup.task_saved_state(TaskId(1)), Some(TaskState::Review));
+    }
     // The step still has its task, parked or not: a second start on it is refused.
     let out = h.start("s1", &done_brief()).await;
     assert!(
