@@ -144,11 +144,23 @@ fn in_tasks_dir(
             if reached.is_empty() {
                 return true;
             }
-            dirs.extend(reached);
+            for r in reached {
+                if !dirs.contains(&r) {
+                    dirs.push(r);
+                }
+            }
+            // More places than this, and where a later word lands is not worth tracking
+            // (PRRT_kwDOVnmkic63J15L).
+            if dirs.len() > MAX_TRACKED_DIRS {
+                return true;
+            }
         }
     }
     false
 }
+
+/// The most directories [`in_tasks_dir`] tracks a command in; past it, it strips.
+const MAX_TRACKED_DIRS: usize = 64;
 
 /// The names `command` could assign anywhere, read from its text and failing closed
 /// (review n2 follow-up): `NAME=` as a word or word prefix (after `export`, `declare` and

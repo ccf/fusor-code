@@ -863,3 +863,43 @@ async fn lead_bash_in_the_tasks_root_honours_keep_remote_credentials() {
     assert!(out.content.contains("lead-profile"), "{out:?}");
     assert!(!out.content.contains("lead-db-password"), "{out:?}");
 }
+
+/// Directory tracking stays bounded (PRRT_kwDOVnmkic63J15L): repeated `cd`s to one place
+/// are one place, and a command that may be in more places than the cap strips.
+#[tokio::test]
+async fn tracked_directories_stay_bounded() {
+    let mut f = fixture();
+    let tasks = f.base.join("tasks");
+    std::fs::create_dir_all(tasks.join("s1/t1/work")).unwrap();
+    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    f.ctx = f
+        .ctx
+        .with_parent_env(map(&[("PATH", &path), ("AWS_PROFILE", "lead-profile")]));
+    f.ctx.set_tasks_dir(Some(tasks));
+    let same = format!("{}env", "cd . && ".repeat(30));
+    let started = std::time::Instant::now();
+    let out = tokio::time::timeout(
+        Duration::from_secs(20),
+        f.call("Bash", json!({ "command": same })),
+    )
+    .await
+    .expect("30 cds to one place must not explode");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(out.content.contains("lead-profile"), "{out:?}");
+    // 70 distinct places, each reached from the one before.
+    for i in 0..70 {
+        std::fs::create_dir(f.root.join(format!("d{i}"))).unwrap();
+    }
+    let mut chain = "cd d0".to_string();
+    for i in 1..70 {
+        chain.push_str(&format!(" && cd ../d{i}"));
+    }
+    chain.push_str("; cd ..; env");
+    *f.ctx.cwd.lock().unwrap() = f.root.clone();
+    let out = f.call("Bash", json!({ "command": chain })).await;
+    assert!(!out.content.contains("lead-profile"), "{out:?}");
+}
