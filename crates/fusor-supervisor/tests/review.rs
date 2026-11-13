@@ -263,6 +263,7 @@ async fn answered_blocked_resumes_same_context() {
 }
 
 /// Starts t1 whose step clock runs out after its first call, and returns the result event.
+/// Resumed, it makes one more call, so a safe point checks the clock again, then reports.
 async fn over_budget(h: &H) -> String {
     h.router.sidekick(
         "t1",
@@ -271,6 +272,11 @@ async fn over_budget(h: &H) -> String {
                 "w1",
                 "Write",
                 json!({"file_path": "done.txt", "content": "done\n"}),
+            ),
+            call(
+                "w2",
+                "Write",
+                json!({"file_path": "more.txt", "content": "more\n"}),
             ),
             call("r1", "Report", report("did it")),
         ],
