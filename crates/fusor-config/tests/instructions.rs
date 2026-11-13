@@ -1088,7 +1088,7 @@ fn indented_block_nested_300_deep_is_bad_frontmatter() {
 // Flow-only nesting may instead hit yaml-rust2's scanner limit of 255 flow levels, which
 // it reports as "recursion limit exceeded" before emitting the events that would trip ours.
 #[test]
-fn flow_sequence_nested_1000_deep_is_bad_frontmatter_not_an_abort() {
+fn flow_sequence_nested_1000_deep_is_bad_frontmatter() {
     let fm = format!("paths: {}{}\n", "[".repeat(1000), "]".repeat(1000));
     let (rule, launched, report) = launch_rule_on_small_stack(fm);
     assert_refused(
@@ -1100,7 +1100,7 @@ fn flow_sequence_nested_1000_deep_is_bad_frontmatter_not_an_abort() {
 }
 
 #[test]
-fn flow_mapping_nested_1000_deep_is_bad_frontmatter_not_an_abort() {
+fn flow_mapping_nested_1000_deep_is_bad_frontmatter() {
     let fm = format!("x: {}{}\n", "{a: ".repeat(1000), "}".repeat(1000));
     let (rule, launched, report) = launch_rule_on_small_stack(fm);
     assert_refused(
@@ -1111,52 +1111,38 @@ fn flow_mapping_nested_1000_deep_is_bad_frontmatter_not_an_abort() {
     );
 }
 
+// 200 flow levels: under the scanner's own 255-level cap, so the depth bound is what refuses.
 #[test]
 fn closing_brackets_inside_quotes_do_not_hide_nesting() {
     let fm = format!(
         "x:\n{}  0\n  {}\n",
-        "  [\"]\",\n".repeat(1000),
-        "]".repeat(1000)
+        "  [\"]\",\n".repeat(200),
+        "]".repeat(200)
     );
     let (rule, launched, report) = launch_rule_on_small_stack(fm);
-    assert_refused(
-        &rule,
-        &launched,
-        &report,
-        &["nested", "recursion limit exceeded"],
-    );
+    assert_refused(&rule, &launched, &report, &["nested more than 64"]);
 }
 
 #[test]
 fn closing_braces_inside_single_quotes_do_not_hide_nesting() {
     let fm = format!(
         "x:\n{}  0\n  {}\n",
-        "  {'}': \n".repeat(1000),
-        "}".repeat(1000)
+        "  {'}': \n".repeat(200),
+        "}".repeat(200)
     );
     let (rule, launched, report) = launch_rule_on_small_stack(fm);
-    assert_refused(
-        &rule,
-        &launched,
-        &report,
-        &["nested", "recursion limit exceeded"],
-    );
+    assert_refused(&rule, &launched, &report, &["nested more than 64"]);
 }
 
 #[test]
 fn closing_brackets_in_comments_do_not_hide_nesting() {
     let fm = format!(
         "x:\n{}  0\n  {}\n",
-        "  [ # ]]\n".repeat(1000),
-        "]".repeat(1000)
+        "  [ # ]]\n".repeat(200),
+        "]".repeat(200)
     );
     let (rule, launched, report) = launch_rule_on_small_stack(fm);
-    assert_refused(
-        &rule,
-        &launched,
-        &report,
-        &["nested", "recursion limit exceeded"],
-    );
+    assert_refused(&rule, &launched, &report, &["nested more than 64"]);
 }
 
 #[test]
@@ -1194,6 +1180,21 @@ fn brackets_and_quotes_in_scalars_still_parse() {
     let (_rule, launched, report) = launch_rule_on_small_stack(fm);
     assert!(launched.is_empty(), "{launched:?}");
     assert!(report.is_empty(), "{report:?}");
+}
+
+// A lone `\r` ends a line for yaml-rust2 but not for `str::lines`.
+#[test]
+fn carriage_return_block_sequence_30000_deep_is_bad_frontmatter_not_an_abort() {
+    let fm = format!("paths:\r  {}\n", "- ".repeat(30_000));
+    let (rule, launched, report) = launch_rule_on_small_stack(fm);
+    assert_refused(&rule, &launched, &report, &["nested more than 64"]);
+}
+
+#[test]
+fn carriage_return_complex_keys_1000_deep_are_bad_frontmatter_not_an_abort() {
+    let fm = format!("x:\r  {}\n", "? ".repeat(1000));
+    let (rule, launched, report) = launch_rule_on_small_stack(fm);
+    assert_refused(&rule, &launched, &report, &["nested more than 64"]);
 }
 
 #[test]
