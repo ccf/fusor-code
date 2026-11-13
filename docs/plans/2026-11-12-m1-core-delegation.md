@@ -1695,7 +1695,7 @@ M0's `p_without_land_flag_exits_2` in `headless.rs` stays and must still pass. M
 Each line names the interface plan 1 leaves open and the plan that fills it.
 
 - **Plan 2 (safety):**
-  - Task 11 second review, nit 7: deferred to plan 2 by the controller (see the Task 11 review record).
+  - Gate staging logs in `.gates/logs/<n>/` are uncapped on disk while a run is in progress. Memory is bounded by `Limits.gate_log_bytes`, but only `min_free_bytes` guards the disk. Plan 2 adds an output byte cap in `LocalExec`, or the sandbox's disk quota.
   - The `auto` reviewer is an `Approver` in front of `ChannelApprover`. It answers with `AnswerSource::Reviewer`, blocks while unavailable, and the denial counter and the attended fallback already exist. Its inputs are human messages (`JournalEntry::HumanMessage`), the current plan (`Plan::fold`) and the facts in `ApprovalRequest`. It also answers the merge-time executable-config approval (`Asker::Runtime`), which parks unattended until then.
   - The sandbox wraps `Exec` (gates) and the Bash spawn path. Its paths are the task dir, `work/`, the session's `.gates/` run directories (Ruling 71), `HarnessRepo::path` (read `objects/`, deny writes), `~/.fusor` and the user repo. Its `TOOLCHAIN_DIRS` are shared with the policy.
   - The Linux cgroup for task processes "where Linux allows it" (Security model, Process cleanup), behind a capability probe, next to the sandbox's process control.
