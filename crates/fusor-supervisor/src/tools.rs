@@ -9,6 +9,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use fusor_agent::LeadEvent;
 use fusor_protocol::ToolSpec;
 use fusor_protocol::journal::JournalEntry;
 use fusor_protocol::plan::{PlanEntry, StepStatus};
@@ -22,6 +23,7 @@ use serde_json::{Map, Value, json};
 
 use crate::admit::QUOTES_A_NONCE;
 use crate::machine::{self, Counters, Event};
+use crate::review::{Decision, in_flight};
 use crate::supervisor::{State, Supervisor};
 use crate::task::Task;
 
@@ -108,10 +110,6 @@ fn id_schema(prefix: &str, what: &str) -> Value {
     json!({"type": "string", "pattern": format!("^{prefix}(0|[1-9][0-9]*)$"), "description": what})
 }
 
-fn try_out(r: Result<ToolOutput, ToolOutput>) -> ToolOutput {
-    r.unwrap_or_else(|e| e)
-}
-
 // ---- Plan ----
 
 pub(crate) struct PlanTool(Arc<Supervisor>);
@@ -149,12 +147,22 @@ impl Tool for PlanTool {
     }
 
     async fn call(&self, input: Value, _ctx: &ToolCtx) -> ToolOutput {
-        try_out(self.run(&input))
+        let (out, stop) = match self.run(&input) {
+            Ok(r) => r,
+            Err(e) => (e, Vec::new()),
+        };
+        // Tasks a supersede or retract cancelled: their sessions end and their processes
+        // are reaped (Ruling 8).
+        for t in stop {
+            self.0.stop_processes(t).await;
+        }
+        out
     }
 }
 
 impl PlanTool {
-    fn run(&self, input: &Value) -> Result<ToolOutput, ToolOutput> {
+    /// The result, and the tasks a supersede or retract cancelled.
+    fn run(&self, input: &Value) -> Result<(ToolOutput, Vec<TaskId>), ToolOutput> {
         let sup = &self.0;
         let (action, m) = fields(
             "Plan",
@@ -164,11 +172,14 @@ impl PlanTool {
         )?;
         if action == "show" {
             let r = sup.plan().render();
-            return Ok(ToolOutput::ok(if r.is_empty() {
-                "the plan is empty".into()
-            } else {
-                r
-            }));
+            return Ok((
+                ToolOutput::ok(if r.is_empty() {
+                    "the plan is empty".into()
+                } else {
+                    r
+                }),
+                Vec::new(),
+            ));
         }
         let text = match action {
             "add" => Some(need_str("Plan", action, m, "text")?),
@@ -205,7 +216,7 @@ impl PlanTool {
                 .map_err(stopped)?;
                 st.next_step += 1;
                 st.plan.push(entry);
-                Ok(ToolOutput::ok(format!("added {step}")))
+                Ok((ToolOutput::ok(format!("added {step}")), Vec::new()))
             }
             _ => {
                 let step = step_id("Plan", need_str("Plan", action, m, "step")?)?;
@@ -224,7 +235,10 @@ impl PlanTool {
                     _ => {}
                 }
                 if action == "retract" {
-                    let entry = PlanEntry::Retract { step, reason };
+                    let entry = PlanEntry::Retract {
+                        step,
+                        reason: reason.clone(),
+                    };
                     sup.append(
                         &mut st,
                         &JournalEntry::Plan {
@@ -233,7 +247,24 @@ impl PlanTool {
                     )
                     .map_err(stopped)?;
                     st.plan.push(entry);
-                    return Ok(ToolOutput::ok(format!("retracted {step}")));
+                    let at = st.plan.len() - 1;
+                    let (stop, left) = sup.supersede_locked(&mut st, step, at, true);
+                    let left = if left.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\nThese tasks on it keep their state: {}.", left.join(", "))
+                    };
+                    // Trusted, outside any envelope: the lead's history is not rewritten
+                    // (Ruling 8).
+                    sup.queue(
+                        &mut st,
+                        LeadEvent::runtime(format!(
+                            "<fusor_event kind=\"retracted\" step=\"{step}\">\nstep {step} was \
+                             retracted ({reason}); disregard its text and anything derived from \
+                             it{left}\n</fusor_event>"
+                        )),
+                    );
+                    return Ok((ToolOutput::ok(format!("retracted {step}")), stop));
                 }
                 let mut by = None;
                 if let Some(t) = text {
@@ -259,10 +290,15 @@ impl PlanTool {
                 )
                 .map_err(stopped)?;
                 st.plan.push(entry);
-                Ok(ToolOutput::ok(match by {
-                    Some(b) => format!("superseded {step} by {b}"),
-                    None => format!("superseded {step}"),
-                }))
+                let at = st.plan.len() - 1;
+                let (stop, _) = sup.supersede_locked(&mut st, step, at, false);
+                Ok((
+                    ToolOutput::ok(match by {
+                        Some(b) => format!("superseded {step} by {b}"),
+                        None => format!("superseded {step}"),
+                    }),
+                    stop,
+                ))
             }
         }
     }
@@ -392,6 +428,9 @@ pub(crate) fn valid_actions(sup: &Supervisor, st: &State, t: &Task) -> Vec<&'sta
     let Some(step) = st.steps.get(&t.step) else {
         return Vec::new();
     };
+    let retracted = fusor_protocol::plan::Plan::fold(&st.plan)
+        .step(t.step)
+        .is_some_and(|s| s.status == StepStatus::Retracted);
     REVIEW_ACTIONS
         .iter()
         .filter(|(name, ev)| {
@@ -403,7 +442,20 @@ pub(crate) fn valid_actions(sup: &Supervisor, st: &State, t: &Task) -> Vec<&'sta
                 step: step.counters,
                 task: t.counters,
             };
-            machine::next(t.state, &ev, &mut c, &t.cx, &sup.limits).is_ok()
+            // The machine keeps the spec's Gates row for an override, but the lead decides
+            // only on a delivered gate failure, never on gates still running; and it keeps
+            // a superseded result only once that result has reached it (ruling M1).
+            let lead_may = match *name {
+                "override_gate" => t.state != TaskState::Gates,
+                // Only a delivered result with captured work can be kept (review N3).
+                "keep_superseded" => t.delivered && t.head.is_some(),
+                // Not while a driver is still in flight (review N1), and a retracted step
+                // spends nothing more (review N2).
+                "answer" | "raise_budget" => !in_flight(t) && !retracted,
+                "reject" => !in_flight(t),
+                _ => true,
+            };
+            lead_may && machine::next(t.state, &ev, &mut c, &t.cx, &sup.limits).is_ok()
         })
         .map(|(name, _)| *name)
         .collect()
@@ -442,17 +494,98 @@ impl Tool for TaskReviewTool {
     }
 
     async fn call(&self, input: Value, _ctx: &ToolCtx) -> ToolOutput {
+        match self.run(&input).await {
+            Ok(o) | Err(o) => o,
+        }
+    }
+}
+
+impl TaskReviewTool {
+    async fn run(&self, input: &Value) -> Result<ToolOutput, ToolOutput> {
+        let sup = &self.0;
         let actions: Vec<&str> = REVIEW_ACTIONS.iter().map(|(n, _)| *n).collect();
-        if let Err(e) = fields(
+        let (action, m) = fields(
             "TaskReview",
-            &input,
+            input,
             &actions,
             &["task", "hints", "text", "brief", "briefs", "reason"],
-        ) {
-            return e;
+        )?;
+        let task = task_id("TaskReview", need_str("TaskReview", action, m, "task")?)?;
+        // Lead text bound for a sidekick is checked for quoted nonces before anything is
+        // journalled (Ruling 78); a brief as written, before it is parsed.
+        let quotes = |text: &str| -> Result<(), ToolOutput> {
+            sup.check_lead_text(text)
+                .map_err(|_| ToolOutput::error(format!("TaskReview {action}: {QUOTES_A_NONCE}")))
+        };
+        let bad = |what: &str| ToolOutput::error(format!("TaskReview {action}: {what}"));
+        let brief = |raw: &Value, which: &str| -> Result<TaskBrief, ToolOutput> {
+            parse_model_input(raw.clone()).map_err(|e| bad(&format!("{which} is invalid: {e}")))
+        };
+        let d = match action {
+            "accept" => Decision::Accept,
+            "reject" => {
+                let raw = need("TaskReview", action, m, "hints")?;
+                let hints: Vec<String> = serde_json::from_value(raw.clone())
+                    .map_err(|_| bad("`hints` must be an array of strings"))?;
+                if hints.iter().all(|h| h.trim().is_empty()) {
+                    return Err(bad("give at least one hint"));
+                }
+                quotes(&hints.join("\n"))?;
+                Decision::Reject { hints }
+            }
+            "answer" => {
+                let text = need_str("TaskReview", action, m, "text")?;
+                quotes(text)?;
+                Decision::Answer {
+                    text: text.to_owned(),
+                }
+            }
+            "raise_budget" => Decision::RaiseBudget,
+            "rebrief" => {
+                let raw = need("TaskReview", action, m, "brief")?;
+                quotes(&raw.to_string())?;
+                Decision::Rebrief {
+                    brief: brief(raw, "the brief")?,
+                }
+            }
+            "split" => {
+                let raw = need("TaskReview", action, m, "briefs")?;
+                quotes(&raw.to_string())?;
+                let Some(items) = raw.as_array().filter(|a| a.len() >= 2) else {
+                    return Err(bad("`briefs` must hold at least two briefs"));
+                };
+                let briefs = items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| brief(b, &format!("brief {}", i + 1)))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Decision::Split { briefs }
+            }
+            "take_over" => Decision::TakeOver,
+            "give_up" => Decision::GiveUp,
+            "keep_superseded" => Decision::KeepSuperseded,
+            "override_gate" => Decision::OverrideGate {
+                reason: need_str("TaskReview", action, m, "reason")?.to_owned(),
+            },
+            _ => Decision::FinishTakeover,
+        };
+        match sup.review(task, d).await {
+            Ok((text, enveloped)) => {
+                let mut out = ToolOutput::ok(text);
+                if enveloped {
+                    out.untrusted = Some("paths".into());
+                }
+                Ok(out)
+            }
+            Err(e) => {
+                let mut o = ToolOutput::error(e);
+                // A git error from the sync arrives enveloped.
+                if o.content.contains("<untrusted-data id=") {
+                    o.untrusted = Some("error".into());
+                }
+                Err(o)
+            }
         }
-        let _ = &self.0;
-        ToolOutput::error("TaskReview: decisions are not available in this build yet")
     }
 }
 

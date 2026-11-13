@@ -222,22 +222,45 @@ pub struct Supervisor {
     pub(crate) attended: bool,
     pub(crate) nonces: Arc<Nonces>,
     stored: Arc<StoredBlobs>,
-    session_meter: Arc<SpendMeter>,
+    pub(crate) session_meter: Arc<SpendMeter>,
     cancel: CancellationToken,
     parent_env: BTreeMap<String, String>,
     integration_ref: String,
     cache_ttl: CacheTtl,
     pub(crate) state: Mutex<State>,
-    notify: Notify,
+    pub(crate) notify: Notify,
     /// The one Running sidekick (Ruling 9).
     slots: Arc<tokio::sync::Semaphore>,
     /// The one gate run at a time, the "heavy commands" limit (Ruling 9).
     gate_slot: Arc<tokio::sync::Semaphore>,
+    /// Run by a driver before it goes idle, for tests.
+    before_idle: Mutex<Option<IdleHook>>,
+    /// Run by a driver before it captures a task's work, for tests.
+    before_capture: Mutex<Option<IdleHook>>,
+}
+
+/// A test hook run at a point in a task's driver.
+pub type IdleHook = Box<
+    dyn Fn(TaskId) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
+tokio::task_local! {
+    /// The generation of the driver running in this task, if any (review N1).
+    static DRIVER: u64;
+}
+
+/// Whether the current task is a driver of `id` that a newer driver has replaced: its
+/// moves, results and deliveries are dropped (review N1). The lead's tools run outside any
+/// driver and are never stale.
+fn stale(st: &State, id: TaskId) -> bool {
+    DRIVER
+        .try_with(|g| *g)
+        .is_ok_and(|g| st.tasks.get(&id).is_some_and(|t| t.generation != g))
 }
 
 /// Every tool call of the lead and every task driver reads and writes [`State`] through this
 /// lock; nothing holds it across an await.
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -248,7 +271,9 @@ fn process_env() -> BTreeMap<String, String> {
         .collect()
 }
 
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+pub(crate) async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
     tokio::task::spawn_blocking(f).await.ok()
 }
 
@@ -356,6 +381,8 @@ impl Supervisor {
             notify: Notify::new(),
             slots: Arc::new(tokio::sync::Semaphore::new(1)),
             gate_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            before_idle: Mutex::new(None),
+            before_capture: Mutex::new(None),
             lead: deps.lead,
         });
         // The lead's cancel token is the supervisor's (Ruling 64).
@@ -418,6 +445,45 @@ impl Supervisor {
     #[doc(hidden)]
     pub fn task_saved_state(&self, task: TaskId) -> Option<TaskState> {
         lock(&self.state).tasks.get(&task).and_then(|t| t.cx.saved)
+    }
+
+    /// A task's own meter limit, its share of the step's budget (Ruling 57), for tests.
+    #[doc(hidden)]
+    pub fn task_budget(&self, task: TaskId) -> Option<Decimal> {
+        lock(&self.state)
+            .tasks
+            .get(&task)
+            .and_then(|t| t.share.limit())
+    }
+
+    /// Runs `hook` before each task driver goes idle, for tests.
+    #[doc(hidden)]
+    pub fn set_before_idle(&self, hook: IdleHook) {
+        *lock(&self.before_idle) = Some(hook);
+    }
+
+    /// Marks a new driver for `task`, as a decision that starts one does, so the driver
+    /// running now is stale; for tests of the stale-driver guard.
+    #[doc(hidden)]
+    pub fn bump_generation(&self, task: TaskId) {
+        if let Some(t) = lock(&self.state).tasks.get_mut(&task) {
+            t.generation += 1;
+        }
+    }
+
+    /// Runs `hook` before each task's first capture of a Report Done, for tests.
+    #[doc(hidden)]
+    pub fn set_before_capture(&self, hook: IdleHook) {
+        *lock(&self.before_capture) = Some(hook);
+    }
+
+    /// Whether a task holds the sidekick slot, for tests.
+    #[doc(hidden)]
+    pub fn task_holds_slot(&self, task: TaskId) -> bool {
+        lock(&self.state)
+            .tasks
+            .get(&task)
+            .is_some_and(|t| t.slot.is_some())
     }
 
     /// A task's state, if it exists.
@@ -515,6 +581,9 @@ impl Supervisor {
         if let Some(r) = &st.stopped {
             return Err(MoveError::Stopped(Stopped(r.clone())));
         }
+        if stale(st, task) {
+            return Err(MoveError::NoTask);
+        }
         let (from, step_id, cx, task_counters) = {
             let t = st.tasks.get(&task).ok_or(MoveError::NoTask)?;
             (t.state, t.step, t.cx, t.counters)
@@ -542,6 +611,11 @@ impl Supervisor {
         // The sidekick slot is held only while Running (Ruling 9).
         if s.to != TaskState::Running {
             t.slot = None;
+        } else {
+            // New work: a result and a capture from before do not describe it, so neither
+            // can be kept for it (Greptile PRRT_kwDOVnmkic63ELNE).
+            t.delivered = false;
+            t.head = None;
         }
         // A parked or waiting task returns to the state it left (Rulings 80 and 87).
         if matches!(s.to, TaskState::Parked | TaskState::Waiting) && from != s.to {
@@ -550,20 +624,44 @@ impl Supervisor {
         // The clock runs in Running only once the task holds the sidekick slot: a task that
         // enters Running (a retry, an answer) and waits for the slot spends nothing (review
         // N2); `hold_slot` starts it when the slot comes.
-        let holds_slot = st.tasks.get(&task).is_some_and(|t| t.slot.is_some());
-        let step = st.steps.get_mut(&step_id).ok_or(MoveError::NoTask)?;
-        step.counters = c.step;
-        if s.to == TaskState::Gates || (s.to == TaskState::Running && holds_slot) {
-            step.clock.start();
-        } else {
-            step.clock.stop();
-        }
+        // The clock is the step's, shared by every task on it (Ruling 57): it runs while any
+        // of them is in Gates, or Running with the slot, not just the task that moved
+        // (Greptile PRRT_kwDOVnmkic63ELM-).
+        st.steps
+            .get_mut(&step_id)
+            .ok_or(MoveError::NoTask)?
+            .counters = c.step;
+        Self::sync_clock(st, step_id);
         self.notify.notify_waiters();
         Ok(s.to)
     }
 
+    /// Starts or stops `step`'s clock: it runs while any task on the step is in Gates, or
+    /// Running with the sidekick slot (Rulings 44 and 57).
+    fn sync_clock(st: &State, step: StepId) {
+        let runs = st.tasks.values().any(|t| {
+            t.step == step
+                && (t.state == TaskState::Gates
+                    || (t.state == TaskState::Running && t.slot.is_some()))
+        });
+        if let Some(s) = st.steps.get(&step) {
+            if runs {
+                s.clock.start();
+            } else {
+                s.clock.stop();
+            }
+        }
+    }
+
+    /// Whether task `id` is in a Lead decision entered by its step being superseded.
+    fn superseded_in_decision(&self, id: TaskId) -> bool {
+        lock(&self.state).tasks.get(&id).is_some_and(|t| {
+            t.state == TaskState::LeadDecision && t.cx.entered_by == Some(Event::Superseded)
+        })
+    }
+
     /// Journals that `task` was parked and why.
-    fn parked(&self, task: TaskId, reason: &str) {
+    pub(crate) fn parked(&self, task: TaskId, reason: &str) {
         let mut st = lock(&self.state);
         let _ = self.append(
             &mut st,
@@ -574,7 +672,7 @@ impl Supervisor {
         );
     }
 
-    fn journal(&self, e: &JournalEntry) -> Result<(), Stopped> {
+    pub(crate) fn journal(&self, e: &JournalEntry) -> Result<(), Stopped> {
         let mut st = lock(&self.state);
         self.append(&mut st, e)
     }
@@ -610,97 +708,23 @@ impl Supervisor {
         };
         let mut brief = brief;
         brief.budget = budget;
-        let tip = self
-            .harness
-            .resolve(&self.integration_ref)
-            .ok()
-            .flatten()
-            .ok_or_else(|| "the integration branch cannot be read".to_owned())?;
+        let tip = self.tip()?;
         let id = {
             let mut st = lock(&self.state);
             // Again under the claim's lock: another start may have claimed the step while
             // this one was admitted and synced.
             Self::step_free(&st, step)?;
-            let id = TaskId(st.next_task);
-            let envelope = TaskEnvelope {
-                task_id: id,
-                base_sha: tip,
-                plan_ref: PlanRef {
-                    step,
-                    version: st.plan.len() as u64,
-                },
-            };
-            let claim = JournalEntry::TaskClaimed {
-                task: id,
-                envelope: envelope.clone(),
-                brief: brief.clone(),
-            };
-            self.append(&mut st, &claim).map_err(|s| s.message())?;
-            st.next_task += 1;
-            st.steps.entry(step).or_insert_with(|| {
-                let limit = Decimal::new(i64::from(budget.usd_cents), 2);
-                StepState {
-                    meter: Arc::new(SpendMeter::new(
-                        Some(limit),
-                        Some(self.session_meter.clone()),
-                    )),
-                    counters: Default::default(),
-                    clock: Arc::new(StepClock::new(
-                        self.clock.clone(),
-                        Duration::from_secs(u64::from(budget.wall_clock_s)),
-                    )),
-                }
-            });
-            let step_meter = st.steps[&step].meter.clone();
-            let attempt = st
-                .tasks
-                .values()
-                .filter(|t| t.step == step)
-                .map(|t| t.counters.attempt)
-                .max()
-                .unwrap_or(0);
-            let mut cx = Cx::new(brief.kind);
-            cx.unattended = !self.attended;
-            st.tasks.insert(
-                id,
-                Task {
-                    id,
-                    step,
-                    envelope,
-                    state: TaskState::Queued,
-                    counters: machine::TaskCounters {
-                        attempt,
-                        once: Default::default(),
-                    },
-                    cx,
-                    dir: self.task_dir(id),
-                    cancel: self.cancel.child_token(),
-                    head: None,
-                    share: Arc::new(SpendMeter::new(None, Some(step_meter))),
-                    mark: None,
-                    claimed_at: SystemTime::now(),
-                    baseline: None,
-                    busy: true,
-                    paused: false,
-                    slot: None,
-                    brief,
-                },
-            );
-            id
+            self.claim_locked(&mut st, step, brief, tip, None)?
         };
-        if let Err(e) = create_private_dir(&self.root, &self.session_dir, &id.to_string()) {
-            let _ = self.move_task(id, Event::Cancel);
-            return Err(format!(
-                "task {id} was claimed but its directory could not be created ({e}); it is \
-                 cancelled"
-            ));
-        }
-        let sup = self.clone();
-        tokio::spawn(async move {
-            sup.clone().drive(id).await;
-            sup.idle(id);
-        });
+        self.launch(id)?;
         let mut text = format!("{{\"task\":\"{id}\",\"state\":\"queued\"}}");
+        let enveloped = self.sync_note(&mut text, note);
+        Ok((text, enveloped))
+    }
+
+    /// Appends the trusted note, with the paths in a `paths` envelope, for a `-p` sync that
+    /// conflicted on paths not noted before (Ruling 86); `true` when an envelope was added.
+    pub(crate) fn sync_note(&self, text: &mut String, note: Option<Vec<PathBuf>>) -> bool {
         let mut enveloped = false;
         if let Some(paths) = note {
             let body: String = paths.iter().map(|p| format!("{}\n", p.display())).collect();
@@ -729,7 +753,150 @@ impl Supervisor {
                 )),
             }
         }
-        Ok((text, enveloped))
+        enveloped
+    }
+
+    /// The integration tip, which new tasks start from.
+    pub(crate) fn tip(&self) -> Result<GitSha, String> {
+        self.harness
+            .resolve(&self.integration_ref)
+            .ok()
+            .flatten()
+            .ok_or_else(|| "the integration branch cannot be read".to_owned())
+    }
+
+    /// Claims a new task on `step` for the admitted `brief`, from `tip`: journals
+    /// `TaskClaimed`, creates the step's state on its first task, and starts the task at the
+    /// step's attempt count (Ruling 57). `share` limits the task's own meter under the step's
+    /// (a split); `None` leaves it to the step's.
+    pub(crate) fn claim_locked(
+        &self,
+        st: &mut State,
+        step: StepId,
+        brief: TaskBrief,
+        tip: GitSha,
+        share: Option<Decimal>,
+    ) -> Result<TaskId, String> {
+        let id = TaskId(st.next_task);
+        let envelope = TaskEnvelope {
+            task_id: id,
+            base_sha: tip,
+            plan_ref: PlanRef {
+                step,
+                version: st.plan.len() as u64,
+            },
+        };
+        let claim = JournalEntry::TaskClaimed {
+            task: id,
+            envelope: envelope.clone(),
+            brief: brief.clone(),
+        };
+        self.append(st, &claim).map_err(|s| s.message())?;
+        st.next_task += 1;
+        let budget = brief.budget;
+        st.steps.entry(step).or_insert_with(|| {
+            let limit = Decimal::new(i64::from(budget.usd_cents), 2);
+            StepState {
+                meter: Arc::new(SpendMeter::new(
+                    Some(limit),
+                    Some(self.session_meter.clone()),
+                )),
+                counters: Default::default(),
+                clock: Arc::new(StepClock::new(
+                    self.clock.clone(),
+                    Duration::from_secs(u64::from(budget.wall_clock_s)),
+                )),
+                budget,
+            }
+        });
+        let step_meter = st.steps[&step].meter.clone();
+        let attempt = st
+            .tasks
+            .values()
+            .filter(|t| t.step == step)
+            .map(|t| t.counters.attempt)
+            .max()
+            .unwrap_or(0);
+        let mut cx = Cx::new(brief.kind);
+        cx.unattended = !self.attended;
+        st.tasks.insert(
+            id,
+            Task {
+                id,
+                step,
+                envelope,
+                state: TaskState::Queued,
+                counters: machine::TaskCounters {
+                    attempt,
+                    once: Default::default(),
+                },
+                cx,
+                dir: self.task_dir(id),
+                cancel: self.cancel.child_token(),
+                head: None,
+                share: Arc::new(SpendMeter::new(share, Some(step_meter))),
+                mark: None,
+                claimed_at: SystemTime::now(),
+                baseline: None,
+                busy: true,
+                paused: false,
+                slot: None,
+                waiting: false,
+                resume: None,
+                session: None,
+                checks: BTreeMap::new(),
+                kept_at: None,
+                partials: 0,
+                generation: 0,
+                delivered: false,
+                brief,
+            },
+        );
+        Ok(id)
+    }
+
+    /// Creates claimed task `id`'s directory and starts its driver.
+    pub(crate) fn launch(self: &Arc<Self>, id: TaskId) -> Result<(), String> {
+        if let Err(e) = create_private_dir(&self.root, &self.session_dir, &id.to_string()) {
+            {
+                let mut st = lock(&self.state);
+                let _ = self.move_locked(&mut st, id, Event::Cancel);
+                // No driver will run it: the lead's wait must not count it as busy.
+                if let Some(t) = st.tasks.get_mut(&id) {
+                    t.busy = false;
+                }
+            }
+            self.notify.notify_waiters();
+            return Err(format!(
+                "task {id} was claimed but its directory could not be created ({e}); it is \
+                 cancelled"
+            ));
+        }
+        let generation = lock(&self.state).tasks.get(&id).map_or(0, |t| t.generation);
+        let sup = self.clone();
+        tokio::spawn(DRIVER.scope(generation, async move {
+            sup.clone().drive(id).await;
+            sup.idle(id, generation).await;
+        }));
+        Ok(())
+    }
+
+    /// Runs task `id`, put back into Running by the lead, in a new sidekick session with
+    /// `note` (a retry, or an answer or raise with no session to resume); a task sent back
+    /// to Queued (after a failed setup) runs from its setup. `generation` is the task's
+    /// driver generation, bumped when the lead's decision was taken: the driver that ran
+    /// before it may still be on its way to idle, and must not touch this run.
+    pub(crate) fn rerun(self: &Arc<Self>, id: TaskId, note: String, generation: u64) {
+        let sup = self.clone();
+        tokio::spawn(DRIVER.scope(generation, async move {
+            let queued = sup.task_state(id) == Some(TaskState::Queued);
+            if queued {
+                sup.clone().drive(id).await;
+            } else {
+                sup.run_loop(id, note, false).await;
+            }
+            sup.idle(id, generation).await;
+        }));
     }
 
     /// `what`, then `error` inside an untrusted-data envelope: git's text can quote
@@ -762,7 +929,7 @@ impl Supervisor {
 
     /// The pre-delegation snapshot and sync (Rulings 33, 85 and 86): `Ok(Some(paths))` when a
     /// `-p` sync conflicted on paths not noted before.
-    async fn snapshot_and_sync(&self) -> Result<Option<Vec<PathBuf>>, String> {
+    pub(crate) async fn snapshot_and_sync(&self) -> Result<Option<Vec<PathBuf>>, String> {
         let held = LandingLock::acquire(&self.paths.fusor_dir, &self.user, || {})
             .await
             .map_err(|e| format!("the landing lock cannot be taken: {e}"))?;
@@ -874,8 +1041,15 @@ impl Supervisor {
                 return;
             }
         }
-        let mut first = true;
-        let mut note = String::new();
+        self.run_loop(id, String::new(), true).await;
+    }
+
+    /// Runs task `id`'s sidekick sessions, each while holding the sidekick slot, until the
+    /// task hands back to the lead or ends. `first` moves the task from Queued to Running
+    /// once the slot is held; `note` goes into the first session's brief.
+    pub(crate) async fn run_loop(self: &Arc<Self>, id: TaskId, note: String, first: bool) {
+        let mut first = first;
+        let mut note = note;
         loop {
             let Some(token) = lock(&self.state).tasks.get(&id).map(|t| t.cancel.clone()) else {
                 return;
@@ -955,40 +1129,69 @@ impl Supervisor {
     }
 
     /// The task's driver has finished with it.
-    fn idle(&self, id: TaskId) {
-        if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
-            t.busy = false;
-            t.slot = None;
+    /// Only the task's current driver (`generation`) clears its busy flag and slot: a
+    /// driver the lead's decision has replaced leaves the new run alone (review B1).
+    async fn idle(&self, id: TaskId, generation: u64) {
+        let hook = lock(&self.before_idle).as_ref().map(|h| h(id));
+        if let Some(h) = hook {
+            h.await;
+        }
+        {
+            let mut st = lock(&self.state);
+            if let Some(t) = st.tasks.get_mut(&id)
+                && t.generation == generation
+            {
+                t.busy = false;
+                t.slot = None;
+                // A task can go idle still Running (a provider pause): without the slot it
+                // spends no step time.
+                let step = t.step;
+                Self::sync_clock(&st, step);
+            }
         }
         self.notify.notify_waiters();
     }
 
     /// Builds the task's checkout and its directories and marker.
     async fn setup(&self, id: TaskId) -> Result<(), String> {
-        let (dir, base) = {
+        let (dir, base, made) = {
             let st = lock(&self.state);
             let t = &st.tasks[&id];
-            (t.dir.clone(), t.envelope.base_sha.clone())
+            (t.dir.clone(), t.envelope.base_sha.clone(), t.mark.is_some())
         };
         let (root, f) = (self.root.clone(), self.checkouts.clone());
         let pin = format!("refs/fusor/base/{}/{id}", self.session);
         let mark_text = format!("{}/{id}", self.session);
-        let mark = blocking(move || -> Result<TaskMark, String> {
-            for d in ["tmp", "cache", "notes"] {
-                create_private_dir(&root, &dir, d).map_err(|e| format!("{d}: {e}"))?;
-            }
-            let mark =
-                TaskMark::create(&root, &dir, &mark_text).map_err(|e| format!("mark: {e}"))?;
-            f.checkout(&base, &dir.join("work"), &pin)
-                .map_err(|e| format!("checkout: {e}"))?;
-            Ok(mark)
+        // Setup again after a failed one (the lead's answer) keeps the directories and the
+        // marker the first made, and builds only the checkout.
+        let (mark, checkout) = blocking(move || {
+            let mark = if made {
+                None
+            } else {
+                for d in ["tmp", "cache", "notes"] {
+                    if let Err(e) = create_private_dir(&root, &dir, d) {
+                        return (None, Err(format!("{d}: {e}")));
+                    }
+                }
+                match TaskMark::create(&root, &dir, &mark_text) {
+                    Ok(m) => Some(m),
+                    Err(e) => return (None, Err(format!("mark: {e}"))),
+                }
+            };
+            let checkout = f
+                .checkout(&base, &dir.join("work"), &pin)
+                .map(|_| ())
+                .map_err(|e| format!("checkout: {e}"));
+            (mark, checkout)
         })
         .await
-        .ok_or_else(|| "the setup task panicked".to_owned())??;
-        if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
+        .ok_or_else(|| "the setup task panicked".to_owned())?;
+        if let Some(mark) = mark
+            && let Some(t) = lock(&self.state).tasks.get_mut(&id)
+        {
             t.mark = Some(Arc::new(mark));
         }
-        Ok(())
+        checkout
     }
 
     /// The event for a task that `what` (could not be set up, could not start its sidekick),
@@ -1010,7 +1213,7 @@ impl Supervisor {
     }
 
     /// Runs one sidekick session on task `id`.
-    async fn run_sidekick(&self, id: TaskId, note: &str) -> Result<TurnOutcome, String> {
+    async fn run_sidekick(self: &Arc<Self>, id: TaskId, note: &str) -> Result<TurnOutcome, String> {
         let (brief, envelope, dir, clock, share, mark, cancel, attempt, step) = {
             let st = lock(&self.state);
             let t = &st.tasks[&id];
@@ -1076,6 +1279,9 @@ impl Supervisor {
         );
         let created = CreatedSession::child(&self.store, self.lead.lock(), meta)
             .map_err(|e| format!("creating the sidekick session: {e}"))?;
+        if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
+            t.session = Some(*created.id());
+        }
         let env = sidekick_env(
             &self.parent_env,
             &dir,
@@ -1098,7 +1304,11 @@ impl Supervisor {
             session: Some(created),
             approver: self.approver.clone(),
             overlay: Arc::new(PolicyOverlay::new()),
-            inbox: Some(Arc::new(TaskInbox { clock })),
+            inbox: Some(Arc::new(TaskInbox {
+                clock,
+                sup: Arc::downgrade(self),
+                id,
+            })),
             meter: Arc::new(SpendMeter::new(None, Some(share))),
             task: Some(id),
             parent_env: Some(env),
@@ -1133,18 +1343,7 @@ impl Supervisor {
             TurnOutcome::Paused { .. } => (Event::ProviderPause, None),
             _ => (Event::Crashed, None),
         };
-        let (report, truncated) = match report {
-            Some(r) => {
-                let (notes, cut) =
-                    cut_notes(&r.notes, self.limits.notes_words, self.limits.notes_chars);
-                (SidekickReport { notes, ..r }, cut)
-            }
-            None => (empty_report(), false),
-        };
-        let mut flags = Vec::new();
-        if truncated {
-            flags.push(Flag::NotesTruncated);
-        }
+        let (report, flags) = self.prepare_report(report);
         // The session has ended: a child that left its process groups (setsid) but kept the
         // task's mark would outlive it, so the mark is reaped before the task moves on.
         // Report Done reaps, and checks for foreign processes, itself.
@@ -1200,6 +1399,27 @@ impl Supervisor {
         }
     }
 
+    /// The report as the result carries it: `notes` cut to the limits (flagged
+    /// `NotesTruncated`), or an empty Blocked report when there is none.
+    pub(crate) fn prepare_report(
+        &self,
+        report: Option<SidekickReport>,
+    ) -> (SidekickReport, Vec<Flag>) {
+        let (report, truncated) = match report {
+            Some(r) => {
+                let (notes, cut) =
+                    cut_notes(&r.notes, self.limits.notes_words, self.limits.notes_chars);
+                (SidekickReport { notes, ..r }, cut)
+            }
+            None => (empty_report(), false),
+        };
+        let mut flags = Vec::new();
+        if truncated {
+            flags.push(Flag::NotesTruncated);
+        }
+        (report, flags)
+    }
+
     /// `Report Done`: reap, check for foreign processes, capture, then gates (Edit) or the
     /// citation check (Query).
     async fn report_done(&self, id: TaskId, report: SidekickReport, mut flags: Vec<Flag>) -> Next {
@@ -1210,27 +1430,7 @@ impl Supervisor {
         };
         let Some(mark) = mark else { return Next::Done };
         let reaped = self.reap_own(&dir, &mark).await;
-        for (f, marked) in reaped
-            .spared
-            .iter()
-            .map(|f| (f, f.marked.is_some()))
-            .chain(reaped.failed.iter().map(|(f, _)| (f, true)))
-        {
-            let _ = self.journal(&JournalEntry::ProcessLeftover {
-                task: Some(id),
-                pid: f.pid.as_raw_nonzero().get(),
-                cmd: f.cmd.clone(),
-                marked,
-            });
-        }
-        for u in &reaped.unreadable {
-            let _ = self.journal(&JournalEntry::ProcessLeftover {
-                task: Some(id),
-                pid: u.pid.as_raw_nonzero().get(),
-                cmd: "(unreadable)".into(),
-                marked: false,
-            });
-        }
+        self.journal_leftovers(id, &reaped, true);
         if refuses_capture(&reaped, claimed_at) {
             let ev = if self.attended {
                 Event::ForeignProcess
@@ -1279,13 +1479,19 @@ impl Supervisor {
     }
 
     /// Reaps task `id`'s mark once a session has ended, journalling what is left.
-    async fn reap_after_session(&self, id: TaskId) {
+    pub(crate) async fn reap_after_session(&self, id: TaskId) {
         let (dir, mark) = match lock(&self.state).tasks.get(&id) {
             Some(t) => (t.dir.clone(), t.mark.clone()),
             None => return,
         };
         let Some(mark) = mark else { return };
         let reaped = self.reap_own(&dir, &mark).await;
+        self.journal_leftovers(id, &reaped, false);
+    }
+
+    /// Journals what a reap of task `id` left: spared processes and failed kills, and, with
+    /// `unreadable`, the processes it could not inspect.
+    pub(crate) fn journal_leftovers(&self, id: TaskId, reaped: &reap::Reaped, unreadable: bool) {
         for (f, marked) in reaped
             .spared
             .iter()
@@ -1299,12 +1505,22 @@ impl Supervisor {
                 marked,
             });
         }
+        if unreadable {
+            for u in &reaped.unreadable {
+                let _ = self.journal(&JournalEntry::ProcessLeftover {
+                    task: Some(id),
+                    pid: u.pid.as_raw_nonzero().get(),
+                    cmd: "(unreadable)".into(),
+                    marked: false,
+                });
+            }
+        }
     }
 
     /// Kills and reaps the processes carrying the task's mark (Ruling 73); what is left in
     /// the task directory is spared. Fusor's own forks that have not executed are never
     /// counted (`reap`'s own-fork rule).
-    async fn reap_own(&self, dir: &Path, mark: &Arc<TaskMark>) -> reap::Reaped {
+    pub(crate) async fn reap_own(&self, dir: &Path, mark: &Arc<TaskMark>) -> reap::Reaped {
         let (d, m) = (dir.to_path_buf(), mark.clone());
         blocking(move || reap::kill_marked_in(&d, m.mark(), &[&m]))
             .await
@@ -1323,6 +1539,10 @@ impl Supervisor {
                 t.counters.attempt,
             )
         };
+        let hook = lock(&self.before_capture).as_ref().map(|h| h(id));
+        if let Some(h) = hook {
+            h.await;
+        }
         let mut tries = 0;
         let captured = loop {
             tries += 1;
@@ -1353,6 +1573,10 @@ impl Supervisor {
                 Err(e) => match self.move_task(id, Event::GatesFlaky) {
                     Ok(TaskState::Gates) => continue,
                     Ok(state) => break Err((state, e)),
+                    // The step was superseded meanwhile: the failure still reaches the lead.
+                    Err(_) if self.superseded_in_decision(id) => {
+                        break Err((TaskState::LeadDecision, e));
+                    }
                     Err(_) => return Next::Done,
                 },
             }
@@ -1423,7 +1647,13 @@ impl Supervisor {
                 GateVerdict::Fail => Event::GatesFailed,
                 GateVerdict::Retry => Event::GatesFlaky,
             };
-            match self.move_task(id, ev) {
+            let moved = match self.move_task(id, ev) {
+                // The step was superseded while the gates ran (ruling M1): the run's verdict,
+                // packet and result still reach the lead, with the task in Lead decision.
+                Err(_) if self.superseded_in_decision(id) => Ok(TaskState::LeadDecision),
+                m => m,
+            };
+            match moved {
                 Ok(TaskState::Gates) => continue,
                 Ok(state) => {
                     break self
@@ -1552,16 +1782,17 @@ impl Supervisor {
             Status::Failed
         };
         let checks = gr.checks.clone();
+        if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
+            t.checks = checks.clone();
+        }
         if state == TaskState::Running {
-            // A retry (Task 13 writes its notes file): the result is journalled, and the
-            // next attempt runs without waking the lead.
+            // A retry: the result is journalled, and the next attempt runs in a fresh
+            // context with the failure in `notes/retry-<attempt>.md`, without waking the lead
+            // (Rulings 71 and 83).
             let result = self.result(id, status, report, flags.to_vec(), packet, checks.clone());
             let _ = self.journal(&JournalEntry::TaskResult { task: id, result });
-            return Next::Again(format!(
-                "This is a new attempt: the previous attempt's acceptance commands failed \
-                 ({}). Fix the cause and call Report again.",
-                events::checks_line(order, &checks)
-            ));
+            let failure = self.gate_failure(id, gr, order).await;
+            return Next::Again(self.retry_note(id, &failure, &[]).await);
         }
         if state == TaskState::Parked {
             self.parked(id, "gates");
@@ -1818,7 +2049,7 @@ impl Supervisor {
 
     /// Journals the result and sends the lead its event (Rulings 59 and 89).
     #[allow(clippy::too_many_arguments)]
-    fn hand_back(
+    pub(crate) fn hand_back(
         &self,
         id: TaskId,
         state: TaskState,
@@ -1832,6 +2063,9 @@ impl Supervisor {
         )>,
         extra: Extra,
     ) {
+        if stale(&lock(&self.state), id) {
+            return;
+        }
         let (packet, checks, hx) = match gates {
             Some((p, c, hx)) => (p, c, Some(hx)),
             None => (None, BTreeMap::new(), None),
@@ -1852,6 +2086,9 @@ impl Supervisor {
             .is_err()
         {
             return;
+        }
+        if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
+            t.delivered = true;
         }
         let attempt = lock(&self.state)
             .tasks
@@ -1953,6 +2190,9 @@ impl Supervisor {
     /// lead's inbox never sees the task waiting without its result.
     fn deliver(&self, id: TaskId, text: String) {
         let mut st = lock(&self.state);
+        if stale(&st, id) {
+            return;
+        }
         if let Some(t) = st.tasks.get_mut(&id) {
             t.busy = false;
         }
@@ -1994,7 +2234,7 @@ impl Supervisor {
     /// `Delegate cancel` (and the interrupt): cancels the task, kills and reaps its processes
     /// and keeps its directory.
     pub(crate) async fn cancel_task(&self, task: TaskId, reason: &str) -> Result<String, String> {
-        let (dir, mark, token) = {
+        {
             let mut st = lock(&self.state);
             match self.move_locked(&mut st, task, Event::Cancel) {
                 Ok(_) => {}
@@ -2007,8 +2247,24 @@ impl Supervisor {
                 Err(MoveError::Stopped(s)) => return Err(s.message()),
                 Err(MoveError::NoTask) => return Err(format!("there is no task {task}")),
             }
-            let t = &st.tasks[&task];
-            (t.dir.clone(), t.mark.clone(), t.cancel.clone())
+        }
+        self.stop_processes(task).await;
+        Ok(format!(
+            "{{\"task\":\"{task}\",\"state\":\"cancelled\",\"reason\":{}}}",
+            serde_json::Value::String(reason.to_owned())
+        ))
+    }
+
+    /// Ends a task the machine has just cancelled: cancels its sidekick session and its gate
+    /// run, then kills and reaps its marked processes, journalling what is left. Its
+    /// directory is kept.
+    pub(crate) async fn stop_processes(&self, task: TaskId) {
+        let Some((dir, mark, token)) = lock(&self.state)
+            .tasks
+            .get(&task)
+            .map(|t| (t.dir.clone(), t.mark.clone(), t.cancel.clone()))
+        else {
+            return;
         };
         token.cancel();
         if let Some(m) = mark {
@@ -2024,10 +2280,6 @@ impl Supervisor {
                 });
             }
         }
-        Ok(format!(
-            "{{\"task\":\"{task}\",\"state\":\"cancelled\",\"reason\":{}}}",
-            serde_json::Value::String(reason.to_owned())
-        ))
     }
 
     /// The lead's cancel token fired (Ruling 64): every live task is cancelled.
@@ -2187,7 +2439,7 @@ enum Next {
 }
 
 /// Extra items a result carries.
-enum Extra {
+pub(crate) enum Extra {
     None,
     Foreign {
         pids: String,
@@ -2198,7 +2450,7 @@ enum Extra {
 }
 
 /// Runtime lines for a gated result's header.
-struct HeaderExtra {
+pub(crate) struct HeaderExtra {
     checks: String,
     notes: Vec<String>,
 }
