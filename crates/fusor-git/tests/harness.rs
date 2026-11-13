@@ -1397,3 +1397,42 @@ fn feed_copies_info_attributes_and_check_attr_reads_them_at_a_harness_commit() {
     );
     assert_eq!(c.check(Path::new("new.txt")).unwrap(), None);
 }
+
+#[test]
+fn the_global_attributes_file_ranks_below_the_repos_gitattributes() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    // The user's global attributes file, git's default location under the fixture HOME.
+    fs::create_dir_all(fx.home.join(".config/git")).unwrap();
+    fs::write(
+        fx.home.join(".config/git/attributes"),
+        "*.secret -filter\n*.age filter=age\n",
+    )
+    .unwrap();
+    fs::write(repo.join(".gitattributes"), "*.secret filter=git-crypt\n").unwrap();
+    fx.git(&repo, &["add", "-A"]);
+    fx.git(&repo, &["commit", "-q", "-m", "attrs"]);
+    let (_, h) = fed_harness(&fx, &repo);
+    let head = fx.head(&repo);
+    let paths = [PathBuf::from("a.secret"), PathBuf::from("b.age")];
+    let found = h.conversion_attrs(&paths, &head).unwrap();
+    // The repo's .gitattributes outranks the global file, as in git.
+    assert_eq!(
+        found.get(Path::new("a.secret")).map(String::as_str),
+        Some("filter=git-crypt")
+    );
+    // Where the repo says nothing, the global file still applies.
+    assert_eq!(
+        found.get(Path::new("b.age")).map(String::as_str),
+        Some("filter=age")
+    );
+    let mut c = h.conversion_checker(&head).unwrap();
+    assert_eq!(
+        c.check(Path::new("new.secret")).unwrap().as_deref(),
+        Some("filter=git-crypt")
+    );
+    assert_eq!(
+        c.check(Path::new("new.age")).unwrap().as_deref(),
+        Some("filter=age")
+    );
+}

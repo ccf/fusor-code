@@ -1399,6 +1399,17 @@ async fn lead_cancel_token_cancels_live_tasks() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn task_capture_flags_filtered_files_and_keeps_their_plaintext_out() {
+    filtered_capture(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_global_unset_filter_does_not_outrank_the_repos_filter() {
+    // The user's global attributes file says `-filter` for the same names; the repo's
+    // .gitattributes outranks it, as in git (review N3).
+    filtered_capture(true).await;
+}
+
+async fn filtered_capture(global_unset: bool) {
     let repo = Repo::with(&[
         (
             ".gitattributes",
@@ -1406,6 +1417,14 @@ async fn task_capture_flags_filtered_files_and_keeps_their_plaintext_out() {
         ),
         ("secret.txt", "ciphertext\n"),
     ]);
+    if global_unset {
+        fs::create_dir_all(repo.home.join(".config/git")).unwrap();
+        fs::write(
+            repo.home.join(".config/git/attributes"),
+            "secret.txt -filter\n*.secret -filter\n",
+        )
+        .unwrap();
+    }
     let h = H::try_new(repo, Opts::default()).await.unwrap();
     h.router.sidekick(
         "t1",

@@ -161,9 +161,13 @@ pub fn capture_task(
     {
         redefined.extend(macro_names(&data));
     }
-    let info = h.path().join("info").join("attributes");
-    if let Some(data) = read_rules_file(&info, cap).map_err(|e| refused(&info, e))? {
-        redefined.extend(macro_names(&data));
+    for file in [
+        h.path().join("info").join("attributes"),
+        h.path().join(crate::GLOBAL_ATTRIBUTES),
+    ] {
+        if let Some(data) = read_rules_file(&file, cap).map_err(|e| refused(&file, e))? {
+            redefined.extend(macro_names(&data));
+        }
     }
     let paths: Vec<PathBuf> = entries.into_iter().map(|e| e.path).collect();
     let keep_base = h.conversion_attrs(&paths, base)?;

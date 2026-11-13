@@ -233,37 +233,48 @@ impl HarnessRepo {
         self.copy_attributes(user)
     }
 
-    /// Writes the user's attribute files that apply outside the tree (the global
-    /// `core.attributesFile`, then the repo's `info/attributes`, which wins) as this repo's
-    /// `info/attributes`, so `check-attr` here answers as the user's git would (Ruling 48).
-    /// A file that exists but cannot be read fails the feed: its rules cannot be known.
+    /// Copies the user's attribute files that apply outside the tree, keeping git's order of
+    /// precedence (Ruling 48): the repo's `info/attributes`, which outranks every
+    /// `.gitattributes`, becomes this repo's `info/attributes`; the global
+    /// `core.attributesFile`, which ranks below them, becomes [`crate::GLOBAL_ATTRIBUTES`],
+    /// which this repo's `check-attr` reads as its `core.attributesFile` (review N3). A file
+    /// that exists but cannot be read fails the feed: its rules cannot be known.
     fn copy_attributes(&self, user: &UserRepo) -> Result<(), GitError> {
-        let mut files = user.attribute_files()?;
-        // `attribute_files` lists `info/attributes` first; the global file has lower priority.
-        files.rotate_left(1);
-        let mut text = Vec::new();
-        for f in files {
-            match crate::capture::read_rules_file(&f, ATTRIBUTES_CAP) {
-                Ok(Some(data)) => {
-                    text.extend_from_slice(&data);
-                    if !data.ends_with(b"\n") {
-                        text.push(b'\n');
+        let files = user.attribute_files()?;
+        let read = |files: &[PathBuf]| -> Result<Vec<u8>, GitError> {
+            let mut text = Vec::new();
+            for f in files {
+                match crate::capture::read_rules_file(f, ATTRIBUTES_CAP) {
+                    Ok(Some(data)) => {
+                        text.extend_from_slice(&data);
+                        if !data.ends_with(b"\n") {
+                            text.push(b'\n');
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        return Err(GitError::Refused(format!(
+                            "{} cannot be read ({e}); its attributes cannot be checked",
+                            f.display()
+                        )));
                     }
                 }
-                Ok(None) => {}
-                Err(e) => {
-                    return Err(GitError::Refused(format!(
-                        "{} cannot be read ({e}); its attributes cannot be checked",
-                        f.display()
-                    )));
-                }
             }
-        }
+            Ok(text)
+        };
+        // `attribute_files` lists the repo's `info/attributes` first, then the global file.
+        let (repo, global) = files.split_at(files.len().min(1));
+        let (repo, global) = (read(repo)?, read(global)?);
+        let write = |to: PathBuf, bytes: &[u8]| -> Result<(), GitError> {
+            let tmp = to.with_extension(format!("tmp-{}", std::process::id()));
+            fs::write(&tmp, bytes)?;
+            fs::rename(&tmp, &to)?;
+            Ok(())
+        };
         let info = self.path.join("info");
         fs::create_dir_all(&info)?;
-        let tmp = info.join(format!("attributes.tmp-{}", std::process::id()));
-        fs::write(&tmp, &text)?;
-        fs::rename(&tmp, info.join("attributes"))?;
+        write(info.join("attributes"), &repo)?;
+        write(self.path.join(crate::GLOBAL_ATTRIBUTES), &global)?;
         Ok(())
     }
 

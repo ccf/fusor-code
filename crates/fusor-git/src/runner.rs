@@ -694,8 +694,12 @@ impl HarnessGit {
         check_attr_with(self.check_attr_command(attrs, source), paths)
     }
 
+    /// `check-attr` with the copy of the user's global attributes file as its
+    /// `core.attributesFile`, so it ranks below every `.gitattributes` as in git (review N3).
     fn check_attr_command(&self, attrs: &[&str], source: &GitSha) -> Command {
-        let mut cmd = self.command(&[OsStr::new("check-attr")]);
+        let mut global = std::ffi::OsString::from("core.attributesFile=");
+        global.push(self.git_dir.join(crate::GLOBAL_ATTRIBUTES));
+        let mut cmd = self.command(&[OsStr::new("-c"), &global, OsStr::new("check-attr")]);
         attr_args(&mut cmd, attrs, source);
         cmd
     }

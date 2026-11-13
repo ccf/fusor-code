@@ -37,6 +37,10 @@ pub mod task_fs;
 mod user_repo;
 mod walk;
 
+/// The harness repo's copy of the user's global `core.attributesFile`, read by its
+/// `check-attr` as its own `core.attributesFile` (Ruling 48).
+pub const GLOBAL_ATTRIBUTES: &str = "fusor-global-attributes";
+
 pub use borrower::{Borrower, BorrowerFactory, CheckoutFactory, FreshBorrower};
 #[cfg(any(test, feature = "test-util"))]
 pub use capture::capture_with_hook;
