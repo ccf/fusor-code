@@ -1541,3 +1541,35 @@ fn runner_options_before_the_subcommand_are_sticky() {
         assert_allowed_du(&e, &allow, cmd);
     }
 }
+
+/// PR #35: a Bash read of a toolchain directory is scanned for toolchain secrets, as the
+/// file tools' reads are.
+#[test]
+fn bash_toolchain_directory_reads_skip_secret_files() {
+    let e = Env::new();
+    let sub = e.home.join(".cache/pip/subdir");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("token"), "secret").unwrap();
+    let dir = sub.display().to_string();
+    let du = e.worker(PermissionMode::Default, true);
+    let bypass = e.worker(PermissionMode::BypassPermissions, false);
+    for cmd in [
+        format!("rg . {dir}"),
+        format!("ls {dir}"),
+        format!("grep -r x {dir}"),
+        format!("find {dir} -name token -exec cat {{}} ;"),
+        format!("cat {dir}/*"),
+        format!("cat {dir}/token"),
+    ] {
+        assert_ne!(bash(&du, &cmd, &e.work), Decision::Allow, "{cmd}");
+        assert_ne!(bash(&bypass, &cmd, &e.work), Decision::Allow, "{cmd}");
+    }
+    // A toolchain directory holding no secret is still readable.
+    let clean = e.home.join(".cache/pip/clean");
+    fs::create_dir_all(&clean).unwrap();
+    fs::write(clean.join("a.whl"), "x").unwrap();
+    assert_eq!(
+        bash(&du, &format!("rg x {}", clean.display()), &e.work),
+        Decision::Allow
+    );
+}

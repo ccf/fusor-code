@@ -2334,6 +2334,18 @@ fn edit(cx: &Ctx, call: &ToolCall) -> Outcome {
     )
 }
 
+/// Whether a worker may read `path` as a toolchain path: it lies under a toolchain
+/// directory, is not secret, and, as a directory, holds no toolchain secret (a file named
+/// `token`, Spike 17's names, M0's secrets) within the bounded scan, as the file tools'
+/// recursive reads require.
+fn toolchain_read_without_secrets(cx: &Ctx, w: &WorkerCx, path: &Path) -> bool {
+    w.toolchain_read(path)
+        && !(path.is_dir()
+            && scan_for_secrets(path, true, false, &|f| {
+                is_toolchain_secret(f) || cx.secrecy(f) != Secrecy::Not
+            }))
+}
+
 /// A harness tool: Allow unless a deny or ask rule names it.
 fn harness_tool(p: &Policy, call: &ToolCall) -> Outcome {
     match other(p, call) {
@@ -2746,7 +2758,9 @@ fn worker_bash(
             let outside = cwds
                 .iter()
                 .flat_map(|cwd| resolve(word, cwd, &p.home))
-                .find(|path| !w.inside_task(path) && (writes || !w.toolchain_read(path)));
+                .find(|path| {
+                    !w.inside_task(path) && (writes || !toolchain_read_without_secrets(cx, w, path))
+                });
             if let Some(path) = outside {
                 asks.push((
                     AskKind::Sticky,
