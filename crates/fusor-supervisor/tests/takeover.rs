@@ -396,6 +396,49 @@ async fn two_takeovers_are_each_charged_the_lead_usage() {
     assert_eq!(h.sup.task_state(TaskId(2)), Some(TaskState::Abandoned));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parked_takeover_is_not_charged() {
+    let h = H::new(Opts {
+        attended: false,
+        ..Opts::default()
+    })
+    .await;
+    blocked_task(&h, "t1").await;
+    take_over(&h, "t1").await;
+    assert!(lead_spends(&h, "0.30").await.is_empty());
+    assert_eq!(
+        h.sup.takeover_spent(TaskId(1)),
+        Some("0.30".parse().unwrap())
+    );
+    // Unattended, a second end of turn with t1 still waiting parks it.
+    for _ in 0..2 {
+        let _ = h
+            .inbox
+            .wait(
+                fusor_agent::Pause::EndTurn,
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+    }
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Parked));
+    assert!(h.overlay.write_roots().is_empty());
+    // Spend and time while parked are not the takeover's.
+    assert!(lead_spends(&h, "5.00").await.is_empty());
+    use fusor_provider::retry::Clock;
+    futures::FutureExt::now_or_never(h.clock.sleep(Duration::from_secs(700))).unwrap();
+    assert_eq!(
+        h.sup.user_answered_for_tests(TaskId(1)),
+        Some(TaskState::Takeover)
+    );
+    assert_eq!(
+        h.sup.takeover_spent(TaskId(1)),
+        Some("0.30".parse().unwrap())
+    );
+    assert!(lead_spends(&h, "0").await.is_empty());
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Takeover));
+    assert_eq!(h.overlay.write_roots(), vec![work(&h, 1)]);
+}
+
 // ---- transcripts and gate logs ----
 
 #[tokio::test(flavor = "multi_thread")]

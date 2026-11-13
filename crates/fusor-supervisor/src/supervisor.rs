@@ -496,6 +496,22 @@ impl Supervisor {
         *lock(&self.before_capture) = Some(hook);
     }
 
+    /// Answers a parked task as the review queue will (M2's `UserAnswered`, dormant in plan
+    /// 1), for tests; returns the state it returns to.
+    #[doc(hidden)]
+    pub fn user_answered_for_tests(&self, task: TaskId) -> Option<TaskState> {
+        self.move_task(task, Event::UserAnswered).ok()
+    }
+
+    /// The dollars a task's step's takeover meter has spent, if it has one, for tests.
+    #[doc(hidden)]
+    pub fn takeover_spent(&self, task: TaskId) -> Option<Decimal> {
+        let mut st = lock(&self.state);
+        self.charge_takeovers(&mut st);
+        let step = st.tasks.get(&task)?.step;
+        st.steps.get(&step)?.takeover.as_ref().map(|m| m.spent)
+    }
+
     /// Stops the supervisor as a journal failure does (Ruling 63), for tests.
     #[doc(hidden)]
     pub fn stop_for_tests(&self, reason: &str) {
