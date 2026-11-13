@@ -209,7 +209,9 @@ impl Supervisor {
                 }
                 Ok(())
             }
-            Err(reason) => {
+            // Kept for the files as the rebuild last read them, so the next check over the same
+            // files neither rebuilds nor reports again.
+            Err((now, reason)) => {
                 let mut st = lock(&self.state);
                 let text = format!(
                     "<fusor_event kind=\"policy_rebuild_failed\">\nThese policy files changed: \
@@ -245,7 +247,10 @@ impl Supervisor {
     /// rebuild is journalled as `PolicyRebuilt`, swapped in with its hashes under one lock,
     /// handed to every task's session and the lead through their overlays, and reported to
     /// the lead.
-    async fn rebuild(&self, mut before: PolicyHashes) -> Result<Vec<TaskId>, String> {
+    async fn rebuild(
+        &self,
+        mut before: PolicyHashes,
+    ) -> Result<Vec<TaskId>, (PolicyHashes, String)> {
         let what = "the policy could not be rebuilt from them";
         for _ in 0..REBUILD_TRIES {
             let mut policy = match (self.reload_policy)() {
@@ -253,16 +258,22 @@ impl Supervisor {
                 Err(e) => {
                     // A file read half written fails the reload: if the files changed
                     // meanwhile, the next try reads them whole.
-                    let after = self.policy_hashes_now().await?;
+                    let after = self
+                        .policy_hashes_now()
+                        .await
+                        .map_err(|e| (before.clone(), e))?;
                     if after != before {
                         before = after;
                         continue;
                     }
-                    return Err(self.wrapped_error(what, &e));
+                    return Err((before, self.wrapped_error(what, &e)));
                 }
             };
             Self::pin_approval(&lock(&self.base_policy), &mut policy);
-            let after = self.policy_hashes_now().await?;
+            let after = self
+                .policy_hashes_now()
+                .await
+                .map_err(|e| (before.clone(), e))?;
             if after != before {
                 before = after;
                 continue;
@@ -273,7 +284,8 @@ impl Supervisor {
             let e = JournalEntry::PolicyRebuilt {
                 policy_hashes: after.clone(),
             };
-            self.append(&mut st, &e).map_err(|s| s.message())?;
+            self.append(&mut st, &e)
+                .map_err(|s| (after.clone(), s.message()))?;
             let files = changed(&st.policy_hashes, &after);
             *lock(&self.base_policy) = policy.clone();
             st.policy_hashes = after;
@@ -291,23 +303,38 @@ impl Supervisor {
             // A task whose own policy cannot be built from the rebuild must not go on under
             // the old one: its session denies everything from its next call, and the task is
             // cancelled (re-review m2).
-            let mut cancelled = Vec::new();
+            let (mut cancelled, mut stuck) = (Vec::new(), Vec::new());
             for (id, o) in sessions {
                 match self.worker_policy_on(&st, &policy, id) {
                     Ok(p) => o.set_base(Some(p)),
                     Err(e) => {
                         o.set_base(Some(deny_all(&policy)));
+                        // Journalled as what happened: cancelled, or, if the move failed, left
+                        // denied everything.
+                        let moved = self.move_locked(&mut st, id, Event::Cancel).is_ok();
+                        let outcome = if moved {
+                            "so it is cancelled"
+                        } else {
+                            "and it could not be cancelled, so its session denies every tool"
+                        };
                         let _ = self.append(
                             &mut st,
                             &JournalEntry::Reconciled {
                                 report: format!(
                                     "{id} policy rebuild: its sidekick policy could not be \
-                                     built ({e}), so it is cancelled"
+                                     built ({e}), {outcome}"
                                 ),
                             },
                         );
-                        if self.move_locked(&mut st, id, Event::Cancel).is_ok() {
+                        if moved {
+                            // Its session and gate run stop now, all at once; the caller
+                            // reaps after the lock is released.
+                            if let Some(t) = st.tasks.get(&id) {
+                                t.cancel.cancel();
+                            }
                             cancelled.push(id);
+                        } else {
+                            stuck.push(id);
                         }
                     }
                 }
@@ -317,6 +344,13 @@ impl Supervisor {
                  The policy was rebuilt from them, and it applies to every task, and to you, \
                  from its next tool call. Tasks keep their state and their results.\n"
             );
+            for id in &stuck {
+                text.push_str(&format!(
+                    "{id}'s sidekick policy could not be built from the rebuilt policy, and \
+                     it could not be cancelled: its session denies every tool. Cancel it with \
+                     Delegate cancel.\n"
+                ));
+            }
             for id in &cancelled {
                 text.push_str(&format!(
                     "{id} is cancelled: its sidekick policy could not be built from the \
@@ -346,9 +380,12 @@ impl Supervisor {
             self.queue(&mut st, LeadEvent::runtime(text));
             return Ok(cancelled);
         }
-        Err(format!(
-            "{what}: the files kept changing while it was rebuilt ({REBUILD_TRIES} tries); wait \
-             until they are saved, then try again"
+        Err((
+            before,
+            format!(
+                "{what}: the files kept changing while it was rebuilt ({REBUILD_TRIES} tries); \
+                 wait until they are saved, then try again"
+            ),
         ))
     }
 

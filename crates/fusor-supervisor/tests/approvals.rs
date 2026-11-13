@@ -1489,3 +1489,35 @@ async fn a_sidekicks_rebuild_cancels_another_drivers_task() {
             && report.ends_with("so it is cancelled")
     )));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_rebuild_is_reported_once() {
+    // Every try of the first rebuild finds the files changed again; then they settle.
+    let (h, calls) = reload_hook(
+        |n, path| {
+            if n <= 3 {
+                write_settings(path, &[&format!("Bash(cat f{n}.txt)")]);
+            }
+        },
+        |_| {},
+    )
+    .await;
+    write_settings(&settings(&h), &[]);
+    let s = h.add_step("write done.txt").await;
+    let out = h.start(&s, &done_brief()).await;
+    assert!(out.is_error, "{}", out.content);
+    assert_eq!(*calls.lock().unwrap(), 3);
+    // The failure is kept for the files as the rebuild last read them: the next check
+    // neither rebuilds nor reports again.
+    let point = h.inbox.at_safe_point().await;
+    let ev: String = point.events.iter().map(|e| e.text.clone()).collect();
+    assert_eq!(
+        ev.matches("kind=\"policy_rebuild_failed\"").count(),
+        1,
+        "{ev}"
+    );
+    assert!(!ev.contains("kind=\"policy_changed\""), "{ev}");
+    let point = h.inbox.at_safe_point().await;
+    assert!(point.events.is_empty(), "{:?}", point.events);
+    assert_eq!(*calls.lock().unwrap(), 3);
+}
