@@ -36,7 +36,7 @@ fn command_env(
 ) -> std::collections::BTreeMap<String, String> {
     let parent = ctx.parent_env();
     match ctx.tasks_dir() {
-        Some(tasks) if in_tasks_dir(command, cwd, &tasks, parent.get("HOME")) => {
+        Some(tasks) if in_tasks_dir(command, cwd, &tasks, &parent) => {
             crate::task_env::stripped_env(&parent, ctx.keep_remote())
         }
         _ => child_env(&parent),
@@ -46,13 +46,20 @@ fn command_env(
 /// Whether `command`, run from `cwd`, may run in the tasks root, erring toward yes:
 /// - its working directory is there;
 /// - a word of it (an argument, the command name, a redirect target or an assignment
-///   value, taken after an `=`), with a leading `~` or `$HOME` expanded from `home`,
-///   resolves there from `cwd`, lexically or with its links resolved (a bare-name link
-///   included);
+///   value, taken after an `=`), with a leading `~` and each `$NAME` or `${NAME}` the
+///   parent environment sets expanded, resolves there from `cwd`, lexically or with its
+///   links resolved (a bare-name link included);
 /// - a `cd`, `pushd` or `-C` argument, or a word with a `/`, still holds a `$` or a
-///   backtick after that, so where it leads is known only at run time (review m-D2);
+///   backtick after that, and the literal text before it is empty or itself resolves
+///   there (review m-D2 and n2: `cd "$X"` does, `refs/heads/$BR` does not);
+/// - a `$(...)` or backtick substitution does, read as a command of its own;
 /// - it does not parse.
-fn in_tasks_dir(command: &str, cwd: &Path, tasks: &Path, home: Option<&String>) -> bool {
+fn in_tasks_dir(
+    command: &str,
+    cwd: &Path,
+    tasks: &Path,
+    env: &std::collections::BTreeMap<String, String>,
+) -> bool {
     let roots: Vec<PathBuf> = std::iter::once(tasks.to_path_buf())
         .chain(std::fs::canonicalize(tasks).ok())
         .collect();
@@ -66,22 +73,10 @@ fn in_tasks_dir(command: &str, cwd: &Path, tasks: &Path, home: Option<&String>) 
     if under(cwd) {
         return true;
     }
+    // The parser descends into command substitutions, so each is checked as a command of
+    // its own; in the word holding it, it is a run-time part.
     let Ok(cmds) = fusor_policy::split_commands(command) else {
         return true;
-    };
-    let expand = |w: &str| -> String {
-        let w = w.trim_matches(|c| c == '"' || c == '\'');
-        let Some(home) = home else {
-            return w.to_owned();
-        };
-        for prefix in ["${HOME}", "$HOME", "~"] {
-            if let Some(rest) = w.strip_prefix(prefix)
-                && (rest.is_empty() || rest.starts_with('/'))
-            {
-                return format!("{home}{rest}");
-            }
-        }
-        w.to_owned()
     };
     for c in &cmds {
         let mover = c
@@ -99,10 +94,15 @@ fn in_tasks_dir(command: &str, cwd: &Path, tasks: &Path, home: Option<&String>) 
         for (word, cd_arg) in words {
             let dir_arg = cd_arg || after_c;
             after_c = word == "-C";
-            let value = word.rsplit_once('=').map_or(word, |(_, v)| v);
-            let w = expand(value);
-            if (w.contains('$') || w.contains('`')) && (dir_arg || w.contains('/')) {
-                return true;
+            let word = substitutions(word);
+            let value = word.rsplit_once('=').map_or(word.as_str(), |(_, v)| v);
+            let w = expand(value, env);
+            if let Some(at) = w.find(['$', '`']) {
+                let prefix = &w[..at];
+                if (dir_arg || w.contains('/')) && (prefix.is_empty() || under(&cwd.join(prefix))) {
+                    return true;
+                }
+                continue;
             }
             if !w.is_empty() && under(&cwd.join(&w)) {
                 return true;
@@ -110,6 +110,92 @@ fn in_tasks_dir(command: &str, cwd: &Path, tasks: &Path, home: Option<&String>) 
         }
     }
     false
+}
+
+/// `word` with each `$(...)` and backtick substitution replaced by a lone `$`, a run-time
+/// part. An unclosed one is left in place.
+fn substitutions(word: &str) -> String {
+    let mut out = String::new();
+    let mut rest = word;
+    loop {
+        let paren = rest.find("$(");
+        let tick = rest.find('`');
+        let (at, close) = match (paren, tick) {
+            (Some(p), Some(t)) if t < p => (t, None),
+            (Some(p), _) => (p, Some(())),
+            (None, Some(t)) => (t, None),
+            (None, None) => break,
+        };
+        out.push_str(&rest[..at]);
+        let body_start = if close.is_some() { at + 2 } else { at + 1 };
+        let end = if close.is_some() {
+            let mut level = 1;
+            rest[body_start..]
+                .char_indices()
+                .find(|(_, ch)| {
+                    match ch {
+                        '(' => level += 1,
+                        ')' => level -= 1,
+                        _ => {}
+                    }
+                    level == 0
+                })
+                .map(|(i, _)| body_start + i)
+        } else {
+            rest[body_start..].find('`').map(|i| body_start + i)
+        };
+        let Some(end) = end else {
+            out.push_str(&rest[at..]);
+            rest = "";
+            break;
+        };
+        out.push('$');
+        rest = &rest[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `w` unquoted, with a leading `~` and every `$NAME` and `${NAME}` that `env` sets
+/// replaced by its value; others are left as they are.
+fn expand(w: &str, env: &std::collections::BTreeMap<String, String>) -> String {
+    let w = w.trim_matches(|c| c == '"' || c == '\'');
+    let mut w = w.to_owned();
+    if let Some(home) = env.get("HOME")
+        && let Some(rest) = w.strip_prefix('~')
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        w = format!("{home}{rest}");
+    }
+    let mut out = String::new();
+    let mut rest = w.as_str();
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let (name, len) = if let Some(b) = after.strip_prefix('{') {
+            match b.find('}') {
+                Some(e) => (&b[..e], e + 2),
+                None => ("", 0),
+            }
+        } else {
+            let n = after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(after.len());
+            (&after[..n], n)
+        };
+        match env.get(name).filter(|_| !name.is_empty()) {
+            Some(v) => {
+                out.push_str(v);
+                rest = &after[len..];
+            }
+            None => {
+                out.push('$');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `p` with `.` and `..` removed lexically.

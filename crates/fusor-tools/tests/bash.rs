@@ -763,6 +763,7 @@ async fn lead_bash_reaching_the_tasks_root_by_other_routes_is_stripped() {
         ("AWS_PROFILE", "lead-profile"),
         ("PGPASSWORD", "lead-db-password"),
         ("WORK_DIR", work.to_str().unwrap()),
+        ("TMPDIR", "/tmp"),
     ]);
     f.ctx = f.ctx.with_parent_env(parent);
     f.ctx.set_tasks_dir(Some(tasks.clone()));
@@ -780,6 +781,12 @@ async fn lead_bash_reaching_the_tasks_root_by_other_routes_is_stripped() {
         "cd \"$WORK_DIR\" && env".to_string(),
         // A path handed to the command in a variable: only the assignment value says where.
         format!("X={w} env"),
+        // A substitution is a command of its own: only reading it as one sees this.
+        "echo \"$(cd lnk && env)\"".to_string(),
+        // A directory known only at run time: only the empty-prefix rule sees it.
+        "cd \"$NOT_SET_HERE\"; env".to_string(),
+        // A literal part in the tasks root before a run-time part.
+        "cat \"lnk/$NOT_SET_HERE\" 2>/dev/null; env".to_string(),
     ] {
         let out = f.call("Bash", json!({ "command": command })).await;
         for v in ["lead-profile", "lead-db-password"] {
@@ -787,8 +794,18 @@ async fn lead_bash_reaching_the_tasks_root_by_other_routes_is_stripped() {
         }
         *f.ctx.cwd.lock().unwrap() = f.root.clone();
     }
-    // Plain commands in the repo keep the lead's environment.
-    for command in ["env", "cd . && env", "ls ~ >/dev/null; env"] {
+    // Plain commands in the repo keep the lead's environment, run-time words included
+    // when their literal part is not in the tasks root (review n2). `false &&` keeps git
+    // and gh from running; only the words matter.
+    for command in [
+        "env",
+        "cd . && env",
+        "ls ~ >/dev/null; env",
+        "false && git push origin \"HEAD:refs/heads/$BR\"; env",
+        "false && git commit -m \"a/b in $BR\"; env",
+        "false && cat \"$TMPDIR/x\"; env",
+        "false && gh pr create --body \"$(cat ./body.md)\"; env",
+    ] {
         let out = f.call("Bash", json!({ "command": command })).await;
         assert!(out.content.contains("lead-profile"), "{command}: {out:?}");
     }
