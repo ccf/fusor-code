@@ -33,6 +33,19 @@ impl ToolRegistry {
         }
     }
 
+    /// The sidekick's base tools: M0's seven, in M0's order. The supervisor appends `Report`
+    /// with [`ToolRegistry::with`].
+    pub fn sidekick_default() -> Self {
+        Self::m0_default()
+    }
+
+    /// `self` with `tool` appended. Tools are offered in the order they were added, which
+    /// stays fixed for the registry's life.
+    pub fn with(mut self, tool: Box<dyn Tool>) -> Self {
+        self.tools.push(tool);
+        self
+    }
+
     /// Every tool's spec, in registration order.
     pub fn specs(&self) -> Vec<ToolSpec> {
         self.tools.iter().map(|t| t.spec()).collect()

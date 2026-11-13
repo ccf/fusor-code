@@ -8,10 +8,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::{Args, ValueEnum};
-use fusor_agent::{LeadConfig, Session, SessionDeps, SessionError, TurnOutcome};
+use fusor_agent::{
+    DenyAll, LeadConfig, Session, SessionDeps, SessionError, SpendMeter, TurnOutcome,
+};
 use fusor_config::{MergedSettings, OnDemand, TrustState, load_launch_instructions, load_settings};
-use fusor_policy::{PermissionMode, Policy};
-use fusor_protocol::{CacheTtl, Effort, ModelRef, ProviderId};
+use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
+use fusor_protocol::{AgentRole, CacheTtl, Effort, ModelRef, ProviderId};
 use fusor_provider::anthropic::AnthropicProvider;
 use fusor_provider::models::{Choice, OverrideError, choose, opusplan_note};
 use fusor_provider::pricing::PriceTable;
@@ -330,6 +332,19 @@ fn prepare(args: RunArgs) -> Result<Plan, u8> {
         clock: Arc::new(SystemClock),
         cwd: paths.cwd.clone(),
         project_root: root.clone(),
+        session: None,
+        // Unattended: the policy turns every Ask into a Deny, so this is never consulted.
+        approver: Arc::new(DenyAll),
+        overlay: Arc::new(PolicyOverlay::new()),
+        inbox: None,
+        // The lead's meter is the only budget the session reads.
+        meter: Arc::new(SpendMeter::new(args.max_budget_usd, None)),
+        task: None,
+        parent_env: None,
+        timeout_cap: None,
+        system: None,
+        stored: None,
+        nonces: None,
     };
     let cfg = LeadConfig {
         model: ModelRef {
@@ -343,6 +358,9 @@ fn prepare(args: RunArgs) -> Result<Plan, u8> {
         budget_usd: args.max_budget_usd,
         retry: RetryPolicy::default(),
         cap_chars: settings.cap_chars(),
+        final_tool: None,
+        role: AgentRole::Lead,
+        delegation: false,
     };
     Ok(Plan {
         deps,

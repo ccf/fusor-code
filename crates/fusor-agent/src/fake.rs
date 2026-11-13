@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard};
 
 use async_trait::async_trait;
-use fusor_protocol::{ErrorClass, Message, ProviderId, StopReason, Usage};
+use fusor_protocol::{ContentBlock, ErrorClass, Message, ProviderId, Role, StopReason, Usage};
 use fusor_provider::{ModelRequest, Provider, ProviderError, StreamEvent};
 use futures::stream::{self, BoxStream, StreamExt};
 
@@ -37,6 +37,37 @@ impl FakeProvider {
     /// Every request received so far, in order.
     pub fn requests(&self) -> Vec<ModelRequest> {
         lock(&self.requests).clone()
+    }
+
+    /// Panics unless, in every request received, each assistant `tool_use` has its
+    /// `tool_result` in the next message, which is a user message.
+    pub fn assert_tool_pairing(&self) {
+        for (n, req) in self.requests().iter().enumerate() {
+            for (i, m) in req.messages.iter().enumerate() {
+                if m.role != Role::Assistant {
+                    continue;
+                }
+                let ids = m.content.iter().filter_map(|b| match b {
+                    ContentBlock::ToolUse { id, .. } => Some(id),
+                    _ => None,
+                });
+                for id in ids {
+                    let next = req.messages.get(i + 1);
+                    let answered = next.is_some_and(|u| {
+                        u.role == Role::User
+                            && u.content.iter().any(|b| {
+                                matches!(b, ContentBlock::ToolResult { tool_use_id, .. }
+                                    if tool_use_id == id)
+                            })
+                    });
+                    assert!(
+                        answered,
+                        "request {n}: tool_use {id} in message {i} has no tool_result in the \
+                         next user message"
+                    );
+                }
+            }
+        }
     }
 }
 

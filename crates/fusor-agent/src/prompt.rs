@@ -9,14 +9,49 @@ use fusor_provider::SystemBlock;
 /// The lead's base prompt.
 const LEAD_PROMPT: &str = include_str!("../prompts/lead.md");
 
+/// The lead's delegation instructions, sent only when the lead tools are registered.
+pub const DELEGATION_PROMPT: &str = include_str!("../prompts/delegation.md");
+
+/// The sidekick's base prompt.
+pub const SIDEKICK_PROMPT: &str = include_str!("../prompts/sidekick.md");
+
 /// The system prompt: the base prompt, then each instruction file as its own block. It holds
 /// nothing that changes during a session, so it stays a stable cached prefix; the last block
 /// carries the cache breakpoint.
 pub fn system_prompt(instructions: &[InstructionFile]) -> Vec<SystemBlock> {
-    let mut blocks = vec![SystemBlock {
-        text: LEAD_PROMPT.to_owned(),
-        cache: false,
-    }];
+    lead_system_prompt(instructions, false)
+}
+
+/// The lead's system prompt. With `delegation`, `delegation.md` is a second block after the
+/// base prompt; without it, this is [`system_prompt`] byte for byte (Ruling 77).
+pub fn lead_system_prompt(instructions: &[InstructionFile], delegation: bool) -> Vec<SystemBlock> {
+    let mut head = vec![LEAD_PROMPT];
+    if delegation {
+        head.push(DELEGATION_PROMPT);
+    }
+    blocks(&head, instructions)
+}
+
+/// A sidekick's system prompt: `sidekick.md`, the plan prefix, then each instruction file,
+/// with the breakpoint on the last block. An empty plan prefix sends no block, since the API
+/// refuses empty text.
+pub fn sidekick_system(plan_prefix: &str, instructions: &[InstructionFile]) -> Vec<SystemBlock> {
+    let mut head = vec![SIDEKICK_PROMPT];
+    if !plan_prefix.is_empty() {
+        head.push(plan_prefix);
+    }
+    blocks(&head, instructions)
+}
+
+/// `head`, then each instruction file, one block each; the last carries the cache breakpoint.
+fn blocks(head: &[&str], instructions: &[InstructionFile]) -> Vec<SystemBlock> {
+    let mut blocks: Vec<SystemBlock> = head
+        .iter()
+        .map(|t| SystemBlock {
+            text: (*t).to_owned(),
+            cache: false,
+        })
+        .collect();
     blocks.extend(instructions.iter().map(|f| SystemBlock {
         text: instruction_text(f),
         cache: false,
