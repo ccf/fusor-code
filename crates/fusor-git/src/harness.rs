@@ -676,7 +676,31 @@ impl HarnessRepo {
     /// --full-tree`).
     pub fn ls_tree(&self, tree: &GitSha) -> Result<Vec<TreeEntry>, GitError> {
         let args = ["ls-tree", "-r", "-z", "--full-tree", tree.as_str()].map(OsStr::new);
-        let out = self.git.run(&args, None)?;
+        self.ls_tree_args(&args)
+    }
+
+    /// The entries of `tree` (a tree or commit) at or under each of `paths`, recursively, each
+    /// path taken literally (`--literal-pathspecs`, so `*` or `:(glob)` match only themselves).
+    /// No paths lists nothing.
+    pub fn ls_tree_paths(
+        &self,
+        tree: &GitSha,
+        paths: &[&Path],
+    ) -> Result<Vec<TreeEntry>, GitError> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut args: Vec<&OsStr> = ["--literal-pathspecs", "ls-tree", "-r", "-z", "--full-tree"]
+            .map(OsStr::new)
+            .to_vec();
+        args.push(OsStr::new(tree.as_str()));
+        args.push(OsStr::new("--"));
+        args.extend(paths.iter().map(|p| p.as_os_str()));
+        self.ls_tree_args(&args)
+    }
+
+    fn ls_tree_args(&self, args: &[&OsStr]) -> Result<Vec<TreeEntry>, GitError> {
+        let out = self.git.run(args, None)?;
         let bad = |detail: &[u8]| GitError::Output {
             argv: args
                 .iter()
