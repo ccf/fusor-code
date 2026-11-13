@@ -1275,3 +1275,144 @@ fn searches_and_echo_are_not_over_strict() {
     let c = &fusor_policy::split_commands("awk '{print $2}' f").unwrap()[0];
     assert!(!c.non_literal);
 }
+
+/// Round 4 A: an interpreter runs without a prompt only when its program is a literal file
+/// in `work/` after allowlisted options.
+#[test]
+fn interpreters_need_a_program_file_in_work() {
+    let e = Env::new();
+    fs::create_dir_all(e.work.join("scripts")).unwrap();
+    for f in ["script.py", "build.js", "scripts/test.sh", "t.pl", "f"] {
+        fs::write(e.work.join(f), "x").unwrap();
+    }
+    let allow = [
+        "Bash(python3:*)",
+        "Bash(perl:*)",
+        "Bash(node:*)",
+        "Bash(bash:*)",
+        "Bash(env:*)",
+        "Bash(nice:*)",
+        "Bash(cat:*)",
+        "Bash(echo:*)",
+    ];
+    for cmd in [
+        "python3 script.py",
+        "python3 -u -W ignore script.py",
+        "python3 -m pytest",
+        "node build.js",
+        "bash scripts/test.sh",
+        "perl -w -I lib t.pl",
+    ] {
+        assert_allowed_du(&e, &allow, cmd);
+    }
+    let elsewhere = e.base.join("elsewhere").display().to_string();
+    for cmd in [
+        "echo 'import os' | python3 -".to_string(),
+        "python3 - < f".to_string(),
+        "echo x | perl".to_string(),
+        "echo x | node -".to_string(),
+        "cat f | python3".to_string(),
+        "python3 <<< 'print(1)'".to_string(),
+        "python3 /dev/stdin < f".to_string(),
+        "python3 -c 'print(1)'".to_string(),
+        "perl -ne 'print' f".to_string(),
+        "node -e 'x'".to_string(),
+        "env python3 -c 'x'".to_string(),
+        "nice node -e 'x'".to_string(),
+        "bash -c ls".to_string(),
+        "bash".to_string(),
+        "node --require ./x build.js".to_string(),
+        format!("python3 {elsewhere}/s.py"),
+        "python3 ../notes/s.py".to_string(),
+        format!("perl -I{elsewhere} t.pl"),
+    ] {
+        assert_sticky(&e, &allow, &cmd);
+    }
+}
+
+/// Round 4 A, lead side: a prefix rule approves an interpreter only with a file program;
+/// an exact rule still approves its own command.
+#[test]
+fn lead_prefix_rule_needs_an_interpreter_file_program() {
+    let e = Env::new();
+    let lead = e.lead(
+        &[
+            "Bash(python3:*)",
+            "Bash(node:*)",
+            "Bash(cat:*)",
+            "Bash(python3 -c print(1))",
+        ],
+        PermissionMode::Default,
+        true,
+    );
+    assert_eq!(bash(&lead, "python3 script.py", &e.repo), Decision::Allow);
+    assert_eq!(
+        bash(&lead, "python3 -c 'print(1)'", &e.repo),
+        Decision::Allow,
+        "exact rule"
+    );
+    for cmd in [
+        "python3 -c 'print(2)'",
+        "cat f | python3",
+        "python3 -",
+        "node -e x",
+    ] {
+        assert_unattended_deny(&bash(&lead, cmd, &e.repo));
+    }
+}
+
+/// Round 4 B and D: BSD `sed -i ''` and long-option prefixes.
+#[test]
+fn sed_bsd_suffix_and_long_prefixes() {
+    let e = Env::new();
+    let allow = ["Bash(sed:*)"];
+    for cmd in [
+        "sed -i '' 's/a/b/' f",
+        "sed -i 's/a/b/' f",
+        "sed -I '' -n 5p f",
+    ] {
+        assert_allowed_du(&e, &allow, cmd);
+    }
+    let lead = e.lead(&allow, PermissionMode::Default, true);
+    for cmd in [
+        "sed -i '' 'w /tmp/x' f",
+        "sed -I '' 's/a/b/w /tmp/x' f",
+        "sed -i '' 'e ls' f",
+        "sed --e='w /tmp/x' f",
+        "sed --e='w /tmp/x' p",
+        "sed --exp 'w /tmp/x' f",
+        "sed --f=s.sed f",
+    ] {
+        assert_sticky(&e, &allow, cmd);
+        assert_unattended_deny(&bash(&lead, cmd, &e.repo));
+    }
+}
+
+/// Round 4 C and E: gawk's program-loading and file-writing options and extensions, and
+/// `||` is not a pipe.
+#[test]
+fn awk_options_extensions_and_or() {
+    let e = Env::new();
+    let allow = ["Bash(awk:*)", "Bash(gawk:*)"];
+    assert_allowed_du(&e, &allow, "awk '$1 || $2 {print $1}' f");
+    assert_allowed_du(&e, &allow, "awk -v n=1 -F: '{print $n}' f");
+    let lead = e.lead(&allow, PermissionMode::Default, true);
+    for cmd in [
+        "awk -E prog.awk f",
+        "awk -i inc '{print}' f",
+        "awk -l lib '{print}' f",
+        "awk --exec=prog.awk f",
+        "awk --include inc '{print}' f",
+        "awk --load lib '{print}' f",
+        "awk --source '{print}' f",
+        "awk '@include \"x\"; {print}' f",
+        "awk '@load \"x\"' f",
+        "awk '@namespace \"x\"' f",
+        "gawk -o out '{print}' f",
+        "awk '{print |& \"cat\"}' f",
+        "awk '{\"date\" | getline d}' f",
+    ] {
+        assert_sticky(&e, &allow, cmd);
+        assert_unattended_deny(&bash(&lead, cmd, &e.repo));
+    }
+}

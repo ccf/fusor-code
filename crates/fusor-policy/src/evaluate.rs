@@ -2645,6 +2645,28 @@ fn worker_bash(
         if let Some(reason) = program_hazard {
             asks.push((AskKind::Sticky, format!("`{}`: {reason}", show(c))));
         }
+        // An interpreter's program file must lie in `work/`. Perl's and ruby's `-I`
+        // directories are path words, so containment keeps them in the task directory.
+        if let Some((name, args)) = strip_wrappers(&c.argv, Strip::All).split_first()
+            && let Some(prog) = crate::program::program(name, args)
+        {
+            let resolved = |word: &String| -> Vec<PathBuf> {
+                cwds.iter()
+                    .flat_map(|cwd| resolve(word, cwd, &p.home))
+                    .collect()
+            };
+            if let Some(script) = &prog.script
+                && !resolved(script).iter().all(|path| w.inside_work(path))
+            {
+                asks.push((
+                    AskKind::Sticky,
+                    format!(
+                        "`{}` runs the program {script}, outside the task's work directory",
+                        show(c)
+                    ),
+                ));
+            }
+        }
         let words = path_words(c, &skip);
         if writes {
             if let Some(cwd) = cwds.iter().find(|cwd| w.never_write(cwd).is_some()) {

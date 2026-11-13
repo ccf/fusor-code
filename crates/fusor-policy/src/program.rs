@@ -1,107 +1,180 @@
-//! Program text handed to an interpreter on the command line: a sed script, an awk program
-//! and inline code for perl, python, node, ruby, php and lua.
+//! Program text and programs handed to an interpreter on the command line: a sed script,
+//! an awk program, and the program of perl, python, node, ruby, php, lua, the shells and
+//! the other interpreters in [`interpreter`].
 //!
 //! Program text is not a path, so the path checks skip it. It is judged instead by whether
 //! it provably cannot write a file or run a command: sed by an allowlist of its commands,
-//! awk by the absence of output redirection, pipes, `system` and `getline`. Inline code for
-//! a general-purpose interpreter can do anything, so it never passes.
+//! awk by the absence of output redirection, pipes, `system`, `getline` and extensions.
+//! An interpreter passes only when its program is a literal file operand, with only
+//! allowlisted options before it; the caller checks the file lies in `work/`. Programs run
+//! from files can do anything the user can; confining them is the sandbox's job.
 
-use crate::shell::basename;
+use crate::shell::{SHELLS, basename, has_expansion, is_dynamic};
 
-/// What a command's program text is, and where it sits in its arguments.
+/// What a command's program is, and where it sits in its arguments.
+#[derive(Debug, Default)]
 pub(crate) struct Program {
     /// Indexes into the arguments (after the command name) of the words that are program
     /// text, never paths.
     pub words: Vec<usize>,
-    /// Why the program may write or run something, or `None` when it provably cannot.
+    /// Why the program may write or run something, or `None` when it provably cannot, or
+    /// when it is a file operand the caller must check.
     pub hazard: Option<String>,
+    /// The program file operand, which must lie in `work/`.
+    pub script: Option<String>,
 }
 
-/// The program text of `name args`, or `None` for a command that takes none.
+/// The program of `name args`, or `None` for a command that takes none.
 pub(crate) fn program(name: &str, args: &[String]) -> Option<Program> {
     let name = basename(name);
     match name.as_str() {
         "sed" | "gsed" => Some(sed(args)),
         "awk" | "gawk" | "mawk" | "nawk" => Some(awk(args)),
-        n if inline_flags(n).is_some() => inline(n, args),
-        _ => None,
+        n => interpreter(n, args),
     }
 }
 
-/// The flags that introduce inline code for a general-purpose interpreter.
-fn inline_flags(name: &str) -> Option<&'static [char]> {
-    let starts = |p: &str| {
+/// The interpreter families, by how their options are judged.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Family {
+    Python,
+    Node,
+    PerlRuby,
+    /// `deno run FILE` and `bun run FILE`.
+    RunFile,
+    /// No options at all: php, lua, Rscript, tclsh, osascript and the shells.
+    Bare,
+}
+
+fn family(name: &str) -> Option<Family> {
+    let versioned = |p: &str| {
         name == p
             || name
                 .strip_prefix(p)
-                .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit() || c == '.'))
+                .is_some_and(|r| r.chars().all(|c| c.is_ascii_digit() || c == '.'))
     };
-    if starts("python") {
-        Some(&['c'])
-    } else if starts("perl") {
-        Some(&['e', 'E'])
-    } else if starts("ruby") || starts("lua") {
-        Some(&['e'])
-    } else if name == "node" || name == "nodejs" {
-        Some(&['e', 'p'])
-    } else if starts("php") {
-        Some(&['r'])
+    if versioned("python") {
+        Some(Family::Python)
+    } else if matches!(name, "node" | "nodejs") {
+        Some(Family::Node)
+    } else if versioned("perl") || versioned("ruby") {
+        Some(Family::PerlRuby)
+    } else if matches!(name, "deno" | "bun") {
+        Some(Family::RunFile)
+    } else if versioned("php")
+        || name.starts_with("lua")
+        || versioned("tclsh")
+        || matches!(name, "Rscript" | "osascript" | "fish")
+        || SHELLS.contains(&name)
+    {
+        Some(Family::Bare)
     } else {
         None
     }
 }
 
-/// Inline code: the value of a code flag, in a short cluster (`-ne CODE`, `-eCODE`) or as
-/// `--eval`/`--print`. Always a hazard.
-fn inline(name: &str, args: &[String]) -> Option<Program> {
-    let flags = inline_flags(name)?;
-    let mut words = Vec::new();
+/// An interpreter's program must be a literal file operand after allowlisted options
+/// only (python `-u -B -O -OO -E -s -I -q`, `-W V`, `-X V` and `-m MODULE`; node
+/// `--enable-source-maps`, `--no-warnings`, `--test`; perl and ruby `-w -W -c` and
+/// `-I DIR`; `deno run` and `bun run`; nothing for the rest). No operand, `-`, or a word
+/// known only at run time means the program comes from standard input, a here-string or
+/// the command line: a hazard.
+fn interpreter(name: &str, args: &[String]) -> Option<Program> {
+    let family = family(name)?;
+    let mut prog = Program::default();
+    let hazard = |why: String| Program {
+        hazard: Some(format!("{name} {why}")),
+        ..Program::default()
+    };
     let mut i = 0;
+    if family == Family::RunFile {
+        if args.first().map(String::as_str) != Some("run") {
+            return Some(hazard("runs only `run FILE` without a prompt".into()));
+        }
+        i = 1;
+    }
     while let Some(a) = args.get(i) {
-        if a == "--" || !a.starts_with('-') {
+        if a == "--" {
+            i += 1;
             break;
         }
-        if let Some(long) = a.strip_prefix("--") {
-            if ["eval", "print"].contains(&long) {
-                words.push(i + 1);
-                i += 1;
-            } else if ["eval=", "print="].iter().any(|f| long.starts_with(f)) {
-                words.push(i);
+        if a == "-" || !a.starts_with('-') {
+            break;
+        }
+        let ok = match family {
+            Family::Python => {
+                if a == "-m" || (a.starts_with("-m") && !a.starts_with("--")) {
+                    // A module: the rest of the words are its arguments.
+                    return Some(prog);
+                }
+                if matches!(a.as_str(), "-W" | "-X") {
+                    i += 1;
+                    true
+                } else {
+                    a.starts_with("-W")
+                        || a.starts_with("-X")
+                        || (!a.starts_with("--") && a[1..].chars().all(|c| "uBOEsIq".contains(c)))
+                }
             }
-        } else if let Some(pos) = a[1..].find(|c: char| flags.contains(&c)) {
-            // The code is the rest of the cluster, or the next word.
-            if 1 + pos + 1 < a.len() {
-                words.push(i);
-            } else {
-                words.push(i + 1);
-                i += 1;
+            Family::Node => matches!(
+                a.as_str(),
+                "--enable-source-maps" | "--no-warnings" | "--test"
+            ),
+            Family::PerlRuby => {
+                // `-I DIR`: the caller's containment check keeps DIR in the task.
+                if a == "-I" {
+                    i += 1;
+                    true
+                } else if a.starts_with("-I") {
+                    true
+                } else {
+                    !a.starts_with("--") && a[1..].chars().all(|c| "wWc".contains(c))
+                }
             }
+            Family::RunFile | Family::Bare => false,
+        };
+        if !ok {
+            return Some(hazard(format!(
+                "takes {a}, an option that may run code given on the command line"
+            )));
         }
         i += 1;
     }
-    (!words.is_empty()).then(|| Program {
-        words,
-        hazard: Some(format!(
-            "{name} runs inline code, which may write or run anything"
+    match args.get(i) {
+        None => Some(hazard(
+            "reads its program from standard input, which cannot be checked".into(),
         )),
-    })
+        Some(a) if a == "-" => Some(hazard(
+            "reads its program from standard input, which cannot be checked".into(),
+        )),
+        Some(a) if is_dynamic(a) || has_expansion(a) => Some(hazard(format!(
+            "runs {a}, a program known only at run time"
+        ))),
+        Some(a) => {
+            prog.script = Some(a.clone());
+            Some(prog)
+        }
+    }
 }
 
 /// A sed command line: scripts from `-e`/`--expression` (attached or next), `-f` script
-/// files (a hazard: unreadable here), and otherwise the first operand.
+/// files (a hazard: unreadable here), and otherwise the first operand. After a bare `-i`
+/// or `-I`, BSD sed takes the next word as the backup suffix and the operand after it as
+/// the script, while GNU sed takes the next operand as the script; both readings are
+/// judged.
 fn sed(args: &[String]) -> Program {
     let mut words = Vec::new();
     let mut scripts: Vec<&str> = Vec::new();
     let mut hazard = None;
     let mut from_flag = false;
-    let mut first_operand = None;
+    let mut operands: Vec<usize> = Vec::new();
+    let mut bsd_suffix: Option<usize> = None;
     let mut i = 0;
     let mut after_dashes = false;
+    let file_hazard = || Some("sed reads its script from a file, which cannot be checked".into());
     while let Some(a) = args.get(i) {
         if after_dashes || a == "-" || !a.starts_with('-') {
-            if first_operand.is_none() {
-                first_operand = Some(i);
-            }
+            operands.push(i);
         } else if a == "--" {
             after_dashes = true;
         } else if let Some(long) = a.strip_prefix("--") {
@@ -109,7 +182,8 @@ fn sed(args: &[String]) -> Program {
                 Some((f, v)) => (f, Some(v)),
                 None => (long, None),
             };
-            let is = |full: &str| flag.len() >= 2 && full.starts_with(flag);
+            // Any non-empty prefix: `--e=` is `--expression=`.
+            let is = |full: &str| !flag.is_empty() && full.starts_with(flag);
             if is("expression") {
                 from_flag = true;
                 match value {
@@ -125,7 +199,7 @@ fn sed(args: &[String]) -> Program {
                 }
             } else if is("file") {
                 from_flag = true;
-                hazard = Some("sed reads its script from a file, which cannot be checked".into());
+                hazard = file_hazard();
                 if value.is_none() {
                     words.push(i + 1);
                     i += 1;
@@ -142,9 +216,7 @@ fn sed(args: &[String]) -> Program {
                     'e' | 'f' => {
                         from_flag = true;
                         if c == 'f' {
-                            hazard = Some(
-                                "sed reads its script from a file, which cannot be checked".into(),
-                            );
+                            hazard = file_hazard();
                         }
                         if rest.is_empty() {
                             words.push(i + 1);
@@ -160,8 +232,13 @@ fn sed(args: &[String]) -> Program {
                         }
                         break;
                     }
-                    // `-i[SUFFIX]` takes the rest of the cluster.
-                    'i' => break,
+                    // `-i[SUFFIX]` and BSD `-I[SUFFIX]` take the rest of the cluster.
+                    'i' | 'I' => {
+                        if rest.is_empty() && args.get(i + 1).is_some() {
+                            bsd_suffix = Some(i + 1);
+                        }
+                        break;
+                    }
                     'l' => {
                         if rest.is_empty() {
                             i += 1;
@@ -174,23 +251,53 @@ fn sed(args: &[String]) -> Program {
         }
         i += 1;
     }
-    if !from_flag && let Some(f) = first_operand {
+    // The BSD reading's script: the first operand once the suffix word is taken out. It
+    // is a file operand in the GNU reading, so it stays a path too.
+    let mut bsd_script = None;
+    if let Some(suffix) = bsd_suffix {
+        words.push(suffix);
+        if !from_flag {
+            bsd_script = operands
+                .iter()
+                .find(|&&o| o > suffix)
+                .map(|&o| args[o].as_str());
+        }
+    }
+    if !from_flag && let Some(&f) = operands.first() {
         words.push(f);
         scripts.push(&args[f]);
     }
     if hazard.is_none() {
         hazard = scripts
             .iter()
-            .find(|s| !sed_script_safe(s))
+            .find(|s| sed_verdict(s) != SedVerdict::Safe)
+            .or(bsd_script
+                .as_ref()
+                .filter(|s| sed_verdict(s) == SedVerdict::Hazard))
             .map(|s| format!("the sed script {s:?} may write a file or run a command"));
     }
-    Program { words, hazard }
+    Program {
+        words,
+        hazard,
+        ..Program::default()
+    }
 }
 
-/// Whether a sed script uses only addresses and the commands `s` (flags g, i, I, p, m, M
-/// and digits), `y`, `p`, `d`, `q`, `Q`, `=`, `n`, `N`, `{`, `}` and `!`, separated by `;`
-/// or newlines.
-pub(crate) fn sed_script_safe(script: &str) -> bool {
+/// What a sed script does when sed runs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SedVerdict {
+    /// Only allowlisted commands.
+    Safe,
+    /// A real command outside the allowlist, or the `w` or `e` flag of `s`.
+    Hazard,
+    /// Not a script sed compiles, so sed runs none of it.
+    Invalid,
+}
+
+/// Every sed command letter (GNU and BSD).
+const SED_COMMANDS: &str = "aAbcdDeFgGhHilLnNpPqQrRstTvwWxyz#:={}";
+
+fn sed_verdict(script: &str) -> SedVerdict {
     let b: Vec<char> = script.chars().collect();
     let mut i = 0;
     let blank = |c: char| c == ' ' || c == '\t';
@@ -242,13 +349,17 @@ pub(crate) fn sed_script_safe(script: &str) -> bool {
         {
             i += 1;
         }
-        let Some(&c) = b.get(i) else { return true };
+        let Some(&c) = b.get(i) else {
+            return SedVerdict::Safe;
+        };
         if c == '}' {
             i += 1;
             continue;
         }
         // Addresses: `a`, `a,b`, `a,+N`, `a,~N`.
-        let Some(next) = address(i) else { return false };
+        let Some(next) = address(i) else {
+            return SedVerdict::Invalid;
+        };
         i = next;
         if b.get(i) == Some(&',') {
             i += 1;
@@ -258,14 +369,18 @@ pub(crate) fn sed_script_safe(script: &str) -> bool {
                     i += 1;
                 }
             } else {
-                let Some(next) = address(i) else { return false };
+                let Some(next) = address(i) else {
+                    return SedVerdict::Invalid;
+                };
                 i = next;
             }
         }
         while b.get(i).is_some_and(|c| blank(*c) || *c == '!') {
             i += 1;
         }
-        let Some(&cmd) = b.get(i) else { return false };
+        let Some(&cmd) = b.get(i) else {
+            return SedVerdict::Invalid;
+        };
         i += 1;
         match cmd {
             // A block's first command follows at once.
@@ -277,15 +392,17 @@ pub(crate) fn sed_script_safe(script: &str) -> bool {
                 }
             }
             's' | 'y' => {
-                let Some(&d) = b.get(i) else { return false };
+                let Some(&d) = b.get(i) else {
+                    return SedVerdict::Invalid;
+                };
                 if d == '\\' || d == '\n' {
-                    return false;
+                    return SedVerdict::Invalid;
                 }
                 let Some(mid) = regex(i + 1, d) else {
-                    return false;
+                    return SedVerdict::Invalid;
                 };
                 let Some(end) = regex(mid, d) else {
-                    return false;
+                    return SedVerdict::Invalid;
                 };
                 i = end;
                 if cmd == 's' {
@@ -296,25 +413,31 @@ pub(crate) fn sed_script_safe(script: &str) -> bool {
                     }
                 }
             }
-            _ => return false,
+            // A real sed command outside the allowlist; anything else sed refuses to
+            // compile, and a script that does not compile runs nothing.
+            c if SED_COMMANDS.contains(c) => return SedVerdict::Hazard,
+            _ => return SedVerdict::Invalid,
         }
         while b.get(i).is_some_and(|c| blank(*c)) {
             i += 1;
         }
         match b.get(i) {
-            None => return true,
+            None => return SedVerdict::Safe,
             Some(';' | '\n' | '}') => {}
-            Some(_) => return false,
+            // The `w` and `e` flags of `s`.
+            Some('w' | 'e') if cmd == 's' => return SedVerdict::Hazard,
+            Some(_) => return SedVerdict::Invalid,
         }
     }
 }
 
-/// An awk command line: the program is `-f` files (a hazard) or the first operand; `-F`
-/// and `-v` take a value.
+/// An awk command line: the program is the first operand, after `-F FS` and `-v VAR=VAL`
+/// (attached or not). Any other option is a hazard: gawk's `-f`, `-E`, `-i`, `-l`, `-e`
+/// and their long forms load or run other programs, and `-d`, `-o`, `-p` and their long
+/// forms write files.
 fn awk(args: &[String]) -> Program {
     let mut words = Vec::new();
     let mut hazard = None;
-    let mut from_file = false;
     let mut i = 0;
     let mut program = None;
     while let Some(a) = args.get(i) {
@@ -326,37 +449,54 @@ fn awk(args: &[String]) -> Program {
             program = Some(i);
             break;
         }
-        let flag = a.chars().nth(1);
-        let attached = a.len() > 2;
-        match flag {
-            Some('f') => {
-                from_file = true;
-                hazard = Some("awk reads its program from a file, which cannot be checked".into());
-                if !attached {
-                    i += 1;
-                }
+        match a.as_str() {
+            "-F" | "-v" | "--field-separator" | "--assign" => i += 1,
+            _ if a.starts_with("-F")
+                || a.starts_with("-v")
+                || a.starts_with("--field-separator=")
+                || a.starts_with("--assign=") => {}
+            _ => {
+                hazard = Some(format!(
+                    "awk takes {a}, an option that may load a program or write a file"
+                ));
+                break;
             }
-            Some('F' | 'v') if !attached => i += 1,
-            _ => {}
         }
         i += 1;
     }
-    if !from_file && let Some(p) = program {
-        words.push(p);
-        if !awk_program_safe(&args[p]) {
-            hazard = Some(format!(
-                "the awk program {:?} may write a file or run a command",
-                args[p]
-            ));
+    if hazard.is_none() {
+        match program {
+            Some(p) => {
+                words.push(p);
+                if !awk_program_safe(&args[p]) {
+                    hazard = Some(format!(
+                        "the awk program {:?} may write a file or run a command",
+                        args[p]
+                    ));
+                }
+            }
+            None => hazard = Some("awk has no program on its command line".into()),
         }
     }
-    Program { words, hazard }
+    Program {
+        words,
+        hazard,
+        ..Program::default()
+    }
 }
 
-/// Whether an awk program has no `system`, no `getline`, no `|` and no `>` after a
-/// `print` or `printf`.
+/// Whether an awk program has no `system`, no `getline`, no pipe (`|` or `|&`, but `||`
+/// is a logical or), no `>` after a `print` or `printf`, and no gawk `@include`, `@load`
+/// or `@namespace`.
 pub(crate) fn awk_program_safe(program: &str) -> bool {
-    if program.contains("system") || program.contains("getline") || program.contains('|') {
+    let without_or = program.replace("||", "");
+    if program.contains("system")
+        || program.contains("getline")
+        || without_or.contains('|')
+        || ["@include", "@load", "@namespace"]
+            .iter()
+            .any(|k| program.contains(k))
+    {
         return false;
     }
     match program.find("print") {
@@ -368,6 +508,10 @@ pub(crate) fn awk_program_safe(program: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sed_script_safe(script: &str) -> bool {
+        sed_verdict(script) == SedVerdict::Safe
+    }
 
     #[test]
     fn sed_allowlist() {
@@ -408,15 +552,54 @@ mod tests {
     }
 
     #[test]
-    fn inline_code_positions() {
+    fn interpreters_need_a_file_program() {
         let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(program("python3", &args(&["-c", "x"])).unwrap().words, [1]);
+        let run = |name: &str, v: &[&str]| program(name, &args(v)).unwrap();
+        for (name, v) in [
+            ("python3", &["-c", "x"][..]),
+            ("python3", &["-"]),
+            ("python3", &[]),
+            ("python3", &["--version"]),
+            ("perl", &["-ne", "x", "f"]),
+            ("perl", &["-eprint"]),
+            ("node", &["-e", "x"]),
+            ("node", &["--require", "x", "a.js"]),
+            ("bash", &["-c", "ls"]),
+            ("sh", &[]),
+            ("bun", &["eval", "x"]),
+            ("deno", &["eval", "x"]),
+            ("osascript", &["-e", "x"]),
+            ("python3", &["$X"]),
+        ] {
+            assert!(run(name, v).hazard.is_some(), "{name} {v:?}");
+        }
         assert_eq!(
-            program("perl", &args(&["-ne", "x", "f"])).unwrap().words,
-            [1]
+            run("python3", &["-u", "-W", "ignore", "t.py"])
+                .script
+                .as_deref(),
+            Some("t.py")
         );
-        assert_eq!(program("perl", &args(&["-eprint"])).unwrap().words, [0]);
-        assert!(program("python3", &args(&["script.py"])).is_none());
+        assert!(run("python3", &["-m", "pytest"]).hazard.is_none());
+        assert!(run("python3", &["-m", "pytest"]).script.is_none());
+        assert_eq!(
+            run("perl", &["-w", "-I", "lib", "t.pl"]).script.as_deref(),
+            Some("t.pl")
+        );
+        assert_eq!(
+            run("deno", &["run", "a.ts"]).script.as_deref(),
+            Some("a.ts")
+        );
+        assert_eq!(run("python3.12", &["t.py"]).script.as_deref(), Some("t.py"));
         assert!(program("pythonista", &args(&["-c", "x"])).is_none());
+    }
+
+    #[test]
+    fn sed_verdicts() {
+        assert_eq!(sed_verdict("f"), SedVerdict::Invalid);
+        assert_eq!(sed_verdict("src/main.rs"), SedVerdict::Invalid);
+        assert_eq!(sed_verdict("w /x"), SedVerdict::Hazard);
+        assert_eq!(sed_verdict("s/a/b/w /x"), SedVerdict::Hazard);
+        assert_eq!(sed_verdict("s/a/b/"), SedVerdict::Safe);
+        assert_eq!(sed_verdict(""), SedVerdict::Safe);
     }
 }

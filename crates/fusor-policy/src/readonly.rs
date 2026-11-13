@@ -904,11 +904,15 @@ pub(crate) fn is_hazardous(argv: &[String]) -> bool {
         }
         // A sed script or awk program that may write a file or run a command (sed `w`,
         // `W`, `e`, `r`, `R` and the `s///w` and `s///e` flags; awk `>` after `print`,
-        // `|`, `system` and `getline`), or one read from a file.
-        "sed" | "gsed" | "awk" | "gawk" | "mawk" | "nawk" => {
-            crate::program::program(name, args).is_some_and(|p| p.hazard.is_some())
+        // `|`, `system`, `getline`, extensions and program-loading options), or an
+        // interpreter whose program is not a literal file operand (inline code, standard
+        // input, a here-string). The shells M0 re-parses (`sh -c`, `bash -c`) keep that
+        // stricter path: their nested commands are judged one by one, and a script read
+        // from standard input is Sticky.
+        n => {
+            !crate::shell::SHELLS.contains(&crate::shell::basename(n).as_str())
+                && crate::program::program(name, args).is_some_and(|p| p.hazard.is_some())
         }
-        _ => false,
     }
 }
 
