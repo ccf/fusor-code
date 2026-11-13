@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -544,8 +545,12 @@ impl Session {
             let started = self.clock.now();
             // Each failed attempt is logged and its billed usage charged here, once; the
             // error `with_retries` finally returns is one of them and is not charged again.
-            // Retries stop once the meter is exhausted or a log write fails.
+            // Retries stop once the meter is exhausted or a log write fails. The meter is read
+            // again just before every attempt, after any backoff or retry-after wait, because
+            // another session on a shared meter may spend while this one waits: no retry is
+            // sent past an exhausted meter.
             let mut halted = None;
+            let gated = AtomicBool::new(false);
             let sent = {
                 let (store, lock, price, spend, meter) = (
                     &self.store,
@@ -555,6 +560,11 @@ impl Session {
                     &self.meter,
                 );
                 let on_attempt = |e: &ProviderError, attempt: u32| {
+                    // Not a provider error: the gate below refused to send.
+                    if gated.load(Ordering::Relaxed) {
+                        halted = Some(Halt::Budget);
+                        return ControlFlow::Break(());
+                    }
                     if let Some(u) = &e.usage {
                         let cost = turn_cost(price, u);
                         *spend += cost;
@@ -582,8 +592,22 @@ impl Session {
                     ControlFlow::Continue(())
                 };
                 let provider = self.provider.as_ref();
+                let req = &req;
+                let gated = &gated;
                 let send = with_retries(&self.cfg.retry, self.clock.as_ref(), on_attempt, || {
-                    stream_turn(provider, &req)
+                    let stop = meter.exhausted();
+                    gated.store(stop, Ordering::Relaxed);
+                    async move {
+                        if stop {
+                            return Err(ProviderError {
+                                class: ErrorClass::Invalid,
+                                status: None,
+                                message: "the spend meter is exhausted; not sent".into(),
+                                usage: None,
+                            });
+                        }
+                        stream_turn(provider, req).await
+                    }
                 });
                 // A cancel mid-stream drops the attempt, and with it the usage billed so far:
                 // the provider reports usage only when a stream ends or fails. Fixed when it

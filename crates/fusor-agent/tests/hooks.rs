@@ -1605,3 +1605,78 @@ fn lead_meter_limit_must_match_the_budget() {
     // cfg().budget_usd is None.
     let _ = Session::new(d, cfg());
 }
+
+/// A clock whose backoff sleep runs another session to its end first, so that session
+/// spends while this one waits to retry.
+struct RunsDuringSleep {
+    inner: FakeClock,
+    other: tokio::sync::Mutex<Option<Session>>,
+}
+
+#[async_trait]
+impl Clock for RunsDuringSleep {
+    fn now(&self) -> std::time::Instant {
+        self.inner.now()
+    }
+
+    fn utc_now(&self) -> chrono::DateTime<chrono::Utc> {
+        self.inner.utc_now()
+    }
+
+    async fn sleep(&self, _d: Duration) {
+        if let Some(mut b) = self.other.lock().await.take() {
+            assert_eq!(b.run("spend".into(), go()).await, completed("b"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn shared_meter_exhausted_during_backoff_sends_no_retry() {
+    let e = env();
+    let cost = turn_cost(&price(), &usage(10));
+    let meter = Arc::new(SpendMeter::new(Some(cost), None));
+    let mut c = cfg();
+    c.budget_usd = Some(cost);
+
+    // Session B spends the whole budget in one turn.
+    let fake_b = Arc::new(FakeProvider::new(vec![end("b")]));
+    let mut d = deps(&e, &fake_b, bypass(&e));
+    d.meter = meter.clone();
+    let b = Session::new(d, c.clone()).unwrap();
+
+    // Session A's first attempt fails with a retryable error; B runs during its backoff.
+    let fake_a = Arc::new(FakeProvider::new(vec![
+        Err(ProviderError {
+            class: fusor_protocol::ErrorClass::Overloaded,
+            status: Some(529),
+            message: "overloaded".into(),
+            usage: None,
+        }),
+        end("never"),
+    ]));
+    let clock = Arc::new(RunsDuringSleep {
+        inner: FakeClock::new(),
+        other: tokio::sync::Mutex::new(Some(b)),
+    });
+    let mut d = deps(&e, &fake_a, bypass(&e));
+    d.meter = meter.clone();
+    d.clock = clock.clone();
+    let mut a = Session::new(d, c).unwrap();
+
+    assert_eq!(a.run("go".into(), go()).await, TurnOutcome::BudgetReached);
+    assert!(
+        clock.other.lock().await.is_none(),
+        "B ran during A's backoff"
+    );
+    assert_eq!(fake_b.requests().len(), 1);
+    // A's retry was never sent past the exhausted meter.
+    assert_eq!(fake_a.requests().len(), 1);
+    assert_eq!(meter.spent(), cost);
+    assert_eq!(a.spend_usd(), Decimal::ZERO);
+    // Only the real failure is logged as a provider error.
+    let errors = events(&e.store, a.id())
+        .into_iter()
+        .filter(|ev| matches!(ev, LogEvent::ProviderError { .. }))
+        .count();
+    assert_eq!(errors, 1);
+}
