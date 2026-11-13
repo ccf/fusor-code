@@ -199,6 +199,15 @@ async fn delivered_query_deletes_dir_and_pin() {
         let pinned = harness_repo.resolve(&p).unwrap().is_some();
         seen_tx.send((pinned, dir.join("work").is_dir())).unwrap();
     });
+    // The result is delivered first, then the directory and pin go: wait for the driver.
+    let (idle_tx, idle_rx) = mpsc::channel::<()>();
+    let idle_tx = std::sync::Mutex::new(Some(idle_tx));
+    h.sup.set_before_idle(Box::new(move |_| {
+        if let Some(tx) = idle_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        Box::pin(async {})
+    }));
     let ev = run_query(
         &h,
         &query_brief(),
@@ -210,6 +219,7 @@ async fn delivered_query_deletes_dir_and_pin() {
     .await;
     assert!(header(&ev).contains("state=\"delivered\""), "{ev}");
     assert_eq!(seen_rx.try_recv().unwrap(), (true, true));
+    recv(idle_rx).await;
     assert!(!h.task_dir(1).exists(), "{}", h.task_dir(1).display());
     assert_eq!(h.repo.harness.resolve(&pin).unwrap(), None);
 }
@@ -529,6 +539,125 @@ async fn a_supersede_during_the_citation_check_still_delivers() {
     assert!(texts.contains("t1 (citation_check)"), "{texts}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retract_after_the_move_to_delivered_delivers_nothing() {
+    let h = harness(Opts::default()).await;
+    let (in_tx, in_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let gate = std::sync::Mutex::new(Some((in_tx, go_rx)));
+    h.sup.set_before_delivery(Box::new(move |_| {
+        let taken = gate.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some((tx, rx)) = taken {
+                let _ = tx.send(());
+                recv(rx).await;
+            }
+        })
+    }));
+    let (idle_tx, idle_rx) = mpsc::channel::<()>();
+    let idle_tx = std::sync::Mutex::new(Some(idle_tx));
+    h.sup.set_before_idle(Box::new(move |_| {
+        if let Some(tx) = idle_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        Box::pin(async {})
+    }));
+    h.router.sidekick(
+        "t1",
+        vec![call(
+            "r1",
+            "Report",
+            report_with("done", vec![finding("src/lib.rs", 2, 2, "fn b() {}")]),
+        )],
+    );
+    let s = h.add_step("look").await;
+    assert!(!h.start(&s, &query_brief()).await.is_error);
+    recv(in_rx).await;
+    // The task is Delivered, so the retract cannot cancel it.
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Delivered));
+    let out = h
+        .tool(
+            "Plan",
+            json!({"action": "retract", "step": s, "reason": "wrong question"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    go_tx.send(()).unwrap();
+    recv(idle_rx).await;
+    let mut texts = String::new();
+    for e in h.next_events().await.unwrap_or_default() {
+        texts.push_str(&e.text);
+    }
+    assert!(texts.contains("kind=\"retracted\""), "{texts}");
+    assert!(!texts.contains("fn b()"), "{texts}");
+    assert!(!texts.contains("kind=\"task\""), "{texts}");
+    assert!(
+        !h.journal()
+            .iter()
+            .any(|e| matches!(e, JournalEntry::TaskResult { .. })),
+        "a result was journalled for the retracted step"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unchecked_query_report_carries_no_findings() {
+    let h = harness(Opts::default()).await;
+    run_query(&h, &query_brief(), vec![report_with("done", vec![])]).await;
+    // A report handed back without a citation check, as a path that forgot one would.
+    let report: fusor_protocol::task::SidekickReport = serde_json::from_value(report_with(
+        "blocked",
+        vec![
+            finding("src/lib.rs", 2, 2, "fn b() {}"),
+            finding("src/lib.rs", 1, 1, "fn a() {}"),
+            finding("src/lib.rs", 4, 4, "fn c() {}"),
+        ],
+    ))
+    .unwrap();
+    h.sup.hand_back_unchecked(TaskId(1), report.clone());
+    let ev = h.next_events().await.unwrap();
+    let text = &ev[0].text;
+    assert!(
+        header(text).contains("findings: 0 checked at base, 3 dropped"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("fn b()") && !text.contains("fn a()"),
+        "{text}"
+    );
+    // A task that does not exist delivers nothing at all.
+    h.sup.hand_back_unchecked(TaskId(99), report);
+    assert!(!h.journal().iter().any(|e| matches!(
+        e,
+        JournalEntry::TaskResult { task, .. } if *task == TaskId(99)
+    )));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn findings_past_the_cap_are_counted_as_unchecked() {
+    let h = harness(Opts {
+        limits: Limits {
+            query_findings_max: 2,
+            ..Limits::default()
+        },
+        ..Opts::default()
+    })
+    .await;
+    let good = || finding("src/lib.rs", 2, 2, "fn b() {}");
+    let ev = run_query(
+        &h,
+        &query_brief(),
+        vec![report_with(
+            "done",
+            vec![good(), finding("x.rs", 1, 1, "x"), good(), good()],
+        )],
+    )
+    .await;
+    assert!(
+        header(&ev).contains("findings: 1 checked at base, 3 dropped (2 unchecked past the cap)"),
+        "{ev}"
+    );
+}
+
 // ---- bounds and envelopes ----
 
 #[tokio::test(flavor = "multi_thread")]
@@ -662,6 +791,7 @@ fn check_refuses_paths_that_leave_the_tree_links_and_binaries() {
             ("dir/inner.txt", Some((0o100644, "inner\n"))),
             ("bin.dat", Some((0o100644, "head\0tail\n"))),
             ("crlf.txt", Some((0o100644, "one\r\ntwo\r\n"))),
+            ("sp.txt", Some((0o100644, "a b\n"))),
         ],
     );
     let limits = Limits::default();
@@ -680,11 +810,15 @@ fn check_refuses_paths_that_leave_the_tree_links_and_binaries() {
         f("", 1, 1, "alpha"),
         f("a.txt", 1, 1, ""),
         f("a.txt", 1, 1, "\n"),
+        f("dir//inner.txt", 1, 1, "inner"),
+        f("a.txt/", 1, 1, "alpha"),
+        f("sp.txt", 1, 1, " "),
+        f("sp.txt", 1, 1, " \t"),
     ];
     let (kept, dropped) = citations::check(&fx.h, &base, input, &limits);
     let paths: Vec<String> = kept.iter().map(|k| k.path.display().to_string()).collect();
     assert_eq!(paths, ["a.txt", "crlf.txt", "dir/inner.txt"], "{kept:?}");
-    assert_eq!(dropped, 11);
+    assert_eq!(dropped, 15);
 }
 
 #[test]

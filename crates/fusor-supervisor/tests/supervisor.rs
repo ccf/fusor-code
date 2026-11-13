@@ -939,6 +939,36 @@ async fn oversized_report_fields_go_to_labelled_blobs() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_edits_findings_keep_the_field_limit() {
+    let h = H::new(Opts::default()).await;
+    let findings: Vec<Value> = (0..300)
+        .map(|i| json!({"path": "done.txt", "start_line": i + 1, "end_line": i + 1, "quote": "done"}))
+        .collect();
+    h.router.sidekick(
+        "t1",
+        vec![
+            call("w1", "Write", json!({"file_path": "done.txt", "content": "done\n"})),
+            call(
+                "r1",
+                "Report",
+                json!({"claimed_status": "done", "findings": findings, "open_questions": [], "notes": "n"}),
+            ),
+        ],
+    );
+    let ev = run_one(&h, &done_brief()).await;
+    for n in nonces_in(&ev) {
+        let open_at = ev.find(&format!("<untrusted-data id=\"{n}\"")).unwrap();
+        let tag_end = open_at + ev[open_at..].find('>').unwrap();
+        let close = ev.find(&format!("</untrusted-data id=\"{n}\">")).unwrap();
+        if ev[open_at..tag_end].contains("field=\"findings\"") {
+            let chars = ev[tag_end + 1..close].chars().count();
+            assert!(chars <= 4_000, "{chars} characters of findings inline");
+        }
+    }
+    assert!(ev.contains("labelled findings"), "{ev}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn lead_text_quoting_an_envelope_is_refused() {
     let h = H::new(Opts::default()).await;
     h.router.sidekick("t1", writes_done("look here"));

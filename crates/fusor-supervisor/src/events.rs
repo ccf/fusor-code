@@ -193,10 +193,11 @@ pub fn flags_line(flags: &[Flag]) -> String {
 }
 
 /// The report's fields as items, in Ruling 89's order. The findings are two items: those
-/// whose quote is within [`FIELD_CHARS`], bounded by the page cap only, then those whose
-/// quote is over it, which always go whole to a blob labelled `findings` behind a trusted
-/// pointer (Ruling 89).
-pub fn report_items(r: &SidekickReport, notes_limit: usize) -> Vec<Item> {
+/// whose quote is within [`FIELD_CHARS`], then those whose quote is over it, which always go
+/// whole to a blob labelled `findings` behind a trusted pointer (Ruling 89). A Query's
+/// findings, checked at its base, are bounded inline by the page cap only; an Edit's,
+/// unchecked, by [`FIELD_CHARS`] like any other report field.
+pub fn report_items(r: &SidekickReport, notes_limit: usize, query: bool) -> Vec<Item> {
     let (short, long): (Vec<&Finding>, Vec<&Finding>) = r
         .findings
         .iter()
@@ -222,7 +223,7 @@ pub fn report_items(r: &SidekickReport, notes_limit: usize) -> Vec<Item> {
             source: "findings",
             field: "findings",
             body: findings_text(&short),
-            limit: usize::MAX,
+            limit: if query { usize::MAX } else { FIELD_CHARS },
         },
         Item {
             source: "findings",

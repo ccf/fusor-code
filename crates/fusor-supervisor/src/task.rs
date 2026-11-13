@@ -72,10 +72,11 @@ pub(crate) struct Task {
     /// Whether a `TaskResult` for the task's current work has reached the lead; reset when
     /// the task runs again. `keep_superseded` needs one (review M1).
     pub delivered: bool,
-    /// A Query's findings as the citation check left them, with the count it dropped, for
-    /// the next result: a Query's result carries only these, so an unchecked finding never
+    /// A Query's findings as the citation check left them, with the count it dropped and,
+    /// of those, how many were past `Limits::query_findings_max` and so unchecked, for the
+    /// next result: a Query's result carries only these, so an unchecked finding never
     /// reaches the lead (Task 14).
-    pub checked: Option<(Vec<Finding>, usize)>,
+    pub checked: Option<(Vec<Finding>, usize, usize)>,
 }
 
 impl Task {

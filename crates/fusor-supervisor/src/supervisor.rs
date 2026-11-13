@@ -29,7 +29,7 @@ use fusor_git::{
 };
 use fusor_policy::{Policy, PolicyOverlay, hash_policy_files};
 use fusor_protocol::journal::{JournalEntry, LandMode};
-use fusor_protocol::plan::{Plan, PlanEntry};
+use fusor_protocol::plan::{Plan, PlanEntry, StepStatus};
 use fusor_protocol::task::{
     Budget, ClaimedStatus, Flag, GitSha, PlanRef, ReviewPacket, SidekickReport, Status, StepId,
     TaskBrief, TaskEnvelope, TaskId, TaskKind, TaskResult, TaskState, parse_model_input,
@@ -238,6 +238,8 @@ pub struct Supervisor {
     before_idle: Mutex<Option<IdleHook>>,
     /// Run by a driver before it captures a task's work, for tests.
     before_capture: Mutex<Option<IdleHook>>,
+    /// Run by a driver between a Query's move to Delivered and its result, for tests.
+    before_delivery: Mutex<Option<IdleHook>>,
 }
 
 /// A test hook run at a point in a task's driver.
@@ -384,6 +386,7 @@ impl Supervisor {
             gate_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             before_idle: Mutex::new(None),
             before_capture: Mutex::new(None),
+            before_delivery: Mutex::new(None),
             lead: deps.lead,
         });
         // The lead's cancel token is the supervisor's (Ruling 64).
@@ -477,6 +480,28 @@ impl Supervisor {
     #[doc(hidden)]
     pub fn set_before_capture(&self, hook: IdleHook) {
         *lock(&self.before_capture) = Some(hook);
+    }
+
+    /// Runs `hook` between a Query's move to Delivered and its result, for tests.
+    #[doc(hidden)]
+    pub fn set_before_delivery(&self, hook: IdleHook) {
+        *lock(&self.before_delivery) = Some(hook);
+    }
+
+    /// Hands `report` back for `task` without a citation check, as a path that skipped one
+    /// would, for tests of `hand_back`'s fail-closed rule.
+    #[doc(hidden)]
+    pub fn hand_back_unchecked(&self, task: TaskId, report: SidekickReport) {
+        let state = self.task_state(task).unwrap_or(TaskState::Delivered);
+        self.hand_back(
+            task,
+            state,
+            Status::Blocked,
+            report,
+            Vec::new(),
+            None,
+            Extra::None,
+        );
     }
 
     /// Whether a task holds the sidekick slot, for tests.
@@ -1442,6 +1467,9 @@ impl Supervisor {
             } else {
                 Event::NeedsPerson
             };
+            // Checked before the move, as on every other path, so nothing awaits between the
+            // move and the hand-back (review M1).
+            let report = self.check_citations(id, report).await;
             let Ok(state) = self.move_task(id, ev) else {
                 return Next::Done;
             };
@@ -1458,7 +1486,6 @@ impl Supervisor {
                 .iter()
                 .map(|f| format!("{}: {}\n", f.pid.as_raw_nonzero().get(), f.cmd))
                 .collect();
-            let report = self.check_citations(id, report).await;
             self.hand_back(
                 id,
                 state,
@@ -1487,9 +1514,9 @@ impl Supervisor {
     }
 
     /// Citation check (Task 14): the findings are checked at the base, the task is
-    /// Delivered, its directory is deleted and its pin dropped, and the lead gets the
-    /// result. A task that left Citation check meanwhile (a retract cancels it) delivers
-    /// nothing.
+    /// Delivered, the lead gets the result, and then its directory is deleted and its pin
+    /// dropped. A task that left Citation check meanwhile (a retract cancels it), or whose
+    /// step is retracted by the time its result is queued, delivers nothing.
     async fn citation_check(&self, id: TaskId, report: SidekickReport, flags: Vec<Flag>) -> Next {
         let hook = lock(&self.before_capture).as_ref().map(|h| h(id));
         if let Some(h) = hook {
@@ -1502,8 +1529,12 @@ impl Supervisor {
             }
             return Next::Done;
         };
-        self.retire(id).await;
+        let hook = lock(&self.before_delivery).as_ref().map(|h| h(id));
+        if let Some(h) = hook {
+            h.await;
+        }
         self.hand_back(id, state, Status::Done, report, flags, None, Extra::None);
+        self.retire(id).await;
         Next::Done
     }
 
@@ -1525,13 +1556,14 @@ impl Supervisor {
         };
         let findings = std::mem::take(&mut report.findings);
         let n = findings.len();
+        let unchecked = n.saturating_sub(self.limits.query_findings_max);
         let (h, lim) = (self.harness.clone(), self.limits.clone());
         let (kept, dropped) = blocking(move || citations::check(&h, &base, findings, &lim))
             .await
             .unwrap_or_else(|| (Vec::new(), n));
         report.findings = kept.clone();
         if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
-            t.checked = Some((kept, dropped));
+            t.checked = Some((kept, dropped, unchecked));
         }
         report
     }
@@ -2167,20 +2199,22 @@ impl Supervisor {
             None => (None, BTreeMap::new(), None),
         };
         // A Query's result carries only the findings its citation check kept: a report that
-        // was not checked carries none (Task 14).
+        // was not checked carries none, and a task that is gone gives no result (Task 14).
         let mut report = report;
-        let query = lock(&self.state)
-            .tasks
-            .get_mut(&id)
-            .filter(|t| t.brief.kind == TaskKind::Query)
-            .map(|t| t.checked.take());
-        let dropped = match query {
-            Some(Some((kept, dropped))) => {
+        let Some((query, checked, attempt)) = lock(&self.state).tasks.get_mut(&id).map(|t| {
+            let query = t.brief.kind == TaskKind::Query;
+            let checked = if query { t.checked.take() } else { None };
+            (query, checked, t.counters.attempt)
+        }) else {
+            return;
+        };
+        let dropped = match (query, checked) {
+            (true, Some((kept, dropped, unchecked))) => {
                 report.findings = kept;
-                Some(dropped)
+                Some((dropped, unchecked))
             }
-            Some(None) => Some(std::mem::take(&mut report.findings).len()),
-            None => None,
+            (true, None) => Some((std::mem::take(&mut report.findings).len(), 0)),
+            (false, _) => None,
         };
         let result = self.result(
             id,
@@ -2190,22 +2224,6 @@ impl Supervisor {
             packet.clone(),
             checks,
         );
-        if self
-            .journal(&JournalEntry::TaskResult {
-                task: id,
-                result: result.clone(),
-            })
-            .is_err()
-        {
-            return;
-        }
-        if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
-            t.delivered = true;
-        }
-        let attempt = lock(&self.state)
-            .tasks
-            .get(&id)
-            .map_or(0, |t| t.counters.attempt);
         let status_name = serde_json::to_value(status)
             .ok()
             .and_then(|v| v.as_str().map(str::to_owned))
@@ -2246,7 +2264,11 @@ impl Supervisor {
             ));
         }
         let findings = match dropped {
-            Some(d) => format!("{} checked at base, {d} dropped", report.findings.len()),
+            Some((d, 0)) => format!("{} checked at base, {d} dropped", report.findings.len()),
+            Some((d, u)) => format!(
+                "{} checked at base, {d} dropped ({u} unchecked past the cap)",
+                report.findings.len()
+            ),
             None => report.findings.len().to_string(),
         };
         header.push_str(&format!(
@@ -2274,7 +2296,7 @@ impl Supervisor {
             }
         }
         header.push_str("</fusor_event>");
-        let mut items = events::report_items(&report, self.limits.notes_chars);
+        let mut items = events::report_items(&report, self.limits.notes_chars, query);
         if let Some(p) = &packet {
             items.extend(events::diff_items(
                 p,
@@ -2298,7 +2320,33 @@ impl Supervisor {
             Extra::None => {}
         }
         let text = events::build(&header, id, items, &self.nonces, result_cap(), self);
-        self.deliver(id, text);
+        // The result is journalled and queued in one step under the lock, so a retract either
+        // lands first and a Query's result is withheld, or lands after it (review M1).
+        let mut st = lock(&self.state);
+        if stale(&st, id) {
+            return;
+        }
+        if query && Self::step_retracted(&st, id) {
+            return;
+        }
+        let e = JournalEntry::TaskResult { task: id, result };
+        if self.append(&mut st, &e).is_err() {
+            return;
+        }
+        if let Some(t) = st.tasks.get_mut(&id) {
+            t.delivered = true;
+            t.busy = false;
+        }
+        self.queue(&mut st, LeadEvent::runtime(text));
+    }
+
+    /// Whether task `id`'s step is retracted.
+    fn step_retracted(st: &State, id: TaskId) -> bool {
+        st.tasks.get(&id).is_some_and(|t| {
+            Plan::fold(&st.plan)
+                .step(t.step)
+                .is_some_and(|s| s.status == StepStatus::Retracted)
+        })
     }
 
     /// Queues a task's result for the lead and marks the task idle, in one step, so the
