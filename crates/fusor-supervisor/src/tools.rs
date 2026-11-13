@@ -332,10 +332,14 @@ impl DelegateTool {
                 let brief: TaskBrief = parse_model_input(raw.clone()).map_err(|e| {
                     ToolOutput::error(format!("Delegate start: the brief is invalid: {e}"))
                 })?;
-                let (text, enveloped) = sup
-                    .delegate_start(step, brief)
-                    .await
-                    .map_err(|e| ToolOutput::error(format!("Delegate start refused: {e}")))?;
+                let (text, enveloped) = sup.delegate_start(step, brief).await.map_err(|e| {
+                    let mut o = ToolOutput::error(format!("Delegate start refused: {e}"));
+                    // A git error from the sync arrives enveloped (Ruling 69's rule).
+                    if e.contains("<untrusted-data id=") {
+                        o.untrusted = Some("error".into());
+                    }
+                    o
+                })?;
                 let mut out = ToolOutput::ok(text);
                 if enveloped {
                     out.untrusted = Some("paths".into());

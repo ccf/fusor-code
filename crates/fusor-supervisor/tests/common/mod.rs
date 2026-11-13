@@ -484,6 +484,8 @@ pub mod sup {
         pub parent_env: BTreeMap<String, String>,
         pub approver: Option<Arc<Scripted>>,
         pub lead: Vec<Result<ScriptedTurn, ProviderError>>,
+        pub exec: Option<Arc<dyn fusor_tools::Exec>>,
+        pub checkouts: Option<Arc<dyn fusor_git::CheckoutFactory>>,
     }
 
     impl Default for Opts {
@@ -498,6 +500,8 @@ pub mod sup {
                 parent_env: BTreeMap::new(),
                 approver: None,
                 lead: Vec::new(),
+                exec: None,
+                checkouts: None,
             }
         }
     }
@@ -694,8 +698,8 @@ pub mod sup {
             base_policy: policy.clone(),
             lead_overlay: overlay.clone(),
             approver: approver.clone(),
-            exec: Arc::new(LocalExec),
-            checkouts: None,
+            exec: o.exec.clone().unwrap_or_else(|| Arc::new(LocalExec)),
+            checkouts: o.checkouts.clone(),
             clock: clock.clone() as Arc<dyn Clock>,
             limits: o.limits.clone(),
             sidekick: SidekickConfig {
@@ -894,5 +898,67 @@ pub mod sup {
             }
         }
         out
+    }
+}
+
+pub mod hooks {
+    //! An `Exec` and a `CheckoutFactory` that run test hooks.
+
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use fusor_git::{Borrower, BorrowerFactory, CheckoutFactory, GitError, HarnessRepo, TasksRoot};
+    use fusor_protocol::task::GitSha;
+    use fusor_tools::{Exec, ExecOutcome, ExecSpec, LocalExec, ProcessGroups};
+
+    /// Runs each command locally, after calling the hook with it.
+    pub type OnRun = Box<dyn FnMut(&ExecSpec) + Send>;
+
+    #[derive(Default)]
+    pub struct HookExec {
+        pub runs: Mutex<Vec<ExecSpec>>,
+        pub on_run: Mutex<Option<OnRun>>,
+    }
+
+    #[async_trait]
+    impl Exec for HookExec {
+        async fn run(&self, spec: ExecSpec, groups: &ProcessGroups) -> ExecOutcome {
+            if let Some(f) = self.on_run.lock().unwrap().as_mut() {
+                f(&spec);
+            }
+            self.runs.lock().unwrap().push(spec.clone());
+            LocalExec.run(spec, groups).await
+        }
+    }
+
+    /// Builds checkouts as `BorrowerFactory` does, failing every call from the `fail_from`th
+    /// (counted from 1).
+    pub struct FailingFactory {
+        inner: BorrowerFactory,
+        fail_from: usize,
+        pub calls: AtomicUsize,
+    }
+
+    impl FailingFactory {
+        pub fn new(h: Arc<HarnessRepo>, tasks: &Path, fail_from: usize) -> Arc<FailingFactory> {
+            std::fs::create_dir_all(tasks).unwrap();
+            Arc::new(FailingFactory {
+                inner: BorrowerFactory::new(h, &TasksRoot::open(tasks).unwrap()),
+                fail_from,
+                calls: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl CheckoutFactory for FailingFactory {
+        fn checkout(&self, at: &GitSha, dir: &Path, pin: &str) -> Result<Borrower, GitError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if n >= self.fail_from {
+                return Err(GitError::Refused(format!("test: checkout {n} fails")));
+            }
+            self.inner.checkout(at, dir, pin)
+        }
     }
 }

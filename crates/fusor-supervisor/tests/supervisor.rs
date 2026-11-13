@@ -362,10 +362,18 @@ async fn edit_task_without_acceptance_is_refused() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn query_with_acceptance_is_refused() {
+    // Every Query brief is refused until Task 14 checks citations (review M5).
     let h = H::new(Opts::default()).await;
     let mut b = done_brief();
     b.kind = TaskKind::Query;
-    refused(&h, &b, "takes no acceptance commands").await;
+    refused(&h, &b, "query tasks arrive with citation checking").await;
+    b.acceptance.clear();
+    let out = h.start("s1", &b).await;
+    assert!(
+        out.is_error && out.content.contains("citation checking"),
+        "{}",
+        out.content
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -571,6 +579,8 @@ async fn delegate_start_returns_immediately_and_result_arrives_as_event() {
     assert_eq!(
         moves,
         vec![
+            (TaskState::Queued, TaskState::Setup),
+            (TaskState::Setup, TaskState::Queued),
             (TaskState::Queued, TaskState::Running),
             (TaskState::Running, TaskState::Gates),
             (TaskState::Gates, TaskState::Review),
@@ -1142,6 +1152,13 @@ async fn review_then_end_turns(attended: bool) {
         TaskState::Parked
     };
     assert_eq!(h.sup.task_state(TaskId(1)), Some(want));
+    // The step still has its task, parked or not: a second start on it is refused.
+    let out = h.start("s1", &done_brief()).await;
+    assert!(
+        out.is_error && out.content.contains("already has task t1"),
+        "{}",
+        out.content
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1240,6 +1257,7 @@ async fn foreign(attended: bool) {
     };
     assert_eq!(h.sup.task_state(TaskId(1)), Some(want));
     assert!(header(&ev).contains(&pid.to_string()), "{ev}");
+    assert!(header(&ev).contains("status=\"blocked\""), "{ev}");
     let bodies = envelopes(&ev);
     assert!(
         bodies.iter().any(|(_, b)| b.contains("sleep 300")),
@@ -1425,4 +1443,391 @@ async fn task_capture_flags_filtered_files_and_keeps_their_plaintext_out() {
         }
     }
     assert!(saw_secret);
+}
+
+fn moves(j: &[JournalEntry]) -> Vec<(TaskId, TaskState, TaskState, String)> {
+    j.iter()
+        .filter_map(|e| match e {
+            JournalEntry::TaskMoved {
+                task,
+                from,
+                to,
+                event,
+                ..
+            } => Some((*task, *from, *to, event.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_delegate_starts_run_one_sidekick_at_a_time() {
+    let h = H::new(Opts::default()).await;
+    let (tx, rx) = mpsc::channel::<()>();
+    h.router.sidekick("t1", writes_done("one"));
+    h.router.sidekick("t2", writes_done("two"));
+    h.router.before("t1", 1, move || {
+        let _ = rx.recv_timeout(Duration::from_secs(60));
+    });
+    let s1 = h.add_step("first").await;
+    let s2 = h.add_step("second").await;
+    assert!(!h.start(&s1, &done_brief()).await.is_error);
+    assert!(!h.start(&s2, &done_brief()).await.is_error);
+    // While t1's sidekick runs, t2 is set up but holds no slot.
+    let end = std::time::Instant::now() + Duration::from_secs(30);
+    while h.sup.task_state(TaskId(2)) != Some(TaskState::Queued)
+        || !moves(&h.journal())
+            .iter()
+            .any(|m| m.0 == TaskId(2) && m.3 == "SetupDone")
+    {
+        assert!(std::time::Instant::now() < end, "t2 was not set up");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(h.router.sidekick_requests("t2").is_empty());
+    tx.send(()).unwrap();
+    let mut got = 0;
+    while got < 2 {
+        got += h.next_events().await.unwrap().len();
+    }
+    let m = moves(&h.journal());
+    let t1_left = m
+        .iter()
+        .position(|x| x.0 == TaskId(1) && x.1 == TaskState::Running)
+        .unwrap();
+    let t2_ran = m
+        .iter()
+        .position(|x| x.0 == TaskId(2) && x.2 == TaskState::Running)
+        .unwrap();
+    assert!(t1_left < t2_ran, "{m:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_setup_takes_the_setup_failed_row() {
+    let repo = Repo::new();
+    let factory = common::hooks::FailingFactory::new(repo.harness.clone(), &repo.tasks, 1);
+    let h = H::try_new(
+        repo,
+        Opts {
+            checkouts: Some(factory),
+            ..Opts::default()
+        },
+    )
+    .await
+    .unwrap();
+    let ev = run_one(&h, &done_brief()).await;
+    assert!(header(&ev).contains("could not be set up"), "{ev}");
+    assert!(
+        !header(&ev).contains("checkout 1 fails"),
+        "the error is not enveloped: {ev}"
+    );
+    assert!(
+        envelopes(&ev)
+            .iter()
+            .any(|(_, b)| b.contains("checkout 1 fails"))
+    );
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::LeadDecision));
+    let m = moves(&h.journal());
+    assert_eq!(
+        m.iter().map(|x| x.3.as_str()).collect::<Vec<_>>(),
+        vec!["SetupNeeded", "SetupFailed"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_baseline_that_cannot_run_is_retried_without_a_compare_run() {
+    let repo = Repo::new();
+    // The task's own checkout is built; every gate checkout fails.
+    let factory = common::hooks::FailingFactory::new(repo.harness.clone(), &repo.tasks, 2);
+    let h = H::try_new(
+        repo,
+        Opts {
+            checkouts: Some(factory),
+            ..Opts::default()
+        },
+    )
+    .await
+    .unwrap();
+    h.router.sidekick("t1", writes_done("ok"));
+    run_one(&h, &done_brief()).await;
+    let j = h.journal();
+    let base = j
+        .iter()
+        .find_map(|e| match e {
+            JournalEntry::TaskClaimed { envelope, .. } => Some(envelope.base_sha.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let runs: Vec<_> = j
+        .iter()
+        .filter_map(|e| match e {
+            JournalEntry::GateRun { commit, .. } => Some(commit.clone()),
+            _ => None,
+        })
+        .collect();
+    // The baseline runs twice (Gates once more), and nothing is compared to an empty one.
+    assert_eq!(runs, vec![base.clone(), base]);
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::LeadDecision));
+}
+
+/// A command that fails on its first try and passes on its re-run, every time: Flaky.
+fn flaky_command(h: &H) -> String {
+    let f = h.repo.root.join("flip");
+    format!(
+        "if [ -e {0} ]; then rm {0}; else touch {0}; exit 1; fi",
+        f.display()
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn flaky_gates_twice_reach_lead_decision_with_override_gate() {
+    let h = H::new(Opts::default()).await;
+    h.router.sidekick("t1", writes_done("ok"));
+    let mut b = done_brief();
+    b.acceptance[0].command = flaky_command(&h);
+    let ev = run_one(&h, &b).await;
+    assert!(header(&ev).contains("state=\"lead_decision\""), "{ev}");
+    // override_gate is valid only from a Lead decision entered by GatesFlaky (entered_by).
+    let reminder = h.next_events().await.unwrap();
+    assert!(
+        reminder[0].text.contains("override_gate"),
+        "{}",
+        reminder[0].text
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gate_commit_ref_is_released_after_a_test_file_reset() {
+    let h = H::new(Opts::default()).await;
+    // A new test setup file is put back to its base version (removed) for the gates, through a
+    // temporary ref that must be gone afterwards.
+    h.router.sidekick(
+        "t1",
+        vec![
+            call(
+                "w0",
+                "Write",
+                json!({"file_path": "conftest.py", "content": "x\n"}),
+            ),
+            call(
+                "w1",
+                "Write",
+                json!({"file_path": "done.txt", "content": "done\n"}),
+            ),
+            call("r1", "Report", report("ok")),
+        ],
+    );
+    let mut b = done_brief();
+    b.files.push("conftest.py".into());
+    b.acceptance[0].command = "test -f done.txt && test ! -e conftest.py".into();
+    let ev = run_one(&h, &b).await;
+    assert!(header(&ev).contains("1=pass"), "{ev}");
+    assert!(
+        h.repo
+            .harness
+            .for_each_ref("refs/fusor/tmp/")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gate_cleanup_errors_are_journalled() {
+    let h = H::new(Opts::default()).await;
+    h.router.sidekick("t1", writes_done("ok"));
+    let mut b = done_brief();
+    // A directory the run cannot remove: its cleanup fails.
+    b.acceptance[0].command = "mkdir -p locked/x && chmod 000 locked && test -f done.txt".into();
+    run_one(&h, &b).await;
+    let errors: Vec<String> = h
+        .journal()
+        .iter()
+        .filter_map(|e| match e {
+            JournalEntry::Reconciled { report } if report.contains("cleanup") => {
+                Some(report.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    let gates = h.task_dir(1).parent().unwrap().join(".gates");
+    let _ = Command::new("chmod")
+        .arg("-R")
+        .arg("u+rwx")
+        .arg(&gates)
+        .status();
+    assert!(!errors.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_gate_run_journal_write_runs_nothing() {
+    let exec = Arc::new(common::hooks::HookExec::default());
+    let h = H::new(Opts {
+        exec: Some(exec.clone()),
+        ..Opts::default()
+    })
+    .await;
+    let journal = h
+        .repo
+        .fusor
+        .join("sessions")
+        .join(h.lead_id())
+        .join("journal.jsonl");
+    // The baseline's command breaks the journal: the compare run's GateRun cannot be
+    // written, so it must not run.
+    let mut once = Some(journal.clone());
+    *exec.on_run.lock().unwrap() = Some(Box::new(move |_| {
+        let Some(j2) = once.take() else { return };
+        let mut f = fs::OpenOptions::new().append(true).open(&j2).unwrap();
+        std::io::Write::write_all(&mut f, b"x").unwrap();
+        fs::set_permissions(&j2, fs::Permissions::from_mode(0o400)).unwrap();
+    }));
+    h.router.sidekick("t1", writes_done("ok"));
+    let s = h.add_step("x").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    let ev = h.next_events().await.unwrap();
+    assert!(
+        ev.iter().any(|e| e.text.contains("supervisor_stopped")),
+        "{ev:?}"
+    );
+    // Give a wrongly started compare run time to show up: none may.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let runs = exec.runs.lock().unwrap().len();
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o600)).unwrap();
+    // The baseline ran its command once and retried it once on failure; the compare run never ran.
+    assert!(runs <= 2, "{runs} commands ran");
+    let gates = h.task_dir(1).parent().unwrap().join(".gates");
+    assert!(!gates.join("2").exists());
+}
+
+/// Starts a task whose gate runs `sleep 300`, and returns once the sleep runs.
+async fn gate_sleeping(h: &H, exec: &Arc<common::hooks::HookExec>) -> std::path::PathBuf {
+    let (tx, rx) = mpsc::channel::<()>();
+    let tx = std::sync::Mutex::new(Some(tx));
+    *exec.on_run.lock().unwrap() = Some(Box::new(move |_| {
+        if let Some(tx) = tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+    }));
+    h.router.sidekick("t1", writes_done("ok"));
+    let mut b = done_brief();
+    b.acceptance[0].command = "sleep 300".into();
+    let s = h.add_step("x").await;
+    assert!(!h.start(&s, &b).await.is_error);
+    tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(60)).unwrap())
+        .await
+        .unwrap();
+    let gates = h.task_dir(1).parent().unwrap().join(".gates");
+    let end = std::time::Instant::now() + Duration::from_secs(30);
+    while reap::processes_in(&gates, &[]).found.is_empty() {
+        assert!(
+            std::time::Instant::now() < end,
+            "the gate's sleep never started"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    gates
+}
+
+async fn gone(dir: &std::path::Path) {
+    let end = std::time::Instant::now() + Duration::from_secs(30);
+    while !reap::processes_in(dir, &[]).found.is_empty() {
+        assert!(std::time::Instant::now() < end, "a gate process survived");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_kills_the_tasks_gate_processes() {
+    let exec = Arc::new(common::hooks::HookExec::default());
+    let h = H::new(Opts {
+        exec: Some(exec.clone()),
+        ..Opts::default()
+    })
+    .await;
+    let gates = gate_sleeping(&h, &exec).await;
+    let out = h
+        .tool(
+            "Delegate",
+            json!({"action": "cancel", "task": "t1", "reason": "stop"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    gone(&gates).await;
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Cancelled));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_supervisor_stop_kills_gate_processes() {
+    let exec = Arc::new(common::hooks::HookExec::default());
+    let h = H::new(Opts {
+        exec: Some(exec.clone()),
+        ..Opts::default()
+    })
+    .await;
+    let gates = gate_sleeping(&h, &exec).await;
+    let journal = h
+        .repo
+        .fusor
+        .join("sessions")
+        .join(h.lead_id())
+        .join("journal.jsonl");
+    let mut f = fs::OpenOptions::new().append(true).open(&journal).unwrap();
+    std::io::Write::write_all(&mut f, b"x").unwrap();
+    drop(f);
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o400)).unwrap();
+    let out = h
+        .tool("Plan", json!({"action": "add", "text": "more"}))
+        .await;
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        out.is_error && out.content.contains("supervisor stopped"),
+        "{}",
+        out.content
+    );
+    gone(&gates).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_pause_keeps_the_task_and_does_not_hang_the_lead() {
+    let h = H::new(Opts::default()).await;
+    h.router.sidekick(
+        "t1",
+        vec![Err(fusor_provider::ProviderError {
+            class: fusor_protocol::ErrorClass::SpendCap,
+            status: Some(402),
+            message: "spend cap".into(),
+            usage: None,
+        })],
+    );
+    let ev = run_one(&h, &done_brief()).await;
+    assert!(header(&ev).contains("status=\"paused\""), "{ev}");
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Running));
+    let m = moves(&h.journal());
+    assert_eq!(m.last().unwrap().3, "ProviderPause");
+    // Nothing advances it now: the lead's wait ends.
+    assert_eq!(h.next_events().await, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unparsable_acceptance_command_is_refused() {
+    let h = H::new(Opts::default()).await;
+    let mut b = done_brief();
+    b.acceptance[0].command = "sh -c 'unclosed".into();
+    refused(&h, &b, "cannot be parsed").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_malformed_end_runs_once_more_in_its_slot() {
+    let h = H::new(Opts::default()).await;
+    let mut script = vec![end("I forgot to report")];
+    script.extend(writes_done("second time"));
+    h.router.sidekick("t1", script);
+    let ev = run_one(&h, &done_brief()).await;
+    assert!(header(&ev).contains("state=\"review\""), "{ev}");
+    assert!(ev.contains("second time"));
+    let m = moves(&h.journal());
+    assert!(
+        m.iter()
+            .any(|x| x.3 == "Malformed" && x.2 == TaskState::Running),
+        "{m:?}"
+    );
 }

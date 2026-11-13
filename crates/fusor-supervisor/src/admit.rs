@@ -62,10 +62,15 @@ impl Supervisor {
         if s.lead_owned {
             return Err(Refusal(format!("step {step} is yours since a takeover")));
         }
-        let kind = match brief.kind {
-            TaskKind::Edit => "edit",
-            TaskKind::Query => "query",
-        };
+        // Fail closed until Task 14: a Query's findings must be checked against the base
+        // before they reach the lead (review M5).
+        if brief.kind == TaskKind::Query {
+            return Err(Refusal(
+                "query tasks arrive with citation checking; this build delegates edit tasks only"
+                    .into(),
+            ));
+        }
+        let kind = "edit";
         let taken = self
             .state
             .lock()
@@ -80,20 +85,10 @@ impl Supervisor {
                  session"
             )));
         }
-        match brief.kind {
-            TaskKind::Edit if brief.acceptance.is_empty() => {
-                return Err(Refusal(
-                    "an edit brief needs at least one acceptance command".into(),
-                ));
-            }
-            TaskKind::Query if !brief.acceptance.is_empty() => {
-                return Err(Refusal(
-                    "a query brief takes no acceptance commands; its findings are checked \
-                     against the base instead"
-                        .into(),
-                ));
-            }
-            _ => {}
+        if brief.acceptance.is_empty() {
+            return Err(Refusal(
+                "an edit brief needs at least one acceptance command".into(),
+            ));
         }
         match self.free_bytes() {
             Ok(free) if free < self.limits.min_free_bytes => {
@@ -131,9 +126,13 @@ impl Supervisor {
         let mut asked: Vec<&str> = Vec::new();
         for a in &brief.acceptance {
             let c = a.command.as_str();
-            if let Ok(cmds) = split_commands(c)
-                && let Some(class) = cmds.iter().find_map(denied_class)
-            {
+            let cmds = split_commands(c).map_err(|_| {
+                Refusal(format!(
+                    "acceptance command `{c}` cannot be parsed, so whether it is in the denied \
+                     class cannot be checked"
+                ))
+            })?;
+            if let Some(class) = cmds.iter().find_map(denied_class) {
                 return Err(Refusal(format!(
                     "acceptance command `{c}` is in the denied class ({class}); it is never run"
                 )));
@@ -162,7 +161,7 @@ impl Supervisor {
                 .unwrap_or_else(|e| e.into_inner())
                 .human
                 .iter()
-                .any(|h| h.contains(c));
+                .any(|h| typed(h, c));
             if typed || asked.contains(&c) {
                 continue;
             }
@@ -208,5 +207,42 @@ impl Supervisor {
             },
         )
         .map_err(|_| ())
+    }
+}
+
+/// Whether `command` appears verbatim, as a whole command, in human message `text`: as a
+/// whole line (after a leading `$ ` prompt) or as a whole backtick-quoted span, each trimmed
+/// (review m2). A command that is only part of a line or span, such as `rm -rf /` in
+/// `rm -rf /tmp/x`, does not count.
+pub(crate) fn typed(text: &str, command: &str) -> bool {
+    let command = command.trim();
+    if command.is_empty() {
+        return false;
+    }
+    let line = text.lines().any(|l| {
+        let l = l.trim();
+        l == command || l.strip_prefix("$ ").is_some_and(|r| r.trim() == command)
+    });
+    let span = text
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .any(|s| s.trim() == command);
+    line || span
+}
+
+#[cfg(test)]
+mod tests {
+    use super::typed;
+
+    #[test]
+    fn typed_matches_whole_commands_only() {
+        assert!(typed("please run\nsh check.sh\nthanks", "sh check.sh"));
+        assert!(typed("$ sh check.sh", "sh check.sh"));
+        assert!(typed("use `sh check.sh` as the gate", "sh check.sh"));
+        assert!(!typed("run sh check.sh now", "sh check.sh"));
+        assert!(!typed("`sh check.sh --all`", "sh check.sh"));
+        assert!(!typed("rm -rf /tmp/x", "rm -rf /"));
+        assert!(!typed("anything", ""));
     }
 }

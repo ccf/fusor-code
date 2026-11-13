@@ -42,22 +42,27 @@ pub(crate) struct Task {
     /// Whether the task's driver is working on it, so its state may change or its result
     /// is not queued yet.
     pub busy: bool,
+    /// Whether the provider paused the task's run (it keeps its state, or waits).
+    pub paused: bool,
+    /// The sidekick slot while the task is Running (Ruling 9); released when it leaves.
+    pub slot: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl Task {
     /// Whether the runtime advances the task without the lead (Ruling 51).
     pub fn runtime_advances(&self) -> bool {
         self.busy
-            || matches!(
-                self.state,
-                TaskState::Queued
-                    | TaskState::Setup
-                    | TaskState::Running
-                    | TaskState::Gates
-                    | TaskState::CitationCheck
-                    | TaskState::MergeQueue
-                    | TaskState::TakeoverGates
-            )
+            || !self.paused
+                && matches!(
+                    self.state,
+                    TaskState::Queued
+                        | TaskState::Setup
+                        | TaskState::Running
+                        | TaskState::Gates
+                        | TaskState::CitationCheck
+                        | TaskState::MergeQueue
+                        | TaskState::TakeoverGates
+                )
     }
 
     /// Whether the task is not finished: neither terminal nor Parked.

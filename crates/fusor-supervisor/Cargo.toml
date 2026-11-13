@@ -33,6 +33,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+rustix.workspace = true
 chrono.workspace = true
 fusor-git = { workspace = true, features = ["test-util"] }
 fusor-provider = { workspace = true, features = ["test-util"] }
