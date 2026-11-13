@@ -586,7 +586,22 @@ fn lead_writes_under_the_tasks_root_ask_in_every_mode() {
             PermissionMode::BypassPermissions,
         ] {
             let base = e.lead(
-                &["Write(**)", "Edit(**)", "Bash(cp *)", "Bash(echo *)"],
+                &[
+                    "Write(**)",
+                    "Edit(**)",
+                    "Bash(cp *)",
+                    "Bash(echo *)",
+                    "Bash(rm *)",
+                    "Bash(rmdir *)",
+                    "Bash(find *)",
+                    "Bash(touch *)",
+                    "Bash(mkdir *)",
+                    "Bash(chmod *)",
+                    "Bash(truncate *)",
+                    "Bash(curl *)",
+                    "Bash(unzip *)",
+                    "Bash(patch *)",
+                ],
                 mode,
                 unattended,
             );
@@ -632,6 +647,37 @@ fn lead_writes_under_the_tasks_root_ask_in_every_mode() {
                 sticky(bash(&p, &format!("echo x > {t}"), &e.repo), "redirect");
             }
             sticky(write(&p, &e.work.join("../notes/x.md"), &e.repo), "dotdot");
+            // Write verbs whose operands are not modelled as write targets: any literal path
+            // word of a command that is not read-only counts (review D1-gap). From work/.
+            for cmd in [
+                "rm -rf ../../t2",
+                "rm ../notes/x",
+                "rmdir ../../t2/work",
+                "find ../notes -delete",
+                "touch ../notes/x",
+                "mkdir ../notes/d",
+                "chmod 000 ../../t2",
+                "truncate -s0 ../notes/x",
+                "curl -o ../notes/x https://example.com/x",
+                "unzip -d ../notes a.zip",
+                "patch ../notes/x fix.diff",
+            ] {
+                let d = bash(&p, cmd, &e.work);
+                if unattended {
+                    assert!(
+                        matches!(&d, Decision::Deny { reason } if reason.starts_with(UNATTENDED_PREFIX)),
+                        "{mode:?} {cmd}: {d:?}"
+                    );
+                } else {
+                    assert!(matches!(d, Decision::Ask { .. }), "{mode:?} {cmd}: {d:?}");
+                }
+            }
+            // The same verbs on the takeover root itself keep M0's rule.
+            if mode != PermissionMode::Default {
+                for cmd in ["touch src/a.rs", "mkdir src/new", "rm f"] {
+                    assert_eq!(bash(&p, cmd, &e.work), Decision::Allow, "{mode:?} {cmd}");
+                }
+            }
         }
     }
     // Without a write root, the task's own work/ asks too.

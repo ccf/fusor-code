@@ -1202,6 +1202,33 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
         }
     }
 
+    // A lead with a tasks root: any literal path word of a command that is not read-only
+    // (`rm`, `touch`, `chmod`, `find -delete`, `curl -o`, ...) may be written, so one that
+    // lands in the tasks root outside the active write roots needs a person in every mode
+    // (review D1-gap). Words known only at run time keep their own asks.
+    if cx.worker.is_none() && !cx.tasks.is_empty() {
+        for c in &cmds {
+            let moves = strip_wrappers(&c.argv, Strip::All)
+                .first()
+                .is_some_and(|n| matches!(basename(n).as_str(), "cd" | "pushd" | "popd"));
+            if moves || is_read_only(c) {
+                continue;
+            }
+            let (skip, _) = non_path_words(c);
+            let hit = path_words(c, &skip).into_iter().find_map(|word| {
+                cwds.iter()
+                    .flat_map(|cwd| resolve(word, cwd, &p.home))
+                    .find(|path| cx.writes_tasks_dir(path))
+            });
+            if let Some(path) = hit {
+                asks.push((
+                    AskKind::Sticky,
+                    tasks_dir_write(&format!("`{}`", show(c)), &path),
+                ));
+            }
+        }
+    }
+
     // 6. Every command allowed by a rule or read-only, and none after a `cd` out of the
     // project.
     if taint_all && let Some(c) = cmds.first() {
