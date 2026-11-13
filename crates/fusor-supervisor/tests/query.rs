@@ -871,3 +871,20 @@ fn a_quote_that_matches_only_a_trailing_newline_is_still_checked_by_its_text() {
     assert_eq!(kept, vec![f("README.md", 1, 1, "hello\n")]);
     assert_eq!(dropped, 1);
 }
+
+#[test]
+fn many_long_cited_paths_do_not_stop_the_listing() {
+    let fx = Fx::new();
+    // 1,000 distinct 2,000-byte paths: about 2 MB of argv in one git call, over macOS's cap.
+    let mut input: Vec<Finding> = (0..1_000)
+        .map(|i| f(&format!("{i:04}{}", "a".repeat(1_996)), 1, 1, "hello"))
+        .collect();
+    input.push(f("README.md", 1, 1, "hello"));
+    let limits = Limits {
+        query_findings_max: 1_001,
+        ..Limits::default()
+    };
+    let (kept, dropped) = citations::check(&fx.h, &fx.base, input, &limits);
+    assert_eq!(kept, vec![f("README.md", 1, 1, "hello")]);
+    assert_eq!(dropped, 1_000);
+}

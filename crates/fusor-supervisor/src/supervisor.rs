@@ -2319,6 +2319,8 @@ impl Supervisor {
             }),
             Extra::None => {}
         }
+        // Built before the lock, since it stores blobs: a result withheld below leaves those
+        // blobs with no pointer to them, which is harmless.
         let text = events::build(&header, id, items, &self.nonces, result_cap(), self);
         // The result is journalled and queued in one step under the lock, so a retract either
         // lands first and a Query's result is withheld, or lands after it (review M1).
@@ -2326,6 +2328,7 @@ impl Supervisor {
         if stale(&st, id) {
             return;
         }
+        // A withheld result leaves `busy` set until the driver goes idle, which clears it.
         if query && Self::step_retracted(&st, id) {
             return;
         }

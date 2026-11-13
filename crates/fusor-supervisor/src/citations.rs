@@ -33,8 +33,8 @@ impl Blobs for HarnessRepo {
 }
 
 /// The findings whose citation holds at `base`, in their order, and how many were dropped.
-/// Past [`Limits::query_findings_max`], findings are dropped unchecked. If the base tree
-/// cannot be listed, every finding is dropped.
+/// Past [`Limits::query_findings_max`], findings are dropped unchecked, as is one whose
+/// path is over 4,096 bytes. A finding whose path cannot be listed at base is dropped.
 pub fn check(
     h: &HarnessRepo,
     base: &GitSha,
@@ -42,25 +42,30 @@ pub fn check(
     limits: &Limits,
 ) -> (Vec<Finding>, usize) {
     let total = findings.len();
-    // Only the cited paths are listed, each taken literally.
+    // Only the cited paths are listed, each taken literally. A path too long to be a real
+    // one is dropped unlisted, and the rest go to git in batches, so no argv nears the
+    // system's cap: one call for every path could fail to start and drop every finding.
     let mut cited: Vec<&Path> = findings
         .iter()
         .take(limits.query_findings_max)
         .filter_map(|f| plain(&f.path))
+        .filter(|p| p.as_os_str().len() <= PATH_BYTES)
         .collect();
     cited.sort();
     cited.dedup();
-    let files: BTreeMap<PathBuf, GitSha> = match h.ls_tree_paths(base, &cited) {
-        Ok(entries) => entries
-            .into_iter()
-            .filter(|e| e.kind == "blob" && e.mode & 0o170000 == 0o100000)
-            .map(|e| (e.path, e.sha))
-            .collect(),
-        Err(e) => {
-            tracing::warn!(error = %e, "listing the base tree for a citation check failed");
-            return (Vec::new(), total);
+    let mut files: BTreeMap<PathBuf, GitSha> = BTreeMap::new();
+    for batch in batches(&cited) {
+        match h.ls_tree_paths(base, batch) {
+            Ok(entries) => files.extend(
+                entries
+                    .into_iter()
+                    .filter(|e| e.kind == "blob" && e.mode & 0o170000 == 0o100000)
+                    .map(|e| (e.path, e.sha)),
+            ),
+            // Only this batch's citations are dropped.
+            Err(e) => tracing::warn!(error = %e, "listing cited paths at base failed"),
         }
-    };
+    }
     // Each file is read once, for every finding that cites it, and let go before the next.
     let mut by_file: BTreeMap<&GitSha, Vec<usize>> = BTreeMap::new();
     for (i, f) in findings.iter().enumerate().take(limits.query_findings_max) {
@@ -85,6 +90,31 @@ pub fn check(
         .collect();
     let dropped = total - kept.len();
     (kept, dropped)
+}
+
+/// The longest cited path listed, in bytes; a longer one is dropped unchecked.
+const PATH_BYTES: usize = 4_096;
+
+/// The most bytes of paths on one `ls-tree` argv.
+const BATCH_BYTES: usize = 64 << 10;
+
+/// `paths` in runs whose total length stays under [`BATCH_BYTES`] (each path is at most
+/// [`PATH_BYTES`], so every run holds at least one).
+fn batches<'a, 'b>(paths: &'b [&'a Path]) -> Vec<&'b [&'a Path]> {
+    let mut out = Vec::new();
+    let (mut from, mut bytes) = (0, 0);
+    for (i, p) in paths.iter().enumerate() {
+        let n = p.as_os_str().len() + 1;
+        if bytes + n > BATCH_BYTES && i > from {
+            out.push(&paths[from..i]);
+            (from, bytes) = (i, 0);
+        }
+        bytes += n;
+    }
+    if from < paths.len() {
+        out.push(&paths[from..]);
+    }
+    out
 }
 
 /// `p` if it is a relative path of plain names only.
@@ -227,6 +257,21 @@ mod tests {
         assert!(!holds(t, &f(1, 1, "\r\n")));
         assert!(!holds("", &f(1, 1, "x")));
         assert!(!holds("a b\n", &f(1, 1, " ")));
+    }
+
+    #[test]
+    fn batches_stay_under_their_byte_bound() {
+        let long: Vec<PathBuf> = (0..100)
+            .map(|i| PathBuf::from(format!("{i:03}{}", "a".repeat(2_000))))
+            .collect();
+        let refs: Vec<&Path> = long.iter().map(PathBuf::as_path).collect();
+        let b = batches(&refs);
+        assert!(b.len() > 1);
+        assert_eq!(b.iter().map(|x| x.len()).sum::<usize>(), 100);
+        for x in &b {
+            assert!(x.iter().map(|p| p.as_os_str().len() + 1).sum::<usize>() <= BATCH_BYTES);
+        }
+        assert!(batches(&[]).is_empty());
     }
 
     #[test]
