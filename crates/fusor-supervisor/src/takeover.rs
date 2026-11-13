@@ -329,6 +329,10 @@ impl Supervisor {
         }) else {
             return;
         };
+        let logs_before = lock(&self.state)
+            .tasks
+            .get(&id)
+            .map_or(0, |t| t.gate_logs.len());
         let to_ref = format!("refs/fusor/capture/{}/{id}/takeover-{k}", self.session);
         let (h, user, work, b, caps) = (
             self.harness.clone(),
@@ -386,7 +390,12 @@ impl Supervisor {
                         }
                         match r.verdict {
                             GateVerdict::Pass => break (Event::TakeoverGatesPass, Some(r)),
-                            GateVerdict::Retry if tries < 2 => continue,
+                            GateVerdict::Retry if tries < 2 => {
+                                // Its logs are evidence too: stored before the retry
+                                // (PRRT_kwDOVnmkic63JT00).
+                                self.store_gate_logs(id, &r, &order).await;
+                                continue;
+                            }
                             // Twice unable to run: no cycle is spent, but a timeout is the
                             // work's own and counts (review m4).
                             GateVerdict::Retry
@@ -444,16 +453,21 @@ impl Supervisor {
             t.checks = checks.clone();
         }
         let mut notes = Vec::new();
-        let stored = match &report {
-            Some(r) => self.store_gate_logs(id, r, &order).await,
-            None => Default::default(),
-        };
+        if let Some(r) = &report {
+            self.store_gate_logs(id, r, &order).await;
+        }
         if state == TaskState::Takeover {
             // Back for another cycle: every log so far, the transcripts and the checkout.
             notes = self.takeover_notes(id).await;
         } else {
-            for (key, p) in stored {
-                notes.push(format!("gate log {key}: {p}"));
+            // Every run of this finish, the retried one included, by its runtime name.
+            let logs = lock(&self.state)
+                .tasks
+                .get(&id)
+                .map(|t| t.gate_logs[logs_before.min(t.gate_logs.len())..].to_vec())
+                .unwrap_or_default();
+            for (name, p) in logs {
+                notes.push(format!("gate log {name}: {p}"));
             }
         }
         if let Some(used) = spent {

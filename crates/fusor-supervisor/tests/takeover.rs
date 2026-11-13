@@ -1033,6 +1033,19 @@ async fn takeover_gates_retry_a_flaky_run_once() {
         .count();
     // The baseline, then two compare runs.
     assert_eq!(runs, 3);
+    // Both compare runs' logs reach the lead: the flaky run's two tries, then the pass
+    // (PRRT_kwDOVnmkic63JT00).
+    let names: Vec<&str> = header(&ev)
+        .lines()
+        .filter(|l| l.starts_with("gate log ") && l.contains("fusor://blob/"))
+        .map(|l| l.trim_start_matches("gate log ").split(':').next().unwrap())
+        .collect();
+    let runs_logged: std::collections::BTreeSet<&str> = names
+        .iter()
+        .map(|n| n.trim_start_matches("gate-").split('-').next().unwrap())
+        .collect();
+    assert_eq!(names.len(), 3, "{ev}");
+    assert_eq!(runs_logged.len(), 2, "{ev}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
