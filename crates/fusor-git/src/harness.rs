@@ -12,7 +12,7 @@ use fusor_protocol::task::GitSha;
 
 use crate::lock::LandingLock;
 use crate::runner::{self, GitError, HarnessGit};
-use crate::user_repo::UserRepo;
+use crate::user_repo::{CONVERSION_ATTRS, ConversionChecker, UserRepo, converts};
 
 /// Headroom kept free on `fusor_dir`'s filesystem on top of the user's object size (Ruling 91).
 const CLONE_HEADROOM: u64 = 1 << 30;
@@ -44,6 +44,9 @@ pub struct TreeEntry {
     /// Relative to the tree's root.
     pub path: PathBuf,
 }
+
+/// The most bytes of one attribute file copied at feed.
+const ATTRIBUTES_CAP: u64 = 1 << 20;
 
 /// The author and committer of every commit the harness writes.
 pub const HARNESS_IDENT: (&str, &str) = ("Fusor", "fusor@localhost");
@@ -227,7 +230,71 @@ impl HarnessRepo {
             OsStr::new(&head),
         ];
         self.git.run(&args, None)?;
+        self.copy_attributes(user)
+    }
+
+    /// Writes the user's attribute files that apply outside the tree (the global
+    /// `core.attributesFile`, then the repo's `info/attributes`, which wins) as this repo's
+    /// `info/attributes`, so `check-attr` here answers as the user's git would (Ruling 48).
+    /// A file that exists but cannot be read fails the feed: its rules cannot be known.
+    fn copy_attributes(&self, user: &UserRepo) -> Result<(), GitError> {
+        let mut files = user.attribute_files()?;
+        // `attribute_files` lists `info/attributes` first; the global file has lower priority.
+        files.rotate_left(1);
+        let mut text = Vec::new();
+        for f in files {
+            match crate::capture::read_rules_file(&f, ATTRIBUTES_CAP) {
+                Ok(Some(data)) => {
+                    text.extend_from_slice(&data);
+                    if !data.ends_with(b"\n") {
+                        text.push(b'\n');
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return Err(GitError::Refused(format!(
+                        "{} cannot be read ({e}); its attributes cannot be checked",
+                        f.display()
+                    )));
+                }
+            }
+        }
+        let info = self.path.join("info");
+        fs::create_dir_all(&info)?;
+        let tmp = info.join(format!("attributes.tmp-{}", std::process::id()));
+        fs::write(&tmp, &text)?;
+        fs::rename(&tmp, info.join("attributes"))?;
         Ok(())
+    }
+
+    /// Ruling 48 at a harness commit: of `paths`, those whose attributes at `source` (and in
+    /// the copied `info/attributes`) make git convert content, each with the attributes that
+    /// did. For a task capture, whose base is a harness commit the user's git may lack.
+    pub fn conversion_attrs(
+        &self,
+        paths: &[PathBuf],
+        source: &GitSha,
+    ) -> Result<std::collections::BTreeMap<PathBuf, String>, GitError> {
+        let mut found: std::collections::BTreeMap<PathBuf, Vec<String>> = Default::default();
+        if paths.is_empty() {
+            return Ok(Default::default());
+        }
+        for (path, attr, value) in self.git.check_attr(&CONVERSION_ATTRS, paths, source)? {
+            if converts(&attr, &value) {
+                found
+                    .entry(path)
+                    .or_default()
+                    .push(format!("{attr}={value}"));
+            }
+        }
+        Ok(found.into_iter().map(|(p, v)| (p, v.join(" "))).collect())
+    }
+
+    /// A [`ConversionChecker`] at harness commit `source`, for a task capture's new files.
+    pub fn conversion_checker(&self, source: &GitSha) -> Result<ConversionChecker, GitError> {
+        Ok(ConversionChecker {
+            attrs: self.git.attr_checker(&CONVERSION_ATTRS, source)?,
+        })
     }
 
     /// Creates the harness ref `name` (under `refs/fusor/`) at `sha`, so the objects a

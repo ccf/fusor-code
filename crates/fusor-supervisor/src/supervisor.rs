@@ -25,7 +25,7 @@ use fusor_git::snapshot;
 use fusor_git::task_fs::create_private_dir;
 use fusor_git::{
     BorrowerFactory, CaptureError, CheckoutFactory, GitError, HarnessRepo, LandingLock, TasksRoot,
-    UserRepo, capture, diff,
+    UserRepo, diff,
 };
 use fusor_policy::{Policy, PolicyOverlay, hash_policy_files};
 use fusor_protocol::journal::{JournalEntry, LandMode};
@@ -1167,10 +1167,7 @@ impl Supervisor {
                 self.limits.capture,
             );
             let r = blocking(move || -> Result<fusor_git::Capture, String> {
-                let mut src = user.ignore_sources().map_err(|e| e.to_string())?;
-                src.info_exclude.push(h.path().join("info").join("exclude"));
-                let msg = "fusor: capture of a task's work\n";
-                capture(&h, &work, &b, &to_ref, &src, &BTreeMap::new(), caps, msg)
+                snapshot::capture_task(&h, &user, &work, &b, &to_ref, caps)
                     .map_err(|e| e.to_string())
             })
             .await

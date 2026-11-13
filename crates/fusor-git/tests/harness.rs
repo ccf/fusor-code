@@ -1359,3 +1359,41 @@ fn low_disk_check_counts_borrowed_objects() {
     assert!(matches!(err, GitError::Refused(_)), "{err}");
     assert!(err.to_string().contains("borrowed"), "{err}");
 }
+
+#[test]
+fn feed_copies_info_attributes_and_check_attr_reads_them_at_a_harness_commit() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    fs::write(repo.join(".gitattributes"), "*.lock filter=git-crypt\n").unwrap();
+    fx.git(&repo, &["add", "-A"]);
+    fx.git(&repo, &["commit", "-q", "-m", "attrs"]);
+    fs::create_dir_all(repo.join(".git/info")).unwrap();
+    fs::write(repo.join(".git/info/attributes"), "*.enc filter=age\n").unwrap();
+    let (_, h) = fed_harness(&fx, &repo);
+    assert_eq!(
+        fs::read_to_string(h.path().join("info/attributes")).unwrap(),
+        "*.enc filter=age\n"
+    );
+    let head = fx.head(&repo);
+    let paths = [
+        PathBuf::from("a.enc"),
+        PathBuf::from("b.lock"),
+        PathBuf::from("c.txt"),
+    ];
+    let found = h.conversion_attrs(&paths, &head).unwrap();
+    assert_eq!(
+        found.get(Path::new("a.enc")).map(String::as_str),
+        Some("filter=age")
+    );
+    assert_eq!(
+        found.get(Path::new("b.lock")).map(String::as_str),
+        Some("filter=git-crypt")
+    );
+    assert!(!found.contains_key(Path::new("c.txt")));
+    let mut c = h.conversion_checker(&head).unwrap();
+    assert_eq!(
+        c.check(Path::new("new.enc")).unwrap().as_deref(),
+        Some("filter=age")
+    );
+    assert_eq!(c.check(Path::new("new.txt")).unwrap(), None);
+}

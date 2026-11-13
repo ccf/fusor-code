@@ -1371,3 +1371,58 @@ async fn lead_cancel_token_cancels_live_tasks() {
     }
     assert!(dir.join("work").is_dir());
 }
+
+// ---- fix round 1 ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn task_capture_flags_filtered_files_and_keeps_their_plaintext_out() {
+    let repo = Repo::with(&[
+        (
+            ".gitattributes",
+            "secret.txt filter=git-crypt\n*.secret filter=git-crypt\n",
+        ),
+        ("secret.txt", "ciphertext\n"),
+    ]);
+    let h = H::try_new(repo, Opts::default()).await.unwrap();
+    h.router.sidekick(
+        "t1",
+        vec![
+            call("r0", "Read", json!({"file_path": "secret.txt"})),
+            call(
+                "w0",
+                "Write",
+                json!({"file_path": "secret.txt", "content": "PLAINTEXT one\n"}),
+            ),
+            call(
+                "w1",
+                "Write",
+                json!({"file_path": "new.secret", "content": "PLAINTEXT two\n"}),
+            ),
+            call(
+                "w2",
+                "Write",
+                json!({"file_path": "done.txt", "content": "done\n"}),
+            ),
+            call("r1", "Report", report("ok")),
+        ],
+    );
+    let ev = run_one(&h, &done_brief()).await;
+    assert!(header(&ev).contains("filtered x2"), "{}", header(&ev));
+    let capture = format!("refs/fusor/capture/{}/t1/1", h.lead_id());
+    let head = h.repo.harness.resolve(&capture).unwrap().unwrap();
+    let mut saw_secret = false;
+    for e in h.repo.harness.ls_tree(&head).unwrap() {
+        let body = h.repo.harness.read_blob(&e.sha).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&body).contains("PLAINTEXT"),
+            "{} holds plaintext",
+            e.path.display()
+        );
+        assert_ne!(e.path.to_str(), Some("new.secret"));
+        if e.path.to_str() == Some("secret.txt") {
+            assert_eq!(body, b"ciphertext\n");
+            saw_secret = true;
+        }
+    }
+    assert!(saw_secret);
+}
