@@ -80,12 +80,17 @@ pub struct ToolCtx {
     parent_env: Option<Arc<BTreeMap<String, String>>>,
     /// The most time one Bash call may take: the step's remaining wall clock (Ruling 44).
     timeout_cap: Option<TimeoutCap>,
+    /// Told the deadline each Bash call waits for (tests).
+    deadline_probe: Option<DeadlineProbe>,
     /// The task's marker, installed in every Bash command of a sidekick (Ruling 73).
     task_mark: Option<Arc<reap::TaskMark>>,
 }
 
 /// Reads the step's remaining time at each Bash call; `None` for no cap.
 pub type TimeoutCap = Arc<dyn Fn() -> Option<Duration> + Send + Sync>;
+
+/// Receives the deadline a Bash call waits for (tests).
+pub type DeadlineProbe = Arc<dyn Fn(std::time::Instant) + Send + Sync>;
 
 impl ToolCtx {
     /// A context whose working directory starts at `project_root`, with nothing read yet.
@@ -121,6 +126,7 @@ impl ToolCtx {
             store_limit: cap::STORE_LIMIT,
             parent_env: None,
             timeout_cap: None,
+            deadline_probe: None,
             task_mark: None,
         }
     }
@@ -148,6 +154,20 @@ impl ToolCtx {
     pub fn with_timeout_cap(mut self, cap: TimeoutCap) -> Self {
         self.timeout_cap = Some(cap);
         self
+    }
+
+    /// Tells `probe` the deadline each Bash call waits for, as the wait begins (tests).
+    #[doc(hidden)]
+    pub fn with_deadline_probe(mut self, probe: DeadlineProbe) -> Self {
+        self.deadline_probe = Some(probe);
+        self
+    }
+
+    /// Reports the deadline a Bash call is about to wait for to the probe, if any.
+    pub(crate) fn report_deadline(&self, deadline: std::time::Instant) {
+        if let Some(probe) = &self.deadline_probe {
+            probe(deadline);
+        }
     }
 
     /// Installs `mark` on [`reap::MARK_FD`] in every Bash command, so everything a sidekick

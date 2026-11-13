@@ -242,18 +242,55 @@ async fn bash_installs_the_task_marker() {
 
 #[tokio::test]
 async fn guard_setup_comes_out_of_the_capped_time() {
+    use std::sync::Mutex;
+
     let mut f = fixture();
-    // A guard that takes 1.5 s to report in, under a 1 s cap: the command's wait must end
-    // at the cap's deadline, not 1 s after the setup.
-    let groups = fusor_tools::ProcessGroups::guarded()
-        .before_guard(Arc::new(|| std::thread::sleep(Duration::from_millis(1500))));
+    // When the cap was read, when the slow guard setup began, and the deadline Bash waited
+    // for. The checks below compare these instants, not elapsed wall-clock time, so a slow
+    // runner cannot fail them.
+    let capped: Arc<Mutex<Option<Instant>>> = Arc::default();
+    let setup: Arc<Mutex<Option<Instant>>> = Arc::default();
+    let waited: Arc<Mutex<Option<Instant>>> = Arc::default();
+    let groups = fusor_tools::ProcessGroups::guarded().before_guard({
+        let setup = setup.clone();
+        Arc::new(move || {
+            *setup.lock().unwrap() = Some(Instant::now());
+            std::thread::sleep(Duration::from_millis(1500));
+        })
+    });
+    let cap = {
+        let capped = capped.clone();
+        Arc::new(move || {
+            *capped.lock().unwrap() = Some(Instant::now());
+            Some(Duration::from_secs(1))
+        })
+    };
+    let probe = {
+        let waited = waited.clone();
+        Arc::new(move |deadline: Instant| *waited.lock().unwrap() = Some(deadline))
+    };
     f.ctx = f
         .ctx
         .with_groups(Arc::new(groups))
-        .with_timeout_cap(Arc::new(|| Some(Duration::from_secs(1))));
-    let start = Instant::now();
+        .with_timeout_cap(cap)
+        .with_deadline_probe(probe);
     let out = f.call("Bash", json!({"command": "sleep 5"})).await;
-    let took = start.elapsed();
     assert!(out.content.contains("timed out after 1000 ms"), "{out:?}");
-    assert!(took < Duration::from_millis(2200), "{took:?}");
+
+    let capped = capped.lock().unwrap().expect("the cap was not read");
+    let setup = setup.lock().unwrap().expect("no guard was set up");
+    let deadline = waited.lock().unwrap().expect("Bash reported no deadline");
+    // The deadline is the cap read plus the cap. It is fixed before the guard setup starts,
+    // so the setup's 1.5 s comes out of the cap rather than being added to it: measured
+    // from the wait's start, the deadline would land after the setup ended.
+    assert!(
+        deadline >= capped + Duration::from_secs(1),
+        "{deadline:?} {capped:?}"
+    );
+    assert!(capped <= setup, "the cap was read after the setup began");
+    assert!(
+        deadline <= setup + Duration::from_secs(1),
+        "the deadline moved with the setup: {:?} after it began",
+        deadline - setup
+    );
 }

@@ -534,19 +534,20 @@ mod tests {
     fn a_guard_that_does_not_report_in_time_fails_closed() {
         let mut task = sleeper();
         let pgid = Pid::from_raw(task.id() as i32).unwrap();
-        let start = std::time::Instant::now();
         let started = fork_guard(
             rustix::process::getpid(),
             pgid,
             Some(slow_hook),
             std::time::Duration::from_millis(100),
         );
-        let took = start.elapsed();
         // The late guard goes on to watch the group; ending the group ends it.
         let _ = task.kill();
         let _ = task.wait();
+        // The wait gave up ("no report in time") rather than seeing the guard report in or
+        // exit, so it did not wait out the hook. The message, not a wall-clock bound, shows
+        // it, so a slow runner cannot fail this.
         let e = started.unwrap_err();
         assert!(e.to_string().contains("did not start"), "{e}");
-        assert!(took < std::time::Duration::from_millis(900), "{took:?}");
+        assert!(e.to_string().contains("no report in time"), "{e}");
     }
 }
