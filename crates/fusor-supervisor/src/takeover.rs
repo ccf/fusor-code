@@ -63,12 +63,18 @@ impl Supervisor {
             dir.join("work").display()
         )];
         for (i, sid) in sessions.iter().enumerate() {
-            // The store's own log, which the sidekick cannot write, not the copy in notes/.
-            let path = self.store.log_path(sid);
-            let bytes = blocking(move || std::fs::read(path))
+            // The store's own log, which the sidekick cannot write, not the copy in notes/,
+            // streamed into the blob rather than read whole (review m8).
+            let (store, lead, path) = (
+                self.store.clone(),
+                self.lead.lock().clone(),
+                self.store.log_path(sid),
+            );
+            let stored = blocking(move || store.put_blob_from_file(&lead, &path).ok())
                 .await
-                .and_then(Result::ok);
-            match bytes.and_then(|b| self.store_blob(&b, "transcript")) {
+                .flatten()
+                .filter(|r| self.stored.remember_labelled(r, "transcript").is_ok());
+            match stored {
                 Some(r) => out.push(format!("transcript of sidekick session {}: {r}", i + 1)),
                 None => out.push(format!(
                     "transcript of sidekick session {}: it could not be stored",

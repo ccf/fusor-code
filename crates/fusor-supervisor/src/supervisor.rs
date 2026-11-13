@@ -226,7 +226,7 @@ pub struct Supervisor {
     sidekick: SidekickConfig,
     pub(crate) attended: bool,
     pub(crate) nonces: Arc<Nonces>,
-    stored: Arc<StoredBlobs>,
+    pub(crate) stored: Arc<StoredBlobs>,
     pub(crate) session_meter: Arc<SpendMeter>,
     cancel: CancellationToken,
     parent_env: BTreeMap<String, String>,

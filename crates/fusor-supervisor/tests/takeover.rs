@@ -311,18 +311,16 @@ async fn takeover_spends_no_step_time() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn takeover_transcripts_read_inside_envelopes() {
-    // About two log lines per call: some 3,300 lines.
-    const N_TURNS: usize = 50;
-    const CALLS_PER_TURN: usize = 30;
-    let h = H::new(Opts::default()).await;
-    // A long sidekick run: many small tool calls, then Blocked.
-    let mut script: Vec<_> = (0..N_TURNS)
-        .map(|i| {
-            let calls = (0..CALLS_PER_TURN)
-                .map(|j| tool_use(&format!("g{i}-{j}"), "Glob", json!({"pattern": "*.md"})))
-                .collect();
-            turn(calls, fusor_protocol::StopReason::ToolUse)
-        })
+    let h = H::new(Opts {
+        allow: vec!["Bash(test -f done.txt)".into(), "Bash(seq *)".into()],
+        ..Opts::default()
+    })
+    .await;
+    // A long sidekick run: 20 large tool results of 1,000 output lines each, then Blocked.
+    // The transcript is the store's raw log, one JSON record per line, so each result is
+    // one physical line holding its output lines escaped (review m1).
+    let mut script: Vec<_> = (0..20)
+        .map(|i| call(&format!("s{i}"), "Bash", json!({"command": "seq 1 1000"})))
         .collect();
     script.push(blocked("rb", "how?"));
     h.router.sidekick("t1", script);
@@ -367,7 +365,8 @@ async fn takeover_transcripts_read_inside_envelopes() {
         assert_eq!(c.matches("</untrusted-data id=\"").count(), 1, "{c}");
         let (body, note) = c.split_once(&close).unwrap();
         assert!(note.starts_with("\n[ReadStored: lines "), "{note}");
-        lines += body.matches('\n').count() as u64;
+        // Output lines: escaped newlines inside the JSON records.
+        lines += body.matches("\\n").count() as u64;
         pages += 1;
         let Some(rest) = note.split("continue with offset ").nth(1) else {
             assert!(note.contains("end of the stored output"), "{note}");
@@ -379,7 +378,7 @@ async fn takeover_transcripts_read_inside_envelopes() {
         offset = Some((o, col));
         assert!(pages < 10_000);
     }
-    assert!(lines >= 3_000, "{lines} lines in {pages} pages");
+    assert!(lines >= 3_000, "{lines} output lines in {pages} pages");
     assert!(pages > 1);
 }
 
@@ -635,6 +634,8 @@ async fn takeover_gates_fail_back_counts_a_cycle_then_abandons() {
     assert!(header(&ev).contains("status=\"failed\""), "{ev}");
     assert!(header(&ev).contains("1=fail"), "{ev}");
     assert!(!pointers(header(&ev), "gate log").is_empty(), "{ev}");
+    // The transcripts come again on a fail-back, streamed into blobs (review m8).
+    assert_eq!(pointers(header(&ev), "transcript").len(), 1, "{ev}");
     assert_eq!(h.overlay.write_roots(), vec![work(&h, 1)]);
     // The second failure is the cycle cap: Abandoned, and the write root goes.
     let out = review(&h, "finish_takeover", "t1", json!({})).await;
