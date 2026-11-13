@@ -1948,3 +1948,41 @@ async fn status_elapsed(h: &H, task: &str) -> u64 {
     let v: Value = serde_json::from_str(&out.content).unwrap();
     v[0]["elapsed_s"].as_u64().unwrap()
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocked_run_reaps_a_marked_process_that_left_its_group() {
+    let h = H::new(Opts::default()).await;
+    // A child that leaves the session's process group (setsid) but keeps the task's marker
+    // survives the session's group kill (Greptile PRRT_kwDOVnmkic63BZ-P).
+    let script = "perl -MPOSIX -e 'POSIX::setsid(); open(my $f, \">\", \"started\"); close $f; \
+                  exec \"sleep\", \"300\"' >/dev/null 2>&1 </dev/null &\n\
+                  while [ ! -e started ]; do sleep 0.1; done\n";
+    h.router.sidekick(
+        "t1",
+        vec![
+            call("w0", "Write", json!({"file_path": "spawn.sh", "content": script})),
+            call("b0", "Bash", json!({"command": "sh spawn.sh"})),
+            call(
+                "r1",
+                "Report",
+                json!({"claimed_status": "blocked", "findings": [], "open_questions": ["?"], "notes": "stuck"}),
+            ),
+        ],
+    );
+    let ev = run_one(&h, &done_brief()).await;
+    assert!(header(&ev).contains("status=\"blocked\""), "{ev}");
+    let dir = h.task_dir(1);
+    assert!(
+        dir.join("work/started").exists(),
+        "the escaping child never started"
+    );
+    let left = reap::processes_in(&dir, &[]).found;
+    for f in &left {
+        // SAFETY: SIGKILL to a process this test's sidekick started.
+        unsafe { libc::kill(f.pid.as_raw_nonzero().get(), libc::SIGKILL) };
+    }
+    assert!(
+        left.is_empty(),
+        "left running after the blocked report: {left:?}"
+    );
+}

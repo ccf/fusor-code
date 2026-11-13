@@ -901,29 +901,18 @@ impl Supervisor {
                     Err(_) => return,
                 },
             };
-            let (cancelled, dir, mark) = match lock(&self.state).tasks.get(&id) {
-                Some(t) => (
-                    t.cancel.is_cancelled() || t.state != TaskState::Running,
-                    t.dir.clone(),
-                    t.mark.clone(),
-                ),
-                None => return,
+            let Some(cancelled) = lock(&self.state)
+                .tasks
+                .get(&id)
+                .map(|t| t.cancel.is_cancelled() || t.state != TaskState::Running)
+            else {
+                return;
             };
             if cancelled {
                 // The cancel reaped at once, but a command the session was starting as it was
                 // cancelled can come up after that reap and outside the session's groups: now
                 // that the session has ended, reap the task's mark again.
-                if let Some(m) = mark {
-                    let reaped = self.reap_own(&dir, &m).await;
-                    for f in &reaped.spared {
-                        let _ = self.journal(&JournalEntry::ProcessLeftover {
-                            task: Some(id),
-                            pid: f.pid.as_raw_nonzero().get(),
-                            cmd: f.cmd.clone(),
-                            marked: f.marked.is_some(),
-                        });
-                    }
-                }
+                self.reap_after_session(id).await;
                 return;
             }
             match self.after_run(id, outcome).await {
@@ -1156,6 +1145,12 @@ impl Supervisor {
         if truncated {
             flags.push(Flag::NotesTruncated);
         }
+        // The session has ended: a child that left its process groups (setsid) but kept the
+        // task's mark would outlive it, so the mark is reaped before the task moves on.
+        // Report Done reaps, and checks for foreign processes, itself.
+        if event != Event::ReportDone {
+            self.reap_after_session(id).await;
+        }
         match event {
             Event::ReportDone => self.report_done(id, report, flags).await,
             Event::ProviderLimit | Event::ProviderPause => {
@@ -1281,6 +1276,29 @@ impl Supervisor {
             return Next::Done;
         }
         self.gates(id, report, &mut flags).await
+    }
+
+    /// Reaps task `id`'s mark once a session has ended, journalling what is left.
+    async fn reap_after_session(&self, id: TaskId) {
+        let (dir, mark) = match lock(&self.state).tasks.get(&id) {
+            Some(t) => (t.dir.clone(), t.mark.clone()),
+            None => return,
+        };
+        let Some(mark) = mark else { return };
+        let reaped = self.reap_own(&dir, &mark).await;
+        for (f, marked) in reaped
+            .spared
+            .iter()
+            .map(|f| (f, f.marked.is_some()))
+            .chain(reaped.failed.iter().map(|(f, _)| (f, true)))
+        {
+            let _ = self.journal(&JournalEntry::ProcessLeftover {
+                task: Some(id),
+                pid: f.pid.as_raw_nonzero().get(),
+                cmd: f.cmd.clone(),
+                marked,
+            });
+        }
     }
 
     /// Kills and reaps the processes carrying the task's mark (Ruling 73); what is left in
