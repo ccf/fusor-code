@@ -78,6 +78,10 @@ fn fork_guard_with(
     let mut fds = FdList::new();
     let (mut reader, writer) = io::pipe()?;
     let w = writer.as_raw_fd();
+    // The parent's acknowledgement: the intermediate child exits only once the guard is
+    // registered, so until then the guard's parent is a fork of Fusor's (Task 12 review B1).
+    let (ack_reader, ack_writer) = io::pipe()?;
+    let ack = ack_reader.as_raw_fd();
 
     // Every signal is blocked across the fork, so none reaches the guard before it has set
     // its own dispositions; the guard unblocks them once they are ignored.
@@ -97,6 +101,8 @@ fn fork_guard_with(
             if g != -1 {
                 let pid = g.to_ne_bytes();
                 libc::write(w, pid.as_ptr().cast(), pid.len());
+                let mut b = 0u8;
+                libc::read(ack, (&raw mut b).cast(), 1);
             }
             libc::_exit(if g == -1 { 1 } else { 0 });
         }
@@ -108,19 +114,30 @@ fn fork_guard_with(
         mid
     };
     drop(writer);
+    drop(ack_reader);
     let end = Instant::now() + wait;
     let mut buf = [0u8; 4];
     let read = |reader: &mut io::PipeReader, buf: &mut [u8; 4]| {
         read_within(reader, buf, end.saturating_duration_since(Instant::now()))
             .map_err(|e| io::Error::other(format!("the guard did not start: {e}")))
     };
-    // The intermediate child's report: the guard's pid, right after its fork.
+    // The intermediate child's report: the guard's pid, right after its fork. It waits for
+    // the acknowledgement, sent once the guard is registered, before it exits.
     let first = read(&mut reader, &mut buf);
+    let guard = first.and_then(|()| {
+        Pid::from_raw(i32::from_ne_bytes(buf))
+            .ok_or_else(|| io::Error::other("the guard sent pid 0"))
+    });
+    if let Ok(g) = guard {
+        forked(g);
+    }
+    {
+        use std::io::Write;
+        let mut ack_writer = ack_writer;
+        let _ = ack_writer.write_all(&[1]);
+    }
     wait_for(mid);
-    first?;
-    let guard = Pid::from_raw(i32::from_ne_bytes(buf))
-        .ok_or_else(|| io::Error::other("the guard sent pid 0"))?;
-    forked(guard);
+    let guard = guard?;
     // The guard writes its pid only after closing every other descriptor, so on return it
     // holds no lock of Fusor's.
     read(&mut reader, &mut buf)?;

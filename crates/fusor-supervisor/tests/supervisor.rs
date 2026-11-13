@@ -1138,7 +1138,9 @@ async fn review_then_end_turns(attended: bool) {
         .await
         .expect("wait hung")
     };
-    let first = wait().await.expect("a reminder");
+    let first = wait()
+        .await
+        .unwrap_or_else(|| panic!("no reminder; moves {:?}", moves(&h.journal())));
     assert_eq!(first.len(), 1);
     let t = &first[0].text;
     assert!(
@@ -1383,7 +1385,10 @@ async fn lead_cancel_token_cancels_live_tasks() {
     {
         assert!(
             std::time::Instant::now() < deadline,
-            "the interrupt did not cancel t1"
+            "the interrupt did not cancel t1: state {:?}, in the dir {:?}, moves {:?}",
+            h.sup.task_state(TaskId(1)),
+            reap::processes_in(&dir, &[]),
+            moves(&h.journal())
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -1590,8 +1595,9 @@ async fn flaky_gates_twice_reach_lead_decision_with_override_gate() {
     let reminder = h.next_events().await.unwrap();
     assert!(
         reminder[0].text.contains("override_gate"),
-        "{}",
-        reminder[0].text
+        "{}\nmoves {:?}\nevent {ev}",
+        reminder[0].text,
+        moves(&h.journal())
     );
 }
 

@@ -678,6 +678,7 @@ dependencies = [
  "ignore",
  "libc",
  "rust_decimal",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",

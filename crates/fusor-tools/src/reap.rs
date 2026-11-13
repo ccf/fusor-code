@@ -500,15 +500,20 @@ fn carries(
         .map(|m| (cmd, m.mark.clone()))
 }
 
-/// Whether `pid` is a child of this process still running Fusor's own executable: a fork
-/// that has not executed yet. Read before its descriptors (Task 12 review B1).
+/// Whether `pid` is a child of this process still running Fusor's own executable, a fork
+/// that has not executed yet, or a grandchild through such a fork (a guard before it is
+/// registered). Read before its descriptors (Task 12 review B1).
 fn runs_fusor(pid: i32, info: &Info) -> bool {
     static OWN_EXE: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
-    if info.ppid != getpid().as_raw_nonzero().get() {
-        return false;
+    let me = getpid().as_raw_nonzero().get();
+    let own = OWN_EXE.get_or_init(|| os::exe(me));
+    let fusor = |p: i32| own.is_some() && os::exe(p) == *own;
+    if info.ppid == me {
+        return fusor(pid);
     }
-    let own = OWN_EXE.get_or_init(|| os::exe(getpid().as_raw_nonzero().get()));
-    own.is_some() && os::exe(pid) == *own
+    // A grandchild through a fork that has not executed either: a guard before it is
+    // registered, whose parent is the intermediate child.
+    fusor(pid) && fusor(info.ppid) && os::info(info.ppid).is_some_and(|p| p.ppid == me && !p.zombie)
 }
 
 /// Whether a fork [`runs_fusor`] found carries no mark of its own: no environment mark, and no
@@ -1128,6 +1133,49 @@ mod tests {
             !targets.iter().any(|f| f.pid.as_raw_nonzero().get() == pid),
             "{targets:?}"
         );
+    }
+
+    #[test]
+    fn a_grandchild_through_an_own_fork_is_not_a_task_process() {
+        let (t, m) = marker("s/t3");
+        let mut p = [0; 2];
+        // SAFETY: the forked processes run only async-signal-safe calls and never return.
+        let (mid, g) = unsafe {
+            assert_eq!(libc::pipe(p.as_mut_ptr()), 0);
+            let mid = libc::fork();
+            if mid == 0 {
+                let g = libc::fork();
+                if g == 0 {
+                    loop {
+                        libc::pause();
+                    }
+                }
+                let b = g.to_ne_bytes();
+                libc::write(p[1], b.as_ptr().cast(), b.len());
+                loop {
+                    libc::pause();
+                }
+            }
+            libc::close(p[1]);
+            let mut b = [0u8; 4];
+            assert_eq!(libc::read(p[0], b.as_mut_ptr().cast(), 4), 4);
+            libc::close(p[0]);
+            (mid, i32::from_ne_bytes(b))
+        };
+        let found = processes_in(t.path(), &[&m]);
+        // SAFETY: SIGKILL to the two processes forked above; `mid` is ours to reap.
+        unsafe {
+            libc::kill(g, libc::SIGKILL);
+            libc::kill(mid, libc::SIGKILL);
+            let mut status = 0;
+            libc::waitpid(mid, &mut status, 0);
+        }
+        let pids: Vec<i32> = found
+            .found
+            .iter()
+            .map(|f| f.pid.as_raw_nonzero().get())
+            .collect();
+        assert!(!pids.contains(&g) && !pids.contains(&mid), "{found:?}");
     }
 
     #[test]
