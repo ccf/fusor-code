@@ -356,9 +356,21 @@ fn value_json(v: &toml_edit::Value) -> Value {
 /// character is `[` is a section header, after any `#` or `;` comment on it is dropped; one
 /// that starts with whitespace continues the value before it, whatever it holds, so an
 /// indented `[foo]` is not a header. A `[` line that is not a clean header, or a section
-/// header that appears twice, is refused. Lines are kept with their leading whitespace, which
+/// header that appears twice, is refused, and so is a text holding a line break Python
+/// splits on and `str::lines` does not (a lone `\r`, `\x0b`, `\x0c`, `\x1c` to `\x1e`,
+/// U+0085, U+2028, U+2029). Lines are kept with their leading whitespace, which
 /// tells a continuation from a new key.
 fn ini_section(text: &str, name: &str) -> Result<Watched, ()> {
+    // Python splits lines on these too (`str.splitlines`), so pytest would see lines here
+    // that `lines()` does not: refuse them rather than read a different file.
+    let bad_break = |(i, c): (usize, char)| match c {
+        '\r' => !text[i + 1..].starts_with('\n'),
+        '\x0b' | '\x0c' | '\x1c' | '\x1d' | '\x1e' | '\u{85}' | '\u{2028}' | '\u{2029}' => true,
+        _ => false,
+    };
+    if text.char_indices().any(bad_break) {
+        return Err(());
+    }
     let mut out = Watched::new();
     let (mut current, mut body): (Option<String>, Vec<&str>) = (None, Vec::new());
     let mut seen = Vec::new();

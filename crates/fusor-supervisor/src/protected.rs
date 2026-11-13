@@ -189,7 +189,8 @@ pub const CONFTEST: &str = "conftest.py";
 /// Whether `path` is a test setup file: one that can skip or rewrite every test, so it is
 /// flagged even when tests may change, and kept out of the gate commit unless they may.
 /// `conftest.py`, `setupTests.*`, `jest.setup.*`, `vitest.setup.*` and `test-setup.*` at any
-/// depth, and `setup.*` in a `test/` directory, in any case.
+/// depth, and `setup.*` directly in a `test/` (`src/test/` too), `tests/` or `__tests__/`
+/// directory, in any case.
 pub fn is_test_setup(path: &Path) -> bool {
     let Some(name) = path
         .file_name()
@@ -197,10 +198,11 @@ pub fn is_test_setup(path: &Path) -> bool {
     else {
         return false;
     };
-    let in_test_dir = path
-        .parent()
-        .and_then(Path::file_name)
-        .is_some_and(|d| d.eq_ignore_ascii_case("test"));
+    let in_test_dir = path.parent().and_then(Path::file_name).is_some_and(|d| {
+        ["test", "tests", "__tests__"]
+            .iter()
+            .any(|t| d.eq_ignore_ascii_case(t))
+    });
     name == CONFTEST
         || ["setuptests.", "jest.setup.", "vitest.setup.", "test-setup."]
             .iter()

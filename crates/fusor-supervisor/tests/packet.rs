@@ -1370,3 +1370,47 @@ fn an_oversized_manifest_is_not_parsed_and_is_gated() {
     );
     assert!(!gated(&flags, "package.json", ProtectedClass::ToolConfig));
 }
+
+#[test]
+fn line_separators_python_splits_on_gate_setup_cfg() {
+    let base = "[metadata]\nname = x\n";
+    for sep in [
+        "\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\u{85}", "\u{2028}", "\u{2029}",
+    ] {
+        let head = format!("[metadata]\nname = x{sep}[tool:pytest]{sep}addopts = --collect-only\n");
+        let flags = flags_of("setup.cfg", Some(base), Some(&head));
+        assert!(
+            gated(&flags, "setup.cfg", ProtectedClass::ToolConfig),
+            "{sep:?}: {flags:?}"
+        );
+    }
+    // CRLF line ends are plain line ends.
+    let flags = flags_of(
+        "setup.cfg",
+        Some("[metadata]\r\nname = x\r\n"),
+        Some("[metadata]\r\nname = y\r\n"),
+    );
+    assert!(
+        !gated(&flags, "setup.cfg", ProtectedClass::ToolConfig),
+        "{flags:?}"
+    );
+}
+
+#[test]
+fn setup_files_in_any_test_directory_are_test_setup() {
+    let b = brief(&["src/lib.rs"], &["true"], true);
+    for p in [
+        "tests/setup.py",
+        "web/__tests__/setup.ts",
+        "src/test/setup.js",
+    ] {
+        let flags = compute(&[added(p)], &b, &[], vec![], &no_blobs, &Limits::default());
+        assert!(
+            flags.contains(&Flag::ProtectedPath {
+                path: p.into(),
+                class: ProtectedClass::Tests
+            }),
+            "{p}: {flags:?}"
+        );
+    }
+}
