@@ -109,6 +109,9 @@ pub(crate) fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
 /// rule unconditional. A `paths` that is present but yields no globs (`[]`, `""`, only blank
 /// entries) is `Ok(Some(vec![]))`: the rule matches nothing.
 pub(crate) fn parse_paths(frontmatter: &str) -> Result<Option<Vec<String>>, String> {
+    // yaml-rust2 recurses once per nesting level and overflows the stack, which aborts the
+    // process, somewhere between 200 and 1,000 levels. Refuse deep or large input first.
+    check_shape(frontmatter)?;
     // Aliases expand by copying, so nested ones grow exponentially ("billion laughs").
     // Refuse anchors and aliases in a first, event-only pass, which never expands them.
     let mut events = NoAliases::default();
@@ -146,6 +149,60 @@ pub(crate) fn parse_paths(frontmatter: &str) -> Result<Option<Vec<String>>, Stri
         .filter(|s| !s.is_empty())
         .collect();
     Ok(Some(items))
+}
+
+/// The most frontmatter bytes handed to the YAML parser.
+const MAX_FRONTMATTER_BYTES: usize = 64 * 1024;
+
+/// The most nesting [`check_shape`] allows, well below where yaml-rust2 overflows a 2 MiB
+/// stack.
+const MAX_FRONTMATTER_DEPTH: usize = 64;
+
+/// Refuses frontmatter over [`MAX_FRONTMATTER_BYTES`] or nested deeper than
+/// [`MAX_FRONTMATTER_DEPTH`], without parsing it. The depth is a lexical over-estimate:
+/// on each line, the indentation in columns, plus every leading block indicator (`- `,
+/// `? `, `: `), plus the `[`/`{` flow nesting open at that point, counting brackets inside
+/// quotes too. Valid but odd frontmatter may be refused; deep frontmatter never gets
+/// through.
+fn check_shape(frontmatter: &str) -> Result<(), String> {
+    if frontmatter.len() > MAX_FRONTMATTER_BYTES {
+        return Err(format!(
+            "frontmatter is {} bytes, over the {MAX_FRONTMATTER_BYTES}-byte limit",
+            frontmatter.len()
+        ));
+    }
+    let mut flow = 0usize;
+    for line in frontmatter.lines() {
+        let rest = line.trim_start_matches([' ', '\t']);
+        let mut block = line.len() - rest.len();
+        let mut tokens = rest.split([' ', '\t']).filter(|t| !t.is_empty()).peekable();
+        // Leading indicators, skipping the anchors and tags that may sit between them.
+        while let Some(token) = tokens.peek() {
+            match *token {
+                "-" | "?" | ":" => block += 1,
+                t if t.starts_with(['&', '!']) => {}
+                _ => break,
+            }
+            tokens.next();
+        }
+        let mut deepest = flow;
+        for c in line.chars() {
+            match c {
+                '[' | '{' => {
+                    flow += 1;
+                    deepest = deepest.max(flow);
+                }
+                ']' | '}' => flow = flow.saturating_sub(1),
+                _ => {}
+            }
+        }
+        if block + deepest > MAX_FRONTMATTER_DEPTH {
+            return Err(format!(
+                "frontmatter is nested more than {MAX_FRONTMATTER_DEPTH} levels deep"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Records whether a YAML stream holds any anchor or alias.
