@@ -22,6 +22,7 @@ fusor-policy = { path = "crates/fusor-policy", version = "0.0.1" }
 fusor-protocol = { path = "crates/fusor-protocol", version = "0.0.1" }
 fusor-provider = { path = "crates/fusor-provider", version = "0.0.1" }
 fusor-store = { path = "crates/fusor-store", version = "0.0.1" }
+fusor-supervisor = { path = "crates/fusor-supervisor", version = "0.0.1" }
 fusor-tools = { path = "crates/fusor-tools", version = "0.0.1" }
 futures = { version = "0.3.34", default-features = false, features = ["std"] }
 # Envelope nonces from the OS CSPRNG.

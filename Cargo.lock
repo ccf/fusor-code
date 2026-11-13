@@ -660,6 +660,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fusor-supervisor"
+version = "0.0.1"
+dependencies = [
+ "fusor-git",
+ "fusor-protocol",
+]
+
+[[package]]
 name = "fusor-tools"
 version = "0.0.1"
 dependencies = [
