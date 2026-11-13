@@ -50,6 +50,8 @@ impl std::error::Error for GrantError {}
 pub struct PolicyOverlay {
     grants: Mutex<Vec<(Rule, GrantScope)>>,
     write_roots: RwLock<Vec<PathBuf>>,
+    tasks_dir: RwLock<Option<PathBuf>>,
+    keep_remote: std::sync::atomic::AtomicBool,
 }
 
 impl PolicyOverlay {
@@ -57,8 +59,9 @@ impl PolicyOverlay {
         Self::default()
     }
 
-    /// `base` with the grants for `task` (and the session's) appended to `allow`, and the
-    /// write roots added to `extra_write_roots`.
+    /// `base` with the grants for `task` (and the session's) appended to `allow`, the write
+    /// roots added to `extra_write_roots`, and the supervisor's tasks root, when set, as
+    /// `tasks_dir`.
     pub fn apply(&self, base: &Policy, task: Option<TaskId>) -> Policy {
         let mut p = base.clone();
         let grants = self.grants.lock().unwrap_or_else(|e| e.into_inner());
@@ -73,6 +76,16 @@ impl PolicyOverlay {
         );
         let roots = self.write_roots.read().unwrap_or_else(|e| e.into_inner());
         p.extra_write_roots.extend(roots.iter().cloned());
+        // The supervisor owns the tasks root, so its path wins over the base policy's
+        // (review m7).
+        if let Some(t) = self
+            .tasks_dir
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            p.tasks_dir = Some(t);
+        }
         p
     }
 
@@ -121,6 +134,25 @@ impl PolicyOverlay {
     /// after it.
     pub fn set_write_roots(&self, roots: Vec<PathBuf>) {
         *self.write_roots.write().unwrap_or_else(|e| e.into_inner()) = roots;
+    }
+
+    /// Sets the tasks root a lead's policy gets, over any its own policy holds, so the lead's
+    /// git in a task directory needs a person, write root or not (Ruling 79). The supervisor
+    /// that owns the tasks root sets it.
+    pub fn set_tasks_dir(&self, dir: Option<PathBuf>) {
+        *self.tasks_dir.write().unwrap_or_else(|e| e.into_inner()) = dir;
+    }
+
+    /// Sets `sidekick.keepRemoteCredentials` for the lead's commands in the tasks root, whose
+    /// environment is stripped as a sidekick's is (review D2).
+    pub fn set_keep_remote_credentials(&self, keep: bool) {
+        self.keep_remote
+            .store(keep, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `sidekick.keepRemoteCredentials` for the lead's commands in the tasks root.
+    pub fn keep_remote_credentials(&self) -> bool {
+        self.keep_remote.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The current extra write roots.

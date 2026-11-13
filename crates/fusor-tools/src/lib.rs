@@ -84,6 +84,11 @@ pub struct ToolCtx {
     deadline_probe: Option<DeadlineProbe>,
     /// The task's marker, installed in every Bash command of a sidekick (Ruling 73).
     task_mark: Option<Arc<reap::TaskMark>>,
+    /// For a lead with a supervisor, the tasks root: a Bash command that runs there gets the
+    /// sidekick's environment stripping (review D2). Its session sets it at each call.
+    tasks_dir: Arc<Mutex<Option<PathBuf>>>,
+    /// `sidekick.keepRemoteCredentials`, which that stripping honours as gate children's does.
+    keep_remote: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Reads the step's remaining time at each Bash call; `None` for no cap.
@@ -128,7 +133,31 @@ impl ToolCtx {
             timeout_cap: None,
             deadline_probe: None,
             task_mark: None,
+            tasks_dir: Arc::new(Mutex::new(None)),
+            keep_remote: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Sets the tasks root a lead's Bash checks its commands against (review D2); `None`
+    /// for a sidekick, whose environment is already stripped, or a lead without delegation.
+    pub fn set_tasks_dir(&self, dir: Option<PathBuf>) {
+        *lock(&self.tasks_dir) = dir;
+    }
+
+    /// Sets whether a lead command in the tasks root keeps the remote credentials
+    /// (`sidekick.keepRemoteCredentials`).
+    pub fn set_keep_remote(&self, keep: bool) {
+        self.keep_remote
+            .store(keep, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn keep_remote(&self) -> bool {
+        self.keep_remote.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The tasks root, if set.
+    pub(crate) fn tasks_dir(&self) -> Option<PathBuf> {
+        lock(&self.tasks_dir).clone()
     }
 
     /// Tracks command process groups in `groups`, such as the session's shared set.

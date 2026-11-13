@@ -26,6 +26,336 @@ use crate::env::child_env;
 use crate::process::{Running, alive};
 use crate::{Tool, ToolCtx, ToolOutput, lock, parse};
 
+/// The environment for `command` run from `cwd`: [`child_env`] of the parent, stripped as a
+/// sidekick's is (remote credentials kept only with `keepRemoteCredentials`, as for gate
+/// children) when the command may run in the tasks root (review D2).
+fn command_env(
+    ctx: &ToolCtx,
+    command: &str,
+    cwd: &Path,
+) -> std::collections::BTreeMap<String, String> {
+    let parent = ctx.parent_env();
+    match ctx.tasks_dir() {
+        Some(tasks) if in_tasks_dir(command, cwd, &tasks, &parent) => {
+            crate::task_env::stripped_env(&parent, ctx.keep_remote())
+        }
+        _ => child_env(&parent),
+    }
+}
+
+/// Whether `command`, run from `cwd`, may run in the tasks root, erring toward yes:
+/// - its working directory is there;
+/// - a word of it (an argument, the command name, a redirect target or an assignment
+///   value, taken after an `=`), with a leading `~` and each `$NAME` or `${NAME}` the
+///   parent environment sets expanded, resolves there from `cwd`, lexically or with its
+///   links resolved (a bare-name link included);
+/// - a `cd`, `pushd` or `-C` argument, or a word with a `/`, still holds a `$` or a
+///   backtick after that, and the literal text before it is empty or itself resolves
+///   there (review m-D2 and n2: `cd "$X"` does, `refs/heads/$BR` does not);
+/// - a `$(...)` or backtick substitution does, read as a command of its own;
+/// - it does not parse.
+fn in_tasks_dir(
+    command: &str,
+    cwd: &Path,
+    tasks: &Path,
+    env: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    let roots: Vec<PathBuf> = std::iter::once(tasks.to_path_buf())
+        .chain(std::fs::canonicalize(tasks).ok())
+        .collect();
+    let under = |p: &Path| {
+        let lexical = normalize(p);
+        let real = std::fs::canonicalize(&lexical).ok();
+        std::iter::once(lexical)
+            .chain(real)
+            .any(|f| roots.iter().any(|r| f.starts_with(r)))
+    };
+    if under(cwd) {
+        return true;
+    }
+    // The parser descends into command substitutions, so each is checked as a command of
+    // its own; in the word holding it, it is a run-time part.
+    let Ok(cmds) = fusor_policy::split_commands(command) else {
+        return true;
+    };
+    // Only names the command cannot assign are expanded from the parent environment.
+    let fixed: std::collections::BTreeMap<String, String> = match assigned_names(command) {
+        Some(names) => env
+            .iter()
+            .filter(|(k, _)| !names.contains(k.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        None => Default::default(),
+    };
+    let env = &fixed;
+    // Every directory the command may be in by now: its cwd, and where each `cd` or `pushd`
+    // so far leads from any of them (PRRT_kwDOVnmkic63JT0c). A union, so a `cd` inside a
+    // subshell or a failed branch only adds places.
+    let mut dirs: Vec<PathBuf> = vec![cwd.to_path_buf()];
+    let in_any = |dirs: &[PathBuf], w: &str| dirs.iter().any(|d| under(&d.join(w)));
+    for c in &cmds {
+        let name = c.argv.first().map(|n| n.rsplit('/').next().unwrap_or(n));
+        let mover = matches!(name, Some("cd" | "pushd"));
+        // `popd`, `cd -` and the like go back to a place not tracked here.
+        if matches!(name, Some("popd")) {
+            return true;
+        }
+        let mut after_c = false;
+        let words = c
+            .argv
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (w.as_str(), mover && i > 0))
+            .chain(c.redirects.iter().map(|r| (r.target.as_str(), false)))
+            .chain(c.assignments.iter().map(|(_, v)| (v.as_str(), false)));
+        for (word, cd_arg) in words {
+            let dir_arg = cd_arg || after_c;
+            after_c = word == "-C";
+            let word = substitutions(word);
+            let value = word.rsplit_once('=').map_or(word.as_str(), |(_, v)| v);
+            let w = expand(value, env);
+            if let Some(at) = w.find(['$', '`']) {
+                let prefix = &w[..at];
+                if (dir_arg || w.contains('/')) && (prefix.is_empty() || in_any(&dirs, prefix)) {
+                    return true;
+                }
+                continue;
+            }
+            if !w.is_empty() && in_any(&dirs, &w) {
+                return true;
+            }
+        }
+        if mover {
+            // The target: the first operand, or home with none.
+            let target = c.argv[1..]
+                .iter()
+                .find(|a| !a.starts_with('-') || a.as_str() == "-")
+                .map(|a| expand(&substitutions(a), env))
+                .or_else(|| env.get("HOME").cloned());
+            let Some(target) = target.filter(|t| t != "-" && !t.contains(['$', '`'])) else {
+                return true;
+            };
+            let reached: Vec<PathBuf> = dirs
+                .iter()
+                .filter_map(|d| std::fs::canonicalize(d.join(&target)).ok())
+                .collect();
+            // A target that resolves from none of them leaves where later words lead
+            // unknown.
+            if reached.is_empty() {
+                return true;
+            }
+            for r in reached {
+                if !dirs.contains(&r) {
+                    dirs.push(r);
+                }
+            }
+            // More places than this, and where a later word lands is not worth tracking
+            // (PRRT_kwDOVnmkic63J15L).
+            if dirs.len() > MAX_TRACKED_DIRS {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The most directories [`in_tasks_dir`] tracks a command in; past it, it strips.
+const MAX_TRACKED_DIRS: usize = 64;
+
+/// The names `command` could assign anywhere, read from its text and failing closed
+/// (review n2 follow-up): `NAME=` as a word or word prefix (after `export`, `declare` and
+/// the like too), `for NAME`, the names after `read`, `getopts`, `declare`, `local`,
+/// `typeset`, `readonly` and `export`, and `printf -v NAME`. `None` when it could assign
+/// any name: `eval`, `source` or `.` as a command, `set --`, or `unset`.
+fn assigned_names(command: &str) -> Option<std::collections::BTreeSet<String>> {
+    let ident = |t: &str| {
+        let mut ch = t.chars();
+        ch.next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && ch.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    // Words, with `None` for a command separator; quotes are dropped, which only adds
+    // words.
+    let mut tokens: Vec<Option<String>> = vec![None];
+    let mut cur = String::new();
+    for c in command.chars() {
+        match c {
+            ';' | '&' | '|' | '(' | ')' | '\n' | '`' | '{' | '}' => {
+                if !cur.is_empty() {
+                    tokens.push(Some(std::mem::take(&mut cur)));
+                }
+                tokens.push(None);
+            }
+            '"' | '\'' => {}
+            c if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    tokens.push(Some(std::mem::take(&mut cur)));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(Some(cur));
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for (i, t) in tokens.iter().enumerate() {
+        let Some(t) = t else { continue };
+        let at_command = matches!(tokens.get(i.wrapping_sub(1)), Some(None))
+            || tokens
+                .get(i.wrapping_sub(1))
+                .and_then(|p| p.as_deref())
+                .is_some_and(|p| matches!(p, "do" | "then" | "else" | "!" | "time"));
+        let word = |k: usize| tokens.get(k).and_then(|w| w.as_deref());
+        match t.as_str() {
+            "eval" | "source" | "unset" if at_command => return None,
+            "." if at_command => return None,
+            "set"
+                if at_command
+                    && word(i + 1).is_some_and(|w| w.starts_with('-') || w.starts_with('+')) =>
+            {
+                return None;
+            }
+            "for" | "select" => {
+                if let Some(n) = word(i + 1) {
+                    names.insert(n.to_owned());
+                }
+            }
+            "read" | "getopts" | "declare" | "local" | "typeset" | "readonly" | "export"
+            | "mapfile" | "readarray" => {
+                for w in tokens[i + 1..].iter().map_while(|w| w.as_deref()) {
+                    let n = w.split_once('=').map_or(w, |(n, _)| n);
+                    if ident(n) {
+                        names.insert(n.to_owned());
+                    }
+                }
+            }
+            "printf" => {
+                let mut it = tokens[i + 1..].iter().map_while(|w| w.as_deref());
+                while let Some(w) = it.next() {
+                    if w == "-v" {
+                        if let Some(n) = it.next() {
+                            names.insert(n.to_owned());
+                        }
+                    } else if let Some(n) = w.strip_prefix("-v") {
+                        names.insert(n.to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+        // `NAME=` as a word or word prefix, `+=` included.
+        if let Some((n, _)) = t.split_once('=') {
+            let n = n.strip_suffix('+').unwrap_or(n);
+            if ident(n) {
+                names.insert(n.to_owned());
+            }
+        }
+    }
+    Some(names)
+}
+
+/// `word` with each `$(...)` and backtick substitution replaced by a lone `$`, a run-time
+/// part. An unclosed one is left in place.
+fn substitutions(word: &str) -> String {
+    let mut out = String::new();
+    let mut rest = word;
+    loop {
+        let paren = rest.find("$(");
+        let tick = rest.find('`');
+        let (at, close) = match (paren, tick) {
+            (Some(p), Some(t)) if t < p => (t, None),
+            (Some(p), _) => (p, Some(())),
+            (None, Some(t)) => (t, None),
+            (None, None) => break,
+        };
+        out.push_str(&rest[..at]);
+        let body_start = if close.is_some() { at + 2 } else { at + 1 };
+        let end = if close.is_some() {
+            let mut level = 1;
+            rest[body_start..]
+                .char_indices()
+                .find(|(_, ch)| {
+                    match ch {
+                        '(' => level += 1,
+                        ')' => level -= 1,
+                        _ => {}
+                    }
+                    level == 0
+                })
+                .map(|(i, _)| body_start + i)
+        } else {
+            rest[body_start..].find('`').map(|i| body_start + i)
+        };
+        let Some(end) = end else {
+            out.push_str(&rest[at..]);
+            rest = "";
+            break;
+        };
+        out.push('$');
+        rest = &rest[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `w` unquoted, with a leading `~` and every `$NAME` and `${NAME}` that `env` sets
+/// replaced by its value; others are left as they are.
+fn expand(w: &str, env: &std::collections::BTreeMap<String, String>) -> String {
+    let w = w.trim_matches(|c| c == '"' || c == '\'');
+    let mut w = w.to_owned();
+    if let Some(home) = env.get("HOME")
+        && let Some(rest) = w.strip_prefix('~')
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        w = format!("{home}{rest}");
+    }
+    let mut out = String::new();
+    let mut rest = w.as_str();
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let (name, len) = if let Some(b) = after.strip_prefix('{') {
+            match b.find('}') {
+                Some(e) => (&b[..e], e + 2),
+                None => ("", 0),
+            }
+        } else {
+            let n = after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(after.len());
+            (&after[..n], n)
+        };
+        match env.get(name).filter(|_| !name.is_empty()) {
+            Some(v) => {
+                out.push_str(v);
+                rest = &after[len..];
+            }
+            None => {
+                out.push('$');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `p` with `.` and `..` removed lexically.
+fn normalize(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// The timeout when none is given, in milliseconds.
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 /// The longest timeout; longer requests are reduced to it.
@@ -174,7 +504,7 @@ async fn run(
         .arg(script(command, &cwd_file.0))
         .current_dir(&cwd)
         .env_clear()
-        .envs(child_env(&ctx.parent_env()))
+        .envs(command_env(ctx, command, &cwd))
         .stdin(Stdio::null())
         .stdout(writer.try_clone()?)
         .stderr(writer)

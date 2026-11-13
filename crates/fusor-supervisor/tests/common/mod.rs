@@ -234,6 +234,8 @@ pub mod sup {
         sidekicks: Mutex<HashMap<String, Arc<FakeProvider>>>,
         hooks: Mutex<Vec<(String, usize, Option<Hook>)>>,
         counts: Mutex<HashMap<String, usize>>,
+        /// Answers the lead's requests in place of `lead` once set.
+        lead_after: Mutex<Option<Arc<FakeProvider>>>,
     }
 
     impl Router {
@@ -242,6 +244,17 @@ pub mod sup {
                 lead: Arc::new(FakeProvider::new(lead)),
                 ..Router::default()
             })
+        }
+
+        /// Answers the lead's later requests from `script`, for a script that needs paths
+        /// known only once the supervisor has started; returns its fake.
+        pub fn lead_script(
+            &self,
+            script: Vec<Result<ScriptedTurn, ProviderError>>,
+        ) -> Arc<FakeProvider> {
+            let f = Arc::new(FakeProvider::new(script));
+            *self.lead_after.lock().unwrap() = Some(f.clone());
+            f
         }
 
         pub fn sidekick(&self, task: &str, script: Vec<Result<ScriptedTurn, ProviderError>>) {
@@ -327,8 +340,9 @@ pub mod sup {
             if let Some(h) = hook {
                 h();
             }
+            let after = self.lead_after.lock().unwrap().clone();
             let p: Arc<FakeProvider> = if key == "lead" {
-                self.lead.clone()
+                after.unwrap_or_else(|| self.lead.clone())
             } else {
                 let found = self.sidekicks.lock().unwrap().get(&key).cloned();
                 found.unwrap_or_else(|| Arc::new(FakeProvider::new(vec![])))
@@ -491,6 +505,8 @@ pub mod sup {
         pub lead: Vec<Result<ScriptedTurn, ProviderError>>,
         pub exec: Option<Arc<dyn fusor_tools::Exec>>,
         pub checkouts: Option<Arc<dyn fusor_git::CheckoutFactory>>,
+        /// `sidekick.keepRemoteCredentials`.
+        pub keep_remote: bool,
     }
 
     impl Default for Opts {
@@ -507,6 +523,7 @@ pub mod sup {
                 lead: Vec::new(),
                 exec: None,
                 checkouts: None,
+                keep_remote: false,
             }
         }
     }
@@ -710,7 +727,7 @@ pub mod sup {
             sidekick: SidekickConfig {
                 model: model(),
                 effort: Effort::Medium,
-                keep_remote: false,
+                keep_remote: o.keep_remote,
             },
             attended: o.attended,
             land: LandMode::Attended,
@@ -817,6 +834,11 @@ pub mod sup {
 
         /// The lead's session, built as Ruling 65 says, with the m0 tools plus the lead tools.
         pub fn lead_session(&self) -> Session {
+            self.lead_session_with_env(None)
+        }
+
+        /// As [`H::lead_session`], with `env` as its Bash parent environment.
+        pub fn lead_session_with_env(&self, env: Option<BTreeMap<String, String>>) -> Session {
             let deps = SessionDeps {
                 provider: self.router.clone(),
                 tools: self
@@ -839,7 +861,7 @@ pub mod sup {
                 inbox: Some(self.inbox.clone()),
                 meter: self.meter.clone(),
                 task: None,
-                parent_env: None,
+                parent_env: env,
                 timeout_cap: None,
                 system: None,
                 stored: Some(self.stored.clone()),

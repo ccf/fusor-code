@@ -542,6 +542,197 @@ fn overlay_write_root_allows_takeover_writes_only_there() {
 }
 
 #[test]
+fn overlay_gives_a_lead_the_supervisors_tasks_root() {
+    let e = Env::new();
+    let base = Policy {
+        tasks_dir: None,
+        ..e.lead(&["Bash(git *)"], PermissionMode::AcceptEdits, true)
+    };
+    let overlay = PolicyOverlay::default();
+    overlay.set_write_roots(vec![e.work.clone()]);
+    // Without it, the Ruling 79 ask is missing.
+    let reason = |p: &Policy| match bash(p, "git status", &e.work) {
+        Decision::Deny { reason } => reason,
+        other => panic!("expected Deny, got {other:?}"),
+    };
+    assert!(!reason(&overlay.apply(&base, None)).contains("a task directory"));
+    overlay.set_tasks_dir(Some(e.tasks.clone()));
+    let p = overlay.apply(&base, None);
+    assert_eq!(p.tasks_dir.as_deref(), Some(e.tasks.as_path()));
+    assert!(reason(&p).contains("a task directory whose git config a sidekick wrote"));
+    // The supervisor's tasks root wins over one the policy holds (review m7).
+    let other = e.base.join("elsewhere");
+    let own = Policy {
+        tasks_dir: Some(other.clone()),
+        ..base.clone()
+    };
+    assert_eq!(
+        overlay.apply(&own, None).tasks_dir.as_deref(),
+        Some(e.tasks.as_path())
+    );
+    // With none set, the policy's own is kept.
+    overlay.set_tasks_dir(None);
+    assert_eq!(overlay.apply(&own, None).tasks_dir, Some(other));
+    assert_eq!(overlay.apply(&base, None).tasks_dir, None);
+}
+
+#[test]
+fn lead_writes_under_the_tasks_root_ask_in_every_mode() {
+    let e = Env::new();
+    for unattended in [false, true] {
+        for mode in [
+            PermissionMode::Default,
+            PermissionMode::AcceptEdits,
+            PermissionMode::BypassPermissions,
+        ] {
+            let base = e.lead(
+                &[
+                    "Write(**)",
+                    "Edit(**)",
+                    "Bash(cp *)",
+                    "Bash(echo *)",
+                    "Bash(rm *)",
+                    "Bash(rmdir *)",
+                    "Bash(find *)",
+                    "Bash(touch *)",
+                    "Bash(mkdir *)",
+                    "Bash(chmod *)",
+                    "Bash(truncate *)",
+                    "Bash(curl *)",
+                    "Bash(unzip *)",
+                    "Bash(patch *)",
+                ],
+                mode,
+                unattended,
+            );
+            let overlay = PolicyOverlay::default();
+            overlay.set_write_roots(vec![e.work.clone()]);
+            let p = overlay.apply(&base, None);
+            let sticky = |d: Decision, what: &str| {
+                if unattended {
+                    assert_unattended_deny(&d);
+                } else {
+                    assert_ask(&d);
+                }
+                let _ = what;
+            };
+            // The takeover root itself is writable.
+            if mode != PermissionMode::Default {
+                assert_eq!(
+                    write(&p, &e.work.join("src/a.rs"), &e.repo),
+                    Decision::Allow,
+                    "{mode:?}"
+                );
+            }
+            // The sibling's work/, the task's own notes/, and the tasks root are not, by any
+            // tool and through any link.
+            for path in [
+                e.sibling.join("work/a.rs"),
+                e.task.join("notes/x.md"),
+                e.tasks.join("x"),
+            ] {
+                sticky(write(&p, &path, &e.repo), "write");
+                sticky(edit(&p, &path, &e.repo), "edit");
+                sticky(
+                    call(
+                        &p,
+                        "NotebookEdit",
+                        json!({"notebook_path": path.to_str().unwrap(), "new_source": "x"}),
+                        &e.repo,
+                    ),
+                    "notebook",
+                );
+                let t = path.display();
+                sticky(bash(&p, &format!("cp README.md {t}"), &e.repo), "cp");
+                sticky(bash(&p, &format!("echo x > {t}"), &e.repo), "redirect");
+            }
+            sticky(write(&p, &e.work.join("../notes/x.md"), &e.repo), "dotdot");
+            // Write verbs whose operands are not modelled as write targets: any literal path
+            // word of a command that is not read-only counts (review D1-gap). From work/.
+            for cmd in [
+                "rm -rf ../../t2",
+                "rm ../notes/x",
+                "rmdir ../../t2/work",
+                "find ../notes -delete",
+                "touch ../notes/x",
+                "mkdir ../notes/d",
+                "chmod 000 ../../t2",
+                "truncate -s0 ../notes/x",
+                "curl -o ../notes/x https://example.com/x",
+                "unzip -d ../notes a.zip",
+                "patch ../notes/x fix.diff",
+            ] {
+                let d = bash(&p, cmd, &e.work);
+                if unattended {
+                    assert!(
+                        matches!(&d, Decision::Deny { reason } if reason.starts_with(UNATTENDED_PREFIX)),
+                        "{mode:?} {cmd}: {d:?}"
+                    );
+                } else {
+                    assert!(matches!(d, Decision::Ask { .. }), "{mode:?} {cmd}: {d:?}");
+                }
+            }
+            // The same verbs on the takeover root itself keep M0's rule.
+            if mode != PermissionMode::Default {
+                for cmd in ["touch src/a.rs", "mkdir src/new", "rm f"] {
+                    assert_eq!(bash(&p, cmd, &e.work), Decision::Allow, "{mode:?} {cmd}");
+                }
+            }
+        }
+    }
+    // Without a write root, the task's own work/ asks too.
+    let base = e.lead(&["Write(**)"], PermissionMode::BypassPermissions, false);
+    assert_ask(&write(&base, &e.work.join("a.rs"), &e.repo));
+    // A path outside the tasks root keeps M0's bypass.
+    assert_eq!(
+        write(&base, &e.base.join("elsewhere/a"), &e.repo),
+        Decision::Allow
+    );
+}
+
+#[test]
+fn lead_reads_under_the_tasks_root_are_not_writes() {
+    // Recursive and globbed readers fail `is_read_only` for the secret scan, but write
+    // nothing: in bypass they run (review n1).
+    let e = Env::new();
+    fs::write(e.task.join("notes/gate-1-1-1.log"), "log").unwrap();
+    let base = e.lead(&[], PermissionMode::BypassPermissions, false);
+    let overlay = PolicyOverlay::default();
+    overlay.set_write_roots(vec![e.work.clone()]);
+    let p = overlay.apply(&base, None);
+    for cmd in [
+        "grep -r x ../notes",
+        "grep -rn x ../notes",
+        "diff -r ../../t2/work .",
+        "cat ../notes/*.log",
+        "find ../notes -name '*.log'",
+        "ls -R ../../t2",
+    ] {
+        assert_eq!(bash(&p, cmd, &e.work), Decision::Allow, "{cmd}");
+    }
+    for cmd in [
+        "find ../notes -delete",
+        "find ../notes -exec rm {} +",
+        "find ../notes -fprint ../notes/out",
+        "sort -o ../notes/x ../notes/y",
+        // GNU long options abbreviate (PRRT_kwDOVnmkic63JT0k).
+        "sort --out=../../t2/work/x ../notes/y",
+        "sort --o=../../t2/work/x ../notes/y",
+        "sort --output ../../t2/work/x ../notes/y",
+        "sort -T ../../t2/work ../notes/y",
+        "sort --temp=../../t2/work ../notes/y",
+        "sort --compress-prog=gzip ../notes/y",
+        "sort -no ../notes/x ../notes/y",
+        // ripgrep's preprocessor runs a program on each file.
+        "rg --pre ./x pat ../notes",
+        "rg --pr=./x pat ../notes",
+        "tree -o ../notes/x ../../t2",
+    ] {
+        assert_ask(&bash(&p, cmd, &e.work));
+    }
+}
+
+#[test]
 fn lead_git_in_a_task_dir_asks_even_inside_a_write_root() {
     let e = Env::new();
     for unattended in [false, true] {

@@ -684,3 +684,222 @@ fn dropping_groups_does_not_block() {
         "group {pgid} survived"
     );
 }
+
+/// A lead Bash command that runs in the tasks root (by its working directory, a `cd` or a
+/// path operand) gets the sidekick's stripping (Ruling 16): build scripts there are
+/// sidekick-written (review D2). Elsewhere the lead keeps its environment.
+#[tokio::test]
+async fn lead_bash_in_the_tasks_root_runs_with_a_stripped_environment() {
+    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    let parent = map(&[
+        ("PATH", &path),
+        ("AWS_PROFILE", "lead-profile"),
+        ("SSH_AUTH_SOCK", "/tmp/lead-agent.sock"),
+        ("PGPASSWORD", "lead-db-password"),
+        ("FUSOR_PLAIN", "kept"),
+    ]);
+    let mut f = fixture();
+    let tasks = f.base.join("tasks");
+    let work = tasks.join("s1/t1/work");
+    std::fs::create_dir_all(&work).unwrap();
+    f.ctx = f.ctx.with_parent_env(parent);
+    f.ctx.set_tasks_dir(Some(tasks.clone()));
+    let stripped = ["lead-profile", "lead-agent.sock", "lead-db-password"];
+    // In the repo the lead keeps them.
+    let out = f.call("Bash", json!({"command": "env"})).await;
+    assert!(!out.is_error, "{out:?}");
+    for v in stripped {
+        assert!(out.content.contains(v), "{v} missing in the repo: {out:?}");
+    }
+    let w = work.display().to_string();
+    for command in [
+        format!("cd {w} && env"),
+        format!("env -C {w} env"),
+        "cd ../tasks/s1/t1/work && env".to_string(),
+    ] {
+        let out = f.call("Bash", json!({ "command": command })).await;
+        assert!(!out.is_error, "{out:?}");
+        assert!(
+            out.content.contains("FUSOR_PLAIN=kept"),
+            "{command}: {out:?}"
+        );
+        for v in stripped {
+            assert!(!out.content.contains(v), "{command}: {v} reached {out:?}");
+        }
+    }
+    // A call whose working directory is in work/ is stripped too.
+    *f.ctx.cwd.lock().unwrap() = work.clone();
+    let out = f.call("Bash", json!({"command": "env"})).await;
+    for v in stripped {
+        assert!(
+            !out.content.contains(v),
+            "cwd in work/: {v} reached {out:?}"
+        );
+    }
+    // Without a tasks root (a sidekick's context, or no supervisor), nothing changes.
+    *f.ctx.cwd.lock().unwrap() = f.root.clone();
+    f.ctx.set_tasks_dir(None);
+    let out = f
+        .call("Bash", json!({ "command": format!("cd {w} && env") }))
+        .await;
+    assert!(out.content.contains("lead-profile"), "{out:?}");
+}
+
+/// The routes into the tasks root the first check missed (review m-D2): `~` and `$HOME`,
+/// a path held in a variable, a bare-name link, and anything else known only at run time,
+/// which strips, failing closed.
+#[tokio::test]
+async fn lead_bash_reaching_the_tasks_root_by_other_routes_is_stripped() {
+    let mut f = fixture();
+    let home = f.base.join("home");
+    let tasks = home.join(".local/state/fusor/tasks");
+    let work = tasks.join("s1/t1/work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::os::unix::fs::symlink(&work, f.root.join("lnk")).unwrap();
+    std::fs::write(f.root.join("where.txt"), work.to_str().unwrap()).unwrap();
+    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    let parent = map(&[
+        ("PATH", &path),
+        ("HOME", home.to_str().unwrap()),
+        ("AWS_PROFILE", "lead-profile"),
+        ("PGPASSWORD", "lead-db-password"),
+        ("WORK_DIR", work.to_str().unwrap()),
+        ("TMPDIR", "/tmp"),
+    ]);
+    f.ctx = f.ctx.with_parent_env(parent);
+    f.ctx.set_tasks_dir(Some(tasks.clone()));
+    let w = work.display().to_string();
+    for command in [
+        "cd ~/.local/state/fusor/tasks/s1/t1/work && env".to_string(),
+        "cd \"$HOME/.local/state/fusor/tasks/s1/t1/work\" && env".to_string(),
+        "cd ${HOME}/.local/state/fusor/tasks/s1/t1/work && env".to_string(),
+        format!("X={w}; cd \"$X\" && env"),
+        "cd lnk && env".to_string(),
+        "cd \"$(printf %s lnk)\" && env".to_string(),
+        "cd `printf lnk` && env".to_string(),
+        "D=lnk; env -C \"$D\" env".to_string(),
+        // A directory from the environment: only the `$` rule sees it.
+        "cd \"$WORK_DIR\" && env".to_string(),
+        // A path handed to the command in a variable: only the assignment value says where.
+        format!("X={w} env"),
+        // A substitution is a command of its own: only reading it as one sees this.
+        "echo \"$(cd lnk && env)\"".to_string(),
+        // A directory known only at run time: only the empty-prefix rule sees it.
+        "cd \"$NOT_SET_HERE\"; env".to_string(),
+        // Chained directory changes: each word is read from where the cds before it lead
+        // (PRRT_kwDOVnmkic63JT0c).
+        format!(
+            "cd {} && cd state/fusor/tasks/s1/t1/work && env",
+            home.join(".local").display()
+        ),
+        "cd .. && cd home/.local/state/fusor/tasks/s1/t1/work && env".to_string(),
+        "pushd .. >/dev/null && cd home/.local && cd state/fusor/tasks/s1/t1/work && env"
+            .to_string(),
+        // A cd whose target cannot be resolved when the command is read: a link the
+        // command makes first, to a place no word names.
+        "ln -s \"$(cat where.txt)\" made && cd made && env".to_string(),
+        // `cd -` goes back to a place not tracked.
+        "cd -; env".to_string(),
+        // A literal part in the tasks root before a run-time part.
+        "cat \"lnk/$NOT_SET_HERE\" 2>/dev/null; env".to_string(),
+        // A name the command assigns is never expanded from the parent environment, even
+        // one the parent sets (review n2 follow-up).
+        // where.txt holds work/'s path, so no word of these names it.
+        "HOME=$(cat where.txt); cd \"$HOME\" && env".to_string(),
+        "TMPDIR=$(cat where.txt); cd \"$TMPDIR\" && env".to_string(),
+        "for TMPDIR in $(cat where.txt); do cd \"$TMPDIR\"; done; env".to_string(),
+        "read TMPDIR < where.txt; cd \"$TMPDIR\" && env".to_string(),
+        "export TMPDIR=\"$(cat where.txt)\"; cd \"$TMPDIR\" && env".to_string(),
+        "printf -v TMPDIR '%s' \"$(cat where.txt)\"; cd \"$TMPDIR\" && env".to_string(),
+        "eval \"$(printf 'TMPDIR=%s' \"$(cat where.txt)\")\"; cd \"$TMPDIR\" && env".to_string(),
+    ] {
+        let out = f.call("Bash", json!({ "command": command })).await;
+        for v in ["lead-profile", "lead-db-password"] {
+            assert!(!out.content.contains(v), "{command}: {v} reached {out:?}");
+        }
+        *f.ctx.cwd.lock().unwrap() = f.root.clone();
+    }
+    // Plain commands in the repo keep the lead's environment, run-time words included
+    // when their literal part is not in the tasks root (review n2). `false &&` keeps git
+    // and gh from running; only the words matter.
+    std::fs::create_dir_all(f.root.join("src/lib")).unwrap();
+    for command in [
+        "env",
+        "cd . && env",
+        "cd src && cd lib && cd .. && env",
+        "ls ~ >/dev/null; env",
+        "false && git push origin \"HEAD:refs/heads/$BR\"; env",
+        "false && git commit -m \"a/b in $BR\"; env",
+        "false && cat \"$TMPDIR/x\"; env",
+        "false && gh pr create --body \"$(cat ./body.md)\"; env",
+    ] {
+        let out = f.call("Bash", json!({ "command": command })).await;
+        assert!(out.content.contains("lead-profile"), "{command}: {out:?}");
+    }
+}
+
+/// `sidekick.keepRemoteCredentials` keeps the remote credentials there, as for gate
+/// children; secret values still go.
+#[tokio::test]
+async fn lead_bash_in_the_tasks_root_honours_keep_remote_credentials() {
+    let mut f = fixture();
+    let tasks = f.base.join("tasks");
+    let work = tasks.join("s1/t1/work");
+    std::fs::create_dir_all(&work).unwrap();
+    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    f.ctx = f.ctx.with_parent_env(map(&[
+        ("PATH", &path),
+        ("AWS_PROFILE", "lead-profile"),
+        ("PGPASSWORD", "lead-db-password"),
+    ]));
+    f.ctx.set_tasks_dir(Some(tasks));
+    f.ctx.set_keep_remote(true);
+    let out = f
+        .call(
+            "Bash",
+            json!({ "command": format!("cd {} && env", work.display()) }),
+        )
+        .await;
+    assert!(out.content.contains("lead-profile"), "{out:?}");
+    assert!(!out.content.contains("lead-db-password"), "{out:?}");
+}
+
+/// Directory tracking stays bounded (PRRT_kwDOVnmkic63J15L): repeated `cd`s to one place
+/// are one place, and a command that may be in more places than the cap strips.
+#[tokio::test]
+async fn tracked_directories_stay_bounded() {
+    let mut f = fixture();
+    let tasks = f.base.join("tasks");
+    std::fs::create_dir_all(tasks.join("s1/t1/work")).unwrap();
+    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    f.ctx = f
+        .ctx
+        .with_parent_env(map(&[("PATH", &path), ("AWS_PROFILE", "lead-profile")]));
+    f.ctx.set_tasks_dir(Some(tasks));
+    let same = format!("{}env", "cd . && ".repeat(30));
+    let started = std::time::Instant::now();
+    let out = tokio::time::timeout(
+        Duration::from_secs(20),
+        f.call("Bash", json!({ "command": same })),
+    )
+    .await
+    .expect("30 cds to one place must not explode");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(out.content.contains("lead-profile"), "{out:?}");
+    // 70 distinct places, each reached from the one before.
+    for i in 0..70 {
+        std::fs::create_dir(f.root.join(format!("d{i}"))).unwrap();
+    }
+    let mut chain = "cd d0".to_string();
+    for i in 1..70 {
+        chain.push_str(&format!(" && cd ../d{i}"));
+    }
+    chain.push_str("; cd ..; env");
+    *f.ctx.cwd.lock().unwrap() = f.root.clone();
+    let out = f.call("Bash", json!({ "command": chain })).await;
+    assert!(!out.content.contains("lead-profile"), "{out:?}");
+}

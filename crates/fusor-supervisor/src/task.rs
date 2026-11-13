@@ -59,6 +59,16 @@ pub(crate) struct Task {
     pub resume: Option<String>,
     /// The task's last sidekick session, whose transcript a retry's notes point at.
     pub session: Option<SessionId>,
+    /// Every sidekick session the task ran, in order, whose transcripts a takeover stores
+    /// for the lead (Ruling 42).
+    pub sessions: Vec<SessionId>,
+    /// Whether the task has entered Takeover, so the circuit breaker counts it once.
+    pub taken_over: bool,
+    /// Captures of the lead's work at `finish_takeover`, which name their refs.
+    pub takeover_captures: u32,
+    /// The gate logs the runtime stored for the task as `gate_log` blobs, by their runtime
+    /// name, oldest first: a takeover lists these and never reads notes/ (review m5).
+    pub gate_logs: Vec<(String, fusor_protocol::BlobRef)>,
     /// The outcomes of the task's last gate run, which `override_gate` journals.
     pub checks: BTreeMap<String, CheckOutcome>,
     /// The plan's length when the lead kept the task's superseded result (Ruling 52): a
@@ -109,6 +119,9 @@ pub(crate) struct StepState {
     pub clock: Arc<StepClock>,
     /// The step's budget as first claimed, before any raise; a raise is a share of it.
     pub budget: Budget,
+    /// The takeover's own budget, made on the step's first entry to Takeover and never
+    /// refilled (review M1).
+    pub takeover: Option<crate::takeover::TakeoverMeter>,
 }
 
 /// A sidekick's inbox: its safe points report the step's deadline. A Blocked report and the

@@ -14,7 +14,7 @@ use fusor_protocol::ToolSpec;
 use fusor_protocol::journal::JournalEntry;
 use fusor_protocol::plan::{PlanEntry, StepStatus};
 use fusor_protocol::task::{
-    SidekickReport, StepId, TaskBrief, TaskId, TaskState, brief_schema, parse_model_input,
+    SidekickReport, StepId, TaskBrief, TaskId, TaskKind, TaskState, brief_schema, parse_model_input,
 };
 use fusor_tools::envelope::{Cursor, PAGE_RESERVE, page_cap, untrusted, withheld_notice};
 use fusor_tools::{Tool, ToolCtx, ToolOutput};
@@ -453,9 +453,18 @@ pub(crate) fn valid_actions(sup: &Supervisor, st: &State, t: &Task) -> Vec<&'sta
                 // spends nothing more (review N2).
                 "answer" | "raise_budget" => !in_flight(t) && !retracted,
                 "reject" => !in_flight(t),
+                // A Query is never taken over: the lead can read at the base itself, and
+                // Takeover leads to the merge queue (Task 15).
+                "take_over" => t.brief.kind != TaskKind::Query,
                 _ => true,
             };
-            lead_may && machine::next(t.state, &ev, &mut c, &t.cx, &sup.limits).is_ok()
+            match machine::next(t.state, &ev, &mut c, &t.cx, &sup.limits) {
+                // A take_over at the step's cycle cap would abandon the task: give_up says
+                // that, so take_over is offered only when it takes over (review m3).
+                Ok(step) if *name == "take_over" => lead_may && step.to == TaskState::Takeover,
+                Ok(_) => lead_may,
+                Err(_) => false,
+            }
         })
         .map(|(name, _)| *name)
         .collect()

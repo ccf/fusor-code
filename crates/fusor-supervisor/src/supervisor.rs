@@ -47,6 +47,7 @@ use rust_decimal::Decimal;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use crate::admit::kind_name;
 use crate::base_fs::BaseTreeFs;
 use crate::citations;
 use crate::clock::StepClock;
@@ -66,6 +67,9 @@ use crate::task::{StepState, Task, TaskInbox, render_brief};
 pub fn result_cap() -> usize {
     page_cap(DEFAULT_CAP_CHARS)
 }
+
+/// The most gate logs a task keeps pointers to, newest last, for a takeover.
+const MAX_KEPT_GATE_LOGS: usize = 64;
 
 /// What to tell the user before the first delegation creates the harness repo, whose first
 /// creation checks every object it copies (about 40 s on a kernel-sized repo).
@@ -217,12 +221,12 @@ pub struct Supervisor {
     pub(crate) approver: Arc<dyn Approver>,
     exec: Arc<dyn Exec>,
     checkouts: Arc<dyn CheckoutFactory>,
-    clock: Arc<dyn Clock>,
+    pub(crate) clock: Arc<dyn Clock>,
     pub(crate) limits: Limits,
     sidekick: SidekickConfig,
     pub(crate) attended: bool,
     pub(crate) nonces: Arc<Nonces>,
-    stored: Arc<StoredBlobs>,
+    pub(crate) stored: Arc<StoredBlobs>,
     pub(crate) session_meter: Arc<SpendMeter>,
     cancel: CancellationToken,
     parent_env: BTreeMap<String, String>,
@@ -240,6 +244,8 @@ pub struct Supervisor {
     before_capture: Mutex<Option<IdleHook>>,
     /// Run by a driver between a Query's move to Delivered and its result, for tests.
     before_delivery: Mutex<Option<IdleHook>>,
+    /// An error `compute_flags` returns instead of computing, for tests.
+    flags_fault: Mutex<Option<String>>,
 }
 
 /// A test hook run at a point in a task's driver.
@@ -334,6 +340,13 @@ impl Supervisor {
             .map_err(|e| SupervisorError::Journal(e.to_string()))?;
         let mut paths = deps.paths.clone();
         paths.tasks_dir = root.path().to_path_buf();
+        // The lead's git in a task directory needs a person, whatever its own policy set
+        // (Ruling 79).
+        deps.lead_overlay
+            .set_tasks_dir(Some(root.path().to_path_buf()));
+        // That stripping honours keepRemoteCredentials, as for gate children (review D2).
+        deps.lead_overlay
+            .set_keep_remote_credentials(deps.sidekick.keep_remote);
         let checkouts = deps.checkouts.clone().unwrap_or_else(|| {
             Arc::new(BorrowerFactory::new(deps.harness.clone(), &root)) as Arc<dyn CheckoutFactory>
         });
@@ -387,6 +400,7 @@ impl Supervisor {
             before_idle: Mutex::new(None),
             before_capture: Mutex::new(None),
             before_delivery: Mutex::new(None),
+            flags_fault: Mutex::new(None),
             lead: deps.lead,
         });
         // The lead's cancel token is the supervisor's (Ruling 64).
@@ -482,6 +496,49 @@ impl Supervisor {
         *lock(&self.before_capture) = Some(hook);
     }
 
+    /// Answers a parked task as the review queue will (M2's `UserAnswered`, dormant in plan
+    /// 1), for tests; returns the state it returns to.
+    #[doc(hidden)]
+    pub fn user_answered_for_tests(&self, task: TaskId) -> Option<TaskState> {
+        self.move_task(task, Event::UserAnswered).ok()
+    }
+
+    /// The dollars a task's step's takeover meter has spent, if it has one, for tests.
+    #[doc(hidden)]
+    pub fn takeover_spent(&self, task: TaskId) -> Option<Decimal> {
+        let mut st = lock(&self.state);
+        self.charge_takeovers(&mut st);
+        let step = st.tasks.get(&task)?.step;
+        st.steps.get(&step)?.takeover.as_ref().map(|m| m.spent)
+    }
+
+    /// Fills task `task`'s kept gate-log pointers with `n` placeholders, for tests.
+    #[doc(hidden)]
+    pub fn fill_gate_logs_for_tests(&self, task: TaskId, n: usize) {
+        let Some(r) = self.store_blob(b"filler", "gate_log") else {
+            return;
+        };
+        if let Some(t) = lock(&self.state).tasks.get_mut(&task) {
+            for i in 0..n {
+                t.gate_logs.push((format!("filler-{i}"), r.clone()));
+            }
+        }
+    }
+
+    /// Stops the supervisor as a journal failure does (Ruling 63), for tests.
+    #[doc(hidden)]
+    pub fn stop_for_tests(&self, reason: &str) {
+        let mut st = lock(&self.state);
+        self.stop_locked(&mut st, reason);
+    }
+
+    /// Makes flag computation fail with `error` until cleared, for tests of the fail-closed
+    /// paths.
+    #[doc(hidden)]
+    pub fn set_flags_fault(&self, error: Option<String>) {
+        *lock(&self.flags_fault) = error;
+    }
+
     /// Runs `hook` between a Query's move to Delivered and its result, for tests.
     #[doc(hidden)]
     pub fn set_before_delivery(&self, hook: IdleHook) {
@@ -572,7 +629,11 @@ impl Supervisor {
         }
         for s in st.steps.values() {
             s.clock.stop();
+            if let Some(m) = &s.takeover {
+                m.clock.stop();
+            }
         }
+        self.sync_write_roots(st);
         let text = format!(
             "<fusor_event kind=\"supervisor_stopped\">\n{}; live tasks were stopped and are \
              parked\n</fusor_event>",
@@ -611,6 +672,8 @@ impl Supervisor {
         if stale(st, task) {
             return Err(MoveError::NoTask);
         }
+        // The lead's usage up to this move is charged to the takeovers live before it.
+        self.charge_takeovers(st);
         let (from, step_id, cx, task_counters) = {
             let t = st.tasks.get(&task).ok_or(MoveError::NoTask)?;
             (t.state, t.step, t.cx, t.counters)
@@ -632,6 +695,13 @@ impl Supervisor {
         let t = st.tasks.get_mut(&task).ok_or(MoveError::NoTask)?;
         t.state = s.to;
         t.counters = c.task;
+        // The circuit breaker counts each task taken over once, however it entered
+        // Takeover and however many cycles it runs (Ruling 62).
+        let taken = s.to == TaskState::Takeover && !t.taken_over;
+        if taken {
+            t.taken_over = true;
+        }
+        let kind = t.brief.kind;
         if s.to == TaskState::LeadDecision {
             t.cx.entered_by = Some(ev);
         }
@@ -660,6 +730,12 @@ impl Supervisor {
             .ok_or(MoveError::NoTask)?
             .counters = c.step;
         Self::sync_clock(st, step_id);
+        self.sync_takeover(st, step_id);
+        if taken {
+            *st.takeovers.entry(kind_name(kind).to_owned()).or_default() += 1;
+        }
+        // The lead's write roots follow the tasks in Takeover, so every way out removes one.
+        self.sync_write_roots(st);
         self.notify.notify_waiters();
         Ok(s.to)
     }
@@ -835,6 +911,7 @@ impl Supervisor {
                     Duration::from_secs(u64::from(budget.wall_clock_s)),
                 )),
                 budget,
+                takeover: None,
             }
         });
         let step_meter = st.steps[&step].meter.clone();
@@ -872,6 +949,10 @@ impl Supervisor {
                 waiting: false,
                 resume: None,
                 session: None,
+                sessions: Vec::new(),
+                taken_over: false,
+                takeover_captures: 0,
+                gate_logs: Vec::new(),
                 checks: BTreeMap::new(),
                 kept_at: None,
                 partials: 0,
@@ -1157,6 +1238,22 @@ impl Supervisor {
         true
     }
 
+    /// Runs `work` as a new driver of task `id` at `generation` (which the caller has just
+    /// bumped under the lock), then goes idle: a driver it replaced cannot touch the task
+    /// (review N1).
+    pub(crate) fn spawn_driver(
+        self: &Arc<Self>,
+        id: TaskId,
+        generation: u64,
+        work: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        let sup = self.clone();
+        tokio::spawn(DRIVER.scope(generation, async move {
+            work.await;
+            sup.idle(id, generation).await;
+        }));
+    }
+
     /// The task's driver has finished with it.
     /// Only the task's current driver (`generation`) clears its busy flag and slot: a
     /// driver the lead's decision has replaced leaves the new run alone (review B1).
@@ -1310,6 +1407,7 @@ impl Supervisor {
             .map_err(|e| format!("creating the sidekick session: {e}"))?;
         if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
             t.session = Some(*created.id());
+            t.sessions.push(*created.id());
         }
         let env = sidekick_env(
             &self.parent_env,
@@ -1728,23 +1826,9 @@ impl Supervisor {
         if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
             t.head = Some(head.clone());
         }
-        let (h, user, b, hd, br, lim, cf) = (
-            self.harness.clone(),
-            self.user.clone(),
-            base.clone(),
-            head.clone(),
-            brief.clone(),
-            self.limits.clone(),
-            cap.flags.clone(),
-        );
-        let computed = blocking(move || -> Result<Vec<Flag>, String> {
-            let changes = diff::changes(&h, &b, &hd).map_err(|e| e.to_string())?;
-            let programs = user.program_paths().map_err(|e| e.to_string())?;
-            let read = |sha: &str| GitSha::parse(sha).ok().and_then(|s| h.read_blob(&s).ok());
-            Ok(flags::compute(&changes, &br, &programs, cf, &read, &lim))
-        })
-        .await
-        .unwrap_or_else(|| Err("the flag task panicked".into()));
+        let computed = self
+            .compute_flags(&base, &head, &brief, cap.flags.clone())
+            .await;
         let mut errors = Vec::new();
         match computed {
             Ok(f) => {
@@ -1802,6 +1886,42 @@ impl Supervisor {
                 Err(_) => return Next::Done,
             }
         }
+    }
+
+    /// The flags of the change from `base` to `head`, over the capture's own.
+    pub(crate) async fn compute_flags(
+        &self,
+        base: &GitSha,
+        head: &GitSha,
+        brief: &TaskBrief,
+        capture_flags: Vec<Flag>,
+    ) -> Result<Vec<Flag>, String> {
+        if let Some(e) = lock(&self.flags_fault).clone() {
+            return Err(e);
+        }
+        let (h, user, b, hd, br, lim) = (
+            self.harness.clone(),
+            self.user.clone(),
+            base.clone(),
+            head.clone(),
+            brief.clone(),
+            self.limits.clone(),
+        );
+        blocking(move || -> Result<Vec<Flag>, String> {
+            let changes = diff::changes(&h, &b, &hd).map_err(|e| e.to_string())?;
+            let programs = user.program_paths().map_err(|e| e.to_string())?;
+            let read = |sha: &str| GitSha::parse(sha).ok().and_then(|s| h.read_blob(&s).ok());
+            Ok(flags::compute(
+                &changes,
+                &br,
+                &programs,
+                capture_flags,
+                &read,
+                &lim,
+            ))
+        })
+        .await
+        .unwrap_or_else(|| Err("the flag task panicked".into()))
     }
 
     /// The packet, the result and the next step after a task's gates decided.
@@ -1884,7 +2004,12 @@ impl Supervisor {
                 None
             }
         };
-        let logs = self.store_gate_logs(id, gr, order).await;
+        let logs: BTreeMap<String, fusor_protocol::BlobRef> = self
+            .store_gate_logs(id, gr, order)
+            .await
+            .into_iter()
+            .map(|l| (l.key, l.blob))
+            .collect();
         let mut packet = packet;
         if let Some(p) = &mut packet {
             p.logs = logs.clone();
@@ -1925,6 +2050,10 @@ impl Supervisor {
         if state == TaskState::Parked {
             self.parked(id, "gates");
         }
+        // No attempt is left: the lead takes over, and learns where and what to read.
+        if state == TaskState::Takeover {
+            notes.extend(self.takeover_notes(id).await);
+        }
         let header_extra = HeaderExtra {
             checks: events::checks_line(order, &checks),
             notes,
@@ -1943,7 +2072,7 @@ impl Supervisor {
 
     /// The baseline when needed, then the compare run, for task `id`. `None` when the
     /// supervisor stopped or the task was cancelled.
-    async fn run_task_gates(
+    pub(crate) async fn run_task_gates(
         &self,
         id: TaskId,
         set: &GateSet,
@@ -2102,13 +2231,13 @@ impl Supervisor {
     /// Stores each log of a compare run as a lead blob labelled `gate_log` (Ruling 69), keyed
     /// `<command number>-<try>`. A log file is read through the tasks root, refusing links,
     /// since the sidekick can write `notes/`.
-    async fn store_gate_logs(
+    pub(crate) async fn store_gate_logs(
         &self,
         id: TaskId,
         gr: &GateReport,
         order: &[String],
-    ) -> BTreeMap<String, fusor_protocol::BlobRef> {
-        let mut out = BTreeMap::new();
+    ) -> Vec<StoredLog> {
+        let mut out = Vec::new();
         let notes = self.task_dir(id).join("notes");
         for log in &gr.logs {
             let i = order
@@ -2138,14 +2267,32 @@ impl Supervisor {
                 }
             };
             if let Some(r) = r {
-                out.insert(key, r);
+                // Kept on the task, so a takeover lists only logs the runtime stored, never a
+                // file a sidekick put in notes/ (review m5).
+                let label = match &log.at {
+                    LogAt::File(p) => p
+                        .file_name()
+                        .map(|f| f.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| key.clone()),
+                    LogAt::Blob(_) => key.clone(),
+                };
+                if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
+                    t.gate_logs.push((label.clone(), r.clone()));
+                    let over = t.gate_logs.len().saturating_sub(MAX_KEPT_GATE_LOGS);
+                    t.gate_logs.drain(..over);
+                }
+                out.push(StoredLog {
+                    key,
+                    label,
+                    blob: r,
+                });
             }
         }
         out
     }
 
     /// Stores `bytes` in the lead session as a blob labelled `source` (Ruling 69).
-    fn store_blob(&self, bytes: &[u8], source: &str) -> Option<fusor_protocol::BlobRef> {
+    pub(crate) fn store_blob(&self, bytes: &[u8], source: &str) -> Option<fusor_protocol::BlobRef> {
         let r = self.store.put_blob(self.lead.lock(), bytes).ok()?;
         self.stored.remember_labelled(&r, source).ok()?;
         Some(r)
@@ -2549,6 +2696,8 @@ impl Supervisor {
 
     fn lead_safe_point(&self) -> SafePoint {
         let mut st = lock(&self.state);
+        // A lead tool-call boundary: a takeover past its budget ends here (review M1).
+        self.check_takeovers_locked(&mut st);
         if !st.events.is_empty() {
             st.reminded = None;
         }
@@ -2597,6 +2746,14 @@ impl BlobSink for Supervisor {
     }
 }
 
+/// A gate log [`Supervisor::store_gate_logs`] stored this time: its key in a packet
+/// (`<command number>-<try>`, which repeats across runs), its runtime name and its blob.
+pub(crate) struct StoredLog {
+    pub key: String,
+    pub label: String,
+    pub blob: fusor_protocol::BlobRef,
+}
+
 /// What the driver does after a session.
 enum Next {
     /// Run another session with this note.
@@ -2617,8 +2774,8 @@ pub(crate) enum Extra {
 
 /// Runtime lines for a gated result's header.
 pub(crate) struct HeaderExtra {
-    checks: String,
-    notes: Vec<String>,
+    pub checks: String,
+    pub notes: Vec<String>,
 }
 
 /// The lead's inbox (Ruling 51).
