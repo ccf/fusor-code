@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
-use yaml_rust2::parser::{Event, EventReceiver, Parser};
+use yaml_rust2::parser::{Event, Parser};
 use yaml_rust2::{Yaml, YamlLoader};
 
 use crate::fs::ReadFs;
@@ -109,18 +109,7 @@ pub(crate) fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
 /// rule unconditional. A `paths` that is present but yields no globs (`[]`, `""`, only blank
 /// entries) is `Ok(Some(vec![]))`: the rule matches nothing.
 pub(crate) fn parse_paths(frontmatter: &str) -> Result<Option<Vec<String>>, String> {
-    // Aliases expand by copying, so nested ones grow exponentially ("billion laughs").
-    // Refuse anchors and aliases in a first, event-only pass, which never expands them.
-    let mut events = NoAliases::default();
-    Parser::new_from_str(frontmatter)
-        .load(&mut events, true)
-        .map_err(|e| with_quote_hint(e.to_string(), frontmatter))?;
-    if events.refused {
-        return Err(with_quote_hint(
-            "YAML anchors and aliases are not supported".to_string(),
-            frontmatter,
-        ));
-    }
+    check_events(frontmatter)?;
     let docs = YamlLoader::load_from_str(frontmatter).map_err(|e| e.to_string())?;
     let Some(doc) = docs.first() else {
         return Ok(None);
@@ -148,26 +137,64 @@ pub(crate) fn parse_paths(frontmatter: &str) -> Result<Option<Vec<String>>, Stri
     Ok(Some(items))
 }
 
-/// Records whether a YAML stream holds any anchor or alias.
-#[derive(Default)]
-struct NoAliases {
-    refused: bool,
-}
+/// The most frontmatter bytes handed to the YAML parser.
+const MAX_FRONTMATTER_BYTES: usize = 64 * 1024;
 
-impl EventReceiver for NoAliases {
-    fn on_event(&mut self, ev: Event) {
-        match ev {
-            Event::Alias(_) => self.refused = true,
-            Event::Scalar(_, _, anchor, _)
-            | Event::SequenceStart(anchor, _)
-            | Event::MappingStart(anchor, _)
-                if anchor != 0 =>
-            {
-                self.refused = true;
+/// The deepest nesting of sequences and mappings allowed, well below where yaml-rust2's
+/// recursive loader overflows a 2 MiB stack.
+const MAX_FRONTMATTER_DEPTH: usize = 64;
+
+/// Checks frontmatter by pulling YAML events one at a time, before anything builds a tree.
+///
+/// - Over [`MAX_FRONTMATTER_BYTES`] is refused unread.
+/// - Nesting deeper than [`MAX_FRONTMATTER_DEPTH`] is refused. yaml-rust2's `Parser::load`
+///   and `YamlLoader` recurse once per level and overflow the stack, which aborts the process,
+///   somewhere between 200 and 1,000 levels. `Parser::next_token` is a state machine whose
+///   stack is a `Vec`, so counting depth from its events cannot overflow, and the count is
+///   exact whatever quotes, comments or block scalars hide brackets.
+/// - Anchors and aliases are refused. Aliases expand by copying, so nested ones grow
+///   exponentially ("billion laughs"); events never expand them.
+fn check_events(frontmatter: &str) -> Result<(), String> {
+    if frontmatter.len() > MAX_FRONTMATTER_BYTES {
+        return Err(format!(
+            "frontmatter is {} bytes, over the {MAX_FRONTMATTER_BYTES}-byte limit",
+            frontmatter.len()
+        ));
+    }
+    let mut parser = Parser::new_from_str(frontmatter);
+    let mut depth = 0usize;
+    loop {
+        let (event, _) = parser
+            .next_token()
+            .map_err(|e| with_quote_hint(e.to_string(), frontmatter))?;
+        match event {
+            Event::StreamEnd => return Ok(()),
+            Event::Alias(_) => return Err(aliases_refused(frontmatter)),
+            Event::Scalar(_, _, anchor, _) if anchor != 0 => {
+                return Err(aliases_refused(frontmatter));
             }
+            Event::SequenceStart(anchor, _) | Event::MappingStart(anchor, _) => {
+                if anchor != 0 {
+                    return Err(aliases_refused(frontmatter));
+                }
+                depth += 1;
+                if depth > MAX_FRONTMATTER_DEPTH {
+                    return Err(format!(
+                        "frontmatter is nested more than {MAX_FRONTMATTER_DEPTH} levels deep"
+                    ));
+                }
+            }
+            Event::SequenceEnd | Event::MappingEnd => depth = depth.saturating_sub(1),
             _ => {}
         }
     }
+}
+
+fn aliases_refused(frontmatter: &str) -> String {
+    with_quote_hint(
+        "YAML anchors and aliases are not supported".to_string(),
+        frontmatter,
+    )
 }
 
 /// `message`, plus advice to quote globs when a value starts with an unquoted `*`, which

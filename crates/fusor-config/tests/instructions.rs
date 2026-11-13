@@ -1025,6 +1025,199 @@ fn yaml_alias_bomb_is_bad_yaml_and_fast() {
     assert!(od.take_report().is_empty());
 }
 
+/// Launches a repo whose only rule has `frontmatter`, on a thread with a fixed 2 MiB stack so
+/// the outcome does not depend on `RUST_MIN_STACK`. A YAML parser that recursed once per
+/// nesting level would overflow it and abort the test binary.
+fn launch_rule_on_small_stack(frontmatter: String) -> (PathBuf, Vec<InstructionFile>, ParseReport) {
+    let t = Tree::new();
+    let rule = t.repo.join(".claude/rules/deep.md");
+    write(&rule, &format!("---\n{frontmatter}---\nDEEP"));
+    let (launched, report) = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let (launched, report) = launch(&t, &t.paths());
+            // On-demand indexing parses the frontmatter again.
+            let fs = std_fs();
+            let mut od = OnDemand::new(&t.paths(), &launched, &fs);
+            assert!(od.on_touch(&t.repo.join("other/a.rs"), &fs).is_empty());
+            assert!(od.take_report().is_empty());
+            (launched, report)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    (rule, launched, report)
+}
+
+/// The rule loaded as unconditional, with one frontmatter error that mentions one of
+/// `needles`.
+fn assert_refused(
+    rule: &Path,
+    launched: &[InstructionFile],
+    report: &ParseReport,
+    needles: &[&str],
+) {
+    assert_eq!(file_paths(launched), vec![rule.to_path_buf()]);
+    assert_eq!(launched[0].text.trim(), "DEEP");
+    assert_eq!(report.file_errors.len(), 1, "{report:?}");
+    assert_eq!(report.file_errors[0].0, rule);
+    let message = &report.file_errors[0].1;
+    assert!(message.contains("frontmatter does not parse"), "{message}");
+    assert!(needles.iter().any(|n| message.contains(n)), "{message}");
+}
+
+#[test]
+fn block_sequence_nested_1000_deep_is_bad_frontmatter_not_an_abort() {
+    let fm = format!("paths:\n  {}\"src/**\"\n", "- ".repeat(1000));
+    let (rule, launched, report) = launch_rule_on_small_stack(fm);
+    assert_refused(&rule, &launched, &report, &["nested"]);
+}
+
+#[test]
+fn indented_block_nested_300_deep_is_bad_frontmatter() {
+    // Indentation grows with depth, so 300 levels is about as deep as fits under the size
+    // cap; the depth bound refuses it anyway.
+    let mut fm = String::from("paths:\n");
+    for level in 0..300 {
+        fm.push_str(&format!("{}-\n", " ".repeat(level + 1)));
+    }
+    let (rule, launched, report) = launch_rule_on_small_stack(fm);
+    assert_refused(&rule, &launched, &report, &["nested"]);
+}
+
+// Flow-only nesting may instead hit yaml-rust2's scanner limit of 255 flow levels, which
+// it reports as "recursion limit exceeded" before emitting the events that would trip ours.
+#[test]
+fn flow_sequence_nested_1000_deep_is_bad_frontmatter() {
+    let fm = format!("paths: {}{}\n", "[".repeat(1000), "]".repeat(1000));
+    let (rule, launched, report) = launch_rule_on_small_stack(fm);
+    assert_refused(
+        &rule,
+        &launched,
+        &report,
+        &["nested", "recursion limit exceeded"],
+    );
+}
+
+#[test]
+fn flow_mapping_nested_1000_deep_is_bad_frontmatter() {
+    let fm = format!("x: {}{}\n", "{a: ".repeat(1000), "}".repeat(1000));
+    let (rule, launched, report) = launch_rule_on_small_stack(fm);
+    assert_refused(
+        &rule,
+        &launched,
+        &report,
+        &["nested", "recursion limit exceeded"],
+    );
+}
+
+// 200 flow levels: under the scanner's own 255-level cap, so the depth bound is what refuses.
+#[test]
+fn closing_brackets_inside_quotes_do_not_hide_nesting() {
+    let fm = format!(
+        "x:\n{}  0\n  {}\n",
+        "  [\"]\",\n".repeat(200),
+        "]".repeat(200)
+    );
+    let (rule, launched, report) = launch_rule_on_small_stack(fm);
+    assert_refused(&rule, &launched, &report, &["nested more than 64"]);
+}
+
+#[test]
+fn closing_braces_inside_single_quotes_do_not_hide_nesting() {
+    let fm = format!(
+        "x:\n{}  0\n  {}\n",
+        "  {'}': \n".repeat(200),
+        "}".repeat(200)
+    );
+    let (rule, launched, report) = launch_rule_on_small_stack(fm);
+    assert_refused(&rule, &launched, &report, &["nested more than 64"]);
+}
+
+#[test]
+fn closing_brackets_in_comments_do_not_hide_nesting() {
+    let fm = format!(
+        "x:\n{}  0\n  {}\n",
+        "  [ # ]]\n".repeat(200),
+        "]".repeat(200)
+    );
+    let (rule, launched, report) = launch_rule_on_small_stack(fm);
+    assert_refused(&rule, &launched, &report, &["nested more than 64"]);
+}
+
+#[test]
+fn quoted_closers_under_block_nesting_do_not_hide_nesting() {
+    // On one line, 60 block levels then 250 flow levels whose closers a lexical count would
+    // see outside quotes: 310 levels that a bracket-counting pre-check let through.
+    let fm = format!(
+        "x:\n  {}{}0{}\n",
+        "- ".repeat(60),
+        "[\"]\",".repeat(250),
+        "]".repeat(250)
+    );
+    let (rule, launched, report) = launch_rule_on_small_stack(fm);
+    assert_refused(&rule, &launched, &report, &["nested"]);
+}
+
+#[test]
+fn nesting_bound_is_exact() {
+    let nested = |depth: usize| format!("x: {}0{}\n", "[".repeat(depth - 1), "]".repeat(depth - 1));
+    // The top-level mapping is one level, so `x` holds 63 more.
+    let (_rule, launched, report) = launch_rule_on_small_stack(nested(64));
+    assert_eq!(launched.len(), 1);
+    assert!(report.is_empty(), "{report:?}");
+    let (rule, launched, report) = launch_rule_on_small_stack(nested(65));
+    assert_refused(&rule, &launched, &report, &["nested more than 64"]);
+}
+
+#[test]
+fn brackets_and_quotes_in_scalars_still_parse() {
+    // Block scalars, quoted strings and comments full of brackets and quotes are text.
+    let fm = format!(
+        "description: |\n  He said \"{open}\n  and left. '{open}\nnote: >-\n  {open} \"\nquoted: \"]]{open}\\\"\"\nsingle: '{{{{''{open}' # {open} \"\npaths:\n  - \"src/[ab]/*.{{ts,tsx}}\"\n",
+        open = "[".repeat(200)
+    );
+    let (_rule, launched, report) = launch_rule_on_small_stack(fm);
+    assert!(launched.is_empty(), "{launched:?}");
+    assert!(report.is_empty(), "{report:?}");
+}
+
+// A lone `\r` ends a line for yaml-rust2 but not for `str::lines`.
+#[test]
+fn carriage_return_block_sequence_30000_deep_is_bad_frontmatter_not_an_abort() {
+    let fm = format!("paths:\r  {}\n", "- ".repeat(30_000));
+    let (rule, launched, report) = launch_rule_on_small_stack(fm);
+    assert_refused(&rule, &launched, &report, &["nested more than 64"]);
+}
+
+#[test]
+fn carriage_return_complex_keys_1000_deep_are_bad_frontmatter_not_an_abort() {
+    let fm = format!("x:\r  {}\n", "? ".repeat(1000));
+    let (rule, launched, report) = launch_rule_on_small_stack(fm);
+    assert_refused(&rule, &launched, &report, &["nested more than 64"]);
+}
+
+#[test]
+fn oversized_frontmatter_is_bad_frontmatter() {
+    let fm = format!("paths: [\"src/**\"]\nnote: \"{}\"\n", "x".repeat(70 * 1024));
+    let (rule, launched, report) = launch_rule_on_small_stack(fm);
+    assert_refused(&rule, &launched, &report, &["bytes"]);
+}
+
+#[test]
+fn moderately_nested_frontmatter_still_parses() {
+    // 30 levels of flow nesting plus a few of block nesting stay under the bound.
+    let fm = format!(
+        "other:\n  inner:\n    - - {}{}\npaths:\n  - \"src/**\"\n",
+        "[".repeat(30),
+        "]".repeat(30)
+    );
+    let (_rule, launched, report) = launch_rule_on_small_stack(fm);
+    // A rule with `paths` does not load at launch, and nothing is reported.
+    assert!(launched.is_empty(), "{launched:?}");
+    assert!(report.is_empty(), "{report:?}");
+}
+
 #[test]
 fn unquoted_star_glob_report_says_to_quote_it() {
     let t = Tree::new();
