@@ -13,6 +13,7 @@ fusor-git.workspace = true
 fusor-policy.workspace = true
 fusor-protocol.workspace = true
 fusor-store.workspace = true
+getrandom.workspace = true
 globset.workspace = true
 grep-regex.workspace = true
 grep-searcher.workspace = true

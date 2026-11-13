@@ -17,6 +17,7 @@ mod bash;
 mod cap;
 mod edit;
 mod env;
+pub mod envelope;
 mod glob;
 mod grep;
 pub mod guard;
@@ -26,6 +27,7 @@ mod read_stored;
 pub mod reap;
 mod registry;
 mod replace;
+pub mod stored;
 pub mod task_env;
 mod walk;
 mod write;
@@ -36,6 +38,9 @@ pub use cap::{Captured, cap_output};
 pub use env::{child_env, is_secret_name};
 pub use process::{Exec, ExecOutcome, ExecSpec, LocalExec, ProcessGroups};
 pub use registry::ToolRegistry;
+pub use stored::StoredBlobs;
+
+use envelope::Nonces;
 
 /// The most characters one tool result holds by default (`output.capChars`).
 pub(crate) const CAP_CHARS: usize = 30_000;
@@ -64,8 +69,10 @@ pub struct ToolCtx {
     pub groups: Arc<ProcessGroups>,
     /// The most characters a Bash result holds inline.
     pub cap_chars: usize,
-    /// The blobs this session's tool results point to, by SHA-256, which ReadStored may read.
-    stored: Arc<Mutex<HashMap<String, BlobRef>>>,
+    /// The blobs this session's tool results point to, which ReadStored may read.
+    stored: Arc<StoredBlobs>,
+    /// The session's nonces, which enveloping tools draw from (Ruling 59).
+    nonces: Arc<Nonces>,
     /// The most bytes of one Bash result stored.
     store_limit: u64,
     /// The environment Bash's child environment is built from; `None` for the process
@@ -109,7 +116,8 @@ impl ToolCtx {
             fusor_dir,
             groups: Arc::new(ProcessGroups::new()),
             cap_chars: CAP_CHARS,
-            stored: Arc::new(Mutex::new(HashMap::new())),
+            stored: Arc::new(StoredBlobs::default()),
+            nonces: Arc::new(Nonces::default()),
             store_limit: cap::STORE_LIMIT,
             parent_env: None,
             timeout_cap: None,
@@ -173,15 +181,39 @@ impl ToolCtx {
         self
     }
 
+    /// The most characters a tool result holds inline (`output.capChars`).
+    pub fn cap_chars(&self) -> usize {
+        self.cap_chars
+    }
+
+    /// Reads and records stored blobs in `stored`, such as the set the session's supervisor
+    /// registers labelled blobs in (Ruling 69).
+    pub fn with_stored(mut self, stored: Arc<StoredBlobs>) -> Self {
+        self.stored = stored;
+        self
+    }
+
+    /// Draws envelope nonces from `nonces`, the lead session's shared set (Ruling 59).
+    pub fn with_nonces(mut self, nonces: Arc<Nonces>) -> Self {
+        self.nonces = nonces;
+        self
+    }
+
+    /// The session's nonces.
+    pub(crate) fn nonces(&self) -> &Nonces {
+        &self.nonces
+    }
+
     /// Records that a tool result in this session points to `r`, so ReadStored may read it.
     /// Callers of [`cap_output`] outside the tools record the pointers they return here.
     pub fn remember_blob(&self, r: &BlobRef) {
-        lock(&self.stored).insert(r.sha256.clone(), r.clone());
+        self.stored.remember(r);
     }
 
-    /// The blob a tool result in this session pointed to under `sha256`.
-    pub(crate) fn stored_blob(&self, sha256: &str) -> Option<BlobRef> {
-        lock(&self.stored).get(sha256).cloned()
+    /// The blob a tool result in this session pointed to under `sha256`, and its source
+    /// label if it holds untrusted text.
+    pub(crate) fn stored_blob(&self, sha256: &str) -> Option<(BlobRef, Option<String>)> {
+        self.stored.get(sha256)
     }
 
     /// `p` made absolute against the working directory.
@@ -272,6 +304,9 @@ pub struct ToolOutput {
     pub is_error: bool,
     /// Where the full output is stored when `content` holds only part of it.
     pub pointer: Option<BlobRef>,
+    /// The source label of the untrusted-data envelope `content` carries, if any. Such a
+    /// result sizes itself under the cap and is never cut (Ruling 69).
+    pub untrusted: Option<String>,
 }
 
 impl ToolOutput {
@@ -280,6 +315,7 @@ impl ToolOutput {
             content: content.into(),
             is_error: false,
             pointer: None,
+            untrusted: None,
         }
     }
 
@@ -288,6 +324,7 @@ impl ToolOutput {
             content: content.into(),
             is_error: true,
             pointer: None,
+            untrusted: None,
         }
     }
 }

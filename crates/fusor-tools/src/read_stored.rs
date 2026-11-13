@@ -1,6 +1,10 @@
 //! ReadStored: numbered lines from output this session stored in place of a full result.
+//!
+//! A blob labelled as untrusted text (Ruling 69) reads differently: its text comes back
+//! unnumbered inside a fresh untrusted-data envelope, paged under the cap by
+//! [`page`] with a trusted note saying where to continue (Ruling 84).
 
-use std::io::{self, BufReader};
+use std::io::{self, BufRead, BufReader};
 
 use async_trait::async_trait;
 use fusor_protocol::{BlobRef, ToolSpec};
@@ -8,6 +12,9 @@ use fusor_store::{SessionId, SessionStore};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::envelope::{
+    Cursor, MAX_NOTE_CHARS, PAGE_RESERVE, page, page_cap, untrusted, withheld_notice,
+};
 use crate::read::{SNIFF_BYTES, WholeRead, check_text, check_whole_read, numbered_lines};
 use crate::{Tool, ToolCtx, ToolOutput, parse};
 
@@ -22,6 +29,7 @@ struct Input {
     pointer: String,
     offset: Option<u64>,
     limit: Option<u64>,
+    column: Option<u64>,
 }
 
 #[async_trait]
@@ -37,14 +45,17 @@ impl Tool for ReadStored {
                 given the `fusor://blob/...` pointer from its result. Returns its lines \
                 numbered from 1, with the same limits as Read: at most 2000 lines from \
                 `offset` unless `limit` says otherwise, and output over 256 KiB needs `offset` \
-                or `limit`."
+                or `limit`. Output that holds untrusted text returns unnumbered inside an \
+                `<untrusted-data>` envelope, one page at a time; the note after it gives the \
+                `offset` and `column` to continue from."
                 .into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "pointer": {"type": "string", "description": "The fusor://blob/<sha256> pointer from a truncated result."},
                     "offset": {"type": "integer", "minimum": 1, "description": "The line number to start from."},
-                    "limit": {"type": "integer", "minimum": 1, "description": "How many lines to return."}
+                    "limit": {"type": "integer", "minimum": 1, "description": "How many lines to return."},
+                    "column": {"type": "integer", "minimum": 0, "description": "For enveloped output: the characters of the `offset` line to skip, as the continuation note gives."}
                 },
                 "required": ["pointer"],
                 "additionalProperties": false
@@ -58,19 +69,19 @@ impl Tool for ReadStored {
             Err(e) => return e,
         };
         match read(ctx, &input) {
-            Ok(text) => ToolOutput::ok(text),
+            Ok(out) => out,
             Err(msg) => ToolOutput::error(format!("ReadStored: {}: {msg}", input.pointer)),
         }
     }
 }
 
-fn read(ctx: &ToolCtx, input: &Input) -> Result<String, String> {
+fn read(ctx: &ToolCtx, input: &Input) -> Result<ToolOutput, String> {
     if input.limit == Some(0) {
         return Err("`limit` must be at least 1".into());
     }
     // Only blobs this session's tool results pointed to: their length comes from there, and
     // they are read from this session's own store.
-    let r = input
+    let (r, label) = input
         .pointer
         .strip_prefix("fusor://blob/")
         .and_then(|sha| ctx.stored_blob(sha))
@@ -83,12 +94,183 @@ fn read(ctx: &ToolCtx, input: &Input) -> Result<String, String> {
     };
     let head = blob.fetch(0, SNIFF_BYTES).map_err(|e| e.to_string())?;
     check_text(&head)?;
-    check_whole_read(WholeRead::StoredOutput, r.len, input.offset, input.limit)?;
-    numbered_lines(
-        &mut BufReader::with_capacity(CHUNK as usize, blob),
-        input.offset,
-        input.limit,
-    )
+    let mut reader = BufReader::with_capacity(CHUNK as usize, blob);
+    let Some(source) = label else {
+        if input.column.is_some() {
+            return Err("`column` applies only to enveloped output".into());
+        }
+        check_whole_read(WholeRead::StoredOutput, r.len, input.offset, input.limit)?;
+        return numbered_lines(&mut reader, input.offset, input.limit).map(ToolOutput::ok);
+    };
+    read_labelled(ctx, &mut reader, &r, &source, input)
+}
+
+/// One page of a labelled blob from `offset` and `column`, wrapped with a fresh nonce and
+/// followed by a trusted note, at most `page_cap(cap_chars)` characters in all. Only the page
+/// and one character past it are held in memory.
+fn read_labelled(
+    ctx: &ToolCtx,
+    reader: &mut impl BufRead,
+    r: &BlobRef,
+    source: &str,
+    input: &Input,
+) -> Result<ToolOutput, String> {
+    let start = input.offset.unwrap_or(1).max(1);
+    let line0 = u32::try_from(start).map_err(|_| "`offset` is too large")?;
+    let col0 = u32::try_from(input.column.unwrap_or(0)).map_err(|_| "`column` is too large")?;
+    let budget = page_cap(ctx.cap_chars()) - PAGE_RESERVE;
+
+    let io = |e: io::Error| e.to_string();
+    let skipped = skip_lines(reader, start - 1).map_err(io)?;
+    if skipped < start - 1 || (start > 1 && reader.fill_buf().map_err(io)?.is_empty()) {
+        return Err(format!(
+            "offset {start} is past the end of the stored output"
+        ));
+    }
+    skip_chars(reader, col0.into())?;
+    let (bytes, eof) = window(reader, budget, input.limit).map_err(io)?;
+    let window = String::from_utf8(bytes).map_err(|_| "the stored output is not UTF-8 text")?;
+
+    // The window holds one character more than a page, or runs to the end or the limit, so
+    // its first page is the blob's page at the cursor.
+    let p = page(&window, Cursor { line: 1, column: 0 }, budget);
+    let next = match p.next {
+        Some(c) if c.line == 1 => Some(Cursor {
+            line: line0,
+            column: col0.saturating_add(c.column),
+        }),
+        Some(c) => Some(Cursor {
+            line: line0.saturating_add(c.line - 1),
+            column: c.column,
+        }),
+        None if eof => None,
+        None => {
+            debug_assert!(input.limit.is_some(), "a page consumed its whole window");
+            let lines = window.matches('\n').count() as u32;
+            Some(Cursor {
+                line: line0.saturating_add(lines),
+                column: 0,
+            })
+        }
+    };
+
+    let wrapped = match untrusted(ctx.nonces(), source, &[], p.text) {
+        Ok(w) => w,
+        Err(e) if e.withheld() => return Ok(ToolOutput::error(withheld_notice(source))),
+        Err(e) => return Err(e.to_string()),
+    };
+    let body = p.text.strip_suffix('\n').unwrap_or(p.text);
+    let last = line0.saturating_add(body.matches('\n').count() as u32);
+    let from = if col0 > 0 {
+        format!(" from column {col0}")
+    } else {
+        String::new()
+    };
+    let rest = match next {
+        Some(c) => format!(
+            "more remains: continue with offset {} and column {}",
+            c.line, c.column
+        ),
+        None => "end of the stored output".into(),
+    };
+    let note = format!("\n[ReadStored: lines {line0}-{last}{from} of {r}; {rest}]");
+    debug_assert!(note.chars().count() <= MAX_NOTE_CHARS);
+    let content = wrapped.text + &note;
+    debug_assert!(content.chars().count() <= page_cap(ctx.cap_chars()));
+    Ok(ToolOutput {
+        content,
+        is_error: false,
+        pointer: None,
+        untrusted: Some(source.to_string()),
+    })
+}
+
+/// Whether `b` starts a UTF-8 character.
+fn char_start(b: u8) -> bool {
+    b & 0xC0 != 0x80
+}
+
+/// Reads past `n` newlines, or to the end; returns how many it passed.
+fn skip_lines(r: &mut impl BufRead, n: u64) -> io::Result<u64> {
+    let mut done = 0;
+    while done < n {
+        let buf = r.fill_buf()?;
+        if buf.is_empty() {
+            break;
+        }
+        let used = match buf.iter().position(|&b| b == b'\n') {
+            Some(i) => {
+                done += 1;
+                i + 1
+            }
+            None => buf.len(),
+        };
+        r.consume(used);
+    }
+    Ok(done)
+}
+
+/// Reads past `k` characters of the current line, or fails if it has fewer.
+fn skip_chars(r: &mut impl BufRead, k: u64) -> Result<(), String> {
+    let past = || format!("column {k} is past the end of its line");
+    let mut seen = 0;
+    loop {
+        let buf = r.fill_buf().map_err(|e| e.to_string())?;
+        if buf.is_empty() {
+            return if seen == k { Ok(()) } else { Err(past()) };
+        }
+        let mut used = buf.len();
+        let mut done = false;
+        for (i, &b) in buf.iter().enumerate() {
+            if !char_start(b) {
+                continue;
+            }
+            if seen == k {
+                (used, done) = (i, true);
+                break;
+            }
+            if b == b'\n' {
+                return Err(past());
+            }
+            seen += 1;
+        }
+        r.consume(used);
+        if done {
+            return Ok(());
+        }
+    }
+}
+
+/// The bytes from the cursor up to `budget + 1` characters, the end of the `limit`-th line,
+/// or the end, whichever comes first, and whether the end was reached.
+fn window(r: &mut impl BufRead, budget: usize, limit: Option<u64>) -> io::Result<(Vec<u8>, bool)> {
+    let mut out = Vec::new();
+    let (mut chars, mut lines) = (0, 0);
+    loop {
+        let buf = r.fill_buf()?;
+        if buf.is_empty() {
+            return Ok((out, true));
+        }
+        let mut used = buf.len();
+        let mut full = false;
+        for (i, &b) in buf.iter().enumerate() {
+            if char_start(b) {
+                if chars > budget || limit.is_some_and(|l| lines >= l) {
+                    (used, full) = (i, true);
+                    break;
+                }
+                chars += 1;
+            }
+            out.push(b);
+            if b == b'\n' {
+                lines += 1;
+            }
+        }
+        r.consume(used);
+        if full {
+            return Ok((out, false));
+        }
+    }
 }
 
 /// Reads a blob front to back in ranges, so a large blob is never held whole.
