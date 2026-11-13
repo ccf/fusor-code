@@ -1226,6 +1226,7 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
 
 **Interfaces:**
 - Consumes: Tasks 12 and 13.
+- **Note from Task 12's review (M5):** until this task lands, `admit_brief` refuses every Query brief ("query tasks arrive with citation checking"), so no unchecked finding reaches the lead. This task removes that refusal, restores the "a Query has no acceptance command" check, and makes Report Done on a Query go to Citation check.
 - Produces:
   - A Query task runs in a borrower at `base_sha` and goes Running → Citation check → Delivered.
   - `citations::check(h, base, findings) -> (Vec<Finding>, dropped: usize)` keeps a finding only if the file exists at base, the line range is in bounds and `quote` occurs within those lines. The kept findings reach the lead inside an envelope, with the dropped count in the header, bounded as Ruling 89 says (findings over the limit go to a blob labelled `findings`). The task directory is then deleted and its pin dropped.
