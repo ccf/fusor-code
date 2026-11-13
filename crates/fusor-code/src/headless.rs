@@ -345,6 +345,8 @@ fn prepare(args: RunArgs) -> Result<Plan, u8> {
         system: None,
         stored: None,
         nonces: None,
+        on_demand_fs: None,
+        task_mark: None,
     };
     let cfg = LeadConfig {
         model: ModelRef {
