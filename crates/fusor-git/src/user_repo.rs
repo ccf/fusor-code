@@ -39,7 +39,8 @@ const PROGRAM_SETTINGS: &str = concat!(
 const HOOK_MANAGERS: [&str; 3] = [".husky", "lefthook.yml", ".pre-commit-config.yaml"];
 
 /// The attributes that make git convert content between the index and the work tree (Ruling 48).
-const CONVERSION_ATTRS: [&str; 5] = ["filter", "text", "eol", "ident", "working-tree-encoding"];
+pub(crate) const CONVERSION_ATTRS: [&str; 5] =
+    ["filter", "text", "eol", "ident", "working-tree-encoding"];
 
 /// The user's repo: its work tree root and a [`UserGit`] on its git dir.
 #[derive(Debug, Clone)]
@@ -368,7 +369,7 @@ impl UserRepo {
 }
 
 /// Whether attribute `attr` with `value` makes git convert content (Ruling 48).
-fn converts(attr: &str, value: &str) -> bool {
+pub(crate) fn converts(attr: &str, value: &str) -> bool {
     match attr {
         "eol" => value == "crlf",
         "text" => false,
@@ -379,7 +380,7 @@ fn converts(attr: &str, value: &str) -> bool {
 /// Answers Ruling 48's question for paths learnt one at a time, at one commit (see
 /// [`UserRepo::conversion_checker`]).
 pub struct ConversionChecker {
-    attrs: crate::runner::AttrChecker,
+    pub(crate) attrs: crate::runner::AttrChecker,
 }
 
 impl ConversionChecker {

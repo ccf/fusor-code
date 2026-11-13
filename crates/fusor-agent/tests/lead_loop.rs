@@ -153,6 +153,8 @@ fn deps_with(
         system: None,
         stored: None,
         nonces: None,
+        on_demand_fs: None,
+        task_mark: None,
     };
     (deps, fake, groups)
 }

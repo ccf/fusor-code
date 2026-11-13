@@ -608,60 +608,21 @@ impl UserGit {
         paths: &[PathBuf],
         source: &GitSha,
     ) -> Result<Vec<(PathBuf, String, String)>, GitError> {
-        use std::os::unix::ffi::{OsStrExt, OsStringExt};
-        let cmd = self.check_attr_command(attrs, source);
-        let mut input = Vec::new();
-        for p in paths {
-            input.extend_from_slice(p.as_os_str().as_bytes());
-            input.push(0);
-        }
-        let out = run_checked(cmd, Some(&input))?;
-        let mut fields = out.stdout.split(|b| *b == 0);
-        let mut result = Vec::new();
-        while let (Some(path), Some(attr), Some(value)) =
-            (fields.next(), fields.next(), fields.next())
-        {
-            result.push((
-                PathBuf::from(OsString::from_vec(path.to_vec())),
-                String::from_utf8_lossy(attr).into_owned(),
-                String::from_utf8_lossy(value).into_owned(),
-            ));
-        }
-        Ok(result)
+        check_attr_with(self.check_attr_command(attrs, source), paths)
     }
 
     /// `git check-attr --source=<source> -z --stdin <attrs>`, with `GIT_NO_LAZY_FETCH=1` so a
     /// partial clone never fetches a missing attributes blob from its promisor remote.
     pub(crate) fn check_attr_command(&self, attrs: &[&str], source: &GitSha) -> Command {
         let mut cmd = self.command("check-attr");
-        cmd.arg(format!("--source={source}"))
-            .args(["-z", "--stdin"])
-            .args(attrs)
-            .env("GIT_NO_LAZY_FETCH", "1");
+        attr_args(&mut cmd, attrs, source);
         cmd
     }
 
     /// A running `git check-attr --source=<source> -z --stdin <attrs>` that answers one path
     /// at a time, for a caller that learns its paths as it goes (the snapshot walk's new files).
-    /// `GIT_FLUSH=1` makes git answer each path as soon as it is read.
     pub fn attr_checker(&self, attrs: &[&str], source: &GitSha) -> Result<AttrChecker, GitError> {
-        let mut cmd = self.check_attr_command(attrs, source);
-        cmd.env("GIT_FLUSH", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let argv = vec!["check-attr".to_owned(), "--stdin".to_owned()];
-        let mut child = cmd
-            .spawn()
-            .map_err(|source| GitError::Spawn { argv, source })?;
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take().map(std::io::BufReader::new);
-        Ok(AttrChecker {
-            child,
-            stdin,
-            stdout,
-            n_attrs: attrs.len(),
-        })
+        AttrChecker::spawn(self.check_attr_command(attrs, source), attrs.len())
     }
 
     /// `git count-objects -v`: the loose and packed object sizes in bytes (`size` plus
@@ -686,6 +647,77 @@ impl UserGit {
     }
 }
 
+/// The `check-attr` arguments: `--source=<source> -z --stdin <attrs>`, and
+/// `GIT_NO_LAZY_FETCH=1`.
+fn attr_args(cmd: &mut Command, attrs: &[&str], source: &GitSha) {
+    cmd.arg(format!("--source={source}"))
+        .args(["-z", "--stdin"])
+        .args(attrs)
+        .env("GIT_NO_LAZY_FETCH", "1");
+}
+
+/// Runs a `check-attr -z --stdin` command over `paths`, as `(path, attribute, value)`.
+fn check_attr_with(
+    cmd: Command,
+    paths: &[PathBuf],
+) -> Result<Vec<(PathBuf, String, String)>, GitError> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let mut input = Vec::new();
+    for p in paths {
+        input.extend_from_slice(p.as_os_str().as_bytes());
+        input.push(0);
+    }
+    let out = run_checked(cmd, Some(&input))?;
+    let mut fields = out.stdout.split(|b| *b == 0);
+    let mut result = Vec::new();
+    while let (Some(path), Some(attr), Some(value)) = (fields.next(), fields.next(), fields.next())
+    {
+        result.push((
+            PathBuf::from(OsString::from_vec(path.to_vec())),
+            String::from_utf8_lossy(attr).into_owned(),
+            String::from_utf8_lossy(value).into_owned(),
+        ));
+    }
+    Ok(result)
+}
+
+impl HarnessGit {
+    /// `git --git-dir=<harness> check-attr --source=<source> -z --stdin <attrs>` for `paths`:
+    /// the attributes at a harness commit, such as a task's base, with the harness repo's
+    /// `info/attributes` (copied from the user's at feed) and `global` as its
+    /// `core.attributesFile`.
+    pub fn check_attr(
+        &self,
+        attrs: &[&str],
+        paths: &[PathBuf],
+        source: &GitSha,
+        global: &Path,
+    ) -> Result<Vec<(PathBuf, String, String)>, GitError> {
+        check_attr_with(self.check_attr_command(attrs, source, global), paths)
+    }
+
+    /// `check-attr` with `global`, a copy of the user's global attributes file, as its
+    /// `core.attributesFile`, so it ranks below every `.gitattributes` as in git (review N3).
+    fn check_attr_command(&self, attrs: &[&str], source: &GitSha, global: &Path) -> Command {
+        let mut setting = std::ffi::OsString::from("core.attributesFile=");
+        setting.push(global);
+        let mut cmd = self.command(&[OsStr::new("-c"), &setting, OsStr::new("check-attr")]);
+        attr_args(&mut cmd, attrs, source);
+        cmd
+    }
+
+    /// As [`UserGit::attr_checker`], at a harness commit, with `global` as its
+    /// `core.attributesFile`.
+    pub fn attr_checker(
+        &self,
+        attrs: &[&str],
+        source: &GitSha,
+        global: &Path,
+    ) -> Result<AttrChecker, GitError> {
+        AttrChecker::spawn(self.check_attr_command(attrs, source, global), attrs.len())
+    }
+}
+
 /// A running `git check-attr --stdin` (see [`UserGit::attr_checker`]). Dropping it closes its
 /// input and reaps it.
 pub struct AttrChecker {
@@ -696,6 +728,27 @@ pub struct AttrChecker {
 }
 
 impl AttrChecker {
+    /// Starts `cmd`, a `check-attr -z --stdin` asking for `n_attrs` attributes. `GIT_FLUSH=1`
+    /// makes git answer each path as soon as it is read.
+    fn spawn(mut cmd: Command, n_attrs: usize) -> Result<AttrChecker, GitError> {
+        cmd.env("GIT_FLUSH", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let argv = vec!["check-attr".to_owned(), "--stdin".to_owned()];
+        let mut child = cmd
+            .spawn()
+            .map_err(|source| GitError::Spawn { argv, source })?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().map(std::io::BufReader::new);
+        Ok(AttrChecker {
+            child,
+            stdin,
+            stdout,
+            n_attrs,
+        })
+    }
+
     /// The attributes of `path`, as `(attribute, value)` for each attribute asked for.
     pub fn check(&mut self, path: &Path) -> Result<Vec<(String, String)>, GitError> {
         use std::io::BufRead;

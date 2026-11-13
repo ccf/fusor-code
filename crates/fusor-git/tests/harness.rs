@@ -1359,3 +1359,135 @@ fn low_disk_check_counts_borrowed_objects() {
     assert!(matches!(err, GitError::Refused(_)), "{err}");
     assert!(err.to_string().contains("borrowed"), "{err}");
 }
+
+#[test]
+fn feed_copies_info_attributes_and_check_attr_reads_them_at_a_harness_commit() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    fs::write(repo.join(".gitattributes"), "*.lock filter=git-crypt\n").unwrap();
+    fx.git(&repo, &["add", "-A"]);
+    fx.git(&repo, &["commit", "-q", "-m", "attrs"]);
+    fs::create_dir_all(repo.join(".git/info")).unwrap();
+    fs::write(repo.join(".git/info/attributes"), "*.enc filter=age\n").unwrap();
+    let (user, h) = fed_harness(&fx, &repo);
+    assert_eq!(
+        fs::read_to_string(h.path().join("info/attributes")).unwrap(),
+        "*.enc filter=age\n"
+    );
+    let head = fx.head(&repo);
+    let paths = [
+        PathBuf::from("a.enc"),
+        PathBuf::from("b.lock"),
+        PathBuf::from("c.txt"),
+    ];
+    let found = h.conversion_attrs(&user, &paths, &head).unwrap();
+    assert_eq!(
+        found.get(Path::new("a.enc")).map(String::as_str),
+        Some("filter=age")
+    );
+    assert_eq!(
+        found.get(Path::new("b.lock")).map(String::as_str),
+        Some("filter=git-crypt")
+    );
+    assert!(!found.contains_key(Path::new("c.txt")));
+    let mut c = h.conversion_checker(&user, &head).unwrap();
+    assert_eq!(
+        c.check(Path::new("new.enc")).unwrap().as_deref(),
+        Some("filter=age")
+    );
+    assert_eq!(c.check(Path::new("new.txt")).unwrap(), None);
+}
+
+#[test]
+fn the_global_attributes_file_ranks_below_the_repos_gitattributes() {
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    // The user's global attributes file, git's default location under the fixture HOME.
+    fs::create_dir_all(fx.home.join(".config/git")).unwrap();
+    fs::write(
+        fx.home.join(".config/git/attributes"),
+        "*.secret -filter\n*.age filter=age\n",
+    )
+    .unwrap();
+    fs::write(repo.join(".gitattributes"), "*.secret filter=git-crypt\n").unwrap();
+    fx.git(&repo, &["add", "-A"]);
+    fx.git(&repo, &["commit", "-q", "-m", "attrs"]);
+    let (user, h) = fed_harness(&fx, &repo);
+    let head = fx.head(&repo);
+    let paths = [PathBuf::from("a.secret"), PathBuf::from("b.age")];
+    let found = h.conversion_attrs(&user, &paths, &head).unwrap();
+    // The repo's .gitattributes outranks the global file, as in git.
+    assert_eq!(
+        found.get(Path::new("a.secret")).map(String::as_str),
+        Some("filter=git-crypt")
+    );
+    // Where the repo says nothing, the global file still applies.
+    assert_eq!(
+        found.get(Path::new("b.age")).map(String::as_str),
+        Some("filter=age")
+    );
+    let mut c = h.conversion_checker(&user, &head).unwrap();
+    assert_eq!(
+        c.check(Path::new("new.secret")).unwrap().as_deref(),
+        Some("filter=git-crypt")
+    );
+    assert_eq!(
+        c.check(Path::new("new.age")).unwrap().as_deref(),
+        Some("filter=age")
+    );
+}
+
+#[test]
+fn each_worktree_keeps_its_own_global_attributes() {
+    // Linked worktrees share one harness repo but may each set core.attributesFile; feeding
+    // one must not change another's rules (Greptile PRRT_kwDOVnmkic63BZ-W).
+    let fx = Fixture::new();
+    let repo = fx.user_repo("u");
+    let wt = fx.root.join("u-wt");
+    fx.git(&repo, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+    fx.git(&repo, &["config", "extensions.worktreeConfig", "true"]);
+    fs::create_dir_all(fx.home.join(".config/git")).unwrap();
+    fs::write(fx.home.join(".config/git/attributes"), "*.a filter=ay\n").unwrap();
+    let b_attrs = fx.root.join("b-attributes");
+    fs::write(&b_attrs, "*.b filter=bee\n").unwrap();
+    fx.git(
+        &wt,
+        &[
+            "config",
+            "--worktree",
+            "core.attributesFile",
+            b_attrs.to_str().unwrap(),
+        ],
+    );
+    let a = fx.discover(&repo);
+    let b = fx.discover(&wt);
+    let h = harness(&fx, &a);
+    {
+        let lock = LandingLock::for_tests(&fx.fusor, &a).unwrap();
+        h.feed(&a, &lock).unwrap();
+    }
+    {
+        let lock = LandingLock::for_tests(&fx.fusor, &b).unwrap();
+        h.feed(&b, &lock).unwrap();
+    }
+    let head = fx.head(&repo);
+    let paths = [PathBuf::from("x.a"), PathBuf::from("x.b")];
+    let for_a = h.conversion_attrs(&a, &paths, &head).unwrap();
+    assert_eq!(
+        for_a.get(Path::new("x.a")).map(String::as_str),
+        Some("filter=ay")
+    );
+    assert!(!for_a.contains_key(Path::new("x.b")), "{for_a:?}");
+    let for_b = h.conversion_attrs(&b, &paths, &head).unwrap();
+    assert_eq!(
+        for_b.get(Path::new("x.b")).map(String::as_str),
+        Some("filter=bee")
+    );
+    assert!(!for_b.contains_key(Path::new("x.a")), "{for_b:?}");
+    let mut c = h.conversion_checker(&a, &head).unwrap();
+    assert_eq!(
+        c.check(Path::new("new.a")).unwrap().as_deref(),
+        Some("filter=ay")
+    );
+    assert_eq!(c.check(Path::new("new.b")).unwrap(), None);
+}

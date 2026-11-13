@@ -121,3 +121,69 @@ pub fn take(
         flags: c.flags,
     })
 }
+
+/// Captures a task's `work/` to `to_ref` on top of `base`, a harness commit (Rulings 25 and
+/// 48), with Ruling 48's checks answered by the harness repo at `base`: paths of the base
+/// whose attributes convert content keep their base entry and are flagged `Filtered`, each new
+/// file is checked before it is read and left out when git would convert it, and a new or
+/// changed `.gitattributes` fails closed for its subtree. The ignore sources are the user's
+/// plus the harness repo's `info/exclude`. The `info/attributes` used is the copy the last
+/// feed made; every snapshot feeds, and a task's base comes from one.
+pub fn capture_task(
+    h: &HarnessRepo,
+    user: &UserRepo,
+    work: &Path,
+    base: &GitSha,
+    to_ref: &str,
+    caps: Caps,
+) -> Result<crate::capture::Capture, CaptureError> {
+    let entries = h.ls_tree(base)?;
+    let mut redefined = BTreeSet::new();
+    if let Some(e) = entries
+        .iter()
+        .find(|e| e.path.as_os_str() == ".gitattributes")
+    {
+        redefined.extend(macro_names(&h.read_blob(&e.sha)?));
+    }
+    let cap = rules_cap(caps);
+    let refused = |file: &Path, e: std::io::Error| {
+        CaptureError::Io(std::io::Error::new(
+            e.kind(),
+            format!(
+                "{} {e}; its attribute macros cannot be checked, so nothing was captured",
+                file.display()
+            ),
+        ))
+    };
+    let root = Dir::open_root(work).map_err(CaptureError::Io)?;
+    if let Some(data) = read_rules_at(&root, b".gitattributes", cap)
+        .map_err(|e| refused(&work.join(".gitattributes"), e))?
+    {
+        redefined.extend(macro_names(&data));
+    }
+    for file in [
+        h.path().join("info").join("attributes"),
+        h.global_attributes(user),
+    ] {
+        if let Some(data) = read_rules_file(&file, cap).map_err(|e| refused(&file, e))? {
+            redefined.extend(macro_names(&data));
+        }
+    }
+    let paths: Vec<PathBuf> = entries.into_iter().map(|e| e.path).collect();
+    let keep_base = h.conversion_attrs(user, &paths, base)?;
+    let mut src = user.ignore_sources()?;
+    src.info_exclude.push(h.path().join("info").join("exclude"));
+    let mut attrs = h.conversion_checker(user, base)?;
+    capture_with_attrs(
+        h,
+        work,
+        base,
+        to_ref,
+        &src,
+        &keep_base,
+        caps,
+        "fusor: capture of a task's work\n",
+        &mut |p| attrs.check(p),
+        &redefined,
+    )
+}

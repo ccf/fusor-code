@@ -664,17 +664,30 @@ name = "fusor-supervisor"
 version = "0.0.1"
 dependencies = [
  "async-trait",
+ "chrono",
+ "fastrand",
+ "fusor-agent",
+ "fusor-config",
  "fusor-git",
+ "fusor-policy",
  "fusor-protocol",
+ "fusor-provider",
+ "fusor-store",
  "fusor-tools",
+ "futures",
  "ignore",
  "libc",
+ "rust_decimal",
+ "rustix",
+ "schemars",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "tokio",
+ "tokio-util",
  "toml_edit",
+ "tracing",
 ]
 
 [[package]]

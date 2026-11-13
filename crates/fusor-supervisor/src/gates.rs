@@ -147,6 +147,24 @@ pub struct GateRun {
     pub mode: GateMode,
     /// `Limits.gate_log_bytes`: the most bytes of one log kept.
     pub log_bytes: u64,
+    /// The task's cancel token, if any: once it fires, the command running is killed by the
+    /// run's mark and no later command runs (each is `Infra`); cleanup runs as usual.
+    pub cancel: Option<tokio_util::sync::CancellationToken>,
+}
+
+impl GateRun {
+    /// Whether the run's cancel token has fired.
+    fn cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|c| c.is_cancelled())
+    }
+
+    /// Resolves once the run's cancel token fires; never without one.
+    async fn on_cancel(&self) {
+        match &self.cancel {
+            Some(c) => c.cancelled().await,
+            None => std::future::pending().await,
+        }
+    }
 }
 
 impl GateRun {
@@ -366,6 +384,10 @@ pub async fn run_gates(
                         Ok(Ok(_)) => {
                             let groups = ProcessGroups::guarded();
                             for (i, (c, _)) in commands.iter().enumerate() {
+                                if run.cancelled() {
+                                    checks.insert(c.command.clone(), CheckOutcome::Infra);
+                                    continue;
+                                }
                                 let outcome = run_command(
                                     run,
                                     exec,
@@ -501,7 +523,7 @@ async fn run_command(
     logs: &mut Vec<GateLog>,
 ) -> CheckOutcome {
     let first = run_try(run, exec, groups, mark, work, i, 1, c, logs).await;
-    if first != CheckOutcome::Fail {
+    if first != CheckOutcome::Fail || run.cancelled() {
         return first;
     }
     match run_try(run, exec, groups, mark, work, i, 2, c, logs).await {
@@ -532,7 +554,29 @@ async fn run_try(
         stderr: staged,
         mark: Some(mark.clone()),
     };
-    let outcome = match exec.run(spec, groups).await {
+    // Nothing is started once the run is cancelled.
+    if run.cancelled() {
+        return CheckOutcome::Infra;
+    }
+    let fut = exec.run(spec, groups);
+    tokio::pin!(fut);
+    let ended = tokio::select! {
+        o = &mut fut => o,
+        _ = run.on_cancel() => {
+            // Kill the command by the run's mark, and again on every tick until it ends: it
+            // may still be starting when the cancel fires, and a kill then finds nothing
+            // (review N1).
+            loop {
+                let (m, held) = (run.mark.clone(), mark.clone());
+                let _ = tokio::task::spawn_blocking(move || kill_marked(&m, &[&held])).await;
+                tokio::select! {
+                    o = &mut fut => break o,
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
+            }
+        }
+    };
+    let outcome = match ended {
         ExecOutcome::Exited(0) => CheckOutcome::Pass,
         ExecOutcome::Exited(_) => CheckOutcome::Fail,
         ExecOutcome::TimedOut => CheckOutcome::Timeout,

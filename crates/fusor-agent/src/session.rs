@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
-use fusor_config::{InstructionFile, OnDemand, ParseReport, StdFs};
+use fusor_config::{InstructionFile, OnDemand, ParseReport, ReadFs, StdFs};
 use fusor_policy::{Policy, PolicyOverlay, ToolCall, evaluate};
 use fusor_protocol::journal::AnswerSource;
 use fusor_protocol::task::TaskId;
@@ -25,6 +25,7 @@ use fusor_provider::retry::{Clock, RetryPolicy, with_retries};
 use fusor_provider::{ModelRequest, Provider, ProviderError, StreamEvent, SystemBlock};
 use fusor_store::{LiveLock, SessionId, SessionStore, StoreError};
 use fusor_tools::envelope::{Nonces, page_cap, withheld_notice};
+use fusor_tools::reap::TaskMark;
 use fusor_tools::{
     Captured, ProcessGroups, StoredBlobs, TimeoutCap, ToolCtx, ToolOutput, ToolRegistry, cap_output,
 };
@@ -144,7 +145,9 @@ impl From<&TurnOutcome> for SessionOutcome {
 
 /// A session the caller already created in the store (Ruling 65). Only the store makes one,
 /// through [`CreatedSession::lead`] or [`CreatedSession::child`], so its id, lock and meta
-/// always agree with what the store wrote.
+/// always agree with what the store wrote. A clone shares the same lock, so the supervisor can
+/// journal into the lead's session while the lead's `Session` holds it too (Ruling 65).
+#[derive(Clone)]
 pub struct CreatedSession {
     id: SessionId,
     lock: Arc<LiveLock>,
@@ -234,6 +237,11 @@ pub struct SessionDeps {
     pub stored: Option<Arc<StoredBlobs>>,
     /// The envelope nonces, shared with the supervisor (Ruling 59).
     pub nonces: Option<Arc<Nonces>>,
+    /// What `on_demand` reads nested instruction files through; `None` for the real
+    /// filesystem. A sidekick's reads the base commit's tree, never `work/` (Ruling 65).
+    pub on_demand_fs: Option<Arc<dyn ReadFs + Send + Sync>>,
+    /// The task's marker, installed in every Bash command of a sidekick (Ruling 73).
+    pub task_mark: Option<Arc<TaskMark>>,
 }
 
 #[derive(Debug)]
@@ -280,7 +288,7 @@ pub struct Session {
     store: Arc<SessionStore>,
     price: ModelPrice,
     on_demand: Option<OnDemand>,
-    fs: StdFs,
+    fs: Arc<dyn ReadFs + Send + Sync>,
     groups: Arc<ProcessGroups>,
     clock: Arc<dyn Clock>,
     cwd: PathBuf,
@@ -360,6 +368,9 @@ impl Session {
         if let Some(cap) = deps.timeout_cap {
             ctx = ctx.with_timeout_cap(cap);
         }
+        if let Some(mark) = deps.task_mark {
+            ctx = ctx.with_task_mark(mark);
+        }
         *guard(&ctx.cwd) = deps.cwd.clone();
         deps.store
             .append(&lock, &LogEvent::SessionStarted { meta })?;
@@ -376,11 +387,13 @@ impl Session {
             on_demand: deps.on_demand,
             // `vars()` panics on an entry that is not UTF-8; such entries are skipped, as
             // at launch.
-            fs: StdFs::new(
-                &std::env::vars_os()
-                    .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-                    .collect(),
-            ),
+            fs: deps.on_demand_fs.unwrap_or_else(|| {
+                Arc::new(StdFs::new(
+                    &std::env::vars_os()
+                        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+                        .collect(),
+                ))
+            }),
             groups: deps.groups,
             clock: deps.clock,
             cwd: deps.cwd,
@@ -886,7 +899,7 @@ impl Session {
         if let Some(od) = &mut self.on_demand {
             for p in &touched {
                 // A searched directory brings in its own instruction files too.
-                files.extend(od.on_path(p, &self.fs));
+                files.extend(od.on_path(p, self.fs.as_ref()));
             }
         }
         if !files.is_empty() {
