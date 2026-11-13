@@ -902,11 +902,29 @@ impl Supervisor {
                     Err(_) => return,
                 },
             };
-            let cancelled = lock(&self.state)
-                .tasks
-                .get(&id)
-                .is_none_or(|t| t.cancel.is_cancelled() || t.state != TaskState::Running);
+            let (cancelled, dir, mark) = match lock(&self.state).tasks.get(&id) {
+                Some(t) => (
+                    t.cancel.is_cancelled() || t.state != TaskState::Running,
+                    t.dir.clone(),
+                    t.mark.clone(),
+                ),
+                None => return,
+            };
             if cancelled {
+                // The cancel reaped at once, but a command the session was starting as it was
+                // cancelled can come up after that reap and outside the session's groups: now
+                // that the session has ended, reap the task's mark again.
+                if let Some(m) = mark {
+                    let reaped = self.reap_own(&dir, &m).await;
+                    for f in &reaped.spared {
+                        let _ = self.journal(&JournalEntry::ProcessLeftover {
+                            task: Some(id),
+                            pid: f.pid.as_raw_nonzero().get(),
+                            cmd: f.cmd.clone(),
+                            marked: f.marked.is_some(),
+                        });
+                    }
+                }
                 return;
             }
             match self.after_run(id, outcome).await {
