@@ -1,20 +1,25 @@
 //! What the supervisor keeps per task and per step, the sidekick's inbox, and the brief as the
 //! sidekick reads it.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
 use fusor_agent::{Inbox, LeadEvent, Pause, SafePoint, SpendMeter};
-use fusor_protocol::task::{GitSha, StepId, TaskBrief, TaskEnvelope, TaskId, TaskKind, TaskState};
+use fusor_protocol::task::{
+    Budget, CheckOutcome, GitSha, StepId, TaskBrief, TaskEnvelope, TaskId, TaskKind, TaskState,
+};
+use fusor_store::SessionId;
 use fusor_tools::reap::TaskMark;
 use tokio_util::sync::CancellationToken;
 
 use crate::clock::StepClock;
 use crate::gates::Baseline;
 use crate::machine::{Cx, StepCounters, TaskCounters};
+use crate::supervisor::Supervisor;
 
 /// One task.
 pub(crate) struct Task {
@@ -46,6 +51,20 @@ pub(crate) struct Task {
     pub paused: bool,
     /// The sidekick slot while the task is Running (Ruling 9); released when it leaves.
     pub slot: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// Whether a sidekick session is paused in its inbox for the lead's decision (a Blocked
+    /// report, or the budget or wall clock ending), so an answer or a raise resumes it.
+    pub waiting: bool,
+    /// What resumes the waiting session: the lead's answer, or the note of a raise.
+    pub resume: Option<String>,
+    /// The task's last sidekick session, whose transcript a retry's notes point at.
+    pub session: Option<SessionId>,
+    /// The outcomes of the task's last gate run, which `override_gate` journals.
+    pub checks: BTreeMap<String, CheckOutcome>,
+    /// The plan's length when the lead kept the task's superseded result (Ruling 52): a
+    /// supersede or retract journalled before it does not send the task back.
+    pub kept_at: Option<usize>,
+    /// Partial-work captures made in the current attempt, which name their refs.
+    pub partials: u32,
 }
 
 impl Task {
@@ -76,12 +95,17 @@ pub(crate) struct StepState {
     pub meter: Arc<SpendMeter>,
     pub counters: StepCounters,
     pub clock: Arc<StepClock>,
+    /// The step's budget as first claimed, before any raise; a raise is a share of it.
+    pub budget: Budget,
 }
 
-/// A sidekick's inbox: its safe points report the step's deadline, and every pause ends the
-/// session, so the supervisor acts on its outcome. Task 13 answers a Blocked here instead.
+/// A sidekick's inbox: its safe points report the step's deadline. A Blocked report and the
+/// budget or wall clock ending wait here for the lead's decision, so an answer or a raise
+/// resumes the same context (Ruling 67); every other pause ends the session.
 pub(crate) struct TaskInbox {
     pub clock: Arc<StepClock>,
+    pub sup: Weak<Supervisor>,
+    pub id: TaskId,
 }
 
 #[async_trait]
@@ -93,8 +117,9 @@ impl Inbox for TaskInbox {
         }
     }
 
-    async fn wait(&self, _why: Pause, _cancel: &CancellationToken) -> Option<Vec<LeadEvent>> {
-        None
+    async fn wait(&self, why: Pause, cancel: &CancellationToken) -> Option<Vec<LeadEvent>> {
+        let sup = self.sup.upgrade()?;
+        sup.sidekick_pause(self.id, why, cancel).await
     }
 }
 

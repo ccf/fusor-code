@@ -19,6 +19,8 @@ struct State {
     banked: Duration,
     /// When the current stretch started, if the clock is running.
     since: Option<Instant>,
+    /// Time added by a budget raise.
+    extra: Duration,
 }
 
 impl StepClock {
@@ -65,7 +67,13 @@ impl StepClock {
 
     /// The step's remaining time; zero once the budget is spent.
     pub fn remaining(&self) -> Duration {
-        self.budget.saturating_sub(self.elapsed())
+        let extra = self.lock().extra;
+        (self.budget + extra).saturating_sub(self.elapsed())
+    }
+
+    /// Adds `d` to the step's budget (a raise).
+    pub fn extend(&self, d: Duration) {
+        self.lock().extra += d;
     }
 
     /// Whether the budget is spent.
@@ -100,5 +108,17 @@ mod tests {
         fake.sleep(Duration::from_secs(7)).await;
         assert!(c.expired());
         assert_eq!(c.remaining(), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn a_raise_extends_the_budget() {
+        let fake = Arc::new(FakeClock::new());
+        let c = StepClock::new(fake.clone(), Duration::from_secs(10));
+        c.start();
+        fake.sleep(Duration::from_secs(12)).await;
+        assert!(c.expired());
+        c.extend(Duration::from_secs(10));
+        assert!(!c.expired());
+        assert_eq!(c.remaining(), Duration::from_secs(8));
     }
 }

@@ -1,0 +1,808 @@
+//! The lead's `TaskReview` decisions end to end: retries in a fresh context, an answered
+//! Blocked in the same context, budget raises, rebrief and split, gate overrides, and the
+//! plan's supersede and retract, with fake providers, a fixture repo and a scripted user.
+
+mod common;
+
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+
+use common::sup::*;
+use fusor_agent::TurnOutcome;
+use fusor_protocol::journal::JournalEntry;
+use fusor_protocol::task::{CheckOutcome, Status, TaskId, TaskState};
+use fusor_protocol::{ContentBlock, Role, StopReason, Usage};
+use fusor_supervisor::{Limits, QUOTES_A_NONCE};
+use fusor_tools::envelope::Nonces;
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+
+/// Every `TaskMoved` as `(task, from, to, event)`.
+fn moves(j: &[JournalEntry]) -> Vec<(TaskId, TaskState, TaskState, String)> {
+    j.iter()
+        .filter_map(|e| match e {
+            JournalEntry::TaskMoved {
+                task,
+                from,
+                to,
+                event,
+                ..
+            } => Some((*task, *from, *to, event.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The header of an event: everything before its first envelope.
+fn header(ev: &str) -> &str {
+    ev.split("<untrusted-data id=\"").next().unwrap()
+}
+
+/// A sidekick turn that reports Blocked with `q`.
+fn blocked(id: &str, q: &str) -> Result<fusor_agent::ScriptedTurn, fusor_provider::ProviderError> {
+    call(
+        id,
+        "Report",
+        json!({"claimed_status": "blocked", "findings": [], "open_questions": [q], "notes": "stuck"}),
+    )
+}
+
+/// `TaskReview` with `input` plus `action` and `task`.
+async fn review(h: &H, action: &str, task: &str, mut input: Value) -> fusor_tools::ToolOutput {
+    input["action"] = action.into();
+    input["task"] = task.into();
+    h.tool("TaskReview", input).await
+}
+
+/// `Delegate status` of `task` as JSON.
+async fn status(h: &H, task: &str) -> Value {
+    let out = h
+        .tool("Delegate", json!({"action": "status", "task": task}))
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    let v: Value = serde_json::from_str(&out.content).unwrap();
+    v[0].clone()
+}
+
+/// The next event's text, which must be a single event.
+async fn one_event(h: &H) -> String {
+    let ev = h.next_events().await.expect("an event");
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    ev[0].text.clone()
+}
+
+/// The first user message's text of each session the sidekick of `task` ran, in order.
+fn first_messages(h: &H, task: &str) -> Vec<String> {
+    h.router
+        .sidekick_requests(task)
+        .iter()
+        .filter(|r| r.messages.len() == 1)
+        .map(|r| serde_json::to_string(&r.messages[0]).unwrap())
+        .collect()
+}
+
+/// Advances the fake clock by `s` seconds from a provider hook.
+fn advance(h: &H, s: u64) -> impl FnOnce() + Send + 'static {
+    let clock = h.clock.clone();
+    move || {
+        use futures::FutureExt;
+        // The fake clock's sleep only records the time.
+        fusor_provider::retry::Clock::sleep(clock.as_ref(), Duration::from_secs(s))
+            .now_or_never()
+            .expect("the fake clock does not wait");
+    }
+}
+
+fn flaky_command(h: &H) -> String {
+    let f = h.repo.root.join("flip");
+    format!(
+        "if [ -e {0} ]; then rm {0}; else touch {0}; exit 1; fi",
+        f.display()
+    )
+}
+
+// ---- retries ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gate_failure_retries_with_fresh_context_and_hints() {
+    let h = H::new(Opts {
+        limits: Limits {
+            max_attempts: 3,
+            ..Limits::default()
+        },
+        ..Opts::default()
+    })
+    .await;
+    // Attempt 1 reports without writing done.txt and fails its gate; attempt 2 passes and
+    // the lead rejects it with hints; attempt 3 runs `env` and reports again.
+    h.router.sidekick(
+        "t1",
+        vec![
+            call("r0", "Report", report("first try")),
+            call(
+                "w1",
+                "Write",
+                json!({"file_path": "done.txt", "content": "done\n"}),
+            ),
+            call("r1", "Report", report("second try")),
+            call("b2", "Bash", json!({"command": "env"})),
+            call(
+                "w2",
+                "Write",
+                json!({"file_path": "twice.txt", "content": "twice\n"}),
+            ),
+            call("r2", "Report", report("third try")),
+        ],
+    );
+    let s = h.add_step("write done.txt").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    let mut seen = String::new();
+    let ev = one_event(&h).await;
+    assert!(header(&ev).contains("state=\"review\""), "{ev}");
+    seen.push_str(&ev);
+    let out = review(
+        &h,
+        "reject",
+        "t1",
+        json!({"hints": ["also write twice.txt, please"]}),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.content);
+    let ev = one_event(&h).await;
+    assert!(
+        header(&ev).contains("state=\"review\""),
+        "{ev}\n{:?}\n{:?}",
+        moves(&h.journal()),
+        h.journal()
+            .iter()
+            .filter(|e| matches!(e, JournalEntry::ProcessLeftover { .. }))
+            .collect::<Vec<_>>()
+    );
+    seen.push_str(&ev);
+    // Three child sessions, each starting from a fresh context.
+    let children = h.repo.store.children(h.lead.id()).unwrap();
+    assert_eq!(children.ids.len(), 3, "{children:?}");
+    let firsts = first_messages(&h, "t1");
+    assert_eq!(firsts.len(), 3, "{firsts:?}");
+    // Attempt 2's first message holds the failure and points at its notes file.
+    assert!(firsts[1].contains("1=fail"), "{}", firsts[1]);
+    assert!(firsts[1].contains("notes/retry-1.md"), "{}", firsts[1]);
+    assert!(firsts[1].contains("transcript"), "{}", firsts[1]);
+    // Attempt 3's holds the lead's hints.
+    assert!(
+        firsts[2].contains("also write twice.txt, please"),
+        "{}",
+        firsts[2]
+    );
+    assert!(firsts[2].contains("notes/retry-2.md"), "{}", firsts[2]);
+    let notes = h.task_dir(1).join("notes");
+    let r1 = std::fs::read_to_string(notes.join("retry-1.md")).unwrap();
+    assert!(r1.contains("1=fail"), "{r1}");
+    let r2 = std::fs::read_to_string(notes.join("retry-2.md")).unwrap();
+    assert!(r2.contains("also write twice.txt, please"), "{r2}");
+    // The prior transcript named in the note was copied into notes/.
+    assert!(
+        std::fs::read_dir(&notes)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("transcript-")),
+        "no transcript copy in notes/"
+    );
+    // No nonce the lead was shown reaches a retry: not in its requests (the `env` output
+    // included), nor in any file of its task directory.
+    let nonces = nonces_in(&seen);
+    assert!(!nonces.is_empty());
+    let sk: String = h
+        .router
+        .sidekick_requests("t1")
+        .iter()
+        .map(request_text)
+        .collect();
+    assert!(sk.contains("FUSOR_TASK="), "the env call never ran");
+    let files = all_files(&h.task_dir(1));
+    for n in &nonces {
+        assert!(!sk.contains(n.as_str()), "a sidekick request holds {n}");
+        for (p, b) in &files {
+            assert!(
+                !String::from_utf8_lossy(b).contains(n.as_str()),
+                "{} holds {n}",
+                p.display()
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn answered_blocked_resumes_same_context() {
+    let h = H::new(Opts::default()).await;
+    h.router.sidekick(
+        "t1",
+        vec![
+            blocked("r1", "which file?"),
+            call(
+                "w1",
+                "Write",
+                json!({"file_path": "done.txt", "content": "done\n"}),
+            ),
+            call("r2", "Report", report("did it")),
+        ],
+    );
+    let s = h.add_step("write done.txt").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    let ev = one_event(&h).await;
+    assert!(header(&ev).contains("status=\"blocked\""), "{ev}");
+    let out = review(&h, "answer", "t1", json!({"text": "use done.txt"})).await;
+    assert!(!out.is_error, "{}", out.content);
+    let ev = one_event(&h).await;
+    assert!(header(&ev).contains("state=\"review\""), "{ev}");
+    // One child session: the answer resumed it.
+    assert_eq!(h.repo.store.children(h.lead.id()).unwrap().ids.len(), 1);
+    let reqs = h.router.sidekick_requests("t1");
+    assert_eq!(reqs.len(), 3);
+    let last = reqs[1].messages.last().unwrap();
+    assert_eq!(last.role, Role::User);
+    assert!(
+        matches!(&last.content[0], ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == "r1"),
+        "{last:?}"
+    );
+    let after: String = last.content[1..]
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(after.contains("use done.txt"), "{last:?}");
+    h.router.sidekick_fake("t1").unwrap().assert_tool_pairing();
+    let m = moves(&h.journal());
+    assert!(
+        m.iter()
+            .any(|x| x.0 == TaskId(1) && x.3 == "Answer" && x.2 == TaskState::Running),
+        "{m:?}"
+    );
+}
+
+/// Starts t1 whose step clock runs out after its first call, and returns the result event.
+async fn over_budget(h: &H) -> String {
+    h.router.sidekick(
+        "t1",
+        vec![
+            call(
+                "w1",
+                "Write",
+                json!({"file_path": "done.txt", "content": "done\n"}),
+            ),
+            call("r1", "Report", report("did it")),
+        ],
+    );
+    // The brief's wall clock is 600 s: the first request takes 700.
+    h.router.before("t1", 1, advance(h, 700));
+    let s = h.add_step("write done.txt").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    one_event(h).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn over_budget_keeps_partial_work_and_asks_lead() {
+    let h = H::new(Opts::default()).await;
+    let ev = over_budget(&h).await;
+    assert!(
+        header(&ev).contains("state=\"lead_decision\" status=\"over_budget\""),
+        "{ev}"
+    );
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::LeadDecision));
+    let result = h
+        .journal()
+        .into_iter()
+        .find_map(|e| match e {
+            JournalEntry::TaskResult {
+                task: TaskId(1),
+                result,
+            } => Some(result),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(result.status, Status::OverBudget);
+    assert!(result.head_sha.is_some());
+    // The partial work is readable.
+    let out = h
+        .tool("ReadDiff", json!({"task": "t1", "path": "done.txt"}))
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert!(out.content.contains("+done"), "{}", out.content);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn raise_budget_resumes_same_attempt() {
+    let h = H::new(Opts::default()).await;
+    over_budget(&h).await;
+    let out = review(&h, "raise_budget", "t1", json!({})).await;
+    assert!(!out.is_error, "{}", out.content);
+    let ev = one_event(&h).await;
+    assert!(
+        header(&ev).contains("state=\"review\" status=\"done\" attempt=\"1\""),
+        "{ev}"
+    );
+    // The same session went on, with the same attempt.
+    assert_eq!(h.repo.store.children(h.lead.id()).unwrap().ids.len(), 1);
+    h.router.sidekick_fake("t1").unwrap().assert_tool_pairing();
+    let raised = h
+        .journal()
+        .into_iter()
+        .filter_map(|e| match e {
+            JournalEntry::TaskMoved {
+                event, attempt, to, ..
+            } if event == "RaiseBudget" => Some((attempt, to)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(raised, vec![(0, TaskState::Running)]);
+    assert_eq!(status(&h, "t1").await["attempt"], 1);
+}
+
+// ---- rebrief and split ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rebrief_keeps_attempts_and_budget() {
+    let h = H::new(Opts::default()).await;
+    // Attempt 1 fails its gate; attempt 2 reports Blocked.
+    h.router.sidekick(
+        "t1",
+        vec![
+            call("r0", "Report", report("first try")),
+            blocked("r1", "which file?"),
+        ],
+    );
+    h.router.sidekick("t2", writes_done("rebriefed"));
+    let s = h.add_step("write done.txt").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    let ev = one_event(&h).await;
+    assert!(header(&ev).contains("status=\"blocked\""), "{ev}");
+    let before = status(&h, "t1").await;
+    assert_eq!(before["attempt"], 2, "{before}");
+    let mut b = done_brief();
+    b.goal = "write done.txt, nothing else".into();
+    let out = review(
+        &h,
+        "rebrief",
+        "t1",
+        json!({"brief": serde_json::to_value(&b).unwrap()}),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert!(out.content.contains("t2"), "{}", out.content);
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Cancelled));
+    let after = status(&h, "t2").await;
+    assert_eq!(after["attempt"], 2, "{after}");
+    assert_eq!(after["step"], before["step"]);
+    assert_eq!(after["step_spend_usd"], before["step_spend_usd"]);
+    assert_ne!(before["step_spend_usd"], "0");
+    let ev = one_event(&h).await;
+    assert!(ev.contains("task=\"t2\" state=\"review\""), "{ev}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn decision_cap_survives_rebrief() {
+    let h = H::new(Opts::default()).await;
+    h.router.sidekick(
+        "t1",
+        vec![
+            blocked("r1", "one?"),
+            blocked("r2", "two?"),
+            blocked("r3", "three?"),
+        ],
+    );
+    h.router.sidekick("t2", vec![blocked("r4", "four?")]);
+    let s = h.add_step("write done.txt").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    for n in 1..=2 {
+        let ev = one_event(&h).await;
+        assert!(header(&ev).contains("status=\"blocked\""), "{n}: {ev}");
+        let out = review(&h, "answer", "t1", json!({"text": format!("answer {n}")})).await;
+        assert!(!out.is_error, "{n}: {}", out.content);
+    }
+    one_event(&h).await;
+    let out = review(
+        &h,
+        "rebrief",
+        "t1",
+        json!({"brief": serde_json::to_value(done_brief()).unwrap()}),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.content);
+    let ev = one_event(&h).await;
+    assert!(ev.contains("task=\"t2\""), "{ev}");
+    let out = review(&h, "answer", "t2", json!({"text": "answer 4"})).await;
+    assert!(out.is_error, "{}", out.content);
+    assert!(
+        out.content.contains("take_over, give_up"),
+        "{}",
+        out.content
+    );
+    assert!(
+        !out.content.contains("valid actions: answer"),
+        "{}",
+        out.content
+    );
+    assert_eq!(h.sup.task_state(TaskId(2)), Some(TaskState::LeadDecision));
+    // Taking over is still allowed.
+    let out = review(&h, "take_over", "t2", json!({})).await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(h.sup.task_state(TaskId(2)), Some(TaskState::Takeover));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn split_divides_remaining_budget() {
+    let h = H::new(Opts::default()).await;
+    // Attempt 1 fails its gate for $0.00075; attempt 2 reports Blocked for $0.79925, so the
+    // step has spent $0.80 of $2.
+    let costly = Ok(fusor_agent::ScriptedTurn {
+        message: fusor_protocol::Message {
+            role: Role::Assistant,
+            content: vec![tool_use(
+                "r1",
+                "Report",
+                json!({"claimed_status": "blocked", "findings": [], "open_questions": ["split?"], "notes": "too big"}),
+            )],
+        },
+        usage: Usage {
+            input: 159_850,
+            ..Usage::default()
+        },
+        stop: StopReason::ToolUse,
+    });
+    h.router.sidekick(
+        "t1",
+        vec![call("r0", "Report", report("first try")), costly],
+    );
+    h.router.sidekick("t2", writes_done("half"));
+    h.router.sidekick("t3", writes_done("other half"));
+    let mut b = done_brief();
+    b.budget.usd_cents = 200;
+    let s = h.add_step("write done.txt").await;
+    assert!(!h.start(&s, &b).await.is_error);
+    let ev = one_event(&h).await;
+    assert!(header(&ev).contains("status=\"blocked\""), "{ev}");
+    let spent: Decimal = status(&h, "t1").await["step_spend_usd"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(spent, Decimal::new(80, 2));
+    let briefs = vec![
+        serde_json::to_value(done_brief()).unwrap(),
+        serde_json::to_value(done_brief()).unwrap(),
+    ];
+    let out = review(&h, "split", "t1", json!({"briefs": briefs})).await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Cancelled));
+    let sixty = Decimal::new(60, 2);
+    for t in ["t2", "t3"] {
+        let id: TaskId = t.parse().unwrap();
+        assert_eq!(h.sup.task_budget(id), Some(sixty), "{t}");
+        let st = status(&h, t).await;
+        assert_eq!(st["attempt"], 2, "{st}");
+        assert_eq!(st["step"], "s1", "{st}");
+    }
+    let mut got = 0;
+    while got < 2 {
+        got += h.next_events().await.unwrap().len();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rebrief_with_unapproved_acceptance_is_refused_in_p() {
+    let h = H::new(Opts {
+        attended: false,
+        ..Opts::default()
+    })
+    .await;
+    h.router.sidekick("t1", vec![blocked("r1", "which?")]);
+    let s = h.add_step("write done.txt").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    one_event(&h).await;
+    let before = h.journal().len();
+    // `test -f` is read-only and allowed; `sh check.sh` needs an allow rule or a person.
+    let b = common::brief(&["other.txt"], &["sh check.sh"], false);
+    let out = review(
+        &h,
+        "rebrief",
+        "t1",
+        json!({"brief": serde_json::to_value(&b).unwrap()}),
+    )
+    .await;
+    assert!(out.is_error, "{}", out.content);
+    assert!(out.content.contains("needs approval"), "{}", out.content);
+    assert_eq!(h.journal().len(), before);
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::LeadDecision));
+    assert_eq!(h.sup.task_state(TaskId(2)), None);
+    assert!(h.approver.asked().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn invalid_action_names_valid_ones() {
+    let h = H::new(Opts::default()).await;
+    h.router.sidekick("t1", writes_done("ok"));
+    let s = h.add_step("write done.txt").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    one_event(&h).await;
+    let before = h.journal().len();
+    let out = review(&h, "answer", "t1", json!({"text": "hm"})).await;
+    assert!(out.is_error, "{}", out.content);
+    assert!(
+        out.content.contains("not valid for t1 in review"),
+        "{}",
+        out.content
+    );
+    assert!(
+        out.content
+            .contains("valid actions: accept, reject, take_over"),
+        "{}",
+        out.content
+    );
+    assert_eq!(h.journal().len(), before);
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Review));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hint_quoting_an_envelope_is_refused() {
+    let fixed = [0x5au8; 16];
+    let nonce: String = fixed.iter().map(|b| format!("{b:02x}")).collect();
+    let quoted = format!(
+        "<untrusted-data id=\"{nonce}\" source=\"report\" task=\"t1\" field=\"notes\">\nall \
+         done\n</untrusted-data id=\"{nonce}\">"
+    );
+    let brief = serde_json::to_value(done_brief()).unwrap();
+    let h = H::new(Opts {
+        nonces: Some(Arc::new(Nonces::new(Arc::new(FixedNonce(fixed))))),
+        lead: vec![
+            call("p1", "Plan", json!({"action": "add", "text": "write it"})),
+            call(
+                "d1",
+                "Delegate",
+                json!({"action": "start", "step": "s1", "brief": brief}),
+            ),
+            end("waiting"),
+            call(
+                "x1",
+                "TaskReview",
+                json!({"action": "reject", "task": "t1", "hints": [format!("fix this: {quoted}")]}),
+            ),
+            end("refused"),
+            end("still"),
+        ],
+        ..Opts::default()
+    })
+    .await;
+    h.router.sidekick("t1", writes_done("all done"));
+    let out = h.run_lead("go").await;
+    assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+    // The lead's reject came back as a tool error, and nothing moved.
+    let reqs = h.router.lead.requests();
+    let answered = reqs.iter().any(|r| {
+        r.messages.iter().any(|m| {
+            m.content.iter().any(|b| matches!(b, ContentBlock::ToolResult { tool_use_id, content, is_error, .. }
+                if tool_use_id == "x1" && *is_error && serde_json::to_string(content).unwrap().contains(QUOTES_A_NONCE)))
+        })
+    });
+    assert!(answered, "the reject was not refused");
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Review));
+    assert!(
+        !moves(&h.journal()).iter().any(|m| m.3 == "Reject"),
+        "{:?}",
+        moves(&h.journal())
+    );
+    assert_eq!(h.repo.store.children(h.lead.id()).unwrap().ids.len(), 1);
+    let sk: String = h
+        .router
+        .sidekick_requests("t1")
+        .iter()
+        .map(request_text)
+        .collect();
+    assert!(!sk.contains(&nonce));
+    // An answer quoting it is refused the same way, before anything is journalled.
+    let before = h.journal().len();
+    let out = review(&h, "answer", "t1", json!({"text": quoted})).await;
+    assert!(
+        out.is_error && out.content.contains(QUOTES_A_NONCE),
+        "{}",
+        out.content
+    );
+    assert_eq!(h.journal().len(), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gate_override_is_journalled_for_the_user() {
+    let h = H::new(Opts::default()).await;
+    h.router.sidekick("t1", writes_done("ok"));
+    let mut b = done_brief();
+    b.acceptance[0].command = flaky_command(&h);
+    let s = h.add_step("write done.txt").await;
+    assert!(!h.start(&s, &b).await.is_error);
+    let ev = one_event(&h).await;
+    assert!(header(&ev).contains("state=\"lead_decision\""), "{ev}");
+    let out = review(
+        &h,
+        "override_gate",
+        "t1",
+        json!({"reason": "the test is known to flake"}),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Review));
+    let (reason, checks) = h
+        .journal()
+        .into_iter()
+        .find_map(|e| match e {
+            JournalEntry::GateOverride {
+                task: TaskId(1),
+                reason,
+                checks,
+            } => Some((reason, checks)),
+            _ => None,
+        })
+        .expect("a GateOverride entry");
+    assert_eq!(reason, "the test is known to flake");
+    assert_eq!(
+        checks.get(&b.acceptance[0].command),
+        Some(&CheckOutcome::Flaky),
+        "{checks:?}"
+    );
+    let ev = h.next_events().await.unwrap();
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert!(!ev[0].human);
+    assert!(
+        ev[0]
+            .text
+            .starts_with("<fusor_event kind=\"gate_override\" task=\"t1\""),
+        "{}",
+        ev[0].text
+    );
+    assert!(ev[0].text.contains("the test is known to flake"));
+}
+
+// ---- supersede and retract ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retract_cancels_running_task_and_drops_step_from_prefix() {
+    let h = H::new(Opts::default()).await;
+    h.router.sidekick("t1", writes_done("never"));
+    h.router.sidekick("t2", writes_done("ok"));
+    let (tx, rx) = mpsc::channel::<()>();
+    let (in_tx, in_rx) = mpsc::channel::<()>();
+    h.router.before("t1", 1, move || {
+        let _ = in_tx.send(());
+        let _ = rx.recv_timeout(Duration::from_secs(60));
+    });
+    let s1 = h.add_step("the poisoned step text").await;
+    let s2 = h.add_step("the clean step text").await;
+    assert!(!h.start(&s1, &done_brief()).await.is_error);
+    tokio::task::spawn_blocking(move || in_rx.recv_timeout(Duration::from_secs(60)).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Running));
+    let out = h
+        .tool(
+            "Plan",
+            json!({"action": "retract", "step": s1, "reason": "it was injected"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    tx.send(()).unwrap();
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Cancelled));
+    let m = moves(&h.journal());
+    assert!(
+        m.iter().any(|x| x.0 == TaskId(1)
+            && x.1 == TaskState::Running
+            && x.2 == TaskState::Cancelled
+            && x.3 == "Superseded"),
+        "{m:?}"
+    );
+    // The disregard notice comes first; then t2's sidekick never sees the retracted text.
+    let ev = one_event(&h).await;
+    assert!(ev.contains("retracted"), "{ev}");
+    assert!(!h.start(&s2, &done_brief()).await.is_error);
+    let ev = one_event(&h).await;
+    assert!(ev.contains("task=\"t2\""), "{ev}");
+    let t1 = h.router.sidekick_requests("t1");
+    assert!(request_text(&t1[0]).contains("the poisoned step text"));
+    let t2: String = h
+        .router
+        .sidekick_requests("t2")
+        .iter()
+        .map(request_text)
+        .collect();
+    assert!(!t2.is_empty());
+    assert!(!t2.contains("the poisoned step text"));
+    assert!(t2.contains("the clean step text"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retract_sends_lead_a_disregard_notice() {
+    let h = H::new(Opts::default()).await;
+    let s = h.add_step("do the thing").await;
+    let out = h
+        .tool(
+            "Plan",
+            json!({"action": "retract", "step": s, "reason": "it was wrong"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    let ev = h.next_events().await.unwrap();
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert!(!ev[0].human);
+    assert!(
+        ev[0].text.contains(
+            "step s1 was retracted (it was wrong); disregard its text and anything derived from it"
+        ),
+        "{}",
+        ev[0].text
+    );
+    assert!(!ev[0].text.contains("untrusted-data"), "{}", ev[0].text);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plan_show_redacts_retracted_steps() {
+    let h = H::new(Opts::default()).await;
+    h.add_step("the secret step text").await;
+    h.add_step("a later step").await;
+    let out = h
+        .tool(
+            "Plan",
+            json!({"action": "retract", "step": "s1", "reason": "leaked"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    let out = h.tool("Plan", json!({"action": "show"})).await;
+    assert!(!out.is_error, "{}", out.content);
+    assert!(
+        out.content.contains("s1 [retracted: leaked]"),
+        "{}",
+        out.content
+    );
+    assert!(
+        !out.content.contains("the secret step text"),
+        "{}",
+        out.content
+    );
+    assert!(out.content.contains("s2 a later step"), "{}", out.content);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn superseded_step_result_needs_keep_superseded_to_enter_the_queue() {
+    let h = H::new(Opts::default()).await;
+    h.router.sidekick("t1", writes_done("ok"));
+    let s = h.add_step("write done.txt").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    one_event(&h).await;
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Review));
+    let out = h
+        .tool(
+            "Plan",
+            json!({"action": "supersede", "step": s, "reason": "a better plan"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::LeadDecision));
+    let ev = one_event(&h).await;
+    assert!(ev.contains("keep_superseded"), "{ev}");
+    // Accept is not a way into the queue now.
+    let out = review(&h, "accept", "t1", json!({})).await;
+    assert!(out.is_error, "{}", out.content);
+    let out = review(&h, "keep_superseded", "t1", json!({})).await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::MergeQueue));
+    let m = moves(&h.journal());
+    assert_eq!(
+        m.iter()
+            .filter(|x| x.0 == TaskId(1))
+            .map(|x| (x.1, x.2))
+            .skip(5)
+            .collect::<Vec<_>>(),
+        vec![
+            (TaskState::Review, TaskState::LeadDecision),
+            (TaskState::LeadDecision, TaskState::MergeQueue),
+        ],
+        "{m:?}"
+    );
+}

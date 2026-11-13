@@ -261,6 +261,11 @@ pub mod sup {
                 .unwrap_or_default()
         }
 
+        /// The fake provider answering the sidekicks of `task`.
+        pub fn sidekick_fake(&self, task: &str) -> Option<Arc<FakeProvider>> {
+            self.sidekicks.lock().unwrap().get(task).cloned()
+        }
+
         /// Runs `f` before the `n`th request (from 1) of `key` ("lead" or a task id).
         pub fn before(&self, key: &str, n: usize, f: impl FnOnce() + Send + 'static) {
             self.hooks
