@@ -59,8 +59,8 @@ impl PolicyOverlay {
     }
 
     /// `base` with the grants for `task` (and the session's) appended to `allow`, the write
-    /// roots added to `extra_write_roots`, and the tasks root as `tasks_dir` when `base` has
-    /// none.
+    /// roots added to `extra_write_roots`, and the supervisor's tasks root, when set, as
+    /// `tasks_dir`.
     pub fn apply(&self, base: &Policy, task: Option<TaskId>) -> Policy {
         let mut p = base.clone();
         let grants = self.grants.lock().unwrap_or_else(|e| e.into_inner());
@@ -75,12 +75,15 @@ impl PolicyOverlay {
         );
         let roots = self.write_roots.read().unwrap_or_else(|e| e.into_inner());
         p.extra_write_roots.extend(roots.iter().cloned());
-        if p.tasks_dir.is_none() {
-            p.tasks_dir = self
-                .tasks_dir
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
+        // The supervisor owns the tasks root, so its path wins over the base policy's
+        // (review m7).
+        if let Some(t) = self
+            .tasks_dir
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            p.tasks_dir = Some(t);
         }
         p
     }
@@ -132,9 +135,9 @@ impl PolicyOverlay {
         *self.write_roots.write().unwrap_or_else(|e| e.into_inner()) = roots;
     }
 
-    /// Sets the tasks root a lead's policy gets when it has none, so the lead's git in a task
-    /// directory needs a person, write root or not (Ruling 79). The supervisor that owns the
-    /// tasks root sets it.
+    /// Sets the tasks root a lead's policy gets, over any its own policy holds, so the lead's
+    /// git in a task directory needs a person, write root or not (Ruling 79). The supervisor
+    /// that owns the tasks root sets it.
     pub fn set_tasks_dir(&self, dir: Option<PathBuf>) {
         *self.tasks_dir.write().unwrap_or_else(|e| e.into_inner()) = dir;
     }

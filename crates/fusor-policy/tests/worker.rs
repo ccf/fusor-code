@@ -542,7 +542,7 @@ fn overlay_write_root_allows_takeover_writes_only_there() {
 }
 
 #[test]
-fn overlay_gives_a_lead_without_one_the_tasks_root() {
+fn overlay_gives_a_lead_the_supervisors_tasks_root() {
     let e = Env::new();
     let base = Policy {
         tasks_dir: None,
@@ -560,14 +560,19 @@ fn overlay_gives_a_lead_without_one_the_tasks_root() {
     let p = overlay.apply(&base, None);
     assert_eq!(p.tasks_dir.as_deref(), Some(e.tasks.as_path()));
     assert!(reason(&p).contains("a task directory whose git config a sidekick wrote"));
-    // A policy's own tasks root is kept.
+    // The supervisor's tasks root wins over one the policy holds (review m7).
     let other = e.base.join("elsewhere");
     let own = Policy {
         tasks_dir: Some(other.clone()),
         ..base.clone()
     };
-    assert_eq!(overlay.apply(&own, None).tasks_dir, Some(other));
+    assert_eq!(
+        overlay.apply(&own, None).tasks_dir.as_deref(),
+        Some(e.tasks.as_path())
+    );
+    // With none set, the policy's own is kept.
     overlay.set_tasks_dir(None);
+    assert_eq!(overlay.apply(&own, None).tasks_dir, Some(other));
     assert_eq!(overlay.apply(&base, None).tasks_dir, None);
 }
 
