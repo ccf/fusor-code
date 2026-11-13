@@ -1,5 +1,6 @@
-//! A step's wall clock (Ruling 44): it runs only while the step's task is Running or in
-//! Gates, and stops in every other state. Task 16 also stops it while an approval is pending.
+//! A step's wall clock (Ruling 44): it runs only while a task of the step is Running with the
+//! sidekick slot or in Gates, and no sidekick of the step has an approval pending; it stops
+//! in every other state. `Supervisor::sync_clock` applies that rule after every change.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};

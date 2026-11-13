@@ -481,9 +481,10 @@ impl Tool for TaskReviewTool {
         ToolSpec {
             name: "TaskReview".into(),
             description: "Decides on a task that waits for you: `accept`, `reject` (`hints`), \
-                `answer` (`text`), `raise_budget`, `rebrief` (`brief`), `split` (`briefs`), \
-                `take_over`, `give_up`, `keep_superseded`, `override_gate` (`reason`) or \
-                `finish_takeover`. The task's event lists the actions valid for it."
+                `answer` (`text`), `raise_budget`, `rebrief` (`brief`; with no `brief`, it \
+                restarts a task parked by a policy change), `split` (`briefs`), `take_over`, \
+                `give_up`, `keep_superseded`, `override_gate` (`reason`) or `finish_takeover`. \
+                The task's event lists the actions valid for it."
                 .into(),
             input_schema: json!({
                 "type": "object",
@@ -550,13 +551,16 @@ impl TaskReviewTool {
                 }
             }
             "raise_budget" => Decision::RaiseBudget,
-            "rebrief" => {
-                let raw = need("TaskReview", action, m, "brief")?;
-                quotes(&raw.to_string())?;
-                Decision::Rebrief {
-                    brief: brief(raw, "the brief")?,
+            // With no brief, the restart of a task parked by a policy change (Ruling 87).
+            "rebrief" => match m.get("brief") {
+                None => Decision::Restart,
+                Some(raw) => {
+                    quotes(&raw.to_string())?;
+                    Decision::Rebrief {
+                        brief: brief(raw, "the brief")?,
+                    }
                 }
-            }
+            },
             "split" => {
                 let raw = need("TaskReview", action, m, "briefs")?;
                 quotes(&raw.to_string())?;
