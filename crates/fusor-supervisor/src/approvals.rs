@@ -235,17 +235,16 @@ impl Supervisor {
 
     /// Rebuilds the base policy from files hashed as `before`. The files are hashed again
     /// after each rebuild, and it is kept only when both agree, so the baseline is always
-    /// the files the policy was built from (review m3); files that keep changing fail it. A
-    /// rebuild that changes the session's `unattended` flag or mode is refused. A kept
+    /// the files the policy was built from (review m3); files that keep changing fail it. The
+    /// session's `unattended` flag and mode are pinned onto the rebuild. A kept
     /// rebuild is journalled as `PolicyRebuilt`, swapped in with its hashes under one lock,
     /// handed to every task's session and the lead through their overlays, and reported to
     /// the lead.
     async fn rebuild(&self, mut before: PolicyHashes) -> Result<(), String> {
         let what = "the policy could not be rebuilt from them";
         for _ in 0..REBUILD_TRIES {
-            let policy = (self.reload_policy)().map_err(|e| self.wrapped_error(what, &e))?;
-            Self::same_approval(&lock(&self.base_policy), &policy)
-                .map_err(|e| format!("{what}: {e}"))?;
+            let mut policy = (self.reload_policy)().map_err(|e| self.wrapped_error(what, &e))?;
+            Self::pin_approval(&lock(&self.base_policy), &mut policy);
             let after = self.policy_hashes_now().await?;
             if after != before {
                 before = after;
@@ -313,37 +312,13 @@ impl Supervisor {
         ))
     }
 
-    /// A rebuilt policy keeps how the run approves: the same `unattended` flag and permission
-    /// mode as the base it replaces. A rebuild that changed either is refused rather than
-    /// letting a settings edit turn a run unattended, or widen its mode, mid-session.
-    fn same_approval(
-        base: &fusor_policy::Policy,
-        rebuilt: &fusor_policy::Policy,
-    ) -> Result<(), String> {
-        if rebuilt.unattended != base.unattended {
-            return Err(format!(
-                "the rebuilt policy is {} where the session's is {}; unattended may not change \
-                 during a session",
-                if rebuilt.unattended {
-                    "unattended"
-                } else {
-                    "attended"
-                },
-                if base.unattended {
-                    "unattended"
-                } else {
-                    "attended"
-                }
-            ));
-        }
-        if rebuilt.mode != base.mode {
-            return Err(format!(
-                "the rebuilt policy's permission mode is {:?} where the session's is {:?}; the \
-                 mode may not change during a session",
-                rebuilt.mode, base.mode
-            ));
-        }
-        Ok(())
+    /// A rebuilt policy keeps how the run approves: the session's `unattended` flag and
+    /// permission mode overwrite what the files now say, so a settings edit can neither turn
+    /// a run unattended nor widen its mode mid-session, and does not stop later rebuilds
+    /// either (re-review m1).
+    fn pin_approval(base: &fusor_policy::Policy, rebuilt: &mut fusor_policy::Policy) {
+        rebuilt.unattended = base.unattended;
+        rebuilt.mode = base.mode;
     }
 }
 

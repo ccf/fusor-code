@@ -149,6 +149,9 @@ fn reload_from(base: Policy, fusor: PathBuf, user: PathBuf) -> ReloadPolicy {
             .map_err(|e| e.to_string())?;
             p.deny.push(rule);
         }
+        if let Some(m) = v["permissions"]["defaultMode"].as_str() {
+            p.mode = fusor_policy::PermissionMode::parse(m).ok_or("an unknown defaultMode")?;
+        }
         Ok(p)
     })
 }
@@ -1234,8 +1237,9 @@ async fn a_failed_rebuild_refuses_admission_and_tells_the_lead() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_rebuild_may_not_change_the_mode_or_unattended() {
-    // A rebuilt policy that changed how the run approves is refused, whichever it changed.
+async fn a_rebuild_keeps_the_sessions_mode_and_unattended() {
+    // A rebuilt policy whose files change how the run approves is rebuilt anyway, with the
+    // session's own mode and unattended flag pinned onto it (re-review m1).
     type Edit = fn(&mut Policy);
     let edits: [(&str, Edit); 2] = [
         ("unattended", |p| p.unattended = !p.unattended),
@@ -1246,18 +1250,46 @@ async fn a_rebuild_may_not_change_the_mode_or_unattended() {
     for (what, edit) in edits {
         let (h, _) = reload_hook(|_, _| {}, edit).await;
         write_settings(&settings(&h), &[]);
+        h.router.sidekick("t1", writes_done("did it"));
         let s = h.add_step("write done.txt").await;
         let out = h.start(&s, &done_brief()).await;
-        assert!(out.is_error, "{what}: {}", out.content);
-        assert!(out.content.contains(what), "{what}: {}", out.content);
-        assert_eq!(h.sup.task_state(TaskId(1)), None, "{what}");
-        assert!(
-            !h.journal()
-                .iter()
-                .any(|e| matches!(e, JournalEntry::PolicyRebuilt { .. })),
-            "{what}"
-        );
+        assert!(!out.is_error, "{what}: {}", out.content);
+        assert_eq!(rebuilds(&h).len(), 1, "{what}");
+        let p = h.overlay.apply(&h.policy, None);
+        assert_eq!(p.mode, h.policy.mode, "{what}");
+        assert_eq!(p.unattended, h.policy.unattended, "{what}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mode_edit_does_not_stop_later_rebuilds() {
+    let h = reloading(true, Limits::default()).await;
+    // The files first change the default mode, then add a deny rule.
+    let path = settings(&h);
+    let write = |deny: &[&str]| {
+        let v = json!({"permissions": {"defaultMode": "bypassPermissions", "deny": deny}});
+        std::fs::write(&path, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    };
+    write(&[]);
+    h.inbox.at_safe_point().await;
+    write(&[&format!("Bash({SECRET})")]);
+    let point = h.inbox.at_safe_point().await;
+    let ev: String = point.events.iter().map(|e| e.text.clone()).collect();
+    assert!(ev.contains("kind=\"policy_changed\""), "{ev}");
+    // The deny applies, and the session keeps its own mode.
+    let p = h.overlay.apply(&h.policy, None);
+    assert_eq!(p.mode, h.policy.mode);
+    let input = json!({ "command": SECRET });
+    let call = fusor_policy::ToolCall {
+        tool: "Bash",
+        input: &input,
+        cwd: &h.repo.user,
+    };
+    assert!(matches!(
+        fusor_policy::evaluate(&p, &call),
+        fusor_protocol::Decision::Deny { .. }
+    ));
+    assert_eq!(rebuilds(&h).len(), 2);
 }
 
 /// Two Bash calls in one response: `sh ask.sh`, which asks, then [`SECRET`].
