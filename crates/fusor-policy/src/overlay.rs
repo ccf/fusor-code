@@ -52,6 +52,9 @@ pub struct PolicyOverlay {
     write_roots: RwLock<Vec<PathBuf>>,
     tasks_dir: RwLock<Option<PathBuf>>,
     keep_remote: std::sync::atomic::AtomicBool,
+    /// A policy rebuilt from changed policy files, which takes the place of the session's
+    /// own from the next call (Ruling 87, amended 2026-11-13).
+    base: RwLock<Option<Policy>>,
 }
 
 impl PolicyOverlay {
@@ -59,11 +62,16 @@ impl PolicyOverlay {
         Self::default()
     }
 
-    /// `base` with the grants for `task` (and the session's) appended to `allow`, the write
-    /// roots added to `extra_write_roots`, and the supervisor's tasks root, when set, as
-    /// `tasks_dir`.
+    /// `base`, or the rebuilt policy set with [`PolicyOverlay::set_base`] in its place, with
+    /// the grants for `task` (and the session's) appended to `allow`, the write roots added
+    /// to `extra_write_roots`, and the supervisor's tasks root, when set, as `tasks_dir`.
     pub fn apply(&self, base: &Policy, task: Option<TaskId>) -> Policy {
-        let mut p = base.clone();
+        let mut p = self
+            .base
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| base.clone());
         let grants = self.grants.lock().unwrap_or_else(|e| e.into_inner());
         p.allow.extend(
             grants
@@ -153,6 +161,13 @@ impl PolicyOverlay {
     /// `sidekick.keepRemoteCredentials` for the lead's commands in the tasks root.
     pub fn keep_remote_credentials(&self) -> bool {
         self.keep_remote.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Sets the policy that takes the place of the session's own from the next call: one
+    /// rebuilt from changed policy files (Ruling 87, amended 2026-11-13). `None` restores the
+    /// session's own.
+    pub fn set_base(&self, base: Option<Policy>) {
+        *self.base.write().unwrap_or_else(|e| e.into_inner()) = base;
     }
 
     /// The current extra write roots.
