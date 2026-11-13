@@ -95,6 +95,11 @@ pub(crate) struct Task {
     /// Whether the task's asks go to the user, after the reviewer's denial limit in an
     /// attended session (Ruling 12).
     pub user_channel: bool,
+    /// The base policy's rebuild generation when the task was claimed (Ruling 87).
+    pub policy_gen: u64,
+    /// The overlay of the task's current sidekick session, which a policy rebuild reaches it
+    /// through.
+    pub overlay: Option<Arc<fusor_policy::PolicyOverlay>>,
 }
 
 impl Task {
@@ -132,11 +137,11 @@ pub(crate) struct StepState {
     pub takeover: Option<crate::takeover::TakeoverMeter>,
 }
 
-/// A sidekick's inbox: each safe point re-checks the policy files (Ruling 87) and reports the
-/// step's deadline, or a deadline at once when the task has left Running, so a parked or
-/// cancelled task sends no further request. A Blocked report and the
-/// budget or wall clock ending wait here for the lead's decision, so an answer or a raise
-/// resumes the same context (Ruling 67); every other pause ends the session.
+/// A sidekick's inbox: each safe point re-checks the policy files, rebuilding the policy on a
+/// change (Ruling 87), and reports the step's deadline, or a deadline at once when the task
+/// has left Running, so a parked or cancelled task sends no further request. A Blocked
+/// report and the budget or wall clock ending wait here for the lead's decision, so an answer
+/// or a raise resumes the same context (Ruling 67); every other pause ends the session.
 pub(crate) struct TaskInbox {
     pub clock: Arc<StepClock>,
     pub sup: Weak<Supervisor>,

@@ -211,8 +211,12 @@ pub(crate) struct State {
     pub takeovers: BTreeMap<String, u32>,
     /// The policy files' hashes the base policy was built from (Ruling 87).
     pub policy_hashes: PolicyHashes,
-    /// The changed hashes the lead was last told of, so one change is reported once.
-    pub hazard_seen: Option<PolicyHashes>,
+    /// The base policy's rebuild generation, 0 until a policy file changes; a task claimed
+    /// at an older one may be restarted (Ruling 87, amended 2026-11-13).
+    pub policy_gen: u64,
+    /// The hashes a rebuild last failed for, with why: admissions and restarts are refused
+    /// until the files change again.
+    pub rebuild_failed: Option<(PolicyHashes, String)>,
     rng: fastrand::Rng,
 }
 
@@ -236,6 +240,8 @@ pub struct Supervisor {
     pub(crate) lead_overlay: Arc<PolicyOverlay>,
     pub(crate) approver: Arc<dyn Approver>,
     pub(crate) reviewer: Option<Arc<dyn Approver>>,
+    /// Held by the one policy rebuild running.
+    pub(crate) rebuilding: tokio::sync::Mutex<()>,
     exec: Arc<dyn Exec>,
     checkouts: Arc<dyn CheckoutFactory>,
     pub(crate) clock: Arc<dyn Clock>,
@@ -384,6 +390,7 @@ impl Supervisor {
             lead_overlay: deps.lead_overlay,
             approver: deps.approver,
             reviewer: deps.reviewer,
+            rebuilding: tokio::sync::Mutex::new(()),
             exec: deps.exec,
             checkouts,
             clock: deps.clock,
@@ -413,7 +420,8 @@ impl Supervisor {
                 noted_conflicts: HashSet::new(),
                 takeovers: BTreeMap::new(),
                 policy_hashes,
-                hazard_seen: None,
+                policy_gen: 0,
+                rebuild_failed: None,
                 rng: fastrand::Rng::with_seed(deps.rng_seed),
             }),
             notify: Notify::new(),
@@ -727,7 +735,8 @@ impl Supervisor {
         if s.to == TaskState::LeadDecision {
             t.cx.entered_by = Some(ev);
         }
-        // Only a park by a hazard can be restarted (Ruling 87); a later park is not one.
+        // The machine's Hazard park, which no policy change takes any more (Ruling 87,
+        // amended 2026-11-13), is kept as the machine has it; a later park is not one.
         if s.to != TaskState::Parked || from != TaskState::Parked {
             t.cx.parked_by_hazard = s.to == TaskState::Parked && ev == Event::Hazard;
         }
@@ -952,6 +961,7 @@ impl Supervisor {
             .unwrap_or(0);
         let mut cx = Cx::new(brief.kind);
         cx.unattended = !self.attended;
+        let policy_gen = st.policy_gen;
         st.tasks.insert(
             id,
             Task {
@@ -990,6 +1000,8 @@ impl Supervisor {
                 asks_pending: 0,
                 denials: Default::default(),
                 user_channel: false,
+                policy_gen,
+                overlay: None,
                 brief,
             },
         );
@@ -1370,7 +1382,8 @@ impl Supervisor {
     /// Runs one sidekick session on task `id`.
     async fn run_sidekick(self: &Arc<Self>, id: TaskId, note: &str) -> Result<TurnOutcome, String> {
         // The policy files are checked before the session's first request, as before each
-        // later one (Ruling 87): a task parked by a change starts no session.
+        // later one, so a change is in force from its first call (Ruling 87, amended
+        // 2026-11-13).
         self.check_policy().await;
         let runs = lock(&self.state)
             .tasks
@@ -1397,9 +1410,20 @@ impl Supervisor {
         };
         let mark = mark.ok_or("the task has no marker")?;
         let work = dir.join("work");
-        let policy = self
-            .worker_policy(id, &brief.capabilities)
-            .map_err(|e| e.to_string())?;
+        // The session's policy is built, and its overlay registered, under the state lock, so
+        // a rebuild either comes before and is built from, or comes after and reaches the
+        // session through its overlay (Ruling 87, amended 2026-11-13).
+        let overlay = Arc::new(PolicyOverlay::new());
+        let policy = {
+            let mut st = lock(&self.state);
+            let p = self
+                .worker_policy(id, &brief.capabilities)
+                .map_err(|e| e.to_string())?;
+            if let Some(t) = st.tasks.get_mut(&id) {
+                t.overlay = Some(overlay.clone());
+            }
+            p
+        };
         let (h, base, w) = (
             self.harness.clone(),
             envelope.base_sha.clone(),
@@ -1473,7 +1497,7 @@ impl Supervisor {
                 sup: Arc::downgrade(self),
                 id,
             }),
-            overlay: Arc::new(PolicyOverlay::new()),
+            overlay,
             inbox: Some(Arc::new(TaskInbox {
                 clock,
                 sup: Arc::downgrade(self),

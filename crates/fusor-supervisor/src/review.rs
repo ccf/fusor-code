@@ -33,7 +33,7 @@ use crate::tools::valid_actions;
 const LOG_TAIL_CHARS: usize = 2_000;
 
 /// One `TaskReview` decision, with its fields checked. `Restart` is `rebrief` with no brief,
-/// the restart of a task parked by a policy change (Ruling 87).
+/// the restart of a task claimed before a policy change (Ruling 87).
 pub(crate) enum Decision {
     Accept,
     Reject { hints: Vec<String> },
@@ -105,16 +105,18 @@ impl Supervisor {
             return Err(Stopped(r).message());
         }
         let step = self.check_valid(task, &d)?;
-        let parked = self.task_state(task) == Some(TaskState::Parked);
+        let restartable = {
+            let st = lock(&self.state);
+            st.tasks
+                .get(&task)
+                .is_some_and(|t| self.restartable(&st, t))
+        };
         match d {
             Decision::FinishTakeover => self.finish_takeover(task).await.map(|t| (t, false)),
-            // Only a restart takes no brief (Ruling 87).
-            Decision::Restart if !parked => Err("TaskReview rebrief: missing `brief`".into()),
-            Decision::Restart => self.restart(task, step).await,
-            Decision::Rebrief { .. } if parked => Err(format!(
-                "TaskReview rebrief: {task} was parked by a policy change, and a restart runs \
-                 its own brief; call rebrief without `brief`, or cancel it with Delegate cancel"
-            )),
+            // Only a restart, of a task claimed before a policy change, takes no brief
+            // (Ruling 87, amended 2026-11-13).
+            Decision::Restart if restartable => self.restart(task, step).await,
+            Decision::Restart => Err("TaskReview rebrief: missing `brief`".into()),
             Decision::Rebrief { brief } => self.replace(task, step, vec![brief], false).await,
             Decision::Split { briefs } => self.replace(task, step, briefs, true).await,
             d => self.decide(task, d).await.map(|t| (t, false)),
@@ -384,14 +386,6 @@ impl Supervisor {
         let tip = self.tip()?;
         let ids = {
             let mut st = lock(&self.state);
-            // A policy change found while the briefs were admitted parked the task: that park
-            // is left only by a restart, which takes no new brief, or a cancel (Ruling 87).
-            if st.tasks.get(&task).map(|t| t.state) == Some(TaskState::Parked) {
-                return Err(format!(
-                    "TaskReview {name} refused: a policy file changed, so {task} is parked; \
-                     restart it with TaskReview rebrief and no brief, or cancel it"
-                ));
-            }
             let ev = if split { Event::Split } else { Event::Rebrief };
             self.move_locked(&mut st, task, ev)
                 .map_err(|e| self.move_error(&st, task, name, e))?;
@@ -448,13 +442,13 @@ impl Supervisor {
         }
     }
 
-    /// The attended restart of a task parked by a policy change (Ruling 87), `rebrief` with no
-    /// brief: the base policy is rebuilt and the task's own brief admitted under it (a
-    /// refusal leaves the task Parked and untouched); after the snapshot and sync, the task
-    /// is Cancelled with no attempt and no decision, `TaskRestarted` is journalled with the
-    /// new policy's hashes, and a new task is claimed at the tip with the step's attempt
-    /// count and what is left of its budget. The old task's work is then discarded and the
-    /// new task launched.
+    /// The attended restart of a live task claimed before the latest policy rebuild (Ruling
+    /// 87, amended 2026-11-13), `rebrief` with no brief: the task's own brief is admitted
+    /// under the current policy (a refusal leaves the task as it was); after the snapshot
+    /// and sync, the task is Cancelled, which charges no attempt and no decision,
+    /// `TaskRestarted` is journalled with the policy's hashes, and a new task is claimed at
+    /// the tip with the step's attempt count and what is left of its budget. The old task's
+    /// work is then discarded and the new task launched.
     async fn restart(self: &Arc<Self>, task: TaskId, step: StepId) -> Result<Reviewed, String> {
         let brief = lock(&self.state)
             .tasks
@@ -468,7 +462,17 @@ impl Supervisor {
         let tip = self.tip()?;
         let new = {
             let mut st = lock(&self.state);
-            self.move_locked(&mut st, task, Event::Rebrief)
+            // Still live and from before the rebuild: it may have finished meanwhile.
+            if !st
+                .tasks
+                .get(&task)
+                .is_some_and(|t| self.restartable(&st, t))
+            {
+                return Err(format!(
+                    "TaskReview rebrief refused: {task} can no longer be restarted"
+                ));
+            }
+            self.move_locked(&mut st, task, Event::Cancel)
                 .map_err(|e| self.move_error(&st, task, "rebrief", e))?;
             let e = JournalEntry::TaskRestarted {
                 task,

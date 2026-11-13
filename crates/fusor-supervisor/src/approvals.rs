@@ -1,4 +1,4 @@
-//! Approvals and policy hazards (Task 16).
+//! Approvals and policy changes (Task 16).
 //!
 //! **Approver wrapping.** Each sidekick session asks through a [`SidekickApprover`], which
 //! counts the ask as pending on its task while it waits, so the step clock stops (Ruling
@@ -9,16 +9,18 @@
 //! task is parked (`DenialLimit`); an attended task's asks go to the session approver, the
 //! user, from then on.
 //!
-//! **Policy hazards (Ruling 87).** The policy files' hashes are checked at each lead safe
-//! point and before each sidekick request. A change parks every live task through `Hazard`
-//! (a retracted step's are cancelled instead) and tells the lead which files changed. The
-//! base policy is rebuilt through `SupervisorDeps.reload_policy` only when a brief is next
-//! admitted (a start, a rebrief, a split or a restart), after the tasks still running under
-//! the old policy have been parked.
+//! **Policy changes (Ruling 87, amended 2026-11-13).** The policy files' hashes are checked
+//! at each lead safe point, before each sidekick request and before each brief is admitted.
+//! A change rebuilds the base policy through `SupervisorDeps.reload_policy`, and it applies
+//! live, as Claude Code applies settings edits from the next tool call: every session, the
+//! lead's included, reads it through its overlay from its next call. Nothing is parked. The
+//! lead is told which files changed and, attended, that it may restart a task claimed before
+//! the change. A rebuild that fails leaves the last good policy in force and refuses every
+//! admission and restart until the files are fixed.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Weak};
+use std::sync::Weak;
 
 use async_trait::async_trait;
 use fusor_agent::approval::nobody_can_answer;
@@ -164,153 +166,149 @@ impl Supervisor {
     }
 
     /// The policy files' hashes now, as `SessionInit` records them.
-    async fn policy_hashes_now(&self) -> Option<PolicyHashes> {
+    async fn policy_hashes_now(&self) -> Result<PolicyHashes, String> {
         let (paths, root) = (self.paths.clone(), self.user.root().to_path_buf());
-        blocking(move || hash_policy_files(&paths, &root, None)).await
+        blocking(move || hash_policy_files(&paths, &root, None))
+            .await
+            .ok_or_else(|| "the policy files could not be read".to_owned())
     }
 
-    /// Re-checks the policy files' hashes (Ruling 87): a change parks every live task and
-    /// tells the lead, and the parked tasks' processes are stopped. The moves run in a task of
-    /// their own, outside any driver's scope, so the generation of the driver whose safe point
-    /// found the change never makes another task's move stale.
-    pub(crate) async fn check_policy(self: &Arc<Self>) {
-        let Some(now) = self.policy_hashes_now().await else {
-            return;
-        };
-        if now == lock(&self.state).policy_hashes {
-            return;
-        }
-        let sup = self.clone();
-        let _ = tokio::spawn(async move { sup.apply_hazard(&now).await }).await;
+    /// Re-checks the policy files at a safe point: a change rebuilds the policy, which every
+    /// task and the lead use from their next tool call (Ruling 87, amended 2026-11-13). A
+    /// rebuild that fails is reported to the lead and leaves the last good policy in force.
+    pub(crate) async fn check_policy(&self) {
+        let _ = self.ensure_policy().await;
     }
 
-    /// Applies `Hazard` for hashes `now`, which cancels every task it moved under the lock,
-    /// then reaps each one's processes.
-    async fn apply_hazard(&self, now: &PolicyHashes) {
-        let moved = {
-            let mut st = lock(&self.state);
-            self.hazard_locked(&mut st, now)
-        };
-        for id in moved {
-            self.stop_processes(id).await;
+    /// Whether task `t` may be restarted under a rebuilt policy: the session is attended,
+    /// the task is live, and it was claimed before the latest rebuild (Ruling 87).
+    pub(crate) fn restartable(&self, st: &State, t: &crate::task::Task) -> bool {
+        self.attended && t.live() && t.policy_gen < st.policy_gen
+    }
+
+    /// The base policy as the policy files are now: `Ok` when it was built from them, or
+    /// once it has been rebuilt from them; the reason when the rebuild failed, which refuses
+    /// every admission and restart until the files are fixed. Rebuilds run one at a time.
+    pub(crate) async fn ensure_policy(&self) -> Result<(), String> {
+        let now = self.policy_hashes_now().await?;
+        if self.settled(&now)? {
+            return Ok(());
+        }
+        let _one = self.rebuilding.lock().await;
+        // Another rebuild may have finished while this one waited.
+        let now = self.policy_hashes_now().await?;
+        if self.settled(&now)? {
+            return Ok(());
+        }
+        match self.rebuild(now.clone()).await {
+            Ok(()) => Ok(()),
+            Err(reason) => {
+                let mut st = lock(&self.state);
+                let text = format!(
+                    "<fusor_event kind=\"policy_rebuild_failed\">\nThese policy files changed: \
+                     {}. Every task keeps running under the last good policy, and no task can \
+                     be delegated or restarted until the files are fixed. Why: {reason}\n\
+                     </fusor_event>",
+                    changed(&st.policy_hashes, &now)
+                );
+                st.rebuild_failed = Some((now, reason.clone()));
+                self.queue(&mut st, LeadEvent::runtime(text));
+                Err(reason)
+            }
         }
     }
 
-    /// When `now` differs from the hashes the policy was built from: every live task takes
-    /// `Hazard` to Parked (reason `policy_changed`), or `Cancel` if its step is retracted,
-    /// and the lead is told which files changed, once per change. Returns the tasks moved.
-    fn hazard_locked(&self, st: &mut State, now: &PolicyHashes) -> Vec<TaskId> {
-        if st.stopped.is_some() || *now == st.policy_hashes {
-            return Vec::new();
+    /// `Ok(true)` when `now` is what the base policy was built from, `Err` with the reason
+    /// when a rebuild from exactly `now` already failed, and `Ok(false)` otherwise.
+    fn settled(&self, now: &PolicyHashes) -> Result<bool, String> {
+        let st = lock(&self.state);
+        if *now == st.policy_hashes {
+            return Ok(true);
         }
-        let live: Vec<(TaskId, bool)> = st
-            .tasks
-            .values()
-            .filter(|t| t.live())
-            .map(|t| (t.id, Self::step_retracted(st, t.id)))
-            .collect();
-        let (mut parked, mut cancelled) = (Vec::new(), Vec::new());
-        for (id, retracted) in live {
-            // A retracted step spends nothing more: its tasks are cancelled, not parked.
-            if retracted {
-                if self.move_locked(st, id, Event::Cancel).is_ok() {
-                    cancelled.push(id);
-                }
+        match &st.rebuild_failed {
+            Some((h, reason)) if h == now => Err(reason.clone()),
+            _ => Ok(false),
+        }
+    }
+
+    /// Rebuilds the base policy from files hashed as `before`. The files are hashed again
+    /// after each rebuild, and it is kept only when both agree, so the baseline is always
+    /// the files the policy was built from (review m3); files that keep changing fail it. A
+    /// rebuild that changes the session's `unattended` flag or mode is refused. A kept
+    /// rebuild is journalled as `PolicyRebuilt`, swapped in with its hashes under one lock,
+    /// handed to every task's session and the lead through their overlays, and reported to
+    /// the lead.
+    async fn rebuild(&self, mut before: PolicyHashes) -> Result<(), String> {
+        let what = "the policy could not be rebuilt from them";
+        for _ in 0..REBUILD_TRIES {
+            let policy = (self.reload_policy)().map_err(|e| self.wrapped_error(what, &e))?;
+            Self::same_approval(&lock(&self.base_policy), &policy)
+                .map_err(|e| format!("{what}: {e}"))?;
+            let after = self.policy_hashes_now().await?;
+            if after != before {
+                before = after;
                 continue;
             }
-            if matches!(
-                self.move_locked(st, id, Event::Hazard),
-                Ok(TaskState::Parked)
-            ) {
-                let _ = self.append(
-                    st,
-                    &JournalEntry::Parked {
-                        task: id,
-                        reason: "policy_changed".into(),
-                    },
-                );
-                parked.push(id);
+            let mut st = lock(&self.state);
+            // Journalled first, so a resume compares against the files this policy was
+            // built from (review m4).
+            let e = JournalEntry::PolicyRebuilt {
+                policy_hashes: after.clone(),
+            };
+            self.append(&mut st, &e).map_err(|s| s.message())?;
+            let files = changed(&st.policy_hashes, &after);
+            *lock(&self.base_policy) = policy.clone();
+            st.policy_hashes = after;
+            st.policy_gen += 1;
+            st.rebuild_failed = None;
+            // Each session uses it from its next tool call: the lead's, and every sidekick
+            // session's, paused or not, with its own task's limits.
+            self.lead_overlay.set_base(Some(policy.clone()));
+            for t in st.tasks.values().filter(|t| !t.state.is_terminal()) {
+                let Some(o) = &t.overlay else { continue };
+                if let Ok(p) = fusor_policy::Policy::for_worker(
+                    &policy,
+                    &t.dir,
+                    &t.dir.join("work"),
+                    &self.paths,
+                    self.user.root(),
+                    &t.brief.capabilities,
+                ) {
+                    o.set_base(Some(p));
+                }
             }
-        }
-        let moved: Vec<TaskId> = parked.iter().chain(&cancelled).copied().collect();
-        // Every moved task's session and gate run stop now, all at once; the reaps that
-        // follow, one task at a time, find nothing still running (review m5).
-        for id in &moved {
-            if let Some(t) = st.tasks.get(id) {
-                t.cancel.cancel();
-            }
-        }
-        if moved.is_empty() && st.hazard_seen.as_ref() == Some(now) {
-            return moved;
-        }
-        st.hazard_seen = Some(now.clone());
-        let text = self.hazard_event(st, now, &parked, &cancelled);
-        self.queue(st, LeadEvent::runtime(text));
-        moved
-    }
-
-    /// The lead's event for a policy change: the files, by the runtime's own paths, and what
-    /// happened to each task.
-    fn hazard_event(
-        &self,
-        st: &State,
-        now: &PolicyHashes,
-        parked: &[TaskId],
-        cancelled: &[TaskId],
-    ) -> String {
-        let changed: Vec<String> = now
-            .iter()
-            .filter(|(p, h)| st.policy_hashes.get(*p) != Some(*h))
-            .map(|(p, _)| format!("{p:?}"))
-            .chain(
-                st.policy_hashes
-                    .keys()
-                    .filter(|p| !now.contains_key(*p))
-                    .map(|p| format!("{p:?}")),
-            )
-            .collect();
-        let names = |ids: &[TaskId]| {
-            ids.iter()
-                .map(TaskId::to_string)
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
-        let mut s = format!(
-            "<fusor_event kind=\"policy_changed\" tasks=\"{}\">\nThese policy files changed: \
-             {}. A sidekick may not run under a policy built from a changed file.\n",
-            names(&[parked, cancelled].concat()),
-            changed.join(", ")
-        );
-        if !parked.is_empty() {
-            s.push_str(&format!(
-                "These tasks are parked, with their directories kept: {}.\n",
-                names(parked)
-            ));
+            let mut text = format!(
+                "<fusor_event kind=\"policy_changed\">\nThese policy files changed: {files}. \
+                 The policy was rebuilt from them, and it applies to every task, and to you, \
+                 from its next tool call. Tasks keep their state and their results.\n"
+            );
             if self.attended {
-                s.push_str(
-                    "For each, cancel it with Delegate cancel, or restart it under the new \
-                     policy with TaskReview rebrief and no brief: it runs its own brief again \
-                     from the integration branch, in a new checkout, and its work so far is \
-                     discarded.\n",
-                );
-            } else {
-                s.push_str("They stay parked for the user.\n");
+                let old: Vec<String> = st
+                    .tasks
+                    .values()
+                    .filter(|t| self.restartable(&st, t))
+                    .map(|t| t.id.to_string())
+                    .collect();
+                text.push_str(&format!(
+                    "To redo a task from scratch under the new rules, restart it with \
+                     TaskReview rebrief and no brief: it runs its own brief again from the \
+                     integration branch, in a new checkout, and its work so far is discarded. \
+                     Tasks started under the old policy: {}.\n",
+                    if old.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        old.join(" ")
+                    }
+                ));
             }
+            text.push_str("</fusor_event>");
+            self.queue(&mut st, LeadEvent::runtime(text));
+            return Ok(());
         }
-        if !cancelled.is_empty() {
-            s.push_str(&format!(
-                "These tasks of retracted steps are cancelled: {}.\n",
-                names(cancelled)
-            ));
-        }
-        if parked.is_empty() && cancelled.is_empty() {
-            s.push_str("No task was running.\n");
-        }
-        s.push_str(
-            "Tasks delegated from now on run under a policy rebuilt from the changed files.\n",
-        );
-        s.push_str("</fusor_event>");
-        s
+        Err(format!(
+            "{what}: the files kept changing while it was rebuilt ({REBUILD_TRIES} tries); wait \
+             until they are saved, then try again"
+        ))
     }
 
     /// A rebuilt policy keeps how the run approves: the same `unattended` flag and permission
@@ -345,49 +343,19 @@ impl Supervisor {
         }
         Ok(())
     }
+}
 
-    /// Before a brief is admitted: when the policy files changed, parks the tasks still
-    /// under the old policy, then rebuilds the base policy and takes its hashes as the new
-    /// baseline, so no second hazard follows (Ruling 87). The files are hashed before and
-    /// after each rebuild, and the rebuild is kept only when both agree, so the baseline is
-    /// always the files the policy was built from (review m3); files that keep changing
-    /// refuse the admission.
-    pub(crate) async fn refresh_policy(&self) -> Result<(), String> {
-        let read = || async {
-            self.policy_hashes_now()
-                .await
-                .ok_or_else(|| "the policy files could not be read".to_owned())
-        };
-        let mut before = read().await?;
-        if before == lock(&self.state).policy_hashes {
-            return Ok(());
-        }
-        for _ in 0..REBUILD_TRIES {
-            self.apply_hazard(&before).await;
-            let policy = (self.reload_policy)().map_err(|e| {
-                format!("the policy files changed and the policy could not be rebuilt: {e}")
-            })?;
-            Self::same_approval(&lock(&self.base_policy), &policy)?;
-            let after = read().await?;
-            if after != before {
-                before = after;
-                continue;
-            }
-            let mut st = lock(&self.state);
-            // Journalled first, so a resume compares against the files this policy was built
-            // from (review m4).
-            let e = JournalEntry::PolicyRebuilt {
-                policy_hashes: after.clone(),
-            };
-            self.append(&mut st, &e).map_err(|s| s.message())?;
-            *lock(&self.base_policy) = policy;
-            st.policy_hashes = after;
-            st.hazard_seen = None;
-            return Ok(());
-        }
-        Err(format!(
-            "the policy files kept changing while the policy was rebuilt ({REBUILD_TRIES} \
-             tries); wait until they are saved, then try again"
-        ))
-    }
+/// The files whose hashes differ between `old` and `new`, quoted.
+fn changed(old: &PolicyHashes, new: &PolicyHashes) -> String {
+    let mut files: Vec<String> = new
+        .iter()
+        .filter(|(p, h)| old.get(*p) != Some(*h))
+        .map(|(p, _)| format!("{p:?}"))
+        .collect();
+    files.extend(
+        old.keys()
+            .filter(|p| !new.contains_key(*p))
+            .map(|p| format!("{p:?}")),
+    );
+    files.join(", ")
 }

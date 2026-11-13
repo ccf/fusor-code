@@ -47,7 +47,7 @@ impl Supervisor {
         let text = serde_json::to_string(brief).unwrap_or_default();
         self.check_lead_text(&text)?;
         // A brief is admitted under the policy files as they are now (Ruling 87).
-        self.refresh_policy().await.map_err(Refusal)?;
+        self.ensure_policy().await.map_err(Refusal)?;
         let plan = self.plan();
         let Some(s) = plan.step(step) else {
             return Err(Refusal(format!(

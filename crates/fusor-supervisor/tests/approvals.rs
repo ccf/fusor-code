@@ -468,95 +468,206 @@ async fn an_unavailable_reviewer_counts_no_denial() {
     );
 }
 
-// ---- policy-hash parking ----
+// ---- policy changes apply live (Ruling 87, amended 2026-11-13) ----
+
+/// The command the tests' policy changes deny, allowed until then.
+const SECRET: &str = "cat secret.txt";
+
+/// Options whose policy allows [`SECRET`] and whose reload rebuilds it from
+/// `~/.fusor/settings.json`, filled in by [`reloading_opts`].
+fn live_opts(attended: bool) -> Opts {
+    let mut allow = Opts::default().allow;
+    allow.push(format!("Bash({SECRET})"));
+    Opts {
+        attended,
+        allow,
+        ..Opts::default()
+    }
+}
+
+/// A harness for `o` whose reload rebuilds its policy from `~/.fusor/settings.json`.
+async fn reloading_opts(mut o: Opts) -> H {
+    let repo = Repo::new();
+    o.reload_policy = Some(reload_from(
+        repo.policy(o.attended, &o.allow),
+        repo.fusor.clone(),
+        repo.user.clone(),
+    ));
+    H::try_new(repo, o).await.unwrap()
+}
+
+/// As [`reloading_opts`] over [`live_opts`], with `limits`.
+async fn reloading(attended: bool, limits: Limits) -> H {
+    reloading_opts(Opts {
+        limits,
+        ..live_opts(attended)
+    })
+    .await
+}
+
+/// The text of request `n` (from 0) of `task`'s sidekick, which holds every tool result
+/// before it.
+fn request(h: &H, task: &str, n: usize) -> String {
+    request_text(&h.router.sidekick_requests(task)[n])
+}
+
+/// Every `PolicyRebuilt` entry's hashes.
+fn rebuilds(h: &H) -> Vec<std::collections::BTreeMap<PathBuf, String>> {
+    h.journal()
+        .into_iter()
+        .filter_map(|e| match e {
+            JournalEntry::PolicyRebuilt { policy_hashes } => Some(policy_hashes),
+            _ => None,
+        })
+        .collect()
+}
 
 #[tokio::test(flavor = "multi_thread")]
-async fn policy_file_change_parks_tasks() {
+async fn policy_file_change_applies_live() {
     for attended in [true, false] {
-        let h = H::new(Opts {
-            attended,
-            ..Opts::default()
-        })
-        .await;
-        h.router.sidekick("t1", vec![blocked("r1", "how?")]);
-        let s = h.add_step("the step").await;
+        let h = reloading(attended, Limits::default()).await;
+        // Attended, a finished task sits in Review while the policy changes.
+        let live = if attended {
+            h.router.sidekick("t1", writes_done("did it"));
+            let s = h.add_step("finished step").await;
+            assert!(!h.start(&s, &done_brief()).await.is_error);
+            let ev = events(&h).await;
+            assert!(ev.contains("task=\"t1\" state=\"review\""), "{ev}");
+            "t2"
+        } else {
+            "t1"
+        };
+        // The running task's first call runs; the file changes while its second request is
+        // answered, and its second call is denied.
+        h.router.sidekick(
+            live,
+            vec![
+                bash("b1", SECRET),
+                bash("b2", SECRET),
+                bash("b3", SECRET),
+                blocked("r1", "denied"),
+            ],
+        );
+        let path = settings(&h);
+        h.router.before(live, 2, move || {
+            write_settings(&path, &[&format!("Bash({SECRET})")])
+        });
+        let s = h.add_step("running step").await;
         assert!(!h.start(&s, &done_brief()).await.is_error);
-        let ev = events(&h).await;
-        assert!(ev.contains("state=\"lead_decision\""), "{ev}");
-        write_settings(&settings(&h), &["Bash(cat secret.txt)"]);
-        // The lead's next safe point finds the change.
-        let point = h.inbox.at_safe_point().await;
-        let ev: String = point.events.iter().map(|e| e.text.clone()).collect();
+        let mut ev = events(&h).await;
+        if !ev.contains("state=\"lead_decision\"") {
+            ev.push_str(&events(&h).await);
+        }
         assert!(ev.contains("kind=\"policy_changed\""), "{attended}: {ev}");
-        // Named as quoted strings, so no file name can break the event's lines (review m5).
         assert!(
             ev.contains(&format!("{:?}", settings(&h))),
             "{attended}: {ev}"
         );
-        assert!(ev.contains("t1"), "{ev}");
+        assert!(ev.contains("from its next tool call"), "{attended}: {ev}");
         assert_eq!(ev.contains("rebrief"), attended, "{attended}: {ev}");
-        assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Parked));
-        assert_eq!(
-            parks(&h.journal()),
-            vec![(TaskId(1), "policy_changed".to_owned())]
+        assert!(
+            ev.contains(&format!("task=\"{live}\" state=\"lead_decision\"")),
+            "{attended}: {ev}"
         );
-        assert!(moves(&h.journal()).iter().any(|(t, from, to, e)| {
-            *t == TaskId(1)
-                && *from == TaskState::LeadDecision
-                && *to == TaskState::Parked
-                && e == "Hazard"
-        }));
-        assert_eq!(
-            h.sup.task_saved_state(TaskId(1)),
-            Some(TaskState::LeadDecision)
+        // Calls 1 and 2 ran under the old policy (the change was found at the safe point
+        // after request 2); call 3 ran under the new one.
+        assert!(
+            !request(&h, live, 2).contains("permission denied"),
+            "{attended}"
         );
+        assert!(
+            request(&h, live, 3).contains("permission denied"),
+            "{attended}"
+        );
+        // Nothing was parked, and the rebuild is journalled once.
+        assert!(parks(&h.journal()).is_empty(), "{attended}");
+        assert_eq!(rebuilds(&h).len(), 1, "{attended}");
+        if attended {
+            // The finished task kept its state and result, and is accepted.
+            assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Review));
+            let out = review(&h, "accept", "t1", json!({})).await;
+            assert!(!out.is_error, "{}", out.content);
+        }
         // The same change is reported once.
         let point = h.inbox.at_safe_point().await;
-        assert!(point.events.is_empty(), "{:?}", point.events);
-        let out = review(&h, "rebrief", "t1", json!({})).await;
-        assert_eq!(out.is_error, !attended, "{attended}: {}", out.content);
-        if !attended {
-            assert!(out.content.contains("not valid"), "{}", out.content);
-        }
+        assert!(point.events.is_empty(), "{attended}: {:?}", point.events);
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn policy_hash_is_checked_at_each_safe_point() {
-    let h = H::new(Opts::default()).await;
+    let h = reloading(true, Limits::default()).await;
     h.router.sidekick(
         "t1",
         vec![
+            bash("b1", SECRET),
+            bash("b2", SECRET),
             call(
                 "w1",
                 "Write",
                 json!({"file_path": "done.txt", "content": "done\n"}),
             ),
-            call(
-                "w2",
-                "Write",
-                json!({"file_path": "more.txt", "content": "more\n"}),
-            ),
             call("r1", "Report", report("did it")),
         ],
     );
-    // The file changes while the first request is answered.
+    // The file changes while the first request is answered; the safe point before the
+    // second request finds it.
     let path = settings(&h);
-    h.router.before("t1", 1, move || write_settings(&path, &[]));
+    h.router.before("t1", 1, move || {
+        write_settings(&path, &[&format!("Bash({SECRET})")])
+    });
     let s = h.add_step("write done.txt").await;
     assert!(!h.start(&s, &done_brief()).await.is_error);
     let ev = events(&h).await;
     assert!(ev.contains("kind=\"policy_changed\""), "{ev}");
-    // Parked before the second request was sent.
-    assert_eq!(h.router.sidekick_requests("t1").len(), 1);
-    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Parked));
-    assert!(h.task_dir(1).join("work/done.txt").exists());
-    assert!(!h.task_dir(1).join("work/more.txt").exists());
+    let ev = events(&h).await;
+    assert!(ev.contains("task=\"t1\" state=\"review\""), "{ev}");
+    // The first call ran under the old policy, the second under the new one.
+    assert!(!request(&h, "t1", 1).contains("permission denied"));
+    assert!(request(&h, "t1", 2).contains("permission denied"));
+    assert!(parks(&h.journal()).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_hazard_in_takeover_drops_the_write_root() {
-    let h = H::new(Opts::default()).await;
+async fn a_change_reaches_a_paused_session() {
+    let h = reloading(true, Limits::default()).await;
+    // t1 waits for an answer in its paused session while t2's safe point finds the change.
+    h.router.sidekick(
+        "t1",
+        vec![
+            blocked("r1", "how?"),
+            bash("b1", SECRET),
+            blocked("r2", "denied"),
+        ],
+    );
+    let s1 = h.add_step("step one").await;
+    assert!(!h.start(&s1, &done_brief()).await.is_error);
+    let ev = events(&h).await;
+    assert!(ev.contains("task=\"t1\" state=\"lead_decision\""), "{ev}");
+    h.router.sidekick("t2", writes_done("did it"));
+    let path = settings(&h);
+    h.router.before("t2", 1, move || {
+        write_settings(&path, &[&format!("Bash({SECRET})")])
+    });
+    let s2 = h.add_step("step two").await;
+    assert!(!h.start(&s2, &done_brief()).await.is_error);
+    let mut ev = events(&h).await;
+    if !ev.contains("task=\"t2\"") {
+        ev.push_str(&events(&h).await);
+    }
+    assert!(ev.contains("kind=\"policy_changed\""), "{ev}");
+    // Answered, t1's same session goes on under the new policy.
+    let out = review(&h, "answer", "t1", json!({"text": "go on"})).await;
+    assert!(!out.is_error, "{}", out.content);
+    let ev = events(&h).await;
+    assert!(ev.contains("task=\"t1\" state=\"lead_decision\""), "{ev}");
+    assert_eq!(h.repo.store.children(h.lead.id()).unwrap().ids.len(), 2);
+    assert!(request(&h, "t1", 2).contains("permission denied"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_in_takeover_keeps_the_leads_overlay() {
+    let h = reloading(true, Limits::default()).await;
     h.router.sidekick("t1", writes_done("did it"));
     let s = h.add_step("write done.txt").await;
     assert!(!h.start(&s, &done_brief()).await.is_error);
@@ -564,43 +675,53 @@ async fn a_hazard_in_takeover_drops_the_write_root() {
     assert!(ev.contains("state=\"review\""), "{ev}");
     let out = review(&h, "take_over", "t1", json!({})).await;
     assert!(!out.is_error, "{}", out.content);
-    assert_eq!(h.overlay.write_roots(), vec![h.task_dir(1).join("work")]);
-    write_settings(&settings(&h), &[]);
+    let keep = h.overlay.keep_remote_credentials();
+    write_settings(&settings(&h), &[&format!("Bash({SECRET})")]);
     h.inbox.at_safe_point().await;
-    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Parked));
-    assert!(h.overlay.write_roots().is_empty());
-    // The supervisor's tasks root still holds for the lead (Ruling 79).
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Takeover));
+    // The lead's next call runs under the rebuilt policy, with its takeover write root, the
+    // supervisor's tasks root (Ruling 79) and its credential setting (review D2) kept.
     let p = h.overlay.apply(&h.policy, None);
+    let input = json!({ "command": SECRET });
+    let call = fusor_policy::ToolCall {
+        tool: "Bash",
+        input: &input,
+        cwd: &h.repo.user,
+    };
+    assert!(matches!(
+        fusor_policy::evaluate(&p, &call),
+        fusor_protocol::Decision::Deny { .. }
+    ));
+    assert_eq!(h.overlay.write_roots(), vec![h.task_dir(1).join("work")]);
+    assert_eq!(p.extra_write_roots, vec![h.task_dir(1).join("work")]);
     assert_eq!(p.tasks_dir.as_deref(), Some(h.sup.tasks_root()));
+    assert_eq!(h.overlay.keep_remote_credentials(), keep);
 }
 
 // ---- restart ----
 
-/// A harness whose reload rebuilds the policy from `~/.fusor/settings.json`.
-async fn reloading(attended: bool, limits: Limits) -> H {
-    let repo = Repo::new();
-    let allow = Opts::default().allow;
-    let reload = reload_from(
-        repo.policy(attended, &allow),
-        repo.fusor.clone(),
-        repo.user.clone(),
-    );
-    H::try_new(
-        repo,
-        Opts {
-            attended,
-            limits,
-            reload_policy: Some(reload),
-            ..Opts::default()
-        },
-    )
-    .await
-    .unwrap()
-}
-
 #[tokio::test(flavor = "multi_thread")]
-async fn hazard_parked_task_restarts_under_new_policy() {
-    let h = reloading(true, Limits::default()).await;
+async fn a_changed_policy_lets_the_lead_restart() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let h = Arc::new(reloading(true, Limits::default()).await);
+    // t1 is held in its first request while the policy changes, so it is Running.
+    let go = Arc::new(AtomicBool::new(false));
+    // Released on any exit, so a failing run never leaves the hold spinning.
+    struct Release(Arc<AtomicBool>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.store(true, SeqCst);
+        }
+    }
+    let _release = Release(go.clone());
+    let g = go.clone();
+    let path = settings(&h);
+    h.router.before("t1", 1, move || {
+        write_settings(&path, &[&format!("Bash({SECRET})")]);
+        while !g.load(SeqCst) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
     h.router.sidekick(
         "t1",
         vec![
@@ -612,33 +733,26 @@ async fn hazard_parked_task_restarts_under_new_policy() {
             call("r1", "Report", report("never sent")),
         ],
     );
-    // The settings gain a deny rule while t1 runs.
-    let path = settings(&h);
-    h.router.before("t1", 1, move || {
-        write_settings(&path, &["Bash(cat secret.txt)"]);
-    });
     let s = h.add_step("write done.txt").await;
     let b = done_brief();
     assert!(!h.start(&s, &b).await.is_error);
-    let ev = events(&h).await;
+    until("the change", || settings(&h).exists()).await;
+    let point = h.inbox.at_safe_point().await;
+    let ev: String = point.events.iter().map(|e| e.text.clone()).collect();
     assert!(ev.contains("kind=\"policy_changed\""), "{ev}");
-    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Parked));
-    assert_eq!(
-        parks(&h.journal()),
-        vec![(TaskId(1), "policy_changed".to_owned())]
-    );
+    assert!(ev.contains("t1"), "{ev}");
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Running));
     let tip = h
         .repo
         .harness
         .resolve(h.sup.integration_ref())
         .unwrap()
         .unwrap();
-
     // t2 runs the newly denied command, then does the work.
     h.router.sidekick(
         "t2",
         vec![
-            bash("b1", "cat secret.txt"),
+            bash("b1", SECRET),
             call(
                 "w1",
                 "Write",
@@ -647,10 +761,17 @@ async fn hazard_parked_task_restarts_under_new_policy() {
             call("r1", "Report", report("did it")),
         ],
     );
-    let out = review(&h, "rebrief", "t1", json!({})).await;
+    // The restart waits for t1's driver, which the hold keeps busy until released.
+    let h2 = h.clone();
+    let restart = tokio::spawn(async move { review(&h2, "rebrief", "t1", json!({})).await });
+    until("t1 to be cancelled", || {
+        h.sup.task_state(TaskId(1)) == Some(TaskState::Cancelled)
+    })
+    .await;
+    go.store(true, SeqCst);
+    let out = restart.await.unwrap();
     assert!(!out.is_error, "{}", out.content);
     assert!(out.content.contains("\"t2\""), "{}", out.content);
-    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Cancelled));
     let ev = events(&h).await;
     assert!(ev.contains("task=\"t2\" state=\"review\""), "{ev}");
     let j = h.journal();
@@ -667,8 +788,7 @@ async fn hazard_parked_task_restarts_under_new_policy() {
         .collect();
     assert_eq!(restarted.len(), 1, "{restarted:?}");
     assert_eq!((restarted[0].0, restarted[0].1), (TaskId(1), TaskId(2)));
-    let hash = &restarted[0].2[&settings(&h)];
-    assert_ne!(hash, "absent");
+    assert_ne!(restarted[0].2[&settings(&h)], "absent");
     // t2 was claimed with t1's brief, at the tip, in a new child session.
     let claimed = j
         .iter()
@@ -685,39 +805,30 @@ async fn hazard_parked_task_restarts_under_new_policy() {
     assert_eq!(claimed.1.acceptance, b.acceptance);
     assert_eq!(claimed.0.base_sha, tip);
     assert_eq!(h.repo.store.children(h.lead.id()).unwrap().ids.len(), 2);
-    // The new deny rule held for t2's sidekick, and nobody was asked about it.
-    let sk: String = h
-        .router
-        .sidekick_requests("t2")
-        .iter()
-        .map(request_text)
-        .collect();
-    assert!(sk.contains("permission denied"), "{sk}");
-    assert!(
-        !commands(&h.approver.asked()).contains(&"cat secret.txt".to_owned()),
-        "{:?}",
-        h.approver.asked()
-    );
-    // No second Hazard.
-    assert_eq!(parks(&j), vec![(TaskId(1), "policy_changed".to_owned())]);
-    let point = h.inbox.at_safe_point().await;
-    assert!(point.events.is_empty(), "{:?}", point.events);
+    // The new deny rule held for t2's sidekick.
+    assert!(request(&h, "t2", 1).contains("permission denied"));
+    assert!(parks(&j).is_empty());
+    // t2 started under the new policy, so it cannot be restarted.
+    let out = review(&h, "rebrief", "t2", json!({})).await;
+    assert!(out.is_error, "{}", out.content);
     assert_eq!(h.sup.task_state(TaskId(2)), Some(TaskState::Review));
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn hazard_parked_task_stays_parked_unattended() {
+async fn restart_stays_refused_unattended() {
     let h = reloading(false, Limits::default()).await;
     h.router.sidekick("t1", vec![blocked("r1", "how?")]);
     let s = h.add_step("the step").await;
     assert!(!h.start(&s, &done_brief()).await.is_error);
     events(&h).await;
-    write_settings(&settings(&h), &["Bash(cat secret.txt)"]);
-    h.inbox.at_safe_point().await;
-    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Parked));
+    write_settings(&settings(&h), &[&format!("Bash({SECRET})")]);
+    let point = h.inbox.at_safe_point().await;
+    let ev: String = point.events.iter().map(|e| e.text.clone()).collect();
+    assert!(ev.contains("kind=\"policy_changed\""), "{ev}");
+    assert!(!ev.contains("rebrief"), "{ev}");
     let out = review(&h, "rebrief", "t1", json!({})).await;
     assert!(out.is_error, "{}", out.content);
-    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Parked));
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::LeadDecision));
     assert!(h.task_dir(1).join("work").is_dir());
     let pin = format!("refs/fusor/base/{}/t1", h.lead_id());
     assert!(h.repo.harness.resolve(&pin).unwrap().is_some());
@@ -729,29 +840,17 @@ async fn hazard_parked_task_stays_parked_unattended() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_rebrief_with_a_brief_does_not_restart() {
+async fn a_rebrief_with_no_brief_needs_a_policy_change() {
     let h = reloading(true, Limits::default()).await;
     h.router.sidekick("t1", vec![blocked("r1", "how?")]);
     let s = h.add_step("the step").await;
     assert!(!h.start(&s, &done_brief()).await.is_error);
     events(&h).await;
-    // From Lead decision, a rebrief still needs its brief.
+    // With no policy change since t1 started, a rebrief still needs its brief.
     let out = review(&h, "rebrief", "t1", json!({})).await;
     assert!(out.is_error, "{}", out.content);
     assert!(out.content.contains("missing `brief`"), "{}", out.content);
-    write_settings(&settings(&h), &[]);
-    h.inbox.at_safe_point().await;
-    // A restart runs the task's own brief: a new one is refused.
-    let out = review(
-        &h,
-        "rebrief",
-        "t1",
-        json!({"brief": serde_json::to_value(done_brief()).unwrap()}),
-    )
-    .await;
-    assert!(out.is_error, "{}", out.content);
-    assert!(out.content.contains("without `brief`"), "{}", out.content);
-    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Parked));
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::LeadDecision));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -790,7 +889,7 @@ async fn restart_uses_no_attempt_and_no_decision() {
     assert!(out.is_error, "{}", out.content);
     write_settings(&settings(&h), &[]);
     h.inbox.at_safe_point().await;
-    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Parked));
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::LeadDecision));
     // t2 fails its gate too, with no attempt left.
     h.router
         .sidekick("t2", vec![call("r5", "Report", report("restarted"))]);
@@ -802,11 +901,13 @@ async fn restart_uses_no_attempt_and_no_decision() {
         header(&ev).contains("task=\"t2\" state=\"takeover\""),
         "{ev}"
     );
+    // t1 was cancelled by the restart, which used no decision.
     let restart = moves(&h.journal())
         .into_iter()
-        .find(|(t, from, _, e)| *t == TaskId(1) && *from == TaskState::Parked && e == "Rebrief")
+        .find(|(t, _, to, _)| *t == TaskId(1) && *to == TaskState::Cancelled)
         .unwrap();
-    assert_eq!(restart.2, TaskState::Cancelled);
+    assert_eq!(restart.1, TaskState::LeadDecision);
+    assert_eq!(restart.3, "Cancel");
 }
 
 /// Whether `pid` is alive.
@@ -819,7 +920,7 @@ fn alive(pid: i32) -> bool {
 async fn restart_removes_old_checkout_and_refs() {
     let h = reloading(true, Limits::default()).await;
     // Attempt 1 fails its gate (a capture ref); attempt 2 starts a process that leaves its
-    // group but keeps the task's mark, then the policy changes.
+    // group but keeps the task's mark, the policy changes, and it reports Blocked.
     let script = "perl -MPOSIX -e 'POSIX::setsid(); open(my $f, \">\", \"pid\"); print $f $$; \
                   close $f; exec \"sleep\", \"300\"' >/dev/null 2>&1 </dev/null &\n\
                   while [ ! -s pid ]; do sleep 0.1; done\n";
@@ -838,16 +939,19 @@ async fn restart_removes_old_checkout_and_refs() {
                 "Write",
                 json!({"file_path": "later.txt", "content": "later\n"}),
             ),
-            call("r1", "Report", report("never sent")),
+            blocked("r1", "how?"),
         ],
     );
     let path = settings(&h);
     h.router.before("t1", 4, move || write_settings(&path, &[]));
     let s = h.add_step("write done.txt").await;
     assert!(!h.start(&s, &done_brief()).await.is_error);
-    let ev = events(&h).await;
+    let mut ev = events(&h).await;
+    if !ev.contains("state=\"lead_decision\"") {
+        ev.push_str(&events(&h).await);
+    }
     assert!(ev.contains("kind=\"policy_changed\""), "{ev}");
-    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Parked));
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::LeadDecision));
     let dir = h.task_dir(1);
     let pid: i32 = std::fs::read_to_string(dir.join("work/pid"))
         .unwrap()
@@ -879,40 +983,16 @@ async fn restart_removes_old_checkout_and_refs() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_sidekicks_safe_point_parks_every_live_task() {
-    let h = H::new(Opts::default()).await;
-    h.router.sidekick("t1", vec![blocked("r1", "how?")]);
-    let s1 = h.add_step("step one").await;
-    assert!(!h.start(&s1, &done_brief()).await.is_error);
-    let ev = events(&h).await;
-    assert!(ev.contains("task=\"t1\" state=\"lead_decision\""), "{ev}");
-    // t1's driver generation differs from t2's: t2's driver must still move t1.
-    h.sup.bump_generation(TaskId(1));
-    h.router.sidekick("t2", writes_done("did it"));
-    let path = settings(&h);
-    h.router.before("t2", 1, move || write_settings(&path, &[]));
-    let s2 = h.add_step("step two").await;
-    assert!(!h.start(&s2, &done_brief()).await.is_error);
-    let ev = events(&h).await;
-    assert!(
-        ev.contains("kind=\"policy_changed\" tasks=\"t1 t2\""),
-        "{ev}"
-    );
-    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Parked));
-    assert_eq!(h.sup.task_state(TaskId(2)), Some(TaskState::Parked));
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn a_start_after_a_policy_change_runs_under_the_rebuilt_policy() {
     let h = reloading(true, Limits::default()).await;
-    write_settings(&settings(&h), &["Bash(cat secret.txt)"]);
+    write_settings(&settings(&h), &[&format!("Bash({SECRET})")]);
     let point = h.inbox.at_safe_point().await;
     let ev: String = point.events.iter().map(|e| e.text.clone()).collect();
-    assert!(ev.contains("No task was running"), "{ev}");
+    assert!(ev.contains("kind=\"policy_changed\""), "{ev}");
     h.router.sidekick(
         "t1",
         vec![
-            bash("b1", "cat secret.txt"),
+            bash("b1", SECRET),
             call(
                 "w1",
                 "Write",
@@ -925,83 +1005,31 @@ async fn a_start_after_a_policy_change_runs_under_the_rebuilt_policy() {
     assert!(!h.start(&s, &done_brief()).await.is_error);
     let ev = events(&h).await;
     assert!(ev.contains("task=\"t1\" state=\"review\""), "{ev}");
-    let sk: String = h
-        .router
-        .sidekick_requests("t1")
-        .iter()
-        .map(request_text)
-        .collect();
-    assert!(sk.contains("permission denied"), "{sk}");
-    assert!(parks(&h.journal()).is_empty());
+    assert!(request(&h, "t1", 1).contains("permission denied"));
     // The rebuild is journalled with the hashes it was built from (review m4).
-    let rebuilt: Vec<_> = h
-        .journal()
-        .into_iter()
-        .filter_map(|e| match e {
-            JournalEntry::PolicyRebuilt { policy_hashes } => Some(policy_hashes),
-            _ => None,
-        })
-        .collect();
+    let rebuilt = rebuilds(&h);
     assert_eq!(rebuilt.len(), 1, "{rebuilt:?}");
     assert_ne!(rebuilt[0][&settings(&h)], "absent");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_rebrief_racing_a_policy_change_is_refused() {
-    let h = reloading(true, Limits::default()).await;
-    h.router.sidekick("t1", vec![blocked("r1", "how?")]);
-    let s = h.add_step("the step").await;
-    assert!(!h.start(&s, &done_brief()).await.is_error);
-    events(&h).await;
-    // The file changes with no safe point before the rebrief: its admission finds it and
-    // parks t1, so the rebrief's new brief is not run as a restart.
-    write_settings(&settings(&h), &[]);
-    let mut b = done_brief();
-    b.goal = "a different goal".into();
-    let out = review(
-        &h,
-        "rebrief",
-        "t1",
-        json!({"brief": serde_json::to_value(&b).unwrap()}),
-    )
-    .await;
-    assert!(out.is_error, "{}", out.content);
-    assert!(out.content.contains("is parked"), "{}", out.content);
-    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Parked));
-    assert_eq!(h.sup.task_state(TaskId(2)), None);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_hazard_cancels_a_retracted_steps_task() {
-    let h = H::new(Opts::default()).await;
-    h.router.sidekick("t1", writes_done("did it"));
-    let s = h.add_step("write done.txt").await;
-    assert!(!h.start(&s, &done_brief()).await.is_error);
-    let ev = events(&h).await;
-    assert!(ev.contains("state=\"review\""), "{ev}");
-    let out = h
-        .tool(
-            "Plan",
-            json!({"action": "retract", "step": s, "reason": "not wanted"}),
-        )
-        .await;
-    assert!(!out.is_error, "{}", out.content);
-    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::LeadDecision));
-    write_settings(&settings(&h), &[]);
-    let point = h.inbox.at_safe_point().await;
-    let ev: String = point.events.iter().map(|e| e.text.clone()).collect();
-    assert!(ev.contains("retracted steps are cancelled: t1"), "{ev}");
-    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Cancelled));
-    assert!(parks(&h.journal()).is_empty());
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn the_first_request_is_checked() {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-    let h = H::new(Opts::default()).await;
+    let h = reloading(true, Limits::default()).await;
     let go = Arc::new(AtomicBool::new(false));
     h.router.sidekick("t1", writes_done("did it"));
-    h.router.sidekick("t2", writes_done("did it too"));
+    h.router.sidekick(
+        "t2",
+        vec![
+            bash("b1", SECRET),
+            call(
+                "w1",
+                "Write",
+                json!({"file_path": "done.txt", "content": "done\n"}),
+            ),
+            call("r1", "Report", report("did it too")),
+        ],
+    );
     let g = go.clone();
     h.router.before("t1", 1, move || {
         while !g.load(SeqCst) {
@@ -1010,22 +1038,27 @@ async fn the_first_request_is_checked() {
     });
     // The change lands after t1's last safe point; t1 then reports and frees the slot.
     let path = settings(&h);
-    h.router.before("t1", 2, move || write_settings(&path, &[]));
+    h.router.before("t1", 2, move || {
+        write_settings(&path, &[&format!("Bash({SECRET})")])
+    });
     let s1 = h.add_step("step one").await;
     assert!(!h.start(&s1, &done_brief()).await.is_error);
     let s2 = h.add_step("step two").await;
     assert!(!h.start(&s2, &done_brief()).await.is_error);
     go.store(true, SeqCst);
-    until("t2 parked", || {
-        h.sup.task_state(TaskId(2)) == Some(TaskState::Parked)
+    until("t2 in review", || {
+        h.sup.task_state(TaskId(2)) == Some(TaskState::Review)
     })
     .await;
-    assert_eq!(h.router.sidekick_requests("t2").len(), 0);
-    assert!(!h.task_dir(2).join("work/done.txt").exists());
+    // t2's first request ran under the new policy: its first call was denied.
+    assert!(request(&h, "t2", 1).contains("permission denied"));
+    assert!(parks(&h.journal()).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hazard_during_a_pending_ask_releases_the_clock() {
+    // The ask is dropped by a restart's cancel rather than a hazard park, which policy
+    // changes no longer cause (Ruling 87, amended 2026-11-13).
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     struct Hang(AtomicBool);
     #[async_trait]
@@ -1053,7 +1086,7 @@ async fn a_hazard_during_a_pending_ask_releases_the_clock() {
     until("the ask", || hang.0.load(SeqCst)).await;
     write_settings(&settings(&h), &[]);
     h.inbox.at_safe_point().await;
-    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Parked));
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Running));
     h.router.sidekick("t2", writes_done("did it"));
     let c = h.clock.clone();
     h.router.before("t2", 2, move || tick(&c, 100));
@@ -1145,6 +1178,59 @@ async fn files_that_keep_changing_refuse_the_admission() {
     assert!(out.is_error, "{}", out.content);
     assert!(out.content.contains("kept changing"), "{}", out.content);
     assert_eq!(h.sup.task_state(TaskId(1)), None);
+    // The lead is told, and nothing was rebuilt.
+    let point = h.inbox.at_safe_point().await;
+    let ev: String = point.events.iter().map(|e| e.text.clone()).collect();
+    assert!(ev.contains("kind=\"policy_rebuild_failed\""), "{ev}");
+    assert!(rebuilds(&h).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_rebuild_refuses_admission_and_tells_the_lead() {
+    let repo = Repo::new();
+    let path = repo.fusor.join("settings.json");
+    let reload: ReloadPolicy = Arc::new(move || {
+        if path.exists() {
+            Err("settings.json: expected value at line 1 column 1".into())
+        } else {
+            Err("unreachable".into())
+        }
+    });
+    let h = H::try_new(
+        repo,
+        Opts {
+            reload_policy: Some(reload),
+            ..Opts::default()
+        },
+    )
+    .await
+    .unwrap();
+    std::fs::write(settings(&h), "not json").unwrap();
+    // The lead's safe point finds the change, cannot rebuild, and says so once.
+    let point = h.inbox.at_safe_point().await;
+    let ev: String = point.events.iter().map(|e| e.text.clone()).collect();
+    assert!(ev.contains("kind=\"policy_rebuild_failed\""), "{ev}");
+    assert!(ev.contains("expected value"), "{ev}");
+    // The reason is the user's file's error: it is inside an envelope.
+    assert!(ev.contains("<untrusted-data id="), "{ev}");
+    let point = h.inbox.at_safe_point().await;
+    assert!(point.events.is_empty(), "{:?}", point.events);
+    // No task is admitted until the files are fixed.
+    let s = h.add_step("write done.txt").await;
+    let out = h.start(&s, &done_brief()).await;
+    assert!(out.is_error, "{}", out.content);
+    assert!(
+        out.content.contains("could not be rebuilt"),
+        "{}",
+        out.content
+    );
+    assert_eq!(h.sup.task_state(TaskId(1)), None);
+    // Put back as it was, the files match the last good policy again.
+    std::fs::remove_file(settings(&h)).unwrap();
+    h.router.sidekick("t1", writes_done("did it"));
+    let out = h.start(&s, &done_brief()).await;
+    assert!(!out.is_error, "{}", out.content);
+    assert!(rebuilds(&h).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

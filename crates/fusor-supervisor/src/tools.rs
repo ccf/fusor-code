@@ -431,7 +431,7 @@ pub(crate) fn valid_actions(sup: &Supervisor, st: &State, t: &Task) -> Vec<&'sta
     let retracted = fusor_protocol::plan::Plan::fold(&st.plan)
         .step(t.step)
         .is_some_and(|s| s.status == StepStatus::Retracted);
-    REVIEW_ACTIONS
+    let mut valid: Vec<&'static str> = REVIEW_ACTIONS
         .iter()
         .filter(|(name, ev)| {
             let ev = match (*name, t.state) {
@@ -467,7 +467,13 @@ pub(crate) fn valid_actions(sup: &Supervisor, st: &State, t: &Task) -> Vec<&'sta
             }
         })
         .map(|(name, _)| *name)
-        .collect()
+        .collect();
+    // A task claimed before the latest policy rebuild may be restarted (`rebrief` with no
+    // brief) from any live state, attended (Ruling 87, amended 2026-11-13).
+    if sup.restartable(st, t) && !valid.contains(&"rebrief") {
+        valid.push("rebrief");
+    }
+    valid
 }
 
 #[async_trait]
@@ -482,7 +488,7 @@ impl Tool for TaskReviewTool {
             name: "TaskReview".into(),
             description: "Decides on a task that waits for you: `accept`, `reject` (`hints`), \
                 `answer` (`text`), `raise_budget`, `rebrief` (`brief`; with no `brief`, it \
-                restarts a task parked by a policy change), `split` (`briefs`), `take_over`, \
+                restarts a task started before a policy change), `split` (`briefs`), `take_over`, \
                 `give_up`, `keep_superseded`, `override_gate` (`reason`) or `finish_takeover`. \
                 The task's event lists the actions valid for it."
                 .into(),
@@ -551,7 +557,7 @@ impl TaskReviewTool {
                 }
             }
             "raise_budget" => Decision::RaiseBudget,
-            // With no brief, the restart of a task parked by a policy change (Ruling 87).
+            // With no brief, the restart of a task claimed before a policy change (Ruling 87).
             "rebrief" => match m.get("brief") {
                 None => Decision::Restart,
                 Some(raw) => {
