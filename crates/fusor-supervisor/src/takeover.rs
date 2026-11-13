@@ -114,6 +114,15 @@ impl Supervisor {
     /// budget is spent (`TakeoverCannot`, which removes its write root) and tells the lead.
     /// Returns the tasks abandoned.
     pub(crate) fn check_takeovers_locked(&self, st: &mut State) -> Vec<TaskId> {
+        self.abandon_spent_locked(st, None)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// As [`Supervisor::check_takeovers_locked`], with what each abandoned takeover used;
+    /// `quiet` queues no event for that task, whose caller reports it in its own result.
+    fn abandon_spent_locked(&self, st: &mut State, quiet: Option<TaskId>) -> Vec<(TaskId, String)> {
         if st.stopped.is_some() {
             return Vec::new();
         }
@@ -143,13 +152,17 @@ impl Supervisor {
             if self.move_locked(st, id, Event::TakeoverCannot).is_err() {
                 continue;
             }
+            if quiet == Some(id) {
+                done.push((id, used));
+                continue;
+            }
             let text = format!(
                 "<fusor_event kind=\"takeover_budget\" task=\"{id}\" state=\"abandoned\">\nthe \
                  takeover of {id} has used its budget ({used}: the step's original budget), so \
                  the task is abandoned and its checkout is no longer writable\n</fusor_event>"
             );
             self.queue(st, LeadEvent::runtime(text));
-            done.push(id);
+            done.push((id, used));
         }
         done
     }
@@ -393,9 +406,22 @@ impl Supervisor {
                 flags.push(Flag::Ungated);
             }
         }
-        let Ok(state) = self.move_task(id, ev) else {
+        let Ok(mut state) = self.move_task(id, ev) else {
             return;
         };
+        // A fail-back past the takeover budget is abandoned here, in this one result.
+        let mut spent = None;
+        if state == TaskState::Takeover {
+            let mut st = lock(&self.state);
+            if let Some((_, used)) = self
+                .abandon_spent_locked(&mut st, Some(id))
+                .into_iter()
+                .find(|(t, _)| *t == id)
+            {
+                state = TaskState::Abandoned;
+                spent = Some(used);
+            }
+        }
         let checks = report
             .as_ref()
             .map(|r| r.checks.clone())
@@ -415,6 +441,16 @@ impl Supervisor {
             for (key, p) in stored {
                 notes.push(format!("gate log {key}: {p}"));
             }
+        }
+        if let Some(used) = spent {
+            notes.insert(
+                0,
+                format!(
+                    "the gates failed and the takeover of {id} has used its budget ({used}: \
+                     the step's original budget), so the task is abandoned and its checkout \
+                     is no longer writable"
+                ),
+            );
         }
         let extra = if errors.is_empty() {
             Extra::None
