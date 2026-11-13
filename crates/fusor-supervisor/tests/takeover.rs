@@ -6,7 +6,6 @@
 mod common;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -275,22 +274,19 @@ async fn takeover_write_root_is_removed_when_step_leaves() {
     take_over(&h, "t4").await;
     take_over(&h, "t5").await;
     assert_eq!(h.overlay.write_roots(), vec![work(&h, 4), work(&h, 5)]);
-    let path = h
-        .repo
-        .fusor
-        .join("sessions")
-        .join(h.lead_id())
-        .join("journal.jsonl");
-    let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
-    std::io::Write::write_all(&mut f, b"x").unwrap();
-    drop(f);
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+    // The stop a journal failure makes (Ruling 63), through its seam: tampering with the
+    // journal raced background appends (review m2).
+    h.sup.stop_for_tests("writing the journal failed: test");
+    assert!(h.overlay.write_roots().is_empty());
     let out = h
         .tool("Plan", json!({"action": "add", "text": "more"}))
         .await;
     assert!(out.is_error, "{}", out.content);
-    assert!(h.overlay.write_roots().is_empty());
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        out.content.contains("supervisor stopped"),
+        "{}",
+        out.content
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

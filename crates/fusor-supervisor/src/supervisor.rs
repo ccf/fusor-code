@@ -493,6 +493,13 @@ impl Supervisor {
         *lock(&self.before_capture) = Some(hook);
     }
 
+    /// Stops the supervisor as a journal failure does (Ruling 63), for tests.
+    #[doc(hidden)]
+    pub fn stop_for_tests(&self, reason: &str) {
+        let mut st = lock(&self.state);
+        self.stop_locked(&mut st, reason);
+    }
+
     /// Makes flag computation fail with `error` until cleared, for tests of the fail-closed
     /// paths.
     #[doc(hidden)]
