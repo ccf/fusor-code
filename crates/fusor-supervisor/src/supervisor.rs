@@ -279,17 +279,18 @@ pub type IdleHook = Box<
 >;
 
 tokio::task_local! {
-    /// The generation of the driver running in this task, if any (review N1).
-    static DRIVER: u64;
+    /// The task and generation of the driver running in this task, if any (review N1).
+    static DRIVER: (TaskId, u64);
 }
 
 /// Whether the current task is a driver of `id` that a newer driver has replaced: its
-/// moves, results and deliveries are dropped (review N1). The lead's tools run outside any
-/// driver and are never stale.
+/// moves, results and deliveries are dropped (review N1). Only a driver's own task can be
+/// stale for it: a move it makes on another task (a policy rebuild's cancel, Task 16) is
+/// judged as the lead's are. The lead's tools run outside any driver and are never stale.
 fn stale(st: &State, id: TaskId) -> bool {
     DRIVER
-        .try_with(|g| *g)
-        .is_ok_and(|g| st.tasks.get(&id).is_some_and(|t| t.generation != g))
+        .try_with(|d| *d)
+        .is_ok_and(|(task, g)| task == id && st.tasks.get(&id).is_some_and(|t| t.generation != g))
 }
 
 /// Every tool call of the lead and every task driver reads and writes [`State`] through this
@@ -1067,7 +1068,7 @@ impl Supervisor {
         }
         let generation = lock(&self.state).tasks.get(&id).map_or(0, |t| t.generation);
         let sup = self.clone();
-        tokio::spawn(DRIVER.scope(generation, async move {
+        tokio::spawn(DRIVER.scope((id, generation), async move {
             sup.clone().drive(id).await;
             sup.idle(id, generation).await;
         }));
@@ -1081,7 +1082,7 @@ impl Supervisor {
     /// before it may still be on its way to idle, and must not touch this run.
     pub(crate) fn rerun(self: &Arc<Self>, id: TaskId, note: String, generation: u64) {
         let sup = self.clone();
-        tokio::spawn(DRIVER.scope(generation, async move {
+        tokio::spawn(DRIVER.scope((id, generation), async move {
             let queued = sup.task_state(id) == Some(TaskState::Queued);
             if queued {
                 sup.clone().drive(id).await;
@@ -1329,7 +1330,7 @@ impl Supervisor {
         work: impl std::future::Future<Output = ()> + Send + 'static,
     ) {
         let sup = self.clone();
-        tokio::spawn(DRIVER.scope(generation, async move {
+        tokio::spawn(DRIVER.scope((id, generation), async move {
             work.await;
             sup.idle(id, generation).await;
         }));

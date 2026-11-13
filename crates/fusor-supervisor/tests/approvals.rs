@@ -1459,3 +1459,33 @@ async fn a_reload_that_fails_while_the_files_change_is_tried_again() {
     assert_eq!(*calls.lock().unwrap(), 2);
     assert_eq!(rebuilds(&h).len(), 1);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sidekicks_rebuild_cancels_another_drivers_task() {
+    let h = reloading(true, Limits::default()).await;
+    h.router.sidekick("t1", vec![blocked("r1", "how?")]);
+    let s1 = h.add_step("step one").await;
+    assert!(!h.start(&s1, &done_brief()).await.is_error);
+    let ev = events(&h).await;
+    assert!(ev.contains("task=\"t1\" state=\"lead_decision\""), "{ev}");
+    // t1's driver generation differs from t2's, and its policy cannot be rebuilt: t2's
+    // driver, whose call finds the change, must still cancel it.
+    h.sup.bump_generation(TaskId(1));
+    h.sup.set_worker_policy_fault(Some(TaskId(1)));
+    h.router.sidekick("t2", writes_done("did it"));
+    let path = settings(&h);
+    h.router.before("t2", 1, move || write_settings(&path, &[]));
+    let s2 = h.add_step("step two").await;
+    assert!(!h.start(&s2, &done_brief()).await.is_error);
+    until("t2 in review", || {
+        h.sup.task_state(TaskId(2)) == Some(TaskState::Review)
+    })
+    .await;
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Cancelled));
+    // The journal says so only once the cancel took.
+    assert!(h.journal().iter().any(|e| matches!(
+        e,
+        JournalEntry::Reconciled { report } if report.starts_with("t1 policy rebuild")
+            && report.ends_with("so it is cancelled")
+    )));
+}
