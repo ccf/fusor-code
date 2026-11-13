@@ -213,6 +213,7 @@ async fn run(
     let mut eof = false;
     let mut status: Option<ExitStatus> = None;
     let mut linger: Option<Pin<Box<Sleep>>> = None;
+    ctx.report_deadline(deadline.into_std());
     let deadline = tokio::time::sleep_until(deadline);
     tokio::pin!(deadline);
     let end = loop {
