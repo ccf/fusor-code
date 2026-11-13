@@ -41,18 +41,37 @@ const START_WAIT: Duration = Duration::from_secs(5);
 /// guard that has not reported in within 5 seconds counts as not started: the error lets the
 /// caller fail closed.
 pub fn spawn_guard(fusor_pid: Pid, pgid: Pid) -> io::Result<Pid> {
-    let guard = fork_guard(fusor_pid, pgid, None, START_WAIT)?;
-    crate::reap::remember_guard(guard);
-    Ok(guard)
+    fork_guard_with(
+        fusor_pid,
+        pgid,
+        None,
+        START_WAIT,
+        crate::reap::remember_guard,
+    )
 }
 
 /// [`spawn_guard`] without recording the guard, with `hook` run first in the guard (tests),
 /// waiting at most `wait` for the guard to report in.
+#[cfg(test)]
 pub(crate) fn fork_guard(
     fusor_pid: Pid,
     pgid: Pid,
     hook: Option<fn()>,
     wait: Duration,
+) -> io::Result<Pid> {
+    fork_guard_with(fusor_pid, pgid, hook, wait, |_| {})
+}
+
+/// Forks the guard. The intermediate child sends the guard's pid as soon as its `fork`
+/// returns, and `forked` is called with it at once, before the guard has closed the
+/// descriptors it inherited: a scan in that window must already know it as a guard, or it
+/// would take the guard, holding a task's marker, for a task process (Task 12 review B1).
+fn fork_guard_with(
+    fusor_pid: Pid,
+    pgid: Pid,
+    hook: Option<fn()>,
+    wait: Duration,
+    forked: impl FnOnce(Pid),
 ) -> io::Result<Pid> {
     let fusor = fusor_pid.as_raw_nonzero().get();
     let pgid = pgid.as_raw_nonzero().get();
@@ -75,6 +94,10 @@ pub(crate) fn fork_guard(
             if g == 0 {
                 guard_main(fusor, pgid, w, &mut fds, hook);
             }
+            if g != -1 {
+                let pid = g.to_ne_bytes();
+                libc::write(w, pid.as_ptr().cast(), pid.len());
+            }
             libc::_exit(if g == -1 { 1 } else { 0 });
         }
         let err = io::Error::last_os_error();
@@ -85,13 +108,26 @@ pub(crate) fn fork_guard(
         mid
     };
     drop(writer);
+    let end = Instant::now() + wait;
+    let mut buf = [0u8; 4];
+    let read = |reader: &mut io::PipeReader, buf: &mut [u8; 4]| {
+        read_within(reader, buf, end.saturating_duration_since(Instant::now()))
+            .map_err(|e| io::Error::other(format!("the guard did not start: {e}")))
+    };
+    // The intermediate child's report: the guard's pid, right after its fork.
+    let first = read(&mut reader, &mut buf);
     wait_for(mid);
+    first?;
+    let guard = Pid::from_raw(i32::from_ne_bytes(buf))
+        .ok_or_else(|| io::Error::other("the guard sent pid 0"))?;
+    forked(guard);
     // The guard writes its pid only after closing every other descriptor, so on return it
     // holds no lock of Fusor's.
-    let mut buf = [0u8; 4];
-    read_within(&mut reader, &mut buf, wait)
-        .map_err(|e| io::Error::other(format!("the guard did not start: {e}")))?;
-    Pid::from_raw(i32::from_ne_bytes(buf)).ok_or_else(|| io::Error::other("the guard sent pid 0"))
+    read(&mut reader, &mut buf)?;
+    if i32::from_ne_bytes(buf) != guard.as_raw_nonzero().get() {
+        return Err(io::Error::other("the guard reported another pid"));
+    }
+    Ok(guard)
 }
 
 /// Fills `buf` from `reader` within `wait`, or fails: a guard that never reports in counts

@@ -1125,33 +1125,14 @@ impl Supervisor {
         self.gates(id, report, &mut flags).await
     }
 
-    /// Kills and reaps the processes carrying the task's mark (Ruling 73). A process this
-    /// process forks holds every open descriptor, the marker included, until it executes, so
-    /// a scan can find a fork of another thread carrying the mark for a moment; the reap is
-    /// run again while only such processes are left. What remains is spared.
+    /// Kills and reaps the processes carrying the task's mark (Ruling 73); what is left in
+    /// the task directory is spared. Fusor's own forks that have not executed are never
+    /// counted (`reap`'s own-fork rule).
     async fn reap_own(&self, dir: &Path, mark: &Arc<TaskMark>) -> reap::Reaped {
-        const PASSES: usize = 5;
-        let own = mark.mark().to_owned();
-        let mut last = reap::Reaped::default();
-        for pass in 0..PASSES {
-            let (d, m) = (dir.to_path_buf(), mark.clone());
-            last = blocking(move || reap::kill_marked_in(&d, m.mark(), &[&m]))
-                .await
-                .unwrap_or_default();
-            let transient = last
-                .spared
-                .iter()
-                .any(|f| f.marked.as_deref() == Some(own.as_str()));
-            let foreign = last
-                .spared
-                .iter()
-                .any(|f| f.marked.as_deref() != Some(own.as_str()));
-            if !transient || foreign || pass + 1 == PASSES {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        last
+        let (d, m) = (dir.to_path_buf(), mark.clone());
+        blocking(move || reap::kill_marked_in(&d, m.mark(), &[&m]))
+            .await
+            .unwrap_or_default()
     }
 
     /// Capture, flags, gates and the packet for task `id` in Gates.

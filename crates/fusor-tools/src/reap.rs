@@ -271,6 +271,9 @@ pub fn processes_in(dir: &Path, markers: &[&TaskMark]) -> InDir {
         let Some(info) = os::info(pid).filter(|i| !i.zombie) else {
             continue;
         };
+        // Read before the descriptors: a fork that executes between the two reads then shows
+        // only its new program's descriptors.
+        let fusor_fork = runs_fusor(pid, &info);
         let Some(files) = os::open_files(pid) else {
             out.unreadable.extend(unreadable(pid, &info, uid));
             continue;
@@ -278,14 +281,17 @@ pub fn processes_in(dir: &Path, markers: &[&TaskMark]) -> InDir {
         let touches = os::cwd(pid).is_some_and(|c| c.starts_with(&dir))
             || files
                 .iter()
-                .any(|(p, _)| p.as_ref().is_some_and(|p| p.starts_with(&dir)));
+                .any(|(_, p, _)| p.as_ref().is_some_and(|p| p.starts_with(&dir)));
         if !touches {
             continue;
         }
         let (cmd, env_mark) = scan.cmd_and_mark(pid);
+        if fusor_fork && unmarked_fork(env_mark.as_deref(), &files, markers) {
+            continue;
+        }
         let fd_mark = markers
             .iter()
-            .find(|m| files.iter().any(|(_, id)| *id == m.id))
+            .find(|m| files.iter().any(|(_, _, id)| *id == m.id))
             .map(|m| m.mark.clone());
         out.found.extend(Pid::from_raw(pid).map(|p| Found {
             pid: p,
@@ -452,8 +458,12 @@ fn targets(
         let Some(info) = os::info(pid).filter(|i| !i.zombie && i.uid == uid) else {
             continue;
         };
-        if os::open_files(pid).is_none() {
+        let fusor_fork = runs_fusor(pid, &info);
+        let Some(files) = os::open_files(pid) else {
             unread.extend(unreadable(pid, &info, uid));
+            continue;
+        };
+        if fusor_fork && unmarked_fork(scan.cmd_and_mark(pid).1.as_deref(), &files, markers) {
             continue;
         }
         if let Some((cmd, marked)) = carries(scan, pid, mark, markers) {
@@ -486,8 +496,35 @@ fn carries(
     let files = os::open_files(pid)?;
     markers
         .iter()
-        .find(|m| files.iter().any(|(_, id)| *id == m.id))
+        .find(|m| files.iter().any(|(_, _, id)| *id == m.id))
         .map(|m| (cmd, m.mark.clone()))
+}
+
+/// Whether `pid` is a child of this process still running Fusor's own executable: a fork
+/// that has not executed yet. Read before its descriptors (Task 12 review B1).
+fn runs_fusor(pid: i32, info: &Info) -> bool {
+    static OWN_EXE: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    if info.ppid != getpid().as_raw_nonzero().get() {
+        return false;
+    }
+    let own = OWN_EXE.get_or_init(|| os::exe(getpid().as_raw_nonzero().get()));
+    own.is_some() && os::exe(pid) == *own
+}
+
+/// Whether a fork [`runs_fusor`] found carries no mark of its own: no environment mark, and no
+/// marker (of `markers`, or any, when none are given) on [`MARK_FD`]. Such a fork holds every
+/// descriptor Fusor had open, any task's marker among them, until its exec closes them, so it
+/// is not a task process. A task command installs its marker on `MARK_FD` before its exec, so
+/// a task's own fork is never skipped.
+fn unmarked_fork(
+    env_mark: Option<&str>,
+    files: &[(i32, Option<std::path::PathBuf>, FileId)],
+    markers: &[&TaskMark],
+) -> bool {
+    env_mark.is_none()
+        && !files.iter().any(|(fd, _, id)| {
+            *fd == MARK_FD && (markers.is_empty() || markers.iter().any(|m| m.id == *id))
+        })
 }
 
 /// The working directory of process `pid` (tests).
@@ -517,6 +554,8 @@ struct Info {
     start: u64,
     uid: u32,
     zombie: bool,
+    /// Its parent's pid.
+    ppid: i32,
 }
 
 #[cfg(target_os = "macos")]
@@ -582,14 +621,27 @@ mod os {
         (n == size).then_some(info)
     }
 
-    /// Start time in microseconds since the epoch, owner and state.
+    /// Start time in microseconds since the epoch, owner, state and parent.
     pub(super) fn info(pid: i32) -> Option<Info> {
         let i = bsdinfo(pid)?;
         Some(Info {
             start: i.pbi_start_tvsec * 1_000_000 + i.pbi_start_tvusec,
             uid: i.pbi_uid,
             zombie: i.pbi_status == SZOMB,
+            ppid: i.pbi_ppid as i32,
         })
+    }
+
+    /// The path of the executable `pid` runs (`proc_pidpath`).
+    pub(super) fn exe(pid: i32) -> Option<Vec<u8>> {
+        let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        // SAFETY: the buffer holds the size given.
+        let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+        if n <= 0 {
+            return None;
+        }
+        buf.truncate(n as usize);
+        Some(buf)
     }
 
     fn path_of(raw: &[[libc::c_char; 32]; 32]) -> Option<PathBuf> {
@@ -622,7 +674,7 @@ mod os {
 
     /// The files `pid` holds open: each vnode descriptor's path and identity, or `None` when
     /// the kernel refuses to list them.
-    pub(super) fn open_files(pid: i32) -> Option<Vec<(Option<PathBuf>, FileId)>> {
+    pub(super) fn open_files(pid: i32) -> Option<Vec<(i32, Option<PathBuf>, FileId)>> {
         // SAFETY: errno is this thread's; a null buffer asks for the size.
         let need = unsafe {
             *libc::__error() = 0;
@@ -666,7 +718,7 @@ mod os {
                         dev: u64::from(st.vst_dev),
                         ino: st.vst_ino,
                     };
-                    (path_of(&info.pvip.vip_path), id)
+                    (f.proc_fd, path_of(&info.pvip.vip_path), id)
                 })
             })
             .collect();
@@ -813,7 +865,14 @@ mod os {
             start: fields.get(19)?.parse().ok()?,
             uid,
             zombie: state == "Z" || state == "X",
+            ppid: fields.get(1)?.parse().ok()?,
         })
+    }
+
+    /// The identity (device and inode) of the executable `pid` runs.
+    pub(super) fn exe(pid: i32) -> Option<Vec<u8>> {
+        let m = std::fs::metadata(format!("/proc/{pid}/exe")).ok()?;
+        Some(format!("{}:{}", m.dev(), m.ino()).into_bytes())
     }
 
     /// The working directory of `pid`.
@@ -825,13 +884,14 @@ mod os {
     /// names, read by `stat` through the descriptor's link.
     /// `None` when the descriptors cannot be listed: a non-dumpable process, or one that has
     /// exited (callers tell the two apart by its start time).
-    pub(super) fn open_files(pid: i32) -> Option<Vec<(Option<PathBuf>, FileId)>> {
+    pub(super) fn open_files(pid: i32) -> Option<Vec<(i32, Option<PathBuf>, FileId)>> {
         let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
         let files = fds
             .filter_map(Result::ok)
             .filter_map(|e| {
+                let fd = e.file_name().to_str()?.parse().ok()?;
                 let m = std::fs::metadata(e.path()).ok()?;
-                Some((std::fs::read_link(e.path()).ok(), FileId::of(&m)))
+                Some((fd, std::fs::read_link(e.path()).ok(), FileId::of(&m)))
             })
             .collect();
         Some(files)
@@ -1018,6 +1078,78 @@ mod tests {
         let root = TasksRoot::open(t.path()).unwrap();
         let m = TaskMark::create(&root, root.path(), mark).unwrap();
         (t, m)
+    }
+
+    /// Forks a child that puts the marker on `MARK_FD` when `install` is set and then waits
+    /// to be killed; it never executes. Released with SIGKILL, since a pipe's write end would
+    /// be inherited by other tests' forks.
+    fn fork_holding(m: &TaskMark, install: bool) -> i32 {
+        // SAFETY: the child runs only async-signal-safe calls and never returns.
+        unsafe {
+            let pid = libc::fork();
+            if pid == 0 {
+                if install {
+                    libc::dup2(m.raw_fd(), MARK_FD);
+                }
+                loop {
+                    libc::pause();
+                }
+            }
+            assert!(pid > 0);
+            pid
+        }
+    }
+
+    fn release(pid: i32) {
+        let mut status = 0;
+        // SAFETY: SIGKILL and waitpid on our own child.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, &mut status, 0);
+        }
+    }
+
+    #[test]
+    fn an_own_fork_holding_a_marker_before_its_exec_is_not_a_task_process() {
+        let (t, m) = marker("s/t1");
+        let pid = fork_holding(&m, false);
+        let found = processes_in(t.path(), &[&m]);
+        let mut scan = os::Scanner::new();
+        let (targets, _) = targets(&mut scan, "s/t1", &[&m]);
+        release(pid);
+        assert!(
+            !found
+                .found
+                .iter()
+                .any(|f| f.pid.as_raw_nonzero().get() == pid),
+            "{found:?}"
+        );
+        assert!(
+            !targets.iter().any(|f| f.pid.as_raw_nonzero().get() == pid),
+            "{targets:?}"
+        );
+    }
+
+    #[test]
+    fn an_own_fork_with_the_marker_on_mark_fd_is_a_task_process() {
+        let (t, m) = marker("s/t2");
+        let pid = fork_holding(&m, true);
+        // The child installs the marker after the fork; wait until it has.
+        let end = Instant::now() + Duration::from_secs(10);
+        let found = loop {
+            let f = processes_in(t.path(), &[&m]);
+            if f.found.iter().any(|f| f.pid.as_raw_nonzero().get() == pid) || Instant::now() > end {
+                break f;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        release(pid);
+        let me = found
+            .found
+            .iter()
+            .find(|f| f.pid.as_raw_nonzero().get() == pid)
+            .expect("the marked fork was skipped");
+        assert_eq!(me.marked.as_deref(), Some("s/t2"));
     }
 
     #[test]
