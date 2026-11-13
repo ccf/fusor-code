@@ -151,14 +151,22 @@ mod denied;
 mod evaluate;
 mod git;
 mod lexer;
+mod overlay;
 mod paths;
+mod program;
 mod readonly;
 mod rule;
 mod shell;
+mod worker;
 
 pub use denied::denied_class;
 pub use evaluate::{PermissionMode, Policy, ToolCall, UNATTENDED_PREFIX, evaluate};
+pub use overlay::{GrantError, GrantScope, PolicyOverlay, hash_policy_files};
 pub use paths::{fold, is_secret_path, secret_file_name as is_secret_name};
 pub use readonly::is_read_only;
 pub use rule::{Rule, RuleError, RuleKind, parse_rule};
 pub use shell::{Redirect, SimpleCommand, Unparseable, split_commands};
+pub use worker::{
+    CapabilityRuleError, LEAD_TOOLS, TOOLCHAIN_DIRS, WORKER_TOOLS, WorkerLimits,
+    is_toolchain_secret, toolchain_dirs,
+};

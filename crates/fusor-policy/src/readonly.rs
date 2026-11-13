@@ -1,6 +1,6 @@
 //! Commands that run without a rule because they only read.
 
-use crate::shell::{Redirect, SimpleCommand, has_expansion, is_dynamic, is_short_cluster};
+use crate::shell::{Redirect, SimpleCommand, is_dynamic, is_short_cluster};
 
 /// Commands that only read whatever their arguments, apart from the per-command
 /// exceptions in `args_read_only`.
@@ -31,8 +31,15 @@ pub fn is_read_only(c: &SimpleCommand) -> bool {
     if !c.assignments.iter().all(|(n, _)| harmless_prefix(n)) {
         return false;
     }
-    // A value built at run time can name anything, so it is never read-only.
-    if is_dynamic(name) || args.iter().any(|a| has_expansion(a)) || is_hazardous(&c.argv) {
+    // A value built at run time can name anything, so it is never read-only. The parse
+    // already said whether a word is one (`c.non_literal` above): a single-quoted `$` is
+    // literal text, as in `grep -c '$' f`. `~+` and `~-` stay run-time words either way.
+    if is_dynamic(name)
+        || args
+            .iter()
+            .any(|a| a.starts_with("~+") || a.starts_with("~-"))
+        || is_hazardous(&c.argv)
+    {
         return false;
     }
     match name.as_str() {
@@ -895,7 +902,17 @@ pub(crate) fn is_hazardous(argv: &[String]) -> bool {
         "fd" | "fdfind" => {
             any(&|a| a.starts_with("--exec") || (is_short_cluster(a) && a.contains(['x', 'X'])))
         }
-        _ => false,
+        // A sed script or awk program that may write a file or run a command (sed `w`,
+        // `W`, `e`, `r`, `R` and the `s///w` and `s///e` flags; awk `>` after `print`,
+        // `|`, `system`, `getline`, extensions and program-loading options), or an
+        // interpreter whose program is not a literal file operand (inline code, standard
+        // input, a here-string). The shells M0 re-parses (`sh -c`, `bash -c`) keep that
+        // stricter path: their nested commands are judged one by one, and a script read
+        // from standard input is Sticky.
+        n => {
+            !crate::shell::SHELLS.contains(&crate::shell::basename(n).as_str())
+                && crate::program::program(name, args).is_some_and(|p| p.hazard.is_some())
+        }
     }
 }
 

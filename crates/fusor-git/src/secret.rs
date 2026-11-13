@@ -6,12 +6,12 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path};
 
 /// Extensions of key and credential files, compared case-insensitively.
-const SECRET_EXTENSIONS: [&str; 8] = [
+pub const SECRET_EXTENSIONS: [&str; 8] = [
     "pem", "key", "p12", "pfx", "jks", "keystore", "ppk", "tfvars",
 ];
 
 /// Exact names, compared case-insensitively.
-const SECRET_NAMES: [&str; 8] = [
+pub const SECRET_NAMES: [&str; 8] = [
     ".env",
     ".envrc",
     ".netrc",
@@ -23,10 +23,10 @@ const SECRET_NAMES: [&str; 8] = [
 ];
 
 /// Private SSH key names; `<name>.pub` is the public half and is not a secret.
-const SSH_KEYS: [&str; 4] = ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
+pub const SSH_KEYS: [&str; 4] = ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
 
 /// Directories everything under which is secret, compared case-insensitively.
-const SECRET_DIRS: [&str; 4] = [".ssh", ".gnupg", ".aws", ".docker"];
+pub const SECRET_DIRS: [&str; 4] = [".ssh", ".gnupg", ".aws", ".docker"];
 
 fn secret_file_name(name: &str) -> bool {
     if SECRET_NAMES.contains(&name) || name.starts_with(".env.") {

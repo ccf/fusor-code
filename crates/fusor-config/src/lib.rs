@@ -17,7 +17,7 @@ pub use instructions::{
     InstructionFile, LoadReason, MAX_INSTRUCTION_BYTES, MAX_INSTRUCTION_CHARS, OnDemand,
     load_launch_instructions,
 };
-pub use paths::ConfigPaths;
+pub use paths::{ConfigPaths, TasksDirError};
 pub use report::{KeyRef, ParseReport};
 pub use settings::{
     DEFAULT_CAP_CHARS, FUSOR_KEYS, MergedSettings, PROJECT_SETTINGS_FILES, PermissionSettings,

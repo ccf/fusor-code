@@ -601,12 +601,15 @@ version = "0.0.1"
 dependencies = [
  "caseless",
  "fusor-config",
+ "fusor-git",
  "fusor-protocol",
  "globset",
  "serde_json",
+ "sha2",
  "tempfile",
  "tree-sitter",
  "tree-sitter-bash",
+ "unicode-normalization",
 ]
 
 [[package]]

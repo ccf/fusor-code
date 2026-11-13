@@ -21,6 +21,7 @@ use crate::shell::{
     is_short_cluster, nested_script, reads_script_from_stdin, shell_args, split_commands,
     strip_wrappers,
 };
+use crate::worker::{LEAD_TOOLS, WORKER_TOOLS, WorkerCx, WorkerLimits, is_toolchain_secret};
 
 /// Prefixed to the reason when an unattended run turns an Ask into a Deny.
 pub const UNATTENDED_PREFIX: &str = "no one can approve this in an unattended run; do not retry: ";
@@ -62,7 +63,7 @@ impl PermissionMode {
 
 /// Rules, mode and the paths the policy needs. Rules that do not parse are left out of the
 /// lists and recorded in `invalid_rules`, so the caller can report them.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Policy {
     pub deny: Vec<Rule>,
     pub ask: Vec<Rule>,
@@ -75,6 +76,14 @@ pub struct Policy {
     pub fusor_dir: PathBuf,
     /// Rules that did not parse, deny list first, then ask, then allow.
     pub invalid_rules: Vec<RuleError>,
+    /// Set for a sidekick: its path limits (Ruling 15, [`Policy::for_worker`]).
+    pub worker: Option<WorkerLimits>,
+    /// Directories that count as inside the project root, for allow rules and
+    /// `acceptEdits`; M0's protected names apply relative to each (Ruling 42).
+    pub extra_write_roots: Vec<PathBuf>,
+    /// The tasks root. For a lead, a git command that runs in it needs a person, whatever
+    /// `extra_write_roots` holds (Ruling 79).
+    pub tasks_dir: Option<PathBuf>,
 }
 
 impl Policy {
@@ -108,7 +117,29 @@ impl Policy {
             project_root: project_root.to_path_buf(),
             home: home.to_path_buf(),
             fusor_dir: fusor_dir.to_path_buf(),
+            worker: None,
+            extra_write_roots: Vec::new(),
+            tasks_dir: None,
         }
+    }
+
+    /// A policy with no rules, for struct literals outside the crate
+    /// (`Policy { allow, ..Policy::new(..) }`).
+    pub fn new(
+        mode: PermissionMode,
+        unattended: bool,
+        project_root: &Path,
+        home: &Path,
+        fusor_dir: &Path,
+    ) -> Self {
+        Self::from_settings(
+            &PermissionSettings::default(),
+            mode,
+            unattended,
+            project_root,
+            home,
+            fusor_dir,
+        )
     }
 
     fn rules(&self, kind: RuleKind) -> &[Rule] {
@@ -129,6 +160,10 @@ struct Ctx<'a> {
     roots: Vec<PathBuf>,
     /// The `core.hooksPath` directories, in all their forms.
     hooks: Vec<PathBuf>,
+    /// A worker's limits, resolved.
+    worker: Option<WorkerCx>,
+    /// The tasks root, in all its forms; empty for a worker, whose own limits cover it.
+    tasks: Vec<PathBuf>,
 }
 
 impl<'a> Ctx<'a> {
@@ -137,12 +172,28 @@ impl<'a> Ctx<'a> {
             p,
             homes: forms(&p.home),
             fusor_dirs: forms(&p.fusor_dir),
-            roots: forms(&p.project_root),
+            roots: std::iter::once(&p.project_root)
+                .chain(&p.extra_write_roots)
+                .flat_map(|r| forms(r))
+                .collect(),
             hooks: hooks_paths(&p.project_root, &p.home)
                 .iter()
                 .flat_map(|h| forms(h))
                 .collect(),
+            worker: WorkerCx::new(p),
+            tasks: match (&p.worker, &p.tasks_dir) {
+                (None, Some(t)) => forms(t),
+                _ => Vec::new(),
+            },
         }
+    }
+
+    /// For a lead, whether `dir` lies in the tasks root, as written or with its links
+    /// resolved.
+    fn in_tasks_dir(&self, dir: &Path) -> bool {
+        forms(dir)
+            .iter()
+            .any(|f| self.tasks.iter().any(|t| f.starts_with(t)))
     }
 
     /// Whether `path` (joined but not normalized) is a secret, read lexically and with its
@@ -349,10 +400,18 @@ pub fn evaluate(p: &Policy, call: &ToolCall) -> Decision {
         "Read" | "Glob" | "Grep" | "LSP" => read(&cx, call),
         "Edit" | "Write" | "NotebookEdit" => edit(&cx, call),
         // Reads only this session's own stored tool output.
-        "ReadStored" => match other(p, call) {
-            Outcome::Ask(AskKind::Plain, _) => Outcome::Allow,
-            decided => decided,
-        },
+        "ReadStored" => harness_tool(p, call),
+        // The runtime does its own checks inside these (Ruling 46).
+        t if LEAD_TOOLS.contains(&t) => {
+            if p.worker.is_some() {
+                Outcome::Deny(format!(
+                    "a sidekick cannot delegate: {t} is the lead's tool"
+                ))
+            } else {
+                harness_tool(p, call)
+            }
+        }
+        t if WORKER_TOOLS.contains(&t) && p.worker.is_some() => harness_tool(p, call),
         _ => other(p, call),
     };
     let (kind, reason) = match outcome {
@@ -478,6 +537,11 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     cwds.extend(git_runs_in);
     let mut seen = std::collections::HashSet::new();
     cwds.retain(|d| seen.insert(d.clone()));
+    if let Some(w) = &cx.worker
+        && let Some(denied) = worker_bash(cx, w, &cmds, &cwds, &mut asks)
+    {
+        return denied;
+    }
     // `git fetch PATH` and `git pull PATH` read another repository on this machine: one
     // outside the project loses rule approval, and one holding a secret (a home-rooted
     // dotfiles repository) needs a person.
@@ -596,6 +660,24 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
             format!(
                 "git would run in or above {}, which may be a repository planted in the project, or is outside it",
                 repo.display()
+            ),
+        ));
+    }
+    // A lead's git in a task directory loads a `.git/config` a sidekick wrote, so M0's
+    // read-only git set never runs there unasked, write root or not (Ruling 79).
+    if runs_git
+        && let Some(dir) = cwds
+            .iter()
+            .chain(&git_runs_in_raw)
+            .chain(&cd_raw)
+            .chain([&call.cwd.to_path_buf()])
+            .find(|d| cx.in_tasks_dir(d))
+    {
+        asks.push((
+            AskKind::Sticky,
+            format!(
+                "git would run in {}, a task directory whose git config a sidekick wrote",
+                dir.display()
             ),
         ));
     }
@@ -2142,6 +2224,28 @@ fn read(cx: &Ctx, call: &ToolCall) -> Outcome {
             );
         }
     }
+    // A sidekick reads its task directory and the toolchain without a prompt (Ruling 15).
+    if let Some(w) = &cx.worker {
+        let recursive = matches!(call.tool, "Glob" | "Grep");
+        let allowed = |path: &PathBuf| {
+            w.inside_task(path)
+                || (w.toolchain_read(path)
+                    && !(recursive
+                        && scan_for_secrets(path, true, false, &|f| {
+                            is_toolchain_secret(f) || cx.secrecy(f) != Secrecy::Not
+                        })))
+        };
+        if let Some(path) = paths.iter().find(|path| !allowed(path)) {
+            return Outcome::Ask(
+                AskKind::Sticky,
+                format!(
+                    "{} reads {}, outside the task directory",
+                    call.tool,
+                    path.display()
+                ),
+            );
+        }
+    }
     Outcome::Allow
 }
 
@@ -2168,6 +2272,11 @@ fn edit(cx: &Ctx, call: &ToolCall) -> Outcome {
             ));
         }
     }
+    if let Some(w) = &cx.worker
+        && let Some(path) = paths.iter().find(|path| w.never_write(path).is_some())
+    {
+        return Outcome::Deny(format!("a sidekick cannot write {}", path.display()));
+    }
     if p.mode == PermissionMode::Plan {
         return Outcome::Deny("plan mode does not change files".into());
     }
@@ -2185,6 +2294,31 @@ fn edit(cx: &Ctx, call: &ToolCall) -> Outcome {
             format!("{} is a protected path", path.display()),
         );
     }
+    // A sidekick edits its own `work/` without a prompt; allow rules match only inside its
+    // task directory (Ruling 15).
+    // Anything else needs a person in every mode: an allow rule approves an edit only from
+    // a cwd in the task directory, to a path in it.
+    if let Some(w) = &cx.worker {
+        if paths.iter().all(|path| w.inside_work(path)) {
+            return Outcome::Allow;
+        }
+        if w.inside_task(call.cwd)
+            && paths.iter().all(|path| {
+                w.inside_task(path)
+                    && path_rule(p, RuleKind::Allow, call.tool, path, call.cwd).is_some()
+            })
+        {
+            return Outcome::Allow;
+        }
+        return Outcome::Ask(
+            AskKind::Sticky,
+            format!(
+                "{} changes {}, outside the task's work directory",
+                call.tool,
+                paths[0].display()
+            ),
+        );
+    }
     if paths
         .iter()
         .all(|path| path_rule(p, RuleKind::Allow, call.tool, path, call.cwd).is_some())
@@ -2198,6 +2332,448 @@ fn edit(cx: &Ctx, call: &ToolCall) -> Outcome {
         AskKind::Plain,
         format!("{} changes {}", call.tool, paths[0].display()),
     )
+}
+
+/// Whether a worker may read `path` as a toolchain path: it lies under a toolchain
+/// directory, is not secret, and, as a directory, holds no toolchain secret (a file named
+/// `token`, Spike 17's names, M0's secrets) within the bounded scan, as the file tools'
+/// recursive reads require.
+fn toolchain_read_without_secrets(cx: &Ctx, w: &WorkerCx, path: &Path) -> bool {
+    w.toolchain_read(path)
+        && !(path.is_dir()
+            && scan_for_secrets(path, true, false, &|f| {
+                is_toolchain_secret(f) || cx.secrecy(f) != Secrecy::Not
+            }))
+}
+
+/// A harness tool: Allow unless a deny or ask rule names it.
+fn harness_tool(p: &Policy, call: &ToolCall) -> Outcome {
+    match other(p, call) {
+        Outcome::Ask(AskKind::Plain, _) => Outcome::Allow,
+        decided => decided,
+    }
+}
+
+/// The shapes a path may take inside one word: as written, without surrounding quotes
+/// (`"<dir>"`), and after a leading `@` (`@<file>`, a response or data file).
+fn shapes(w: &str) -> Vec<&str> {
+    fn unquote(s: &str) -> Option<&str> {
+        ['"', '\'']
+            .iter()
+            .find_map(|q| s.strip_prefix(*q).and_then(|r| r.strip_suffix(*q)))
+    }
+    let mut out = vec![w];
+    let unquoted = unquote(w);
+    out.extend(unquoted);
+    for s in [Some(w), unquoted].into_iter().flatten() {
+        if let Some(rest) = s.strip_prefix('@') {
+            out.push(rest);
+            out.extend(unquote(rest));
+        }
+    }
+    out.retain(|s| !s.is_empty());
+    out
+}
+
+/// The words of `c` that may name paths: every argument other than those in `skip`
+/// (indexes into `c.argv`), every suffix of a short option or cluster, which may carry a
+/// value (`-C<dir>`, `-cvf<file>`), the part after an `=` and each of its `:` and `,`
+/// parts and the text after an `=` inside one (`type=bind,source=<dir>`), assignment
+/// values, and the command name when it has a `/`; each in every [`shapes`] form.
+fn path_words<'c>(c: &'c SimpleCommand, skip: &[usize]) -> Vec<&'c str> {
+    let mut out = Vec::new();
+    if let Some(name) = c.argv.first().filter(|n| n.contains('/')) {
+        out.push(name.as_str());
+    }
+    let args = c
+        .argv
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(i, _)| !skip.contains(i))
+        .map(|(_, w)| w);
+    for w in args.chain(c.assignments.iter().map(|(_, v)| v)) {
+        let w = w.as_str();
+        out.extend(shapes(w));
+        // A value may be glued on after any letter of a cluster (`-cvf<file>`), so every
+        // suffix counts.
+        if !w.starts_with("--")
+            && let Some(rest) = w.strip_prefix('-')
+        {
+            for (i, _) in rest.char_indices().skip(1) {
+                out.extend(shapes(&rest[i..]));
+            }
+        }
+        if let Some((_, value)) = w.split_once('=')
+            && !value.is_empty()
+        {
+            out.extend(shapes(value));
+            for part in value.split([':', ',']).filter(|v| *v != value) {
+                out.extend(shapes(part));
+                if let Some((_, inner)) = part.split_once('=') {
+                    out.extend(shapes(inner));
+                }
+            }
+        }
+    }
+    out.retain(|s| !s.is_empty());
+    out
+}
+
+/// Indexes into `c.argv` of the words that are not paths: program text (a sed script, an
+/// awk program, inline interpreter code), a search pattern (the first operand of grep, rg
+/// and `git grep` when no `-e` or `-f` gives one, and each `-e`/`--regexp` value), and
+/// every argument of `echo` and `printf`. Also why the program text may write or run
+/// something.
+fn non_path_words(c: &SimpleCommand) -> (Vec<usize>, Option<String>) {
+    let stripped = strip_wrappers(&c.argv, Strip::All);
+    let offset = c.argv.len() - stripped.len();
+    let Some((name, args)) = stripped.split_first() else {
+        return (Vec::new(), None);
+    };
+    let base = offset + 1;
+    let tool = basename(name);
+    if matches!(tool.as_str(), "echo" | "printf") {
+        return ((base..c.argv.len()).collect(), None);
+    }
+    if let Some(prog) = crate::program::program(name, args) {
+        return (prog.words.iter().map(|i| base + i).collect(), prog.hazard);
+    }
+    let (args, base, tool) = if tool == "git" {
+        match git_args(args).sub {
+            Some(i) if args[i] == "grep" => (&args[i + 1..], base + i + 1, "git-grep".to_owned()),
+            _ => return (Vec::new(), None),
+        }
+    } else {
+        (args, base, tool)
+    };
+    let (valued_short, valued_long): (&str, &[&str]) = match tool.as_str() {
+        "grep" | "egrep" | "fgrep" => (
+            "efmABCdD",
+            &[
+                "--regexp",
+                "--file",
+                "--max-count",
+                "--label",
+                "--binary-files",
+                "--before-context",
+                "--after-context",
+                "--devices",
+                "--directories",
+                "--include",
+                "--exclude",
+                "--exclude-dir",
+                "--exclude-from",
+            ],
+        ),
+        "rg" => (
+            "efABCmMtTrjEdg",
+            &[
+                "--regexp",
+                "--file",
+                "--after-context",
+                "--before-context",
+                "--context",
+                "--max-count",
+                "--max-columns",
+                "--type",
+                "--type-not",
+                "--replace",
+                "--threads",
+                "--encoding",
+                "--max-depth",
+                "--glob",
+                "--iglob",
+                "--colors",
+                "--sort",
+                "--sortr",
+                "--path-separator",
+                "--engine",
+                "--pre",
+                "--pre-glob",
+                "--ignore-file",
+                "--max-filesize",
+            ],
+        ),
+        "git-grep" => (
+            "efmABC",
+            &[
+                "--max-depth",
+                "--threads",
+                "--max-count",
+                "--context",
+                "--after-context",
+                "--before-context",
+            ],
+        ),
+        _ => return (Vec::new(), None),
+    };
+    let abbrev = |w: &str, full: &str| w.len() > 2 && full.starts_with(w);
+    let mut skip = Vec::new();
+    let mut pattern_given = false;
+    let mut after_dashes = false;
+    let mut first_operand = None;
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        if after_dashes || a == "-" || !a.starts_with('-') {
+            first_operand.get_or_insert(i);
+        } else if a == "--" {
+            after_dashes = true;
+        } else if a.starts_with("--") {
+            let (word, attached) = match a.split_once('=') {
+                Some((w, _)) => (w, true),
+                None => (a.as_str(), false),
+            };
+            let regexp = abbrev(word, "--regexp");
+            pattern_given |= regexp || abbrev(word, "--file");
+            if regexp {
+                skip.push(if attached { i } else { i + 1 });
+            }
+            // A `--file` value is a path and stays.
+            if !attached && valued_long.contains(&word) {
+                i += 1;
+            }
+        } else {
+            for (k, flag) in a[1..].char_indices() {
+                let last = k + flag.len_utf8() == a.len() - 1;
+                if matches!(flag, 'e' | 'f') {
+                    pattern_given = true;
+                }
+                if valued_short.contains(flag) {
+                    if flag == 'e' {
+                        skip.push(if last { i + 1 } else { i });
+                    }
+                    i += usize::from(last);
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    if !pattern_given && let Some(f) = first_operand {
+        skip.push(f);
+    }
+    (skip.into_iter().map(|i| base + i).collect(), None)
+}
+
+/// Commands that write or remove every operand they name.
+const OPERAND_WRITERS: &[&str] = &[
+    "rm", "rmdir", "unlink", "touch", "mkdir", "truncate", "chmod", "chown", "chgrp", "shred",
+];
+
+/// Whether `c` writes everything below a directory it names: `rm -r`, `chmod -R`,
+/// `chown -R`, `chgrp -R`, `find ... -delete` and `rsync --delete`.
+fn recursive_writer(c: &SimpleCommand) -> bool {
+    let argv = strip_wrappers(&c.argv, Strip::All);
+    let Some((name, args)) = argv.split_first() else {
+        return false;
+    };
+    let cluster_has = |flag: char| {
+        args.iter()
+            .any(|a| !a.starts_with("--") && a.starts_with('-') && a[1..].contains(flag))
+    };
+    let long = |prefix: &str| args.iter().any(|a| a.starts_with(prefix));
+    match basename(name).as_str() {
+        "rm" => cluster_has('r') || cluster_has('R') || long("--recursive"),
+        "chmod" | "chown" | "chgrp" => cluster_has('R') || long("--recursive"),
+        "find" => args.iter().any(|a| a == "-delete"),
+        "rsync" => long("--delete") || long("--del"),
+        _ => false,
+    }
+}
+
+/// Whether a word's value is known only at run time: a variable, a substitution, `~+`,
+/// `~-` or a glob, in a command the parse found a run-time word in (a single-quoted `$`
+/// is literal).
+fn run_time_word(c: &SimpleCommand, w: &str) -> bool {
+    c.non_literal && (has_expansion(w) || is_dynamic(w))
+}
+
+/// A worker's Bash limits (Ruling 15), which hold in every mode. Returns a Deny for a
+/// write under a never-write path: a redirect to one, a command that is not read-only
+/// naming one or running in one, or a recursive writer naming a directory above one. Adds
+/// a Sticky Ask for a write-position word known only at run time, for a working directory
+/// outside the task directory, and for any word that resolves outside it (a read-only
+/// command may also name the toolchain). A directory above a never-write path is always
+/// outside the task directory, so any other command naming one gets that Ask.
+fn worker_bash(
+    cx: &Ctx,
+    w: &WorkerCx,
+    cmds: &[SimpleCommand],
+    cwds: &[PathBuf],
+    asks: &mut Vec<(AskKind, String)>,
+) -> Option<Outcome> {
+    let p = cx.p;
+    let deny = |path: &Path| {
+        Some(Outcome::Deny(format!(
+            "a sidekick cannot write {}",
+            path.display()
+        )))
+    };
+    // An operand not known to be written may be read: it is out of reach.
+    let unreachable = |path: &Path| {
+        Some(Outcome::Deny(format!(
+            "a sidekick cannot reach {}",
+            path.display()
+        )))
+    };
+    for c in cmds {
+        // `cd` moves the shell and writes nothing; where it moves to is in `cwds`.
+        let moves = strip_wrappers(&c.argv, Strip::All)
+            .first()
+            .is_some_and(|n| matches!(basename(n).as_str(), "cd" | "pushd" | "popd"));
+        let writes = !moves && !is_read_only(c);
+        for r in c.redirects.iter().filter(|r| !r.is_data()) {
+            let Some(target) = r.output_file() else {
+                if r.input_file().is_some() && r.is_risky() {
+                    asks.push((
+                        AskKind::Sticky,
+                        format!(
+                            "`{}` reads from {}, a path known only at run time, which may be outside the task directory",
+                            show(c),
+                            r.target
+                        ),
+                    ));
+                }
+                continue;
+            };
+            if r.is_risky() {
+                asks.push((
+                    AskKind::Sticky,
+                    format!(
+                        "`{}` writes to {}, a path known only at run time, which may be outside the task directory",
+                        show(c),
+                        r.target
+                    ),
+                ));
+            }
+            for path in cwds.iter().flat_map(|cwd| resolve(target, cwd, &p.home)) {
+                if w.never_write(&path).is_some() {
+                    return deny(&path);
+                }
+            }
+        }
+        let (skip, program_hazard) = non_path_words(c);
+        if let Some(reason) = program_hazard {
+            asks.push((AskKind::Sticky, format!("`{}`: {reason}", show(c))));
+        }
+        // An interpreter's program file must lie in `work/`. Perl's and ruby's `-I`
+        // directories are path words, so containment keeps them in the task directory.
+        if let Some((name, args)) = strip_wrappers(&c.argv, Strip::All).split_first()
+            && let Some(prog) = crate::program::program(name, args)
+        {
+            let resolved = |word: &String| -> Vec<PathBuf> {
+                cwds.iter()
+                    .flat_map(|cwd| resolve(word, cwd, &p.home))
+                    .collect()
+            };
+            // BSD sed would run this operand as a script, which sed refuses to compile
+            // unless it is one; it is harmless only as an existing file of the task.
+            if let Some(file) = &prog.bsd_file
+                && !resolved(file)
+                    .iter()
+                    .all(|path| w.inside_task(path) && path.is_file())
+            {
+                asks.push((
+                    AskKind::Sticky,
+                    format!(
+                        "`{}`: BSD sed would run {file:?} as its script, and it is not a file of the task",
+                        show(c)
+                    ),
+                ));
+            }
+            if let Some(script) = &prog.script
+                && !resolved(script).iter().all(|path| w.inside_work(path))
+            {
+                asks.push((
+                    AskKind::Sticky,
+                    format!(
+                        "`{}` runs the program {script}, outside the task's work directory",
+                        show(c)
+                    ),
+                ));
+            }
+        }
+        let words = path_words(c, &skip);
+        if writes {
+            if let Some(cwd) = cwds.iter().find(|cwd| w.never_write(cwd).is_some()) {
+                return deny(cwd);
+            }
+            // Arguments arriving on stdin may name any path.
+            if args_from_stdin(&c.argv) {
+                asks.push((
+                    AskKind::Sticky,
+                    format!(
+                        "`{}` takes its arguments from standard input, which may name paths outside the task directory",
+                        show(c)
+                    ),
+                ));
+            }
+            let recursive = recursive_writer(c);
+            let Writes { targets, sources } = write_targets(strip_wrappers(&c.argv, Strip::All));
+            // Commands whose every operand is written, and the operands M0 knows are.
+            let operands_written = strip_wrappers(&c.argv, Strip::All)
+                .first()
+                .is_some_and(|n| OPERAND_WRITERS.contains(&basename(n).as_str()));
+            let written = |word: &str| {
+                recursive || operands_written || targets.iter().chain(&sources).any(|t| t == word)
+            };
+            for word in &words {
+                if run_time_word(c, word) {
+                    asks.push((
+                        AskKind::Sticky,
+                        format!(
+                            "`{}` names {word}, a path known only at run time, which may be outside the task directory",
+                            show(c)
+                        ),
+                    ));
+                }
+                for path in cwds.iter().flat_map(|cwd| resolve(word, cwd, &p.home)) {
+                    if w.never_write(&path).is_some() || (recursive && w.holds_never_write(&path)) {
+                        return if written(word) {
+                            deny(&path)
+                        } else {
+                            unreachable(&path)
+                        };
+                    }
+                }
+            }
+        }
+        if let Some(cwd) = cwds.iter().find(|cwd| !w.inside_task(cwd)) {
+            asks.push((
+                AskKind::Sticky,
+                format!(
+                    "`{}` runs in {}, outside the task directory",
+                    show(c),
+                    cwd.display()
+                ),
+            ));
+        }
+        let targets = c
+            .redirects
+            .iter()
+            .filter(|r| !r.is_data())
+            .filter_map(|r| r.output_file().or(r.input_file()));
+        for word in words.into_iter().chain(targets) {
+            let outside = cwds
+                .iter()
+                .flat_map(|cwd| resolve(word, cwd, &p.home))
+                .find(|path| {
+                    !w.inside_task(path) && (writes || !toolchain_read_without_secrets(cx, w, path))
+                });
+            if let Some(path) = outside {
+                asks.push((
+                    AskKind::Sticky,
+                    format!(
+                        "`{}` names {}, outside the task directory",
+                        show(c),
+                        path.display()
+                    ),
+                ));
+            }
+        }
+    }
+    None
 }
 
 fn other(p: &Policy, call: &ToolCall) -> Outcome {

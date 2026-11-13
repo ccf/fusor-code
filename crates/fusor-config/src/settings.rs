@@ -107,6 +107,7 @@ const REPO_ALLOWED_MODES: &[&str] = &["default", "acceptEdits", "plan", "dontAsk
 const REFUSED_REPO_ENV: &[&str] = &[
     "CLAUDE_CONFIG_DIR",
     "FUSOR_HOME",
+    "FUSOR_TASKS_DIR",
     "HOME",
     "TMPDIR",
     "TMP",

@@ -1,0 +1,1575 @@
+//! The worker policy (Ruling 15), the policy overlay (Rulings 13 and 42), the harness tools
+//! (Ruling 46), git in a task directory (Ruling 79) and the policy-file hashes.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use fusor_config::{ConfigPaths, PermissionSettings, RuleOrigin, Scope};
+use fusor_policy::{
+    GrantScope, LEAD_TOOLS, PermissionMode, Policy, PolicyOverlay, ToolCall, UNATTENDED_PREFIX,
+    evaluate, hash_policy_files,
+};
+use fusor_protocol::Decision;
+use fusor_protocol::task::{Capabilities, TaskId};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+/// A home with `~/.fusor` and `~/.claude`, a user repo, and a tasks root holding this
+/// worker's task `s1/t1` and a sibling `s1/t2`.
+struct Env {
+    _dir: TempDir,
+    base: PathBuf,
+    home: PathBuf,
+    fusor: PathBuf,
+    repo: PathBuf,
+    tasks: PathBuf,
+    task: PathBuf,
+    work: PathBuf,
+    sibling: PathBuf,
+}
+
+impl Env {
+    fn new() -> Self {
+        let dir = TempDir::new().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let home = base.join("home");
+        let fusor = home.join(".fusor");
+        let repo = base.join("repo");
+        let tasks = base.join("state/tasks");
+        let task = tasks.join("s1/t1");
+        let work = task.join("work");
+        let sibling = tasks.join("s1/t2");
+        for d in [
+            fusor.clone(),
+            home.join(".claude"),
+            home.join(".cargo/registry/src"),
+            home.join(".cache/pip"),
+            home.join(".cache/other"),
+            repo.join(".git"),
+            work.join(".git"),
+            work.join("src"),
+            task.join("notes"),
+            sibling.join("work"),
+            base.join("elsewhere"),
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+        // The file most commands below operate on.
+        fs::write(work.join("f"), "x").unwrap();
+        Self {
+            _dir: dir,
+            base,
+            home,
+            fusor,
+            repo,
+            tasks,
+            task,
+            work,
+            sibling,
+        }
+    }
+
+    fn lead(&self, allow: &[&str], mode: PermissionMode, unattended: bool) -> Policy {
+        self.lead_with(allow, &[], mode, unattended)
+    }
+
+    fn lead_with(
+        &self,
+        allow: &[&str],
+        deny: &[&str],
+        mode: PermissionMode,
+        unattended: bool,
+    ) -> Policy {
+        let origin = RuleOrigin {
+            scope: Scope::User,
+            base_dir: self.home.join(".claude"),
+        };
+        let conv =
+            |v: &[&str]| -> Vec<_> { v.iter().map(|r| (r.to_string(), origin.clone())).collect() };
+        let settings = PermissionSettings {
+            allow: conv(allow),
+            deny: conv(deny),
+            ..PermissionSettings::default()
+        };
+        let mut p = Policy::from_settings(
+            &settings,
+            mode,
+            unattended,
+            &self.repo,
+            &self.home,
+            &self.fusor,
+        );
+        p.tasks_dir = Some(self.tasks.clone());
+        p
+    }
+
+    fn paths(&self) -> ConfigPaths {
+        ConfigPaths {
+            home: self.home.clone(),
+            claude_dir: self.home.join(".claude"),
+            fusor_dir: self.fusor.clone(),
+            managed_dir: Some(self.base.join("managed")),
+            cwd: self.repo.clone(),
+            project_root: self.repo.clone(),
+            tasks_dir: self.tasks.clone(),
+        }
+    }
+
+    fn worker_from(&self, base: &Policy, caps: &Capabilities) -> Policy {
+        Policy::for_worker(
+            base,
+            &self.task,
+            &self.work,
+            &self.paths(),
+            &self.repo,
+            caps,
+        )
+        .expect("capability rules parse")
+    }
+
+    fn worker(&self, mode: PermissionMode, unattended: bool) -> Policy {
+        self.worker_from(&self.lead(&[], mode, unattended), &Capabilities::default())
+    }
+}
+
+fn call(p: &Policy, tool: &str, input: Value, cwd: &Path) -> Decision {
+    evaluate(
+        p,
+        &ToolCall {
+            tool,
+            input: &input,
+            cwd,
+        },
+    )
+}
+
+fn write(p: &Policy, path: &Path, cwd: &Path) -> Decision {
+    call(
+        p,
+        "Write",
+        json!({ "file_path": path.to_str().unwrap(), "content": "x" }),
+        cwd,
+    )
+}
+
+fn edit(p: &Policy, path: &Path, cwd: &Path) -> Decision {
+    call(
+        p,
+        "Edit",
+        json!({ "file_path": path.to_str().unwrap(), "old_string": "a", "new_string": "b" }),
+        cwd,
+    )
+}
+
+fn read(p: &Policy, path: &Path, cwd: &Path) -> Decision {
+    call(
+        p,
+        "Read",
+        json!({ "file_path": path.to_str().unwrap() }),
+        cwd,
+    )
+}
+
+fn bash(p: &Policy, command: &str, cwd: &Path) -> Decision {
+    call(p, "Bash", json!({ "command": command }), cwd)
+}
+
+#[track_caller]
+fn assert_ask(d: &Decision) {
+    assert!(matches!(d, Decision::Ask { .. }), "expected Ask, got {d:?}");
+}
+
+#[track_caller]
+fn assert_deny(d: &Decision) {
+    assert!(
+        matches!(d, Decision::Deny { .. }),
+        "expected Deny, got {d:?}"
+    );
+}
+
+#[track_caller]
+fn assert_deny_with(d: &Decision, needle: &str) {
+    match d {
+        Decision::Deny { reason } => assert!(reason.contains(needle), "{reason}"),
+        other => panic!("expected Deny containing {needle:?}, got {other:?}"),
+    }
+}
+
+#[track_caller]
+fn assert_unattended_deny(d: &Decision) {
+    match d {
+        Decision::Deny { reason } => assert!(reason.starts_with(UNATTENDED_PREFIX), "{reason}"),
+        other => panic!("expected an unattended Deny, got {other:?}"),
+    }
+}
+
+#[test]
+fn worker_can_edit_inside_own_work_dir_without_ask() {
+    let e = Env::new();
+    for unattended in [false, true] {
+        for mode in [
+            PermissionMode::Default,
+            PermissionMode::AcceptEdits,
+            PermissionMode::DontAsk,
+        ] {
+            let p = e.worker(mode, unattended);
+            let file = e.work.join("src/lib.rs");
+            assert_eq!(write(&p, &file, &e.work), Decision::Allow, "{mode:?}");
+            assert_eq!(edit(&p, &file, &e.work), Decision::Allow, "{mode:?}");
+            // Relative to cwd, and a new file in a new directory.
+            let d = call(
+                &p,
+                "Write",
+                json!({ "file_path": "new/dir/a.rs", "content": "x" }),
+                &e.work,
+            );
+            assert_eq!(d, Decision::Allow);
+            // Reads anywhere in the task directory, notes included.
+            assert_eq!(
+                read(&p, &e.task.join("notes/log"), &e.work),
+                Decision::Allow
+            );
+        }
+    }
+    // Plan mode still changes nothing.
+    let plan = e.worker(PermissionMode::Plan, false);
+    assert_deny(&write(&plan, &e.work.join("src/lib.rs"), &e.work));
+    // Outside work/ but inside the task directory, a write is not the no-prompt edit.
+    let p = e.worker(PermissionMode::Default, false);
+    assert_ask(&write(&p, &e.task.join("notes/x"), &e.work));
+}
+
+#[test]
+fn worker_bash_redirect_follows_m0_gate() {
+    let e = Env::new();
+    let attended = e.worker(PermissionMode::Default, false);
+    assert_ask(&bash(&attended, "echo x > a", &e.work));
+    let unattended = e.worker(PermissionMode::Default, true);
+    assert_unattended_deny(&bash(&unattended, "echo x > a", &e.work));
+    // A read-only command in work/ still runs.
+    assert_eq!(bash(&unattended, "ls src", &e.work), Decision::Allow);
+}
+
+#[test]
+fn worker_protected_name_in_work_dir_still_asks() {
+    let e = Env::new();
+    let attended = e.worker(PermissionMode::AcceptEdits, false);
+    let unattended = e.worker(PermissionMode::AcceptEdits, true);
+    for rel in [
+        ".githooks/pre-commit",
+        ".git/config",
+        ".claude/settings.json",
+        "CLAUDE.md",
+    ] {
+        let path = e.work.join(rel);
+        if rel == "CLAUDE.md" {
+            // Not protected by M0: an instruction file is an ordinary edit.
+            assert_eq!(write(&attended, &path, &e.work), Decision::Allow);
+            continue;
+        }
+        assert_ask(&write(&attended, &path, &e.work));
+        assert_unattended_deny(&write(&unattended, &path, &e.work));
+    }
+}
+
+#[test]
+fn worker_cannot_write_fusor_dir_claude_user_repo_or_git() {
+    let e = Env::new();
+    // Bypass and attended: the strongest mode still cannot.
+    for p in [
+        e.worker(PermissionMode::BypassPermissions, false),
+        e.worker(PermissionMode::AcceptEdits, false),
+        e.worker(PermissionMode::Default, true),
+    ] {
+        for target in [
+            e.fusor.join("settings.json"),
+            e.fusor.join("repos/x/config"),
+            e.home.join(".claude/settings.json"),
+            e.repo.join("src/main.rs"),
+            e.repo.join(".git/config"),
+        ] {
+            assert_deny_with(&write(&p, &target, &e.work), "a sidekick cannot write");
+            let cmd = format!("echo x > {}", target.display());
+            assert_deny_with(&bash(&p, &cmd, &e.work), "a sidekick cannot write");
+            let cmd = format!("cp src/a {}", target.display());
+            assert_deny_with(&bash(&p, &cmd, &e.work), "a sidekick cannot write");
+        }
+        // Through `..` from work/, and through a command that names the repo.
+        let up = "../../../../../repo/src/main.rs";
+        assert_eq!(
+            normalize(&e.work.join(up)),
+            e.repo.join("src/main.rs"),
+            "the test's `..` path"
+        );
+        assert_deny_with(
+            &call(
+                &p,
+                "Write",
+                json!({ "file_path": up, "content": "x" }),
+                &e.work,
+            ),
+            "a sidekick cannot write",
+        );
+        assert_deny_with(
+            &bash(&p, &format!("echo x > {up}"), &e.work),
+            "a sidekick cannot write",
+        );
+        assert_deny_with(
+            &bash(&p, &format!("rm {}", e.repo.join("a").display()), &e.work),
+            "a sidekick cannot write",
+        );
+        assert_deny_with(&bash(&p, "rm -rf x", &e.repo), "a sidekick cannot write");
+    }
+}
+
+#[test]
+fn worker_cannot_write_through_a_symlink_that_escapes() {
+    let e = Env::new();
+    std::os::unix::fs::symlink(&e.repo, e.work.join("repo-link")).unwrap();
+    std::os::unix::fs::symlink(&e.sibling, e.work.join("sib-link")).unwrap();
+    let p = e.worker(PermissionMode::AcceptEdits, false);
+    for path in [
+        e.work.join("repo-link/src/main.rs"),
+        e.work.join("sib-link/work/a"),
+    ] {
+        assert_deny_with(&write(&p, &path, &e.work), "a sidekick cannot write");
+        assert_deny_with(
+            &bash(&p, &format!("echo x > {}", path.display()), &e.work),
+            "a sidekick cannot write",
+        );
+    }
+}
+
+#[test]
+fn worker_cannot_write_sibling_task_dir() {
+    let e = Env::new();
+    let p = e.worker(PermissionMode::BypassPermissions, false);
+    for target in [
+        e.sibling.join("work/src/lib.rs"),
+        e.tasks.join("s1/.gates/1/work/a"),
+        e.tasks.join("s2/t1/work/a"),
+        e.tasks.join("x"),
+    ] {
+        assert_deny_with(&write(&p, &target, &e.work), "a sidekick cannot write");
+        let cmd = format!("echo x > {}", target.display());
+        assert_deny_with(&bash(&p, &cmd, &e.work), "a sidekick cannot write");
+    }
+    // Its own task directory is not denied: notes/ is outside work/, so it asks.
+    let attended = e.worker(PermissionMode::Default, false);
+    assert_ask(&write(&attended, &e.task.join("notes/x"), &e.work));
+}
+
+#[test]
+fn worker_read_outside_task_asks() {
+    let e = Env::new();
+    let p = e.worker(PermissionMode::Default, false);
+    assert_ask(&read(&p, &e.base.join("elsewhere/x"), &e.work));
+    assert_ask(&read(&p, &e.repo.join("src/main.rs"), &e.work));
+    assert_ask(&read(&p, &e.sibling.join("work/a"), &e.work));
+    assert_ask(&call(
+        &p,
+        "Grep",
+        json!({ "pattern": "x", "path": e.base.join("elsewhere").to_str().unwrap() }),
+        &e.work,
+    ));
+    // Bash reads outside the task directory ask too, by path and by `..`.
+    assert_ask(&bash(
+        &p,
+        &format!("cat {}", e.repo.join("a").display()),
+        &e.work,
+    ));
+    assert_ask(&bash(&p, "cat ../../t2/work/a", &e.work));
+    // Inside: allowed.
+    assert_eq!(
+        read(&p, &e.work.join("src/lib.rs"), &e.work),
+        Decision::Allow
+    );
+    assert_eq!(bash(&p, "cat ../notes/log", &e.work), Decision::Allow);
+}
+
+#[test]
+fn worker_toolchain_read_is_allowed_but_secret_is_not() {
+    let e = Env::new();
+    let p = e.worker(PermissionMode::Default, false);
+    assert_eq!(
+        read(&p, &e.home.join(".cargo/registry/src/x/lib.rs"), &e.work),
+        Decision::Allow
+    );
+    assert_eq!(
+        read(&p, Path::new("/usr/include/stdio.h"), &e.work),
+        Decision::Allow
+    );
+    for not_allowed in [
+        e.home.join(".cargo/credentials.toml"),
+        e.home.join(".cache/huggingface/token"),
+        e.home.join(".cache/pip/huggingface/token"),
+        e.home.join(".cache/pip/token"),
+        e.home.join(".cargo/registry/x/.env"),
+        e.home.join(".cargo/registry/x/server.pem"),
+        e.home.join(".cargo/registry/x/prod.tfvars"),
+        e.home.join(".cache/other/x"),
+        e.home.join(".cache/x"),
+    ] {
+        let d = read(&p, &not_allowed, &e.work);
+        assert_ne!(d, Decision::Allow, "{}", not_allowed.display());
+    }
+}
+
+#[test]
+fn allow_rule_does_not_match_outside_task_dir() {
+    let e = Env::new();
+    let lead = e.lead(&["Bash(cargo test:*)"], PermissionMode::Default, false);
+    let p = e.worker_from(&lead, &Capabilities::default());
+    assert_eq!(bash(&p, "cargo test", &e.work), Decision::Allow);
+    assert_ask(&bash(&p, "cargo test", &e.base.join("elsewhere")));
+    // In a sibling task's directory a command that is not read-only is a write there.
+    assert_deny_with(
+        &bash(&p, "cargo test", &e.sibling.join("work")),
+        "a sidekick cannot write",
+    );
+    assert_ask(&bash(
+        &p,
+        &format!(
+            "cargo test --manifest-path {}/Cargo.toml",
+            e.base.join("elsewhere").display()
+        ),
+        &e.work,
+    ));
+    assert_ask(&bash(&p, "cd .. && cargo test", &e.work));
+    assert_deny_with(
+        &bash(&p, "cd ../.. && cargo test", &e.work),
+        "a sidekick cannot write",
+    );
+}
+
+#[test]
+fn capability_deny_narrows() {
+    let e = Env::new();
+    let lead = e.lead(&["Bash(curl:*)"], PermissionMode::Default, false);
+    let caps = Capabilities {
+        deny: vec!["Bash(curl:*)".into()],
+    };
+    let p = e.worker_from(&lead, &caps);
+    assert_deny(&bash(&p, "curl https://example.com", &e.work));
+    assert_eq!(p.mode, lead.mode);
+    assert_eq!(p.unattended, lead.unattended);
+    assert_eq!(p.project_root, e.work);
+}
+
+#[test]
+fn delegation_tools_are_allowed_unattended() {
+    let e = Env::new();
+    let p = e.lead(&[], PermissionMode::Default, true);
+    assert_eq!(
+        LEAD_TOOLS,
+        ["Plan", "Delegate", "TaskReview", "ReadDiff", "Landing"]
+    );
+    for tool in LEAD_TOOLS {
+        assert_eq!(
+            call(&p, tool, json!({}), &e.repo),
+            Decision::Allow,
+            "{tool}"
+        );
+    }
+}
+
+#[test]
+fn deny_rule_still_beats_harness_tool() {
+    let e = Env::new();
+    let p = e.lead_with(&[], &["Delegate"], PermissionMode::BypassPermissions, false);
+    assert_deny(&call(&p, "Delegate", json!({}), &e.repo));
+}
+
+#[test]
+fn report_is_allowed_for_worker_only() {
+    let e = Env::new();
+    let w = e.worker(PermissionMode::Default, true);
+    assert_eq!(call(&w, "Report", json!({}), &e.work), Decision::Allow);
+    let lead = e.lead(&[], PermissionMode::Default, true);
+    assert_unattended_deny(&call(&lead, "Report", json!({}), &e.repo));
+}
+
+#[test]
+fn worker_cannot_call_lead_tools() {
+    let e = Env::new();
+    let lead = e.lead(
+        &["Delegate", "Plan"],
+        PermissionMode::BypassPermissions,
+        false,
+    );
+    let w = e.worker_from(&lead, &Capabilities::default());
+    for tool in LEAD_TOOLS {
+        assert_deny_with(
+            &call(&w, tool, json!({}), &e.work),
+            "a sidekick cannot delegate",
+        );
+    }
+}
+
+#[test]
+fn overlay_write_root_allows_takeover_writes_only_there() {
+    let e = Env::new();
+    let base = e.lead(&[], PermissionMode::AcceptEdits, false);
+    let overlay = PolicyOverlay::default();
+    // Before the takeover the task's work/ is outside the project.
+    assert_ask(&edit(
+        &overlay.apply(&base, None),
+        &e.work.join("src/lib.rs"),
+        &e.repo,
+    ));
+    overlay.set_write_roots(vec![e.work.clone()]);
+    let p = overlay.apply(&base, None);
+    assert_eq!(p.extra_write_roots, vec![e.work.clone()]);
+    assert_eq!(
+        edit(&p, &e.work.join("src/lib.rs"), &e.repo),
+        Decision::Allow
+    );
+    assert_eq!(
+        edit(&p, &e.repo.join("src/main.rs"), &e.repo),
+        Decision::Allow
+    );
+    assert_ask(&edit(&p, &e.sibling.join("work/a"), &e.repo));
+    // M0's protected names apply relative to the write root.
+    assert_ask(&edit(&p, &e.work.join(".githooks/pre-commit"), &e.repo));
+    assert_ask(&edit(&p, &e.work.join(".git/config"), &e.repo));
+    // A cleared overlay takes effect on the next call.
+    overlay.set_write_roots(Vec::new());
+    assert_ask(&edit(
+        &overlay.apply(&base, None),
+        &e.work.join("src/lib.rs"),
+        &e.repo,
+    ));
+}
+
+#[test]
+fn lead_git_in_a_task_dir_asks_even_inside_a_write_root() {
+    let e = Env::new();
+    for unattended in [false, true] {
+        let base = e.lead(&["Bash(git *)"], PermissionMode::AcceptEdits, unattended);
+        let overlay = PolicyOverlay::default();
+        overlay.set_write_roots(vec![e.work.clone()]);
+        let p = overlay.apply(&base, None);
+        // Control: read-only git in the project root runs.
+        assert_eq!(bash(&p, "git status", &e.repo), Decision::Allow);
+        let work = e.work.display().to_string();
+        for (cmd, cwd) in [
+            ("git status".to_string(), e.work.clone()),
+            (format!("git -C {work} log"), e.repo.clone()),
+            (format!("git --git-dir={work}/.git log"), e.repo.clone()),
+            (format!("git --work-tree={work} status"), e.repo.clone()),
+            (format!("cd {work} && git diff"), e.repo.clone()),
+        ] {
+            let d = bash(&p, &cmd, &cwd);
+            if unattended {
+                assert_unattended_deny(&d);
+            } else {
+                assert_ask(&d);
+            }
+        }
+        // A non-git read in the write root is unaffected.
+        assert_eq!(bash(&p, "ls src", &e.work), Decision::Allow);
+
+        // Where M0 alone would run it: a tasks root inside the project root, and git in a
+        // task directory with no `.git` of its own on the way up.
+        fs::create_dir_all(e.base.join(".git")).unwrap();
+        let mut wide = e.lead(&["Bash(git *)"], PermissionMode::Default, unattended);
+        wide.project_root = e.base.clone();
+        let notes = e.task.join("notes");
+        let without = Policy {
+            tasks_dir: None,
+            ..wide.clone()
+        };
+        assert_eq!(
+            bash(&without, "git log", &notes),
+            Decision::Allow,
+            "M0 alone"
+        );
+        let d = bash(&wide, "git log", &notes);
+        if unattended {
+            assert_unattended_deny(&d);
+        } else {
+            assert_ask(&d);
+        }
+    }
+}
+
+#[test]
+fn grants_write_one_rule_per_subcommand_and_refuse_bare_shell() {
+    let e = Env::new();
+    let base = e.lead(&[], PermissionMode::Default, false);
+    let overlay = PolicyOverlay::default();
+    overlay
+        .add_exact("cargo test -p x && cargo fmt --check", GrantScope::Session)
+        .unwrap();
+    let p = overlay.apply(&base, None);
+    let added: Vec<String> = p
+        .allow
+        .iter()
+        .map(|r| format!("{}({})", r.tool, r.spec.as_deref().unwrap_or("")))
+        .collect();
+    assert_eq!(added, ["Bash(cargo test -p x)", "Bash(cargo fmt --check)"]);
+    assert_eq!(bash(&p, "cargo test -p x", &e.repo), Decision::Allow);
+    assert_eq!(bash(&p, "cargo fmt --check", &e.repo), Decision::Allow);
+    // Exact: nothing more.
+    assert_ask(&bash(&p, "cargo test -p y", &e.repo));
+    assert_ask(&bash(&p, "cargo test -p x --release", &e.repo));
+
+    for refused in [
+        "bash",
+        "sh",
+        "cargo test && zsh",
+        "bash -c 'cargo test'",
+        "eval cargo test",
+        "echo $(id)",
+        "cargo test $X",
+        "rm *",
+        "cargo test 'a b'",
+        "if true; then",
+        "",
+    ] {
+        assert!(
+            overlay.add_exact(refused, GrantScope::Session).is_err(),
+            "{refused:?} must be refused"
+        );
+    }
+    // Refusals add nothing.
+    assert_eq!(overlay.apply(&base, None).allow.len(), 2);
+}
+
+#[test]
+fn task_grant_does_not_apply_to_another_task() {
+    let e = Env::new();
+    let base = e.lead(&[], PermissionMode::Default, false);
+    let overlay = PolicyOverlay::default();
+    overlay
+        .add_exact("cargo build", GrantScope::Task(TaskId(1)))
+        .unwrap();
+    assert_eq!(
+        bash(
+            &overlay.apply(&base, Some(TaskId(1))),
+            "cargo build",
+            &e.repo
+        ),
+        Decision::Allow
+    );
+    assert_ask(&bash(
+        &overlay.apply(&base, Some(TaskId(2))),
+        "cargo build",
+        &e.repo,
+    ));
+    assert_ask(&bash(&overlay.apply(&base, None), "cargo build", &e.repo));
+    // A session grant applies to every task and to the lead.
+    overlay.add_exact("cargo doc", GrantScope::Session).unwrap();
+    for task in [None, Some(TaskId(1)), Some(TaskId(2))] {
+        assert_eq!(
+            bash(&overlay.apply(&base, task), "cargo doc", &e.repo),
+            Decision::Allow
+        );
+    }
+}
+
+#[test]
+fn unattended_worker_turns_ask_into_deny() {
+    let e = Env::new();
+    let p = e.worker(PermissionMode::Default, true);
+    assert_unattended_deny(&read(&p, &e.base.join("elsewhere/x"), &e.work));
+    assert_unattended_deny(&bash(&p, "cargo build", &e.work));
+    assert_unattended_deny(&write(&p, &e.task.join("notes/x"), &e.work));
+}
+
+#[test]
+fn policy_equality_and_constructor() {
+    let e = Env::new();
+    let a = Policy::new(PermissionMode::Default, false, &e.repo, &e.home, &e.fusor);
+    let b = Policy {
+        mode: PermissionMode::Default,
+        ..Policy::new(PermissionMode::Plan, false, &e.repo, &e.home, &e.fusor)
+    };
+    assert_eq!(a, b);
+    assert!(a.worker.is_none() && a.extra_write_roots.is_empty() && a.tasks_dir.is_none());
+}
+
+#[test]
+fn policy_hash_changes_when_settings_change() {
+    let e = Env::new();
+    let paths = e.paths();
+    let first = hash_policy_files(&paths, &e.repo, None);
+    for f in [
+        e.home.join(".claude/settings.json"),
+        e.fusor.join("settings.json"),
+        e.fusor.join("trust.json"),
+        e.repo.join(".claude/settings.json"),
+        e.repo.join(".claude/settings.local.json"),
+        e.repo.join(".fusor/settings.json"),
+        e.base.join("managed/managed-settings.json"),
+    ] {
+        assert!(first.contains_key(&f), "covers {}", f.display());
+    }
+    // Creating, changing and deleting each file changes the hashes.
+    let mut prev = first;
+    for f in [
+        e.repo.join(".claude/settings.json"),
+        e.fusor.join("trust.json"),
+        e.base.join("managed/managed-settings.d/10-x.json"),
+    ] {
+        fs::create_dir_all(f.parent().unwrap()).unwrap();
+        fs::write(&f, "{}").unwrap();
+        let created = hash_policy_files(&paths, &e.repo, None);
+        assert_ne!(created, prev, "creating {}", f.display());
+        fs::write(&f, r#"{"permissions":{"allow":["Bash"]}}"#).unwrap();
+        let changed = hash_policy_files(&paths, &e.repo, None);
+        assert_ne!(changed, created, "changing {}", f.display());
+        assert_eq!(changed, hash_policy_files(&paths, &e.repo, None), "stable");
+        prev = changed;
+    }
+    fs::remove_file(e.fusor.join("trust.json")).unwrap();
+    assert_ne!(hash_policy_files(&paths, &e.repo, None), prev, "deleting");
+}
+
+fn normalize(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[test]
+fn toolchain_secrets_cover_spike_17_names() {
+    use fusor_git::secret::{SECRET_DIRS, SECRET_EXTENSIONS, SECRET_NAMES, SSH_KEYS};
+    let secret = |p: &str| fusor_policy::is_toolchain_secret(Path::new(p));
+    for name in SECRET_NAMES {
+        assert!(secret(&format!("/x/{name}")), "{name}");
+        assert!(secret(&format!("/x/{}", name.to_uppercase())), "{name}");
+    }
+    for ext in SECRET_EXTENSIONS {
+        assert!(secret(&format!("/x/a.{ext}")), "{ext}");
+    }
+    for key in SSH_KEYS {
+        assert!(secret(&format!("/x/{key}")), "{key}");
+        assert!(secret(&format!("/x/{key}_work")), "{key}");
+    }
+    for dir in SECRET_DIRS {
+        assert!(secret(&format!("/x/{dir}/a/b")), "{dir}");
+    }
+    assert!(secret("/x/.env.local"));
+    assert!(secret("/x/huggingface/token"));
+    assert!(secret("/x/Token"));
+    assert!(!secret("/x/lib.rs"));
+}
+
+/// F1: a short option's value attached to it (`-C<dir>`, `-o<file>`) is a path, and so is
+/// each `:` or `,` part of an `=` value.
+#[test]
+fn attached_short_option_values_are_paths() {
+    let e = Env::new();
+    let repo = e.repo.display().to_string();
+    let elsewhere = e.base.join("elsewhere").display().to_string();
+    for unattended in [false, true] {
+        for mode in [PermissionMode::Default, PermissionMode::BypassPermissions] {
+            let lead = e.lead(
+                &["Bash(make:*)", "Bash(sort:*)", "Bash(cargo:*)"],
+                mode,
+                unattended,
+            );
+            let p = e.worker_from(&lead, &Capabilities::default());
+            for cmd in [
+                format!("make -C{repo}"),
+                format!("gcc -o{repo}/x a.c"),
+                format!("cmake -B{repo}/b"),
+                format!("sort -o{repo}/x a"),
+                format!("cargo build --target-dir={repo}/t"),
+                format!("cargo build --out-dir=build:{repo}/t"),
+                format!("cargo build --out-dir=build,{repo}/t"),
+                // A value glued onto an option cluster.
+                format!("tar -cvf{repo}/x.tar src"),
+                format!("sort -uo{repo}/x a"),
+                format!("pip install -qt{repo}/v x"),
+            ] {
+                assert_deny_with(&bash(&p, &cmd, &e.work), "a sidekick cannot");
+            }
+            let d = bash(&p, &format!("make -C{elsewhere}"), &e.work);
+            assert_ne!(d, Decision::Allow);
+            if !unattended {
+                assert_ask(&d);
+            }
+        }
+    }
+}
+
+/// F2: the path limits hold in every mode, bypassPermissions included.
+#[test]
+fn worker_limits_hold_under_bypass() {
+    let e = Env::new();
+    let repo = e.repo.display().to_string();
+    for unattended in [false, true] {
+        let p = e.worker(PermissionMode::BypassPermissions, unattended);
+        let check = |d: Decision, what: &str| {
+            if unattended {
+                assert!(
+                    matches!(&d, Decision::Deny { .. }),
+                    "{what}: expected Deny, got {d:?}"
+                );
+            } else {
+                assert!(
+                    matches!(&d, Decision::Ask { .. }),
+                    "{what}: expected Ask, got {d:?}"
+                );
+            }
+        };
+        check(
+            write(&p, &e.base.join("elsewhere/x"), &e.work),
+            "write elsewhere",
+        );
+        check(write(&p, &e.task.join("notes/x"), &e.work), "write notes");
+        check(
+            read(&p, &e.repo.join("src/main.rs"), &e.work),
+            "read the repo",
+        );
+        check(bash(&p, &format!("cat {repo}/a"), &e.work), "cat the repo");
+        check(
+            bash(&p, &format!("D={repo}; echo x > $D/x"), &e.work),
+            "redirect through a variable",
+        );
+        check(
+            bash(&p, &format!("touch $(echo {repo})/x"), &e.work),
+            "argument through a substitution",
+        );
+        check(
+            bash(&p, "echo x > ~+/../../t2/work/x", &e.work),
+            "redirect through ~+",
+        );
+        check(
+            bash(&p, "cp a ~+/../../t2/work/x", &e.work),
+            "cp through ~+",
+        );
+        check(bash(&p, "rm *.o", &e.work), "glob argument of a writer");
+        check(
+            bash(&p, "cat < ~+/../../t2/work/a", &e.work),
+            "input redirect through ~+",
+        );
+        check(
+            bash(&p, &format!("D={repo}; cat < $D/x"), &e.work),
+            "input redirect through a variable",
+        );
+        check(
+            bash(&p, "xargs touch < list.txt", &e.work),
+            "writer fed on stdin",
+        );
+        check(
+            bash(&p, &format!("xargs touch <<< {repo}/x"), &e.work),
+            "writer fed by a herestring",
+        );
+        check(bash(&p, "ls", &e.base.join("elsewhere")), "cwd outside");
+        check(
+            bash(
+                &p,
+                &format!("cd {} && ls", e.base.join("elsewhere").display()),
+                &e.work,
+            ),
+            "cd outside",
+        );
+        // Inside work/, bypass still runs things.
+        assert_eq!(bash(&p, "cargo build", &e.work), Decision::Allow);
+        assert_eq!(write(&p, &e.work.join("a.rs"), &e.work), Decision::Allow);
+    }
+}
+
+/// F2: a never-write path spelled in another Unicode normal form is still never-write.
+#[test]
+fn never_write_sees_through_unicode_normal_forms() {
+    let e = Env::new();
+    let nfc = e.base.join("rep\u{f6}");
+    let nfd = e.base.join("repo\u{308}");
+    fs::create_dir_all(nfc.join(".git")).unwrap();
+    let lead = e.lead(&[], PermissionMode::BypassPermissions, false);
+    let p = Policy::for_worker(
+        &lead,
+        &e.task,
+        &e.work,
+        &e.paths(),
+        &nfc,
+        &Capabilities::default(),
+    )
+    .unwrap();
+    assert_deny_with(
+        &write(&p, &nfd.join("x"), &e.work),
+        "a sidekick cannot write",
+    );
+    assert_deny_with(
+        &bash(&p, &format!("echo x > {}/x", nfd.display()), &e.work),
+        "a sidekick cannot write",
+    );
+}
+
+/// F3: naming a directory above a never-write path is an Ask, unless the command is a known
+/// recursive writer.
+#[test]
+fn above_never_write_asks_unless_recursive_writer() {
+    let e = Env::new();
+    let lead = e.lead(
+        &["Bash(npx:*)", "Bash(cargo:*)", "Bash(npm:*)"],
+        PermissionMode::BypassPermissions,
+        false,
+    );
+    let p = e.worker_from(&lead, &Capabilities::default());
+    for cmd in [
+        "npx vite build --base /",
+        "npm run build -- --base=/",
+        "cargo run -- /",
+    ] {
+        assert_ask(&bash(&p, cmd, &e.work));
+    }
+    let home = e.home.display().to_string();
+    let base = e.base.display().to_string();
+    for cmd in [
+        "rm -rf ~".to_string(),
+        format!("rm -r {home}"),
+        format!("rm --recursive {base}"),
+        format!("chmod -R 700 {base}"),
+        format!("chown -R me {home}"),
+        format!("chgrp -R me {home}"),
+        format!("find {base} -delete"),
+        format!("rsync -a --delete x/ {base}/"),
+    ] {
+        assert_deny_with(&bash(&p, &cmd, &e.work), "a sidekick cannot write");
+    }
+}
+
+/// F4: a capability rule that does not parse refuses the worker policy.
+#[test]
+fn malformed_capability_rule_is_refused() {
+    let e = Env::new();
+    let lead = e.lead(&["Bash(curl:*)"], PermissionMode::Default, false);
+    let caps = Capabilities {
+        deny: vec!["Bash(git push:*)".into(), "Bash(curl:*".into()],
+    };
+    let err = Policy::for_worker(&lead, &e.task, &e.work, &e.paths(), &e.repo, &caps)
+        .expect_err("a malformed deny must not be dropped");
+    assert!(err.to_string().contains("Bash(curl:*"), "{err}");
+}
+
+/// F5: the never-write list holds the real Claude config directory.
+#[test]
+fn worker_cannot_write_moved_claude_dir() {
+    let e = Env::new();
+    let alt = e.base.join("alt-claude");
+    fs::create_dir_all(&alt).unwrap();
+    let paths = ConfigPaths {
+        claude_dir: alt.clone(),
+        ..e.paths()
+    };
+    let lead = e.lead(&[], PermissionMode::BypassPermissions, false);
+    let p = Policy::for_worker(
+        &lead,
+        &e.task,
+        &e.work,
+        &paths,
+        &e.repo,
+        &Capabilities::default(),
+    )
+    .unwrap();
+    assert_deny_with(
+        &write(&p, &alt.join("settings.json"), &e.work),
+        "a sidekick cannot write",
+    );
+}
+
+/// F6: the `--settings` flag file is hashed.
+#[test]
+fn policy_hash_covers_the_flag_file() {
+    let e = Env::new();
+    let flag = e.base.join("flag-settings.json");
+    fs::write(&flag, "{}").unwrap();
+    let paths = e.paths();
+    let before = hash_policy_files(&paths, &e.repo, Some(&flag));
+    assert!(before.contains_key(&flag));
+    fs::write(&flag, r#"{"permissions":{"allow":["Bash"]}}"#).unwrap();
+    assert_ne!(hash_policy_files(&paths, &e.repo, Some(&flag)), before);
+    // Relative to cwd, as the loader reads it.
+    let rel = hash_policy_files(&paths, &e.repo, Some(Path::new("../flag-settings.json")));
+    assert!(rel.keys().any(|k| k.ends_with("flag-settings.json")));
+}
+
+/// F7: a write through a link loop is denied, even in bypass.
+#[test]
+fn worker_write_through_a_link_loop_is_denied() {
+    let e = Env::new();
+    std::os::unix::fs::symlink(e.work.join("loop"), e.work.join("loop")).unwrap();
+    let p = e.worker(PermissionMode::BypassPermissions, false);
+    // A file tool meets M0's Sticky check for an unresolvable link first.
+    assert_ask(&write(&p, &e.work.join("loop/x"), &e.work));
+    // A command run where the link leads cannot be placed, so it is denied.
+    assert_deny_with(
+        &bash(&p, "cd loop/x && touch a", &e.work),
+        "a sidekick cannot write",
+    );
+}
+
+/// F7: Ruling 79's Ask holds under bypass, and `cd` targets are read through their links.
+#[test]
+fn lead_git_in_a_task_dir_asks_under_bypass_and_through_cd_links() {
+    let e = Env::new();
+    fs::create_dir_all(e.base.join(".git")).unwrap();
+    fs::create_dir_all(e.task.join("notes/sub")).unwrap();
+    std::os::unix::fs::symlink(e.task.join("notes/sub"), e.base.join("lnk")).unwrap();
+    for mode in [PermissionMode::BypassPermissions, PermissionMode::Default] {
+        let mut p = e.lead(&["Bash(git *)", "Bash(cd:*)"], mode, false);
+        p.project_root = e.base.clone();
+        assert_ask(&bash(&p, "git log", &e.task.join("notes")));
+        // `lnk/..` is `base` as written, and `notes` through the link.
+        assert_ask(&bash(&p, "cd lnk/.. && git log", &e.base));
+        let without = Policy {
+            tasks_dir: None,
+            ..p.clone()
+        };
+        assert_eq!(
+            bash(&without, "cd lnk/.. && git log", &e.base),
+            Decision::Allow,
+            "M0 alone"
+        );
+    }
+}
+
+/// F7: an allow rule approves an edit inside the task directory only from a cwd inside it.
+#[test]
+fn worker_allow_rule_needs_cwd_inside_task() {
+    let e = Env::new();
+    let lead = e.lead(&["Edit"], PermissionMode::Default, false);
+    let p = e.worker_from(&lead, &Capabilities::default());
+    let notes = e.task.join("notes/x");
+    assert_eq!(write(&p, &notes, &e.work), Decision::Allow);
+    assert_ask(&write(&p, &notes, &e.base.join("elsewhere")));
+}
+
+/// A path a command only reads is denied as "cannot reach", not "cannot write".
+#[test]
+fn never_write_reason_names_reach_for_non_write_operands() {
+    let e = Env::new();
+    let p = e.worker(PermissionMode::BypassPermissions, false);
+    let repo = e.repo.display().to_string();
+    match bash(&p, &format!("cat $X {repo}/a"), &e.work) {
+        Decision::Deny { reason } => {
+            assert!(reason.starts_with("a sidekick cannot reach"), "{reason}")
+        }
+        d => panic!("expected Deny, got {d:?}"),
+    }
+    match bash(&p, &format!("cp src/a {repo}/x"), &e.work) {
+        Decision::Deny { reason } => {
+            assert!(reason.starts_with("a sidekick cannot write"), "{reason}")
+        }
+        d => panic!("expected Deny, got {d:?}"),
+    }
+}
+
+/// Asserts Sticky: Ask attended under bypass, Deny unattended under Default.
+#[track_caller]
+fn assert_sticky(e: &Env, allow: &[&str], cmd: &str) {
+    let bypass = e.worker_from(
+        &e.lead(allow, PermissionMode::BypassPermissions, false),
+        &Capabilities::default(),
+    );
+    let d = bash(&bypass, cmd, &e.work);
+    assert!(
+        matches!(d, Decision::Ask { .. }),
+        "{cmd}: bypass attended: {d:?}"
+    );
+    let du = e.worker_from(
+        &e.lead(allow, PermissionMode::Default, true),
+        &Capabilities::default(),
+    );
+    let d = bash(&du, cmd, &e.work);
+    assert!(
+        matches!(d, Decision::Deny { .. }),
+        "{cmd}: unattended: {d:?}"
+    );
+}
+
+#[track_caller]
+fn assert_allowed_du(e: &Env, allow: &[&str], cmd: &str) {
+    let du = e.worker_from(
+        &e.lead(allow, PermissionMode::Default, true),
+        &Capabilities::default(),
+    );
+    assert_eq!(bash(&du, cmd, &e.work), Decision::Allow, "{cmd}");
+}
+
+/// A: a sed script is judged by an allowlist of commands that cannot write or run.
+#[test]
+fn sed_scripts_are_allowlisted() {
+    let e = Env::new();
+    let allow = ["Bash(sed:*)"];
+    for cmd in [
+        "sed -n 5p f",
+        "sed 's/a/b/g' f",
+        "sed -i 's/a/b/' f",
+        "sed -n '/x/,/y/p' f",
+        "sed -n '/x/p' f",
+        "sed -e 1d -e '$d' f",
+        "sed -ne 's/a/b/2p' f",
+        "sed 'y/abc/xyz/;/x/!d;3q' f",
+        "sed -E 's|/usr|/opt|gI' f",
+        "sed '1~2{p;n}' f",
+    ] {
+        assert_allowed_du(&e, &allow, cmd);
+    }
+    for cmd in [
+        "sed 's/a/b/w x' f",
+        "sed 's/a/b/e' f",
+        "sed 'w x' f",
+        "sed 'W x' f",
+        "sed 'e ls' f",
+        "sed 'r /etc/passwd' f",
+        "sed 'R /etc/passwd' f",
+        "sed -f script.sed f",
+        "sed -e 1d -e 'w out' f",
+        "sed '$!N;s/a/b/w out' f",
+        "sed ':a;N;ba' f",
+    ] {
+        assert_sticky(&e, &allow, cmd);
+    }
+}
+
+/// A: an awk program that cannot write or run is a reader; its files are still checked.
+#[test]
+fn awk_programs_are_judged() {
+    let e = Env::new();
+    let allow = ["Bash(awk:*)"];
+    assert_allowed_du(&e, &allow, "awk '{print $2}' f");
+    assert_allowed_du(&e, &allow, "awk -F, '$1 > 5 {print $2}' f");
+    for cmd in [
+        "awk '{print > \"x\"}' f",
+        "awk '{printf \"%s\", $1 >> \"x\"}' f",
+        "awk 'BEGIN{system(\"ls\")}'",
+        "awk '{getline x < \"/etc/passwd\"}' f",
+        "awk '{print | \"sh\"}' f",
+        "awk -f prog.awk f",
+    ] {
+        assert_sticky(&e, &allow, cmd);
+    }
+    let elsewhere = e.base.join("elsewhere/f").display().to_string();
+    assert_sticky(&e, &allow, &format!("awk '{{print}}' {elsewhere}"));
+}
+
+/// A: inline interpreter code is always Sticky, whatever the allow rules say.
+#[test]
+fn inline_interpreter_code_is_sticky() {
+    let e = Env::new();
+    let allow = [
+        "Bash(python3:*)",
+        "Bash(perl:*)",
+        "Bash(node:*)",
+        "Bash(ruby:*)",
+        "Bash(php:*)",
+        "Bash(lua:*)",
+    ];
+    for cmd in [
+        "python3 -c 'print(1)'",
+        "perl -ne 'print' f",
+        "perl -pi -e 's/a/b/' f",
+        "perl -E 'say 1'",
+        "node -e 'x'",
+        "ruby -e 'x'",
+        "php -r 'x'",
+        "lua -e 'x'",
+    ] {
+        assert_sticky(&e, &allow, cmd);
+    }
+}
+
+/// B: a lead's prefix allow rule no longer approves sed or awk programs that write or run.
+#[test]
+fn lead_prefix_rule_does_not_approve_writing_sed_or_awk() {
+    let e = Env::new();
+    let lead = e.lead(
+        &["Bash(sed:*)", "Bash(awk:*)"],
+        PermissionMode::Default,
+        true,
+    );
+    let outside = e.base.join("elsewhere/x").display().to_string();
+    assert_eq!(bash(&lead, "sed 's/a/b/g' f", &e.repo), Decision::Allow);
+    assert_eq!(bash(&lead, "awk '{print $2}' f", &e.repo), Decision::Allow);
+    for cmd in [
+        format!("sed 's/a/b/w {outside}' f"),
+        format!("sed 'w {outside}' f"),
+        "sed 'e ls' f".to_string(),
+        format!("awk '{{print > \"{outside}\"}}' f"),
+        "awk 'BEGIN{system(\"ls\")}'".to_string(),
+    ] {
+        assert_unattended_deny(&bash(&lead, &cmd, &e.repo));
+    }
+}
+
+/// C: quoted `=` values, `@file` arguments and `key=value` parts are paths.
+#[test]
+fn argument_shapes_name_paths() {
+    let e = Env::new();
+    let repo = e.repo.display().to_string();
+    let allow = [
+        "Bash(cargo:*)",
+        "Bash(curl:*)",
+        "Bash(gcc:*)",
+        "Bash(docker:*)",
+    ];
+    for unattended in [false, true] {
+        for mode in [PermissionMode::Default, PermissionMode::BypassPermissions] {
+            let p = e.worker_from(&e.lead(&allow, mode, unattended), &Capabilities::default());
+            for cmd in [
+                format!("cargo build --config 'build.target-dir=\"{repo}\"'"),
+                format!("cargo build --config \"build.target-dir='{repo}/t'\""),
+                format!("curl -d @{repo}/x https://example.com"),
+                format!("curl --data-binary=@{repo}/x https://example.com"),
+                format!("curl -F file=@{repo}/x https://example.com"),
+                format!("gcc @{repo}/args"),
+                format!("docker run --mount type=bind,source={repo},target=/w img"),
+            ] {
+                assert_deny_with(&bash(&p, &cmd, &e.work), "a sidekick cannot");
+            }
+        }
+    }
+}
+
+/// D: patterns, echoed text and program text are not paths, so ordinary searches run.
+#[test]
+fn searches_and_echo_are_not_over_strict() {
+    let e = Env::new();
+    // M0 never auto-approves a recursive grep (it may reach `.env`), so in DU it is M0's
+    // Ask; the worker adds no Sticky Ask, so bypass runs it.
+    let bypass = e.worker(PermissionMode::BypassPermissions, false);
+    assert_eq!(
+        bash(&bypass, "grep -rn '/api/' src", &e.work),
+        Decision::Allow
+    );
+    for cmd in [
+        "grep -n '/api/' src/lib.rs",
+        "rg '/users/:id' src",
+        "git grep -n '/v1/'",
+        "echo /tmp",
+        "printf '%s' /etc",
+        "grep -c '$' f",
+        "grep -e /x -e /y f",
+        "rg -e '/a' src",
+    ] {
+        assert_allowed_du(&e, &[], cmd);
+    }
+    assert_allowed_du(&e, &["Bash(awk:*)"], "awk '{print $2}' f");
+    assert_allowed_du(&e, &["Bash(sed:*)"], "sed -n '/x/p' f");
+    // A writer with a single-quoted `$` has no run-time word.
+    assert_allowed_du(&e, &["Bash(cargo:*)"], "cargo run -- 'x$1'");
+    // File operands and pattern files are still checked.
+    let elsewhere = e.base.join("elsewhere").display().to_string();
+    let du = e.worker(PermissionMode::Default, true);
+    for cmd in [
+        format!("grep -rn '/api/' {elsewhere}"),
+        format!("grep -f {elsewhere}/pats src"),
+        format!("grep -e /x {elsewhere}/f"),
+        format!("rg x {elsewhere}"),
+    ] {
+        assert_unattended_deny(&bash(&du, &cmd, &e.work));
+    }
+    // Single-quoted `$` is literal to the parse, so it is no run-time word.
+    let c = &fusor_policy::split_commands("awk '{print $2}' f").unwrap()[0];
+    assert!(!c.non_literal);
+}
+
+/// Round 4 A: an interpreter runs without a prompt only when its program is a literal file
+/// in `work/` after allowlisted options.
+#[test]
+fn interpreters_need_a_program_file_in_work() {
+    let e = Env::new();
+    fs::create_dir_all(e.work.join("scripts")).unwrap();
+    for f in ["script.py", "build.js", "scripts/test.sh", "t.pl", "f"] {
+        fs::write(e.work.join(f), "x").unwrap();
+    }
+    let allow = [
+        "Bash(python3:*)",
+        "Bash(perl:*)",
+        "Bash(node:*)",
+        "Bash(bash:*)",
+        "Bash(env:*)",
+        "Bash(nice:*)",
+        "Bash(cat:*)",
+        "Bash(echo:*)",
+    ];
+    for cmd in [
+        "python3 script.py",
+        "python3 -u -W ignore script.py",
+        "python3 -m pytest",
+        "node build.js",
+        "bash scripts/test.sh",
+        "perl -w -I lib t.pl",
+    ] {
+        assert_allowed_du(&e, &allow, cmd);
+    }
+    let elsewhere = e.base.join("elsewhere").display().to_string();
+    for cmd in [
+        "echo 'import os' | python3 -".to_string(),
+        "python3 - < f".to_string(),
+        "echo x | perl".to_string(),
+        "echo x | node -".to_string(),
+        "cat f | python3".to_string(),
+        "python3 <<< 'print(1)'".to_string(),
+        "python3 /dev/stdin < f".to_string(),
+        "python3 -c 'print(1)'".to_string(),
+        "perl -ne 'print' f".to_string(),
+        "node -e 'x'".to_string(),
+        "env python3 -c 'x'".to_string(),
+        "nice node -e 'x'".to_string(),
+        "bash -c ls".to_string(),
+        "bash".to_string(),
+        "node --require ./x build.js".to_string(),
+        format!("python3 {elsewhere}/s.py"),
+        "python3 ../notes/s.py".to_string(),
+        format!("perl -I{elsewhere} t.pl"),
+    ] {
+        assert_sticky(&e, &allow, &cmd);
+    }
+}
+
+/// Round 4 A, lead side: a prefix rule approves an interpreter only with a file program;
+/// an exact rule still approves its own command.
+#[test]
+fn lead_prefix_rule_needs_an_interpreter_file_program() {
+    let e = Env::new();
+    let lead = e.lead(
+        &[
+            "Bash(python3:*)",
+            "Bash(node:*)",
+            "Bash(cat:*)",
+            "Bash(python3 -c print(1))",
+        ],
+        PermissionMode::Default,
+        true,
+    );
+    assert_eq!(bash(&lead, "python3 script.py", &e.repo), Decision::Allow);
+    assert_eq!(
+        bash(&lead, "python3 -c 'print(1)'", &e.repo),
+        Decision::Allow,
+        "exact rule"
+    );
+    for cmd in [
+        "python3 -c 'print(2)'",
+        "cat f | python3",
+        "python3 -",
+        "node -e x",
+    ] {
+        assert_unattended_deny(&bash(&lead, cmd, &e.repo));
+    }
+}
+
+/// Round 4 B and D: BSD `sed -i ''` and long-option prefixes.
+#[test]
+fn sed_bsd_suffix_and_long_prefixes() {
+    let e = Env::new();
+    let allow = ["Bash(sed:*)"];
+    for cmd in [
+        "sed -i '' 's/a/b/' f",
+        "sed -i 's/a/b/' f",
+        "sed -I '' -n 5p f",
+    ] {
+        assert_allowed_du(&e, &allow, cmd);
+    }
+    let lead = e.lead(&allow, PermissionMode::Default, true);
+    for cmd in [
+        "sed -i '' 'w /tmp/x' f",
+        "sed -I '' 's/a/b/w /tmp/x' f",
+        "sed -i '' 'e ls' f",
+        "sed --e='w /tmp/x' f",
+        "sed --e='w /tmp/x' p",
+        "sed --exp 'w /tmp/x' f",
+        "sed --f=s.sed f",
+    ] {
+        assert_sticky(&e, &allow, cmd);
+        assert_unattended_deny(&bash(&lead, cmd, &e.repo));
+    }
+}
+
+/// Round 4 C and E: gawk's program-loading and file-writing options and extensions, and
+/// `||` is not a pipe.
+#[test]
+fn awk_options_extensions_and_or() {
+    let e = Env::new();
+    let allow = ["Bash(awk:*)", "Bash(gawk:*)"];
+    assert_allowed_du(&e, &allow, "awk '$1 || $2 {print $1}' f");
+    assert_allowed_du(&e, &allow, "awk -v n=1 -F: '{print $n}' f");
+    let lead = e.lead(&allow, PermissionMode::Default, true);
+    for cmd in [
+        "awk -E prog.awk f",
+        "awk -i inc '{print}' f",
+        "awk -l lib '{print}' f",
+        "awk --exec=prog.awk f",
+        "awk --include inc '{print}' f",
+        "awk --load lib '{print}' f",
+        "awk --source '{print}' f",
+        "awk '@include \"x\"; {print}' f",
+        "awk '@load \"x\"' f",
+        "awk '@namespace \"x\"' f",
+        "gawk -o out '{print}' f",
+        "awk '{print |& \"cat\"}' f",
+        "awk '{\"date\" | getline d}' f",
+    ] {
+        assert_sticky(&e, &allow, cmd);
+        assert_unattended_deny(&bash(&lead, cmd, &e.repo));
+    }
+}
+
+/// Round 5 B1: a bracket expression may hold the delimiter, so `[/]` cannot hide a `w`;
+/// and a BSD-reading script that sed would refuse passes only as an existing task file.
+#[test]
+fn sed_bracket_expressions_and_bsd_invalid_candidates() {
+    let e = Env::new();
+    fs::write(e.work.join("f"), "x").unwrap();
+    let allow = ["Bash(sed:*)"];
+    let repo = e.repo.display().to_string();
+    let lead = e.lead(&allow, PermissionMode::Default, true);
+    for cmd in [
+        format!("sed -i '' 's/[/]/X/;w {repo}/x' f"),
+        format!("sed -i '' '/[/]/w {repo}/x' f"),
+        format!("sed -i '' 's/[^/]/X/;w {repo}/x' f"),
+        format!("sed -i '' 's/[]/]/X/;w {repo}/x' f"),
+        format!("sed -i '' 's/[[:alpha:]/]/X/;w {repo}/x' f"),
+    ] {
+        assert_sticky(&e, &allow, &cmd);
+        assert_unattended_deny(&bash(&lead, &cmd, &e.repo));
+    }
+    assert_allowed_du(&e, &allow, "sed -i '' 's/a/b/g' f");
+    assert_allowed_du(&e, &allow, "sed -i 's/[/]/X/g' f");
+    // GNU reading: the script is safe and `f` an existing file; BSD reading: `f` is no
+    // script. A non-script BSD candidate that is not an existing task file asks.
+    assert_allowed_du(&e, &allow, "sed -i 's/a/b/' f");
+    assert_sticky(&e, &allow, "sed -i 's/a/b/' missing");
+}
+
+/// Round 5 B2: gawk's indirect call (`@f(...)`) and any other `@`.
+#[test]
+fn awk_at_anywhere_is_a_hazard() {
+    let e = Env::new();
+    let allow = ["Bash(awk:*)"];
+    let cmd = r#"awk 'BEGIN{f="sys" "tem"; @f("touch x")}'"#;
+    assert_sticky(&e, &allow, cmd);
+    let lead = e.lead(&allow, PermissionMode::Default, true);
+    assert_unattended_deny(&bash(&lead, cmd, &e.repo));
+    // A `"` inside a regex literal cannot hide an `@`: any `@` at all is a hazard.
+    for cmd in [
+        r#"awk 'BEGIN{x = /"/; f="sys" "tem"; @f("touch x")}'"#,
+        r#"awk '/"/ { n++ } END { f="sys" "tem"; @f("touch x") }' f"#,
+        r#"awk '{print "a@b"}' f"#,
+    ] {
+        assert_sticky(&e, &allow, cmd);
+        assert_unattended_deny(&bash(&lead, cmd, &e.repo));
+    }
+}
+
+/// Round 5 N1 and N2: runners, refused modules and more interpreters.
+#[test]
+fn runners_modules_and_more_interpreters() {
+    let e = Env::new();
+    fs::write(e.work.join("t.py"), "x").unwrap();
+    let allow = [
+        "Bash(uv:*)",
+        "Bash(poetry:*)",
+        "Bash(pipx:*)",
+        "Bash(python3:*)",
+        "Bash(pypy3:*)",
+        "Bash(ipython:*)",
+    ];
+    for cmd in [
+        "uv run python -c 'print(1)'",
+        "poetry run python3 -c x",
+        "pipx run --spec x python -c y",
+        "python3 -m timeit 1",
+        "python3 -mpdb t.py",
+        "python3 -m code",
+        "python3 -m cProfile t.py",
+        "python3 -m profile t.py",
+        "python3 -m asyncio",
+        "pypy3 -c x",
+        "ipython -c x",
+        "ipython",
+    ] {
+        assert_sticky(&e, &allow, cmd);
+    }
+    for cmd in [
+        "uv run python t.py",
+        "poetry run pytest",
+        "pypy3 t.py",
+        "python3 -m pytest",
+    ] {
+        assert_allowed_du(&e, &allow, cmd);
+    }
+    let lead = e.lead(&allow, PermissionMode::Default, true);
+    assert_unattended_deny(&bash(&lead, "uv run python -c x", &e.repo));
+    assert_unattended_deny(&bash(&lead, "python3 -m timeit 1", &e.repo));
+}
+
+/// PR #35: an option before a runner's subcommand cannot hide the program it runs.
+#[test]
+fn runner_options_before_the_subcommand_are_sticky() {
+    let e = Env::new();
+    let allow = [
+        "Bash(uv:*)",
+        "Bash(poetry:*)",
+        "Bash(pipx:*)",
+        "Bash(hatch:*)",
+        "Bash(uvx:*)",
+    ];
+    for cmd in [
+        "uv -q run python3 -c 'print(1)'",
+        "uv --quiet run python3 -c 'print(1)'",
+        "poetry -v run python -c 'print(1)'",
+        "hatch -v run python -c x",
+        "hatch run python -c x",
+        "uv tool run python -c x",
+        "uvx python -c x",
+    ] {
+        assert_sticky(&e, &allow, cmd);
+    }
+    let lead = e.lead(&allow, PermissionMode::Default, true);
+    assert_unattended_deny(&bash(&lead, "uv -q run python3 -c 'print(1)'", &e.repo));
+    for cmd in [
+        "uv run pytest",
+        "uv sync",
+        "uv pip install -e .",
+        "poetry install",
+    ] {
+        assert_allowed_du(&e, &allow, cmd);
+    }
+}
+
+/// PR #35: a Bash read of a toolchain directory is scanned for toolchain secrets, as the
+/// file tools' reads are.
+#[test]
+fn bash_toolchain_directory_reads_skip_secret_files() {
+    let e = Env::new();
+    let sub = e.home.join(".cache/pip/subdir");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("token"), "secret").unwrap();
+    let dir = sub.display().to_string();
+    let du = e.worker(PermissionMode::Default, true);
+    let bypass = e.worker(PermissionMode::BypassPermissions, false);
+    for cmd in [
+        format!("rg . {dir}"),
+        format!("ls {dir}"),
+        format!("grep -r x {dir}"),
+        format!("find {dir} -name token -exec cat {{}} ;"),
+        format!("cat {dir}/*"),
+        format!("cat {dir}/token"),
+    ] {
+        assert_ne!(bash(&du, &cmd, &e.work), Decision::Allow, "{cmd}");
+        assert_ne!(bash(&bypass, &cmd, &e.work), Decision::Allow, "{cmd}");
+    }
+    // A toolchain directory holding no secret is still readable.
+    let clean = e.home.join(".cache/pip/clean");
+    fs::create_dir_all(&clean).unwrap();
+    fs::write(clean.join("a.whl"), "x").unwrap();
+    assert_eq!(
+        bash(&du, &format!("rg x {}", clean.display()), &e.work),
+        Decision::Allow
+    );
+}
