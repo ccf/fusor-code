@@ -30,6 +30,9 @@ use fusor_protocol::task::{TaskId, TaskState};
 use crate::machine::Event;
 use crate::supervisor::{State, Supervisor, blocking, lock};
 
+/// Rebuilds a refresh tries before files that keep changing refuse it.
+const REBUILD_TRIES: usize = 3;
+
 /// The policy files' hashes, by path (`hash_policy_files`).
 pub(crate) type PolicyHashes = BTreeMap<PathBuf, String>;
 
@@ -304,24 +307,39 @@ impl Supervisor {
 
     /// Before a brief is admitted: when the policy files changed, parks the tasks still
     /// under the old policy, then rebuilds the base policy and takes its hashes as the new
-    /// baseline, so no second hazard follows (Ruling 87). The hashes are read before the
-    /// rebuild, so a change during it is caught by the next check.
+    /// baseline, so no second hazard follows (Ruling 87). The files are hashed before and
+    /// after each rebuild, and the rebuild is kept only when both agree, so the baseline is
+    /// always the files the policy was built from (review m3); files that keep changing
+    /// refuse the admission.
     pub(crate) async fn refresh_policy(&self) -> Result<(), String> {
-        let now = self
-            .policy_hashes_now()
-            .await
-            .ok_or_else(|| "the policy files could not be read".to_owned())?;
-        if now == lock(&self.state).policy_hashes {
+        let read = || async {
+            self.policy_hashes_now()
+                .await
+                .ok_or_else(|| "the policy files could not be read".to_owned())
+        };
+        let mut before = read().await?;
+        if before == lock(&self.state).policy_hashes {
             return Ok(());
         }
-        self.apply_hazard(&now).await;
-        let policy = (self.reload_policy)().map_err(|e| {
-            format!("the policy files changed and the policy could not be rebuilt: {e}")
-        })?;
-        *lock(&self.base_policy) = policy;
-        let mut st = lock(&self.state);
-        st.policy_hashes = now;
-        st.hazard_seen = None;
-        Ok(())
+        for _ in 0..REBUILD_TRIES {
+            self.apply_hazard(&before).await;
+            let policy = (self.reload_policy)().map_err(|e| {
+                format!("the policy files changed and the policy could not be rebuilt: {e}")
+            })?;
+            let after = read().await?;
+            if after != before {
+                before = after;
+                continue;
+            }
+            let mut st = lock(&self.state);
+            *lock(&self.base_policy) = policy;
+            st.policy_hashes = after;
+            st.hazard_seen = None;
+            return Ok(());
+        }
+        Err(format!(
+            "the policy files kept changing while the policy was rebuilt ({REBUILD_TRIES} \
+             tries); wait until they are saved, then try again"
+        ))
     }
 }

@@ -1063,3 +1063,84 @@ async fn a_hazard_during_a_pending_ask_releases_the_clock() {
     assert!(ev.contains("task=\"t2\" state=\"review\""), "{ev}");
     assert_eq!(status(&h, "t2").await["elapsed_s"], 100);
 }
+
+/// A harness whose reload runs `during(n)` on its `n`th call (from 1) before returning the
+/// base policy as `edit` changes it; returns the harness and the call count.
+async fn reload_hook(
+    during: impl Fn(usize, &std::path::Path) + Send + Sync + 'static,
+    edit: impl Fn(&mut Policy) + Send + Sync + 'static,
+) -> (H, Arc<Mutex<usize>>) {
+    let repo = Repo::new();
+    let allow = Opts::default().allow;
+    let base = repo.policy(true, &allow);
+    let path = repo.fusor.join("settings.json");
+    let calls = Arc::new(Mutex::new(0));
+    let c = calls.clone();
+    let reload: ReloadPolicy = Arc::new(move || {
+        let n = {
+            let mut c = c.lock().unwrap();
+            *c += 1;
+            *c
+        };
+        during(n, &path);
+        let mut p = base.clone();
+        edit(&mut p);
+        Ok(p)
+    });
+    let h = H::try_new(
+        repo,
+        Opts {
+            reload_policy: Some(reload),
+            ..Opts::default()
+        },
+    )
+    .await
+    .unwrap();
+    (h, calls)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_during_the_rebuild_is_rebuilt_again() {
+    // The file changes again while the first rebuild reads it.
+    let (h, calls) = reload_hook(
+        |n, path| {
+            if n == 1 {
+                write_settings(path, &["Bash(cat other.txt)"]);
+            }
+        },
+        |_| {},
+    )
+    .await;
+    write_settings(&settings(&h), &[]);
+    h.router.sidekick("t1", writes_done("did it"));
+    let s = h.add_step("write done.txt").await;
+    let out = h.start(&s, &done_brief()).await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(*calls.lock().unwrap(), 2);
+    // The lead is told of the change, then gets the result.
+    let mut ev = events(&h).await;
+    assert!(ev.contains("kind=\"policy_changed\""), "{ev}");
+    if !ev.contains("state=\"review\"") {
+        ev = events(&h).await;
+    }
+    assert!(ev.contains("task=\"t1\" state=\"review\""), "{ev}");
+    // The baseline is the files the policy was built from: no hazard follows.
+    let point = h.inbox.at_safe_point().await;
+    assert!(point.events.is_empty(), "{:?}", point.events);
+    assert!(parks(&h.journal()).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_that_keep_changing_refuse_the_admission() {
+    let (h, _) = reload_hook(
+        |n, path| write_settings(path, &[&format!("Bash(cat f{n}.txt)")]),
+        |_| {},
+    )
+    .await;
+    write_settings(&settings(&h), &[]);
+    let s = h.add_step("write done.txt").await;
+    let out = h.start(&s, &done_brief()).await;
+    assert!(out.is_error, "{}", out.content);
+    assert!(out.content.contains("kept changing"), "{}", out.content);
+    assert_eq!(h.sup.task_state(TaskId(1)), None);
+}
