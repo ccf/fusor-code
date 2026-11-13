@@ -1156,3 +1156,30 @@ async fn files_that_keep_changing_refuse_the_admission() {
     assert!(out.content.contains("kept changing"), "{}", out.content);
     assert_eq!(h.sup.task_state(TaskId(1)), None);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebuild_may_not_change_the_mode_or_unattended() {
+    // A rebuilt policy that changed how the run approves is refused, whichever it changed.
+    type Edit = fn(&mut Policy);
+    let edits: [(&str, Edit); 2] = [
+        ("unattended", |p| p.unattended = !p.unattended),
+        ("mode", |p| {
+            p.mode = fusor_policy::PermissionMode::BypassPermissions
+        }),
+    ];
+    for (what, edit) in edits {
+        let (h, _) = reload_hook(|_, _| {}, edit).await;
+        write_settings(&settings(&h), &[]);
+        let s = h.add_step("write done.txt").await;
+        let out = h.start(&s, &done_brief()).await;
+        assert!(out.is_error, "{what}: {}", out.content);
+        assert!(out.content.contains(what), "{what}: {}", out.content);
+        assert_eq!(h.sup.task_state(TaskId(1)), None, "{what}");
+        assert!(
+            !h.journal()
+                .iter()
+                .any(|e| matches!(e, JournalEntry::PolicyRebuilt { .. })),
+            "{what}"
+        );
+    }
+}

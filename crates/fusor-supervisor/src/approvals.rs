@@ -313,6 +313,39 @@ impl Supervisor {
         s
     }
 
+    /// A rebuilt policy keeps how the run approves: the same `unattended` flag and permission
+    /// mode as the base it replaces. A rebuild that changed either is refused rather than
+    /// letting a settings edit turn a run unattended, or widen its mode, mid-session.
+    fn same_approval(
+        base: &fusor_policy::Policy,
+        rebuilt: &fusor_policy::Policy,
+    ) -> Result<(), String> {
+        if rebuilt.unattended != base.unattended {
+            return Err(format!(
+                "the rebuilt policy is {} where the session's is {}; unattended may not change \
+                 during a session",
+                if rebuilt.unattended {
+                    "unattended"
+                } else {
+                    "attended"
+                },
+                if base.unattended {
+                    "unattended"
+                } else {
+                    "attended"
+                }
+            ));
+        }
+        if rebuilt.mode != base.mode {
+            return Err(format!(
+                "the rebuilt policy's permission mode is {:?} where the session's is {:?}; the \
+                 mode may not change during a session",
+                rebuilt.mode, base.mode
+            ));
+        }
+        Ok(())
+    }
+
     /// Before a brief is admitted: when the policy files changed, parks the tasks still
     /// under the old policy, then rebuilds the base policy and takes its hashes as the new
     /// baseline, so no second hazard follows (Ruling 87). The files are hashed before and
@@ -334,6 +367,7 @@ impl Supervisor {
             let policy = (self.reload_policy)().map_err(|e| {
                 format!("the policy files changed and the policy could not be rebuilt: {e}")
             })?;
+            Self::same_approval(&lock(&self.base_policy), &policy)?;
             let after = read().await?;
             if after != before {
                 before = after;
