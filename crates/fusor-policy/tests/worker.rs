@@ -715,6 +715,18 @@ fn lead_reads_under_the_tasks_root_are_not_writes() {
         "find ../notes -exec rm {} +",
         "find ../notes -fprint ../notes/out",
         "sort -o ../notes/x ../notes/y",
+        // GNU long options abbreviate (PRRT_kwDOVnmkic63JT0k).
+        "sort --out=../../t2/work/x ../notes/y",
+        "sort --o=../../t2/work/x ../notes/y",
+        "sort --output ../../t2/work/x ../notes/y",
+        "sort -T ../../t2/work ../notes/y",
+        "sort --temp=../../t2/work ../notes/y",
+        "sort --compress-prog=gzip ../notes/y",
+        "sort -no ../notes/x ../notes/y",
+        // ripgrep's preprocessor runs a program on each file.
+        "rg --pre ./x pat ../notes",
+        "rg --pr=./x pat ../notes",
+        "tree -o ../notes/x ../../t2",
     ] {
         assert_ask(&bash(&p, cmd, &e.work));
     }

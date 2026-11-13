@@ -459,24 +459,40 @@ pub fn evaluate(p: &Policy, call: &ToolCall) -> Decision {
 
 /// Whether `c` is a program that only reads its path operands, with no option that writes
 /// or runs anything (review n1). A recursive or globbed read fails [`is_read_only`] for the
-/// secret scan, which still applies; it is not a write under the tasks root.
+/// secret scan, which still applies; it is not a write under the tasks root. GNU long
+/// options abbreviate to any unambiguous prefix, so a long option that is a prefix of a
+/// writing one (`--o` for `--output`) counts as it (PRRT_kwDOVnmkic63JT0k).
 fn known_reader(c: &SimpleCommand) -> bool {
     let argv = strip_wrappers(&c.argv, Strip::All);
     let Some((name, args)) = argv.split_first() else {
         return false;
     };
-    let has = |pred: &dyn Fn(&str) -> bool| args.iter().any(|a| pred(a.as_str()));
-    match basename(name).as_str() {
-        "grep" | "rg" | "diff" | "cat" | "head" | "tail" | "wc" | "ls" | "du" | "stat" => true,
-        "sort" => !has(&|a| {
-            a == "-o" || a.starts_with("--output") || {
-                a.starts_with('-') && !a.starts_with("--") && a.contains('o')
+    // A long option abbreviating one of `long`, or a short option (alone or in a cluster)
+    // among `short`.
+    let uses = |long: &[&str], short: &str| {
+        args.iter().any(|a| {
+            if let Some(opt) = a.strip_prefix("--") {
+                let opt = opt.split_once('=').map_or(opt, |(o, _)| o);
+                !opt.is_empty() && long.iter().any(|l| l.starts_with(opt))
+            } else if let Some(cluster) = a.strip_prefix('-') {
+                cluster.chars().any(|ch| short.contains(ch))
+            } else {
+                false
             }
-        }),
-        "tree" => !has(&|a| a == "-o"),
-        "find" => !has(&|a| {
-            matches!(a, "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir")
-                || a.starts_with("-fprint")
+        })
+    };
+    match basename(name).as_str() {
+        "grep" | "diff" | "cat" | "head" | "tail" | "wc" | "ls" | "du" | "stat" => true,
+        // `--pre` runs a program on each file.
+        "rg" => !uses(&["pre"], ""),
+        // `-o` writes; `-T` makes temporary files in a directory; the compressor runs.
+        "sort" => !uses(&["output", "temporary-directory", "compress-program"], "oT"),
+        "tree" => !uses(&[], "o"),
+        "find" => !args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir"
+            ) || a.starts_with("-fprint")
                 || a == "-fls"
         }),
         _ => false,
