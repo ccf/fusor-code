@@ -1446,16 +1446,24 @@ fn sed_bracket_expressions_and_bsd_invalid_candidates() {
     assert_sticky(&e, &allow, "sed -i 's/a/b/' missing");
 }
 
-/// Round 5 B2: gawk's indirect call (`@f(...)`) and any other `@` outside a string.
+/// Round 5 B2: gawk's indirect call (`@f(...)`) and any other `@`.
 #[test]
-fn awk_at_outside_strings_is_a_hazard() {
+fn awk_at_anywhere_is_a_hazard() {
     let e = Env::new();
     let allow = ["Bash(awk:*)"];
     let cmd = r#"awk 'BEGIN{f="sys" "tem"; @f("touch x")}'"#;
     assert_sticky(&e, &allow, cmd);
     let lead = e.lead(&allow, PermissionMode::Default, true);
     assert_unattended_deny(&bash(&lead, cmd, &e.repo));
-    assert_allowed_du(&e, &allow, r#"awk '{print "a@b"}' f"#);
+    // A `"` inside a regex literal cannot hide an `@`: any `@` at all is a hazard.
+    for cmd in [
+        r#"awk 'BEGIN{x = /"/; f="sys" "tem"; @f("touch x")}'"#,
+        r#"awk '/"/ { n++ } END { f="sys" "tem"; @f("touch x") }' f"#,
+        r#"awk '{print "a@b"}' f"#,
+    ] {
+        assert_sticky(&e, &allow, cmd);
+        assert_unattended_deny(&bash(&lead, cmd, &e.repo));
+    }
 }
 
 /// Round 5 N1 and N2: runners, refused modules and more interpreters.
@@ -1480,6 +1488,7 @@ fn runners_modules_and_more_interpreters() {
         "python3 -m code",
         "python3 -m cProfile t.py",
         "python3 -m profile t.py",
+        "python3 -m asyncio",
         "pypy3 -c x",
         "ipython -c x",
         "ipython",

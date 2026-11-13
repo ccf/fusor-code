@@ -63,7 +63,7 @@ fn runner(name: &str, rest: &[String]) -> Option<Program> {
 }
 
 /// Python modules that run code given on the command line or read it interactively.
-const PYTHON_CODE_MODULES: &[&str] = &["timeit", "code", "pdb", "cProfile", "profile"];
+const PYTHON_CODE_MODULES: &[&str] = &["timeit", "code", "pdb", "cProfile", "profile", "asyncio"];
 
 /// The interpreter families, by how their options are judged.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -563,15 +563,16 @@ fn awk(args: &[String]) -> Program {
 }
 
 /// Whether an awk program has no `system`, no `getline`, no pipe (`|` or `|&`, but `||`
-/// is a logical or), no `>` after a `print` or `printf`, and no `@` outside a string
-/// literal: every `@` syntax is gawk's (`@include`, `@load`, `@namespace`, and the
-/// indirect call `@f()`, which can call `system` by a name built at run time).
+/// is a logical or), no `>` after a `print` or `printf`, and no `@` anywhere: every `@`
+/// syntax is gawk's (`@include`, `@load`, `@namespace`, and the indirect call `@f()`,
+/// which can call `system` by a name built at run time), and telling a string from a
+/// regex literal reliably is not worth an `@` in a string.
 pub(crate) fn awk_program_safe(program: &str) -> bool {
     let without_or = program.replace("||", "");
     if program.contains("system")
         || program.contains("getline")
         || without_or.contains('|')
-        || at_outside_strings(program)
+        || program.contains('@')
     {
         return false;
     }
@@ -579,23 +580,6 @@ pub(crate) fn awk_program_safe(program: &str) -> bool {
         Some(at) => !program[at..].contains('>'),
         None => true,
     }
-}
-
-/// Whether `program` has an `@` outside a `"..."` string literal.
-fn at_outside_strings(program: &str) -> bool {
-    let mut in_string = false;
-    let mut chars = program.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' if in_string => {
-                chars.next();
-            }
-            '"' => in_string = !in_string,
-            '@' if !in_string => return true,
-            _ => {}
-        }
-    }
-    false
 }
 
 #[cfg(test)]
