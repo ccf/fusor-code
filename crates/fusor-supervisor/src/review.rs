@@ -32,13 +32,15 @@ use crate::tools::valid_actions;
 /// The most characters of a failing command's log tail a retry note quotes.
 const LOG_TAIL_CHARS: usize = 2_000;
 
-/// One `TaskReview` decision, with its fields checked.
+/// One `TaskReview` decision, with its fields checked. `Restart` is `rebrief` with no brief,
+/// the restart of a task claimed before a policy change (Ruling 87).
 pub(crate) enum Decision {
     Accept,
     Reject { hints: Vec<String> },
     Answer { text: String },
     RaiseBudget,
     Rebrief { brief: TaskBrief },
+    Restart,
     Split { briefs: Vec<TaskBrief> },
     TakeOver,
     GiveUp,
@@ -55,7 +57,7 @@ impl Decision {
             Decision::Reject { .. } => "reject",
             Decision::Answer { .. } => "answer",
             Decision::RaiseBudget => "raise_budget",
-            Decision::Rebrief { .. } => "rebrief",
+            Decision::Rebrief { .. } | Decision::Restart => "rebrief",
             Decision::Split { .. } => "split",
             Decision::TakeOver => "take_over",
             Decision::GiveUp => "give_up",
@@ -73,7 +75,7 @@ impl Decision {
             Decision::Reject { .. } => Event::Reject,
             Decision::Answer { .. } => Event::Answer,
             Decision::RaiseBudget => Event::RaiseBudget,
-            Decision::Rebrief { .. } => Event::Rebrief,
+            Decision::Rebrief { .. } | Decision::Restart => Event::Rebrief,
             Decision::Split { .. } => Event::Split,
             Decision::TakeOver => Event::TakeOver,
             Decision::GiveUp if state == TaskState::Takeover => Event::TakeoverCannot,
@@ -102,9 +104,25 @@ impl Supervisor {
         if let Some(r) = lock(&self.state).stopped.clone() {
             return Err(Stopped(r).message());
         }
+        // A restart is attended only (Ruling 87), whatever state the task is in.
+        if matches!(d, Decision::Restart) && !self.attended {
+            return Err(
+                "TaskReview rebrief: a restart (rebrief with no brief) is attended only".into(),
+            );
+        }
         let step = self.check_valid(task, &d)?;
+        let restartable = {
+            let st = lock(&self.state);
+            st.tasks
+                .get(&task)
+                .is_some_and(|t| self.restartable(&st, t))
+        };
         match d {
             Decision::FinishTakeover => self.finish_takeover(task).await.map(|t| (t, false)),
+            // Only a restart, of a task claimed before a policy change, takes no brief
+            // (Ruling 87, amended 2026-11-13).
+            Decision::Restart if restartable => self.restart(task, step).await,
+            Decision::Restart => Err("TaskReview rebrief: missing `brief`".into()),
             Decision::Rebrief { brief } => self.replace(task, step, vec![brief], false).await,
             Decision::Split { briefs } => self.replace(task, step, briefs, true).await,
             d => self.decide(task, d).await.map(|t| (t, false)),
@@ -377,13 +395,10 @@ impl Supervisor {
             let ev = if split { Event::Split } else { Event::Rebrief };
             self.move_locked(&mut st, task, ev)
                 .map_err(|e| self.move_error(&st, task, name, e))?;
-            let s = &st.steps[&step];
-            let left = (s.meter.limit().unwrap_or_default() - s.meter.spent()).max(Decimal::ZERO);
-            let cents = (left * Decimal::from(100))
-                .floor()
-                .to_u32()
-                .unwrap_or(u32::MAX);
-            let secs = u32::try_from(s.clock.remaining().as_secs()).unwrap_or(u32::MAX);
+            let Budget {
+                usd_cents: cents,
+                wall_clock_s: secs,
+            } = Self::step_left(&st, step);
             let n = u32::try_from(briefs.len()).unwrap_or(1).max(1);
             let mut ids = Vec::new();
             for (i, mut b) in briefs.into_iter().enumerate() {
@@ -418,6 +433,150 @@ impl Supervisor {
         }
         let enveloped = self.sync_note(&mut text, note);
         Ok((text, enveloped))
+    }
+
+    /// What is left of `step`'s budget, in whole cents and seconds.
+    fn step_left(st: &State, step: StepId) -> Budget {
+        let s = &st.steps[&step];
+        let left = (s.meter.limit().unwrap_or_default() - s.meter.spent()).max(Decimal::ZERO);
+        Budget {
+            usd_cents: (left * Decimal::from(100))
+                .floor()
+                .to_u32()
+                .unwrap_or(u32::MAX),
+            wall_clock_s: u32::try_from(s.clock.remaining().as_secs()).unwrap_or(u32::MAX),
+        }
+    }
+
+    /// The attended restart of a live task claimed before the latest policy rebuild (Ruling
+    /// 87, amended 2026-11-13), `rebrief` with no brief: the task's own brief is admitted
+    /// under the current policy (a refusal leaves the task as it was); after the snapshot
+    /// and sync, the task is Cancelled, which charges no attempt and no decision,
+    /// `TaskRestarted` is journalled with the policy's hashes, and a new task is claimed at
+    /// the tip with the step's attempt count and what is left of its budget. The old task's
+    /// work is then discarded and the new task launched.
+    async fn restart(self: &Arc<Self>, task: TaskId, step: StepId) -> Result<Reviewed, String> {
+        let brief = lock(&self.state)
+            .tasks
+            .get(&task)
+            .map(|t| t.brief.clone())
+            .ok_or_else(|| format!("there is no task {task}"))?;
+        self.admit_brief(step, &brief)
+            .await
+            .map_err(|r| format!("TaskReview rebrief refused: {r}"))?;
+        let note = self.snapshot_and_sync().await?;
+        let tip = self.tip()?;
+        let new = {
+            let mut st = lock(&self.state);
+            // Still live and from before the rebuild: it may have finished meanwhile.
+            if !st
+                .tasks
+                .get(&task)
+                .is_some_and(|t| self.restartable(&st, t))
+            {
+                return Err(format!(
+                    "TaskReview rebrief refused: {task} can no longer be restarted"
+                ));
+            }
+            self.move_locked(&mut st, task, Event::Cancel)
+                .map_err(|e| self.move_error(&st, task, "rebrief", e))?;
+            let e = JournalEntry::TaskRestarted {
+                task,
+                new_task: TaskId(st.next_task),
+                policy_hashes: st.policy_hashes.clone(),
+            };
+            self.append(&mut st, &e).map_err(|s| s.message())?;
+            let mut b = brief;
+            b.budget = Self::step_left(&st, step);
+            self.claim_locked(&mut st, step, b, tip, None)?
+        };
+        // The old task's session, paused or not, ends.
+        self.notify.notify_waiters();
+        self.discard(task).await;
+        let mut text = format!(
+            "{{\"task\":\"{task}\",\"state\":\"cancelled\",\"tasks\":[\"{new}\"]}}\n[fusor: \
+             {task} was restarted as {new} under the rebuilt policy; {task}'s checkout and \
+             work were discarded]"
+        );
+        if let Err(f) = self.launch(new) {
+            text.push_str(&format!("\n[fusor: {f}]"));
+        }
+        let enveloped = self.sync_note(&mut text, note);
+        Ok((text, enveloped))
+    }
+
+    /// Discards restarted task `id`'s work (Ruling 87): its processes are killed and, once
+    /// its driver has stopped, reaped a last time; its directory is removed, and only then
+    /// are its base pin dropped and its capture refs deleted (a borrower goes before its
+    /// pin, Spike 17). What cannot be done is journalled; a directory that cannot be removed
+    /// keeps its pin and refs, as a cancelled task's do.
+    async fn discard(&self, id: TaskId) {
+        self.stop_processes(id).await;
+        if !self.wait_idle(id).await {
+            let _ = self.journal(&JournalEntry::Reconciled {
+                report: format!(
+                    "{id} restart: its driver did not stop, so its directory and refs are kept"
+                ),
+            });
+            return;
+        }
+        self.reap_after_session(id).await;
+        let Some((dir, mark)) = lock(&self.state)
+            .tasks
+            .get_mut(&id)
+            .map(|t| (t.dir.clone(), t.mark.take()))
+        else {
+            return;
+        };
+        let (h, pin) = (self.harness.clone(), self.base_pin(id));
+        let captures = format!("refs/fusor/capture/{}/{id}", self.session);
+        let errors = blocking(move || {
+            let mut errors = Vec::new();
+            if let Err(e) = std::fs::remove_dir_all(&dir) {
+                errors.push(format!("remove {}: {e}", dir.display()));
+                return errors;
+            }
+            drop(mark);
+            if let Err(e) = h.unpin(&pin) {
+                errors.push(format!("unpin {pin}: {e}"));
+            }
+            let under = format!("{captures}/");
+            match h.for_each_ref(&captures) {
+                Ok(refs) => {
+                    for (name, _) in refs.into_iter().filter(|(n, _)| n.starts_with(&under)) {
+                        if let Err(e) = h.unpin(&name) {
+                            errors.push(format!("delete {name}: {e}"));
+                        }
+                    }
+                }
+                Err(e) => errors.push(format!("list {captures}: {e}")),
+            }
+            errors
+        })
+        .await
+        .unwrap_or_else(|| vec!["the cleanup task panicked".into()]);
+        for e in errors {
+            let _ = self.journal(&JournalEntry::Reconciled {
+                report: format!("{id} restart cleanup: {e}"),
+            });
+        }
+    }
+
+    /// Waits up to a minute for task `id`'s driver to go idle; `false` if it has not.
+    async fn wait_idle(&self, id: TaskId) -> bool {
+        let end = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !lock(&self.state).tasks.get(&id).is_some_and(|t| t.busy) {
+                return true;
+            }
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep_until(end) => return false,
+            }
+        }
     }
 
     // ---- the sidekick's pauses ----

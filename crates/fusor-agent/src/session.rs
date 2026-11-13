@@ -944,6 +944,15 @@ impl Session {
             return Ok(Some(ToolOutput::error(reason)));
         }
 
+        // The runtime first brings the policy up to date, so a change to it applies to this
+        // call (Ruling 87).
+        if let Some(inbox) = self.inbox.clone() {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Ok(None),
+                _ = inbox.before_call() => {}
+            }
+        }
         let cwd = guard(&self.ctx.cwd).clone();
         // The overlay is read at every call, so a grant or write root added since the last
         // call applies to this one.

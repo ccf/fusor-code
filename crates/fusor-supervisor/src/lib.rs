@@ -9,6 +9,7 @@
 //! delegation, gives the lead its tools and inbox, and runs each task's sidekick.
 
 pub mod admit;
+mod approvals;
 pub mod base_fs;
 pub mod citations;
 pub mod clock;
@@ -29,5 +30,6 @@ mod tools;
 pub use admit::{QUOTES_A_NONCE, Refusal};
 pub use limits::Limits;
 pub use supervisor::{
-    PREPARING_COPY, SidekickConfig, Supervisor, SupervisorDeps, SupervisorError, result_cap,
+    PREPARING_COPY, ReloadPolicy, SidekickConfig, Supervisor, SupervisorDeps, SupervisorError,
+    result_cap,
 };

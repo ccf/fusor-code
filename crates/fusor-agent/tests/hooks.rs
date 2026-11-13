@@ -305,6 +305,9 @@ struct ScriptInbox {
     cancel_on_wait: Option<CancellationToken>,
     /// `at_safe_point` never returns.
     hang_safe_point: bool,
+    /// Run by `before_call` with its call count, from 1.
+    before: Option<Box<dyn Fn(usize) + Send + Sync>>,
+    before_calls: AtomicUsize,
 }
 
 impl ScriptInbox {
@@ -329,6 +332,13 @@ impl Inbox for ScriptInbox {
             std::future::pending::<()>().await;
         }
         self.safe.lock().unwrap().pop_front().unwrap_or_default()
+    }
+
+    async fn before_call(&self) {
+        let n = self.before_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(f) = &self.before {
+            f(n);
+        }
     }
 
     async fn wait(&self, why: Pause, _cancel: &CancellationToken) -> Option<Vec<LeadEvent>> {
@@ -388,6 +398,51 @@ impl NonceSource for Counting {
 }
 
 // ---- the approver ----
+
+#[tokio::test]
+async fn before_call_runs_before_each_call_is_decided() {
+    let e = env();
+    // Two calls in one response; the runtime denies Bash just before the second is decided.
+    let fake = Arc::new(FakeProvider::new(vec![
+        calls(vec![
+            tool_use("b1", "Bash", json!({"command": "touch one.txt"})),
+            tool_use("b2", "Bash", json!({"command": "touch two.txt"})),
+        ]),
+        end("done"),
+    ]));
+    let overlay = Arc::new(PolicyOverlay::new());
+    let (o, base) = (overlay.clone(), attended(&e));
+    let inbox = Arc::new(ScriptInbox {
+        before: Some(Box::new(move |n| {
+            if n == 2 {
+                let mut p = base.clone();
+                p.deny.push(
+                    fusor_policy::parse_rule(
+                        "Bash",
+                        fusor_config::RuleOrigin {
+                            scope: Scope::User,
+                            base_dir: PathBuf::from("/"),
+                        },
+                    )
+                    .unwrap(),
+                );
+                o.set_base(Some(p));
+            }
+        })),
+        ..ScriptInbox::default()
+    });
+    let mut d = deps(&e, &fake, attended(&e));
+    d.approver = Arc::new(Scripted::new(vec![Answer::Yes, Answer::Yes]));
+    d.overlay = overlay;
+    d.inbox = Some(inbox.clone());
+    let mut s = Session::new(d, cfg()).unwrap();
+    assert_eq!(s.run("go".into(), go()).await, completed("done"));
+    assert_eq!(inbox.before_calls.load(Ordering::SeqCst), 2);
+    assert!(e.root.join("one.txt").exists());
+    assert!(!e.root.join("two.txt").exists());
+    let r = results(last_user(&fake.requests()[1]));
+    assert!(r[1].1.contains("permission denied"), "{r:?}");
+}
 
 #[tokio::test]
 async fn ask_goes_to_approver_and_yes_runs_the_call() {

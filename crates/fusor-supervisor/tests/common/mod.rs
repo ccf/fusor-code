@@ -210,7 +210,9 @@ pub mod sup {
     use fusor_provider::retry::{Clock, FakeClock, RetryPolicy};
     use fusor_provider::{ModelRequest, Provider, ProviderError, StreamEvent};
     use fusor_store::SessionStore;
-    use fusor_supervisor::{Limits, SidekickConfig, Supervisor, SupervisorDeps, SupervisorError};
+    use fusor_supervisor::{
+        Limits, ReloadPolicy, SidekickConfig, Supervisor, SupervisorDeps, SupervisorError,
+    };
     use fusor_tools::envelope::{NonceSource, Nonces};
     use fusor_tools::{LocalExec, ProcessGroups, StoredBlobs, ToolCtx, ToolOutput, ToolRegistry};
     use futures::stream::BoxStream;
@@ -507,6 +509,13 @@ pub mod sup {
         pub checkouts: Option<Arc<dyn fusor_git::CheckoutFactory>>,
         /// `sidekick.keepRemoteCredentials`.
         pub keep_remote: bool,
+        /// The stub reviewer in front of the approver (Ruling 12); none by default.
+        pub reviewer: Option<Arc<dyn Approver>>,
+        /// Rebuilds the base policy after a policy file changes; by default the same policy.
+        pub reload_policy: Option<ReloadPolicy>,
+        /// Whether the base policy is unattended, when it differs from `!attended`: an
+        /// unattended run whose policy still asks, as a daemon run in `auto` will.
+        pub policy_unattended: Option<bool>,
     }
 
     impl Default for Opts {
@@ -524,6 +533,9 @@ pub mod sup {
                 exec: None,
                 checkouts: None,
                 keep_remote: false,
+                reviewer: None,
+                reload_policy: None,
+                policy_unattended: None,
             }
         }
     }
@@ -701,7 +713,14 @@ pub mod sup {
         let stored = Arc::new(StoredBlobs::default());
         let meter = Arc::new(SpendMeter::new(None, None));
         let overlay = Arc::new(PolicyOverlay::new());
-        let policy = repo.policy(o.attended, &o.allow);
+        let mut policy = repo.policy(o.attended, &o.allow);
+        if let Some(u) = o.policy_unattended {
+            policy.unattended = u;
+        }
+        let reload_policy = o.reload_policy.clone().unwrap_or_else(|| {
+            let p = policy.clone();
+            Arc::new(move || Ok(p.clone())) as ReloadPolicy
+        });
         let cancel = CancellationToken::new();
         let clock = Arc::new(FakeClock::new());
         let mut env = o.parent_env.clone();
@@ -718,6 +737,8 @@ pub mod sup {
             provider: router.clone(),
             prices: prices(),
             base_policy: policy.clone(),
+            reload_policy,
+            reviewer: o.reviewer.clone(),
             lead_overlay: overlay.clone(),
             approver: approver.clone(),
             exec: o.exec.clone().unwrap_or_else(|| Arc::new(LocalExec)),

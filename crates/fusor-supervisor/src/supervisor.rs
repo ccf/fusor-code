@@ -27,7 +27,7 @@ use fusor_git::{
     BorrowerFactory, CaptureError, CheckoutFactory, GitError, HarnessRepo, LandingLock, TasksRoot,
     UserRepo, diff,
 };
-use fusor_policy::{Policy, PolicyOverlay, hash_policy_files};
+use fusor_policy::{Policy, PolicyOverlay};
 use fusor_protocol::journal::{JournalEntry, LandMode};
 use fusor_protocol::plan::{Plan, PlanEntry, StepStatus};
 use fusor_protocol::task::{
@@ -48,6 +48,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::admit::kind_name;
+use crate::approvals::{PolicyHashes, SidekickApprover};
 use crate::base_fs::BaseTreeFs;
 use crate::citations;
 use crate::clock::StepClock;
@@ -76,6 +77,10 @@ const MAX_KEPT_GATE_LOGS: usize = 64;
 pub const PREPARING_COPY: &str = "fusor: preparing a private copy of the repository for delegation; the first time can take \
      a minute on a large repository";
 
+/// Rebuilds the lead's base policy, without its overlay, from the settings files as they
+/// are now (Ruling 87): Task 21's `prepare` passes the closure that built `base_policy`.
+pub type ReloadPolicy = Arc<dyn Fn() -> Result<Policy, String> + Send + Sync>;
+
 /// The sidekick's model and how its processes run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidekickConfig {
@@ -100,8 +105,13 @@ pub struct SupervisorDeps {
     pub prices: PriceTable,
     /// The lead's policy, without its overlay.
     pub base_policy: Policy,
+    /// Rebuilds `base_policy` after a policy file changes (Ruling 87).
+    pub reload_policy: ReloadPolicy,
     pub lead_overlay: Arc<PolicyOverlay>,
     pub approver: Arc<dyn Approver>,
+    /// The reviewer in front of `approver` for sidekick asks (Ruling 12): a stub in plan 1's
+    /// tests, plan 2's reviewer later, `None` for none.
+    pub reviewer: Option<Arc<dyn Approver>>,
     pub exec: Arc<dyn Exec>,
     /// Builds task and gate checkouts; `None` for [`BorrowerFactory`] over the tasks root
     /// [`Supervisor::start`] opens.
@@ -140,6 +150,9 @@ pub enum SupervisorError {
     Git(GitError),
     /// A journal write failed.
     Journal(String),
+    /// The policy could not be built from the policy files as they are at the start, so no
+    /// baseline exists to check later changes against (Ruling 87): delegation is refused.
+    Policy(String),
 }
 
 impl fmt::Display for SupervisorError {
@@ -153,6 +166,7 @@ impl fmt::Display for SupervisorError {
             Self::Io(e) => write!(f, "{e}"),
             Self::Git(e) => write!(f, "{e}"),
             Self::Journal(e) => write!(f, "writing the journal failed: {e}"),
+            Self::Policy(e) => write!(f, "the policy could not be built from its files: {e}"),
         }
     }
 }
@@ -199,6 +213,14 @@ pub(crate) struct State {
     noted_conflicts: HashSet<Vec<PathBuf>>,
     /// Takeovers per kind, for the circuit breaker (Task 15 counts them).
     pub takeovers: BTreeMap<String, u32>,
+    /// The policy files' hashes the base policy was built from (Ruling 87).
+    pub policy_hashes: PolicyHashes,
+    /// The base policy's rebuild generation, 0 until a policy file changes; a task claimed
+    /// at an older one may be restarted (Ruling 87, amended 2026-11-13).
+    pub policy_gen: u64,
+    /// The hashes a rebuild last failed for, with why: admissions and restarts are refused
+    /// until the files change again.
+    pub rebuild_failed: Option<(PolicyHashes, String)>,
     rng: fastrand::Rng,
 }
 
@@ -216,9 +238,14 @@ pub struct Supervisor {
     pub(crate) session_dir: PathBuf,
     provider: Arc<dyn Provider>,
     prices: PriceTable,
-    pub(crate) base_policy: Policy,
+    /// The lead's base policy, rebuilt when a policy file changes (Ruling 87).
+    pub(crate) base_policy: Mutex<Policy>,
+    pub(crate) reload_policy: ReloadPolicy,
     pub(crate) lead_overlay: Arc<PolicyOverlay>,
     pub(crate) approver: Arc<dyn Approver>,
+    pub(crate) reviewer: Option<Arc<dyn Approver>>,
+    /// Held by the one policy rebuild running.
+    pub(crate) rebuilding: tokio::sync::Mutex<()>,
     exec: Arc<dyn Exec>,
     checkouts: Arc<dyn CheckoutFactory>,
     pub(crate) clock: Arc<dyn Clock>,
@@ -246,6 +273,8 @@ pub struct Supervisor {
     before_delivery: Mutex<Option<IdleHook>>,
     /// An error `compute_flags` returns instead of computing, for tests.
     flags_fault: Mutex<Option<String>>,
+    /// A task whose sidekick policy a rebuild cannot build, for tests.
+    worker_fault: Mutex<Option<TaskId>>,
 }
 
 /// A test hook run at a point in a task's driver.
@@ -254,17 +283,18 @@ pub type IdleHook = Box<
 >;
 
 tokio::task_local! {
-    /// The generation of the driver running in this task, if any (review N1).
-    static DRIVER: u64;
+    /// The task and generation of the driver running in this task, if any (review N1).
+    static DRIVER: (TaskId, u64);
 }
 
 /// Whether the current task is a driver of `id` that a newer driver has replaced: its
-/// moves, results and deliveries are dropped (review N1). The lead's tools run outside any
-/// driver and are never stale.
+/// moves, results and deliveries are dropped (review N1). Only a driver's own task can be
+/// stale for it: a move it makes on another task (a policy rebuild's cancel, Task 16) is
+/// judged as the lead's are. The lead's tools run outside any driver and are never stale.
 fn stale(st: &State, id: TaskId) -> bool {
     DRIVER
-        .try_with(|g| *g)
-        .is_ok_and(|g| st.tasks.get(&id).is_some_and(|t| t.generation != g))
+        .try_with(|d| *d)
+        .is_ok_and(|(task, g)| task == id && st.tasks.get(&id).is_some_and(|t| t.generation != g))
 }
 
 /// Every tool call of the lead and every task driver reads and writes [`State`] through this
@@ -324,6 +354,21 @@ impl Supervisor {
             .update_ref(&integration_ref, &snap.commit, None)
             .map_err(SupervisorError::Git)?;
         let branch = deps.user.branch().map_err(SupervisorError::Git)?;
+        // The baseline is built here, from the files as they are now, not from the policy
+        // handed in, which an edit while start waited for the lock and the snapshot may have
+        // made stale; later checks compare against these hashes (Ruling 87).
+        let (base_policy, policy_hashes) = crate::approvals::stable_policy(
+            &deps.paths,
+            deps.user.root(),
+            &deps.reload_policy,
+            &deps.base_policy,
+        )
+        .map_err(SupervisorError::Policy)?;
+        // The lead's next call is under it too, when it differs from the policy the lead's
+        // session was built with.
+        if base_policy != deps.base_policy {
+            deps.lead_overlay.set_base(Some(base_policy.clone()));
+        }
         let init = JournalEntry::SessionInit {
             repo: deps.user.root().to_path_buf(),
             harness_repo: deps.harness.path().to_path_buf(),
@@ -333,7 +378,7 @@ impl Supervisor {
             attended: deps.attended,
             land: deps.land,
             approve_exec_config: deps.approve_exec_config,
-            policy_hashes: hash_policy_files(&deps.paths, deps.user.root(), None),
+            policy_hashes: policy_hashes.clone(),
         };
         deps.store
             .journal_append(deps.lead.lock(), &init)
@@ -361,9 +406,12 @@ impl Supervisor {
             session_dir,
             provider: deps.provider,
             prices: deps.prices,
-            base_policy: deps.base_policy,
+            base_policy: Mutex::new(base_policy),
+            reload_policy: deps.reload_policy,
             lead_overlay: deps.lead_overlay,
             approver: deps.approver,
+            reviewer: deps.reviewer,
+            rebuilding: tokio::sync::Mutex::new(()),
             exec: deps.exec,
             checkouts,
             clock: deps.clock,
@@ -392,6 +440,9 @@ impl Supervisor {
                 synced: (snap.commit, snap.tree),
                 noted_conflicts: HashSet::new(),
                 takeovers: BTreeMap::new(),
+                policy_hashes,
+                policy_gen: 0,
+                rebuild_failed: None,
                 rng: fastrand::Rng::with_seed(deps.rng_seed),
             }),
             notify: Notify::new(),
@@ -401,6 +452,7 @@ impl Supervisor {
             before_capture: Mutex::new(None),
             before_delivery: Mutex::new(None),
             flags_fault: Mutex::new(None),
+            worker_fault: Mutex::new(None),
             lead: deps.lead,
         });
         // The lead's cancel token is the supervisor's (Ruling 64).
@@ -450,7 +502,7 @@ impl Supervisor {
     ) -> Result<Policy, fusor_policy::CapabilityRuleError> {
         let dir = self.task_dir(task);
         Policy::for_worker(
-            &self.base_policy,
+            &lock(&self.base_policy),
             &dir,
             &dir.join("work"),
             &self.paths,
@@ -537,6 +589,42 @@ impl Supervisor {
     #[doc(hidden)]
     pub fn set_flags_fault(&self, error: Option<String>) {
         *lock(&self.flags_fault) = error;
+    }
+
+    /// Makes a policy rebuild fail to build `task`'s sidekick policy, for tests.
+    #[doc(hidden)]
+    pub fn set_worker_policy_fault(&self, task: Option<TaskId>) {
+        *lock(&self.worker_fault) = task;
+    }
+
+    /// The policy `task`'s current sidekick session would decide its next call by, for tests.
+    #[doc(hidden)]
+    pub fn task_policy_for_tests(&self, task: TaskId) -> Option<Policy> {
+        let st = lock(&self.state);
+        let o = st.tasks.get(&task)?.overlay.clone()?;
+        Some(o.apply(&lock(&self.base_policy), Some(task)))
+    }
+
+    /// `task`'s sidekick policy over `base` (Rulings 15 and 62), as a rebuild builds it.
+    pub(crate) fn worker_policy_on(
+        &self,
+        st: &State,
+        base: &Policy,
+        task: TaskId,
+    ) -> Result<Policy, String> {
+        let t = st.tasks.get(&task).ok_or("the task is gone")?;
+        if *lock(&self.worker_fault) == Some(task) {
+            return Err("test: the policy cannot be built".into());
+        }
+        Policy::for_worker(
+            base,
+            &t.dir,
+            &t.dir.join("work"),
+            &self.paths,
+            self.user.root(),
+            &t.brief.capabilities,
+        )
+        .map_err(|e| e.to_string())
     }
 
     /// Runs `hook` between a Query's move to Delivered and its result, for tests.
@@ -705,6 +793,12 @@ impl Supervisor {
         if s.to == TaskState::LeadDecision {
             t.cx.entered_by = Some(ev);
         }
+        // Kept for the machine's rows that read `cx.parked_by_hazard` (`UserAnswered` and
+        // `Rebrief` from Parked): only a `Hazard` park sets it, and a later park is not one.
+        // No policy change takes `Hazard` any more (Ruling 87, amended 2026-11-13).
+        if s.to != TaskState::Parked || from != TaskState::Parked {
+            t.cx.parked_by_hazard = s.to == TaskState::Parked && ev == Event::Hazard;
+        }
         // The sidekick slot is held only while Running (Ruling 9).
         if s.to != TaskState::Running {
             t.slot = None;
@@ -741,13 +835,15 @@ impl Supervisor {
     }
 
     /// Starts or stops `step`'s clock: it runs while any task on the step is in Gates, or
-    /// Running with the sidekick slot (Rulings 44 and 57).
-    fn sync_clock(st: &State, step: StepId) {
-        let runs = st.tasks.values().any(|t| {
-            t.step == step
-                && (t.state == TaskState::Gates
-                    || (t.state == TaskState::Running && t.slot.is_some()))
-        });
+    /// Running with the sidekick slot, and no sidekick on the step has an approval pending
+    /// (Rulings 44 and 57).
+    pub(crate) fn sync_clock(st: &State, step: StepId) {
+        let on_step = || st.tasks.values().filter(|t| t.step == step);
+        let asking = on_step().any(|t| t.asks_pending > 0);
+        let runs = !asking
+            && on_step().any(|t| {
+                t.state == TaskState::Gates || (t.state == TaskState::Running && t.slot.is_some())
+            });
         if let Some(s) = st.steps.get(&step) {
             if runs {
                 s.clock.start();
@@ -924,6 +1020,7 @@ impl Supervisor {
             .unwrap_or(0);
         let mut cx = Cx::new(brief.kind);
         cx.unattended = !self.attended;
+        let policy_gen = st.policy_gen;
         st.tasks.insert(
             id,
             Task {
@@ -959,6 +1056,11 @@ impl Supervisor {
                 generation: 0,
                 delivered: false,
                 checked: None,
+                asks_pending: 0,
+                denials: Default::default(),
+                user_channel: false,
+                policy_gen,
+                overlay: None,
                 brief,
             },
         );
@@ -984,7 +1086,7 @@ impl Supervisor {
         }
         let generation = lock(&self.state).tasks.get(&id).map_or(0, |t| t.generation);
         let sup = self.clone();
-        tokio::spawn(DRIVER.scope(generation, async move {
+        tokio::spawn(DRIVER.scope((id, generation), async move {
             sup.clone().drive(id).await;
             sup.idle(id, generation).await;
         }));
@@ -998,7 +1100,7 @@ impl Supervisor {
     /// before it may still be on its way to idle, and must not touch this run.
     pub(crate) fn rerun(self: &Arc<Self>, id: TaskId, note: String, generation: u64) {
         let sup = self.clone();
-        tokio::spawn(DRIVER.scope(generation, async move {
+        tokio::spawn(DRIVER.scope((id, generation), async move {
             let queued = sup.task_state(id) == Some(TaskState::Queued);
             if queued {
                 sup.clone().drive(id).await;
@@ -1231,10 +1333,8 @@ impl Supervisor {
             return false;
         };
         t.slot = Some(permit);
-        let (running, step) = (t.state == TaskState::Running, t.step);
-        if running && let Some(s) = st.steps.get(&step) {
-            s.clock.start();
-        }
+        let step = t.step;
+        Self::sync_clock(&st, step);
         true
     }
 
@@ -1248,7 +1348,7 @@ impl Supervisor {
         work: impl std::future::Future<Output = ()> + Send + 'static,
     ) {
         let sup = self.clone();
-        tokio::spawn(DRIVER.scope(generation, async move {
+        tokio::spawn(DRIVER.scope((id, generation), async move {
             work.await;
             sup.idle(id, generation).await;
         }));
@@ -1340,6 +1440,17 @@ impl Supervisor {
 
     /// Runs one sidekick session on task `id`.
     async fn run_sidekick(self: &Arc<Self>, id: TaskId, note: &str) -> Result<TurnOutcome, String> {
+        // The policy files are checked before the session's first request, as before each
+        // later one, so a change is in force from its first call (Ruling 87, amended
+        // 2026-11-13).
+        self.check_policy().await;
+        let runs = lock(&self.state)
+            .tasks
+            .get(&id)
+            .is_some_and(|t| t.state == TaskState::Running && !t.cancel.is_cancelled());
+        if !runs {
+            return Ok(TurnOutcome::Interrupted);
+        }
         let (brief, envelope, dir, clock, share, mark, cancel, attempt, step) = {
             let st = lock(&self.state);
             let t = &st.tasks[&id];
@@ -1358,9 +1469,20 @@ impl Supervisor {
         };
         let mark = mark.ok_or("the task has no marker")?;
         let work = dir.join("work");
-        let policy = self
-            .worker_policy(id, &brief.capabilities)
-            .map_err(|e| e.to_string())?;
+        // The session's policy is built, and its overlay registered, under the state lock, so
+        // a rebuild either comes before and is built from, or comes after and reaches the
+        // session through its overlay (Ruling 87, amended 2026-11-13).
+        let overlay = Arc::new(PolicyOverlay::new());
+        let policy = {
+            let mut st = lock(&self.state);
+            let p = self
+                .worker_policy(id, &brief.capabilities)
+                .map_err(|e| e.to_string())?;
+            if let Some(t) = st.tasks.get_mut(&id) {
+                t.overlay = Some(overlay.clone());
+            }
+            p
+        };
         let (h, base, w) = (
             self.harness.clone(),
             envelope.base_sha.clone(),
@@ -1429,8 +1551,12 @@ impl Supervisor {
             cwd: work.clone(),
             project_root: work.clone(),
             session: Some(created),
-            approver: self.approver.clone(),
-            overlay: Arc::new(PolicyOverlay::new()),
+            // Each ask is pending on the task, and goes to the reviewer while it may.
+            approver: Arc::new(SidekickApprover {
+                sup: Arc::downgrade(self),
+                id,
+            }),
+            overlay,
             inbox: Some(Arc::new(TaskInbox {
                 clock,
                 sup: Arc::downgrade(self),
@@ -1700,7 +1826,7 @@ impl Supervisor {
     }
 
     /// The ref pinning task `id`'s base while its checkout exists.
-    fn base_pin(&self, id: TaskId) -> String {
+    pub(crate) fn base_pin(&self, id: TaskId) -> String {
         format!("refs/fusor/base/{}/{id}", self.session)
     }
 
@@ -2491,7 +2617,7 @@ impl Supervisor {
     }
 
     /// Whether task `id`'s step is retracted.
-    fn step_retracted(st: &State, id: TaskId) -> bool {
+    pub(crate) fn step_retracted(st: &State, id: TaskId) -> bool {
         st.tasks.get(&id).is_some_and(|t| {
             Plan::fold(&st.plan)
                 .step(t.step)
@@ -2784,7 +2910,15 @@ struct LeadInbox(Arc<Supervisor>);
 #[async_trait]
 impl Inbox for LeadInbox {
     async fn at_safe_point(&self) -> SafePoint {
+        // A lead safe point re-checks the policy files (Ruling 87).
+        self.0.check_policy().await;
         self.0.lead_safe_point()
+    }
+
+    /// Before each of the lead's tool calls: a policy change applies from this call (Ruling
+    /// 87).
+    async fn before_call(&self) {
+        self.0.check_policy().await;
     }
 
     async fn wait(&self, why: Pause, cancel: &CancellationToken) -> Option<Vec<LeadEvent>> {

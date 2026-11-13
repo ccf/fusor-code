@@ -355,4 +355,11 @@ pub enum JournalEntry {
         new_task: TaskId,
         policy_hashes: BTreeMap<PathBuf, String>,
     },
+    /// The base policy was rebuilt from changed policy files, found before a tool call, at a
+    /// safe point or when a brief was admitted, and applies live from each session's next
+    /// tool call (Ruling 87, amended 2026-11-13): later hash checks compare against these
+    /// hashes.
+    PolicyRebuilt {
+        policy_hashes: BTreeMap<PathBuf, String>,
+    },
 }

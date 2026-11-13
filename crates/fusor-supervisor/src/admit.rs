@@ -37,14 +37,17 @@ impl Supervisor {
         }
     }
 
-    /// Admits `brief` for `step`, in Ruling 62's order: no quoted nonce (Ruling 78); the step
-    /// is Active, not security-sensitive and not lead-owned; the circuit breaker allows the
-    /// kind; an Edit has an acceptance command and a Query none; free disk (Ruling 63); the
-    /// sidekick policy builds (a capability rule that does not parse refuses the brief); and
+    /// Admits `brief` for `step`, in Ruling 62's order: no quoted nonce (Ruling 78); the base
+    /// policy rebuilt if a policy file changed (Ruling 87); the step is Active, not
+    /// security-sensitive and not lead-owned; the circuit breaker allows the kind; an Edit
+    /// has an acceptance command and a Query none; free disk (Ruling 63); the sidekick
+    /// policy builds (a capability rule that does not parse refuses the brief); and
     /// acceptance admission (Ruling 14), which may ask the approver.
     pub async fn admit_brief(&self, step: StepId, brief: &TaskBrief) -> Result<(), Refusal> {
         let text = serde_json::to_string(brief).unwrap_or_default();
         self.check_lead_text(&text)?;
+        // A brief is admitted under the policy files as they are now (Ruling 87).
+        self.ensure_policy().await.map_err(Refusal)?;
         let plan = self.plan();
         let Some(s) = plan.step(step) else {
             return Err(Refusal(format!(
@@ -120,7 +123,12 @@ impl Supervisor {
     /// then, unless an allow rule covers it or it appears verbatim in a human message, the
     /// approver once (refused outright when unattended).
     async fn admit_acceptance(&self, brief: &TaskBrief) -> Result<(), Refusal> {
-        let mut policy = self.lead_overlay.apply(&self.base_policy, None);
+        let base = self
+            .base_policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut policy = self.lead_overlay.apply(&base, None);
         let unattended = policy.unattended;
         // Judged as if attended, so an Ask stays an Ask and only a real Deny refuses.
         policy.unattended = false;

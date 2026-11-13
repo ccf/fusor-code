@@ -17,10 +17,11 @@ use fusor_store::SessionId;
 use fusor_tools::reap::TaskMark;
 use tokio_util::sync::CancellationToken;
 
+use crate::approvals::Denials;
 use crate::clock::StepClock;
 use crate::gates::Baseline;
 use crate::machine::{Cx, StepCounters, TaskCounters};
-use crate::supervisor::Supervisor;
+use crate::supervisor::{Supervisor, lock};
 
 /// One task.
 pub(crate) struct Task {
@@ -87,6 +88,18 @@ pub(crate) struct Task {
     /// next result: a Query's result carries only these, so an unchecked finding never
     /// reaches the lead (Task 14).
     pub checked: Option<(Vec<Finding>, usize, usize)>,
+    /// The sidekick's approvals now pending: while any is, the step clock stops (Ruling 44).
+    pub asks_pending: u32,
+    /// The reviewer's denials of the task's asks (Ruling 12).
+    pub denials: Denials,
+    /// Whether the task's asks go to the user, after the reviewer's denial limit in an
+    /// attended session (Ruling 12).
+    pub user_channel: bool,
+    /// The base policy's rebuild generation when the task was claimed (Ruling 87).
+    pub policy_gen: u64,
+    /// The overlay of the task's current sidekick session, which a policy rebuild reaches it
+    /// through.
+    pub overlay: Option<Arc<fusor_policy::PolicyOverlay>>,
 }
 
 impl Task {
@@ -124,9 +137,11 @@ pub(crate) struct StepState {
     pub takeover: Option<crate::takeover::TakeoverMeter>,
 }
 
-/// A sidekick's inbox: its safe points report the step's deadline. A Blocked report and the
-/// budget or wall clock ending wait here for the lead's decision, so an answer or a raise
-/// resumes the same context (Ruling 67); every other pause ends the session.
+/// A sidekick's inbox: each safe point re-checks the policy files, rebuilding the policy on a
+/// change (Ruling 87), and reports the step's deadline, or a deadline at once when the task
+/// has left Running, so a parked or cancelled task sends no further request. A Blocked
+/// report and the budget or wall clock ending wait here for the lead's decision, so an answer
+/// or a raise resumes the same context (Ruling 67); every other pause ends the session.
 pub(crate) struct TaskInbox {
     pub clock: Arc<StepClock>,
     pub sup: Weak<Supervisor>,
@@ -136,9 +151,26 @@ pub(crate) struct TaskInbox {
 #[async_trait]
 impl Inbox for TaskInbox {
     async fn at_safe_point(&self) -> SafePoint {
+        let gone = match self.sup.upgrade() {
+            Some(sup) => {
+                sup.check_policy().await;
+                !lock(&sup.state)
+                    .tasks
+                    .get(&self.id)
+                    .is_some_and(|t| t.state == TaskState::Running && !t.cancel.is_cancelled())
+            }
+            None => true,
+        };
         SafePoint {
             events: Vec::new(),
-            deadline: self.clock.expired(),
+            deadline: gone || self.clock.expired(),
+        }
+    }
+
+    /// Before each tool call: a policy change applies from this call (Ruling 87).
+    async fn before_call(&self) {
+        if let Some(sup) = self.sup.upgrade() {
+            sup.check_policy().await;
         }
     }
 

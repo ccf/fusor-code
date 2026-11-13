@@ -577,6 +577,46 @@ fn overlay_gives_a_lead_the_supervisors_tasks_root() {
 }
 
 #[test]
+fn overlay_base_replaces_the_policy_from_the_next_call() {
+    let e = Env::new();
+    let base = e.lead(&["Bash(git *)"], PermissionMode::AcceptEdits, false);
+    let overlay = PolicyOverlay::default();
+    overlay.set_write_roots(vec![e.work.clone()]);
+    overlay.set_tasks_dir(Some(e.tasks.clone()));
+    assert_eq!(
+        bash(&overlay.apply(&base, None), "git log", &e.repo),
+        Decision::Allow
+    );
+    // A rebuilt policy with a new deny rule takes the session's place from the next call,
+    // and the overlay's own additions still apply over it (Ruling 87, amended 2026-11-13).
+    let mut rebuilt = base.clone();
+    rebuilt.deny.push(
+        fusor_policy::parse_rule(
+            "Bash(git log)",
+            RuleOrigin {
+                scope: Scope::User,
+                base_dir: e.repo.clone(),
+            },
+        )
+        .unwrap(),
+    );
+    overlay.set_base(Some(rebuilt));
+    let p = overlay.apply(&base, None);
+    assert!(matches!(
+        bash(&p, "git log", &e.repo),
+        Decision::Deny { .. }
+    ));
+    assert_eq!(p.extra_write_roots, vec![e.work.clone()]);
+    assert_eq!(p.tasks_dir.as_deref(), Some(e.tasks.as_path()));
+    // Cleared, the session's own policy applies again.
+    overlay.set_base(None);
+    assert_eq!(
+        bash(&overlay.apply(&base, None), "git log", &e.repo),
+        Decision::Allow
+    );
+}
+
+#[test]
 fn lead_writes_under_the_tasks_root_ask_in_every_mode() {
     let e = Env::new();
     for unattended in [false, true] {

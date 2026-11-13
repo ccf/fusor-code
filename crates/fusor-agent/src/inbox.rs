@@ -67,6 +67,11 @@ pub trait Inbox: Send + Sync {
     /// same user message.
     async fn at_safe_point(&self) -> SafePoint;
 
+    /// Called before each tool call is decided, so the runtime can bring the session's policy
+    /// up to date first: a policy change applies from the very next tool call, as Claude Code
+    /// applies settings edits (Ruling 87). Does nothing by default.
+    async fn before_call(&self) {}
+
     /// Called when the session would stop for `why`. `Some(events)` continues the session
     /// with them; `None` ends it with the outcome `why` names.
     async fn wait(&self, why: Pause, cancel: &CancellationToken) -> Option<Vec<LeadEvent>>;
