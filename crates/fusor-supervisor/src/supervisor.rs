@@ -627,20 +627,30 @@ impl Supervisor {
         // The clock is the step's, shared by every task on it (Ruling 57): it runs while any
         // of them is in Gates, or Running with the slot, not just the task that moved
         // (Greptile PRRT_kwDOVnmkic63ELM-).
+        st.steps
+            .get_mut(&step_id)
+            .ok_or(MoveError::NoTask)?
+            .counters = c.step;
+        Self::sync_clock(st, step_id);
+        self.notify.notify_waiters();
+        Ok(s.to)
+    }
+
+    /// Starts or stops `step`'s clock: it runs while any task on the step is in Gates, or
+    /// Running with the sidekick slot (Rulings 44 and 57).
+    fn sync_clock(st: &State, step: StepId) {
         let runs = st.tasks.values().any(|t| {
-            t.step == step_id
+            t.step == step
                 && (t.state == TaskState::Gates
                     || (t.state == TaskState::Running && t.slot.is_some()))
         });
-        let step = st.steps.get_mut(&step_id).ok_or(MoveError::NoTask)?;
-        step.counters = c.step;
-        if runs {
-            step.clock.start();
-        } else {
-            step.clock.stop();
+        if let Some(s) = st.steps.get(&step) {
+            if runs {
+                s.clock.start();
+            } else {
+                s.clock.stop();
+            }
         }
-        self.notify.notify_waiters();
-        Ok(s.to)
     }
 
     /// Whether task `id` is in a Lead decision entered by its step being superseded.
@@ -1126,11 +1136,18 @@ impl Supervisor {
         if let Some(h) = hook {
             h.await;
         }
-        if let Some(t) = lock(&self.state).tasks.get_mut(&id)
-            && t.generation == generation
         {
-            t.busy = false;
-            t.slot = None;
+            let mut st = lock(&self.state);
+            if let Some(t) = st.tasks.get_mut(&id)
+                && t.generation == generation
+            {
+                t.busy = false;
+                t.slot = None;
+                // A task can go idle still Running (a provider pause): without the slot it
+                // spends no step time.
+                let step = t.step;
+                Self::sync_clock(&st, step);
+            }
         }
         self.notify.notify_waiters();
     }

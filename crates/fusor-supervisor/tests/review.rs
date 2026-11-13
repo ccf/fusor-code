@@ -1502,3 +1502,32 @@ async fn keep_superseded_never_keeps_an_earlier_attempts_work() {
     assert!(out.is_error, "{}", out.content);
     assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::LeadDecision));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_paused_by_its_provider_spends_no_step_time() {
+    let h = H::new(Opts::default()).await;
+    h.router.sidekick(
+        "t1",
+        vec![Err(fusor_provider::ProviderError {
+            class: fusor_protocol::ErrorClass::SpendCap,
+            status: Some(402),
+            message: "spend cap".into(),
+            usage: None,
+        })],
+    );
+    let s = h.add_step("write done.txt").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    let ev = one_event(&h).await;
+    assert!(header(&ev).contains("status=\"paused\""), "{ev}");
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Running));
+    // The driver has gone idle once the lead's wait ends: nothing advances the task.
+    assert_eq!(h.next_events().await, None);
+    until("t1's driver to drop the slot", || {
+        !h.sup.task_holds_slot(TaskId(1))
+    })
+    .await;
+    let before = status(&h, "t1").await["elapsed_s"].as_u64().unwrap();
+    fusor_provider::retry::Clock::sleep(h.clock.as_ref(), Duration::from_secs(100)).await;
+    let after = status(&h, "t1").await["elapsed_s"].as_u64().unwrap();
+    assert_eq!(after, before, "the step clock ran while the run was paused");
+}
