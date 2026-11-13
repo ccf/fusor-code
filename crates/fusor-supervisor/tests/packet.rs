@@ -114,7 +114,7 @@ fn may_edit_tests_unflags_edits_but_not_removals() {
         modified("src/__snapshots__/x.snap"),
     ];
     let b = brief(&["tests/a.rs"], &["true"], true);
-    let flags = compute(&changes, &b, &[], vec![], &no_blobs);
+    let flags = compute(&changes, &b, &[], vec![], &no_blobs, &Limits::default());
     assert!(
         !flags
             .iter()
@@ -126,7 +126,7 @@ fn may_edit_tests_unflags_edits_but_not_removals() {
     }));
 
     let b = brief(&["tests/a.rs"], &["true"], false);
-    let flags = compute(&changes, &b, &[], vec![], &no_blobs);
+    let flags = compute(&changes, &b, &[], vec![], &no_blobs, &Limits::default());
     assert!(flags.contains(&Flag::ProtectedPath {
         path: "tests/a.rs".into(),
         class: ProtectedClass::Tests
@@ -150,6 +150,7 @@ fn hooks_path_change_is_in_tree_program() {
         &programs,
         vec![],
         &no_blobs,
+        &Limits::default(),
     );
     assert!(flags.contains(&Flag::InTreeProgram {
         path: ".githooks/pre-commit".into(),
@@ -186,7 +187,14 @@ fn outside_brief_mode_symlink_and_lockfile_are_flagged() {
             after: Some((0o120000, SHA_B.into())),
         },
     ];
-    let flags = compute(&changes, &b, &[], capture.clone(), &no_blobs);
+    let flags = compute(
+        &changes,
+        &b,
+        &[],
+        capture.clone(),
+        &no_blobs,
+        &Limits::default(),
+    );
     assert_eq!(flags[0], capture[0], "capture flags come first");
     // `src/` is the parent of a brief file; a top-level brief file does not widen to the root.
     assert!(!flags.contains(&Flag::OutsideBrief {
@@ -229,7 +237,14 @@ fn merge_approval_covers_build_ci_agent_git_meta_and_programs() {
     ];
     let changes: Vec<FileChange> = paths.iter().map(|p| modified(p)).collect();
     let b = brief(&["src/lib.rs"], &["true"], false);
-    let flags = compute(&changes, &b, &programs, vec![], &no_blobs);
+    let flags = compute(
+        &changes,
+        &b,
+        &programs,
+        vec![],
+        &no_blobs,
+        &Limits::default(),
+    );
     let want: Vec<PathBuf> = [
         ".gitattributes",
         ".githooks/pre-commit",
@@ -597,6 +612,7 @@ fn review_round_classes_are_flagged_and_gated() {
         &[],
         vec![],
         &no_blobs,
+        &Limits::default(),
     );
     assert_eq!(
         needs_merge_approval(&flags),
@@ -609,7 +625,14 @@ fn classify_returns_every_class() {
     let c = classify(Path::new("tests/Makefile"));
     assert_eq!(c, [ProtectedClass::BuildScripts, ProtectedClass::Tests]);
     let b = brief(&["src/lib.rs"], &["true"], true);
-    let flags = compute(&[removed("tests/Makefile")], &b, &[], vec![], &no_blobs);
+    let flags = compute(
+        &[removed("tests/Makefile")],
+        &b,
+        &[],
+        vec![],
+        &no_blobs,
+        &Limits::default(),
+    );
     assert!(flags.contains(&Flag::RemovedTest {
         path: "tests/Makefile".into()
     }));
@@ -629,6 +652,7 @@ fn in_tree_program_matches_any_case() {
         &programs,
         vec![],
         &no_blobs,
+        &Limits::default(),
     );
     assert!(flags.contains(&Flag::InTreeProgram {
         path: ".GitHooks/pre-commit".into(),
@@ -648,7 +672,14 @@ fn manifests_are_flagged_and_package_json_held_only_on_scripts() {
         "build.gradle.kts",
         "pom.xml",
     ] {
-        let flags = compute(&[modified(m)], &b, &[], vec![], &no_blobs);
+        let flags = compute(
+            &[modified(m)],
+            &b,
+            &[],
+            vec![],
+            &no_blobs,
+            &Limits::default(),
+        );
         assert!(
             flags.contains(&Flag::Manifest { path: m.into() }),
             "{m}: {flags:?}"
@@ -676,14 +707,28 @@ fn manifests_are_flagged_and_package_json_held_only_on_scripts() {
         path: "web/package.json".into(),
     };
     // Dependencies only: a manifest for review, no approval.
-    let flags = compute(&[change(SHA_B)], &b, &[], vec![], &blobs);
+    let flags = compute(
+        &[change(SHA_B)],
+        &b,
+        &[],
+        vec![],
+        &blobs,
+        &Limits::default(),
+    );
     assert!(
         flags.contains(&manifest) && !flags.contains(&tool),
         "{flags:?}"
     );
     assert!(needs_merge_approval(&flags).is_empty());
     // A changed `scripts` object needs approval.
-    let flags = compute(&[change(SHA_C)], &b, &[], vec![], &blobs);
+    let flags = compute(
+        &[change(SHA_C)],
+        &b,
+        &[],
+        vec![],
+        &blobs,
+        &Limits::default(),
+    );
     assert!(flags.contains(&tool), "{flags:?}");
     assert_eq!(
         needs_merge_approval(&flags),
@@ -691,7 +736,14 @@ fn manifests_are_flagged_and_package_json_held_only_on_scripts() {
     );
     // A side that does not parse, or cannot be read, counts as changed.
     for after in [SHA_D, SHA_E] {
-        let flags = compute(&[change(after)], &b, &[], vec![], &blobs);
+        let flags = compute(
+            &[change(after)],
+            &b,
+            &[],
+            vec![],
+            &blobs,
+            &Limits::default(),
+        );
         assert!(flags.contains(&tool), "{after}: {flags:?}");
     }
 }
@@ -732,7 +784,14 @@ fn added(path: &str) -> FileChange {
 fn runner_config_and_conftest_are_flagged_even_when_tests_may_change() {
     let b = brief(&["src/lib.rs"], &["pytest"], true);
     // The reviewer's Q2: a new conftest.py that skips everything.
-    let flags = compute(&[added("tests/conftest.py")], &b, &[], vec![], &no_blobs);
+    let flags = compute(
+        &[added("tests/conftest.py")],
+        &b,
+        &[],
+        vec![],
+        &no_blobs,
+        &Limits::default(),
+    );
     assert!(
         flags.contains(&Flag::ProtectedPath {
             path: "tests/conftest.py".into(),
@@ -746,7 +805,7 @@ fn runner_config_and_conftest_are_flagged_even_when_tests_may_change() {
         "sitecustomize.py",
         "a/b.pth",
     ] {
-        let flags = compute(&[added(p)], &b, &[], vec![], &no_blobs);
+        let flags = compute(&[added(p)], &b, &[], vec![], &no_blobs, &Limits::default());
         assert!(
             flags.contains(&Flag::ProtectedPath {
                 path: p.into(),
@@ -756,7 +815,14 @@ fn runner_config_and_conftest_are_flagged_even_when_tests_may_change() {
         );
     }
     // Other test files are still unflagged under may_edit_tests.
-    let flags = compute(&[added("tests/test_a.py")], &b, &[], vec![], &no_blobs);
+    let flags = compute(
+        &[added("tests/test_a.py")],
+        &b,
+        &[],
+        vec![],
+        &no_blobs,
+        &Limits::default(),
+    );
     assert!(
         !flags
             .iter()
@@ -789,6 +855,7 @@ fn flags_of(path: &str, before: Option<&str>, after: Option<&str>) -> Vec<Flag> 
         &[],
         vec![],
         &read,
+        &Limits::default(),
     )
 }
 
@@ -1192,4 +1259,114 @@ fn more_test_runner_config_is_classified() {
             "{p}"
         );
     }
+}
+
+#[test]
+fn indented_bracket_lines_in_setup_cfg_are_continuations() {
+    use ProtectedClass::ToolConfig;
+    // The reviewer's case, which pytest reads as one `[tool:pytest]` section.
+    let base = "[tool:pytest]\nmarkers =\n    [foo]\n";
+    let head = "[tool:pytest]\nmarkers =\n    [foo]\naddopts = --collect-only\n";
+    let flags = flags_of("setup.cfg", Some(base), Some(head));
+    assert!(gated(&flags, "setup.cfg", ToolConfig), "{flags:?}");
+    // An indented comment-looking line is a continuation value too.
+    let flags = flags_of(
+        "setup.cfg",
+        Some("[tool:pytest]\naddopts =\n    -q\n"),
+        Some("[tool:pytest]\naddopts =\n    -q\n    # -k nothing\n"),
+    );
+    assert!(gated(&flags, "setup.cfg", ToolConfig), "{flags:?}");
+    // A real header still ends the section.
+    let flags = flags_of(
+        "setup.cfg",
+        Some("[tool:pytest]\naddopts = -q\n[metadata]\nname = a\n"),
+        Some("[tool:pytest]\naddopts = -q\n[metadata]\nname = b\n"),
+    );
+    assert!(!gated(&flags, "setup.cfg", ToolConfig), "{flags:?}");
+}
+
+#[test]
+fn test_setup_files_are_flagged_like_conftest() {
+    for p in [
+        "src/setupTests.ts",
+        "jest.setup.js",
+        "web/vitest.setup.ts",
+        "test-setup.js",
+        "test/setup.js",
+    ] {
+        assert!(
+            classify(Path::new(p)).contains(&ProtectedClass::Tests),
+            "{p}"
+        );
+        let b = brief(&["src/lib.rs"], &["true"], true);
+        let flags = compute(&[added(p)], &b, &[], vec![], &no_blobs, &Limits::default());
+        assert!(
+            flags.contains(&Flag::ProtectedPath {
+                path: p.into(),
+                class: ProtectedClass::Tests
+            }),
+            "{p}: {flags:?}"
+        );
+    }
+    for p in ["vitest.workspace.ts", "vitest.projects.json"] {
+        assert!(
+            classify(Path::new(p)).contains(&ProtectedClass::TestRunnerConfig),
+            "{p}"
+        );
+    }
+}
+
+#[test]
+fn round_four_manifest_keys_are_gated() {
+    use ProtectedClass::{BuildScripts, ToolConfig};
+    let cases: &[(&str, &str, &str, ProtectedClass)] = &[
+        (
+            "pyproject.toml",
+            "[tool.hatch.envs.test]\n",
+            "[tool.hatch.envs.test]\nextra-args = [\"-k\", \"nothing\"]\n",
+            ToolConfig,
+        ),
+        (
+            "deno.json",
+            r#"{"test":{"include":["a"]}}"#,
+            r#"{"test":{"include":[]}}"#,
+            ToolConfig,
+        ),
+        (
+            "pyproject.toml",
+            "[tool.hatch.build]\n",
+            "[tool.hatch.build.hooks.custom]\npath = \"hook.py\"\n",
+            BuildScripts,
+        ),
+        (
+            "pyproject.toml",
+            "[tool.hatch.build]\n",
+            "[tool.hatch.build.targets.wheel.hooks.custom]\npath = \"hook.py\"\n",
+            BuildScripts,
+        ),
+    ];
+    for (path, before, after, class) in cases {
+        let flags = flags_of(path, Some(before), Some(after));
+        assert!(gated(&flags, path, *class), "{path} {after:?}: {flags:?}");
+    }
+}
+
+#[test]
+fn an_oversized_manifest_is_not_parsed_and_is_gated() {
+    let filler = "x".repeat(Limits::default().manifest_parse_bytes as usize);
+    let before = format!(r#"{{"name":"a","description":"{filler}"}}"#);
+    let after = format!(r#"{{"name":"b","description":"{filler}"}}"#);
+    let flags = flags_of("package.json", Some(&before), Some(&after));
+    assert!(
+        gated(&flags, "package.json", ProtectedClass::ToolConfig),
+        "{:?}",
+        flags.len()
+    );
+    // Under the cap the same change is review only.
+    let flags = flags_of(
+        "package.json",
+        Some(r#"{"name":"a"}"#),
+        Some(r#"{"name":"b"}"#),
+    );
+    assert!(!gated(&flags, "package.json", ProtectedClass::ToolConfig));
 }

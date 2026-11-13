@@ -7,8 +7,9 @@ use fusor_protocol::journal::FileChange;
 use fusor_protocol::task::{Flag, ProtectedClass, TaskBrief};
 use sha2::{Digest, Sha256};
 
+use crate::Limits;
 use crate::manifest::{gated_classes, is_manifest};
-use crate::protected::{classify, is_conftest};
+use crate::protected::{classify, is_test_setup};
 
 /// Lockfiles (Ruling 23): flagged `LockfileChanged` and kept out of the packet's hunks.
 pub const LOCKFILES: [&str; 12] = [
@@ -43,8 +44,8 @@ pub fn is_lockfile(path: &Path) -> bool {
 /// checks; `None` counts as unreadable.
 ///
 /// - A protected path is flagged once per class, except tests and snapshots (other than
-///   `conftest.py`) when the brief sets `may_edit_tests`; test-runner config is always
-///   flagged. A removed path in the tests class is always `RemovedTest`.
+///   test setup files such as `conftest.py`) when the brief sets `may_edit_tests`;
+///   test-runner config is always flagged. A removed path in the tests class is always `RemovedTest`.
 /// - `OutsideBrief` is a path not under any `brief.files` entry or that entry's parent
 ///   directory. A top-level entry's parent is the repo root, which would cover every path, so
 ///   it covers only the entry itself.
@@ -63,6 +64,7 @@ pub fn compute(
     program_paths: &[(String, PathBuf)],
     capture_flags: Vec<Flag>,
     read_blob: &dyn Fn(&str) -> Option<Vec<u8>>,
+    limits: &Limits,
 ) -> Vec<Flag> {
     let mut flags = capture_flags;
     let mut raise = |f: Flag| {
@@ -74,9 +76,9 @@ pub fn compute(
         let path = &c.path;
         let classes = classify(path);
         for &class in &classes {
-            // `may_edit_tests` covers test files only: never runner config or conftest.py.
+            // `may_edit_tests` covers test files only: never runner config or test setup files.
             let test_like = matches!(class, ProtectedClass::Tests | ProtectedClass::Snapshots)
-                && !is_conftest(path);
+                && !is_test_setup(path);
             if !(test_like && brief.may_edit_tests) {
                 raise(Flag::ProtectedPath {
                     path: path.clone(),
@@ -116,7 +118,8 @@ pub fn compute(
         if is_manifest(path) {
             raise(Flag::Manifest { path: path.clone() });
             let side = |s: &Option<(u32, String)>| s.as_ref().map(|(_, sha)| read_blob(sha));
-            for class in gated_classes(path, side(&c.before), side(&c.after)) {
+            let sides = (side(&c.before), side(&c.after));
+            for class in gated_classes(path, sides.0, sides.1, limits.manifest_parse_bytes) {
                 raise(Flag::ProtectedPath {
                     path: path.clone(),
                     class,

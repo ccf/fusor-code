@@ -832,6 +832,7 @@ fn runner_config_is_reset_or_removed_in_the_gate_commit() {
             ("jest.config.js", Some("module.exports = {testMatch: []}\n")),
             ("sitecustomize.py", Some("import os\n")),
             ("tests/conftest.py", Some("collect_ignore_glob = ['*']\n")),
+            ("jest.setup.js", Some("jest.retryTimes(10)\n")),
             ("tests/test_b.py", Some("def test_b(): pass\n")),
         ],
     );
@@ -847,6 +848,10 @@ fn runner_config_is_reset_or_removed_in_the_gate_commit() {
         // conftest.py goes unless tests may change; other new tests stay.
         assert_eq!(
             fx.blob_at(&at.sha, "tests/conftest.py").is_some(),
+            may_edit_tests
+        );
+        assert_eq!(
+            fx.blob_at(&at.sha, "jest.setup.js").is_some(),
             may_edit_tests
         );
         assert!(fx.blob_at(&at.sha, "tests/test_b.py").is_some());

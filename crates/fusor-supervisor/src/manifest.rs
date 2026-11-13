@@ -8,9 +8,11 @@
 //!   `nyc`
 //! - `package.yaml`: never parsed (a YAML parser can be made to overflow its stack or expand
 //!   aliases without bound), so every change to it is gated
-//! - `deno.json`, `deno.jsonc`: `tasks`
+//! - `deno.json`, `deno.jsonc`: `tasks`, `test`
 //! - `pyproject.toml`: `tool.pytest*`, `tool.coverage*`, `tool.tox`, `tool.poe`,
-//!   `tool.taskipy`, `tool.pdm.scripts`, `tool.rye.scripts`, `tool.hatch.envs.*.scripts`,
+//!   `tool.taskipy`, `tool.pdm.scripts`, `tool.rye.scripts`, `tool.hatch.envs.*.scripts`
+//!   and `.extra-args`, `tool.hatch.build.hooks` and `tool.hatch.build.targets.*.hooks`
+//!   (build scripts),
 //!   `project.entry-points.pytest11`, and `build-system.backend-path` (a build script)
 //! - `Cargo.toml` (`[project]` read as `[package]`; both at once is refused):
 //!   `package.autotests`, `package.autobenches`, `[[test]]`, `[[bench]]`, `test`, `harness`
@@ -19,7 +21,8 @@
 //! - `setup.cfg`: `[tool:pytest]`
 //!
 //! Each side is parsed strictly. A side that cannot be read or parsed, that is not a table at
-//! the top, or that names a watched key twice counts as changed, so the path is gated.
+//! the top, that names a watched key twice, or that is over `Limits.manifest_parse_bytes`
+//! counts as changed, so the path is gated.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -85,10 +88,13 @@ type Watched = BTreeMap<String, String>;
 /// The classes a change to `path` from `before` to `after` (`None`: absent; `Some(None)`:
 /// present but unreadable) touches through its watched keys. Empty when `path` is not a
 /// manifest with watched keys, or none of them changed.
+///
+/// A side over `max_bytes` is not parsed and counts as changed.
 pub fn gated_classes(
     path: &Path,
     before: Option<Option<Vec<u8>>>,
     after: Option<Option<Vec<u8>>>,
+    max_bytes: u64,
 ) -> Vec<ProtectedClass> {
     let Some(k) = kind(path) else {
         return Vec::new();
@@ -97,6 +103,7 @@ pub fn gated_classes(
         match s {
             None => Ok(Watched::new()),
             Some(None) => Err(()),
+            Some(Some(bytes)) if bytes.len() as u64 > max_bytes => Err(()),
             Some(Some(bytes)) => watched(k, &bytes),
         }
     };
@@ -106,7 +113,10 @@ pub fn gated_classes(
     let mut classes = Vec::new();
     for key in b.keys().chain(a.keys()) {
         if b.get(key) != a.get(key) {
-            let class = if key == "package.build" || key == "build-system.backend-path" {
+            let build = key == "package.build"
+                || key == "build-system.backend-path"
+                || (key.starts_with("tool.hatch.build.") && key.ends_with("hooks"));
+            let class = if build {
                 ProtectedClass::BuildScripts
             } else {
                 ProtectedClass::ToolConfig
@@ -123,7 +133,7 @@ fn watched(k: Kind, bytes: &[u8]) -> Result<Watched, ()> {
     let text = std::str::from_utf8(bytes).map_err(|_| ())?;
     match k {
         Kind::Node => json_keys(text, &NODE_KEYS),
-        Kind::Deno => json_keys(text, &["tasks"]),
+        Kind::Deno => json_keys(text, &["tasks", "test"]),
         // Never parsed: YAML parsers recurse and expand aliases without bound, so a crafted
         // file could crash Fusor. Every change counts.
         Kind::NodeYaml => Err(()),
@@ -155,14 +165,30 @@ fn pyproject_keys(doc: &toml_edit::DocumentMut) -> Result<Watched, ()> {
                 put(format!("tool.{tool_name}.scripts"), scripts);
             }
         }
-        let envs = table(tool.get("hatch"))?
-            .map(|h| table(h.get("envs")))
-            .transpose()?
-            .flatten();
-        if let Some(envs) = envs {
+        let hatch = table(tool.get("hatch"))?;
+        if let Some(envs) = hatch.map(|h| table(h.get("envs"))).transpose()?.flatten() {
             for (env, item) in envs.iter() {
-                if let Some(scripts) = table(Some(item))?.and_then(|e| e.get("scripts")) {
-                    put(format!("tool.hatch.envs.{env}.scripts"), scripts);
+                let Some(env_table) = table(Some(item))? else {
+                    continue;
+                };
+                for key in ["scripts", "extra-args"] {
+                    if let Some(v) = env_table.get(key) {
+                        put(format!("tool.hatch.envs.{env}.{key}"), v);
+                    }
+                }
+            }
+        }
+        // Build hooks run code at build time: `[tool.hatch.build.hooks.*]` and each
+        // target's `[tool.hatch.build.targets.*.hooks.*]`.
+        if let Some(build) = hatch.map(|h| table(h.get("build"))).transpose()?.flatten() {
+            if let Some(hooks) = build.get("hooks") {
+                put("tool.hatch.build.hooks".into(), hooks);
+            }
+            if let Some(targets) = table(build.get("targets"))? {
+                for (target, item) in targets.iter() {
+                    if let Some(hooks) = table(Some(item))?.and_then(|t| t.get("hooks")) {
+                        put(format!("tool.hatch.build.targets.{target}.hooks"), hooks);
+                    }
                 }
             }
         }
@@ -325,8 +351,13 @@ fn value_json(v: &toml_edit::Value) -> Value {
     }
 }
 
-/// The lines of the INI section `name`, trimmed, without blanks and comments. A section
-/// header that appears twice is refused.
+/// The lines of the INI section `name`, read as pytest's iniconfig reads `setup.cfg` and
+/// `tox.ini`: a line whose first character is `#` or `;` is a comment; one whose first
+/// character is `[` is a section header, after any `#` or `;` comment on it is dropped; one
+/// that starts with whitespace continues the value before it, whatever it holds, so an
+/// indented `[foo]` is not a header. A `[` line that is not a clean header, or a section
+/// header that appears twice, is refused. Lines are kept with their leading whitespace, which
+/// tells a continuation from a new key.
 fn ini_section(text: &str, name: &str) -> Result<Watched, ()> {
     let mut out = Watched::new();
     let (mut current, mut body): (Option<String>, Vec<&str>) = (None, Vec::new());
@@ -338,13 +369,11 @@ fn ini_section(text: &str, name: &str) -> Result<Watched, ()> {
         body.clear();
     };
     for line in text.lines() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
+        if line.trim().is_empty() || line.starts_with(['#', ';']) {
             continue;
         }
-        if t.starts_with('[') {
-            // As iniconfig does: a comment after the header is dropped first.
-            let header = t.split(['#', ';']).next().unwrap_or("").trim_end();
+        if line.starts_with('[') {
+            let header = line.split(['#', ';']).next().unwrap_or("").trim_end();
             let h = header
                 .strip_prefix('[')
                 .and_then(|h| h.strip_suffix(']'))
@@ -357,7 +386,7 @@ fn ini_section(text: &str, name: &str) -> Result<Watched, ()> {
             seen.push(h.clone());
             current = Some(h);
         } else {
-            body.push(t);
+            body.push(line.trim_end());
         }
     }
     flush(&current, &mut body, &mut out);

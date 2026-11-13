@@ -137,8 +137,14 @@ fn by_pattern(name: &str) -> Vec<ProtectedClass> {
         || name.starts_with(".nycrc")
         || name.starts_with(".c8rc")
         || name.starts_with("babel.config.")
-        || name.starts_with(".babelrc");
-    if tests {
+        || name.starts_with(".babelrc")
+        || name.starts_with("vitest.workspace.")
+        || name.starts_with("vitest.projects.");
+    // Test setup files other than `test/setup.*`, which the `test/` directory covers.
+    let setup = ["setuptests.", "jest.setup.", "vitest.setup.", "test-setup."]
+        .iter()
+        .any(|p| name.starts_with(p));
+    if tests || setup {
         found.push(ProtectedClass::Tests);
     }
     if test_config {
@@ -177,21 +183,36 @@ fn inner_word(name: &str, word: &str) -> bool {
     name.find(word).is_some_and(|i| i + word.len() < name.len())
 }
 
-/// `conftest.py`: a test file that can skip or rewrite every test, so it is flagged even
-/// when tests may change, and kept out of the gate commit unless they may.
+/// `conftest.py`, one of the test setup files of [`is_test_setup`].
 pub const CONFTEST: &str = "conftest.py";
 
-/// Whether `path` is a `conftest.py`, in any case.
-pub fn is_conftest(path: &Path) -> bool {
-    path.file_name()
-        .is_some_and(|n| n.eq_ignore_ascii_case(CONFTEST))
+/// Whether `path` is a test setup file: one that can skip or rewrite every test, so it is
+/// flagged even when tests may change, and kept out of the gate commit unless they may.
+/// `conftest.py`, `setupTests.*`, `jest.setup.*`, `vitest.setup.*` and `test-setup.*` at any
+/// depth, and `setup.*` in a `test/` directory, in any case.
+pub fn is_test_setup(path: &Path) -> bool {
+    let Some(name) = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+    else {
+        return false;
+    };
+    let in_test_dir = path
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|d| d.eq_ignore_ascii_case("test"));
+    name == CONFTEST
+        || ["setuptests.", "jest.setup.", "vitest.setup.", "test-setup."]
+            .iter()
+            .any(|p| name.starts_with(p))
+        || (in_test_dir && name.starts_with("setup."))
 }
 
 /// Whether the gate commit puts `path` back to its base version (Ruling 21): its base blob
 /// when `in_base`, else no file at all, since absent is its base version.
 ///
 /// - Test-runner config always, new or changed.
-/// - `conftest.py`, new or changed, unless `may_edit_tests`.
+/// - Test setup files ([`is_test_setup`]), new or changed, unless `may_edit_tests`.
 /// - Other tests and snapshots that exist at base, unless `may_edit_tests`.
 /// - Lint and type config that exists at base, except `pyproject.toml`, which also carries
 ///   build metadata and dependencies.
@@ -202,7 +223,7 @@ pub fn restores_base(path: &Path, may_edit_tests: bool, in_base: bool) -> bool {
     if classes.contains(&ProtectedClass::TestRunnerConfig) {
         return true;
     }
-    if is_conftest(path) && !may_edit_tests {
+    if is_test_setup(path) && !may_edit_tests {
         return true;
     }
     in_base
