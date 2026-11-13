@@ -786,6 +786,20 @@ async fn lead_bash_reaching_the_tasks_root_by_other_routes_is_stripped() {
         "echo \"$(cd lnk && env)\"".to_string(),
         // A directory known only at run time: only the empty-prefix rule sees it.
         "cd \"$NOT_SET_HERE\"; env".to_string(),
+        // Chained directory changes: each word is read from where the cds before it lead
+        // (PRRT_kwDOVnmkic63JT0c).
+        format!(
+            "cd {} && cd state/fusor/tasks/s1/t1/work && env",
+            home.join(".local").display()
+        ),
+        "cd .. && cd home/.local/state/fusor/tasks/s1/t1/work && env".to_string(),
+        "pushd .. >/dev/null && cd home/.local && cd state/fusor/tasks/s1/t1/work && env"
+            .to_string(),
+        // A cd whose target cannot be resolved when the command is read: a link the
+        // command makes first, to a place no word names.
+        "ln -s \"$(cat where.txt)\" made && cd made && env".to_string(),
+        // `cd -` goes back to a place not tracked.
+        "cd -; env".to_string(),
         // A literal part in the tasks root before a run-time part.
         "cat \"lnk/$NOT_SET_HERE\" 2>/dev/null; env".to_string(),
         // A name the command assigns is never expanded from the parent environment, even
@@ -808,9 +822,11 @@ async fn lead_bash_reaching_the_tasks_root_by_other_routes_is_stripped() {
     // Plain commands in the repo keep the lead's environment, run-time words included
     // when their literal part is not in the tasks root (review n2). `false &&` keeps git
     // and gh from running; only the words matter.
+    std::fs::create_dir_all(f.root.join("src/lib")).unwrap();
     for command in [
         "env",
         "cd . && env",
+        "cd src && cd lib && cd .. && env",
         "ls ~ >/dev/null; env",
         "false && git push origin \"HEAD:refs/heads/$BR\"; env",
         "false && git commit -m \"a/b in $BR\"; env",

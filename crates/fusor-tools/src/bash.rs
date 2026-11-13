@@ -88,11 +88,18 @@ fn in_tasks_dir(
         None => Default::default(),
     };
     let env = &fixed;
+    // Every directory the command may be in by now: its cwd, and where each `cd` or `pushd`
+    // so far leads from any of them (PRRT_kwDOVnmkic63JT0c). A union, so a `cd` inside a
+    // subshell or a failed branch only adds places.
+    let mut dirs: Vec<PathBuf> = vec![cwd.to_path_buf()];
+    let in_any = |dirs: &[PathBuf], w: &str| dirs.iter().any(|d| under(&d.join(w)));
     for c in &cmds {
-        let mover = c
-            .argv
-            .first()
-            .is_some_and(|n| matches!(n.rsplit('/').next(), Some("cd" | "pushd")));
+        let name = c.argv.first().map(|n| n.rsplit('/').next().unwrap_or(n));
+        let mover = matches!(name, Some("cd" | "pushd"));
+        // `popd`, `cd -` and the like go back to a place not tracked here.
+        if matches!(name, Some("popd")) {
+            return true;
+        }
         let mut after_c = false;
         let words = c
             .argv
@@ -109,14 +116,35 @@ fn in_tasks_dir(
             let w = expand(value, env);
             if let Some(at) = w.find(['$', '`']) {
                 let prefix = &w[..at];
-                if (dir_arg || w.contains('/')) && (prefix.is_empty() || under(&cwd.join(prefix))) {
+                if (dir_arg || w.contains('/')) && (prefix.is_empty() || in_any(&dirs, prefix)) {
                     return true;
                 }
                 continue;
             }
-            if !w.is_empty() && under(&cwd.join(&w)) {
+            if !w.is_empty() && in_any(&dirs, &w) {
                 return true;
             }
+        }
+        if mover {
+            // The target: the first operand, or home with none.
+            let target = c.argv[1..]
+                .iter()
+                .find(|a| !a.starts_with('-') || a.as_str() == "-")
+                .map(|a| expand(&substitutions(a), env))
+                .or_else(|| env.get("HOME").cloned());
+            let Some(target) = target.filter(|t| t != "-" && !t.contains(['$', '`'])) else {
+                return true;
+            };
+            let reached: Vec<PathBuf> = dirs
+                .iter()
+                .filter_map(|d| std::fs::canonicalize(d.join(&target)).ok())
+                .collect();
+            // A target that resolves from none of them leaves where later words lead
+            // unknown.
+            if reached.is_empty() {
+                return true;
+            }
+            dirs.extend(reached);
         }
     }
     false
