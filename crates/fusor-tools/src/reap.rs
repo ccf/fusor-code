@@ -516,6 +516,14 @@ fn runs_fusor(pid: i32, info: &Info) -> bool {
     fusor(pid) && fusor(info.ppid) && os::info(info.ppid).is_some_and(|p| p.ppid == me && !p.zombie)
 }
 
+// The limit of the own-fork rule (`runs_fusor` with `unmarked_fork`): it judges a process by
+// its parent, its executable and its two marks, so a direct child of Fusor that drops both
+// marks (scrubs `FUSOR_TASK` and closes the marker descriptor) and then executes the Fusor
+// binary itself is skipped as an unexecuted fork: never killed and never reported. That is
+// outside what Ruling 73 guarantees, which covers processes that keep a mark; a process that
+// drops both marks is unmarked by design, and the sandbox (plan 2) is what confines one that
+// sets out to evade the reaper.
+
 /// Whether a fork [`runs_fusor`] found carries no mark of its own: no environment mark, and no
 /// marker (of `markers`, or any, when none are given) on [`MARK_FD`]. Such a fork holds every
 /// descriptor Fusor had open, any task's marker among them, until its exec closes them, so it
