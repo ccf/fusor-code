@@ -34,17 +34,38 @@ pub(crate) fn program(name: &str, args: &[String]) -> Option<Program> {
     match name.as_str() {
         "sed" | "gsed" => Some(sed(args)),
         "awk" | "gawk" | "mawk" | "nawk" => Some(awk(args)),
-        "uv" | "poetry" | "pipx" if args.first().is_some_and(|a| a == "run") => {
-            runner(&name, &args[1..])
-        }
+        "uv" | "poetry" | "pipx" | "hatch" => runner_subcommand(&name, args),
+        "uvx" => runner(&name, args, 1),
         n => interpreter(n, args),
     }
 }
 
-/// `uv run`, `poetry run` and `pipx run`: what follows is judged as its own command. An
-/// option before it (`--with PKG`, `--spec PKG`) may take a value, so where the command
-/// starts cannot be told: a hazard.
-fn runner(name: &str, rest: &[String]) -> Option<Program> {
+/// `uv`, `poetry`, `pipx` and `hatch`: an option before the subcommand may take a value
+/// or change what runs, so it is a hazard. `run`, `exec` and `uv tool run` run a program,
+/// judged as its own command; any other subcommand (`uv sync`, `poetry install`) is an
+/// ordinary command.
+fn runner_subcommand(name: &str, args: &[String]) -> Option<Program> {
+    let first = args.first()?;
+    if first.starts_with('-') {
+        return Some(Program {
+            hazard: Some(format!(
+                "{name} takes {first} before its subcommand, so what it runs cannot be told"
+            )),
+            ..Program::default()
+        });
+    }
+    match (first.as_str(), args.get(1).map(String::as_str)) {
+        ("tool", Some("run")) if name == "uv" => runner(name, &args[2..], 3),
+        ("run" | "exec", _) => runner(name, &args[1..], 2),
+        _ => None,
+    }
+}
+
+/// A runner's command, `rest`, judged as its own command; `skip` is how many of the
+/// runner's arguments come before it, plus the command itself. An option before the
+/// command (`--with PKG`, `--spec PKG`) may take a value, so where the command starts
+/// cannot be told: a hazard.
+fn runner(name: &str, rest: &[String], skip: usize) -> Option<Program> {
     let (cmd, args) = rest.split_first()?;
     if cmd.starts_with('-') {
         return Some(Program {
@@ -55,9 +76,9 @@ fn runner(name: &str, rest: &[String]) -> Option<Program> {
         });
     }
     let mut prog = program(cmd, args)?;
-    // Indexes are into the runner's arguments: `run` and the command come first.
+    // Indexes are into the runner's arguments: the subcommand and the command come first.
     for w in &mut prog.words {
-        *w += 2;
+        *w += skip;
     }
     Some(prog)
 }

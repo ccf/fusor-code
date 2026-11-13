@@ -1507,3 +1507,37 @@ fn runners_modules_and_more_interpreters() {
     assert_unattended_deny(&bash(&lead, "uv run python -c x", &e.repo));
     assert_unattended_deny(&bash(&lead, "python3 -m timeit 1", &e.repo));
 }
+
+/// PR #35: an option before a runner's subcommand cannot hide the program it runs.
+#[test]
+fn runner_options_before_the_subcommand_are_sticky() {
+    let e = Env::new();
+    let allow = [
+        "Bash(uv:*)",
+        "Bash(poetry:*)",
+        "Bash(pipx:*)",
+        "Bash(hatch:*)",
+        "Bash(uvx:*)",
+    ];
+    for cmd in [
+        "uv -q run python3 -c 'print(1)'",
+        "uv --quiet run python3 -c 'print(1)'",
+        "poetry -v run python -c 'print(1)'",
+        "hatch -v run python -c x",
+        "hatch run python -c x",
+        "uv tool run python -c x",
+        "uvx python -c x",
+    ] {
+        assert_sticky(&e, &allow, cmd);
+    }
+    let lead = e.lead(&allow, PermissionMode::Default, true);
+    assert_unattended_deny(&bash(&lead, "uv -q run python3 -c 'print(1)'", &e.repo));
+    for cmd in [
+        "uv run pytest",
+        "uv sync",
+        "uv pip install -e .",
+        "poetry install",
+    ] {
+        assert_allowed_du(&e, &allow, cmd);
+    }
+}
