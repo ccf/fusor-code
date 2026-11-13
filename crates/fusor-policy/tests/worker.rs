@@ -577,6 +577,74 @@ fn overlay_gives_a_lead_the_supervisors_tasks_root() {
 }
 
 #[test]
+fn lead_writes_under_the_tasks_root_ask_in_every_mode() {
+    let e = Env::new();
+    for unattended in [false, true] {
+        for mode in [
+            PermissionMode::Default,
+            PermissionMode::AcceptEdits,
+            PermissionMode::BypassPermissions,
+        ] {
+            let base = e.lead(
+                &["Write(**)", "Edit(**)", "Bash(cp *)", "Bash(echo *)"],
+                mode,
+                unattended,
+            );
+            let overlay = PolicyOverlay::default();
+            overlay.set_write_roots(vec![e.work.clone()]);
+            let p = overlay.apply(&base, None);
+            let sticky = |d: Decision, what: &str| {
+                if unattended {
+                    assert_unattended_deny(&d);
+                } else {
+                    assert_ask(&d);
+                }
+                let _ = what;
+            };
+            // The takeover root itself is writable.
+            if mode != PermissionMode::Default {
+                assert_eq!(
+                    write(&p, &e.work.join("src/a.rs"), &e.repo),
+                    Decision::Allow,
+                    "{mode:?}"
+                );
+            }
+            // The sibling's work/, the task's own notes/, and the tasks root are not, by any
+            // tool and through any link.
+            for path in [
+                e.sibling.join("work/a.rs"),
+                e.task.join("notes/x.md"),
+                e.tasks.join("x"),
+            ] {
+                sticky(write(&p, &path, &e.repo), "write");
+                sticky(edit(&p, &path, &e.repo), "edit");
+                sticky(
+                    call(
+                        &p,
+                        "NotebookEdit",
+                        json!({"notebook_path": path.to_str().unwrap(), "new_source": "x"}),
+                        &e.repo,
+                    ),
+                    "notebook",
+                );
+                let t = path.display();
+                sticky(bash(&p, &format!("cp README.md {t}"), &e.repo), "cp");
+                sticky(bash(&p, &format!("echo x > {t}"), &e.repo), "redirect");
+            }
+            sticky(write(&p, &e.work.join("../notes/x.md"), &e.repo), "dotdot");
+        }
+    }
+    // Without a write root, the task's own work/ asks too.
+    let base = e.lead(&["Write(**)"], PermissionMode::BypassPermissions, false);
+    assert_ask(&write(&base, &e.work.join("a.rs"), &e.repo));
+    // A path outside the tasks root keeps M0's bypass.
+    assert_eq!(
+        write(&base, &e.base.join("elsewhere/a"), &e.repo),
+        Decision::Allow
+    );
+}
+
+#[test]
 fn lead_git_in_a_task_dir_asks_even_inside_a_write_root() {
     let e = Env::new();
     for unattended in [false, true] {

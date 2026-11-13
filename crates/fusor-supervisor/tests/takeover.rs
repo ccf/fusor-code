@@ -199,6 +199,23 @@ async fn takeover_gives_lead_write_access_to_work_dir_only() {
     }
     // The sibling's checkout gains nothing either way round.
     assert_ne!(write(&p, &w2.join("done.txt"), &w2), Decision::Allow);
+    // In bypassPermissions too, only the takeover root is writable under the tasks root
+    // (review D1).
+    let bypass = h.overlay.apply(
+        &Policy {
+            mode: PermissionMode::BypassPermissions,
+            ..h.policy.clone()
+        },
+        None,
+    );
+    assert_eq!(write(&bypass, &file, &h.repo.user), Decision::Allow);
+    for path in [w2.join("done.txt"), h.task_dir(1).join("notes/x.md")] {
+        assert!(
+            matches!(write(&bypass, &path, &h.repo.user), Decision::Ask { .. }),
+            "{}",
+            path.display()
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

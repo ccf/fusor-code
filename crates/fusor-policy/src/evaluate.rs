@@ -164,6 +164,8 @@ struct Ctx<'a> {
     worker: Option<WorkerCx>,
     /// The tasks root, in all its forms; empty for a worker, whose own limits cover it.
     tasks: Vec<PathBuf>,
+    /// The extra write roots alone (a takeover's `work/`), in all their forms.
+    extra: Vec<PathBuf>,
 }
 
 impl<'a> Ctx<'a> {
@@ -185,7 +187,20 @@ impl<'a> Ctx<'a> {
                 (None, Some(t)) => forms(t),
                 _ => Vec::new(),
             },
+            extra: p.extra_write_roots.iter().flat_map(|r| forms(r)).collect(),
         }
+    }
+
+    /// For a lead, whether a write to `path` lands in the tasks root outside every active
+    /// write root: no lead flow needs one, so it needs a person in every mode, bypass
+    /// included (review D1). A path through a link that cannot be resolved counts as
+    /// outside the roots.
+    fn writes_tasks_dir(&self, path: &Path) -> bool {
+        let in_root = !has_unresolved_link(path)
+            && forms(path)
+                .iter()
+                .all(|f| self.extra.iter().any(|r| f.starts_with(r)));
+        self.in_tasks_dir(path) && !in_root
     }
 
     /// For a lead, whether `dir` lies in the tasks root, as written or with its links
@@ -440,6 +455,14 @@ pub fn evaluate(p: &Policy, call: &ToolCall) -> Decision {
     } else {
         Decision::Ask { reason }
     }
+}
+
+/// The reason a lead write under the tasks root asks (review D1).
+fn tasks_dir_write(what: &str, path: &Path) -> String {
+    format!(
+        "{what} writes {}, under the tasks root and outside the task you took over",
+        path.display()
+    )
 }
 
 fn show(c: &SimpleCommand) -> String {
@@ -1077,6 +1100,16 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     // directory a `cd`, `pushd` or `git -C` may have moved to, as write operands do.
     for c in &cmds {
         for target in c.redirects.iter().filter_map(|r| r.output_file()) {
+            if let Some(path) = cwds
+                .iter()
+                .flat_map(|cwd| resolve(target, cwd, &p.home))
+                .find(|path| cx.writes_tasks_dir(path))
+            {
+                asks.push((
+                    AskKind::Sticky,
+                    tasks_dir_write(&format!("`{}`", show(c)), &path),
+                ));
+            }
             if cwds
                 .iter()
                 .flat_map(|cwd| resolve(target, cwd, &p.home))
@@ -1145,6 +1178,12 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                         rule_text(r)
                     ));
                 }
+            }
+            if let Some(path) = paths.iter().find(|path| cx.writes_tasks_dir(path)) {
+                asks.push((
+                    AskKind::Sticky,
+                    tasks_dir_write(&format!("`{}`", show(c)), path),
+                ));
             }
             if paths
                 .iter()
@@ -2279,6 +2318,9 @@ fn edit(cx: &Ctx, call: &ToolCall) -> Outcome {
     }
     if p.mode == PermissionMode::Plan {
         return Outcome::Deny("plan mode does not change files".into());
+    }
+    if let Some(path) = paths.iter().find(|path| cx.writes_tasks_dir(path)) {
+        return Outcome::Ask(AskKind::Sticky, tasks_dir_write(call.tool, path));
     }
     for path in &paths {
         if let Some(r) = path_rule(p, RuleKind::Ask, call.tool, path, call.cwd) {
