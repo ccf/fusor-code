@@ -888,3 +888,34 @@ fn many_long_cited_paths_do_not_stop_the_listing() {
     assert_eq!(kept, vec![f("README.md", 1, 1, "hello")]);
     assert_eq!(dropped, 1_000);
 }
+
+#[test]
+fn a_cited_directory_is_listed_as_one_entry_and_dropped() {
+    let fx = Fx::new();
+    let names: Vec<String> = (0..200).map(|i| format!("src/f{i:03}.rs")).collect();
+    let mut files: Vec<(&str, Option<&str>)> =
+        names.iter().map(|n| (n.as_str(), Some("x\n"))).collect();
+    files.push(("a/b/c.txt", Some("deep\n")));
+    let base = fx.commit(&fx.base, &files);
+    // The lookup names the entry itself and never walks a directory's children.
+    let listed =
+        fx.h.ls_tree_paths(&base, &[std::path::Path::new("src")])
+            .unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].kind, "tree");
+    let (kept, dropped) = citations::check(
+        &fx.h,
+        &base,
+        vec![
+            f("src", 1, 1, "x"),
+            f("a/b/c.txt", 1, 1, "deep"),
+            f("src/f007.rs", 1, 1, "x"),
+        ],
+        &Limits::default(),
+    );
+    assert_eq!(
+        kept,
+        vec![f("a/b/c.txt", 1, 1, "deep"), f("src/f007.rs", 1, 1, "x")]
+    );
+    assert_eq!(dropped, 1);
+}

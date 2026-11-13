@@ -679,9 +679,10 @@ impl HarnessRepo {
         self.ls_tree_args(&args)
     }
 
-    /// The entries of `tree` (a tree or commit) at or under each of `paths`, recursively, each
-    /// path taken literally (`--literal-pathspecs`, so `*` or `:(glob)` match only themselves).
-    /// No paths lists nothing.
+    /// The entry of `tree` (a tree or commit) at each of `paths` that exists, each path taken
+    /// literally (`--literal-pathspecs`, so `*` or `:(glob)` match only themselves). A path
+    /// naming a directory gives its own `tree` entry, never its children (no `-r`), and a path
+    /// through a link names nothing. No paths lists nothing.
     pub fn ls_tree_paths(
         &self,
         tree: &GitSha,
@@ -690,7 +691,7 @@ impl HarnessRepo {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
-        let mut args: Vec<&OsStr> = ["--literal-pathspecs", "ls-tree", "-r", "-z", "--full-tree"]
+        let mut args: Vec<&OsStr> = ["--literal-pathspecs", "ls-tree", "-z", "--full-tree"]
             .map(OsStr::new)
             .to_vec();
         args.push(OsStr::new(tree.as_str()));
