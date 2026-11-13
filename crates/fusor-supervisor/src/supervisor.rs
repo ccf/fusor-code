@@ -472,7 +472,8 @@ impl Supervisor {
         }
     }
 
-    /// Runs `hook` before each task's first capture of a Report Done, for tests.
+    /// Runs `hook` before each task's first capture of a Report Done (Edit) or its citation
+    /// check (Query), for tests.
     #[doc(hidden)]
     pub fn set_before_capture(&self, hook: IdleHook) {
         *lock(&self.before_capture) = Some(hook);
