@@ -122,12 +122,22 @@ fn by_pattern(name: &str) -> Vec<ProtectedClass> {
         || (name.starts_with("test_") && name.ends_with(".py"))
         || inner_word(name, ".test.")
         || inner_word(name, ".spec.");
-    // `jest.config.*`, `vitest.config.*`, `.mocharc*`, `karma.conf.*`, `phpunit.xml*`
+    // `jest.config.*`, `vitest.config.*`, `.mocharc*`, `karma.conf.*`, `phpunit.xml*`,
+    // `vite.config.*`, `playwright.config.*`, `cypress.config.*`, `ava.config.*`, `.nycrc*`,
+    // `.c8rc*`, `babel.config.*`, `.babelrc*`
     let test_config = name.starts_with("jest.config.")
         || name.starts_with("vitest.config.")
         || name.starts_with(".mocharc")
         || name.starts_with("karma.conf.")
-        || name.starts_with("phpunit.xml");
+        || name.starts_with("phpunit.xml")
+        || name.starts_with("vite.config.")
+        || name.starts_with("playwright.config.")
+        || name.starts_with("cypress.config.")
+        || name.starts_with("ava.config.")
+        || name.starts_with(".nycrc")
+        || name.starts_with(".c8rc")
+        || name.starts_with("babel.config.")
+        || name.starts_with(".babelrc");
     if tests {
         found.push(ProtectedClass::Tests);
     }

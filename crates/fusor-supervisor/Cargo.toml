@@ -17,7 +17,6 @@ serde.workspace = true
 serde_json.workspace = true
 # Manifest config keys (`manifest.rs`).
 toml_edit.workspace = true
-yaml-rust2.workspace = true
 # The merge-time approval key (Ruling 70).
 sha2.workspace = true
 tokio = { workspace = true, features = ["rt"] }

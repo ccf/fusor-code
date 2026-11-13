@@ -81,6 +81,15 @@ impl Baseline {
             outcomes: BTreeMap::new(),
         }
     }
+
+    /// Whether every acceptance command of `set` has an outcome here. When not, the
+    /// supervisor runs the baseline again (a new gate run) before a compare run with `set`,
+    /// which would otherwise judge the missing commands `Infra`.
+    pub fn covers(&self, set: &GateSet) -> bool {
+        set.acceptance
+            .iter()
+            .all(|c| self.outcomes.contains_key(&c.command))
+    }
 }
 
 /// What a gate run is for.

@@ -4,12 +4,18 @@
 //! keys a manifest's tools read as runner or build config is a protected path that needs
 //! approval before it merges, because it can run code or skip tests outside the gates:
 //!
-//! - `package.json`, `package.json5`, `package.yaml`: `scripts`, `jest`, `mocha`, `ava`,
-//!   `vitest`, `c8`, `nyc`
+//! - `package.json`, `package.json5`: `scripts`, `jest`, `mocha`, `ava`, `vitest`, `c8`,
+//!   `nyc`
+//! - `package.yaml`: never parsed (a YAML parser can be made to overflow its stack or expand
+//!   aliases without bound), so every change to it is gated
 //! - `deno.json`, `deno.jsonc`: `tasks`
-//! - `pyproject.toml`: `tool.pytest*`, `tool.coverage*`, `tool.tox`
-//! - `Cargo.toml`: `package.autotests`, `package.autobenches`, `[[test]]`, `[[bench]]`, and
-//!   `package.build` (a build script)
+//! - `pyproject.toml`: `tool.pytest*`, `tool.coverage*`, `tool.tox`, `tool.poe`,
+//!   `tool.taskipy`, `tool.pdm.scripts`, `tool.rye.scripts`, `tool.hatch.envs.*.scripts`,
+//!   `project.entry-points.pytest11`, and `build-system.backend-path` (a build script)
+//! - `Cargo.toml` (`[project]` read as `[package]`; both at once is refused):
+//!   `package.autotests`, `package.autobenches`, `[[test]]`, `[[bench]]`, `test`, `harness`
+//!   and `doctest` of `[lib]`, `[[bin]]` and `[[example]]`, `workspace.members`, `exclude`
+//!   and `default-members`, and `package.build` (a build script)
 //! - `setup.cfg`: `[tool:pytest]`
 //!
 //! Each side is parsed strictly. A side that cannot be read or parsed, that is not a table at
@@ -100,7 +106,7 @@ pub fn gated_classes(
     let mut classes = Vec::new();
     for key in b.keys().chain(a.keys()) {
         if b.get(key) != a.get(key) {
-            let class = if key == "package.build" {
+            let class = if key == "package.build" || key == "build-system.backend-path" {
                 ProtectedClass::BuildScripts
             } else {
                 ProtectedClass::ToolConfig
@@ -118,39 +124,123 @@ fn watched(k: Kind, bytes: &[u8]) -> Result<Watched, ()> {
     match k {
         Kind::Node => json_keys(text, &NODE_KEYS),
         Kind::Deno => json_keys(text, &["tasks"]),
-        Kind::NodeYaml => yaml_keys(text, &NODE_KEYS),
-        Kind::Pyproject => {
-            let doc = toml(text)?;
-            let mut out = Watched::new();
-            if let Some(tool) = doc.get("tool") {
-                let tool = tool.as_table_like().ok_or(())?;
-                for (key, item) in tool.iter() {
-                    if key.starts_with("pytest") || key.starts_with("coverage") || key == "tox" {
-                        out.insert(format!("tool.{key}"), item_json(item).to_string());
-                    }
-                }
-            }
-            Ok(out)
-        }
-        Kind::Cargo => {
-            let doc = toml(text)?;
-            let mut out = Watched::new();
-            if let Some(package) = doc.get("package") {
-                let package = package.as_table_like().ok_or(())?;
-                for key in ["autotests", "autobenches", "build"] {
-                    if let Some(item) = package.get(key) {
-                        out.insert(format!("package.{key}"), item_json(item).to_string());
-                    }
-                }
-            }
-            for key in ["test", "bench"] {
-                if let Some(item) = doc.get(key) {
-                    out.insert(key.to_owned(), item_json(item).to_string());
-                }
-            }
-            Ok(out)
-        }
+        // Never parsed: YAML parsers recurse and expand aliases without bound, so a crafted
+        // file could crash Fusor. Every change counts.
+        Kind::NodeYaml => Err(()),
+        Kind::Pyproject => pyproject_keys(&toml(text)?),
+        Kind::Cargo => cargo_keys(&toml(text)?),
         Kind::SetupCfg => ini_section(text, "tool:pytest"),
+    }
+}
+
+/// `pyproject.toml`'s runner and build config.
+fn pyproject_keys(doc: &toml_edit::DocumentMut) -> Result<Watched, ()> {
+    let mut out = Watched::new();
+    let mut put = |key: String, item: &toml_edit::Item| {
+        out.insert(key, item_json(item).to_string());
+    };
+    if let Some(tool) = table(doc.get("tool"))? {
+        for (key, item) in tool.iter() {
+            let runner = key.starts_with("pytest")
+                || key.starts_with("coverage")
+                || matches!(key, "tox" | "poe" | "taskipy");
+            if runner {
+                put(format!("tool.{key}"), item);
+            }
+        }
+        for tool_name in ["pdm", "rye"] {
+            if let Some(t) = table(tool.get(tool_name))?
+                && let Some(scripts) = t.get("scripts")
+            {
+                put(format!("tool.{tool_name}.scripts"), scripts);
+            }
+        }
+        let envs = table(tool.get("hatch"))?
+            .map(|h| table(h.get("envs")))
+            .transpose()?
+            .flatten();
+        if let Some(envs) = envs {
+            for (env, item) in envs.iter() {
+                if let Some(scripts) = table(Some(item))?.and_then(|e| e.get("scripts")) {
+                    put(format!("tool.hatch.envs.{env}.scripts"), scripts);
+                }
+            }
+        }
+    }
+    let entry_points = table(doc.get("project"))?
+        .map(|p| table(p.get("entry-points")))
+        .transpose()?
+        .flatten();
+    if let Some(pytest11) = entry_points.and_then(|e| e.get("pytest11")) {
+        put("project.entry-points.pytest11".into(), pytest11);
+    }
+    if let Some(backend) = table(doc.get("build-system"))?.and_then(|b| b.get("backend-path")) {
+        put("build-system.backend-path".into(), backend);
+    }
+    Ok(out)
+}
+
+/// `Cargo.toml`'s test, bench and build config. `[project]` is Cargo's old name for
+/// `[package]`; a file with both is refused.
+fn cargo_keys(doc: &toml_edit::DocumentMut) -> Result<Watched, ()> {
+    let mut out = Watched::new();
+    let package = match (table(doc.get("package"))?, table(doc.get("project"))?) {
+        (Some(_), Some(_)) => return Err(()),
+        (p, q) => p.or(q),
+    };
+    if let Some(package) = package {
+        for key in ["autotests", "autobenches", "build"] {
+            if let Some(item) = package.get(key) {
+                out.insert(format!("package.{key}"), item_json(item).to_string());
+            }
+        }
+    }
+    for key in ["test", "bench"] {
+        if let Some(item) = doc.get(key) {
+            out.insert(key.to_owned(), item_json(item).to_string());
+        }
+    }
+    // Whether the lib, bins and examples run as tests, and under which harness.
+    let target = |item: &toml_edit::Item| -> Value {
+        let mut picked = serde_json::Map::new();
+        if let Some(t) = item.as_table_like() {
+            for key in ["test", "harness", "doctest"] {
+                if let Some(v) = t.get(key) {
+                    picked.insert(key.into(), item_json(v));
+                }
+            }
+        }
+        Value::Object(picked)
+    };
+    if let Some(lib) = doc.get("lib") {
+        table(Some(lib))?;
+        out.insert("lib".into(), target(lib).to_string());
+    }
+    for key in ["bin", "example"] {
+        if let Some(item) = doc.get(key) {
+            let tables = item.as_array_of_tables().ok_or(())?;
+            let picked: Vec<Value> = tables
+                .iter()
+                .map(|t| target(&toml_edit::Item::Table(t.clone())))
+                .collect();
+            out.insert(key.into(), Value::Array(picked).to_string());
+        }
+    }
+    if let Some(ws) = table(doc.get("workspace"))? {
+        for key in ["members", "exclude", "default-members"] {
+            if let Some(item) = ws.get(key) {
+                out.insert(format!("workspace.{key}"), item_json(item).to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `item` as a table, `None` when absent; anything else is refused.
+fn table(item: Option<&toml_edit::Item>) -> Result<Option<&dyn toml_edit::TableLike>, ()> {
+    match item {
+        None => Ok(None),
+        Some(i) => i.as_table_like().map(Some).ok_or(()),
     }
 }
 
@@ -187,28 +277,6 @@ impl<'de> Deserialize<'de> for Entries {
         }
         d.deserialize_map(V)
     }
-}
-
-/// The top-level `keys` of a YAML mapping.
-fn yaml_keys(text: &str, keys: &[&str]) -> Result<Watched, ()> {
-    use yaml_rust2::{Yaml, YamlLoader};
-    let docs = YamlLoader::load_from_str(text).map_err(|_| ())?;
-    let [doc] = docs.as_slice() else {
-        return Err(());
-    };
-    let Yaml::Hash(map) = doc else {
-        return Err(());
-    };
-    let mut out = Watched::new();
-    for (key, value) in map {
-        if let Yaml::String(key) = key
-            && keys.contains(&key.as_str())
-            && out.insert(key.clone(), format!("{value:?}")).is_some()
-        {
-            return Err(());
-        }
-    }
-    Ok(out)
 }
 
 fn toml(text: &str) -> Result<toml_edit::DocumentMut, ()> {
@@ -274,7 +342,13 @@ fn ini_section(text: &str, name: &str) -> Result<Watched, ()> {
         if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
             continue;
         }
-        if let Some(h) = t.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        if t.starts_with('[') {
+            // As iniconfig does: a comment after the header is dropped first.
+            let header = t.split(['#', ';']).next().unwrap_or("").trim_end();
+            let h = header
+                .strip_prefix('[')
+                .and_then(|h| h.strip_suffix(']'))
+                .ok_or(())?;
             flush(&current, &mut body, &mut out);
             let h = h.trim().to_owned();
             if seen.contains(&h) {

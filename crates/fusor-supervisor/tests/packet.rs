@@ -914,11 +914,6 @@ fn embedded_runner_and_build_config_in_manifests_is_gated() {
             r#"{"scripts":{"t":"x"},"version":"2"}"#,
         ),
         (
-            "package.yaml",
-            "scripts:\n  t: x\nversion: 1\n",
-            "scripts:\n  t: x\nversion: 2\n",
-        ),
-        (
             "deno.json",
             r#"{"tasks":{},"name":"a"}"#,
             r#"{"tasks":{},"name":"b"}"#,
@@ -986,4 +981,215 @@ fn binary_half_of_a_type_change_does_not_hide_the_other() {
         packet.omitted.iter().any(|o| o.path == Path::new("p")),
         "the binary half is omitted"
     );
+}
+
+#[test]
+fn package_yaml_is_never_parsed() {
+    use ProtectedClass::ToolConfig;
+    // Any change at all is gated, even outside its scripts.
+    let quiet = flags_of("package.yaml", Some("version: 1\n"), Some("version: 2\n"));
+    assert!(gated(&quiet, "package.yaml", ToolConfig), "{quiet:?}");
+    // A nesting a recursive parser would overflow on, and an alias bomb: no crash.
+    let deep = format!("{}1{}\n", "[".repeat(100_000), "]".repeat(100_000));
+    let flags = flags_of("web/package.yaml", None, Some(&deep));
+    assert!(gated(&flags, "web/package.yaml", ToolConfig));
+    let mut bomb = String::from("a: &a [x, x, x, x, x, x, x, x, x]\n");
+    for i in 0..30 {
+        let prev = if i == 0 {
+            "a".to_owned()
+        } else {
+            format!("b{}", i - 1)
+        };
+        bomb.push_str(&format!("b{i}: &b{i} [*{prev}, *{prev}, *{prev}, *{prev}, *{prev}, *{prev}, *{prev}, *{prev}, *{prev}]\n"));
+    }
+    let flags = flags_of("package.yaml", Some("x: 1\n"), Some(&bomb));
+    assert!(gated(&flags, "package.yaml", ToolConfig));
+    // Deep TOML and JSON fail to parse, which counts as changed; nothing crashes either.
+    let deep_toml = format!("a = {}1{}\n", "[".repeat(100_000), "]".repeat(100_000));
+    assert!(gated(
+        &flags_of("Cargo.toml", None, Some(&deep_toml)),
+        "Cargo.toml",
+        ToolConfig
+    ));
+    let deep_json = format!(
+        "{{\"scripts\": {}1{}}}",
+        "[".repeat(100_000),
+        "]".repeat(100_000)
+    );
+    assert!(gated(
+        &flags_of("package.json", None, Some(&deep_json)),
+        "package.json",
+        ToolConfig
+    ));
+}
+
+#[test]
+fn round_three_manifest_keys_are_gated() {
+    use ProtectedClass::{BuildScripts, ToolConfig};
+    let cases: &[(&str, &str, &str, ProtectedClass)] = &[
+        // `[project]` is Cargo's old name for `[package]`.
+        (
+            "Cargo.toml",
+            "[project]\nname = \"a\"\n",
+            "[project]\nname = \"a\"\nautotests = false\n",
+            ToolConfig,
+        ),
+        (
+            "Cargo.toml",
+            "[project]\nname = \"a\"\n",
+            "[project]\nname = \"a\"\nbuild = \"x.rs\"\n",
+            BuildScripts,
+        ),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"a\"\n",
+            "[package]\nname = \"a\"\n[project]\nname = \"a\"\n",
+            ToolConfig,
+        ),
+        (
+            "Cargo.toml",
+            "[lib]\npath = \"a.rs\"\n",
+            "[lib]\npath = \"a.rs\"\ntest = false\n",
+            ToolConfig,
+        ),
+        (
+            "Cargo.toml",
+            "[[bin]]\nname = \"a\"\n",
+            "[[bin]]\nname = \"a\"\nharness = false\n",
+            ToolConfig,
+        ),
+        (
+            "Cargo.toml",
+            "[[example]]\nname = \"a\"\n",
+            "[[example]]\nname = \"a\"\ndoctest = false\n",
+            ToolConfig,
+        ),
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"a\"]\n",
+            "[workspace]\nmembers = [\"a\", \"b\"]\n",
+            ToolConfig,
+        ),
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"a\"]\n",
+            "[workspace]\nmembers = [\"a\"]\nexclude = [\"c\"]\n",
+            ToolConfig,
+        ),
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"a\"]\n",
+            "[workspace]\nmembers = [\"a\"]\ndefault-members = [\"a\"]\n",
+            ToolConfig,
+        ),
+        (
+            "pyproject.toml",
+            "[project]\nname = \"a\"\n",
+            "[project]\nname = \"a\"\n[project.entry-points.pytest11]\nx = \"x\"\n",
+            ToolConfig,
+        ),
+        (
+            "pyproject.toml",
+            "[tool.hatch.envs.test]\n",
+            "[tool.hatch.envs.test.scripts]\ncov = \"true\"\n",
+            ToolConfig,
+        ),
+        (
+            "pyproject.toml",
+            "",
+            "[tool.poe.tasks]\ntest = \"true\"\n",
+            ToolConfig,
+        ),
+        (
+            "pyproject.toml",
+            "",
+            "[tool.pdm.scripts]\ntest = \"true\"\n",
+            ToolConfig,
+        ),
+        (
+            "pyproject.toml",
+            "",
+            "[tool.rye.scripts]\ntest = \"true\"\n",
+            ToolConfig,
+        ),
+        (
+            "pyproject.toml",
+            "",
+            "[tool.taskipy.tasks]\ntest = \"true\"\n",
+            ToolConfig,
+        ),
+        (
+            "pyproject.toml",
+            "[build-system]\nrequires = []\n",
+            "[build-system]\nrequires = []\nbackend-path = [\".\"]\n",
+            BuildScripts,
+        ),
+        // iniconfig strips a comment from a header line.
+        (
+            "setup.cfg",
+            "[tool:pytest]\naddopts =\n",
+            "[tool:pytest] # hi\naddopts = -k nothing\n",
+            ToolConfig,
+        ),
+        (
+            "setup.cfg",
+            "[metadata]\n",
+            "[metadata]\n[tool:pytest\n",
+            ToolConfig,
+        ),
+    ];
+    for (path, before, after, class) in cases {
+        let flags = flags_of(path, Some(before), Some(after));
+        assert!(gated(&flags, path, *class), "{path} {after:?}: {flags:?}");
+    }
+    // Unwatched parts of those tables are review only.
+    let quiet: &[(&str, &str, &str)] = &[
+        (
+            "Cargo.toml",
+            "[lib]\npath = \"a.rs\"\n",
+            "[lib]\npath = \"b.rs\"\n",
+        ),
+        (
+            "Cargo.toml",
+            "[project]\nversion = \"1\"\n",
+            "[project]\nversion = \"2\"\n",
+        ),
+        (
+            "pyproject.toml",
+            "[tool.hatch.envs.test]\npython = \"3.11\"\n",
+            "[tool.hatch.envs.test]\npython = \"3.12\"\n",
+        ),
+        (
+            "setup.cfg",
+            "[tool:pytest] # a\naddopts =\n",
+            "[tool:pytest] ; b\naddopts =\n",
+        ),
+    ];
+    for (path, before, after) in quiet {
+        let flags = flags_of(path, Some(before), Some(after));
+        assert!(
+            !gated(&flags, path, ToolConfig) && !gated(&flags, path, BuildScripts),
+            "{path}: {flags:?}"
+        );
+    }
+}
+
+#[test]
+fn more_test_runner_config_is_classified() {
+    for p in [
+        "vite.config.ts",
+        "e2e/playwright.config.js",
+        "cypress.config.ts",
+        "ava.config.mjs",
+        ".nycrc",
+        ".nycrc.json",
+        ".c8rc.json",
+        "babel.config.js",
+        ".babelrc",
+    ] {
+        assert!(
+            classify(Path::new(p)).contains(&ProtectedClass::TestRunnerConfig),
+            "{p}"
+        );
+    }
 }

@@ -675,7 +675,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml_edit",
- "yaml-rust2",
 ]
 
 [[package]]
