@@ -982,3 +982,84 @@ async fn a_hazard_cancels_a_retracted_steps_task() {
     assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Cancelled));
     assert!(parks(&h.journal()).is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_request_is_checked() {
+    let h = H::new(Opts::default()).await;
+    // Attempt 1's only request is its Report, so no safe point follows it: the change made
+    // while it is answered is found before attempt 2's session sends its first request.
+    h.router.sidekick(
+        "t1",
+        vec![
+            call("r0", "Report", report("first try")),
+            call("r1", "Report", report("never sent")),
+        ],
+    );
+    let path = settings(&h);
+    h.router.before("t1", 1, move || write_settings(&path, &[]));
+    let s = h.add_step("write done.txt").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    let ev = events(&h).await;
+    assert!(ev.contains("kind=\"policy_changed\""), "{ev}");
+    until("t1 to be parked", || {
+        h.sup.task_state(TaskId(1)) == Some(TaskState::Parked)
+    })
+    .await;
+    // Attempt 2 started no session.
+    assert_eq!(h.router.sidekick_requests("t1").len(), 1);
+    assert_eq!(h.repo.store.children(h.lead.id()).unwrap().ids.len(), 1);
+}
+
+/// A reviewer that never answers t1's asks, and says Yes to every other task's.
+struct Stuck {
+    asked: Mutex<usize>,
+}
+
+#[async_trait]
+impl Approver for Stuck {
+    async fn ask(&self, req: ApprovalRequest) -> Answered {
+        if matches!(
+            req.asker,
+            Asker::Sidekick {
+                task: TaskId(1),
+                ..
+            }
+        ) {
+            *self.asked.lock().unwrap() += 1;
+            std::future::pending::<()>().await;
+        }
+        Answered {
+            answer: Answer::Yes,
+            source: AnswerSource::Reviewer,
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hazard_during_a_pending_ask_releases_the_clock() {
+    let stuck = Arc::new(Stuck {
+        asked: Mutex::new(0),
+    });
+    let h = H::new(Opts {
+        reviewer: Some(stuck.clone() as Arc<dyn Approver>),
+        ..Opts::default()
+    })
+    .await;
+    h.router.sidekick("t1", vec![bash("b1", "sh ask.sh")]);
+    let s = h.add_step("write done.txt").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    until("t1's ask", || *stuck.asked.lock().unwrap() == 1).await;
+    // The policy changes while the ask is pending: the hazard ends the session, and the
+    // dropped ask must release the step clock.
+    write_settings(&settings(&h), &[]);
+    h.inbox.at_safe_point().await;
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Parked));
+    h.router.sidekick("t2", writes_done("did it"));
+    let c = h.clock.clone();
+    h.router.before("t2", 2, move || tick(&c, 100));
+    let out = review(&h, "rebrief", "t1", json!({})).await;
+    assert!(!out.is_error, "{}", out.content);
+    let ev = events(&h).await;
+    assert!(ev.contains("task=\"t2\" state=\"review\""), "{ev}");
+    assert_eq!(status(&h, "t2").await["elapsed_s"], 100);
+}
