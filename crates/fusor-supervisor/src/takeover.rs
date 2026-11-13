@@ -12,18 +12,148 @@
 //! clock does not run (Ruling 44).
 
 use std::sync::Arc;
+use std::time::Duration;
+
+use fusor_agent::LeadEvent;
+use rust_decimal::Decimal;
 
 use fusor_git::snapshot;
 use fusor_protocol::task::{
-    CheckOutcome, ClaimedStatus, Flag, SidekickReport, Status, TaskId, TaskState,
+    CheckOutcome, ClaimedStatus, Flag, SidekickReport, Status, StepId, TaskId, TaskState,
 };
 
+use crate::clock::StepClock;
 use crate::events;
 use crate::gates::{GateSet, GateVerdict};
 use crate::machine::Event;
 use crate::supervisor::{Extra, HeaderExtra, State, Supervisor, blocking, lock, refuses_capture};
 
+/// A step's takeover budget (review M1): the step's clamped original budget, in dollars of
+/// the lead's usage and in wall seconds, spent while the step is in Takeover or Takeover
+/// gates. Made on the step's first entry to Takeover; a fail-back never refills it.
+pub(crate) struct TakeoverMeter {
+    pub limit: Decimal,
+    pub spent: Decimal,
+    /// The lead's spend when this meter was last charged.
+    pub seen: Decimal,
+    pub clock: Arc<StepClock>,
+}
+
+impl TakeoverMeter {
+    fn exhausted(&self) -> bool {
+        self.spent >= self.limit || self.clock.expired()
+    }
+}
+
+/// Whether any task of `step` is in Takeover or Takeover gates.
+fn in_takeover(st: &State, step: StepId) -> bool {
+    st.tasks.values().any(|t| {
+        t.step == step && matches!(t.state, TaskState::Takeover | TaskState::TakeoverGates)
+    })
+}
+
 impl Supervisor {
+    /// The lead's own spend: the session meter less every step's sidekick spend (Ruling 17's
+    /// chain, where the lead charges the session meter directly).
+    fn lead_spent(&self, st: &State) -> Decimal {
+        let sidekicks: Decimal = st.steps.values().map(|s| s.meter.spent()).sum();
+        (self.session_meter.spent() - sidekicks).max(Decimal::ZERO)
+    }
+
+    /// Charges the lead's usage since the last charge to every step now in Takeover or
+    /// Takeover gates, each in full: two takeovers at once both pay (review M1).
+    pub(crate) fn charge_takeovers(&self, st: &mut State) {
+        let now = self.lead_spent(st);
+        let live: Vec<StepId> = st
+            .steps
+            .iter()
+            .filter(|(_, s)| s.takeover.is_some())
+            .map(|(id, _)| *id)
+            .filter(|id| in_takeover(st, *id))
+            .collect();
+        for (id, s) in st.steps.iter_mut() {
+            if let Some(m) = &mut s.takeover {
+                if live.contains(id) {
+                    m.spent += (now - m.seen).max(Decimal::ZERO);
+                }
+                m.seen = now;
+            }
+        }
+    }
+
+    /// After a move on `step`: makes its takeover meter on the first entry to Takeover, and
+    /// runs its clock while the step is in Takeover or Takeover gates.
+    pub(crate) fn sync_takeover(&self, st: &mut State, step: StepId) {
+        let live = in_takeover(st, step);
+        let now = self.lead_spent(st);
+        let Some(s) = st.steps.get_mut(&step) else {
+            return;
+        };
+        if live && s.takeover.is_none() {
+            let b = s.budget;
+            s.takeover = Some(TakeoverMeter {
+                limit: Decimal::new(i64::from(b.usd_cents), 2),
+                spent: Decimal::ZERO,
+                seen: now,
+                clock: Arc::new(StepClock::new(
+                    self.clock.clone(),
+                    Duration::from_secs(u64::from(b.wall_clock_s)),
+                )),
+            });
+        }
+        if let Some(m) = &s.takeover {
+            if live {
+                m.clock.start();
+            } else {
+                m.clock.stop();
+            }
+        }
+    }
+
+    /// Charges the takeovers, then abandons each task in Takeover whose step's takeover
+    /// budget is spent (`TakeoverCannot`, which removes its write root) and tells the lead.
+    /// Returns the tasks abandoned.
+    pub(crate) fn check_takeovers_locked(&self, st: &mut State) -> Vec<TaskId> {
+        if st.stopped.is_some() {
+            return Vec::new();
+        }
+        self.charge_takeovers(st);
+        let over: Vec<(TaskId, String)> = st
+            .tasks
+            .values()
+            .filter(|t| t.state == TaskState::Takeover)
+            .filter_map(|t| {
+                let m = st.steps.get(&t.step)?.takeover.as_ref()?;
+                m.exhausted().then(|| {
+                    (
+                        t.id,
+                        format!(
+                            "${} of ${} and {} s of {} s",
+                            m.spent.round_dp(4),
+                            m.limit,
+                            m.clock.elapsed().as_secs(),
+                            m.clock.limit().as_secs()
+                        ),
+                    )
+                })
+            })
+            .collect();
+        let mut done = Vec::new();
+        for (id, used) in over {
+            if self.move_locked(st, id, Event::TakeoverCannot).is_err() {
+                continue;
+            }
+            let text = format!(
+                "<fusor_event kind=\"takeover_budget\" task=\"{id}\" state=\"abandoned\">\nthe \
+                 takeover of {id} has used its budget ({used}: the step's original budget), so \
+                 the task is abandoned and its checkout is no longer writable\n</fusor_event>"
+            );
+            self.queue(st, LeadEvent::runtime(text));
+            done.push(id);
+        }
+        done
+    }
+
     /// Sets the lead's extra write roots to the `work/` of every task in Takeover, none once
     /// the supervisor has stopped (Ruling 42). Called after every move and on a stop.
     pub(crate) fn sync_write_roots(&self, st: &State) {
@@ -108,6 +238,15 @@ impl Supervisor {
             .get(&task)
             .map(|t| (t.dir.clone(), t.mark.clone(), t.claimed_at))
             .ok_or_else(|| format!("there is no task {task}"))?;
+        {
+            let mut st = lock(&self.state);
+            if self.check_takeovers_locked(&mut st).contains(&task) {
+                return Err(format!(
+                    "TaskReview finish_takeover refused: the takeover of {task} has used its \
+                     budget, so the task is abandoned"
+                ));
+            }
+        }
         if let Some(mark) = mark {
             let reaped = self.reap_own(&dir, &mark).await;
             self.journal_leftovers(task, &reaped, true);

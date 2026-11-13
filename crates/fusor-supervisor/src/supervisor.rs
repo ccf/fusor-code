@@ -221,7 +221,7 @@ pub struct Supervisor {
     pub(crate) approver: Arc<dyn Approver>,
     exec: Arc<dyn Exec>,
     checkouts: Arc<dyn CheckoutFactory>,
-    clock: Arc<dyn Clock>,
+    pub(crate) clock: Arc<dyn Clock>,
     pub(crate) limits: Limits,
     sidekick: SidekickConfig,
     pub(crate) attended: bool,
@@ -597,6 +597,9 @@ impl Supervisor {
         }
         for s in st.steps.values() {
             s.clock.stop();
+            if let Some(m) = &s.takeover {
+                m.clock.stop();
+            }
         }
         self.sync_write_roots(st);
         let text = format!(
@@ -637,6 +640,8 @@ impl Supervisor {
         if stale(st, task) {
             return Err(MoveError::NoTask);
         }
+        // The lead's usage up to this move is charged to the takeovers live before it.
+        self.charge_takeovers(st);
         let (from, step_id, cx, task_counters) = {
             let t = st.tasks.get(&task).ok_or(MoveError::NoTask)?;
             (t.state, t.step, t.cx, t.counters)
@@ -693,6 +698,7 @@ impl Supervisor {
             .ok_or(MoveError::NoTask)?
             .counters = c.step;
         Self::sync_clock(st, step_id);
+        self.sync_takeover(st, step_id);
         if taken {
             *st.takeovers.entry(kind_name(kind).to_owned()).or_default() += 1;
         }
@@ -873,6 +879,7 @@ impl Supervisor {
                     Duration::from_secs(u64::from(budget.wall_clock_s)),
                 )),
                 budget,
+                takeover: None,
             }
         });
         let step_meter = st.steps[&step].meter.clone();
@@ -2648,6 +2655,8 @@ impl Supervisor {
 
     fn lead_safe_point(&self) -> SafePoint {
         let mut st = lock(&self.state);
+        // A lead tool-call boundary: a takeover past its budget ends here (review M1).
+        self.check_takeovers_locked(&mut st);
         if !st.events.is_empty() {
             st.reminded = None;
         }

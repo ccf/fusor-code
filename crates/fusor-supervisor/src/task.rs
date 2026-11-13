@@ -119,6 +119,9 @@ pub(crate) struct StepState {
     pub clock: Arc<StepClock>,
     /// The step's budget as first claimed, before any raise; a raise is a share of it.
     pub budget: Budget,
+    /// The takeover's own budget, made on the step's first entry to Takeover and never
+    /// refilled (review M1).
+    pub takeover: Option<crate::takeover::TakeoverMeter>,
 }
 
 /// A sidekick's inbox: its safe points report the step's deadline. A Blocked report and the

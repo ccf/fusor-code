@@ -307,6 +307,95 @@ async fn takeover_spends_no_step_time() {
     assert_eq!(v[0]["elapsed_s"], w[0]["elapsed_s"], "{v} {w}");
 }
 
+// ---- the takeover budget ----
+
+/// Charges the lead's meter `usd`, as the lead's own turns do, then reaches the lead's next
+/// tool-call boundary; returns the events it gets there.
+async fn lead_spends(h: &H, usd: &str) -> Vec<fusor_agent::LeadEvent> {
+    h.meter.charge(usd.parse().unwrap());
+    h.inbox.at_safe_point().await.events
+}
+
+fn budget_event(events: &[fusor_agent::LeadEvent], task: &str) -> String {
+    events
+        .iter()
+        .find(|e| e.text.contains("kind=\"takeover_budget\""))
+        .map(|e| e.text.clone())
+        .unwrap_or_else(|| panic!("no budget event for {task}: {events:?}"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn takeover_budget_in_dollars_abandons_the_step() {
+    let h = H::new(Opts::default()).await;
+    blocked_task(&h, "t1").await;
+    // Spend before the takeover is not the takeover's.
+    assert!(lead_spends(&h, "5.00").await.is_empty());
+    take_over(&h, "t1").await;
+    // The step's budget is $1.00: $0.60 leaves the task in Takeover.
+    assert!(lead_spends(&h, "0.60").await.is_empty());
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Takeover));
+    let ev = lead_spends(&h, "0.50").await;
+    let text = budget_event(&ev, "t1");
+    assert!(text.contains("task=\"t1\" state=\"abandoned\""), "{text}");
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Abandoned));
+    assert!(h.overlay.write_roots().is_empty());
+    let m = moves(&h.journal());
+    assert_eq!(m.last().unwrap().3, "TakeoverCannot", "{m:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn takeover_budget_in_wall_seconds_abandons_the_step() {
+    let h = H::new(Opts::default()).await;
+    blocked_task(&h, "t1").await;
+    take_over(&h, "t1").await;
+    fs::write(work(&h, 1).join("done.txt"), "done\n").unwrap();
+    use fusor_provider::retry::Clock;
+    // The step's wall clock is 600 s.
+    futures::FutureExt::now_or_never(h.clock.sleep(Duration::from_secs(400))).unwrap();
+    assert!(lead_spends(&h, "0").await.is_empty());
+    futures::FutureExt::now_or_never(h.clock.sleep(Duration::from_secs(300))).unwrap();
+    // finish_takeover checks it too.
+    let out = review(&h, "finish_takeover", "t1", json!({})).await;
+    assert!(out.is_error, "{}", out.content);
+    assert!(out.content.contains("budget"), "{}", out.content);
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Abandoned));
+    assert!(h.overlay.write_roots().is_empty());
+    let ev = h.next_events().await.unwrap();
+    assert!(budget_event(&ev, "t1").contains("600 s"), "{ev:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fail_back_does_not_refill_the_takeover_budget() {
+    let h = H::new(Opts::default()).await;
+    blocked_task(&h, "t1").await;
+    take_over(&h, "t1").await;
+    assert!(lead_spends(&h, "0.60").await.is_empty());
+    // The gate fails: back to Takeover for a second cycle, with what is left.
+    assert!(
+        !review(&h, "finish_takeover", "t1", json!({}))
+            .await
+            .is_error
+    );
+    let ev = one_event(&h).await;
+    assert!(header(&ev).contains("state=\"takeover\""), "{ev}");
+    let ev = lead_spends(&h, "0.50").await;
+    budget_event(&ev, "t1");
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Abandoned));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_takeovers_are_each_charged_the_lead_usage() {
+    let h = H::new(Opts::default()).await;
+    blocked_task(&h, "t1").await;
+    blocked_task(&h, "t2").await;
+    take_over(&h, "t1").await;
+    take_over(&h, "t2").await;
+    let ev = lead_spends(&h, "1.10").await;
+    budget_event(&ev, "t1");
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Abandoned));
+    assert_eq!(h.sup.task_state(TaskId(2)), Some(TaskState::Abandoned));
+}
+
 // ---- transcripts and gate logs ----
 
 #[tokio::test(flavor = "multi_thread")]
