@@ -1414,3 +1414,49 @@ fn setup_files_in_any_test_directory_are_test_setup() {
         );
     }
 }
+
+#[test]
+fn every_pytest_config_file_is_runner_config() {
+    for p in [
+        "pytest.ini",
+        ".pytest.ini",
+        "pytest.toml",
+        ".pytest.toml",
+        "tox.ini",
+    ] {
+        assert!(
+            classify(Path::new(p)).contains(&ProtectedClass::TestRunnerConfig),
+            "{p}"
+        );
+        let b = brief(&["src/lib.rs"], &["pytest"], true);
+        let flags = compute(&[added(p)], &b, &[], vec![], &no_blobs, &Limits::default());
+        assert!(
+            flags.contains(&Flag::ProtectedPath {
+                path: p.into(),
+                class: ProtectedClass::TestRunnerConfig
+            }),
+            "{p}: {flags:?}"
+        );
+    }
+}
+
+#[test]
+fn a_large_change_is_too_large_by_bytes() {
+    let fx = Fx::new();
+    let big: String = (0..100_000).map(|i| format!("{i}\n")).collect();
+    let head = fx.commit(&fx.base, &[("big.txt", Some(&big))]);
+    let b = brief(&["big.txt"], &["true"], false);
+    let limits = Limits {
+        diff_max_bytes: 64 << 10,
+        diff_max_lines: u64::MAX,
+        ..Limits::default()
+    };
+    match packet::build(&fx.h, &fx.base, &head, &b, &[], false, &limits) {
+        Err(PacketError::TooLarge(t)) => {
+            assert!(t.bytes > limits.diff_max_bytes);
+            // The read stopped soon after the cap rather than taking the whole patch.
+            assert!(t.bytes <= limits.diff_max_bytes + 1, "{t:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+}

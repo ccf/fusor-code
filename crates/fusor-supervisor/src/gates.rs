@@ -207,6 +207,9 @@ pub struct GateReport {
     pub leftovers: Vec<Found>,
     /// What the reap could not kill or inspect; the supervisor journals the failed kills too.
     pub unreaped: Unreaped,
+    /// What the run could not clean up (its pin, its run or staging directory), each with
+    /// the error. The supervisor journals them; reconcile removes what is left (Ruling 83).
+    pub cleanup_errors: Vec<String>,
     /// `AcceptancePassesOnBase` for each acceptance command that passed at the baseline
     /// (Pass or Flaky) too.
     pub flags: Vec<Flag>,
@@ -331,6 +334,7 @@ pub async fn run_gates(
     let mut logs = Vec::new();
     let mut leftovers = Vec::new();
     let mut unreaped = Unreaped::default();
+    let mut cleanup_errors = Vec::new();
     let all_infra = |checks: &mut BTreeMap<String, CheckOutcome>| {
         for (c, _) in &commands {
             checks.insert(c.command.clone(), CheckOutcome::Infra);
@@ -391,16 +395,31 @@ pub async fn run_gates(
                     drop(mark);
                     if matches!(checked_out, Ok(Ok(_))) {
                         let (h, pin) = (h.clone(), run.pin.clone());
-                        let _ = tokio::task::spawn_blocking(move || h.unpin(&pin)).await;
+                        let pin2 = pin.clone();
+                        match tokio::task::spawn_blocking(move || h.unpin(&pin2)).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => cleanup_errors.push(format!("unpin {pin}: {e}")),
+                            Err(e) => cleanup_errors.push(format!("unpin {pin}: {e}")),
+                        }
                     }
                 }
             }
             let (dir, staging) = (run.run_dir.clone(), run.staging_dir());
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = std::fs::remove_dir_all(&dir);
-                let _ = std::fs::remove_dir_all(&staging);
+            let removed = tokio::task::spawn_blocking(move || {
+                [dir, staging]
+                    .into_iter()
+                    .filter_map(|d| {
+                        std::fs::remove_dir_all(&d)
+                            .err()
+                            .map(|e| format!("remove {}: {e}", d.display()))
+                    })
+                    .collect::<Vec<_>>()
             })
             .await;
+            match removed {
+                Ok(errors) => cleanup_errors.extend(errors),
+                Err(e) => cleanup_errors.push(format!("remove the run directories: {e}")),
+            }
         }
     }
     let (flags, verdict) = judge(&commands, run.mode, baseline, &mut checks);
@@ -409,6 +428,7 @@ pub async fn run_gates(
         logs,
         leftovers,
         unreaped,
+        cleanup_errors,
         flags,
         verdict,
     }

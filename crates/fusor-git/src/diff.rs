@@ -16,32 +16,90 @@ use crate::runner::GitError;
 /// The unified diff from `from` to `to` (`diff-tree -r -p --binary --full-index`), with binary
 /// changes as git binary patches.
 pub fn patch(h: &HarnessRepo, from: &GitSha, to: &GitSha) -> Result<Vec<u8>, GitError> {
-    let args = [
-        "diff-tree",
-        "-r",
-        "-p",
-        "--no-renames",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-color",
-        "--binary",
-        "--full-index",
-        from.as_str(),
-        to.as_str(),
-    ]
-    .map(OsStr::new);
+    let args: Vec<&OsStr> = PATCH_ARGS
+        .iter()
+        .copied()
+        .chain([from.as_str(), to.as_str()])
+        .map(OsStr::new)
+        .collect();
     Ok(h.git().run(&args, None)?.stdout)
 }
+
+/// [`patch`], read only up to `max_bytes`: `None` as soon as the patch is longer, with git
+/// killed there, so a huge change is never held in memory whole.
+pub fn patch_capped(
+    h: &HarnessRepo,
+    from: &GitSha,
+    to: &GitSha,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, GitError> {
+    use std::io::Read;
+    let args = PATCH_ARGS
+        .iter()
+        .copied()
+        .chain([from.as_str(), to.as_str()])
+        .map(OsStr::new)
+        .collect::<Vec<_>>();
+    let (mut child, argv) = h.git().spawn_reader(&args)?;
+    let stderr = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let mut out = Vec::new();
+    let read = match child.stdout.take() {
+        Some(stdout) => stdout
+            .take(max_bytes.saturating_add(1))
+            .read_to_end(&mut out),
+        None => Ok(0),
+    };
+    if out.len() as u64 > max_bytes {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stderr.map(std::thread::JoinHandle::join);
+        return Ok(None);
+    }
+    read.map_err(GitError::Io)?;
+    let status = child.wait().map_err(GitError::Io)?;
+    let err = stderr.and_then(|t| t.join().ok()).unwrap_or_default();
+    if !status.success() {
+        return Err(GitError::Failed {
+            argv,
+            code: status.code(),
+            stderr: String::from_utf8_lossy(&err).into_owned(),
+        });
+    }
+    Ok(Some(out))
+}
+
+/// `diff-tree` arguments for a patch, before the two commits.
+const PATCH_ARGS: [&str; 9] = [
+    "diff-tree",
+    "-r",
+    "-p",
+    "--no-renames",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--binary",
+    "--full-index",
+];
 
 /// The stable patch ID of the diff from `from` to `to` (`patch-id --stable`), which is the same
 /// for the same change replayed onto another base. An empty diff has the empty ID.
 pub fn patch_id(h: &HarnessRepo, from: &GitSha, to: &GitSha) -> Result<String, GitError> {
-    let diff = patch(h, from, to)?;
+    patch_id_of(h, &patch(h, from, to)?)
+}
+
+/// The stable patch ID of `diff`, a patch [`patch`] or [`patch_capped`] returned.
+pub fn patch_id_of(h: &HarnessRepo, diff: &[u8]) -> Result<String, GitError> {
     if diff.is_empty() {
         return Ok(String::new());
     }
     let args = ["patch-id", "--stable"].map(OsStr::new);
-    let out = h.git().run(&args, Some(&diff))?;
+    let out = h.git().run(&args, Some(diff))?;
     let text = String::from_utf8_lossy(&out.stdout);
     let id = text.split_whitespace().next().unwrap_or_default();
     if GitSha::parse(id).is_err() {

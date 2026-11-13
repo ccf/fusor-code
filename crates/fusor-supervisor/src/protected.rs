@@ -28,7 +28,7 @@ const DIRS: [(&str, ProtectedClass); 14] = [
 ];
 
 /// Exact file names.
-const NAMES: [(&str, ProtectedClass); 43] = [
+const NAMES: [(&str, ProtectedClass); 46] = [
     (".npmrc", ProtectedClass::ToolConfig),
     (".envrc", ProtectedClass::ToolConfig),
     ("binding.gyp", ProtectedClass::ToolConfig),
@@ -41,7 +41,13 @@ const NAMES: [(&str, ProtectedClass); 43] = [
     ("usercustomize.py", ProtectedClass::ToolConfig),
     ("sitecustomize.py", ProtectedClass::TestRunnerConfig),
     ("usercustomize.py", ProtectedClass::TestRunnerConfig),
+    // pytest's config files: `pytest.ini`, `.pytest.ini`, and pytest 9's `pytest.toml` and
+    // `.pytest.toml`. Its sections in `pyproject.toml`, `tox.ini` and `setup.cfg` are watched
+    // or reset with those files.
     ("pytest.ini", ProtectedClass::TestRunnerConfig),
+    (".pytest.ini", ProtectedClass::TestRunnerConfig),
+    ("pytest.toml", ProtectedClass::TestRunnerConfig),
+    (".pytest.toml", ProtectedClass::TestRunnerConfig),
     ("tox.ini", ProtectedClass::TestRunnerConfig),
     ("noxfile.py", ProtectedClass::TestRunnerConfig),
     (CONFTEST, ProtectedClass::Tests),

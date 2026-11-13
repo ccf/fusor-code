@@ -260,3 +260,31 @@ fn a_conflict_git_reports_without_conflicted_files_is_still_a_conflict() {
     let other = env.commit(&base, &[("e.txt", Some("e\n"))]);
     assert!(env.h.merge_tree(&base, &other, &theirs).unwrap().clean);
 }
+
+#[test]
+fn capped_patch_stops_past_the_cap() {
+    let env = setup();
+    let big: String = (0..200_000).map(|i| format!("line {i}\n")).collect();
+    let head = env.commit(&env.base, &[("big.txt", Some(&big))]);
+    let whole = diff::patch(&env.h, &env.base, &head).unwrap();
+    assert!(whole.len() > 2_000_000);
+    // Under the cap: the same bytes. One byte short of the whole patch: nothing.
+    let len = whole.len() as u64;
+    assert_eq!(
+        diff::patch_capped(&env.h, &env.base, &head, len).unwrap(),
+        Some(whole.clone())
+    );
+    assert_eq!(
+        diff::patch_capped(&env.h, &env.base, &head, len - 1).unwrap(),
+        None
+    );
+    assert_eq!(
+        diff::patch_capped(&env.h, &env.base, &head, 1 << 10).unwrap(),
+        None
+    );
+    // The patch ID of the bytes is the patch ID of the commits.
+    assert_eq!(
+        diff::patch_id_of(&env.h, &whole).unwrap(),
+        diff::patch_id(&env.h, &env.base, &head).unwrap()
+    );
+}

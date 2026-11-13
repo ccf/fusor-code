@@ -367,6 +367,25 @@ impl HarnessGit {
             .map_err(|source| GitError::Spawn { argv, source })
     }
 
+    /// Starts `git --git-dir=<git_dir> <args>` with stdout and stderr piped and no stdin, for
+    /// a caller in this crate that reads its output as it comes. Returns the argv too, for
+    /// errors. Crate-private, like `run`.
+    pub(crate) fn spawn_reader(
+        &self,
+        args: &[&OsStr],
+    ) -> Result<(std::process::Child, Vec<String>), GitError> {
+        let mut cmd = self.command(args);
+        let argv = argv(&cmd);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = cmd.spawn().map_err(|source| GitError::Spawn {
+            argv: argv.clone(),
+            source,
+        })?;
+        Ok((child, argv))
+    }
+
     /// [`HarnessGit::run`] with string arguments, returning trimmed stdout.
     pub(crate) fn run_str(&self, args: &[&str]) -> Result<String, GitError> {
         let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();

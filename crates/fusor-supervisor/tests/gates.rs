@@ -870,3 +870,66 @@ fn baseline_covers_only_the_commands_it_ran() {
     let set = GateSet::new(vec![cmd("x", 1)], vec![cmd("z", 1)]);
     assert!(b.covers(&set));
 }
+
+#[test]
+fn a_new_pytest_dotfile_is_removed_from_the_gate_commit() {
+    let fx = Fx::new();
+    let head = fx.commit(
+        &fx.base,
+        &[
+            (".pytest.ini", Some("[pytest]\naddopts = --collect-only\n")),
+            (
+                "pytest.toml",
+                Some("[pytest]\naddopts = [\"--collect-only\"]\n"),
+            ),
+            (
+                ".pytest.toml",
+                Some("[pytest]\naddopts = [\"--collect-only\"]\n"),
+            ),
+        ],
+    );
+    for may_edit_tests in [false, true] {
+        let at = gate_commit(&fx.h, &fx.base, &head, may_edit_tests).unwrap();
+        for p in [".pytest.ini", "pytest.toml", ".pytest.toml"] {
+            assert_eq!(fx.blob_at(&at.sha, p), None, "{p}");
+        }
+        at.release(&fx.h).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn cleanup_failures_are_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fx::new();
+    let mut baseline = Baseline::new(fx.base.clone());
+    let head = fx.commit(&fx.base, &[("a", Some("a\n"))]);
+    let gr = gate_run(&fx, 1, LogSink::TaskNotes(notes(&fx)));
+    // The command leaves a directory whose entries cannot be removed.
+    let r = run_vs_failing_base(
+        &fx,
+        &acceptance(&["mkdir locked && touch locked/f && chmod 0500 locked"]),
+        &head,
+        &mut baseline,
+        &gr,
+    )
+    .await;
+    let locked = gr.run_dir.join("work/locked");
+    let stuck = locked.exists();
+    if stuck {
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(&gr.run_dir).unwrap();
+    }
+    assert_eq!(r.verdict, GateVerdict::Pass, "{r:?}");
+    assert!(stuck, "the run directory should have been left behind");
+    assert!(
+        r.cleanup_errors
+            .iter()
+            .any(|e| e.contains(gr.run_dir.to_str().unwrap())),
+        "{:?}",
+        r.cleanup_errors
+    );
+    // A clean run reports none.
+    let gr = gate_run(&fx, 2, LogSink::TaskNotes(notes(&fx)));
+    let r = run_vs_failing_base(&fx, &acceptance(&["true"]), &head, &mut baseline, &gr).await;
+    assert!(r.cleanup_errors.is_empty(), "{:?}", r.cleanup_errors);
+}

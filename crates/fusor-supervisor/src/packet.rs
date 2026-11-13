@@ -22,6 +22,8 @@ use crate::flags::{in_brief, is_lockfile, paths_of};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TooLarge {
     pub lines: u64,
+    /// The patch's bytes; over `max_bytes`, the read stopped there, so this is
+    /// `max_bytes + 1`, a lower bound.
     pub bytes: u64,
     pub max_lines: u64,
     pub max_bytes: u64,
@@ -74,22 +76,27 @@ pub fn build(
     sample: bool,
     limits: &Limits,
 ) -> Result<(ReviewPacket, Vec<u8>), PacketError> {
-    let patch = diff::patch(h, base, head)?;
     let diffstat = diff::stat(h, base, head)?;
     let lines: u64 = diffstat
         .iter()
         .map(|s| u64::from(s.added) + u64::from(s.removed))
         .sum();
-    let bytes = patch.len() as u64;
-    if lines > limits.diff_max_lines || bytes > limits.diff_max_bytes {
-        return Err(PacketError::TooLarge(TooLarge {
+    let too_large = |bytes: u64| {
+        PacketError::TooLarge(TooLarge {
             lines,
             bytes,
             max_lines: limits.diff_max_lines,
             max_bytes: limits.diff_max_bytes,
-        }));
+        })
+    };
+    // The patch is read only up to the byte limit, so a huge change is never held whole.
+    let Some(patch) = diff::patch_capped(h, base, head, limits.diff_max_bytes)? else {
+        return Err(too_large(limits.diff_max_bytes.saturating_add(1)));
+    };
+    if lines > limits.diff_max_lines {
+        return Err(too_large(patch.len() as u64));
     }
-    let patch_id = diff::patch_id(h, base, head)?;
+    let patch_id = diff::patch_id_of(h, &patch)?;
     let generated = Generated::at(h, base)?;
     let sections = sections(&patch)?;
 
