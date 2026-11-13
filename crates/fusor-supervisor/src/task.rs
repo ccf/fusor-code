@@ -10,7 +10,8 @@ use std::time::SystemTime;
 use async_trait::async_trait;
 use fusor_agent::{Inbox, LeadEvent, Pause, SafePoint, SpendMeter};
 use fusor_protocol::task::{
-    Budget, CheckOutcome, GitSha, StepId, TaskBrief, TaskEnvelope, TaskId, TaskKind, TaskState,
+    Budget, CheckOutcome, Finding, GitSha, StepId, TaskBrief, TaskEnvelope, TaskId, TaskKind,
+    TaskState,
 };
 use fusor_store::SessionId;
 use fusor_tools::reap::TaskMark;
@@ -71,6 +72,11 @@ pub(crate) struct Task {
     /// Whether a `TaskResult` for the task's current work has reached the lead; reset when
     /// the task runs again. `keep_superseded` needs one (review M1).
     pub delivered: bool,
+    /// A Query's findings as the citation check left them, with the count it dropped and,
+    /// of those, how many were past `Limits::query_findings_max` and so unchecked, for the
+    /// next result: a Query's result carries only these, so an unchecked finding never
+    /// reaches the lead (Task 14).
+    pub checked: Option<(Vec<Finding>, usize, usize)>,
 }
 
 impl Task {
@@ -184,6 +190,16 @@ pub(crate) fn render_brief(env: &TaskEnvelope, brief: &TaskBrief, attempt_note: 
     );
     if !attempt_note.is_empty() {
         let _ = writeln!(s, "{attempt_note}");
+    }
+    if brief.kind == TaskKind::Query {
+        let _ = writeln!(
+            s,
+            "This is a query: answer with findings in your Report. Each cites a file of the \
+             base commit by its path from the repository root, its first and last line \
+             (counted from 1) and text quoted exactly from those lines. The runtime checks \
+             each citation against the base commit and drops those that do not match; \
+             changes you make to files are discarded."
+        );
     }
     let _ = writeln!(s, "When you are done, or blocked, call Report once.");
     s.push_str("</task>");

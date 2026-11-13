@@ -62,15 +62,10 @@ impl Supervisor {
         if s.lead_owned {
             return Err(Refusal(format!("step {step} is yours since a takeover")));
         }
-        // Fail closed until Task 14: a Query's findings must be checked against the base
-        // before they reach the lead (review M5).
-        if brief.kind == TaskKind::Query {
-            return Err(Refusal(
-                "query tasks arrive with citation checking; this build delegates edit tasks only"
-                    .into(),
-            ));
-        }
-        let kind = "edit";
+        let kind = match brief.kind {
+            TaskKind::Edit => "edit",
+            TaskKind::Query => "query",
+        };
         let taken = self
             .state
             .lock()
@@ -85,10 +80,20 @@ impl Supervisor {
                  session"
             )));
         }
-        if brief.acceptance.is_empty() {
-            return Err(Refusal(
-                "an edit brief needs at least one acceptance command".into(),
-            ));
+        match brief.kind {
+            TaskKind::Edit if brief.acceptance.is_empty() => {
+                return Err(Refusal(
+                    "an edit brief needs at least one acceptance command".into(),
+                ));
+            }
+            TaskKind::Query if !brief.acceptance.is_empty() => {
+                return Err(Refusal(
+                    "a query brief takes no acceptance commands; its findings are checked \
+                     against the base instead"
+                        .into(),
+                ));
+            }
+            _ => {}
         }
         match self.free_bytes() {
             Ok(free) if free < self.limits.min_free_bytes => {

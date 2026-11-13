@@ -91,6 +91,8 @@ Each ruling resolves a gap or conflict in the spec, so a reviewer can reject it 
 | Review packet inline size | 20,000 characters of hunks; the rest by `ReadDiff` | ruled |
 | Final-gate fix rounds | 1 (Ruling 54) | ruled |
 | Free disk to start a task | 5 GiB on the tasks root's filesystem (Ruling 63) | ruled |
+| Citation file read | 4 MiB per base file (`citation_file_bytes`); a citation of a bigger file is dropped unread (Task 14) | ruled |
+| Findings checked per Query report | 1,000 (`query_findings_max`); the rest are dropped unchecked and counted in the header (Task 14) | ruled |
 
 **Gates**
 
@@ -1229,7 +1231,7 @@ Existing `lead_loop.rs` tests get `DenyAll`-style defaults through a test helper
 - **Note from Task 12's review (M5):** until this task lands, `admit_brief` refuses every Query brief ("query tasks arrive with citation checking"), so no unchecked finding reaches the lead. This task removes that refusal, restores the "a Query has no acceptance command" check, and makes Report Done on a Query go to Citation check.
 - Produces:
   - A Query task runs in a borrower at `base_sha` and goes Running → Citation check → Delivered.
-  - `citations::check(h, base, findings) -> (Vec<Finding>, dropped: usize)` keeps a finding only if the file exists at base, the line range is in bounds and `quote` occurs within those lines. The kept findings reach the lead inside an envelope, with the dropped count in the header, bounded as Ruling 89 says (findings over the limit go to a blob labelled `findings`). The task directory is then deleted and its pin dropped.
+  - `citations::check(h, base, findings, &limits) -> (Vec<Finding>, dropped: usize)` (the `&Limits` carries `citation_file_bytes` and `query_findings_max`) keeps a finding only if the file exists at base, the line range is in bounds and `quote` occurs within those lines. The kept findings reach the lead inside an envelope, with the dropped count in the header, bounded as Ruling 89 says (findings over the limit go to a blob labelled `findings`). The task directory is then deleted and its pin dropped.
 
 - [ ] **Step 1: Write the failing tests:**
 

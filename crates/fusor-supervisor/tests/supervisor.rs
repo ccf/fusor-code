@@ -362,18 +362,10 @@ async fn edit_task_without_acceptance_is_refused() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn query_with_acceptance_is_refused() {
-    // Every Query brief is refused until Task 14 checks citations (review M5).
     let h = H::new(Opts::default()).await;
     let mut b = done_brief();
     b.kind = TaskKind::Query;
-    refused(&h, &b, "query tasks arrive with citation checking").await;
-    b.acceptance.clear();
-    let out = h.start("s1", &b).await;
-    assert!(
-        out.is_error && out.content.contains("citation checking"),
-        "{}",
-        out.content
-    );
+    refused(&h, &b, "a query brief takes no acceptance commands").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -944,6 +936,36 @@ async fn oversized_report_fields_go_to_labelled_blobs() {
         );
         assert!(out.untrusted.is_some());
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edits_findings_keep_the_field_limit() {
+    let h = H::new(Opts::default()).await;
+    let findings: Vec<Value> = (0..300)
+        .map(|i| json!({"path": "done.txt", "start_line": i + 1, "end_line": i + 1, "quote": "done"}))
+        .collect();
+    h.router.sidekick(
+        "t1",
+        vec![
+            call("w1", "Write", json!({"file_path": "done.txt", "content": "done\n"})),
+            call(
+                "r1",
+                "Report",
+                json!({"claimed_status": "done", "findings": findings, "open_questions": [], "notes": "n"}),
+            ),
+        ],
+    );
+    let ev = run_one(&h, &done_brief()).await;
+    for n in nonces_in(&ev) {
+        let open_at = ev.find(&format!("<untrusted-data id=\"{n}\"")).unwrap();
+        let tag_end = open_at + ev[open_at..].find('>').unwrap();
+        let close = ev.find(&format!("</untrusted-data id=\"{n}\">")).unwrap();
+        if ev[open_at..tag_end].contains("field=\"findings\"") {
+            let chars = ev[tag_end + 1..close].chars().count();
+            assert!(chars <= 4_000, "{chars} characters of findings inline");
+        }
+    }
+    assert!(ev.contains("labelled findings"), "{ev}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

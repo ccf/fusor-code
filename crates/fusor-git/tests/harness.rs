@@ -1115,6 +1115,30 @@ fn typed_operations_work_end_to_end() {
     // hash_blob and read_blob
     let blob = h.hash_blob(b"bytes\n").unwrap();
     assert_eq!(h.read_blob(&blob).unwrap(), b"bytes\n");
+    assert_eq!(h.blob_size(&blob).unwrap(), 6);
+
+    // ls_tree_paths: only the named paths, taken literally; none named lists nothing.
+    let named = h
+        .ls_tree_paths(
+            &ours,
+            &[Path::new("README.md"), Path::new("*"), Path::new("nope")],
+        )
+        .unwrap();
+    assert_eq!(
+        named.iter().map(|e| e.path.clone()).collect::<Vec<_>>(),
+        vec![PathBuf::from("README.md")]
+    );
+    // Pathspec magic is taken as a name too: without `--literal-pathspecs`, `:(top)` would
+    // list README.md.
+    for magic in ["R*", ":(top)README.md"] {
+        assert!(
+            h.ls_tree_paths(&ours, &[Path::new(magic)])
+                .unwrap()
+                .is_empty(),
+            "{magic}"
+        );
+    }
+    assert!(h.ls_tree_paths(&ours, &[]).unwrap().is_empty());
 
     // diff_tree
     let changes = h.diff_tree(&base, &ours).unwrap();

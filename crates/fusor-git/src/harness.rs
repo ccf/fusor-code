@@ -657,11 +657,51 @@ impl HarnessRepo {
         Ok(self.git.run(&args, None)?.stdout)
     }
 
+    /// The size in bytes of the blob `sha`, without reading it (`cat-file -s`).
+    pub fn blob_size(&self, sha: &GitSha) -> Result<u64, GitError> {
+        let args = [
+            OsStr::new("cat-file"),
+            OsStr::new("-s"),
+            OsStr::new(sha.as_str()),
+        ];
+        let out = self.git.run(&args, None)?;
+        let line = runner::stdout_line(&out, "cat-file -s")?;
+        line.parse().map_err(|_| GitError::Output {
+            argv: vec!["cat-file -s".into()],
+            detail: line,
+        })
+    }
+
     /// Every non-tree entry of `tree` (a tree or commit), recursively (`ls-tree -r -z
     /// --full-tree`).
     pub fn ls_tree(&self, tree: &GitSha) -> Result<Vec<TreeEntry>, GitError> {
         let args = ["ls-tree", "-r", "-z", "--full-tree", tree.as_str()].map(OsStr::new);
-        let out = self.git.run(&args, None)?;
+        self.ls_tree_args(&args)
+    }
+
+    /// The entry of `tree` (a tree or commit) at each of `paths` that exists, each path taken
+    /// literally (`--literal-pathspecs`, so `*` or `:(glob)` match only themselves). A path
+    /// naming a directory gives its own `tree` entry, never its children (no `-r`), and a path
+    /// through a link names nothing. No paths lists nothing.
+    pub fn ls_tree_paths(
+        &self,
+        tree: &GitSha,
+        paths: &[&Path],
+    ) -> Result<Vec<TreeEntry>, GitError> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut args: Vec<&OsStr> = ["--literal-pathspecs", "ls-tree", "-z", "--full-tree"]
+            .map(OsStr::new)
+            .to_vec();
+        args.push(OsStr::new(tree.as_str()));
+        args.push(OsStr::new("--"));
+        args.extend(paths.iter().map(|p| p.as_os_str()));
+        self.ls_tree_args(&args)
+    }
+
+    fn ls_tree_args(&self, args: &[&OsStr]) -> Result<Vec<TreeEntry>, GitError> {
+        let out = self.git.run(args, None)?;
         let bad = |detail: &[u8]| GitError::Output {
             argv: args
                 .iter()
