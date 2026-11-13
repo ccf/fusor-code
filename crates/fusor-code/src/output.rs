@@ -13,7 +13,7 @@ use crate::stats::{Summary, prices_json};
 /// The exit code for how the session ended.
 pub fn exit_code(o: &TurnOutcome) -> u8 {
     match o {
-        TurnOutcome::Completed { .. } => exit::OK,
+        TurnOutcome::Completed { .. } | TurnOutcome::Reported { .. } => exit::OK,
         TurnOutcome::Failed { .. } | TurnOutcome::Truncated => exit::FAILED,
         TurnOutcome::Paused { .. } => exit::PAUSED,
         TurnOutcome::MaxTurns | TurnOutcome::BudgetReached => exit::LIMIT,
@@ -33,6 +33,7 @@ fn kind(o: &TurnOutcome) -> &'static str {
         TurnOutcome::Paused { .. } => "paused",
         TurnOutcome::Failed { .. } => "failed",
         TurnOutcome::Interrupted => "interrupted",
+        TurnOutcome::Reported { .. } => "reported",
     }
 }
 
@@ -63,6 +64,7 @@ pub fn describe(o: &TurnOutcome) -> String {
         TurnOutcome::Paused { .. } => "paused until you act",
         TurnOutcome::Failed { .. } => "failed",
         TurnOutcome::Interrupted => "interrupted",
+        TurnOutcome::Reported { .. } => "the agent reported",
     };
     match class(o) {
         Some(c) => format!("{why} ({})", class_name(c)),

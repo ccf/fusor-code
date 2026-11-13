@@ -9,13 +9,14 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
 use fusor_agent::{
-    FakeProvider, LeadConfig, ScriptedTurn, Session, SessionDeps, TurnOutcome, rebuild_requests,
+    DenyAll, FakeProvider, LeadConfig, ScriptedTurn, Session, SessionDeps, SpendMeter, TurnOutcome,
+    rebuild_requests,
 };
 use fusor_config::{ConfigPaths, InstructionFile, LoadReason, OnDemand, Scope, StdFs};
-use fusor_policy::{PermissionMode, Policy, UNATTENDED_PREFIX};
+use fusor_policy::{PermissionMode, Policy, PolicyOverlay, UNATTENDED_PREFIX};
 use fusor_protocol::{
-    CacheTtl, ContentBlock, Effort, ErrorClass, LogEvent, Message, ModelRef, ProviderId, Role,
-    SessionOutcome, StopReason, Usage,
+    AgentRole, CacheTtl, ContentBlock, Effort, ErrorClass, LogEvent, Message, ModelRef, ProviderId,
+    Role, SessionOutcome, StopReason, Usage,
 };
 use fusor_provider::anthropic::build_body;
 use fusor_provider::pricing::{ModelPrice, PriceTable, Rates, turn_cost};
@@ -106,6 +107,9 @@ fn cfg() -> LeadConfig {
         budget_usd: None,
         retry: RetryPolicy::default(),
         cap_chars: 30_000,
+        final_tool: None,
+        role: AgentRole::Lead,
+        delegation: false,
     }
 }
 
@@ -137,6 +141,18 @@ fn deps_with(
         clock,
         cwd: e.root.clone(),
         project_root: e.root.clone(),
+        // M0's defaults: nobody to approve, no inbox, and an unlimited meter.
+        session: None,
+        approver: Arc::new(DenyAll),
+        overlay: Arc::new(PolicyOverlay::new()),
+        inbox: None,
+        meter: Arc::new(SpendMeter::new(None, None)),
+        task: None,
+        parent_env: None,
+        timeout_cap: None,
+        system: None,
+        stored: None,
+        nonces: None,
     };
     (deps, fake, groups)
 }
@@ -157,7 +173,9 @@ fn session_with(
     policy: Policy,
 ) -> (Session, Built) {
     let clock = Arc::new(FakeClock::new());
-    let (deps, fake, groups) = deps_with(e, script, policy, vec![], None, clock.clone());
+    let (mut deps, fake, groups) = deps_with(e, script, policy, vec![], None, clock.clone());
+    // The caller builds the lead's meter with the budget as its limit.
+    deps.meter = Arc::new(SpendMeter::new(cfg.budget_usd, None));
     let s = Session::new(deps, cfg).unwrap();
     (
         s,

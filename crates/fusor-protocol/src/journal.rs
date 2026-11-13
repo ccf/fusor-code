@@ -212,6 +212,9 @@ pub enum AnswerSource {
     Reviewer,
     /// `--approve-exec-config`.
     UpFront,
+    /// Nobody could answer: no one holds the approval channel, or the session has nobody to
+    /// ask. Its `No` is not a refusal by anyone, so it never counts as a keyed denial.
+    Unavailable,
 }
 
 /// One journal record.

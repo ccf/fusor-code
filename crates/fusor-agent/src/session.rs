@@ -1,16 +1,22 @@
 //! The lead session: the model loop, tool calls through the policy, logging and limits.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::ControlFlow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
+use chrono::{DateTime, Utc};
 use fusor_config::{InstructionFile, OnDemand, ParseReport, StdFs};
-use fusor_policy::{Policy, ToolCall, evaluate};
+use fusor_policy::{Policy, PolicyOverlay, ToolCall, evaluate};
+use fusor_protocol::journal::AnswerSource;
+use fusor_protocol::task::TaskId;
 use fusor_protocol::{
     AgentRole, CacheTtl, ContentBlock, Decision, Effort, ErrorClass, LogEvent, Message, ModelRef,
-    RequestMeta, Role, SessionMeta, SessionOutcome, StopReason, ToolSpec, Usage,
+    ParentRef, RequestMeta, Role, SessionMeta, SessionOutcome, StopReason, ToolSpec,
+    UndeliveredEvent, Usage,
 };
 use fusor_provider::anthropic::{INVALID_JSON_KEY, prefix_bytes};
 use fusor_provider::errors::{RetryAction, retry_action};
@@ -18,13 +24,19 @@ use fusor_provider::pricing::{ModelPrice, PriceError, PriceTable, turn_cost};
 use fusor_provider::retry::{Clock, RetryPolicy, with_retries};
 use fusor_provider::{ModelRequest, Provider, ProviderError, StreamEvent, SystemBlock};
 use fusor_store::{LiveLock, SessionId, SessionStore, StoreError};
-use fusor_tools::{Captured, ProcessGroups, ToolCtx, ToolOutput, ToolRegistry, cap_output};
+use fusor_tools::envelope::{Nonces, page_cap, withheld_notice};
+use fusor_tools::{
+    Captured, ProcessGroups, StoredBlobs, TimeoutCap, ToolCtx, ToolOutput, ToolRegistry, cap_output,
+};
 use futures::StreamExt;
 use rust_decimal::Decimal;
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
-use crate::prompt::{env_facts, instruction_text, system_prompt};
+use crate::approval::{Answer, ApprovalRequest, Approver, Asker};
+use crate::inbox::{Inbox, LeadEvent, Pause};
+use crate::meter::SpendMeter;
+use crate::prompt::{env_facts, instruction_text, lead_system_prompt};
 
 /// The tools whose `file_path` or `path` input brings in on-demand instruction files.
 const FILE_TOOLS: [&str; 5] = ["Read", "Write", "Edit", "Glob", "Grep"];
@@ -38,16 +50,49 @@ pub struct LeadConfig {
     pub cache_ttl: CacheTtl,
     /// The most model turns in the session.
     pub max_turns: Option<u32>,
-    /// The session stops before a request once its spend reaches this.
+    /// The limit of the lead's meter. The session reads only `SessionDeps.meter`; the caller
+    /// builds the lead's meter with this as its limit.
     pub budget_usd: Option<Decimal>,
     pub retry: RetryPolicy,
     /// The most characters one tool result holds.
     pub cap_chars: usize,
+    /// The tool whose successful call ends the session's work, such as a sidekick's `Report`.
+    pub final_tool: Option<&'static str>,
+    pub role: AgentRole,
+    /// Whether the lead tools are registered: `delegation.md` is then sent as a second
+    /// system block (Ruling 77).
+    pub delegation: bool,
 }
 
 impl LeadConfig {
     /// The `max_tokens` the lead sends.
     pub const DEFAULT_MAX_TOKENS: u32 = 64_000;
+
+    /// The metadata of a session run with this config, for the caller to create it with
+    /// (Ruling 65).
+    pub fn meta(
+        &self,
+        cwd: &Path,
+        project_root: &Path,
+        unattended: bool,
+        now: DateTime<Utc>,
+        role: AgentRole,
+        parent: Option<ParentRef>,
+    ) -> SessionMeta {
+        SessionMeta {
+            created_at: now,
+            cwd: cwd.to_path_buf(),
+            project_root: project_root.to_path_buf(),
+            model: self.model.clone(),
+            effort: self.effort,
+            cache_ttl: self.cache_ttl,
+            unattended,
+            fusor_version: env!("CARGO_PKG_VERSION").to_owned(),
+            parent,
+            role,
+            approve_exec_config: false,
+        }
+    }
 }
 
 /// How a run ended.
@@ -71,6 +116,10 @@ pub enum TurnOutcome {
         class: ErrorClass,
     },
     Interrupted,
+    /// The session's final tool succeeded with this input and nothing resumed it.
+    Reported {
+        report: Value,
+    },
 }
 
 impl From<&TurnOutcome> for SessionOutcome {
@@ -88,7 +137,57 @@ impl From<&TurnOutcome> for SessionOutcome {
                 class: class.clone(),
             },
             TurnOutcome::Interrupted => Self::Interrupted,
+            TurnOutcome::Reported { .. } => Self::Reported,
         }
+    }
+}
+
+/// A session the caller already created in the store (Ruling 65). Only the store makes one,
+/// through [`CreatedSession::lead`] or [`CreatedSession::child`], so its id, lock and meta
+/// always agree with what the store wrote.
+pub struct CreatedSession {
+    id: SessionId,
+    lock: Arc<LiveLock>,
+    meta: SessionMeta,
+}
+
+impl CreatedSession {
+    /// Creates a lead session with `store.create_session`, which refuses a meta that names a
+    /// parent.
+    pub fn lead(store: &SessionStore, meta: SessionMeta) -> Result<Self, StoreError> {
+        let (id, lock) = store.create_session(&meta)?;
+        Ok(Self {
+            id,
+            lock: Arc::new(lock),
+            meta,
+        })
+    }
+
+    /// Creates a child session of the session `parent` locks, with
+    /// `store.create_child_session`.
+    pub fn child(
+        store: &SessionStore,
+        parent: &LiveLock,
+        meta: SessionMeta,
+    ) -> Result<Self, StoreError> {
+        let (id, lock) = store.create_child_session(parent, &meta)?;
+        Ok(Self {
+            id,
+            lock: Arc::new(lock),
+            meta,
+        })
+    }
+
+    pub fn id(&self) -> &SessionId {
+        &self.id
+    }
+
+    pub fn lock(&self) -> &Arc<LiveLock> {
+        &self.lock
+    }
+
+    pub fn meta(&self) -> &SessionMeta {
+        &self.meta
     }
 }
 
@@ -97,6 +196,9 @@ impl From<&TurnOutcome> for SessionOutcome {
 /// `on_demand` is `Some` only when the project root is trusted; with `None`, nested
 /// instruction files never load. `cwd` and `project_root` are in the same lexical form as
 /// the `ConfigPaths` that `on_demand` was built from.
+///
+/// With no inbox, `session`, `parent_env`, `timeout_cap`, `system`, `stored` and `nonces`
+/// all `None`, and `LeadConfig.delegation` false, a session behaves as M0's lead.
 pub struct SessionDeps {
     pub provider: Arc<dyn Provider>,
     pub tools: ToolRegistry,
@@ -109,6 +211,29 @@ pub struct SessionDeps {
     pub clock: Arc<dyn Clock>,
     pub cwd: PathBuf,
     pub project_root: PathBuf,
+    /// The session to run in; `None` creates one from `LeadConfig::meta`.
+    pub session: Option<CreatedSession>,
+    /// Answers every Ask the policy leaves.
+    pub approver: Arc<dyn Approver>,
+    /// Applied to `policy` at every tool call, so a change takes effect on the next call.
+    pub overlay: Arc<PolicyOverlay>,
+    /// Events between requests, and what the session waits on instead of stopping.
+    pub inbox: Option<Arc<dyn Inbox>>,
+    /// The only budget the session reads: it charges every billed attempt here and stops,
+    /// or waits, once the meter is exhausted.
+    pub meter: Arc<SpendMeter>,
+    /// The task a sidekick works on: grants scoped to it apply.
+    pub task: Option<TaskId>,
+    /// Bash children get this environment instead of the process's.
+    pub parent_env: Option<BTreeMap<String, String>>,
+    /// Caps each Bash call's timeout (Ruling 44).
+    pub timeout_cap: Option<TimeoutCap>,
+    /// Replaces the lead's system prompt.
+    pub system: Option<Vec<SystemBlock>>,
+    /// The blobs the session's ReadStored may read, shared with the supervisor (Ruling 69).
+    pub stored: Option<Arc<StoredBlobs>>,
+    /// The envelope nonces, shared with the supervisor (Ruling 59).
+    pub nonces: Option<Arc<Nonces>>,
 }
 
 #[derive(Debug)]
@@ -165,7 +290,20 @@ pub struct Session {
     system: Vec<SystemBlock>,
     specs: Vec<ToolSpec>,
     history: Vec<Message>,
-    /// Every billed attempt so far, failed ones included, in USD.
+    /// The next user message's blocks, sent before the next request.
+    outbox: Vec<ContentBlock>,
+    /// Inbox events for the next user message, after `outbox`. Logged as sent only when a
+    /// request carries them; as undelivered if the run ends first.
+    events: Vec<LeadEvent>,
+    /// System message texts to send after the next user message.
+    pending_system: Vec<String>,
+    approver: Arc<dyn Approver>,
+    overlay: Arc<PolicyOverlay>,
+    inbox: Option<Arc<dyn Inbox>>,
+    meter: Arc<SpendMeter>,
+    task: Option<TaskId>,
+    stored: Arc<StoredBlobs>,
+    /// Every billed attempt of this session so far, failed ones included, in USD.
     spend: Decimal,
     /// Model turns that completed.
     turns: u32,
@@ -174,26 +312,35 @@ pub struct Session {
 }
 
 impl Session {
-    /// Creates the session in the store and logs `SessionStarted`. Errors before writing
-    /// anything if the model has no price.
+    /// Logs `SessionStarted` in `deps.session`, or in a session it creates in the store when
+    /// that is `None`. Errors before writing anything if the model has no price.
     pub fn new(deps: SessionDeps, cfg: LeadConfig) -> Result<Self, SessionError> {
         let price = deps.prices.require(&cfg.model.model)?.clone();
-        let meta = SessionMeta {
-            created_at: deps.clock.utc_now(),
-            cwd: deps.cwd.clone(),
-            project_root: deps.project_root.clone(),
-            model: cfg.model.clone(),
-            effort: cfg.effort,
-            cache_ttl: cfg.cache_ttl,
-            unattended: deps.policy.unattended,
-            fusor_version: env!("CARGO_PKG_VERSION").to_owned(),
-            parent: None,
-            role: AgentRole::Lead,
-            approve_exec_config: false,
+        // The caller builds a lead's own meter with the budget as its limit (I30).
+        if cfg.role == AgentRole::Lead && deps.meter.parent().is_none() {
+            debug_assert_eq!(
+                cfg.budget_usd,
+                deps.meter.limit(),
+                "the lead's meter limit must be its budget"
+            );
+        }
+        let (meta, lock) = match deps.session {
+            Some(created) => (created.meta, created.lock),
+            None => {
+                let meta = cfg.meta(
+                    &deps.cwd,
+                    &deps.project_root,
+                    deps.policy.unattended,
+                    deps.clock.utc_now(),
+                    cfg.role,
+                    None,
+                );
+                let (_, lock) = deps.store.create_session(&meta)?;
+                (meta, Arc::new(lock))
+            }
         };
-        let (_, lock) = deps.store.create_session(&meta)?;
-        let lock = Arc::new(lock);
-        let ctx = ToolCtx::new(
+        let stored = deps.stored.unwrap_or_default();
+        let mut ctx = ToolCtx::new(
             deps.project_root.clone(),
             deps.policy.home.clone(),
             deps.policy.fusor_dir.clone(),
@@ -202,12 +349,24 @@ impl Session {
             CancellationToken::new(),
         )
         .with_groups(deps.groups.clone())
-        .with_cap_chars(cfg.cap_chars);
+        .with_cap_chars(cfg.cap_chars)
+        .with_stored(stored.clone());
+        if let Some(n) = deps.nonces {
+            ctx = ctx.with_nonces(n);
+        }
+        if let Some(env) = deps.parent_env {
+            ctx = ctx.with_parent_env(env);
+        }
+        if let Some(cap) = deps.timeout_cap {
+            ctx = ctx.with_timeout_cap(cap);
+        }
         *guard(&ctx.cwd) = deps.cwd.clone();
         deps.store
             .append(&lock, &LogEvent::SessionStarted { meta })?;
         Ok(Self {
-            system: system_prompt(&deps.instructions),
+            system: deps
+                .system
+                .unwrap_or_else(|| lead_system_prompt(&deps.instructions, cfg.delegation)),
             specs: deps.tools.specs(),
             provider: deps.provider,
             tools: deps.tools,
@@ -229,6 +388,15 @@ impl Session {
             lock,
             ctx,
             history: Vec::new(),
+            outbox: Vec::new(),
+            events: Vec::new(),
+            pending_system: Vec::new(),
+            approver: deps.approver,
+            overlay: deps.overlay,
+            inbox: deps.inbox,
+            meter: deps.meter,
+            task: deps.task,
+            stored,
             spend: Decimal::ZERO,
             turns: 0,
             ran: false,
@@ -248,15 +416,29 @@ impl Session {
         self.lock.id()
     }
 
-    /// The session's spend so far in USD: the sum of every billed attempt's cost.
+    /// The session's live lock, such as the parent lock a child session is created under.
+    pub fn lock(&self) -> &Arc<LiveLock> {
+        &self.lock
+    }
+
+    /// The blobs this session's ReadStored may read; the supervisor registers labelled blobs
+    /// here (Ruling 69).
+    pub fn stored(&self) -> &Arc<StoredBlobs> {
+        &self.stored
+    }
+
+    /// This session's own spend so far in USD: the sum of every billed attempt's cost. Its
+    /// meter may also count spend charged below it.
     pub fn spend_usd(&self) -> Decimal {
         self.spend
     }
 
     /// Runs `prompt` until the model ends its turn or a limit, error or `cancel` stops it.
-    /// Every exit kills the session's remaining commands and logs `SessionEnded`.
+    /// With an inbox, an end of turn, a successful final-tool call, an exhausted meter or a
+    /// passed deadline waits on it instead, and its events continue the run. Every exit kills
+    /// the session's remaining commands and logs `SessionEnded`.
     ///
-    /// A session runs once in M0: a second call returns `Failed { class: Invalid }` without
+    /// A session runs once: a second call returns `Failed { class: Invalid }` without
     /// sending a request or logging anything.
     pub async fn run(&mut self, prompt: String, cancel: CancellationToken) -> TurnOutcome {
         if self.ran {
@@ -266,7 +448,7 @@ impl Session {
         }
         self.ran = true;
         self.ctx.cancel = cancel.clone();
-        let outcome = match self.drive(prompt, &cancel).await {
+        let mut outcome = match self.drive(prompt, &cancel).await {
             Ok(o) => o,
             Err(e) => {
                 tracing::error!(error = %e, "writing the session log failed; ending the session");
@@ -275,6 +457,16 @@ impl Session {
                 }
             }
         };
+        // Answers not yet sent are still logged, so history stays whole; events no request
+        // carried are logged as undelivered.
+        if !matches!(outcome, TurnOutcome::Failed { .. })
+            && let Err(e) = self.settle()
+        {
+            tracing::error!(error = %e, "writing the session log failed; ending the session");
+            outcome = TurnOutcome::Failed {
+                class: ErrorClass::Invalid,
+            };
+        }
         let groups = self.groups.clone();
         let _ = tokio::task::spawn_blocking(move || groups.kill_all()).await;
         let ended = LogEvent::SessionEnded {
@@ -301,6 +493,8 @@ impl Session {
             content,
         })?;
 
+        // Whether the next request resends a paused turn, which takes no new user message.
+        let mut resend = false;
         loop {
             if cancel.is_cancelled() {
                 return Ok(TurnOutcome::Interrupted);
@@ -308,9 +502,36 @@ impl Session {
             if self.cfg.max_turns.is_some_and(|max| self.turns >= max) {
                 return Ok(TurnOutcome::MaxTurns);
             }
-            if self.cfg.budget_usd.is_some_and(|b| self.spend >= b) {
-                return Ok(TurnOutcome::BudgetReached);
+            if self.turns > 0
+                && !resend
+                && let Some(inbox) = self.inbox.clone()
+            {
+                let point = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Ok(TurnOutcome::Interrupted),
+                    p = inbox.at_safe_point() => p,
+                };
+                self.queue_events(point.events);
+                if point.deadline
+                    && let Some(o) = self
+                        .pause(Pause::Deadline, TurnOutcome::Interrupted, cancel)
+                        .await
+                {
+                    return Ok(o);
+                }
             }
+            resend = false;
+            if self.meter.exhausted() {
+                match self
+                    .pause(Pause::BudgetReached, TurnOutcome::BudgetReached, cancel)
+                    .await
+                {
+                    Some(o) => return Ok(o),
+                    // Checked again: only a raise lets the request go.
+                    None => continue,
+                }
+            }
+            self.flush()?;
 
             let req = ModelRequest {
                 model: self.cfg.model.model.clone(),
@@ -324,15 +545,30 @@ impl Session {
             let started = self.clock.now();
             // Each failed attempt is logged and its billed usage charged here, once; the
             // error `with_retries` finally returns is one of them and is not charged again.
-            // Retries stop once the spend reaches the budget or a log write fails.
+            // Retries stop once the meter is exhausted or a log write fails. The meter is read
+            // again just before every attempt, after any backoff or retry-after wait, because
+            // another session on a shared meter may spend while this one waits: no retry is
+            // sent past an exhausted meter.
             let mut halted = None;
+            let gated = AtomicBool::new(false);
             let sent = {
-                let (store, lock, price, spend) =
-                    (&self.store, &self.lock, &self.price, &mut self.spend);
-                let budget = self.cfg.budget_usd;
+                let (store, lock, price, spend, meter) = (
+                    &self.store,
+                    &self.lock,
+                    &self.price,
+                    &mut self.spend,
+                    &self.meter,
+                );
                 let on_attempt = |e: &ProviderError, attempt: u32| {
+                    // Not a provider error: the gate below refused to send.
+                    if gated.load(Ordering::Relaxed) {
+                        halted = Some(Halt::Budget);
+                        return ControlFlow::Break(());
+                    }
                     if let Some(u) = &e.usage {
-                        *spend += turn_cost(price, u);
+                        let cost = turn_cost(price, u);
+                        *spend += cost;
+                        meter.charge(cost);
                     }
                     let ev = LogEvent::ProviderError {
                         class: e.class.clone(),
@@ -349,15 +585,29 @@ impl Session {
                         retry_action(&e.class),
                         RetryAction::Backoff | RetryAction::WaitFor(_)
                     );
-                    if retries && budget.is_some_and(|b| *spend >= b) {
+                    if retries && meter.exhausted() {
                         halted = Some(Halt::Budget);
                         return ControlFlow::Break(());
                     }
                     ControlFlow::Continue(())
                 };
                 let provider = self.provider.as_ref();
+                let req = &req;
+                let gated = &gated;
                 let send = with_retries(&self.cfg.retry, self.clock.as_ref(), on_attempt, || {
-                    stream_turn(provider, &req)
+                    let stop = meter.exhausted();
+                    gated.store(stop, Ordering::Relaxed);
+                    async move {
+                        if stop {
+                            return Err(ProviderError {
+                                class: ErrorClass::Invalid,
+                                status: None,
+                                message: "the spend meter is exhausted; not sent".into(),
+                                usage: None,
+                            });
+                        }
+                        stream_turn(provider, req).await
+                    }
                 });
                 // A cancel mid-stream drops the attempt, and with it the usage billed so far:
                 // the provider reports usage only when a stream ends or fails. Fixed when it
@@ -376,19 +626,20 @@ impl Session {
                 (Ok((_, usage, _)), Some(Halt::Log(e))) => {
                     // Unreachable while a log failure breaks the retries, but a paid
                     // response is charged before the error ends the run.
-                    self.spend += turn_cost(&self.price, &usage);
+                    self.charge(turn_cost(&self.price, &usage));
                     return Err(e);
                 }
                 (_, Some(Halt::Log(e))) => return Err(e),
                 (Ok(t), Some(Halt::Budget)) => t,
-                (Err(_), Some(Halt::Budget)) => return Ok(TurnOutcome::BudgetReached),
+                // The budget check above stops the run, or waits for a raise.
+                (Err(_), Some(Halt::Budget)) => continue,
                 (Err(e), None) => return Ok(stopped_by(e.class)),
             };
             let duration_ms = millis(self.clock.now(), started);
 
             // Charged before anything below can fail, so a paid turn always counts.
             let cost = turn_cost(&self.price, &usage);
-            self.spend += cost;
+            self.charge(cost);
             self.turns += 1;
             let prefix = self.store.put_blob(&self.lock, &prefix_bytes(&req))?;
             self.history.push(message.clone());
@@ -410,13 +661,20 @@ impl Session {
 
             let cut_off = match stop {
                 StopReason::EndTurn => {
-                    return Ok(TurnOutcome::Completed {
+                    let done = TurnOutcome::Completed {
                         text: message_text(&message),
-                    });
+                    };
+                    match self.pause(Pause::EndTurn, done, cancel).await {
+                        Some(o) => return Ok(o),
+                        None => continue,
+                    }
                 }
                 StopReason::Refusal => return Ok(TurnOutcome::Refused),
                 // Resend: the paused message is already in history.
-                StopReason::PauseTurn => continue,
+                StopReason::PauseTurn => {
+                    resend = true;
+                    continue;
+                }
                 StopReason::MaxTokens if !has_tool_use(&message) => {
                     return Ok(TurnOutcome::Truncated);
                 }
@@ -428,27 +686,128 @@ impl Session {
                     });
                 }
             };
-            if self.answer_tools(&message, cut_off, cancel).await? {
-                return Ok(TurnOutcome::Interrupted);
+            match self.answer_tools(&message, cut_off, cancel).await? {
+                Answers::Done => {}
+                Answers::Interrupted => return Ok(TurnOutcome::Interrupted),
+                // The call's result is already first in the next user message (Ruling 67).
+                Answers::Reported(report) => {
+                    let done = TurnOutcome::Reported {
+                        report: report.clone(),
+                    };
+                    if let Some(o) = self.pause(Pause::Reported(report), done, cancel).await {
+                        return Ok(o);
+                    }
+                }
             }
         }
     }
 
-    /// Answers every tool call in `message` in one user message, followed by any instruction
-    /// files the calls brought in as a system message. Calls in a message cut off by
-    /// `max_tokens` do not run: a call the limit cut off (the message's last block, or one
-    /// whose input did not parse) is told to split the work, and every other call to send
-    /// again. Returns whether `cancel` fired; calls not yet run then get an
-    /// error result, so history stays well formed.
+    /// Waits on the inbox for `why`. `None` when it resumed the session, with its events
+    /// queued for the next user message; otherwise the outcome to end with: `stop`, or
+    /// `Interrupted` if `cancel` fired. Without an inbox, always `stop`.
+    ///
+    /// After an end of turn the next request needs a user message, so an empty resume
+    /// waits again.
+    async fn pause(
+        &mut self,
+        why: Pause,
+        stop: TurnOutcome,
+        cancel: &CancellationToken,
+    ) -> Option<TurnOutcome> {
+        let Some(inbox) = self.inbox.clone() else {
+            return Some(stop);
+        };
+        loop {
+            let events = inbox.wait(why.clone(), cancel).await;
+            if cancel.is_cancelled() {
+                // Taken but never sent: logged as undelivered when the run ends.
+                self.queue_events(events.unwrap_or_default());
+                return Some(TurnOutcome::Interrupted);
+            }
+            match events {
+                None => return Some(stop),
+                Some(ev) if ev.is_empty() && why == Pause::EndTurn => {}
+                Some(ev) => {
+                    self.queue_events(ev);
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// Adds `events` to the next user message, after its tool results.
+    fn queue_events(&mut self, events: Vec<LeadEvent>) {
+        self.events.extend(events);
+    }
+
+    /// Sends the next user message to history, if it has anything, then the pending system
+    /// messages. Called only as a request is built, so queued events are delivered.
+    fn flush(&mut self) -> Result<(), StoreError> {
+        let mut content = std::mem::take(&mut self.outbox);
+        // Human messages and runtime events both go as text; a runtime event's text already
+        // carries any envelope it needs.
+        content.extend(self.events.drain(..).map(|ev| text(ev.text)));
+        self.push_answers(content)
+    }
+
+    /// At the end of a run: logs the tool results not yet sent, so history holds no dangling
+    /// call, and the queued events as undelivered, since no request will carry them.
+    fn settle(&mut self) -> Result<(), StoreError> {
+        let content = std::mem::take(&mut self.outbox);
+        self.push_answers(content)?;
+        if !self.events.is_empty() {
+            let events = self
+                .events
+                .drain(..)
+                .map(|ev| UndeliveredEvent {
+                    text: ev.text,
+                    human: ev.human,
+                })
+                .collect();
+            self.log(&LogEvent::UndeliveredEvents { events })?;
+        }
+        Ok(())
+    }
+
+    /// Appends `content` as a user message, if it has anything, then the pending system
+    /// messages.
+    fn push_answers(&mut self, content: Vec<ContentBlock>) -> Result<(), StoreError> {
+        if !content.is_empty() {
+            self.push_history(Message {
+                role: Role::User,
+                content,
+            })?;
+        }
+        for body in std::mem::take(&mut self.pending_system) {
+            if let Some(m) = place_system(&self.history, &mut self.outbox, body) {
+                self.push_history(m)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Charges `usd` to this session's spend and its meter.
+    fn charge(&mut self, usd: Decimal) {
+        self.spend += usd;
+        self.meter.charge(usd);
+    }
+
+    /// Answers every tool call in `message` in the next user message, and queues any
+    /// instruction files the calls brought in as a system message after it. Calls in a
+    /// message cut off by `max_tokens` do not run: a call the limit cut off (the message's
+    /// last block, or one whose input did not parse) is told to split the work, and every
+    /// other call to send again. If `cancel` fires, calls not yet run get an error result,
+    /// so history stays well formed.
     async fn answer_tools(
         &mut self,
         message: &Message,
         cut_off: bool,
         cancel: &CancellationToken,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<Answers, StoreError> {
         let mut results = Vec::new();
         let mut touched = Vec::new();
         let mut interrupted = false;
+        let mut report = None;
         let last_block = message.content.len().checked_sub(1);
         for (i, block) in message.content.iter().enumerate() {
             let ContentBlock::ToolUse {
@@ -493,6 +852,12 @@ impl Session {
                         {
                             touched.push(guard(&self.ctx.cwd).join(p));
                         }
+                        if !out.is_error
+                            && report.is_none()
+                            && self.cfg.final_tool == Some(name.as_str())
+                        {
+                            report = Some(input.clone());
+                        }
                         out
                     }
                     None => {
@@ -515,10 +880,7 @@ impl Session {
                 extra: Map::new(),
             });
         }
-        self.push_history(Message {
-            role: Role::User,
-            content: results,
-        })?;
+        self.outbox.extend(results);
 
         let mut files = Vec::new();
         if let Some(od) = &mut self.on_demand {
@@ -529,16 +891,17 @@ impl Session {
         }
         if !files.is_empty() {
             let body: Vec<String> = files.iter().map(instruction_text).collect();
-            self.push_history(Message {
-                role: Role::System,
-                content: vec![text(body.join("\n\n"))],
-            })?;
+            self.pending_system.push(body.join("\n\n"));
         }
-        Ok(interrupted)
+        Ok(match (interrupted, report) {
+            (true, _) => Answers::Interrupted,
+            (false, Some(r)) => Answers::Reported(r),
+            (false, None) => Answers::Done,
+        })
     }
 
     /// Decides and runs one tool call, logging the decision. `None` if `cancel` fired while
-    /// it ran.
+    /// it ran or while its approval was pending.
     async fn call_tool(
         &mut self,
         id: &str,
@@ -569,8 +932,11 @@ impl Session {
         }
 
         let cwd = guard(&self.ctx.cwd).clone();
+        // The overlay is read at every call, so a grant or write root added since the last
+        // call applies to this one.
+        let policy = self.overlay.apply(&self.policy, self.task);
         let decision = evaluate(
-            &self.policy,
+            &policy,
             &ToolCall {
                 tool: name,
                 input,
@@ -578,14 +944,45 @@ impl Session {
             },
         );
         self.log_call(id, name, input, decision.clone())?;
-        let reason = match decision {
-            Decision::Allow => None,
-            Decision::Ask { reason } | Decision::Deny { reason } => Some(reason),
-        };
-        if let Some(reason) = reason {
-            return Ok(Some(ToolOutput::error(format!(
-                "permission denied: {reason}"
-            ))));
+        match decision {
+            Decision::Allow => {}
+            Decision::Deny { reason } => {
+                return Ok(Some(ToolOutput::error(format!(
+                    "permission denied: {reason}"
+                ))));
+            }
+            Decision::Ask { reason } => {
+                let req = ApprovalRequest {
+                    tool: name.to_owned(),
+                    input: input.clone(),
+                    cwd,
+                    reason,
+                    asker: self.asker(),
+                };
+                let approver = self.approver.clone();
+                let answered = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Ok(None),
+                    a = approver.ask(req) => a,
+                };
+                match answered.answer {
+                    Answer::Yes => {}
+                    Answer::YesRule { scope } => {
+                        // Only a command can be granted exactly; any other call runs once.
+                        let command = (name == "Bash")
+                            .then(|| input.get("command").and_then(Value::as_str))
+                            .flatten();
+                        if let Some(c) = command
+                            && let Err(e) = self.overlay.add_exact(c, scope)
+                        {
+                            tracing::warn!(error = %e, "the approved rule was not added");
+                        }
+                    }
+                    Answer::No { comment } => {
+                        return Ok(Some(ToolOutput::error(refusal(answered.source, comment))));
+                    }
+                }
+            }
         }
         let Some(tool) = self.tools.get(name) else {
             return Ok(Some(ToolOutput::error(format!(
@@ -597,6 +994,15 @@ impl Session {
             _ = cancel.cancelled() => return Ok(None),
             out = tool.call(input.clone(), &self.ctx) => out,
         };
+        // An enveloped result sized itself under the cap and is never cut (Ruling 69).
+        if let Some(source) = out.untrusted.clone() {
+            return Ok(Some(self.backstop(out, &source)));
+        }
+        debug_assert!(
+            !(self.envelopes(name, input) && out.content.contains("<untrusted-data id=")),
+            "{name}'s result carries an untrusted-data envelope but does not set `untrusted` \
+             (Ruling 69)"
+        );
         if out.pointer.is_some() {
             return Ok(Some(out));
         }
@@ -614,6 +1020,70 @@ impl Session {
         Ok(Some(capped))
     }
 
+    /// An enveloped result from `source`, as the model gets it. One within
+    /// `page_cap(cap_chars)` passes whole. One over it anyway (Ruling 84) is stored whole as
+    /// a blob labelled with `source`, so ReadStored returns it only inside an envelope, and
+    /// the model gets a trusted notice naming the pointer. If it cannot be stored or labelled,
+    /// it is withheld.
+    fn backstop(&self, out: ToolOutput, source: &str) -> ToolOutput {
+        let chars = out.content.chars().count();
+        if chars <= page_cap(self.cfg.cap_chars) {
+            return out;
+        }
+        let withheld = || ToolOutput::error(withheld_notice(source));
+        let r = match self.store.put_blob(&self.lock, out.content.as_bytes()) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(error = %e, "storing an enveloped result failed; withheld");
+                return withheld();
+            }
+        };
+        if let Err(e) = self.stored.remember_labelled(&r, source) {
+            tracing::error!(error = %e, "labelling an enveloped result failed; withheld");
+            return withheld();
+        }
+        ToolOutput {
+            content: format!(
+                "[fusor: the {source} result holds {chars} characters, more than one result \
+                 holds; it is stored whole at {r}. Read it with ReadStored, which returns it \
+                 one page at a time inside an untrusted-data envelope]"
+            ),
+            is_error: out.is_error,
+            pointer: Some(r),
+            untrusted: None,
+        }
+    }
+
+    /// Whether `name` called with `input` is a tool whose result carries an untrusted-data
+    /// envelope (Ruling 69): `ReadDiff`, `Landing`, and `ReadStored` over a labelled blob.
+    /// Other tools return raw text, which may quote the tag.
+    fn envelopes(&self, name: &str, input: &Value) -> bool {
+        match name {
+            "ReadDiff" | "Landing" => true,
+            "ReadStored" => input
+                .get("pointer")
+                .and_then(Value::as_str)
+                .and_then(|p| p.strip_prefix("fusor://blob/"))
+                .and_then(|sha| self.stored.get(sha))
+                .is_some_and(|(_, label)| label.is_some()),
+            _ => false,
+        }
+    }
+
+    /// Who this session's approval requests come from.
+    fn asker(&self) -> Asker {
+        debug_assert!(
+            self.cfg.role != AgentRole::Sidekick || self.task.is_some(),
+            "a sidekick session needs its task"
+        );
+        match (self.cfg.role, self.task) {
+            (AgentRole::Sidekick, Some(task)) => Asker::Sidekick {
+                task,
+                model: self.cfg.model.model.clone(),
+            },
+            _ => Asker::Lead,
+        }
+    }
     fn log_call(
         &self,
         id: &str,
@@ -640,6 +1110,50 @@ impl Session {
 
     fn log(&self, ev: &LogEvent) -> Result<(), StoreError> {
         self.store.append(&self.lock, ev).map(|_| ())
+    }
+}
+
+/// What the model gets for a `No` from `source`. "Do not retry" is said once.
+fn refusal(source: AnswerSource, comment: Option<String>) -> String {
+    let who = match source {
+        AnswerSource::Unavailable => {
+            return "not run: nobody can approve this now; do not retry this command".to_owned();
+        }
+        AnswerSource::User => "denied by the user",
+        AnswerSource::Reviewer => "denied by the reviewer",
+        AnswerSource::UpFront => "denied up front",
+    };
+    match comment {
+        Some(c) => format!("{who}: {c}; do not retry this command"),
+        None => format!("{who}; do not retry this command"),
+    }
+}
+
+/// How answering a message's tool calls ended.
+enum Answers {
+    Done,
+    /// `cancel` fired.
+    Interrupted,
+    /// The final tool succeeded with this input.
+    Reported(Value),
+}
+
+/// Where a system message with `body` goes, given `history`: a system message to append, if
+/// the last message is a user message, or else `body` joins `outbox`, the next user message,
+/// as a text block. A system message never follows an assistant turn.
+fn place_system(
+    history: &[Message],
+    outbox: &mut Vec<ContentBlock>,
+    body: String,
+) -> Option<Message> {
+    if history.last().is_some_and(|m| m.role == Role::User) {
+        Some(Message {
+            role: Role::System,
+            content: vec![text(body)],
+        })
+    } else {
+        outbox.push(text(body));
+        None
     }
 }
 
@@ -719,4 +1233,63 @@ fn millis(now: Instant, since: Instant) -> u64 {
 
 fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(role: Role, t: &str) -> Message {
+        Message {
+            role,
+            content: vec![text(t.into())],
+        }
+    }
+
+    #[test]
+    fn refusal_is_worded_by_its_source() {
+        let c = || Some("too broad".to_owned());
+        assert_eq!(
+            refusal(AnswerSource::Reviewer, c()),
+            "denied by the reviewer: too broad; do not retry this command"
+        );
+        assert_eq!(
+            refusal(AnswerSource::UpFront, None),
+            "denied up front; do not retry this command"
+        );
+        assert_eq!(
+            refusal(AnswerSource::User, None),
+            "denied by the user; do not retry this command"
+        );
+        assert_eq!(
+            refusal(AnswerSource::Unavailable, c()),
+            "not run: nobody can approve this now; do not retry this command"
+        );
+    }
+
+    #[test]
+    fn system_message_never_follows_an_assistant_turn() {
+        // After a user message: a system message of its own.
+        let mut outbox = Vec::new();
+        let history = vec![
+            msg(Role::User, "go"),
+            msg(Role::Assistant, "a"),
+            msg(Role::User, "r"),
+        ];
+        let m = place_system(&history, &mut outbox, "files".into());
+        assert_eq!(m, Some(msg(Role::System, "files")));
+        assert!(outbox.is_empty());
+
+        // After an assistant turn: the text joins the next user message instead.
+        let history = vec![msg(Role::User, "go"), msg(Role::Assistant, "a")];
+        outbox.push(text("event".into()));
+        let m = place_system(&history, &mut outbox, "files".into());
+        assert_eq!(m, None);
+        assert_eq!(outbox, vec![text("event".into()), text("files".into())]);
+
+        // With nothing in history, never a system message either.
+        let mut outbox = Vec::new();
+        assert_eq!(place_system(&[], &mut outbox, "f".into()), None);
+        assert_eq!(outbox, vec![text("f".into())]);
+    }
 }
