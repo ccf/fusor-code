@@ -25,12 +25,13 @@ pub enum Event {
     SetupNeeded,
     /// Setup finished.
     SetupDone,
-    /// Setup failed. The lead's decision that follows is not charged to the cap.
+    /// Setup failed. The lead's `Answer` that follows retries setup and is not charged to
+    /// the cap.
     SetupFailed,
     /// The sidekick reported Done.
     ReportDone,
     /// The sidekick reported Blocked. `window` marks a sidekick nearing its own context
-    /// window; the lead's decision that follows is not charged to the cap.
+    /// window; the lead's `Answer` that follows is not charged to the cap.
     ReportBlocked { window: bool },
     /// The budget or wall clock ran out; the runtime wrote the result and kept partial work.
     BudgetEnded,
@@ -46,7 +47,7 @@ pub enum Event {
     Split,
     /// The lead re-briefed the step, or restarted a task parked by a hazard (Ruling 87).
     Rebrief,
-    /// The lead kept a superseded result.
+    /// The lead kept a result whose step was superseded.
     KeepSuperseded,
     /// The lead took over.
     TakeOver,
@@ -95,7 +96,8 @@ pub enum Event {
     ProviderPause,
     /// The task needs a person and the run is unattended.
     NeedsPerson,
-    /// `auto` reviewer denials reached 3 in a row or 20 in total.
+    /// `auto` reviewer denials reached 3 in a row or 20 in total, unattended. Attended, the
+    /// limit falls back to a prompt (Ruling 12).
     DenialLimit,
     /// The provider limit lifted (Ruling 80).
     LimitLifted,
@@ -182,11 +184,9 @@ pub struct Cx {
     pub saved: Option<TaskState>,
     /// Whether the task was parked by [`Event::Hazard`].
     pub parked_by_hazard: bool,
-    /// The state the task left when it entered Lead decision.
-    pub entered_from: Option<TaskState>,
-    /// Whether the task entered Lead decision through `ReportBlocked { window: true }`, so
-    /// the decision taken there is not charged to the cap.
-    pub window_blocked: bool,
+    /// The event that put the task into Lead decision. The Lead-decision rows that depend
+    /// on how the task got there key on it.
+    pub entered_by: Option<Event>,
 }
 
 impl Cx {
@@ -197,8 +197,7 @@ impl Cx {
             unattended: false,
             saved: None,
             parked_by_hazard: false,
-            entered_from: None,
-            window_blocked: false,
+            entered_by: None,
         }
     }
 }
@@ -301,38 +300,46 @@ fn transition(
         (S::CitationCheck, E::CitationsChecked) => go(S::Delivered),
 
         (S::LeadDecision, E::Answer) => {
-            decide(n, cx, l)?;
-            // A failed setup is retried by queueing the task again.
-            if cx.entered_from == Some(S::Setup) {
-                go(S::Queued)
-            } else {
-                go(S::Running)
+            // An answer after a failed setup or a Blocked for a full context window is not
+            // charged to the cap.
+            if !matches!(
+                cx.entered_by,
+                Some(E::SetupFailed | E::ReportBlocked { window: true })
+            ) {
+                decide(n, l)?;
             }
+            go(after_lead(cx))
         }
         (S::LeadDecision, E::RaiseBudget) => {
             if n.step.raised {
                 return Err(Why::AlreadyRaised);
             }
-            decide(n, cx, l)?;
+            decide(n, l)?;
             n.step.raised = true;
-            go(S::Running)
+            go(after_lead(cx))
         }
         // The old task is Cancelled; the supervisor queues the new ones.
         (S::LeadDecision, E::Split | E::Rebrief) => {
-            decide(n, cx, l)?;
+            decide(n, l)?;
             go(S::Cancelled)
         }
+        // Only a result whose step was superseded can be kept (Ruling 52).
+        (S::LeadDecision, E::KeepSuperseded) if cx.entered_by != Some(E::Superseded) => {
+            return Err(Why::NoRow);
+        }
         (S::LeadDecision, E::KeepSuperseded) => {
-            decide(n, cx, l)?;
+            decide(n, l)?;
             go(S::MergeQueue)
         }
+        // A gate failure reaches Lead decision from Gates only through Gates once more,
+        // and from Merge queue through its gates failing or flaking twice (pre-flight I21).
         (S::LeadDecision, E::GatesOverridden) => {
-            let to = match cx.entered_from {
-                Some(S::Gates) => S::Review,
-                Some(S::MergeQueue) => S::MergeQueue,
+            let to = match cx.entered_by {
+                Some(E::GatesFlaky) => S::Review,
+                Some(E::MergeFlaky | E::MergeGatesFailed) => S::MergeQueue,
                 _ => return Err(Why::NoRow),
             };
-            decide(n, cx, l)?;
+            decide(n, l)?;
             go(if cx.unattended { S::Parked } else { to })
         }
         (S::LeadDecision | S::Review, E::TakeOver) => take_over(n, l, false),
@@ -341,7 +348,7 @@ fn transition(
         (S::Gates, E::GatesFailed) | (S::Review, E::Reject) => retry(n, l),
         (S::Gates, E::GatesFlaky) => once_more(&mut n.task.once.gates, S::Gates),
         (S::Gates, E::GatesOverridden) => {
-            decide(n, cx, l)?;
+            decide(n, l)?;
             go(if cx.unattended { S::Parked } else { S::Review })
         }
         (S::Gates, E::GatesPassed) => go(S::Review),
@@ -374,6 +381,8 @@ fn transition(
         (S::Running | S::LeadDecision | S::Review | S::Takeover, E::ProviderPause) => go(from),
         (S::Waiting, E::LimitLifted) => go(saved(cx)?.ok_or(Why::NoSavedState)?),
 
+        // A hazard park is left by restart or cancel only (Ruling 87).
+        (S::Parked, E::UserAnswered) if cx.parked_by_hazard => return Err(Why::NoRow),
         (S::Parked, E::UserAnswered) => go(saved(cx)?.unwrap_or(S::LeadDecision)),
         (S::Parked, E::UserCancelled) => go(S::Cancelled),
         (S::Parked, E::UserAbandoned) => go(S::Abandoned),
@@ -382,7 +391,10 @@ fn transition(
         (S::Parked, E::Rebrief) if cx.unattended => return Err(Why::AttendedOnly),
         (S::Parked, E::Rebrief) => go(S::Cancelled),
 
-        (_, E::NeedsPerson) if !cx.unattended => return Err(Why::UnattendedOnly),
+        // Attended, the reviewer's denial limit falls back to a prompt (Ruling 12).
+        (_, E::NeedsPerson | E::DenialLimit) if !cx.unattended => {
+            return Err(Why::UnattendedOnly);
+        }
         (_, E::NeedsPerson | E::DenialLimit | E::Hazard) => go(S::Parked),
         (_, E::Cancel) => go(S::Cancelled),
         // Past Review the merge queue finishes (Ruling 55).
@@ -394,7 +406,11 @@ fn transition(
         (_, E::Restart) => {
             let to = match from {
                 S::Waiting | S::Parked => saved(cx)?.ok_or(Why::NoSavedState)?,
-                _ => saved(cx)?.unwrap_or(from),
+                _ => match saved(cx)? {
+                    None => from,
+                    Some(s) if s == from => from,
+                    Some(_) => return Err(Why::NoSavedState),
+                },
             };
             if to == S::Running {
                 once_more(&mut n.task.once.running, S::Running)
@@ -426,17 +442,23 @@ fn once_more(used: &mut bool, stay: TaskState) -> Step {
     }
 }
 
-/// Charges one lead decision to the step, unless the Lead decision was entered through a
-/// failed setup or a Blocked for a full context window.
-fn decide(n: &mut Counters, cx: &Cx, l: &Limits) -> Result<(), Why> {
-    if cx.entered_from == Some(TaskState::Setup) || cx.window_blocked {
-        return Ok(());
-    }
+/// Charges one lead decision to the step's cap.
+fn decide(n: &mut Counters, l: &Limits) -> Result<(), Why> {
     if n.step.decisions >= l.lead_decisions {
         return Err(Why::DecisionCap);
     }
     n.step.decisions += 1;
     Ok(())
+}
+
+/// Where an answer or a budget raise sends the task: back to Running, or, after a failed
+/// setup, back to Queued so setup runs again.
+fn after_lead(cx: &Cx) -> TaskState {
+    if cx.entered_by == Some(Event::SetupFailed) {
+        TaskState::Queued
+    } else {
+        TaskState::Running
+    }
 }
 
 /// One takeover cycle, or Abandoned once the step's cycles are used.

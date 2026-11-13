@@ -139,9 +139,9 @@ fn takeovers(n: u8) -> Counters {
     }
 }
 
-fn entered_from(s: S) -> Cx {
+fn entered_by(ev: E) -> Cx {
     Cx {
-        entered_from: Some(s),
+        entered_by: Some(ev),
         ..EDIT
     }
 }
@@ -154,12 +154,24 @@ fn saved(s: S) -> Cx {
 }
 
 /// One assertion: from `from` on `ev`, with `c` and `cx`, the machine goes to `to`.
+/// `saved_target` marks a case whose target is the task's saved state, which the spec's
+/// Next-state cell names as "the saved state".
 struct Case {
     from: S,
     ev: E,
     c: Counters,
     cx: Cx,
     to: S,
+    saved_target: bool,
+}
+
+impl Case {
+    fn saved(self) -> Case {
+        Case {
+            saved_target: true,
+            ..self
+        }
+    }
 }
 
 fn case(from: S, ev: E, to: S) -> Case {
@@ -169,6 +181,7 @@ fn case(from: S, ev: E, to: S) -> Case {
         c: fresh(),
         cx: EDIT,
         to,
+        saved_target: false,
     }
 }
 
@@ -179,21 +192,24 @@ fn case_with(from: S, ev: E, c: Counters, cx: Cx, to: S) -> Case {
         c,
         cx,
         to,
+        saved_target: false,
     }
 }
 
-/// One row of the spec's table: its State and Event cells verbatim, and the cases that
-/// pin it.
+/// One row of the spec's table: its State, Event and Next-state cells verbatim, and the
+/// cases that pin it.
 struct Row {
     state: &'static str,
     event: &'static str,
+    next: &'static str,
     cases: Vec<Case>,
 }
 
-fn row(state: &'static str, event: &'static str, cases: Vec<Case>) -> Row {
+fn row(state: &'static str, event: &'static str, next: &'static str, cases: Vec<Case>) -> Row {
     Row {
         state,
         event,
+        next,
         cases,
     }
 }
@@ -207,16 +223,19 @@ fn table() -> Vec<Row> {
         row(
             "Queued",
             "Slot free and setup ready",
+            "Running",
             vec![case(S::Queued, E::SlotFree, S::Running)],
         ),
         row(
             "Running",
             "Report says Done, Edit task",
+            "Gates",
             vec![case(S::Running, E::ReportDone, S::Gates)],
         ),
         row(
             "Running",
             "Report says Done, Query task",
+            "Citation check, then Delivered",
             vec![
                 case_with(S::Running, E::ReportDone, fresh(), QUERY, S::CitationCheck),
                 case_with(
@@ -231,6 +250,7 @@ fn table() -> Vec<Row> {
         row(
             "Running",
             "Report says Blocked",
+            "Lead decision",
             vec![
                 case(
                     S::Running,
@@ -247,11 +267,13 @@ fn table() -> Vec<Row> {
         row(
             "Running",
             "Budget or wall clock ends; the runtime writes the result and keeps partial work",
+            "Lead decision",
             vec![case(S::Running, E::BudgetEnded, S::LeadDecision)],
         ),
         row(
             "Running",
             "Provider outage, crash or malformed report",
+            "Running once more, then Lead decision",
             vec![
                 case(S::Running, E::Crashed, S::Running),
                 case_with(
@@ -274,6 +296,7 @@ fn table() -> Vec<Row> {
         row(
             "Lead decision",
             "Answer, or raise the budget once per step, by a bounded share of the run's remaining budget",
+            "Running, same attempt",
             vec![
                 case(S::LeadDecision, E::Answer, S::Running),
                 case(S::LeadDecision, E::RaiseBudget, S::Running),
@@ -282,6 +305,7 @@ fn table() -> Vec<Row> {
         row(
             "Lead decision",
             "Split or re-brief",
+            "Old task Cancelled; new task Queued",
             vec![
                 case(S::LeadDecision, E::Split, S::Cancelled),
                 case(S::LeadDecision, E::Rebrief, S::Cancelled),
@@ -290,21 +314,31 @@ fn table() -> Vec<Row> {
         row(
             "Lead decision",
             "Keep a superseded result",
-            vec![case(S::LeadDecision, E::KeepSuperseded, S::MergeQueue)],
+            "Merge queue",
+            vec![case_with(
+                S::LeadDecision,
+                E::KeepSuperseded,
+                fresh(),
+                entered_by(E::Superseded),
+                S::MergeQueue,
+            )],
         ),
         row(
             "Lead decision",
             "Take over",
+            "Takeover",
             vec![case(S::LeadDecision, E::TakeOver, S::Takeover)],
         ),
         row(
             "Lead decision",
             "Give up",
+            "Abandoned",
             vec![case(S::LeadDecision, E::GiveUp, S::Abandoned)],
         ),
         row(
             "Gates",
             "Acceptance fails, or a new failure against the baseline",
+            "Running if attempts remain, else Takeover",
             vec![
                 case(S::Gates, E::GatesFailed, S::Running),
                 case_with(
@@ -319,6 +353,7 @@ fn table() -> Vec<Row> {
         row(
             "Gates",
             "Timeout, infrastructure error or flaky test",
+            "Gates once more, then Lead decision",
             vec![
                 case(S::Gates, E::GatesFlaky, S::Gates),
                 case_with(
@@ -333,6 +368,7 @@ fn table() -> Vec<Row> {
         row(
             "Gates",
             "Lead overrides a failure, shown to the user as a labelled event",
+            "Review; Parked if unattended",
             vec![
                 case(S::Gates, E::GatesOverridden, S::Review),
                 case_with(S::Gates, E::GatesOverridden, fresh(), UNATTENDED, S::Parked),
@@ -341,11 +377,13 @@ fn table() -> Vec<Row> {
         row(
             "Gates",
             "Passes",
+            "Review",
             vec![case(S::Gates, E::GatesPassed, S::Review)],
         ),
         row(
             "Gates or Review",
             "Step superseded",
+            "Lead decision",
             vec![
                 case(S::Gates, E::Superseded, S::LeadDecision),
                 case(S::Review, E::Superseded, S::LeadDecision),
@@ -354,11 +392,13 @@ fn table() -> Vec<Row> {
         row(
             "Review",
             "Accept",
+            "Merge queue",
             vec![case(S::Review, E::Accept, S::MergeQueue)],
         ),
         row(
             "Review",
             "Reject with hints",
+            "Running if attempts remain, else Takeover",
             vec![
                 case(S::Review, E::Reject, S::Running),
                 case_with(S::Review, E::Reject, attempts_used(1), EDIT, S::Takeover),
@@ -367,21 +407,25 @@ fn table() -> Vec<Row> {
         row(
             "Review",
             "Take over",
+            "Takeover",
             vec![case(S::Review, E::TakeOver, S::Takeover)],
         ),
         row(
             "Review",
             "Diff over the hard size limit",
+            "Lead decision, to split",
             vec![case(S::Review, E::DiffTooLarge, S::LeadDecision)],
         ),
         row(
             "Merge queue",
             "Merged-tree gates pass",
+            "Merged",
             vec![case(S::MergeQueue, E::MergedGatesPass, S::Merged)],
         ),
         row(
             "Merge queue",
             "Timeout, infrastructure error or flaky test",
+            "Merge queue once more, then Lead decision",
             vec![
                 case(S::MergeQueue, E::MergeFlaky, S::MergeQueue),
                 case_with(
@@ -396,6 +440,7 @@ fn table() -> Vec<Row> {
         row(
             "Merge queue",
             "Conflict, new failure against the tip's baseline, or step superseded",
+            "Lead decision",
             vec![
                 case(S::MergeQueue, E::MergeConflict, S::LeadDecision),
                 case(S::MergeQueue, E::MergeGatesFailed, S::LeadDecision),
@@ -405,11 +450,13 @@ fn table() -> Vec<Row> {
         row(
             "Takeover",
             "Lead finishes the step",
+            "Takeover gates",
             vec![case(S::Takeover, E::TakeoverDone, S::TakeoverGates)],
         ),
         row(
             "Takeover",
             "Lead cannot finish, or a delegated step or unattended run reaches the takeover cap",
+            "Abandoned",
             vec![
                 case(S::Takeover, E::TakeoverCannot, S::Abandoned),
                 case_with(
@@ -431,16 +478,19 @@ fn table() -> Vec<Row> {
         row(
             "Takeover gates",
             "Pass",
+            "Merge queue, flagged self-reviewed",
             vec![case(S::TakeoverGates, E::TakeoverGatesPass, S::MergeQueue)],
         ),
         row(
             "Takeover gates",
             "Fail",
+            "Takeover",
             vec![case(S::TakeoverGates, E::TakeoverGatesFail, S::Takeover)],
         ),
         row(
             "Any state calling a model",
             "Provider limit",
+            "Waiting, then back to the saved state",
             CALLING_A_MODEL
                 .iter()
                 .map(|&s| case(s, E::ProviderLimit, S::Waiting))
@@ -450,15 +500,16 @@ fn table() -> Vec<Row> {
                     fresh(),
                     saved(S::Review),
                     S::Review,
-                )])
+                )
+                .saved()])
                 .collect(),
         ),
         row(
             "Any non-terminal",
             "Needs a person and the run is unattended, or `auto` denials reach 3 in a row or 20 in total",
+            "Parked; other tasks continue",
             nt.iter()
                 .map(|&s| case_with(s, E::NeedsPerson, fresh(), UNATTENDED, S::Parked))
-                .chain(nt.iter().map(|&s| case(s, E::DenialLimit, S::Parked)))
                 .chain(
                     nt.iter()
                         .map(|&s| case_with(s, E::DenialLimit, fresh(), UNATTENDED, S::Parked)),
@@ -468,6 +519,7 @@ fn table() -> Vec<Row> {
         row(
             "Parked",
             "The user answers from the review queue",
+            "The saved state, or Lead decision if the lead must choose",
             vec![
                 case_with(
                     S::Parked,
@@ -475,13 +527,15 @@ fn table() -> Vec<Row> {
                     fresh(),
                     saved(S::Running),
                     S::Running,
-                ),
+                )
+                .saved(),
                 case(S::Parked, E::UserAnswered, S::LeadDecision),
             ],
         ),
         row(
             "Parked",
             "The user cancels or abandons",
+            "Cancelled or Abandoned",
             vec![
                 case(S::Parked, E::UserCancelled, S::Cancelled),
                 case(S::Parked, E::UserAbandoned, S::Abandoned),
@@ -490,6 +544,7 @@ fn table() -> Vec<Row> {
         row(
             "Any non-terminal",
             "`delegate.cancel`, or the step is superseded while Queued or Running",
+            "Cancelled",
             nt.iter()
                 .map(|&s| case(s, E::Cancel, S::Cancelled))
                 .chain([
@@ -501,6 +556,7 @@ fn table() -> Vec<Row> {
         row(
             "Any non-terminal",
             "Run budget or wall clock reached",
+            "Past Review: finish the merge queue. Otherwise Parked",
             nt.iter()
                 .map(|&s| {
                     let to = if s == S::MergeQueue {
@@ -515,9 +571,10 @@ fn table() -> Vec<Row> {
         row(
             "Any non-terminal",
             "Restart",
+            "Reconcile from the journal and kill leftover process trees, then the saved state. In-flight tool calls fail, and Running resumes up to the cap, then Lead decision",
             nt.iter()
                 .filter(|&&s| !matches!(s, S::Waiting | S::Parked))
-                .map(|&s| case(s, E::Restart, s))
+                .map(|&s| case(s, E::Restart, s).saved())
                 .chain([
                     case_with(
                         S::Running,
@@ -532,37 +589,43 @@ fn table() -> Vec<Row> {
                         fresh(),
                         saved(S::Running),
                         S::Running,
-                    ),
-                    case_with(S::Parked, E::Restart, fresh(), saved(S::Review), S::Review),
+                    )
+                    .saved(),
+                    case_with(S::Parked, E::Restart, fresh(), saved(S::Review), S::Review).saved(),
                 ])
                 .collect(),
         ),
         row(
             "Any state calling a model",
             "Spend cap, exhausted credits, auth failure or retired model; or the lead's provider stays out past backoff",
+            "Saved state kept, and the run is Paused",
             CALLING_A_MODEL
                 .iter()
-                .map(|&s| case(s, E::ProviderPause, s))
+                .map(|&s| case(s, E::ProviderPause, s).saved())
                 .collect(),
         ),
         row(
             "Queued",
             "Setup needed for this key",
+            "Setup, shared by tasks with the same key; the step clock does not run",
             vec![case(S::Queued, E::SetupNeeded, S::Setup)],
         ),
         row(
             "Setup",
             "Done",
+            "Queued",
             vec![case(S::Setup, E::SetupDone, S::Queued)],
         ),
         row(
             "Setup",
             "Fails",
+            "Lead decision, including retrying setup; not charged to the decision cap",
             vec![case(S::Setup, E::SetupFailed, S::LeadDecision)],
         ),
         row(
             "Takeover gates",
             "No gate available",
+            "Merge queue, flagged ungated",
             vec![case(S::TakeoverGates, E::NoGate, S::MergeQueue)],
         ),
     ]
@@ -572,8 +635,8 @@ fn table() -> Vec<Row> {
 /// no event for them.
 const LANDING_ROWS: [&str; 2] = ["Integration branch", "Held or Tree moved"];
 
-/// The spec table's rows as (state, event, uses an attempt).
-fn spec_rows() -> Vec<(String, String, bool)> {
+/// The spec table's rows as (state, event, next state, uses an attempt).
+fn spec_rows() -> Vec<(String, String, String, bool)> {
     let start = SPEC
         .find("### State machine")
         .expect("the State machine heading");
@@ -591,7 +654,12 @@ fn spec_rows() -> Vec<(String, String, bool)> {
                 "No" => false,
                 other => panic!("unexpected attempt cell {other:?}"),
             };
-            (cells[0].to_owned(), cells[1].to_owned(), uses)
+            (
+                cells[0].to_owned(),
+                cells[1].to_owned(),
+                cells[2].to_owned(),
+                uses,
+            )
         })
         .collect()
 }
@@ -602,23 +670,62 @@ fn run(case: &Case) -> (Result<Step, Invalid>, Counters) {
     (r, c)
 }
 
+/// A state's name as the spec's table writes it.
+fn spec_name(s: S) -> &'static str {
+    match s {
+        S::Queued => "Queued",
+        S::Setup => "Setup",
+        S::Running => "Running",
+        S::Gates => "Gates",
+        S::CitationCheck => "Citation check",
+        S::LeadDecision => "Lead decision",
+        S::Review => "Review",
+        S::MergeQueue => "Merge queue",
+        S::Merged => "Merged",
+        S::Takeover => "Takeover",
+        S::TakeoverGates => "Takeover gates",
+        S::Waiting => "Waiting",
+        S::Parked => "Parked",
+        S::Cancelled => "Cancelled",
+        S::Abandoned => "Abandoned",
+        S::Delivered => "Delivered",
+    }
+}
+
+/// Whether a Next-state cell names `s`, ignoring case, and not only inside a longer
+/// state name ("Takeover" inside "Takeover gates", "Gates" inside "Takeover gates").
+fn names(cell: &str, s: S) -> bool {
+    let cell = cell.to_lowercase();
+    let name = spec_name(s).to_lowercase();
+    cell.match_indices(&name).any(|(at, _)| {
+        ALL_STATES.iter().all(|&other| {
+            let long = spec_name(other).to_lowercase();
+            if long.len() <= name.len() || !long.contains(&name) {
+                return true;
+            }
+            long.match_indices(&name)
+                .all(|(off, _)| at < off || !cell[at - off..].starts_with(&long))
+        })
+    })
+}
+
 #[test]
 fn every_row_of_the_spec_table_is_implemented() {
     let all = spec_rows();
     let landing = all
         .iter()
-        .filter(|(state, _, _)| LANDING_ROWS.contains(&state.as_str()))
+        .filter(|(state, _, _, _)| LANDING_ROWS.contains(&state.as_str()))
         .count();
     assert_eq!(landing, 6, "the spec's integration-branch rows");
     let spec: Vec<_> = all
         .into_iter()
-        .filter(|(state, _, _)| !LANDING_ROWS.contains(&state.as_str()))
+        .filter(|(state, _, _, _)| !LANDING_ROWS.contains(&state.as_str()))
         .collect();
     let table = table();
-    let ours: Vec<_> = table.iter().map(|r| (r.state, r.event)).collect();
+    let ours: Vec<_> = table.iter().map(|r| (r.state, r.event, r.next)).collect();
     let theirs: Vec<_> = spec
         .iter()
-        .map(|(s, e, _)| (s.as_str(), e.as_str()))
+        .map(|(s, e, n, _)| (s.as_str(), e.as_str(), n.as_str()))
         .collect();
     assert_eq!(
         ours, theirs,
@@ -626,7 +733,7 @@ fn every_row_of_the_spec_table_is_implemented() {
     );
     assert_eq!(table.len(), 39);
 
-    for (row, (_, _, uses)) in table.iter().zip(&spec) {
+    for (row, (_, _, _, uses)) in table.iter().zip(&spec) {
         assert!(!row.cases.is_empty(), "{} / {}", row.state, row.event);
         for case in &row.cases {
             let (r, _) = run(case);
@@ -636,6 +743,25 @@ fn every_row_of_the_spec_table_is_implemented() {
                 "{} / {}: {:?} on {:?}",
                 row.state, row.event, case.from, case.ev
             );
+            if case.saved_target {
+                assert!(
+                    row.next.to_lowercase().contains("saved state"),
+                    "{} / {}: the Next-state cell names no saved state",
+                    row.state,
+                    row.event
+                );
+            } else {
+                assert!(
+                    names(row.next, case.to),
+                    "{} / {}: {:?} on {:?} goes to {:?}, which the spec's {:?} does not name",
+                    row.state,
+                    row.event,
+                    case.from,
+                    case.ev,
+                    case.to,
+                    row.next
+                );
+            }
             assert_eq!(
                 step.uses_attempt, *uses,
                 "{} / {}: {:?} on {:?} uses an attempt",
@@ -643,6 +769,64 @@ fn every_row_of_the_spec_table_is_implemented() {
             );
         }
     }
+}
+
+#[test]
+fn next_state_names_match_whole_state_names() {
+    assert!(names("Takeover gates", S::TakeoverGates));
+    assert!(!names("Takeover gates", S::Takeover));
+    assert!(!names("Takeover gates", S::Gates));
+    assert!(names("Merge queue, flagged self-reviewed", S::MergeQueue));
+    assert!(!names("Merge queue", S::Merged));
+    assert!(names(
+        "Past Review: finish the merge queue. Otherwise Parked",
+        S::MergeQueue
+    ));
+    assert!(names(
+        "Running once more, then Lead decision",
+        S::LeadDecision
+    ));
+}
+
+/// The target of a (state, event) pair that needs no context: the same in every context
+/// and with any counters. `None` for a pair that is invalid or depends on its context.
+fn fixed_target(from: S, ev: E) -> Option<S> {
+    use E::*;
+    if from.is_terminal() {
+        return None;
+    }
+    let to = match (from, ev) {
+        (S::Queued, SlotFree) => S::Running,
+        (S::Queued, SetupNeeded) => S::Setup,
+        (S::Setup, SetupDone) => S::Queued,
+        (S::Setup, SetupFailed) => S::LeadDecision,
+        (S::Running, ReportBlocked { .. } | BudgetEnded) => S::LeadDecision,
+        (S::CitationCheck, CitationsChecked) => S::Delivered,
+        (S::LeadDecision, GiveUp) => S::Abandoned,
+        (S::Gates, GatesPassed) => S::Review,
+        (S::Review, Accept) => S::MergeQueue,
+        (S::Review, DiffTooLarge) => S::LeadDecision,
+        (S::MergeQueue, MergedGatesPass) => S::Merged,
+        (S::MergeQueue, MergeConflict | MergeGatesFailed) => S::LeadDecision,
+        (S::MergeQueue, PatchChanged) => S::Review,
+        (S::Queued | S::Running, Superseded) => S::Cancelled,
+        (S::Gates | S::Review | S::MergeQueue, Superseded) => S::LeadDecision,
+        (S::Takeover, TakeoverDone) => S::TakeoverGates,
+        (S::Takeover, TakeoverCannot) => S::Abandoned,
+        (S::TakeoverGates, TakeoverGatesPass | NoGate) => S::MergeQueue,
+        (S::Running | S::LeadDecision | S::Review | S::Takeover, ProviderLimit) => S::Waiting,
+        (S::Running | S::LeadDecision | S::Review | S::Takeover, ProviderPause) => from,
+        (S::Parked, UserCancelled) => S::Cancelled,
+        (S::Parked, UserAbandoned) => S::Abandoned,
+        (_, Cancel) => S::Cancelled,
+        (_, Hazard) => S::Parked,
+        (S::MergeQueue, RunLimit) => S::MergeQueue,
+        (_, RunLimit) => S::Parked,
+        (S::MergeQueue, Orphaned) => return None,
+        (_, Orphaned) => S::Parked,
+        _ => return None,
+    };
+    Some(to)
 }
 
 /// The (state, event) pairs that some context makes valid. Every other pair is invalid
@@ -706,26 +890,41 @@ fn valid_somewhere(from: S, ev: E) -> bool {
     any || model || own
 }
 
+/// Every event that puts a task into Lead decision, in some state and context.
+const INTO_LEAD_DECISION: [E; 16] = [
+    E::SetupFailed,
+    E::ReportBlocked { window: false },
+    E::ReportBlocked { window: true },
+    E::BudgetEnded,
+    E::Crashed,
+    E::Malformed,
+    E::ForeignProcess,
+    E::GatesFlaky,
+    E::Superseded,
+    E::DiffTooLarge,
+    E::MergeFlaky,
+    E::MergeConflict,
+    E::MergeGatesFailed,
+    E::ExecutableConfigRefused,
+    E::Restart,
+    E::UserAnswered,
+];
+
 /// Contexts that between them enable every conditional row.
 fn contexts() -> Vec<Cx> {
     let mut out = Vec::new();
     for kind in [TaskKind::Edit, TaskKind::Query] {
         for unattended in [false, true] {
             for parked_by_hazard in [false, true] {
-                for window_blocked in [false, true] {
-                    for saved in [None, Some(S::Running), Some(S::Review)] {
-                        for entered_from in
-                            [None, Some(S::Gates), Some(S::MergeQueue), Some(S::Setup)]
-                        {
-                            out.push(Cx {
-                                kind,
-                                unattended,
-                                saved,
-                                parked_by_hazard,
-                                entered_from,
-                                window_blocked,
-                            });
-                        }
+                for saved in [None, Some(S::Running), Some(S::Review)] {
+                    for entered_by in std::iter::once(None).chain(INTO_LEAD_DECISION.map(Some)) {
+                        out.push(Cx {
+                            kind,
+                            unattended,
+                            saved,
+                            parked_by_hazard,
+                            entered_by,
+                        });
                     }
                 }
             }
@@ -734,23 +933,42 @@ fn contexts() -> Vec<Cx> {
     out
 }
 
+fn presets() -> [Counters; 5] {
+    let capped = Counters {
+        step: StepCounters {
+            decisions: 3,
+            raised: true,
+            takeovers: 0,
+        },
+        ..fresh()
+    };
+    [
+        fresh(),
+        attempts_used(1),
+        once(true, true, true),
+        takeovers(2),
+        capped,
+    ]
+}
+
 #[test]
 fn every_other_transition_is_invalid() {
     let contexts = contexts();
     for from in ALL_STATES {
         for ev in ALL_EVENTS {
             let mut ever_valid = false;
+            let mut targets = std::collections::BTreeSet::new();
+            let mut ever_invalid = false;
             for cx in &contexts {
-                for c in [
-                    fresh(),
-                    attempts_used(1),
-                    once(true, true, true),
-                    takeovers(2),
-                ] {
+                for c in presets() {
                     let mut after = c;
                     match next(from, &ev, &mut after, cx, &Limits::default()) {
-                        Ok(_) => ever_valid = true,
+                        Ok(step) => {
+                            ever_valid = true;
+                            targets.insert(format!("{:?}", step.to));
+                        }
                         Err(e) => {
+                            ever_invalid = true;
                             assert_eq!(
                                 after, c,
                                 "{from:?} on {ev:?}: Invalid changed the counters"
@@ -765,8 +983,69 @@ fn every_other_transition_is_invalid() {
                 valid_somewhere(from, ev),
                 "{from:?} on {ev:?}: valid in some context"
             );
+            // A pair with one target in every context is a context-free row, and its
+            // target is pinned independently.
+            let context_free = ever_valid && !ever_invalid && targets.len() == 1;
+            let fixed = fixed_target(from, ev);
+            assert_eq!(
+                context_free,
+                fixed.is_some(),
+                "{from:?} on {ev:?}: context-free (targets {targets:?})"
+            );
+            if let Some(to) = fixed {
+                assert!(
+                    targets.contains(&format!("{to:?}")),
+                    "{from:?} on {ev:?} goes to {targets:?}, not {to:?}"
+                );
+            }
         }
     }
+}
+
+#[test]
+fn into_lead_decision_is_complete() {
+    let mut seen = Vec::new();
+    for from in ALL_STATES {
+        for ev in ALL_EVENTS {
+            let reaches = contexts().iter().any(|cx| {
+                presets().into_iter().any(|mut c| {
+                    next(from, &ev, &mut c, cx, &Limits::default())
+                        .is_ok_and(|s| s.to == S::LeadDecision && from != S::LeadDecision)
+                })
+            });
+            if reaches && !seen.contains(&ev) {
+                seen.push(ev);
+            }
+        }
+    }
+    let mut want = INTO_LEAD_DECISION.to_vec();
+    want.sort_by_key(|e| format!("{e:?}"));
+    seen.sort_by_key(|e| format!("{e:?}"));
+    assert_eq!(seen, want);
+}
+
+#[test]
+fn keep_superseded_needs_a_supersede() {
+    let l = Limits::default();
+    for by in INTO_LEAD_DECISION {
+        let mut c = fresh();
+        let r = next(
+            S::LeadDecision,
+            &E::KeepSuperseded,
+            &mut c,
+            &entered_by(by),
+            &l,
+        );
+        if by == E::Superseded {
+            assert_eq!(r.unwrap().to, S::MergeQueue);
+            assert_eq!(c.step.decisions, 1);
+        } else {
+            assert_eq!(r.unwrap_err().why, Why::NoRow, "entered by {by:?}");
+            assert_eq!(c, fresh());
+        }
+    }
+    let e = next(S::LeadDecision, &E::KeepSuperseded, &mut fresh(), &EDIT, &l).unwrap_err();
+    assert_eq!(e.why, Why::NoRow);
 }
 
 #[test]
@@ -872,8 +1151,8 @@ fn charged() -> Vec<(E, Cx)> {
         (E::RaiseBudget, EDIT),
         (E::Split, EDIT),
         (E::Rebrief, EDIT),
-        (E::KeepSuperseded, EDIT),
-        (E::GatesOverridden, entered_from(S::Gates)),
+        (E::KeepSuperseded, entered_by(E::Superseded)),
+        (E::GatesOverridden, entered_by(E::GatesFlaky)),
     ]
 }
 
@@ -940,7 +1219,7 @@ fn only_lead_decision_events_count_toward_the_cap() {
 }
 
 #[test]
-fn decisions_after_setup_failure_or_window_blocked_are_not_charged() {
+fn only_answer_after_setup_failure_or_window_blocked_is_uncharged() {
     let l = Limits::default();
     let full = Counters {
         step: StepCounters {
@@ -949,42 +1228,34 @@ fn decisions_after_setup_failure_or_window_blocked_are_not_charged() {
         },
         ..fresh()
     };
+    let setup = entered_by(E::SetupFailed);
+    let window = entered_by(E::ReportBlocked { window: true });
     // Retrying setup re-queues the task, uncharged, even with the cap used.
     let mut c = full;
-    let s = next(
-        S::LeadDecision,
-        &E::Answer,
-        &mut c,
-        &entered_from(S::Setup),
-        &l,
-    )
-    .unwrap();
+    let s = next(S::LeadDecision, &E::Answer, &mut c, &setup, &l).unwrap();
     assert_eq!(s.to, S::Queued);
     assert_eq!(c.step.decisions, 3);
     // A Blocked for a full context window: the answer resumes the task, uncharged.
-    let window = Cx {
-        entered_from: Some(S::Running),
-        window_blocked: true,
-        ..EDIT
-    };
     let mut c = full;
-    assert_eq!(
-        next(S::LeadDecision, &E::Answer, &mut c, &window, &l)
-            .unwrap()
-            .to,
-        S::Running
-    );
+    let s = next(S::LeadDecision, &E::Answer, &mut c, &window, &l).unwrap();
+    assert_eq!(s.to, S::Running);
     assert_eq!(c.step.decisions, 3);
+    // Every other decision from those Lead decisions is charged.
+    for cx in [setup, window] {
+        for (ev, _) in charged() {
+            if ev == E::Answer {
+                continue;
+            }
+            let mut c = full;
+            let r = next(S::LeadDecision, &ev, &mut c, &cx, &l);
+            assert!(r.is_err(), "{ev:?} entered by {:?}", cx.entered_by);
+            assert_eq!(c, full);
+        }
+    }
     // An ordinary Blocked is charged.
     let mut c = fresh();
-    next(
-        S::LeadDecision,
-        &E::Answer,
-        &mut c,
-        &entered_from(S::Running),
-        &l,
-    )
-    .unwrap();
+    let blocked = entered_by(E::ReportBlocked { window: false });
+    next(S::LeadDecision, &E::Answer, &mut c, &blocked, &l).unwrap();
     assert_eq!(c.step.decisions, 1);
     // SetupFailed itself counts nothing.
     let mut c = fresh();
@@ -993,51 +1264,67 @@ fn decisions_after_setup_failure_or_window_blocked_are_not_charged() {
 }
 
 #[test]
-fn gate_override_is_valid_from_a_lead_decision_after_gates() {
+fn raise_budget_after_setup_failure_requeues() {
     let l = Limits::default();
     let mut c = fresh();
     let s = next(
         S::LeadDecision,
-        &E::GatesOverridden,
+        &E::RaiseBudget,
         &mut c,
-        &entered_from(S::Gates),
+        &entered_by(E::SetupFailed),
         &l,
     )
     .unwrap();
-    assert_eq!(s.to, S::Review);
+    assert_eq!(s.to, S::Queued);
+    assert!(c.step.raised);
     assert_eq!(c.step.decisions, 1);
-    let s = next(
+}
+
+#[test]
+fn gate_override_is_valid_from_a_lead_decision_after_gates() {
+    let l = Limits::default();
+    // The ways a gate failure enters Lead decision: Gates once more is used up, or the
+    // merged tree fails or flakes twice.
+    let expect = |by: E| match by {
+        E::GatesFlaky => Some(S::Review),
+        E::MergeFlaky | E::MergeGatesFailed => Some(S::MergeQueue),
+        _ => None,
+    };
+    for by in INTO_LEAD_DECISION {
+        let mut c = fresh();
+        let r = next(
+            S::LeadDecision,
+            &E::GatesOverridden,
+            &mut c,
+            &entered_by(by),
+            &l,
+        );
+        match expect(by) {
+            Some(to) => {
+                assert_eq!(r.unwrap().to, to, "entered by {by:?}");
+                assert_eq!(c.step.decisions, 1);
+                let cx = Cx {
+                    unattended: true,
+                    ..entered_by(by)
+                };
+                let s = next(S::LeadDecision, &E::GatesOverridden, &mut fresh(), &cx, &l);
+                assert_eq!(s.unwrap().to, S::Parked);
+            }
+            None => {
+                assert_eq!(r.unwrap_err().why, Why::NoRow, "entered by {by:?}");
+                assert_eq!(c, fresh());
+            }
+        }
+    }
+    let e = next(
         S::LeadDecision,
         &E::GatesOverridden,
-        &mut c,
-        &entered_from(S::MergeQueue),
+        &mut fresh(),
+        &EDIT,
         &l,
     )
-    .unwrap();
-    assert_eq!(s.to, S::MergeQueue);
-    for from in [S::Gates, S::MergeQueue] {
-        let cx = Cx {
-            unattended: true,
-            entered_from: Some(from),
-            ..EDIT
-        };
-        assert_eq!(
-            next(S::LeadDecision, &E::GatesOverridden, &mut fresh(), &cx, &l)
-                .unwrap()
-                .to,
-            S::Parked
-        );
-    }
-    for from in [None, Some(S::Running), Some(S::Review), Some(S::Setup)] {
-        let cx = Cx {
-            entered_from: from,
-            ..EDIT
-        };
-        let mut c = fresh();
-        let e = next(S::LeadDecision, &E::GatesOverridden, &mut c, &cx, &l).unwrap_err();
-        assert_eq!(e.why, Why::NoRow, "entered from {from:?}");
-        assert_eq!(c, fresh());
-    }
+    .unwrap_err();
+    assert_eq!(e.why, Why::NoRow);
 }
 
 #[test]
@@ -1103,7 +1390,7 @@ fn unattended_gate_override_parks() {
         S::Parked
     );
     let cx = Cx {
-        entered_from: Some(S::Gates),
+        entered_by: Some(E::GatesFlaky),
         ..UNATTENDED
     };
     assert_eq!(
@@ -1522,4 +1809,61 @@ fn limits_hold_ruling_17_values() {
         (l.capture.per_file, l.capture.total_streamed),
         (100 << 20, 1 << 30)
     );
+}
+
+#[test]
+fn restart_outside_waiting_and_parked_needs_a_matching_saved_state() {
+    let l = Limits::default();
+    for from in non_terminal() {
+        if matches!(from, S::Waiting | S::Parked) {
+            continue;
+        }
+        let same = next(
+            from,
+            &E::Restart,
+            &mut once(true, true, true),
+            &saved(from),
+            &l,
+        );
+        assert!(same.is_ok(), "{from:?}");
+        let other = if from == S::Review {
+            S::Gates
+        } else {
+            S::Review
+        };
+        let mut c = fresh();
+        let e = next(from, &E::Restart, &mut c, &saved(other), &l).unwrap_err();
+        assert_eq!(e.why, Why::NoSavedState, "{from:?} saved {other:?}");
+        assert_eq!(c, fresh());
+    }
+}
+
+#[test]
+fn denial_limit_parks_only_unattended() {
+    // Attended, the reviewer's denial limit falls back to a prompt (Ruling 12).
+    let l = Limits::default();
+    for from in non_terminal() {
+        let e = next(from, &E::DenialLimit, &mut fresh(), &EDIT, &l).unwrap_err();
+        assert_eq!(e.why, Why::UnattendedOnly, "{from:?}");
+        let s = next(from, &E::DenialLimit, &mut fresh(), &UNATTENDED, &l).unwrap();
+        assert_eq!(s.to, S::Parked);
+    }
+}
+
+#[test]
+fn user_answer_is_invalid_on_a_hazard_park() {
+    let l = Limits::default();
+    let cx = Cx {
+        parked_by_hazard: true,
+        ..saved(S::Running)
+    };
+    let e = next(S::Parked, &E::UserAnswered, &mut fresh(), &cx, &l).unwrap_err();
+    assert_eq!(e.why, Why::NoRow);
+    let cx = Cx {
+        unattended: true,
+        ..cx
+    };
+    assert!(next(S::Parked, &E::UserAnswered, &mut fresh(), &cx, &l).is_err());
+    // The user may still cancel or abandon it.
+    assert!(next(S::Parked, &E::UserCancelled, &mut fresh(), &cx, &l).is_ok());
 }
