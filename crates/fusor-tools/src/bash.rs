@@ -78,6 +78,16 @@ fn in_tasks_dir(
     let Ok(cmds) = fusor_policy::split_commands(command) else {
         return true;
     };
+    // Only names the command cannot assign are expanded from the parent environment.
+    let fixed: std::collections::BTreeMap<String, String> = match assigned_names(command) {
+        Some(names) => env
+            .iter()
+            .filter(|(k, _)| !names.contains(k.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        None => Default::default(),
+    };
+    let env = &fixed;
     for c in &cmds {
         let mover = c
             .argv
@@ -110,6 +120,99 @@ fn in_tasks_dir(
         }
     }
     false
+}
+
+/// The names `command` could assign anywhere, read from its text and failing closed
+/// (review n2 follow-up): `NAME=` as a word or word prefix (after `export`, `declare` and
+/// the like too), `for NAME`, the names after `read`, `getopts`, `declare`, `local`,
+/// `typeset`, `readonly` and `export`, and `printf -v NAME`. `None` when it could assign
+/// any name: `eval`, `source` or `.` as a command, `set --`, or `unset`.
+fn assigned_names(command: &str) -> Option<std::collections::BTreeSet<String>> {
+    let ident = |t: &str| {
+        let mut ch = t.chars();
+        ch.next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && ch.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    // Words, with `None` for a command separator; quotes are dropped, which only adds
+    // words.
+    let mut tokens: Vec<Option<String>> = vec![None];
+    let mut cur = String::new();
+    for c in command.chars() {
+        match c {
+            ';' | '&' | '|' | '(' | ')' | '\n' | '`' | '{' | '}' => {
+                if !cur.is_empty() {
+                    tokens.push(Some(std::mem::take(&mut cur)));
+                }
+                tokens.push(None);
+            }
+            '"' | '\'' => {}
+            c if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    tokens.push(Some(std::mem::take(&mut cur)));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(Some(cur));
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for (i, t) in tokens.iter().enumerate() {
+        let Some(t) = t else { continue };
+        let at_command = matches!(tokens.get(i.wrapping_sub(1)), Some(None))
+            || tokens
+                .get(i.wrapping_sub(1))
+                .and_then(|p| p.as_deref())
+                .is_some_and(|p| matches!(p, "do" | "then" | "else" | "!" | "time"));
+        let word = |k: usize| tokens.get(k).and_then(|w| w.as_deref());
+        match t.as_str() {
+            "eval" | "source" | "unset" if at_command => return None,
+            "." if at_command => return None,
+            "set"
+                if at_command
+                    && word(i + 1).is_some_and(|w| w.starts_with('-') || w.starts_with('+')) =>
+            {
+                return None;
+            }
+            "for" | "select" => {
+                if let Some(n) = word(i + 1) {
+                    names.insert(n.to_owned());
+                }
+            }
+            "read" | "getopts" | "declare" | "local" | "typeset" | "readonly" | "export"
+            | "mapfile" | "readarray" => {
+                for w in tokens[i + 1..].iter().map_while(|w| w.as_deref()) {
+                    let n = w.split_once('=').map_or(w, |(n, _)| n);
+                    if ident(n) {
+                        names.insert(n.to_owned());
+                    }
+                }
+            }
+            "printf" => {
+                let mut it = tokens[i + 1..].iter().map_while(|w| w.as_deref());
+                while let Some(w) = it.next() {
+                    if w == "-v" {
+                        if let Some(n) = it.next() {
+                            names.insert(n.to_owned());
+                        }
+                    } else if let Some(n) = w.strip_prefix("-v") {
+                        names.insert(n.to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+        // `NAME=` as a word or word prefix, `+=` included.
+        if let Some((n, _)) = t.split_once('=') {
+            let n = n.strip_suffix('+').unwrap_or(n);
+            if ident(n) {
+                names.insert(n.to_owned());
+            }
+        }
+    }
+    Some(names)
 }
 
 /// `word` with each `$(...)` and backtick substitution replaced by a lone `$`, a run-time

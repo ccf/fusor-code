@@ -756,6 +756,7 @@ async fn lead_bash_reaching_the_tasks_root_by_other_routes_is_stripped() {
     let work = tasks.join("s1/t1/work");
     std::fs::create_dir_all(&work).unwrap();
     std::os::unix::fs::symlink(&work, f.root.join("lnk")).unwrap();
+    std::fs::write(f.root.join("where.txt"), work.to_str().unwrap()).unwrap();
     let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
     let parent = map(&[
         ("PATH", &path),
@@ -787,6 +788,16 @@ async fn lead_bash_reaching_the_tasks_root_by_other_routes_is_stripped() {
         "cd \"$NOT_SET_HERE\"; env".to_string(),
         // A literal part in the tasks root before a run-time part.
         "cat \"lnk/$NOT_SET_HERE\" 2>/dev/null; env".to_string(),
+        // A name the command assigns is never expanded from the parent environment, even
+        // one the parent sets (review n2 follow-up).
+        // where.txt holds work/'s path, so no word of these names it.
+        "HOME=$(cat where.txt); cd \"$HOME\" && env".to_string(),
+        "TMPDIR=$(cat where.txt); cd \"$TMPDIR\" && env".to_string(),
+        "for TMPDIR in $(cat where.txt); do cd \"$TMPDIR\"; done; env".to_string(),
+        "read TMPDIR < where.txt; cd \"$TMPDIR\" && env".to_string(),
+        "export TMPDIR=\"$(cat where.txt)\"; cd \"$TMPDIR\" && env".to_string(),
+        "printf -v TMPDIR '%s' \"$(cat where.txt)\"; cd \"$TMPDIR\" && env".to_string(),
+        "eval \"$(printf 'TMPDIR=%s' \"$(cat where.txt)\")\"; cd \"$TMPDIR\" && env".to_string(),
     ] {
         let out = f.call("Bash", json!({ "command": command })).await;
         for v in ["lead-profile", "lead-db-password"] {
