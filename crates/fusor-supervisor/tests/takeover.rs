@@ -723,6 +723,29 @@ async fn a_forged_gate_log_in_notes_is_never_stored() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finish_lists_its_own_logs_when_the_task_keeps_the_most() {
+    let h = H::new(Opts::default()).await;
+    blocked_task(&h, "t1").await;
+    take_over(&h, "t1").await;
+    // The task already keeps as many log pointers as it may (PRRT_kwDOVnmkic63J15U).
+    h.sup.fill_gate_logs_for_tests(TaskId(1), 64);
+    fs::write(work(&h, 1).join("done.txt"), "done\n").unwrap();
+    assert!(
+        !review(&h, "finish_takeover", "t1", json!({}))
+            .await
+            .is_error
+    );
+    let ev = one_event(&h).await;
+    assert!(header(&ev).contains("state=\"merge_queue\""), "{ev}");
+    let logs: Vec<&str> = header(&ev)
+        .lines()
+        .filter(|l| l.starts_with("gate log gate-") && l.contains("fusor://blob/"))
+        .collect();
+    assert_eq!(logs.len(), 1, "{ev}");
+    assert!(!header(&ev).contains("filler"), "{ev}");
+}
+
 // ---- the lead's git ----
 
 #[tokio::test(flavor = "multi_thread")]

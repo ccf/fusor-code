@@ -512,6 +512,19 @@ impl Supervisor {
         st.steps.get(&step)?.takeover.as_ref().map(|m| m.spent)
     }
 
+    /// Fills task `task`'s kept gate-log pointers with `n` placeholders, for tests.
+    #[doc(hidden)]
+    pub fn fill_gate_logs_for_tests(&self, task: TaskId, n: usize) {
+        let Some(r) = self.store_blob(b"filler", "gate_log") else {
+            return;
+        };
+        if let Some(t) = lock(&self.state).tasks.get_mut(&task) {
+            for i in 0..n {
+                t.gate_logs.push((format!("filler-{i}"), r.clone()));
+            }
+        }
+    }
+
     /// Stops the supervisor as a journal failure does (Ruling 63), for tests.
     #[doc(hidden)]
     pub fn stop_for_tests(&self, reason: &str) {
@@ -1991,7 +2004,12 @@ impl Supervisor {
                 None
             }
         };
-        let logs = self.store_gate_logs(id, gr, order).await;
+        let logs: BTreeMap<String, fusor_protocol::BlobRef> = self
+            .store_gate_logs(id, gr, order)
+            .await
+            .into_iter()
+            .map(|l| (l.key, l.blob))
+            .collect();
         let mut packet = packet;
         if let Some(p) = &mut packet {
             p.logs = logs.clone();
@@ -2218,8 +2236,8 @@ impl Supervisor {
         id: TaskId,
         gr: &GateReport,
         order: &[String],
-    ) -> BTreeMap<String, fusor_protocol::BlobRef> {
-        let mut out = BTreeMap::new();
+    ) -> Vec<StoredLog> {
+        let mut out = Vec::new();
         let notes = self.task_dir(id).join("notes");
         for log in &gr.logs {
             let i = order
@@ -2259,11 +2277,15 @@ impl Supervisor {
                     LogAt::Blob(_) => key.clone(),
                 };
                 if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
-                    t.gate_logs.push((label, r.clone()));
+                    t.gate_logs.push((label.clone(), r.clone()));
                     let over = t.gate_logs.len().saturating_sub(MAX_KEPT_GATE_LOGS);
                     t.gate_logs.drain(..over);
                 }
-                out.insert(key, r);
+                out.push(StoredLog {
+                    key,
+                    label,
+                    blob: r,
+                });
             }
         }
         out
@@ -2722,6 +2744,14 @@ impl BlobSink for Supervisor {
         self.stored.remember(&r);
         Some(r)
     }
+}
+
+/// A gate log [`Supervisor::store_gate_logs`] stored this time: its key in a packet
+/// (`<command number>-<try>`, which repeats across runs), its runtime name and its blob.
+pub(crate) struct StoredLog {
+    pub key: String,
+    pub label: String,
+    pub blob: fusor_protocol::BlobRef,
 }
 
 /// What the driver does after a session.
