@@ -2856,6 +2856,12 @@ impl Inbox for LeadInbox {
         self.0.lead_safe_point()
     }
 
+    /// Before each of the lead's tool calls: a policy change applies from this call (Ruling
+    /// 87).
+    async fn before_call(&self) {
+        self.0.check_policy().await;
+    }
+
     async fn wait(&self, why: Pause, cancel: &CancellationToken) -> Option<Vec<LeadEvent>> {
         self.0.lead_wait(why, cancel).await
     }

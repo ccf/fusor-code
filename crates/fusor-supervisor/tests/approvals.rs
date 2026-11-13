@@ -569,14 +569,14 @@ async fn policy_file_change_applies_live() {
             ev.contains(&format!("task=\"{live}\" state=\"lead_decision\"")),
             "{attended}: {ev}"
         );
-        // Calls 1 and 2 ran under the old policy (the change was found at the safe point
-        // after request 2); call 3 ran under the new one.
+        // Call 1 ran under the old policy; call 2, the first after the change, under the new
+        // one (review M1: from the very next tool call).
         assert!(
-            !request(&h, live, 2).contains("permission denied"),
+            !request(&h, live, 1).contains("permission denied"),
             "{attended}"
         );
         assert!(
-            request(&h, live, 3).contains("permission denied"),
+            request(&h, live, 2).contains("permission denied"),
             "{attended}"
         );
         // Nothing was parked, and the rebuild is journalled once.
@@ -622,9 +622,9 @@ async fn policy_hash_is_checked_at_each_safe_point() {
     assert!(ev.contains("kind=\"policy_changed\""), "{ev}");
     let ev = events(&h).await;
     assert!(ev.contains("task=\"t1\" state=\"review\""), "{ev}");
-    // The first call ran under the old policy, the second under the new one.
-    assert!(!request(&h, "t1", 1).contains("permission denied"));
-    assert!(request(&h, "t1", 2).contains("permission denied"));
+    // The change landed while the first request was answered, so the first call after it,
+    // that request's own, ran under the new policy (review M1).
+    assert!(request(&h, "t1", 1).contains("permission denied"));
     assert!(parks(&h.journal()).is_empty());
 }
 
@@ -1258,4 +1258,84 @@ async fn a_rebuild_may_not_change_the_mode_or_unattended() {
             "{what}"
         );
     }
+}
+
+/// Two Bash calls in one response: `sh ask.sh`, which asks, then [`SECRET`].
+fn two_calls() -> Result<fusor_agent::ScriptedTurn, fusor_provider::ProviderError> {
+    turn(
+        vec![
+            tool_use("b1", "Bash", json!({"command": "sh ask.sh"})),
+            tool_use("b2", "Bash", json!({ "command": SECRET })),
+        ],
+        fusor_protocol::StopReason::ToolUse,
+    )
+}
+
+/// Makes the scripted user add the deny rule for [`SECRET`] while its first ask is pending.
+fn deny_while_asked(h: &H) {
+    let path = settings(h);
+    *h.approver.on_ask.lock().unwrap() = Some(Box::new(move |_| {
+        if !path.exists() {
+            write_settings(&path, &[&format!("Bash({SECRET})")]);
+        }
+    }));
+}
+
+/// The result of tool call `id` in `requests`, by its `tool_use_id`.
+fn result_of(requests: &[fusor_provider::ModelRequest], id: &str) -> String {
+    let last = requests.last().expect("a request");
+    last.messages
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .find_map(|b| {
+            let v = serde_json::to_value(b).ok()?;
+            (v["type"] == "tool_result" && v["tool_use_id"] == id).then(|| v.to_string())
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_applies_from_the_very_next_sidekick_call() {
+    let h = reloading(true, Limits::default()).await;
+    deny_while_asked(&h);
+    h.router.sidekick(
+        "t1",
+        vec![
+            two_calls(),
+            call(
+                "w1",
+                "Write",
+                json!({"file_path": "done.txt", "content": "done\n"}),
+            ),
+            call("r1", "Report", report("did it")),
+        ],
+    );
+    let s = h.add_step("write done.txt").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    let mut ev = events(&h).await;
+    if !ev.contains("state=\"review\"") {
+        ev.push_str(&events(&h).await);
+    }
+    assert!(ev.contains("task=\"t1\" state=\"review\""), "{ev}");
+    // The second call of the same response ran under the deny added during the first.
+    let reqs = h.router.sidekick_requests("t1");
+    let second = result_of(&reqs[..2], "b2");
+    assert!(second.contains("permission denied"), "{second}");
+    assert!(!result_of(&reqs[..2], "b1").contains("permission denied"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_applies_from_the_very_next_lead_call() {
+    let h = reloading(true, Limits::default()).await;
+    deny_while_asked(&h);
+    let lead = h.router.lead_script(vec![two_calls(), end("done")]);
+    let out = h.run_lead("go").await;
+    assert!(
+        matches!(out, fusor_agent::TurnOutcome::Completed { .. }),
+        "{out:?}"
+    );
+    let reqs = lead.requests();
+    let second = result_of(&reqs[..2], "b2");
+    assert!(second.contains("permission denied"), "{second}");
+    assert!(!result_of(&reqs[..2], "b1").contains("permission denied"));
 }

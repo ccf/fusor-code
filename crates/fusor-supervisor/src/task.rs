@@ -167,6 +167,13 @@ impl Inbox for TaskInbox {
         }
     }
 
+    /// Before each tool call: a policy change applies from this call (Ruling 87).
+    async fn before_call(&self) {
+        if let Some(sup) = self.sup.upgrade() {
+            sup.check_policy().await;
+        }
+    }
+
     async fn wait(&self, why: Pause, cancel: &CancellationToken) -> Option<Vec<LeadEvent>> {
         let sup = self.sup.upgrade()?;
         sup.sidekick_pause(self.id, why, cancel).await

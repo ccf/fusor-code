@@ -10,7 +10,8 @@
 //! user, from then on.
 //!
 //! **Policy changes (Ruling 87, amended 2026-11-13).** The policy files' hashes are checked
-//! at each lead safe point, before each sidekick request and before each brief is admitted.
+//! before each tool call (`Inbox::before_call`), at each safe point, before a session's first
+//! request and before each brief is admitted.
 //! A change rebuilds the base policy through `SupervisorDeps.reload_policy`, and it applies
 //! live, as Claude Code applies settings edits from the next tool call: every session, the
 //! lead's included, reads it through its overlay from its next call. Nothing is parked. The
@@ -173,9 +174,10 @@ impl Supervisor {
             .ok_or_else(|| "the policy files could not be read".to_owned())
     }
 
-    /// Re-checks the policy files at a safe point: a change rebuilds the policy, which every
-    /// task and the lead use from their next tool call (Ruling 87, amended 2026-11-13). A
-    /// rebuild that fails is reported to the lead and leaves the last good policy in force.
+    /// Re-checks the policy files before a tool call or at a safe point: a change rebuilds the
+    /// policy, which every task and the lead use from their next tool call (Ruling 87,
+    /// amended 2026-11-13). A rebuild that fails is reported to the lead and leaves the last
+    /// good policy in force.
     pub(crate) async fn check_policy(&self) {
         let _ = self.ensure_policy().await;
     }
