@@ -362,18 +362,10 @@ async fn edit_task_without_acceptance_is_refused() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn query_with_acceptance_is_refused() {
-    // Every Query brief is refused until Task 14 checks citations (review M5).
     let h = H::new(Opts::default()).await;
     let mut b = done_brief();
     b.kind = TaskKind::Query;
-    refused(&h, &b, "query tasks arrive with citation checking").await;
-    b.acceptance.clear();
-    let out = h.start("s1", &b).await;
-    assert!(
-        out.is_error && out.content.contains("citation checking"),
-        "{}",
-        out.content
-    );
+    refused(&h, &b, "a query brief takes no acceptance commands").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -192,8 +192,15 @@ pub fn flags_line(flags: &[Flag]) -> String {
     format!("flags: {}", parts.join(", "))
 }
 
-/// The report's fields as items, in Ruling 89's order.
+/// The report's fields as items, in Ruling 89's order. The findings are two items: those
+/// whose quote is within [`FIELD_CHARS`], bounded by the page cap only, then those whose
+/// quote is over it, which always go whole to a blob labelled `findings` behind a trusted
+/// pointer (Ruling 89).
 pub fn report_items(r: &SidekickReport, notes_limit: usize) -> Vec<Item> {
+    let (short, long): (Vec<&Finding>, Vec<&Finding>) = r
+        .findings
+        .iter()
+        .partition(|f| f.quote.chars().count() <= FIELD_CHARS);
     vec![
         Item {
             source: "report",
@@ -214,13 +221,19 @@ pub fn report_items(r: &SidekickReport, notes_limit: usize) -> Vec<Item> {
         Item {
             source: "findings",
             field: "findings",
-            body: findings_text(&r.findings),
+            body: findings_text(&short),
+            limit: usize::MAX,
+        },
+        Item {
+            source: "findings",
+            field: "long_quote_findings",
+            body: findings_text(&long),
             limit: FIELD_CHARS,
         },
     ]
 }
 
-fn findings_text(f: &[Finding]) -> String {
+fn findings_text(f: &[&Finding]) -> String {
     f.iter()
         .map(|x| {
             format!(

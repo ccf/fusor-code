@@ -48,6 +48,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::base_fs::BaseTreeFs;
+use crate::citations;
 use crate::clock::StepClock;
 use crate::events::{self, BlobSink, Item};
 use crate::flags;
@@ -616,6 +617,7 @@ impl Supervisor {
             // can be kept for it (Greptile PRRT_kwDOVnmkic63ELNE).
             t.delivered = false;
             t.head = None;
+            t.checked = None;
         }
         // A parked or waiting task returns to the state it left (Rulings 80 and 87).
         if matches!(s.to, TaskState::Parked | TaskState::Waiting) && from != s.to {
@@ -849,6 +851,7 @@ impl Supervisor {
                 partials: 0,
                 generation: 0,
                 delivered: false,
+                checked: None,
                 brief,
             },
         );
@@ -1160,7 +1163,7 @@ impl Supervisor {
             (t.dir.clone(), t.envelope.base_sha.clone(), t.mark.is_some())
         };
         let (root, f) = (self.root.clone(), self.checkouts.clone());
-        let pin = format!("refs/fusor/base/{}/{id}", self.session);
+        let pin = self.base_pin(id);
         let mark_text = format!("{}/{id}", self.session);
         // Setup again after a failed one (the lead's answer) keeps the directories and the
         // marker the first made, and builds only the checkout.
@@ -1391,6 +1394,7 @@ impl Supervisor {
                     Event::BudgetEnded => Status::OverBudget,
                     _ => Status::Blocked,
                 };
+                let report = self.check_citations(id, report).await;
                 if let Ok(state) = self.move_task(id, event) {
                     self.hand_back(id, state, status, report, flags, None, Extra::None);
                 }
@@ -1453,6 +1457,7 @@ impl Supervisor {
                 .iter()
                 .map(|f| format!("{}: {}\n", f.pid.as_raw_nonzero().get(), f.cmd))
                 .collect();
+            let report = self.check_citations(id, report).await;
             self.hand_back(
                 id,
                 state,
@@ -1471,11 +1476,101 @@ impl Supervisor {
         let Ok(state) = self.move_task(id, Event::ReportDone) else {
             return Next::Done;
         };
-        // Admission refuses Query briefs until Task 14 checks citations.
-        if kind == TaskKind::Query || state != TaskState::Gates {
-            return Next::Done;
+        match (kind, state) {
+            (TaskKind::Query, TaskState::CitationCheck) => {
+                self.citation_check(id, report, flags).await
+            }
+            (TaskKind::Edit, TaskState::Gates) => self.gates(id, report, &mut flags).await,
+            _ => Next::Done,
         }
-        self.gates(id, report, &mut flags).await
+    }
+
+    /// Citation check (Task 14): the findings are checked at the base, the task is
+    /// Delivered, its directory is deleted and its pin dropped, and the lead gets the
+    /// result. A task that left Citation check meanwhile (a retract cancels it) delivers
+    /// nothing.
+    async fn citation_check(&self, id: TaskId, report: SidekickReport, flags: Vec<Flag>) -> Next {
+        let hook = lock(&self.before_capture).as_ref().map(|h| h(id));
+        if let Some(h) = hook {
+            h.await;
+        }
+        let report = self.check_citations(id, report).await;
+        let Ok(state) = self.move_task(id, Event::CitationsChecked) else {
+            if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
+                t.checked = None;
+            }
+            return Next::Done;
+        };
+        self.retire(id).await;
+        self.hand_back(id, state, Status::Done, report, flags, None, Extra::None);
+        Next::Done
+    }
+
+    /// A Query's findings checked at its base (Task 14): the report keeps only those whose
+    /// citation holds, and the task keeps them with the dropped count for its next result.
+    /// An Edit's report is returned as it is.
+    pub(crate) async fn check_citations(
+        &self,
+        id: TaskId,
+        mut report: SidekickReport,
+    ) -> SidekickReport {
+        let Some(base) = lock(&self.state)
+            .tasks
+            .get(&id)
+            .filter(|t| t.brief.kind == TaskKind::Query)
+            .map(|t| t.envelope.base_sha.clone())
+        else {
+            return report;
+        };
+        let findings = std::mem::take(&mut report.findings);
+        let n = findings.len();
+        let (h, lim) = (self.harness.clone(), self.limits.clone());
+        let (kept, dropped) = blocking(move || citations::check(&h, &base, findings, &lim))
+            .await
+            .unwrap_or_else(|| (Vec::new(), n));
+        report.findings = kept.clone();
+        if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
+            t.checked = Some((kept, dropped));
+        }
+        report
+    }
+
+    /// Deletes a Delivered Query's directory and drops its pin, after a last reap of its mark
+    /// (as every session end does); the mark is let go with the directory. What cannot be
+    /// removed is journalled for reconcile.
+    async fn retire(&self, id: TaskId) {
+        self.reap_after_session(id).await;
+        let Some((dir, mark)) = lock(&self.state)
+            .tasks
+            .get_mut(&id)
+            .map(|t| (t.dir.clone(), t.mark.take()))
+        else {
+            return;
+        };
+        let (h, pin) = (self.harness.clone(), self.base_pin(id));
+        let errors = blocking(move || {
+            let mut errors = Vec::new();
+            if let Err(e) = std::fs::remove_dir_all(&dir) {
+                errors.push(format!("remove {}: {e}", dir.display()));
+            }
+            drop(mark);
+            if let Err(e) = h.unpin(&pin) {
+                errors.push(format!("unpin {pin}: {e}"));
+            }
+            errors
+        })
+        .await
+        .unwrap_or_else(|| vec!["the cleanup task panicked".into()]);
+        for e in errors {
+            let _ = self.journal(&JournalEntry::Reconciled {
+                report: format!("{id} cleanup: {e}"),
+            });
+        }
+    }
+
+    /// The ref pinning task `id`'s base while its checkout exists.
+    fn base_pin(&self, id: TaskId) -> String {
+        format!("refs/fusor/base/{}/{id}", self.session)
     }
 
     /// Reaps task `id`'s mark once a session has ended, journalling what is left.
@@ -2070,6 +2165,22 @@ impl Supervisor {
             Some((p, c, hx)) => (p, c, Some(hx)),
             None => (None, BTreeMap::new(), None),
         };
+        // A Query's result carries only the findings its citation check kept: a report that
+        // was not checked carries none (Task 14).
+        let mut report = report;
+        let query = lock(&self.state)
+            .tasks
+            .get_mut(&id)
+            .filter(|t| t.brief.kind == TaskKind::Query)
+            .map(|t| t.checked.take());
+        let dropped = match query {
+            Some(Some((kept, dropped))) => {
+                report.findings = kept;
+                Some(dropped)
+            }
+            Some(None) => Some(std::mem::take(&mut report.findings).len()),
+            None => None,
+        };
         let result = self.result(
             id,
             status,
@@ -2133,9 +2244,12 @@ impl Supervisor {
                 }
             ));
         }
+        let findings = match dropped {
+            Some(d) => format!("{} checked at base, {d} dropped", report.findings.len()),
+            None => report.findings.len().to_string(),
+        };
         header.push_str(&format!(
-            "findings: {}; open questions: {}\n",
-            report.findings.len(),
+            "findings: {findings}; open questions: {}\n",
             report.open_questions.len()
         ));
         if let Extra::Foreign {

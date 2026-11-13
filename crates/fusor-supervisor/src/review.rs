@@ -17,7 +17,7 @@ use fusor_git::{snapshot, task_fs};
 use fusor_protocol::journal::JournalEntry;
 use fusor_protocol::task::{
     Budget, CheckOutcome, ClaimedStatus, SidekickReport, Status, StepId, TaskBrief, TaskId,
-    TaskState, parse_model_input,
+    TaskKind, TaskState, parse_model_input,
 };
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -448,9 +448,15 @@ impl Supervisor {
             return None;
         }
         let (report, flags) = self.prepare_report(report);
+        let report = self.check_citations(id, report).await;
+        let query = lock(&self.state)
+            .tasks
+            .get(&id)
+            .is_some_and(|t| t.brief.kind == TaskKind::Query);
         // The session waits with no tool running: whatever still carries the task's mark
-        // is left over, and is reaped before the task moves on.
-        let error = if ev == Event::BudgetEnded {
+        // is left over, and is reaped before the task moves on. A Query's edits are never
+        // captured (Task 14).
+        let error = if ev == Event::BudgetEnded && !query {
             self.capture_partial(id).await
         } else {
             self.reap_after_session(id).await;
@@ -713,9 +719,10 @@ impl Supervisor {
     /// for Setup, which is cancelled instead, nor for Lead decision, Takeover, Takeover
     /// gates, Citation check, Waiting and Parked, which keep their own path. A retract
     /// cancels Lead decision, Waiting and Parked tasks too, so a retracted step spends
-    /// nothing more (ruling m2). Returns the cancelled tasks, whose processes the caller
-    /// stops, and the tasks left in their state, as `t<n> (<state>)`; a supersede names
-    /// those in an event of its own, since the lead may keep their results.
+    /// nothing more (ruling m2), and Citation check, so its findings never reach the lead
+    /// (Task 14). Returns the cancelled tasks, whose processes the caller stops, and the
+    /// tasks left in their state, as `t<n> (<state>)`; a supersede names those in an event
+    /// of its own, since the lead may keep their results.
     pub(crate) fn supersede_locked(
         &self,
         st: &mut State,
@@ -739,7 +746,13 @@ impl Supervisor {
                 TaskState::MergeQueue if kept.is_some_and(|k| k > at) => continue,
                 TaskState::MergeQueue => Event::Superseded,
                 TaskState::Setup => Event::Cancel,
-                TaskState::LeadDecision | TaskState::Waiting | TaskState::Parked if retract => {
+                // A retracted step's findings must not reach the lead (Task 14).
+                TaskState::LeadDecision
+                | TaskState::Waiting
+                | TaskState::Parked
+                | TaskState::CitationCheck
+                    if retract =>
+                {
                     Event::Cancel
                 }
                 _ => continue,

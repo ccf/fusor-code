@@ -55,6 +55,12 @@ pub struct Limits {
     pub min_free_bytes: u64,
     /// Capture caps, passed to every snapshot and capture (Ruling 49).
     pub capture: Caps,
+    /// The largest base file a Query's citation is checked against; a citation of a bigger
+    /// file is dropped unread (Task 14).
+    pub citation_file_bytes: u64,
+    /// The most findings of one Query report that are checked; the rest are dropped
+    /// (Task 14).
+    pub query_findings_max: usize,
 }
 
 impl Default for Limits {
@@ -82,6 +88,8 @@ impl Default for Limits {
             final_gate_fix_rounds: 1,
             min_free_bytes: 5 << 30,
             capture: Caps::default(),
+            citation_file_bytes: 4 << 20,
+            query_findings_max: 1_000,
         }
     }
 }
