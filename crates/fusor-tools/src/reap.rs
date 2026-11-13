@@ -278,17 +278,35 @@ pub fn processes_in(dir: &Path, markers: &[&TaskMark]) -> InDir {
             out.unreadable.extend(unreadable(pid, &info, uid));
             continue;
         };
-        let touches = os::cwd(pid).is_some_and(|c| c.starts_with(&dir))
-            || files
-                .iter()
-                .any(|(_, p, _)| p.as_ref().is_some_and(|p| p.starts_with(&dir)));
-        if !touches {
+        let touches = |files: &[(i32, Option<std::path::PathBuf>, FileId)]| {
+            os::cwd(pid).is_some_and(|c| c.starts_with(&dir))
+                || files
+                    .iter()
+                    .any(|(_, p, _)| p.as_ref().is_some_and(|p| p.starts_with(&dir)))
+        };
+        if !touches(&files) {
             continue;
         }
+        #[cfg(test)]
+        tests::after_files(pid, &dir);
         let (cmd, env_mark) = scan.cmd_and_mark(pid);
+        #[cfg(test)]
+        let env_mark = tests::env_mark_for(pid).or(env_mark);
         if fusor_fork && unmarked_fork(env_mark.as_deref(), &files, markers) {
             continue;
         }
+        // A fork that executed while it was scanned: its descriptors were read before its
+        // exec, while it still held every descriptor Fusor had open (any task's marker among
+        // them), and its mark after. It is judged by what it holds now (PR #43's CI flake:
+        // another run's `sh -c` reported as foreign to a task it never touched).
+        let files = if fusor_fork && !runs_fusor(pid, &info) {
+            match os::open_files(pid) {
+                Some(now) if touches(&now) => now,
+                _ => continue,
+            }
+        } else {
+            files
+        };
         let fd_mark = markers
             .iter()
             .find(|m| files.iter().any(|(_, _, id)| *id == m.id))
@@ -1206,6 +1224,98 @@ mod tests {
             .find(|f| f.pid.as_raw_nonzero().get() == pid)
             .expect("the marked fork was skipped");
         assert_eq!(me.marked.as_deref(), Some("s/t2"));
+    }
+
+    /// Per-pid test seams for `processes_in`: a hook run after a process's descriptors are
+    /// read, and an environment mark to report for it (a macOS with SIP off, or Linux, shows
+    /// a platform binary's environment).
+    type Hook = Box<dyn FnOnce() + Send>;
+    static AFTER_FILES: Mutex<Vec<(i32, std::path::PathBuf, Hook)>> = Mutex::new(Vec::new());
+    static ENV_MARKS: Mutex<Vec<(i32, String)>> = Mutex::new(Vec::new());
+
+    /// Runs the hook set for `pid` in a scan of `dir` (other tests' scans leave it).
+    pub(super) fn after_files(pid: i32, dir: &Path) {
+        let hook = {
+            let mut v = AFTER_FILES.lock().unwrap_or_else(|e| e.into_inner());
+            v.iter()
+                .position(|(p, d, _)| *p == pid && d == dir)
+                .map(|i| v.swap_remove(i).2)
+        };
+        if let Some(h) = hook {
+            h();
+        }
+    }
+
+    /// The mark set for `pid`, once it has executed: before its exec a fork shows Fusor's
+    /// own environment, which has none.
+    pub(super) fn env_mark_for(pid: i32) -> Option<String> {
+        let own = os::exe(getpid().as_raw_nonzero().get());
+        if os::exe(pid).is_none_or(|e| Some(e) == own) {
+            return None;
+        }
+        ENV_MARKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(p, _)| *p == pid)
+            .map(|(_, m)| m.clone())
+    }
+
+    #[test]
+    fn a_fork_that_executes_during_the_scan_is_judged_by_what_it_holds_after() {
+        // Another run's command: forked while Fusor holds this task's marker open, it
+        // executes `sleep` with its own mark between the scan's read of its descriptors and
+        // the read of its mark (PR #43's CI flake).
+        let (t, m) = marker("s/t9");
+        let mut p = [0; 2];
+        let sleep = c"/bin/sleep";
+        let args = [c"sleep".as_ptr(), c"5".as_ptr(), std::ptr::null()];
+        let env = [c"FUSOR_TASK=other/g1".as_ptr(), std::ptr::null()];
+        // SAFETY: the child runs only async-signal-safe calls, then executes or exits.
+        let pid = unsafe {
+            assert_eq!(libc::pipe(p.as_mut_ptr()), 0);
+            let pid = libc::fork();
+            if pid == 0 {
+                let mut b = [0u8; 1];
+                libc::read(p[0], b.as_mut_ptr().cast(), 1);
+                libc::execve(sleep.as_ptr(), args.as_ptr(), env.as_ptr());
+                libc::_exit(127);
+            }
+            assert!(pid > 0);
+            libc::close(p[0]);
+            pid
+        };
+        let w = p[1];
+        let own = os::exe(getpid().as_raw_nonzero().get());
+        AFTER_FILES.lock().unwrap().push((
+            pid,
+            std::fs::canonicalize(t.path()).unwrap(),
+            Box::new(move || {
+                // SAFETY: a one-byte write to the pipe made above.
+                unsafe { libc::write(w, [1u8].as_ptr().cast(), 1) };
+                let end = Instant::now() + Duration::from_secs(10);
+                // Until the child runs `sleep`: its path reads as none mid-exec.
+                while os::exe(pid).is_none_or(|e| Some(e) == own) && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }),
+        ));
+        ENV_MARKS.lock().unwrap().push((pid, "other/g1".into()));
+        let found = processes_in(t.path(), &[&m]);
+        // SAFETY: closing our pipe end; SIGKILL and waitpid on our own child.
+        unsafe {
+            libc::close(w);
+            libc::kill(pid, libc::SIGKILL);
+            let mut status = 0;
+            libc::waitpid(pid, &mut status, 0);
+        }
+        assert!(
+            !found
+                .found
+                .iter()
+                .any(|f| f.pid.as_raw_nonzero().get() == pid),
+            "{found:?}"
+        );
     }
 
     #[test]
