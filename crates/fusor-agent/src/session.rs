@@ -10,10 +10,12 @@ use std::time::Instant;
 use chrono::{DateTime, Utc};
 use fusor_config::{InstructionFile, OnDemand, ParseReport, StdFs};
 use fusor_policy::{Policy, PolicyOverlay, ToolCall, evaluate};
+use fusor_protocol::journal::AnswerSource;
 use fusor_protocol::task::TaskId;
 use fusor_protocol::{
     AgentRole, CacheTtl, ContentBlock, Decision, Effort, ErrorClass, LogEvent, Message, ModelRef,
-    ParentRef, RequestMeta, Role, SessionMeta, SessionOutcome, StopReason, ToolSpec, Usage,
+    ParentRef, RequestMeta, Role, SessionMeta, SessionOutcome, StopReason, ToolSpec,
+    UndeliveredEvent, Usage,
 };
 use fusor_provider::anthropic::{INVALID_JSON_KEY, prefix_bytes};
 use fusor_provider::errors::{RetryAction, retry_action};
@@ -139,12 +141,53 @@ impl From<&TurnOutcome> for SessionOutcome {
     }
 }
 
-/// A session the caller already created in the store (Ruling 65): with
-/// `store.create_session` for a lead, `store.create_child_session` for a sidekick.
+/// A session the caller already created in the store (Ruling 65). Only the store makes one,
+/// through [`CreatedSession::lead`] or [`CreatedSession::child`], so its id, lock and meta
+/// always agree with what the store wrote.
 pub struct CreatedSession {
-    pub id: SessionId,
-    pub lock: Arc<LiveLock>,
-    pub meta: SessionMeta,
+    id: SessionId,
+    lock: Arc<LiveLock>,
+    meta: SessionMeta,
+}
+
+impl CreatedSession {
+    /// Creates a lead session with `store.create_session`, which refuses a meta that names a
+    /// parent.
+    pub fn lead(store: &SessionStore, meta: SessionMeta) -> Result<Self, StoreError> {
+        let (id, lock) = store.create_session(&meta)?;
+        Ok(Self {
+            id,
+            lock: Arc::new(lock),
+            meta,
+        })
+    }
+
+    /// Creates a child session of the session `parent` locks, with
+    /// `store.create_child_session`.
+    pub fn child(
+        store: &SessionStore,
+        parent: &LiveLock,
+        meta: SessionMeta,
+    ) -> Result<Self, StoreError> {
+        let (id, lock) = store.create_child_session(parent, &meta)?;
+        Ok(Self {
+            id,
+            lock: Arc::new(lock),
+            meta,
+        })
+    }
+
+    pub fn id(&self) -> &SessionId {
+        &self.id
+    }
+
+    pub fn lock(&self) -> &Arc<LiveLock> {
+        &self.lock
+    }
+
+    pub fn meta(&self) -> &SessionMeta {
+        &self.meta
+    }
 }
 
 /// What a session is built from.
@@ -248,6 +291,9 @@ pub struct Session {
     history: Vec<Message>,
     /// The next user message's blocks, sent before the next request.
     outbox: Vec<ContentBlock>,
+    /// Inbox events for the next user message, after `outbox`. Logged as sent only when a
+    /// request carries them; as undelivered if the run ends first.
+    events: Vec<LeadEvent>,
     /// System message texts to send after the next user message.
     pending_system: Vec<String>,
     approver: Arc<dyn Approver>,
@@ -269,11 +315,16 @@ impl Session {
     /// that is `None`. Errors before writing anything if the model has no price.
     pub fn new(deps: SessionDeps, cfg: LeadConfig) -> Result<Self, SessionError> {
         let price = deps.prices.require(&cfg.model.model)?.clone();
+        // The caller builds a lead's own meter with the budget as its limit (I30).
+        if cfg.role == AgentRole::Lead && deps.meter.parent().is_none() {
+            debug_assert_eq!(
+                cfg.budget_usd,
+                deps.meter.limit(),
+                "the lead's meter limit must be its budget"
+            );
+        }
         let (meta, lock) = match deps.session {
-            Some(created) => {
-                debug_assert_eq!(&created.id, created.lock.id());
-                (created.meta, created.lock)
-            }
+            Some(created) => (created.meta, created.lock),
             None => {
                 let meta = cfg.meta(
                     &deps.cwd,
@@ -337,6 +388,7 @@ impl Session {
             ctx,
             history: Vec::new(),
             outbox: Vec::new(),
+            events: Vec::new(),
             pending_system: Vec::new(),
             approver: deps.approver,
             overlay: deps.overlay,
@@ -404,9 +456,10 @@ impl Session {
                 }
             }
         };
-        // Whatever was answered but not yet sent is still logged, so history stays whole.
+        // Answers not yet sent are still logged, so history stays whole; events no request
+        // carried are logged as undelivered.
         if !matches!(outcome, TurnOutcome::Failed { .. })
-            && let Err(e) = self.flush()
+            && let Err(e) = self.settle()
         {
             tracing::error!(error = %e, "writing the session log failed; ending the session");
             outcome = TurnOutcome::Failed {
@@ -452,7 +505,11 @@ impl Session {
                 && !resend
                 && let Some(inbox) = self.inbox.clone()
             {
-                let point = inbox.at_safe_point().await;
+                let point = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Ok(TurnOutcome::Interrupted),
+                    p = inbox.at_safe_point() => p,
+                };
                 self.queue_events(point.events);
                 if point.deadline
                     && let Some(o) = self
@@ -639,6 +696,8 @@ impl Session {
         loop {
             let events = inbox.wait(why.clone(), cancel).await;
             if cancel.is_cancelled() {
+                // Taken but never sent: logged as undelivered when the run ends.
+                self.queue_events(events.unwrap_or_default());
                 return Some(TurnOutcome::Interrupted);
             }
             match events {
@@ -652,18 +711,43 @@ impl Session {
         }
     }
 
-    /// Adds `events` to the next user message, after anything already in it.
+    /// Adds `events` to the next user message, after its tool results.
     fn queue_events(&mut self, events: Vec<LeadEvent>) {
-        // Human messages and runtime events both go as text; a runtime event's text already
-        // carries any envelope it needs.
-        self.outbox
-            .extend(events.into_iter().map(|ev| text(ev.text)));
+        self.events.extend(events);
     }
 
     /// Sends the next user message to history, if it has anything, then the pending system
-    /// messages.
+    /// messages. Called only as a request is built, so queued events are delivered.
     fn flush(&mut self) -> Result<(), StoreError> {
+        let mut content = std::mem::take(&mut self.outbox);
+        // Human messages and runtime events both go as text; a runtime event's text already
+        // carries any envelope it needs.
+        content.extend(self.events.drain(..).map(|ev| text(ev.text)));
+        self.push_answers(content)
+    }
+
+    /// At the end of a run: logs the tool results not yet sent, so history holds no dangling
+    /// call, and the queued events as undelivered, since no request will carry them.
+    fn settle(&mut self) -> Result<(), StoreError> {
         let content = std::mem::take(&mut self.outbox);
+        self.push_answers(content)?;
+        if !self.events.is_empty() {
+            let events = self
+                .events
+                .drain(..)
+                .map(|ev| UndeliveredEvent {
+                    text: ev.text,
+                    human: ev.human,
+                })
+                .collect();
+            self.log(&LogEvent::UndeliveredEvents { events })?;
+        }
+        Ok(())
+    }
+
+    /// Appends `content` as a user message, if it has anything, then the pending system
+    /// messages.
+    fn push_answers(&mut self, content: Vec<ContentBlock>) -> Result<(), StoreError> {
         if !content.is_empty() {
             self.push_history(Message {
                 role: Role::User,
@@ -871,13 +955,7 @@ impl Session {
                         }
                     }
                     Answer::No { comment } => {
-                        let content = match comment {
-                            Some(c) => {
-                                format!("denied by the user: {c}; do not retry this command")
-                            }
-                            None => "denied by the user; do not retry this command".to_owned(),
-                        };
-                        return Ok(Some(ToolOutput::error(content)));
+                        return Ok(Some(ToolOutput::error(refusal(answered.source, comment))));
                     }
                 }
             }
@@ -897,7 +975,7 @@ impl Session {
             return Ok(Some(self.backstop(out, &source)));
         }
         debug_assert!(
-            !out.content.contains("<untrusted-data id="),
+            !(self.envelopes(name, input) && out.content.contains("<untrusted-data id=")),
             "{name}'s result carries an untrusted-data envelope but does not set `untrusted` \
              (Ruling 69)"
         );
@@ -952,8 +1030,28 @@ impl Session {
         }
     }
 
+    /// Whether `name` called with `input` is a tool whose result carries an untrusted-data
+    /// envelope (Ruling 69): `ReadDiff`, `Landing`, and `ReadStored` over a labelled blob.
+    /// Other tools return raw text, which may quote the tag.
+    fn envelopes(&self, name: &str, input: &Value) -> bool {
+        match name {
+            "ReadDiff" | "Landing" => true,
+            "ReadStored" => input
+                .get("pointer")
+                .and_then(Value::as_str)
+                .and_then(|p| p.strip_prefix("fusor://blob/"))
+                .and_then(|sha| self.stored.get(sha))
+                .is_some_and(|(_, label)| label.is_some()),
+            _ => false,
+        }
+    }
+
     /// Who this session's approval requests come from.
     fn asker(&self) -> Asker {
+        debug_assert!(
+            self.cfg.role != AgentRole::Sidekick || self.task.is_some(),
+            "a sidekick session needs its task"
+        );
         match (self.cfg.role, self.task) {
             (AgentRole::Sidekick, Some(task)) => Asker::Sidekick {
                 task,
@@ -988,6 +1086,22 @@ impl Session {
 
     fn log(&self, ev: &LogEvent) -> Result<(), StoreError> {
         self.store.append(&self.lock, ev).map(|_| ())
+    }
+}
+
+/// What the model gets for a `No` from `source`. "Do not retry" is said once.
+fn refusal(source: AnswerSource, comment: Option<String>) -> String {
+    let who = match source {
+        AnswerSource::Unavailable => {
+            return "not run: nobody can approve this now; do not retry this command".to_owned();
+        }
+        AnswerSource::User => "denied by the user",
+        AnswerSource::Reviewer => "denied by the reviewer",
+        AnswerSource::UpFront => "denied up front",
+    };
+    match comment {
+        Some(c) => format!("{who}: {c}; do not retry this command"),
+        None => format!("{who}; do not retry this command"),
     }
 }
 

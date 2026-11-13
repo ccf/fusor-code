@@ -43,6 +43,11 @@ impl SpendMeter {
         self.lock().spent
     }
 
+    /// The meter above this one, if any.
+    pub fn parent(&self) -> Option<&Arc<SpendMeter>> {
+        self.parent.as_ref()
+    }
+
     /// This meter's own limit.
     pub fn limit(&self) -> Option<Decimal> {
         self.lock().limit

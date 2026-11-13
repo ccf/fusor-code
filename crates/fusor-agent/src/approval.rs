@@ -9,8 +9,8 @@ use fusor_protocol::task::TaskId;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
-/// What a [`ChannelApprover`] answers when nobody holds its receiver.
-pub const NOBODY_CAN_ANSWER: &str = "nobody can answer this; do not retry";
+/// The comment on the `No` given when nobody can answer, with [`AnswerSource::Unavailable`].
+pub const NOBODY_CAN_ANSWER: &str = "nobody can approve this now";
 
 /// Requests a [`ChannelApprover`] queues before `ask` waits for room.
 const CHANNEL_DEPTH: usize = 16;
@@ -110,14 +110,9 @@ impl ChannelApprover {
 #[async_trait]
 impl Approver for ChannelApprover {
     /// Sends `req` and waits for its answer. A dropped receiver, or an answer sender dropped
-    /// unanswered, answers `No` with [`NOBODY_CAN_ANSWER`].
+    /// unanswered, gives [`nobody_can_answer`].
     async fn ask(&self, req: ApprovalRequest) -> Answered {
-        let nobody = || Answered {
-            answer: Answer::No {
-                comment: Some(NOBODY_CAN_ANSWER.into()),
-            },
-            source: AnswerSource::User,
-        };
+        let nobody = nobody_can_answer;
         let (answer_tx, answer_rx) = oneshot::channel();
         if self.tx.send((req, answer_tx)).await.is_err() {
             return nobody();
@@ -126,20 +121,26 @@ impl Approver for ChannelApprover {
     }
 }
 
-/// An approver that answers every request `No` with [`NOBODY_CAN_ANSWER`]: for a session
-/// with nobody to ask, such as `-p`, whose unattended policy already turns every Ask into a
-/// Deny, so it is never consulted there.
+/// `No` from [`AnswerSource::Unavailable`]: nobody could answer. It is not anyone's refusal,
+/// so it is never journalled as a keyed denial.
+pub fn nobody_can_answer() -> Answered {
+    Answered {
+        answer: Answer::No {
+            comment: Some(NOBODY_CAN_ANSWER.into()),
+        },
+        source: AnswerSource::Unavailable,
+    }
+}
+
+/// An approver that answers every request with [`nobody_can_answer`]: for a session with
+/// nobody to ask, such as `-p`, whose unattended policy already turns every Ask into a Deny,
+/// so it is never consulted there.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DenyAll;
 
 #[async_trait]
 impl Approver for DenyAll {
     async fn ask(&self, _req: ApprovalRequest) -> Answered {
-        Answered {
-            answer: Answer::No {
-                comment: Some(NOBODY_CAN_ANSWER.into()),
-            },
-            source: AnswerSource::User,
-        }
+        nobody_can_answer()
     }
 }

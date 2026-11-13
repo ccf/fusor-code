@@ -179,4 +179,17 @@ pub enum LogEvent {
     SessionEnded {
         outcome: SessionOutcome,
     },
+    /// Inbox events the session took but never sent to the model, because the run ended
+    /// (or was cancelled) before a request carried them.
+    UndeliveredEvents {
+        events: Vec<UndeliveredEvent>,
+    },
+}
+
+/// An inbox event that never reached the model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndeliveredEvent {
+    pub text: String,
+    /// Whether it was a human's message.
+    pub human: bool,
 }

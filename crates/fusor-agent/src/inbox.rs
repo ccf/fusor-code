@@ -52,6 +52,15 @@ pub struct SafePoint {
     pub deadline: bool,
 }
 
+/// The runtime's way into a running session.
+///
+/// Every event returned by [`Inbox::at_safe_point`] or [`Inbox::wait`] is the session's from
+/// then on: it goes to the model with the next request, and it is logged as sent history only
+/// when that request is built. If the session ends first (a pause ends the run, or a cancel
+/// races the resume), the session logs it as `UndeliveredEvents` instead, so nothing is
+/// recorded as sent that the model never saw. The session drops a pending `at_safe_point`
+/// when its cancel fires, so an implementation must not lose events when its future is
+/// dropped before it returns.
 #[async_trait]
 pub trait Inbox: Send + Sync {
     /// Called before each request after the first. Its events follow the tool results in the

@@ -41,7 +41,17 @@ impl ToolRegistry {
 
     /// `self` with `tool` appended. Tools are offered in the order they were added, which
     /// stays fixed for the registry's life.
+    ///
+    /// # Panics
+    ///
+    /// If the registry already has a tool of the same name, which [`ToolRegistry::get`]
+    /// would shadow: a programming error.
     pub fn with(mut self, tool: Box<dyn Tool>) -> Self {
+        assert!(
+            self.get(tool.name()).is_none(),
+            "the registry already has a tool named {}",
+            tool.name()
+        );
         self.tools.push(tool);
         self
     }

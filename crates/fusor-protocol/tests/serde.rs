@@ -600,3 +600,29 @@ fn newer_journal_lines_with_unknown_contract_fields_still_read() {
         JournalEntry::TaskResult { .. }
     ));
 }
+
+#[test]
+fn unavailable_answer_source_serializes_snake_case() {
+    use fusor_protocol::journal::AnswerSource;
+    let v = serde_json::to_value(AnswerSource::Unavailable).unwrap();
+    assert_eq!(v, json!("unavailable"));
+    let back: AnswerSource = serde_json::from_value(v).unwrap();
+    assert_eq!(back, AnswerSource::Unavailable);
+}
+
+#[test]
+fn undelivered_events_round_trip() {
+    use fusor_protocol::UndeliveredEvent;
+    let ev = LogEvent::UndeliveredEvents {
+        events: vec![UndeliveredEvent {
+            text: "t1 finished".into(),
+            human: false,
+        }],
+    };
+    let line = serde_json::to_string(&ev).unwrap();
+    assert_eq!(
+        line,
+        r#"{"type":"undelivered_events","events":[{"text":"t1 finished","human":false}]}"#
+    );
+    assert_eq!(serde_json::from_str::<LogEvent>(&line).unwrap(), ev);
+}

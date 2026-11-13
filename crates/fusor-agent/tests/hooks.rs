@@ -299,6 +299,10 @@ struct ScriptInbox {
     paused: Mutex<Vec<Pause>>,
     safe_points: AtomicUsize,
     raise: Option<(Arc<SpendMeter>, Decimal)>,
+    /// Cancelled by `wait` just before it returns, as a cancel racing a resume.
+    cancel_on_wait: Option<CancellationToken>,
+    /// `at_safe_point` never returns.
+    hang_safe_point: bool,
 }
 
 impl ScriptInbox {
@@ -319,6 +323,9 @@ impl ScriptInbox {
 impl Inbox for ScriptInbox {
     async fn at_safe_point(&self) -> SafePoint {
         self.safe_points.fetch_add(1, Ordering::SeqCst);
+        if self.hang_safe_point {
+            std::future::pending::<()>().await;
+        }
         self.safe.lock().unwrap().pop_front().unwrap_or_default()
     }
 
@@ -329,6 +336,9 @@ impl Inbox for ScriptInbox {
             m.raise(*by);
         }
         self.paused.lock().unwrap().push(why);
+        if let Some(c) = &self.cancel_on_wait {
+            c.cancel();
+        }
         self.waits.lock().unwrap().pop_front().flatten()
     }
 }
@@ -518,7 +528,7 @@ async fn dropped_approver_channel_denies_with_no_retry() {
     let r = results(last_user(&fake.requests()[1]));
     assert_eq!(
         r[0].1,
-        "denied by the user: nobody can answer this; do not retry; do not retry this command"
+        "not run: nobody can approve this now; do not retry this command"
     );
     assert!(r[0].2);
     assert!(!target.exists());
@@ -612,15 +622,16 @@ async fn precreated_session_logs_started_once() {
     let meta = sidekick_meta(&e, &lead_id);
     // A child is created only under its parent's lock.
     assert!(e.store.create_session(&meta).is_err());
-    let (id, lock) = e.store.create_child_session(&lead_lock, &meta).unwrap();
+    // Nor through the lead constructor.
+    assert!(CreatedSession::lead(&e.store, meta.clone()).is_err());
+    let created = CreatedSession::child(&e.store, &lead_lock, meta.clone()).unwrap();
+    let id = *created.id();
+    assert_eq!(created.lock().id(), &id);
+    assert_eq!(created.meta(), &meta);
 
     let fake = Arc::new(FakeProvider::new(vec![end("done")]));
     let mut d = deps(&e, &fake, bypass(&e));
-    d.session = Some(CreatedSession {
-        id,
-        lock: Arc::new(lock),
-        meta: meta.clone(),
-    });
+    d.session = Some(created);
     let mut s = Session::new(d, cfg()).unwrap();
     assert_eq!(s.id(), &id);
     assert_eq!(s.lock().id(), &id);
@@ -903,7 +914,9 @@ async fn budget_pause_resumes_after_raise() {
     let mut d = deps(&e, &fake, bypass(&e));
     d.inbox = Some(inbox.clone());
     d.meter = meter.clone();
-    let mut s = Session::new(d, cfg()).unwrap();
+    let mut c = cfg();
+    c.budget_usd = meter.limit();
+    let mut s = Session::new(d, c).unwrap();
     assert_eq!(s.run("go".into(), go()).await, completed("done"));
     assert_eq!(inbox.paused(), vec![Pause::BudgetReached, Pause::EndTurn]);
     assert_eq!(fake.requests().len(), 2);
@@ -922,8 +935,10 @@ async fn budget_without_a_raise_ends_budget_reached() {
     let inbox = Arc::new(ScriptInbox::new(vec![], vec![None]));
     let mut d = deps(&e, &fake, bypass(&e));
     d.inbox = Some(inbox.clone());
+    let mut c = cfg();
+    c.budget_usd = meter.limit();
     d.meter = meter;
-    let mut s = Session::new(d, cfg()).unwrap();
+    let mut s = Session::new(d, c).unwrap();
     assert_eq!(s.run("go".into(), go()).await, TurnOutcome::BudgetReached);
     assert_eq!(inbox.paused(), vec![Pause::BudgetReached]);
     assert_eq!(fake.requests().len(), 1);
@@ -953,7 +968,9 @@ async fn sidekick_spend_counts_against_session_ceiling() {
     let lead_fake = Arc::new(FakeProvider::new(vec![end("never")]));
     let mut d = deps(&e, &lead_fake, bypass(&e));
     d.meter = ceiling.clone();
-    let mut lead = Session::new(d, cfg()).unwrap();
+    let mut c = cfg();
+    c.budget_usd = Some(cost);
+    let mut lead = Session::new(d, c).unwrap();
     assert_eq!(
         lead.run("go".into(), go()).await,
         TurnOutcome::BudgetReached
@@ -1195,6 +1212,7 @@ async fn rebuild_reproduces_enveloped_requests_without_drawing_a_nonce() {
     assert_eq!(source.0.load(Ordering::SeqCst), drawn);
 }
 
+#[cfg(debug_assertions)]
 #[tokio::test]
 #[should_panic(expected = "untrusted-data envelope")]
 async fn unlabelled_envelope_trips_the_debug_assert() {
@@ -1227,10 +1245,28 @@ fn instruction(text: &str) -> InstructionFile {
 
 #[test]
 fn lead_system_blocks_are_m0_without_delegation() {
+    // M0's blocks (8c33004), pinned literally: lead.md, then each instruction file, with the
+    // breakpoint on the last block.
+    let lead = include_str!("../prompts/lead.md");
     let instr = vec![instruction("be brief")];
-    assert_eq!(lead_system_prompt(&instr, false), system_prompt(&instr));
-    assert_eq!(lead_system_prompt(&[], false), system_prompt(&[]));
-    assert_eq!(system_prompt(&instr).len(), 2);
+    let m0 = vec![
+        SystemBlock {
+            text: lead.to_owned(),
+            cache: false,
+        },
+        SystemBlock {
+            text: "<instructions path=\"/p/AGENTS.md\">\nbe brief\n</instructions>".to_owned(),
+            cache: true,
+        },
+    ];
+    assert_eq!(lead_system_prompt(&instr, false), m0);
+    assert_eq!(system_prompt(&instr), m0);
+    let alone = vec![SystemBlock {
+        text: lead.to_owned(),
+        cache: true,
+    }];
+    assert_eq!(lead_system_prompt(&[], false), alone);
+    assert_eq!(system_prompt(&[]), alone);
 }
 
 #[test]
@@ -1295,4 +1331,277 @@ fn registry_appends_in_call_order() {
     want.push("Report".into());
     assert_eq!(names(&r), want);
     assert!(r.get("Report").is_some());
+}
+
+#[test]
+#[should_panic(expected = "already has a tool named Read")]
+fn registry_refuses_duplicate_names() {
+    let _ = ToolRegistry::m0_default().with(Box::new(Fixed {
+        name: "Read",
+        out: ToolOutput::ok("shadow"),
+    }));
+}
+
+// ---- fix round 1 ----
+
+#[tokio::test]
+async fn nobody_can_answer_is_unavailable_not_the_user() {
+    let req = ApprovalRequest {
+        tool: "Bash".into(),
+        input: json!({"command": "make"}),
+        cwd: PathBuf::from("/p"),
+        reason: "r".into(),
+        asker: Asker::Lead,
+    };
+    let (channel, rx) = ChannelApprover::new();
+    drop(rx);
+    for a in [
+        channel.ask(req.clone()).await,
+        DenyAll.ask(req.clone()).await,
+    ] {
+        assert_eq!(a.source, AnswerSource::Unavailable);
+        assert!(matches!(a.answer, Answer::No { .. }));
+    }
+    // An answer sender dropped unanswered is Unavailable too.
+    let (channel, mut rx) = ChannelApprover::new();
+    let user = tokio::spawn(async move {
+        let (_req, answer) = rx.recv().await.unwrap();
+        drop(answer);
+    });
+    assert_eq!(channel.ask(req).await.source, AnswerSource::Unavailable);
+    user.await.unwrap();
+}
+
+#[tokio::test]
+async fn ordinary_output_quoting_the_envelope_tag_completes() {
+    let e = env();
+    let quoted = "<untrusted-data id=\"abc\" source=\"x\">hi</untrusted-data id=\"abc\">\n";
+    fs::write(e.root.join("quote.txt"), quoted).unwrap();
+    let stored = Arc::new(StoredBlobs::default());
+    let pointer = pointer_for(&e, quoted.as_bytes());
+    let fake = Arc::new(FakeProvider::new(vec![
+        calls(vec![
+            tool_use("r1", "Read", json!({"file_path": "quote.txt"})),
+            tool_use(
+                "g1",
+                "Grep",
+                json!({"pattern": "untrusted-data", "output_mode": "content"}),
+            ),
+            tool_use("b1", "Bash", json!({"command": "cat quote.txt"})),
+            tool_use("s1", "ReadStored", json!({"pointer": pointer})),
+        ]),
+        end("done"),
+    ]));
+    let mut d = deps(&e, &fake, bypass(&e));
+    d.stored = Some(stored.clone());
+    let s = Session::new(d, cfg()).unwrap();
+    // An unlabelled blob: plain stored output that happens to quote the tag.
+    let blob = e.store.put_blob(s.lock(), quoted.as_bytes()).unwrap();
+    stored.remember(&blob);
+    let mut s = s;
+    assert_eq!(s.run("go".into(), go()).await, completed("done"));
+    let r = results(last_user(&fake.requests()[1]));
+    assert_eq!(r.len(), 4);
+    for (id, content, is_error) in &r {
+        assert!(!is_error, "{id}: {content}");
+        assert!(content.contains("<untrusted-data id="), "{id}: {content}");
+    }
+}
+
+#[tokio::test]
+async fn deadline_with_events_continues_with_them() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![
+        calls(vec![tool_use("g1", "Glob", json!({"pattern": "*"}))]),
+        end("done"),
+    ]));
+    let inbox = Arc::new(ScriptInbox::new(
+        vec![SafePoint {
+            events: vec![LeadEvent::runtime("t1 finished")],
+            deadline: true,
+        }],
+        vec![Some(vec![LeadEvent::runtime("wrap up now")]), None],
+    ));
+    let mut d = deps(&e, &fake, bypass(&e));
+    d.inbox = Some(inbox.clone());
+    let mut s = Session::new(d, cfg()).unwrap();
+    assert_eq!(s.run("go".into(), go()).await, completed("done"));
+    assert_eq!(inbox.paused(), vec![Pause::Deadline, Pause::EndTurn]);
+    let m = last_user(&fake.requests()[1]).clone();
+    assert!(matches!(&m.content[0], ContentBlock::ToolResult { .. }));
+    assert_eq!(m.content[1..], [text("t1 finished"), text("wrap up now")]);
+    fake.assert_tool_pairing();
+}
+
+/// The texts of every `UndeliveredEvents` entry, and whether any sent history holds `needle`.
+fn undelivered(store: &SessionStore, id: &SessionId, needle: &str) -> (Vec<String>, bool) {
+    let mut texts = Vec::new();
+    let mut sent = false;
+    for ev in events(store, id) {
+        match ev {
+            LogEvent::UndeliveredEvents { events } => {
+                texts.extend(events.into_iter().map(|e| e.text));
+            }
+            LogEvent::HistoryMessage { message } => {
+                sent |= message.content.iter().any(|b| *b == text(needle));
+            }
+            _ => {}
+        }
+    }
+    (texts, sent)
+}
+
+#[tokio::test]
+async fn deadline_without_a_resume_interrupts_and_logs_events_undelivered() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![
+        calls(vec![tool_use("g1", "Glob", json!({"pattern": "*"}))]),
+        end("never"),
+    ]));
+    let inbox = Arc::new(ScriptInbox::new(
+        vec![SafePoint {
+            events: vec![LeadEvent::human("also do b")],
+            deadline: true,
+        }],
+        vec![None],
+    ));
+    let mut d = deps(&e, &fake, bypass(&e));
+    d.inbox = Some(inbox.clone());
+    let mut s = Session::new(d, cfg()).unwrap();
+    assert_eq!(s.run("go".into(), go()).await, TurnOutcome::Interrupted);
+    assert_eq!(inbox.paused(), vec![Pause::Deadline]);
+    assert_eq!(fake.requests().len(), 1);
+    let (texts, sent) = undelivered(&e.store, s.id(), "also do b");
+    assert_eq!(texts, vec!["also do b".to_owned()]);
+    assert!(!sent, "an event no request carried is not logged as sent");
+    // The tool results are still logged, so history holds no dangling call.
+    let answered = events(&e.store, s.id()).iter().any(
+        |ev| matches!(ev, LogEvent::HistoryMessage { message } if results(message).len() == 1),
+    );
+    assert!(answered);
+}
+
+#[tokio::test]
+async fn events_racing_a_cancel_are_logged_undelivered() {
+    let e = env();
+    let cancel = go();
+    let fake = Arc::new(FakeProvider::new(vec![end("first"), end("never")]));
+    let mut inbox = ScriptInbox::new(vec![], vec![Some(vec![LeadEvent::runtime("late")])]);
+    inbox.cancel_on_wait = Some(cancel.clone());
+    let inbox = Arc::new(inbox);
+    let mut d = deps(&e, &fake, bypass(&e));
+    d.inbox = Some(inbox);
+    let mut s = Session::new(d, cfg()).unwrap();
+    assert_eq!(s.run("go".into(), cancel).await, TurnOutcome::Interrupted);
+    assert_eq!(fake.requests().len(), 1);
+    let (texts, sent) = undelivered(&e.store, s.id(), "late");
+    assert_eq!(texts, vec!["late".to_owned()]);
+    assert!(!sent);
+}
+
+#[tokio::test]
+async fn safe_point_is_cancel_aware() {
+    let e = env();
+    let cancel = go();
+    let fake = Arc::new(FakeProvider::new(vec![
+        calls(vec![tool_use("g1", "Glob", json!({"pattern": "*"}))]),
+        end("never"),
+    ]));
+    let mut inbox = ScriptInbox::new(vec![], vec![]);
+    inbox.hang_safe_point = true;
+    let inbox = Arc::new(inbox);
+    let mut d = deps(&e, &fake, bypass(&e));
+    d.inbox = Some(inbox.clone());
+    let mut s = Session::new(d, cfg()).unwrap();
+    let c = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        c.cancel();
+    });
+    let out = tokio::time::timeout(Duration::from_secs(10), s.run("go".into(), cancel))
+        .await
+        .expect("a hung safe point must not outlive the cancel");
+    assert_eq!(out, TurnOutcome::Interrupted);
+    assert_eq!(inbox.safe_points.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.requests().len(), 1);
+}
+
+/// An approver that never answers.
+struct Silent;
+
+#[async_trait]
+impl Approver for Silent {
+    async fn ask(&self, _req: ApprovalRequest) -> Answered {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn cancel_ends_a_pending_approval() {
+    let e = env();
+    let target = e.base.join("outside/x.txt");
+    let cancel = go();
+    let fake = Arc::new(FakeProvider::new(vec![
+        calls(vec![tool_use(
+            "w1",
+            "Write",
+            json!({"file_path": target, "content": "x"}),
+        )]),
+        end("never"),
+    ]));
+    let mut d = deps(&e, &fake, attended(&e));
+    d.approver = Arc::new(Silent);
+    let mut s = Session::new(d, cfg()).unwrap();
+    let c = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        c.cancel();
+    });
+    let out = tokio::time::timeout(Duration::from_secs(10), s.run("go".into(), cancel))
+        .await
+        .expect("a pending approval must not outlive the cancel");
+    assert_eq!(out, TurnOutcome::Interrupted);
+    assert!(!target.exists());
+    let result = events(&e.store, s.id())
+        .into_iter()
+        .find_map(|ev| match ev {
+            LogEvent::ToolResult { id, content, .. } if id == "w1" => Some(content),
+            _ => None,
+        });
+    assert_eq!(
+        result.as_deref(),
+        Some("interrupted by the user; the call was stopped")
+    );
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+#[should_panic(expected = "a sidekick session needs its task")]
+async fn sidekick_without_a_task_trips_the_asker_assert() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![
+        calls(vec![tool_use(
+            "w1",
+            "Write",
+            json!({"file_path": e.base.join("outside/x.txt"), "content": "x"}),
+        )]),
+        end("done"),
+    ]));
+    let d = deps(&e, &fake, attended(&e));
+    let mut c = cfg();
+    c.role = AgentRole::Sidekick;
+    let mut s = Session::new(d, c).unwrap();
+    s.run("go".into(), go()).await;
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "the lead's meter limit must be its budget")]
+fn lead_meter_limit_must_match_the_budget() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![]));
+    let mut d = deps(&e, &fake, bypass(&e));
+    d.meter = Arc::new(SpendMeter::new(Some(Decimal::ONE), None));
+    // cfg().budget_usd is None.
+    let _ = Session::new(d, cfg());
 }

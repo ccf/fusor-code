@@ -13,7 +13,7 @@ mod usage;
 
 pub use event::{
     AgentRole, BlobRef, CacheTtl, Decision, ErrorClass, LogEvent, ParentRef, RequestMeta,
-    SessionMeta, SessionOutcome,
+    SessionMeta, SessionOutcome, UndeliveredEvent,
 };
 pub use message::{ContentBlock, Message, Role, ToolSpec};
 pub use usage::{Effort, ModelRef, ProviderId, StopReason, Usage};
