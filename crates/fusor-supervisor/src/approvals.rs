@@ -21,12 +21,12 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use fusor_agent::approval::nobody_can_answer;
 use fusor_agent::{Answer, Answered, ApprovalRequest, Approver, LeadEvent};
-use fusor_policy::hash_policy_files;
+use fusor_policy::{Policy, PolicyOverlay, hash_policy_files};
 use fusor_protocol::journal::{AnswerSource, JournalEntry};
 use fusor_protocol::task::{TaskId, TaskState};
 
@@ -203,7 +203,12 @@ impl Supervisor {
             return Ok(());
         }
         match self.rebuild(now.clone()).await {
-            Ok(()) => Ok(()),
+            Ok(cancelled) => {
+                for id in cancelled {
+                    self.stop_processes(id).await;
+                }
+                Ok(())
+            }
             Err(reason) => {
                 let mut st = lock(&self.state);
                 let text = format!(
@@ -240,7 +245,7 @@ impl Supervisor {
     /// rebuild is journalled as `PolicyRebuilt`, swapped in with its hashes under one lock,
     /// handed to every task's session and the lead through their overlays, and reported to
     /// the lead.
-    async fn rebuild(&self, mut before: PolicyHashes) -> Result<(), String> {
+    async fn rebuild(&self, mut before: PolicyHashes) -> Result<Vec<TaskId>, String> {
         let what = "the policy could not be rebuilt from them";
         for _ in 0..REBUILD_TRIES {
             let mut policy = (self.reload_policy)().map_err(|e| self.wrapped_error(what, &e))?;
@@ -265,17 +270,34 @@ impl Supervisor {
             // Each session uses it from its next tool call: the lead's, and every sidekick
             // session's, paused or not, with its own task's limits.
             self.lead_overlay.set_base(Some(policy.clone()));
-            for t in st.tasks.values().filter(|t| !t.state.is_terminal()) {
-                let Some(o) = &t.overlay else { continue };
-                if let Ok(p) = fusor_policy::Policy::for_worker(
-                    &policy,
-                    &t.dir,
-                    &t.dir.join("work"),
-                    &self.paths,
-                    self.user.root(),
-                    &t.brief.capabilities,
-                ) {
-                    o.set_base(Some(p));
+            let sessions: Vec<(TaskId, Arc<PolicyOverlay>)> = st
+                .tasks
+                .values()
+                .filter(|t| !t.state.is_terminal())
+                .filter_map(|t| Some((t.id, t.overlay.clone()?)))
+                .collect();
+            // A task whose own policy cannot be built from the rebuild must not go on under
+            // the old one: its session denies everything from its next call, and the task is
+            // cancelled (re-review m2).
+            let mut cancelled = Vec::new();
+            for (id, o) in sessions {
+                match self.worker_policy_on(&st, &policy, id) {
+                    Ok(p) => o.set_base(Some(p)),
+                    Err(e) => {
+                        o.set_base(Some(deny_all(&policy)));
+                        let _ = self.append(
+                            &mut st,
+                            &JournalEntry::Reconciled {
+                                report: format!(
+                                    "{id} policy rebuild: its sidekick policy could not be \
+                                     built ({e}), so it is cancelled"
+                                ),
+                            },
+                        );
+                        if self.move_locked(&mut st, id, Event::Cancel).is_ok() {
+                            cancelled.push(id);
+                        }
+                    }
                 }
             }
             let mut text = format!(
@@ -283,6 +305,12 @@ impl Supervisor {
                  The policy was rebuilt from them, and it applies to every task, and to you, \
                  from its next tool call. Tasks keep their state and their results.\n"
             );
+            for id in &cancelled {
+                text.push_str(&format!(
+                    "{id} is cancelled: its sidekick policy could not be built from the \
+                     rebuilt policy, so it may not go on under the old one.\n"
+                ));
+            }
             if self.attended {
                 let old: Vec<String> = st
                     .tasks
@@ -304,7 +332,7 @@ impl Supervisor {
             }
             text.push_str("</fusor_event>");
             self.queue(&mut st, LeadEvent::runtime(text));
-            return Ok(());
+            return Ok(cancelled);
         }
         Err(format!(
             "{what}: the files kept changing while it was rebuilt ({REBUILD_TRIES} tries); wait \
@@ -320,6 +348,21 @@ impl Supervisor {
         rebuilt.unattended = base.unattended;
         rebuilt.mode = base.mode;
     }
+}
+
+/// `base` with a deny rule naming every tool, for a session whose own policy cannot be built.
+fn deny_all(base: &Policy) -> Policy {
+    let mut p = base.clone();
+    if let Ok(r) = fusor_policy::parse_rule(
+        "*",
+        fusor_config::RuleOrigin {
+            scope: fusor_config::Scope::Flag,
+            base_dir: base.project_root.clone(),
+        },
+    ) {
+        p.deny.insert(0, r);
+    }
+    p
 }
 
 /// The files whose hashes differ between `old` and `new`, quoted.

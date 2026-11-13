@@ -269,6 +269,8 @@ pub struct Supervisor {
     before_delivery: Mutex<Option<IdleHook>>,
     /// An error `compute_flags` returns instead of computing, for tests.
     flags_fault: Mutex<Option<String>>,
+    /// A task whose sidekick policy a rebuild cannot build, for tests.
+    worker_fault: Mutex<Option<TaskId>>,
 }
 
 /// A test hook run at a point in a task's driver.
@@ -431,6 +433,7 @@ impl Supervisor {
             before_capture: Mutex::new(None),
             before_delivery: Mutex::new(None),
             flags_fault: Mutex::new(None),
+            worker_fault: Mutex::new(None),
             lead: deps.lead,
         });
         // The lead's cancel token is the supervisor's (Ruling 64).
@@ -567,6 +570,42 @@ impl Supervisor {
     #[doc(hidden)]
     pub fn set_flags_fault(&self, error: Option<String>) {
         *lock(&self.flags_fault) = error;
+    }
+
+    /// Makes a policy rebuild fail to build `task`'s sidekick policy, for tests.
+    #[doc(hidden)]
+    pub fn set_worker_policy_fault(&self, task: Option<TaskId>) {
+        *lock(&self.worker_fault) = task;
+    }
+
+    /// The policy `task`'s current sidekick session would decide its next call by, for tests.
+    #[doc(hidden)]
+    pub fn task_policy_for_tests(&self, task: TaskId) -> Option<Policy> {
+        let st = lock(&self.state);
+        let o = st.tasks.get(&task)?.overlay.clone()?;
+        Some(o.apply(&lock(&self.base_policy), Some(task)))
+    }
+
+    /// `task`'s sidekick policy over `base` (Rulings 15 and 62), as a rebuild builds it.
+    pub(crate) fn worker_policy_on(
+        &self,
+        st: &State,
+        base: &Policy,
+        task: TaskId,
+    ) -> Result<Policy, String> {
+        let t = st.tasks.get(&task).ok_or("the task is gone")?;
+        if *lock(&self.worker_fault) == Some(task) {
+            return Err("test: the policy cannot be built".into());
+        }
+        Policy::for_worker(
+            base,
+            &t.dir,
+            &t.dir.join("work"),
+            &self.paths,
+            self.user.root(),
+            &t.brief.capabilities,
+        )
+        .map_err(|e| e.to_string())
     }
 
     /// Runs `hook` between a Query's move to Delivered and its result, for tests.

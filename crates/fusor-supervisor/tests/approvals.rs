@@ -1371,3 +1371,47 @@ async fn a_change_applies_from_the_very_next_lead_call() {
     assert!(second.contains("permission denied"), "{second}");
     assert!(!result_of(&reqs[..2], "b1").contains("permission denied"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_whose_policy_cannot_be_rebuilt_is_cancelled() {
+    let h = reloading(true, Limits::default()).await;
+    h.router
+        .sidekick("t1", vec![blocked("r1", "how?"), bash("b1", SECRET)]);
+    let s = h.add_step("the step").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    let ev = events(&h).await;
+    assert!(ev.contains("task=\"t1\" state=\"lead_decision\""), "{ev}");
+    // t1's sidekick policy cannot be built from the rebuilt base (re-review m2).
+    h.sup.set_worker_policy_fault(Some(TaskId(1)));
+    write_settings(&settings(&h), &[]);
+    let point = h.inbox.at_safe_point().await;
+    let ev: String = point.events.iter().map(|e| e.text.clone()).collect();
+    assert!(ev.contains("kind=\"policy_changed\""), "{ev}");
+    assert!(ev.contains("t1 is cancelled"), "{ev}");
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Cancelled));
+    // Its session's overlay denies everything, so nothing runs under the old policy.
+    let p = h.sup.task_policy_for_tests(TaskId(1)).expect("an overlay");
+    for (tool, input) in [
+        ("Bash", json!({"command": "true"})),
+        ("Read", json!({"file_path": "README.md"})),
+        ("Report", report("x")),
+    ] {
+        let call = fusor_policy::ToolCall {
+            tool,
+            input: &input,
+            cwd: &h.task_dir(1).join("work"),
+        };
+        assert!(
+            matches!(
+                fusor_policy::evaluate(&p, &call),
+                fusor_protocol::Decision::Deny { .. }
+            ),
+            "{tool}"
+        );
+    }
+    // The error is journalled.
+    assert!(h.journal().iter().any(|e| matches!(
+        e,
+        JournalEntry::Reconciled { report } if report.contains("t1") && report.contains("policy")
+    )));
+}
