@@ -744,3 +744,78 @@ async fn lead_bash_in_the_tasks_root_runs_with_a_stripped_environment() {
         .await;
     assert!(out.content.contains("lead-profile"), "{out:?}");
 }
+
+/// The routes into the tasks root the first check missed (review m-D2): `~` and `$HOME`,
+/// a path held in a variable, a bare-name link, and anything else known only at run time,
+/// which strips, failing closed.
+#[tokio::test]
+async fn lead_bash_reaching_the_tasks_root_by_other_routes_is_stripped() {
+    let mut f = fixture();
+    let home = f.base.join("home");
+    let tasks = home.join(".local/state/fusor/tasks");
+    let work = tasks.join("s1/t1/work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::os::unix::fs::symlink(&work, f.root.join("lnk")).unwrap();
+    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    let parent = map(&[
+        ("PATH", &path),
+        ("HOME", home.to_str().unwrap()),
+        ("AWS_PROFILE", "lead-profile"),
+        ("PGPASSWORD", "lead-db-password"),
+        ("WORK_DIR", work.to_str().unwrap()),
+    ]);
+    f.ctx = f.ctx.with_parent_env(parent);
+    f.ctx.set_tasks_dir(Some(tasks.clone()));
+    let w = work.display().to_string();
+    for command in [
+        "cd ~/.local/state/fusor/tasks/s1/t1/work && env".to_string(),
+        "cd \"$HOME/.local/state/fusor/tasks/s1/t1/work\" && env".to_string(),
+        "cd ${HOME}/.local/state/fusor/tasks/s1/t1/work && env".to_string(),
+        format!("X={w}; cd \"$X\" && env"),
+        "cd lnk && env".to_string(),
+        "cd \"$(printf %s lnk)\" && env".to_string(),
+        "cd `printf lnk` && env".to_string(),
+        "D=lnk; env -C \"$D\" env".to_string(),
+        // A directory from the environment: only the `$` rule sees it.
+        "cd \"$WORK_DIR\" && env".to_string(),
+        // A path handed to the command in a variable: only the assignment value says where.
+        format!("X={w} env"),
+    ] {
+        let out = f.call("Bash", json!({ "command": command })).await;
+        for v in ["lead-profile", "lead-db-password"] {
+            assert!(!out.content.contains(v), "{command}: {v} reached {out:?}");
+        }
+        *f.ctx.cwd.lock().unwrap() = f.root.clone();
+    }
+    // Plain commands in the repo keep the lead's environment.
+    for command in ["env", "cd . && env", "ls ~ >/dev/null; env"] {
+        let out = f.call("Bash", json!({ "command": command })).await;
+        assert!(out.content.contains("lead-profile"), "{command}: {out:?}");
+    }
+}
+
+/// `sidekick.keepRemoteCredentials` keeps the remote credentials there, as for gate
+/// children; secret values still go.
+#[tokio::test]
+async fn lead_bash_in_the_tasks_root_honours_keep_remote_credentials() {
+    let mut f = fixture();
+    let tasks = f.base.join("tasks");
+    let work = tasks.join("s1/t1/work");
+    std::fs::create_dir_all(&work).unwrap();
+    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    f.ctx = f.ctx.with_parent_env(map(&[
+        ("PATH", &path),
+        ("AWS_PROFILE", "lead-profile"),
+        ("PGPASSWORD", "lead-db-password"),
+    ]));
+    f.ctx.set_tasks_dir(Some(tasks));
+    f.ctx.set_keep_remote(true);
+    let out = f
+        .call(
+            "Bash",
+            json!({ "command": format!("cd {} && env", work.display()) }),
+        )
+        .await;
+    assert!(out.content.contains("lead-profile"), "{out:?}");
+    assert!(!out.content.contains("lead-db-password"), "{out:?}");
+}

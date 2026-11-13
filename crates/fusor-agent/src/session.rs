@@ -1011,6 +1011,8 @@ impl Session {
                 .then(|| policy.tasks_dir.clone())
                 .flatten(),
         );
+        self.ctx
+            .set_keep_remote(self.overlay.keep_remote_credentials());
         let out = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(None),

@@ -344,6 +344,9 @@ impl Supervisor {
         // (Ruling 79).
         deps.lead_overlay
             .set_tasks_dir(Some(root.path().to_path_buf()));
+        // That stripping honours keepRemoteCredentials, as for gate children (review D2).
+        deps.lead_overlay
+            .set_keep_remote_credentials(deps.sidekick.keep_remote);
         let checkouts = deps.checkouts.clone().unwrap_or_else(|| {
             Arc::new(BorrowerFactory::new(deps.harness.clone(), &root)) as Arc<dyn CheckoutFactory>
         });

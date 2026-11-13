@@ -87,6 +87,8 @@ pub struct ToolCtx {
     /// For a lead with a supervisor, the tasks root: a Bash command that runs there gets the
     /// sidekick's environment stripping (review D2). Its session sets it at each call.
     tasks_dir: Arc<Mutex<Option<PathBuf>>>,
+    /// `sidekick.keepRemoteCredentials`, which that stripping honours as gate children's does.
+    keep_remote: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Reads the step's remaining time at each Bash call; `None` for no cap.
@@ -132,6 +134,7 @@ impl ToolCtx {
             deadline_probe: None,
             task_mark: None,
             tasks_dir: Arc::new(Mutex::new(None)),
+            keep_remote: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -139,6 +142,17 @@ impl ToolCtx {
     /// for a sidekick, whose environment is already stripped, or a lead without delegation.
     pub fn set_tasks_dir(&self, dir: Option<PathBuf>) {
         *lock(&self.tasks_dir) = dir;
+    }
+
+    /// Sets whether a lead command in the tasks root keeps the remote credentials
+    /// (`sidekick.keepRemoteCredentials`).
+    pub fn set_keep_remote(&self, keep: bool) {
+        self.keep_remote
+            .store(keep, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn keep_remote(&self) -> bool {
+        self.keep_remote.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The tasks root, if set.

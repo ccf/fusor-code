@@ -51,6 +51,7 @@ pub struct PolicyOverlay {
     grants: Mutex<Vec<(Rule, GrantScope)>>,
     write_roots: RwLock<Vec<PathBuf>>,
     tasks_dir: RwLock<Option<PathBuf>>,
+    keep_remote: std::sync::atomic::AtomicBool,
 }
 
 impl PolicyOverlay {
@@ -140,6 +141,18 @@ impl PolicyOverlay {
     /// that owns the tasks root sets it.
     pub fn set_tasks_dir(&self, dir: Option<PathBuf>) {
         *self.tasks_dir.write().unwrap_or_else(|e| e.into_inner()) = dir;
+    }
+
+    /// Sets `sidekick.keepRemoteCredentials` for the lead's commands in the tasks root, whose
+    /// environment is stripped as a sidekick's is (review D2).
+    pub fn set_keep_remote_credentials(&self, keep: bool) {
+        self.keep_remote
+            .store(keep, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `sidekick.keepRemoteCredentials` for the lead's commands in the tasks root.
+    pub fn keep_remote_credentials(&self) -> bool {
+        self.keep_remote.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The current extra write roots.

@@ -505,6 +505,8 @@ pub mod sup {
         pub lead: Vec<Result<ScriptedTurn, ProviderError>>,
         pub exec: Option<Arc<dyn fusor_tools::Exec>>,
         pub checkouts: Option<Arc<dyn fusor_git::CheckoutFactory>>,
+        /// `sidekick.keepRemoteCredentials`.
+        pub keep_remote: bool,
     }
 
     impl Default for Opts {
@@ -521,6 +523,7 @@ pub mod sup {
                 lead: Vec::new(),
                 exec: None,
                 checkouts: None,
+                keep_remote: false,
             }
         }
     }
@@ -724,7 +727,7 @@ pub mod sup {
             sidekick: SidekickConfig {
                 model: model(),
                 effort: Effort::Medium,
-                keep_remote: false,
+                keep_remote: o.keep_remote,
             },
             attended: o.attended,
             land: LandMode::Attended,

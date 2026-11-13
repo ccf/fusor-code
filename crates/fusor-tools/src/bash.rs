@@ -27,7 +27,8 @@ use crate::process::{Running, alive};
 use crate::{Tool, ToolCtx, ToolOutput, lock, parse};
 
 /// The environment for `command` run from `cwd`: [`child_env`] of the parent, stripped as a
-/// sidekick's is when the command runs in the tasks root (review D2).
+/// sidekick's is (remote credentials kept only with `keepRemoteCredentials`, as for gate
+/// children) when the command may run in the tasks root (review D2).
 fn command_env(
     ctx: &ToolCtx,
     command: &str,
@@ -35,18 +36,23 @@ fn command_env(
 ) -> std::collections::BTreeMap<String, String> {
     let parent = ctx.parent_env();
     match ctx.tasks_dir() {
-        Some(tasks) if in_tasks_dir(command, cwd, &tasks) => {
-            crate::task_env::stripped_env(&parent, false)
+        Some(tasks) if in_tasks_dir(command, cwd, &tasks, parent.get("HOME")) => {
+            crate::task_env::stripped_env(&parent, ctx.keep_remote())
         }
         _ => child_env(&parent),
     }
 }
 
-/// Whether `command`, run from `cwd`, may run in the tasks root: its working directory is
-/// there, or one of its words, read as a path from `cwd` (after an `=`, as in
-/// `--dir=PATH`), lies there. Words are read from the parsed command, or split on blanks
-/// when it does not parse; it errs toward stripping.
-fn in_tasks_dir(command: &str, cwd: &Path, tasks: &Path) -> bool {
+/// Whether `command`, run from `cwd`, may run in the tasks root, erring toward yes:
+/// - its working directory is there;
+/// - a word of it (an argument, the command name, a redirect target or an assignment
+///   value, taken after an `=`), with a leading `~` or `$HOME` expanded from `home`,
+///   resolves there from `cwd`, lexically or with its links resolved (a bare-name link
+///   included);
+/// - a `cd`, `pushd` or `-C` argument, or a word with a `/`, still holds a `$` or a
+///   backtick after that, so where it leads is known only at run time (review m-D2);
+/// - it does not parse.
+fn in_tasks_dir(command: &str, cwd: &Path, tasks: &Path, home: Option<&String>) -> bool {
     let roots: Vec<PathBuf> = std::iter::once(tasks.to_path_buf())
         .chain(std::fs::canonicalize(tasks).ok())
         .collect();
@@ -60,23 +66,50 @@ fn in_tasks_dir(command: &str, cwd: &Path, tasks: &Path) -> bool {
     if under(cwd) {
         return true;
     }
-    let words: Vec<String> = match fusor_policy::split_commands(command) {
-        Ok(cmds) => cmds
-            .iter()
-            .flat_map(|c| {
-                c.argv
-                    .iter()
-                    .cloned()
-                    .chain(c.redirects.iter().map(|r| r.target.clone()))
-            })
-            .collect(),
-        Err(_) => command.split_whitespace().map(str::to_owned).collect(),
+    let Ok(cmds) = fusor_policy::split_commands(command) else {
+        return true;
     };
-    words.iter().any(|w| {
-        let w = w.rsplit_once('=').map_or(w.as_str(), |(_, v)| v);
+    let expand = |w: &str| -> String {
         let w = w.trim_matches(|c| c == '"' || c == '\'');
-        (w.contains('/') || w == "..") && under(&cwd.join(w))
-    })
+        let Some(home) = home else {
+            return w.to_owned();
+        };
+        for prefix in ["${HOME}", "$HOME", "~"] {
+            if let Some(rest) = w.strip_prefix(prefix)
+                && (rest.is_empty() || rest.starts_with('/'))
+            {
+                return format!("{home}{rest}");
+            }
+        }
+        w.to_owned()
+    };
+    for c in &cmds {
+        let mover = c
+            .argv
+            .first()
+            .is_some_and(|n| matches!(n.rsplit('/').next(), Some("cd" | "pushd")));
+        let mut after_c = false;
+        let words = c
+            .argv
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (w.as_str(), mover && i > 0))
+            .chain(c.redirects.iter().map(|r| (r.target.as_str(), false)))
+            .chain(c.assignments.iter().map(|(_, v)| (v.as_str(), false)));
+        for (word, cd_arg) in words {
+            let dir_arg = cd_arg || after_c;
+            after_c = word == "-C";
+            let value = word.rsplit_once('=').map_or(word, |(_, v)| v);
+            let w = expand(value);
+            if (w.contains('$') || w.contains('`')) && (dir_arg || w.contains('/')) {
+                return true;
+            }
+            if !w.is_empty() && under(&cwd.join(&w)) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// `p` with `.` and `..` removed lexically.

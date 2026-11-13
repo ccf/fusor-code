@@ -741,6 +741,46 @@ async fn lead_bash_in_work_dir_runs_without_remote_credentials() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn lead_bash_in_work_dir_keeps_remote_credentials_when_configured() {
+    let h = H::new(Opts {
+        allow: vec!["Bash(test -f done.txt)".into(), "Bash(env)".into()],
+        keep_remote: true,
+        ..Opts::default()
+    })
+    .await;
+    blocked_task(&h, "t1").await;
+    take_over(&h, "t1").await;
+    let lead = h.router.lead_script(vec![
+        call(
+            "e1",
+            "Bash",
+            json!({"command": format!("cd {} && env", work(&h, 1).display())}),
+        ),
+        end("done"),
+        end("done"),
+    ]);
+    let env = std::collections::BTreeMap::from([
+        ("PATH".to_string(), std::env::var("PATH").unwrap()),
+        ("AWS_PROFILE".to_string(), "lead-profile".to_string()),
+        ("PGPASSWORD".to_string(), "lead-db-password".to_string()),
+    ]);
+    let mut s = h.lead_session_with_env(Some(env));
+    tokio::time::timeout(
+        Duration::from_secs(120),
+        s.run("check".into(), tokio_util::sync::CancellationToken::new()),
+    )
+    .await
+    .unwrap();
+    let all: String = lead
+        .requests()
+        .iter()
+        .map(|r| serde_json::to_string(&r.messages).unwrap())
+        .collect();
+    assert!(all.contains("lead-profile"), "{all}");
+    assert!(!all.contains("lead-db-password"), "{all}");
+}
+
 // ---- Takeover gates ----
 
 #[tokio::test(flavor = "multi_thread")]
