@@ -1839,3 +1839,69 @@ async fn a_malformed_end_runs_once_more_in_its_slot() {
         "{m:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_waiting_for_the_slot_spends_no_step_time() {
+    let h = H::new(Opts::default()).await;
+    // t1 reports without writing done.txt, fails its gate and is retried; its retry then
+    // waits for the slot, which t2's sidekick holds.
+    h.router.sidekick(
+        "t1",
+        vec![
+            call("r0", "Report", report("first try")),
+            call(
+                "w1",
+                "Write",
+                json!({"file_path": "done.txt", "content": "done\n"}),
+            ),
+            call("r1", "Report", report("second try")),
+        ],
+    );
+    h.router.sidekick("t2", writes_done("blocker"));
+    let (tx, rx) = mpsc::channel::<()>();
+    let (held_tx, held_rx) = mpsc::channel::<()>();
+    h.router.before("t2", 1, move || {
+        let _ = held_tx.send(());
+        let _ = rx.recv_timeout(Duration::from_secs(60));
+    });
+    let s1 = h.add_step("first").await;
+    let s2 = h.add_step("second").await;
+    assert!(!h.start(&s1, &done_brief()).await.is_error);
+    assert!(!h.start(&s2, &done_brief()).await.is_error);
+    // t2 takes the slot when t1 leaves Running for its gates, and holds it.
+    tokio::task::spawn_blocking(move || held_rx.recv_timeout(Duration::from_secs(60)).unwrap())
+        .await
+        .unwrap();
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    while !moves(&h.journal())
+        .iter()
+        .any(|m| m.0 == TaskId(1) && m.3 == "GatesFailed" && m.2 == TaskState::Running)
+    {
+        assert!(
+            std::time::Instant::now() < end,
+            "t1 was not retried: {:?}",
+            moves(&h.journal())
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let before = status_elapsed(&h, "t1").await;
+    fusor_provider::retry::Clock::sleep(h.clock.as_ref(), Duration::from_secs(100)).await;
+    let after = status_elapsed(&h, "t1").await;
+    tx.send(()).unwrap();
+    assert_eq!(
+        after, before,
+        "t1's step clock ran while it waited for the slot"
+    );
+    let mut got = 0;
+    while got < 2 {
+        got += h.next_events().await.unwrap().len();
+    }
+}
+
+async fn status_elapsed(h: &H, task: &str) -> u64 {
+    let out = h
+        .tool("Delegate", json!({"action": "status", "task": task}))
+        .await;
+    let v: Value = serde_json::from_str(&out.content).unwrap();
+    v[0]["elapsed_s"].as_u64().unwrap()
+}

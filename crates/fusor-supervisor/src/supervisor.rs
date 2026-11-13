@@ -541,9 +541,13 @@ impl Supervisor {
         if matches!(s.to, TaskState::Parked | TaskState::Waiting) && from != s.to {
             t.cx.saved = Some(from);
         }
+        // The clock runs in Running only once the task holds the sidekick slot: a task that
+        // enters Running (a retry, an answer) and waits for the slot spends nothing (review
+        // N2); `hold_slot` starts it when the slot comes.
+        let holds_slot = st.tasks.get(&task).is_some_and(|t| t.slot.is_some());
         let step = st.steps.get_mut(&step_id).ok_or(MoveError::NoTask)?;
         step.counters = c.step;
-        if matches!(s.to, TaskState::Running | TaskState::Gates) {
+        if s.to == TaskState::Gates || (s.to == TaskState::Running && holds_slot) {
             step.clock.start();
         } else {
             step.clock.stop();
@@ -866,23 +870,8 @@ impl Supervisor {
             let Some(token) = lock(&self.state).tasks.get(&id).map(|t| t.cancel.clone()) else {
                 return;
             };
-            // A rerun after a crash or a malformed end stays Running and keeps its slot.
-            let held = lock(&self.state)
-                .tasks
-                .get(&id)
-                .is_some_and(|t| t.slot.is_some());
-            if !held {
-                let permit = tokio::select! {
-                    p = self.slots.clone().acquire_owned() => match p {
-                        Ok(p) => p,
-                        Err(_) => return,
-                    },
-                    _ = token.cancelled() => return,
-                };
-                match lock(&self.state).tasks.get_mut(&id) {
-                    Some(t) => t.slot = Some(permit),
-                    None => return,
-                }
+            if !self.hold_slot(id, &token).await {
+                return;
             }
             if first {
                 first = false;
@@ -932,6 +921,38 @@ impl Supervisor {
                 Next::Done => return,
             }
         }
+    }
+
+    /// Takes the one sidekick slot for task `id` (Ruling 9), unless it already holds it (a
+    /// rerun after a crash or a malformed end stays Running and keeps it), and starts the
+    /// step clock if the task is already Running: a task that enters Running before it has
+    /// the slot (a retry, or the answer path Task 13 adds) spends no step time waiting
+    /// (Ruling 44). `false` if the task was cancelled or is gone.
+    pub(crate) async fn hold_slot(&self, id: TaskId, token: &CancellationToken) -> bool {
+        let held = lock(&self.state)
+            .tasks
+            .get(&id)
+            .is_some_and(|t| t.slot.is_some());
+        if held {
+            return true;
+        }
+        let permit = tokio::select! {
+            p = self.slots.clone().acquire_owned() => match p {
+                Ok(p) => p,
+                Err(_) => return false,
+            },
+            _ = token.cancelled() => return false,
+        };
+        let mut st = lock(&self.state);
+        let Some(t) = st.tasks.get_mut(&id) else {
+            return false;
+        };
+        t.slot = Some(permit);
+        let (running, step) = (t.state == TaskState::Running, t.step);
+        if running && let Some(s) = st.steps.get(&step) {
+            s.clock.start();
+        }
+        true
     }
 
     /// The task's driver has finished with it.
