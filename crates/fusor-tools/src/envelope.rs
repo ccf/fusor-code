@@ -40,18 +40,21 @@ pub fn page_cap(cap_chars: usize) -> usize {
 
 /// Where nonces come from. [`OsNonces`] is the only production source; tests script one.
 pub trait NonceSource: Send + Sync {
-    fn draw(&self) -> [u8; 16];
+    fn draw(&self) -> Result<[u8; 16], RandomError>;
 }
+
+/// The random number generator failed; the item is withheld.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RandomError(pub String);
 
 /// 128 bits from the OS CSPRNG.
 pub struct OsNonces;
 
 impl NonceSource for OsNonces {
-    fn draw(&self) -> [u8; 16] {
+    fn draw(&self) -> Result<[u8; 16], RandomError> {
         let mut b = [0u8; 16];
-        // An OS without a working CSPRNG cannot wrap anything safely: fail closed.
-        getrandom::fill(&mut b).expect("the OS random number generator failed");
-        b
+        getrandom::fill(&mut b).map_err(|e| RandomError(e.to_string()))?;
+        Ok(b)
     }
 }
 
@@ -87,12 +90,13 @@ impl Nonces {
             .map(str::to_string)
     }
 
-    fn draw_hex(&self) -> String {
-        self.source
-            .draw()
+    fn draw_hex(&self) -> Result<String, RandomError> {
+        Ok(self
+            .source
+            .draw()?
             .iter()
             .map(|b| format!("{b:02x}"))
-            .collect()
+            .collect())
     }
 }
 
@@ -115,6 +119,8 @@ pub enum EnvelopeError {
     /// Every one of [`MAX_NONCE_TRIES`] draws occurred in the body. The item is withheld and
     /// the caller sends [`withheld_notice`] instead.
     NonceCollision { source: String },
+    /// The random number generator failed. The item is withheld, as for a collision.
+    NoRandom { source: String },
     /// An attribute name or value the runtime should never generate: a programming error.
     BadAttr { name: String },
 }
@@ -126,16 +132,46 @@ impl fmt::Display for EnvelopeError {
                 f,
                 "no nonce absent from the {source} content in {MAX_NONCE_TRIES} draws"
             ),
+            Self::NoRandom { source } => write!(
+                f,
+                "the random number generator failed while wrapping the {source} content"
+            ),
             Self::BadAttr { name } => write!(f, "bad envelope attribute `{name}`"),
         }
+    }
+}
+
+impl EnvelopeError {
+    /// Whether the caller sends [`withheld_notice`] in place of the item: a runtime failure,
+    /// not a programming error.
+    pub fn withheld(&self) -> bool {
+        matches!(self, Self::NonceCollision { .. } | Self::NoRandom { .. })
+    }
+}
+
+/// `Ok` if `value` may be an attribute value: non-empty, and only ASCII letters, digits,
+/// space and `._:/@+-`. Everything else is refused, control and invisible characters
+/// included, so runtime values can never break or disguise the tag.
+pub fn check_attr_value(name: &str, value: &str) -> Result<(), EnvelopeError> {
+    let ok = !value.is_empty()
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._:/@+- ".contains(&c));
+    if ok {
+        Ok(())
+    } else {
+        Err(EnvelopeError::BadAttr {
+            name: name.to_string(),
+        })
     }
 }
 
 impl std::error::Error for EnvelopeError {}
 
 /// `body` wrapped as untrusted data from `source`, with `attrs` after it. Attribute values
-/// are runtime-generated (a label, a task or landing ID), never sidekick text; a name or value
-/// that could break the tag is refused with [`EnvelopeError::BadAttr`].
+/// are runtime-generated (a label, a task or landing ID), never sidekick text; a name or a
+/// value outside [`check_attr_value`]'s allowlist is refused with [`EnvelopeError::BadAttr`].
+/// A failed random number generator gives [`EnvelopeError::NoRandom`], never a panic.
 pub fn untrusted(
     n: &Nonces,
     source: &str,
@@ -149,12 +185,12 @@ pub fn untrusted(
             && name
                 .bytes()
                 .all(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'));
-        let value_ok = !value.contains(['"', '<', '>', '\n', '\r']);
-        if reserved || !name_ok || !value_ok {
+        if reserved || !name_ok {
             return Err(EnvelopeError::BadAttr {
                 name: name.to_string(),
             });
         }
+        check_attr_value(name, value)?;
         attr_text.push_str(&format!(" {name}=\"{value}\""));
     }
     if attr_text.chars().count() > MAX_ATTR_CHARS {
@@ -163,7 +199,9 @@ pub fn untrusted(
         });
     }
     for _ in 0..MAX_NONCE_TRIES {
-        let nonce = n.draw_hex();
+        let nonce = n.draw_hex().map_err(|_| EnvelopeError::NoRandom {
+            source: source.to_string(),
+        })?;
         if body.contains(&nonce) {
             continue;
         }

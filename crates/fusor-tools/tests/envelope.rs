@@ -4,8 +4,8 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use fusor_tools::envelope::{
-    Cursor, EnvelopeError, MAX_NONCE_TRIES, NonceSource, Nonces, OsNonces, PAGE_RESERVE, page,
-    page_cap, untrusted, withheld_notice,
+    Cursor, EnvelopeError, MAX_NONCE_TRIES, NonceSource, Nonces, OsNonces, PAGE_RESERVE,
+    RandomError, page, page_cap, untrusted, withheld_notice,
 };
 
 /// A nonce source that hands out scripted values and counts its draws.
@@ -28,14 +28,38 @@ impl Scripted {
 }
 
 impl NonceSource for Scripted {
-    fn draw(&self) -> [u8; 16] {
+    fn draw(&self) -> Result<[u8; 16], RandomError> {
         *self.draws.lock().unwrap() += 1;
-        self.left
+        Ok(self
+            .left
             .lock()
             .unwrap()
             .pop_front()
-            .expect("a scripted nonce")
+            .expect("a scripted nonce"))
     }
+}
+
+/// A nonce source whose generator has failed.
+struct Broken;
+
+impl NonceSource for Broken {
+    fn draw(&self) -> Result<[u8; 16], RandomError> {
+        Err(RandomError("no entropy".into()))
+    }
+}
+
+#[test]
+fn a_failing_random_source_withholds_without_panicking() {
+    let n = Nonces::new(Arc::new(Broken));
+    let err = untrusted(&n, "report", &[], "body").unwrap_err();
+    assert_eq!(
+        err,
+        EnvelopeError::NoRandom {
+            source: "report".into()
+        }
+    );
+    assert!(err.withheld());
+    assert_eq!(n.find_issued("body"), None);
 }
 
 fn hex(b: [u8; 16]) -> String {
@@ -163,7 +187,23 @@ fn nonces_record_what_they_issue() {
 #[test]
 fn envelope_rejects_runtime_attr_with_quote() {
     let n = os();
-    for bad in ["t1\"", "a<b", "a>b", "a\nb"] {
+    for bad in [
+        "t1\"",
+        "a<b",
+        "a>b",
+        "a\nb",
+        "a\u{2028}b",
+        "a\u{2029}b",
+        "a\u{85}b",
+        "a\0b",
+        "a\tb",
+        "a\u{202E}b",
+        "a\rb",
+        "a&b",
+        "a'b",
+        "a=b",
+        "é",
+    ] {
         let err = untrusted(&n, "report", &[("task", bad)], "body").unwrap_err();
         assert!(
             matches!(err, EnvelopeError::BadAttr { .. }),
@@ -175,6 +215,13 @@ fn envelope_rejects_runtime_attr_with_quote() {
             "{bad:?}: {err:?}"
         );
     }
+    // Runtime values from the allowlist pass.
+    let ok = untrusted(&n, "gate-log", &[("task", "s1/t2 L3:a.b@c+d_e-f")], "body").unwrap();
+    assert!(
+        ok.text.contains("task=\"s1/t2 L3:a.b@c+d_e-f\""),
+        "{}",
+        ok.text
+    );
     // Attribute names are runtime keys, and `id` and `source` are the envelope's own.
     for name in ["id", "source", "", "a b", "x=\"y\""] {
         let err = untrusted(&n, "report", &[(name, "v")], "body").unwrap_err();

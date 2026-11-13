@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use common::{Fixture, fixture};
 use fusor_protocol::BlobRef;
 use fusor_tools::ToolOutput;
-use fusor_tools::envelope::{NonceSource, Nonces, page_cap, withheld_notice};
+use fusor_tools::envelope::{
+    EnvelopeError, NonceSource, Nonces, RandomError, page_cap, withheld_notice,
+};
 use fusor_tools::stored::StoredBlobs;
 use serde_json::json;
 
@@ -23,7 +25,7 @@ fn labelled_fixture(cap: usize) -> (Fixture, Arc<StoredBlobs>) {
 /// `bytes` stored in the fixture's session and remembered with `label`.
 fn labelled(f: &Fixture, blobs: &StoredBlobs, bytes: &[u8], label: &str) -> BlobRef {
     let r = f.store.put_blob(&f.ctx.lock, bytes).unwrap();
-    blobs.remember_labelled(&r, label);
+    blobs.remember_labelled(&r, label).unwrap();
     r
 }
 
@@ -193,12 +195,46 @@ async fn labelled_read_of_a_single_huge_line_is_paged() {
 struct Scripted(Mutex<VecDeque<[u8; 16]>>);
 
 impl NonceSource for Scripted {
-    fn draw(&self) -> [u8; 16] {
+    fn draw(&self) -> Result<[u8; 16], RandomError> {
         self.0
             .lock()
             .unwrap()
             .pop_front()
-            .expect("a scripted nonce")
+            .ok_or_else(|| RandomError("the script ran out".into()))
+    }
+}
+
+#[tokio::test]
+async fn labelled_read_withholds_when_the_random_source_fails() {
+    let (mut f, blobs) = labelled_fixture(30_000);
+    f.ctx = f
+        .ctx
+        .with_nonces(Arc::new(Nonces::new(Arc::new(Scripted(Mutex::new(
+            VecDeque::new(),
+        ))))));
+    let r = labelled(&f, &blobs, b"sidekick text\n", "transcript");
+    let out = f
+        .call("ReadStored", json!({"pointer": r.to_string()}))
+        .await;
+    assert_eq!(out.content, withheld_notice("transcript"));
+    assert!(out.is_error);
+    assert_eq!(out.untrusted, None);
+}
+
+#[test]
+fn an_invalid_label_is_refused_when_stored() {
+    let blobs = StoredBlobs::default();
+    let r = BlobRef {
+        sha256: "a".repeat(64),
+        len: 1,
+    };
+    for bad in ["trans\u{2028}cript", "a\0b", "x\">", ""] {
+        let err = blobs.remember_labelled(&r, bad).unwrap_err();
+        assert!(
+            matches!(err, EnvelopeError::BadAttr { .. }),
+            "{bad:?}: {err:?}"
+        );
+        assert_eq!(blobs.get(&r.sha256), None, "{bad:?}");
     }
 }
 

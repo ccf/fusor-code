@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::envelope::{
-    Cursor, EnvelopeError, MAX_NOTE_CHARS, PAGE_RESERVE, page, page_cap, untrusted, withheld_notice,
+    Cursor, MAX_NOTE_CHARS, PAGE_RESERVE, page, page_cap, untrusted, withheld_notice,
 };
 use crate::read::{SNIFF_BYTES, WholeRead, check_text, check_whole_read, numbered_lines};
 use crate::{Tool, ToolCtx, ToolOutput, parse};
@@ -156,9 +156,7 @@ fn read_labelled(
 
     let wrapped = match untrusted(ctx.nonces(), source, &[], p.text) {
         Ok(w) => w,
-        Err(EnvelopeError::NonceCollision { source }) => {
-            return Ok(ToolOutput::error(withheld_notice(&source)));
-        }
+        Err(e) if e.withheld() => return Ok(ToolOutput::error(withheld_notice(source))),
         Err(e) => return Err(e.to_string()),
     };
     let body = p.text.strip_suffix('\n').unwrap_or(p.text);
