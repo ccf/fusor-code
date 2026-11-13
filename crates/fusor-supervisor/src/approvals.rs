@@ -184,7 +184,8 @@ impl Supervisor {
         let _ = tokio::spawn(async move { sup.apply_hazard(&now).await }).await;
     }
 
-    /// Applies `Hazard` for hashes `now`, then stops the processes of every task it moved.
+    /// Applies `Hazard` for hashes `now`, which cancels every task it moved under the lock,
+    /// then reaps each one's processes.
     async fn apply_hazard(&self, now: &PolicyHashes) {
         let moved = {
             let mut st = lock(&self.state);
@@ -232,6 +233,13 @@ impl Supervisor {
             }
         }
         let moved: Vec<TaskId> = parked.iter().chain(&cancelled).copied().collect();
+        // Every moved task's session and gate run stop now, all at once; the reaps that
+        // follow, one task at a time, find nothing still running (review m5).
+        for id in &moved {
+            if let Some(t) = st.tasks.get(id) {
+                t.cancel.cancel();
+            }
+        }
         if moved.is_empty() && st.hazard_seen.as_ref() == Some(now) {
             return moved;
         }
@@ -253,12 +261,12 @@ impl Supervisor {
         let changed: Vec<String> = now
             .iter()
             .filter(|(p, h)| st.policy_hashes.get(*p) != Some(*h))
-            .map(|(p, _)| p.display().to_string())
+            .map(|(p, _)| format!("{p:?}"))
             .chain(
                 st.policy_hashes
                     .keys()
                     .filter(|p| !now.contains_key(*p))
-                    .map(|p| p.display().to_string()),
+                    .map(|p| format!("{p:?}")),
             )
             .collect();
         let names = |ids: &[TaskId]| {

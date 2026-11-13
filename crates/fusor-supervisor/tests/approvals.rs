@@ -488,8 +488,9 @@ async fn policy_file_change_parks_tasks() {
         let point = h.inbox.at_safe_point().await;
         let ev: String = point.events.iter().map(|e| e.text.clone()).collect();
         assert!(ev.contains("kind=\"policy_changed\""), "{attended}: {ev}");
+        // Named as quoted strings, so no file name can break the event's lines (review m5).
         assert!(
-            ev.contains(&settings(&h).display().to_string()),
+            ev.contains(&format!("{:?}", settings(&h))),
             "{attended}: {ev}"
         );
         assert!(ev.contains("t1"), "{ev}");
