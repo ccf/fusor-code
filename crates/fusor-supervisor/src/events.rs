@@ -38,6 +38,12 @@ pub struct Item {
 /// Stores an item's body as a blob labelled with its source, for the lead's `ReadStored`.
 pub trait BlobSink {
     fn store(&self, body: &str, source: &str) -> Option<BlobRef>;
+
+    /// Stores runtime text (no sidekick text) as a plain blob, which `ReadStored` returns as
+    /// it is.
+    fn store_plain(&self, _body: &str) -> Option<BlobRef> {
+        None
+    }
 }
 
 /// The header line and items as one event of at most `cap` characters, given that `header`
@@ -51,9 +57,13 @@ pub fn build(
     sink: &dyn BlobSink,
 ) -> String {
     let task = task.to_string();
-    let mut out = header.to_owned();
     let items: Vec<Item> = items.into_iter().filter(|i| !i.body.is_empty()).collect();
     let count = items.len();
+    // The header holds runtime text only, but it grows with the checks and gate logs: past
+    // its share it is stored whole as a plain blob, and the event keeps its opening tag and
+    // a pointer, so every item's pointer still fits under the cap (Greptile review).
+    let budget = cap.saturating_sub(count * (POINTER_RESERVE + 1));
+    let mut out = bound_header(header, budget, sink);
     for (i, item) in items.into_iter().enumerate() {
         let reserve = (count - i - 1) * POINTER_RESERVE;
         let chars = item.body.chars().count();
@@ -80,6 +90,33 @@ pub fn build(
         out.push_str(&piece);
     }
     out
+}
+
+/// `header` if it fits in `budget` characters; otherwise its opening line, a pointer to the
+/// whole header stored as a plain blob, and its closing tag (or, if it cannot be stored, as
+/// much of it as fits).
+fn bound_header(header: &str, budget: usize, sink: &dyn BlobSink) -> String {
+    let chars = header.chars().count();
+    if chars <= budget {
+        return header.to_owned();
+    }
+    let open = header.lines().next().unwrap_or("<fusor_event>");
+    let close = "</fusor_event>";
+    let note = match sink.store_plain(header) {
+        Some(r) => format!(
+            "[fusor: this result's details ({chars} characters: checks, flags, counts and gate \
+             logs) are stored at {r}; read them with ReadStored]"
+        ),
+        None => "[fusor: this result's details were too long to show]".to_owned(),
+    };
+    let short = format!("{open}\n{note}\n{close}");
+    if short.chars().count() <= budget {
+        return short;
+    }
+    // A cap too small even for that: the opening line, cut, and the closing tag.
+    let keep = budget.saturating_sub(close.len() + 1);
+    let cut: String = open.chars().take(keep).collect();
+    format!("{cut}\n{close}")
 }
 
 /// The trusted line naming the blob that holds `item` whole, or the withheld notice if it

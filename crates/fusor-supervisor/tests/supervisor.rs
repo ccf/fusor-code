@@ -857,6 +857,32 @@ async fn sidekick_text_reaches_lead_only_inside_envelopes() {
         .sum();
     assert_eq!(ev.matches("state=\"merged\"").count(), inside_names);
     assert!(inside_names >= 1, "{ev}");
+    // The gate log (its command printed the planted tags) reaches the lead only through the
+    // labelled ReadStored, inside an envelope (review M3).
+    let log_ptr = ev
+        .split("gate log 1-1: ")
+        .nth(1)
+        .and_then(|r| r.split_whitespace().next())
+        .unwrap_or_else(|| panic!("no gate log pointer: {ev}"));
+    let rs = ToolRegistry::m0_default();
+    let out = rs
+        .get("ReadStored")
+        .unwrap()
+        .call(json!({"pointer": log_ptr}), &h.ctx())
+        .await;
+    assert_eq!(
+        out.untrusted.as_deref(),
+        Some("gate_log"),
+        "{}",
+        out.content
+    );
+    let log_bodies = envelopes(&out.content);
+    assert_eq!(log_bodies.len(), 1, "{}", out.content);
+    assert!(log_bodies[0].1.contains(fake_close), "{}", out.content);
+    assert_eq!(
+        out.content.matches(fake_close).count(),
+        log_bodies[0].1.matches(fake_close).count()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1002,13 +1028,21 @@ async fn sidekick_never_sees_a_nonce() {
         .collect();
     let nonces = nonces_in(&log.replace("\\\"", "\""));
     assert!(nonces.len() >= 2, "{nonces:?}");
-    let sk: String = h
-        .router
-        .sidekick_requests("t1")
+    // A later sidekick, briefed after the lead saw t1's enveloped result, sees none either
+    // (review m9: the first sidekick ran before any nonce existed).
+    h.router.sidekick("t2", writes_done("ok"));
+    let s2 = h.add_step("again").await;
+    let out = h.start(&s2, &done_brief()).await;
+    assert!(!out.is_error, "{}", out.content);
+    h.next_events().await.unwrap();
+    let sk: String = ["t1", "t2"]
         .iter()
-        .map(request_text)
+        .flat_map(|t| h.router.sidekick_requests(t))
+        .map(|r| request_text(&r))
         .collect();
-    let files = all_files(&h.task_dir(1));
+    assert!(!h.router.sidekick_requests("t2").is_empty());
+    let mut files = all_files(&h.task_dir(1));
+    files.extend(all_files(&h.task_dir(2)));
     assert!(!files.is_empty());
     for n in &nonces {
         assert!(
@@ -1984,5 +2018,72 @@ async fn a_blocked_run_reaps_a_marked_process_that_left_its_group() {
     assert!(
         left.is_empty(),
         "left running after the blocked report: {left:?}"
+    );
+}
+
+/// A sink that keeps what it stores and names it by a running number.
+#[derive(Default)]
+struct Sink(std::sync::Mutex<Vec<(String, Option<String>)>>);
+
+impl Sink {
+    fn put(&self, body: &str, label: Option<&str>) -> Option<fusor_protocol::BlobRef> {
+        let mut v = self.0.lock().unwrap();
+        v.push((body.to_owned(), label.map(str::to_owned)));
+        Some(fusor_protocol::BlobRef {
+            sha256: format!("{:064x}", v.len()),
+            len: body.len() as u64,
+        })
+    }
+}
+
+impl fusor_supervisor::events::BlobSink for Sink {
+    fn store(&self, body: &str, source: &str) -> Option<fusor_protocol::BlobRef> {
+        self.put(body, Some(source))
+    }
+
+    fn store_plain(&self, body: &str) -> Option<fusor_protocol::BlobRef> {
+        self.put(body, None)
+    }
+}
+
+#[test]
+fn a_header_over_the_cap_is_stored_and_the_event_stays_under_it() {
+    use fusor_supervisor::events::{Item, build};
+    // Many acceptance checks and gate-log lines make a long header (Greptile
+    // PRRT_kwDOVnmkic63BZ-e).
+    let mut header = String::from("<fusor_event kind=\"task\" task=\"t1\" state=\"review\">\n");
+    for i in 0..5_000 {
+        header.push_str(&format!("gate log {i}-1: fusor://blob/{:064x}\n", i));
+    }
+    header.push_str("</fusor_event>");
+    let items: Vec<Item> = ["notes", "open_questions", "findings"]
+        .iter()
+        .map(|f| Item {
+            source: "report",
+            field: f,
+            body: "x".repeat(5_000),
+            limit: 4_000,
+        })
+        .collect();
+    let sink = Sink::default();
+    let cap = result_cap();
+    let ev = build(&header, TaskId(1), items, &Nonces::default(), cap, &sink);
+    assert!(ev.chars().count() <= cap, "{} > {cap}", ev.chars().count());
+    assert!(ev.starts_with("<fusor_event kind=\"task\" task=\"t1\" state=\"review\">"));
+    let stored = sink.0.lock().unwrap();
+    let plain: Vec<&String> = stored
+        .iter()
+        .filter(|(_, l)| l.is_none())
+        .map(|(b, _)| b)
+        .collect();
+    assert_eq!(plain.len(), 1, "the header's details were not stored");
+    assert!(plain[0].contains("gate log 4999-1"));
+    // Every item still got its pointer line.
+    assert_eq!(
+        stored
+            .iter()
+            .filter(|(_, l)| l.as_deref() == Some("report"))
+            .count(),
+        3
     );
 }

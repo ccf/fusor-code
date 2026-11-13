@@ -1531,11 +1531,15 @@ impl Supervisor {
         if let Some(p) = &mut packet {
             p.logs = logs.clone();
         }
+        if !logs.is_empty() {
+            notes.push(
+                "gate logs by command-try, each read with ReadStored inside an untrusted-data \
+                 envelope:"
+                    .into(),
+            );
+        }
         for (key, r) in &logs {
-            notes.push(format!(
-                "gate log {key} (command-try) is stored at {r}; read it with ReadStored, which \
-                 returns it inside an untrusted-data envelope"
-            ));
+            notes.push(format!("gate log {key}: {r}"));
         }
         let extra = if errors.is_empty() {
             Extra::None
@@ -2163,6 +2167,15 @@ impl Supervisor {
 impl BlobSink for Supervisor {
     fn store(&self, body: &str, source: &str) -> Option<fusor_protocol::BlobRef> {
         self.store_blob(body.as_bytes(), source)
+    }
+
+    fn store_plain(&self, body: &str) -> Option<fusor_protocol::BlobRef> {
+        let r = self
+            .store
+            .put_blob(self.lead.lock(), body.as_bytes())
+            .ok()?;
+        self.stored.remember(&r);
+        Some(r)
     }
 }
 
