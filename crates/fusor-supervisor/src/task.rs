@@ -59,6 +59,13 @@ pub(crate) struct Task {
     pub resume: Option<String>,
     /// The task's last sidekick session, whose transcript a retry's notes point at.
     pub session: Option<SessionId>,
+    /// Every sidekick session the task ran, in order, whose transcripts a takeover stores
+    /// for the lead (Ruling 42).
+    pub sessions: Vec<SessionId>,
+    /// Whether the task has entered Takeover, so the circuit breaker counts it once.
+    pub taken_over: bool,
+    /// Captures of the lead's work at `finish_takeover`, which name their refs.
+    pub takeover_captures: u32,
     /// The outcomes of the task's last gate run, which `override_gate` journals.
     pub checks: BTreeMap<String, CheckOutcome>,
     /// The plan's length when the lead kept the task's superseded result (Ruling 52): a

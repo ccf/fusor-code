@@ -62,10 +62,7 @@ impl Supervisor {
         if s.lead_owned {
             return Err(Refusal(format!("step {step} is yours since a takeover")));
         }
-        let kind = match brief.kind {
-            TaskKind::Edit => "edit",
-            TaskKind::Query => "query",
-        };
+        let kind = kind_name(brief.kind);
         let taken = self
             .state
             .lock()
@@ -234,6 +231,14 @@ pub(crate) fn typed(text: &str, command: &str) -> bool {
         .step_by(2)
         .any(|s| s.trim() == command);
     line || span
+}
+
+/// A task kind's name, as the circuit breaker counts it (Ruling 62).
+pub(crate) fn kind_name(kind: TaskKind) -> &'static str {
+    match kind {
+        TaskKind::Edit => "edit",
+        TaskKind::Query => "query",
+    }
 }
 
 #[cfg(test)]

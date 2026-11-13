@@ -234,6 +234,8 @@ pub mod sup {
         sidekicks: Mutex<HashMap<String, Arc<FakeProvider>>>,
         hooks: Mutex<Vec<(String, usize, Option<Hook>)>>,
         counts: Mutex<HashMap<String, usize>>,
+        /// Answers the lead's requests in place of `lead` once set.
+        lead_after: Mutex<Option<Arc<FakeProvider>>>,
     }
 
     impl Router {
@@ -242,6 +244,17 @@ pub mod sup {
                 lead: Arc::new(FakeProvider::new(lead)),
                 ..Router::default()
             })
+        }
+
+        /// Answers the lead's later requests from `script`, for a script that needs paths
+        /// known only once the supervisor has started; returns its fake.
+        pub fn lead_script(
+            &self,
+            script: Vec<Result<ScriptedTurn, ProviderError>>,
+        ) -> Arc<FakeProvider> {
+            let f = Arc::new(FakeProvider::new(script));
+            *self.lead_after.lock().unwrap() = Some(f.clone());
+            f
         }
 
         pub fn sidekick(&self, task: &str, script: Vec<Result<ScriptedTurn, ProviderError>>) {
@@ -327,8 +340,9 @@ pub mod sup {
             if let Some(h) = hook {
                 h();
             }
+            let after = self.lead_after.lock().unwrap().clone();
             let p: Arc<FakeProvider> = if key == "lead" {
-                self.lead.clone()
+                after.unwrap_or_else(|| self.lead.clone())
             } else {
                 let found = self.sidekicks.lock().unwrap().get(&key).cloned();
                 found.unwrap_or_else(|| Arc::new(FakeProvider::new(vec![])))

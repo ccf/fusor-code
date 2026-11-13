@@ -104,11 +104,7 @@ impl Supervisor {
         }
         let step = self.check_valid(task, &d)?;
         match d {
-            Decision::FinishTakeover => Err(
-                "TaskReview finish_takeover: finishing a takeover arrives with the takeover \
-                 tools; this build cannot run takeover gates yet"
-                    .into(),
-            ),
+            Decision::FinishTakeover => self.finish_takeover(task).await.map(|t| (t, false)),
             Decision::Rebrief { brief } => self.replace(task, step, vec![brief], false).await,
             Decision::Split { briefs } => self.replace(task, step, briefs, true).await,
             d => self.decide(task, d).await.map(|t| (t, false)),
@@ -138,7 +134,7 @@ impl Supervisor {
     }
 
     /// The error for a move the machine refused.
-    fn move_error(&self, st: &State, task: TaskId, name: &str, e: MoveError) -> String {
+    pub(crate) fn move_error(&self, st: &State, task: TaskId, name: &str, e: MoveError) -> String {
         match e {
             MoveError::Invalid(i) => {
                 let valid = st
@@ -228,10 +224,17 @@ impl Supervisor {
             TaskState::Queued => self.rerun(task, String::new(), generation),
             _ => {}
         }
-        Ok(format!(
+        let mut text = format!(
             "{{\"task\":\"{task}\",\"state\":\"{}\"}}",
             events::state_name(to)
-        ))
+        );
+        // A take_over, or a reject with no attempt left: where to work and what to read.
+        if to == TaskState::Takeover {
+            for n in self.takeover_notes(task).await {
+                text.push_str(&format!("\n[fusor: {n}]"));
+            }
+        }
+        Ok(text)
     }
 
     /// Raises the step's budget once (Ruling 17's bounded share): by `raise_pct_of_ceiling`
@@ -747,10 +750,13 @@ impl Supervisor {
                 TaskState::MergeQueue => Event::Superseded,
                 TaskState::Setup => Event::Cancel,
                 // A retracted step's findings must not reach the lead (Task 14).
+                // A retracted step is not finished by a takeover either (Task 15).
                 TaskState::LeadDecision
                 | TaskState::Waiting
                 | TaskState::Parked
                 | TaskState::CitationCheck
+                | TaskState::Takeover
+                | TaskState::TakeoverGates
                     if retract =>
                 {
                     Event::Cancel
@@ -799,11 +805,14 @@ impl Supervisor {
 }
 
 /// Whether decision `d` can start a new driver on its task: an answer or a raise without a
-/// paused session, or a reject's retry.
+/// paused session, a reject's retry, or Takeover gates.
 fn starts_driver(d: &Decision) -> bool {
     matches!(
         d,
-        Decision::Answer { .. } | Decision::RaiseBudget | Decision::Reject { .. }
+        Decision::Answer { .. }
+            | Decision::RaiseBudget
+            | Decision::Reject { .. }
+            | Decision::FinishTakeover
     )
 }
 

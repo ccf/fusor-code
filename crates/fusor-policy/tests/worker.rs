@@ -542,6 +542,36 @@ fn overlay_write_root_allows_takeover_writes_only_there() {
 }
 
 #[test]
+fn overlay_gives_a_lead_without_one_the_tasks_root() {
+    let e = Env::new();
+    let base = Policy {
+        tasks_dir: None,
+        ..e.lead(&["Bash(git *)"], PermissionMode::AcceptEdits, true)
+    };
+    let overlay = PolicyOverlay::default();
+    overlay.set_write_roots(vec![e.work.clone()]);
+    // Without it, the Ruling 79 ask is missing.
+    let reason = |p: &Policy| match bash(p, "git status", &e.work) {
+        Decision::Deny { reason } => reason,
+        other => panic!("expected Deny, got {other:?}"),
+    };
+    assert!(!reason(&overlay.apply(&base, None)).contains("a task directory"));
+    overlay.set_tasks_dir(Some(e.tasks.clone()));
+    let p = overlay.apply(&base, None);
+    assert_eq!(p.tasks_dir.as_deref(), Some(e.tasks.as_path()));
+    assert!(reason(&p).contains("a task directory whose git config a sidekick wrote"));
+    // A policy's own tasks root is kept.
+    let other = e.base.join("elsewhere");
+    let own = Policy {
+        tasks_dir: Some(other.clone()),
+        ..base.clone()
+    };
+    assert_eq!(overlay.apply(&own, None).tasks_dir, Some(other));
+    overlay.set_tasks_dir(None);
+    assert_eq!(overlay.apply(&base, None).tasks_dir, None);
+}
+
+#[test]
 fn lead_git_in_a_task_dir_asks_even_inside_a_write_root() {
     let e = Env::new();
     for unattended in [false, true] {

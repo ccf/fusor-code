@@ -50,6 +50,7 @@ impl std::error::Error for GrantError {}
 pub struct PolicyOverlay {
     grants: Mutex<Vec<(Rule, GrantScope)>>,
     write_roots: RwLock<Vec<PathBuf>>,
+    tasks_dir: RwLock<Option<PathBuf>>,
 }
 
 impl PolicyOverlay {
@@ -57,8 +58,9 @@ impl PolicyOverlay {
         Self::default()
     }
 
-    /// `base` with the grants for `task` (and the session's) appended to `allow`, and the
-    /// write roots added to `extra_write_roots`.
+    /// `base` with the grants for `task` (and the session's) appended to `allow`, the write
+    /// roots added to `extra_write_roots`, and the tasks root as `tasks_dir` when `base` has
+    /// none.
     pub fn apply(&self, base: &Policy, task: Option<TaskId>) -> Policy {
         let mut p = base.clone();
         let grants = self.grants.lock().unwrap_or_else(|e| e.into_inner());
@@ -73,6 +75,13 @@ impl PolicyOverlay {
         );
         let roots = self.write_roots.read().unwrap_or_else(|e| e.into_inner());
         p.extra_write_roots.extend(roots.iter().cloned());
+        if p.tasks_dir.is_none() {
+            p.tasks_dir = self
+                .tasks_dir
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+        }
         p
     }
 
@@ -121,6 +130,13 @@ impl PolicyOverlay {
     /// after it.
     pub fn set_write_roots(&self, roots: Vec<PathBuf>) {
         *self.write_roots.write().unwrap_or_else(|e| e.into_inner()) = roots;
+    }
+
+    /// Sets the tasks root a lead's policy gets when it has none, so the lead's git in a task
+    /// directory needs a person, write root or not (Ruling 79). The supervisor that owns the
+    /// tasks root sets it.
+    pub fn set_tasks_dir(&self, dir: Option<PathBuf>) {
+        *self.tasks_dir.write().unwrap_or_else(|e| e.into_inner()) = dir;
     }
 
     /// The current extra write roots.
