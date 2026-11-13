@@ -148,7 +148,10 @@ fn tool_specs_use_documented_names_and_fields() {
         props(&specs[5]),
         sorted(&["command", "description", "timeout", "run_in_background"])
     );
-    assert_eq!(props(&specs[6]), sorted(&["pointer", "offset", "limit"]));
+    assert_eq!(
+        props(&specs[6]),
+        sorted(&["pointer", "offset", "limit", "column"])
+    );
     assert_eq!(required(5), json!(["command"]));
     assert_eq!(required(6), json!(["pointer"]));
     let reg = ToolRegistry::m0_default();

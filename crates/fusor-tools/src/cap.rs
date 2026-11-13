@@ -237,6 +237,7 @@ pub fn cap_output(
         content,
         is_error,
         pointer,
+        untrusted: None,
     };
     let fail = |e: io::Error| result(format!("reading the command's output failed: {e}"), None);
 

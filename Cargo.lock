@@ -670,6 +670,7 @@ dependencies = [
  "fusor-policy",
  "fusor-protocol",
  "fusor-store",
+ "getrandom 0.3.4",
  "globset",
  "grep-regex",
  "grep-searcher",
