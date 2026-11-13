@@ -657,6 +657,21 @@ impl HarnessRepo {
         Ok(self.git.run(&args, None)?.stdout)
     }
 
+    /// The size in bytes of the blob `sha`, without reading it (`cat-file -s`).
+    pub fn blob_size(&self, sha: &GitSha) -> Result<u64, GitError> {
+        let args = [
+            OsStr::new("cat-file"),
+            OsStr::new("-s"),
+            OsStr::new(sha.as_str()),
+        ];
+        let out = self.git.run(&args, None)?;
+        let line = runner::stdout_line(&out, "cat-file -s")?;
+        line.parse().map_err(|_| GitError::Output {
+            argv: vec!["cat-file -s".into()],
+            detail: line,
+        })
+    }
+
     /// Every non-tree entry of `tree` (a tree or commit), recursively (`ls-tree -r -z
     /// --full-tree`).
     pub fn ls_tree(&self, tree: &GitSha) -> Result<Vec<TreeEntry>, GitError> {

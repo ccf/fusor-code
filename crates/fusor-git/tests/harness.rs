@@ -1115,6 +1115,7 @@ fn typed_operations_work_end_to_end() {
     // hash_blob and read_blob
     let blob = h.hash_blob(b"bytes\n").unwrap();
     assert_eq!(h.read_blob(&blob).unwrap(), b"bytes\n");
+    assert_eq!(h.blob_size(&blob).unwrap(), 6);
 
     // diff_tree
     let changes = h.diff_tree(&base, &ours).unwrap();
