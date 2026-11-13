@@ -63,6 +63,16 @@ async fn run(
     baseline: &mut Baseline,
     run: &GateRun,
 ) -> GateReport {
+    // A compare run needs every acceptance command's baseline outcome; tests that do not run
+    // a baseline say the commands failed there.
+    if run.mode == GateMode::Compare {
+        for c in &set.acceptance {
+            baseline
+                .outcomes
+                .entry(c.command.clone())
+                .or_insert(CheckOutcome::Fail);
+        }
+    }
     let factory = Arc::new(BorrowerFactory::new(fx.h.clone(), &fx.tasks));
     run_gates(set, at, baseline, fx.h.clone(), factory, &LocalExec, run).await
 }
@@ -124,9 +134,10 @@ async fn acceptance_must_pass_on_head() {
     assert_eq!(r.checks["test -f done.txt"], CheckOutcome::Pass);
     assert_eq!(r.verdict, GateVerdict::Pass);
     assert!(r.flags.is_empty());
-    assert!(
-        baseline.outcomes.is_empty(),
-        "only a run at the baseline commit fills it"
+    assert_eq!(
+        baseline.outcomes["test -f done.txt"],
+        CheckOutcome::Fail,
+        "only a baseline run fills it"
     );
 }
 
@@ -690,7 +701,11 @@ async fn baseline_mode_is_explicit() {
     )
     .await;
     assert_eq!(r.verdict, GateVerdict::Pass);
-    assert!(baseline.outcomes.is_empty());
+    assert_eq!(
+        baseline.outcomes["true"],
+        CheckOutcome::Fail,
+        "not filled with Pass"
+    );
 }
 
 #[tokio::test]
@@ -767,4 +782,66 @@ async fn a_panicking_blocking_step_is_infra() {
     assert_eq!(r.checks["true"], CheckOutcome::Infra);
     assert_eq!(r.verdict, GateVerdict::Retry);
     assert!(!gr.run_dir.exists());
+}
+
+#[tokio::test]
+async fn compare_without_a_baseline_outcome_is_infra() {
+    let fx = Fx::new();
+    let mut baseline = Baseline::new(fx.base.clone());
+    let head = fx.commit(&fx.base, &[("a", Some("a\n"))]);
+    let gr = gate_run(&fx, 1, LogSink::TaskNotes(notes(&fx)));
+    let factory = Arc::new(BorrowerFactory::new(fx.h.clone(), &fx.tasks));
+    let r = run_gates(
+        &acceptance(&["true"]),
+        &head,
+        &mut baseline,
+        fx.h.clone(),
+        factory,
+        &LocalExec,
+        &gr,
+    )
+    .await;
+    assert_eq!(r.checks["true"], CheckOutcome::Infra);
+    assert_eq!(r.verdict, GateVerdict::Retry);
+}
+
+#[test]
+fn runner_config_is_reset_or_removed_in_the_gate_commit() {
+    let fx = Fx::new();
+    let base = fx.commit(
+        &fx.base,
+        &[
+            ("jest.config.js", Some("module.exports = {}\n")),
+            ("tests/test_a.py", Some("def test_a(): assert False\n")),
+        ],
+    );
+    let head = fx.commit(
+        &base,
+        &[
+            // A new pytest.ini that deselects every test, a loosened jest config, a new
+            // startup hook and a new conftest.py that skips everything.
+            ("pytest.ini", Some("[pytest]\naddopts = -k nothing\n")),
+            ("jest.config.js", Some("module.exports = {testMatch: []}\n")),
+            ("sitecustomize.py", Some("import os\n")),
+            ("tests/conftest.py", Some("collect_ignore_glob = ['*']\n")),
+            ("tests/test_b.py", Some("def test_b(): pass\n")),
+        ],
+    );
+    for may_edit_tests in [false, true] {
+        let at = gate_commit(&fx.h, &base, &head, may_edit_tests).unwrap();
+        // Runner config is at its base version whatever may_edit_tests says.
+        assert_eq!(fx.blob_at(&at.sha, "pytest.ini"), None);
+        assert_eq!(fx.blob_at(&at.sha, "sitecustomize.py"), None);
+        assert_eq!(
+            fx.blob_at(&at.sha, "jest.config.js").unwrap(),
+            "module.exports = {}\n"
+        );
+        // conftest.py goes unless tests may change; other new tests stay.
+        assert_eq!(
+            fx.blob_at(&at.sha, "tests/conftest.py").is_some(),
+            may_edit_tests
+        );
+        assert!(fx.blob_at(&at.sha, "tests/test_b.py").is_some());
+        at.release(&fx.h).unwrap();
+    }
 }

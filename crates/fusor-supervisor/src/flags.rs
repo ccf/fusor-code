@@ -7,7 +7,8 @@ use fusor_protocol::journal::FileChange;
 use fusor_protocol::task::{Flag, ProtectedClass, TaskBrief};
 use sha2::{Digest, Sha256};
 
-use crate::protected::classify;
+use crate::manifest::{gated_classes, is_manifest};
+use crate::protected::{classify, is_conftest};
 
 /// Lockfiles (Ruling 23): flagged `LockfileChanged` and kept out of the packet's hunks.
 pub const LOCKFILES: [&str; 12] = [
@@ -36,30 +37,14 @@ pub fn is_lockfile(path: &Path) -> bool {
         .is_some_and(|n| LOCKFILES.contains(&n))
 }
 
-/// Manifests (Task 11 review): flagged `Manifest` for the lead's review, with no merge-time
-/// approval. `package.json` joins them when its `scripts` object is unchanged.
-const MANIFESTS: [&str; 5] = [
-    "cargo.toml",
-    "pyproject.toml",
-    "go.mod",
-    "gemfile",
-    "pom.xml",
-];
-
-/// Whether `path` names a manifest, at any depth and in any case (`build.gradle*` too).
-fn is_manifest(path: &Path) -> bool {
-    path.file_name()
-        .map(|n| n.to_string_lossy().to_ascii_lowercase())
-        .is_some_and(|n| MANIFESTS.contains(&n.as_str()) || n.starts_with("build.gradle"))
-}
-
 /// The flags of a result: `capture_flags` (raised by the capture), then those of each
 /// change. `program_paths` are repo-relative, as `FileChange` paths are, and each stands for
-/// every path under it. `read_blob` returns a blob's bytes by object ID, for the
-/// `package.json` check; `None` counts as unreadable.
+/// every path under it. `read_blob` returns a blob's bytes by object ID, for the manifest
+/// checks; `None` counts as unreadable.
 ///
-/// - A protected path is flagged once per class, except tests and snapshots when the brief
-///   sets `may_edit_tests`. A removed path in the tests class is always `RemovedTest`.
+/// - A protected path is flagged once per class, except tests and snapshots (other than
+///   `conftest.py`) when the brief sets `may_edit_tests`; test-runner config is always
+///   flagged. A removed path in the tests class is always `RemovedTest`.
 /// - `OutsideBrief` is a path not under any `brief.files` entry or that entry's parent
 ///   directory. A top-level entry's parent is the repo root, which would cover every path, so
 ///   it covers only the entry itself.
@@ -67,9 +52,9 @@ fn is_manifest(path: &Path) -> bool {
 ///   with the setting that names it.
 /// - A link whose mode or target changed is `Symlink`, a regular file whose executable bit
 ///   changed is `ModeChange`, and a changed lockfile is `LockfileChanged`.
-/// - A changed manifest is `Manifest`. A `package.json` whose `scripts` object changed is
-///   instead a `ToolConfig` protected path, which needs approval; a side that cannot be read
-///   or parsed counts as changed.
+/// - A changed manifest is `Manifest`. A change to its embedded runner or build config is
+///   also a `ToolConfig` (or, for Cargo's `build`, `BuildScripts`) protected path, which
+///   needs approval; see [`crate::manifest`].
 ///
 /// Each flag appears once, in the order first raised.
 pub fn compute(
@@ -89,7 +74,9 @@ pub fn compute(
         let path = &c.path;
         let classes = classify(path);
         for &class in &classes {
-            let test_like = matches!(class, ProtectedClass::Tests | ProtectedClass::Snapshots);
+            // `may_edit_tests` covers test files only: never runner config or conftest.py.
+            let test_like = matches!(class, ProtectedClass::Tests | ProtectedClass::Snapshots)
+                && !is_conftest(path);
             if !(test_like && brief.may_edit_tests) {
                 raise(Flag::ProtectedPath {
                     path: path.clone(),
@@ -126,20 +113,15 @@ pub fn compute(
         if is_lockfile(path) {
             raise(Flag::LockfileChanged { path: path.clone() });
         }
-        if path
-            .file_name()
-            .is_some_and(|n| n.eq_ignore_ascii_case("package.json"))
-        {
-            if scripts_changed(c, read_blob) {
+        if is_manifest(path) {
+            raise(Flag::Manifest { path: path.clone() });
+            let side = |s: &Option<(u32, String)>| s.as_ref().map(|(_, sha)| read_blob(sha));
+            for class in gated_classes(path, side(&c.before), side(&c.after)) {
                 raise(Flag::ProtectedPath {
                     path: path.clone(),
-                    class: ProtectedClass::ToolConfig,
+                    class,
                 });
-            } else {
-                raise(Flag::Manifest { path: path.clone() });
             }
-        } else if is_manifest(path) {
-            raise(Flag::Manifest { path: path.clone() });
         }
     }
     flags
@@ -155,24 +137,6 @@ fn starts_with_folded(path: &Path, prefix: &Path) -> bool {
                 .eq_ignore_ascii_case(want.as_os_str().as_encoded_bytes())
         })
     })
-}
-
-/// Whether a `package.json` change touched its `scripts` object. An absent side has no
-/// scripts; a side that cannot be read or is not a JSON object counts as changed.
-fn scripts_changed(c: &FileChange, read_blob: &dyn Fn(&str) -> Option<Vec<u8>>) -> bool {
-    let scripts = |side: &Option<(u32, String)>| -> Result<Option<serde_json::Value>, ()> {
-        let Some((_, sha)) = side else {
-            return Ok(None);
-        };
-        let bytes = read_blob(sha).ok_or(())?;
-        let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| ())?;
-        let obj = v.as_object().ok_or(())?;
-        Ok(obj.get("scripts").cloned())
-    };
-    match (scripts(&c.before), scripts(&c.after)) {
-        (Ok(b), Ok(a)) => b != a,
-        _ => true,
-    }
 }
 
 /// Whether `path` is one of `files`, under one, or under a non-root parent of one.

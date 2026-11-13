@@ -123,7 +123,9 @@ pub fn build(
         if s.hunks.is_empty() && !s.binary {
             continue; // nothing to read: a mode change or an empty file
         }
-        let skip = s.binary || is_lockfile(&s.path) || generated.contains(&s.path);
+        // Only text halves have hunks: a binary half (of a type change too) is never inlined,
+        // and the other half still is.
+        let skip = s.hunks.is_empty() || is_lockfile(&s.path) || generated.contains(&s.path);
         let why = reason(&s.path);
         let size: usize = s
             .hunks
@@ -144,6 +146,12 @@ pub fn build(
             continue;
         }
         used += size;
+        if s.binary {
+            omitted.push(Omitted {
+                path: s.path.clone(),
+                lines,
+            });
+        }
         let why = why.unwrap_or(HunkReason::Full);
         hunks.extend(s.hunks.iter().map(|(header, text)| Hunk {
             path: s.path.clone(),
@@ -221,8 +229,9 @@ struct Section {
     path: PathBuf,
     /// The whole section, as text.
     text: String,
-    /// Each hunk's `@@` line and its body.
+    /// Each hunk's `@@` line and its body, from the section's text halves.
     hunks: Vec<(String, String)>,
+    /// Whether a half of it (both, for a type change) is a binary patch.
     binary: bool,
 }
 

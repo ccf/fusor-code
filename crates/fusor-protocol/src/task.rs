@@ -425,6 +425,10 @@ pub enum ProtectedClass {
     /// (`.cargo/`, `rust-toolchain*`, `.npmrc`, `.envrc`, `.vscode/`, a `package.json`
     /// whose `scripts` changed, ...). Added in Task 11's review.
     ToolConfig,
+    /// Test-runner config (`pytest.ini`, `tox.ini`, `jest.config.*`, `sitecustomize.py`,
+    /// `*.pth`, ...): always reset to base in the gate commit and always flagged, whatever
+    /// `may_edit_tests` says. Added in Task 11's second review.
+    TestRunnerConfig,
 }
 
 impl ProtectedClass {

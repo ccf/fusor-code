@@ -23,7 +23,7 @@ use fusor_tools::reap::{Found, TaskMark, Unreadable, kill_marked};
 use fusor_tools::task_env::sidekick_env;
 use fusor_tools::{Exec, ExecOutcome, ExecSpec, ProcessGroups};
 
-use crate::protected::resets_in_gates;
+use crate::protected::restores_base;
 
 /// The commands a gate run runs: the brief's acceptance commands, then the standard gates,
 /// which stay empty until plan 4. Build it with [`GateSet::new`], which keeps only the first
@@ -227,24 +227,21 @@ impl GateCommit {
     }
 }
 
-/// The commit gates run at (Ruling 21): `head` with each changed path that a protected class
-/// resets (tests and snapshots unless `may_edit_tests`, lint and type config except
-/// `pyproject.toml`) put back to its base blob, where it exists at base, built in the harness
-/// repo and held by a temporary `refs/fusor/tmp/` ref. Files the change added stay. With
-/// nothing to reset it is `head` itself, holding nothing. The same inputs give the same
-/// commit.
+/// The commit gates run at (Ruling 21): `head` with each changed path that
+/// [`restores_base`] names put back to its base version (its base blob, or removed when it is
+/// new), built in the harness repo and held by a temporary `refs/fusor/tmp/` ref. Other new
+/// files stay. With nothing to restore it is `head` itself, holding nothing. The same inputs
+/// give the same commit.
 pub fn gate_commit(
     h: &HarnessRepo,
     base: &GitSha,
     head: &GitSha,
     may_edit_tests: bool,
 ) -> Result<GateCommit, GitError> {
-    let resets: Vec<(PathBuf, u32, String)> = diff::changes(h, base, head)?
+    let resets: Vec<(PathBuf, Option<(u32, String)>)> = diff::changes(h, base, head)?
         .into_iter()
-        .filter_map(|c| {
-            let (mode, sha) = c.before?;
-            resets_in_gates(&c.path, may_edit_tests).then_some((c.path, mode, sha))
-        })
+        .filter(|c| restores_base(&c.path, may_edit_tests, c.before.is_some()))
+        .map(|c| (c.path, c.before))
         .collect();
     if resets.is_empty() {
         return Ok(GateCommit {
@@ -264,8 +261,11 @@ pub fn gate_commit(
         message.len()
     )
     .into_bytes();
-    for (path, mode, sha) in &resets {
-        s.extend_from_slice(format!("M {mode:o} {sha} ").as_bytes());
+    for (path, before) in &resets {
+        match before {
+            Some((mode, sha)) => s.extend_from_slice(format!("M {mode:o} {sha} ").as_bytes()),
+            None => s.extend_from_slice(b"D "),
+        }
         quote(path.as_os_str(), &mut s);
         s.push(b'\n');
     }
@@ -291,7 +291,8 @@ pub fn gate_commit(
 ///   since commands are expected to fail there.
 /// - **[`GateMode::Compare`]**: an acceptance command must pass. One that passed at the
 ///   baseline too (Pass or Flaky) is flagged `AcceptancePassesOnBase`, not failed. A standard
-///   gate that failed at the baseline (Fail or Timeout) does not count.
+///   gate that failed at the baseline (Fail or Timeout) does not count. An acceptance command
+///   with no baseline outcome is `Infra`: run the baseline (again) first.
 ///
 /// A failing command is re-run at once in the same checkout; passing then makes it `Flaky`.
 /// `Timeout` is the command's own `timeout_s` passing; `Infra` is anything else that stopped
@@ -393,7 +394,7 @@ pub async fn run_gates(
             .await;
         }
     }
-    let (flags, verdict) = judge(&commands, run.mode, baseline, &checks);
+    let (flags, verdict) = judge(&commands, run.mode, baseline, &mut checks);
     GateReport {
         checks,
         logs,
@@ -569,12 +570,13 @@ fn copy_parts(
     Ok(())
 }
 
-/// The flags and verdict of a run's `checks`, filling `baseline` in a baseline run.
+/// The flags and verdict of a run's `checks`, filling `baseline` in a baseline run. In a
+/// compare run, an acceptance command with no baseline outcome is `Infra`.
 fn judge(
     commands: &[(&AcceptanceCommand, bool)],
     mode: GateMode,
     baseline: &mut Baseline,
-    checks: &BTreeMap<String, CheckOutcome>,
+    checks: &mut BTreeMap<String, CheckOutcome>,
 ) -> (Vec<Flag>, GateVerdict) {
     if mode == GateMode::Baseline {
         let infra = checks.values().any(|o| *o == CheckOutcome::Infra);
@@ -595,6 +597,10 @@ fn judge(
     let mut flags = Vec::new();
     let (mut fail, mut retry) = (false, false);
     for (c, acceptance) in commands {
+        // Whether it passed at the baseline cannot be told: the baseline runs (again) first.
+        if *acceptance && !baseline.outcomes.contains_key(&c.command) {
+            checks.insert(c.command.clone(), CheckOutcome::Infra);
+        }
         let outcome = checks
             .get(&c.command)
             .copied()

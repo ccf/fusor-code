@@ -669,10 +669,13 @@ dependencies = [
  "fusor-tools",
  "ignore",
  "libc",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "tokio",
+ "toml_edit",
+ "yaml-rust2",
 ]
 
 [[package]]

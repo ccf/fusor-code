@@ -11,6 +11,7 @@ pub mod flags;
 pub mod gates;
 pub mod limits;
 pub mod machine;
+pub mod manifest;
 pub mod packet;
 pub mod protected;
 

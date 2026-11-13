@@ -203,6 +203,7 @@ fn executable_classes_are_build_ci_agent_git_meta_and_tool_config() {
         ProtectedClass::Instructions,
         ProtectedClass::GitMeta,
         ProtectedClass::ToolConfig,
+        ProtectedClass::TestRunnerConfig,
     ];
     let exec: Vec<ProtectedClass> = all.into_iter().filter(|c| c.is_executable()).collect();
     assert_eq!(

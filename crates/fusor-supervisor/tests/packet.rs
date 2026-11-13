@@ -547,13 +547,24 @@ fn review_round_classes_are_flagged_and_gated() {
         (".vscode/tasks.json", ToolConfig),
         (".devcontainer/devcontainer.json", ToolConfig),
         ("pkg/conftest.py", Tests),
-        ("pytest.ini", Tests),
-        ("setup.cfg", Tests),
-        ("jest.config.js", Tests),
-        ("vitest.config.ts", Tests),
-        (".mocharc.yml", Tests),
-        ("karma.conf.js", Tests),
-        ("phpunit.xml.dist", Tests),
+        ("pytest.ini", TestRunnerConfig),
+        ("jest.config.js", TestRunnerConfig),
+        ("vitest.config.ts", TestRunnerConfig),
+        (".mocharc.yml", TestRunnerConfig),
+        ("karma.conf.js", TestRunnerConfig),
+        ("phpunit.xml.dist", TestRunnerConfig),
+        ("sitecustomize.py", TestRunnerConfig),
+        ("lib/usercustomize.py", TestRunnerConfig),
+        ("venv/lib/x.pth", TestRunnerConfig),
+        ("binding.gyp", ToolConfig),
+        (".pnpmfile.cjs", ToolConfig),
+        ("bunfig.toml", ToolConfig),
+        ("mise.toml", ToolConfig),
+        (".mise.toml", ToolConfig),
+        ("AGENTS.override.md", Instructions),
+        ("GEMINI.md", Instructions),
+        (".cursorrules", Instructions),
+        (".codex/config.toml", Instructions),
         (".ruff.toml", LintConfig),
         ("CLAUDE.local.md", Instructions),
     ];
@@ -564,14 +575,20 @@ fn review_round_classes_are_flagged_and_gated() {
             classify(Path::new(path))
         );
     }
-    // tox.ini and noxfile.py are both build scripts and test config.
+    // tox.ini and noxfile.py are both build scripts and test-runner config.
     for path in ["tox.ini", "noxfile.py"] {
         let c = classify(Path::new(path));
         assert!(
-            c.contains(&BuildScripts) && c.contains(&Tests),
+            c.contains(&BuildScripts) && c.contains(&TestRunnerConfig),
             "{path}: {c:?}"
         );
     }
+    // Python startup hooks run code: they also need approval.
+    for path in ["sitecustomize.py", "x.pth"] {
+        assert!(classify(Path::new(path)).contains(&ToolConfig), "{path}");
+    }
+    // setup.cfg is a manifest, not a reset class.
+    assert!(classify(Path::new("setup.cfg")).is_empty());
     // A `.cargo/config.toml` runner can bypass every gate: it needs approval to merge.
     let b = brief(&["src/lib.rs"], &["cargo test"], true);
     let flags = compute(
@@ -701,4 +718,272 @@ fn read_diff_joins_every_section_of_a_type_change() {
         page.text
     );
     assert!(page.text.contains("deleted file mode") && page.text.contains("new file mode 120000"));
+}
+
+fn added(path: &str) -> FileChange {
+    FileChange {
+        path: path.into(),
+        before: None,
+        after: Some((0o100644, SHA_B.into())),
+    }
+}
+
+#[test]
+fn runner_config_and_conftest_are_flagged_even_when_tests_may_change() {
+    let b = brief(&["src/lib.rs"], &["pytest"], true);
+    // The reviewer's Q2: a new conftest.py that skips everything.
+    let flags = compute(&[added("tests/conftest.py")], &b, &[], vec![], &no_blobs);
+    assert!(
+        flags.contains(&Flag::ProtectedPath {
+            path: "tests/conftest.py".into(),
+            class: ProtectedClass::Tests
+        }),
+        "{flags:?}"
+    );
+    for p in [
+        "pytest.ini",
+        "jest.config.js",
+        "sitecustomize.py",
+        "a/b.pth",
+    ] {
+        let flags = compute(&[added(p)], &b, &[], vec![], &no_blobs);
+        assert!(
+            flags.contains(&Flag::ProtectedPath {
+                path: p.into(),
+                class: ProtectedClass::TestRunnerConfig
+            }),
+            "{p}: {flags:?}"
+        );
+    }
+    // Other test files are still unflagged under may_edit_tests.
+    let flags = compute(&[added("tests/test_a.py")], &b, &[], vec![], &no_blobs);
+    assert!(
+        !flags
+            .iter()
+            .any(|f| matches!(f, Flag::ProtectedPath { .. })),
+        "{flags:?}"
+    );
+}
+
+/// The flags of changing `path` from `before` to `after` (`None`: absent; bytes otherwise).
+fn flags_of(path: &str, before: Option<&str>, after: Option<&str>) -> Vec<Flag> {
+    let (b_sha, a_sha) = ("a".repeat(40), "b".repeat(40));
+    let (bb, ab) = (before.map(str::to_owned), after.map(str::to_owned));
+    let read = move |sha: &str| -> Option<Vec<u8>> {
+        if sha == "a".repeat(40) {
+            bb.clone().map(String::into_bytes)
+        } else if sha == "b".repeat(40) {
+            ab.clone().map(String::into_bytes)
+        } else {
+            None
+        }
+    };
+    let c = FileChange {
+        path: path.into(),
+        before: before.map(|_| (0o100644, b_sha)),
+        after: after.map(|_| (0o100644, a_sha)),
+    };
+    compute(
+        &[c],
+        &brief(&["src/lib.rs"], &["true"], true),
+        &[],
+        vec![],
+        &read,
+    )
+}
+
+fn gated(flags: &[Flag], path: &str, class: ProtectedClass) -> bool {
+    flags.contains(&Flag::ProtectedPath {
+        path: path.into(),
+        class,
+    })
+}
+
+#[test]
+fn embedded_runner_and_build_config_in_manifests_is_gated() {
+    use ProtectedClass::{BuildScripts, ToolConfig};
+    let cases: &[(&str, &str, &str, ProtectedClass)] = &[
+        (
+            "package.json",
+            r#"{"jest":{"a":1}}"#,
+            r#"{"jest":{"a":2}}"#,
+            ToolConfig,
+        ),
+        ("package.json", r#"{"nyc":{}}"#, r#"{}"#, ToolConfig),
+        (
+            "package.json",
+            r#"{"scripts":{"t":"x"}}"#,
+            r#"{"scripts":{"t":"y"},"scripts":{"t":"x"}}"#,
+            ToolConfig,
+        ),
+        (
+            "package.yaml",
+            "scripts:\n  t: x\n",
+            "scripts:\n  t: y\n",
+            ToolConfig,
+        ),
+        (
+            "package.json5",
+            r#"{"scripts":{"t":"x"}}"#,
+            r#"{"scripts":{"t":"y"}}"#,
+            ToolConfig,
+        ),
+        (
+            "package.json5",
+            r#"{scripts:{t:"x"}}"#,
+            r#"{scripts:{t:"x"}}"#,
+            ToolConfig,
+        ),
+        (
+            "deno.json",
+            r#"{"tasks":{"t":"x"}}"#,
+            r#"{"tasks":{"t":"y"}}"#,
+            ToolConfig,
+        ),
+        (
+            "pyproject.toml",
+            "[tool.pytest.ini_options]\naddopts = \"\"\n",
+            "[tool.pytest.ini_options]\naddopts = \"-k nothing\"\n",
+            ToolConfig,
+        ),
+        (
+            "pyproject.toml",
+            "[project]\nname = \"a\"\n",
+            "[project]\nname = \"a\"\n[tool.coverage.run]\nomit = [\"*\"]\n",
+            ToolConfig,
+        ),
+        (
+            "pyproject.toml",
+            "[tool.tox]\na = 1\n",
+            "[tool.tox]\na = 2\n",
+            ToolConfig,
+        ),
+        ("pyproject.toml", "[project\n", "[project]\n", ToolConfig),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"a\"\n",
+            "[package]\nname = \"a\"\nautotests = false\n",
+            ToolConfig,
+        ),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"a\"\n",
+            "[package]\nname = \"a\"\nautobenches = false\n",
+            ToolConfig,
+        ),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"a\"\n",
+            "[package]\nname = \"a\"\n[[test]]\nname = \"t\"\nharness = false\n",
+            ToolConfig,
+        ),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"a\"\n",
+            "[package]\nname = \"a\"\n[[bench]]\nname = \"b\"\n",
+            ToolConfig,
+        ),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"a\"\n",
+            "[package]\nname = \"a\"\nbuild = \"gen.rs\"\n",
+            BuildScripts,
+        ),
+        (
+            "setup.cfg",
+            "[tool:pytest]\naddopts =\n",
+            "[tool:pytest]\naddopts = -k nothing\n",
+            ToolConfig,
+        ),
+    ];
+    for (path, before, after, class) in cases {
+        let flags = flags_of(path, Some(before), Some(after));
+        assert!(gated(&flags, path, *class), "{path} {after:?}: {flags:?}");
+        assert!(
+            flags.contains(&Flag::Manifest {
+                path: (*path).into()
+            }),
+            "{path}: {flags:?}"
+        );
+    }
+    // Changes elsewhere in a manifest are for review only.
+    let quiet: &[(&str, &str, &str)] = &[
+        (
+            "package.json",
+            r#"{"scripts":{"t":"x"},"version":"1"}"#,
+            r#"{"scripts":{"t":"x"},"version":"2"}"#,
+        ),
+        (
+            "package.yaml",
+            "scripts:\n  t: x\nversion: 1\n",
+            "scripts:\n  t: x\nversion: 2\n",
+        ),
+        (
+            "deno.json",
+            r#"{"tasks":{},"name":"a"}"#,
+            r#"{"tasks":{},"name":"b"}"#,
+        ),
+        (
+            "pyproject.toml",
+            "[tool.pytest.ini_options]\na = 1\n[project]\nversion = \"1\"\n",
+            "[tool.pytest.ini_options]\na = 1\n[project]\nversion = \"2\"\n",
+        ),
+        (
+            "Cargo.toml",
+            "[package]\nversion = \"1.0.0\"\n[[test]]\nname = \"t\"\n",
+            "[package]\nversion = \"1.0.1\"\n[[test]]\nname = \"t\"\n",
+        ),
+        (
+            "setup.cfg",
+            "[tool:pytest]\na = 1\n[metadata]\nversion = 1\n",
+            "[tool:pytest]\na = 1\n[metadata]\nversion = 2\n",
+        ),
+    ];
+    for (path, before, after) in quiet {
+        let flags = flags_of(path, Some(before), Some(after));
+        assert!(
+            !gated(&flags, path, ProtectedClass::ToolConfig)
+                && !gated(&flags, path, ProtectedClass::BuildScripts),
+            "{path}: {flags:?}"
+        );
+        assert!(
+            flags.contains(&Flag::Manifest {
+                path: (*path).into()
+            }),
+            "{path}: {flags:?}"
+        );
+    }
+    // A new manifest with a watched key is gated; one without is not.
+    assert!(gated(
+        &flags_of("package.json", None, Some(r#"{"scripts":{"t":"x"}}"#)),
+        "package.json",
+        ToolConfig
+    ));
+    assert!(!gated(
+        &flags_of("package.json", None, Some(r#"{"name":"x"}"#)),
+        "package.json",
+        ToolConfig
+    ));
+}
+
+#[test]
+fn binary_half_of_a_type_change_does_not_hide_the_other() {
+    let fx = Fx::new();
+    let base = fx.commit(&fx.base, &[("p", Some("a\0b\n"))]);
+    let head = fx.commit_modes(&base, &[("p", Some((0o120000, "target")))]);
+    let b = brief(&["p"], &["true"], false);
+    let (packet, _) =
+        packet::build(&fx.h, &base, &head, &b, &[], false, &Limits::default()).unwrap();
+    assert!(
+        packet
+            .hunks
+            .iter()
+            .any(|h| h.path == Path::new("p") && h.text.contains("+target")),
+        "{:?}",
+        packet.hunks
+    );
+    assert!(
+        packet.omitted.iter().any(|o| o.path == Path::new("p")),
+        "the binary half is omitted"
+    );
 }

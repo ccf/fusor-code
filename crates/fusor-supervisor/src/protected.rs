@@ -10,7 +10,8 @@ use std::path::{Component, Path};
 use fusor_protocol::task::ProtectedClass;
 
 /// Directory names, any one of which puts every path under it in the class.
-const DIRS: [(&str, ProtectedClass); 13] = [
+const DIRS: [(&str, ProtectedClass); 14] = [
+    (".codex", ProtectedClass::Instructions),
     (".cargo", ProtectedClass::ToolConfig),
     (".vscode", ProtectedClass::ToolConfig),
     (".devcontainer", ProtectedClass::ToolConfig),
@@ -27,14 +28,26 @@ const DIRS: [(&str, ProtectedClass); 13] = [
 ];
 
 /// Exact file names.
-const NAMES: [(&str, ProtectedClass); 32] = [
+const NAMES: [(&str, ProtectedClass); 43] = [
     (".npmrc", ProtectedClass::ToolConfig),
     (".envrc", ProtectedClass::ToolConfig),
-    ("conftest.py", ProtectedClass::Tests),
-    ("pytest.ini", ProtectedClass::Tests),
-    ("tox.ini", ProtectedClass::Tests),
-    ("setup.cfg", ProtectedClass::Tests),
-    ("noxfile.py", ProtectedClass::Tests),
+    ("binding.gyp", ProtectedClass::ToolConfig),
+    (".pnpmfile.cjs", ProtectedClass::ToolConfig),
+    ("bunfig.toml", ProtectedClass::ToolConfig),
+    ("mise.toml", ProtectedClass::ToolConfig),
+    (".mise.toml", ProtectedClass::ToolConfig),
+    // Python runs these at startup, wherever Python runs after the merge.
+    ("sitecustomize.py", ProtectedClass::ToolConfig),
+    ("usercustomize.py", ProtectedClass::ToolConfig),
+    ("sitecustomize.py", ProtectedClass::TestRunnerConfig),
+    ("usercustomize.py", ProtectedClass::TestRunnerConfig),
+    ("pytest.ini", ProtectedClass::TestRunnerConfig),
+    ("tox.ini", ProtectedClass::TestRunnerConfig),
+    ("noxfile.py", ProtectedClass::TestRunnerConfig),
+    (CONFTEST, ProtectedClass::Tests),
+    ("agents.override.md", ProtectedClass::Instructions),
+    ("gemini.md", ProtectedClass::Instructions),
+    (".cursorrules", ProtectedClass::Instructions),
     (".ruff.toml", ProtectedClass::LintConfig),
     ("claude.local.md", ProtectedClass::Instructions),
     (".gitlab-ci.yml", ProtectedClass::Ci),
@@ -63,13 +76,14 @@ const NAMES: [(&str, ProtectedClass); 32] = [
 ];
 
 /// The order [`classify`] lists a path's classes in.
-const PRECEDENCE: [ProtectedClass; 9] = [
+const PRECEDENCE: [ProtectedClass; 10] = [
     ProtectedClass::Ci,
     ProtectedClass::AgentConfig,
     ProtectedClass::GitMeta,
     ProtectedClass::ToolConfig,
     ProtectedClass::BuildScripts,
     ProtectedClass::Instructions,
+    ProtectedClass::TestRunnerConfig,
     ProtectedClass::LintConfig,
     ProtectedClass::Snapshots,
     ProtectedClass::Tests,
@@ -114,8 +128,16 @@ fn by_pattern(name: &str) -> Vec<ProtectedClass> {
         || name.starts_with(".mocharc")
         || name.starts_with("karma.conf.")
         || name.starts_with("phpunit.xml");
-    if tests || test_config {
+    if tests {
         found.push(ProtectedClass::Tests);
+    }
+    if test_config {
+        found.push(ProtectedClass::TestRunnerConfig);
+    }
+    // `*.pth`: Python reads it at startup, and an `import` line in it runs code.
+    if name.ends_with(".pth") {
+        found.push(ProtectedClass::TestRunnerConfig);
+        found.push(ProtectedClass::ToolConfig);
     }
     // `rust-toolchain*`, `.yarnrc*`
     if name.starts_with("rust-toolchain") || name.starts_with(".yarnrc") {
@@ -145,23 +167,40 @@ fn inner_word(name: &str, word: &str) -> bool {
     name.find(word).is_some_and(|i| i + word.len() < name.len())
 }
 
-/// Whether a change at `path` is reset to its base version in the gate commit (Ruling 21):
-/// when any of its classes resets.
-pub fn resets_in_gates(path: &Path, may_edit_tests: bool) -> bool {
-    classify(path)
-        .into_iter()
-        .any(|c| class_resets(path, c, may_edit_tests))
+/// `conftest.py`: a test file that can skip or rewrite every test, so it is flagged even
+/// when tests may change, and kept out of the gate commit unless they may.
+pub const CONFTEST: &str = "conftest.py";
+
+/// Whether `path` is a `conftest.py`, in any case.
+pub fn is_conftest(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case(CONFTEST))
 }
 
-/// Whether `class` resets at `path`: tests and snapshots unless `may_edit_tests`, and lint
-/// and type config always, except `pyproject.toml`, which also carries build metadata and
-/// dependencies.
-fn class_resets(path: &Path, class: ProtectedClass, may_edit_tests: bool) -> bool {
-    match class {
-        ProtectedClass::Tests | ProtectedClass::Snapshots => !may_edit_tests,
-        ProtectedClass::LintConfig => !path
-            .file_name()
-            .is_some_and(|n| n.eq_ignore_ascii_case("pyproject.toml")),
-        _ => false,
+/// Whether the gate commit puts `path` back to its base version (Ruling 21): its base blob
+/// when `in_base`, else no file at all, since absent is its base version.
+///
+/// - Test-runner config always, new or changed.
+/// - `conftest.py`, new or changed, unless `may_edit_tests`.
+/// - Other tests and snapshots that exist at base, unless `may_edit_tests`.
+/// - Lint and type config that exists at base, except `pyproject.toml`, which also carries
+///   build metadata and dependencies.
+///
+/// Other new files stay.
+pub fn restores_base(path: &Path, may_edit_tests: bool, in_base: bool) -> bool {
+    let classes = classify(path);
+    if classes.contains(&ProtectedClass::TestRunnerConfig) {
+        return true;
     }
+    if is_conftest(path) && !may_edit_tests {
+        return true;
+    }
+    in_base
+        && classes.iter().any(|c| match c {
+            ProtectedClass::Tests | ProtectedClass::Snapshots => !may_edit_tests,
+            ProtectedClass::LintConfig => !path
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("pyproject.toml")),
+            _ => false,
+        })
 }
