@@ -934,3 +934,53 @@ async fn cleanup_failures_are_reported() {
     let r = run_vs_failing_base(&fx, &acceptance(&["true"]), &head, &mut baseline, &gr).await;
     assert!(r.cleanup_errors.is_empty(), "{:?}", r.cleanup_errors);
 }
+
+/// Fires the run's cancel as the command is being started, then starts it a moment later:
+/// a single kill at the cancel finds nothing to kill (review N1).
+struct CancelWhileSpawning(tokio_util::sync::CancellationToken);
+
+#[async_trait::async_trait]
+impl fusor_tools::Exec for CancelWhileSpawning {
+    async fn run(
+        &self,
+        spec: fusor_tools::ExecSpec,
+        groups: &fusor_tools::ProcessGroups,
+    ) -> fusor_tools::ExecOutcome {
+        self.0.cancel();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        LocalExec.run(spec, groups).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_while_a_command_is_spawning_still_ends_it() {
+    let fx = Fx::new();
+    let token = tokio_util::sync::CancellationToken::new();
+    let mut gr = baseline_run(&fx, 1, LogSink::TaskNotes(notes(&fx)));
+    gr.cancel = Some(token.clone());
+    let set = GateSet {
+        acceptance: vec![cmd("sleep 300", 120), cmd("sleep 301", 120)],
+        standard: vec![],
+    };
+    let mut baseline = Baseline::new(fx.base.clone());
+    let factory = Arc::new(BorrowerFactory::new(fx.h.clone(), &fx.tasks));
+    let exec = CancelWhileSpawning(token);
+    let started = Instant::now();
+    let r = run_gates(
+        &set,
+        &fx.base,
+        &mut baseline,
+        fx.h.clone(),
+        factory,
+        &exec,
+        &gr,
+    )
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "the cancelled command ran for {:?}",
+        started.elapsed()
+    );
+    // Nothing is started after the cancel: the second command never runs.
+    assert_eq!(r.checks.get("sleep 301"), Some(&CheckOutcome::Infra));
+}

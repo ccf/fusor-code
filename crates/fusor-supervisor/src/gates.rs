@@ -554,15 +554,26 @@ async fn run_try(
         stderr: staged,
         mark: Some(mark.clone()),
     };
+    // Nothing is started once the run is cancelled.
+    if run.cancelled() {
+        return CheckOutcome::Infra;
+    }
     let fut = exec.run(spec, groups);
     tokio::pin!(fut);
     let ended = tokio::select! {
         o = &mut fut => o,
         _ = run.on_cancel() => {
-            // Kill the command by the run's mark, then let it end.
-            let (m, held) = (run.mark.clone(), mark.clone());
-            let _ = tokio::task::spawn_blocking(move || kill_marked(&m, &[&held])).await;
-            fut.await
+            // Kill the command by the run's mark, and again on every tick until it ends: it
+            // may still be starting when the cancel fires, and a kill then finds nothing
+            // (review N1).
+            loop {
+                let (m, held) = (run.mark.clone(), mark.clone());
+                let _ = tokio::task::spawn_blocking(move || kill_marked(&m, &[&held])).await;
+                tokio::select! {
+                    o = &mut fut => break o,
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
+            }
         }
     };
     let outcome = match ended {
