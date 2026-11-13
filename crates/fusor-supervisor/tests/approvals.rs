@@ -1107,8 +1107,9 @@ async fn a_hazard_during_a_pending_ask_releases_the_clock() {
     assert_eq!(status(&h, "t2").await["elapsed_s"], 100);
 }
 
-/// A harness whose reload runs `during(n)` on its `n`th call (from 1) before returning the
-/// base policy as `edit` changes it; returns the harness and the call count.
+/// A harness whose reload runs `during(n)` on its `n`th call (from 1; call 1 is `start`'s
+/// baseline, PR #46) before returning the base policy as `edit` changes it; returns the
+/// harness and the call count.
 async fn reload_hook(
     during: impl Fn(usize, &std::path::Path) + Send + Sync + 'static,
     edit: impl Fn(&mut Policy) + Send + Sync + 'static,
@@ -1147,7 +1148,7 @@ async fn a_change_during_the_rebuild_is_rebuilt_again() {
     // The file changes again while the first rebuild reads it.
     let (h, calls) = reload_hook(
         |n, path| {
-            if n == 1 {
+            if n == 2 {
                 write_settings(path, &["Bash(cat other.txt)"]);
             }
         },
@@ -1159,7 +1160,7 @@ async fn a_change_during_the_rebuild_is_rebuilt_again() {
     let s = h.add_step("write done.txt").await;
     let out = h.start(&s, &done_brief()).await;
     assert!(!out.is_error, "{}", out.content);
-    assert_eq!(*calls.lock().unwrap(), 2);
+    assert_eq!(*calls.lock().unwrap(), 3);
     // The lead is told of the change, then gets the result.
     let mut ev = events(&h).await;
     assert!(ev.contains("kind=\"policy_changed\""), "{ev}");
@@ -1176,7 +1177,11 @@ async fn a_change_during_the_rebuild_is_rebuilt_again() {
 #[tokio::test(flavor = "multi_thread")]
 async fn files_that_keep_changing_refuse_the_admission() {
     let (h, _) = reload_hook(
-        |n, path| write_settings(path, &[&format!("Bash(cat f{n}.txt)")]),
+        |n, path| {
+            if n > 1 {
+                write_settings(path, &[&format!("Bash(cat f{n}.txt)")]);
+            }
+        },
         |_| {},
     )
     .await;
@@ -1197,11 +1202,12 @@ async fn files_that_keep_changing_refuse_the_admission() {
 async fn a_failed_rebuild_refuses_admission_and_tells_the_lead() {
     let repo = Repo::new();
     let path = repo.fusor.join("settings.json");
+    let base = repo.policy(true, &Opts::default().allow);
     let reload: ReloadPolicy = Arc::new(move || {
         if path.exists() {
             Err("settings.json: expected value at line 1 column 1".into())
         } else {
-            Err("unreachable".into())
+            Ok(base.clone())
         }
     });
     let h = H::try_new(
@@ -1436,7 +1442,7 @@ async fn a_reload_that_fails_while_the_files_change_is_tried_again() {
             *c += 1;
             *c
         };
-        if n == 1 {
+        if n == 2 {
             write_settings(&path, &["Bash(cat whole.txt)"]);
             return Err("EOF while parsing a value at line 1 column 0".into());
         }
@@ -1456,7 +1462,7 @@ async fn a_reload_that_fails_while_the_files_change_is_tried_again() {
     let ev: String = point.events.iter().map(|e| e.text.clone()).collect();
     assert!(ev.contains("kind=\"policy_changed\""), "{ev}");
     assert!(!ev.contains("policy_rebuild_failed"), "{ev}");
-    assert_eq!(*calls.lock().unwrap(), 2);
+    assert_eq!(*calls.lock().unwrap(), 3);
     assert_eq!(rebuilds(&h).len(), 1);
 }
 
@@ -1495,7 +1501,7 @@ async fn a_failed_rebuild_is_reported_once() {
     // Every try of the first rebuild finds the files changed again; then they settle.
     let (h, calls) = reload_hook(
         |n, path| {
-            if n <= 3 {
+            if (2..=4).contains(&n) {
                 write_settings(path, &[&format!("Bash(cat f{n}.txt)")]);
             }
         },
@@ -1506,7 +1512,7 @@ async fn a_failed_rebuild_is_reported_once() {
     let s = h.add_step("write done.txt").await;
     let out = h.start(&s, &done_brief()).await;
     assert!(out.is_error, "{}", out.content);
-    assert_eq!(*calls.lock().unwrap(), 3);
+    assert_eq!(*calls.lock().unwrap(), 4);
     // The failure is kept for the files as the rebuild last read them: the next check
     // neither rebuilds nor reports again.
     let point = h.inbox.at_safe_point().await;
@@ -1519,5 +1525,75 @@ async fn a_failed_rebuild_is_reported_once() {
     assert!(!ev.contains("kind=\"policy_changed\""), "{ev}");
     let point = h.inbox.at_safe_point().await;
     assert!(point.events.is_empty(), "{:?}", point.events);
-    assert_eq!(*calls.lock().unwrap(), 3);
+    assert_eq!(*calls.lock().unwrap(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn start_builds_the_baseline_from_the_files_it_hashes() {
+    // The policy handed to the supervisor was built before the settings gained a deny rule
+    // (an edit while start waited for the landing lock and the snapshot); start must rebuild
+    // from the files it hashes rather than trust it (PR #46, Greptile PRRT_kwDOVnmkic63U0sU).
+    let repo = Repo::new();
+    write_settings(
+        &repo.fusor.join("settings.json"),
+        &[&format!("Bash({SECRET})")],
+    );
+    let o = live_opts(true);
+    let stale = repo.policy(true, &o.allow);
+    let reload = reload_from(stale.clone(), repo.fusor.clone(), repo.user.clone());
+    let h = H::try_new(
+        repo,
+        Opts {
+            reload_policy: Some(reload),
+            ..o
+        },
+    )
+    .await
+    .unwrap();
+    h.router.sidekick(
+        "t1",
+        vec![
+            bash("b1", SECRET),
+            call(
+                "w1",
+                "Write",
+                json!({"file_path": "done.txt", "content": "done\n"}),
+            ),
+            call("r1", "Report", report("did it")),
+        ],
+    );
+    let s = h.add_step("write done.txt").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    let ev = events(&h).await;
+    assert!(ev.contains("task=\"t1\" state=\"review\""), "{ev}");
+    assert!(request(&h, "t1", 1).contains("permission denied"));
+    // The lead's next call is under it too.
+    let p = h.overlay.apply(&h.policy, None);
+    let input = json!({ "command": SECRET });
+    let call = fusor_policy::ToolCall {
+        tool: "Bash",
+        input: &input,
+        cwd: &h.repo.user,
+    };
+    assert!(matches!(
+        fusor_policy::evaluate(&p, &call),
+        fusor_protocol::Decision::Deny { .. }
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn start_fails_closed_when_the_baseline_cannot_be_built() {
+    let repo = Repo::new();
+    let reload: ReloadPolicy = Arc::new(|| Err("settings.json: expected value".into()));
+    let err = H::try_new(
+        repo,
+        Opts {
+            reload_policy: Some(reload),
+            ..Opts::default()
+        },
+    )
+    .await
+    .err()
+    .expect("start refused");
+    assert!(err.to_string().contains("expected value"), "{err}");
 }

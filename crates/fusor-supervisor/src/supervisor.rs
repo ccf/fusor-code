@@ -27,7 +27,7 @@ use fusor_git::{
     BorrowerFactory, CaptureError, CheckoutFactory, GitError, HarnessRepo, LandingLock, TasksRoot,
     UserRepo, diff,
 };
-use fusor_policy::{Policy, PolicyOverlay, hash_policy_files};
+use fusor_policy::{Policy, PolicyOverlay};
 use fusor_protocol::journal::{JournalEntry, LandMode};
 use fusor_protocol::plan::{Plan, PlanEntry, StepStatus};
 use fusor_protocol::task::{
@@ -150,6 +150,9 @@ pub enum SupervisorError {
     Git(GitError),
     /// A journal write failed.
     Journal(String),
+    /// The policy could not be built from the policy files as they are at the start, so no
+    /// baseline exists to check later changes against (Ruling 87): delegation is refused.
+    Policy(String),
 }
 
 impl fmt::Display for SupervisorError {
@@ -163,6 +166,7 @@ impl fmt::Display for SupervisorError {
             Self::Io(e) => write!(f, "{e}"),
             Self::Git(e) => write!(f, "{e}"),
             Self::Journal(e) => write!(f, "writing the journal failed: {e}"),
+            Self::Policy(e) => write!(f, "the policy could not be built from its files: {e}"),
         }
     }
 }
@@ -350,7 +354,21 @@ impl Supervisor {
             .update_ref(&integration_ref, &snap.commit, None)
             .map_err(SupervisorError::Git)?;
         let branch = deps.user.branch().map_err(SupervisorError::Git)?;
-        let policy_hashes = hash_policy_files(&deps.paths, deps.user.root(), None);
+        // The baseline is built here, from the files as they are now, not from the policy
+        // handed in, which an edit while start waited for the lock and the snapshot may have
+        // made stale; later checks compare against these hashes (Ruling 87).
+        let (base_policy, policy_hashes) = crate::approvals::stable_policy(
+            &deps.paths,
+            deps.user.root(),
+            &deps.reload_policy,
+            &deps.base_policy,
+        )
+        .map_err(SupervisorError::Policy)?;
+        // The lead's next call is under it too, when it differs from the policy the lead's
+        // session was built with.
+        if base_policy != deps.base_policy {
+            deps.lead_overlay.set_base(Some(base_policy.clone()));
+        }
         let init = JournalEntry::SessionInit {
             repo: deps.user.root().to_path_buf(),
             harness_repo: deps.harness.path().to_path_buf(),
@@ -388,7 +406,7 @@ impl Supervisor {
             session_dir,
             provider: deps.provider,
             prices: deps.prices,
-            base_policy: Mutex::new(deps.base_policy),
+            base_policy: Mutex::new(base_policy),
             reload_policy: deps.reload_policy,
             lead_overlay: deps.lead_overlay,
             approver: deps.approver,

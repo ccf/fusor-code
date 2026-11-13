@@ -393,10 +393,36 @@ impl Supervisor {
     /// permission mode overwrite what the files now say, so a settings edit can neither turn
     /// a run unattended nor widen its mode mid-session, and does not stop later rebuilds
     /// either (re-review m1).
-    fn pin_approval(base: &fusor_policy::Policy, rebuilt: &mut fusor_policy::Policy) {
+    pub(crate) fn pin_approval(base: &fusor_policy::Policy, rebuilt: &mut fusor_policy::Policy) {
         rebuilt.unattended = base.unattended;
         rebuilt.mode = base.mode;
     }
+}
+
+/// The policy and its files' hashes, built the way every rebuild is: hashed, rebuilt with
+/// `reload`, hashed again until both agree (three tries), with `session`'s `unattended` flag
+/// and mode pinned. `Supervisor::start` builds its baseline with it (PR #46).
+pub(crate) fn stable_policy(
+    paths: &fusor_config::ConfigPaths,
+    root: &std::path::Path,
+    reload: &crate::ReloadPolicy,
+    session: &Policy,
+) -> Result<(Policy, PolicyHashes), String> {
+    let mut before = hash_policy_files(paths, root, None);
+    for _ in 0..REBUILD_TRIES {
+        let rebuilt = reload();
+        let after = hash_policy_files(paths, root, None);
+        if after != before {
+            before = after;
+            continue;
+        }
+        let mut policy = rebuilt?;
+        Supervisor::pin_approval(session, &mut policy);
+        return Ok((policy, after));
+    }
+    Err(format!(
+        "the policy files kept changing while it was built ({REBUILD_TRIES} tries)"
+    ))
 }
 
 /// `base` with a deny rule naming every tool, for a session whose own policy cannot be built.
