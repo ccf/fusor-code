@@ -149,15 +149,19 @@ impl EnvelopeError {
     }
 }
 
-/// `Ok` if `value` may be an attribute value: non-empty, and only ASCII letters, digits,
-/// space and `._:/@+-`. Everything else is refused, control and invisible characters
-/// included, so runtime values can never break or disguise the tag.
-pub fn check_attr_value(name: &str, value: &str) -> Result<(), EnvelopeError> {
-    let ok = !value.is_empty()
+/// `Ok` if `value` may be the value of attribute `name`: non-empty, only ASCII letters,
+/// digits, space and `._:/@+-`, and short enough that ` name="value"` alone fits
+/// [`MAX_ATTR_CHARS`]. Everything else is refused, control and invisible characters
+/// included, so runtime values can never break or disguise the tag. [`untrusted`] applies
+/// the same rule, so a label [`crate::StoredBlobs`] accepts can always be wrapped.
+pub fn check_attr(name: &str, value: &str) -> Result<(), EnvelopeError> {
+    let chars_ok = !value.is_empty()
         && value
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"._:/@+- ".contains(&c));
-    if ok {
+    // ` name="value"`: all ASCII once the characters pass, so bytes are characters.
+    let fits = name.len() + value.len() + 4 <= MAX_ATTR_CHARS;
+    if chars_ok && fits {
         Ok(())
     } else {
         Err(EnvelopeError::BadAttr {
@@ -170,7 +174,7 @@ impl std::error::Error for EnvelopeError {}
 
 /// `body` wrapped as untrusted data from `source`, with `attrs` after it. Attribute values
 /// are runtime-generated (a label, a task or landing ID), never sidekick text; a name or a
-/// value outside [`check_attr_value`]'s allowlist is refused with [`EnvelopeError::BadAttr`].
+/// value outside [`check_attr`]'s allowlist is refused with [`EnvelopeError::BadAttr`].
 /// A failed random number generator gives [`EnvelopeError::NoRandom`], never a panic.
 pub fn untrusted(
     n: &Nonces,
@@ -190,7 +194,7 @@ pub fn untrusted(
                 name: name.to_string(),
             });
         }
-        check_attr_value(name, value)?;
+        check_attr(name, value)?;
         attr_text.push_str(&format!(" {name}=\"{value}\""));
     }
     if attr_text.chars().count() > MAX_ATTR_CHARS {

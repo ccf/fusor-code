@@ -9,7 +9,7 @@ use common::{Fixture, fixture};
 use fusor_protocol::BlobRef;
 use fusor_tools::ToolOutput;
 use fusor_tools::envelope::{
-    EnvelopeError, NonceSource, Nonces, RandomError, page_cap, withheld_notice,
+    EnvelopeError, MAX_ATTR_CHARS, NonceSource, Nonces, RandomError, page_cap, withheld_notice,
 };
 use fusor_tools::stored::StoredBlobs;
 use serde_json::json;
@@ -219,6 +219,24 @@ async fn labelled_read_withholds_when_the_random_source_fails() {
     assert_eq!(out.content, withheld_notice("transcript"));
     assert!(out.is_error);
     assert_eq!(out.untrusted, None);
+}
+
+#[tokio::test]
+async fn a_label_is_checked_at_the_attribute_length_limit() {
+    // ` source="<label>"` adds 10 characters to the label.
+    let (f, blobs) = labelled_fixture(30_000);
+    let fits = "l".repeat(MAX_ATTR_CHARS - 10);
+    let r = labelled(&f, &blobs, b"sidekick text\n", &fits);
+    let out = f
+        .call("ReadStored", json!({"pointer": r.to_string()}))
+        .await;
+    assert_eq!(unwrap_page(&out, &fits).body, "sidekick text\n");
+
+    let over = "l".repeat(MAX_ATTR_CHARS - 9);
+    let r2 = f.store.put_blob(&f.ctx.lock, b"other text\n").unwrap();
+    let err = blobs.remember_labelled(&r2, &over).unwrap_err();
+    assert!(matches!(err, EnvelopeError::BadAttr { .. }), "{err:?}");
+    assert_eq!(blobs.get(&r2.sha256), None);
 }
 
 #[test]

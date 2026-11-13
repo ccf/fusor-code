@@ -9,7 +9,7 @@ use std::sync::Mutex;
 
 use fusor_protocol::BlobRef;
 
-use crate::envelope::{EnvelopeError, check_attr_value};
+use crate::envelope::{EnvelopeError, check_attr};
 use crate::lock;
 
 /// The blobs this session's tool results pointed to, by SHA-256, each with its source label
@@ -32,7 +32,7 @@ impl StoredBlobs {
     /// A label the envelope would refuse as its `source` is refused here, so the blob is not
     /// recorded and cannot become unreadable later.
     pub fn remember_labelled(&self, r: &BlobRef, source: &str) -> Result<(), EnvelopeError> {
-        check_attr_value("source", source)?;
+        check_attr("source", source)?;
         lock(&self.blobs).insert(r.sha256.clone(), (r.clone(), Some(source.to_string())));
         Ok(())
     }
