@@ -30,7 +30,7 @@ const ALL_STATES: [S; 16] = [
     S::Delivered,
 ];
 
-const ALL_EVENTS: [E; 51] = [
+const ALL_EVENTS: [E; 52] = [
     E::SlotFree,
     E::SetupNeeded,
     E::SetupDone,
@@ -65,6 +65,7 @@ const ALL_EVENTS: [E; 51] = [
     E::TakeoverCannot,
     E::TakeoverGatesPass,
     E::TakeoverGatesFail,
+    E::TakeoverGatesInfra,
     E::NoGate,
     E::ProviderLimit,
     E::ProviderPause,
@@ -814,6 +815,7 @@ fn fixed_target(from: S, ev: E) -> Option<S> {
         (S::Takeover, TakeoverDone) => S::TakeoverGates,
         (S::Takeover, TakeoverCannot) => S::Abandoned,
         (S::TakeoverGates, TakeoverGatesPass | NoGate) => S::MergeQueue,
+        (S::TakeoverGates, TakeoverGatesInfra) => S::Takeover,
         (S::Running | S::LeadDecision | S::Review | S::Takeover, ProviderLimit) => S::Waiting,
         (S::Running | S::LeadDecision | S::Review | S::Takeover, ProviderPause) => from,
         (S::Parked, UserCancelled) => S::Cancelled,
@@ -882,7 +884,10 @@ fn valid_somewhere(from: S, ev: E) -> bool {
                 | ExecutableConfigRefused
         ),
         S::Takeover => matches!(ev, TakeoverDone | TakeoverCannot),
-        S::TakeoverGates => matches!(ev, TakeoverGatesPass | TakeoverGatesFail | NoGate),
+        S::TakeoverGates => matches!(
+            ev,
+            TakeoverGatesPass | TakeoverGatesFail | TakeoverGatesInfra | NoGate
+        ),
         S::Waiting => ev == LimitLifted,
         S::Parked => matches!(ev, UserAnswered | UserCancelled | UserAbandoned | Rebrief),
         _ => false,
@@ -1399,6 +1404,19 @@ fn unattended_gate_override_parks() {
             .to,
         S::Parked
     );
+}
+
+/// Takeover gates that could not run (a second Infra or Flaky run) go back to Takeover
+/// without a cycle, at the cap too (review m4, plan amendment to the limits table).
+#[test]
+fn takeover_gates_infra_spends_no_cycle() {
+    let l = Limits::default();
+    for n in [1, 2] {
+        let mut c = takeovers(n);
+        let s = next(S::TakeoverGates, &E::TakeoverGatesInfra, &mut c, &EDIT, &l).unwrap();
+        assert_eq!(s.to, S::Takeover);
+        assert_eq!(c, takeovers(n));
+    }
 }
 
 #[test]

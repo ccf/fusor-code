@@ -87,6 +87,9 @@ pub enum Event {
     TakeoverGatesPass,
     /// Takeover gates failed.
     TakeoverGatesFail,
+    /// Takeover gates could not run: a second run with only `Infra` or `Flaky` outcomes
+    /// (review m4). Back to Takeover without a cycle; the takeover budget bounds the loop.
+    TakeoverGatesInfra,
     /// No gate is available for the takeover.
     NoGate,
     /// A provider limit; the task waits.
@@ -373,6 +376,7 @@ fn transition(
         (S::Takeover, E::TakeoverCannot) => go(S::Abandoned),
         (S::TakeoverGates, E::TakeoverGatesPass | E::NoGate) => go(S::MergeQueue),
         (S::TakeoverGates, E::TakeoverGatesFail) => take_over(n, l, false),
+        (S::TakeoverGates, E::TakeoverGatesInfra) => go(S::Takeover),
 
         (S::Running | S::LeadDecision | S::Review | S::Takeover, E::ProviderLimit) => {
             go(S::Waiting)

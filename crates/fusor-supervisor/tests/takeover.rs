@@ -10,8 +10,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use common::brief;
 use common::sup::*;
+use common::{brief, cmd};
 use fusor_policy::{PermissionMode, Policy, ToolCall, evaluate};
 use fusor_protocol::Decision;
 use fusor_protocol::journal::JournalEntry;
@@ -682,6 +682,112 @@ async fn finish_takeover_passes_into_the_merge_queue_self_reviewed() {
             ..
         }
     )));
+}
+
+/// Starts an Edit task accepted by `command` on a new step, whose sidekick reports Blocked,
+/// and takes it over.
+async fn taken_over_with(h: &H, task: &str, command: &str, timeout_s: u32) {
+    h.router.sidekick(task, vec![blocked("r1", "how?")]);
+    let s = h.add_step(&format!("step of {task}")).await;
+    let mut b = done_brief();
+    b.acceptance = vec![cmd(command, timeout_s)];
+    let out = h.start(&s, &b).await;
+    assert!(!out.is_error, "{}", out.content);
+    one_event(h).await;
+    take_over(h, task).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn takeover_gates_retry_a_flaky_run_once() {
+    let h = H::new(Opts::default()).await;
+    // Fails its first three runs: the baseline's two tries, then the first compare try,
+    // whose re-run passes (Flaky). The retry passes outright.
+    let n = h.repo.root.join("count");
+    let script = h.repo.root.join("count.sh");
+    fs::write(
+        &script,
+        format!(
+            "n=$(cat {0} 2>/dev/null || echo 0)\nn=$((n+1))\necho $n > {0}\n[ $n -ge 4 ]\n",
+            n.display()
+        ),
+    )
+    .unwrap();
+    let command = format!("sh {}", script.display());
+    taken_over_with(&h, "t1", &command, 30).await;
+    let out = review(&h, "finish_takeover", "t1", json!({})).await;
+    assert!(!out.is_error, "{}", out.content);
+    let ev = one_event(&h).await;
+    assert!(header(&ev).contains("state=\"merge_queue\""), "{ev}");
+    let runs = h
+        .journal()
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                JournalEntry::GateRun {
+                    task: Some(TaskId(1)),
+                    ..
+                }
+            )
+        })
+        .count();
+    // The baseline, then two compare runs.
+    assert_eq!(runs, 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn takeover_gates_that_cannot_run_spend_no_cycle() {
+    // One cycle: a fail-back that spent one would abandon the task.
+    let h = H::new(Opts {
+        limits: Limits {
+            takeover_cycles: 1,
+            ..Limits::default()
+        },
+        ..Opts::default()
+    })
+    .await;
+    // Every run fails once and passes on its re-run: Flaky every time.
+    let flip = h.repo.root.join("flip");
+    let command = format!(
+        "if [ -e {0} ]; then rm {0}; else touch {0}; exit 1; fi",
+        flip.display()
+    );
+    taken_over_with(&h, "t1", &command, 30).await;
+    for _ in 0..2 {
+        let out = review(&h, "finish_takeover", "t1", json!({})).await;
+        assert!(!out.is_error, "{}", out.content);
+        let ev = one_event(&h).await;
+        assert!(
+            header(&ev).contains("task=\"t1\" state=\"takeover\""),
+            "{ev}"
+        );
+        assert!(header(&ev).contains("1=flaky"), "{ev}");
+        assert_eq!(h.overlay.write_roots(), vec![work(&h, 1)]);
+    }
+    let m: Vec<String> = moves(&h.journal())
+        .into_iter()
+        .filter(|m| m.1 == TaskState::TakeoverGates)
+        .map(|m| m.3)
+        .collect();
+    assert_eq!(m, ["TakeoverGatesInfra", "TakeoverGatesInfra"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn takeover_gates_that_time_out_spend_a_cycle() {
+    let h = H::new(Opts {
+        limits: Limits {
+            takeover_cycles: 1,
+            ..Limits::default()
+        },
+        ..Opts::default()
+    })
+    .await;
+    taken_over_with(&h, "t1", "sleep 5", 1).await;
+    let out = review(&h, "finish_takeover", "t1", json!({})).await;
+    assert!(!out.is_error, "{}", out.content);
+    let ev = one_event(&h).await;
+    assert!(header(&ev).contains("state=\"abandoned\""), "{ev}");
+    assert!(header(&ev).contains("1=timeout"), "{ev}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

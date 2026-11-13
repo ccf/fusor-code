@@ -16,7 +16,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use fusor_git::{snapshot, task_fs};
-use fusor_protocol::task::{ClaimedStatus, Flag, SidekickReport, Status, TaskId, TaskState};
+use fusor_protocol::task::{
+    CheckOutcome, ClaimedStatus, Flag, SidekickReport, Status, TaskId, TaskState,
+};
 
 use crate::events;
 use crate::gates::{GateSet, GateVerdict};
@@ -226,13 +228,20 @@ impl Supervisor {
                         match r.verdict {
                             GateVerdict::Pass => break (Event::TakeoverGatesPass, Some(r)),
                             GateVerdict::Retry if tries < 2 => continue,
+                            // Twice unable to run: no cycle is spent, but a timeout is the
+                            // work's own and counts (review m4).
+                            GateVerdict::Retry
+                                if !r.checks.values().any(|o| *o == CheckOutcome::Timeout) =>
+                            {
+                                break (Event::TakeoverGatesInfra, Some(r));
+                            }
                             _ => break (Event::TakeoverGatesFail, Some(r)),
                         }
                     }
                 }
             }
         };
-        let passed = ev != Event::TakeoverGatesFail;
+        let passed = matches!(ev, Event::TakeoverGatesPass | Event::NoGate);
         if passed {
             flags.insert(0, Flag::SelfReviewed);
             if ev == Event::NoGate {
