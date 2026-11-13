@@ -516,6 +516,80 @@ async fn lead_git_status_in_work_dir_asks_during_takeover() {
     assert!(!flag.exists(), "the planted fsmonitor ran");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn lead_bash_in_work_dir_runs_without_remote_credentials() {
+    let h = H::new(Opts {
+        allow: vec!["Bash(test -f done.txt)".into(), "Bash(env)".into()],
+        ..Opts::default()
+    })
+    .await;
+    blocked_task(&h, "t1").await;
+    take_over(&h, "t1").await;
+    let w = work(&h, 1);
+    let lead = h.router.lead_script(vec![
+        call("e1", "Bash", json!({"command": "env"})),
+        call(
+            "e2",
+            "Bash",
+            json!({"command": format!("cd {} && env", w.display())}),
+        ),
+        end("done"),
+        end("done"),
+    ]);
+    let env = std::collections::BTreeMap::from([
+        ("PATH".to_string(), std::env::var("PATH").unwrap()),
+        ("AWS_PROFILE".to_string(), "lead-profile".to_string()),
+        ("PGPASSWORD".to_string(), "lead-db-password".to_string()),
+        (
+            "ANTHROPIC_API_KEY".to_string(),
+            "lead-provider-key".to_string(),
+        ),
+        (
+            "AWS_SECRET_ACCESS_KEY".to_string(),
+            "lead-aws-secret".to_string(),
+        ),
+    ]);
+    let mut s = h.lead_session_with_env(Some(env));
+    tokio::time::timeout(
+        Duration::from_secs(120),
+        s.run("check".into(), tokio_util::sync::CancellationToken::new()),
+    )
+    .await
+    .unwrap();
+    // The tool results, by call id.
+    let result = |id: &str| -> String {
+        let reqs = lead.requests();
+        let last = reqs.last().unwrap();
+        last.messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .find_map(|b| match b {
+                fusor_protocol::ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    ..
+                } if tool_use_id == id => Some(serde_json::to_string(content).unwrap()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let (repo, task) = (result("e1"), result("e2"));
+    // The provider key and secret names never reach a command; in the repo the lead keeps
+    // the rest, and in work/ the sidekick's stripping applies (review D2).
+    for gone in ["lead-provider-key", "lead-aws-secret"] {
+        assert!(!repo.contains(gone) && !task.contains(gone), "{gone}");
+    }
+    assert!(
+        repo.contains("lead-profile") && repo.contains("lead-db-password"),
+        "{repo}"
+    );
+    assert!(task.contains("PATH="), "{task}");
+    assert!(
+        !task.contains("lead-profile") && !task.contains("lead-db-password"),
+        "{task}"
+    );
+}
+
 // ---- Takeover gates ----
 
 #[tokio::test(flavor = "multi_thread")]

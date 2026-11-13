@@ -684,3 +684,63 @@ fn dropping_groups_does_not_block() {
         "group {pgid} survived"
     );
 }
+
+/// A lead Bash command that runs in the tasks root (by its working directory, a `cd` or a
+/// path operand) gets the sidekick's stripping (Ruling 16): build scripts there are
+/// sidekick-written (review D2). Elsewhere the lead keeps its environment.
+#[tokio::test]
+async fn lead_bash_in_the_tasks_root_runs_with_a_stripped_environment() {
+    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    let parent = map(&[
+        ("PATH", &path),
+        ("AWS_PROFILE", "lead-profile"),
+        ("SSH_AUTH_SOCK", "/tmp/lead-agent.sock"),
+        ("PGPASSWORD", "lead-db-password"),
+        ("FUSOR_PLAIN", "kept"),
+    ]);
+    let mut f = fixture();
+    let tasks = f.base.join("tasks");
+    let work = tasks.join("s1/t1/work");
+    std::fs::create_dir_all(&work).unwrap();
+    f.ctx = f.ctx.with_parent_env(parent);
+    f.ctx.set_tasks_dir(Some(tasks.clone()));
+    let stripped = ["lead-profile", "lead-agent.sock", "lead-db-password"];
+    // In the repo the lead keeps them.
+    let out = f.call("Bash", json!({"command": "env"})).await;
+    assert!(!out.is_error, "{out:?}");
+    for v in stripped {
+        assert!(out.content.contains(v), "{v} missing in the repo: {out:?}");
+    }
+    let w = work.display().to_string();
+    for command in [
+        format!("cd {w} && env"),
+        format!("env -C {w} env"),
+        "cd ../tasks/s1/t1/work && env".to_string(),
+    ] {
+        let out = f.call("Bash", json!({ "command": command })).await;
+        assert!(!out.is_error, "{out:?}");
+        assert!(
+            out.content.contains("FUSOR_PLAIN=kept"),
+            "{command}: {out:?}"
+        );
+        for v in stripped {
+            assert!(!out.content.contains(v), "{command}: {v} reached {out:?}");
+        }
+    }
+    // A call whose working directory is in work/ is stripped too.
+    *f.ctx.cwd.lock().unwrap() = work.clone();
+    let out = f.call("Bash", json!({"command": "env"})).await;
+    for v in stripped {
+        assert!(
+            !out.content.contains(v),
+            "cwd in work/: {v} reached {out:?}"
+        );
+    }
+    // Without a tasks root (a sidekick's context, or no supervisor), nothing changes.
+    *f.ctx.cwd.lock().unwrap() = f.root.clone();
+    f.ctx.set_tasks_dir(None);
+    let out = f
+        .call("Bash", json!({ "command": format!("cd {w} && env") }))
+        .await;
+    assert!(out.content.contains("lead-profile"), "{out:?}");
+}

@@ -831,6 +831,11 @@ pub mod sup {
 
         /// The lead's session, built as Ruling 65 says, with the m0 tools plus the lead tools.
         pub fn lead_session(&self) -> Session {
+            self.lead_session_with_env(None)
+        }
+
+        /// As [`H::lead_session`], with `env` as its Bash parent environment.
+        pub fn lead_session_with_env(&self, env: Option<BTreeMap<String, String>>) -> Session {
             let deps = SessionDeps {
                 provider: self.router.clone(),
                 tools: self
@@ -853,7 +858,7 @@ pub mod sup {
                 inbox: Some(self.inbox.clone()),
                 meter: self.meter.clone(),
                 task: None,
-                parent_env: None,
+                parent_env: env,
                 timeout_cap: None,
                 system: None,
                 stored: Some(self.stored.clone()),

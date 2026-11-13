@@ -26,6 +26,74 @@ use crate::env::child_env;
 use crate::process::{Running, alive};
 use crate::{Tool, ToolCtx, ToolOutput, lock, parse};
 
+/// The environment for `command` run from `cwd`: [`child_env`] of the parent, stripped as a
+/// sidekick's is when the command runs in the tasks root (review D2).
+fn command_env(
+    ctx: &ToolCtx,
+    command: &str,
+    cwd: &Path,
+) -> std::collections::BTreeMap<String, String> {
+    let parent = ctx.parent_env();
+    match ctx.tasks_dir() {
+        Some(tasks) if in_tasks_dir(command, cwd, &tasks) => {
+            crate::task_env::stripped_env(&parent, false)
+        }
+        _ => child_env(&parent),
+    }
+}
+
+/// Whether `command`, run from `cwd`, may run in the tasks root: its working directory is
+/// there, or one of its words, read as a path from `cwd` (after an `=`, as in
+/// `--dir=PATH`), lies there. Words are read from the parsed command, or split on blanks
+/// when it does not parse; it errs toward stripping.
+fn in_tasks_dir(command: &str, cwd: &Path, tasks: &Path) -> bool {
+    let roots: Vec<PathBuf> = std::iter::once(tasks.to_path_buf())
+        .chain(std::fs::canonicalize(tasks).ok())
+        .collect();
+    let under = |p: &Path| {
+        let lexical = normalize(p);
+        let real = std::fs::canonicalize(&lexical).ok();
+        std::iter::once(lexical)
+            .chain(real)
+            .any(|f| roots.iter().any(|r| f.starts_with(r)))
+    };
+    if under(cwd) {
+        return true;
+    }
+    let words: Vec<String> = match fusor_policy::split_commands(command) {
+        Ok(cmds) => cmds
+            .iter()
+            .flat_map(|c| {
+                c.argv
+                    .iter()
+                    .cloned()
+                    .chain(c.redirects.iter().map(|r| r.target.clone()))
+            })
+            .collect(),
+        Err(_) => command.split_whitespace().map(str::to_owned).collect(),
+    };
+    words.iter().any(|w| {
+        let w = w.rsplit_once('=').map_or(w.as_str(), |(_, v)| v);
+        let w = w.trim_matches(|c| c == '"' || c == '\'');
+        (w.contains('/') || w == "..") && under(&cwd.join(w))
+    })
+}
+
+/// `p` with `.` and `..` removed lexically.
+fn normalize(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// The timeout when none is given, in milliseconds.
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 /// The longest timeout; longer requests are reduced to it.
@@ -174,7 +242,7 @@ async fn run(
         .arg(script(command, &cwd_file.0))
         .current_dir(&cwd)
         .env_clear()
-        .envs(child_env(&ctx.parent_env()))
+        .envs(command_env(ctx, command, &cwd))
         .stdin(Stdio::null())
         .stdout(writer.try_clone()?)
         .stderr(writer)

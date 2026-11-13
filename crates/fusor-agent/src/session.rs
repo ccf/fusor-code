@@ -1002,6 +1002,15 @@ impl Session {
                 "there is no tool named {name}"
             ))));
         };
+        // A lead's Bash in the tasks root runs with a sidekick's stripping (review D2); a
+        // sidekick's environment is stripped already.
+        self.ctx.set_tasks_dir(
+            policy
+                .worker
+                .is_none()
+                .then(|| policy.tasks_dir.clone())
+                .flatten(),
+        );
         let out = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(None),

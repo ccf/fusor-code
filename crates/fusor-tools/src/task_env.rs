@@ -51,6 +51,21 @@ fn is_secret_value(name: &str, value: &str) -> bool {
         || (upper.ends_with("_PROXY") && upper != "NO_PROXY" && value.contains('@'))
 }
 
+/// [`child_env`] of `parent` without [`REMOTE_CREDENTIALS`] (unless `keep_remote`) and
+/// without the secret values: the stripping of [`sidekick_env`] alone, which a lead's
+/// command in the tasks root also gets (review D2).
+pub fn stripped_env(
+    parent: &BTreeMap<String, String>,
+    keep_remote: bool,
+) -> BTreeMap<String, String> {
+    let mut env = child_env(parent);
+    if !keep_remote {
+        env.retain(|k, _| !REMOTE_CREDENTIALS.iter().any(|r| k.eq_ignore_ascii_case(r)));
+    }
+    env.retain(|k, v| !is_secret_value(k, v));
+    env
+}
+
 /// Package-manager cache variables, each pointed at `<run dir>/cache/<tool>`. npm reads its
 /// `npm_config_*` variables case-insensitively, so every other spelling is removed.
 const TOOL_CACHES: [(&str, &str); 3] = [
@@ -80,11 +95,7 @@ pub fn sidekick_env(
     mark: &str,
     keep_remote: bool,
 ) -> BTreeMap<String, String> {
-    let mut env = child_env(parent);
-    if !keep_remote {
-        env.retain(|k, _| !REMOTE_CREDENTIALS.iter().any(|r| k.eq_ignore_ascii_case(r)));
-    }
-    env.retain(|k, v| !is_secret_value(k, v));
+    let mut env = stripped_env(parent, keep_remote);
     let path = |p: &Path| p.to_string_lossy().into_owned();
     let cache = run_dir.join("cache");
     env.insert("TMPDIR".into(), path(&run_dir.join("tmp")));
