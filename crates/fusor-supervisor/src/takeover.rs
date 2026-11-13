@@ -205,12 +205,21 @@ impl Supervisor {
                 if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
                     t.head = Some(head.clone());
                 }
-                match self.compute_flags(&base, &head, &brief, cap.flags).await {
+                // The capture's own flags stay whatever happens to the rest.
+                flags = cap.flags.clone();
+                let computed = self
+                    .compute_flags(&base, &head, &brief, cap.flags.clone())
+                    .await;
+                let set = GateSet::new(brief.acceptance.clone(), Vec::new());
+                match computed {
                     Ok(f) => flags = f,
+                    // Without flags no hold can be judged (Ruling 28): fail closed, back to
+                    // Takeover (review M2). The error is enveloped in the result.
                     Err(e) => errors.push(format!("flags could not be computed: {e}")),
                 }
-                let set = GateSet::new(brief.acceptance.clone(), Vec::new());
-                if set.acceptance.is_empty() {
+                if !errors.is_empty() {
+                    (Event::TakeoverGatesFail, None)
+                } else if set.acceptance.is_empty() {
                     (Event::NoGate, None)
                 } else {
                     let mut tries = 0;

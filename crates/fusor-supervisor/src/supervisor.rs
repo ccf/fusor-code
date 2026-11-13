@@ -241,6 +241,8 @@ pub struct Supervisor {
     before_capture: Mutex<Option<IdleHook>>,
     /// Run by a driver between a Query's move to Delivered and its result, for tests.
     before_delivery: Mutex<Option<IdleHook>>,
+    /// An error `compute_flags` returns instead of computing, for tests.
+    flags_fault: Mutex<Option<String>>,
 }
 
 /// A test hook run at a point in a task's driver.
@@ -392,6 +394,7 @@ impl Supervisor {
             before_idle: Mutex::new(None),
             before_capture: Mutex::new(None),
             before_delivery: Mutex::new(None),
+            flags_fault: Mutex::new(None),
             lead: deps.lead,
         });
         // The lead's cancel token is the supervisor's (Ruling 64).
@@ -485,6 +488,13 @@ impl Supervisor {
     #[doc(hidden)]
     pub fn set_before_capture(&self, hook: IdleHook) {
         *lock(&self.before_capture) = Some(hook);
+    }
+
+    /// Makes flag computation fail with `error` until cleared, for tests of the fail-closed
+    /// paths.
+    #[doc(hidden)]
+    pub fn set_flags_fault(&self, error: Option<String>) {
+        *lock(&self.flags_fault) = error;
     }
 
     /// Runs `hook` between a Query's move to Delivered and its result, for tests.
@@ -1836,6 +1846,9 @@ impl Supervisor {
         brief: &TaskBrief,
         capture_flags: Vec<Flag>,
     ) -> Result<Vec<Flag>, String> {
+        if let Some(e) = lock(&self.flags_fault).clone() {
+            return Err(e);
+        }
         let (h, user, b, hd, br, lim) = (
             self.harness.clone(),
             self.user.clone(),

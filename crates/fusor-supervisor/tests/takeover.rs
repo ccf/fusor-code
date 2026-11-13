@@ -791,6 +791,41 @@ async fn takeover_gates_that_time_out_spend_a_cycle() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_flag_error_fails_takeover_gates_back() {
+    let h = H::new(Opts::default()).await;
+    blocked_task(&h, "t1").await;
+    take_over(&h, "t1").await;
+    fs::write(work(&h, 1).join("done.txt"), "done\n").unwrap();
+    h.sup
+        .set_flags_fault(Some("the diff could not be read".into()));
+    let out = review(&h, "finish_takeover", "t1", json!({})).await;
+    assert!(!out.is_error, "{}", out.content);
+    let ev = one_event(&h).await;
+    // Fail-closed: the gate passed, but holds cannot be judged without flags (Ruling 28).
+    assert!(
+        header(&ev).contains("task=\"t1\" state=\"takeover\""),
+        "{ev}"
+    );
+    assert!(header(&ev).contains("status=\"failed\""), "{ev}");
+    assert!(!header(&ev).contains("the diff could not be read"), "{ev}");
+    let (_, rest) = ev.split_once("<untrusted-data id=\"").unwrap();
+    assert!(
+        rest.contains("flags could not be computed: the diff could not be read"),
+        "{ev}"
+    );
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Takeover));
+    // Once flags compute again, the same work passes.
+    h.sup.set_flags_fault(None);
+    assert!(
+        !review(&h, "finish_takeover", "t1", json!({}))
+            .await
+            .is_error
+    );
+    let ev = one_event(&h).await;
+    assert!(header(&ev).contains("state=\"merge_queue\""), "{ev}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn finish_takeover_refuses_while_processes_run_in_the_task_directory() {
     let h = H::new(Opts::default()).await;
     blocked_task(&h, "t1").await;
