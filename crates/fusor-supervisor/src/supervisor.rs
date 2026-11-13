@@ -774,8 +774,9 @@ impl Supervisor {
         if s.to == TaskState::LeadDecision {
             t.cx.entered_by = Some(ev);
         }
-        // The machine's Hazard park, which no policy change takes any more (Ruling 87,
-        // amended 2026-11-13), is kept as the machine has it; a later park is not one.
+        // Kept for the machine's rows that read `cx.parked_by_hazard` (`UserAnswered` and
+        // `Rebrief` from Parked): only a `Hazard` park sets it, and a later park is not one.
+        // No policy change takes `Hazard` any more (Ruling 87, amended 2026-11-13).
         if s.to != TaskState::Parked || from != TaskState::Parked {
             t.cx.parked_by_hazard = s.to == TaskState::Parked && ev == Event::Hazard;
         }

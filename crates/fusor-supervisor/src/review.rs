@@ -104,6 +104,12 @@ impl Supervisor {
         if let Some(r) = lock(&self.state).stopped.clone() {
             return Err(Stopped(r).message());
         }
+        // A restart is attended only (Ruling 87), whatever state the task is in.
+        if matches!(d, Decision::Restart) && !self.attended {
+            return Err(
+                "TaskReview rebrief: a restart (rebrief with no brief) is attended only".into(),
+            );
+        }
         let step = self.check_valid(task, &d)?;
         let restartable = {
             let st = lock(&self.state);

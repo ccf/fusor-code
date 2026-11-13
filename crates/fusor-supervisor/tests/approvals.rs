@@ -1,8 +1,9 @@
-//! Approvals, clocks, denial limits and policy-hash parking (Task 16): the supervisor's
+//! Approvals, clocks, denial limits and live policy changes (Task 16): the supervisor's
 //! approver wrapping for sidekicks (Rulings 12, 44 and 70), the step clock stopped while an
-//! ask is pending, the reviewer's denial limits, the `Hazard` park on a policy-file change and
-//! the attended restart under the new policy (Ruling 87). Fake providers, a fixture repo, a
-//! scripted user and a stub reviewer.
+//! ask is pending, the reviewer's denial limits, a policy-file change rebuilt and applied from
+//! the next tool call of every session, and the attended restart of a task claimed before it
+//! (Ruling 87, amended 2026-11-13). Fake providers, a fixture repo, a scripted user and a stub
+//! reviewer.
 
 mod common;
 
@@ -831,6 +832,7 @@ async fn restart_stays_refused_unattended() {
     assert!(!ev.contains("rebrief"), "{ev}");
     let out = review(&h, "rebrief", "t1", json!({})).await;
     assert!(out.is_error, "{}", out.content);
+    assert!(out.content.contains("attended only"), "{}", out.content);
     assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::LeadDecision));
     assert!(h.task_dir(1).join("work").is_dir());
     let pin = format!("refs/fusor/base/{}/t1", h.lead_id());
