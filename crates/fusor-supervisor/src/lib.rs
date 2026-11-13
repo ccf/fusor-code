@@ -5,8 +5,13 @@
 //! tasks drive it from the supervisor, the lead's tools, gates and the merge queue; every
 //! state change they make goes through [`machine::next`]. [`gates`] runs a task's acceptance
 //! commands in a fresh gate checkout, [`flags`] raises what the lead and the user review, and
-//! [`packet`] builds the review packet the lead reads.
+//! [`packet`] builds the review packet the lead reads. [`Supervisor`] starts a session's
+//! delegation, gives the lead its tools and inbox, and runs each task's sidekick.
 
+pub mod admit;
+pub mod base_fs;
+pub mod clock;
+pub mod events;
 pub mod flags;
 pub mod gates;
 pub mod limits;
@@ -14,5 +19,12 @@ pub mod machine;
 pub mod manifest;
 pub mod packet;
 pub mod protected;
+mod supervisor;
+mod task;
+mod tools;
 
+pub use admit::{QUOTES_A_NONCE, Refusal};
 pub use limits::Limits;
+pub use supervisor::{
+    PREPARING_COPY, SidekickConfig, Supervisor, SupervisorDeps, SupervisorError, result_cap,
+};

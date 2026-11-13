@@ -1,0 +1,246 @@
+//! Result events for the lead (Rulings 59 and 89).
+//!
+//! An event is a `<fusor_event>` header holding only runtime-generated values (state, status,
+//! check outcomes, flag kinds and counts), then one untrusted-data envelope per item: each
+//! report field, the paths with the diffstat and flag details, then the hunks. Each envelope
+//! draws its nonce when the event is built, after the report and gates are final. An item
+//! over its own limit, or one that would take the event over the page cap, is stored whole as
+//! a labelled blob and replaced by a trusted pointer line, which the lead reads through the
+//! labelled `ReadStored`. An item that cannot be wrapped is withheld.
+
+use fusor_protocol::BlobRef;
+use fusor_protocol::task::{
+    CheckOutcome, Finding, Flag, ReviewPacket, SidekickReport, TaskId, TaskState,
+};
+use fusor_tools::envelope::{Nonces, untrusted, withheld_notice};
+
+/// Characters each report field but `notes` may hold inline (Ruling 89).
+pub const FIELD_CHARS: usize = 4_000;
+
+/// Characters the paths and diffstat may hold inline, together (Ruling 89).
+pub const PATHS_CHARS: usize = 8_000;
+
+/// Characters kept free for each item still to come, so its pointer line always fits.
+const POINTER_RESERVE: usize = 400;
+
+/// One item of an event, before it is wrapped.
+pub struct Item {
+    /// The envelope's `source` and the blob's label: `report`, `findings`, `diff` or
+    /// `process`.
+    pub source: &'static str,
+    /// What the item is, for the envelope's `field` attribute and the pointer line.
+    pub field: &'static str,
+    pub body: String,
+    /// The most characters it may hold inline.
+    pub limit: usize,
+}
+
+/// Stores an item's body as a blob labelled with its source, for the lead's `ReadStored`.
+pub trait BlobSink {
+    fn store(&self, body: &str, source: &str) -> Option<BlobRef>;
+}
+
+/// The header line and items as one event of at most `cap` characters, given that `header`
+/// itself is short. Empty items are left out.
+pub fn build(
+    header: &str,
+    task: TaskId,
+    items: Vec<Item>,
+    nonces: &Nonces,
+    cap: usize,
+    sink: &dyn BlobSink,
+) -> String {
+    let task = task.to_string();
+    let mut out = header.to_owned();
+    let items: Vec<Item> = items.into_iter().filter(|i| !i.body.is_empty()).collect();
+    let count = items.len();
+    for (i, item) in items.into_iter().enumerate() {
+        let reserve = (count - i - 1) * POINTER_RESERVE;
+        let chars = item.body.chars().count();
+        let room = cap.saturating_sub(out.chars().count() + reserve + 1);
+        let piece = if chars > item.limit {
+            pointer(&item, chars, sink)
+        } else {
+            match untrusted(
+                nonces,
+                item.source,
+                &[("task", &task), ("field", item.field)],
+                &item.body,
+            ) {
+                Ok(w) if w.text.chars().count() <= room => w.text,
+                Ok(_) => pointer(&item, chars, sink),
+                Err(e) if e.withheld() => withheld_notice(item.source),
+                Err(e) => {
+                    tracing::error!(error = %e, "wrapping a result item failed; withheld");
+                    withheld_notice(item.source)
+                }
+            }
+        };
+        out.push('\n');
+        out.push_str(&piece);
+    }
+    out
+}
+
+/// The trusted line naming the blob that holds `item` whole, or the withheld notice if it
+/// could not be stored.
+fn pointer(item: &Item, chars: usize, sink: &dyn BlobSink) -> String {
+    match sink.store(&item.body, item.source) {
+        Some(r) => format!(
+            "[fusor: the {} ({chars} characters) is stored whole at {r}, labelled {}. Read it \
+             with ReadStored, which returns it one page at a time inside an untrusted-data \
+             envelope]",
+            item.field, item.source
+        ),
+        None => withheld_notice(item.source),
+    }
+}
+
+/// A state's name as the journal writes it.
+pub fn state_name(s: TaskState) -> String {
+    serde_json::to_value(s)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("{s:?}"))
+}
+
+/// A flag's kind, which is runtime-generated, as the journal writes it.
+pub fn flag_kind(f: &Flag) -> String {
+    serde_json::to_value(f)
+        .ok()
+        .and_then(|v| v.get("kind").and_then(|k| k.as_str()).map(str::to_owned))
+        .unwrap_or_else(|| "unknown".into())
+}
+
+/// `ok`-style names of check outcomes in gate-set order, and their counts.
+pub fn checks_line(
+    order: &[String],
+    checks: &std::collections::BTreeMap<String, CheckOutcome>,
+) -> String {
+    if order.is_empty() {
+        return "checks: none".into();
+    }
+    let names: Vec<String> = order
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let o = checks
+                .get(c)
+                .and_then(|o| serde_json::to_value(o).ok())
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "not_run".into());
+            format!("{}={o}", i + 1)
+        })
+        .collect();
+    format!(
+        "checks (acceptance commands by number): {}",
+        names.join(" ")
+    )
+}
+
+/// Flag kinds with counts, in first-raised order.
+pub fn flags_line(flags: &[Flag]) -> String {
+    let mut kinds: Vec<(String, usize)> = Vec::new();
+    for f in flags {
+        let k = flag_kind(f);
+        match kinds.iter_mut().find(|(n, _)| *n == k) {
+            Some((_, c)) => *c += 1,
+            None => kinds.push((k, 1)),
+        }
+    }
+    if kinds.is_empty() {
+        return "flags: none".into();
+    }
+    let parts: Vec<String> = kinds.iter().map(|(k, c)| format!("{k} x{c}")).collect();
+    format!("flags: {}", parts.join(", "))
+}
+
+/// The report's fields as items, in Ruling 89's order.
+pub fn report_items(r: &SidekickReport, notes_limit: usize) -> Vec<Item> {
+    vec![
+        Item {
+            source: "report",
+            field: "notes",
+            body: r.notes.clone(),
+            limit: notes_limit,
+        },
+        Item {
+            source: "report",
+            field: "open_questions",
+            body: r
+                .open_questions
+                .iter()
+                .map(|q| format!("- {q}\n"))
+                .collect(),
+            limit: FIELD_CHARS,
+        },
+        Item {
+            source: "findings",
+            field: "findings",
+            body: findings_text(&r.findings),
+            limit: FIELD_CHARS,
+        },
+    ]
+}
+
+fn findings_text(f: &[Finding]) -> String {
+    f.iter()
+        .map(|x| {
+            format!(
+                "{}:{}-{}\n{}\n",
+                x.path.display(),
+                x.start_line,
+                x.end_line,
+                x.quote
+            )
+        })
+        .collect()
+}
+
+/// The paths with their diffstat and the flag details, then the hunks, as items.
+pub fn diff_items(packet: &ReviewPacket, flags: &[Flag], hunk_chars: usize) -> Vec<Item> {
+    let mut paths = String::new();
+    for d in &packet.diffstat {
+        let kind = serde_json::to_value(d.change)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        paths.push_str(&format!(
+            "{kind} +{} -{} {}\n",
+            d.added,
+            d.removed,
+            d.path.display()
+        ));
+    }
+    for o in &packet.omitted {
+        paths.push_str(&format!(
+            "omitted from the packet ({} lines): {}\n",
+            o.lines,
+            o.path.display()
+        ));
+    }
+    for f in flags {
+        if let Ok(s) = serde_json::to_string(f) {
+            paths.push_str(&format!("flag {s}\n"));
+        }
+    }
+    let hunks: String = packet
+        .hunks
+        .iter()
+        .map(|h| format!("--- {}\n{}\n{}", h.path.display(), h.header, h.text))
+        .collect();
+    vec![
+        Item {
+            source: "diff",
+            field: "paths",
+            body: paths,
+            limit: PATHS_CHARS,
+        },
+        Item {
+            source: "diff",
+            field: "hunks",
+            body: hunks,
+            limit: hunk_chars.max(1),
+        },
+    ]
+}

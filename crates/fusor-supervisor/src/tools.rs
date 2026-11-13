@@ -1,0 +1,625 @@
+//! The lead's harness tools (`Plan`, `Delegate`, `TaskReview`, `ReadDiff`) and the
+//! sidekick's `Report`.
+//!
+//! Each lead tool's schema is a flat object: an `action` enum, the per-action fields optional,
+//! and `additionalProperties: false` (Ruling 50). Per-action required fields are checked here,
+//! with an error naming what is missing. The embedded `TaskBrief` schema carries no `$ref`
+//! (Ruling 81).
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use fusor_protocol::ToolSpec;
+use fusor_protocol::journal::JournalEntry;
+use fusor_protocol::plan::{PlanEntry, StepStatus};
+use fusor_protocol::task::{
+    SidekickReport, StepId, TaskBrief, TaskId, TaskState, brief_schema, parse_model_input,
+};
+use fusor_tools::envelope::{Cursor, PAGE_RESERVE, page_cap, untrusted, withheld_notice};
+use fusor_tools::{Tool, ToolCtx, ToolOutput};
+use schemars::generate::SchemaSettings;
+use serde_json::{Map, Value, json};
+
+use crate::admit::QUOTES_A_NONCE;
+use crate::machine::{self, Counters, Event};
+use crate::supervisor::{State, Supervisor};
+use crate::task::Task;
+
+pub(crate) fn lead_tools(sup: &Arc<Supervisor>) -> Vec<Box<dyn Tool>> {
+    vec![
+        Box::new(PlanTool(sup.clone())),
+        Box::new(DelegateTool(sup.clone())),
+        Box::new(TaskReviewTool(sup.clone())),
+        Box::new(ReadDiffTool(sup.clone())),
+    ]
+}
+
+/// The input's fields, refusing unknown ones and a missing or unknown `action`.
+fn fields<'a>(
+    tool: &str,
+    input: &'a Value,
+    actions: &[&str],
+    allowed: &[&str],
+) -> Result<(&'a str, &'a Map<String, Value>), ToolOutput> {
+    let Some(map) = input.as_object() else {
+        return Err(ToolOutput::error(format!(
+            "{tool}: the input must be a JSON object"
+        )));
+    };
+    let unknown: Vec<&str> = map
+        .keys()
+        .map(String::as_str)
+        .filter(|k| *k != "action" && !allowed.contains(k))
+        .collect();
+    if !unknown.is_empty() {
+        return Err(ToolOutput::error(format!(
+            "{tool}: unknown fields: {}",
+            unknown.join(", ")
+        )));
+    }
+    let Some(action) = map.get("action").and_then(Value::as_str) else {
+        return Err(ToolOutput::error(format!(
+            "{tool}: missing `action`, which is one of {}",
+            actions.join(", ")
+        )));
+    };
+    if !actions.contains(&action) {
+        return Err(ToolOutput::error(format!(
+            "{tool}: unknown action `{action}`; it is one of {}",
+            actions.join(", ")
+        )));
+    }
+    Ok((action, map))
+}
+
+/// The required field `name` of `tool action`.
+fn need<'a>(
+    tool: &str,
+    action: &str,
+    m: &'a Map<String, Value>,
+    name: &str,
+) -> Result<&'a Value, ToolOutput> {
+    m.get(name)
+        .ok_or_else(|| ToolOutput::error(format!("{tool} {action}: missing `{name}`")))
+}
+
+fn need_str<'a>(
+    tool: &str,
+    action: &str,
+    m: &'a Map<String, Value>,
+    name: &str,
+) -> Result<&'a str, ToolOutput> {
+    need(tool, action, m, name)?
+        .as_str()
+        .ok_or_else(|| ToolOutput::error(format!("{tool} {action}: `{name}` must be a string")))
+}
+
+fn step_id(tool: &str, s: &str) -> Result<StepId, ToolOutput> {
+    s.parse()
+        .map_err(|e| ToolOutput::error(format!("{tool}: {e}")))
+}
+
+fn task_id(tool: &str, s: &str) -> Result<TaskId, ToolOutput> {
+    s.parse()
+        .map_err(|e| ToolOutput::error(format!("{tool}: {e}")))
+}
+
+fn id_schema(prefix: &str, what: &str) -> Value {
+    json!({"type": "string", "pattern": format!("^{prefix}(0|[1-9][0-9]*)$"), "description": what})
+}
+
+fn try_out(r: Result<ToolOutput, ToolOutput>) -> ToolOutput {
+    r.unwrap_or_else(|e| e)
+}
+
+// ---- Plan ----
+
+pub(crate) struct PlanTool(Arc<Supervisor>);
+
+const PLAN_ACTIONS: [&str; 4] = ["add", "supersede", "retract", "show"];
+
+#[async_trait]
+impl Tool for PlanTool {
+    fn name(&self) -> &'static str {
+        "Plan"
+    }
+
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "Plan".into(),
+            description: "The session's plan: an append-only list of steps. `add` a step \
+                (`text`, optional `security_sensitive`), `supersede` a step (`step`, `reason`, \
+                optional replacement `text`), `retract` a step whose text must no longer reach \
+                anyone (`step`, `reason`), or `show` the plan. Sidekicks see the active steps \
+                that are not security-sensitive."
+                .into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": PLAN_ACTIONS},
+                    "text": {"type": "string", "description": "add, supersede: the step's text"},
+                    "security_sensitive": {"type": "boolean", "description": "add: never delegate the step, and keep its text from sidekicks"},
+                    "step": id_schema("s", "supersede, retract: the step"),
+                    "reason": {"type": "string", "description": "supersede, retract: why"}
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn call(&self, input: Value, _ctx: &ToolCtx) -> ToolOutput {
+        try_out(self.run(&input))
+    }
+}
+
+impl PlanTool {
+    fn run(&self, input: &Value) -> Result<ToolOutput, ToolOutput> {
+        let sup = &self.0;
+        let (action, m) = fields(
+            "Plan",
+            input,
+            &PLAN_ACTIONS,
+            &["text", "security_sensitive", "step", "reason"],
+        )?;
+        if action == "show" {
+            let r = sup.plan().render();
+            return Ok(ToolOutput::ok(if r.is_empty() {
+                "the plan is empty".into()
+            } else {
+                r
+            }));
+        }
+        let text = match action {
+            "add" => Some(need_str("Plan", action, m, "text")?),
+            "supersede" => m.get("text").and_then(Value::as_str),
+            _ => None,
+        };
+        if let Some(t) = text
+            && sup.check_lead_text(t).is_err()
+        {
+            return Err(ToolOutput::error(format!(
+                "Plan {action}: {QUOTES_A_NONCE}"
+            )));
+        }
+        let mut st = sup.state.lock().unwrap_or_else(|e| e.into_inner());
+        let stopped = |s: crate::supervisor::Stopped| ToolOutput::error(s.message());
+        match action {
+            "add" => {
+                let step = StepId(st.next_step);
+                let entry = PlanEntry::Add {
+                    step,
+                    text: text.unwrap_or_default().to_owned(),
+                    security_sensitive: m
+                        .get("security_sensitive")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    lead_owned: false,
+                };
+                sup.append(
+                    &mut st,
+                    &JournalEntry::Plan {
+                        entry: entry.clone(),
+                    },
+                )
+                .map_err(stopped)?;
+                st.next_step += 1;
+                st.plan.push(entry);
+                Ok(ToolOutput::ok(format!("added {step}")))
+            }
+            _ => {
+                let step = step_id("Plan", need_str("Plan", action, m, "step")?)?;
+                let reason = need_str("Plan", action, m, "reason")?.to_owned();
+                let plan = fusor_protocol::plan::Plan::fold(&st.plan);
+                match plan.step(step).map(|s| s.status) {
+                    None => return Err(ToolOutput::error(format!("there is no step {step}"))),
+                    Some(StepStatus::Retracted) => {
+                        return Err(ToolOutput::error(format!("step {step} is retracted")));
+                    }
+                    Some(StepStatus::Superseded) if action == "supersede" => {
+                        return Err(ToolOutput::error(format!(
+                            "step {step} is already superseded"
+                        )));
+                    }
+                    _ => {}
+                }
+                if action == "retract" {
+                    let entry = PlanEntry::Retract { step, reason };
+                    sup.append(
+                        &mut st,
+                        &JournalEntry::Plan {
+                            entry: entry.clone(),
+                        },
+                    )
+                    .map_err(stopped)?;
+                    st.plan.push(entry);
+                    return Ok(ToolOutput::ok(format!("retracted {step}")));
+                }
+                let mut by = None;
+                if let Some(t) = text {
+                    let new = StepId(st.next_step);
+                    let add = PlanEntry::Add {
+                        step: new,
+                        text: t.to_owned(),
+                        security_sensitive: plan.step(step).is_some_and(|s| s.security_sensitive),
+                        lead_owned: false,
+                    };
+                    sup.append(&mut st, &JournalEntry::Plan { entry: add.clone() })
+                        .map_err(stopped)?;
+                    st.next_step += 1;
+                    st.plan.push(add);
+                    by = Some(new);
+                }
+                let entry = PlanEntry::Supersede { step, by, reason };
+                sup.append(
+                    &mut st,
+                    &JournalEntry::Plan {
+                        entry: entry.clone(),
+                    },
+                )
+                .map_err(stopped)?;
+                st.plan.push(entry);
+                Ok(ToolOutput::ok(match by {
+                    Some(b) => format!("superseded {step} by {b}"),
+                    None => format!("superseded {step}"),
+                }))
+            }
+        }
+    }
+}
+
+// ---- Delegate ----
+
+pub(crate) struct DelegateTool(Arc<Supervisor>);
+
+const DELEGATE_ACTIONS: [&str; 3] = ["start", "status", "cancel"];
+
+#[async_trait]
+impl Tool for DelegateTool {
+    fn name(&self) -> &'static str {
+        "Delegate"
+    }
+
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "Delegate".into(),
+            description: "Hands a plan step to a sidekick. `start` (`step`, `brief`) returns \
+                at once with the task's id; its result arrives later as an event. `status` \
+                (optional `task`) lists tasks. `cancel` (`task`, `reason`) stops a task and \
+                keeps its directory."
+                .into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": DELEGATE_ACTIONS},
+                    "step": id_schema("s", "start: the plan step"),
+                    "brief": brief_schema(),
+                    "task": id_schema("t", "status, cancel: the task"),
+                    "reason": {"type": "string", "description": "cancel: why"}
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn call(&self, input: Value, _ctx: &ToolCtx) -> ToolOutput {
+        match self.run(&input).await {
+            Ok(o) | Err(o) => o,
+        }
+    }
+}
+
+impl DelegateTool {
+    async fn run(&self, input: &Value) -> Result<ToolOutput, ToolOutput> {
+        let sup = &self.0;
+        let (action, m) = fields(
+            "Delegate",
+            input,
+            &DELEGATE_ACTIONS,
+            &["step", "brief", "task", "reason"],
+        )?;
+        match action {
+            "start" => {
+                let step = step_id("Delegate", need_str("Delegate", action, m, "step")?)?;
+                let raw = need("Delegate", action, m, "brief")?;
+                // The nonce check runs on the brief as written, before it is parsed.
+                if sup.check_lead_text(&raw.to_string()).is_err() {
+                    return Err(ToolOutput::error(format!(
+                        "Delegate start: {QUOTES_A_NONCE}"
+                    )));
+                }
+                let brief: TaskBrief = parse_model_input(raw.clone()).map_err(|e| {
+                    ToolOutput::error(format!("Delegate start: the brief is invalid: {e}"))
+                })?;
+                let (text, enveloped) = sup
+                    .delegate_start(step, brief)
+                    .await
+                    .map_err(|e| ToolOutput::error(format!("Delegate start refused: {e}")))?;
+                let mut out = ToolOutput::ok(text);
+                if enveloped {
+                    out.untrusted = Some("paths".into());
+                }
+                Ok(out)
+            }
+            "status" => {
+                let task = match m.get("task").and_then(Value::as_str) {
+                    Some(t) => Some(task_id("Delegate", t)?),
+                    None => None,
+                };
+                sup.status(task)
+                    .map(ToolOutput::ok)
+                    .map_err(ToolOutput::error)
+            }
+            _ => {
+                let task = task_id("Delegate", need_str("Delegate", action, m, "task")?)?;
+                let reason = need_str("Delegate", action, m, "reason")?;
+                sup.cancel_task(task, reason)
+                    .await
+                    .map(ToolOutput::ok)
+                    .map_err(ToolOutput::error)
+            }
+        }
+    }
+}
+
+// ---- TaskReview ----
+
+pub(crate) struct TaskReviewTool(Arc<Supervisor>);
+
+/// Each `TaskReview` action and the machine event it feeds, in the order the schema lists
+/// them. `give_up` from Takeover is `TakeoverCannot`.
+pub(crate) const REVIEW_ACTIONS: [(&str, Event); 11] = [
+    ("accept", Event::Accept),
+    ("reject", Event::Reject),
+    ("answer", Event::Answer),
+    ("raise_budget", Event::RaiseBudget),
+    ("rebrief", Event::Rebrief),
+    ("split", Event::Split),
+    ("take_over", Event::TakeOver),
+    ("give_up", Event::GiveUp),
+    ("keep_superseded", Event::KeepSuperseded),
+    ("override_gate", Event::GatesOverridden),
+    ("finish_takeover", Event::TakeoverDone),
+];
+
+/// The `TaskReview` actions the machine accepts for `t` now.
+pub(crate) fn valid_actions(sup: &Supervisor, st: &State, t: &Task) -> Vec<&'static str> {
+    let Some(step) = st.steps.get(&t.step) else {
+        return Vec::new();
+    };
+    REVIEW_ACTIONS
+        .iter()
+        .filter(|(name, ev)| {
+            let ev = match (*name, t.state) {
+                ("give_up", TaskState::Takeover) => Event::TakeoverCannot,
+                _ => *ev,
+            };
+            let mut c = Counters {
+                step: step.counters,
+                task: t.counters,
+            };
+            machine::next(t.state, &ev, &mut c, &t.cx, &sup.limits).is_ok()
+        })
+        .map(|(name, _)| *name)
+        .collect()
+}
+
+#[async_trait]
+impl Tool for TaskReviewTool {
+    fn name(&self) -> &'static str {
+        "TaskReview"
+    }
+
+    fn spec(&self) -> ToolSpec {
+        let actions: Vec<&str> = REVIEW_ACTIONS.iter().map(|(n, _)| *n).collect();
+        ToolSpec {
+            name: "TaskReview".into(),
+            description: "Decides on a task that waits for you: `accept`, `reject` (`hints`), \
+                `answer` (`text`), `raise_budget`, `rebrief` (`brief`), `split` (`briefs`), \
+                `take_over`, `give_up`, `keep_superseded`, `override_gate` (`reason`) or \
+                `finish_takeover`. The task's event lists the actions valid for it."
+                .into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": actions},
+                    "task": id_schema("t", "the task"),
+                    "hints": {"type": "array", "items": {"type": "string"}, "description": "reject: what to fix"},
+                    "text": {"type": "string", "description": "answer: the answer"},
+                    "brief": brief_schema(),
+                    "briefs": {"type": "array", "items": brief_schema(), "description": "split: the new briefs"},
+                    "reason": {"type": "string", "description": "override_gate: why"}
+                },
+                "required": ["action", "task"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn call(&self, input: Value, _ctx: &ToolCtx) -> ToolOutput {
+        let actions: Vec<&str> = REVIEW_ACTIONS.iter().map(|(n, _)| *n).collect();
+        if let Err(e) = fields(
+            "TaskReview",
+            &input,
+            &actions,
+            &["task", "hints", "text", "brief", "briefs", "reason"],
+        ) {
+            return e;
+        }
+        let _ = &self.0;
+        ToolOutput::error("TaskReview: decisions are not available in this build yet")
+    }
+}
+
+// ---- ReadDiff ----
+
+pub(crate) struct ReadDiffTool(Arc<Supervisor>);
+
+#[async_trait]
+impl Tool for ReadDiffTool {
+    fn name(&self) -> &'static str {
+        "ReadDiff"
+    }
+
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "ReadDiff".into(),
+            description: "Reads one file's part of a task's diff against its base, one page \
+                at a time, inside an untrusted-data envelope. The note after it gives the \
+                `start_line` and `start_column` to continue from."
+                .into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "task": id_schema("t", "the task"),
+                    "path": {"type": "string", "description": "the file's path in the repository"},
+                    "start_line": {"type": "integer", "minimum": 1},
+                    "start_column": {"type": "integer", "minimum": 0},
+                    "end_line": {"type": "integer", "minimum": 1}
+                },
+                "required": ["task", "path"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn call(&self, input: Value, ctx: &ToolCtx) -> ToolOutput {
+        match self.run(&input, ctx).await {
+            Ok(o) | Err(o) => o,
+        }
+    }
+}
+
+impl ReadDiffTool {
+    async fn run(&self, input: &Value, ctx: &ToolCtx) -> Result<ToolOutput, ToolOutput> {
+        let Some(m) = input.as_object() else {
+            return Err(ToolOutput::error(
+                "ReadDiff: the input must be a JSON object",
+            ));
+        };
+        let allowed = ["task", "path", "start_line", "start_column", "end_line"];
+        if let Some(k) = m.keys().find(|k| !allowed.contains(&k.as_str())) {
+            return Err(ToolOutput::error(format!("ReadDiff: unknown field `{k}`")));
+        }
+        let task = task_id("ReadDiff", need_str("ReadDiff", "", m, "task")?)?;
+        let path = need_str("ReadDiff", "", m, "path")?.to_owned();
+        let num = |k: &str| {
+            m.get(k)
+                .and_then(Value::as_u64)
+                .map(|n| n.min(u64::from(u32::MAX)) as u32)
+        };
+        let from = Cursor {
+            line: num("start_line").unwrap_or(1).max(1),
+            column: num("start_column").unwrap_or(0),
+        };
+        let end = num("end_line");
+        let (base, head) = self.0.diff_range(task).map_err(ToolOutput::error)?;
+        let budget = page_cap(ctx.cap_chars()) - PAGE_RESERVE;
+        let h = self.0.harness().clone();
+        let page = tokio::task::spawn_blocking(move || {
+            crate::packet::read_diff(
+                &h,
+                &base,
+                &head,
+                std::path::Path::new(&path),
+                from,
+                end,
+                budget,
+            )
+        })
+        .await
+        .map_err(|_| ToolOutput::error("ReadDiff: the read panicked"))?
+        .map_err(|e| {
+            // A git error can quote sidekick-written paths: it reaches the lead enveloped.
+            match untrusted(
+                &self.0.nonces,
+                "diff",
+                &[("task", &task.to_string())],
+                &e.to_string(),
+            ) {
+                Ok(w) => ToolOutput {
+                    content: format!("ReadDiff failed; the error follows\n{}", w.text),
+                    is_error: true,
+                    pointer: None,
+                    untrusted: Some("diff".into()),
+                },
+                Err(_) => ToolOutput::error(withheld_notice("diff")),
+            }
+        })?;
+        if page.text.is_empty() {
+            return Ok(ToolOutput::ok(format!(
+                "[fusor: {task}'s diff has nothing for that path from that position]"
+            )));
+        }
+        let note = match page.next {
+            Some(c) => format!(
+                "[fusor: more follows; call ReadDiff again with start_line {} and start_column {}]",
+                c.line, c.column
+            ),
+            None => "[fusor: the end of this file's diff]".into(),
+        };
+        match untrusted(
+            &self.0.nonces,
+            "diff",
+            &[("task", &task.to_string())],
+            &page.text,
+        ) {
+            Ok(w) => Ok(ToolOutput {
+                content: format!("{}\n{note}", w.text),
+                is_error: false,
+                pointer: None,
+                untrusted: Some("diff".into()),
+            }),
+            Err(_) => Err(ToolOutput::error(withheld_notice("diff"))),
+        }
+    }
+}
+
+// ---- Report ----
+
+/// The sidekick's final tool: its call ends the session's work (Ruling 67).
+pub(crate) struct ReportTool;
+
+/// `SidekickReport`'s schema with every subschema inlined and no titles (Ruling 81).
+pub(crate) fn report_schema() -> Value {
+    let generator = SchemaSettings::draft2020_12()
+        .with(|s| {
+            s.inline_subschemas = true;
+            s.meta_schema = None;
+        })
+        .into_generator();
+    let mut schema = generator
+        .into_root_schema_for::<SidekickReport>()
+        .to_value();
+    if let Some(m) = schema.as_object_mut() {
+        m.remove("title");
+        m.remove("$schema");
+    }
+    schema
+}
+
+#[async_trait]
+impl Tool for ReportTool {
+    fn name(&self) -> &'static str {
+        "Report"
+    }
+
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "Report".into(),
+            description: "Ends your task. Call it once, when the work is done (`claimed_status` \
+                `done`) or you cannot go on (`blocked`, with your questions). Keep `notes` \
+                under 200 words."
+                .into(),
+            input_schema: report_schema(),
+        }
+    }
+
+    async fn call(&self, input: Value, _ctx: &ToolCtx) -> ToolOutput {
+        match parse_model_input::<SidekickReport>(input) {
+            Ok(_) => ToolOutput::ok("report received"),
+            Err(e) => ToolOutput::error(format!("Report: invalid input: {e}; call it again")),
+        }
+    }
+}

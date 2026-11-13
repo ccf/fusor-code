@@ -1,0 +1,2033 @@
+//! The supervisor: session start, the lead's inbox, delegation, the sidekick run and result
+//! events.
+//!
+//! Every state change goes through [`machine::next`] and is journalled as `TaskMoved` before
+//! its side effects, through [`Supervisor::append`], which stops the supervisor on the first
+//! journal failure (Ruling 63).
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime};
+
+use async_trait::async_trait;
+use fusor_agent::{
+    Approver, CreatedSession, Inbox, LeadConfig, LeadEvent, Pause, SafePoint, Session, SessionDeps,
+    SpendMeter, TurnOutcome, sidekick_system,
+};
+use fusor_config::{
+    ConfigPaths, DEFAULT_CAP_CHARS, OnDemand, TasksDirError, TrustState, load_launch_instructions,
+};
+use fusor_git::merge::{self, MergeOutcome};
+use fusor_git::snapshot;
+use fusor_git::task_fs::create_private_dir;
+use fusor_git::{
+    BorrowerFactory, CaptureError, CheckoutFactory, GitError, HarnessRepo, LandingLock, TasksRoot,
+    UserRepo, capture, diff,
+};
+use fusor_policy::{Policy, PolicyOverlay, hash_policy_files};
+use fusor_protocol::journal::{JournalEntry, LandMode};
+use fusor_protocol::plan::{Plan, PlanEntry};
+use fusor_protocol::task::{
+    Budget, ClaimedStatus, Flag, GitSha, PlanRef, ReviewPacket, SidekickReport, Status, StepId,
+    TaskBrief, TaskEnvelope, TaskId, TaskKind, TaskResult, TaskState, parse_model_input,
+};
+use fusor_protocol::{AgentRole, CacheTtl, Effort, ModelRef, ParentRef};
+use fusor_provider::Provider;
+use fusor_provider::pricing::PriceTable;
+use fusor_provider::retry::{Clock, RetryPolicy};
+use fusor_store::SessionStore;
+use fusor_tools::envelope::{Cursor, Nonces, PAGE_RESERVE, page, page_cap, untrusted};
+use fusor_tools::reap::{self, TaskMark};
+use fusor_tools::task_env::sidekick_env;
+use fusor_tools::{Exec, ProcessGroups, StoredBlobs, Tool, ToolRegistry};
+use rust_decimal::Decimal;
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+
+use crate::base_fs::BaseTreeFs;
+use crate::clock::StepClock;
+use crate::events::{self, BlobSink, Item};
+use crate::flags;
+use crate::gates::{
+    Baseline, GateMode, GateReport, GateRun, GateSet, GateVerdict, LogAt, LogSink, gate_commit,
+    run_gates,
+};
+use crate::limits::Limits;
+use crate::machine::{self, Counters, Cx, Event, Invalid};
+use crate::packet::{self, PacketError};
+use crate::task::{StepState, Task, TaskInbox, render_brief};
+
+/// The most characters one result event holds: M0's default `output.capChars`, floored as
+/// Ruling 84 says.
+pub fn result_cap() -> usize {
+    page_cap(DEFAULT_CAP_CHARS)
+}
+
+/// What to tell the user before the first delegation creates the harness repo, whose first
+/// creation checks every object it copies (about 40 s on a kernel-sized repo).
+pub const PREPARING_COPY: &str = "fusor: preparing a private copy of the repository for delegation; the first time can take \
+     a minute on a large repository";
+
+/// The sidekick's model and how its processes run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidekickConfig {
+    pub model: ModelRef,
+    pub effort: Effort,
+    /// `sidekick.keepRemoteCredentials` (Ruling 16).
+    pub keep_remote: bool,
+}
+
+/// What the supervisor is built from (Ruling 65's construction order).
+pub struct SupervisorDeps {
+    pub store: Arc<SessionStore>,
+    /// The lead's session, created in the store before the lead's `Session`; a clone of the
+    /// `CreatedSession` the lead's `Session` is built with.
+    pub lead: CreatedSession,
+    /// The harness repo for the user's repo. Its first creation is slow: print
+    /// [`PREPARING_COPY`] before `HarnessRepo::open_or_create`.
+    pub harness: Arc<HarnessRepo>,
+    pub user: UserRepo,
+    pub paths: ConfigPaths,
+    pub provider: Arc<dyn Provider>,
+    pub prices: PriceTable,
+    /// The lead's policy, without its overlay.
+    pub base_policy: Policy,
+    pub lead_overlay: Arc<PolicyOverlay>,
+    pub approver: Arc<dyn Approver>,
+    pub exec: Arc<dyn Exec>,
+    /// Builds task and gate checkouts; `None` for [`BorrowerFactory`] over the tasks root
+    /// [`Supervisor::start`] opens.
+    pub checkouts: Option<Arc<dyn CheckoutFactory>>,
+    pub clock: Arc<dyn Clock>,
+    pub limits: Limits,
+    pub sidekick: SidekickConfig,
+    pub attended: bool,
+    pub land: LandMode,
+    pub approve_exec_config: bool,
+    /// The lead session's nonces, shared with its `Session` (Ruling 59). `OsNonces` outside
+    /// tests.
+    pub nonces: Arc<Nonces>,
+    /// The lead session's labelled blobs, shared with its `Session` (Ruling 69).
+    pub stored: Arc<StoredBlobs>,
+    /// The session ceiling's meter (Ruling 17), the end of every sidekick meter chain.
+    pub session_meter: Arc<SpendMeter>,
+    pub rng_seed: u64,
+    /// The lead's cancel token (Ruling 64).
+    pub cancel: CancellationToken,
+    /// The environment sidekick and gate environments are built from; `None` for the
+    /// process environment.
+    pub parent_env: Option<BTreeMap<String, String>>,
+}
+
+/// Why the supervisor could not start.
+#[derive(Debug)]
+pub enum SupervisorError {
+    /// `--approve-exec-config` in an attended session (Ruling 68).
+    UpFrontApprovalAttended,
+    /// The tasks root is misplaced or cannot be created (Ruling 76).
+    TasksDir(TasksDirError),
+    /// The first snapshot failed: `-p` falls back to no delegation (Ruling 77).
+    Snapshot(CaptureError),
+    Io(io::Error),
+    Git(GitError),
+    /// A journal write failed.
+    Journal(String),
+}
+
+impl fmt::Display for SupervisorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UpFrontApprovalAttended => {
+                f.write_str("--approve-exec-config applies only to unattended runs (-p)")
+            }
+            Self::TasksDir(e) => write!(f, "{e}"),
+            Self::Snapshot(e) => write!(f, "the first snapshot failed: {e}"),
+            Self::Io(e) => write!(f, "{e}"),
+            Self::Git(e) => write!(f, "{e}"),
+            Self::Journal(e) => write!(f, "writing the journal failed: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for SupervisorError {}
+
+/// The supervisor has stopped after a journal failure (Ruling 63).
+#[derive(Debug, Clone)]
+pub(crate) struct Stopped(pub String);
+
+impl Stopped {
+    pub fn message(&self) -> String {
+        format!(
+            "the supervisor stopped ({}); nothing more is delegated in this session",
+            self.0
+        )
+    }
+}
+
+/// Why a move did not happen.
+#[derive(Debug)]
+pub(crate) enum MoveError {
+    Invalid(Invalid),
+    Stopped(Stopped),
+    NoTask,
+}
+
+pub(crate) struct State {
+    pub plan: Vec<PlanEntry>,
+    pub next_step: u32,
+    pub next_task: u32,
+    next_snapshot: u32,
+    next_gate: u32,
+    pub tasks: BTreeMap<TaskId, Task>,
+    pub steps: BTreeMap<StepId, StepState>,
+    events: Vec<LeadEvent>,
+    pub human: Vec<String>,
+    /// The tasks the last reminder named (Ruling 51).
+    reminded: Option<Vec<TaskId>>,
+    pub stopped: Option<String>,
+    /// The last snapshot applied to the tip, and its tree.
+    synced: (GitSha, GitSha),
+    /// Path sets already noted as conflicting (Ruling 86).
+    noted_conflicts: HashSet<Vec<PathBuf>>,
+    /// Takeovers per kind, for the circuit breaker (Task 15 counts them).
+    pub takeovers: BTreeMap<String, u32>,
+    rng: fastrand::Rng,
+}
+
+/// The supervisor of one lead session.
+pub struct Supervisor {
+    pub(crate) store: Arc<SessionStore>,
+    pub(crate) lead: CreatedSession,
+    /// The lead session's id, as harness refs and marks name it.
+    pub(crate) session: String,
+    pub(crate) harness: Arc<HarnessRepo>,
+    pub(crate) user: UserRepo,
+    /// The config paths, with `tasks_dir` the canonical tasks root.
+    pub(crate) paths: ConfigPaths,
+    pub(crate) root: TasksRoot,
+    pub(crate) session_dir: PathBuf,
+    provider: Arc<dyn Provider>,
+    prices: PriceTable,
+    pub(crate) base_policy: Policy,
+    pub(crate) lead_overlay: Arc<PolicyOverlay>,
+    pub(crate) approver: Arc<dyn Approver>,
+    exec: Arc<dyn Exec>,
+    checkouts: Arc<dyn CheckoutFactory>,
+    clock: Arc<dyn Clock>,
+    pub(crate) limits: Limits,
+    sidekick: SidekickConfig,
+    pub(crate) attended: bool,
+    pub(crate) nonces: Arc<Nonces>,
+    stored: Arc<StoredBlobs>,
+    session_meter: Arc<SpendMeter>,
+    cancel: CancellationToken,
+    parent_env: BTreeMap<String, String>,
+    integration_ref: String,
+    cache_ttl: CacheTtl,
+    pub(crate) state: Mutex<State>,
+    notify: Notify,
+}
+
+/// Every tool call of the lead and every task driver reads and writes [`State`] through this
+/// lock; nothing holds it across an await.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The process environment, skipping entries that are not UTF-8.
+fn process_env() -> BTreeMap<String, String> {
+    std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect()
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    tokio::task::spawn_blocking(f).await.ok()
+}
+
+impl Supervisor {
+    /// Starts the supervisor for the lead session `deps.lead` (Rulings 65, 68, 76, 77 and
+    /// 91) and returns it with the lead's inbox.
+    pub async fn start(
+        deps: SupervisorDeps,
+    ) -> Result<(Arc<Supervisor>, Arc<dyn Inbox>), SupervisorError> {
+        if deps.approve_exec_config && deps.attended {
+            return Err(SupervisorError::UpFrontApprovalAttended);
+        }
+        let canonical = deps
+            .paths
+            .check_tasks_dir(deps.user.root())
+            .map_err(SupervisorError::TasksDir)?;
+        let root = TasksRoot::open(&canonical).map_err(SupervisorError::Io)?;
+        let session = deps.lead.id().to_string();
+        let session_dir = root.path().join(&session);
+        if !session_dir.is_dir() {
+            create_private_dir(&root, root.path(), &session).map_err(SupervisorError::Io)?;
+        }
+        let lock_held = LandingLock::acquire(&deps.paths.fusor_dir, &deps.user, || {})
+            .await
+            .map_err(SupervisorError::Io)?;
+        let (h, user) = (deps.harness.clone(), deps.user.clone());
+        let caps = deps.limits.capture;
+        let to_ref = format!("refs/fusor/snapshot/{session}/1");
+        let snap = blocking(move || {
+            let s = snapshot::take(&h, &user, &lock_held, &to_ref, caps);
+            drop(lock_held);
+            s
+        })
+        .await
+        .ok_or_else(|| SupervisorError::Io(io::Error::other("the snapshot task panicked")))?
+        .map_err(SupervisorError::Snapshot)?;
+        let integration_ref = format!("refs/fusor/integration/{session}");
+        deps.harness
+            .update_ref(&integration_ref, &snap.commit, None)
+            .map_err(SupervisorError::Git)?;
+        let branch = deps.user.branch().map_err(SupervisorError::Git)?;
+        let init = JournalEntry::SessionInit {
+            repo: deps.user.root().to_path_buf(),
+            harness_repo: deps.harness.path().to_path_buf(),
+            integration_ref: integration_ref.clone(),
+            base: snap.commit.clone(),
+            branch,
+            attended: deps.attended,
+            land: deps.land,
+            approve_exec_config: deps.approve_exec_config,
+            policy_hashes: hash_policy_files(&deps.paths, deps.user.root(), None),
+        };
+        deps.store
+            .journal_append(deps.lead.lock(), &init)
+            .map_err(|e| SupervisorError::Journal(e.to_string()))?;
+        let mut paths = deps.paths.clone();
+        paths.tasks_dir = root.path().to_path_buf();
+        let checkouts = deps.checkouts.clone().unwrap_or_else(|| {
+            Arc::new(BorrowerFactory::new(deps.harness.clone(), &root)) as Arc<dyn CheckoutFactory>
+        });
+        let cache_ttl = deps.lead.meta().cache_ttl;
+        let sup = Arc::new(Supervisor {
+            store: deps.store,
+            session,
+            harness: deps.harness,
+            user: deps.user,
+            paths,
+            root,
+            session_dir,
+            provider: deps.provider,
+            prices: deps.prices,
+            base_policy: deps.base_policy,
+            lead_overlay: deps.lead_overlay,
+            approver: deps.approver,
+            exec: deps.exec,
+            checkouts,
+            clock: deps.clock,
+            limits: deps.limits,
+            sidekick: deps.sidekick,
+            attended: deps.attended,
+            nonces: deps.nonces,
+            stored: deps.stored,
+            session_meter: deps.session_meter,
+            cancel: deps.cancel.clone(),
+            parent_env: deps.parent_env.unwrap_or_else(process_env),
+            integration_ref,
+            cache_ttl,
+            state: Mutex::new(State {
+                plan: Vec::new(),
+                next_step: 1,
+                next_task: 1,
+                next_snapshot: 2,
+                next_gate: 1,
+                tasks: BTreeMap::new(),
+                steps: BTreeMap::new(),
+                events: Vec::new(),
+                human: Vec::new(),
+                reminded: None,
+                stopped: None,
+                synced: (snap.commit, snap.tree),
+                noted_conflicts: HashSet::new(),
+                takeovers: BTreeMap::new(),
+                rng: fastrand::Rng::with_seed(deps.rng_seed),
+            }),
+            notify: Notify::new(),
+            lead: deps.lead,
+        });
+        // The lead's cancel token is the supervisor's (Ruling 64).
+        let weak = Arc::downgrade(&sup);
+        let cancel = deps.cancel;
+        tokio::spawn(async move {
+            cancel.cancelled().await;
+            if let Some(sup) = weak.upgrade() {
+                sup.interrupt().await;
+            }
+        });
+        let inbox: Arc<dyn Inbox> = Arc::new(LeadInbox(sup.clone()));
+        Ok((sup, inbox))
+    }
+
+    /// The lead's harness tools, in order: `Plan`, `Delegate`, `TaskReview` and `ReadDiff`.
+    pub fn lead_tools(self: &Arc<Self>) -> Vec<Box<dyn Tool>> {
+        crate::tools::lead_tools(self)
+    }
+
+    /// The lead session's id.
+    pub fn session_id(&self) -> &str {
+        &self.session
+    }
+
+    /// The integration ref, `refs/fusor/integration/<session>`.
+    pub fn integration_ref(&self) -> &str {
+        &self.integration_ref
+    }
+
+    /// The canonical tasks root.
+    pub fn tasks_root(&self) -> &Path {
+        self.root.path()
+    }
+
+    /// `<tasks root>/<session>/<task>`.
+    pub fn task_dir(&self, task: TaskId) -> PathBuf {
+        self.session_dir.join(task.to_string())
+    }
+
+    /// The policy a sidekick of `task` runs under: `Policy::for_worker` over the lead's base
+    /// policy, with `task`'s directory and `work/` (Rulings 15 and 62).
+    pub fn worker_policy(
+        &self,
+        task: TaskId,
+        caps: &fusor_protocol::task::Capabilities,
+    ) -> Result<Policy, fusor_policy::CapabilityRuleError> {
+        let dir = self.task_dir(task);
+        Policy::for_worker(
+            &self.base_policy,
+            &dir,
+            &dir.join("work"),
+            &self.paths,
+            self.user.root(),
+            caps,
+        )
+    }
+
+    /// A task's state, if it exists.
+    pub fn task_state(&self, task: TaskId) -> Option<TaskState> {
+        lock(&self.state).tasks.get(&task).map(|t| t.state)
+    }
+
+    /// Journals a human message without queueing it: `-p`'s prompt, which the lead already
+    /// gets as its first user message.
+    pub fn record_human_message(&self, text: &str) {
+        let mut st = lock(&self.state);
+        let e = JournalEntry::HumanMessage {
+            text: text.to_owned(),
+        };
+        if self.append(&mut st, &e).is_ok() {
+            st.human.push(text.to_owned());
+        }
+    }
+
+    /// Journals a human message typed mid-session and queues it for the lead.
+    pub fn human_message(&self, text: &str) {
+        let mut st = lock(&self.state);
+        let e = JournalEntry::HumanMessage {
+            text: text.to_owned(),
+        };
+        if self.append(&mut st, &e).is_ok() {
+            st.human.push(text.to_owned());
+            self.queue(&mut st, LeadEvent::human(text));
+        }
+    }
+
+    /// Appends `e` to the lead session's journal. The first failure stops the supervisor
+    /// (Ruling 63): nothing is journalled after it, live tasks are cancelled and their
+    /// processes reaped, they count as Parked in memory, and the lead is told.
+    pub(crate) fn append(&self, st: &mut State, e: &JournalEntry) -> Result<(), Stopped> {
+        if let Some(r) = &st.stopped {
+            return Err(Stopped(r.clone()));
+        }
+        match self.store.journal_append(self.lead.lock(), e) {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let reason = format!("writing the journal failed: {err}");
+                self.stop_locked(st, &reason);
+                Err(Stopped(reason))
+            }
+        }
+    }
+
+    fn stop_locked(&self, st: &mut State, reason: &str) {
+        st.stopped = Some(reason.to_owned());
+        let mut reap = Vec::new();
+        for t in st.tasks.values_mut().filter(|t| t.live()) {
+            t.cancel.cancel();
+            t.state = TaskState::Parked;
+            if let Some(m) = &t.mark {
+                reap.push((t.dir.clone(), m.clone()));
+            }
+        }
+        for s in st.steps.values() {
+            s.clock.stop();
+        }
+        let text = format!(
+            "<fusor_event kind=\"supervisor_stopped\">\n{}; live tasks were stopped and are \
+             parked\n</fusor_event>",
+            Stopped(reason.to_owned()).message()
+        );
+        self.queue(st, LeadEvent::runtime(text));
+        std::thread::spawn(move || {
+            for (dir, mark) in reap {
+                reap::kill_marked_in(&dir, mark.mark(), &[&mark]);
+            }
+        });
+    }
+
+    /// Queues an event for the lead and wakes its inbox.
+    pub(crate) fn queue(&self, st: &mut State, ev: LeadEvent) {
+        st.events.push(ev);
+        st.reminded = None;
+        self.notify.notify_waiters();
+    }
+
+    /// Moves `task` on `ev` through the machine, journalling `TaskMoved` first.
+    pub(crate) fn move_task(&self, task: TaskId, ev: Event) -> Result<TaskState, MoveError> {
+        let mut st = lock(&self.state);
+        self.move_locked(&mut st, task, ev)
+    }
+
+    pub(crate) fn move_locked(
+        &self,
+        st: &mut State,
+        task: TaskId,
+        ev: Event,
+    ) -> Result<TaskState, MoveError> {
+        if let Some(r) = &st.stopped {
+            return Err(MoveError::Stopped(Stopped(r.clone())));
+        }
+        let (from, step_id, cx, task_counters) = {
+            let t = st.tasks.get(&task).ok_or(MoveError::NoTask)?;
+            (t.state, t.step, t.cx, t.counters)
+        };
+        let step_counters = st.steps.get(&step_id).ok_or(MoveError::NoTask)?.counters;
+        let mut c = Counters {
+            step: step_counters,
+            task: task_counters,
+        };
+        let s = machine::next(from, &ev, &mut c, &cx, &self.limits).map_err(MoveError::Invalid)?;
+        let e = JournalEntry::TaskMoved {
+            task,
+            from,
+            to: s.to,
+            event: format!("{ev:?}"),
+            attempt: c.task.attempt,
+        };
+        self.append(st, &e).map_err(MoveError::Stopped)?;
+        let t = st.tasks.get_mut(&task).ok_or(MoveError::NoTask)?;
+        t.state = s.to;
+        t.counters = c.task;
+        if s.to == TaskState::LeadDecision {
+            t.cx.entered_by = Some(ev);
+        }
+        let step = st.steps.get_mut(&step_id).ok_or(MoveError::NoTask)?;
+        step.counters = c.step;
+        if matches!(s.to, TaskState::Running | TaskState::Gates) {
+            step.clock.start();
+        } else {
+            step.clock.stop();
+        }
+        self.notify.notify_waiters();
+        Ok(s.to)
+    }
+
+    /// Journals that `task` was parked and why.
+    fn parked(&self, task: TaskId, reason: &str) {
+        let mut st = lock(&self.state);
+        let _ = self.append(
+            &mut st,
+            &JournalEntry::Parked {
+                task,
+                reason: reason.to_owned(),
+            },
+        );
+    }
+
+    fn journal(&self, e: &JournalEntry) -> Result<(), Stopped> {
+        let mut st = lock(&self.state);
+        self.append(&mut st, e)
+    }
+
+    /// The plan as its entries leave it.
+    pub(crate) fn plan(&self) -> Plan {
+        Plan::fold(&lock(&self.state).plan)
+    }
+
+    // ---- Delegate start ----
+
+    /// `Delegate start` (Rulings 33, 62, 85 and 86): admits the brief, snapshots and syncs,
+    /// clamps the budget, journals `TaskClaimed`, creates the task directory and starts the
+    /// task. The text is `{task, state: "queued"}`, with a trusted note and a `paths`
+    /// envelope the first time a set of paths conflicts in `-p`.
+    pub(crate) async fn delegate_start(
+        self: &Arc<Self>,
+        step: StepId,
+        brief: TaskBrief,
+    ) -> Result<(String, bool), String> {
+        if let Some(r) = lock(&self.state).stopped.clone() {
+            return Err(Stopped(r).message());
+        }
+        self.admit_brief(step, &brief).await.map_err(|r| r.0)?;
+        {
+            let st = lock(&self.state);
+            if let Some(t) = st.tasks.values().find(|t| t.step == step && t.live()) {
+                return Err(format!(
+                    "step {step} already has task {} in {}; use TaskReview on it",
+                    t.id,
+                    events::state_name(t.state)
+                ));
+            }
+        }
+        let note = self.snapshot_and_sync().await?;
+        let budget = Budget {
+            usd_cents: brief
+                .budget
+                .usd_cents
+                .min(self.limits.step_budget_max_cents),
+            wall_clock_s: brief.budget.wall_clock_s.min(self.limits.step_budget_max_s),
+        };
+        let mut brief = brief;
+        brief.budget = budget;
+        let tip = self
+            .harness
+            .resolve(&self.integration_ref)
+            .ok()
+            .flatten()
+            .ok_or_else(|| "the integration branch cannot be read".to_owned())?;
+        let id = {
+            let mut st = lock(&self.state);
+            let id = TaskId(st.next_task);
+            let envelope = TaskEnvelope {
+                task_id: id,
+                base_sha: tip,
+                plan_ref: PlanRef {
+                    step,
+                    version: st.plan.len() as u64,
+                },
+            };
+            let claim = JournalEntry::TaskClaimed {
+                task: id,
+                envelope: envelope.clone(),
+                brief: brief.clone(),
+            };
+            self.append(&mut st, &claim).map_err(|s| s.message())?;
+            st.next_task += 1;
+            st.steps.entry(step).or_insert_with(|| {
+                let limit = Decimal::new(i64::from(budget.usd_cents), 2);
+                StepState {
+                    meter: Arc::new(SpendMeter::new(
+                        Some(limit),
+                        Some(self.session_meter.clone()),
+                    )),
+                    counters: Default::default(),
+                    clock: Arc::new(StepClock::new(
+                        self.clock.clone(),
+                        Duration::from_secs(u64::from(budget.wall_clock_s)),
+                    )),
+                }
+            });
+            let step_meter = st.steps[&step].meter.clone();
+            let attempt = st
+                .tasks
+                .values()
+                .filter(|t| t.step == step)
+                .map(|t| t.counters.attempt)
+                .max()
+                .unwrap_or(0);
+            let mut cx = Cx::new(brief.kind);
+            cx.unattended = !self.attended;
+            st.tasks.insert(
+                id,
+                Task {
+                    id,
+                    step,
+                    envelope,
+                    state: TaskState::Queued,
+                    counters: machine::TaskCounters {
+                        attempt,
+                        once: Default::default(),
+                    },
+                    cx,
+                    dir: self.task_dir(id),
+                    cancel: self.cancel.child_token(),
+                    head: None,
+                    share: Arc::new(SpendMeter::new(None, Some(step_meter))),
+                    mark: None,
+                    claimed_at: SystemTime::now(),
+                    baseline: None,
+                    busy: true,
+                    brief,
+                },
+            );
+            id
+        };
+        if let Err(e) = create_private_dir(&self.root, &self.session_dir, &id.to_string()) {
+            let _ = self.move_task(id, Event::Cancel);
+            return Err(format!(
+                "task {id} was claimed but its directory could not be created ({e}); it is \
+                 cancelled"
+            ));
+        }
+        let sup = self.clone();
+        tokio::spawn(async move {
+            sup.clone().drive(id).await;
+            sup.idle(id);
+        });
+        let mut text = format!("{{\"task\":\"{id}\",\"state\":\"queued\"}}");
+        let mut enveloped = false;
+        if let Some(paths) = note {
+            let body: String = paths.iter().map(|p| format!("{}\n", p.display())).collect();
+            let budget = result_cap() - PAGE_RESERVE - text.len();
+            let p = page(&body, Cursor { line: 1, column: 0 }, budget);
+            let more = if p.next.is_some() {
+                " The list is cut short."
+            } else {
+                ""
+            };
+            match untrusted(&self.nonces, "paths", &[], p.text) {
+                Ok(w) => {
+                    text.push_str(&format!(
+                        "\n[fusor: the tree did not sync with the integration branch: your \
+                         edits conflict with merged work on the paths below. The sync was \
+                         skipped and the task starts from the integration branch; do not edit \
+                         those paths.{more}]\n{}",
+                        w.text
+                    ));
+                    enveloped = true;
+                }
+                Err(_) => text.push_str(&format!(
+                    "\n[fusor: the tree did not sync with the integration branch; the sync \
+                     was skipped. {}]",
+                    fusor_tools::envelope::withheld_notice("paths")
+                )),
+            }
+        }
+        Ok((text, enveloped))
+    }
+
+    /// The pre-delegation snapshot and sync (Rulings 33, 85 and 86): `Ok(Some(paths))` when a
+    /// `-p` sync conflicted on paths not noted before.
+    async fn snapshot_and_sync(&self) -> Result<Option<Vec<PathBuf>>, String> {
+        let held = LandingLock::acquire(&self.paths.fusor_dir, &self.user, || {})
+            .await
+            .map_err(|e| format!("the landing lock cannot be taken: {e}"))?;
+        let n = {
+            let mut st = lock(&self.state);
+            let n = st.next_snapshot;
+            st.next_snapshot += 1;
+            n
+        };
+        let to_ref = format!("refs/fusor/snapshot/{}/{n}", self.session);
+        let (h, user, caps) = (self.harness.clone(), self.user.clone(), self.limits.capture);
+        let (snap, held) = blocking(move || {
+            let s = snapshot::take(&h, &user, &held, &to_ref, caps);
+            (s, held)
+        })
+        .await
+        .ok_or_else(|| "the snapshot task panicked".to_owned())?;
+        let snap = snap.map_err(|e| {
+            format!("the snapshot of your tree failed, so nothing was delegated: {e}")
+        })?;
+        let (synced_commit, synced_tree) = lock(&self.state).synced.clone();
+        if snap.tree == synced_tree {
+            self.journal(&JournalEntry::Snapshot {
+                commit: snap.commit,
+                synced_tree,
+                ungated_commit: None,
+            })
+            .map_err(|s| s.message())?;
+            drop(held);
+            return Ok(None);
+        }
+        let h = self.harness.clone();
+        let tip = h
+            .resolve(&self.integration_ref)
+            .ok()
+            .flatten()
+            .ok_or_else(|| "the integration branch cannot be read".to_owned())?;
+        let (h2, base, theirs, tip2) = (h.clone(), synced_commit, snap.commit.clone(), tip.clone());
+        let merged = blocking(move || merge::three_way(&h2, &base, &tip2, &theirs))
+            .await
+            .ok_or_else(|| "the sync task panicked".to_owned())?
+            .map_err(|e| format!("the sync failed: {e}"))?;
+        let result = match merged {
+            MergeOutcome::Clean { tree } => {
+                let commit = merge::commit(
+                    &h,
+                    &tree,
+                    std::slice::from_ref(&tip),
+                    "fusor: lead edits (ungated)\n",
+                )
+                .map_err(|e| format!("the sync failed: {e}"))?;
+                self.journal(&JournalEntry::Snapshot {
+                    commit: snap.commit.clone(),
+                    synced_tree: snap.tree.clone(),
+                    ungated_commit: Some(commit.clone()),
+                })
+                .map_err(|s| s.message())?;
+                merge::advance(&h, &self.integration_ref, &commit, &tip)
+                    .map_err(|e| format!("the sync failed: {e}"))?;
+                lock(&self.state).synced = (snap.commit, snap.tree);
+                Ok(None)
+            }
+            MergeOutcome::Conflict { paths } if self.attended => {
+                drop(paths);
+                Err(
+                    "your tree conflicts with merged work that has not landed yet; settle the \
+                     held landing first, then delegate again"
+                        .to_owned(),
+                )
+            }
+            MergeOutcome::Conflict { paths } => {
+                let mut st = lock(&self.state);
+                self.append(
+                    &mut st,
+                    &JournalEntry::SyncSkipped {
+                        paths: paths.clone(),
+                    },
+                )
+                .map_err(|s| s.message())?;
+                Ok(st.noted_conflicts.insert(paths.clone()).then_some(paths))
+            }
+        };
+        drop(held);
+        result
+    }
+
+    // ---- the task driver ----
+
+    /// Runs task `id` from Queued until it hands back to the lead or ends.
+    async fn drive(self: Arc<Self>, id: TaskId) {
+        if self.move_task(id, Event::SlotFree).is_err() {
+            return;
+        }
+        if let Err(e) = self.setup(id).await {
+            self.setup_failed(id, &e);
+            return;
+        }
+        let mut note = String::new();
+        loop {
+            let outcome = match self.run_sidekick(id, &note).await {
+                Ok(o) => o,
+                Err(e) => {
+                    self.setup_failed(id, &e);
+                    return;
+                }
+            };
+            let cancelled = lock(&self.state)
+                .tasks
+                .get(&id)
+                .is_none_or(|t| t.cancel.is_cancelled() || t.state != TaskState::Running);
+            if cancelled {
+                return;
+            }
+            match self.after_run(id, outcome).await {
+                Next::Again(n) => note = n,
+                Next::Done => return,
+            }
+        }
+    }
+
+    /// The task's driver has finished with it.
+    fn idle(&self, id: TaskId) {
+        if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
+            t.busy = false;
+        }
+        self.notify.notify_waiters();
+    }
+
+    /// Builds the task's checkout and its directories and marker.
+    async fn setup(&self, id: TaskId) -> Result<(), String> {
+        let (dir, base) = {
+            let st = lock(&self.state);
+            let t = &st.tasks[&id];
+            (t.dir.clone(), t.envelope.base_sha.clone())
+        };
+        let (root, f) = (self.root.clone(), self.checkouts.clone());
+        let pin = format!("refs/fusor/base/{}/{id}", self.session);
+        let mark_text = format!("{}/{id}", self.session);
+        let mark = blocking(move || -> Result<TaskMark, String> {
+            for d in ["tmp", "cache", "notes"] {
+                create_private_dir(&root, &dir, d).map_err(|e| format!("{d}: {e}"))?;
+            }
+            let mark =
+                TaskMark::create(&root, &dir, &mark_text).map_err(|e| format!("mark: {e}"))?;
+            f.checkout(&base, &dir.join("work"), &pin)
+                .map_err(|e| format!("checkout: {e}"))?;
+            Ok(mark)
+        })
+        .await
+        .ok_or_else(|| "the setup task panicked".to_owned())??;
+        if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
+            t.mark = Some(Arc::new(mark));
+        }
+        Ok(())
+    }
+
+    /// A task that could not be set up or started goes to Lead decision with the error.
+    fn setup_failed(&self, id: TaskId, error: &str) {
+        let mut to = self.move_task(id, Event::Crashed);
+        if matches!(to, Ok(TaskState::Running)) {
+            to = self.move_task(id, Event::Crashed);
+        }
+        let Ok(state) = to else { return };
+        let header = format!(
+            "<fusor_event kind=\"task\" task=\"{id}\" state=\"{}\" status=\"failed\">\nthe task \
+             could not be set up or started; the error follows\n</fusor_event>",
+            events::state_name(state)
+        );
+        let items = vec![Item {
+            source: "diff",
+            field: "error",
+            body: error.to_owned(),
+            limit: events::FIELD_CHARS,
+        }];
+        let text = events::build(&header, id, items, &self.nonces, result_cap(), self);
+        self.deliver(id, text);
+    }
+
+    /// Runs one sidekick session on task `id`.
+    async fn run_sidekick(&self, id: TaskId, note: &str) -> Result<TurnOutcome, String> {
+        let (brief, envelope, dir, clock, share, mark, cancel, attempt, step) = {
+            let st = lock(&self.state);
+            let t = &st.tasks[&id];
+            let s = &st.steps[&t.step];
+            (
+                t.brief.clone(),
+                t.envelope.clone(),
+                t.dir.clone(),
+                s.clock.clone(),
+                t.share.clone(),
+                t.mark.clone(),
+                t.cancel.clone(),
+                t.counters.attempt,
+                t.step,
+            )
+        };
+        let mark = mark.ok_or("the task has no marker")?;
+        let work = dir.join("work");
+        let policy = self
+            .worker_policy(id, &brief.capabilities)
+            .map_err(|e| e.to_string())?;
+        let (h, base, w) = (
+            self.harness.clone(),
+            envelope.base_sha.clone(),
+            work.clone(),
+        );
+        let base_fs = blocking(move || BaseTreeFs::new(h, &base, &w))
+            .await
+            .ok_or("listing the base tree panicked")?
+            .map_err(|e| e.to_string())?;
+        let base_fs = Arc::new(base_fs);
+        let mut sk_paths = self.paths.clone();
+        sk_paths.cwd = work.clone();
+        sk_paths.project_root = work.clone();
+        let (instructions, _) =
+            load_launch_instructions(&sk_paths, base_fs.as_ref(), &|_| TrustState::Trusted);
+        let on_demand = OnDemand::new(&sk_paths, &instructions, base_fs.as_ref());
+        let system = sidekick_system(&self.plan().sidekick_prefix(), &instructions);
+        let cfg = LeadConfig {
+            model: self.sidekick.model.clone(),
+            effort: self.sidekick.effort,
+            max_tokens: LeadConfig::DEFAULT_MAX_TOKENS,
+            cache_ttl: self.cache_ttl,
+            max_turns: None,
+            budget_usd: None,
+            retry: RetryPolicy::default(),
+            cap_chars: DEFAULT_CAP_CHARS,
+            final_tool: Some("Report"),
+            role: AgentRole::Sidekick,
+            delegation: false,
+        };
+        let meta = cfg.meta(
+            &work,
+            &work,
+            policy.unattended,
+            self.clock.utc_now(),
+            AgentRole::Sidekick,
+            Some(ParentRef {
+                session: self.session.clone(),
+                task: id,
+                attempt: attempt + 1,
+            }),
+        );
+        let created = CreatedSession::child(&self.store, self.lead.lock(), meta)
+            .map_err(|e| format!("creating the sidekick session: {e}"))?;
+        let env = sidekick_env(
+            &self.parent_env,
+            &dir,
+            mark.mark(),
+            self.sidekick.keep_remote,
+        );
+        let cap_clock = clock.clone();
+        let deps = SessionDeps {
+            provider: self.provider.clone(),
+            tools: ToolRegistry::sidekick_default().with(Box::new(crate::tools::ReportTool)),
+            policy,
+            store: self.store.clone(),
+            prices: self.prices.clone(),
+            instructions: Vec::new(),
+            on_demand: Some(on_demand),
+            groups: Arc::new(ProcessGroups::guarded()),
+            clock: self.clock.clone(),
+            cwd: work.clone(),
+            project_root: work.clone(),
+            session: Some(created),
+            approver: self.approver.clone(),
+            overlay: Arc::new(PolicyOverlay::new()),
+            inbox: Some(Arc::new(TaskInbox { clock })),
+            meter: Arc::new(SpendMeter::new(None, Some(share))),
+            task: Some(id),
+            parent_env: Some(env),
+            timeout_cap: Some(Arc::new(move || Some(cap_clock.remaining()))),
+            system: Some(system),
+            stored: None,
+            nonces: None,
+            on_demand_fs: Some(base_fs),
+            task_mark: Some(mark),
+        };
+        let mut session = Session::new(deps, cfg).map_err(|e| e.to_string())?;
+        let prompt = render_brief(&envelope, &brief, note);
+        let outcome = session.run(prompt, cancel.child_token()).await;
+        let spent = lock(&self.state).steps[&step].meter.spent();
+        let _ = self.journal(&JournalEntry::StepSpend { step, usd: spent });
+        Ok(outcome)
+    }
+
+    /// Acts on a sidekick session's outcome.
+    async fn after_run(&self, id: TaskId, outcome: TurnOutcome) -> Next {
+        let (event, report) = match outcome {
+            TurnOutcome::Reported { report } => match parse_model_input::<SidekickReport>(report) {
+                Ok(r) if r.claimed_status == ClaimedStatus::Done => (Event::ReportDone, Some(r)),
+                Ok(r) => (Event::ReportBlocked { window: false }, Some(r)),
+                Err(_) => (Event::Malformed, None),
+            },
+            TurnOutcome::Completed { .. } => (Event::Malformed, None),
+            TurnOutcome::BudgetReached | TurnOutcome::Interrupted => (Event::BudgetEnded, None),
+            _ => (Event::Crashed, None),
+        };
+        let (report, truncated) = match report {
+            Some(r) => {
+                let (notes, cut) =
+                    cut_notes(&r.notes, self.limits.notes_words, self.limits.notes_chars);
+                (SidekickReport { notes, ..r }, cut)
+            }
+            None => (empty_report(), false),
+        };
+        let mut flags = Vec::new();
+        if truncated {
+            flags.push(Flag::NotesTruncated);
+        }
+        match event {
+            Event::ReportDone => self.report_done(id, report, flags).await,
+            Event::Malformed | Event::Crashed => match self.move_task(id, event) {
+                Ok(TaskState::Running) => Next::Again(
+                    "Your previous session ended without a valid Report call. Finish the task \
+                     and call Report."
+                        .into(),
+                ),
+                Ok(state) => {
+                    self.hand_back(id, state, Status::Failed, report, flags, None, Extra::None);
+                    Next::Done
+                }
+                Err(_) => Next::Done,
+            },
+            _ => {
+                let status = match event {
+                    Event::BudgetEnded => Status::OverBudget,
+                    _ => Status::Blocked,
+                };
+                if let Ok(state) = self.move_task(id, event) {
+                    self.hand_back(id, state, status, report, flags, None, Extra::None);
+                }
+                Next::Done
+            }
+        }
+    }
+
+    /// `Report Done`: reap, check for foreign processes, capture, then gates (Edit) or the
+    /// citation check (Query).
+    async fn report_done(&self, id: TaskId, report: SidekickReport, mut flags: Vec<Flag>) -> Next {
+        let (dir, mark, claimed_at, kind) = {
+            let st = lock(&self.state);
+            let t = &st.tasks[&id];
+            (t.dir.clone(), t.mark.clone(), t.claimed_at, t.brief.kind)
+        };
+        let Some(mark) = mark else { return Next::Done };
+        let reaped = self.reap_own(&dir, &mark).await;
+        for (f, marked) in reaped
+            .spared
+            .iter()
+            .map(|f| (f, f.marked.is_some()))
+            .chain(reaped.failed.iter().map(|(f, _)| (f, true)))
+        {
+            let _ = self.journal(&JournalEntry::ProcessLeftover {
+                task: Some(id),
+                pid: f.pid.as_raw_nonzero().get(),
+                cmd: f.cmd.clone(),
+                marked,
+            });
+        }
+        let unreadable_since = reaped.unreadable.iter().any(|u| u.start >= claimed_at);
+        if !reaped.spared.is_empty() || unreadable_since {
+            let ev = if self.attended {
+                Event::ForeignProcess
+            } else {
+                Event::NeedsPerson
+            };
+            let Ok(state) = self.move_task(id, ev) else {
+                return Next::Done;
+            };
+            if state == TaskState::Parked {
+                self.parked(id, "foreign_process");
+            }
+            let pids: Vec<String> = reaped
+                .spared
+                .iter()
+                .map(|f| f.pid.as_raw_nonzero().get().to_string())
+                .collect();
+            let cmds: String = reaped
+                .spared
+                .iter()
+                .map(|f| format!("{}: {}\n", f.pid.as_raw_nonzero().get(), f.cmd))
+                .collect();
+            self.hand_back(
+                id,
+                state,
+                Status::Done,
+                report,
+                flags,
+                None,
+                Extra::Foreign {
+                    pids: pids.join(" "),
+                    unreadable: reaped.unreadable.len(),
+                    cmds,
+                },
+            );
+            return Next::Done;
+        }
+        let Ok(state) = self.move_task(id, Event::ReportDone) else {
+            return Next::Done;
+        };
+        if kind == TaskKind::Query || state == TaskState::CitationCheck {
+            // Task 14 checks citations; until then the findings go to the lead as they are.
+            if let Ok(state) = self.move_task(id, Event::CitationsChecked) {
+                self.hand_back(id, state, Status::Done, report, flags, None, Extra::None);
+            }
+            return Next::Done;
+        }
+        self.gates(id, report, &mut flags).await
+    }
+
+    /// Kills and reaps the processes carrying the task's mark (Ruling 73). A process this
+    /// process forks holds every open descriptor, the marker included, until it executes, so
+    /// a scan can find a fork of another thread carrying the mark for a moment; the reap is
+    /// run again while only such processes are left. What remains is spared.
+    async fn reap_own(&self, dir: &Path, mark: &Arc<TaskMark>) -> reap::Reaped {
+        const PASSES: usize = 5;
+        let own = mark.mark().to_owned();
+        let mut last = reap::Reaped::default();
+        for pass in 0..PASSES {
+            let (d, m) = (dir.to_path_buf(), mark.clone());
+            last = blocking(move || reap::kill_marked_in(&d, m.mark(), &[&m]))
+                .await
+                .unwrap_or_default();
+            let transient = last
+                .spared
+                .iter()
+                .any(|f| f.marked.as_deref() == Some(own.as_str()));
+            let foreign = last
+                .spared
+                .iter()
+                .any(|f| f.marked.as_deref() != Some(own.as_str()));
+            if !transient || foreign || pass + 1 == PASSES {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        last
+    }
+
+    /// Capture, flags, gates and the packet for task `id` in Gates.
+    async fn gates(&self, id: TaskId, report: SidekickReport, flags: &mut Vec<Flag>) -> Next {
+        let (dir, base, brief, attempt) = {
+            let st = lock(&self.state);
+            let t = &st.tasks[&id];
+            (
+                t.dir.clone(),
+                t.envelope.base_sha.clone(),
+                t.brief.clone(),
+                t.counters.attempt,
+            )
+        };
+        let mut tries = 0;
+        let captured = loop {
+            tries += 1;
+            let to_ref = if tries == 1 {
+                format!("refs/fusor/capture/{}/{id}/{}", self.session, attempt + 1)
+            } else {
+                format!(
+                    "refs/fusor/capture/{}/{id}/{}-{tries}",
+                    self.session,
+                    attempt + 1
+                )
+            };
+            let (h, user, work, b, caps) = (
+                self.harness.clone(),
+                self.user.clone(),
+                dir.join("work"),
+                base.clone(),
+                self.limits.capture,
+            );
+            let r = blocking(move || -> Result<fusor_git::Capture, String> {
+                let mut src = user.ignore_sources().map_err(|e| e.to_string())?;
+                src.info_exclude.push(h.path().join("info").join("exclude"));
+                let msg = "fusor: capture of a task's work\n";
+                capture(&h, &work, &b, &to_ref, &src, &BTreeMap::new(), caps, msg)
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap_or_else(|| Err("the capture task panicked".into()));
+            match r {
+                Ok(c) => break Ok(c),
+                Err(e) => match self.move_task(id, Event::GatesFlaky) {
+                    Ok(TaskState::Gates) => continue,
+                    Ok(state) => break Err((state, e)),
+                    Err(_) => return Next::Done,
+                },
+            }
+        };
+        let cap = match captured {
+            Ok(c) => c,
+            Err((state, e)) => {
+                self.hand_back(
+                    id,
+                    state,
+                    Status::Failed,
+                    report,
+                    flags.clone(),
+                    None,
+                    Extra::Error(format!("the capture failed: {e}")),
+                );
+                return Next::Done;
+            }
+        };
+        let head = cap.commit.clone();
+        if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
+            t.head = Some(head.clone());
+        }
+        let (h, user, b, hd, br, lim, cf) = (
+            self.harness.clone(),
+            self.user.clone(),
+            base.clone(),
+            head.clone(),
+            brief.clone(),
+            self.limits.clone(),
+            cap.flags.clone(),
+        );
+        let computed = blocking(move || -> Result<Vec<Flag>, String> {
+            let changes = diff::changes(&h, &b, &hd).map_err(|e| e.to_string())?;
+            let programs = user.program_paths().map_err(|e| e.to_string())?;
+            let read = |sha: &str| GitSha::parse(sha).ok().and_then(|s| h.read_blob(&s).ok());
+            Ok(flags::compute(&changes, &br, &programs, cf, &read, &lim))
+        })
+        .await
+        .unwrap_or_else(|| Err("the flag task panicked".into()));
+        let mut notes = Vec::new();
+        match computed {
+            Ok(f) => {
+                for x in f {
+                    if !flags.contains(&x) {
+                        flags.push(x);
+                    }
+                }
+            }
+            Err(e) => notes.push(format!("flags could not be computed: {e}")),
+        }
+        let set = GateSet::new(brief.acceptance.clone(), Vec::new());
+        let order: Vec<String> = set.acceptance.iter().map(|c| c.command.clone()).collect();
+        let mut gate_report;
+        loop {
+            gate_report = self.run_task_gates(id, &set, &base, &head, &brief).await;
+            for f in &gate_report.flags {
+                if !flags.contains(f) {
+                    flags.push(f.clone());
+                }
+            }
+            let ev = match gate_report.verdict {
+                GateVerdict::Pass => Event::GatesPassed,
+                GateVerdict::Fail => Event::GatesFailed,
+                GateVerdict::Retry => Event::GatesFlaky,
+            };
+            match self.move_task(id, ev) {
+                Ok(TaskState::Gates) => continue,
+                Ok(state) => {
+                    break self
+                        .after_gates(
+                            id,
+                            state,
+                            report,
+                            flags,
+                            &gate_report,
+                            &order,
+                            &base,
+                            &head,
+                            &brief,
+                            notes,
+                        )
+                        .await;
+                }
+                Err(_) => return Next::Done,
+            }
+        }
+    }
+
+    /// The packet, the result and the next step after a task's gates decided.
+    #[allow(clippy::too_many_arguments)]
+    async fn after_gates(
+        &self,
+        id: TaskId,
+        mut state: TaskState,
+        report: SidekickReport,
+        flags: &mut [Flag],
+        gr: &GateReport,
+        order: &[String],
+        base: &GitSha,
+        head: &GitSha,
+        brief: &TaskBrief,
+        mut notes: Vec<String>,
+    ) -> Next {
+        for log in &gr.logs {
+            if let Some(n) = log.truncated {
+                let i = order
+                    .iter()
+                    .position(|c| *c == log.command)
+                    .map_or(0, |i| i + 1);
+                let at = match &log.at {
+                    LogAt::File(p) => p
+                        .file_name()
+                        .map(|f| format!("notes/{}", f.to_string_lossy()))
+                        .unwrap_or_default(),
+                    LogAt::Blob(r) => r.to_string(),
+                };
+                notes.push(format!(
+                    "the log of command {i}, try {} was {n} bytes and is truncated to its head \
+                     and tail ({at})",
+                    log.try_no
+                ));
+            }
+        }
+        let sample = {
+            let mut st = lock(&self.state);
+            let drawn = st.rng.u8(0..100) < self.limits.full_packet_sample_pct;
+            let _ = self.append(&mut st, &JournalEntry::SampleDraw { task: id, drawn });
+            drawn
+        };
+        let (h, b, hd, br, fl, lim) = (
+            self.harness.clone(),
+            base.clone(),
+            head.clone(),
+            brief.clone(),
+            flags.to_vec(),
+            self.limits.clone(),
+        );
+        let built = blocking(move || packet::build(&h, &b, &hd, &br, &fl, sample, &lim))
+            .await
+            .unwrap_or_else(|| {
+                Err(PacketError::Git(GitError::Refused(
+                    "the packet task panicked".into(),
+                )))
+            });
+        let mut extra = Extra::None;
+        let packet = match built {
+            Ok((mut p, patch)) => {
+                p.patch = self.store_blob(&patch, "diff");
+                Some(p)
+            }
+            Err(PacketError::TooLarge(t)) => {
+                notes.push(format!(
+                    "the diff is too large to review: {} changed lines and {} bytes (limits {} \
+                     and {})",
+                    t.lines, t.bytes, t.max_lines, t.max_bytes
+                ));
+                if state == TaskState::Review
+                    && let Ok(s) = self.move_task(id, Event::DiffTooLarge)
+                {
+                    state = s;
+                }
+                None
+            }
+            Err(PacketError::Git(e)) => {
+                extra = Extra::Error(format!("the review packet could not be built: {e}"));
+                None
+            }
+        };
+        let status = if gr.verdict == GateVerdict::Pass {
+            Status::Done
+        } else {
+            Status::Failed
+        };
+        let checks = gr.checks.clone();
+        if state == TaskState::Running {
+            // A retry (Task 13 writes its notes file): the result is journalled, and the
+            // next attempt runs without waking the lead.
+            let result = self.result(id, status, report, flags.to_vec(), packet, checks.clone());
+            let _ = self.journal(&JournalEntry::TaskResult { task: id, result });
+            return Next::Again(format!(
+                "This is a new attempt: the previous attempt's acceptance commands failed \
+                 ({}). Fix the cause and call Report again.",
+                events::checks_line(order, &checks)
+            ));
+        }
+        if state == TaskState::Parked {
+            self.parked(id, "gates");
+        }
+        let header_extra = HeaderExtra {
+            checks: events::checks_line(order, &checks),
+            notes,
+        };
+        self.hand_back(
+            id,
+            state,
+            status,
+            report,
+            flags.to_vec(),
+            Some((packet, checks, header_extra)),
+            extra,
+        );
+        Next::Done
+    }
+
+    /// The baseline when needed, then the compare run, for task `id`.
+    async fn run_task_gates(
+        &self,
+        id: TaskId,
+        set: &GateSet,
+        base: &GitSha,
+        head: &GitSha,
+        brief: &TaskBrief,
+    ) -> GateReport {
+        let needs_baseline = {
+            let st = lock(&self.state);
+            st.tasks[&id]
+                .baseline
+                .as_ref()
+                .is_none_or(|b| !b.covers(set))
+        };
+        if needs_baseline {
+            let mut baseline = Baseline::new(base.clone());
+            let r = self
+                .one_gate_run(id, set, base, &mut baseline, GateMode::Baseline)
+                .await;
+            if r.verdict != GateVerdict::Retry
+                && let Some(t) = lock(&self.state).tasks.get_mut(&id)
+            {
+                t.baseline = Some(baseline);
+            }
+        }
+        let mut baseline = lock(&self.state).tasks[&id]
+            .baseline
+            .clone()
+            .unwrap_or_else(|| Baseline::new(base.clone()));
+        let (h, b, hd, may) = (
+            self.harness.clone(),
+            base.clone(),
+            head.clone(),
+            brief.may_edit_tests,
+        );
+        let gc = match blocking(move || gate_commit(&h, &b, &hd, may)).await {
+            Some(Ok(gc)) => gc,
+            _ => {
+                let mut checks = BTreeMap::new();
+                for c in &set.acceptance {
+                    checks.insert(c.command.clone(), fusor_protocol::task::CheckOutcome::Infra);
+                }
+                return GateReport {
+                    checks,
+                    logs: Vec::new(),
+                    leftovers: Vec::new(),
+                    unreaped: Default::default(),
+                    cleanup_errors: vec!["the gate commit could not be built".into()],
+                    flags: Vec::new(),
+                    verdict: GateVerdict::Retry,
+                };
+            }
+        };
+        let r = self
+            .one_gate_run(id, set, &gc.sha, &mut baseline, GateMode::Compare)
+            .await;
+        let h = self.harness.clone();
+        if let Some(Err(e)) = blocking(move || gc.release(&h)).await {
+            tracing::warn!(error = %e, "releasing a gate commit failed");
+        }
+        r
+    }
+
+    /// One gate run for task `id`, journalled first, with its leftovers and cleanup errors
+    /// journalled after.
+    async fn one_gate_run(
+        &self,
+        id: TaskId,
+        set: &GateSet,
+        at: &GitSha,
+        baseline: &mut Baseline,
+        mode: GateMode,
+    ) -> GateReport {
+        let n = {
+            let mut st = lock(&self.state);
+            let n = st.next_gate;
+            st.next_gate += 1;
+            n
+        };
+        let _ = self.journal(&JournalEntry::GateRun {
+            n,
+            task: Some(id),
+            commit: at.clone(),
+        });
+        let gates_dir = self.session_dir.join(".gates");
+        if !gates_dir.is_dir() {
+            let _ = create_private_dir(&self.root, &self.session_dir, ".gates");
+        }
+        let run = GateRun {
+            n,
+            mark: format!("{}/g{n}", self.session),
+            parent_env: self.parent_env.clone(),
+            keep_remote: self.sidekick.keep_remote,
+            root: self.root.clone(),
+            run_dir: gates_dir.join(n.to_string()),
+            pin: format!("refs/fusor/gate/{}/{n}", self.session),
+            logs: LogSink::TaskNotes(self.task_dir(id).join("notes")),
+            mode,
+            log_bytes: self.limits.gate_log_bytes,
+        };
+        let r = run_gates(
+            set,
+            at,
+            baseline,
+            self.harness.clone(),
+            self.checkouts.clone(),
+            self.exec.as_ref(),
+            &run,
+        )
+        .await;
+        for f in r
+            .leftovers
+            .iter()
+            .chain(r.unreaped.failed.iter().map(|(f, _)| f))
+        {
+            let _ = self.journal(&JournalEntry::ProcessLeftover {
+                task: Some(id),
+                pid: f.pid.as_raw_nonzero().get(),
+                cmd: f.cmd.clone(),
+                marked: f.marked.is_some(),
+            });
+        }
+        for e in &r.cleanup_errors {
+            let _ = self.journal(&JournalEntry::Reconciled {
+                report: format!("gate run {n} cleanup: {e}"),
+            });
+        }
+        r
+    }
+
+    /// Stores `bytes` in the lead session as a blob labelled `source` (Ruling 69).
+    fn store_blob(&self, bytes: &[u8], source: &str) -> Option<fusor_protocol::BlobRef> {
+        let r = self.store.put_blob(self.lead.lock(), bytes).ok()?;
+        self.stored.remember_labelled(&r, source).ok()?;
+        Some(r)
+    }
+
+    fn result(
+        &self,
+        id: TaskId,
+        status: Status,
+        report: SidekickReport,
+        flags: Vec<Flag>,
+        packet: Option<ReviewPacket>,
+        checks: BTreeMap<String, fusor_protocol::task::CheckOutcome>,
+    ) -> TaskResult {
+        let st = lock(&self.state);
+        let t = &st.tasks[&id];
+        TaskResult {
+            task_id: id,
+            base_sha: t.envelope.base_sha.clone(),
+            head_sha: t.head.clone(),
+            plan_ref: t.envelope.plan_ref,
+            status,
+            review: packet.unwrap_or_else(empty_packet),
+            checks,
+            flags,
+            report,
+        }
+    }
+
+    /// Journals the result and sends the lead its event (Rulings 59 and 89).
+    #[allow(clippy::too_many_arguments)]
+    fn hand_back(
+        &self,
+        id: TaskId,
+        state: TaskState,
+        status: Status,
+        report: SidekickReport,
+        flags: Vec<Flag>,
+        gates: Option<(
+            Option<ReviewPacket>,
+            BTreeMap<String, fusor_protocol::task::CheckOutcome>,
+            HeaderExtra,
+        )>,
+        extra: Extra,
+    ) {
+        let (packet, checks, hx) = match gates {
+            Some((p, c, hx)) => (p, c, Some(hx)),
+            None => (None, BTreeMap::new(), None),
+        };
+        let result = self.result(
+            id,
+            status,
+            report.clone(),
+            flags.clone(),
+            packet.clone(),
+            checks,
+        );
+        if self
+            .journal(&JournalEntry::TaskResult {
+                task: id,
+                result: result.clone(),
+            })
+            .is_err()
+        {
+            return;
+        }
+        let attempt = lock(&self.state)
+            .tasks
+            .get(&id)
+            .map_or(0, |t| t.counters.attempt);
+        let status_name = serde_json::to_value(status)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        let mut header = format!(
+            "<fusor_event kind=\"task\" task=\"{id}\" state=\"{}\" status=\"{status_name}\" \
+             attempt=\"{}\">\n",
+            events::state_name(state),
+            attempt + 1
+        );
+        let claimed = match report.claimed_status {
+            ClaimedStatus::Done => "done",
+            ClaimedStatus::Blocked => "blocked",
+        };
+        header.push_str(&format!("claimed: {claimed}\n"));
+        if let Some(hx) = &hx {
+            header.push_str(&hx.checks);
+            header.push('\n');
+        }
+        header.push_str(&events::flags_line(&flags));
+        header.push('\n');
+        if let Some(p) = &packet {
+            let (added, removed) = p.diffstat.iter().fold((0u64, 0u64), |(a, r), d| {
+                (a + u64::from(d.added), r + u64::from(d.removed))
+            });
+            header.push_str(&format!(
+                "changed files: {} (+{added} -{removed}); packet: {}{}\n",
+                p.diffstat.len(),
+                if p.full { "full" } else { "partial" },
+                if p.omitted.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        ", {} files omitted (read them with ReadDiff)",
+                        p.omitted.len()
+                    )
+                }
+            ));
+        }
+        header.push_str(&format!(
+            "findings: {}; open questions: {}\n",
+            report.findings.len(),
+            report.open_questions.len()
+        ));
+        if let Extra::Foreign {
+            pids, unreadable, ..
+        } = &extra
+        {
+            header.push_str(&format!(
+                "foreign processes in the task directory stopped the capture: pids {pids}{}; \
+                 their commands follow. Answer once they are gone, take over or give up\n",
+                if *unreadable > 0 {
+                    format!(", and {unreadable} that could not be inspected")
+                } else {
+                    String::new()
+                }
+            ));
+        }
+        if let Some(hx) = &hx {
+            for n in &hx.notes {
+                header.push_str(n);
+                header.push('\n');
+            }
+        }
+        header.push_str("</fusor_event>");
+        let mut items = events::report_items(&report, self.limits.notes_chars);
+        if let Some(p) = &packet {
+            items.extend(events::diff_items(
+                p,
+                &flags,
+                self.limits.packet_inline_chars,
+            ));
+        }
+        match extra {
+            Extra::Foreign { cmds, .. } => items.push(Item {
+                source: "process",
+                field: "commands",
+                body: cmds,
+                limit: events::FIELD_CHARS,
+            }),
+            Extra::Error(e) => items.push(Item {
+                source: "diff",
+                field: "error",
+                body: e,
+                limit: events::FIELD_CHARS,
+            }),
+            Extra::None => {}
+        }
+        let text = events::build(&header, id, items, &self.nonces, result_cap(), self);
+        self.deliver(id, text);
+    }
+
+    /// Queues a task's result for the lead and marks the task idle, in one step, so the
+    /// lead's inbox never sees the task waiting without its result.
+    fn deliver(&self, id: TaskId, text: String) {
+        let mut st = lock(&self.state);
+        if let Some(t) = st.tasks.get_mut(&id) {
+            t.busy = false;
+        }
+        self.queue(&mut st, LeadEvent::runtime(text));
+    }
+
+    // ---- Delegate status and cancel ----
+
+    /// `Delegate status`: each task's state, attempt, step spend and, while live, the step
+    /// clock's elapsed time.
+    pub(crate) fn status(&self, task: Option<TaskId>) -> Result<String, String> {
+        let st = lock(&self.state);
+        let mut out = Vec::new();
+        for t in st.tasks.values() {
+            if task.is_some_and(|x| x != t.id) {
+                continue;
+            }
+            let s = &st.steps[&t.step];
+            let mut v = serde_json::json!({
+                "task": t.id.to_string(),
+                "step": t.step.to_string(),
+                "state": events::state_name(t.state),
+                "attempt": t.counters.attempt + 1,
+                "step_spend_usd": s.meter.spent().round_dp(4).to_string(),
+            });
+            if t.live() {
+                v["elapsed_s"] = s.clock.elapsed().as_secs().into();
+            }
+            out.push(v);
+        }
+        if let Some(t) = task
+            && out.is_empty()
+        {
+            return Err(format!("there is no task {t}"));
+        }
+        Ok(serde_json::Value::Array(out).to_string())
+    }
+
+    /// `Delegate cancel` (and the interrupt): cancels the task, kills and reaps its processes
+    /// and keeps its directory.
+    pub(crate) async fn cancel_task(&self, task: TaskId, reason: &str) -> Result<String, String> {
+        let (dir, mark, token) = {
+            let mut st = lock(&self.state);
+            match self.move_locked(&mut st, task, Event::Cancel) {
+                Ok(_) => {}
+                Err(MoveError::Invalid(i)) => {
+                    return Err(format!(
+                        "{task} cannot be cancelled in {}",
+                        events::state_name(i.from)
+                    ));
+                }
+                Err(MoveError::Stopped(s)) => return Err(s.message()),
+                Err(MoveError::NoTask) => return Err(format!("there is no task {task}")),
+            }
+            let t = &st.tasks[&task];
+            (t.dir.clone(), t.mark.clone(), t.cancel.clone())
+        };
+        token.cancel();
+        if let Some(m) = mark {
+            let reaped = blocking(move || reap::kill_marked_in(&dir, m.mark(), &[&m]))
+                .await
+                .unwrap_or_default();
+            for f in &reaped.spared {
+                let _ = self.journal(&JournalEntry::ProcessLeftover {
+                    task: Some(task),
+                    pid: f.pid.as_raw_nonzero().get(),
+                    cmd: f.cmd.clone(),
+                    marked: f.marked.is_some(),
+                });
+            }
+        }
+        Ok(format!(
+            "{{\"task\":\"{task}\",\"state\":\"cancelled\",\"reason\":{}}}",
+            serde_json::Value::String(reason.to_owned())
+        ))
+    }
+
+    /// The lead's cancel token fired (Ruling 64): every live task is cancelled.
+    async fn interrupt(&self) {
+        let live: Vec<TaskId> = lock(&self.state)
+            .tasks
+            .values()
+            .filter(|t| t.live())
+            .map(|t| t.id)
+            .collect();
+        for id in live {
+            let _ = self.cancel_task(id, "interrupted").await;
+        }
+    }
+
+    // ---- the lead's inbox ----
+
+    async fn lead_wait(&self, why: Pause, cancel: &CancellationToken) -> Option<Vec<LeadEvent>> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut st = lock(&self.state);
+                if !st.events.is_empty() {
+                    st.reminded = None;
+                    return Some(std::mem::take(&mut st.events));
+                }
+                if why != Pause::EndTurn || st.stopped.is_some() {
+                    return None;
+                }
+                let runtime = st.tasks.values().any(Task::runtime_advances);
+                if !runtime {
+                    let waiting: Vec<TaskId> = st
+                        .tasks
+                        .values()
+                        .filter(|t| t.state.awaits_lead())
+                        .map(|t| t.id)
+                        .collect();
+                    if waiting.is_empty() {
+                        return None;
+                    }
+                    if st.reminded.as_ref() == Some(&waiting) {
+                        if !self.attended {
+                            for id in &waiting {
+                                if matches!(
+                                    self.move_locked(&mut st, *id, Event::NeedsPerson),
+                                    Ok(TaskState::Parked)
+                                ) {
+                                    let _ = self.append(
+                                        &mut st,
+                                        &JournalEntry::Parked {
+                                            task: *id,
+                                            reason: "lead_ended_turn".into(),
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        st.reminded = None;
+                        st.events.clear();
+                        return None;
+                    }
+                    let text = self.reminder(&st, &waiting);
+                    st.reminded = Some(waiting);
+                    return Some(vec![LeadEvent::runtime(text)]);
+                }
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return None,
+                _ = notified => {}
+            }
+        }
+    }
+
+    /// The runtime event naming the tasks that await the lead and their valid actions.
+    fn reminder(&self, st: &State, waiting: &[TaskId]) -> String {
+        let ids: Vec<String> = waiting.iter().map(TaskId::to_string).collect();
+        let mut s = format!(
+            "<fusor_event kind=\"waiting\" tasks=\"{}\">\nThese tasks wait for your decision; \
+             end your turn again to leave them{}.\n",
+            ids.join(" "),
+            if self.attended {
+                ""
+            } else {
+                " (they will be parked)"
+            }
+        );
+        for id in waiting {
+            let t = &st.tasks[id];
+            let actions = crate::tools::valid_actions(self, st, t);
+            s.push_str(&format!(
+                "{id} is in {}; TaskReview actions: {}\n",
+                events::state_name(t.state),
+                actions.join(", ")
+            ));
+        }
+        s.push_str("</fusor_event>");
+        s
+    }
+
+    fn lead_safe_point(&self) -> SafePoint {
+        let mut st = lock(&self.state);
+        if !st.events.is_empty() {
+            st.reminded = None;
+        }
+        SafePoint {
+            events: std::mem::take(&mut st.events),
+            deadline: false,
+        }
+    }
+
+    /// A task's base and head, for `ReadDiff`.
+    pub(crate) fn diff_range(&self, task: TaskId) -> Result<(GitSha, GitSha), String> {
+        let st = lock(&self.state);
+        let t = st
+            .tasks
+            .get(&task)
+            .ok_or_else(|| format!("there is no task {task}"))?;
+        let head = t
+            .head
+            .clone()
+            .ok_or_else(|| format!("{task} has no captured work yet"))?;
+        Ok((t.envelope.base_sha.clone(), head))
+    }
+
+    pub(crate) fn harness(&self) -> &Arc<HarnessRepo> {
+        &self.harness
+    }
+
+    /// Free bytes on the tasks root's filesystem.
+    pub(crate) fn free_bytes(&self) -> io::Result<u64> {
+        free_bytes(self.root.path())
+    }
+}
+
+impl BlobSink for Supervisor {
+    fn store(&self, body: &str, source: &str) -> Option<fusor_protocol::BlobRef> {
+        self.store_blob(body.as_bytes(), source)
+    }
+}
+
+/// What the driver does after a session.
+enum Next {
+    /// Run another session with this note.
+    Again(String),
+    Done,
+}
+
+/// Extra items a result carries.
+enum Extra {
+    None,
+    Foreign {
+        pids: String,
+        unreadable: usize,
+        cmds: String,
+    },
+    Error(String),
+}
+
+/// Runtime lines for a gated result's header.
+struct HeaderExtra {
+    checks: String,
+    notes: Vec<String>,
+}
+
+/// The lead's inbox (Ruling 51).
+struct LeadInbox(Arc<Supervisor>);
+
+#[async_trait]
+impl Inbox for LeadInbox {
+    async fn at_safe_point(&self) -> SafePoint {
+        self.0.lead_safe_point()
+    }
+
+    async fn wait(&self, why: Pause, cancel: &CancellationToken) -> Option<Vec<LeadEvent>> {
+        self.0.lead_wait(why, cancel).await
+    }
+}
+
+/// `notes` cut to `words` words and `chars` characters, and whether it was cut.
+pub(crate) fn cut_notes(notes: &str, words: usize, chars: usize) -> (String, bool) {
+    let mut out = notes;
+    let mut seen = 0;
+    let mut in_word = false;
+    for (i, c) in notes.char_indices() {
+        if c.is_whitespace() {
+            in_word = false;
+        } else if !in_word {
+            in_word = true;
+            seen += 1;
+            if seen > words {
+                out = &notes[..i];
+                break;
+            }
+        }
+    }
+    let out = match out.char_indices().nth(chars) {
+        Some((i, _)) => &out[..i],
+        None => out,
+    };
+    let cut = out.len() < notes.len();
+    (out.trim_end().to_owned(), cut)
+}
+
+fn empty_report() -> SidekickReport {
+    SidekickReport {
+        claimed_status: ClaimedStatus::Blocked,
+        findings: Vec::new(),
+        open_questions: Vec::new(),
+        notes: String::new(),
+    }
+}
+
+fn empty_packet() -> ReviewPacket {
+    ReviewPacket {
+        diffstat: Vec::new(),
+        hunks: Vec::new(),
+        omitted: Vec::new(),
+        full: false,
+        sampled: false,
+        patch: None,
+        patch_id: None,
+        logs: BTreeMap::new(),
+    }
+}
+
+/// Free bytes available to an unprivileged user on `p`'s filesystem.
+fn free_bytes(p: &Path) -> io::Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(p.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a valid NUL-terminated path and `s` a writable statvfs.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    #[allow(clippy::unnecessary_cast)]
+    Ok((s.f_bavail as u64).saturating_mul(s.f_frsize as u64))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cut_notes;
+
+    #[test]
+    fn notes_are_cut_to_words_and_chars() {
+        assert_eq!(cut_notes("a b c", 2, 100), ("a b".into(), true));
+        assert_eq!(cut_notes("abcdef", 10, 3), ("abc".into(), true));
+        assert_eq!(cut_notes("a b", 2, 100), ("a b".into(), false));
+    }
+}

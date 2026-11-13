@@ -1,0 +1,212 @@
+//! Brief admission (Ruling 62): one path for `Delegate start`, `TaskReview rebrief` and
+//! `TaskReview split`, so a rebrief cannot carry a command a start would refuse.
+
+use std::fmt;
+
+use fusor_agent::{Answer, ApprovalRequest, Asker};
+use fusor_policy::{ToolCall, denied_class, evaluate, split_commands};
+use fusor_protocol::Decision;
+use fusor_protocol::journal::JournalEntry;
+use fusor_protocol::plan::StepStatus;
+use fusor_protocol::task::{StepId, TaskBrief, TaskId, TaskKind};
+use serde_json::json;
+
+use crate::supervisor::Supervisor;
+
+/// The tool error for lead text that quotes an issued nonce (Ruling 78).
+pub const QUOTES_A_NONCE: &str = "the text quotes an untrusted-data envelope's id; quote the \
+     content without its untrusted-data tags";
+
+/// Why a brief was refused: the message the lead gets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal(pub String);
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Supervisor {
+    /// Lead-authored text bound for a sidekick, refused when it quotes a nonce this session
+    /// issued (Ruling 78).
+    pub(crate) fn check_lead_text(&self, text: &str) -> Result<(), Refusal> {
+        match self.nonces.find_issued(text) {
+            Some(_) => Err(Refusal(QUOTES_A_NONCE.into())),
+            None => Ok(()),
+        }
+    }
+
+    /// Admits `brief` for `step`, in Ruling 62's order: no quoted nonce (Ruling 78); the step
+    /// is Active, not security-sensitive and not lead-owned; the circuit breaker allows the
+    /// kind; an Edit has an acceptance command and a Query none; free disk (Ruling 63); the
+    /// sidekick policy builds (a capability rule that does not parse refuses the brief); and
+    /// acceptance admission (Ruling 14), which may ask the approver.
+    pub async fn admit_brief(&self, step: StepId, brief: &TaskBrief) -> Result<(), Refusal> {
+        let text = serde_json::to_string(brief).unwrap_or_default();
+        self.check_lead_text(&text)?;
+        let plan = self.plan();
+        let Some(s) = plan.step(step) else {
+            return Err(Refusal(format!(
+                "there is no step {step}; add it with Plan first"
+            )));
+        };
+        if s.status != StepStatus::Active {
+            return Err(Refusal(format!("step {step} is not active")));
+        }
+        if s.security_sensitive {
+            return Err(Refusal(format!(
+                "step {step} is security-sensitive; do it yourself rather than delegating it"
+            )));
+        }
+        if s.lead_owned {
+            return Err(Refusal(format!("step {step} is yours since a takeover")));
+        }
+        let kind = match brief.kind {
+            TaskKind::Edit => "edit",
+            TaskKind::Query => "query",
+        };
+        let taken = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .takeovers
+            .get(kind)
+            .copied()
+            .unwrap_or(0);
+        if taken >= self.limits.circuit_breaker_takeovers {
+            return Err(Refusal(format!(
+                "delegation of {kind} tasks is stopped: {taken} of them were taken over in this \
+                 session"
+            )));
+        }
+        match brief.kind {
+            TaskKind::Edit if brief.acceptance.is_empty() => {
+                return Err(Refusal(
+                    "an edit brief needs at least one acceptance command".into(),
+                ));
+            }
+            TaskKind::Query if !brief.acceptance.is_empty() => {
+                return Err(Refusal(
+                    "a query brief takes no acceptance commands; its findings are checked \
+                     against the base instead"
+                        .into(),
+                ));
+            }
+            _ => {}
+        }
+        match self.free_bytes() {
+            Ok(free) if free < self.limits.min_free_bytes => {
+                return Err(Refusal(format!(
+                    "the tasks root's filesystem has {free} bytes free, below the {} a task \
+                     needs",
+                    self.limits.min_free_bytes
+                )));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                return Err(Refusal(format!(
+                    "the free space on the tasks root cannot be read: {e}"
+                )));
+            }
+        }
+        let next = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            TaskId(st.next_task)
+        };
+        self.worker_policy(next, &brief.capabilities)
+            .map_err(|e| Refusal(format!("the brief's capabilities: {e}")))?;
+        self.admit_acceptance(brief).await
+    }
+
+    /// Ruling 14: each acceptance command against the lead's deny rules and the Denied class,
+    /// then, unless an allow rule covers it or it appears verbatim in a human message, the
+    /// approver once (refused outright when unattended).
+    async fn admit_acceptance(&self, brief: &TaskBrief) -> Result<(), Refusal> {
+        let mut policy = self.lead_overlay.apply(&self.base_policy, None);
+        let unattended = policy.unattended;
+        // Judged as if attended, so an Ask stays an Ask and only a real Deny refuses.
+        policy.unattended = false;
+        let cwd = self.user.root().to_path_buf();
+        let mut asked: Vec<&str> = Vec::new();
+        for a in &brief.acceptance {
+            let c = a.command.as_str();
+            if let Ok(cmds) = split_commands(c)
+                && let Some(class) = cmds.iter().find_map(denied_class)
+            {
+                return Err(Refusal(format!(
+                    "acceptance command `{c}` is in the denied class ({class}); it is never run"
+                )));
+            }
+            let input = json!({ "command": c });
+            let decision = evaluate(
+                &policy,
+                &ToolCall {
+                    tool: "Bash",
+                    input: &input,
+                    cwd: &cwd,
+                },
+            );
+            let reason = match decision {
+                Decision::Allow => continue,
+                Decision::Deny { reason } => {
+                    return Err(Refusal(format!(
+                        "acceptance command `{c}` is denied: {reason}"
+                    )));
+                }
+                Decision::Ask { reason } => reason,
+            };
+            let typed = self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .human
+                .iter()
+                .any(|h| h.contains(c));
+            if typed || asked.contains(&c) {
+                continue;
+            }
+            if unattended {
+                return Err(Refusal(format!(
+                    "acceptance command `{c}` needs approval and nobody can give it in this \
+                     run; an allow rule for it admits it"
+                )));
+            }
+            let answered = self
+                .approver
+                .ask(ApprovalRequest {
+                    tool: "Bash".into(),
+                    input,
+                    cwd: cwd.clone(),
+                    reason: format!("acceptance command for a delegated task: {reason}"),
+                    asker: Asker::Lead,
+                })
+                .await;
+            let _ = self.journal_approval(c, &answered);
+            match answered.answer {
+                Answer::Yes | Answer::YesRule { .. } => asked.push(c),
+                Answer::No { comment } => {
+                    return Err(Refusal(format!(
+                        "acceptance command `{c}` was not approved{}",
+                        comment.map(|c| format!(": {c}")).unwrap_or_default()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn journal_approval(&self, command: &str, a: &fusor_agent::Answered) -> Result<(), ()> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.append(
+            &mut st,
+            &JournalEntry::Approval {
+                task: None,
+                command: command.to_owned(),
+                answer: a.record(),
+                exec_key: None,
+            },
+        )
+        .map_err(|_| ())
+    }
+}

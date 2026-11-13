@@ -8,21 +8,34 @@ repository.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+fastrand.workspace = true
+fusor-agent.workspace = true
+fusor-config.workspace = true
 fusor-git.workspace = true
+fusor-policy.workspace = true
 fusor-protocol.workspace = true
+fusor-provider.workspace = true
+fusor-store.workspace = true
 fusor-tools.workspace = true
 # `.gitattributes` patterns, matched as git matches them, for generated files (Ruling 23).
 ignore.workspace = true
+libc.workspace = true
+rust_decimal.workspace = true
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # Manifest config keys (`manifest.rs`).
 toml_edit.workspace = true
 # The merge-time approval key (Ruling 70).
 sha2.workspace = true
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "sync", "macros"] }
+tokio-util.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
+chrono.workspace = true
 fusor-git = { workspace = true, features = ["test-util"] }
-libc.workspace = true
+fusor-provider = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+futures.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
