@@ -457,6 +457,32 @@ pub fn evaluate(p: &Policy, call: &ToolCall) -> Decision {
     }
 }
 
+/// Whether `c` is a program that only reads its path operands, with no option that writes
+/// or runs anything (review n1). A recursive or globbed read fails [`is_read_only`] for the
+/// secret scan, which still applies; it is not a write under the tasks root.
+fn known_reader(c: &SimpleCommand) -> bool {
+    let argv = strip_wrappers(&c.argv, Strip::All);
+    let Some((name, args)) = argv.split_first() else {
+        return false;
+    };
+    let has = |pred: &dyn Fn(&str) -> bool| args.iter().any(|a| pred(a.as_str()));
+    match basename(name).as_str() {
+        "grep" | "rg" | "diff" | "cat" | "head" | "tail" | "wc" | "ls" | "du" | "stat" => true,
+        "sort" => !has(&|a| {
+            a == "-o" || a.starts_with("--output") || {
+                a.starts_with('-') && !a.starts_with("--") && a.contains('o')
+            }
+        }),
+        "tree" => !has(&|a| a == "-o"),
+        "find" => !has(&|a| {
+            matches!(a, "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir")
+                || a.starts_with("-fprint")
+                || a == "-fls"
+        }),
+        _ => false,
+    }
+}
+
 /// The reason a lead write under the tasks root asks (review D1).
 fn tasks_dir_write(what: &str, path: &Path) -> String {
     format!(
@@ -1211,7 +1237,7 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
             let moves = strip_wrappers(&c.argv, Strip::All)
                 .first()
                 .is_some_and(|n| matches!(basename(n).as_str(), "cd" | "pushd" | "popd"));
-            if moves || is_read_only(c) {
+            if moves || is_read_only(c) || known_reader(c) {
                 continue;
             }
             let (skip, _) = non_path_words(c);

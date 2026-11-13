@@ -691,6 +691,36 @@ fn lead_writes_under_the_tasks_root_ask_in_every_mode() {
 }
 
 #[test]
+fn lead_reads_under_the_tasks_root_are_not_writes() {
+    // Recursive and globbed readers fail `is_read_only` for the secret scan, but write
+    // nothing: in bypass they run (review n1).
+    let e = Env::new();
+    fs::write(e.task.join("notes/gate-1-1-1.log"), "log").unwrap();
+    let base = e.lead(&[], PermissionMode::BypassPermissions, false);
+    let overlay = PolicyOverlay::default();
+    overlay.set_write_roots(vec![e.work.clone()]);
+    let p = overlay.apply(&base, None);
+    for cmd in [
+        "grep -r x ../notes",
+        "grep -rn x ../notes",
+        "diff -r ../../t2/work .",
+        "cat ../notes/*.log",
+        "find ../notes -name '*.log'",
+        "ls -R ../../t2",
+    ] {
+        assert_eq!(bash(&p, cmd, &e.work), Decision::Allow, "{cmd}");
+    }
+    for cmd in [
+        "find ../notes -delete",
+        "find ../notes -exec rm {} +",
+        "find ../notes -fprint ../notes/out",
+        "sort -o ../notes/x ../notes/y",
+    ] {
+        assert_ask(&bash(&p, cmd, &e.work));
+    }
+}
+
+#[test]
 fn lead_git_in_a_task_dir_asks_even_inside_a_write_root() {
     let e = Env::new();
     for unattended in [false, true] {
