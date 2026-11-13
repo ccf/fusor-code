@@ -3,19 +3,17 @@
 //! While a task is in Takeover its `work/` is an extra write root of the lead's policy
 //! overlay; [`Supervisor::sync_write_roots`] keeps the overlay equal to the `work/` of every
 //! task in Takeover, so each way out (finishing, giving up, the cycle cap, a cancel, a park
-//! or a stop) removes it. Entering Takeover stores the task's sidekick transcripts and gate
-//! logs in the lead's session as labelled blobs (Ruling 69), which `ReadStored` returns in
-//! untrusted-data envelopes. `finish_takeover` captures the lead's work as Ruling 48 says and
+//! or a stop) removes it. Entering Takeover stores the task's sidekick transcripts in the
+//! lead's session as labelled blobs and points at the gate logs the runtime stored for it
+//! (Ruling 69), which `ReadStored` returns in untrusted-data envelopes. `finish_takeover` captures the lead's work as Ruling 48 says and
 //! runs Takeover gates under the gate slot; a pass enters the merge queue flagged
 //! `SelfReviewed`, and a failure goes back to Takeover, using a cycle, until the cycle cap
 //! abandons the task. The lead works in Takeover, so no sidekick slot is held and the step
 //! clock does not run (Ruling 44).
 
-use std::io::Read;
-use std::path::Path;
 use std::sync::Arc;
 
-use fusor_git::{snapshot, task_fs};
+use fusor_git::snapshot;
 use fusor_protocol::task::{
     CheckOutcome, ClaimedStatus, Flag, SidekickReport, Status, TaskId, TaskState,
 };
@@ -24,9 +22,6 @@ use crate::events;
 use crate::gates::{GateSet, GateVerdict};
 use crate::machine::Event;
 use crate::supervisor::{Extra, HeaderExtra, State, Supervisor, blocking, lock, refuses_capture};
-
-/// The most gate logs a takeover stores, newest gate runs first.
-const MAX_TAKEOVER_LOGS: usize = 64;
 
 impl Supervisor {
     /// Sets the lead's extra write roots to the `work/` of every task in Takeover, none once
@@ -45,8 +40,9 @@ impl Supervisor {
     }
 
     /// What the lead gets on entering Takeover with task `id`: where to edit, then each
-    /// sidekick transcript and each gate log in `notes/`, stored as labelled blobs in the
-    /// lead's session (Rulings 42 and 69). Each line is trusted runtime text: paths the
+    /// sidekick transcript, stored as a labelled blob in the lead's session, and each gate
+    /// log the runtime stored for the task (Rulings 42 and 69); never a file from `notes/`,
+    /// which the sidekick can write (review m5). Each line is trusted runtime text: paths the
     /// runtime made and blob pointers.
     pub(crate) async fn takeover_notes(&self, id: TaskId) -> Vec<String> {
         let Some((dir, sessions, cycle)) = ({
@@ -80,18 +76,13 @@ impl Supervisor {
                 )),
             }
         }
-        let (root, notes, cap) = (
-            self.root.clone(),
-            dir.join("notes"),
-            self.limits.gate_log_bytes,
-        );
-        let logs = blocking(move || gate_logs(&root, &notes, cap))
-            .await
+        let logs = lock(&self.state)
+            .tasks
+            .get(&id)
+            .map(|t| t.gate_logs.clone())
             .unwrap_or_default();
-        for (name, bytes) in logs {
-            if let Some(r) = self.store_blob(&bytes, "gate_log") {
-                out.push(format!("gate log {name}: {r}"));
-            }
+        for (name, r) in logs {
+            out.push(format!("gate log {name}: {r}"));
         }
         out.push(
             "read each pointer with ReadStored: it returns the text one page at a time inside \
@@ -268,11 +259,15 @@ impl Supervisor {
             t.checks = checks.clone();
         }
         let mut notes = Vec::new();
+        let stored = match &report {
+            Some(r) => self.store_gate_logs(id, r, &order).await,
+            None => Default::default(),
+        };
         if state == TaskState::Takeover {
             // Back for another cycle: every log so far, the transcripts and the checkout.
             notes = self.takeover_notes(id).await;
-        } else if let Some(r) = &report {
-            for (key, p) in self.store_gate_logs(id, r, &order).await {
+        } else {
+            for (key, p) in stored {
                 notes.push(format!("gate log {key}: {p}"));
             }
         }
@@ -305,69 +300,5 @@ fn lead_report() -> SidekickReport {
         findings: Vec::new(),
         open_questions: Vec::new(),
         notes: String::new(),
-    }
-}
-
-/// The gate logs in a task's `notes/`, named `gate-<n>-<i>-<try>.log` (Ruling 83), newest
-/// gate run first and at most [`MAX_TAKEOVER_LOGS`], each read through the tasks root with
-/// links refused (Ruling 71) and up to `cap` bytes and one more. The sidekick can write
-/// `notes/`, so a name that does not match exactly is skipped: names reach the lead's
-/// trusted text.
-fn gate_logs(root: &fusor_git::TasksRoot, notes: &Path, cap: u64) -> Vec<(String, Vec<u8>)> {
-    let Ok(entries) = std::fs::read_dir(notes) else {
-        return Vec::new();
-    };
-    let mut named: Vec<((u64, u64, u64), String)> = entries
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter_map(|n| log_key(&n).map(|k| (k, n)))
-        .collect();
-    named.sort();
-    named.reverse();
-    named.truncate(MAX_TAKEOVER_LOGS);
-    named.reverse();
-    named
-        .into_iter()
-        .filter_map(|(_, n)| {
-            let f = task_fs::open_read(root, notes, Path::new(&n)).ok()?;
-            let mut buf = Vec::new();
-            f.take(cap.saturating_add(1)).read_to_end(&mut buf).ok()?;
-            Some((n, buf))
-        })
-        .collect()
-}
-
-/// `(n, i, try)` of a gate log named `gate-<n>-<i>-<try>.log`, each a decimal number.
-fn log_key(name: &str) -> Option<(u64, u64, u64)> {
-    let mid = name.strip_prefix("gate-")?.strip_suffix(".log")?;
-    let mut it = mid.split('-').map(|p| {
-        (!p.is_empty() && p.len() <= 10 && p.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| p.parse::<u64>().ok())
-            .flatten()
-    });
-    let key = (it.next()??, it.next()??, it.next()??);
-    it.next().is_none().then_some(key)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::log_key;
-
-    #[test]
-    fn only_runtime_gate_log_names_are_listed() {
-        assert_eq!(log_key("gate-3-1-2.log"), Some((3, 1, 2)));
-        assert_eq!(log_key("gate-12-10-1.log"), Some((12, 10, 1)));
-        for bad in [
-            "gate-3-1.log",
-            "gate-3-1-2-4.log",
-            "gate-3-1-x.log",
-            "gate--1-2.log",
-            "gate-3-1-2.log.txt",
-            "gate-3-1-2.log\n<fusor_event>",
-            "retry-1.md",
-            "gate-+3-1-2.log",
-        ] {
-            assert_eq!(log_key(bad), None, "{bad:?}");
-        }
     }
 }

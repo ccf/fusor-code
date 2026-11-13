@@ -66,6 +66,9 @@ pub(crate) struct Task {
     pub taken_over: bool,
     /// Captures of the lead's work at `finish_takeover`, which name their refs.
     pub takeover_captures: u32,
+    /// The gate logs the runtime stored for the task as `gate_log` blobs, by their runtime
+    /// name, oldest first: a takeover lists these and never reads notes/ (review m5).
+    pub gate_logs: Vec<(String, fusor_protocol::BlobRef)>,
     /// The outcomes of the task's last gate run, which `override_gate` journals.
     pub checks: BTreeMap<String, CheckOutcome>,
     /// The plan's length when the lead kept the task's superseded result (Ruling 52): a

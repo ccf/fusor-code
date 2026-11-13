@@ -68,6 +68,9 @@ pub fn result_cap() -> usize {
     page_cap(DEFAULT_CAP_CHARS)
 }
 
+/// The most gate logs a task keeps pointers to, newest last, for a takeover.
+const MAX_KEPT_GATE_LOGS: usize = 64;
+
 /// What to tell the user before the first delegation creates the harness repo, whose first
 /// creation checks every object it copies (about 40 s on a kernel-sized repo).
 pub const PREPARING_COPY: &str = "fusor: preparing a private copy of the repository for delegation; the first time can take \
@@ -903,6 +906,7 @@ impl Supervisor {
                 sessions: Vec::new(),
                 taken_over: false,
                 takeover_captures: 0,
+                gate_logs: Vec::new(),
                 checks: BTreeMap::new(),
                 kept_at: None,
                 partials: 0,
@@ -2212,6 +2216,20 @@ impl Supervisor {
                 }
             };
             if let Some(r) = r {
+                // Kept on the task, so a takeover lists only logs the runtime stored, never a
+                // file a sidekick put in notes/ (review m5).
+                let label = match &log.at {
+                    LogAt::File(p) => p
+                        .file_name()
+                        .map(|f| f.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| key.clone()),
+                    LogAt::Blob(_) => key.clone(),
+                };
+                if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
+                    t.gate_logs.push((label, r.clone()));
+                    let over = t.gate_logs.len().saturating_sub(MAX_KEPT_GATE_LOGS);
+                    t.gate_logs.drain(..over);
+                }
                 out.insert(key, r);
             }
         }
