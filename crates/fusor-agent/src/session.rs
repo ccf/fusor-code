@@ -1223,6 +1223,27 @@ mod tests {
     }
 
     #[test]
+    fn refusal_is_worded_by_its_source() {
+        let c = || Some("too broad".to_owned());
+        assert_eq!(
+            refusal(AnswerSource::Reviewer, c()),
+            "denied by the reviewer: too broad; do not retry this command"
+        );
+        assert_eq!(
+            refusal(AnswerSource::UpFront, None),
+            "denied up front; do not retry this command"
+        );
+        assert_eq!(
+            refusal(AnswerSource::User, None),
+            "denied by the user; do not retry this command"
+        );
+        assert_eq!(
+            refusal(AnswerSource::Unavailable, c()),
+            "not run: nobody can approve this now; do not retry this command"
+        );
+    }
+
+    #[test]
     fn system_message_never_follows_an_assistant_turn() {
         // After a user message: a system message of its own.
         let mut outbox = Vec::new();
