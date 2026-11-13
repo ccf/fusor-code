@@ -881,6 +881,77 @@ async fn finish_takeover_refuses_while_processes_run_in_the_task_directory() {
     assert!(header(&ev).contains("state=\"merge_queue\""), "{ev}");
 }
 
+/// The Takeover gates driver runs under its generation (review m6): once a newer driver
+/// replaces it, it moves nothing and delivers nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_takeover_gates_driver_moves_and_delivers_nothing() {
+    let h = H::new(Opts::default()).await;
+    let (tx, rx) = std::sync::mpsc::channel::<TaskId>();
+    let tx = std::sync::Mutex::new(tx);
+    h.sup.set_before_idle(Box::new(move |id| {
+        let _ = tx.lock().unwrap().send(id);
+        Box::pin(async {})
+    }));
+    h.router.sidekick("t1", vec![blocked("r1", "how?")]);
+    let s = h.add_step("slow gate").await;
+    let mut b = done_brief();
+    b.acceptance[0].command = "sleep 2; test -f done.txt".into();
+    assert!(!h.start(&s, &b).await.is_error);
+    one_event(&h).await;
+    take_over(&h, "t1").await;
+    fs::write(work(&h, 1).join("done.txt"), "done\n").unwrap();
+    let results = |h: &H| {
+        h.journal()
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    JournalEntry::TaskResult {
+                        task: TaskId(1),
+                        ..
+                    }
+                )
+            })
+            .count()
+    };
+    let before = results(&h);
+    let out = review(&h, "finish_takeover", "t1", json!({})).await;
+    assert!(!out.is_error, "{}", out.content);
+    // While its gates run, a newer driver takes the task.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !h.journal().iter().any(|e| {
+        matches!(
+            e,
+            JournalEntry::GateRun {
+                task: Some(TaskId(1)),
+                ..
+            }
+        )
+    }) {
+        assert!(std::time::Instant::now() < deadline, "no gate run");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    while rx.try_recv().is_ok() {}
+    h.sup.bump_generation(TaskId(1));
+    let rx = std::sync::Mutex::new(rx);
+    let id = tokio::task::spawn_blocking(move || {
+        rx.lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(id, TaskId(1));
+    assert_eq!(results(&h), before);
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::TakeoverGates));
+    let last = moves(&h.journal()).into_iter().last().unwrap();
+    assert_eq!(
+        (last.1, last.2),
+        (TaskState::Takeover, TaskState::TakeoverGates)
+    );
+}
+
 // ---- who can be taken over ----
 
 #[tokio::test(flavor = "multi_thread")]
