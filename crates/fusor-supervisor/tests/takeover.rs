@@ -903,6 +903,36 @@ async fn a_query_task_cannot_be_taken_over() {
     assert!(h.overlay.write_roots().is_empty());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn take_over_is_not_offered_when_it_would_abandon() {
+    // One cycle per step, shared by split siblings (Ruling 57).
+    let h = H::new(Opts {
+        limits: Limits {
+            takeover_cycles: 1,
+            ..Limits::default()
+        },
+        ..Opts::default()
+    })
+    .await;
+    blocked_task(&h, "t1").await;
+    h.router.sidekick("t2", vec![blocked("r2", "how?")]);
+    h.router.sidekick("t3", vec![blocked("r3", "how?")]);
+    let b = serde_json::to_value(done_brief()).unwrap();
+    let out = review(&h, "split", "t1", json!({"briefs": [b.clone(), b]})).await;
+    assert!(!out.is_error, "{}", out.content);
+    for _ in 0..2 {
+        let ev = one_event(&h).await;
+        assert!(header(&ev).contains("state=\"lead_decision\""), "{ev}");
+    }
+    take_over(&h, "t2").await;
+    // The step's one cycle is used: t3's take_over would abandon it, so it is not offered.
+    let out = review(&h, "take_over", "t3", json!({})).await;
+    assert!(out.is_error, "{}", out.content);
+    assert!(out.content.contains("not valid"), "{}", out.content);
+    assert!(out.content.contains("give_up"), "{}", out.content);
+    assert_eq!(h.sup.task_state(TaskId(3)), Some(TaskState::LeadDecision));
+}
+
 // ---- the circuit breaker ----
 
 #[tokio::test(flavor = "multi_thread")]
