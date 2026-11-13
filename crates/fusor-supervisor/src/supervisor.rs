@@ -235,12 +235,28 @@ pub struct Supervisor {
     gate_slot: Arc<tokio::sync::Semaphore>,
     /// Run by a driver before it goes idle, for tests.
     before_idle: Mutex<Option<IdleHook>>,
+    /// Run by a driver before it captures a task's work, for tests.
+    before_capture: Mutex<Option<IdleHook>>,
 }
 
-/// A test hook run before a task's driver goes idle.
+/// A test hook run at a point in a task's driver.
 pub type IdleHook = Box<
     dyn Fn(TaskId) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
 >;
+
+tokio::task_local! {
+    /// The generation of the driver running in this task, if any (review N1).
+    static DRIVER: u64;
+}
+
+/// Whether the current task is a driver of `id` that a newer driver has replaced: its
+/// moves, results and deliveries are dropped (review N1). The lead's tools run outside any
+/// driver and are never stale.
+fn stale(st: &State, id: TaskId) -> bool {
+    DRIVER
+        .try_with(|g| *g)
+        .is_ok_and(|g| st.tasks.get(&id).is_some_and(|t| t.generation != g))
+}
 
 /// Every tool call of the lead and every task driver reads and writes [`State`] through this
 /// lock; nothing holds it across an await.
@@ -366,6 +382,7 @@ impl Supervisor {
             slots: Arc::new(tokio::sync::Semaphore::new(1)),
             gate_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             before_idle: Mutex::new(None),
+            before_capture: Mutex::new(None),
             lead: deps.lead,
         });
         // The lead's cancel token is the supervisor's (Ruling 64).
@@ -443,6 +460,21 @@ impl Supervisor {
     #[doc(hidden)]
     pub fn set_before_idle(&self, hook: IdleHook) {
         *lock(&self.before_idle) = Some(hook);
+    }
+
+    /// Marks a new driver for `task`, as a decision that starts one does, so the driver
+    /// running now is stale; for tests of the stale-driver guard.
+    #[doc(hidden)]
+    pub fn bump_generation(&self, task: TaskId) {
+        if let Some(t) = lock(&self.state).tasks.get_mut(&task) {
+            t.generation += 1;
+        }
+    }
+
+    /// Runs `hook` before each task's first capture of a Report Done, for tests.
+    #[doc(hidden)]
+    pub fn set_before_capture(&self, hook: IdleHook) {
+        *lock(&self.before_capture) = Some(hook);
     }
 
     /// Whether a task holds the sidekick slot, for tests.
@@ -548,6 +580,9 @@ impl Supervisor {
     ) -> Result<TaskState, MoveError> {
         if let Some(r) = &st.stopped {
             return Err(MoveError::Stopped(Stopped(r.clone())));
+        }
+        if stale(st, task) {
+            return Err(MoveError::NoTask);
         }
         let (from, step_id, cx, task_counters) = {
             let t = st.tasks.get(&task).ok_or(MoveError::NoTask)?;
@@ -820,10 +855,10 @@ impl Supervisor {
         }
         let generation = lock(&self.state).tasks.get(&id).map_or(0, |t| t.generation);
         let sup = self.clone();
-        tokio::spawn(async move {
+        tokio::spawn(DRIVER.scope(generation, async move {
             sup.clone().drive(id).await;
             sup.idle(id, generation).await;
-        });
+        }));
         Ok(())
     }
 
@@ -834,7 +869,7 @@ impl Supervisor {
     /// before it may still be on its way to idle, and must not touch this run.
     pub(crate) fn rerun(self: &Arc<Self>, id: TaskId, note: String, generation: u64) {
         let sup = self.clone();
-        tokio::spawn(async move {
+        tokio::spawn(DRIVER.scope(generation, async move {
             let queued = sup.task_state(id) == Some(TaskState::Queued);
             if queued {
                 sup.clone().drive(id).await;
@@ -842,7 +877,7 @@ impl Supervisor {
                 sup.run_loop(id, note, false).await;
             }
             sup.idle(id, generation).await;
-        });
+        }));
     }
 
     /// `what`, then `error` inside an untrusted-data envelope: git's text can quote
@@ -1478,6 +1513,10 @@ impl Supervisor {
                 t.counters.attempt,
             )
         };
+        let hook = lock(&self.before_capture).as_ref().map(|h| h(id));
+        if let Some(h) = hook {
+            h.await;
+        }
         let mut tries = 0;
         let captured = loop {
             tries += 1;
@@ -1998,6 +2037,9 @@ impl Supervisor {
         )>,
         extra: Extra,
     ) {
+        if stale(&lock(&self.state), id) {
+            return;
+        }
         let (packet, checks, hx) = match gates {
             Some((p, c, hx)) => (p, c, Some(hx)),
             None => (None, BTreeMap::new(), None),
@@ -2122,6 +2164,9 @@ impl Supervisor {
     /// lead's inbox never sees the task waiting without its result.
     fn deliver(&self, id: TaskId, text: String) {
         let mut st = lock(&self.state);
+        if stale(&st, id) {
+            return;
+        }
         if let Some(t) = st.tasks.get_mut(&id) {
             t.busy = false;
         }

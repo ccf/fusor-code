@@ -23,7 +23,7 @@ use serde_json::{Map, Value, json};
 
 use crate::admit::QUOTES_A_NONCE;
 use crate::machine::{self, Counters, Event};
-use crate::review::Decision;
+use crate::review::{Decision, in_flight};
 use crate::supervisor::{State, Supervisor};
 use crate::task::Task;
 
@@ -428,6 +428,9 @@ pub(crate) fn valid_actions(sup: &Supervisor, st: &State, t: &Task) -> Vec<&'sta
     let Some(step) = st.steps.get(&t.step) else {
         return Vec::new();
     };
+    let retracted = fusor_protocol::plan::Plan::fold(&st.plan)
+        .step(t.step)
+        .is_some_and(|s| s.status == StepStatus::Retracted);
     REVIEW_ACTIONS
         .iter()
         .filter(|(name, ev)| {
@@ -444,7 +447,12 @@ pub(crate) fn valid_actions(sup: &Supervisor, st: &State, t: &Task) -> Vec<&'sta
             // a superseded result only once that result has reached it (ruling M1).
             let lead_may = match *name {
                 "override_gate" => t.state != TaskState::Gates,
-                "keep_superseded" => t.delivered,
+                // Only a delivered result with captured work can be kept (review N3).
+                "keep_superseded" => t.delivered && t.head.is_some(),
+                // Not while a driver is still in flight (review N1), and a retracted step
+                // spends nothing more (review N2).
+                "answer" | "raise_budget" => !in_flight(t) && !retracted,
+                "reject" => !in_flight(t),
                 _ => true,
             };
             lead_may && machine::next(t.state, &ev, &mut c, &t.cx, &sup.limits).is_ok()

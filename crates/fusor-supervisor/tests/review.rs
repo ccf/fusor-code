@@ -1161,3 +1161,216 @@ async fn split_gives_the_odd_cent_to_the_first_task() {
         got += h.next_events().await.unwrap().len();
     }
 }
+
+// ---- fix round 2 ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_superseded_task_cannot_be_answered_while_its_gates_finish() {
+    let h = H::new(Opts::default()).await;
+    h.router.sidekick(
+        "t1",
+        vec![
+            call(
+                "w1",
+                "Write",
+                json!({"file_path": "done.txt", "content": "done\n"}),
+            ),
+            call("r1", "Report", report("ok")),
+            call("r2", "Report", report("again")),
+        ],
+    );
+    let mut b = done_brief();
+    b.acceptance[0].command = "sleep 2; test -f nope.txt".into();
+    let s = h.add_step("write done.txt").await;
+    assert!(!h.start(&s, &b).await.is_error);
+    until("t1 in Gates", || {
+        h.sup.task_state(TaskId(1)) == Some(TaskState::Gates)
+    })
+    .await;
+    let out = h
+        .tool(
+            "Plan",
+            json!({"action": "supersede", "step": s, "reason": "a better plan"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    let ev = one_event(&h).await;
+    assert!(!ev.contains("answer"), "{ev}");
+    assert!(!ev.contains("raise_budget"), "{ev}");
+    for action in ["answer", "raise_budget"] {
+        let out = review(&h, action, "t1", json!({"text": "go on"})).await;
+        assert!(out.is_error, "{action}: {}", out.content);
+        assert!(
+            out.content
+                .contains("its gate run is still finishing; wait for its result"),
+            "{action}: {}",
+            out.content
+        );
+    }
+    let ev = one_event(&h).await;
+    assert!(
+        header(&ev).contains("state=\"lead_decision\" status=\"failed\" attempt=\"1\""),
+        "{ev}"
+    );
+    let results = h
+        .journal()
+        .into_iter()
+        .filter(|e| {
+            matches!(
+                e,
+                JournalEntry::TaskResult {
+                    task: TaskId(1),
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(results, 1);
+    // One sidekick session and one compare run: nothing ran twice.
+    assert_eq!(h.repo.store.children(h.lead.id()).unwrap().ids.len(), 1);
+    let m = moves(&h.journal());
+    assert!(
+        !m.iter().any(|x| x.0 == TaskId(1) && x.3 == "Answer"),
+        "{m:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_on_a_retracted_step_cannot_be_answered() {
+    let h = H::new(Opts::default()).await;
+    h.router.sidekick("t1", writes_done("ok"));
+    let s = h.add_step("write done.txt").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    one_event(&h).await;
+    let out = h
+        .tool(
+            "Plan",
+            json!({"action": "retract", "step": s, "reason": "poisoned"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::LeadDecision));
+    let sent = h.router.sidekick_requests("t1").len();
+    for action in ["answer", "raise_budget"] {
+        let out = review(&h, action, "t1", json!({"text": "go on"})).await;
+        assert!(out.is_error, "{action}: {}", out.content);
+        assert!(
+            out.content.contains("not valid"),
+            "{action}: {}",
+            out.content
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(h.router.sidekick_requests("t1").len(), sent);
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::LeadDecision));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keep_superseded_needs_captured_work() {
+    let mut limits = Limits::default();
+    limits.capture.total_streamed = 4_096;
+    let h = H::new(Opts {
+        limits,
+        ..Opts::default()
+    })
+    .await;
+    // A result too large to capture.
+    h.router.sidekick(
+        "t1",
+        vec![
+            call(
+                "w1",
+                "Write",
+                json!({"file_path": "done.txt", "content": "x".repeat(20_000)}),
+            ),
+            call("r1", "Report", report("big")),
+        ],
+    );
+    // The step is superseded while the task waits to capture.
+    let (in_tx, in_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let gate = std::sync::Mutex::new(Some((in_tx, go_rx)));
+    h.sup.set_before_capture(Box::new(move |_| {
+        let taken = gate.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some((tx, rx)) = taken {
+                let _ = tx.send(());
+                recv(rx).await;
+            }
+        })
+    }));
+    let s = h.add_step("write done.txt").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    recv(in_rx).await;
+    let out = h
+        .tool(
+            "Plan",
+            json!({"action": "supersede", "step": s, "reason": "a better plan"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    go_tx.send(()).unwrap();
+    let mut texts = String::new();
+    while !texts.contains("status=\"failed\"") {
+        for e in h.next_events().await.expect("events") {
+            texts.push_str(&e.text);
+        }
+    }
+    assert!(texts.contains("state=\"lead_decision\""), "{texts}");
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::LeadDecision));
+    let out = review(&h, "keep_superseded", "t1", json!({})).await;
+    assert!(out.is_error, "{}", out.content);
+    assert!(out.content.contains("not valid"), "{}", out.content);
+    let ev = one_event(&h).await;
+    assert!(ev.contains("kind=\"waiting\""), "{ev}");
+    assert!(!ev.contains("keep_superseded"), "{ev}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_driver_moves_and_delivers_nothing() {
+    let h = H::new(Opts::default()).await;
+    h.router.sidekick("t1", writes_done("ok"));
+    let (idle_tx, idle_rx) = mpsc::channel::<()>();
+    let idle_tx = std::sync::Mutex::new(Some(idle_tx));
+    h.sup.set_before_idle(Box::new(move |_| {
+        if let Some(tx) = idle_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        Box::pin(async {})
+    }));
+    let mut b = done_brief();
+    b.acceptance[0].command = "sleep 2; test -f nope.txt".into();
+    let s = h.add_step("write done.txt").await;
+    assert!(!h.start(&s, &b).await.is_error);
+    until("t1 in Gates", || {
+        h.sup.task_state(TaskId(1)) == Some(TaskState::Gates)
+    })
+    .await;
+    let out = h
+        .tool(
+            "Plan",
+            json!({"action": "supersede", "step": s, "reason": "a better plan"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    // As if a decision had started a new driver while this one's gates ran.
+    h.sup.bump_generation(TaskId(1));
+    recv(idle_rx).await;
+    let j = h.journal();
+    assert!(
+        !j.iter().any(|e| matches!(
+            e,
+            JournalEntry::TaskResult {
+                task: TaskId(1),
+                ..
+            }
+        )),
+        "the replaced driver journalled a result"
+    );
+    let m = moves(&j);
+    assert_eq!(
+        m.last().map(|x| (x.1, x.2)),
+        Some((TaskState::Gates, TaskState::LeadDecision)),
+        "{m:?}"
+    );
+}

@@ -122,6 +122,14 @@ impl Supervisor {
             .tasks
             .get(&task)
             .ok_or_else(|| format!("there is no task {task}"))?;
+        // A decision that starts a new driver waits for the one in flight (review N1).
+        if starts_driver(d) && in_flight(t) {
+            return Err(format!(
+                "TaskReview {} is not available for {task} yet: its gate run is still \
+                 finishing; wait for its result",
+                d.name()
+            ));
+        }
         let valid = valid_actions(self, &st, t);
         if valid.contains(&d.name()) {
             return Ok(t.step);
@@ -154,6 +162,11 @@ impl Supervisor {
                 .get(&task)
                 .map(|t| t.state)
                 .ok_or_else(|| format!("there is no task {task}"))?;
+            // An override is a decision on a delivered gate failure, never on gates still
+            // running, even though the machine keeps the spec's Gates row.
+            if matches!(d, Decision::OverrideGate { .. }) && from == TaskState::Gates {
+                return Err(not_valid("override_gate", task, from, &[]));
+            }
             // The time part of a raise is checked before anything moves.
             let secs = match &d {
                 Decision::RaiseBudget => self.raise_time(&st, task)?,
@@ -770,6 +783,21 @@ impl Supervisor {
         }
         (stop, left)
     }
+}
+
+/// Whether decision `d` can start a new driver on its task: an answer or a raise without a
+/// paused session, or a reject's retry.
+fn starts_driver(d: &Decision) -> bool {
+    matches!(
+        d,
+        Decision::Answer { .. } | Decision::RaiseBudget | Decision::Reject { .. }
+    )
+}
+
+/// Whether task `t`'s driver is still working on it with no session paused for the lead:
+/// a superseded task whose gate run is finishing.
+pub(crate) fn in_flight(t: &crate::task::Task) -> bool {
+    t.busy && !t.waiting
 }
 
 /// The error for `action` on `task` in `state`, naming the valid actions.
