@@ -684,29 +684,37 @@ fn check_attr_with(
 impl HarnessGit {
     /// `git --git-dir=<harness> check-attr --source=<source> -z --stdin <attrs>` for `paths`:
     /// the attributes at a harness commit, such as a task's base, with the harness repo's
-    /// `info/attributes` (copied from the user's at feed).
+    /// `info/attributes` (copied from the user's at feed) and `global` as its
+    /// `core.attributesFile`.
     pub fn check_attr(
         &self,
         attrs: &[&str],
         paths: &[PathBuf],
         source: &GitSha,
+        global: &Path,
     ) -> Result<Vec<(PathBuf, String, String)>, GitError> {
-        check_attr_with(self.check_attr_command(attrs, source), paths)
+        check_attr_with(self.check_attr_command(attrs, source, global), paths)
     }
 
-    /// `check-attr` with the copy of the user's global attributes file as its
+    /// `check-attr` with `global`, a copy of the user's global attributes file, as its
     /// `core.attributesFile`, so it ranks below every `.gitattributes` as in git (review N3).
-    fn check_attr_command(&self, attrs: &[&str], source: &GitSha) -> Command {
-        let mut global = std::ffi::OsString::from("core.attributesFile=");
-        global.push(self.git_dir.join(crate::GLOBAL_ATTRIBUTES));
-        let mut cmd = self.command(&[OsStr::new("-c"), &global, OsStr::new("check-attr")]);
+    fn check_attr_command(&self, attrs: &[&str], source: &GitSha, global: &Path) -> Command {
+        let mut setting = std::ffi::OsString::from("core.attributesFile=");
+        setting.push(global);
+        let mut cmd = self.command(&[OsStr::new("-c"), &setting, OsStr::new("check-attr")]);
         attr_args(&mut cmd, attrs, source);
         cmd
     }
 
-    /// As [`UserGit::attr_checker`], at a harness commit.
-    pub fn attr_checker(&self, attrs: &[&str], source: &GitSha) -> Result<AttrChecker, GitError> {
-        AttrChecker::spawn(self.check_attr_command(attrs, source), attrs.len())
+    /// As [`UserGit::attr_checker`], at a harness commit, with `global` as its
+    /// `core.attributesFile`.
+    pub fn attr_checker(
+        &self,
+        attrs: &[&str],
+        source: &GitSha,
+        global: &Path,
+    ) -> Result<AttrChecker, GitError> {
+        AttrChecker::spawn(self.check_attr_command(attrs, source, global), attrs.len())
     }
 }
 

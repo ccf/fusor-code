@@ -37,8 +37,10 @@ pub mod task_fs;
 mod user_repo;
 mod walk;
 
-/// The harness repo's copy of the user's global `core.attributesFile`, read by its
-/// `check-attr` as its own `core.attributesFile` (Ruling 48).
+/// The prefix of the harness repo's copies of the user's global `core.attributesFile`, one per
+/// work tree as `<prefix>-<worktree-hash>`, since linked work trees share the harness repo but
+/// may each set it; its `check-attr` reads the copy for the work tree it answers for as its own
+/// `core.attributesFile` (Ruling 48).
 pub const GLOBAL_ATTRIBUTES: &str = "fusor-global-attributes";
 
 pub use borrower::{Borrower, BorrowerFactory, CheckoutFactory, FreshBorrower};

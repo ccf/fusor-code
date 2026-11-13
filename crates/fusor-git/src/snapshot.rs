@@ -163,17 +163,17 @@ pub fn capture_task(
     }
     for file in [
         h.path().join("info").join("attributes"),
-        h.path().join(crate::GLOBAL_ATTRIBUTES),
+        h.global_attributes(user),
     ] {
         if let Some(data) = read_rules_file(&file, cap).map_err(|e| refused(&file, e))? {
             redefined.extend(macro_names(&data));
         }
     }
     let paths: Vec<PathBuf> = entries.into_iter().map(|e| e.path).collect();
-    let keep_base = h.conversion_attrs(&paths, base)?;
+    let keep_base = h.conversion_attrs(user, &paths, base)?;
     let mut src = user.ignore_sources()?;
     src.info_exclude.push(h.path().join("info").join("exclude"));
-    let mut attrs = h.conversion_checker(base)?;
+    let mut attrs = h.conversion_checker(user, base)?;
     capture_with_attrs(
         h,
         work,

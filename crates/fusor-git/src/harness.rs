@@ -236,8 +236,9 @@ impl HarnessRepo {
     /// Copies the user's attribute files that apply outside the tree, keeping git's order of
     /// precedence (Ruling 48): the repo's `info/attributes`, which outranks every
     /// `.gitattributes`, becomes this repo's `info/attributes`; the global
-    /// `core.attributesFile`, which ranks below them, becomes [`crate::GLOBAL_ATTRIBUTES`],
-    /// which this repo's `check-attr` reads as its `core.attributesFile` (review N3). A file
+    /// `core.attributesFile`, which ranks below them, becomes this work tree's
+    /// [`HarnessRepo::global_attributes`] copy, which this repo's `check-attr` reads as its
+    /// `core.attributesFile` (review N3), so feeding another work tree leaves it alone. A file
     /// that exists but cannot be read fails the feed: its rules cannot be known.
     fn copy_attributes(&self, user: &UserRepo) -> Result<(), GitError> {
         let files = user.attribute_files()?;
@@ -274,15 +275,25 @@ impl HarnessRepo {
         let info = self.path.join("info");
         fs::create_dir_all(&info)?;
         write(info.join("attributes"), &repo)?;
-        write(self.path.join(crate::GLOBAL_ATTRIBUTES), &global)?;
+        write(self.global_attributes(user), &global)?;
         Ok(())
     }
 
-    /// Ruling 48 at a harness commit: of `paths`, those whose attributes at `source` (and in
+    /// The copy of `user`'s work tree's global attributes file, written at its feed.
+    pub fn global_attributes(&self, user: &UserRepo) -> PathBuf {
+        self.path.join(format!(
+            "{}-{}",
+            crate::GLOBAL_ATTRIBUTES,
+            user.worktree_hash()
+        ))
+    }
+
+    /// Ruling 48 at a harness commit, for `user`'s work tree: of `paths`, those whose attributes at `source` (and in
     /// the copied `info/attributes`) make git convert content, each with the attributes that
     /// did. For a task capture, whose base is a harness commit the user's git may lack.
     pub fn conversion_attrs(
         &self,
+        user: &UserRepo,
         paths: &[PathBuf],
         source: &GitSha,
     ) -> Result<std::collections::BTreeMap<PathBuf, String>, GitError> {
@@ -290,7 +301,12 @@ impl HarnessRepo {
         if paths.is_empty() {
             return Ok(Default::default());
         }
-        for (path, attr, value) in self.git.check_attr(&CONVERSION_ATTRS, paths, source)? {
+        for (path, attr, value) in self.git.check_attr(
+            &CONVERSION_ATTRS,
+            paths,
+            source,
+            &self.global_attributes(user),
+        )? {
             if converts(&attr, &value) {
                 found
                     .entry(path)
@@ -302,9 +318,17 @@ impl HarnessRepo {
     }
 
     /// A [`ConversionChecker`] at harness commit `source`, for a task capture's new files.
-    pub fn conversion_checker(&self, source: &GitSha) -> Result<ConversionChecker, GitError> {
+    pub fn conversion_checker(
+        &self,
+        user: &UserRepo,
+        source: &GitSha,
+    ) -> Result<ConversionChecker, GitError> {
         Ok(ConversionChecker {
-            attrs: self.git.attr_checker(&CONVERSION_ATTRS, source)?,
+            attrs: self.git.attr_checker(
+                &CONVERSION_ATTRS,
+                source,
+                &self.global_attributes(user),
+            )?,
         })
     }
 
