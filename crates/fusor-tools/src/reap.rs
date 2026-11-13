@@ -588,11 +588,34 @@ fn mark_in<'a>(mut entries: impl Iterator<Item = &'a [u8]>) -> Option<String> {
         .map(|v| String::from_utf8_lossy(v).into_owned())
 }
 
+/// `PF_EXITING` in the flags of `/proc/<pid>/stat` (field 9): set as `do_exit` begins.
+#[cfg(any(target_os = "linux", test))]
+const PF_EXITING: u64 = 0x4;
+
+/// The [`Info`] of a Linux `/proc/<pid>/stat` line for a process owned by `uid`. A process
+/// flagged `PF_EXITING` counts as gone like a zombie: once past `exit_mm` it has no memory
+/// map, so Linux makes its `/proc/<pid>/fd` root's and it cannot be read, though it is not
+/// a zombie yet (PR #45's Ubuntu CI failure). A live process never has the flag, so one that
+/// cannot be read still counts as unreadable (Rulings 73 and 87).
+#[cfg(any(target_os = "linux", test))]
+fn parse_stat(stat: &str, uid: u32) -> Option<Info> {
+    let fields: Vec<&str> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
+    let state = *fields.first()?;
+    let flags: u64 = fields.get(6)?.parse().ok()?;
+    Some(Info {
+        start: fields.get(19)?.parse().ok()?,
+        uid,
+        zombie: state == "Z" || state == "X" || flags & PF_EXITING != 0,
+        ppid: fields.get(1)?.parse().ok()?,
+    })
+}
+
 /// What a scan needs to know of a process before reading anything else.
 struct Info {
     /// When it started, in a unit fixed per platform.
     start: u64,
     uid: u32,
+    /// Whether it has exited or is exiting: a zombie, or (Linux) flagged `PF_EXITING`.
     zombie: bool,
     /// Its parent's pid.
     ppid: i32,
@@ -898,15 +921,8 @@ mod os {
     /// Start time in clock ticks since boot (field 22 of `stat`), owner and state.
     pub(super) fn info(pid: i32) -> Option<Info> {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let fields: Vec<&str> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
-        let state = *fields.first()?;
         let uid = std::fs::metadata(format!("/proc/{pid}")).ok()?.uid();
-        Some(Info {
-            start: fields.get(19)?.parse().ok()?,
-            uid,
-            zombie: state == "Z" || state == "X",
-            ppid: fields.get(1)?.parse().ok()?,
-        })
+        super::parse_stat(&stat, uid)
     }
 
     /// The identity (device and inode) of the executable `pid` runs.
@@ -1046,6 +1062,31 @@ mod os {
 
 #[cfg(test)]
 mod tests {
+    /// A process past `exit_mm` but not yet a zombie has no memory map, so Linux makes its
+    /// `/proc/<pid>/fd` root's and it cannot be read; it is exiting, flagged `PF_EXITING`,
+    /// and counts as gone like a zombie (PR #45's Ubuntu CI failure). A live process that
+    /// cannot be read is not exiting and still counts as unreadable.
+    #[test]
+    fn an_exiting_process_counts_as_gone_and_a_live_one_does_not() {
+        // pid (comm) state ppid pgrp session tty tpgid flags ... starttime (field 22).
+        let stat = |state: &str, flags: u32| {
+            format!(
+                "4242 (sh (x)) {state} 17 4242 4242 0 -1 {flags} 0 0 0 0 0 0 0 0 20 0 1 0 98765 0 0"
+            )
+        };
+        let live = super::parse_stat(&stat("S", 0x0040_0000), 1000).unwrap();
+        assert!(!live.zombie);
+        assert_eq!((live.start, live.uid, live.ppid), (98765, 1000, 17));
+        assert!(super::parse_stat(&stat("Z", 0), 1000).unwrap().zombie);
+        // PF_EXITING (0x4) while still running or in disk sleep.
+        assert!(
+            super::parse_stat(&stat("R", 0x0040_0004), 1000)
+                .unwrap()
+                .zombie
+        );
+        assert!(super::parse_stat(&stat("D", 0x4), 1000).unwrap().zombie);
+    }
+
     use super::*;
 
     #[test]
