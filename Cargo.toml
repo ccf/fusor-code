@@ -49,6 +49,8 @@ serde_json = { version = "1.0.154", features = ["preserve_order"] }
 sha1 = "0.11"
 sha2 = "0.11.1"
 tempfile = "3.27.0"
+# Manifest config keys, compared across a change (fusor-supervisor).
+toml_edit = { version = "0.25.19", default-features = false, features = ["parse"] }
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
 tokio-util = { version = "0.7.20", default-features = false }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }

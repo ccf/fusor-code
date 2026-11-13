@@ -663,8 +663,18 @@ dependencies = [
 name = "fusor-supervisor"
 version = "0.0.1"
 dependencies = [
+ "async-trait",
  "fusor-git",
  "fusor-protocol",
+ "fusor-tools",
+ "ignore",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "toml_edit",
 ]
 
 [[package]]

@@ -421,6 +421,14 @@ pub enum ProtectedClass {
     AgentConfig,
     Instructions,
     GitMeta,
+    /// Tool and environment config that runs code or redirects a tool outside the gates
+    /// (`.cargo/`, `rust-toolchain*`, `.npmrc`, `.envrc`, `.vscode/`, a `package.json`
+    /// whose `scripts` changed, ...). Added in Task 11's review.
+    ToolConfig,
+    /// Test-runner config (`pytest.ini`, `tox.ini`, `jest.config.*`, `sitecustomize.py`,
+    /// `*.pth`, ...): always reset to base in the gate commit and always flagged, whatever
+    /// `may_edit_tests` says. Added in Task 11's second review.
+    TestRunnerConfig,
 }
 
 impl ProtectedClass {
@@ -428,7 +436,7 @@ impl ProtectedClass {
     pub fn is_executable(&self) -> bool {
         matches!(
             self,
-            Self::BuildScripts | Self::Ci | Self::AgentConfig | Self::GitMeta
+            Self::BuildScripts | Self::Ci | Self::AgentConfig | Self::GitMeta | Self::ToolConfig
         )
     }
 }
@@ -464,6 +472,12 @@ pub enum Flag {
         path: PathBuf,
     },
     LockfileChanged {
+        path: PathBuf,
+    },
+    /// A dependency or package manifest changed (`Cargo.toml`, `pyproject.toml`, `go.mod`,
+    /// `Gemfile`, `build.gradle*`, `pom.xml`, or a `package.json` whose `scripts` did not
+    /// change): for the lead's review, with no merge-time approval. Added in Task 11's review.
+    Manifest {
         path: PathBuf,
     },
     CaptureRefused {

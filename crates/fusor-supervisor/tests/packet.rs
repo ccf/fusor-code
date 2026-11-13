@@ -1,0 +1,1462 @@
+//! Protected paths, flags, the review packet and the paged diff, against real git in
+//! throwaway repos.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+
+use common::{Fx, brief};
+use fusor_git::diff;
+use fusor_protocol::journal::FileChange;
+use fusor_protocol::task::{Flag, HunkReason, ProtectedClass};
+use fusor_supervisor::Limits;
+use fusor_supervisor::flags::{compute, exec_key, needs_merge_approval};
+use fusor_supervisor::packet::{self, PacketError, read_diff};
+use fusor_supervisor::protected::classify;
+use fusor_tools::envelope::Cursor;
+
+const SHA_A: &str = "1111111111111111111111111111111111111111";
+const SHA_B: &str = "2222222222222222222222222222222222222222";
+const SHA_C: &str = "3333333333333333333333333333333333333333";
+const SHA_D: &str = "4444444444444444444444444444444444444444";
+const SHA_E: &str = "5555555555555555555555555555555555555555";
+
+fn no_blobs(_: &str) -> Option<Vec<u8>> {
+    None
+}
+
+fn modified(path: &str) -> FileChange {
+    FileChange {
+        path: path.into(),
+        before: Some((0o100644, SHA_A.into())),
+        after: Some((0o100644, SHA_B.into())),
+    }
+}
+
+fn removed(path: &str) -> FileChange {
+    FileChange {
+        path: path.into(),
+        before: Some((0o100644, SHA_A.into())),
+        after: None,
+    }
+}
+
+#[test]
+fn protected_table_matches_spec_list() {
+    use ProtectedClass::*;
+    let table: &[(&str, ProtectedClass)] = &[
+        ("test/a.c", Tests),
+        ("tests/a.rs", Tests),
+        ("web/__tests__/a.js", Tests),
+        ("spec/a_spec.rb", Tests),
+        ("pkg/foo_test.go", Tests),
+        ("test_foo.py", Tests),
+        ("src/a.test.ts", Tests),
+        ("src/a.spec.js", Tests),
+        ("src/__snapshots__/a.txt", Snapshots),
+        ("src/a.snap", Snapshots),
+        (".eslintrc.json", LintConfig),
+        ("eslint.config.mjs", LintConfig),
+        (".prettierrc", LintConfig),
+        ("tsconfig.build.json", LintConfig),
+        ("clippy.toml", LintConfig),
+        ("rustfmt.toml", LintConfig),
+        (".rustfmt.toml", LintConfig),
+        ("ruff.toml", LintConfig),
+        (".flake8", LintConfig),
+        ("mypy.ini", LintConfig),
+        ("pyproject.toml", LintConfig),
+        ("crates/x/build.rs", BuildScripts),
+        ("Makefile", BuildScripts),
+        ("rules.mk", BuildScripts),
+        ("justfile", BuildScripts),
+        ("CMakeLists.txt", BuildScripts),
+        ("build.gradle.kts", BuildScripts),
+        ("setup.py", BuildScripts),
+        ("noxfile.py", BuildScripts),
+        ("tox.ini", BuildScripts),
+        (".github/workflows/ci.yml", Ci),
+        (".gitlab-ci.yml", Ci),
+        (".circleci/config.yml", Ci),
+        ("azure-pipelines.yml", Ci),
+        ("Jenkinsfile", Ci),
+        (".buildkite/pipeline.yml", Ci),
+        (".fusor/settings.json", AgentConfig),
+        (".claude/settings.json", AgentConfig),
+        (".mcp.json", AgentConfig),
+        ("CLAUDE.md", Instructions),
+        ("docs/deep/AGENTS.md", Instructions),
+        (".fusorignore", Instructions),
+        (".gitattributes", GitMeta),
+        (".gitmodules", GitMeta),
+        // An executable class wins over a test directory.
+        ("tests/build.rs", BuildScripts),
+    ];
+    for (path, class) in table {
+        assert_eq!(classify(Path::new(path)).first(), Some(class), "{path}");
+    }
+    for path in [
+        "src/lib.rs",
+        "README.md",
+        "src/testing.rs",
+        "latest/x.rs",
+        "a.test",
+    ] {
+        assert!(classify(Path::new(path)).is_empty(), "{path}");
+    }
+}
+
+#[test]
+fn may_edit_tests_unflags_edits_but_not_removals() {
+    let changes = [
+        modified("tests/a.rs"),
+        removed("tests/b.rs"),
+        modified("src/__snapshots__/x.snap"),
+    ];
+    let b = brief(&["tests/a.rs"], &["true"], true);
+    let flags = compute(&changes, &b, &[], vec![], &no_blobs, &Limits::default());
+    assert!(
+        !flags
+            .iter()
+            .any(|f| matches!(f, Flag::ProtectedPath { .. })),
+        "{flags:?}"
+    );
+    assert!(flags.contains(&Flag::RemovedTest {
+        path: "tests/b.rs".into()
+    }));
+
+    let b = brief(&["tests/a.rs"], &["true"], false);
+    let flags = compute(&changes, &b, &[], vec![], &no_blobs, &Limits::default());
+    assert!(flags.contains(&Flag::ProtectedPath {
+        path: "tests/a.rs".into(),
+        class: ProtectedClass::Tests
+    }));
+    assert!(flags.contains(&Flag::ProtectedPath {
+        path: "src/__snapshots__/x.snap".into(),
+        class: ProtectedClass::Snapshots
+    }));
+    assert!(flags.contains(&Flag::RemovedTest {
+        path: "tests/b.rs".into()
+    }));
+}
+
+#[test]
+fn hooks_path_change_is_in_tree_program() {
+    let programs = vec![("core.hookspath".to_owned(), PathBuf::from(".githooks"))];
+    let b = brief(&["src/lib.rs"], &["true"], false);
+    let flags = compute(
+        &[modified(".githooks/pre-commit"), modified("src/lib.rs")],
+        &b,
+        &programs,
+        vec![],
+        &no_blobs,
+        &Limits::default(),
+    );
+    assert!(flags.contains(&Flag::InTreeProgram {
+        path: ".githooks/pre-commit".into(),
+        setting: "core.hookspath".into()
+    }));
+    assert!(
+        !flags.iter().any(
+            |f| matches!(f, Flag::InTreeProgram { path, .. } if path == Path::new("src/lib.rs"))
+        )
+    );
+}
+
+#[test]
+fn outside_brief_mode_symlink_and_lockfile_are_flagged() {
+    let b = brief(&["src/lib.rs", "Cargo.toml"], &["true"], false);
+    let capture = vec![Flag::CrossDevice { path: "mnt".into() }];
+    let changes = [
+        modified("src/other.rs"),
+        modified("docs/x.md"),
+        modified("Cargo.lock"),
+        FileChange {
+            path: "run.sh".into(),
+            before: Some((0o100644, SHA_A.into())),
+            after: Some((0o100755, SHA_A.into())),
+        },
+        FileChange {
+            path: "link".into(),
+            before: None,
+            after: Some((0o120000, SHA_B.into())),
+        },
+        FileChange {
+            path: "retarget".into(),
+            before: Some((0o120000, SHA_A.into())),
+            after: Some((0o120000, SHA_B.into())),
+        },
+    ];
+    let flags = compute(
+        &changes,
+        &b,
+        &[],
+        capture.clone(),
+        &no_blobs,
+        &Limits::default(),
+    );
+    assert_eq!(flags[0], capture[0], "capture flags come first");
+    // `src/` is the parent of a brief file; a top-level brief file does not widen to the root.
+    assert!(!flags.contains(&Flag::OutsideBrief {
+        path: "src/other.rs".into()
+    }));
+    for p in ["docs/x.md", "Cargo.lock", "run.sh", "link"] {
+        assert!(
+            flags.contains(&Flag::OutsideBrief { path: p.into() }),
+            "{p}"
+        );
+    }
+    assert!(flags.contains(&Flag::LockfileChanged {
+        path: "Cargo.lock".into()
+    }));
+    assert!(flags.contains(&Flag::ModeChange {
+        path: "run.sh".into()
+    }));
+    assert!(flags.contains(&Flag::Symlink {
+        path: "link".into()
+    }));
+    assert!(flags.contains(&Flag::Symlink {
+        path: "retarget".into()
+    }));
+    let mut seen = flags.clone();
+    seen.dedup();
+    assert_eq!(seen.len(), flags.len());
+}
+
+#[test]
+fn merge_approval_covers_build_ci_agent_git_meta_and_programs() {
+    let programs = vec![("core.hookspath".to_owned(), PathBuf::from(".githooks"))];
+    let paths = [
+        "build.rs",
+        ".github/x",
+        ".mcp.json",
+        ".gitattributes",
+        ".githooks/pre-commit",
+        "tests/a.rs",
+        "CLAUDE.md",
+    ];
+    let changes: Vec<FileChange> = paths.iter().map(|p| modified(p)).collect();
+    let b = brief(&["src/lib.rs"], &["true"], false);
+    let flags = compute(
+        &changes,
+        &b,
+        &programs,
+        vec![],
+        &no_blobs,
+        &Limits::default(),
+    );
+    let want: Vec<PathBuf> = [
+        ".gitattributes",
+        ".githooks/pre-commit",
+        ".github/x",
+        ".mcp.json",
+        "build.rs",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .collect();
+    let got = needs_merge_approval(&flags);
+    assert_eq!(got, want);
+
+    // The key covers the paths and their after blobs, in any order.
+    let key = exec_key(&got, &changes);
+    let mut reversed = got.clone();
+    reversed.reverse();
+    assert_eq!(exec_key(&reversed, &changes), key);
+    let mut changed = changes.clone();
+    changed[0].after = Some((0o100644, SHA_A.into()));
+    assert_ne!(exec_key(&got, &changed), key);
+    assert_ne!(exec_key(&got[..4], &changes), key);
+    let mut mode_only = changes.clone();
+    mode_only[0].after = Some((0o100755, SHA_B.into()));
+    assert_ne!(
+        exec_key(&got, &mode_only),
+        key,
+        "the mode is part of the key"
+    );
+}
+
+#[test]
+fn generated_from_base_gitattributes_is_left_out_of_hunks() {
+    let fx = Fx::new();
+    let base = fx.commit(
+        &fx.base,
+        &[
+            (
+                ".gitattributes",
+                Some("gen/** linguist-generated\n*.min.js -diff\n"),
+            ),
+            ("gen/a.rs", Some("one\n")),
+            ("x.min.js", Some("one\n")),
+            ("src/lib.rs", Some("one\n")),
+            ("Cargo.lock", Some("one\n")),
+        ],
+    );
+    // The change also marks src/lib.rs generated; only the base's attributes count.
+    let head = fx.commit(
+        &base,
+        &[
+            (
+                ".gitattributes",
+                Some("gen/** linguist-generated\n*.min.js -diff\nsrc/** linguist-generated\n"),
+            ),
+            ("gen/a.rs", Some("two\n")),
+            ("x.min.js", Some("two\n")),
+            ("src/lib.rs", Some("two\n")),
+            ("Cargo.lock", Some("two\n")),
+        ],
+    );
+    let b = brief(
+        &["gen/a.rs", "src/lib.rs", "x.min.js", "Cargo.lock"],
+        &["true"],
+        false,
+    );
+    let (p, _) = packet::build(&fx.h, &base, &head, &b, &[], true, &Limits::default()).unwrap();
+    assert!(p.full);
+    let hunk_paths: Vec<&Path> = p.hunks.iter().map(|h| h.path.as_path()).collect();
+    assert!(
+        hunk_paths.contains(&Path::new("src/lib.rs")),
+        "{hunk_paths:?}"
+    );
+    assert!(
+        hunk_paths.contains(&Path::new(".gitattributes")),
+        "{hunk_paths:?}"
+    );
+    for left_out in ["gen/a.rs", "x.min.js", "Cargo.lock"] {
+        assert!(!hunk_paths.contains(&Path::new(left_out)), "{left_out}");
+        assert!(
+            p.omitted.iter().any(|o| o.path == Path::new(left_out)),
+            "{left_out} not in {:?}",
+            p.omitted
+        );
+    }
+}
+
+#[test]
+fn flagged_or_sampled_packet_is_full() {
+    let fx = Fx::new();
+    let head = fx.commit(
+        &fx.base,
+        &[
+            ("src/lib.rs", Some("a\n")),
+            ("docs/a.md", Some("b\n")),
+            ("other/x.rs", Some("c\n")),
+        ],
+    );
+    let b = brief(&["src/lib.rs"], &["true"], false);
+    let limits = Limits::default();
+
+    let (plain, _) = packet::build(&fx.h, &fx.base, &head, &b, &[], false, &limits).unwrap();
+    assert!(!plain.full && !plain.sampled);
+    assert_eq!(plain.hunks.len(), 1);
+    assert_eq!(plain.hunks[0].path, Path::new("src/lib.rs"));
+    assert_eq!(plain.hunks[0].why, HunkReason::InBrief);
+    let omitted: Vec<&Path> = plain.omitted.iter().map(|o| o.path.as_path()).collect();
+    assert_eq!(omitted, [Path::new("docs/a.md"), Path::new("other/x.rs")]);
+
+    let flag = Flag::OutsideBrief {
+        path: "other/x.rs".into(),
+    };
+    let (flagged, _) = packet::build(&fx.h, &fx.base, &head, &b, &[flag], false, &limits).unwrap();
+    assert!(flagged.full && !flagged.sampled);
+    assert!(flagged.omitted.is_empty());
+    // Flagged paths come first.
+    assert_eq!(flagged.hunks[0].path, Path::new("other/x.rs"));
+    assert_eq!(flagged.hunks[0].why, HunkReason::Flagged);
+    assert_eq!(flagged.hunks[1].why, HunkReason::InBrief);
+    assert_eq!(flagged.hunks[2].why, HunkReason::Full);
+
+    let (sampled, _) = packet::build(&fx.h, &fx.base, &head, &b, &[], true, &limits).unwrap();
+    assert!(sampled.full && sampled.sampled);
+    assert_eq!(sampled.hunks.len(), 3);
+}
+
+#[test]
+fn inline_size_sends_the_rest_to_omitted() {
+    let fx = Fx::new();
+    let big = "x\n".repeat(200);
+    let head = fx.commit(
+        &fx.base,
+        &[("src/a.rs", Some("small\n")), ("src/b.rs", Some(&big))],
+    );
+    let b = brief(&["src/a.rs", "src/b.rs"], &["true"], false);
+    let limits = Limits {
+        packet_inline_chars: 100,
+        ..Limits::default()
+    };
+    let (p, _) = packet::build(&fx.h, &fx.base, &head, &b, &[], false, &limits).unwrap();
+    assert_eq!(p.hunks.len(), 1);
+    assert_eq!(p.hunks[0].path, Path::new("src/a.rs"));
+    assert_eq!(p.omitted.len(), 1);
+    assert_eq!(p.omitted[0].path, Path::new("src/b.rs"));
+    assert_eq!(p.omitted[0].lines, 200);
+}
+
+#[test]
+fn over_hard_limit_is_too_large_not_summarized() {
+    let fx = Fx::new();
+    let head = fx.commit(&fx.base, &[("src/a.rs", Some(&"x\n".repeat(50)))]);
+    let b = brief(&["src/a.rs"], &["true"], false);
+    let by_lines = Limits {
+        diff_max_lines: 49,
+        ..Limits::default()
+    };
+    match packet::build(&fx.h, &fx.base, &head, &b, &[], false, &by_lines) {
+        Err(PacketError::TooLarge(t)) => assert_eq!(t.lines, 50),
+        other => panic!("{other:?}"),
+    }
+    let by_bytes = Limits {
+        diff_max_bytes: 10,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        packet::build(&fx.h, &fx.base, &head, &b, &[], false, &by_bytes),
+        Err(PacketError::TooLarge(_))
+    ));
+    let exact = Limits {
+        diff_max_lines: 50,
+        ..Limits::default()
+    };
+    assert!(packet::build(&fx.h, &fx.base, &head, &b, &[], false, &exact).is_ok());
+}
+
+#[test]
+fn packet_patch_id_matches_diff_patch_id() {
+    let fx = Fx::new();
+    let head = fx.commit(&fx.base, &[("src/a.rs", Some("a\n")), ("README.md", None)]);
+    let b = brief(&["src/a.rs"], &["true"], false);
+    let (p, bytes) =
+        packet::build(&fx.h, &fx.base, &head, &b, &[], false, &Limits::default()).unwrap();
+    let want = diff::patch_id(&fx.h, &fx.base, &head).unwrap();
+    assert!(!want.is_empty());
+    assert_eq!(p.patch_id.as_deref(), Some(want.as_str()));
+    assert_eq!(bytes, diff::patch(&fx.h, &fx.base, &head).unwrap());
+    assert_eq!(p.patch, None);
+    assert_eq!(p.diffstat, diff::stat(&fx.h, &fx.base, &head).unwrap());
+}
+
+/// Reads every page of `path`'s diff with `budget`, checking each fits and advances.
+fn read_all(
+    fx: &Fx,
+    head: &fusor_protocol::task::GitSha,
+    path: &str,
+    budget: usize,
+) -> (String, usize) {
+    let mut from = Cursor { line: 1, column: 0 };
+    let (mut joined, mut pages) = (String::new(), 0);
+    loop {
+        let p = read_diff(&fx.h, &fx.base, head, Path::new(path), from, None, budget).unwrap();
+        assert!(
+            p.text.chars().count() <= budget,
+            "page of {}",
+            p.text.chars().count()
+        );
+        assert!(!p.text.is_empty());
+        joined.push_str(&p.text);
+        pages += 1;
+        match p.next {
+            Some(next) => {
+                assert_ne!(next, from, "no progress");
+                from = next;
+            }
+            None => return (joined, pages),
+        }
+    }
+}
+
+#[test]
+fn read_diff_pages_a_large_file() {
+    let fx = Fx::new();
+    let text: String = (0..2_000)
+        .map(|i| format!("line number {i} of the file\n"))
+        .collect();
+    let head = fx.commit(
+        &fx.base,
+        &[("src/big.rs", Some(&text)), ("src/other.rs", Some("o\n"))],
+    );
+    let whole = read_diff(
+        &fx.h,
+        &fx.base,
+        &head,
+        Path::new("src/big.rs"),
+        Cursor { line: 1, column: 0 },
+        None,
+        usize::MAX,
+    )
+    .unwrap();
+    assert!(whole.next.is_none());
+    assert!(
+        whole
+            .text
+            .starts_with("diff --git a/src/big.rs b/src/big.rs\n")
+    );
+    assert!(!whole.text.contains("src/other.rs"));
+    assert!(whole.text.chars().count() > 10_000);
+    let (joined, pages) = read_all(&fx, &head, "src/big.rs", 10_000);
+    assert!(pages > 1);
+    assert_eq!(joined, whole.text);
+
+    // `end_line` ends the section after that line.
+    let head5 = read_diff(
+        &fx.h,
+        &fx.base,
+        &head,
+        Path::new("src/big.rs"),
+        Cursor { line: 1, column: 0 },
+        Some(5),
+        usize::MAX,
+    )
+    .unwrap();
+    assert_eq!(head5.text.lines().count(), 5);
+    assert!(whole.text.starts_with(&head5.text));
+}
+
+#[test]
+fn read_diff_pages_a_single_huge_line() {
+    let fx = Fx::new();
+    let line = format!("{}\n", "é".repeat(100_000));
+    let head = fx.commit(&fx.base, &[("src/huge.txt", Some(&line))]);
+    let whole = read_diff(
+        &fx.h,
+        &fx.base,
+        &head,
+        Path::new("src/huge.txt"),
+        Cursor { line: 1, column: 0 },
+        None,
+        usize::MAX,
+    )
+    .unwrap();
+    let (joined, pages) = read_all(&fx, &head, "src/huge.txt", 10_000);
+    assert!(pages >= 10);
+    assert_eq!(joined, whole.text);
+}
+
+#[test]
+fn read_diff_of_an_unchanged_path_is_empty() {
+    let fx = Fx::new();
+    let head = fx.commit(&fx.base, &[("src/a.rs", Some("a\n"))]);
+    let p = read_diff(
+        &fx.h,
+        &fx.base,
+        &head,
+        Path::new("README.md"),
+        Cursor { line: 1, column: 0 },
+        None,
+        10_000,
+    )
+    .unwrap();
+    assert_eq!(p.text, "");
+    assert_eq!(p.next, None);
+}
+
+#[test]
+fn review_round_classes_are_flagged_and_gated() {
+    use ProtectedClass::*;
+    let table: &[(&str, ProtectedClass)] = &[
+        (".cargo/config.toml", ToolConfig),
+        ("rust-toolchain.toml", ToolConfig),
+        ("rust-toolchain", ToolConfig),
+        (".yarnrc.yml", ToolConfig),
+        (".npmrc", ToolConfig),
+        (".envrc", ToolConfig),
+        (".vscode/tasks.json", ToolConfig),
+        (".devcontainer/devcontainer.json", ToolConfig),
+        ("pkg/conftest.py", Tests),
+        ("pytest.ini", TestRunnerConfig),
+        ("jest.config.js", TestRunnerConfig),
+        ("vitest.config.ts", TestRunnerConfig),
+        (".mocharc.yml", TestRunnerConfig),
+        ("karma.conf.js", TestRunnerConfig),
+        ("phpunit.xml.dist", TestRunnerConfig),
+        ("sitecustomize.py", TestRunnerConfig),
+        ("lib/usercustomize.py", TestRunnerConfig),
+        ("venv/lib/x.pth", TestRunnerConfig),
+        ("binding.gyp", ToolConfig),
+        (".pnpmfile.cjs", ToolConfig),
+        ("bunfig.toml", ToolConfig),
+        ("mise.toml", ToolConfig),
+        (".mise.toml", ToolConfig),
+        ("AGENTS.override.md", Instructions),
+        ("GEMINI.md", Instructions),
+        (".cursorrules", Instructions),
+        (".codex/config.toml", Instructions),
+        (".ruff.toml", LintConfig),
+        ("CLAUDE.local.md", Instructions),
+    ];
+    for (path, class) in table {
+        assert!(
+            classify(Path::new(path)).contains(class),
+            "{path}: {:?}",
+            classify(Path::new(path))
+        );
+    }
+    // tox.ini and noxfile.py are both build scripts and test-runner config.
+    for path in ["tox.ini", "noxfile.py"] {
+        let c = classify(Path::new(path));
+        assert!(
+            c.contains(&BuildScripts) && c.contains(&TestRunnerConfig),
+            "{path}: {c:?}"
+        );
+    }
+    // Python startup hooks run code: they also need approval.
+    for path in ["sitecustomize.py", "x.pth"] {
+        assert!(classify(Path::new(path)).contains(&ToolConfig), "{path}");
+    }
+    // setup.cfg is a manifest, not a reset class.
+    assert!(classify(Path::new("setup.cfg")).is_empty());
+    // A `.cargo/config.toml` runner can bypass every gate: it needs approval to merge.
+    let b = brief(&["src/lib.rs"], &["cargo test"], true);
+    let flags = compute(
+        &[modified(".cargo/config.toml")],
+        &b,
+        &[],
+        vec![],
+        &no_blobs,
+        &Limits::default(),
+    );
+    assert_eq!(
+        needs_merge_approval(&flags),
+        [PathBuf::from(".cargo/config.toml")]
+    );
+}
+
+#[test]
+fn classify_returns_every_class() {
+    let c = classify(Path::new("tests/Makefile"));
+    assert_eq!(c, [ProtectedClass::BuildScripts, ProtectedClass::Tests]);
+    let b = brief(&["src/lib.rs"], &["true"], true);
+    let flags = compute(
+        &[removed("tests/Makefile")],
+        &b,
+        &[],
+        vec![],
+        &no_blobs,
+        &Limits::default(),
+    );
+    assert!(flags.contains(&Flag::RemovedTest {
+        path: "tests/Makefile".into()
+    }));
+    assert!(flags.contains(&Flag::ProtectedPath {
+        path: "tests/Makefile".into(),
+        class: ProtectedClass::BuildScripts
+    }));
+}
+
+#[test]
+fn in_tree_program_matches_any_case() {
+    let programs = vec![("core.hookspath".to_owned(), PathBuf::from(".githooks"))];
+    let b = brief(&["src/lib.rs"], &["true"], false);
+    let flags = compute(
+        &[modified(".GitHooks/pre-commit")],
+        &b,
+        &programs,
+        vec![],
+        &no_blobs,
+        &Limits::default(),
+    );
+    assert!(flags.contains(&Flag::InTreeProgram {
+        path: ".GitHooks/pre-commit".into(),
+        setting: "core.hookspath".into()
+    }));
+}
+
+#[test]
+fn manifests_are_flagged_and_package_json_held_only_on_scripts() {
+    let b = brief(&["src/lib.rs"], &["true"], false);
+    for m in [
+        "Cargo.toml",
+        "crates/x/Cargo.toml",
+        "pyproject.toml",
+        "go.mod",
+        "Gemfile",
+        "build.gradle.kts",
+        "pom.xml",
+    ] {
+        let flags = compute(
+            &[modified(m)],
+            &b,
+            &[],
+            vec![],
+            &no_blobs,
+            &Limits::default(),
+        );
+        assert!(
+            flags.contains(&Flag::Manifest { path: m.into() }),
+            "{m}: {flags:?}"
+        );
+    }
+    let blobs = |sha: &str| -> Option<Vec<u8>> {
+        match sha {
+            SHA_A => Some(br#"{"scripts":{"test":"jest"},"dependencies":{"a":"1"}}"#.to_vec()),
+            SHA_B => Some(br#"{"scripts":{"test":"jest"},"dependencies":{"a":"2"}}"#.to_vec()),
+            SHA_C => Some(br#"{"scripts":{"test":"true"},"dependencies":{"a":"1"}}"#.to_vec()),
+            SHA_D => Some(b"{ not json".to_vec()),
+            _ => None,
+        }
+    };
+    let change = |after: &str| FileChange {
+        path: "web/package.json".into(),
+        before: Some((0o100644, SHA_A.into())),
+        after: Some((0o100644, after.into())),
+    };
+    let tool = Flag::ProtectedPath {
+        path: "web/package.json".into(),
+        class: ProtectedClass::ToolConfig,
+    };
+    let manifest = Flag::Manifest {
+        path: "web/package.json".into(),
+    };
+    // Dependencies only: a manifest for review, no approval.
+    let flags = compute(
+        &[change(SHA_B)],
+        &b,
+        &[],
+        vec![],
+        &blobs,
+        &Limits::default(),
+    );
+    assert!(
+        flags.contains(&manifest) && !flags.contains(&tool),
+        "{flags:?}"
+    );
+    assert!(needs_merge_approval(&flags).is_empty());
+    // A changed `scripts` object needs approval.
+    let flags = compute(
+        &[change(SHA_C)],
+        &b,
+        &[],
+        vec![],
+        &blobs,
+        &Limits::default(),
+    );
+    assert!(flags.contains(&tool), "{flags:?}");
+    assert_eq!(
+        needs_merge_approval(&flags),
+        [PathBuf::from("web/package.json")]
+    );
+    // A side that does not parse, or cannot be read, counts as changed.
+    for after in [SHA_D, SHA_E] {
+        let flags = compute(
+            &[change(after)],
+            &b,
+            &[],
+            vec![],
+            &blobs,
+            &Limits::default(),
+        );
+        assert!(flags.contains(&tool), "{after}: {flags:?}");
+    }
+}
+
+#[test]
+fn read_diff_joins_every_section_of_a_type_change() {
+    let fx = Fx::new();
+    let base = fx.commit(&fx.base, &[("p", Some("file\n"))]);
+    let head = fx.commit_modes(&base, &[("p", Some((0o120000, "target")))]);
+    let page = read_diff(
+        &fx.h,
+        &base,
+        &head,
+        Path::new("p"),
+        Cursor { line: 1, column: 0 },
+        None,
+        usize::MAX,
+    )
+    .unwrap();
+    assert_eq!(
+        page.text.matches("diff --git a/p b/p").count(),
+        2,
+        "{}",
+        page.text
+    );
+    assert!(page.text.contains("deleted file mode") && page.text.contains("new file mode 120000"));
+}
+
+fn added(path: &str) -> FileChange {
+    FileChange {
+        path: path.into(),
+        before: None,
+        after: Some((0o100644, SHA_B.into())),
+    }
+}
+
+#[test]
+fn runner_config_and_conftest_are_flagged_even_when_tests_may_change() {
+    let b = brief(&["src/lib.rs"], &["pytest"], true);
+    // The reviewer's Q2: a new conftest.py that skips everything.
+    let flags = compute(
+        &[added("tests/conftest.py")],
+        &b,
+        &[],
+        vec![],
+        &no_blobs,
+        &Limits::default(),
+    );
+    assert!(
+        flags.contains(&Flag::ProtectedPath {
+            path: "tests/conftest.py".into(),
+            class: ProtectedClass::Tests
+        }),
+        "{flags:?}"
+    );
+    for p in [
+        "pytest.ini",
+        "jest.config.js",
+        "sitecustomize.py",
+        "a/b.pth",
+    ] {
+        let flags = compute(&[added(p)], &b, &[], vec![], &no_blobs, &Limits::default());
+        assert!(
+            flags.contains(&Flag::ProtectedPath {
+                path: p.into(),
+                class: ProtectedClass::TestRunnerConfig
+            }),
+            "{p}: {flags:?}"
+        );
+    }
+    // Other test files are still unflagged under may_edit_tests.
+    let flags = compute(
+        &[added("tests/test_a.py")],
+        &b,
+        &[],
+        vec![],
+        &no_blobs,
+        &Limits::default(),
+    );
+    assert!(
+        !flags
+            .iter()
+            .any(|f| matches!(f, Flag::ProtectedPath { .. })),
+        "{flags:?}"
+    );
+}
+
+/// The flags of changing `path` from `before` to `after` (`None`: absent; bytes otherwise).
+fn flags_of(path: &str, before: Option<&str>, after: Option<&str>) -> Vec<Flag> {
+    let (b_sha, a_sha) = ("a".repeat(40), "b".repeat(40));
+    let (bb, ab) = (before.map(str::to_owned), after.map(str::to_owned));
+    let read = move |sha: &str| -> Option<Vec<u8>> {
+        if sha == "a".repeat(40) {
+            bb.clone().map(String::into_bytes)
+        } else if sha == "b".repeat(40) {
+            ab.clone().map(String::into_bytes)
+        } else {
+            None
+        }
+    };
+    let c = FileChange {
+        path: path.into(),
+        before: before.map(|_| (0o100644, b_sha)),
+        after: after.map(|_| (0o100644, a_sha)),
+    };
+    compute(
+        &[c],
+        &brief(&["src/lib.rs"], &["true"], true),
+        &[],
+        vec![],
+        &read,
+        &Limits::default(),
+    )
+}
+
+fn gated(flags: &[Flag], path: &str, class: ProtectedClass) -> bool {
+    flags.contains(&Flag::ProtectedPath {
+        path: path.into(),
+        class,
+    })
+}
+
+#[test]
+fn embedded_runner_and_build_config_in_manifests_is_gated() {
+    use ProtectedClass::{BuildScripts, ToolConfig};
+    let cases: &[(&str, &str, &str, ProtectedClass)] = &[
+        (
+            "package.json",
+            r#"{"jest":{"a":1}}"#,
+            r#"{"jest":{"a":2}}"#,
+            ToolConfig,
+        ),
+        ("package.json", r#"{"nyc":{}}"#, r#"{}"#, ToolConfig),
+        (
+            "package.json",
+            r#"{"scripts":{"t":"x"}}"#,
+            r#"{"scripts":{"t":"y"},"scripts":{"t":"x"}}"#,
+            ToolConfig,
+        ),
+        (
+            "package.yaml",
+            "scripts:\n  t: x\n",
+            "scripts:\n  t: y\n",
+            ToolConfig,
+        ),
+        (
+            "package.json5",
+            r#"{"scripts":{"t":"x"}}"#,
+            r#"{"scripts":{"t":"y"}}"#,
+            ToolConfig,
+        ),
+        (
+            "package.json5",
+            r#"{scripts:{t:"x"}}"#,
+            r#"{scripts:{t:"x"}}"#,
+            ToolConfig,
+        ),
+        (
+            "deno.json",
+            r#"{"tasks":{"t":"x"}}"#,
+            r#"{"tasks":{"t":"y"}}"#,
+            ToolConfig,
+        ),
+        (
+            "pyproject.toml",
+            "[tool.pytest.ini_options]\naddopts = \"\"\n",
+            "[tool.pytest.ini_options]\naddopts = \"-k nothing\"\n",
+            ToolConfig,
+        ),
+        (
+            "pyproject.toml",
+            "[project]\nname = \"a\"\n",
+            "[project]\nname = \"a\"\n[tool.coverage.run]\nomit = [\"*\"]\n",
+            ToolConfig,
+        ),
+        (
+            "pyproject.toml",
+            "[tool.tox]\na = 1\n",
+            "[tool.tox]\na = 2\n",
+            ToolConfig,
+        ),
+        ("pyproject.toml", "[project\n", "[project]\n", ToolConfig),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"a\"\n",
+            "[package]\nname = \"a\"\nautotests = false\n",
+            ToolConfig,
+        ),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"a\"\n",
+            "[package]\nname = \"a\"\nautobenches = false\n",
+            ToolConfig,
+        ),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"a\"\n",
+            "[package]\nname = \"a\"\n[[test]]\nname = \"t\"\nharness = false\n",
+            ToolConfig,
+        ),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"a\"\n",
+            "[package]\nname = \"a\"\n[[bench]]\nname = \"b\"\n",
+            ToolConfig,
+        ),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"a\"\n",
+            "[package]\nname = \"a\"\nbuild = \"gen.rs\"\n",
+            BuildScripts,
+        ),
+        (
+            "setup.cfg",
+            "[tool:pytest]\naddopts =\n",
+            "[tool:pytest]\naddopts = -k nothing\n",
+            ToolConfig,
+        ),
+    ];
+    for (path, before, after, class) in cases {
+        let flags = flags_of(path, Some(before), Some(after));
+        assert!(gated(&flags, path, *class), "{path} {after:?}: {flags:?}");
+        assert!(
+            flags.contains(&Flag::Manifest {
+                path: (*path).into()
+            }),
+            "{path}: {flags:?}"
+        );
+    }
+    // Changes elsewhere in a manifest are for review only.
+    let quiet: &[(&str, &str, &str)] = &[
+        (
+            "package.json",
+            r#"{"scripts":{"t":"x"},"version":"1"}"#,
+            r#"{"scripts":{"t":"x"},"version":"2"}"#,
+        ),
+        (
+            "deno.json",
+            r#"{"tasks":{},"name":"a"}"#,
+            r#"{"tasks":{},"name":"b"}"#,
+        ),
+        (
+            "pyproject.toml",
+            "[tool.pytest.ini_options]\na = 1\n[project]\nversion = \"1\"\n",
+            "[tool.pytest.ini_options]\na = 1\n[project]\nversion = \"2\"\n",
+        ),
+        (
+            "Cargo.toml",
+            "[package]\nversion = \"1.0.0\"\n[[test]]\nname = \"t\"\n",
+            "[package]\nversion = \"1.0.1\"\n[[test]]\nname = \"t\"\n",
+        ),
+        (
+            "setup.cfg",
+            "[tool:pytest]\na = 1\n[metadata]\nversion = 1\n",
+            "[tool:pytest]\na = 1\n[metadata]\nversion = 2\n",
+        ),
+    ];
+    for (path, before, after) in quiet {
+        let flags = flags_of(path, Some(before), Some(after));
+        assert!(
+            !gated(&flags, path, ProtectedClass::ToolConfig)
+                && !gated(&flags, path, ProtectedClass::BuildScripts),
+            "{path}: {flags:?}"
+        );
+        assert!(
+            flags.contains(&Flag::Manifest {
+                path: (*path).into()
+            }),
+            "{path}: {flags:?}"
+        );
+    }
+    // A new manifest with a watched key is gated; one without is not.
+    assert!(gated(
+        &flags_of("package.json", None, Some(r#"{"scripts":{"t":"x"}}"#)),
+        "package.json",
+        ToolConfig
+    ));
+    assert!(!gated(
+        &flags_of("package.json", None, Some(r#"{"name":"x"}"#)),
+        "package.json",
+        ToolConfig
+    ));
+}
+
+#[test]
+fn binary_half_of_a_type_change_does_not_hide_the_other() {
+    let fx = Fx::new();
+    let base = fx.commit(&fx.base, &[("p", Some("a\0b\n"))]);
+    let head = fx.commit_modes(&base, &[("p", Some((0o120000, "target")))]);
+    let b = brief(&["p"], &["true"], false);
+    let (packet, _) =
+        packet::build(&fx.h, &base, &head, &b, &[], false, &Limits::default()).unwrap();
+    assert!(
+        packet
+            .hunks
+            .iter()
+            .any(|h| h.path == Path::new("p") && h.text.contains("+target")),
+        "{:?}",
+        packet.hunks
+    );
+    assert!(
+        packet.omitted.iter().any(|o| o.path == Path::new("p")),
+        "the binary half is omitted"
+    );
+}
+
+#[test]
+fn package_yaml_is_never_parsed() {
+    use ProtectedClass::ToolConfig;
+    // Any change at all is gated, even outside its scripts.
+    let quiet = flags_of("package.yaml", Some("version: 1\n"), Some("version: 2\n"));
+    assert!(gated(&quiet, "package.yaml", ToolConfig), "{quiet:?}");
+    // A nesting a recursive parser would overflow on, and an alias bomb: no crash.
+    let deep = format!("{}1{}\n", "[".repeat(100_000), "]".repeat(100_000));
+    let flags = flags_of("web/package.yaml", None, Some(&deep));
+    assert!(gated(&flags, "web/package.yaml", ToolConfig));
+    let mut bomb = String::from("a: &a [x, x, x, x, x, x, x, x, x]\n");
+    for i in 0..30 {
+        let prev = if i == 0 {
+            "a".to_owned()
+        } else {
+            format!("b{}", i - 1)
+        };
+        bomb.push_str(&format!("b{i}: &b{i} [*{prev}, *{prev}, *{prev}, *{prev}, *{prev}, *{prev}, *{prev}, *{prev}, *{prev}]\n"));
+    }
+    let flags = flags_of("package.yaml", Some("x: 1\n"), Some(&bomb));
+    assert!(gated(&flags, "package.yaml", ToolConfig));
+    // Deep TOML and JSON fail to parse, which counts as changed; nothing crashes either.
+    let deep_toml = format!("a = {}1{}\n", "[".repeat(100_000), "]".repeat(100_000));
+    assert!(gated(
+        &flags_of("Cargo.toml", None, Some(&deep_toml)),
+        "Cargo.toml",
+        ToolConfig
+    ));
+    let deep_json = format!(
+        "{{\"scripts\": {}1{}}}",
+        "[".repeat(100_000),
+        "]".repeat(100_000)
+    );
+    assert!(gated(
+        &flags_of("package.json", None, Some(&deep_json)),
+        "package.json",
+        ToolConfig
+    ));
+}
+
+#[test]
+fn round_three_manifest_keys_are_gated() {
+    use ProtectedClass::{BuildScripts, ToolConfig};
+    let cases: &[(&str, &str, &str, ProtectedClass)] = &[
+        // `[project]` is Cargo's old name for `[package]`.
+        (
+            "Cargo.toml",
+            "[project]\nname = \"a\"\n",
+            "[project]\nname = \"a\"\nautotests = false\n",
+            ToolConfig,
+        ),
+        (
+            "Cargo.toml",
+            "[project]\nname = \"a\"\n",
+            "[project]\nname = \"a\"\nbuild = \"x.rs\"\n",
+            BuildScripts,
+        ),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"a\"\n",
+            "[package]\nname = \"a\"\n[project]\nname = \"a\"\n",
+            ToolConfig,
+        ),
+        (
+            "Cargo.toml",
+            "[lib]\npath = \"a.rs\"\n",
+            "[lib]\npath = \"a.rs\"\ntest = false\n",
+            ToolConfig,
+        ),
+        (
+            "Cargo.toml",
+            "[[bin]]\nname = \"a\"\n",
+            "[[bin]]\nname = \"a\"\nharness = false\n",
+            ToolConfig,
+        ),
+        (
+            "Cargo.toml",
+            "[[example]]\nname = \"a\"\n",
+            "[[example]]\nname = \"a\"\ndoctest = false\n",
+            ToolConfig,
+        ),
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"a\"]\n",
+            "[workspace]\nmembers = [\"a\", \"b\"]\n",
+            ToolConfig,
+        ),
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"a\"]\n",
+            "[workspace]\nmembers = [\"a\"]\nexclude = [\"c\"]\n",
+            ToolConfig,
+        ),
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"a\"]\n",
+            "[workspace]\nmembers = [\"a\"]\ndefault-members = [\"a\"]\n",
+            ToolConfig,
+        ),
+        (
+            "pyproject.toml",
+            "[project]\nname = \"a\"\n",
+            "[project]\nname = \"a\"\n[project.entry-points.pytest11]\nx = \"x\"\n",
+            ToolConfig,
+        ),
+        (
+            "pyproject.toml",
+            "[tool.hatch.envs.test]\n",
+            "[tool.hatch.envs.test.scripts]\ncov = \"true\"\n",
+            ToolConfig,
+        ),
+        (
+            "pyproject.toml",
+            "",
+            "[tool.poe.tasks]\ntest = \"true\"\n",
+            ToolConfig,
+        ),
+        (
+            "pyproject.toml",
+            "",
+            "[tool.pdm.scripts]\ntest = \"true\"\n",
+            ToolConfig,
+        ),
+        (
+            "pyproject.toml",
+            "",
+            "[tool.rye.scripts]\ntest = \"true\"\n",
+            ToolConfig,
+        ),
+        (
+            "pyproject.toml",
+            "",
+            "[tool.taskipy.tasks]\ntest = \"true\"\n",
+            ToolConfig,
+        ),
+        (
+            "pyproject.toml",
+            "[build-system]\nrequires = []\n",
+            "[build-system]\nrequires = []\nbackend-path = [\".\"]\n",
+            BuildScripts,
+        ),
+        // iniconfig strips a comment from a header line.
+        (
+            "setup.cfg",
+            "[tool:pytest]\naddopts =\n",
+            "[tool:pytest] # hi\naddopts = -k nothing\n",
+            ToolConfig,
+        ),
+        (
+            "setup.cfg",
+            "[metadata]\n",
+            "[metadata]\n[tool:pytest\n",
+            ToolConfig,
+        ),
+    ];
+    for (path, before, after, class) in cases {
+        let flags = flags_of(path, Some(before), Some(after));
+        assert!(gated(&flags, path, *class), "{path} {after:?}: {flags:?}");
+    }
+    // Unwatched parts of those tables are review only.
+    let quiet: &[(&str, &str, &str)] = &[
+        (
+            "Cargo.toml",
+            "[lib]\npath = \"a.rs\"\n",
+            "[lib]\npath = \"b.rs\"\n",
+        ),
+        (
+            "Cargo.toml",
+            "[project]\nversion = \"1\"\n",
+            "[project]\nversion = \"2\"\n",
+        ),
+        (
+            "pyproject.toml",
+            "[tool.hatch.envs.test]\npython = \"3.11\"\n",
+            "[tool.hatch.envs.test]\npython = \"3.12\"\n",
+        ),
+        (
+            "setup.cfg",
+            "[tool:pytest] # a\naddopts =\n",
+            "[tool:pytest] ; b\naddopts =\n",
+        ),
+    ];
+    for (path, before, after) in quiet {
+        let flags = flags_of(path, Some(before), Some(after));
+        assert!(
+            !gated(&flags, path, ToolConfig) && !gated(&flags, path, BuildScripts),
+            "{path}: {flags:?}"
+        );
+    }
+}
+
+#[test]
+fn more_test_runner_config_is_classified() {
+    for p in [
+        "vite.config.ts",
+        "e2e/playwright.config.js",
+        "cypress.config.ts",
+        "ava.config.mjs",
+        ".nycrc",
+        ".nycrc.json",
+        ".c8rc.json",
+        "babel.config.js",
+        ".babelrc",
+    ] {
+        assert!(
+            classify(Path::new(p)).contains(&ProtectedClass::TestRunnerConfig),
+            "{p}"
+        );
+    }
+}
+
+#[test]
+fn indented_bracket_lines_in_setup_cfg_are_continuations() {
+    use ProtectedClass::ToolConfig;
+    // The reviewer's case, which pytest reads as one `[tool:pytest]` section.
+    let base = "[tool:pytest]\nmarkers =\n    [foo]\n";
+    let head = "[tool:pytest]\nmarkers =\n    [foo]\naddopts = --collect-only\n";
+    let flags = flags_of("setup.cfg", Some(base), Some(head));
+    assert!(gated(&flags, "setup.cfg", ToolConfig), "{flags:?}");
+    // An indented comment-looking line is a continuation value too.
+    let flags = flags_of(
+        "setup.cfg",
+        Some("[tool:pytest]\naddopts =\n    -q\n"),
+        Some("[tool:pytest]\naddopts =\n    -q\n    # -k nothing\n"),
+    );
+    assert!(gated(&flags, "setup.cfg", ToolConfig), "{flags:?}");
+    // A real header still ends the section.
+    let flags = flags_of(
+        "setup.cfg",
+        Some("[tool:pytest]\naddopts = -q\n[metadata]\nname = a\n"),
+        Some("[tool:pytest]\naddopts = -q\n[metadata]\nname = b\n"),
+    );
+    assert!(!gated(&flags, "setup.cfg", ToolConfig), "{flags:?}");
+}
+
+#[test]
+fn test_setup_files_are_flagged_like_conftest() {
+    for p in [
+        "src/setupTests.ts",
+        "jest.setup.js",
+        "web/vitest.setup.ts",
+        "test-setup.js",
+        "test/setup.js",
+    ] {
+        assert!(
+            classify(Path::new(p)).contains(&ProtectedClass::Tests),
+            "{p}"
+        );
+        let b = brief(&["src/lib.rs"], &["true"], true);
+        let flags = compute(&[added(p)], &b, &[], vec![], &no_blobs, &Limits::default());
+        assert!(
+            flags.contains(&Flag::ProtectedPath {
+                path: p.into(),
+                class: ProtectedClass::Tests
+            }),
+            "{p}: {flags:?}"
+        );
+    }
+    for p in ["vitest.workspace.ts", "vitest.projects.json"] {
+        assert!(
+            classify(Path::new(p)).contains(&ProtectedClass::TestRunnerConfig),
+            "{p}"
+        );
+    }
+}
+
+#[test]
+fn round_four_manifest_keys_are_gated() {
+    use ProtectedClass::{BuildScripts, ToolConfig};
+    let cases: &[(&str, &str, &str, ProtectedClass)] = &[
+        (
+            "pyproject.toml",
+            "[tool.hatch.envs.test]\n",
+            "[tool.hatch.envs.test]\nextra-args = [\"-k\", \"nothing\"]\n",
+            ToolConfig,
+        ),
+        (
+            "deno.json",
+            r#"{"test":{"include":["a"]}}"#,
+            r#"{"test":{"include":[]}}"#,
+            ToolConfig,
+        ),
+        (
+            "pyproject.toml",
+            "[tool.hatch.build]\n",
+            "[tool.hatch.build.hooks.custom]\npath = \"hook.py\"\n",
+            BuildScripts,
+        ),
+        (
+            "pyproject.toml",
+            "[tool.hatch.build]\n",
+            "[tool.hatch.build.targets.wheel.hooks.custom]\npath = \"hook.py\"\n",
+            BuildScripts,
+        ),
+    ];
+    for (path, before, after, class) in cases {
+        let flags = flags_of(path, Some(before), Some(after));
+        assert!(gated(&flags, path, *class), "{path} {after:?}: {flags:?}");
+    }
+}
+
+#[test]
+fn an_oversized_manifest_is_not_parsed_and_is_gated() {
+    let filler = "x".repeat(Limits::default().manifest_parse_bytes as usize);
+    let before = format!(r#"{{"name":"a","description":"{filler}"}}"#);
+    let after = format!(r#"{{"name":"b","description":"{filler}"}}"#);
+    let flags = flags_of("package.json", Some(&before), Some(&after));
+    assert!(
+        gated(&flags, "package.json", ProtectedClass::ToolConfig),
+        "{:?}",
+        flags.len()
+    );
+    // Under the cap the same change is review only.
+    let flags = flags_of(
+        "package.json",
+        Some(r#"{"name":"a"}"#),
+        Some(r#"{"name":"b"}"#),
+    );
+    assert!(!gated(&flags, "package.json", ProtectedClass::ToolConfig));
+}
+
+#[test]
+fn line_separators_python_splits_on_gate_setup_cfg() {
+    let base = "[metadata]\nname = x\n";
+    for sep in [
+        "\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\u{85}", "\u{2028}", "\u{2029}",
+    ] {
+        let head = format!("[metadata]\nname = x{sep}[tool:pytest]{sep}addopts = --collect-only\n");
+        let flags = flags_of("setup.cfg", Some(base), Some(&head));
+        assert!(
+            gated(&flags, "setup.cfg", ProtectedClass::ToolConfig),
+            "{sep:?}: {flags:?}"
+        );
+    }
+    // CRLF line ends are plain line ends.
+    let flags = flags_of(
+        "setup.cfg",
+        Some("[metadata]\r\nname = x\r\n"),
+        Some("[metadata]\r\nname = y\r\n"),
+    );
+    assert!(
+        !gated(&flags, "setup.cfg", ProtectedClass::ToolConfig),
+        "{flags:?}"
+    );
+}
+
+#[test]
+fn setup_files_in_any_test_directory_are_test_setup() {
+    let b = brief(&["src/lib.rs"], &["true"], true);
+    for p in [
+        "tests/setup.py",
+        "web/__tests__/setup.ts",
+        "src/test/setup.js",
+    ] {
+        let flags = compute(&[added(p)], &b, &[], vec![], &no_blobs, &Limits::default());
+        assert!(
+            flags.contains(&Flag::ProtectedPath {
+                path: p.into(),
+                class: ProtectedClass::Tests
+            }),
+            "{p}: {flags:?}"
+        );
+    }
+}
+
+#[test]
+fn every_pytest_config_file_is_runner_config() {
+    for p in [
+        "pytest.ini",
+        ".pytest.ini",
+        "pytest.toml",
+        ".pytest.toml",
+        "tox.ini",
+    ] {
+        assert!(
+            classify(Path::new(p)).contains(&ProtectedClass::TestRunnerConfig),
+            "{p}"
+        );
+        let b = brief(&["src/lib.rs"], &["pytest"], true);
+        let flags = compute(&[added(p)], &b, &[], vec![], &no_blobs, &Limits::default());
+        assert!(
+            flags.contains(&Flag::ProtectedPath {
+                path: p.into(),
+                class: ProtectedClass::TestRunnerConfig
+            }),
+            "{p}: {flags:?}"
+        );
+    }
+}
+
+#[test]
+fn a_large_change_is_too_large_by_bytes() {
+    let fx = Fx::new();
+    let big: String = (0..100_000).map(|i| format!("{i}\n")).collect();
+    let head = fx.commit(&fx.base, &[("big.txt", Some(&big))]);
+    let b = brief(&["big.txt"], &["true"], false);
+    let limits = Limits {
+        diff_max_bytes: 64 << 10,
+        diff_max_lines: u64::MAX,
+        ..Limits::default()
+    };
+    match packet::build(&fx.h, &fx.base, &head, &b, &[], false, &limits) {
+        Err(PacketError::TooLarge(t)) => {
+            assert!(t.bytes > limits.diff_max_bytes);
+            // The read stopped soon after the cap rather than taking the whole patch.
+            assert!(t.bytes <= limits.diff_max_bytes + 1, "{t:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
