@@ -2,15 +2,18 @@
 //!
 //! Every pattern matches at any depth and without regard to ASCII case: a false match only
 //! adds a flag, and a case-insensitive filesystem or tool (`makefile`, `Claude.md`) reads a
-//! name in any case. When a path falls in more than one class, the executable classes win,
-//! because they decide the merge-time approval (Ruling 53).
+//! name in any case. A path can fall in more than one class (`tests/Makefile`, `tox.ini`);
+//! [`classify`] returns every one, executable classes first.
 
 use std::path::{Component, Path};
 
 use fusor_protocol::task::ProtectedClass;
 
 /// Directory names, any one of which puts every path under it in the class.
-const DIRS: [(&str, ProtectedClass); 10] = [
+const DIRS: [(&str, ProtectedClass); 13] = [
+    (".cargo", ProtectedClass::ToolConfig),
+    (".vscode", ProtectedClass::ToolConfig),
+    (".devcontainer", ProtectedClass::ToolConfig),
     (".github", ProtectedClass::Ci),
     (".circleci", ProtectedClass::Ci),
     (".buildkite", ProtectedClass::Ci),
@@ -24,7 +27,16 @@ const DIRS: [(&str, ProtectedClass); 10] = [
 ];
 
 /// Exact file names.
-const NAMES: [(&str, ProtectedClass); 23] = [
+const NAMES: [(&str, ProtectedClass); 32] = [
+    (".npmrc", ProtectedClass::ToolConfig),
+    (".envrc", ProtectedClass::ToolConfig),
+    ("conftest.py", ProtectedClass::Tests),
+    ("pytest.ini", ProtectedClass::Tests),
+    ("tox.ini", ProtectedClass::Tests),
+    ("setup.cfg", ProtectedClass::Tests),
+    ("noxfile.py", ProtectedClass::Tests),
+    (".ruff.toml", ProtectedClass::LintConfig),
+    ("claude.local.md", ProtectedClass::Instructions),
     (".gitlab-ci.yml", ProtectedClass::Ci),
     ("azure-pipelines.yml", ProtectedClass::Ci),
     ("jenkinsfile", ProtectedClass::Ci),
@@ -50,11 +62,12 @@ const NAMES: [(&str, ProtectedClass); 23] = [
     ("pyproject.toml", ProtectedClass::LintConfig),
 ];
 
-/// The order in which classes win when a path matches more than one.
-const PRECEDENCE: [ProtectedClass; 8] = [
+/// The order [`classify`] lists a path's classes in.
+const PRECEDENCE: [ProtectedClass; 9] = [
     ProtectedClass::Ci,
     ProtectedClass::AgentConfig,
     ProtectedClass::GitMeta,
+    ProtectedClass::ToolConfig,
     ProtectedClass::BuildScripts,
     ProtectedClass::Instructions,
     ProtectedClass::LintConfig,
@@ -62,8 +75,9 @@ const PRECEDENCE: [ProtectedClass; 8] = [
     ProtectedClass::Tests,
 ];
 
-/// The protected class of the repo-relative `path`, or `None`.
-pub fn classify(path: &Path) -> Option<ProtectedClass> {
+/// Every protected class of the repo-relative `path`, executable classes first; empty when it
+/// is in none.
+pub fn classify(path: &Path) -> Vec<ProtectedClass> {
     let parts: Vec<String> = path
         .components()
         .filter_map(|c| match c {
@@ -71,14 +85,19 @@ pub fn classify(path: &Path) -> Option<ProtectedClass> {
             _ => None,
         })
         .collect();
-    let (name, dirs) = parts.split_last()?;
+    let Some((name, dirs)) = parts.split_last() else {
+        return Vec::new();
+    };
     let mut found: Vec<ProtectedClass> = Vec::new();
     for dir in dirs {
         found.extend(DIRS.iter().filter(|(d, _)| d == dir).map(|(_, c)| *c));
     }
     found.extend(NAMES.iter().filter(|(n, _)| n == name).map(|(_, c)| *c));
     found.extend(by_pattern(name));
-    PRECEDENCE.into_iter().find(|c| found.contains(c))
+    PRECEDENCE
+        .into_iter()
+        .filter(|c| found.contains(c))
+        .collect()
 }
 
 /// The classes a lowercased file name's glob patterns put it in.
@@ -89,8 +108,18 @@ fn by_pattern(name: &str) -> Vec<ProtectedClass> {
         || (name.starts_with("test_") && name.ends_with(".py"))
         || inner_word(name, ".test.")
         || inner_word(name, ".spec.");
-    if tests {
+    // `jest.config.*`, `vitest.config.*`, `.mocharc*`, `karma.conf.*`, `phpunit.xml*`
+    let test_config = name.starts_with("jest.config.")
+        || name.starts_with("vitest.config.")
+        || name.starts_with(".mocharc")
+        || name.starts_with("karma.conf.")
+        || name.starts_with("phpunit.xml");
+    if tests || test_config {
         found.push(ProtectedClass::Tests);
+    }
+    // `rust-toolchain*`, `.yarnrc*`
+    if name.starts_with("rust-toolchain") || name.starts_with(".yarnrc") {
+        found.push(ProtectedClass::ToolConfig);
     }
     if name.ends_with(".snap") {
         found.push(ProtectedClass::Snapshots);
@@ -116,10 +145,18 @@ fn inner_word(name: &str, word: &str) -> bool {
     name.find(word).is_some_and(|i| i + word.len() < name.len())
 }
 
-/// Whether a change to `class` at `path` is reset to its base version in the gate commit
-/// (Ruling 21): tests and snapshots unless `may_edit_tests`, and lint and type config always,
-/// except `pyproject.toml`, which also carries build metadata and dependencies.
-pub fn resets_in_gates(path: &Path, class: ProtectedClass, may_edit_tests: bool) -> bool {
+/// Whether a change at `path` is reset to its base version in the gate commit (Ruling 21):
+/// when any of its classes resets.
+pub fn resets_in_gates(path: &Path, may_edit_tests: bool) -> bool {
+    classify(path)
+        .into_iter()
+        .any(|c| class_resets(path, c, may_edit_tests))
+}
+
+/// Whether `class` resets at `path`: tests and snapshots unless `may_edit_tests`, and lint
+/// and type config always, except `pyproject.toml`, which also carries build metadata and
+/// dependencies.
+fn class_resets(path: &Path, class: ProtectedClass, may_edit_tests: bool) -> bool {
     match class {
         ProtectedClass::Tests | ProtectedClass::Snapshots => !may_edit_tests,
         ProtectedClass::LintConfig => !path

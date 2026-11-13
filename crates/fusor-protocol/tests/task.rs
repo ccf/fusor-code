@@ -192,7 +192,7 @@ fn awaits_lead_is_lead_decision_review_and_takeover() {
 }
 
 #[test]
-fn executable_classes_are_build_ci_agent_and_git_meta() {
+fn executable_classes_are_build_ci_agent_git_meta_and_tool_config() {
     let all = [
         ProtectedClass::Tests,
         ProtectedClass::Snapshots,
@@ -202,6 +202,7 @@ fn executable_classes_are_build_ci_agent_and_git_meta() {
         ProtectedClass::AgentConfig,
         ProtectedClass::Instructions,
         ProtectedClass::GitMeta,
+        ProtectedClass::ToolConfig,
     ];
     let exec: Vec<ProtectedClass> = all.into_iter().filter(|c| c.is_executable()).collect();
     assert_eq!(
@@ -210,7 +211,8 @@ fn executable_classes_are_build_ci_agent_and_git_meta() {
             ProtectedClass::BuildScripts,
             ProtectedClass::Ci,
             ProtectedClass::AgentConfig,
-            ProtectedClass::GitMeta
+            ProtectedClass::GitMeta,
+            ProtectedClass::ToolConfig
         ]
     );
 }

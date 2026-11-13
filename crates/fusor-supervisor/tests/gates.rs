@@ -13,9 +13,10 @@ use common::{Fx, cmd};
 use fusor_git::BorrowerFactory;
 use fusor_protocol::BlobRef;
 use fusor_protocol::task::{CheckOutcome, Flag, GitSha};
+use fusor_supervisor::Limits;
 use fusor_supervisor::gates::{
-    Baseline, GateReport, GateRun, GateSet, GateVerdict, LogAt, LogBlobs, LogSink, gate_commit,
-    run_gates,
+    Baseline, GateMode, GateReport, GateRun, GateSet, GateVerdict, LogAt, LogBlobs, LogSink,
+    gate_commit, run_gates,
 };
 use fusor_tools::LocalExec;
 
@@ -35,6 +36,16 @@ fn gate_run(fx: &Fx, n: u32, logs: LogSink) -> GateRun {
         run_dir: fx.session_dir().join(".gates").join(n.to_string()),
         pin: format!("refs/fusor/gate/{}/{n}", fx.session),
         logs,
+        mode: GateMode::Compare,
+        log_bytes: Limits::default().gate_log_bytes,
+    }
+}
+
+/// A run at the baseline commit, which fills the baseline.
+fn baseline_run(fx: &Fx, n: u32, logs: LogSink) -> GateRun {
+    GateRun {
+        mode: GateMode::Baseline,
+        ..gate_run(fx, n, logs)
     }
 }
 
@@ -52,8 +63,8 @@ async fn run(
     baseline: &mut Baseline,
     run: &GateRun,
 ) -> GateReport {
-    let factory = BorrowerFactory::new(fx.h.clone(), &fx.tasks);
-    run_gates(set, at, baseline, &fx.h, &factory, &LocalExec, run).await
+    let factory = Arc::new(BorrowerFactory::new(fx.h.clone(), &fx.tasks));
+    run_gates(set, at, baseline, fx.h.clone(), factory, &LocalExec, run).await
 }
 
 /// The text of each log written to a file.
@@ -130,7 +141,7 @@ async fn acceptance_passing_on_base_is_flagged_not_failed() {
         &set,
         &fx.base.clone(),
         &mut baseline,
-        &gate_run(&fx, 1, LogSink::TaskNotes(notes.clone())),
+        &baseline_run(&fx, 1, LogSink::TaskNotes(notes.clone())),
     )
     .await;
     assert_eq!(base_run.verdict, GateVerdict::Pass);
@@ -168,7 +179,7 @@ async fn base_failure_of_standard_gate_does_not_count() {
         &set,
         &fx.base.clone(),
         &mut baseline,
-        &gate_run(&fx, 1, LogSink::TaskNotes(notes.clone())),
+        &baseline_run(&fx, 1, LogSink::TaskNotes(notes.clone())),
     )
     .await;
     assert_eq!(baseline.outcomes["exit 3"], CheckOutcome::Fail);
@@ -224,8 +235,12 @@ async fn existing_tests_run_in_base_version() {
             ("src/lib.rs", Some("still nothing\n")),
         ],
     );
-    let at = gate_commit(&fx.h, &base, &head, false).unwrap();
+    let held = gate_commit(&fx.h, &base, &head, false).unwrap();
+    let at = held.sha.clone();
     assert_ne!(at, head);
+    // The commit stays referenced until it is released, after the gate checkout pinned it.
+    let hold = held.held_by().unwrap().to_owned();
+    assert_eq!(fx.h.resolve(&hold).unwrap(), Some(at.clone()));
     assert_eq!(
         fx.blob_at(&at, "tests/a.sh").unwrap(),
         "grep -q feature src/lib.rs\n"
@@ -234,11 +249,13 @@ async fn existing_tests_run_in_base_version() {
     assert_eq!(fx.blob_at(&at, "tests/new.sh").unwrap(), "exit 0\n");
     assert_eq!(fx.blob_at(&at, "src/lib.rs").unwrap(), "still nothing\n");
     assert_eq!(
-        gate_commit(&fx.h, &base, &head, false).unwrap(),
+        gate_commit(&fx.h, &base, &head, false).unwrap().sha,
         at,
         "deterministic"
     );
-    assert_eq!(gate_commit(&fx.h, &base, &head, true).unwrap(), head);
+    let unchanged = gate_commit(&fx.h, &base, &head, true).unwrap();
+    assert_eq!(unchanged.sha, head);
+    assert_eq!(unchanged.held_by(), None);
 
     let mut baseline = Baseline::new(base.clone());
     let r = run(
@@ -251,6 +268,8 @@ async fn existing_tests_run_in_base_version() {
     .await;
     assert_eq!(r.checks["sh tests/a.sh"], CheckOutcome::Fail);
     assert_eq!(r.verdict, GateVerdict::Fail);
+    held.release(&fx.h).unwrap();
+    assert_eq!(fx.h.resolve(&hold).unwrap(), None);
 }
 
 #[tokio::test]
@@ -271,7 +290,7 @@ async fn lint_config_runs_in_base_version() {
         ],
     );
     // Lint config is reset even when tests may change; pyproject.toml is not.
-    let at = gate_commit(&fx.h, &base, &head, true).unwrap();
+    let at = gate_commit(&fx.h, &base, &head, true).unwrap().sha;
     assert_eq!(fx.blob_at(&at, "pyproject.toml").unwrap(), "version = 2\n");
     let mut baseline = Baseline::new(base.clone());
     let set = acceptance(&["grep -q 'strict = true' ruff.toml"]);
@@ -423,6 +442,7 @@ async fn gate_escapee_is_killed_after_the_run() {
     }
     assert_eq!(r.verdict, GateVerdict::Pass, "{text}");
     assert!(found, "{pid} not in {:?}", r.leftovers);
+    assert!(r.unreaped.failed.is_empty(), "{:?}", r.unreaped);
     assert!(!survived, "the escapee is still running");
     assert!(!gr.run_dir.exists());
     assert_eq!(fx.h.resolve(&gr.pin).unwrap(), None);
@@ -448,7 +468,11 @@ async fn gate_logs_never_reuse_a_name() {
             &set,
             at,
             &mut baseline,
-            &gate_run(&fx, n, LogSink::TaskNotes(notes.clone())),
+            &if n == 1 {
+                baseline_run(&fx, n, LogSink::TaskNotes(notes.clone()))
+            } else {
+                gate_run(&fx, n, LogSink::TaskNotes(notes.clone()))
+            },
         )
         .await;
         assert!(
@@ -508,7 +532,8 @@ async fn final_gate_logs_go_to_lead_blobs() {
         [".gates"],
         "no task notes touched"
     );
-    assert!(names_in(&fx.session_dir().join(".gates")).is_empty());
+    assert_eq!(names_in(&fx.session_dir().join(".gates")), ["logs"]);
+    assert!(names_in(&fx.session_dir().join(".gates/logs")).is_empty());
 }
 
 struct FailingBlobs;
@@ -573,4 +598,173 @@ async fn timeout_is_timeout() {
     assert_eq!(r.checks["sleep 30"], CheckOutcome::Timeout);
     assert_eq!(r.verdict, GateVerdict::Retry);
     assert_eq!(r.logs.len(), 1, "a timeout is not re-run");
+}
+
+#[tokio::test]
+async fn a_huge_log_is_capped_head_and_tail() {
+    let fx = Fx::new();
+    let notes = notes(&fx);
+    let mut baseline = Baseline::new(fx.base.clone());
+    let head = fx.commit(&fx.base, &[("a", Some("a\n"))]);
+    let total: u64 = 64 << 20;
+    let command = format!("yes | head -c {total}");
+    let gr = gate_run(&fx, 1, LogSink::TaskNotes(notes.clone()));
+    let r = run(&fx, &acceptance(&[&command]), &head, &mut baseline, &gr).await;
+    assert_eq!(r.verdict, GateVerdict::Pass, "{r:?}");
+    let log = &r.logs[0];
+    assert_eq!(log.truncated, Some(total));
+    let LogAt::File(p) = &log.at else { panic!() };
+    let bytes = fs::read(p).unwrap();
+    assert_eq!(bytes.len() as u64, gr.log_bytes);
+    assert!(bytes.starts_with(b"y\ny\n") && bytes.ends_with(b"y\ny\n"));
+
+    // A short log is whole and not marked.
+    let gr = gate_run(&fx, 2, LogSink::TaskNotes(notes));
+    let r = run(&fx, &acceptance(&["echo short"]), &head, &mut baseline, &gr).await;
+    assert_eq!(r.logs[0].truncated, None);
+}
+
+#[tokio::test]
+async fn logs_live_outside_the_run_directory() {
+    let fx = Fx::new();
+    let mut baseline = Baseline::new(fx.base.clone());
+    let head = fx.commit(&fx.base, &[("a", Some("a\n"))]);
+    // The command sees where its own log is being written.
+    let gr = gate_run(&fx, 1, LogSink::TaskNotes(notes(&fx)));
+    let r = run(
+        &fx,
+        &acceptance(&["ls -l /dev/fd/1 2>/dev/null || readlink /proc/self/fd/1; lsof -p $$ -a -d 1 -Fn 2>/dev/null | grep ^n"]),
+        &head,
+        &mut baseline,
+        &gr,
+    )
+    .await;
+    let text = &log_texts(&r)[0];
+    let logs_dir = fx.session_dir().join(".gates/logs/1");
+    assert!(text.contains(logs_dir.to_str().unwrap()), "{text}");
+    assert!(
+        !text.contains(gr.run_dir.join("logs").to_str().unwrap()),
+        "{text}"
+    );
+    assert!(
+        !logs_dir.exists(),
+        "the staging logs are removed after the run"
+    );
+
+    // A planted logs directory is Infra and left alone.
+    let planted = fx.session_dir().join(".gates/logs/2");
+    fs::create_dir_all(&planted).unwrap();
+    let gr = gate_run(&fx, 2, LogSink::TaskNotes(notes(&fx)));
+    let r = run(&fx, &acceptance(&["true"]), &head, &mut baseline, &gr).await;
+    assert_eq!(r.checks["true"], CheckOutcome::Infra);
+    assert!(planted.exists());
+    assert!(!gr.run_dir.exists());
+}
+
+#[tokio::test]
+async fn baseline_mode_is_explicit() {
+    let fx = Fx::new();
+    let notes = notes(&fx);
+    let head = fx.commit(&fx.base, &[("a", Some("a\n"))]);
+    let set = acceptance(&["true"]);
+    // A baseline run at another commit than the baseline's is refused.
+    let mut baseline = Baseline::new(fx.base.clone());
+    let r = run(
+        &fx,
+        &set,
+        &head,
+        &mut baseline,
+        &baseline_run(&fx, 1, LogSink::TaskNotes(notes.clone())),
+    )
+    .await;
+    assert_eq!(r.checks["true"], CheckOutcome::Infra);
+    assert_eq!(r.verdict, GateVerdict::Retry);
+    assert!(baseline.outcomes.is_empty());
+    // A compare run at the baseline commit compares; it does not fill.
+    let r = run(
+        &fx,
+        &set,
+        &fx.base.clone(),
+        &mut baseline,
+        &gate_run(&fx, 2, LogSink::TaskNotes(notes)),
+    )
+    .await;
+    assert_eq!(r.verdict, GateVerdict::Pass);
+    assert!(baseline.outcomes.is_empty());
+}
+
+#[tokio::test]
+async fn flaky_on_base_still_flags_acceptance_passing_on_base() {
+    let fx = Fx::new();
+    let notes = notes(&fx);
+    let marker = fx.root.join("once");
+    let command = format!(
+        "test -f '{m}' && exit 0; touch '{m}'; exit 1",
+        m = marker.display()
+    );
+    let set = acceptance(&[&command]);
+    let mut baseline = Baseline::new(fx.base.clone());
+    run(
+        &fx,
+        &set,
+        &fx.base.clone(),
+        &mut baseline,
+        &baseline_run(&fx, 1, LogSink::TaskNotes(notes.clone())),
+    )
+    .await;
+    assert_eq!(baseline.outcomes[&command], CheckOutcome::Flaky);
+    let head = fx.commit(&fx.base, &[("a", Some("a\n"))]);
+    let r = run(
+        &fx,
+        &set,
+        &head,
+        &mut baseline,
+        &gate_run(&fx, 2, LogSink::TaskNotes(notes)),
+    )
+    .await;
+    assert_eq!(r.flags, vec![Flag::AcceptancePassesOnBase { command }]);
+}
+
+#[test]
+fn gate_set_keeps_the_first_of_each_command() {
+    let set = GateSet::new(
+        vec![cmd("a", 1), cmd("b", 1), cmd("a", 2)],
+        vec![cmd("b", 3), cmd("c", 1)],
+    );
+    assert_eq!(set.acceptance, [cmd("a", 1), cmd("b", 1)]);
+    assert_eq!(set.standard, [cmd("c", 1)]);
+}
+
+struct PanickingFactory;
+
+impl fusor_git::CheckoutFactory for PanickingFactory {
+    fn checkout(
+        &self,
+        _: &GitSha,
+        _: &Path,
+        _: &str,
+    ) -> Result<fusor_git::Borrower, fusor_git::GitError> {
+        panic!("checkout blew up");
+    }
+}
+
+#[tokio::test]
+async fn a_panicking_blocking_step_is_infra() {
+    let fx = Fx::new();
+    let mut baseline = Baseline::new(fx.base.clone());
+    let head = fx.commit(&fx.base, &[("a", Some("a\n"))]);
+    let gr = gate_run(&fx, 1, LogSink::TaskNotes(notes(&fx)));
+    let r = run_gates(
+        &acceptance(&["true"]),
+        &head,
+        &mut baseline,
+        fx.h.clone(),
+        Arc::new(PanickingFactory),
+        &LocalExec,
+        &gr,
+    )
+    .await;
+    assert_eq!(r.checks["true"], CheckOutcome::Infra);
+    assert_eq!(r.verdict, GateVerdict::Retry);
+    assert!(!gr.run_dir.exists());
 }

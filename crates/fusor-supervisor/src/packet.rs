@@ -173,8 +173,8 @@ pub struct DiffPage {
     pub next: Option<Cursor>,
 }
 
-/// The page from `from` of `path`'s section of the diff `base..head` (its `diff --git`
-/// header and hunks), holding at most `budget` characters, as [`page`] cuts it (Ruling 84).
+/// The page from `from` of `path`'s part of the diff `base..head` (every `diff --git`
+/// section for it, with headers and hunks: a type change has two), holding at most `budget` characters, as [`page`] cuts it (Ruling 84).
 /// With `end_line`, the section ends after that line. A path the diff does not change gives
 /// an empty page.
 ///
@@ -226,9 +226,9 @@ struct Section {
     binary: bool,
 }
 
-/// Splits a `diff-tree -p` patch into its files' sections. A section starts at each line
-/// beginning `diff --git `: no hunk line can, since each starts with ` `, `+`, `-` or `\`,
-/// and a binary patch's base85 lines hold no space.
+/// Splits a `diff-tree -p` patch into its files' sections, one per path. A section starts at
+/// each line beginning `diff --git `: no hunk line can, since each starts with ` `, `+`, `-`
+/// or `\`, and a binary patch's base85 lines hold no space.
 fn sections(patch: &[u8]) -> Result<Vec<Section>, GitError> {
     let mut starts: Vec<usize> = Vec::new();
     let mut at = 0;
@@ -238,7 +238,7 @@ fn sections(patch: &[u8]) -> Result<Vec<Section>, GitError> {
         }
         at += line.len();
     }
-    let mut out = Vec::new();
+    let mut out: Vec<Section> = Vec::new();
     for (i, &start) in starts.iter().enumerate() {
         let end = starts.get(i + 1).copied().unwrap_or(patch.len());
         let raw = &patch[start..end];
@@ -259,12 +259,21 @@ fn sections(patch: &[u8]) -> Result<Vec<Section>, GitError> {
                 binary = true;
             }
         }
-        out.push(Section {
-            path,
-            text,
-            hunks,
-            binary,
-        });
+        // A type change (a file becoming a link) is a deletion and an addition of one path,
+        // next to each other: one section.
+        match out.last_mut() {
+            Some(last) if last.path == path => {
+                last.text.push_str(&text);
+                last.hunks.extend(hunks);
+                last.binary |= binary;
+            }
+            _ => out.push(Section {
+                path,
+                text,
+                hunks,
+                binary,
+            }),
+        }
     }
     Ok(out)
 }

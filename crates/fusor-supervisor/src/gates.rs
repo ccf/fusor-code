@@ -3,11 +3,14 @@
 //!
 //! Gate commands run code from the repo and from the sidekick's change, so a gate run fails
 //! closed: anything the harness cannot set up, write or read the way it intends is `Infra`,
-//! and the run's directory, pin and processes are cleaned up whatever happened.
+//! and the run's directories, pin and processes are cleaned up whatever happened. Every
+//! blocking step (git, the reap, log copies and removal) runs on a blocking thread, so a gate
+//! run never stalls the async runtime's workers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::io::{self, Read};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,14 +19,15 @@ use fusor_git::task_fs::{self, TasksRoot};
 use fusor_git::{CheckoutFactory, GitError, HARNESS_IDENT, HarnessRepo, diff};
 use fusor_protocol::BlobRef;
 use fusor_protocol::task::{AcceptanceCommand, CheckOutcome, Flag, GitSha};
-use fusor_tools::reap::{Found, TaskMark, kill_marked};
+use fusor_tools::reap::{Found, TaskMark, Unreadable, kill_marked};
 use fusor_tools::task_env::sidekick_env;
 use fusor_tools::{Exec, ExecOutcome, ExecSpec, ProcessGroups};
 
-use crate::protected::{classify, resets_in_gates};
+use crate::protected::resets_in_gates;
 
 /// The commands a gate run runs: the brief's acceptance commands, then the standard gates,
-/// which stay empty until plan 4.
+/// which stay empty until plan 4. Build it with [`GateSet::new`], which keeps only the first
+/// of each command, since outcomes are keyed by the command's text.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GateSet {
     pub acceptance: Vec<AcceptanceCommand>,
@@ -31,18 +35,38 @@ pub struct GateSet {
 }
 
 impl GateSet {
-    /// Every command, with whether it is an acceptance command, in run order.
-    fn commands(&self) -> impl Iterator<Item = (&AcceptanceCommand, bool)> {
+    /// The set, keeping the first occurrence of each command text across both lists.
+    pub fn new(acceptance: Vec<AcceptanceCommand>, standard: Vec<AcceptanceCommand>) -> GateSet {
+        let mut seen = BTreeSet::new();
+        let mut keep = |cmds: Vec<AcceptanceCommand>| -> Vec<AcceptanceCommand> {
+            cmds.into_iter()
+                .filter(|c| seen.insert(c.command.clone()))
+                .collect()
+        };
+        let acceptance = keep(acceptance);
+        let standard = keep(standard);
+        GateSet {
+            acceptance,
+            standard,
+        }
+    }
+
+    /// Every distinct command, with whether it is an acceptance command, in run order. A
+    /// repeated command (in a set not built by [`GateSet::new`]) runs once.
+    fn commands(&self) -> Vec<(&AcceptanceCommand, bool)> {
+        let mut seen = BTreeSet::new();
         self.acceptance
             .iter()
             .map(|c| (c, true))
             .chain(self.standard.iter().map(|c| (c, false)))
+            .filter(|(c, _)| seen.insert(c.command.as_str()))
+            .collect()
     }
 }
 
 /// Each command's outcome at the baseline commit: `base_sha` for a task, the tip for
-/// merge-queue gates. A [`run_gates`] call at `at` fills it; a call at any other commit
-/// compares with it.
+/// merge-queue gates. A [`GateMode::Baseline`] run at `at` fills it; a
+/// [`GateMode::Compare`] run compares with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Baseline {
     pub at: GitSha,
@@ -50,13 +74,22 @@ pub struct Baseline {
 }
 
 impl Baseline {
-    /// An empty baseline at `at`, to be filled by a run there.
+    /// An empty baseline at `at`, to be filled by a baseline run there.
     pub fn new(at: GitSha) -> Baseline {
         Baseline {
             at,
             outcomes: BTreeMap::new(),
         }
     }
+}
+
+/// What a gate run is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateMode {
+    /// Fills the baseline; it must run at `baseline.at`.
+    Baseline,
+    /// Judges a commit against the baseline.
+    Compare,
 }
 
 /// Stores a final gate run's logs in the lead session as blobs labelled `gate_log`. The
@@ -102,6 +135,19 @@ pub struct GateRun {
     /// `refs/fusor/gate/<session>/<n>`.
     pub pin: String,
     pub logs: LogSink,
+    pub mode: GateMode,
+    /// `Limits.gate_log_bytes`: the most bytes of one log kept.
+    pub log_bytes: u64,
+}
+
+impl GateRun {
+    /// Where the commands' output is staged before it is copied to `logs`:
+    /// `<tasks root>/<session>/.gates/logs/<n>/`, outside the run directory, so outside
+    /// `TMPDIR` and the checkout.
+    pub fn staging_dir(&self) -> PathBuf {
+        let gates = self.run_dir.parent().unwrap_or(Path::new(""));
+        gates.join("logs").join(self.n.to_string())
+    }
 }
 
 /// Where one log went.
@@ -117,6 +163,10 @@ pub struct GateLog {
     pub command: String,
     pub try_no: u8,
     pub at: LogAt,
+    /// The log's whole length when it was over `log_bytes`. Then only its first
+    /// `log_bytes / 2` bytes and its last `log_bytes - log_bytes / 2` bytes are kept,
+    /// joined; the lead is told so in a trusted note.
+    pub truncated: Option<u64>,
 }
 
 /// What a gate run decided.
@@ -128,6 +178,15 @@ pub enum GateVerdict {
     Retry,
 }
 
+/// The processes the run's reap could not kill or could not inspect.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Unreaped {
+    /// Marked processes whose signal could not be sent, with the reason.
+    pub failed: Vec<(Found, String)>,
+    /// Processes of the current user whose marks could not be read.
+    pub unreadable: Vec<Unreadable>,
+}
+
 /// What a gate run found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GateReport {
@@ -137,31 +196,61 @@ pub struct GateReport {
     /// The processes the run left behind, killed after its last command; the supervisor
     /// journals each as `ProcessLeftover`.
     pub leftovers: Vec<Found>,
-    /// `AcceptancePassesOnBase` for each acceptance command that passed at the baseline too.
+    /// What the reap could not kill or inspect; the supervisor journals the failed kills too.
+    pub unreaped: Unreaped,
+    /// `AcceptancePassesOnBase` for each acceptance command that passed at the baseline
+    /// (Pass or Flaky) too.
     pub flags: Vec<Flag>,
     pub verdict: GateVerdict,
 }
 
-/// The commit gates run at (Ruling 21): `head` with its tests and snapshots (unless
-/// `may_edit_tests`) and its lint and type config (except `pyproject.toml`) reset to their
-/// base blobs, where they exist at base, built in the harness repo. Files the change added
-/// stay. With nothing to reset it is `head` itself. The same inputs give the same commit.
+/// The commit gates run at, held by a temporary ref until [`GateCommit::release`], so it
+/// stays reachable until the gate checkout has pinned it.
+#[derive(Debug)]
+pub struct GateCommit {
+    pub sha: GitSha,
+    held: Option<String>,
+}
+
+impl GateCommit {
+    /// The temporary ref holding the commit, if one was made.
+    pub fn held_by(&self) -> Option<&str> {
+        self.held.as_deref()
+    }
+
+    /// Drops the temporary ref. Call it after the gate runs at `sha` have pinned it.
+    pub fn release(self, h: &HarnessRepo) -> Result<(), GitError> {
+        match &self.held {
+            Some(r) => h.unpin(r),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The commit gates run at (Ruling 21): `head` with each changed path that a protected class
+/// resets (tests and snapshots unless `may_edit_tests`, lint and type config except
+/// `pyproject.toml`) put back to its base blob, where it exists at base, built in the harness
+/// repo and held by a temporary `refs/fusor/tmp/` ref. Files the change added stay. With
+/// nothing to reset it is `head` itself, holding nothing. The same inputs give the same
+/// commit.
 pub fn gate_commit(
     h: &HarnessRepo,
     base: &GitSha,
     head: &GitSha,
     may_edit_tests: bool,
-) -> Result<GitSha, GitError> {
+) -> Result<GateCommit, GitError> {
     let resets: Vec<(PathBuf, u32, String)> = diff::changes(h, base, head)?
         .into_iter()
         .filter_map(|c| {
             let (mode, sha) = c.before?;
-            let class = classify(&c.path)?;
-            resets_in_gates(&c.path, class, may_edit_tests).then_some((c.path, mode, sha))
+            resets_in_gates(&c.path, may_edit_tests).then_some((c.path, mode, sha))
         })
         .collect();
     if resets.is_empty() {
-        return Ok(head.clone());
+        return Ok(GateCommit {
+            sha: head.clone(),
+            held: None,
+        });
     }
     let tmp = format!(
         "refs/fusor/tmp/gate-commit-{}-{:016x}",
@@ -181,70 +270,88 @@ pub fn gate_commit(
         s.push(b'\n');
     }
     h.fast_import(&s)?;
-    let made = h.resolve(&tmp);
-    let _ = h.unpin(&tmp);
-    made?.ok_or_else(|| GitError::Refused(format!("{tmp} was not written")))
+    match h.resolve(&tmp) {
+        Ok(Some(sha)) => Ok(GateCommit {
+            sha,
+            held: Some(tmp),
+        }),
+        other => {
+            let _ = h.unpin(&tmp);
+            Err(other
+                .err()
+                .unwrap_or_else(|| GitError::Refused(format!("{tmp} was not written"))))
+        }
+    }
 }
 
-/// Runs `set` at `at` in a fresh checkout under `run.run_dir`, and judges it against
-/// `baseline` (Rulings 21, 22 and 83).
+/// Runs `set` at `at` in a fresh checkout under `run.run_dir` (Rulings 21, 22 and 83).
 ///
-/// - **At the baseline commit** (`at == baseline.at`) it fills `baseline.outcomes`; the
-///   verdict is `Retry` only on `Infra`, since commands are expected to fail there.
-/// - **At any other commit** an acceptance command must pass. One that passed at the
-///   baseline too is flagged `AcceptancePassesOnBase`, not failed. A standard gate that failed
-///   at the baseline (Fail or Timeout) does not count.
+/// - **[`GateMode::Baseline`]** must run at `baseline.at` (otherwise every check is `Infra`
+///   and nothing runs). It fills `baseline.outcomes`; its verdict is `Retry` only on `Infra`,
+///   since commands are expected to fail there.
+/// - **[`GateMode::Compare`]**: an acceptance command must pass. One that passed at the
+///   baseline too (Pass or Flaky) is flagged `AcceptancePassesOnBase`, not failed. A standard
+///   gate that failed at the baseline (Fail or Timeout) does not count.
 ///
 /// A failing command is re-run at once in the same checkout; passing then makes it `Flaky`.
 /// `Timeout` is the command's own `timeout_s` passing; `Infra` is anything else that stopped
-/// it from running as intended: an existing run directory, a failed checkout, a signal we did
-/// not send, or a log that could not be read or written. Any `Fail` makes the verdict `Fail`;
-/// otherwise any `Flaky`, `Timeout` or `Infra` makes it `Retry`.
+/// it from running as intended: an existing run or staging directory, a failed or panicking
+/// checkout, a signal we did not send, a log that could not be read, written or stored, or a
+/// reap that did not finish. Any `Fail` makes the verdict `Fail`; otherwise any `Flaky`,
+/// `Timeout` or `Infra` makes it `Retry`.
 ///
 /// Each command runs as `/bin/sh -c` in `<run_dir>/work`, pinned as `run.pin`, with
 /// `sidekick_env` pointed at the run directory and the run's mark on its environment and its
-/// marker descriptor. After the last command every process carrying the mark, wherever it
-/// runs, is killed and listed in `leftovers`; then the run directory and the pin are removed.
-/// A run directory or pin the run did not make is never removed.
+/// marker descriptor. Its output is staged in [`GateRun::staging_dir`] and copied to
+/// `run.logs`, capped at `run.log_bytes`. After the last command every process carrying the
+/// mark, wherever it runs, is killed and listed in `leftovers`; then the run and staging
+/// directories and the pin are removed. A directory or pin the run did not make is never
+/// removed.
 pub async fn run_gates(
     set: &GateSet,
     at: &GitSha,
     baseline: &mut Baseline,
-    h: &HarnessRepo,
-    f: &dyn CheckoutFactory,
+    h: Arc<HarnessRepo>,
+    f: Arc<dyn CheckoutFactory>,
     exec: &dyn Exec,
     run: &GateRun,
 ) -> GateReport {
+    let commands = set.commands();
     let mut checks = BTreeMap::new();
     let mut logs = Vec::new();
     let mut leftovers = Vec::new();
-    match make_run_dir(run) {
-        Err(_) => {
-            // Not ours: never touched again.
-            for (c, _) in set.commands() {
-                checks.insert(c.command.clone(), CheckOutcome::Infra);
-            }
+    let mut unreaped = Unreaped::default();
+    let all_infra = |checks: &mut BTreeMap<String, CheckOutcome>| {
+        for (c, _) in &commands {
+            checks.insert(c.command.clone(), CheckOutcome::Infra);
         }
+    };
+    let wrong_commit = run.mode == GateMode::Baseline && *at != baseline.at;
+    let made = if wrong_commit {
+        Err(io::Error::other(
+            "a baseline run must be at the baseline commit",
+        ))
+    } else {
+        let r = run.clone();
+        blocking(move || make_dirs(&r)).await
+    };
+    match made {
+        Err(_) => all_infra(&mut checks),
         Ok(()) => {
-            match prepare(run) {
-                Err(_) => {
-                    for (c, _) in set.commands() {
-                        checks.insert(c.command.clone(), CheckOutcome::Infra);
-                    }
-                }
+            let r = run.clone();
+            match blocking(move || TaskMark::create(&r.root, &r.run_dir, &r.mark)).await {
+                Err(_) => all_infra(&mut checks),
                 Ok(mark) => {
                     let mark = Arc::new(mark);
                     let work = run.run_dir.join("work");
-                    let checked_out = f.checkout(at, &work, &run.pin);
+                    let (f2, at2, work2, pin) =
+                        (f.clone(), at.clone(), work.clone(), run.pin.clone());
+                    let checked_out =
+                        tokio::task::spawn_blocking(move || f2.checkout(&at2, &work2, &pin)).await;
                     match &checked_out {
-                        Err(_) => {
-                            for (c, _) in set.commands() {
-                                checks.insert(c.command.clone(), CheckOutcome::Infra);
-                            }
-                        }
-                        Ok(_) => {
+                        Ok(Ok(_)) => {
                             let groups = ProcessGroups::guarded();
-                            for (i, (c, _)) in set.commands().enumerate() {
+                            for (i, (c, _)) in commands.iter().enumerate() {
                                 let outcome = run_command(
                                     run,
                                     exec,
@@ -260,57 +367,89 @@ pub async fn run_gates(
                             }
                             groups.kill_all();
                         }
+                        _ => all_infra(&mut checks),
                     }
                     let (m, held) = (run.mark.clone(), mark.clone());
-                    let kills =
-                        tokio::task::spawn_blocking(move || kill_marked(&m, &[&held])).await;
-                    if let Ok(kills) = kills {
-                        leftovers.extend(kills.killed);
-                        leftovers.extend(kills.failed.into_iter().map(|(f, _)| f));
+                    match tokio::task::spawn_blocking(move || kill_marked(&m, &[&held])).await {
+                        Ok(kills) => {
+                            leftovers = kills.killed;
+                            unreaped.failed = kills.failed;
+                            unreaped.unreadable = kills.unreadable;
+                        }
+                        Err(_) => all_infra(&mut checks),
                     }
                     drop(mark);
-                    if checked_out.is_ok() {
-                        let _ = h.unpin(&run.pin);
+                    if matches!(checked_out, Ok(Ok(_))) {
+                        let (h, pin) = (h.clone(), run.pin.clone());
+                        let _ = tokio::task::spawn_blocking(move || h.unpin(&pin)).await;
                     }
                 }
             }
-            let _ = std::fs::remove_dir_all(&run.run_dir);
+            let (dir, staging) = (run.run_dir.clone(), run.staging_dir());
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = std::fs::remove_dir_all(&dir);
+                let _ = std::fs::remove_dir_all(&staging);
+            })
+            .await;
         }
     }
-    let (flags, verdict) = judge(set, at, baseline, &checks);
+    let (flags, verdict) = judge(&commands, run.mode, baseline, &checks);
     GateReport {
         checks,
         logs,
         leftovers,
+        unreaped,
         flags,
         verdict,
     }
 }
 
-/// Makes the run directory, and `.gates/` above it if missing. Fails if the run directory
-/// exists in any form, or if any directory above it is a link.
-fn make_run_dir(run: &GateRun) -> io::Result<()> {
+/// Runs `f` on a blocking thread; a panic there is an error.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .unwrap_or_else(|e| Err(io::Error::other(format!("blocking step failed: {e}"))))
+}
+
+/// Makes the run directory and the staging directory, `.gates/` and `.gates/logs/` above them
+/// if missing, and the run directory's `tmp/` and `cache/`. Fails if the run or staging
+/// directory exists in any form, or if any directory above it is a link. A failure removes
+/// only what this call made.
+fn make_dirs(run: &GateRun) -> io::Result<()> {
     let gates = run
         .run_dir
         .parent()
         .ok_or_else(|| io::Error::other("the run directory has no parent"))?;
     let name = file_name(&run.run_dir)?;
     if let (Some(session), Ok(g)) = (gates.parent(), file_name(gates)) {
-        match task_fs::create_private_dir(&run.root, session, g) {
-            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
-            _ => {}
-        }
+        create_if_missing(&run.root, session, g)?;
     }
-    task_fs::create_private_dir(&run.root, gates, name)?;
+    create_if_missing(&run.root, gates, "logs")?;
+    // The staging directory first: if it is planted, the run directory is never made, so
+    // nothing of this run exists to clean up but nothing planted is removed either.
+    task_fs::create_private_dir(&run.root, &gates.join("logs"), &run.n.to_string())?;
+    if let Err(e) = task_fs::create_private_dir(&run.root, gates, name) {
+        let _ = std::fs::remove_dir(run.staging_dir());
+        return Err(e);
+    }
+    let subs = ["tmp", "cache"]
+        .into_iter()
+        .try_for_each(|sub| task_fs::create_private_dir(&run.root, &run.run_dir, sub).map(drop));
+    if let Err(e) = subs {
+        let _ = std::fs::remove_dir_all(&run.run_dir);
+        let _ = std::fs::remove_dir(run.staging_dir());
+        return Err(e);
+    }
     Ok(())
 }
 
-/// Makes the run directory's `tmp/`, `cache/` and `logs/`, and its marker.
-fn prepare(run: &GateRun) -> io::Result<TaskMark> {
-    for sub in ["tmp", "cache", "logs"] {
-        task_fs::create_private_dir(&run.root, &run.run_dir, sub)?;
+fn create_if_missing(root: &TasksRoot, parent: &Path, name: &str) -> io::Result<()> {
+    match task_fs::create_private_dir(root, parent, name) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
+        _ => Ok(()),
     }
-    TaskMark::create(&run.root, &run.run_dir, &run.mark)
 }
 
 fn file_name(p: &Path) -> io::Result<&str> {
@@ -353,15 +492,14 @@ async fn run_try(
     c: &AcceptanceCommand,
     logs: &mut Vec<GateLog>,
 ) -> CheckOutcome {
-    let log_dir = run.run_dir.join("logs");
-    let log_name = format!("{i}-{try_no}.log");
+    let staged = run.staging_dir().join(format!("{i}-{try_no}.log"));
     let spec = ExecSpec {
         argv: vec!["/bin/sh".into(), "-c".into(), c.command.clone()],
         cwd: work.to_path_buf(),
         env: sidekick_env(&run.parent_env, &run.run_dir, &run.mark, run.keep_remote),
         timeout: Duration::from_secs(u64::from(c.timeout_s)),
-        stdout: log_dir.join(&log_name),
-        stderr: log_dir.join(&log_name),
+        stdout: staged.clone(),
+        stderr: staged,
         mark: Some(mark.clone()),
     };
     let outcome = match exec.run(spec, groups).await {
@@ -370,51 +508,81 @@ async fn run_try(
         ExecOutcome::TimedOut => CheckOutcome::Timeout,
         ExecOutcome::Signalled(_) | ExecOutcome::SpawnFailed(_) => CheckOutcome::Infra,
     };
-    let bytes = match read_log(&run.root, &log_dir, &log_name) {
-        Ok(b) => b,
-        Err(_) => return CheckOutcome::Infra,
+    let r = run.clone();
+    let copied = blocking(move || copy_log(&r, i, try_no)).await;
+    match copied {
+        Ok((at, truncated)) => {
+            logs.push(GateLog {
+                command: c.command.clone(),
+                try_no,
+                at,
+                truncated,
+            });
+            outcome
+        }
+        Err(_) => CheckOutcome::Infra,
+    }
+}
+
+/// Copies one staged log (opened without following a link) to the run's sink, capped at
+/// `log_bytes` as [`GateLog::truncated`] says. Returns where it went and, when cut, its
+/// whole length.
+fn copy_log(run: &GateRun, i: usize, try_no: u8) -> io::Result<(LogAt, Option<u64>)> {
+    let staged = format!("{i}-{try_no}.log");
+    let mut src = task_fs::open_read(&run.root, &run.staging_dir(), Path::new(&staged))?;
+    let total = src.metadata()?.len();
+    let cut = total > run.log_bytes;
+    let (head, tail) = if cut {
+        (run.log_bytes / 2, run.log_bytes - run.log_bytes / 2)
+    } else {
+        (total, 0)
     };
-    let at = match &run.logs {
+    let truncated = cut.then_some(total);
+    match &run.logs {
         LogSink::TaskNotes(notes) => {
             let name = format!("gate-{}-{i}-{try_no}.log", run.n);
-            match task_fs::write_new(&run.root, notes, Path::new(&name), &bytes) {
-                Ok(()) => LogAt::File(notes.join(name)),
-                Err(_) => return CheckOutcome::Infra,
-            }
+            let mut out = task_fs::create_new(&run.root, notes, Path::new(&name))?;
+            copy_parts(&mut src, total, head, tail, &mut out)?;
+            Ok((LogAt::File(notes.join(name)), truncated))
         }
-        LogSink::LeadBlobs(blobs) => match blobs.store(&bytes, "gate_log") {
-            Ok(r) => LogAt::Blob(r),
-            Err(_) => return CheckOutcome::Infra,
-        },
-    };
-    logs.push(GateLog {
-        command: c.command.clone(),
-        try_no,
-        at,
-    });
-    outcome
+        LogSink::LeadBlobs(blobs) => {
+            let mut bytes = Vec::new();
+            copy_parts(&mut src, total, head, tail, &mut bytes)?;
+            Ok((LogAt::Blob(blobs.store(&bytes, "gate_log")?), truncated))
+        }
+    }
 }
 
-/// A log the command wrote, read without following a link.
-fn read_log(root: &TasksRoot, dir: &Path, name: &str) -> io::Result<Vec<u8>> {
-    let mut f = task_fs::open_read(root, dir, Path::new(name))?;
-    let mut bytes = Vec::new();
-    f.read_to_end(&mut bytes)?;
-    Ok(bytes)
+/// Copies the first `head` bytes of `src`, then its last `tail` bytes, to `out`.
+fn copy_parts(
+    src: &mut File,
+    total: u64,
+    head: u64,
+    tail: u64,
+    out: &mut dyn Write,
+) -> io::Result<()> {
+    io::copy(&mut Read::by_ref(src).take(head), out)?;
+    if tail > 0 {
+        src.seek(SeekFrom::Start(total - tail))?;
+        io::copy(&mut src.take(tail), out)?;
+    }
+    Ok(())
 }
 
-/// The flags and verdict of a run's `checks`, filling `baseline` when `at` is its commit.
+/// The flags and verdict of a run's `checks`, filling `baseline` in a baseline run.
 fn judge(
-    set: &GateSet,
-    at: &GitSha,
+    commands: &[(&AcceptanceCommand, bool)],
+    mode: GateMode,
     baseline: &mut Baseline,
     checks: &BTreeMap<String, CheckOutcome>,
 ) -> (Vec<Flag>, GateVerdict) {
-    if *at == baseline.at {
-        baseline
-            .outcomes
-            .extend(checks.iter().map(|(k, v)| (k.clone(), *v)));
+    if mode == GateMode::Baseline {
         let infra = checks.values().any(|o| *o == CheckOutcome::Infra);
+        if !infra {
+            baseline
+                .outcomes
+                .extend(checks.iter().map(|(k, v)| (k.clone(), *v)));
+        }
         return (
             Vec::new(),
             if infra {
@@ -426,18 +594,17 @@ fn judge(
     }
     let mut flags = Vec::new();
     let (mut fail, mut retry) = (false, false);
-    for (c, acceptance) in set.commands() {
+    for (c, acceptance) in commands {
         let outcome = checks
             .get(&c.command)
             .copied()
             .unwrap_or(CheckOutcome::Infra);
         let base = baseline.outcomes.get(&c.command).copied();
-        if acceptance {
-            let flag = Flag::AcceptancePassesOnBase {
-                command: c.command.clone(),
-            };
-            if base == Some(CheckOutcome::Pass) && !flags.contains(&flag) {
-                flags.push(flag);
+        if *acceptance {
+            if matches!(base, Some(CheckOutcome::Pass | CheckOutcome::Flaky)) {
+                flags.push(Flag::AcceptancePassesOnBase {
+                    command: c.command.clone(),
+                });
             }
         } else {
             let failed = |o: Option<CheckOutcome>| {

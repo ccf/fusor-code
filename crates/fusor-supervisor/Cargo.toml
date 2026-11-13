@@ -13,6 +13,7 @@ fusor-protocol.workspace = true
 fusor-tools.workspace = true
 # `.gitattributes` patterns, matched as git matches them, for generated files (Ruling 23).
 ignore.workspace = true
+serde_json.workspace = true
 # The merge-time approval key (Ruling 70).
 sha2.workspace = true
 tokio = { workspace = true, features = ["rt"] }

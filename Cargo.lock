@@ -669,6 +669,7 @@ dependencies = [
  "fusor-tools",
  "ignore",
  "libc",
+ "serde_json",
  "sha2",
  "tempfile",
  "tokio",

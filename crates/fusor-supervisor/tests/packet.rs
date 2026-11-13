@@ -17,6 +17,13 @@ use fusor_tools::envelope::Cursor;
 
 const SHA_A: &str = "1111111111111111111111111111111111111111";
 const SHA_B: &str = "2222222222222222222222222222222222222222";
+const SHA_C: &str = "3333333333333333333333333333333333333333";
+const SHA_D: &str = "4444444444444444444444444444444444444444";
+const SHA_E: &str = "5555555555555555555555555555555555555555";
+
+fn no_blobs(_: &str) -> Option<Vec<u8>> {
+    None
+}
 
 fn modified(path: &str) -> FileChange {
     FileChange {
@@ -86,7 +93,7 @@ fn protected_table_matches_spec_list() {
         ("tests/build.rs", BuildScripts),
     ];
     for (path, class) in table {
-        assert_eq!(classify(Path::new(path)), Some(*class), "{path}");
+        assert_eq!(classify(Path::new(path)).first(), Some(class), "{path}");
     }
     for path in [
         "src/lib.rs",
@@ -95,7 +102,7 @@ fn protected_table_matches_spec_list() {
         "latest/x.rs",
         "a.test",
     ] {
-        assert_eq!(classify(Path::new(path)), None, "{path}");
+        assert!(classify(Path::new(path)).is_empty(), "{path}");
     }
 }
 
@@ -107,7 +114,7 @@ fn may_edit_tests_unflags_edits_but_not_removals() {
         modified("src/__snapshots__/x.snap"),
     ];
     let b = brief(&["tests/a.rs"], &["true"], true);
-    let flags = compute(&changes, &b, &[], vec![]);
+    let flags = compute(&changes, &b, &[], vec![], &no_blobs);
     assert!(
         !flags
             .iter()
@@ -119,7 +126,7 @@ fn may_edit_tests_unflags_edits_but_not_removals() {
     }));
 
     let b = brief(&["tests/a.rs"], &["true"], false);
-    let flags = compute(&changes, &b, &[], vec![]);
+    let flags = compute(&changes, &b, &[], vec![], &no_blobs);
     assert!(flags.contains(&Flag::ProtectedPath {
         path: "tests/a.rs".into(),
         class: ProtectedClass::Tests
@@ -142,6 +149,7 @@ fn hooks_path_change_is_in_tree_program() {
         &b,
         &programs,
         vec![],
+        &no_blobs,
     );
     assert!(flags.contains(&Flag::InTreeProgram {
         path: ".githooks/pre-commit".into(),
@@ -172,8 +180,13 @@ fn outside_brief_mode_symlink_and_lockfile_are_flagged() {
             before: None,
             after: Some((0o120000, SHA_B.into())),
         },
+        FileChange {
+            path: "retarget".into(),
+            before: Some((0o120000, SHA_A.into())),
+            after: Some((0o120000, SHA_B.into())),
+        },
     ];
-    let flags = compute(&changes, &b, &[], capture.clone());
+    let flags = compute(&changes, &b, &[], capture.clone(), &no_blobs);
     assert_eq!(flags[0], capture[0], "capture flags come first");
     // `src/` is the parent of a brief file; a top-level brief file does not widen to the root.
     assert!(!flags.contains(&Flag::OutsideBrief {
@@ -194,6 +207,9 @@ fn outside_brief_mode_symlink_and_lockfile_are_flagged() {
     assert!(flags.contains(&Flag::Symlink {
         path: "link".into()
     }));
+    assert!(flags.contains(&Flag::Symlink {
+        path: "retarget".into()
+    }));
     let mut seen = flags.clone();
     seen.dedup();
     assert_eq!(seen.len(), flags.len());
@@ -213,7 +229,7 @@ fn merge_approval_covers_build_ci_agent_git_meta_and_programs() {
     ];
     let changes: Vec<FileChange> = paths.iter().map(|p| modified(p)).collect();
     let b = brief(&["src/lib.rs"], &["true"], false);
-    let flags = compute(&changes, &b, &programs, vec![]);
+    let flags = compute(&changes, &b, &programs, vec![], &no_blobs);
     let want: Vec<PathBuf> = [
         ".gitattributes",
         ".githooks/pre-commit",
@@ -236,6 +252,13 @@ fn merge_approval_covers_build_ci_agent_git_meta_and_programs() {
     changed[0].after = Some((0o100644, SHA_A.into()));
     assert_ne!(exec_key(&got, &changed), key);
     assert_ne!(exec_key(&got[..4], &changes), key);
+    let mut mode_only = changes.clone();
+    mode_only[0].after = Some((0o100755, SHA_B.into()));
+    assert_ne!(
+        exec_key(&got, &mode_only),
+        key,
+        "the mode is part of the key"
+    );
 }
 
 #[test]
@@ -509,4 +532,173 @@ fn read_diff_of_an_unchanged_path_is_empty() {
     .unwrap();
     assert_eq!(p.text, "");
     assert_eq!(p.next, None);
+}
+
+#[test]
+fn review_round_classes_are_flagged_and_gated() {
+    use ProtectedClass::*;
+    let table: &[(&str, ProtectedClass)] = &[
+        (".cargo/config.toml", ToolConfig),
+        ("rust-toolchain.toml", ToolConfig),
+        ("rust-toolchain", ToolConfig),
+        (".yarnrc.yml", ToolConfig),
+        (".npmrc", ToolConfig),
+        (".envrc", ToolConfig),
+        (".vscode/tasks.json", ToolConfig),
+        (".devcontainer/devcontainer.json", ToolConfig),
+        ("pkg/conftest.py", Tests),
+        ("pytest.ini", Tests),
+        ("setup.cfg", Tests),
+        ("jest.config.js", Tests),
+        ("vitest.config.ts", Tests),
+        (".mocharc.yml", Tests),
+        ("karma.conf.js", Tests),
+        ("phpunit.xml.dist", Tests),
+        (".ruff.toml", LintConfig),
+        ("CLAUDE.local.md", Instructions),
+    ];
+    for (path, class) in table {
+        assert!(
+            classify(Path::new(path)).contains(class),
+            "{path}: {:?}",
+            classify(Path::new(path))
+        );
+    }
+    // tox.ini and noxfile.py are both build scripts and test config.
+    for path in ["tox.ini", "noxfile.py"] {
+        let c = classify(Path::new(path));
+        assert!(
+            c.contains(&BuildScripts) && c.contains(&Tests),
+            "{path}: {c:?}"
+        );
+    }
+    // A `.cargo/config.toml` runner can bypass every gate: it needs approval to merge.
+    let b = brief(&["src/lib.rs"], &["cargo test"], true);
+    let flags = compute(
+        &[modified(".cargo/config.toml")],
+        &b,
+        &[],
+        vec![],
+        &no_blobs,
+    );
+    assert_eq!(
+        needs_merge_approval(&flags),
+        [PathBuf::from(".cargo/config.toml")]
+    );
+}
+
+#[test]
+fn classify_returns_every_class() {
+    let c = classify(Path::new("tests/Makefile"));
+    assert_eq!(c, [ProtectedClass::BuildScripts, ProtectedClass::Tests]);
+    let b = brief(&["src/lib.rs"], &["true"], true);
+    let flags = compute(&[removed("tests/Makefile")], &b, &[], vec![], &no_blobs);
+    assert!(flags.contains(&Flag::RemovedTest {
+        path: "tests/Makefile".into()
+    }));
+    assert!(flags.contains(&Flag::ProtectedPath {
+        path: "tests/Makefile".into(),
+        class: ProtectedClass::BuildScripts
+    }));
+}
+
+#[test]
+fn in_tree_program_matches_any_case() {
+    let programs = vec![("core.hookspath".to_owned(), PathBuf::from(".githooks"))];
+    let b = brief(&["src/lib.rs"], &["true"], false);
+    let flags = compute(
+        &[modified(".GitHooks/pre-commit")],
+        &b,
+        &programs,
+        vec![],
+        &no_blobs,
+    );
+    assert!(flags.contains(&Flag::InTreeProgram {
+        path: ".GitHooks/pre-commit".into(),
+        setting: "core.hookspath".into()
+    }));
+}
+
+#[test]
+fn manifests_are_flagged_and_package_json_held_only_on_scripts() {
+    let b = brief(&["src/lib.rs"], &["true"], false);
+    for m in [
+        "Cargo.toml",
+        "crates/x/Cargo.toml",
+        "pyproject.toml",
+        "go.mod",
+        "Gemfile",
+        "build.gradle.kts",
+        "pom.xml",
+    ] {
+        let flags = compute(&[modified(m)], &b, &[], vec![], &no_blobs);
+        assert!(
+            flags.contains(&Flag::Manifest { path: m.into() }),
+            "{m}: {flags:?}"
+        );
+    }
+    let blobs = |sha: &str| -> Option<Vec<u8>> {
+        match sha {
+            SHA_A => Some(br#"{"scripts":{"test":"jest"},"dependencies":{"a":"1"}}"#.to_vec()),
+            SHA_B => Some(br#"{"scripts":{"test":"jest"},"dependencies":{"a":"2"}}"#.to_vec()),
+            SHA_C => Some(br#"{"scripts":{"test":"true"},"dependencies":{"a":"1"}}"#.to_vec()),
+            SHA_D => Some(b"{ not json".to_vec()),
+            _ => None,
+        }
+    };
+    let change = |after: &str| FileChange {
+        path: "web/package.json".into(),
+        before: Some((0o100644, SHA_A.into())),
+        after: Some((0o100644, after.into())),
+    };
+    let tool = Flag::ProtectedPath {
+        path: "web/package.json".into(),
+        class: ProtectedClass::ToolConfig,
+    };
+    let manifest = Flag::Manifest {
+        path: "web/package.json".into(),
+    };
+    // Dependencies only: a manifest for review, no approval.
+    let flags = compute(&[change(SHA_B)], &b, &[], vec![], &blobs);
+    assert!(
+        flags.contains(&manifest) && !flags.contains(&tool),
+        "{flags:?}"
+    );
+    assert!(needs_merge_approval(&flags).is_empty());
+    // A changed `scripts` object needs approval.
+    let flags = compute(&[change(SHA_C)], &b, &[], vec![], &blobs);
+    assert!(flags.contains(&tool), "{flags:?}");
+    assert_eq!(
+        needs_merge_approval(&flags),
+        [PathBuf::from("web/package.json")]
+    );
+    // A side that does not parse, or cannot be read, counts as changed.
+    for after in [SHA_D, SHA_E] {
+        let flags = compute(&[change(after)], &b, &[], vec![], &blobs);
+        assert!(flags.contains(&tool), "{after}: {flags:?}");
+    }
+}
+
+#[test]
+fn read_diff_joins_every_section_of_a_type_change() {
+    let fx = Fx::new();
+    let base = fx.commit(&fx.base, &[("p", Some("file\n"))]);
+    let head = fx.commit_modes(&base, &[("p", Some((0o120000, "target")))]);
+    let page = read_diff(
+        &fx.h,
+        &base,
+        &head,
+        Path::new("p"),
+        Cursor { line: 1, column: 0 },
+        None,
+        usize::MAX,
+    )
+    .unwrap();
+    assert_eq!(
+        page.text.matches("diff --git a/p b/p").count(),
+        2,
+        "{}",
+        page.text
+    );
+    assert!(page.text.contains("deleted file mode") && page.text.contains("new file mode 120000"));
 }

@@ -43,6 +43,9 @@ pub struct Limits {
     pub full_packet_sample_pct: u8,
     /// Characters of hunks inline in a review packet; the rest is read by `ReadDiff`.
     pub packet_inline_chars: usize,
+    /// The most bytes of one gate log kept: past it, the head and the tail are kept and the
+    /// log is marked truncated (Task 11 review).
+    pub gate_log_bytes: u64,
     /// Fix rounds after final gates fail (Ruling 54).
     pub final_gate_fix_rounds: u8,
     /// Free bytes on the tasks root's filesystem needed to start a task (Ruling 63).
@@ -71,6 +74,7 @@ impl Default for Limits {
             diff_max_bytes: 1 << 20,
             full_packet_sample_pct: 10,
             packet_inline_chars: 20_000,
+            gate_log_bytes: 4 << 20,
             final_gate_fix_rounds: 1,
             min_free_bytes: 5 << 30,
             capture: Caps::default(),
