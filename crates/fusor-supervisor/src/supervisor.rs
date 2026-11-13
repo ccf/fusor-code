@@ -780,8 +780,12 @@ impl Supervisor {
         })
         .await
         .ok_or_else(|| "the snapshot task panicked".to_owned())?;
+        // A capture error can name a file of the user's tree: enveloped, as the sync's are.
         let snap = snap.map_err(|e| {
-            format!("the snapshot of your tree failed, so nothing was delegated: {e}")
+            self.wrapped_error(
+                "the snapshot of your tree failed, so nothing was delegated",
+                &e.to_string(),
+            )
         })?;
         let (synced_commit, synced_tree) = lock(&self.state).synced.clone();
         if snap.tree == synced_tree {
