@@ -300,9 +300,18 @@ pub fn processes_in(dir: &Path, markers: &[&TaskMark]) -> InDir {
         // them), and its mark after. It is judged by what it holds now (PR #43's CI flake:
         // another run's `sh -c` reported as foreign to a task it never touched).
         let files = if fusor_fork && !runs_fusor(pid, &info) {
-            match os::open_files(pid) {
+            let now = os::open_files(pid);
+            #[cfg(test)]
+            let now = now.filter(|_| !tests::reread_fails(pid));
+            match now {
                 Some(now) if touches(&now) => now,
-                _ => continue,
+                Some(_) => continue,
+                // Unreadable now, as on a first read: unknown, so never a clean scan
+                // (Rulings 73 and 87).
+                None => {
+                    out.unreadable.extend(unreadable(pid, &info, uid));
+                    continue;
+                }
             }
         } else {
             files
@@ -1261,8 +1270,45 @@ mod tests {
             .map(|(_, m)| m.clone())
     }
 
+    /// Pids whose descriptors cannot be read again (a non-dumpable exec on Linux, EPERM on
+    /// macOS).
+    static REREAD_FAILS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+    pub(super) fn reread_fails(pid: i32) -> bool {
+        REREAD_FAILS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&pid)
+    }
+
     #[test]
     fn a_fork_that_executes_during_the_scan_is_judged_by_what_it_holds_after() {
+        let (pid, found) = exec_mid_scan(false);
+        assert!(
+            !found
+                .found
+                .iter()
+                .any(|f| f.pid.as_raw_nonzero().get() == pid),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_fork_whose_descriptors_cannot_be_read_again_is_unreadable() {
+        let (pid, found) = exec_mid_scan(true);
+        assert!(
+            found
+                .unreadable
+                .iter()
+                .any(|u| u.pid.as_raw_nonzero().get() == pid),
+            "{found:?}"
+        );
+    }
+
+    /// Scans a task directory while a Fusor fork holding its marker executes between the
+    /// scan's read of its descriptors and the read of its mark; with `fail_reread`, its
+    /// descriptors cannot be read again after the exec. Returns the fork's pid and the scan.
+    fn exec_mid_scan(fail_reread: bool) -> (i32, InDir) {
         // Another run's command: forked while Fusor holds this task's marker open, it
         // executes `sleep` with its own mark between the scan's read of its descriptors and
         // the read of its mark (PR #43's CI flake).
@@ -1301,6 +1347,9 @@ mod tests {
             }),
         ));
         ENV_MARKS.lock().unwrap().push((pid, "other/g1".into()));
+        if fail_reread {
+            REREAD_FAILS.lock().unwrap().push(pid);
+        }
         let found = processes_in(t.path(), &[&m]);
         // SAFETY: closing our pipe end; SIGKILL and waitpid on our own child.
         unsafe {
@@ -1309,13 +1358,7 @@ mod tests {
             let mut status = 0;
             libc::waitpid(pid, &mut status, 0);
         }
-        assert!(
-            !found
-                .found
-                .iter()
-                .any(|f| f.pid.as_raw_nonzero().get() == pid),
-            "{found:?}"
-        );
+        (pid, found)
     }
 
     #[test]
