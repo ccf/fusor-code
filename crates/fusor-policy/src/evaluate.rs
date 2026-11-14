@@ -1488,6 +1488,28 @@ fn may_set_oldpwd(c: &SimpleCommand) -> bool {
         let n = name_of(w);
         names(&n) || is_dynamic(&n)
     };
+    let setter = matches!(
+        head.as_str(),
+        "export"
+            | "declare"
+            | "typeset"
+            | "local"
+            | "readonly"
+            | "unset"
+            | "let"
+            | "read"
+            | "mapfile"
+            | "readarray"
+            | "getopts"
+            | "wait"
+            | "printf"
+    );
+    // The options are read only where every word is literal: a word known only at run
+    // time may be an option (`opt=-v; printf "$opt" OLDPWD`, `read $flags OLDPWD`), so
+    // any word naming OLDPWD counts (PR #53, Greptile round 4).
+    if setter && args.iter().any(|w| is_dynamic(w)) && any_names() {
+        return true;
+    }
     match head.as_str() {
         "export" | "declare" | "typeset" | "local" | "readonly" | "unset" | "let" => {
             args.iter().any(sets)
@@ -1495,12 +1517,39 @@ fn may_set_oldpwd(c: &SimpleCommand) -> bool {
         "read" | "mapfile" | "readarray" | "getopts" | "wait" => {
             args.iter().any(|w| names(w) || is_dynamic(w))
         }
-        "printf" => {
-            args.iter().any(|w| w.starts_with("-v"))
-                && args.iter().any(|w| names(w) || is_dynamic(w))
-        }
+        "printf" => printf_sets(args, |w| names(w) || is_dynamic(w)),
         _ => false,
     }
+}
+
+/// Whether `printf ARGS` may set a variable `may_name` accepts: `-v NAME`, `-vNAME`, or a
+/// word before the format known only at run time (it may be `-v`) followed by one.
+fn printf_sets(args: &[String], may_name: impl Fn(&str) -> bool) -> bool {
+    let mut k = 0;
+    while let Some(w) = args.get(k) {
+        if w == "--" {
+            return false;
+        }
+        let next = args.get(k + 1).is_some_and(|n| may_name(n));
+        if is_dynamic(w) {
+            if next {
+                return true;
+            }
+        } else if let Some(attached) = w.strip_prefix("-v") {
+            if if attached.is_empty() {
+                next
+            } else {
+                may_name(attached)
+            } {
+                return true;
+            }
+        } else if !w.starts_with('-') || w == "-" {
+            // The format: what follows it is data.
+            return false;
+        }
+        k += 1;
+    }
+    false
 }
 
 /// The operand of `cd`, `pushd` or `popd`: the first word after its options (`-L`, `-P`,
@@ -3350,4 +3399,50 @@ fn other(p: &Policy, call: &ToolCall) -> Outcome {
         AskKind::Plain,
         format!("no allow rule covers {}", call.tool),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::may_set_oldpwd;
+    use crate::shell::split_commands;
+
+    fn sets(cmd: &str) -> bool {
+        split_commands(cmd).unwrap().iter().any(may_set_oldpwd)
+    }
+
+    // PR #53, Greptile round 4: an option word known only at run time may be `-v`, so the
+    // options of a builtin that sets a variable are read only where every word is literal.
+    #[test]
+    fn run_time_options_may_set_oldpwd() {
+        // `${x:--v}` is not read at all: the whole line is refused.
+        assert!(split_commands("printf ${x:--v} OLDPWD %s /x").is_err());
+        for cmd in [
+            "opt=-v; printf \"$opt\" OLDPWD %s ../..",
+            "printf $opt OLDPWD %s /x",
+            "printf \"$fmt\" OLDPWD",
+            "printf $opt \"$v\" %s /x",
+            "printf {-v,OLDPWD} %s /x",
+            "printf -v OLDPWD %s /x",
+            "printf -vOLDPWD %s /x",
+            "printf -v \"$v\" %s /x",
+            "read $flags OLDPWD",
+            "declare $opts OLDPWD=/x",
+            "export $opts OLDPWD=/x",
+            "mapfile $opts OLDPWD",
+            "local $opts OLDPWD",
+            "getopts $o x OLDPWD",
+        ] {
+            assert!(sets(cmd), "{cmd}");
+        }
+        for cmd in [
+            "echo OLDPWD",
+            "grep OLDPWD f",
+            "printf '%s\\n' OLDPWD",
+            "printf '%s' \"$x\"",
+            "export PATH=$PATH:/x",
+            "declare -a xs=(\"$a\")",
+        ] {
+            assert!(!sets(cmd), "{cmd}");
+        }
+    }
 }

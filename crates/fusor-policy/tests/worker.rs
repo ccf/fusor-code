@@ -2305,6 +2305,15 @@ fn the_tracker_never_drops_a_possible_directory() {
         format!("f() {{ read \"$1\"; }}; cd a; f OLDPWD <<< {base}; cd -; {r}"),
         format!("cd a; printf -vOLDPWD %s {base}; cd -; {r}"),
         format!("cd a; unset OLDPWD; : ${{OLDPWD:={base}}}; cd -; {r}"),
+        // An option known only at run time may be `-v` (PR #53, Greptile round 4).
+        format!("cd a; opt=-v; printf \"$opt\" OLDPWD %s ../..; cd -; {r}"),
+        format!("cd a; opt=-v; printf $opt OLDPWD %s {base}; cd -; {r}"),
+        format!("cd a; printf ${{x:--v}} OLDPWD %s {base}; cd -; {r}"),
+        format!("cd a; opt=-v; v=OLDPWD; printf $opt \"$v\" %s {base}; cd -; {r}"),
+        format!("cd a; read $flags OLDPWD <<< {base}; cd -; {r}"),
+        format!("cd a; declare $opts OLDPWD={base}; cd -; {r}"),
+        format!("cd a; mapfile $opts OLDPWD <<< {base}; cd -; {r}"),
+        format!("cd a; export $opts OLDPWD={base}; cd -; {r}"),
     ] {
         let d = bash(&p, &cmd, &e.repo);
         assert!(!matches!(d, Decision::Allow), "{cmd}: {d:?}");
@@ -2436,6 +2445,7 @@ const ORDINARY: &[(&str, &str)] = &[
     ("echo OLDPWD; pwd", "allow"),
     ("grep OLDPWD f; pwd", "allow"),
     ("cat OLDPWD; pwd", "allow"),
+    ("printf '%s\\n' OLDPWD; pwd", "ask"),
     ("cd src && grep OLDPWD f && cd ..", "allow"),
 ];
 
