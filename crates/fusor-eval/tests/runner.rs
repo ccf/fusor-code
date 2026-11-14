@@ -586,6 +586,51 @@ fn task_timeout_without_a_session_log_records_unknown_cost() {
     assert_eq!(s["unknown_cost_rows"], 1);
 }
 
+/// A directory holding a `git` that waits `secs` before a `clone`, then runs the real git;
+/// put first on `PATH`, it stands in for a slow runner.
+fn slow_clone_git(secs: u32) -> TempDir {
+    let real = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap().trim().to_owned();
+    let dir = TempDir::new().unwrap();
+    let script = dir.path().join("git");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = clone ] && sleep {secs}; done\nexec {real} \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    dir
+}
+
+#[test]
+fn task_timeout_bounds_the_agent_and_not_the_clone_or_setup() {
+    let (repo, sha) = fixture_repo();
+    let mut task = local_task("slow", repo.path(), &sha, &["true"]);
+    task["setup"] = json!(["sleep 2"]);
+    let h = Harness::new(&[task]);
+    let git = slow_clone_git(2);
+    let path = format!(
+        "{}:{}",
+        git.path().display(),
+        std::env::var("PATH").unwrap()
+    );
+    h.run(
+        &["--task-timeout-s", "1"],
+        &[("STUB_SLEEP", "60"), ("PATH", &path)],
+    );
+
+    // The clone and the setup each outlast the task timeout, yet the agent still runs and
+    // is the step that times out.
+    let r = &h.rows()[0];
+    assert_eq!(r["error_class"], "timeout", "{r}");
+    assert!(h.record().join("prompt").exists());
+}
+
 #[test]
 fn local_clone_history_ends_at_commit() {
     let (repo, base) = fixture_repo();
