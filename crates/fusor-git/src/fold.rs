@@ -40,6 +40,17 @@ pub fn fs_fold_bytes(name: &[u8]) -> String {
     fs_fold_name(&String::from_utf8_lossy(name))
 }
 
+/// [`fs_fold_bytes`] with the code points HFS+ ignores when it compares names (TN1150) dropped
+/// first, as [`crate::gitname`] drops them: there `.gitignore\u{feff}` opens `.gitignore`. It
+/// picks the entries whose rules a filesystem serves under a rules file's name.
+pub fn rules_fold_bytes(name: &[u8]) -> String {
+    let kept: String = String::from_utf8_lossy(name)
+        .chars()
+        .filter(|c| !crate::gitname::hfs_ignorable(*c))
+        .collect();
+    fs_fold_name(&kept)
+}
+
 /// Whether `a` and `b` fold to the same name.
 pub fn same_name(a: &[u8], b: &[u8]) -> bool {
     fold_bytes(a) == fold_bytes(b)

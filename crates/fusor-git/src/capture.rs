@@ -137,7 +137,8 @@ impl From<GitError> for CaptureError {
 /// Directories nested deeper than this are refused: each level holds a descriptor open.
 const MAX_DEPTH: usize = 128;
 /// Why an entry whose name folds to `.gitignore` or `.gitattributes`, but is not spelled so,
-/// gives no rules: git reads none from what is not a file. It is walked as any entry.
+/// gives no rules: git reads none from a directory, and an ignore FIFO as empty. It is walked
+/// as any entry.
 const ALIAS_NOT_A_FILE: &str = "rules not read: named like a rules file but not a regular file; its entries are captured \
      as usual";
 
@@ -928,7 +929,7 @@ pub(crate) fn root_attributes(dir: &Dir, cap: u64, max_entries: usize) -> io::Re
     let names = dir.names(max_entries)?;
     for name in names
         .iter()
-        .filter(|n| fold::fs_fold_bytes(n) == ".gitattributes")
+        .filter(|n| fold::rules_fold_bytes(n) == ".gitattributes")
     {
         let read = read_rules_at(dir, name, cap);
         let data = if name == b".gitattributes" {
@@ -1199,13 +1200,17 @@ impl Walker<'_, '_> {
         // Every name a case-folding filesystem opens as `.gitignore` (`.GITIGNORE`): git in such
         // a checkout reads its rules. Where names do not fold, git reads only the exact name,
         // so the others' negations are dropped and their rules only leave more out. The names
-        // are picked with the filesystem's own fold ([`fold::fs_fold_bytes`]), no wider, so a
-        // name no filesystem serves as `.gitignore` (`\u{ff0e}gitignore`) cannot keep a tree at
-        // its base.
+        // are picked with the filesystems' own fold ([`fold::rules_fold_bytes`]: case, canonical
+        // normalization and HFS+'s ignored code points), no wider, so a name no filesystem
+        // serves as `.gitignore` (`\u{ff0e}gitignore`) cannot change what is captured.
         let mut read = Vec::new();
+        // An alias whose rules cannot be read safely leaves out every untracked path in this
+        // directory, as if ignored: its rules are unknown, and keeping the directory at its
+        // base would let anyone who can write one freeze it. Tracked paths still flow.
+        let mut unknown_rules = false;
         let ignore_files = names
             .iter()
-            .filter(|n| !in_ignored && fold::fs_fold_bytes(n) == ".gitignore");
+            .filter(|n| !in_ignored && fold::rules_fold_bytes(n) == ".gitignore");
         for name in ignore_files {
             match self.read_gitignore(dir, prefix, name)? {
                 Rules::Read(gi) => read.push(gi),
@@ -1221,6 +1226,7 @@ impl Walker<'_, '_> {
                         String::from_utf8_lossy(name)
                     )))));
                 }
+                Rules::KeepBase(_) if name != b".gitignore" => unknown_rules = true,
                 Rules::KeepBase(_) => {
                     self.keep_base_under(prefix.strip_suffix(b"/").unwrap_or(prefix));
                     return Ok(());
@@ -1237,7 +1243,7 @@ impl Walker<'_, '_> {
             // serves as `.gitattributes` cannot hold a subtree.
             for name in names
                 .iter()
-                .filter(|n| fold::fs_fold_bytes(n) == ".gitattributes")
+                .filter(|n| fold::rules_fold_bytes(n) == ".gitattributes")
             {
                 if let Some(reason) = self.check_attributes(dir, prefix, name)? {
                     self.attrs_taint.push(reason);
@@ -1246,7 +1252,7 @@ impl Walker<'_, '_> {
                 }
             }
         }
-        let result = self.walk_names(dir, prefix, &names, in_ignored, depth);
+        let result = self.walk_names(dir, prefix, &names, in_ignored || unknown_rules, depth);
         if tainted {
             self.attrs_taint.pop();
         }
@@ -1306,8 +1312,10 @@ impl Walker<'_, '_> {
     /// is captured as a link), and the directory is walked without it. Rules that cannot be
     /// read safely (on another device, over the size cap, not a regular file, changed or
     /// unreadable) are never read and keep the whole directory at its base: walking it without
-    /// them could capture what they ignore. An alias (a name not spelled exactly `.gitignore`)
-    /// that is not a regular file holds no rules git could read: it is flagged and gives none.
+    /// them could capture what they ignore. For an alias (a name not spelled exactly
+    /// `.gitignore`) such rules leave out every untracked path in the directory instead, and
+    /// one that is not a regular file holds no rules git could read (git reads a FIFO as
+    /// empty): it is flagged and gives none.
     fn read_gitignore(&mut self, dir: &Dir, prefix: &[u8], name: &[u8]) -> Result<Rules, Fatal> {
         let path = join(prefix, name);
         let cap = self.caps.per_file.min(MAX_IGNORE_FILE);
@@ -1371,10 +1379,12 @@ impl Walker<'_, '_> {
         match read {
             Ok(rules) => Ok(rules),
             Err(Skip::Refuse(reason)) => {
-                self.refuse(
-                    &path,
-                    &format!("ignore rules not read: {reason}; directory kept at base"),
-                );
+                let then = if name == b".gitignore" {
+                    "directory kept at base"
+                } else {
+                    "every untracked path under it left out"
+                };
+                self.refuse(&path, &format!("ignore rules not read: {reason}; {then}"));
                 Ok(Rules::KeepBase(reason))
             }
             Err(Skip::Fatal(f)) => Err(f),
@@ -1386,8 +1396,9 @@ impl Walker<'_, '_> {
     /// it is new or differs from the base's blob, and a line may make git convert content
     /// ([`risky_attributes`]), or it cannot be read safely. Committed rules need no answer
     /// here: `check-attr --source=<base>` applies them. A symlinked one is not followed by git
-    /// either, and leaves the base's rules in force. An alias that is not a regular file holds
-    /// no rules git could read: it is flagged and holds nothing.
+    /// either, and leaves the base's rules in force. An alias that is a directory holds no rules
+    /// git could read: it is flagged and holds nothing. Git does read an alias FIFO, so that
+    /// and any other kind still fail closed.
     fn check_attributes(
         &mut self,
         dir: &Dir,
@@ -1399,7 +1410,8 @@ impl Walker<'_, '_> {
         let cap = self.caps.per_file.min(MAX_IGNORE_FILE);
         let read = (|| -> Result<Option<String>, Skip> {
             let st = dir.lstat(name)?;
-            if name != b".gitattributes" && !matches!(st.kind, Kind::File | Kind::Symlink) {
+            // Only a directory: git reads a FIFO alias (`check-attr` gives its filter).
+            if name != b".gitattributes" && st.kind == Kind::Dir {
                 self.refuse(&path, ALIAS_NOT_A_FILE);
                 return Ok(None);
             }
