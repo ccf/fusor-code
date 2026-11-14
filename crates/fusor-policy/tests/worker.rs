@@ -2227,6 +2227,54 @@ fn many_child_shell_cds_stay_followable() {
     );
 }
 
+/// PR #53, Greptile round 6: a long chain of cds is judged quickly, and a relative write
+/// after it, where the shell may be anywhere, is not approved.
+#[test]
+fn long_cd_chains_stay_cheap() {
+    let e = Env::new();
+    let p = e.lead(&[], PermissionMode::BypassPermissions, false);
+    for n in [30, 200] {
+        let chain: String = (0..n).map(|i| format!("cd d{i} && ")).collect();
+        let cmd = format!("{chain}rm state/tasks/s1/t2/work/f");
+        let t = std::time::Instant::now();
+        let d = bash(&p, &cmd, &e.repo);
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(5),
+            "{n}: {:?}",
+            t.elapsed()
+        );
+        assert!(!matches!(d, Decision::Allow), "{n}: {d:?}");
+    }
+    // Past the directories one line is judged against, it is refused, not judged slowly.
+    let chain: String = (0..200).map(|i| format!("cd d{i} && ")).collect();
+    assert_deny_with(
+        &bash(&p, &format!("{chain}ls"), &e.repo),
+        "changes directory too many times to check",
+    );
+    // An ordinary long line is far from the limit: ten `cd x && make && cd ..` steps keep
+    // the verdict a plain judgement gives. That is Ask, since no cd is certain to run and
+    // `cd ..` may then leave the project, not the refusal.
+    for d in 0..10 {
+        fs::create_dir_all(e.repo.join(format!("m{d}"))).unwrap();
+    }
+    let steps: Vec<String> = (0..10)
+        .map(|d| format!("cd m{d} && make && cd .."))
+        .collect();
+    let lead = e.lead(
+        &["Bash(make:*)", "Bash(cd:*)"],
+        PermissionMode::Default,
+        false,
+    );
+    for cmd in [steps.join(" && "), steps.join("; ")] {
+        let d = bash(&lead, &cmd, &e.repo);
+        assert!(
+            matches!(&d, Decision::Ask { reason } if !reason.contains("too many times")),
+            "{cmd}: {d:?}"
+        );
+    }
+    // The 40 child-shell cds of `many_child_shell_cds_stay_followable` stay under it.
+}
+
 /// PR #53 review (Greptile G1): each child shell keeps its own directory, starting from
 /// its parent's at that point, so a later child shell is followed on its own.
 #[test]
@@ -2357,6 +2405,7 @@ fn the_tracker_never_drops_a_possible_directory() {
         format!("cd a; unset OLDPWD; : ${{OLDPWD:={base}}}; cd -; {r}"),
         // An option known only at run time may be `-v` (PR #53, Greptile round 4).
         format!("cd a; opt=-v; printf \"$opt\" OLDPWD %s ../..; cd -; {r}"),
+        format!("cd a; printf {{-v,OLDPWD}} %s {base}; cd -; {r}"),
         format!("cd a; opt=-v; printf $opt OLDPWD %s {base}; cd -; {r}"),
         format!("cd a; printf ${{x:--v}} OLDPWD %s {base}; cd -; {r}"),
         format!("cd a; opt=-v; v=OLDPWD; printf $opt \"$v\" %s {base}; cd -; {r}"),
@@ -2502,6 +2551,19 @@ fn ordinary_commands_keep_their_verdicts() {
             Decision::Deny { .. } => "deny",
         };
         assert_eq!(got, *want, "{cmd}");
+    }
+    // `printf` reads options only before its first operand, so one whose first word is a
+    // literal format sets nothing, whatever follows (PR #53 review of b3ae4bf). As at
+    // db18a23, for a sidekick in bypass.
+    fs::create_dir_all(e.work.join("src")).unwrap();
+    let w = e.worker(PermissionMode::BypassPermissions, false);
+    for cmd in [
+        "printf '%s\\n' \"$HOME\"; ls src",
+        "printf '%s\\n' \"$HOME\"; cd src && ls",
+        "printf '%s\\n' OLDPWD; pwd",
+    ] {
+        let d = bash(&w, cmd, &e.work);
+        assert!(matches!(d, Decision::Allow), "{cmd}: {d:?}");
     }
     // Nor is it rejected when no one is there to ask.
     let unattended = e.lead(

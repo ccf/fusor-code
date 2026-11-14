@@ -571,8 +571,20 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     let after_cd = [(&ts_track, &ts_cmds[..]), (&gate_track, gate_cmds)]
         .into_iter()
         .find_map(|(t, list)| t.taint_after.and_then(|i| list.get(i + 1)));
+    debug_assert!(ts_track.largest.max(gate_track.largest) <= MAX_CWDS);
     let mut cwds = ts_track.cwds.clone();
     cwds.extend(gate_track.cwds.iter().cloned());
+    // Every word is judged against every directory the shell may be in, so a command
+    // that may be in very many is refused rather than judged slowly (PR #53, Greptile
+    // round 6). Refusing is never looser than any verdict a full judgement could give.
+    let mut seen = std::collections::HashSet::new();
+    if cwds.iter().filter(|d| seen.insert(*d)).count() > MAX_JUDGED_CWDS {
+        return Outcome::Deny(format!(
+            "the command line changes directory too many times to check (it may run in more \
+             than {MAX_JUDGED_CWDS} directories); run its parts as separate commands, or use \
+             absolute paths instead of changing directory"
+        ));
+    }
     let mut asks: Vec<(AskKind, String)> = Vec::new();
     // A script handed to a shell that cannot be parsed: what it runs is not known.
     if let Some((c, why)) = cmds.iter().find_map(|c| {
@@ -1421,10 +1433,17 @@ struct CwdTrack {
     /// only at run time, or more possible directories than [`MAX_CWDS`]. Its relative path
     /// words cannot be resolved.
     unknown: Vec<bool>,
+    /// The most directories any one set held after a move: a shell's possible ones, its
+    /// `cd -` targets or `pushd` stack, or the chain. Never more than [`MAX_CWDS`].
+    largest: usize,
 }
 
 /// How many possible directories the shell may be in before it is taken as unknown.
 const MAX_CWDS: usize = 16;
+
+/// How many directories one command line may run in, across all its shells, before it is
+/// refused: each word is judged against each of them.
+const MAX_JUDGED_CWDS: usize = 128;
 
 /// `argv` past leading `builtin` and `command` words, which run a builtin in this shell:
 /// `builtin [--]` and `command [-p] [--]` (PR #50 review, G2), and whether the reading
@@ -1500,10 +1519,18 @@ fn may_set(c: &SimpleCommand, var: &str) -> bool {
         return true;
     }
     let (exact, _) = shell_builtin(&c.argv);
+    // `printf` reads options only before its first operand, so one whose first word is a
+    // literal that is not an option sets nothing (PR #53 review of b3ae4bf).
+    let data_printf = |head: &str| {
+        head == "printf"
+            && exact
+                .get(1)
+                .is_some_and(|a| !is_dynamic(a) && !a.starts_with('-'))
+    };
     let surely_not = exact.first().is_some_and(|head| {
         !is_dynamic(head)
             && !head.contains('/')
-            && !SETTERS.contains(&head.as_str())
+            && (!SETTERS.contains(&head.as_str()) || data_printf(head))
             && c.argv.first().is_some_and(|w| !is_dynamic(w))
             && strip_wrappers(&c.argv, Strip::All).first() == Some(head)
     });
@@ -1612,10 +1639,16 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
     // CDPATH may have been set to a value not known here (PR #53 re-review): every
     // relative cd after that may go anywhere.
     let mut cdpath_unknown = false;
+    let mut largest = 0;
     let anywhere = [home.clone(), PathBuf::from("/")];
     for (i, c) in cmds.iter().enumerate() {
         let sh = shell_dir(&mut shells, &c.shell);
         unknown.push(!(sh.known && chain_known));
+        // Once a shell's directory is unknown, its relative paths need approval whatever
+        // its possible directories are, so they stop joining `cwds`; the chain's still do,
+        // as at db18a23 (PR #53, Greptile round 6). Every relative path word would
+        // otherwise be judged against a set that grows with each move.
+        let was_known = sh.known;
         for (name, value) in &c.assignments {
             if name == "CDPATH" {
                 taint_after.get_or_insert(i);
@@ -1748,7 +1781,9 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
                 .any(|a| a.starts_with('-') && a.len() > 1 && a[1..].contains('n'));
         if no_move {
             if name == "pushd" && literal.is_some() {
-                sh.stack.push((next.clone(), next_known));
+                let mut entry = next.clone();
+                let within = bound(&mut entry);
+                sh.stack.push((entry, next_known && within));
             }
             next = sh.curs.clone();
             next_known = sh.known;
@@ -1759,7 +1794,9 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
         // review, G2).
         if !builtin_cd || !same {
             taint_after.get_or_insert(i);
-            cwds.extend(next.iter().cloned());
+            if was_known {
+                cwds.extend(next.iter().cloned());
+            }
             if !next_known {
                 cwds.extend(anywhere.iter().cloned());
             }
@@ -1819,26 +1856,34 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
         }
         let mut seen = std::collections::HashSet::new();
         next.retain(|d| seen.insert(d.clone()));
-        cwds.extend(next.iter().cloned());
+        if was_known {
+            cwds.extend(next.iter().cloned());
+        }
         // A move may not run (`false && cd a`, a failed redirect) or may fail (a missing
         // or locked directory, a second operand), and whether it does is not known here:
         // the shell's possible directories only grow (PR #53 review, B1; re-review of
-        // c86362e). OLDPWD is then where the shell was, or what it was before; the
-        // environment's is not known, so it stays unknown until a value of it is known.
-        sh.oldpwd = match (sh.known, sh.oldpwd.take()) {
-            (true, Some(mut old)) => {
-                old.extend(sh.curs.iter().cloned());
-                Some(old)
-            }
-            _ => None,
-        };
+        // c86362e). OLDPWD is then where the shell was, or what it was before, the
+        // environment's, which is not known: `cd -` after any move is unknown.
+        sh.oldpwd = None;
+        // Every set is bounded on every move, known or not, so a long chain of moves
+        // stays linear (PR #53, Greptile round 6).
         sh.curs.extend(next);
-        sh.known = sh.known && next_known && bound(&mut sh.curs);
+        let within = bound(&mut sh.curs);
+        sh.known = sh.known && next_known && within;
+        if sh.stack.len() > MAX_CWDS {
+            // The oldest entries go; a `popd` past them finds the stack unknown.
+            sh.stack.drain(..sh.stack.len() - MAX_CWDS);
+        }
         if let Some(d) = chain_next {
             chain = d;
         }
         chain_known &= bound(&mut chain);
         cwds.extend(chain.iter().cloned());
+        largest = largest
+            .max(sh.curs.len())
+            .max(sh.stack.len())
+            .max(sh.oldpwd.as_ref().map_or(0, Vec::len))
+            .max(chain.len());
     }
     let mut seen = std::collections::HashSet::new();
     cwds.retain(|d| seen.insert(d.clone()));
@@ -1847,6 +1892,7 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
         taint_after,
         taint_all,
         unknown,
+        largest,
     }
 }
 
@@ -3390,8 +3436,50 @@ fn other(p: &Policy, call: &ToolCall) -> Outcome {
 
 #[cfg(test)]
 mod tests {
-    use super::may_set;
+    use super::{Ctx, MAX_CWDS, may_set, track_cwds};
     use crate::shell::split_commands_marked as split_commands;
+    use crate::{PermissionMode, Policy};
+    use fusor_config::PermissionSettings;
+    use std::path::Path;
+
+    // PR #53, Greptile round 6: once a shell's directory is unknown its possible
+    // directories are still bounded, so a long chain of cds stays linear.
+    #[test]
+    fn possible_directories_stay_bounded() {
+        let root = Path::new("/nonexistent/repo");
+        let p = Policy::from_settings(
+            &PermissionSettings::default(),
+            PermissionMode::BypassPermissions,
+            false,
+            root,
+            Path::new("/nonexistent/home"),
+            Path::new("/nonexistent/home/.fusor"),
+        );
+        let cx = Ctx::new(&p);
+        for n in [12, 30, 200] {
+            for (step, tail) in [("cd d{i} && ", "rm f"), ("pushd d{i} && ", "popd; rm f")] {
+                let cmd: String = (0..n)
+                    .map(|i| step.replace("{i}", &i.to_string()))
+                    .collect();
+                let cmds = split_commands(&format!("{cmd}{tail}")).unwrap();
+                let t = std::time::Instant::now();
+                let track = track_cwds(&cx, &cmds, root);
+                assert!(
+                    t.elapsed() < std::time::Duration::from_secs(2),
+                    "{n}: {:?}",
+                    t.elapsed()
+                );
+                assert!(track.largest <= MAX_CWDS, "{n} {step}: {}", track.largest);
+                // Once the shell is unknown only the chain adds: linear in the moves.
+                assert!(
+                    track.cwds.len() <= 2 * n + 4 * MAX_CWDS,
+                    "{n}: {}",
+                    track.cwds.len()
+                );
+                assert!(track.unknown.last().copied().unwrap_or(false), "{n} {step}");
+            }
+        }
+    }
 
     fn sets(cmd: &str) -> bool {
         split_commands(cmd)
@@ -3431,7 +3519,8 @@ mod tests {
         // options unread (PR #53, Greptile round 5).
         for cmd in [
             "printf -v x -v OLDPWD %s ../..",
-            "printf '%s\\n' OLDPWD",
+            "printf {-v,OLDPWD} %s ../..",
+            "printf \"$opt\" OLDPWD %s ../..",
             "read -r x OLDPWD",
             "declare -x OLDPWD=/x",
             "compgen -d OLDPWD",
@@ -3445,6 +3534,10 @@ mod tests {
             "grep OLDPWD f",
             "cat OLDPWD",
             "ls -la OLDPWD",
+            // A literal format first: `printf` reads no option after it.
+            "printf '%s\\n' OLDPWD",
+            "printf '%s\\n' \"$HOME\"",
+            "printf x -v OLDPWD",
         ] {
             assert!(!sets(cmd), "{cmd}");
         }
