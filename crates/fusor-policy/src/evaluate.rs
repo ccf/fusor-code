@@ -1455,6 +1455,54 @@ fn shell_builtin(argv: &[String]) -> (&[String], bool) {
     }
 }
 
+/// Whether `c` may set or unset OLDPWD other than by an assignment before it (PR #53
+/// review, B4 and B5; Greptile round 3). Only a builtin that names a variable to set can:
+/// `export`, `declare`, `typeset`, `local`, `readonly`, `unset`, `read`, `mapfile`,
+/// `readarray`, `getopts`, `let`, `wait -p` and `printf -v`, with OLDPWD as a name or a
+/// name known only at run time. An expansion that assigns (`${OLDPWD:=DIR}`) does so in
+/// any command. Where the command cannot be told apart from one of these (a wrapper,
+/// `eval`, a name known only at run time, an option of `command` not known here), any
+/// word naming OLDPWD counts. `echo OLDPWD` and `grep OLDPWD f` set nothing.
+fn may_set_oldpwd(c: &SimpleCommand) -> bool {
+    let names = |w: &str| w.contains("OLDPWD");
+    let any_names = || c.argv.iter().skip(1).any(|w| names(w));
+    if c.argv
+        .iter()
+        .any(|w| names(w) && w.contains('$') && w.contains('='))
+    {
+        return true;
+    }
+    let (exact, _) = shell_builtin(&c.argv);
+    let Some((head, args)) = exact.split_first() else {
+        return any_names();
+    };
+    if is_dynamic(head)
+        || c.argv.first().is_some_and(|w| is_dynamic(w))
+        || strip_wrappers(&c.argv, Strip::All).first() != Some(head)
+    {
+        return any_names();
+    }
+    // The name a word sets: what is before `=` in `NAME=VALUE`, the word itself otherwise.
+    let name_of = |w: &str| w.split_once('=').map_or(w, |(n, _)| n).to_owned();
+    let sets = |w: &String| {
+        let n = name_of(w);
+        names(&n) || is_dynamic(&n)
+    };
+    match head.as_str() {
+        "export" | "declare" | "typeset" | "local" | "readonly" | "unset" | "let" => {
+            args.iter().any(sets)
+        }
+        "read" | "mapfile" | "readarray" | "getopts" | "wait" => {
+            args.iter().any(|w| names(w) || is_dynamic(w))
+        }
+        "printf" => {
+            args.iter().any(|w| w.starts_with("-v"))
+                && args.iter().any(|w| names(w) || is_dynamic(w))
+        }
+        _ => false,
+    }
+}
+
 /// The operand of `cd`, `pushd` or `popd`: the first word after its options (`-L`, `-P`,
 /// `-e`, `-@`, `-n`), `-` itself, or any word after `--`.
 fn cd_operand(args: &[String]) -> Option<&String> {
@@ -1551,14 +1599,9 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
                 sh.oldpwd = None;
             }
         }
-        // OLDPWD set or unset without an assignment (`printf -v OLDPWD`, `read OLDPWD`,
-        // `unset`, `declare`, `local`, `typeset`, `readonly`, `mapfile`): any word naming
-        // it leaves `cd -` unknown (PR #53 review, B4 and B5).
-        if c.argv
-            .iter()
-            .skip(1)
-            .any(|w| w == "OLDPWD" || w.starts_with("OLDPWD=") || w.ends_with("OLDPWD"))
-        {
+        // OLDPWD set or unset without an assignment leaves `cd -` unknown (PR #53 review,
+        // B4 and B5).
+        if may_set_oldpwd(c) {
             taint_after.get_or_insert(i);
             sh.oldpwd = None;
         }

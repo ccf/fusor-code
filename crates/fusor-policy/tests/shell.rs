@@ -628,3 +628,44 @@ fn too_many_nested_scripts_fail_the_reading() {
     assert!(split_commands(&format!("env --weird {evals}")).is_err());
     assert!(split_commands("env --weird eval a0 eval a1").is_ok());
 }
+
+// PR #53, Greptile round 3: every child shell in a line has an id of its own, however
+// many scripts the line holds; only `eval` and `trap` run in the shell of the command.
+#[test]
+fn child_shell_ids_are_unique_across_scripts() {
+    let cmds = split(
+        "eval '(cd a1)'; eval '(cd a2)'; eval 'ls b1 | wc -l'; eval 'ls b2 | wc -c'; \
+         trap '(cd c1)' EXIT; sh -c '(cd d1)'; bash -c 'cd d2'; (cd e1); echo $(cd e2); \
+         cd e3 & find . -exec cd f1 \\; ; eval 'cd g1'",
+    );
+    let shell_of = |argv: &[&str]| -> Vec<u32> {
+        cmds.iter()
+            .find(|c| c.argv == argv)
+            .unwrap_or_else(|| panic!("no {argv:?} in {cmds:?}"))
+            .shell
+            .clone()
+    };
+    let children = [
+        shell_of(&["cd", "a1"]),
+        shell_of(&["cd", "a2"]),
+        shell_of(&["ls", "b1"]),
+        shell_of(&["wc", "-l"]),
+        shell_of(&["ls", "b2"]),
+        shell_of(&["wc", "-c"]),
+        shell_of(&["cd", "c1"]),
+        shell_of(&["cd", "d1"]),
+        shell_of(&["cd", "d2"]),
+        shell_of(&["cd", "e1"]),
+        shell_of(&["cd", "e2"]),
+        shell_of(&["cd", "e3"]),
+        shell_of(&["cd", "f1"]),
+    ];
+    for (i, a) in children.iter().enumerate() {
+        assert!(!a.is_empty(), "{i}: {a:?}");
+        for b in &children[i + 1..] {
+            assert_ne!(a, b, "{children:?}");
+        }
+    }
+    // `eval` runs its script in the shell of the command.
+    assert!(shell_of(&["cd", "g1"]).is_empty());
+}

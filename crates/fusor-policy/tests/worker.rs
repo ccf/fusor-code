@@ -2288,6 +2288,23 @@ fn the_tracker_never_drops_a_possible_directory() {
         format!("cd a; declare OLDPWD={base}; cd -; {r}"),
         // B5: unset OLDPWD.
         "(cd x); cd ..; unset OLDPWD; cd -; cd state/tasks/s1/t2/work; rm f".to_owned(),
+        // Every builtin that names a variable to set (PR #53, Greptile round 3), and a
+        // name reached through a variable or a function's arguments.
+        format!("cd a; export OLDPWD={base}; cd -; {r}"),
+        format!("cd a; typeset OLDPWD={base}; cd -; {r}"),
+        format!("cd a; readonly OLDPWD={base}; cd -; {r}"),
+        format!("f() {{ local OLDPWD={base}; cd -; {r}; }}; cd a; f"),
+        format!("cd a; mapfile -t OLDPWD <<< {base}; cd -; {r}"),
+        format!("cd a; readarray OLDPWD <<< {base}; cd -; {r}"),
+        format!("cd a; builtin declare OLDPWD={base}; cd -; {r}"),
+        format!("cd a; command read OLDPWD <<< {base}; cd -; {r}"),
+        format!("cd a; eval 'read OLDPWD' <<< {base}; cd -; {r}"),
+        format!("cd a; getopts x OLDPWD -x; cd -; {r}"),
+        format!("cd a; v=OLDPWD; read \"$v\" <<< {base}; cd -; {r}"),
+        format!("cd a; v=OLDPWD; declare \"$v={base}\"; cd -; {r}"),
+        format!("f() {{ read \"$1\"; }}; cd a; f OLDPWD <<< {base}; cd -; {r}"),
+        format!("cd a; printf -vOLDPWD %s {base}; cd -; {r}"),
+        format!("cd a; unset OLDPWD; : ${{OLDPWD:={base}}}; cd -; {r}"),
     ] {
         let d = bash(&p, &cmd, &e.repo);
         assert!(!matches!(d, Decision::Allow), "{cmd}: {d:?}");
@@ -2385,6 +2402,16 @@ fn ordinary_commands_keep_their_verdicts() {
         };
         assert_eq!(got, *want, "{cmd}");
     }
+    // Nor is it rejected when no one is there to ask.
+    let unattended = e.lead(
+        &["Bash(cd:*)", "Bash(grep:*)"],
+        PermissionMode::Default,
+        true,
+    );
+    for cmd in ["echo OLDPWD; pwd", "grep OLDPWD f; pwd"] {
+        let d = bash(&unattended, cmd, &e.repo);
+        assert!(matches!(d, Decision::Allow), "{cmd}: {d:?}");
+    }
 }
 
 // Each row's verdict at db18a23, with the rules above, in default mode from `repo`.
@@ -2405,4 +2432,36 @@ const ORDINARY: &[(&str, &str)] = &[
     ("cargo test && cd build && ls", "allow"),
     ("cd src && git diff -- .", "allow"),
     ("eval 'cd src'; ls", "ask"),
+    // A word naming OLDPWD sets it only as a builtin's name (PR #53, Greptile round 3).
+    ("echo OLDPWD; pwd", "allow"),
+    ("grep OLDPWD f; pwd", "allow"),
+    ("cat OLDPWD; pwd", "allow"),
+    ("cd src && grep OLDPWD f && cd ..", "allow"),
 ];
+
+// PR #53, Greptile round 3: a child shell inside one script is not a child shell inside
+// another. Each starts where its parent is when it runs.
+#[test]
+fn child_shells_in_separate_scripts_start_fresh() {
+    let e = Env::new();
+    fs::write(e.sibling.join("work/f"), "x").unwrap();
+    fs::create_dir_all(e.repo.join("a")).unwrap();
+    fs::create_dir_all(e.repo.join("a/state/tasks/s1/t2/work")).unwrap();
+    let p = e.lead(&[], PermissionMode::BypassPermissions, false);
+    for cmd in [
+        // The Greptile row.
+        "eval '(cd a)'; cd ..; eval '(cd state; cd tasks/s1/t2/work; rm f)'",
+        // Two evals, each holding a subshell.
+        "eval '(cd a)'; eval '(cd ..; cd state/tasks/s1/t2/work; rm f)'",
+        "eval '(cd a)'; eval '(cd ..); (cd ..; cd state/tasks/s1/t2/work && rm f)'",
+        // An eval holding a pipeline, after another eval.
+        "eval 'cd a | true'; cd ..; eval 'cd state/tasks/s1/t2/work | true; true | (cd state/tasks/s1/t2/work && rm f)'",
+        "eval 'true | cd a'; cd ..; eval 'true | (cd state/tasks/s1/t2/work && rm f)'",
+        // A trap body with a subshell.
+        "eval '(cd a)'; cd ..; trap '(cd state/tasks/s1/t2/work; rm f)' EXIT",
+        "trap '(cd a)' EXIT; cd ..; eval '(cd state/tasks/s1/t2/work; rm f)'",
+    ] {
+        let d = bash(&p, cmd, &e.repo);
+        assert!(!matches!(d, Decision::Allow), "{cmd}: {d:?}");
+    }
+}

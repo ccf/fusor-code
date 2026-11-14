@@ -129,6 +129,7 @@ pub(crate) fn split_commands_marked(cmd: &str) -> Result<Vec<SimpleCommand>, Unp
         &mut Budget {
             scripts: MAX_PARSED_SCRIPTS,
             shells: FIRST_SCRIPT_SHELL,
+            walked: 0,
         },
     )
 }
@@ -142,10 +143,15 @@ struct Budget {
     scripts: usize,
     /// The next id for a nested script's or `find -exec` command's shell.
     shells: u32,
+    /// The last id the walker gave a subshell, substitution, background job or pipeline
+    /// member, in any script of the reading: an `eval` or `trap` script's child shells sit
+    /// directly under the caller's, so ids that restarted per script would meet (PR #53,
+    /// Greptile round 3).
+    walked: u32,
 }
 
-/// The first id given to a nested script's shell; the walker's own ids count up from 1,
-/// so the two never meet at one level.
+/// The first id given to a nested script's shell; the walker's own ids count up from 1
+/// across the whole reading, so the two never meet.
 const FIRST_SCRIPT_SHELL: u32 = 1 << 30;
 
 impl Budget {
@@ -203,9 +209,10 @@ fn split_nested(
         repeating: 0,
         detaching: 0,
         shell: Vec::new(),
-        next_shell: 0,
+        next_shell: budget.walked,
     };
     walker.walk(root, &[])?;
+    budget.walked = walker.next_shell;
     if walker.evaluates && walker.code_text {
         // Arithmetic, `[[ ]]`, subscripts and `${x@P}` evaluate variable values as code,
         // so quoted text that looks like a substitution could run.
