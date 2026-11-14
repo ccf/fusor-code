@@ -26,8 +26,9 @@ use crate::runner::{
 pub const SWEBENCH_VERSION: &str = "5.0.2";
 /// Where the Linux x86_64 `fusor` build is mounted, read-only, in the container.
 pub const CONTAINER_FUSOR: &str = "/opt/fusor/fusor";
-/// The longest the history strip or the diff may take.
-const STEP_TIMEOUT: Duration = Duration::from_secs(3600);
+/// The longest the history strip or the diff may take, and the least a local task's clone
+/// or setup step is given.
+pub(crate) const STEP_TIMEOUT: Duration = Duration::from_secs(3600);
 /// The longest the harness may take to grade a run.
 const HARNESS_TIMEOUT: Duration = Duration::from_secs(48 * 3600);
 

@@ -636,6 +636,9 @@ pub fn run_local_task(
     };
     let repo = scratch.path().join("repo");
     let mut tb = LocalTestbed::with_env(scratch.path(), host.clone());
+    // The task timeout is the agent's. The steps before it get at least the fixed step bound,
+    // so a short task timeout on a slow host does not end the task as a clone or setup failure.
+    let step_timeout = spec.timeout.max(swebench::STEP_TIMEOUT);
     let setup_log = logs.join("setup.log");
     let clone = [
         vec![
@@ -665,7 +668,7 @@ pub fn run_local_task(
     ];
     for argv in clone {
         let argv: Vec<String> = argv.into_iter().map(str::to_owned).collect();
-        let exit = run_logged(&tb, &argv, &setup_log, spec.timeout);
+        let exit = run_logged(&tb, &argv, &setup_log, step_timeout);
         if !exit.success() {
             failed_before_agent(&mut row, stage_class(&exit, "clone_failed"));
             return row;
@@ -683,7 +686,7 @@ pub fn run_local_task(
         return row;
     }
     for cmd in &task.setup {
-        let exit = run_logged(&tb, &shell(cmd), &setup_log, spec.timeout);
+        let exit = run_logged(&tb, &shell(cmd), &setup_log, step_timeout);
         if !exit.success() {
             failed_before_agent(&mut row, stage_class(&exit, "setup_failed"));
             return row;
