@@ -577,12 +577,8 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     // A script handed to a shell that cannot be parsed: what it runs is not known.
     if let Some((c, why)) = cmds.iter().find_map(|c| {
         c.unparsed_script.clone().map(|w| (c, w)).or_else(|| {
-            c.unjudged.then(|| {
-                (
-                    c,
-                    "it may hand a shell scripts that cannot all be judged".to_owned(),
-                )
-            })
+            c.unjudged
+                .then(|| (c, crate::shell::unjudged_reason(c).to_owned()))
         })
     }) {
         let why = format!(
@@ -961,6 +957,20 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
             }
         }
         if let Some(r) = p.deny.iter().find(|r| r.matches_command(c, RuleKind::Deny)) {
+            // A subscript evaluated as code may run anything, so every deny rule matches;
+            // the reason says so rather than name a rule the words do not.
+            let judged = SimpleCommand {
+                unjudged: false,
+                ..c.clone()
+            };
+            if c.subscript_code && !r.matches_command(&judged, RuleKind::Deny) {
+                return Outcome::Deny(format!(
+                    "`{}`: {}, so it may run what the deny rule {} covers",
+                    show(c),
+                    crate::shell::SUBSCRIPT_CODE,
+                    rule_text(r)
+                ));
+            }
             return Outcome::Deny(format!(
                 "`{}` matches the deny rule {}",
                 show(c),
@@ -1509,23 +1519,6 @@ fn may_set(c: &SimpleCommand, var: &str) -> bool {
         .any(|w| names(w) || (setter && is_dynamic(w)))
 }
 
-/// How many operands `cd`, `pushd` or `popd` has after its options: Bash 4.4 and later
-/// fail with more than one.
-fn cd_operands(args: &[String]) -> usize {
-    let mut k = 0;
-    while let Some(a) = args.get(k) {
-        if a == "--" {
-            k += 1;
-            break;
-        }
-        if a == "-" || !a.starts_with('-') || a[1..].bytes().all(|b| b.is_ascii_digit()) {
-            break;
-        }
-        k += 1;
-    }
-    args.len() - k
-}
-
 /// The paths `cd target` from each of `curs` written out, unfolded.
 fn cd_paths(curs: &[PathBuf], target: &str) -> Vec<PathBuf> {
     if Path::new(target).is_absolute() {
@@ -1546,24 +1539,6 @@ fn physical_dirs(curs: &[PathBuf], target: &str) -> Vec<PathBuf> {
                 .then_some(physical)
         })
         .collect()
-}
-
-/// Whether a `cd` to `target` from each of `curs` surely enters one directory: the path
-/// as written resolves (the kernel checks each part, a `..` after a missing name or a
-/// file too) to a directory the shell may search, and so does the folded path, and both
-/// are that one directory.
-fn enters_as_written(curs: &[PathBuf], target: &str) -> bool {
-    let enters = |p: &Path| std::fs::metadata(p.join(".")).is_ok_and(|m| m.is_dir());
-    let paths = cd_paths(curs, target);
-    !paths.is_empty()
-        && paths.iter().all(|raw| {
-            let folded = normalize(raw);
-            enters(raw)
-                && enters(&folded)
-                && std::fs::canonicalize(raw)
-                    .ok()
-                    .is_some_and(|a| std::fs::canonicalize(&folded).ok() == Some(a))
-        })
 }
 
 /// The operand of `cd`, `pushd` or `popd`: the first word after its options (`-L`, `-P`,
@@ -1638,16 +1613,7 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
     // relative cd after that may go anywhere.
     let mut cdpath_unknown = false;
     let anywhere = [home.clone(), PathBuf::from("/")];
-    // Whether an earlier command may have changed the file system (made, removed or
-    // locked a directory), so a `cd` target's existence now says nothing about then.
-    let mut fs_may_change = false;
     for (i, c) in cmds.iter().enumerate() {
-        if let Some(prev) = i.checked_sub(1).map(|k| &cmds[k]) {
-            let moves_only = strip_wrappers(&prev.argv, Strip::All)
-                .first()
-                .is_some_and(|n| matches!(basename(n).as_str(), "cd" | "pushd" | "popd"));
-            fs_may_change |= !moves_only && !is_read_only(prev);
-        }
         let sh = shell_dir(&mut shells, &c.shell);
         unknown.push(!(sh.known && chain_known));
         for (name, value) in &c.assignments {
@@ -1854,40 +1820,20 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
         let mut seen = std::collections::HashSet::new();
         next.retain(|d| seen.insert(d.clone()));
         cwds.extend(next.iter().cloned());
-        // The move may fail and leave the shell where it was, so the shell's possible
-        // directories only grow (PR #53 review, B1). OLDPWD is then where the shell was,
-        // or, if the move failed, what it was before; the environment's is not known, so
-        // it stays unknown until a value of it is known.
-        // Only a move Bash is sure to make replaces the possible directories (PR #53
-        // re-review): a literal target, the only operand, with no CDPATH, nothing earlier
-        // able to change the file system, and from every possible directory a path the
-        // kernel enters as written (each part before a `..` too, with search permission)
-        // that is the same directory as the folded path. The disk is read when the policy
-        // runs, not when the command runs.
-        let operand_only = cd_operands(args) == 1;
-        let succeeds = literal.as_deref().is_some_and(|t| {
-            operand_only
-                && !no_move
-                && !fs_may_change
-                && cdpath.is_empty()
-                && !cdpath_unknown
-                && enters_as_written(&sh.curs, t)
-        });
-        if succeeds {
-            sh.oldpwd = sh.known.then(|| sh.curs.clone());
-            sh.curs = next;
-            sh.known = next_known && bound(&mut sh.curs);
-        } else {
-            sh.oldpwd = match (sh.known, sh.oldpwd.take()) {
-                (true, Some(mut old)) => {
-                    old.extend(sh.curs.iter().cloned());
-                    Some(old)
-                }
-                _ => None,
-            };
-            sh.curs.extend(next);
-            sh.known = sh.known && next_known && bound(&mut sh.curs);
-        }
+        // A move may not run (`false && cd a`, a failed redirect) or may fail (a missing
+        // or locked directory, a second operand), and whether it does is not known here:
+        // the shell's possible directories only grow (PR #53 review, B1; re-review of
+        // c86362e). OLDPWD is then where the shell was, or what it was before; the
+        // environment's is not known, so it stays unknown until a value of it is known.
+        sh.oldpwd = match (sh.known, sh.oldpwd.take()) {
+            (true, Some(mut old)) => {
+                old.extend(sh.curs.iter().cloned());
+                Some(old)
+            }
+            _ => None,
+        };
+        sh.curs.extend(next);
+        sh.known = sh.known && next_known && bound(&mut sh.curs);
         if let Some(d) = chain_next {
             chain = d;
         }

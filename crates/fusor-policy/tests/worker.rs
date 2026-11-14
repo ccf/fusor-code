@@ -2174,12 +2174,19 @@ fn directory_tracking_follows_the_shell() {
         "cd a; cd ..; rm f2",
         "cd a && ls",
         "(cd a && ls); ls",
-        "cd a; cd -; rm f2",
         "pushd a; popd; rm f2",
         "cd -; ls",
-        "cd -; cd /tmp; rm f2",
     ] {
         assert_eq!(bash(&p, cmd, &e.repo), Decision::Allow, "{cmd}");
+    }
+    // No cd is taken as certain to run (PR #53 re-review of c86362e): after `cd a`,
+    // OLDPWD is `repo` or the environment's, and after `cd -` the shell may be anywhere
+    // even once `cd /tmp` has run, so a relative path asks.
+    for cmd in ["cd a; cd -; rm f2", "cd -; cd /tmp; rm f2"] {
+        assert!(
+            matches!(bash(&p, cmd, &e.repo), Decision::Ask { .. }),
+            "{cmd}"
+        );
     }
     // A `cd` to a directory that does not exist, or after a command that may change the
     // file system, may fail and leave the shell where it was, so `cd -` after it is not
@@ -2289,6 +2296,15 @@ fn the_tracker_never_drops_a_possible_directory() {
         format!("cd -- a extra; cd ..; {r}"),
         format!("cd {base}/repo/nonexist/../a; cd ..; {r}"),
         format!("cd -P link/..; cd ../..; {r}"),
+        // Whether a cd runs at all is not known: every cd adds its target, none replaces
+        // the possible directories (PR #53 re-review of c86362e).
+        format!("false && cd a; cd ..; {r}"),
+        format!("true || cd a; cd ..; {r}"),
+        format!("if false; then cd a; fi; cd ..; {r}"),
+        format!("case x in y) cd a;; esac; cd ..; {r}"),
+        format!("[ -d nope ] && cd a; cd ..; {r}"),
+        format!("cd a < nofile; cd ..; {r}"),
+        format!("cd a 2> nodir/x; cd ..; {r}"),
         // CDPATH set without an assignment: a relative cd may go anywhere.
         "printf -v CDPATH ..; cd state; cd tasks/s1/t2/work; rm f".to_owned(),
         "read CDPATH <<< ..; cd state; cd tasks/s1/t2/work; rm f".to_owned(),
@@ -2359,18 +2375,21 @@ fn the_tracker_never_drops_a_possible_directory() {
     for cmd in [
         "cd nonexist/../a/b/c; cd ..; rm ../t2/work/f",
         "cd a/b/c extra; cd ..; rm ../t2/work/f",
+        "false && cd a/b/c; cd ..; rm ../t2/work/f",
+        "cd a/b/c < nofile; cd ..; rm ../t2/work/f",
     ] {
         let d = bash(&w, cmd, &e.work);
         assert!(!matches!(d, Decision::Allow), "{cmd}: {d:?}");
     }
-    // A cd that Bash enters is still followed: these stay where they were.
+    // Even a cd Bash surely enters may not run, so where it would come back to is not
+    // the only possibility: these ask now (they were Allow while a cd could be certain).
     for cmd in [
         format!("cd a; cd ..; {r}"),
         format!("cd a/../a; cd ..; {r}"),
         format!("cd -- a; cd ..; {r}"),
     ] {
         let d = bash(&p, &cmd, &e.repo);
-        assert!(matches!(d, Decision::Allow), "{cmd}: {d:?}");
+        assert!(!matches!(d, Decision::Allow), "{cmd}: {d:?}");
     }
 }
 
@@ -2502,7 +2521,11 @@ const ORDINARY: &[(&str, &str)] = &[
     ("(cd src && ls)", "ask"),
     ("pushd src && ls && popd", "allow"),
     ("cd src; cd -; ls", "ask"),
-    ("cd src && cd ../build && ls", "allow"),
+    // No cd is certain to run (PR #53 re-review of c86362e), so `repo/..` is possible
+    // and `ls` there reads outside the project: these ask now.
+    ("cd src && cd ../build && ls", "ask"),
+    ("ls; cd src; ls; cd ..; ls", "ask"),
+    ("cd src && ls && cd ../build && ls", "ask"),
     ("cd src; cargo test; cd ..; git status", "ask"),
     ("(cd build && cargo build --release)", "ask"),
     ("cargo build 2>&1 | tail -20", "allow"),
@@ -2634,6 +2657,23 @@ fn builtins_that_evaluate_strings_are_judged() {
     ] {
         assert_deny(&bash(&p, cmd, &e.repo));
     }
+    // The reason says what is wrong, not which unrelated rule matched (PR #53 re-review
+    // of c86362e).
+    for cmd in [
+        "unset \"a[$i]\"",
+        "declare \"a[$i]=x\"",
+        "read \"a[$i]\" <<< y",
+        "printf -v \"a[$i]\" %s x",
+    ] {
+        assert_deny_with(&bash(&p, cmd, &e.repo), "which Bash evaluates as code");
+    }
+    let bypass = e.lead(&[], PermissionMode::BypassPermissions, false);
+    let d = bash(&bypass, "unset \"a[$i]\"", &e.repo);
+    assert!(
+        matches!(&d, Decision::Deny { reason } | Decision::Ask { reason }
+            if reason.contains("Denied class (a variable name with a subscript Bash evaluates as code)")),
+        "{d:?}"
+    );
     // `test` and `[` read a name only after `-v` or `-R` (PR #53, Greptile round 5).
     for cmd in [
         "test -v 'a[$(rm a)]'",

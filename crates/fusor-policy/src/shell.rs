@@ -45,6 +45,9 @@ pub struct SimpleCommand {
     /// command has its own id. Empty in the shell the command line starts in. A `cd` moves
     /// only its own shell, and a child shell starts where its parent is at that point.
     pub shell: Vec<u32>,
+    /// It gives a builtin a variable name whose subscript holds an expansion, which Bash
+    /// evaluates as code ([`names_subscript_code`]). It is also [`Self::unjudged`].
+    pub subscript_code: bool,
 }
 
 /// A redirect such as `> out` (`op` `>`, `target` `out`) or `2>&1` (`>&`, `1`). For a
@@ -112,12 +115,27 @@ pub fn split_commands(cmd: &str) -> Result<Vec<SimpleCommand>, Unparseable> {
         .iter()
         .find(|c| c.unparsed_script.is_some() || c.unjudged)
     {
-        return Err(unparseable(c.unparsed_script.clone().unwrap_or_else(
-            || "it may hand a shell scripts that cannot all be judged".to_owned(),
-        )));
+        return Err(unparseable(
+            c.unparsed_script
+                .clone()
+                .unwrap_or_else(|| unjudged_reason(c).to_owned()),
+        ));
     }
     Ok(cmds)
 }
+
+/// Why an unjudged command cannot be judged.
+pub(crate) fn unjudged_reason(c: &SimpleCommand) -> &'static str {
+    if c.subscript_code {
+        SUBSCRIPT_CODE
+    } else {
+        "it may hand a shell scripts that cannot all be judged"
+    }
+}
+
+/// The reason given for a [`SimpleCommand::subscript_code`] command.
+pub(crate) const SUBSCRIPT_CODE: &str =
+    "a variable name it is given has a subscript with an expansion, which Bash evaluates as code";
 
 /// [`split_commands`], but a command whose nested script cannot be parsed is kept and
 /// marked ([`SimpleCommand::unparsed_script`], [`SimpleCommand::unjudged`]), so deny
@@ -245,6 +263,10 @@ fn push_with_children(
     let (nested, unread) = nested_scripts(&c.argv);
     let (tail, overflow) = tail_scripts(&c.argv);
     c.unjudged |= overflow || unread;
+    if names_subscript_code(&c.argv) {
+        c.subscript_code = true;
+        c.unjudged = true;
+    }
     // Each script is split and its commands may hold scripts again, so their number is
     // bounded at every level (PR #50 review, Greptile round 2). Past the bound the first
     // ones are still judged and the rest leave the command unjudged: deny rules match it
@@ -795,24 +817,6 @@ fn nested_of(argv: &[String]) -> (Option<String>, bool) {
         "runuser" => return command_string(args, &RUNUSER_CMD),
         "script" => return command_string(args, &SCRIPT_CMD),
         "flock" => return command_string(args, &FLOCK_CMD),
-        // A builtin that takes a variable name evaluates a subscript in it as arithmetic,
-        // command substitutions included (`declare 'a[$(cmd)]=1'`, `read 'a[$(cmd)]'`), in
-        // this shell; the code is not read here (PR #53 re-review sweep).
-        "declare" | "typeset" | "local" | "export" | "readonly" | "unset" | "read" | "mapfile"
-        | "readarray" | "getopts" | "wait" | "let" | "compgen"
-            if args.iter().any(|w| subscript_code(w)) =>
-        {
-            return (None, true);
-        }
-        // `test` and `[` take a name only after `-v` or `-R`; elsewhere such a word is a
-        // string (PR #53, Greptile round 5). A word known only at run time may be `-v`.
-        "test" | "[" if test_names_code(args) => return (None, true),
-        "printf"
-            if args.iter().any(|w| w.starts_with("-v"))
-                && args.iter().any(|w| subscript_code(w)) =>
-        {
-            return (None, true);
-        }
         "mapfile" | "readarray" => return option_script(args, &MAPFILE_OPTS),
         "compgen" => return option_script(args, &COMPGEN_OPTS),
         // `enable -f FILE` loads a builtin from a shared object: code this policy cannot
@@ -828,6 +832,41 @@ fn nested_of(argv: &[String]) -> (Option<String>, bool) {
         _ => {}
     }
     (plain_script_of(argv), false)
+}
+
+/// Whether some reading of `argv` gives a builtin a variable name whose subscript holds an
+/// expansion or a substitution: Bash evaluates the subscript as arithmetic, command
+/// substitutions included (`declare 'a[$(cmd)]=1'`, `read 'a[$(cmd)]'`), in this shell,
+/// and the code is not read here (PR #53 re-review sweep). The wrappers' positions and
+/// every candidate command are read, as for [`nested_scripts`].
+pub(crate) fn names_subscript_code(argv: &[String]) -> bool {
+    let (_, _, heads) = strip_detect_heads(argv);
+    heads
+        .into_iter()
+        .map(|k| &argv[k..])
+        .chain(command_candidates(argv))
+        .any(builtin_names_code)
+}
+
+/// [`names_subscript_code`] for the command `argv` itself.
+fn builtin_names_code(argv: &[String]) -> bool {
+    let Some(first) = argv.first() else {
+        return false;
+    };
+    let args = &argv[1..];
+    match basename(first).as_str() {
+        "declare" | "typeset" | "local" | "export" | "readonly" | "unset" | "read" | "mapfile"
+        | "readarray" | "getopts" | "wait" | "let" | "compgen" => {
+            args.iter().any(|w| subscript_code(w))
+        }
+        // `test` and `[` take a name only after `-v` or `-R`; elsewhere such a word is a
+        // string (PR #53, Greptile round 5). A word known only at run time may be `-v`.
+        "test" | "[" => test_names_code(args),
+        "printf" => {
+            args.iter().any(|w| w.starts_with("-v")) && args.iter().any(|w| subscript_code(w))
+        }
+        _ => false,
+    }
 }
 
 /// Whether `test ARGS` may evaluate a subscript with code in it as a variable name: a

@@ -672,3 +672,22 @@ fn child_shell_ids_are_unique_across_scripts() {
     assert!(shell_of(&["cd", "g1"]).is_empty());
     assert!(shell_of(&["cd", "g2"]).is_empty());
 }
+
+// PR #53 re-review of c86362e: a subscript evaluated as code fails the strict reading
+// with a reason of its own.
+#[test]
+fn subscript_code_fails_the_reading_with_its_reason() {
+    for cmd in [
+        "unset \"a[$i]\"",
+        "declare \"a[$i]=x\"",
+        "read \"a[$i]\"",
+        "printf -v \"a[$i]\" %s x",
+    ] {
+        let e = split_commands(cmd).unwrap_err();
+        assert!(
+            e.reason.contains("which Bash evaluates as code"),
+            "{cmd}: {}",
+            e.reason
+        );
+    }
+}
