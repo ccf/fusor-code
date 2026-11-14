@@ -636,7 +636,8 @@ fn child_shell_ids_are_unique_across_scripts() {
     let cmds = split(
         "eval '(cd a1)'; eval '(cd a2)'; eval 'ls b1 | wc -l'; eval 'ls b2 | wc -c'; \
          trap '(cd c1)' EXIT; sh -c '(cd d1)'; bash -c 'cd d2'; (cd e1); echo $(cd e2); \
-         cd e3 & find . -exec cd f1 \\; ; eval 'cd g1'",
+         cd e3 & find . -exec cd f1 \\; ; eval 'cd g1'; mapfile -C 'cd g2' -c 1 x; \
+         compgen -C 'cd h1' x",
     );
     let shell_of = |argv: &[&str]| -> Vec<u32> {
         cmds.iter()
@@ -659,6 +660,7 @@ fn child_shell_ids_are_unique_across_scripts() {
         shell_of(&["cd", "e2"]),
         shell_of(&["cd", "e3"]),
         shell_of(&["cd", "f1"]),
+        shell_of(&["cd", "h1"]),
     ];
     for (i, a) in children.iter().enumerate() {
         assert!(!a.is_empty(), "{i}: {a:?}");
@@ -666,6 +668,7 @@ fn child_shell_ids_are_unique_across_scripts() {
             assert_ne!(a, b, "{children:?}");
         }
     }
-    // `eval` runs its script in the shell of the command.
+    // `eval` and a `mapfile -C` callback run in the shell of the command.
     assert!(shell_of(&["cd", "g1"]).is_empty());
+    assert!(shell_of(&["cd", "g2"]).is_empty());
 }

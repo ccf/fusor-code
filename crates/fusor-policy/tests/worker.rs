@@ -2267,12 +2267,39 @@ fn the_tracker_never_drops_a_possible_directory() {
     fs::create_dir_all(e.repo.join("a")).unwrap();
     fs::create_dir_all(e.repo.join("x")).unwrap();
     fs::write(e.repo.join("afile"), "x").unwrap();
+    // `link/..` is `deep` to the kernel and `repo` once folded.
+    fs::create_dir_all(e.repo.join("deep/x")).unwrap();
+    std::os::unix::fs::symlink(e.repo.join("deep/x"), e.repo.join("link")).unwrap();
+    // A directory that cannot be entered; its mode is put back when the test ends.
+    let _locked = Locked::new(e.repo.join("locked"));
     let p = e.lead(&[], PermissionMode::BypassPermissions, false);
     let r = "rm state/tasks/s1/t2/work/f";
     let base = e.base.display();
     for cmd in [
         // B1: a failed cd.
         format!("cd nonexist; cd ..; {r}"),
+        // A cd is certain only where Bash would enter the directory (PR #53 re-review):
+        // each part before `..` must exist, the directory must be searchable, and there
+        // must be one operand.
+        format!("cd nonexist/../a; cd ..; {r}"),
+        format!("cd afile/../a; cd ..; {r}"),
+        format!("cd locked; cd ..; {r}"),
+        format!("cd a extra; cd ..; {r}"),
+        format!("pushd a extra; cd ..; {r}"),
+        format!("cd -- a extra; cd ..; {r}"),
+        format!("cd {base}/repo/nonexist/../a; cd ..; {r}"),
+        format!("cd -P link/..; cd ../..; {r}"),
+        // CDPATH set without an assignment: a relative cd may go anywhere.
+        "printf -v CDPATH ..; cd state; cd tasks/s1/t2/work; rm f".to_owned(),
+        "read CDPATH <<< ..; cd state; cd tasks/s1/t2/work; rm f".to_owned(),
+        "export CDPATH=..; cd state; cd tasks/s1/t2/work; rm f".to_owned(),
+        "declare CDPATH=..; cd state; cd tasks/s1/t2/work; rm f".to_owned(),
+        "opt=-v; printf $opt CDPATH ..; cd state; cd tasks/s1/t2/work; rm f".to_owned(),
+        "compgen -V CDPATH -W ..; cd state; cd tasks/s1/t2/work; rm f".to_owned(),
+        "mapfile -t CDPATH <<< ..; cd state; cd tasks/s1/t2/work; rm f".to_owned(),
+        // `compgen -V NAME` (Bash 5.3) sets NAME.
+        format!("cd a; compgen -V OLDPWD -d {base}; cd -; {r}"),
+        format!("cd a; compgen -dV OLDPWD {base}; cd -; {r}"),
         format!("cd afile; cd ..; {r}"),
         format!("cd /nonexistent/dir; cd ..; {r}"),
         format!("cd nonexist || true; cd ..; {r}"),
@@ -2317,6 +2344,45 @@ fn the_tracker_never_drops_a_possible_directory() {
     ] {
         let d = bash(&p, &cmd, &e.repo);
         assert!(!matches!(d, Decision::Allow), "{cmd}: {d:?}");
+    }
+    // A sidekick, from its work directory: when the cd fails, `cd ..` reaches its task
+    // directory and the sibling's file is `../t2/work/f`.
+    fs::create_dir_all(e.work.join("a/b/c")).unwrap();
+    let w = e.worker(PermissionMode::BypassPermissions, false);
+    for cmd in [
+        "cd nonexist/../a/b/c; cd ..; rm ../t2/work/f",
+        "cd a/b/c extra; cd ..; rm ../t2/work/f",
+    ] {
+        let d = bash(&w, cmd, &e.work);
+        assert!(!matches!(d, Decision::Allow), "{cmd}: {d:?}");
+    }
+    // A cd that Bash enters is still followed: these stay where they were.
+    for cmd in [
+        format!("cd a; cd ..; {r}"),
+        format!("cd a/../a; cd ..; {r}"),
+        format!("cd -- a; cd ..; {r}"),
+    ] {
+        let d = bash(&p, &cmd, &e.repo);
+        assert!(matches!(d, Decision::Allow), "{cmd}: {d:?}");
+    }
+}
+
+/// A directory with mode 000 for the life of the value.
+struct Locked(std::path::PathBuf);
+
+impl Locked {
+    fn new(dir: std::path::PathBuf) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+        Locked(dir)
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
     }
 }
 
@@ -2473,5 +2539,100 @@ fn child_shells_in_separate_scripts_start_fresh() {
     ] {
         let d = bash(&p, cmd, &e.repo);
         assert!(!matches!(d, Decision::Allow), "{cmd}: {d:?}");
+    }
+}
+
+// PR #53 re-review: `mapfile -C CALLBACK` and `readarray -C` evaluate CALLBACK in the
+// caller's shell, every `-c` lines; it is read as a script that repeats, like a trap's.
+#[test]
+fn mapfile_callbacks_are_scripts_in_the_shell() {
+    let e = Env::new();
+    fs::write(e.sibling.join("work/f"), "x").unwrap();
+    // A sidekick: the callback's rm is denied as the plain rm is.
+    let w = e.worker(PermissionMode::BypassPermissions, false);
+    assert_deny(&bash(&w, "rm ../../t2/work/f", &e.work));
+    for cmd in [
+        "mapfile -C 'rm ../../t2/work/f; true' -c 1 x <<< y",
+        "readarray -C 'rm ../../t2/work/f; true' -c 1 x <<< y",
+        "mapfile -t -C 'rm ../../t2/work/f; true' -c 1 x <<< y",
+        "mapfile -tC 'rm ../../t2/work/f; true' -c 1 x <<< y",
+        "mapfile -c 1 -C'rm ../../t2/work/f; true' x <<< y",
+        "mapfile -n 0 -C 'rm ../../t2/work/f; true' x <<< y",
+    ] {
+        assert_deny(&bash(&w, cmd, &e.work));
+    }
+    // A deny rule reaches into the callback.
+    let p = e.lead_with(
+        &["Bash(*)"],
+        &["Bash(rm:*)"],
+        PermissionMode::Default,
+        false,
+    );
+    for cmd in [
+        "mapfile -C 'rm a; true' -c 1 x <<< y",
+        "readarray -C 'rm a; true' -c 1 x <<< y",
+    ] {
+        assert_deny(&bash(&p, cmd, &e.repo));
+    }
+    // A cd in the callback moves the caller.
+    fs::create_dir_all(e.repo.join("a")).unwrap();
+    let p = e.lead(&[], PermissionMode::BypassPermissions, false);
+    let r = "rm state/tasks/s1/t2/work/f";
+    let base = e.base.display();
+    for cmd in [
+        format!("mapfile -C 'cd ..; true' -c 1 x <<< y; {r}"),
+        format!("readarray -C 'cd ..; true' -c 1 x <<< y; {r}"),
+        // OLDPWD set in the callback is the caller's.
+        format!("cd a; mapfile -C 'OLDPWD={base}; true' -c 1 x <<< y; cd -; {r}"),
+        // An option this policy cannot read, or one known only at run time.
+        format!("mapfile -Z x <<< y; {r}"),
+        format!("mapfile $o 'cd ..' x <<< y; {r}"),
+    ] {
+        let d = bash(&p, &cmd, &e.repo);
+        assert!(!matches!(d, Decision::Allow), "{cmd}: {d:?}");
+    }
+    // Another option's value is not a callback.
+    let p = e.lead(&["Bash(mapfile:*)"], PermissionMode::Default, false);
+    assert!(matches!(
+        bash(&p, "mapfile -t x < f", &e.repo),
+        Decision::Allow | Decision::Ask { .. }
+    ));
+}
+
+// PR #53 re-review sweep: builtins that evaluate a string as code in this shell. A
+// subscript in a variable name is evaluated, command substitutions included; `compgen -C`
+// runs a command; `enable -f` loads code. A deny rule reaches each or the command is
+// unjudged, which deny rules match.
+#[test]
+fn builtins_that_evaluate_strings_are_judged() {
+    let e = Env::new();
+    let p = e.lead_with(
+        &["Bash(*)"],
+        &["Bash(rm:*)"],
+        PermissionMode::Default,
+        false,
+    );
+    for cmd in [
+        "printf -v 'a[$(rm a)]' %s 1",
+        "declare 'a[$(rm a)]=1'",
+        "local 'a[`rm a`]'",
+        "unset 'a[$(rm a)]'",
+        "read 'a[$(rm a)]' <<< 1",
+        "test -v 'a[$(rm a)]'",
+        "let 'a[$(rm a)]=1'",
+        "compgen -V 'a[$(rm a)]' -W x",
+        "compgen -C 'rm a' x",
+        "enable -f ./x.so foo",
+        "mapfile -C 'rm a' -c 1 x <<< y",
+    ] {
+        assert_deny(&bash(&p, cmd, &e.repo));
+    }
+    for cmd in [
+        "printf '%s' 'a[$x]'",
+        "unset 'arr[1]'",
+        "compgen -W 'a b' a",
+    ] {
+        let d = bash(&p, cmd, &e.repo);
+        assert!(matches!(d, Decision::Allow), "{cmd}: {d:?}");
     }
 }

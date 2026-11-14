@@ -933,3 +933,13 @@ async fn lead_bash_with_an_unparseable_nested_script_is_stripped() {
         );
     }
 }
+
+// PR #53 re-review: the permission policy follows `cd` with CDPATH unset, so a CDPATH
+// from the user's environment does not reach the command.
+#[test]
+fn child_env_drops_cdpath() {
+    let parent = map(&[("CDPATH", ".."), ("PATH", "/bin")]);
+    let child = child_env(&parent);
+    assert!(!child.contains_key("CDPATH"));
+    assert_eq!(child.get("PATH").map(String::as_str), Some("/bin"));
+}

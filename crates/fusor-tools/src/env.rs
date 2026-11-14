@@ -29,7 +29,7 @@ const GIT_GUARD_PARAMETERS: &str = "'safe.bareRepository'='explicit'";
 
 /// The environment for a child process, from the parent's.
 ///
-/// Provider keys, secret-named variables and `BASH_ENV`/`ENV` are removed, and
+/// Provider keys, secret-named variables, `BASH_ENV`/`ENV` and `CDPATH` are removed, and
 /// `GIT_TERMINAL_PROMPT=0` is set. The user's own
 /// `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>` entries are kept in index
 /// order (`GIT_CONFIG_KEY_<n>` is secret-named by the segment rule, so they are carried over
@@ -41,6 +41,8 @@ pub fn child_env(parent: &BTreeMap<String, String>) -> BTreeMap<String, String> 
         .filter(|(k, _)| {
             !PROVIDER_KEYS.contains(&k.as_str())
                 && !STARTUP_FILES.contains(&k.as_str())
+                // The permission policy follows `cd` with CDPATH unset.
+                && k.as_str() != "CDPATH"
                 && !is_secret_name(k)
                 && !is_git_config(k)
         })

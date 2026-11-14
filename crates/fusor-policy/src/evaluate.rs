@@ -1455,16 +1455,18 @@ fn shell_builtin(argv: &[String]) -> (&[String], bool) {
     }
 }
 
-/// Whether `c` may set or unset OLDPWD other than by an assignment before it (PR #53
-/// review, B4 and B5; Greptile round 3). Only a builtin that names a variable to set can:
-/// `export`, `declare`, `typeset`, `local`, `readonly`, `unset`, `read`, `mapfile`,
-/// `readarray`, `getopts`, `let`, `wait -p` and `printf -v`, with OLDPWD as a name or a
-/// name known only at run time. An expansion that assigns (`${OLDPWD:=DIR}`) does so in
-/// any command. Where the command cannot be told apart from one of these (a wrapper,
-/// `eval`, a name known only at run time, an option of `command` not known here), any
-/// word naming OLDPWD counts. `echo OLDPWD` and `grep OLDPWD f` set nothing.
-fn may_set_oldpwd(c: &SimpleCommand) -> bool {
-    let names = |w: &str| w.contains("OLDPWD");
+/// Whether `c` may set or unset the variable `var` (OLDPWD or CDPATH) other than by an
+/// assignment before it (PR #53 review, B4 and B5; Greptile rounds 3 and 4; re-review).
+/// Only a builtin that names a variable to set can: `export`, `declare`, `typeset`,
+/// `local`, `readonly`, `unset`, `read`, `mapfile`, `readarray`, `getopts`, `let`,
+/// `wait -p`, `printf -v` and `compgen -V`, with `var` as a name or a name known only at
+/// run time. An expansion that assigns (`${OLDPWD:=DIR}`) does so in any command. Where
+/// the command cannot be told apart from one of these (a wrapper, `eval`, a name known
+/// only at run time, an option of `command` not known here), or one of these has a word
+/// known only at run time, any word naming `var` counts. `echo OLDPWD` and
+/// `grep OLDPWD f` set nothing.
+fn may_set(c: &SimpleCommand, var: &str) -> bool {
+    let names = |w: &str| w.contains(var);
     let any_names = || c.argv.iter().skip(1).any(|w| names(w));
     if c.argv
         .iter()
@@ -1503,6 +1505,7 @@ fn may_set_oldpwd(c: &SimpleCommand) -> bool {
             | "getopts"
             | "wait"
             | "printf"
+            | "compgen"
     );
     // The options are read only where every word is literal: a word known only at run
     // time may be an option (`opt=-v; printf "$opt" OLDPWD`, `read $flags OLDPWD`), so
@@ -1518,6 +1521,13 @@ fn may_set_oldpwd(c: &SimpleCommand) -> bool {
             args.iter().any(|w| names(w) || is_dynamic(w))
         }
         "printf" => printf_sets(args, |w| names(w) || is_dynamic(w)),
+        // `compgen -V NAME` (Bash 5.3): any option word holding `V` may name it.
+        "compgen" => {
+            args.iter()
+                .take_while(|w| *w != "--")
+                .any(|w| w.starts_with('-') && w.contains('V'))
+                && args.iter().any(|w| names(w) || is_dynamic(w))
+        }
         _ => false,
     }
 }
@@ -1550,6 +1560,63 @@ fn printf_sets(args: &[String], may_name: impl Fn(&str) -> bool) -> bool {
         k += 1;
     }
     false
+}
+
+/// How many operands `cd`, `pushd` or `popd` has after its options: Bash 4.4 and later
+/// fail with more than one.
+fn cd_operands(args: &[String]) -> usize {
+    let mut k = 0;
+    while let Some(a) = args.get(k) {
+        if a == "--" {
+            k += 1;
+            break;
+        }
+        if a == "-" || !a.starts_with('-') || a[1..].bytes().all(|b| b.is_ascii_digit()) {
+            break;
+        }
+        k += 1;
+    }
+    args.len() - k
+}
+
+/// The paths `cd target` from each of `curs` written out, unfolded.
+fn cd_paths(curs: &[PathBuf], target: &str) -> Vec<PathBuf> {
+    if Path::new(target).is_absolute() {
+        vec![PathBuf::from(target)]
+    } else {
+        curs.iter().map(|d| d.join(target)).collect()
+    }
+}
+
+/// The directories the kernel reaches for `cd target` from each of `curs` where they are
+/// not the folded path's.
+fn physical_dirs(curs: &[PathBuf], target: &str) -> Vec<PathBuf> {
+    cd_paths(curs, target)
+        .iter()
+        .filter_map(|raw| {
+            let physical = std::fs::canonicalize(raw).ok()?;
+            (std::fs::canonicalize(normalize(raw)).ok() != Some(physical.clone()))
+                .then_some(physical)
+        })
+        .collect()
+}
+
+/// Whether a `cd` to `target` from each of `curs` surely enters one directory: the path
+/// as written resolves (the kernel checks each part, a `..` after a missing name or a
+/// file too) to a directory the shell may search, and so does the folded path, and both
+/// are that one directory.
+fn enters_as_written(curs: &[PathBuf], target: &str) -> bool {
+    let enters = |p: &Path| std::fs::metadata(p.join(".")).is_ok_and(|m| m.is_dir());
+    let paths = cd_paths(curs, target);
+    !paths.is_empty()
+        && paths.iter().all(|raw| {
+            let folded = normalize(raw);
+            enters(raw)
+                && enters(&folded)
+                && std::fs::canonicalize(raw)
+                    .ok()
+                    .is_some_and(|a| std::fs::canonicalize(&folded).ok() == Some(a))
+        })
 }
 
 /// The operand of `cd`, `pushd` or `popd`: the first word after its options (`-L`, `-P`,
@@ -1620,6 +1687,9 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
     let mut taint_all = false;
     let mut unknown = Vec::with_capacity(cmds.len());
     let mut cdpath: Vec<PathBuf> = Vec::new();
+    // CDPATH may have been set to a value not known here (PR #53 re-review): every
+    // relative cd after that may go anywhere.
+    let mut cdpath_unknown = false;
     let anywhere = [home.clone(), PathBuf::from("/")];
     // Whether an earlier command may have changed the file system (made, removed or
     // locked a directory), so a `cd` target's existence now says nothing about then.
@@ -1650,9 +1720,14 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
         }
         // OLDPWD set or unset without an assignment leaves `cd -` unknown (PR #53 review,
         // B4 and B5).
-        if may_set_oldpwd(c) {
+        if may_set(c, "OLDPWD") {
             taint_after.get_or_insert(i);
             sh.oldpwd = None;
+        }
+        if may_set(c, "CDPATH") {
+            taint_after.get_or_insert(i);
+            cdpath_unknown = true;
+            cwds.extend(anywhere.iter().cloned());
         }
         // `.` and `source` run a file in this shell, and the file is not read here: it may
         // move the shell anywhere (PR #53 review, Greptile round 2).
@@ -1722,7 +1797,7 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
                     let mut d: Vec<PathBuf> =
                         sh.curs.iter().map(|d| normalize(&d.join(t))).collect();
                     d.extend(cdpath.iter().map(|base| normalize(&base.join(t))));
-                    (d, sh.known && cdpath.is_empty())
+                    (d, sh.known && cdpath.is_empty() && !cdpath_unknown)
                 }
             }
             ("cd", None) => (vec![home.clone()], true),
@@ -1812,6 +1887,14 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
             taint_after.get_or_insert(i);
             cwds.extend(anywhere.iter().cloned());
         }
+        // With `-P` or `set -P` the shell goes where the kernel resolves the path: past a
+        // symbolic link, `link/..` is not the folded path, so that directory is possible
+        // too (PR #53 re-review).
+        if let Some(t) = literal.as_deref()
+            && !no_move
+        {
+            next.extend(physical_dirs(&sh.curs, t));
+        }
         if !next_known
             || next.iter().any(|d| !cx.inside_root(d))
             || (name == "cd" && target.is_none())
@@ -1828,10 +1911,21 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
         // directories only grow (PR #53 review, B1). OLDPWD is then where the shell was,
         // or, if the move failed, what it was before; the environment's is not known, so
         // it stays unknown until a value of it is known.
-        // Only a move to a literal directory that exists from every possible directory,
-        // with nothing earlier able to change the file system, is taken to succeed.
-        let succeeds =
-            literal.is_some() && !no_move && !fs_may_change && next.iter().all(|d| d.is_dir());
+        // Only a move Bash is sure to make replaces the possible directories (PR #53
+        // re-review): a literal target, the only operand, with no CDPATH, nothing earlier
+        // able to change the file system, and from every possible directory a path the
+        // kernel enters as written (each part before a `..` too, with search permission)
+        // that is the same directory as the folded path. The disk is read when the policy
+        // runs, not when the command runs.
+        let operand_only = cd_operands(args) == 1;
+        let succeeds = literal.as_deref().is_some_and(|t| {
+            operand_only
+                && !no_move
+                && !fs_may_change
+                && cdpath.is_empty()
+                && !cdpath_unknown
+                && enters_as_written(&sh.curs, t)
+        });
         if succeeds {
             sh.oldpwd = sh.known.then(|| sh.curs.clone());
             sh.curs = next;
@@ -3403,11 +3497,14 @@ fn other(p: &Policy, call: &ToolCall) -> Outcome {
 
 #[cfg(test)]
 mod tests {
-    use super::may_set_oldpwd;
-    use crate::shell::split_commands;
+    use super::may_set;
+    use crate::shell::split_commands_marked as split_commands;
 
     fn sets(cmd: &str) -> bool {
-        split_commands(cmd).unwrap().iter().any(may_set_oldpwd)
+        split_commands(cmd)
+            .unwrap()
+            .iter()
+            .any(|c| may_set(c, "OLDPWD"))
     }
 
     // PR #53, Greptile round 4: an option word known only at run time may be `-v`, so the
@@ -3431,6 +3528,9 @@ mod tests {
             "mapfile $opts OLDPWD",
             "local $opts OLDPWD",
             "getopts $o x OLDPWD",
+            "compgen -V OLDPWD -d /x",
+            "compgen -dV OLDPWD /x",
+            "compgen -VOLDPWD -d /x",
         ] {
             assert!(sets(cmd), "{cmd}");
         }
@@ -3441,8 +3541,31 @@ mod tests {
             "printf '%s' \"$x\"",
             "export PATH=$PATH:/x",
             "declare -a xs=(\"$a\")",
+            "compgen -d OLDPWD",
         ] {
             assert!(!sets(cmd), "{cmd}");
         }
+        // CDPATH is read the same way.
+        for cmd in [
+            "printf -v CDPATH ..",
+            "read CDPATH",
+            "export CDPATH=..",
+            "printf $opt CDPATH ..",
+            "compgen -V CDPATH -W ..",
+        ] {
+            assert!(
+                split_commands(cmd)
+                    .unwrap()
+                    .iter()
+                    .any(|c| may_set(c, "CDPATH")),
+                "{cmd}"
+            );
+        }
+        assert!(
+            !split_commands("echo CDPATH")
+                .unwrap()
+                .iter()
+                .any(|c| may_set(c, "CDPATH"))
+        );
     }
 }

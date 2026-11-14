@@ -256,11 +256,12 @@ fn push_with_children(
         c.unjudged = true;
     }
     let execs = exec_commands(&c.argv);
-    // A trap action may run any number of times, whenever its signal arrives.
+    // A trap action may run any number of times, whenever its signal arrives, and a
+    // `mapfile -C` callback once every `-c` lines.
     let repeats = c.repeats
         || strip_wrappers(&c.argv, Strip::All)
             .first()
-            .is_some_and(|n| basename(n) == "trap");
+            .is_some_and(|n| matches!(basename(n).as_str(), "trap" | "mapfile" | "readarray"));
     // Each script is parsed once, against the reading's shared budget. One that does not
     // parse marks the command rather than failing the whole reading, so deny rules still
     // judge the command as written; a script past the cap that does not parse, or one
@@ -516,12 +517,17 @@ pub(crate) fn nested_scripts(argv: &[String]) -> (Vec<(String, bool)>, bool) {
     (out, unjudged)
 }
 
-/// Whether the script `argv` hands over runs in the caller's own shell: `eval` and a
-/// `trap` action do (so a `cd` there moves the caller); `sh -c`, `env -S` and the string
-/// wrappers start a new process (PR #53 review, Greptile round 2).
+/// Whether the script `argv` hands over runs in the caller's own shell: `eval`, a `trap`
+/// action and a `mapfile -C` callback do (so a `cd` there moves the caller); `sh -c`,
+/// `env -S`, `compgen -C` and the string wrappers start a new process (PR #53 review,
+/// Greptile round 2; re-review).
 fn runs_in_this_shell(argv: &[String]) -> bool {
-    argv.first()
-        .is_some_and(|n| matches!(basename(n).as_str(), "eval" | "trap"))
+    argv.first().is_some_and(|n| {
+        matches!(
+            basename(n).as_str(),
+            "eval" | "trap" | "mapfile" | "readarray"
+        )
+    })
 }
 
 /// How a string wrapper's options are read: the letter and long options that hold its
@@ -789,9 +795,104 @@ fn nested_of(argv: &[String]) -> (Option<String>, bool) {
         "runuser" => return command_string(args, &RUNUSER_CMD),
         "script" => return command_string(args, &SCRIPT_CMD),
         "flock" => return command_string(args, &FLOCK_CMD),
+        // A builtin that takes a variable name evaluates a subscript in it as arithmetic,
+        // command substitutions included (`declare 'a[$(cmd)]=1'`, `read 'a[$(cmd)]'`), in
+        // this shell; the code is not read here (PR #53 re-review sweep).
+        "declare" | "typeset" | "local" | "export" | "readonly" | "unset" | "read" | "mapfile"
+        | "readarray" | "getopts" | "wait" | "let" | "compgen" | "test" | "["
+            if args.iter().any(|w| subscript_code(w)) =>
+        {
+            return (None, true);
+        }
+        "printf"
+            if args.iter().any(|w| w.starts_with("-v"))
+                && args.iter().any(|w| subscript_code(w)) =>
+        {
+            return (None, true);
+        }
+        "mapfile" | "readarray" => return option_script(args, &MAPFILE_OPTS),
+        "compgen" => return option_script(args, &COMPGEN_OPTS),
+        // `enable -f FILE` loads a builtin from a shared object: code this policy cannot
+        // read, in this shell.
+        "enable"
+            if args
+                .iter()
+                .take_while(|w| *w != "--")
+                .any(|w| is_dynamic(w) || (w.starts_with('-') && w.contains('f'))) =>
+        {
+            return (None, true);
+        }
         _ => {}
     }
     (plain_script_of(argv), false)
+}
+
+/// Whether `word` holds a subscript with an expansion or a substitution in it.
+fn subscript_code(word: &str) -> bool {
+    word.contains('[') && word.contains(']') && word.contains(['$', '`'])
+}
+
+/// A builtin's options as `getopt` reads them: the letters that take a value (attached or
+/// as the next word), the one whose value is a script, and the plain flags.
+struct OptScript {
+    valued: &'static str,
+    script: char,
+    flags: &'static str,
+}
+
+/// `mapfile`/`readarray -C CALLBACK`: Bash evaluates CALLBACK in the caller's shell every
+/// `-c` lines (PR #53 re-review).
+const MAPFILE_OPTS: OptScript = OptScript {
+    valued: "dnOsuCc",
+    script: 'C',
+    flags: "t",
+};
+
+/// `compgen -C COMMAND` runs COMMAND in a subshell.
+const COMPGEN_OPTS: OptScript = OptScript {
+    valued: "ACFGPSWXoV",
+    script: 'C',
+    flags: "abcdefgjksuvDEI",
+};
+
+/// The script an [`OptScript`] builtin's options hold, and whether they could not all be
+/// read: an option not known, a missing value, or a word known only at run time before
+/// the operands (it may be an option).
+fn option_script(args: &[String], o: &OptScript) -> (Option<String>, bool) {
+    let mut script = None;
+    let mut k = 0;
+    while let Some(w) = args.get(k) {
+        k += 1;
+        if is_dynamic(w) {
+            return (script, true);
+        }
+        if w == "--" || w == "-" || !w.starts_with('-') {
+            break;
+        }
+        for (p, ch) in w[1..].char_indices() {
+            if o.flags.contains(ch) {
+                continue;
+            }
+            if !o.valued.contains(ch) {
+                return (script, true);
+            }
+            let rest = &w[1 + p + ch.len_utf8()..];
+            let value = if rest.is_empty() {
+                k += 1;
+                args.get(k - 1).cloned()
+            } else {
+                Some(rest.to_owned())
+            };
+            let Some(value) = value else {
+                return (script, true);
+            };
+            if ch == o.script {
+                script = Some(value);
+            }
+            break;
+        }
+    }
+    (script, false)
 }
 
 /// The script of a shell `-c`, `eval`, `trap` or `env -S`.
