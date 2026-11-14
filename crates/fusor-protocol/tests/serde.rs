@@ -446,9 +446,13 @@ fn journal_fixture_round_trips_every_variant() {
             JournalEntry::SupervisorStopped { .. } => "supervisor_stopped",
             JournalEntry::TaskRestarted { .. } => "task_restarted",
             JournalEntry::PolicyRebuilt { .. } => "policy_rebuilt",
+            JournalEntry::Cancelled { .. } => "cancelled",
+            JournalEntry::MarkCreated { .. } => "mark_created",
+            JournalEntry::GateCleanupFailed { .. } => "gate_cleanup_failed",
+            JournalEntry::FinalRefused { .. } => "final_refused",
         }
     }
-    const ALL: [&str; 29] = [
+    const ALL: [&str; 33] = [
         "session_init",
         "human_message",
         "plan",
@@ -478,6 +482,10 @@ fn journal_fixture_round_trips_every_variant() {
         "supervisor_stopped",
         "task_restarted",
         "policy_rebuilt",
+        "cancelled",
+        "mark_created",
+        "gate_cleanup_failed",
+        "final_refused",
     ];
     let mut seen = std::collections::BTreeSet::new();
     for line in include_str!("fixtures/journal.jsonl").lines() {

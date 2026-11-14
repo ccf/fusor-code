@@ -19,6 +19,7 @@
 {"type":"gate_run","n":3,"task":"t1","commit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
 {"type":"gate_run","n":4,"task":null,"commit":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
 {"type":"final_gates","tip":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","passed":false,"checks":{"build":"pass","test":"fail"}}
+{"type":"final_gates","tip":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","passed":true,"checks":{"build":"pass"},"logs":[{"sha256":"00ff","len":42}]}
 {"type":"sync_skipped","paths":["src/parse.rs"]}
 {"type":"landing_queued","landing":"L1","kind":{"merge":{"task":"t1","commit":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}}
 {"type":"landing_queued","landing":"L2","kind":{"final":{"tip":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","tasks":["t1","t2"]}}}
@@ -35,6 +36,7 @@
 {"type":"landing_held","landing":"L1","reason":{"branch_changed":{"landed_paths":["b"]}}}
 {"type":"landing_held","landing":"L1","reason":"requested"}
 {"type":"landing_held","landing":"L1","reason":{"reconciled":{"flags":[{"kind":"ungated"}]}}}
+{"type":"landing_held","landing":"L2","reason":{"reconciled":{"flags":[],"not_landed":"final_gates_failed"}}}
 {"type":"landing_reverted","landing":"L1","superseding":"cccccccccccccccccccccccccccccccccccccccc","unrestored":["a"]}
 {"type":"landing_reverted","landing":"L1","superseding":"cccccccccccccccccccccccccccccccccccccccc","unrestored":["a"],"error":"Permission denied (os error 13)","stage_kept":"/u/.fusor-x-L1-revert.stage: slot 1 holds user content"}
 {"type":"revert_abandoned","landing":"L1","reason":"the revert conflicts with later landings"}
@@ -46,3 +48,8 @@
 {"type":"supervisor_stopped","reason":"end of run"}
 {"type":"task_restarted","task":"t1","new_task":"t2","policy_hashes":{"/repo/.fusor/settings.json":"cd34"}}
 {"type":"policy_rebuilt","policy_hashes":{"/repo/.fusor/settings.json":"ef56"}}
+{"type":"mark_created","mark":"s/t1","dev":16777232,"ino":4242}
+{"type":"mark_created","mark":"s/g2","dev":16777232,"ino":4243,"born":[1794403630,123456789]}
+{"type":"gate_cleanup_failed","n":3,"error":"remove /t/s/.gates/3: Directory not empty"}
+{"type":"final_refused","tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tasks":["t1","t2"],"reason":"the integration branch holds commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, which no recorded merge, sync or revert accounts for; nothing is landed"}
+{"type":"cancelled","task":"t3","reason":"interrupted"}

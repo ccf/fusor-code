@@ -1757,11 +1757,15 @@ struct Folded {
     flags: Vec<Flag>,
     kept_at: Option<usize>,
     overridden: Option<(u8, BTreeSet<String>)>,
+    /// Where in the journal the task last moved into Merge queue: its place in the queue.
+    queued_at: usize,
 }
 
 /// An ended session's journal, as `finish_pending` needs it.
 #[derive(Default)]
 struct Fold {
+    /// The session's first integration commit, below which no merge can sit.
+    base: Option<GitSha>,
     integration_ref: String,
     attended: bool,
     approve_exec_config: bool,
@@ -1781,14 +1785,16 @@ impl Fold {
             next_gate: 1,
             ..Fold::default()
         };
-        for e in entries {
+        for (at, e) in entries.into_iter().enumerate() {
             match e {
                 JournalEntry::SessionInit {
                     integration_ref,
                     attended,
                     approve_exec_config,
+                    base,
                     ..
                 } => {
+                    f.base = Some(base);
                     f.integration_ref = integration_ref;
                     f.attended = attended;
                     f.approve_exec_config = approve_exec_config;
@@ -1811,6 +1817,7 @@ impl Fold {
                             flags: Vec::new(),
                             kept_at: None,
                             overridden: None,
+                            queued_at: 0,
                         },
                     );
                 }
@@ -1827,6 +1834,9 @@ impl Fold {
                         t.attempt = attempt;
                         if to == TaskState::MergeQueue && event == "KeepSuperseded" {
                             t.kept_at = Some(plan_len);
+                        }
+                        if to == TaskState::MergeQueue {
+                            t.queued_at = at;
                         }
                         if matches!(to, TaskState::Running | TaskState::Takeover) {
                             t.reviewed = None;
@@ -1908,6 +1918,24 @@ fn final_flags(
     flags
 }
 
+/// Each commit on `tip`'s first-parent chain above `base` (the session's first integration
+/// commit, below which no merge can sit), with its depth (the tip is 0). One `git rev-list`,
+/// bounded; on an error, no commit gets a depth (PR #54: a walk through the user's history
+/// cost one subprocess per commit).
+pub fn branch_depths(
+    h: &HarnessRepo,
+    tip: &GitSha,
+    base: &GitSha,
+) -> std::collections::BTreeMap<GitSha, usize> {
+    match h.first_parents_since(tip, base, 100_000) {
+        Ok(chain) => chain.into_iter().enumerate().map(|(d, c)| (c, d)).collect(),
+        Err(e) => {
+            tracing::warn!(error = %e, "the integration branch's order cannot be read");
+            Default::default()
+        }
+    }
+}
+
 /// What one reconciled entry came to.
 enum Settled {
     Merged(MergedEntry),
@@ -1938,6 +1966,18 @@ impl MergeQueue {
         session: &LiveLock,
         deps: &QueueDeps,
     ) -> Result<Vec<MergedEntry>, String> {
+        Self::finish_pending_with(session, deps, &mut |_| Ok(())).await
+    }
+
+    /// [`MergeQueue::finish_pending`], calling `on_merged` with each merge as soon as it is
+    /// journalled `Merged` and moved, before the next entry starts: reconcile records its
+    /// landing there, so a reconcile cut short never leaves a finished merge unrecorded
+    /// (Task 19 review M1). An error from `on_merged` stops the run.
+    pub async fn finish_pending_with(
+        session: &LiveLock,
+        deps: &QueueDeps,
+        on_merged: &mut (dyn FnMut(&MergedEntry) -> Result<(), String> + Send),
+    ) -> Result<Vec<MergedEntry>, String> {
         let entries: Vec<JournalEntry> = deps
             .store
             .read_journal(session.id())
@@ -1951,16 +1991,11 @@ impl MergeQueue {
             session: session.id().to_string(),
             fold: Fold::read(entries),
         };
-        let pending: Vec<TaskId> = p
-            .fold
-            .tasks
-            .iter()
-            .filter(|(_, t)| t.state == TaskState::MergeQueue)
-            .map(|(id, _)| *id)
-            .collect();
+        let pending = p.order_pending()?;
         let mut merged = Vec::new();
         for id in pending {
             if let Settled::Merged(m) = p.settle(id).await? {
+                on_merged(&m)?;
                 merged.push(m);
             }
         }
@@ -1969,12 +2004,75 @@ impl MergeQueue {
 }
 
 impl Pending<'_> {
+    /// The entries to settle, in branch order (Task 19 re-review of 4f49fd1): first each
+    /// whose last intent's commit the tip already holds (a roll-forward), oldest on the branch
+    /// first; then the rest in the order they entered the queue, never by task id, so each
+    /// merge is journalled, and its landing numbered, in its order on the branch.
+    fn order_pending(&self) -> Result<Vec<TaskId>, String> {
+        let h = &self.deps.harness;
+        let tip = self.tip()?;
+        let pending = self
+            .fold
+            .tasks
+            .values()
+            .filter(|t| t.state == TaskState::MergeQueue)
+            .count();
+        // Only when there is an order to choose (PR #54).
+        let depth = match &self.fold.base {
+            Some(base) if pending >= 2 => branch_depths(h, &tip, base),
+            _ => Default::default(),
+        };
+        let mut advanced: Vec<(usize, TaskId)> = Vec::new();
+        let mut queued: Vec<(usize, TaskId)> = Vec::new();
+        for (id, t) in self
+            .fold
+            .tasks
+            .iter()
+            .filter(|(_, t)| t.state == TaskState::MergeQueue)
+        {
+            let commit = self
+                .fold
+                .intents
+                .iter()
+                .rev()
+                .find(|i| i.0 == *id)
+                .map(|i| i.2.clone());
+            match commit.and_then(|c| depth.get(&c).copied()) {
+                Some(d) => advanced.push((d, *id)),
+                None => queued.push((t.queued_at, *id)),
+            }
+        }
+        // Deepest first: the oldest commit on the branch.
+        advanced.sort_by_key(|a| std::cmp::Reverse(a.0));
+        queued.sort();
+        Ok(advanced
+            .into_iter()
+            .chain(queued)
+            .map(|(_, id)| id)
+            .collect())
+    }
+
     fn journal(&self, e: &JournalEntry) -> Result<(), String> {
         self.deps
             .store
             .journal_append(self.lock, e)
             .map(drop)
             .map_err(|e| format!("writing the journal failed: {e}"))
+    }
+
+    /// Journals a gate run's marker identity into the session as `MarkCreated` (Ruling 73).
+    fn journal_mark(
+        &self,
+        mark: &str,
+        (dev, ino): (u64, u64),
+        born: (i64, u32),
+    ) -> Result<(), String> {
+        self.journal(&JournalEntry::MarkCreated {
+            mark: mark.to_owned(),
+            dev,
+            ino,
+            born: Some(born),
+        })
     }
 
     /// Journals task `id`'s move from Merge queue to `to`.
@@ -2263,6 +2361,7 @@ impl Pending<'_> {
             self.deps.checkouts.clone(),
             self.deps.exec.as_ref(),
             &run,
+            Some(&|m: &str, id: (u64, u64), b: (i64, u32)| self.journal_mark(m, id, b)),
         )
         .await;
         for f in r
@@ -2277,9 +2376,11 @@ impl Pending<'_> {
                 marked: f.marked.is_some(),
             });
         }
+        // Its own record, apart from `Reconciled`, which only reconcile writes (Task 19).
         for e in &r.cleanup_errors {
-            let _ = self.journal(&JournalEntry::Reconciled {
-                report: format!("gate run {n} cleanup: {e}"),
+            let _ = self.journal(&JournalEntry::GateCleanupFailed {
+                n,
+                error: e.clone(),
             });
         }
         Ok(r)

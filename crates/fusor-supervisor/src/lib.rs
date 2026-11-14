@@ -8,13 +8,15 @@
 //! [`packet`] builds the review packet the lead reads. [`Supervisor`] starts a session's
 //! delegation, gives the lead its tools and inbox, and runs each task's sidekick, and
 //! [`queue`] merges accepted results into the integration branch one at a time, and
-//! [`landing`] lands merged work in the user's tree.
+//! [`landing`] lands merged work in the user's tree. [`end_run`] ends a run, and [`reconcile`]
+//! recovers the sessions a crash left.
 
 pub mod admit;
 mod approvals;
 pub mod base_fs;
 pub mod citations;
 pub mod clock;
+pub mod end_run;
 pub mod events;
 pub mod flags;
 pub mod gates;
@@ -25,6 +27,7 @@ pub mod manifest;
 pub mod packet;
 pub mod protected;
 pub mod queue;
+pub mod reconcile;
 mod review;
 mod supervisor;
 mod takeover;
@@ -32,6 +35,7 @@ mod task;
 mod tools;
 
 pub use admit::{QUOTES_A_NONCE, Refusal};
+pub use end_run::{RunEnd, RunReport};
 pub use limits::Limits;
 pub use supervisor::{
     IdleHook, PREPARING_COPY, ReloadPolicy, SidekickConfig, Supervisor, SupervisorDeps,

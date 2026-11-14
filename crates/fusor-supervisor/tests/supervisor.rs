@@ -1592,6 +1592,14 @@ async fn two_delegate_starts_run_one_sidekick_at_a_time() {
     let s1 = h.add_step("first").await;
     let s2 = h.add_step("second").await;
     assert!(!h.start(&s1, &done_brief()).await.is_error);
+    // t2 starts once t1 holds the one sidekick slot: two starts set up concurrently, and
+    // either may finish setup first and take the slot (the order is not ruled), so the test
+    // fixes it rather than assume it.
+    let end = std::time::Instant::now() + Duration::from_secs(30);
+    while !h.sup.task_holds_slot(TaskId(1)) {
+        assert!(std::time::Instant::now() < end, "t1 never held the slot");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert!(!h.start(&s2, &done_brief()).await.is_error);
     // While t1's sidekick runs, t2 is set up but holds no slot.
     let end = std::time::Instant::now() + Duration::from_secs(30);
@@ -1759,13 +1767,11 @@ async fn gate_cleanup_errors_are_journalled() {
     // A directory the run cannot remove: its cleanup fails.
     b.acceptance[0].command = "mkdir -p locked/x && chmod 000 locked && test -f done.txt".into();
     run_one(&h, &b).await;
-    let errors: Vec<String> = h
-        .journal()
+    let j = h.journal();
+    let errors: Vec<(u32, String)> = j
         .iter()
         .filter_map(|e| match e {
-            JournalEntry::Reconciled { report } if report.contains("cleanup") => {
-                Some(report.clone())
-            }
+            JournalEntry::GateCleanupFailed { n, error } => Some((*n, error.clone())),
             _ => None,
         })
         .collect();
@@ -1776,6 +1782,20 @@ async fn gate_cleanup_errors_are_journalled() {
         .arg(&gates)
         .status();
     assert!(!errors.is_empty());
+    // Each names a gate run the journal holds.
+    for (n, _) in &errors {
+        assert!(
+            j.iter()
+                .any(|e| matches!(e, JournalEntry::GateRun { n: m, .. } if m == n)),
+            "{errors:?}"
+        );
+    }
+    // `Reconciled` is reconcile's own record: a gate run never writes one (Task 19).
+    assert!(
+        !j.iter()
+            .any(|e| matches!(e, JournalEntry::Reconciled { .. })),
+        "{j:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

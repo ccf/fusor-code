@@ -382,6 +382,39 @@ impl HarnessRepo {
             })
     }
 
+    /// The commits on `tip`'s first-parent chain down to, not including, `base`, newest
+    /// first, at most `max` of them: one `git rev-list --first-parent`.
+    pub fn first_parents_since(
+        &self,
+        tip: &GitSha,
+        base: &GitSha,
+        max: usize,
+    ) -> Result<Vec<GitSha>, GitError> {
+        let not_base = format!("^{base}");
+        let max = format!("--max-count={max}");
+        let args = [
+            "rev-list",
+            "--first-parent",
+            max.as_str(),
+            tip.as_str(),
+            not_base.as_str(),
+        ]
+        .map(OsStr::new);
+        let out = self.git.output(&args, None)?;
+        if !out.status.success() {
+            return Err(runner::failed(
+                args.iter()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect(),
+                &out,
+            ));
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| GitSha::parse(l.trim()).map_err(|e| GitError::Refused(e.to_string())))
+            .collect()
+    }
+
     /// Whether commit `a` is an ancestor of commit `b`, or `b` itself (`merge-base
     /// --is-ancestor`). Exit 0 is `true` and exit 1 `false`; anything else, such as a missing
     /// object, is an error, never `false`.
@@ -936,7 +969,7 @@ fn refuse_a_borrower(repos: &Path, user: &UserRepo) -> Result<(), GitError> {
     Ok(())
 }
 
-fn check_ref_name(name: &str) -> Result<(), GitError> {
+pub(crate) fn check_ref_name(name: &str) -> Result<(), GitError> {
     if name.starts_with("refs/fusor/") {
         Ok(())
     } else {

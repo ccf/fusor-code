@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Component, PathBuf};
+use std::path::PathBuf;
 
 use fusor_protocol::task::GitSha;
 
@@ -94,22 +94,23 @@ pub fn commit_edits(
     to_ref: &str,
     msg: &str,
 ) -> Result<GitSha, GitError> {
-    if !to_ref.starts_with("refs/fusor/") {
-        return Err(GitError::Refused(format!("{to_ref} is not a harness ref")));
-    }
+    // The same check `update_ref` makes (Task 19).
+    crate::harness::check_ref_name(to_ref)?;
     let mut lines = Vec::new();
     for e in edits {
-        let mut plain = e.path.components().peekable();
-        let ok = plain.peek().is_some()
-            && e.path.components().all(|c| match c {
-                Component::Normal(n) => {
-                    !n.as_bytes().contains(&0)
-                        && !matches!(
-                            crate::gitname::classify(n.as_bytes()),
-                            crate::gitname::GitName::Exact | crate::gitname::GitName::Variant
-                        )
-                }
-                _ => false,
+        // The raw bytes, split on `/`: `Path::components` would fold `a//b`, `a/./b` and a
+        // trailing `/` into a plain path (Task 19).
+        let raw = e.path.as_os_str().as_bytes();
+        let ok = !raw.is_empty()
+            && raw.split(|b| *b == b'/').all(|n| {
+                !n.is_empty()
+                    && n != b"."
+                    && n != b".."
+                    && !n.contains(&0)
+                    && !matches!(
+                        crate::gitname::classify(n),
+                        crate::gitname::GitName::Exact | crate::gitname::GitName::Variant
+                    )
             });
         if !ok {
             return Err(GitError::Refused(format!(
