@@ -259,50 +259,49 @@ fn push_with_children(
     // judge the command as written; a script past the cap that does not parse, or one
     // the budget does not reach, leaves the command unjudged.
     let mut children: Vec<SimpleCommand> = Vec::new();
-    // Each script runs in a shell of its own, under the command's.
-    let adopt = |cmds: Vec<SimpleCommand>, shell: Vec<u32>, children: &mut Vec<SimpleCommand>| {
-        children.extend(cmds.into_iter().map(|mut n| {
-            let mut path = shell.clone();
-            path.append(&mut n.shell);
-            n.shell = path;
-            n
-        }));
-    };
-    for script in &nested {
+    // A script `eval` or `trap` runs is in the command's own shell, so a `cd` there moves
+    // it; any other script runs in a shell of its own, under the command's.
+    let mut parsed: Vec<(Vec<SimpleCommand>, bool)> = Vec::new();
+    for (script, same) in &nested {
         if !budget.take() {
             c.unjudged = true;
             break;
         }
         match split_nested(script, depth + 1, budget) {
-            Ok(cmds) => {
-                let shell = [c.shell.clone(), vec![budget.shell()]].concat();
-                adopt(cmds, shell, &mut children);
-            }
+            Ok(cmds) => parsed.push((cmds, *same)),
             Err(e) => {
                 c.unparsed_script.get_or_insert(e.reason);
             }
         }
     }
-    for script in tail {
+    for (script, same) in tail {
         if !budget.take() {
             c.unjudged = true;
             break;
         }
         match split_nested(&script, depth + 1, budget) {
-            Ok(cmds) => {
-                let shell = [c.shell.clone(), vec![budget.shell()]].concat();
-                adopt(cmds, shell, &mut children);
-            }
+            Ok(cmds) => parsed.push((cmds, same)),
             Err(_) => c.unjudged = true,
         }
     }
+    for (cmds, same) in parsed {
+        let shell = if same {
+            c.shell.clone()
+        } else {
+            [c.shell.clone(), vec![budget.shell()]].concat()
+        };
+        children.extend(cmds.into_iter().map(|mut n| {
+            let mut path = shell.clone();
+            path.append(&mut n.shell);
+            n.shell = path;
+            n.repeats |= repeats;
+            n.detached |= !same || c.detached;
+            n
+        }));
+    }
     let exec_shell = c.shell.clone();
     out.push(c);
-    out.extend(children.into_iter().map(|mut n| {
-        n.repeats |= repeats;
-        n.detached = true;
-        n
-    }));
+    out.extend(children);
     for argv in execs {
         // `find -exec` and `fd -x` fill in file names at run time.
         push_with_children(
@@ -483,9 +482,10 @@ pub(crate) const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "mksh",
 /// `trap ACTION`, and the command strings of `watch`, `npx -c`, `npm exec -c`, `su -c`,
 /// `runuser -c`, `script -c` and `flock -c`. Every candidate command is read
 /// ([`command_candidates`]), so a wrapper whose options are not understood yields the
-/// script of each later word that may be the command (follow-up L2).
-pub(crate) fn nested_scripts(argv: &[String]) -> (Vec<String>, bool) {
-    let mut out: Vec<String> = Vec::new();
+/// script of each later word that may be the command (follow-up L2). Each script comes
+/// with whether it runs in the command's own shell ([`runs_in_this_shell`]).
+pub(crate) fn nested_scripts(argv: &[String]) -> (Vec<(String, bool)>, bool) {
+    let mut out: Vec<(String, bool)> = Vec::new();
     let mut unjudged = false;
     // Each wrapper on the way too (`watch` and `flock` are stripped as wrappers, but their
     // command string is theirs to give): the wrappers' own positions only, never a word
@@ -498,13 +498,23 @@ pub(crate) fn nested_scripts(argv: &[String]) -> (Vec<String>, bool) {
     {
         let (script, unsure) = nested_of(argv);
         unjudged |= unsure;
-        if let Some(script) = script
-            && !out.contains(&script)
-        {
-            out.push(script);
+        if let Some(script) = script {
+            let same = runs_in_this_shell(argv);
+            match out.iter_mut().find(|(s, _)| *s == script) {
+                Some((_, seen)) => *seen |= same,
+                None => out.push((script, same)),
+            }
         }
     }
     (out, unjudged)
+}
+
+/// Whether the script `argv` hands over runs in the caller's own shell: `eval` and a
+/// `trap` action do (so a `cd` there moves the caller); `sh -c`, `env -S` and the string
+/// wrappers start a new process (PR #53 review, Greptile round 2).
+fn runs_in_this_shell(argv: &[String]) -> bool {
+    argv.first()
+        .is_some_and(|n| matches!(basename(n).as_str(), "eval" | "trap"))
 }
 
 /// How a string wrapper's options are read: the letter and long options that hold its
@@ -1877,9 +1887,9 @@ const MAX_TAIL_SCRIPTS: usize = 8;
 /// distinct ones, to be parsed and judged as nested commands; and whether there were
 /// more, or a string wrapper's options could not be read (re-review of PR #50). Nothing
 /// is parsed here.
-pub(crate) fn tail_scripts(argv: &[String]) -> (Vec<String>, bool) {
+pub(crate) fn tail_scripts(argv: &[String]) -> (Vec<(String, bool)>, bool) {
     let (at, tail) = overflow_tail(argv);
-    let mut scripts: Vec<String> = Vec::new();
+    let mut scripts: Vec<(String, bool)> = Vec::new();
     let mut overflow = false;
     for k in 0..tail.len() {
         let name = basename(&tail[k]);
@@ -1909,14 +1919,15 @@ pub(crate) fn tail_scripts(argv: &[String]) -> (Vec<String>, bool) {
         let Some(script) = script else {
             continue;
         };
-        if scripts.contains(&script) {
+        if scripts.iter().any(|(s, _)| *s == script) {
             continue;
         }
         if scripts.len() >= MAX_TAIL_SCRIPTS {
             overflow = true;
             break;
         }
-        scripts.push(script);
+        // Shells and string wrappers only: each starts a process of its own.
+        scripts.push((script, false));
     }
     (scripts, overflow)
 }

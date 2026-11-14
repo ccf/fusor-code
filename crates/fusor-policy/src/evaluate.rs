@@ -561,7 +561,7 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
             nested_scripts(&c.argv)
                 .0
                 .iter()
-                .find_map(|script| lex(script).err())
+                .find_map(|(script, _)| lex(script).err())
         })
     });
 
@@ -1561,6 +1561,17 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
         {
             taint_after.get_or_insert(i);
             sh.oldpwd = None;
+        }
+        // `.` and `source` run a file in this shell, and the file is not read here: it may
+        // move the shell anywhere (PR #53 review, Greptile round 2).
+        if strip_wrappers(&c.argv, Strip::All)
+            .first()
+            .is_some_and(|n| matches!(basename(n).as_str(), "." | "source"))
+        {
+            taint_after.get_or_insert(i);
+            sh.known = false;
+            cwds.extend(anywhere.iter().cloned());
+            continue;
         }
         // Only a bare `cd`, `pushd` or `popd`, alone or behind `builtin` or `command`,
         // moves the shell it runs in (review Q4): `CD` is not the builtin, and any other

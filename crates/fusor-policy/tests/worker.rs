@@ -2293,3 +2293,116 @@ fn the_tracker_never_drops_a_possible_directory() {
         assert!(!matches!(d, Decision::Allow), "{cmd}: {d:?}");
     }
 }
+
+// PR #53 review, Greptile round 2: `eval`, a `trap` action, `.` and `source`, a `{ }`
+// group and a function called in the shell all run in the caller's shell, so a `cd` there
+// moves it; a child shell's own directory must not hide that.
+#[test]
+fn same_shell_forms_move_the_callers_directory() {
+    let e = Env::new();
+    fs::write(e.sibling.join("work/f"), "x").unwrap();
+    fs::create_dir_all(e.repo.join("a")).unwrap();
+    fs::write(e.repo.join("script.sh"), "cd ..\n").unwrap();
+    let p = e.lead(&[], PermissionMode::BypassPermissions, false);
+    let r = "rm state/tasks/s1/t2/work/f";
+    for cmd in [
+        // The Greptile row: OLDPWD is not known, so `cd -` may reach `base`.
+        "eval 'cd -'; rm f".to_owned(),
+        format!("cd ..; cd repo; eval 'cd -'; {r}"),
+        format!("eval 'cd ..'; {r}"),
+        format!("eval 'cd a'; cd ../..; {r}"),
+        // With `a` there this ends back in `repo`, but `eval` is also read as a `cd` that
+        // may move (as at db18a23), so the sibling stays possible and nothing is approved.
+        format!("eval 'cd a'; cd ..; {r}"),
+        format!("eval 'cd nonexist'; cd ..; {r}"),
+        format!("eval \"eval 'cd ..'\"; {r}"),
+        format!("builtin eval 'cd ..'; {r}"),
+        format!("command eval 'cd ..'; {r}"),
+        format!("nohup eval 'cd a'; cd ..; {r}"),
+        format!("eval cd ..; {r}"),
+        format!("true | eval 'cd a'; eval 'cd ..'; {r}"),
+        // A trap action runs in the shell that set it, whenever the signal comes.
+        format!("trap 'cd ..' DEBUG; {r}"),
+        format!("trap 'cd ..' EXIT; true; {r}"),
+        // `.` and `source` run a file the policy does not read.
+        format!(". ./script.sh; {r}"),
+        format!("source ./script.sh; {r}"),
+        format!("builtin source ./script.sh; {r}"),
+        // A group and a function body run in the caller's shell.
+        format!("{{ cd ..; }}; {r}"),
+        format!("{{ cd ..; }} && {r}"),
+        format!("f() {{ cd ..; }}; f; {r}"),
+        format!("function f {{ cd ..; }}; f; {r}"),
+    ] {
+        let d = bash(&p, &cmd, &e.repo);
+        assert!(!matches!(d, Decision::Allow), "{cmd}: {d:?}");
+    }
+    // Child shells keep their own directory: none of these moves the caller.
+    for cmd in [
+        format!("sh -c 'cd ..'; {r}"),
+        format!("bash -c 'cd ..' && {r}"),
+        format!("(cd ..); {r}"),
+        format!("echo $(cd ..); {r}"),
+        format!("cd .. | true; {r}"),
+        format!("cd .. & {r}"),
+    ] {
+        let d = bash(&p, &cmd, &e.repo);
+        assert!(!matches!(d, Decision::Allow), "{cmd}: {d:?}");
+    }
+}
+
+// Ordinary commands with typical allow rules keep the verdict they had before child
+// shells were told apart (PR #53 review, over-asking guard).
+#[test]
+fn ordinary_commands_keep_their_verdicts() {
+    let e = Env::new();
+    fs::create_dir_all(e.repo.join("src")).unwrap();
+    fs::create_dir_all(e.repo.join("build")).unwrap();
+    let p = e.lead(
+        &[
+            "Bash(cargo test:*)",
+            "Bash(cargo build:*)",
+            "Bash(npm run:*)",
+            "Bash(git status)",
+            "Bash(git diff:*)",
+            "Bash(git log:*)",
+            "Bash(ls:*)",
+            "Bash(cd:*)",
+            "Bash(pushd:*)",
+            "Bash(popd)",
+            "Bash(grep:*)",
+            "Bash(tail:*)",
+            "Bash(head:*)",
+        ],
+        PermissionMode::Default,
+        false,
+    );
+    for (cmd, want) in ORDINARY {
+        let got = match bash(&p, cmd, &e.repo) {
+            Decision::Allow => "allow",
+            Decision::Ask { .. } => "ask",
+            Decision::Deny { .. } => "deny",
+        };
+        assert_eq!(got, *want, "{cmd}");
+    }
+}
+
+// Each row's verdict at db18a23, with the rules above, in default mode from `repo`.
+const ORDINARY: &[(&str, &str)] = &[
+    ("cd src && cargo test", "allow"),
+    ("(cd src && ls)", "ask"),
+    ("pushd src && ls && popd", "allow"),
+    ("cd src; cd -; ls", "ask"),
+    ("cd src && cd ../build && ls", "allow"),
+    ("cd src; cargo test; cd ..; git status", "ask"),
+    ("(cd build && cargo build --release)", "ask"),
+    ("cargo build 2>&1 | tail -20", "allow"),
+    ("git status && git diff", "allow"),
+    ("git log --oneline | head -5", "allow"),
+    ("npm run build", "allow"),
+    ("cd src && npm run test", "allow"),
+    ("ls src | grep rs", "allow"),
+    ("cargo test && cd build && ls", "allow"),
+    ("cd src && git diff -- .", "allow"),
+    ("eval 'cd src'; ls", "ask"),
+];
