@@ -297,10 +297,14 @@ pub enum JournalEntry {
         task: Option<TaskId>,
         commit: GitSha,
     },
+    /// `logs`: the run's logs, stored in the lead session as blobs labelled `gate_log`
+    /// (Ruling 83); absent in journals written before Task 19.
     FinalGates {
         tip: GitSha,
         passed: bool,
         checks: BTreeMap<String, CheckOutcome>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        logs: Vec<crate::BlobRef>,
     },
     /// A `-p` sync that conflicted on `paths` and was skipped.
     SyncSkipped {
@@ -394,5 +398,34 @@ pub enum JournalEntry {
     /// hashes.
     PolicyRebuilt {
         policy_hashes: BTreeMap<PathBuf, String>,
+    },
+    /// Task `task` was cancelled, and why: the lead's reason for `Delegate cancel`, or
+    /// `interrupted` (Ruling 64). Journalled after its move to Cancelled.
+    Cancelled {
+        task: TaskId,
+        reason: String,
+    },
+    /// A task's or gate run's marker file was made, with its identity (`TaskMark::id`):
+    /// reconcile after a restart matches only this identity, never the file at the path
+    /// (Ruling 73). Journalled before any process can hold it.
+    MarkCreated {
+        mark: String,
+        dev: u64,
+        ino: u64,
+    },
+    /// Gate run `n` could not clean up after itself (its pin, its run or staging directory);
+    /// reconcile removes what is left (Ruling 83). Kept apart from `Reconciled`, which only
+    /// reconcile writes.
+    GateCleanupFailed {
+        n: u32,
+        error: String,
+    },
+    /// The `-p` run's `Final` landing of `tip` over `tasks` was refused before anything was
+    /// queued: the integration range holds a commit no recorded merge, sync or revert
+    /// explains. Nothing lands; the run needs a person (Task 19).
+    FinalRefused {
+        tip: GitSha,
+        tasks: Vec<TaskId>,
+        reason: String,
     },
 }

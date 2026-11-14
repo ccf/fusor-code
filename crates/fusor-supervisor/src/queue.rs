@@ -1977,6 +1977,15 @@ impl Pending<'_> {
             .map_err(|e| format!("writing the journal failed: {e}"))
     }
 
+    /// Journals a gate run's marker identity into the session as `MarkCreated` (Ruling 73).
+    fn journal_mark(&self, mark: &str, (dev, ino): (u64, u64)) -> Result<(), String> {
+        self.journal(&JournalEntry::MarkCreated {
+            mark: mark.to_owned(),
+            dev,
+            ino,
+        })
+    }
+
     /// Journals task `id`'s move from Merge queue to `to`.
     fn moved(&self, id: TaskId, to: TaskState, event: &str) -> Result<(), String> {
         let attempt = self.fold.tasks.get(&id).map_or(0, |t| t.attempt);
@@ -2263,6 +2272,7 @@ impl Pending<'_> {
             self.deps.checkouts.clone(),
             self.deps.exec.as_ref(),
             &run,
+            Some(&|m: &str, id: (u64, u64)| self.journal_mark(m, id)),
         )
         .await;
         for f in r
@@ -2277,9 +2287,11 @@ impl Pending<'_> {
                 marked: f.marked.is_some(),
             });
         }
+        // Its own record, apart from `Reconciled`, which only reconcile writes (Task 19).
         for e in &r.cleanup_errors {
-            let _ = self.journal(&JournalEntry::Reconciled {
-                report: format!("gate run {n} cleanup: {e}"),
+            let _ = self.journal(&JournalEntry::GateCleanupFailed {
+                n,
+                error: e.clone(),
             });
         }
         Ok(r)

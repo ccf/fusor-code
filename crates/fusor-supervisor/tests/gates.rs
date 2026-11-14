@@ -65,7 +65,17 @@ async fn run(
     run: &GateRun,
 ) -> GateReport {
     let factory = Arc::new(BorrowerFactory::new(fx.h.clone(), &fx.tasks));
-    run_gates(set, at, baseline, fx.h.clone(), factory, &LocalExec, run).await
+    run_gates(
+        set,
+        at,
+        baseline,
+        fx.h.clone(),
+        factory,
+        &LocalExec,
+        run,
+        None,
+    )
+    .await
 }
 
 /// As [`run`], for a test that runs no baseline: every acceptance command missing from the
@@ -786,6 +796,7 @@ async fn a_panicking_blocking_step_is_infra() {
         Arc::new(PanickingFactory),
         &LocalExec,
         &gr,
+        None,
     )
     .await;
     assert_eq!(r.checks["true"], CheckOutcome::Infra);
@@ -808,6 +819,7 @@ async fn compare_without_a_baseline_outcome_is_infra() {
         factory,
         &LocalExec,
         &gr,
+        None,
     )
     .await;
     assert_eq!(r.checks["true"], CheckOutcome::Infra);
@@ -974,6 +986,7 @@ async fn a_cancel_while_a_command_is_spawning_still_ends_it() {
         factory,
         &exec,
         &gr,
+        None,
     )
     .await;
     assert!(
@@ -983,4 +996,42 @@ async fn a_cancel_while_a_command_is_spawning_still_ends_it() {
     );
     // Nothing is started after the cancel: the second command never runs.
     assert_eq!(r.checks.get("sleep 301"), Some(&CheckOutcome::Infra));
+}
+
+#[tokio::test]
+async fn a_mark_that_cannot_be_journalled_runs_no_command() {
+    // The run's marker identity is journalled before any command can hold it (Ruling 73,
+    // Task 19); when that fails, nothing runs, and the run still cleans up.
+    let fx = Fx::new();
+    let mut baseline = Baseline::new(fx.base.clone());
+    let gr = baseline_run(&fx, 1, LogSink::TaskNotes(notes(&fx)));
+    let ran = fx.root.join("ran");
+    let set = acceptance(&[&format!("touch {}", ran.display())]);
+    let factory = Arc::new(BorrowerFactory::new(fx.h.clone(), &fx.tasks));
+    let seen = Mutex::new(Vec::new());
+    let on_mark = |m: &str, id: (u64, u64)| -> Result<(), String> {
+        seen.lock().unwrap().push((m.to_owned(), id));
+        Err("writing the journal failed: test".into())
+    };
+    let r = run_gates(
+        &set,
+        &fx.base,
+        &mut baseline,
+        fx.h.clone(),
+        factory,
+        &LocalExec,
+        &gr,
+        Some(&on_mark),
+    )
+    .await;
+    assert!(!ran.exists(), "a command ran with its mark unjournalled");
+    assert!(
+        r.checks.values().all(|o| *o == CheckOutcome::Infra),
+        "{r:?}"
+    );
+    assert_eq!(r.verdict, GateVerdict::Retry);
+    let seen = seen.into_inner().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, gr.mark);
+    assert!(!gr.run_dir.exists());
 }

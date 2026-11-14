@@ -1767,13 +1767,11 @@ async fn gate_cleanup_errors_are_journalled() {
     // A directory the run cannot remove: its cleanup fails.
     b.acceptance[0].command = "mkdir -p locked/x && chmod 000 locked && test -f done.txt".into();
     run_one(&h, &b).await;
-    let errors: Vec<String> = h
-        .journal()
+    let j = h.journal();
+    let errors: Vec<(u32, String)> = j
         .iter()
         .filter_map(|e| match e {
-            JournalEntry::Reconciled { report } if report.contains("cleanup") => {
-                Some(report.clone())
-            }
+            JournalEntry::GateCleanupFailed { n, error } => Some((*n, error.clone())),
             _ => None,
         })
         .collect();
@@ -1784,6 +1782,20 @@ async fn gate_cleanup_errors_are_journalled() {
         .arg(&gates)
         .status();
     assert!(!errors.is_empty());
+    // Each names a gate run the journal holds.
+    for (n, _) in &errors {
+        assert!(
+            j.iter()
+                .any(|e| matches!(e, JournalEntry::GateRun { n: m, .. } if m == n)),
+            "{errors:?}"
+        );
+    }
+    // `Reconciled` is reconcile's own record: a gate run never writes one (Task 19).
+    assert!(
+        !j.iter()
+            .any(|e| matches!(e, JournalEntry::Reconciled { .. })),
+        "{j:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -108,6 +108,51 @@ impl TaskMark {
         })
     }
 
+    /// Reopens a marker a crashed run left, for reconcile (Ruling 73, Task 19):
+    /// `<run_dir>/`[`MARK_FILE`] through `root`, read-only and not following a link, only
+    /// while `lstat` of it shows the identity `id` journalled when it was made, as a regular
+    /// file with a link count of 1, and the opened file is that same one. Its contents are
+    /// never read, and nothing is adopted by its path alone. `None` when the file is gone or
+    /// is not that marker; `mark` is the journalled mark.
+    pub fn open(
+        root: &TasksRoot,
+        run_dir: &Path,
+        mark: &str,
+        id: (u64, u64),
+    ) -> io::Result<Option<Self>> {
+        let want = FileId {
+            dev: id.0,
+            ino: id.1,
+        };
+        let one = |m: &std::fs::Metadata| {
+            m.file_type().is_file() && m.nlink() == 1 && FileId::of(m) == want
+        };
+        // `lstat` first, so a file that is not the marker (a FIFO among them) is never opened.
+        match std::fs::symlink_metadata(run_dir.join(MARK_FILE)) {
+            Ok(m) if one(&m) => {}
+            Ok(_) => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        let file = match open_read(root, run_dir, Path::new(MARK_FILE)) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            // A link put there since the `lstat` (`O_NOFOLLOW`).
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        // Checked again on what was opened: the path may have changed between the two.
+        let meta = file.metadata()?;
+        if !one(&meta) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            mark: mark.to_owned(),
+            file,
+            id: FileId::of(&meta),
+        }))
+    }
+
     /// The marker's identity, `(device, inode)`, for the journal: reconcile after a restart
     /// matches only this (Ruling 73).
     pub fn id(&self) -> (u64, u64) {
@@ -1412,6 +1457,69 @@ mod tests {
             &std::fs::metadata(t.path().canonicalize().unwrap().join(MARK_FILE)).unwrap(),
         );
         assert_eq!(m.id(), (named.dev, named.ino));
+    }
+
+    #[test]
+    fn a_left_marker_reopens_only_by_its_journalled_identity() {
+        // Reconcile after a restart holds no markers: it reopens one only while the file at
+        // the path is the very one journalled, with one link, never by the path alone
+        // (Ruling 73, Task 19).
+        let (t, m) = marker("s/t1");
+        let root = TasksRoot::open(t.path()).unwrap();
+        let id = m.id();
+        let back = TaskMark::open(&root, root.path(), "s/t1", id)
+            .unwrap()
+            .expect("the same file reopens");
+        assert_eq!(back.id(), id);
+        assert_eq!(back.mark(), "s/t1");
+        // SAFETY: F_GETFL on a descriptor the marker owns.
+        let flags = unsafe { libc::fcntl(back.raw_fd(), libc::F_GETFL) };
+        assert_eq!(flags & libc::O_ACCMODE, libc::O_RDONLY);
+        // Another identity is not adopted.
+        assert!(
+            TaskMark::open(&root, root.path(), "s/t1", (id.0, id.1 + 1))
+                .unwrap()
+                .is_none()
+        );
+        // A second link to it is not adopted either.
+        let path = root.path().join(MARK_FILE);
+        std::fs::hard_link(&path, root.path().join("other")).unwrap();
+        assert!(
+            TaskMark::open(&root, root.path(), "s/t1", id)
+                .unwrap()
+                .is_none()
+        );
+        std::fs::remove_file(root.path().join("other")).unwrap();
+        // A file put in its place, whatever it holds, is not adopted.
+        drop(back);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "s/t1").unwrap();
+        let fresh = FileId::of(&std::fs::symlink_metadata(&path).unwrap());
+        assert_ne!((fresh.dev, fresh.ino), id);
+        assert!(
+            TaskMark::open(&root, root.path(), "s/t1", id)
+                .unwrap()
+                .is_none()
+        );
+        // Nor a link to a file with a journalled identity.
+        std::fs::remove_file(&path).unwrap();
+        let keep = root.path().join("keep");
+        std::fs::write(&keep, "s/t1").unwrap();
+        std::os::unix::fs::symlink(&keep, &path).unwrap();
+        let kid = FileId::of(&std::fs::metadata(&keep).unwrap());
+        assert!(
+            TaskMark::open(&root, root.path(), "s/t1", (kid.dev, kid.ino))
+                .unwrap()
+                .is_none()
+        );
+        // A marker that is gone is no marker.
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            TaskMark::open(&root, root.path(), "s/t1", id)
+                .unwrap()
+                .is_none()
+        );
+        drop(m);
     }
 
     #[test]

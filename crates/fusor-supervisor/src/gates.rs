@@ -125,6 +125,11 @@ impl std::fmt::Debug for LogSink {
     }
 }
 
+/// Journals a gate run's marker identity, `(device, inode)`, as `MarkCreated` once it is
+/// made and before anything can hold it (Ruling 73): reconcile after a restart matches only
+/// that. An `Err` (the journal failed) runs no command.
+pub type MarkJournal<'a> = &'a (dyn Fn(&str, (u64, u64)) -> Result<(), String> + Sync);
+
 /// One gate run, built by the supervisor from the next `<n>` after journalling `GateRun`
 /// (Ruling 83).
 #[derive(Debug, Clone)]
@@ -338,6 +343,7 @@ pub fn gate_commit(
 /// mark, wherever it runs, is killed and listed in `leftovers`; then the run and staging
 /// directories and the pin are removed. A directory or pin the run did not make is never
 /// removed.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_gates(
     set: &GateSet,
     at: &GitSha,
@@ -346,6 +352,7 @@ pub async fn run_gates(
     f: Arc<dyn CheckoutFactory>,
     exec: &dyn Exec,
     run: &GateRun,
+    on_mark: Option<MarkJournal<'_>>,
 ) -> GateReport {
     let commands = set.commands();
     let mut checks = BTreeMap::new();
@@ -375,13 +382,18 @@ pub async fn run_gates(
                 Err(_) => all_infra(&mut checks),
                 Ok(mark) => {
                     let mark = Arc::new(mark);
+                    // Journalled before any command can hold it; a failure runs none.
+                    let journalled = match on_mark {
+                        Some(j) => j(mark.mark(), mark.id()),
+                        None => Ok(()),
+                    };
                     let work = run.run_dir.join("work");
                     let (f2, at2, work2, pin) =
                         (f.clone(), at.clone(), work.clone(), run.pin.clone());
                     let checked_out =
                         tokio::task::spawn_blocking(move || f2.checkout(&at2, &work2, &pin)).await;
                     match &checked_out {
-                        Ok(Ok(_)) => {
+                        Ok(Ok(_)) if journalled.is_ok() => {
                             let groups = ProcessGroups::guarded();
                             for (i, (c, _)) in commands.iter().enumerate() {
                                 if run.cancelled() {

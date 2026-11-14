@@ -199,10 +199,10 @@ pub(crate) struct State {
     pub next_step: u32,
     pub next_task: u32,
     pub(crate) next_snapshot: u32,
-    next_gate: u32,
+    pub(crate) next_gate: u32,
     pub tasks: BTreeMap<TaskId, Task>,
     pub steps: BTreeMap<StepId, StepState>,
-    events: Vec<LeadEvent>,
+    pub(crate) events: Vec<LeadEvent>,
     pub human: Vec<String>,
     /// The tasks the last reminder named (Ruling 51).
     reminded: Option<Vec<TaskId>>,
@@ -224,6 +224,8 @@ pub(crate) struct State {
     /// The merge queue (Task 17).
     pub queue: crate::queue::QueueState,
     rng: fastrand::Rng,
+    /// Where the end of the run stands (Task 19).
+    pub(crate) end: crate::end_run::EndState,
 }
 
 /// The supervisor of one lead session.
@@ -248,19 +250,19 @@ pub struct Supervisor {
     pub(crate) reviewer: Option<Arc<dyn Approver>>,
     /// Held by the one policy rebuild running.
     pub(crate) rebuilding: tokio::sync::Mutex<()>,
-    exec: Arc<dyn Exec>,
-    checkouts: Arc<dyn CheckoutFactory>,
+    pub(crate) exec: Arc<dyn Exec>,
+    pub(crate) checkouts: Arc<dyn CheckoutFactory>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) limits: Limits,
-    sidekick: SidekickConfig,
+    pub(crate) sidekick: SidekickConfig,
     pub(crate) attended: bool,
     /// `--approve-exec-config` (Ruling 68), which only an unattended session has.
     pub(crate) approve_exec_config: bool,
     pub(crate) nonces: Arc<Nonces>,
     pub(crate) stored: Arc<StoredBlobs>,
     pub(crate) session_meter: Arc<SpendMeter>,
-    cancel: CancellationToken,
-    parent_env: BTreeMap<String, String>,
+    pub(crate) cancel: CancellationToken,
+    pub(crate) parent_env: BTreeMap<String, String>,
     integration_ref: String,
     cache_ttl: CacheTtl,
     pub(crate) state: Mutex<State>,
@@ -268,7 +270,7 @@ pub struct Supervisor {
     /// The one Running sidekick (Ruling 9).
     slots: Arc<tokio::sync::Semaphore>,
     /// The one gate run at a time, the "heavy commands" limit (Ruling 9).
-    gate_slot: Arc<tokio::sync::Semaphore>,
+    pub(crate) gate_slot: Arc<tokio::sync::Semaphore>,
     /// Run by a driver before it goes idle, for tests.
     before_idle: Mutex<Option<IdleHook>>,
     /// Run by a driver before it captures a task's work, for tests.
@@ -299,6 +301,8 @@ pub struct Supervisor {
     worker_fault: Mutex<Option<TaskId>>,
     /// The session's landings (Task 18).
     pub(crate) landings: crate::landing::Landings<'static>,
+    /// Held while the end of the run runs, so it runs once at a time (Task 19).
+    pub(crate) end_lock: tokio::sync::Mutex<()>,
 }
 
 /// A test hook run at a point in a task's driver.
@@ -485,6 +489,7 @@ impl Supervisor {
                 rebuild_failed: None,
                 queue: Default::default(),
                 rng: fastrand::Rng::with_seed(deps.rng_seed),
+                end: Default::default(),
             }),
             notify: Notify::new(),
             slots: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -503,6 +508,7 @@ impl Supervisor {
             merge_wait: Mutex::new(crate::queue::MERGE_WAIT),
             worker_fault: Mutex::new(None),
             landings: crate::landing::Landings::live(weak.clone(), landing_ctx),
+            end_lock: tokio::sync::Mutex::new(()),
             lead: deps.lead,
         });
         sup.spawn_queue();
@@ -1519,10 +1525,19 @@ impl Supervisor {
         })
         .await
         .ok_or_else(|| "the setup task panicked".to_owned())?;
-        if let Some(mark) = mark
-            && let Some(t) = lock(&self.state).tasks.get_mut(&id)
-        {
-            t.mark = Some(Arc::new(mark));
+        if let Some(mark) = mark {
+            // Its identity is journalled before the sidekick can run (Ruling 73): reconcile
+            // after a restart matches only that.
+            let (dev, ino) = mark.id();
+            let journalled = self.journal(&JournalEntry::MarkCreated {
+                mark: mark.mark().to_owned(),
+                dev,
+                ino,
+            });
+            if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
+                t.mark = Some(Arc::new(mark));
+            }
+            journalled.map_err(|s| s.message())?;
         }
         checkout
     }
@@ -1931,6 +1946,16 @@ impl Supervisor {
                 report: format!("{id} cleanup: {e}"),
             });
         }
+    }
+
+    /// Journals a gate run's marker identity as `MarkCreated` (Ruling 73).
+    pub(crate) fn journal_mark(&self, mark: &str, (dev, ino): (u64, u64)) -> Result<(), String> {
+        self.journal(&JournalEntry::MarkCreated {
+            mark: mark.to_owned(),
+            dev,
+            ino,
+        })
+        .map_err(|s| s.message())
     }
 
     /// The ref pinning task `id`'s base while its checkout exists.
@@ -2449,6 +2474,7 @@ impl Supervisor {
             self.checkouts.clone(),
             self.exec.as_ref(),
             &run,
+            Some(&|m: &str, id: (u64, u64)| self.journal_mark(m, id)),
         )
         .await;
         if token.is_cancelled() {
@@ -2474,9 +2500,11 @@ impl Supervisor {
                 marked: false,
             });
         }
+        // Its own record, apart from `Reconciled`, which only reconcile writes (Task 19).
         for e in &r.cleanup_errors {
-            let _ = self.journal(&JournalEntry::Reconciled {
-                report: format!("gate run {n} cleanup: {e}"),
+            let _ = self.journal(&JournalEntry::GateCleanupFailed {
+                n,
+                error: e.clone(),
             });
         }
         Some(r)
@@ -2823,6 +2851,11 @@ impl Supervisor {
             Err(MoveError::Stopped(s)) => return Err(s.message()),
             Err(MoveError::NoTask) => return Err(format!("there is no task {task}")),
         }
+        // Why, journalled after the move (Rulings 4 and 64).
+        let _ = self.journal(&JournalEntry::Cancelled {
+            task,
+            reason: reason.to_owned(),
+        });
         self.stop_processes(task).await;
         // Its merge-gate run is killed by its mark through the cancel token; the merge has
         // stopped before the cancel returns.
@@ -2861,7 +2894,7 @@ impl Supervisor {
     }
 
     /// The lead's cancel token fired (Ruling 64): every live task is cancelled.
-    async fn interrupt(&self) {
+    pub(crate) async fn interrupt(&self) {
         let live: Vec<TaskId> = lock(&self.state)
             .tasks
             .values()
@@ -2899,6 +2932,8 @@ impl Supervisor {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            // Whether nothing is live in a `-p` run, so its end runs (Rulings 34 and 51).
+            let mut end = false;
             {
                 let mut st = lock(&self.state);
                 // Events are taken only here, under the lock that a merge's event and its
@@ -2928,10 +2963,12 @@ impl Supervisor {
                         .filter(|t| t.state.awaits_lead())
                         .map(|t| t.id)
                         .collect();
-                    if waiting.is_empty() {
+                    if waiting.is_empty() && self.attended {
                         return None;
                     }
-                    if st.reminded.as_ref() == Some(&waiting) {
+                    if waiting.is_empty() {
+                        end = true;
+                    } else if st.reminded.as_ref() == Some(&waiting) {
                         if !self.attended {
                             for id in &waiting {
                                 if matches!(
@@ -2950,12 +2987,21 @@ impl Supervisor {
                         }
                         st.reminded = None;
                         st.events.clear();
-                        return None;
+                        if self.attended {
+                            return None;
+                        }
+                        end = true;
+                    } else {
+                        let text = self.reminder(&st, &waiting);
+                        st.reminded = Some(waiting);
+                        return Some(vec![LeadEvent::runtime(text)]);
                     }
-                    let text = self.reminder(&st, &waiting);
-                    st.reminded = Some(waiting);
-                    return Some(vec![LeadEvent::runtime(text)]);
                 }
+            }
+            if end {
+                // The end of the run: `None` once it is done, or the events that need the
+                // lead (Ruling 54's first final-gate failure).
+                return self.end_in_wait().await;
             }
             tokio::select! {
                 _ = cancel.cancelled() => return None,

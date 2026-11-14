@@ -1,0 +1,1090 @@
+//! Reconcile end to end (Task 19): a session that ended mid-flight, as a crash leaves it, is
+//! settled by `reconcile::run`: its marked processes killed, its unmarked ones reported, its
+//! landing and revert intents settled, its gate runs cleaned up, its orphans parked and its
+//! merge-queue entries finished, with fake providers, a fixture repo and real processes.
+
+mod common;
+
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::sup::*;
+use common::{brief, git};
+use fusor_git::task_fs::create_private_dir;
+use fusor_git::{BorrowerFactory, CheckoutFactory, TasksRoot};
+use fusor_protocol::journal::{HoldReason, JournalEntry, LandingId, LandingKind};
+use fusor_protocol::plan::PlanEntry;
+use fusor_protocol::task::{GitSha, TaskBrief, TaskId, TaskState};
+use fusor_store::{SessionId, SessionStore};
+use fusor_supervisor::Limits;
+use fusor_supervisor::landing::{
+    LandingOutcome, LandingState, Resolution, Resolver, RevertOutcome, WriteFault,
+};
+use fusor_supervisor::queue::QueueDeps;
+use fusor_supervisor::reconcile::{self, ReconcileReport};
+use fusor_tools::LocalExec;
+use fusor_tools::reap::{self, TaskMark};
+use serde_json::json;
+
+// ---- helpers ----
+
+/// A file's identity as `TaskMark::id` gives it: macOS reports a vnode's device as 32 bits.
+fn file_id(p: &Path) -> (u64, u64) {
+    let m = std::fs::symlink_metadata(p).unwrap();
+    #[cfg(target_os = "macos")]
+    let dev = u64::from(m.dev() as u32);
+    #[cfg(not(target_os = "macos"))]
+    let dev = m.dev();
+    (dev, m.ino())
+}
+
+/// Every `MarkCreated`, in order, as `(index in the journal, mark, identity)`.
+fn marks(j: &[JournalEntry]) -> Vec<(usize, String, (u64, u64))> {
+    j.iter()
+        .enumerate()
+        .filter_map(|(i, e)| match e {
+            JournalEntry::MarkCreated { mark, dev, ino } => Some((i, mark.clone(), (*dev, *ino))),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Waits up to 90 s for `f`.
+async fn until(what: &str, mut f: impl FnMut() -> bool) {
+    let end = std::time::Instant::now() + Duration::from_secs(90);
+    while !f() {
+        assert!(
+            std::time::Instant::now() < end,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A session as a crash leaves it: its journal, refs, task directories and processes stay,
+/// nothing is cleaned up, and its lock is free.
+struct Crashed {
+    repo: Repo,
+    session: String,
+    integration_ref: String,
+    tasks: PathBuf,
+}
+
+impl Crashed {
+    fn id(&self) -> SessionId {
+        self.session.parse().unwrap()
+    }
+
+    fn journal(&self) -> Vec<JournalEntry> {
+        self.repo.journal(&self.session)
+    }
+
+    fn tip(&self) -> GitSha {
+        self.repo
+            .harness
+            .resolve(&self.integration_ref)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn task_dir(&self, t: u32) -> PathBuf {
+        self.tasks.join(&self.session).join(format!("t{t}"))
+    }
+
+    fn user_file(&self, p: &str) -> Option<String> {
+        fs::read_to_string(self.repo.user.join(p)).ok()
+    }
+
+    fn deps(&self) -> QueueDeps {
+        let tasks = TasksRoot::open(&self.tasks).unwrap();
+        QueueDeps {
+            store: self.repo.store.clone(),
+            harness: self.repo.harness.clone(),
+            exec: Arc::new(LocalExec),
+            checkouts: Arc::new(BorrowerFactory::new(self.repo.harness.clone(), &tasks))
+                as Arc<dyn CheckoutFactory>,
+            limits: Limits::default(),
+            tasks,
+            user: self.repo.repo.clone(),
+            parent_env: [
+                ("PATH".to_owned(), std::env::var("PATH").unwrap()),
+                (
+                    "HOME".to_owned(),
+                    self.repo.home.to_string_lossy().into_owned(),
+                ),
+            ]
+            .into(),
+            keep_remote: false,
+        }
+    }
+
+    /// `reconcile::run` over the repo, finishing queue entries when `finish`.
+    async fn reconcile(&self, finish: bool) -> ReconcileReport {
+        let deps = self.deps();
+        let r = tokio::time::timeout(
+            Duration::from_secs(120),
+            reconcile::run(
+                &self.repo.store,
+                &self.repo.paths(None),
+                &self.repo.repo,
+                finish.then_some(&deps),
+            ),
+        )
+        .await
+        .expect("reconcile did not finish within 120 s");
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        r
+    }
+
+    /// The user's revert of `landing`, as `fusor land revert` runs it.
+    async fn revert(&self, landing: u32) -> RevertOutcome {
+        let lock = self.repo.store.lock_session(&self.id()).unwrap().unwrap();
+        fusor_supervisor::landing::revert(
+            self.repo.store.clone(),
+            &lock,
+            self.repo.harness.clone(),
+            self.repo.repo.clone(),
+            LandingId(landing),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn landings(&self) -> Vec<fusor_supervisor::landing::LandingInfo> {
+        let lock = self.repo.store.lock_session(&self.id()).unwrap().unwrap();
+        fusor_supervisor::landing::Landings::open(
+            self.repo.store.clone(),
+            &lock,
+            self.repo.harness.clone(),
+            self.repo.repo.clone(),
+            &self.id(),
+        )
+        .unwrap()
+        .list()
+    }
+}
+
+/// Drops the live supervisor and everything holding it, as a crash would, and waits until
+/// the session's lock is free.
+async fn crash(h: H) -> Crashed {
+    let session = h.lead_id();
+    let integration_ref = h.sup.integration_ref().to_owned();
+    let tasks = h.sup.tasks_root().to_path_buf();
+    let H {
+        repo,
+        sup,
+        inbox,
+        lead,
+        router,
+        ..
+    } = h;
+    drop(inbox);
+    drop(router);
+    drop(lead);
+    drop(sup);
+    let id: SessionId = session.parse().unwrap();
+    until("the session's lock to be free", || {
+        repo.store.lock_session(&id).unwrap().is_some()
+    })
+    .await;
+    Crashed {
+        repo,
+        session,
+        integration_ref,
+        tasks,
+    }
+}
+
+/// A process the test started, killed when dropped.
+struct Proc(Child);
+
+impl Proc {
+    fn pid(&self) -> i32 {
+        self.0.id() as i32
+    }
+
+    fn alive(&mut self) -> bool {
+        matches!(self.0.try_wait(), Ok(None))
+    }
+
+    /// Waits up to 30 s for it to die.
+    async fn dies(&mut self) -> bool {
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        while self.alive() {
+            if std::time::Instant::now() >= end {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        true
+    }
+}
+
+impl Drop for Proc {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// `sleep 60` holding `marker` open on its standard input: marked by descriptor.
+fn holding(marker: &Path, cwd: &Path) -> Proc {
+    let f = fs::File::open(marker).unwrap();
+    Proc(
+        Command::new("sleep")
+            .arg("60")
+            .current_dir(cwd)
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap())
+            .stdin(Stdio::from(f))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    )
+}
+
+/// A sidekick script writing each `(path, content)`, reading it first when `read` says so,
+/// then reporting Done.
+fn writes(
+    files: &[(&str, &str)],
+    read: bool,
+) -> Vec<Result<fusor_agent::ScriptedTurn, fusor_provider::ProviderError>> {
+    let mut s = Vec::new();
+    for (i, (p, c)) in files.iter().enumerate() {
+        if read {
+            s.push(call(&format!("r{i}"), "Read", json!({"file_path": p})));
+        }
+        s.push(call(
+            &format!("w{i}"),
+            "Write",
+            json!({"file_path": p, "content": c}),
+        ));
+    }
+    s.push(call("rep", "Report", report("done")));
+    s
+}
+
+/// Starts `task` writing `files` and waits for its result in Review.
+async fn to_review(h: &H, task: &str, files: &[(&str, &str)], read: bool, b: &TaskBrief) {
+    h.router.sidekick(task, writes(files, read));
+    let s = h.add_step(&format!("step of {task}")).await;
+    let out = h.start(&s, b).await;
+    assert!(!out.is_error, "{}", out.content);
+    let n: u32 = task[1..].parse().unwrap();
+    h.until_state_within(n, TaskState::Review, 90).await;
+    until(&format!("{task}'s result"), || {
+        h.journal()
+            .iter()
+            .any(|e| matches!(e, JournalEntry::TaskResult { task: t, .. } if *t == TaskId(n)))
+    })
+    .await;
+}
+
+async fn accept(h: &H, task: &str) {
+    let out = h
+        .tool("TaskReview", json!({"action": "accept", "task": task}))
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+}
+
+/// [`to_review`], accepted and merged.
+async fn merge(h: &H, task: &str, files: &[(&str, &str)], read: bool) {
+    let names: Vec<&str> = files.iter().map(|f| f.0).collect();
+    let b = brief(&names, &[&format!("test -f {}", names[0])], false);
+    to_review(h, task, files, read, &b).await;
+    accept(h, task).await;
+    let n: u32 = task[1..].parse().unwrap();
+    h.until_state_within(n, TaskState::Merged, 90).await;
+    until("the merge to end", || h.sup.merging_for_tests().is_none()).await;
+}
+
+/// The lead's safe point: landings run here.
+async fn safe_point(h: &H) {
+    h.inbox.at_safe_point().await;
+}
+
+fn count(j: &[JournalEntry], f: impl Fn(&JournalEntry) -> bool) -> usize {
+    j.iter().filter(|e| f(e)).count()
+}
+
+fn supersedes(j: &[JournalEntry]) -> usize {
+    count(j, |e| {
+        matches!(
+            e,
+            JournalEntry::Plan {
+                entry: PlanEntry::Supersede { .. }
+            }
+        )
+    })
+}
+
+fn reverted(j: &[JournalEntry], id: u32) -> Vec<Vec<PathBuf>> {
+    j.iter()
+        .filter_map(|e| match e {
+            JournalEntry::LandingReverted {
+                landing,
+                unrestored,
+                ..
+            } if *landing == LandingId(id) => Some(unrestored.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn ugit(c: &Crashed, args: &[&str]) -> String {
+    git(&c.repo.home, &c.repo.user, args)
+}
+
+fn stages(user: &Path) -> Vec<String> {
+    fs::read_dir(user)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".fusor-") && n.ends_with(".stage"))
+        .collect()
+}
+
+/// Runs a revert of `id` in a task of its own that "dies" at a hook: it ends in a panic.
+async fn revert_dies(h: &H, id: u32) {
+    let sup = h.sup.clone();
+    let r = tokio::spawn(async move {
+        sup.landings()
+            .resolve(LandingId(id), Resolution::Revert, Resolver::User)
+            .await
+    })
+    .await;
+    // It dies in the task (a hook on the async path) or in its blocking write (the
+    // landing reports the panic): either way no `LandingReverted` follows its intent.
+    assert!(
+        matches!(r, Err(_) | Ok(Err(_))),
+        "the revert did not die: {r:?}"
+    );
+}
+
+const XY: &[(&str, &str)] = &[("x.txt", "x\n"), ("y.txt", "y\n")];
+
+/// A session whose t1 changed x.txt and y.txt (both in the first commit) and landed.
+async fn landed_xy() -> H {
+    let h = H::try_new(Repo::with(XY), Opts::default()).await.unwrap();
+    merge(&h, "t1", &[("x.txt", "X\n"), ("y.txt", "Y\n")], true).await;
+    safe_point(&h).await;
+    assert_eq!(
+        h.sup.landings().list()[0].state,
+        LandingState::Landed,
+        "{:?}",
+        h.journal()
+    );
+    h
+}
+
+// ---- marker identities ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn marker_identities_are_journalled_when_made() {
+    // Reconcile after a restart matches only identities journalled when the markers were
+    // made (Ruling 73): the task's, and each gate run's, after its `GateRun` and before any
+    // command could hold it.
+    let h = H::new(Opts::default()).await;
+    h.router.sidekick("t1", writes_done("ok"));
+    let s = h.add_step("x").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    h.until_state_within(1, TaskState::Review, 90).await;
+    let j = h.journal();
+    let m = marks(&j);
+    let session = h.lead_id();
+    let task = file_id(&h.task_dir(1).join("mark"));
+    assert!(
+        m.iter()
+            .any(|(_, mk, id)| *mk == format!("{session}/t1") && *id == task),
+        "{m:?}"
+    );
+    let runs: Vec<(usize, u32)> = j
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| match e {
+            JournalEntry::GateRun { n, .. } => Some((i, *n)),
+            _ => None,
+        })
+        .collect();
+    assert!(!runs.is_empty());
+    for (at, n) in runs {
+        let mk = format!("{session}/g{n}");
+        let (i, _, _) = m
+            .iter()
+            .find(|(_, x, _)| *x == mk)
+            .unwrap_or_else(|| panic!("no MarkCreated for {mk}: {m:?}"));
+        assert!(*i > at, "{mk} journalled before its GateRun");
+    }
+}
+
+// ---- the merge queue ----
+
+/// A session left with t1 (`files`, accepted by `test -f <first>`) in the merge queue, as a
+/// crash leaves it: the live queue is held so it never runs.
+async fn crashed_in_queue(files: &[(&str, &str)]) -> Crashed {
+    let h = H::new(Opts::default()).await;
+    h.sup.hold_queue_for_tests(true);
+    let names: Vec<&str> = files.iter().map(|f| f.0).collect();
+    let b = brief(&names, &[&format!("test -f {}", names[0])], false);
+    to_review(&h, "t1", files, false, &b).await;
+    accept(&h, "t1").await;
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::MergeQueue));
+    crash(h).await
+}
+
+fn merges(j: &[JournalEntry]) -> (usize, usize) {
+    (
+        count(j, |e| matches!(e, JournalEntry::MergeIntent { .. })),
+        count(j, |e| matches!(e, JournalEntry::Merged { .. })),
+    )
+}
+
+/// The `Reconciled` landings in the journal, as `(landing, task, flags)`.
+fn reconciled_landings(j: &[JournalEntry]) -> Vec<(LandingId, TaskId, usize)> {
+    j.iter()
+        .filter_map(|e| match e {
+            JournalEntry::LandingHeld {
+                landing,
+                reason: HoldReason::Reconciled { flags },
+                ..
+            } => {
+                let task = j.iter().find_map(|q| match q {
+                    JournalEntry::LandingQueued {
+                        landing: l,
+                        kind: LandingKind::Merge { task, .. },
+                    } if l == landing => Some(*task),
+                    _ => None,
+                })?;
+                Some((*landing, task, flags.len()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_never_applies_a_merge_twice() {
+    // Review Focus 5: a crash after `update-ref` but before `Merged` is journalled.
+    let h = H::new(Opts::default()).await;
+    let (hr, iref, store, lead) = (
+        h.repo.harness.clone(),
+        h.sup.integration_ref().to_owned(),
+        h.repo.store.clone(),
+        h.lead_id(),
+    );
+    let died = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let d = died.clone();
+    h.sup.set_before_advance(Box::new(move |_| {
+        let (hr, iref, store, lead, d) = (
+            hr.clone(),
+            iref.clone(),
+            store.clone(),
+            lead.clone(),
+            d.clone(),
+        );
+        Box::pin(async move {
+            // The advance happens; the process dies before anything is journalled after it.
+            let j: Vec<JournalEntry> = store
+                .read_journal(&lead.parse().unwrap())
+                .unwrap()
+                .into_iter()
+                .map(|r| r.entry)
+                .collect();
+            let (before, commit) = j
+                .iter()
+                .rev()
+                .find_map(|e| match e {
+                    JournalEntry::MergeIntent {
+                        tip_before, commit, ..
+                    } => Some((tip_before.clone(), commit.clone())),
+                    _ => None,
+                })
+                .unwrap();
+            hr.update_ref(&iref, &commit, Some(&before)).unwrap();
+            d.store(true, std::sync::atomic::Ordering::SeqCst);
+            panic!("test: the process dies after its update-ref");
+        })
+    }));
+    to_review(&h, "t1", &[("done.txt", "done\n")], false, &done_brief()).await;
+    accept(&h, "t1").await;
+    until("the merge to die", || {
+        died.load(std::sync::atomic::Ordering::SeqCst)
+    })
+    .await;
+    let c = crash(h).await;
+    let tip = c.tip();
+    assert_eq!(merges(&c.journal()), (1, 0));
+    let r = c.reconcile(true).await;
+    let j = c.journal();
+    assert_eq!(merges(&j), (1, 1), "merged twice");
+    assert_eq!(c.tip(), tip, "a second commit");
+    assert_eq!(r.sessions[0].merged, vec![(TaskId(1), LandingId(1))]);
+    assert_eq!(reconciled_landings(&j).len(), 1);
+    // Again: nothing more.
+    c.reconcile(true).await;
+    let j = c.journal();
+    assert_eq!(merges(&j), (1, 1));
+    assert_eq!(reconciled_landings(&j).len(), 1);
+    assert_eq!(c.tip(), tip);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_finishes_merge_queue_entries() {
+    // Without `finish_queue` (`fusor land apply` and `revert`): reported, state kept.
+    let c = crashed_in_queue(&[("done.txt", "done\n")]).await;
+    let tip = c.tip();
+    let r = c.reconcile(false).await;
+    assert_eq!(r.sessions[0].queued, vec![TaskId(1)]);
+    assert!(r.sessions[0].merged.is_empty());
+    assert_eq!(merges(&c.journal()), (0, 0));
+    assert_eq!(c.tip(), tip);
+    assert!(reconciled_landings(&c.journal()).is_empty());
+    // With it (`fusor -p`): merged once, and recorded as a landing Held `Reconciled` with
+    // the merge's flags.
+    let r = c.reconcile(true).await;
+    let s = &r.sessions[0];
+    assert_eq!(s.merged, vec![(TaskId(1), LandingId(1))]);
+    assert!(s.queued.is_empty());
+    let j = c.journal();
+    assert_eq!(merges(&j), (1, 1));
+    let rl = reconciled_landings(&j);
+    assert_eq!(rl.len(), 1);
+    assert_eq!((rl[0].0, rl[0].1), (LandingId(1), TaskId(1)));
+    let l = c.landings();
+    assert!(matches!(
+        &l[0].state,
+        LandingState::Held(HoldReason::Reconciled { .. })
+    ));
+    // Nothing reaches the tree until the user lands it.
+    assert_eq!(c.user_file("done.txt"), None);
+}
+
+// ---- processes ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_parks_orphans_kills_leftovers_and_keeps_dirs() {
+    let h = H::new(Opts::default()).await;
+    to_review(&h, "t1", &[("done.txt", "done\n")], false, &done_brief()).await;
+    // A process carrying t1's descriptor mark, outside its directory.
+    let mut p = holding(&h.task_dir(1).join("mark"), Path::new("/"));
+    let c = crash(h).await;
+    let r = c.reconcile(false).await;
+    let s = &r.sessions[0];
+    assert!(p.dies().await, "the marked leftover survived");
+    assert!(
+        s.killed
+            .iter()
+            .any(|l| l.pid == p.pid() && l.marked && l.task == Some(TaskId(1))),
+        "{s:?}"
+    );
+    assert_eq!(s.orphaned, vec![TaskId(1)]);
+    let j = c.journal();
+    assert!(j.iter().any(|e| matches!(
+        e,
+        JournalEntry::TaskMoved { task: TaskId(1), from: TaskState::Review, to: TaskState::Parked, event, .. }
+            if event == "Orphaned"
+    )));
+    assert!(j.iter().any(
+        |e| matches!(e, JournalEntry::Parked { task: TaskId(1), reason } if reason == "orphaned")
+    ));
+    let pid = p.pid();
+    assert!(j.iter().any(|e| matches!(
+        e,
+        JournalEntry::ProcessLeftover { pid: q, marked: true, .. } if *q == pid
+    )));
+    // Its directory and pin are kept, for plan 5's resume.
+    assert!(c.task_dir(1).join("work").is_dir());
+    let pin = format!("refs/fusor/base/{}/t1", c.session);
+    assert!(c.repo.harness.resolve(&pin).unwrap().is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_spares_unmarked_processes_in_kept_task_dirs() {
+    let h = H::new(Opts::default()).await;
+    to_review(&h, "t1", &[("done.txt", "done\n")], false, &done_brief()).await;
+    // A user's process in t1's checkout, carrying no mark.
+    let work = h.task_dir(1).join("work");
+    let mut p = Proc(
+        Command::new("sleep")
+            .arg("60")
+            .current_dir(&work)
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap())
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let c = crash(h).await;
+    let r = c.reconcile(false).await;
+    let s = &r.sessions[0];
+    assert!(p.alive(), "an unmarked process was killed");
+    assert!(
+        s.spared
+            .iter()
+            .any(|l| l.pid == p.pid() && !l.marked && l.task == Some(TaskId(1))),
+        "{s:?}"
+    );
+    assert!(s.killed.iter().all(|l| l.pid != p.pid()));
+    assert!(c.journal().iter().any(
+        |e| matches!(e, JournalEntry::Parked { task: TaskId(1), reason } if reason == "orphaned")
+    ));
+    let pid = p.pid();
+    assert!(c.journal().iter().any(|e| matches!(
+        e,
+        JournalEntry::ProcessLeftover { task: Some(TaskId(1)), pid: q, marked: false, .. } if *q == pid
+    )));
+    assert_eq!(s.orphaned, vec![TaskId(1)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_never_adopts_a_marker_by_its_path() {
+    // Carried item 5: a file put at the marker's path is not the marker journalled, so a
+    // process holding it is not taken for the task's.
+    let h = H::new(Opts::default()).await;
+    to_review(&h, "t1", &[("done.txt", "done\n")], false, &done_brief()).await;
+    let c = crash(h).await;
+    let mark = c.task_dir(1).join("mark");
+    let text = fs::read_to_string(&mark).unwrap();
+    fs::remove_file(&mark).unwrap();
+    fs::write(&mark, &text).unwrap();
+    let mut p = holding(&mark, Path::new("/"));
+    let r = c.reconcile(false).await;
+    let s = &r.sessions[0];
+    assert!(p.alive(), "a process holding a stand-in marker was killed");
+    assert!(s.killed.is_empty(), "{s:?}");
+    assert!(
+        s.spared.iter().any(|l| l.pid == p.pid() && !l.marked),
+        "{s:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_cleans_leftover_gate_runs() {
+    // Review Focus 13: a crash mid gate run, with a `setsid`'d `cd /; sleep` marked
+    // `<s>/g3`, its run directory, its staging directory and its pin.
+    let c = crashed_in_queue(&[("done.txt", "done\n")]).await;
+    let runs = |j: &[JournalEntry]| -> Vec<u32> {
+        j.iter()
+            .filter_map(|e| match e {
+                JournalEntry::GateRun { n, .. } => Some(*n),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(runs(&c.journal()), vec![1, 2]);
+    let tip = c.tip();
+    let root = TasksRoot::open(&c.tasks).unwrap();
+    let session_dir = c.tasks.join(&c.session);
+    let gates = session_dir.join(".gates");
+    let pin = format!("refs/fusor/gate/{}/3", c.session);
+    let mut p = {
+        let lock = c.repo.store.lock_session(&c.id()).unwrap().unwrap();
+        let store: &SessionStore = &c.repo.store;
+        store
+            .journal_append(
+                &lock,
+                &JournalEntry::GateRun {
+                    n: 3,
+                    task: Some(TaskId(1)),
+                    commit: tip.clone(),
+                },
+            )
+            .unwrap();
+        if !gates.is_dir() {
+            create_private_dir(&root, &session_dir, ".gates").unwrap();
+        }
+        let run = create_private_dir(&root, &gates, "3").unwrap();
+        fs::create_dir_all(gates.join("logs").join("3")).unwrap();
+        let mark = TaskMark::create(&root, &run, &format!("{}/g3", c.session)).unwrap();
+        let (dev, ino) = mark.id();
+        store
+            .journal_append(
+                &lock,
+                &JournalEntry::MarkCreated {
+                    mark: mark.mark().to_owned(),
+                    dev,
+                    ino,
+                },
+            )
+            .unwrap();
+        c.repo.harness.pin(&pin, &tip).unwrap();
+        let f = fs::File::open(run.join("mark")).unwrap();
+        let p = Proc(
+            Command::new("perl")
+                .args([
+                    "-MPOSIX",
+                    "-e",
+                    "POSIX::setsid(); chdir '/'; exec @ARGV",
+                    "sleep",
+                    "60",
+                ])
+                .current_dir(&run)
+                .stdin(Stdio::from(f))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        // Once it runs `sleep`, holding the marker from `/`, the "crash" drops the marker.
+        let pid = p.pid();
+        until("the escapee to run", || {
+            reap::processes_in(&run, &[&mark])
+                .found
+                .iter()
+                .any(|f| f.pid.as_raw_nonzero().get() == pid && f.cmd.contains("sleep"))
+        })
+        .await;
+        drop(mark);
+        p
+    };
+    let r = c.reconcile(true).await;
+    let s = &r.sessions[0];
+    assert!(p.dies().await, "the gate run's escapee survived");
+    assert!(s.killed.iter().any(|l| l.pid == p.pid()), "{s:?}");
+    assert!(!gates.join("3").exists());
+    assert!(!gates.join("logs").join("3").exists());
+    assert!(c.repo.harness.resolve(&pin).unwrap().is_none());
+    assert_eq!(s.gate_runs, vec![3]);
+    // The queue entry then finished, its gate runs numbered on from the journal: no EEXIST.
+    assert_eq!(s.merged, vec![(TaskId(1), LandingId(1))]);
+    let after = runs(&c.journal());
+    assert_eq!(&after[..3], &[1, 2, 3]);
+    assert_eq!(after[3], 4, "{after:?}");
+    // The cleanup of the gate runs came before the entry's first gate run.
+    let j = c.journal();
+    let killed_at = j
+        .iter()
+        .position(|e| matches!(e, JournalEntry::ProcessLeftover { pid: q, .. } if *q == p.pid()))
+        .unwrap();
+    let g4 = j
+        .iter()
+        .position(|e| matches!(e, JournalEntry::GateRun { n: 4, .. }))
+        .unwrap();
+    assert!(killed_at < g4);
+}
+
+// ---- landings ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_removes_landing_temp_files() {
+    let h = H::new(Opts::default()).await;
+    merge(&h, "t1", &[("a.txt", "a\n"), ("b.txt", "b\n")], false).await;
+    h.sup
+        .landings()
+        .set_write_fault_for_tests(Some(WriteFault::CrashAtRename("b.txt".into())));
+    safe_point(&h).await;
+    assert_eq!(h.sup.landings().list()[0].state, LandingState::Interrupted);
+    let c = crash(h).await;
+    assert_eq!(stages(&c.repo.user).len(), 1, "the crash left no stage");
+    let r = c.reconcile(false).await;
+    assert_eq!(stages(&c.repo.user), Vec::<String>::new());
+    assert_eq!(r.sessions[0].landings.len(), 1);
+    assert_eq!(r.sessions[0].landings[0].state, LandingState::Landed);
+    assert_eq!(c.user_file("a.txt").as_deref(), Some("a\n"));
+    assert_eq!(c.user_file("b.txt").as_deref(), Some("b\n"));
+    let j = c.journal();
+    assert_eq!(
+        count(&j, |e| matches!(
+            e,
+            JournalEntry::Landed {
+                landing: LandingId(1),
+                ..
+            }
+        )),
+        1
+    );
+    let l = c.landings();
+    assert_eq!(l[0].state, LandingState::Landed);
+    // Both files count as landed, the one written before the crash too, so a revert
+    // restores both.
+    assert_eq!(l[0].landed, vec![PathBuf::from("a.txt"), "b.txt".into()]);
+    // Settled for good: a second reconcile does nothing to it.
+    let r = c.reconcile(false).await;
+    assert!(r.sessions[0].landings.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_settles_a_partial_landing_with_a_user_edit() {
+    let h = H::new(Opts::default()).await;
+    merge(
+        &h,
+        "t1",
+        &[("f1.txt", "1\n"), ("f2.txt", "2\n"), ("f3.txt", "3\n")],
+        false,
+    )
+    .await;
+    h.sup
+        .landings()
+        .set_write_fault_for_tests(Some(WriteFault::CrashAtRename("f2.txt".into())));
+    safe_point(&h).await;
+    let c = crash(h).await;
+    assert_eq!(c.user_file("f1.txt").as_deref(), Some("1\n"));
+    assert_eq!(c.user_file("f2.txt"), None);
+    // The user writes file 3 meanwhile.
+    fs::write(c.repo.user.join("f3.txt"), "mine\n").unwrap();
+    let r = c.reconcile(false).await;
+    let s = &r.sessions[0].landings[0];
+    assert_eq!(
+        s.state,
+        LandingState::Held(HoldReason::TreeMoved {
+            paths: vec!["f3.txt".into()],
+            landed_paths: vec!["f1.txt".into()],
+        })
+    );
+    assert_eq!(c.user_file("f2.txt"), None, "a write after the moved check");
+    assert_eq!(c.user_file("f3.txt").as_deref(), Some("mine\n"));
+    // The revert restores file 1 only.
+    let out = c.revert(1).await;
+    assert!(
+        matches!(out, RevertOutcome::Reverted { ref restored, .. } if *restored == vec![PathBuf::from("f1.txt")]),
+        "{out:?}"
+    );
+    assert_eq!(c.user_file("f1.txt"), None);
+    assert_eq!(c.user_file("f3.txt").as_deref(), Some("mine\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn landing_crash_then_branch_switch_is_held() {
+    let h = H::new(Opts::default()).await;
+    merge(&h, "t1", &[("f1.txt", "1\n"), ("f2.txt", "2\n")], false).await;
+    h.sup
+        .landings()
+        .set_write_fault_for_tests(Some(WriteFault::CrashAtRename("f2.txt".into())));
+    safe_point(&h).await;
+    let c = crash(h).await;
+    // A branch with the same contents.
+    ugit(&c, &["checkout", "-q", "-b", "other"]);
+    let intents =
+        |j: &[JournalEntry]| count(j, |e| matches!(e, JournalEntry::LandingIntent { .. }));
+    let before = intents(&c.journal());
+    let r = c.reconcile(false).await;
+    // The branch check comes before any roll-forward: no new intent either.
+    assert_eq!(intents(&c.journal()), before);
+    assert_eq!(
+        r.sessions[0].landings[0].state,
+        LandingState::Held(HoldReason::BranchChanged {
+            landed_paths: vec!["f1.txt".into()],
+        })
+    );
+    assert_eq!(c.user_file("f1.txt").as_deref(), Some("1\n"));
+    assert_eq!(c.user_file("f2.txt"), None, "written on another branch");
+    // Back on the session's branch, the user reverts: file 1 is restored.
+    ugit(&c, &["checkout", "-q", "main"]);
+    let out = c.revert(1).await;
+    assert!(matches!(out, RevertOutcome::Reverted { .. }), "{out:?}");
+    assert_eq!(c.user_file("f1.txt"), None);
+    assert_eq!(c.user_file("f2.txt"), None);
+}
+
+// ---- reverts ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revert_crash_after_the_ref_moves_finishes_once() {
+    let h = landed_xy().await;
+    h.sup
+        .landings()
+        .set_after_revert_advance_for_tests(Some(Box::new(|| {
+            panic!("test: the process dies after the revert's advance")
+        })));
+    revert_dies(&h, 1).await;
+    let c = crash(h).await;
+    let tip = c.tip();
+    let j = c.journal();
+    assert_eq!(supersedes(&j), 0);
+    assert!(reverted(&j, 1).is_empty());
+    let r = c.reconcile(false).await;
+    let j = c.journal();
+    assert_eq!(c.tip(), tip, "the ref moved again");
+    assert_eq!(supersedes(&j), 1);
+    assert_eq!(reverted(&j, 1), vec![Vec::<PathBuf>::new()]);
+    assert_eq!(c.user_file("x.txt").as_deref(), Some("x\n"));
+    assert_eq!(c.user_file("y.txt").as_deref(), Some("y\n"));
+    assert_eq!(r.sessions[0].landings[0].state, LandingState::Reverted);
+    let pin = format!("refs/fusor/revert/{}/L1", c.session);
+    assert!(c.repo.harness.resolve(&pin).unwrap().is_none());
+    // Settled: nothing more on another pass.
+    c.reconcile(false).await;
+    let j = c.journal();
+    assert_eq!(supersedes(&j), 1);
+    assert_eq!(reverted(&j, 1).len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revert_crash_then_branch_switch_is_held() {
+    let h = landed_xy().await;
+    h.sup
+        .landings()
+        .set_after_revert_advance_for_tests(Some(Box::new(|| {
+            panic!("test: the process dies after the revert's advance")
+        })));
+    revert_dies(&h, 1).await;
+    let c = crash(h).await;
+    let tip = c.tip();
+    ugit(&c, &["checkout", "-q", "-b", "other"]);
+    let r = c.reconcile(false).await;
+    let s = &r.sessions[0].landings[0];
+    assert_eq!(s.state, LandingState::Reverted);
+    assert_eq!(s.moved, vec![PathBuf::from("x.txt"), "y.txt".into()]);
+    let j = c.journal();
+    assert_eq!(
+        reverted(&j, 1),
+        vec![vec![PathBuf::from("x.txt"), "y.txt".into()]]
+    );
+    assert_eq!(c.user_file("x.txt").as_deref(), Some("X\n"));
+    assert_eq!(c.user_file("y.txt").as_deref(), Some("Y\n"));
+    assert_eq!(supersedes(&j), 1);
+    // Back on the branch, a revert restores both, with no second commit or Supersede.
+    ugit(&c, &["checkout", "-q", "main"]);
+    let out = c.revert(1).await;
+    assert!(matches!(out, RevertOutcome::Reverted { .. }), "{out:?}");
+    assert_eq!(c.user_file("x.txt").as_deref(), Some("x\n"));
+    assert_eq!(c.user_file("y.txt").as_deref(), Some("y\n"));
+    assert_eq!(c.tip(), tip);
+    assert_eq!(supersedes(&c.journal()), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revert_crash_mid_restore_rolls_forward() {
+    for edit in [false, true] {
+        let h = landed_xy().await;
+        h.sup
+            .landings()
+            .set_write_fault_for_tests(Some(WriteFault::CrashAtRename("y.txt".into())));
+        revert_dies(&h, 1).await;
+        let c = crash(h).await;
+        assert_eq!(c.user_file("x.txt").as_deref(), Some("x\n"));
+        assert_eq!(c.user_file("y.txt").as_deref(), Some("Y\n"));
+        if edit {
+            fs::write(c.repo.user.join("y.txt"), "mine\n").unwrap();
+        }
+        let r = c.reconcile(false).await;
+        let s = &r.sessions[0].landings[0];
+        let j = c.journal();
+        assert_eq!(supersedes(&j), 1);
+        if edit {
+            // Reported Tree moved, its bytes kept.
+            assert_eq!(s.moved, vec![PathBuf::from("y.txt")]);
+            assert_eq!(reverted(&j, 1), vec![vec![PathBuf::from("y.txt")]]);
+            assert_eq!(c.user_file("y.txt").as_deref(), Some("mine\n"));
+        } else {
+            assert!(s.moved.is_empty(), "{s:?}");
+            assert_eq!(reverted(&j, 1), vec![Vec::<PathBuf>::new()]);
+            assert_eq!(c.user_file("y.txt").as_deref(), Some("y\n"));
+        }
+        assert_eq!(c.user_file("x.txt").as_deref(), Some("x\n"));
+        assert_eq!(stages(&c.repo.user), Vec::<String>::new());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revert_crash_before_landing_reverted_records_it_once() {
+    let h = landed_xy().await;
+    h.sup
+        .landings()
+        .set_before_reverted_for_tests(Some(Box::new(|| {
+            panic!("test: the process dies before LandingReverted")
+        })));
+    revert_dies(&h, 1).await;
+    let c = crash(h).await;
+    let tip = c.tip();
+    let j = c.journal();
+    assert_eq!(supersedes(&j), 1);
+    assert_eq!(c.user_file("x.txt").as_deref(), Some("x\n"));
+    c.reconcile(false).await;
+    let j = c.journal();
+    assert_eq!(reverted(&j, 1), vec![Vec::<PathBuf>::new()]);
+    assert_eq!(supersedes(&j), 1, "a second Supersede");
+    assert_eq!(c.tip(), tip, "a second commit");
+    let pin = format!("refs/fusor/revert/{}/L1", c.session);
+    assert!(c.repo.harness.resolve(&pin).unwrap().is_none());
+    assert_eq!(c.landings()[0].state, LandingState::Reverted);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abandoned_revert_is_never_rolled_forward() {
+    // Carried item 2: `RevertAbandoned` is a revert intent's terminal record.
+    let h = landed_xy().await;
+    let (hr, iref, session) = (
+        h.repo.harness.clone(),
+        h.sup.integration_ref().to_owned(),
+        h.lead_id(),
+    );
+    // The ref moves under the revert on each try, so it never advances and is abandoned.
+    h.sup
+        .landings()
+        .set_before_revert_advance_for_tests(Some(Box::new(move || {
+            let t = hr.resolve(&iref).unwrap().unwrap();
+            let name = format!("refs/fusor/test/{session}/moved");
+            let stream = format!(
+                "commit {name}\ncommitter T <t@example.com> 0 +0000\ndata 1\n\nfrom {t}\n\
+                 M 100644 inline \"z.txt\"\ndata 2\nz\n\n"
+            );
+            hr.fast_import(stream.as_bytes()).unwrap();
+            let c = hr.resolve(&name).unwrap().unwrap();
+            hr.update_ref(&iref, &c, Some(&t)).unwrap();
+        })));
+    let out = h
+        .sup
+        .landings()
+        .resolve(LandingId(1), Resolution::Revert, Resolver::User)
+        .await;
+    assert!(out.is_err(), "{out:?}");
+    let c = crash(h).await;
+    let abandoned =
+        |j: &[JournalEntry]| count(j, |e| matches!(e, JournalEntry::RevertAbandoned { .. }));
+    assert_eq!(abandoned(&c.journal()), 1);
+    let intents =
+        |j: &[JournalEntry]| count(j, |e| matches!(e, JournalEntry::LandingIntent { .. }));
+    let before = intents(&c.journal());
+    let r = c.reconcile(false).await;
+    assert!(r.sessions[0].landings.is_empty(), "{:?}", r.sessions[0]);
+    let j = c.journal();
+    assert_eq!(abandoned(&j), 1);
+    assert_eq!(intents(&j), before);
+    assert!(reverted(&j, 1).is_empty());
+    assert_eq!(supersedes(&j), 0);
+    assert_eq!(c.user_file("x.txt").as_deref(), Some("X\n"));
+    assert_eq!(c.landings()[0].state, LandingState::Landed);
+    let _ = LandingOutcome::Held {
+        landing: LandingId(1),
+        reason: HoldReason::Requested,
+        stage_kept: None,
+    };
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revert_crash_before_the_ref_moves_is_abandoned() {
+    // The revert's intent is journalled, then the process dies before its advance: its
+    // commit never reached the integration branch, so nothing else was done. Reconcile
+    // abandons it, the landing is as it was, and the pin goes (Ruling 31).
+    let h = landed_xy().await;
+    h.sup
+        .landings()
+        .set_before_revert_advance_for_tests(Some(Box::new(|| {
+            panic!("test: the process dies before the revert's advance")
+        })));
+    revert_dies(&h, 1).await;
+    let c = crash(h).await;
+    let tip = c.tip();
+    let pin = format!("refs/fusor/revert/{}/L1", c.session);
+    assert!(c.repo.harness.resolve(&pin).unwrap().is_some());
+    let r = c.reconcile(false).await;
+    let s = &r.sessions[0].landings[0];
+    assert_eq!(s.state, LandingState::Landed);
+    let j = c.journal();
+    assert_eq!(
+        count(&j, |e| matches!(e, JournalEntry::RevertAbandoned { .. })),
+        1
+    );
+    assert!(reverted(&j, 1).is_empty());
+    assert_eq!(supersedes(&j), 0);
+    assert_eq!(c.tip(), tip);
+    assert!(c.repo.harness.resolve(&pin).unwrap().is_none());
+    assert_eq!(c.user_file("x.txt").as_deref(), Some("X\n"));
+    assert_eq!(c.landings()[0].state, LandingState::Landed);
+}
