@@ -360,3 +360,41 @@ fn commit_edits_sets_and_deletes_paths_by_object_only() {
     }
     assert!(merge::commit_edits(&env.h, &base, &[], "refs/heads/main", "x\n").is_err());
 }
+
+#[test]
+fn commit_edits_refuses_raw_empty_dot_and_dotdot_components() {
+    // `Path::components` folds `a//b`, `a/./b` and `a/` into plain paths; the raw bytes split
+    // on `/` must not hold an empty, `.` or `..` component (Task 19, carried item 7).
+    let env = setup();
+    let blob = env.h.hash_blob(b"x\n").unwrap();
+    for bad in [
+        "a//b", "a/./b", "./a", "a/", "a/.", "a/..", "..", ".", "/a", "a/b/../c", "a\0b",
+    ] {
+        let e = vec![merge::Edit {
+            path: PathBuf::from(bad),
+            entry: Some((0o100644, blob.clone())),
+        }];
+        // Refused by the check itself, before any fast-import stream is built.
+        match merge::commit_edits(&env.h, &env.base, &e, "refs/fusor/test/raw", "x\n") {
+            Err(fusor_git::GitError::Refused(m)) => {
+                assert!(m.contains("is not a plain relative path"), "{bad:?}: {m}")
+            }
+            other => panic!("{bad:?}: {other:?}"),
+        }
+    }
+    // The ref goes through the same check `update_ref` uses.
+    for bad_ref in ["refs/heads/main", "refs/fusorx/a", "fusor/a"] {
+        match merge::commit_edits(&env.h, &env.base, &[], bad_ref, "x\n") {
+            Err(fusor_git::GitError::Refused(m)) => {
+                assert!(m.contains("refs/fusor/"), "{bad_ref}: {m}")
+            }
+            other => panic!("{bad_ref}: {other:?}"),
+        }
+    }
+    // A plain nested path still commits.
+    let e = vec![merge::Edit {
+        path: PathBuf::from("a/b/c.txt"),
+        entry: Some((0o100644, blob)),
+    }];
+    merge::commit_edits(&env.h, &env.base, &e, "refs/fusor/test/raw", "x\n").unwrap();
+}

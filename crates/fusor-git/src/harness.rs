@@ -936,7 +936,7 @@ fn refuse_a_borrower(repos: &Path, user: &UserRepo) -> Result<(), GitError> {
     Ok(())
 }
 
-fn check_ref_name(name: &str) -> Result<(), GitError> {
+pub(crate) fn check_ref_name(name: &str) -> Result<(), GitError> {
     if name.starts_with("refs/fusor/") {
         Ok(())
     } else {
