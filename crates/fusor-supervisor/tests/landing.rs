@@ -3029,3 +3029,75 @@ async fn a_revert_left_by_a_write_error_restores_later() {
     assert_eq!(tip(&h), after_first);
     assert_eq!(revert_counts(&h), (1, 1));
 }
+
+/// L1 held for its flags, then reverted through `landing::revert` from outside the live
+/// session, then t2 merged: L2 is queued behind a landing only the journal knows is settled.
+async fn held_then_reverted_outside_then_merged(h: &H) {
+    // t2 reaches Review before t1 merges, so it is not built on t1's step, which the revert
+    // supersedes (Task 17 would rightly stop a task built on it).
+    for (t, f) in [("t1", "CLAUDE.md"), ("t2", "b.txt")] {
+        h.router.sidekick(t, script(&[(f, "x\n")], &[]));
+        let s = h.add_step(&format!("step of {t}")).await;
+        let out = h
+            .start(&s, &common::brief(&[f], &[&format!("test -f {f}")], false))
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        let n: u32 = t[1..].parse().unwrap();
+        h.until_state_within(n, TaskState::Review, 90).await;
+        until(&format!("{t}'s result"), || {
+            h.journal()
+                .iter()
+                .any(|e| matches!(e, JournalEntry::TaskResult { task, .. } if *task == TaskId(n)))
+        })
+        .await;
+    }
+    let accept = |t: &'static str| async move {
+        let out = h
+            .tool("TaskReview", json!({"action": "accept", "task": t}))
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        let n: u32 = t[1..].parse().unwrap();
+        h.until_state_within(n, TaskState::Merged, 90).await;
+        until("the merge to end", || h.sup.merging_for_tests().is_none()).await;
+    };
+    accept("t1").await;
+    safe_point(h).await;
+    assert!(matches!(held(h, 1), HoldReason::Flagged(_)));
+    let out = revert(
+        h.repo.store.clone(),
+        h.lead.lock(),
+        h.repo.harness.clone(),
+        h.repo.repo.clone(),
+        LandingId(1),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(out, RevertOutcome::Reverted { .. }), "{out:?}");
+    accept("t2").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_landing_behind_one_reverted_outside_lands_at_the_next_safe_point() {
+    // PR #51, Greptile round 4: the safe point reads the journal before deciding whether a
+    // landing can run, so a landing settled from outside no longer blocks the next.
+    let h = H::new(Opts::default()).await;
+    held_then_reverted_outside_then_merged(&h).await;
+    let ev = safe_point(&h).await;
+    assert_eq!(state(&h, 2), LandingState::Landed, "{ev}");
+    assert_eq!(user_file(&h, "b.txt").as_deref(), Some("x\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_landing_behind_one_reverted_outside_lands_in_a_wait() {
+    let h = H::new(Opts::default()).await;
+    held_then_reverted_outside_then_merged(&h).await;
+    let ev: String = h
+        .next_events()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|e| e.text)
+        .collect();
+    assert_eq!(state(&h, 2), LandingState::Landed, "{ev}");
+    assert!(ev.contains("landing=\"L2\" state=\"landed\""), "{ev}");
+}

@@ -1196,6 +1196,19 @@ impl<'a> Landings<'a> {
         self.first_runnable().is_some()
     }
 
+    /// [`Landings::first_runnable`] after reading the journal again under the run lock, so a
+    /// landing settled from outside (`landing::revert` on a live session) no longer stands in
+    /// front of the next (PR #51, Greptile round 4). A journal that cannot be read again is
+    /// an error, and the lead is told (re-review N4).
+    pub async fn next_runnable(&self) -> Result<Option<LandingId>, String> {
+        let _run = self.run.lock().await;
+        if let Err(e) = self.refresh() {
+            self.unreadable_event(&e);
+            return Err(e);
+        }
+        Ok(self.first_runnable())
+    }
+
     /// The first unsettled landing, when it is queued and ready: the one a run would run.
     pub fn first_runnable(&self) -> Option<LandingId> {
         lock_recs(&self.recs)

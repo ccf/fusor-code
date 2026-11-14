@@ -2883,13 +2883,18 @@ impl Supervisor {
         // The landing tried last, so one that cannot run is not run again in a loop.
         let mut tried = None;
         loop {
-            // A landing runs inside the lead's wait, as at its safe points (Task 18).
-            if let Some(id) = self.landings.first_runnable()
-                && tried != Some(id)
-            {
-                tried = Some(id);
-                self.run_landings().await;
-                continue;
+            // A landing runs inside the lead's wait, as at its safe points (Task 18), decided
+            // after the journal is read again.
+            match self.landings.next_runnable().await {
+                Ok(Some(id)) if tried != Some(id) => {
+                    tried = Some(id);
+                    self.run_landings().await;
+                    continue;
+                }
+                Ok(_) => {}
+                // Nothing runs on a journal that cannot be read again: the landing in front
+                // counts as tried, so this wait goes on to the events (re-review N4).
+                Err(_) => tried = self.landings.first_runnable(),
             }
             let notified = self.notify.notified();
             tokio::pin!(notified);
@@ -3122,12 +3127,15 @@ impl Inbox for LeadInbox {
         // ready, with no await after, so a dropped safe point loses none (E1).
         let mut tried = None;
         loop {
-            if let Some(id) = self.0.landings.first_runnable()
-                && tried != Some(id)
-            {
-                tried = Some(id);
-                self.0.run_landings().await;
-                continue;
+            match self.0.landings.next_runnable().await {
+                Ok(Some(id)) if tried != Some(id) => {
+                    tried = Some(id);
+                    self.0.run_landings().await;
+                    continue;
+                }
+                Ok(_) => {}
+                // As in the wait: an unreadable journal counts the landing in front as tried.
+                Err(_) => tried = self.0.landings.first_runnable(),
             }
             if let Some(point) = self.0.lead_safe_point(tried) {
                 return point;
