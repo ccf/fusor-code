@@ -208,7 +208,10 @@ fn exact_rule(c: &SimpleCommand) -> Result<Rule, String> {
         .ok_or("it runs no program")?;
     if SHELLS.contains(&name.as_str())
         || matches!(name.as_str(), "eval" | "source" | "." | "exec")
-        || !nested_scripts(&c.argv).is_empty()
+        || {
+            let (scripts, unread) = nested_scripts(&c.argv);
+            unread || !scripts.is_empty()
+        }
         || {
             let (tail, unjudged) = tail_scripts(&c.argv);
             unjudged || !tail.is_empty()

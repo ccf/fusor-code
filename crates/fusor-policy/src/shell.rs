@@ -40,6 +40,11 @@ pub struct SimpleCommand {
     /// nested script, or as the command `find -exec` or `fd -x` runs. A `cd` there moves
     /// nothing for the commands after it.
     pub detached: bool,
+    /// The child shells it runs in, outermost first: each subshell, pipeline member,
+    /// command or process substitution, background job, nested script and `find -exec`
+    /// command has its own id. Empty in the shell the command line starts in. A `cd` moves
+    /// only its own shell, and a child shell starts where its parent is at that point.
+    pub shell: Vec<u32>,
 }
 
 /// A redirect such as `> out` (`op` `>`, `target` `out`) or `2>&1` (`>&`, `1`). For a
@@ -123,6 +128,7 @@ pub(crate) fn split_commands_marked(cmd: &str) -> Result<Vec<SimpleCommand>, Unp
         0,
         &mut Budget {
             scripts: MAX_PARSED_SCRIPTS,
+            shells: FIRST_SCRIPT_SHELL,
         },
     )
 }
@@ -134,9 +140,21 @@ const MAX_PARSED_SCRIPTS: usize = 64;
 /// The work left to one reading.
 struct Budget {
     scripts: usize,
+    /// The next id for a nested script's or `find -exec` command's shell.
+    shells: u32,
 }
 
+/// The first id given to a nested script's shell; the walker's own ids count up from 1,
+/// so the two never meet at one level.
+const FIRST_SCRIPT_SHELL: u32 = 1 << 30;
+
 impl Budget {
+    /// A new shell id, under the ones the walker gives.
+    fn shell(&mut self) -> u32 {
+        self.shells += 1;
+        self.shells
+    }
+
     /// Takes one nested script's parse from the budget, if any is left.
     fn take(&mut self) -> bool {
         let left = self.scripts > 0;
@@ -184,6 +202,8 @@ fn split_nested(
         code_text: false,
         repeating: 0,
         detaching: 0,
+        shell: Vec::new(),
+        next_shell: 0,
     };
     walker.walk(root, &[])?;
     if walker.evaluates && walker.code_text {
@@ -215,9 +235,9 @@ fn push_with_children(
         return Err(unparseable("commands are nested too deeply"));
     }
     let mut c = c;
-    let nested = nested_scripts(&c.argv);
+    let (nested, unread) = nested_scripts(&c.argv);
     let (tail, overflow) = tail_scripts(&c.argv);
-    c.unjudged |= overflow;
+    c.unjudged |= overflow || unread;
     // Each script is split and its commands may hold scripts again, so their number is
     // bounded at every level (PR #50 review, Greptile round 2). Past the bound the first
     // ones are still judged and the rest leave the command unjudged: deny rules match it
@@ -239,13 +259,25 @@ fn push_with_children(
     // judge the command as written; a script past the cap that does not parse, or one
     // the budget does not reach, leaves the command unjudged.
     let mut children: Vec<SimpleCommand> = Vec::new();
+    // Each script runs in a shell of its own, under the command's.
+    let adopt = |cmds: Vec<SimpleCommand>, shell: Vec<u32>, children: &mut Vec<SimpleCommand>| {
+        children.extend(cmds.into_iter().map(|mut n| {
+            let mut path = shell.clone();
+            path.append(&mut n.shell);
+            n.shell = path;
+            n
+        }));
+    };
     for script in &nested {
         if !budget.take() {
             c.unjudged = true;
             break;
         }
         match split_nested(script, depth + 1, budget) {
-            Ok(cmds) => children.extend(cmds),
+            Ok(cmds) => {
+                let shell = [c.shell.clone(), vec![budget.shell()]].concat();
+                adopt(cmds, shell, &mut children);
+            }
             Err(e) => {
                 c.unparsed_script.get_or_insert(e.reason);
             }
@@ -257,10 +289,14 @@ fn push_with_children(
             break;
         }
         match split_nested(&script, depth + 1, budget) {
-            Ok(cmds) => children.extend(cmds),
+            Ok(cmds) => {
+                let shell = [c.shell.clone(), vec![budget.shell()]].concat();
+                adopt(cmds, shell, &mut children);
+            }
             Err(_) => c.unjudged = true,
         }
     }
+    let exec_shell = c.shell.clone();
     out.push(c);
     out.extend(children.into_iter().map(|mut n| {
         n.repeats |= repeats;
@@ -275,6 +311,7 @@ fn push_with_children(
                 non_literal: true,
                 repeats,
                 detached: true,
+                shell: [exec_shell.clone(), vec![budget.shell()]].concat(),
                 ..Default::default()
             },
             depth + 1,
@@ -447,57 +484,301 @@ pub(crate) const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "mksh",
 /// `runuser -c`, `script -c` and `flock -c`. Every candidate command is read
 /// ([`command_candidates`]), so a wrapper whose options are not understood yields the
 /// script of each later word that may be the command (follow-up L2).
-pub(crate) fn nested_scripts(argv: &[String]) -> Vec<String> {
+pub(crate) fn nested_scripts(argv: &[String]) -> (Vec<String>, bool) {
     let mut out: Vec<String> = Vec::new();
-    // Each wrapper on the way too: `watch` and `flock` are stripped as wrappers, but their
-    // command string is theirs to give.
-    let wrappers = argv.len() - strip_wrappers(argv, Strip::All).len();
-    for script in (0..wrappers)
+    let mut unjudged = false;
+    // Each wrapper on the way too (`watch` and `flock` are stripped as wrappers, but their
+    // command string is theirs to give): the wrappers' own positions only, never a word
+    // an option took as its value (PR #53 review, G3).
+    let (_, _, heads) = strip_detect_heads(argv);
+    for argv in heads
+        .into_iter()
         .map(|k| &argv[k..])
         .chain(command_candidates(argv))
-        .filter_map(nested_script_of)
     {
-        if !out.contains(&script) {
+        let (script, unsure) = nested_of(argv);
+        unjudged |= unsure;
+        if let Some(script) = script
+            && !out.contains(&script)
+        {
             out.push(script);
         }
     }
-    out
+    (out, unjudged)
 }
 
-/// The value of an option that holds a command string: `-c CMD`, a short cluster ending
-/// in `c` (`-qc CMD`, `-lc CMD`), `-cCMD`, or a long option in `longs` as `--opt CMD` or
-/// `--opt=CMD`, anywhere among `args` before `--`.
-fn command_option(args: &[String], short: char, longs: &[&str]) -> Option<String> {
-    let mut words = args.iter();
-    while let Some(a) = words.next() {
+/// How a string wrapper's options are read: the letter and long options that hold its
+/// command string, the options that take a value (as the next word or attached), those
+/// whose value may only be attached, and the plain flags.
+struct CmdOpts {
+    short: char,
+    long: &'static [&'static str],
+    value: &'static [&'static str],
+    optional: &'static [&'static str],
+    flag: &'static [&'static str],
+}
+
+/// The command string among `args`, by `o` (PR #53 review, G2): each option's value is
+/// read first, attached or as the next word, so a value never stands for the command
+/// flag; options may follow operands, as GNU getopt allows. The second value is whether
+/// an option was not known, which leaves the command unjudged.
+fn command_string(args: &[String], o: &CmdOpts) -> (Option<String>, bool) {
+    let mut unsure = false;
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        i += 1;
         if a == "--" {
-            return None;
+            break;
+        }
+        if !a.starts_with('-') || a == "-" {
+            continue;
         }
         if a.starts_with("--") {
-            let (name, value) = match a.split_once('=') {
+            let (name, held) = match a.split_once('=') {
                 Some((n, v)) => (n, Some(v)),
                 None => (a.as_str(), None),
             };
-            if longs.contains(&name) {
-                return value.map(str::to_owned).or_else(|| words.next().cloned());
+            if o.long.contains(&name) {
+                let script = held.map(str::to_owned).or_else(|| args.get(i).cloned());
+                return (script, unsure);
+            }
+            if o.value.contains(&name) {
+                i += usize::from(held.is_none());
+            } else if !o.optional.contains(&name) && !o.flag.contains(&name) {
+                unsure = true;
             }
             continue;
         }
-        if let Some(cluster) = a.strip_prefix('-')
-            && let Some(k) = cluster.find(short)
-        {
-            let held = &cluster[k + short.len_utf8()..];
-            return if held.is_empty() {
-                words.next().cloned()
-            } else {
-                Some(held.to_owned())
-            };
+        let cluster = &a[1..];
+        for (k, ch) in cluster.char_indices() {
+            let rest = &cluster[k + ch.len_utf8()..];
+            if ch == o.short {
+                let script = if rest.is_empty() {
+                    args.get(i).cloned()
+                } else {
+                    Some(rest.to_owned())
+                };
+                return (script, unsure);
+            }
+            let short = format!("-{ch}");
+            if o.value.contains(&short.as_str()) {
+                i += usize::from(rest.is_empty());
+                break;
+            }
+            if o.optional.contains(&short.as_str()) {
+                break;
+            }
+            unsure |= !o.flag.contains(&short.as_str());
         }
     }
-    None
+    (None, unsure)
 }
 
-fn nested_script_of(argv: &[String]) -> Option<String> {
+const SCRIPT_CMD: CmdOpts = CmdOpts {
+    short: 'c',
+    long: &["--command"],
+    value: &[
+        "-E",
+        "-I",
+        "-O",
+        "-B",
+        "-T",
+        "-m",
+        "-o",
+        "--echo",
+        "--log-in",
+        "--log-out",
+        "--log-io",
+        "--log-timing",
+        "--logging-format",
+        "--output-limit",
+    ],
+    optional: &["-t", "--timing"],
+    flag: &[
+        "-a",
+        "-e",
+        "-f",
+        "-q",
+        "-h",
+        "-V",
+        "--append",
+        "--return",
+        "--flush",
+        "--force",
+        "--quiet",
+        "--help",
+        "--version",
+    ],
+};
+const SU_CMD: CmdOpts = CmdOpts {
+    short: 'c',
+    long: &["--command", "--session-command"],
+    value: &[
+        "-g",
+        "-G",
+        "-s",
+        "-w",
+        "--group",
+        "--supp-group",
+        "--shell",
+        "--whitelist-environment",
+    ],
+    optional: &[],
+    flag: &[
+        "-l",
+        "-m",
+        "-p",
+        "-P",
+        "-f",
+        "--login",
+        "--preserve-environment",
+        "--pty",
+        "--fast",
+    ],
+};
+const RUNUSER_CMD: CmdOpts = CmdOpts {
+    short: 'c',
+    long: &["--command", "--session-command"],
+    value: &[
+        "-u",
+        "-g",
+        "-G",
+        "-s",
+        "-w",
+        "--user",
+        "--group",
+        "--supp-group",
+        "--shell",
+        "--whitelist-environment",
+    ],
+    optional: &[],
+    flag: &[
+        "-l",
+        "-m",
+        "-p",
+        "-P",
+        "-f",
+        "--login",
+        "--preserve-environment",
+        "--pty",
+        "--fast",
+    ],
+};
+const FLOCK_CMD: CmdOpts = CmdOpts {
+    short: 'c',
+    long: &["--command"],
+    value: &["-w", "-E", "--timeout", "--wait", "--conflict-exit-code"],
+    optional: &[],
+    flag: &[
+        "-s",
+        "-x",
+        "-e",
+        "-n",
+        "-u",
+        "-o",
+        "-F",
+        "-v",
+        "--shared",
+        "--exclusive",
+        "--nonblock",
+        "--nb",
+        "--unlock",
+        "--close",
+        "--no-fork",
+        "--verbose",
+    ],
+};
+const NPX_CMD: CmdOpts = CmdOpts {
+    short: 'c',
+    long: &["--call"],
+    value: &["-p", "--package"],
+    optional: &[],
+    flag: &[
+        "-y",
+        "--yes",
+        "-q",
+        "--quiet",
+        "--no-install",
+        "--ignore-existing",
+        "--no",
+    ],
+};
+
+/// `watch`'s operands as one string for `sh -c`, unless `-x` (`--exec`) runs them as an
+/// argv; read option by option, so a value holding an `x` (`-n1x`) is no `-x`. The second
+/// value is whether an option was not known.
+fn watch_string(argv: &[String]) -> (Option<String>, bool) {
+    let mut unsure = false;
+    let mut exec = false;
+    let mut i = 1;
+    while let Some(a) = argv.get(i) {
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        if !a.starts_with('-') || a == "-" {
+            break;
+        }
+        i += 1;
+        if a.starts_with("--") {
+            let (name, held) = match a.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (a.as_str(), None),
+            };
+            if name == "--exec" {
+                exec = true;
+            } else if WATCH.value.contains(&name) {
+                i += usize::from(held.is_none());
+            } else if !WATCH.flag.contains(&name) {
+                unsure = true;
+            }
+            continue;
+        }
+        for (k, ch) in a[1..].char_indices() {
+            let short = format!("-{ch}");
+            if ch == 'x' {
+                exec = true;
+            } else if WATCH.value.contains(&short.as_str()) {
+                i += usize::from(k + ch.len_utf8() == a.len() - 1);
+                break;
+            } else if !WATCH.flag.contains(&short.as_str()) {
+                unsure = true;
+            }
+        }
+    }
+    let script = (!exec && i < argv.len()).then(|| argv[i..].join(" "));
+    (script, unsure)
+}
+
+/// The script `argv` hands to a shell, and whether its string wrapper's options could
+/// not all be read (the command is then unjudged).
+fn nested_of(argv: &[String]) -> (Option<String>, bool) {
+    let Some(first) = argv.first() else {
+        return (None, false);
+    };
+    let name = basename(first);
+    let args = &argv[1..];
+    match name.as_str() {
+        "watch" => return watch_string(argv),
+        "npx" | "bunx" | "pnpx" => return command_string(args, &NPX_CMD),
+        "npm" | "pnpm" | "yarn" | "bun"
+            if args
+                .first()
+                .is_some_and(|w| matches!(basename(w).as_str(), "exec" | "x" | "dlx")) =>
+        {
+            return command_string(&args[1..], &NPX_CMD);
+        }
+        "su" => return command_string(args, &SU_CMD),
+        "runuser" => return command_string(args, &RUNUSER_CMD),
+        "script" => return command_string(args, &SCRIPT_CMD),
+        "flock" => return command_string(args, &FLOCK_CMD),
+        _ => {}
+    }
+    (plain_script_of(argv), false)
+}
+
+/// The script of a shell `-c`, `eval`, `trap` or `env -S`.
+fn plain_script_of(argv: &[String]) -> Option<String> {
     let name = basename(argv.first()?);
     let args = &argv[1..];
     match name.as_str() {
@@ -529,28 +810,6 @@ fn nested_script_of(argv: &[String]) -> Option<String> {
             parts.extend(args[i + 1..].iter().cloned());
             Some(parts.join(" "))
         }
-        // `watch` runs its operands joined by spaces through `sh -c`, unless `-x`
-        // (`--exec`) runs them as an argv, which stripping it already sees past.
-        "watch" => {
-            let mut unsure = false;
-            let from = read_options(argv, &WATCH, &mut unsure)?;
-            let options = &argv[1..from.min(argv.len())];
-            let exec = options.iter().any(|o| {
-                o == "--exec" || (!o.starts_with("--") && o.starts_with('-') && o.contains('x'))
-            });
-            (!exec && from < argv.len()).then(|| argv[from..].join(" "))
-        }
-        "npx" | "bunx" | "pnpx" => command_option(args, 'c', &["--call"]),
-        "npm" | "pnpm" | "yarn" | "bun"
-            if args
-                .first()
-                .is_some_and(|w| matches!(basename(w).as_str(), "exec" | "x" | "dlx")) =>
-        {
-            command_option(&args[1..], 'c', &["--call"])
-        }
-        "su" | "runuser" => command_option(args, 'c', &["--command", "--session-command"]),
-        "script" => command_option(args, 'c', &["--command"]),
-        "flock" => command_option(args, 'c', &["--command"]),
         _ => None,
     }
 }
@@ -567,6 +826,10 @@ struct Walker<'s> {
     /// How many subshells, multi-command pipelines, command substitutions and background
     /// jobs enclose the node being walked.
     detaching: usize,
+    /// The child shells enclosing the node being walked ([`SimpleCommand::shell`]).
+    shell: Vec<u32>,
+    /// The last shell id given.
+    next_shell: u32,
 }
 
 impl<'s> Walker<'s> {
@@ -584,11 +847,25 @@ impl<'s> Walker<'s> {
             node.kind(),
             "subshell" | "pipeline" | "command_substitution" | "process_substitution"
         ) || node.next_sibling().is_some_and(|s| s.kind() == "&");
+        // Each subshell, substitution, background job and pipeline member is a shell of
+        // its own.
+        let new_shell = matches!(
+            node.kind(),
+            "subshell" | "command_substitution" | "process_substitution"
+        ) || node.next_sibling().is_some_and(|s| s.kind() == "&")
+            || node.parent().is_some_and(|p| p.kind() == "pipeline");
+        if new_shell {
+            self.next_shell += 1;
+            self.shell.push(self.next_shell);
+        }
         self.repeating += usize::from(repeats);
         self.detaching += usize::from(detaches);
         let walked = self.walk_node(node, redirects);
         self.repeating -= usize::from(repeats);
         self.detaching -= usize::from(detaches);
+        if new_shell {
+            self.shell.pop();
+        }
         walked
     }
 
@@ -898,6 +1175,7 @@ impl<'s> Walker<'s> {
     fn push(&mut self, mut c: SimpleCommand) {
         c.repeats |= self.repeating > 0;
         c.detached |= self.detaching > 0;
+        c.shell = self.shell.clone();
         self.out.push(c);
     }
 
@@ -1594,19 +1872,41 @@ pub(crate) fn overflow_tail(argv: &[String]) -> (usize, &[String]) {
 const MAX_TAIL_SCRIPTS: usize = 8;
 
 /// The scripts that later words past [`command_candidates`]' cap may hand to a shell
-/// (`sh -c`, `eval`, `trap`, `env -S`, by folded name), up to [`MAX_TAIL_SCRIPTS`]
+/// (`sh -c`, `eval`, `trap`, `env -S` and the string wrappers, by folded name), up to
+/// [`MAX_TAIL_SCRIPTS`]
 /// distinct ones, to be parsed and judged as nested commands; and whether there were
-/// more (re-review of PR #50). Nothing is parsed here.
+/// more, or a string wrapper's options could not be read (re-review of PR #50). Nothing
+/// is parsed here.
 pub(crate) fn tail_scripts(argv: &[String]) -> (Vec<String>, bool) {
     let (at, tail) = overflow_tail(argv);
     let mut scripts: Vec<String> = Vec::new();
     let mut overflow = false;
     for k in 0..tail.len() {
         let name = basename(&tail[k]);
-        if !(SHELLS.contains(&name.as_str()) || matches!(name.as_str(), "eval" | "trap" | "env")) {
+        let string_wrapper = matches!(
+            name.as_str(),
+            "eval"
+                | "trap"
+                | "env"
+                | "watch"
+                | "npx"
+                | "bunx"
+                | "pnpx"
+                | "npm"
+                | "pnpm"
+                | "yarn"
+                | "bun"
+                | "su"
+                | "runuser"
+                | "script"
+                | "flock"
+        );
+        if !(SHELLS.contains(&name.as_str()) || string_wrapper) {
             continue;
         }
-        let Some(script) = nested_script_of(&argv[at + k..]) else {
+        let (script, unsure) = nested_of(&argv[at + k..]);
+        overflow |= unsure;
+        let Some(script) = script else {
             continue;
         };
         if scripts.contains(&script) {
@@ -2184,6 +2484,12 @@ const ENV: Opts = opts(
 fn strip_detect(argv: &[String]) -> (&[String], Option<usize>) {
     let (rest, doubt, _) = strip_detect_heads(argv);
     (rest, doubt)
+}
+
+/// Where each wrapper [`Strip::All`] sees past starts in `argv`: the wrappers' own words,
+/// never their options or values.
+pub(crate) fn wrapper_heads(argv: &[String]) -> Vec<usize> {
+    strip_detect_heads(argv).2
 }
 
 /// [`strip_detect`], with where each wrapper starts.

@@ -4784,3 +4784,65 @@ fn too_many_scripts_keep_their_deny() {
     );
     assert_bash(&p, &format!("env --weird eval ls {rest}"), "ask");
 }
+
+/// PR #53 review (Greptile G2): an option's value never stands for a string wrapper's
+/// command flag; each tool's value-taking options are read first, and options that
+/// cannot be read leave the command unjudged.
+#[test]
+fn option_values_never_hide_command_strings() {
+    let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+    for cmd in [
+        "script -Ocapture -c 'git push' /dev/null",
+        "script -Icap -c 'git push'",
+        "script -T/tmp/tc -c 'git push'",
+        "script --log-out=cap -c 'git push'",
+        "su -scsh -c 'git push'",
+        "runuser -u x -gcc -c 'git push'",
+        "flock -w5c /tmp/l -c 'git push'",
+        "flock -Ec /tmp/l -c 'git push'",
+        "npx -pcowsay -c 'git push'",
+        "npm exec -pcowsay -c 'git push'",
+        "watch -n1x 'git push'",
+        "watch -n 1x 'git push'",
+        "script -Zc 'git push'",
+    ] {
+        let got = bash(&p, cmd);
+        assert_ne!(kind(&got), "allow", "{cmd:?} gave {got:?}");
+    }
+    let p = deny_rm_allow_all();
+    for cmd in [
+        "script -Ocapture -c 'rm a' /dev/null",
+        "su -scsh -c 'rm a'",
+        "flock -w5c /tmp/l -c 'rm a'",
+        "npx -pcowsay -c 'rm a'",
+        "watch -n1x 'echo; rm a'",
+        // Options a wrapper's table does not know leave the command unjudged.
+        "script --frob x -c ls",
+        "su --frob x -c ls",
+        "watch --frob 1 ls",
+    ] {
+        assert_bash(&p, cmd, "deny");
+    }
+    // Read precisely, a harmless command string is judged as what it is (`flock` is never
+    // approved by a prefix rule, so only `script` shows it).
+    for cmd in [
+        "script -Ocapture -c ls /dev/null",
+        "script -qc ls /dev/null",
+        "script -T/tmp/tc -c ls",
+    ] {
+        assert_bash(&p, cmd, "allow");
+    }
+}
+
+/// PR #53 review (Greptile G3): only real wrapper positions hand over command strings;
+/// an option's value is not a wrapper. Where the reading is in doubt, every later word
+/// is still a candidate.
+#[test]
+fn option_values_are_not_wrappers() {
+    let p = deny_rm_allow_all();
+    assert_bash(&p, "env -u script echo -c 'rm a'", "allow");
+    assert_bash(&p, "env -u su echo -c 'rm a'", "allow");
+    assert_bash(&p, "env --weird script -c 'rm a'", "deny");
+    assert_bash(&p, "env script -c 'rm a'", "deny");
+    assert_bash(&p, "nohup script -c 'rm a'", "deny");
+}

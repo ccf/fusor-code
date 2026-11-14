@@ -168,9 +168,11 @@ pub(crate) fn lex(cmd: &str) -> Result<Vec<SimpleCommand>, Unparseable> {
     if !words.is_empty() || !redirects.is_empty() {
         end_command(&mut words, &mut redirects, &mut out)?;
     }
+    // Each command a `|` joins runs in a shell of its own.
     for k in piped {
         if let Some(c) = out.get_mut(k) {
             c.detached = true;
+            c.shell = vec![k as u32 + 1];
         }
     }
     Ok(out)

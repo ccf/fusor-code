@@ -2210,3 +2210,40 @@ fn many_child_shell_cds_stay_followable() {
         "{chain}"
     );
 }
+
+/// PR #53 review (Greptile G1): each child shell keeps its own directory, starting from
+/// its parent's at that point, so a later child shell is followed on its own.
+#[test]
+fn each_child_shell_keeps_its_own_directory() {
+    let e = Env::new();
+    fs::write(e.sibling.join("work/f"), "x").unwrap();
+    fs::create_dir_all(e.repo.join("a/b")).unwrap();
+    let p = e.lead(&[], PermissionMode::BypassPermissions, false);
+    for cmd in [
+        // The Greptile row.
+        "(cd a); (cd ..; cd state; cd tasks/s1/t2/work; rm f)",
+        // Nested subshells.
+        "(cd a; (cd ../..; cd state/tasks/s1/t2/work; rm f))",
+        "(cd ..; (cd state; (cd tasks/s1/t2/work; rm f)))",
+        // Two sibling subshells, each reaching the sibling task its own way.
+        "(cd a/b); (cd ../state/tasks/s1/t2/work && rm f)",
+        "(cd ..; cd state/tasks); (cd ..; cd state/tasks/s1/t2/work; rm f)",
+        // A subshell after a parent cd.
+        "cd a; (cd ../..; cd state/tasks/s1/t2/work; rm f)",
+        "cd ..; (cd state/tasks/s1/t2/work; rm f)",
+        // Pipelines and substitutions.
+        "true | (cd ..; cd state/tasks/s1/t2/work; rm f)",
+        "x=$(cd a); y=$(cd ..; cd state/tasks/s1/t2/work; rm f)",
+    ] {
+        let d = bash(&p, cmd, &e.repo);
+        assert!(!matches!(d, Decision::Allow), "{cmd}: {d:?}");
+    }
+    // A child shell's cd does not move its sibling: plain controls stay allowed.
+    for cmd in [
+        "(cd a); (cd a/b; rm f2)",
+        "(cd a/b; ls); rm f2",
+        "cd a; (cd b; rm f2); rm f3",
+    ] {
+        assert_eq!(bash(&p, cmd, &e.repo), Decision::Allow, "{cmd}");
+    }
+}
