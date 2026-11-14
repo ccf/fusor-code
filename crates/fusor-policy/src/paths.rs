@@ -1108,21 +1108,34 @@ mod tests {
     }
 
     /// The name and path checks a search makes per file stay cheap (PR #50, CI timing):
-    /// 20,000 of each run well within the bound in a debug build.
+    /// ASCII names and paths take the fast paths. Timed against the same checks on
+    /// inputs one non-ASCII letter apart, which take the full folds, in the same run and
+    /// interleaved, so a loaded machine slows both alike (PR #53 review of 909db89).
     #[test]
     fn per_file_secret_checks_are_cheap() {
         let (home, fusor) = (Path::new("/hm/u"), Path::new("/hm/u/.fusor"));
-        let start = std::time::Instant::now();
         let mut hits = 0;
-        for i in 0..20_000 {
-            let name = format!("f{i}.rs");
-            hits += usize::from(secret_file_name(&name));
-            let p = Path::new("/w/r/a/b/c/d/e/d1").join(&name);
-            hits += usize::from(super::is_secret_path(&p, home, fusor));
+        let mut run = |tag: &str, from: usize| {
+            let start = std::time::Instant::now();
+            for i in from..from + 2_000 {
+                let name = format!("f{i}{tag}.rs");
+                hits += usize::from(secret_file_name(&name));
+                let p = Path::new("/w/r/a/b/c/d/e")
+                    .join(format!("d1{tag}"))
+                    .join(&name);
+                hits += usize::from(super::is_secret_path(&p, home, fusor));
+            }
+            start.elapsed()
+        };
+        let (mut fast, mut slow) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+        for round in 0..10 {
+            fast += run("", round * 2_000);
+            slow += run("é", round * 2_000);
         }
         assert_eq!(hits, 0);
-        let took = start.elapsed();
-        // About 0.1 s with the ASCII fast paths and 1.1 s without them, in a debug build.
-        assert!(took < std::time::Duration::from_millis(500), "{took:?}");
+        // About 0.1 s fast and 1 s slow in a debug build; without the fast paths the two
+        // are the same.
+        assert!(fast < std::time::Duration::from_secs(2), "{fast:?}");
+        assert!(fast * 3 < slow, "fast {fast:?}, slow {slow:?}");
     }
 }

@@ -4613,3 +4613,236 @@ fn chained_tail_scripts_are_bounded() {
         assert_eq!(got, want, "{n} blocks of {inner}, rules {rules}");
     }
 }
+
+/// Follow-up L2 and L3: every candidate's nested script is judged, and whole-command
+/// strings handed to `watch`, `npx -c`, `npm exec -c`, `su -c`, `runuser -c`,
+/// `script -c` and `flock -c` are parsed as scripts. `su`, `runuser` and `pkexec` run a
+/// command as another user.
+#[test]
+fn every_nested_script_is_judged() {
+    let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+    for cmd in [
+        "env --un eval sh -c 'git push'",
+        "env --weird eval sh -c 'git push'",
+        "env --uns X sh -c 'git push'",
+        "timeout --sig KILL 5 eval sh -c 'git push'",
+        "watch 'git push'",
+        "watch -n 1 'echo hi; git push'",
+        "watch -n1 git push origin main",
+        "npx -c 'git push'",
+        "npx --call 'git push'",
+        "npx --call='git push'",
+        "npm exec -c 'git push'",
+        "pnpm exec --call 'git push'",
+        "script -qc 'git push' /dev/null",
+        "script -c 'git push'",
+        "script --command 'git push' /dev/null",
+        "flock /tmp/l -c 'git push'",
+        "flock -c 'git push' /tmp/l",
+        "flock -x /tmp/l git push",
+        "flock -w 5 /tmp/l -c 'git push'",
+    ] {
+        assert_denied_class(&p, cmd);
+    }
+    for cmd in [
+        "su -c 'git push'",
+        "su -lc 'ls'",
+        "su root",
+        "su - root -c ls",
+        "runuser -u nobody ls",
+        "runuser -l nobody -c ls",
+        "pkexec ls",
+        "/usr/bin/pkexec --user root ls",
+        "PKEXEC ls",
+    ] {
+        let got = bash(&p, cmd);
+        assert!(
+            kind(&got) != "allow" && reason(&got).contains("another user"),
+            "{cmd:?} gave {got:?}"
+        );
+    }
+    let p = deny_rm_allow_all();
+    for cmd in [
+        "watch 'echo; rm a'",
+        "npx -c 'echo; rm a'",
+        "su -c 'echo; rm a'",
+        "runuser -u x -- rm a",
+        "pkexec rm a",
+        "script -qc 'rm a' /dev/null",
+        "flock /tmp/l -c 'echo; rm a'",
+        "flock /tmp/l rm a",
+        "env --un eval sh -c 'rm a'",
+    ] {
+        assert_bash(&p, cmd, "deny");
+    }
+    // `watch -x` runs its operands as an argv, not a string.
+    assert_bash(&p, "watch -x rm a", "deny");
+    // Its string is not a script, so no deny rule meets `rm` there; `watch` is never
+    // approved by a prefix rule, so it asks.
+    assert_bash(&p, "watch -x echo 'rm a'", "ask");
+}
+
+/// Every candidate's nested script is judged, but their number is bounded: a command
+/// whose scripts branch at every level is judged at once and asks.
+#[test]
+fn branching_nested_scripts_are_bounded() {
+    let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+    let cmd = format!("{}ls", "env --weird eval ".repeat(12));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(kind(&bash(&p, &cmd)));
+    });
+    let got = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("branching nested scripts must be judged within ten seconds");
+    assert_eq!(got, "ask");
+    let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+    let cmd = format!(
+        "env --weird {}",
+        (0..20).map(|i| format!("eval a{i} ")).collect::<String>()
+    );
+    assert_bash(&p, &cmd, "ask");
+}
+
+/// Wrappers that run an argv (`busybox`, `chroot DIR`, `unshare`, `nsenter`, `taskset
+/// MASK`, `chrt PRIO`, `systemd-run`, `screen`) are seen past for deny rules and the
+/// Denied class only, never for allow rules.
+#[test]
+fn argv_wrappers_are_seen_past_for_detection_only() {
+    let p = deny_rm_allow_all();
+    for cmd in [
+        "busybox rm a",
+        "/bin/busybox rm a",
+        "chroot /x rm a",
+        "chroot --userspec=a:b /x rm a",
+        "chroot --groups g /x rm a",
+        "unshare -r rm a",
+        "unshare --map-root-user --fork rm a",
+        "unshare -R /x rm a",
+        "nsenter -t 1 -m rm a",
+        "nsenter --target 1 --all rm a",
+        "taskset 0x1 rm a",
+        "taskset -c 0 rm a",
+        "chrt 10 rm a",
+        "chrt -f 10 rm a",
+        "systemd-run --user rm a",
+        "systemd-run -p X=1 --wait rm a",
+        "screen -dmS s rm a",
+        "screen rm a",
+        "sudo -s rm a",
+        "sudo -i rm a",
+    ] {
+        assert_bash(&p, cmd, "deny");
+    }
+    // `sudo -s` escapes each word for the shell, so it runs the same argv; quoted words
+    // keep the deny rule on `sudo`.
+    let rules = Rules {
+        deny: vec![("Bash(sudo *)", Scope::User)],
+        ..Rules::default()
+    };
+    let p = policy(rules, PermissionMode::BypassPermissions, false);
+    assert_bash(&p, "sudo -s python3 -c 'print(1)'", "deny");
+    assert_bash(&p, "sudo -i sh -c 'echo; ls'", "deny");
+    let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+    for cmd in [
+        "busybox git push",
+        "chroot / git push",
+        "unshare -r git push",
+        "nsenter -t 1 git push",
+        "taskset 1 git push",
+        "chrt 1 git push",
+        "systemd-run git push",
+        "screen git push",
+        "busybox sh -c 'git push'",
+    ] {
+        assert_denied_class(&p, cmd);
+    }
+    // Never seen past for an allow rule.
+    let p = policy(allow(&["Bash(rm *)"]), PermissionMode::Default, false);
+    for cmd in [
+        "busybox rm a",
+        "chroot /x rm a",
+        "unshare rm a",
+        "screen rm a",
+    ] {
+        assert_bash(&p, cmd, "ask");
+    }
+    assert_bash(&p, "rm a", "allow");
+}
+
+/// Past MAX_SCRIPTS the first scripts are still judged and the command needs a person:
+/// a deny on one of them, or on the command as written, still holds.
+#[test]
+fn too_many_scripts_keep_their_deny() {
+    let p = deny_rm_allow_all();
+    let rest: String = (1..20).map(|i| format!("eval a{i} ")).collect();
+    assert_bash(&p, &format!("env --weird eval rm a {rest}"), "deny");
+    let p = policy(
+        allow(&["Bash(*)"]),
+        PermissionMode::BypassPermissions,
+        false,
+    );
+    assert_bash(&p, &format!("env --weird eval ls {rest}"), "ask");
+}
+
+/// PR #53 review (Greptile G2): an option's value never stands for a string wrapper's
+/// command flag; each tool's value-taking options are read first, and options that
+/// cannot be read leave the command unjudged.
+#[test]
+fn option_values_never_hide_command_strings() {
+    let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+    for cmd in [
+        "script -Ocapture -c 'git push' /dev/null",
+        "script -Icap -c 'git push'",
+        "script -T/tmp/tc -c 'git push'",
+        "script --log-out=cap -c 'git push'",
+        "su -scsh -c 'git push'",
+        "runuser -u x -gcc -c 'git push'",
+        "flock -w5c /tmp/l -c 'git push'",
+        "flock -Ec /tmp/l -c 'git push'",
+        "npx -pcowsay -c 'git push'",
+        "npm exec -pcowsay -c 'git push'",
+        "watch -n1x 'git push'",
+        "watch -n 1x 'git push'",
+        "script -Zc 'git push'",
+    ] {
+        let got = bash(&p, cmd);
+        assert_ne!(kind(&got), "allow", "{cmd:?} gave {got:?}");
+    }
+    let p = deny_rm_allow_all();
+    for cmd in [
+        "script -Ocapture -c 'rm a' /dev/null",
+        "su -scsh -c 'rm a'",
+        "flock -w5c /tmp/l -c 'rm a'",
+        "npx -pcowsay -c 'rm a'",
+        "watch -n1x 'echo; rm a'",
+        // Options a wrapper's table does not know leave the command unjudged.
+        "script --frob x -c ls",
+        "su --frob x -c ls",
+        "watch --frob 1 ls",
+    ] {
+        assert_bash(&p, cmd, "deny");
+    }
+    // Read precisely, a harmless command string is judged as what it is (`flock` is never
+    // approved by a prefix rule, so only `script` shows it).
+    for cmd in [
+        "script -Ocapture -c ls /dev/null",
+        "script -qc ls /dev/null",
+        "script -T/tmp/tc -c ls",
+    ] {
+        assert_bash(&p, cmd, "allow");
+    }
+}
+
+/// PR #53 review (Greptile G3): only real wrapper positions hand over command strings;
+/// an option's value is not a wrapper. Where the reading is in doubt, every later word
+/// is still a candidate.
+#[test]
+fn option_values_are_not_wrappers() {
+    let p = deny_rm_allow_all();
+    assert_bash(&p, "env -u script echo -c 'rm a'", "allow");
+    assert_bash(&p, "env -u su echo -c 'rm a'", "allow");
+    assert_bash(&p, "env --weird script -c 'rm a'", "deny");
+    assert_bash(&p, "env script -c 'rm a'", "deny");
+    assert_bash(&p, "nohup script -c 'rm a'", "deny");
+}

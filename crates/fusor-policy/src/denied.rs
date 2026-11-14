@@ -2,7 +2,7 @@
 
 use crate::shell::{
     SimpleCommand, Strip, basename, command_candidates, is_dynamic, is_short_cluster,
-    overflow_tail, strip_wrappers,
+    overflow_tail, strip_wrappers, wrapper_heads,
 };
 
 const GIT_PUSH: &str = "git push";
@@ -29,6 +29,9 @@ fn tool_class(c: &SimpleCommand) -> Option<&'static str> {
     // review, Greptile round 3): a word naming a Denied-class tool, or one run as another
     // user, is judged with the rest of the line, up to a bound past which it counts.
     // A script it may hand to a shell that was not judged may run anything.
+    if c.subscript_code {
+        return Some(SUBSCRIPT_NAME);
+    }
     if c.unjudged {
         return Some(UNJUDGED_SCRIPT);
     }
@@ -58,6 +61,9 @@ fn tool_class(c: &SimpleCommand) -> Option<&'static str> {
 const MAX_TAIL_TOOLS: usize = 64;
 const TOO_MANY_TOOLS: &str = "a Denied-class tool among more words than are judged";
 const UNJUDGED_SCRIPT: &str = "a script that cannot all be judged";
+
+/// [`crate::shell::SimpleCommand::subscript_code`]: Bash evaluates the subscript as code.
+const SUBSCRIPT_NAME: &str = "a variable name with a subscript Bash evaluates as code";
 
 fn tool_class_of(argv: &[String]) -> Option<&'static str> {
     let (name, args) = argv.split_first()?;
@@ -686,10 +692,19 @@ fn builtin_targets(argv: &[String]) -> Vec<String> {
 fn program_env(c: &SimpleCommand) -> Option<&'static str> {
     let stripped = strip_wrappers(&c.argv, Strip::All);
     let wrappers = &c.argv[..c.argv.len() - stripped.len()];
+    // `sudo` and `doas` anywhere among the stripped words, as before; `su`, `runuser` and
+    // `pkexec` only where a wrapper or the command stands, never as an option's value
+    // (PR #53 review, G3).
+    let heads = wrapper_heads(&c.argv);
     if wrappers
         .iter()
         .chain(stripped.first())
         .any(|w| matches!(basename(w).as_str(), "sudo" | "doas"))
+        || heads
+            .iter()
+            .map(|&k| &c.argv[k])
+            .chain(stripped.first())
+            .any(|w| matches!(basename(w).as_str(), "su" | "runuser" | "pkexec"))
     {
         return Some(AS_ROOT);
     }

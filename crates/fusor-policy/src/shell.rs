@@ -35,6 +35,19 @@ pub struct SimpleCommand {
     /// one past the cap that does not parse, or the shared work budget ran out. Deny and
     /// ask rules match it and it is in the Denied class (fail closed).
     pub unjudged: bool,
+    /// It runs in a child of the shell whose directory the policy tracks: in a subshell,
+    /// a pipeline of more than one command, a command substitution, a background job, a
+    /// nested script, or as the command `find -exec` or `fd -x` runs. A `cd` there moves
+    /// nothing for the commands after it.
+    pub detached: bool,
+    /// The child shells it runs in, outermost first: each subshell, pipeline member,
+    /// command or process substitution, background job, nested script and `find -exec`
+    /// command has its own id. Empty in the shell the command line starts in. A `cd` moves
+    /// only its own shell, and a child shell starts where its parent is at that point.
+    pub shell: Vec<u32>,
+    /// It gives a builtin a variable name whose subscript holds an expansion, which Bash
+    /// evaluates as code ([`names_subscript_code`]). It is also [`Self::unjudged`].
+    pub subscript_code: bool,
 }
 
 /// A redirect such as `> out` (`op` `>`, `target` `out`) or `2>&1` (`>&`, `1`). For a
@@ -102,12 +115,27 @@ pub fn split_commands(cmd: &str) -> Result<Vec<SimpleCommand>, Unparseable> {
         .iter()
         .find(|c| c.unparsed_script.is_some() || c.unjudged)
     {
-        return Err(unparseable(c.unparsed_script.clone().unwrap_or_else(
-            || "it may hand a shell scripts that cannot all be judged".to_owned(),
-        )));
+        return Err(unparseable(
+            c.unparsed_script
+                .clone()
+                .unwrap_or_else(|| unjudged_reason(c).to_owned()),
+        ));
     }
     Ok(cmds)
 }
+
+/// Why an unjudged command cannot be judged.
+pub(crate) fn unjudged_reason(c: &SimpleCommand) -> &'static str {
+    if c.subscript_code {
+        SUBSCRIPT_CODE
+    } else {
+        "it may hand a shell scripts that cannot all be judged"
+    }
+}
+
+/// The reason given for a [`SimpleCommand::subscript_code`] command.
+pub(crate) const SUBSCRIPT_CODE: &str =
+    "a variable name it is given has a subscript with an expansion, which Bash evaluates as code";
 
 /// [`split_commands`], but a command whose nested script cannot be parsed is kept and
 /// marked ([`SimpleCommand::unparsed_script`], [`SimpleCommand::unjudged`]), so deny
@@ -118,6 +146,8 @@ pub(crate) fn split_commands_marked(cmd: &str) -> Result<Vec<SimpleCommand>, Unp
         0,
         &mut Budget {
             scripts: MAX_PARSED_SCRIPTS,
+            shells: FIRST_SCRIPT_SHELL,
+            walked: 0,
         },
     )
 }
@@ -129,9 +159,26 @@ const MAX_PARSED_SCRIPTS: usize = 64;
 /// The work left to one reading.
 struct Budget {
     scripts: usize,
+    /// The next id for a nested script's or `find -exec` command's shell.
+    shells: u32,
+    /// The last id the walker gave a subshell, substitution, background job or pipeline
+    /// member, in any script of the reading: an `eval` or `trap` script's child shells sit
+    /// directly under the caller's, so ids that restarted per script would meet (PR #53,
+    /// Greptile round 3).
+    walked: u32,
 }
 
+/// The first id given to a nested script's shell; the walker's own ids count up from 1
+/// across the whole reading, so the two never meet.
+const FIRST_SCRIPT_SHELL: u32 = 1 << 30;
+
 impl Budget {
+    /// A new shell id, under the ones the walker gives.
+    fn shell(&mut self) -> u32 {
+        self.shells += 1;
+        self.shells
+    }
+
     /// Takes one nested script's parse from the budget, if any is left.
     fn take(&mut self) -> bool {
         let left = self.scripts > 0;
@@ -178,8 +225,12 @@ fn split_nested(
         evaluates: false,
         code_text: false,
         repeating: 0,
+        detaching: 0,
+        shell: Vec::new(),
+        next_shell: budget.walked,
     };
     walker.walk(root, &[])?;
+    budget.walked = walker.next_shell;
     if walker.evaluates && walker.code_text {
         // Arithmetic, `[[ ]]`, subscripts and `${x@P}` evaluate variable values as code,
         // so quoted text that looks like a substitution could run.
@@ -194,6 +245,9 @@ fn split_nested(
     Ok(out)
 }
 
+/// How many scripts one command may hand to a shell before it is refused.
+const MAX_SCRIPTS: usize = 8;
+
 /// Pushes `c`, then the commands it runs: a nested shell script, or the command after
 /// `find -exec` and the like or `fd -x`.
 fn push_with_children(
@@ -206,47 +260,78 @@ fn push_with_children(
         return Err(unparseable("commands are nested too deeply"));
     }
     let mut c = c;
-    let nested = nested_script(&c.argv);
+    let (nested, unread) = nested_scripts(&c.argv);
     let (tail, overflow) = tail_scripts(&c.argv);
-    c.unjudged |= overflow;
+    c.unjudged |= overflow || unread;
+    if names_subscript_code(&c.argv) {
+        c.subscript_code = true;
+        c.unjudged = true;
+    }
+    // Each script is split and its commands may hold scripts again, so their number is
+    // bounded at every level (PR #50 review, Greptile round 2). Past the bound the first
+    // ones are still judged and the rest leave the command unjudged: deny rules match it
+    // and it is in the Denied class, rather than failing the whole reading, which would
+    // skip the deny rules on the command as written.
+    let mut nested = nested;
+    if nested.len() > MAX_SCRIPTS {
+        nested.truncate(MAX_SCRIPTS);
+        c.unjudged = true;
+    }
     let execs = exec_commands(&c.argv);
-    // A trap action may run any number of times, whenever its signal arrives.
+    // A trap action may run any number of times, whenever its signal arrives, and a
+    // `mapfile -C` callback once every `-c` lines.
     let repeats = c.repeats
         || strip_wrappers(&c.argv, Strip::All)
             .first()
-            .is_some_and(|n| basename(n) == "trap");
+            .is_some_and(|n| matches!(basename(n).as_str(), "trap" | "mapfile" | "readarray"));
     // Each script is parsed once, against the reading's shared budget. One that does not
     // parse marks the command rather than failing the whole reading, so deny rules still
     // judge the command as written; a script past the cap that does not parse, or one
     // the budget does not reach, leaves the command unjudged.
     let mut children: Vec<SimpleCommand> = Vec::new();
-    if let Some(script) = nested {
+    // A script `eval` or `trap` runs is in the command's own shell, so a `cd` there moves
+    // it; any other script runs in a shell of its own, under the command's.
+    let mut parsed: Vec<(Vec<SimpleCommand>, bool)> = Vec::new();
+    for (script, same) in &nested {
         if !budget.take() {
             c.unjudged = true;
-        } else {
-            match split_nested(&script, depth + 1, budget) {
-                Ok(cmds) => children.extend(cmds),
-                Err(e) => {
-                    c.unparsed_script.get_or_insert(e.reason);
-                }
+            break;
+        }
+        match split_nested(script, depth + 1, budget) {
+            Ok(cmds) => parsed.push((cmds, *same)),
+            Err(e) => {
+                c.unparsed_script.get_or_insert(e.reason);
             }
         }
     }
-    for script in tail {
+    for (script, same) in tail {
         if !budget.take() {
             c.unjudged = true;
             break;
         }
         match split_nested(&script, depth + 1, budget) {
-            Ok(cmds) => children.extend(cmds),
+            Ok(cmds) => parsed.push((cmds, same)),
             Err(_) => c.unjudged = true,
         }
     }
+    for (cmds, same) in parsed {
+        let shell = if same {
+            c.shell.clone()
+        } else {
+            [c.shell.clone(), vec![budget.shell()]].concat()
+        };
+        children.extend(cmds.into_iter().map(|mut n| {
+            let mut path = shell.clone();
+            path.append(&mut n.shell);
+            n.shell = path;
+            n.repeats |= repeats;
+            n.detached |= !same || c.detached;
+            n
+        }));
+    }
+    let exec_shell = c.shell.clone();
     out.push(c);
-    out.extend(children.into_iter().map(|mut n| {
-        n.repeats |= repeats;
-        n
-    }));
+    out.extend(children);
     for argv in execs {
         // `find -exec` and `fd -x` fill in file names at run time.
         push_with_children(
@@ -254,6 +339,8 @@ fn push_with_children(
                 argv,
                 non_literal: true,
                 repeats,
+                detached: true,
+                shell: [exec_shell.clone(), vec![budget.shell()]].concat(),
                 ..Default::default()
             },
             depth + 1,
@@ -421,15 +508,453 @@ pub(crate) fn args_from_stdin(argv: &[String]) -> bool {
 
 pub(crate) const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash"];
 
-/// The script a command hands to a shell: `sh -c SCRIPT`, `eval ARGS` or `env -S STRING`.
-pub(crate) fn nested_script(argv: &[String]) -> Option<String> {
-    // Past wrappers, and every later word too where a wrapper's options are not understood.
-    command_candidates(argv)
+/// The scripts a command hands to a shell: `sh -c SCRIPT`, `eval ARGS`, `env -S STRING`,
+/// `trap ACTION`, and the command strings of `watch`, `npx -c`, `npm exec -c`, `su -c`,
+/// `runuser -c`, `script -c` and `flock -c`. Every candidate command is read
+/// ([`command_candidates`]), so a wrapper whose options are not understood yields the
+/// script of each later word that may be the command (follow-up L2). Each script comes
+/// with whether it runs in the command's own shell ([`runs_in_this_shell`]).
+pub(crate) fn nested_scripts(argv: &[String]) -> (Vec<(String, bool)>, bool) {
+    let mut out: Vec<(String, bool)> = Vec::new();
+    let mut unjudged = false;
+    // Each wrapper on the way too (`watch` and `flock` are stripped as wrappers, but their
+    // command string is theirs to give): the wrappers' own positions only, never a word
+    // an option took as its value (PR #53 review, G3).
+    let (_, _, heads) = strip_detect_heads(argv);
+    for argv in heads
         .into_iter()
-        .find_map(nested_script_of)
+        .map(|k| &argv[k..])
+        .chain(command_candidates(argv))
+    {
+        let (script, unsure) = nested_of(argv);
+        unjudged |= unsure;
+        if let Some(script) = script {
+            let same = runs_in_this_shell(argv);
+            match out.iter_mut().find(|(s, _)| *s == script) {
+                Some((_, seen)) => *seen |= same,
+                None => out.push((script, same)),
+            }
+        }
+    }
+    (out, unjudged)
 }
 
-fn nested_script_of(argv: &[String]) -> Option<String> {
+/// Whether the script `argv` hands over runs in the caller's own shell: `eval`, a `trap`
+/// action and a `mapfile -C` callback do (so a `cd` there moves the caller); `sh -c`,
+/// `env -S`, `compgen -C` and the string wrappers start a new process (PR #53 review,
+/// Greptile round 2; re-review).
+fn runs_in_this_shell(argv: &[String]) -> bool {
+    argv.first().is_some_and(|n| {
+        matches!(
+            basename(n).as_str(),
+            "eval" | "trap" | "mapfile" | "readarray"
+        )
+    })
+}
+
+/// How a string wrapper's options are read: the letter and long options that hold its
+/// command string, the options that take a value (as the next word or attached), those
+/// whose value may only be attached, and the plain flags.
+struct CmdOpts {
+    short: char,
+    long: &'static [&'static str],
+    value: &'static [&'static str],
+    optional: &'static [&'static str],
+    flag: &'static [&'static str],
+}
+
+/// The command string among `args`, by `o` (PR #53 review, G2): each option's value is
+/// read first, attached or as the next word, so a value never stands for the command
+/// flag; options may follow operands, as GNU getopt allows. The second value is whether
+/// an option was not known, which leaves the command unjudged.
+fn command_string(args: &[String], o: &CmdOpts) -> (Option<String>, bool) {
+    let mut unsure = false;
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        i += 1;
+        if a == "--" {
+            break;
+        }
+        if !a.starts_with('-') || a == "-" {
+            continue;
+        }
+        if a.starts_with("--") {
+            let (name, held) = match a.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (a.as_str(), None),
+            };
+            if o.long.contains(&name) {
+                let script = held.map(str::to_owned).or_else(|| args.get(i).cloned());
+                return (script, unsure);
+            }
+            if o.value.contains(&name) {
+                i += usize::from(held.is_none());
+            } else if !o.optional.contains(&name) && !o.flag.contains(&name) {
+                unsure = true;
+            }
+            continue;
+        }
+        let cluster = &a[1..];
+        for (k, ch) in cluster.char_indices() {
+            let rest = &cluster[k + ch.len_utf8()..];
+            if ch == o.short {
+                let script = if rest.is_empty() {
+                    args.get(i).cloned()
+                } else {
+                    Some(rest.to_owned())
+                };
+                return (script, unsure);
+            }
+            let short = format!("-{ch}");
+            if o.value.contains(&short.as_str()) {
+                i += usize::from(rest.is_empty());
+                break;
+            }
+            if o.optional.contains(&short.as_str()) {
+                break;
+            }
+            unsure |= !o.flag.contains(&short.as_str());
+        }
+    }
+    (None, unsure)
+}
+
+const SCRIPT_CMD: CmdOpts = CmdOpts {
+    short: 'c',
+    long: &["--command"],
+    value: &[
+        "-E",
+        "-I",
+        "-O",
+        "-B",
+        "-T",
+        "-m",
+        "-o",
+        "--echo",
+        "--log-in",
+        "--log-out",
+        "--log-io",
+        "--log-timing",
+        "--logging-format",
+        "--output-limit",
+    ],
+    optional: &["-t", "--timing"],
+    flag: &[
+        "-a",
+        "-e",
+        "-f",
+        "-q",
+        "-h",
+        "-V",
+        "--append",
+        "--return",
+        "--flush",
+        "--force",
+        "--quiet",
+        "--help",
+        "--version",
+    ],
+};
+const SU_CMD: CmdOpts = CmdOpts {
+    short: 'c',
+    long: &["--command", "--session-command"],
+    value: &[
+        "-g",
+        "-G",
+        "-s",
+        "-w",
+        "--group",
+        "--supp-group",
+        "--shell",
+        "--whitelist-environment",
+    ],
+    optional: &[],
+    flag: &[
+        "-l",
+        "-m",
+        "-p",
+        "-P",
+        "-f",
+        "--login",
+        "--preserve-environment",
+        "--pty",
+        "--fast",
+    ],
+};
+const RUNUSER_CMD: CmdOpts = CmdOpts {
+    short: 'c',
+    long: &["--command", "--session-command"],
+    value: &[
+        "-u",
+        "-g",
+        "-G",
+        "-s",
+        "-w",
+        "--user",
+        "--group",
+        "--supp-group",
+        "--shell",
+        "--whitelist-environment",
+    ],
+    optional: &[],
+    flag: &[
+        "-l",
+        "-m",
+        "-p",
+        "-P",
+        "-f",
+        "--login",
+        "--preserve-environment",
+        "--pty",
+        "--fast",
+    ],
+};
+const FLOCK_CMD: CmdOpts = CmdOpts {
+    short: 'c',
+    long: &["--command"],
+    value: &["-w", "-E", "--timeout", "--wait", "--conflict-exit-code"],
+    optional: &[],
+    flag: &[
+        "-s",
+        "-x",
+        "-e",
+        "-n",
+        "-u",
+        "-o",
+        "-F",
+        "-v",
+        "--shared",
+        "--exclusive",
+        "--nonblock",
+        "--nb",
+        "--unlock",
+        "--close",
+        "--no-fork",
+        "--verbose",
+    ],
+};
+const NPX_CMD: CmdOpts = CmdOpts {
+    short: 'c',
+    long: &["--call"],
+    value: &["-p", "--package"],
+    optional: &[],
+    flag: &[
+        "-y",
+        "--yes",
+        "-q",
+        "--quiet",
+        "--no-install",
+        "--ignore-existing",
+        "--no",
+    ],
+};
+
+/// `watch`'s operands as one string for `sh -c`, unless `-x` (`--exec`) runs them as an
+/// argv; read option by option, so a value holding an `x` (`-n1x`) is no `-x`. The second
+/// value is whether an option was not known.
+fn watch_string(argv: &[String]) -> (Option<String>, bool) {
+    let mut unsure = false;
+    let mut exec = false;
+    let mut i = 1;
+    while let Some(a) = argv.get(i) {
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        if !a.starts_with('-') || a == "-" {
+            break;
+        }
+        i += 1;
+        if a.starts_with("--") {
+            let (name, held) = match a.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (a.as_str(), None),
+            };
+            if name == "--exec" {
+                exec = true;
+            } else if WATCH.value.contains(&name) {
+                i += usize::from(held.is_none());
+            } else if !WATCH.flag.contains(&name) {
+                unsure = true;
+            }
+            continue;
+        }
+        for (k, ch) in a[1..].char_indices() {
+            let short = format!("-{ch}");
+            if ch == 'x' {
+                exec = true;
+            } else if WATCH.value.contains(&short.as_str()) {
+                i += usize::from(k + ch.len_utf8() == a.len() - 1);
+                break;
+            } else if !WATCH.flag.contains(&short.as_str()) {
+                unsure = true;
+            }
+        }
+    }
+    let script = (!exec && i < argv.len()).then(|| argv[i..].join(" "));
+    (script, unsure)
+}
+
+/// The script `argv` hands to a shell, and whether its string wrapper's options could
+/// not all be read (the command is then unjudged).
+fn nested_of(argv: &[String]) -> (Option<String>, bool) {
+    let Some(first) = argv.first() else {
+        return (None, false);
+    };
+    let name = basename(first);
+    let args = &argv[1..];
+    match name.as_str() {
+        "watch" => return watch_string(argv),
+        "npx" | "bunx" | "pnpx" => return command_string(args, &NPX_CMD),
+        "npm" | "pnpm" | "yarn" | "bun"
+            if args
+                .first()
+                .is_some_and(|w| matches!(basename(w).as_str(), "exec" | "x" | "dlx")) =>
+        {
+            return command_string(&args[1..], &NPX_CMD);
+        }
+        "su" => return command_string(args, &SU_CMD),
+        "runuser" => return command_string(args, &RUNUSER_CMD),
+        "script" => return command_string(args, &SCRIPT_CMD),
+        "flock" => return command_string(args, &FLOCK_CMD),
+        "mapfile" | "readarray" => return option_script(args, &MAPFILE_OPTS),
+        "compgen" => return option_script(args, &COMPGEN_OPTS),
+        // `enable -f FILE` loads a builtin from a shared object: code this policy cannot
+        // read, in this shell.
+        "enable"
+            if args
+                .iter()
+                .take_while(|w| *w != "--")
+                .any(|w| is_dynamic(w) || (w.starts_with('-') && w.contains('f'))) =>
+        {
+            return (None, true);
+        }
+        _ => {}
+    }
+    (plain_script_of(argv), false)
+}
+
+/// Whether some reading of `argv` gives a builtin a variable name whose subscript holds an
+/// expansion or a substitution: Bash evaluates the subscript as arithmetic, command
+/// substitutions included (`declare 'a[$(cmd)]=1'`, `read 'a[$(cmd)]'`), in this shell,
+/// and the code is not read here (PR #53 re-review sweep). The wrappers' positions and
+/// every candidate command are read, as for [`nested_scripts`].
+pub(crate) fn names_subscript_code(argv: &[String]) -> bool {
+    let (_, _, heads) = strip_detect_heads(argv);
+    heads
+        .into_iter()
+        .map(|k| &argv[k..])
+        .chain(command_candidates(argv))
+        .any(builtin_names_code)
+}
+
+/// [`names_subscript_code`] for the command `argv` itself.
+fn builtin_names_code(argv: &[String]) -> bool {
+    let Some(first) = argv.first() else {
+        return false;
+    };
+    let args = &argv[1..];
+    match basename(first).as_str() {
+        "declare" | "typeset" | "local" | "export" | "readonly" | "unset" | "read" | "mapfile"
+        | "readarray" | "getopts" | "wait" | "let" | "compgen" => {
+            args.iter().any(|w| subscript_code(w))
+        }
+        // `test` and `[` take a name only after `-v` or `-R`; elsewhere such a word is a
+        // string (PR #53, Greptile round 5). A word known only at run time may be `-v`.
+        "test" | "[" => test_names_code(args),
+        "printf" => {
+            args.iter().any(|w| w.starts_with("-v")) && args.iter().any(|w| subscript_code(w))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `test ARGS` may evaluate a subscript with code in it as a variable name: a
+/// [`subscript_code`] word after `-v` or `-R`, or anywhere beside a word known only at
+/// run time.
+fn test_names_code(args: &[String]) -> bool {
+    args.iter().enumerate().any(|(k, w)| {
+        subscript_code(w)
+            && (k
+                .checked_sub(1)
+                .is_some_and(|p| matches!(args[p].as_str(), "-v" | "-R"))
+                || args
+                    .iter()
+                    .enumerate()
+                    .any(|(j, o)| j != k && is_dynamic(o)))
+    })
+}
+
+/// Whether `word` holds a subscript with an expansion or a substitution in it.
+fn subscript_code(word: &str) -> bool {
+    word.contains('[') && word.contains(']') && word.contains(['$', '`'])
+}
+
+/// A builtin's options as `getopt` reads them: the letters that take a value (attached or
+/// as the next word), the one whose value is a script, and the plain flags.
+struct OptScript {
+    valued: &'static str,
+    script: char,
+    flags: &'static str,
+}
+
+/// `mapfile`/`readarray -C CALLBACK`: Bash evaluates CALLBACK in the caller's shell every
+/// `-c` lines (PR #53 re-review).
+const MAPFILE_OPTS: OptScript = OptScript {
+    valued: "dnOsuCc",
+    script: 'C',
+    flags: "t",
+};
+
+/// `compgen -C COMMAND` runs COMMAND in a subshell.
+const COMPGEN_OPTS: OptScript = OptScript {
+    valued: "ACFGPSWXoV",
+    script: 'C',
+    flags: "abcdefgjksuvDEI",
+};
+
+/// The script an [`OptScript`] builtin's options hold, and whether they could not all be
+/// read: an option not known, a missing value, or a word known only at run time before
+/// the operands (it may be an option).
+fn option_script(args: &[String], o: &OptScript) -> (Option<String>, bool) {
+    let mut script = None;
+    let mut k = 0;
+    while let Some(w) = args.get(k) {
+        k += 1;
+        if is_dynamic(w) {
+            return (script, true);
+        }
+        if w == "--" || w == "-" || !w.starts_with('-') {
+            break;
+        }
+        for (p, ch) in w[1..].char_indices() {
+            if o.flags.contains(ch) {
+                continue;
+            }
+            if !o.valued.contains(ch) {
+                return (script, true);
+            }
+            let rest = &w[1 + p + ch.len_utf8()..];
+            let value = if rest.is_empty() {
+                k += 1;
+                args.get(k - 1).cloned()
+            } else {
+                Some(rest.to_owned())
+            };
+            let Some(value) = value else {
+                return (script, true);
+            };
+            if ch == o.script {
+                script = Some(value);
+            }
+            break;
+        }
+    }
+    (script, false)
+}
+
+/// The script of a shell `-c`, `eval`, `trap` or `env -S`.
+fn plain_script_of(argv: &[String]) -> Option<String> {
     let name = basename(argv.first()?);
     let args = &argv[1..];
     match name.as_str() {
@@ -474,6 +999,13 @@ struct Walker<'s> {
     code_text: bool,
     /// How many loops and function bodies enclose the node being walked.
     repeating: usize,
+    /// How many subshells, multi-command pipelines, command substitutions and background
+    /// jobs enclose the node being walked.
+    detaching: usize,
+    /// The child shells enclosing the node being walked ([`SimpleCommand::shell`]).
+    shell: Vec<u32>,
+    /// The last shell id given.
+    next_shell: u32,
 }
 
 impl<'s> Walker<'s> {
@@ -486,9 +1018,30 @@ impl<'s> Walker<'s> {
             node.kind(),
             "for_statement" | "c_style_for_statement" | "while_statement" | "function_definition"
         );
+        // A pipeline node has two commands or more; `cmd &` is followed by an `&` token.
+        let detaches = matches!(
+            node.kind(),
+            "subshell" | "pipeline" | "command_substitution" | "process_substitution"
+        ) || node.next_sibling().is_some_and(|s| s.kind() == "&");
+        // Each subshell, substitution, background job and pipeline member is a shell of
+        // its own.
+        let new_shell = matches!(
+            node.kind(),
+            "subshell" | "command_substitution" | "process_substitution"
+        ) || node.next_sibling().is_some_and(|s| s.kind() == "&")
+            || node.parent().is_some_and(|p| p.kind() == "pipeline");
+        if new_shell {
+            self.next_shell += 1;
+            self.shell.push(self.next_shell);
+        }
         self.repeating += usize::from(repeats);
+        self.detaching += usize::from(detaches);
         let walked = self.walk_node(node, redirects);
         self.repeating -= usize::from(repeats);
+        self.detaching -= usize::from(detaches);
+        if new_shell {
+            self.shell.pop();
+        }
         walked
     }
 
@@ -797,6 +1350,8 @@ impl<'s> Walker<'s> {
 
     fn push(&mut self, mut c: SimpleCommand) {
         c.repeats |= self.repeating > 0;
+        c.detached |= self.detaching > 0;
+        c.shell = self.shell.clone();
         self.out.push(c);
     }
 
@@ -1493,29 +2048,52 @@ pub(crate) fn overflow_tail(argv: &[String]) -> (usize, &[String]) {
 const MAX_TAIL_SCRIPTS: usize = 8;
 
 /// The scripts that later words past [`command_candidates`]' cap may hand to a shell
-/// (`sh -c`, `eval`, `trap`, `env -S`, by folded name), up to [`MAX_TAIL_SCRIPTS`]
+/// (`sh -c`, `eval`, `trap`, `env -S` and the string wrappers, by folded name), up to
+/// [`MAX_TAIL_SCRIPTS`]
 /// distinct ones, to be parsed and judged as nested commands; and whether there were
-/// more (re-review of PR #50). Nothing is parsed here.
-pub(crate) fn tail_scripts(argv: &[String]) -> (Vec<String>, bool) {
+/// more, or a string wrapper's options could not be read (re-review of PR #50). Nothing
+/// is parsed here.
+pub(crate) fn tail_scripts(argv: &[String]) -> (Vec<(String, bool)>, bool) {
     let (at, tail) = overflow_tail(argv);
-    let mut scripts: Vec<String> = Vec::new();
+    let mut scripts: Vec<(String, bool)> = Vec::new();
     let mut overflow = false;
     for k in 0..tail.len() {
         let name = basename(&tail[k]);
-        if !(SHELLS.contains(&name.as_str()) || matches!(name.as_str(), "eval" | "trap" | "env")) {
+        let string_wrapper = matches!(
+            name.as_str(),
+            "eval"
+                | "trap"
+                | "env"
+                | "watch"
+                | "npx"
+                | "bunx"
+                | "pnpx"
+                | "npm"
+                | "pnpm"
+                | "yarn"
+                | "bun"
+                | "su"
+                | "runuser"
+                | "script"
+                | "flock"
+        );
+        if !(SHELLS.contains(&name.as_str()) || string_wrapper) {
             continue;
         }
-        let Some(script) = nested_script_of(&argv[at + k..]) else {
+        let (script, unsure) = nested_of(&argv[at + k..]);
+        overflow |= unsure;
+        let Some(script) = script else {
             continue;
         };
-        if scripts.contains(&script) {
+        if scripts.iter().any(|(s, _)| *s == script) {
             continue;
         }
         if scripts.len() >= MAX_TAIL_SCRIPTS {
             overflow = true;
             break;
         }
-        scripts.push(script);
+        // Shells and string wrappers only: each starts a process of its own.
+        scripts.push((script, false));
     }
     (scripts, overflow)
 }
@@ -1787,6 +2365,235 @@ const WATCH: Opts = opts(
         "--no-rerun",
     ],
 );
+const CHROOT: Opts = opts(&["--userspec", "--groups"], &["--skip-chdir"]);
+const UNSHARE: Opts = opts(
+    &[
+        "-S",
+        "-G",
+        "-R",
+        "-w",
+        "--setuid",
+        "--setgid",
+        "--root",
+        "--wd",
+        "--propagation",
+        "--setgroups",
+        "--map-user",
+        "--map-group",
+        "--map-users",
+        "--map-groups",
+    ],
+    &[
+        "-m",
+        "-u",
+        "-i",
+        "-n",
+        "-p",
+        "-U",
+        "-C",
+        "-T",
+        "-f",
+        "-r",
+        "-c",
+        "--mount",
+        "--uts",
+        "--ipc",
+        "--net",
+        "--pid",
+        "--user",
+        "--cgroup",
+        "--time",
+        "--fork",
+        "--map-root-user",
+        "--map-current-user",
+        "--map-auto",
+        "--mount-proc",
+        "--kill-child",
+        "--keep-caps",
+    ],
+);
+const NSENTER: Opts = opts(
+    &["-t", "-S", "-G", "--target", "--setuid", "--setgid"],
+    &[
+        "-a",
+        "-m",
+        "-u",
+        "-i",
+        "-n",
+        "-p",
+        "-U",
+        "-C",
+        "-T",
+        "-r",
+        "-w",
+        "-F",
+        "-Z",
+        "--all",
+        "--mount",
+        "--uts",
+        "--ipc",
+        "--net",
+        "--pid",
+        "--user",
+        "--cgroup",
+        "--time",
+        "--root",
+        "--wd",
+        "--no-fork",
+        "--preserve-credentials",
+        "--follow-context",
+    ],
+);
+const TASKSET: Opts = opts(
+    &[],
+    &["-a", "-c", "-p", "--all-tasks", "--cpu-list", "--pid"],
+);
+const CHRT: Opts = opts(
+    &[
+        "-T",
+        "-P",
+        "-D",
+        "--sched-runtime",
+        "--sched-period",
+        "--sched-deadline",
+    ],
+    &[
+        "-a",
+        "-b",
+        "-d",
+        "-e",
+        "-f",
+        "-i",
+        "-o",
+        "-r",
+        "-R",
+        "-v",
+        "--all-tasks",
+        "--batch",
+        "--deadline",
+        "--ext",
+        "--fifo",
+        "--idle",
+        "--other",
+        "--rr",
+        "--reset-on-fork",
+        "--verbose",
+    ],
+);
+const SYSTEMD_RUN: Opts = opts(
+    &[
+        "-u",
+        "-p",
+        "-E",
+        "-M",
+        "-H",
+        "--unit",
+        "--property",
+        "--description",
+        "--slice",
+        "--setenv",
+        "--uid",
+        "--gid",
+        "--nice",
+        "--working-directory",
+        "--machine",
+        "--host",
+        "--on-active",
+        "--on-boot",
+        "--on-calendar",
+        "--timer-property",
+        "--path-property",
+        "--socket-property",
+    ],
+    &[
+        "-t",
+        "-P",
+        "-q",
+        "-G",
+        "-r",
+        "-d",
+        "--user",
+        "--system",
+        "--scope",
+        "--pty",
+        "--pipe",
+        "--quiet",
+        "--wait",
+        "--collect",
+        "--no-block",
+        "--same-dir",
+        "--remain-after-exit",
+        "--send-sighup",
+        "--no-ask-password",
+    ],
+);
+const SCREEN: Opts = opts(
+    &["-S", "-c", "-e", "-h", "-p", "-T", "-t", "-X", "-Logfile"],
+    &[
+        "-a", "-A", "-d", "-D", "-f", "-i", "-l", "-L", "-m", "-O", "-q", "-r", "-R", "-U", "-x",
+        "-wipe",
+    ],
+);
+const PKEXEC: Opts = opts(
+    &["--user", "-u"],
+    &["--disable-internal-agent", "--keep-cwd"],
+);
+const RUNUSER: Opts = opts(
+    &[
+        "-u",
+        "-g",
+        "-G",
+        "-c",
+        "-s",
+        "-w",
+        "--user",
+        "--group",
+        "--supp-group",
+        "--command",
+        "--session-command",
+        "--shell",
+        "--whitelist-environment",
+    ],
+    &[
+        "-l",
+        "-m",
+        "-p",
+        "-P",
+        "-f",
+        "--login",
+        "--preserve-environment",
+        "--pty",
+        "--fast",
+    ],
+);
+const FLOCK: Opts = opts(
+    &[
+        "-w",
+        "-E",
+        "-c",
+        "--timeout",
+        "--wait",
+        "--conflict-exit-code",
+        "--command",
+    ],
+    &[
+        "-s",
+        "-x",
+        "-e",
+        "-n",
+        "-u",
+        "-o",
+        "-F",
+        "--shared",
+        "--exclusive",
+        "--nonblock",
+        "--nb",
+        "--unlock",
+        "--close",
+        "--no-fork",
+        "--verbose",
+    ],
+);
 const CAFFEINATE: Opts = opts(&["-t", "-w"], &["-d", "-i", "-m", "-s", "-u"]);
 const UV_RUN: Opts = opts(
     &[
@@ -1856,6 +2663,12 @@ fn strip_detect(argv: &[String]) -> (&[String], Option<usize>) {
     (rest, doubt)
 }
 
+/// Where each wrapper [`Strip::All`] sees past starts in `argv`: the wrappers' own words,
+/// never their options or values.
+pub(crate) fn wrapper_heads(argv: &[String]) -> Vec<usize> {
+    strip_detect_heads(argv).2
+}
+
 /// [`strip_detect`], with where each wrapper starts.
 fn strip_detect_heads(argv: &[String]) -> (&[String], Option<usize>, Vec<usize>) {
     let mut heads = Vec::new();
@@ -1905,6 +2718,30 @@ fn strip_detect_heads(argv: &[String]) -> (&[String], Option<usize>, Vec<usize>)
             "poetry" | "pipx" | "hatch" if rest.get(1).is_some_and(|w| w == "run") => {
                 read_options(&rest[1..], &UV_RUN, &mut unsure).map(|i| i + 1)
             }
+            "pkexec" => read_options(rest, &PKEXEC, &mut unsure),
+            // Wrappers that run an argv, for detection only (never `Strip::Safe` or
+            // `Strip::Exact`). `busybox APPLET`, `chroot NEWROOT CMD`, `taskset MASK CMD`
+            // and `chrt PRIO CMD` take one operand before the command.
+            "busybox" => read_options(rest, &NO_OPTS, &mut unsure),
+            "chroot" => read_options(rest, &CHROOT, &mut unsure).map(|i| i + 1),
+            "unshare" => read_options(rest, &UNSHARE, &mut unsure),
+            "nsenter" => read_options(rest, &NSENTER, &mut unsure),
+            "taskset" => read_options(rest, &TASKSET, &mut unsure).map(|i| i + 1),
+            "chrt" => read_options(rest, &CHRT, &mut unsure).map(|i| i + 1),
+            "systemd-run" => read_options(rest, &SYSTEMD_RUN, &mut unsure),
+            "screen" => read_options(rest, &SCREEN, &mut unsure),
+            // `runuser -u USER CMD` runs CMD; without `-u` the next word is a user and
+            // the rest goes to a shell, so the reading is in doubt.
+            "runuser" => {
+                let n = read_options(rest, &RUNUSER, &mut unsure);
+                let by_user = rest[1..n.unwrap_or(1).min(rest.len())]
+                    .iter()
+                    .any(|o| o == "-u" || o.starts_with("--user"));
+                unsure |= !by_user;
+                n
+            }
+            // `flock [OPTIONS] FILE CMD...`; `-c CMD` is a string `nested_script` reads.
+            "flock" => read_options(rest, &FLOCK, &mut unsure).map(|i| i + 1),
             "npm" | "pnpm" | "yarn" | "bun"
                 if rest
                     .get(1)

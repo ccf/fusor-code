@@ -619,3 +619,75 @@ fn unjudged_tail_scripts_fail_the_reading() {
     }
     assert!(split_commands(&format!("env --weird {pad}sh -c 'git push'")).is_ok());
 }
+
+/// More scripts than MAX_SCRIPTS leave the command unjudged, which fails the public
+/// reading as an unparsed script does (PR #50, Greptile round 4).
+#[test]
+fn too_many_nested_scripts_fail_the_reading() {
+    let evals: String = (0..20).map(|i| format!("eval a{i} ")).collect();
+    assert!(split_commands(&format!("env --weird {evals}")).is_err());
+    assert!(split_commands("env --weird eval a0 eval a1").is_ok());
+}
+
+// PR #53, Greptile round 3: every child shell in a line has an id of its own, however
+// many scripts the line holds; only `eval` and `trap` run in the shell of the command.
+#[test]
+fn child_shell_ids_are_unique_across_scripts() {
+    let cmds = split(
+        "eval '(cd a1)'; eval '(cd a2)'; eval 'ls b1 | wc -l'; eval 'ls b2 | wc -c'; \
+         trap '(cd c1)' EXIT; sh -c '(cd d1)'; bash -c 'cd d2'; (cd e1); echo $(cd e2); \
+         cd e3 & find . -exec cd f1 \\; ; eval 'cd g1'; mapfile -C 'cd g2' -c 1 x; \
+         compgen -C 'cd h1' x",
+    );
+    let shell_of = |argv: &[&str]| -> Vec<u32> {
+        cmds.iter()
+            .find(|c| c.argv == argv)
+            .unwrap_or_else(|| panic!("no {argv:?} in {cmds:?}"))
+            .shell
+            .clone()
+    };
+    let children = [
+        shell_of(&["cd", "a1"]),
+        shell_of(&["cd", "a2"]),
+        shell_of(&["ls", "b1"]),
+        shell_of(&["wc", "-l"]),
+        shell_of(&["ls", "b2"]),
+        shell_of(&["wc", "-c"]),
+        shell_of(&["cd", "c1"]),
+        shell_of(&["cd", "d1"]),
+        shell_of(&["cd", "d2"]),
+        shell_of(&["cd", "e1"]),
+        shell_of(&["cd", "e2"]),
+        shell_of(&["cd", "e3"]),
+        shell_of(&["cd", "f1"]),
+        shell_of(&["cd", "h1"]),
+    ];
+    for (i, a) in children.iter().enumerate() {
+        assert!(!a.is_empty(), "{i}: {a:?}");
+        for b in &children[i + 1..] {
+            assert_ne!(a, b, "{children:?}");
+        }
+    }
+    // `eval` and a `mapfile -C` callback run in the shell of the command.
+    assert!(shell_of(&["cd", "g1"]).is_empty());
+    assert!(shell_of(&["cd", "g2"]).is_empty());
+}
+
+// PR #53 re-review of c86362e: a subscript evaluated as code fails the strict reading
+// with a reason of its own.
+#[test]
+fn subscript_code_fails_the_reading_with_its_reason() {
+    for cmd in [
+        "unset \"a[$i]\"",
+        "declare \"a[$i]=x\"",
+        "read \"a[$i]\"",
+        "printf -v \"a[$i]\" %s x",
+    ] {
+        let e = split_commands(cmd).unwrap_err();
+        assert!(
+            e.reason.contains("which Bash evaluates as code"),
+            "{cmd}: {}",
+            e.reason
+        );
+    }
+}
