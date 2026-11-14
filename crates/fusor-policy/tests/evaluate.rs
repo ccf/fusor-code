@@ -4372,3 +4372,30 @@ fn wrapper_options_are_read_in_full_or_fail_closed() {
         assert_denied_class(&p, cmd);
     }
 }
+
+/// PR #50 review (G1): a runner's command keeps its hazard under every name it may be (a
+/// path, another case, a folded look-alike); only the words that skip path checks need
+/// the exact name.
+#[test]
+fn runner_commands_keep_their_hazard_under_any_name() {
+    for (rule, runner) in [
+        ("Bash(uv *)", "uv run"),
+        ("Bash(uv *)", "uv tool run"),
+        ("Bash(poetry *)", "poetry run"),
+        ("Bash(pipx *)", "pipx run"),
+        ("Bash(hatch *)", "hatch run"),
+        ("Bash(uvx *)", "uvx"),
+    ] {
+        let p = policy(allow(&[rule]), PermissionMode::Default, false);
+        for python in [
+            "python3",
+            "/usr/bin/python3",
+            "./python3",
+            "PYTHON3",
+            "/usr/bin/PYTHON3",
+        ] {
+            let cmd = format!("{runner} {python} -c 'print(1)'");
+            assert_bash(&p, &cmd, "ask");
+        }
+    }
+}

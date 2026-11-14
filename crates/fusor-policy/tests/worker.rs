@@ -1995,3 +1995,90 @@ fn only_an_exact_cd_moves_the_tracked_directory() {
         assert_eq!(d, Decision::Allow, "{cmd}");
     }
 }
+
+/// PR #50 review (G2): `command -p cd`, `command -- cd` and `builtin -- cd` run the
+/// builtin and move the shell. A `cd` that may or may not move it (`CD`, `nohup cd`) forks
+/// the possible directories: every later `cd` applies to each, and every later path is
+/// checked against each.
+#[test]
+fn a_doubtful_cd_forks_the_possible_directories() {
+    let e = Env::new();
+    fs::write(e.sibling.join("work/f"), "x").unwrap();
+    fs::create_dir_all(e.repo.join("a/b")).unwrap();
+    let p = e.lead(&[], PermissionMode::BypassPermissions, false);
+    // From repo/a (moved, then `cd ..`) and from the base (not moved, then `cd ..`).
+    let moved = "../../state/tasks/s1/t2/work/f";
+    let stayed = "state/tasks/s1/t2/work/f";
+    for cd in [
+        "command -p cd",
+        "command -- cd",
+        "builtin -- cd",
+        "command -p -- cd",
+    ] {
+        let cmd = format!("{cd} a/b; cd ..; rm {moved}");
+        let d = bash(&p, &cmd, &e.repo);
+        assert!(!matches!(d, Decision::Allow), "{cmd}: {d:?}");
+    }
+    for cd in [
+        "CD",
+        "nohup cd",
+        "NOHUP cd",
+        "/usr/bin/cd",
+        "env cd",
+        "command -x cd",
+    ] {
+        for tail in [moved, stayed] {
+            let cmd = format!("{cd} a/b; cd ..; rm {tail}");
+            let d = bash(&p, &cmd, &e.repo);
+            assert!(!matches!(d, Decision::Allow), "{cmd}: {d:?}");
+        }
+    }
+    // `builtin --` was read as running `--`, so that reading is followed too.
+    let cmd = format!("builtin -- cd a/b; cd ..; rm {stayed}");
+    assert!(!matches!(bash(&p, &cmd, &e.repo), Decision::Allow), "{cmd}");
+    // A plain builtin cd still moves only the one way.
+    assert_eq!(
+        bash(&p, "command -p cd a/b; cd ..; rm f2", &e.repo),
+        Decision::Allow
+    );
+    // `command -v cd` only describes it.
+    assert_eq!(
+        bash(&p, "command -v cd; cd a; rm f2", &e.repo),
+        Decision::Allow
+    );
+    // `command -p cd` is certain, so nothing after it waits for a person; a doubtful
+    // `cd` taints what follows.
+    let p = e.lead(
+        &["Bash(cd *)", "Bash(rm *)"],
+        PermissionMode::Default,
+        false,
+    );
+    for cd in ["cd", "command -p cd", "command -- cd", "builtin cd"] {
+        let cmd = format!("{cd} a/b && rm f2");
+        assert_eq!(bash(&p, &cmd, &e.repo), Decision::Allow, "{cmd}");
+    }
+    for cd in ["CD", "nohup cd", "builtin -- cd"] {
+        let cmd = format!("{cd} a/b && rm f2");
+        assert!(
+            matches!(bash(&p, &cmd, &e.repo), Decision::Ask { .. }),
+            "{cmd}"
+        );
+    }
+}
+
+/// PR #50 review (G2): too many possible directories to follow make the directory
+/// unknown, and a relative path then asks (or, in a sidekick, is refused).
+#[test]
+fn too_many_possible_directories_make_the_directory_unknown() {
+    let e = Env::new();
+    fs::create_dir_all(e.repo.join("a")).unwrap();
+    let forks = "CD a; CD b; ".repeat(4);
+    let p = e.lead(&[], PermissionMode::BypassPermissions, false);
+    let d = bash(&p, &format!("{forks}rm f"), &e.repo);
+    assert!(matches!(d, Decision::Ask { .. }), "{d:?}");
+    let p = e.worker(PermissionMode::BypassPermissions, false);
+    assert_deny_with(
+        &bash(&p, &format!("{forks}rm f"), &e.work),
+        "a sidekick cannot",
+    );
+}

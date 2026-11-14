@@ -605,6 +605,22 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     cwds.extend(git_runs_in);
     let mut seen = std::collections::HashSet::new();
     cwds.retain(|d| seen.insert(d.clone()));
+    // A relative path where the shell's directory cannot be known (PR #50 review, G2).
+    let unknown_cwd = cmds
+        .iter()
+        .zip(ts_track.unknown.iter().chain(&gate_track.unknown))
+        .find(|(c, unknown)| **unknown && names_relative_path(c))
+        .map(|(c, _)| c);
+    if let Some(c) = unknown_cwd {
+        let why = format!(
+            "`{}` names a relative path, and where the shell is when it runs cannot be known",
+            show(c)
+        );
+        if cx.worker.is_some() {
+            return Outcome::Deny(format!("a sidekick cannot run this: {why}"));
+        }
+        asks.push((AskKind::Sticky, why));
+    }
     if let Some(w) = &cx.worker
         && let Some(denied) = worker_bash(cx, w, &cmds, &cwds, &mut asks)
     {
@@ -1344,7 +1360,7 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
 
 /// Where a command's relative words may resolve, and where approval stops.
 struct CwdTrack {
-    /// The call's cwd and every directory a `cd`, `pushd` or `popd` may move to, tracked in
+    /// The call's cwd and every directory the shell may be in at any point, tracked in
     /// order so `cd .. && cd ..` reaches two levels up. A target known only at run time,
     /// `cd -`, `popd` and a `CDPATH` assignment add home and `/`.
     cwds: Vec<PathBuf>,
@@ -1355,53 +1371,90 @@ struct CwdTrack {
     /// A `cd` in a loop or function body may leave the project before any command of the
     /// list runs again, so nothing in it is approved automatically.
     taint_all: bool,
+    /// For each command, whether the shell's directory is unknown when it runs: there
+    /// were more possible directories than [`MAX_CWDS`]. Its relative paths cannot be
+    /// resolved.
+    unknown: Vec<bool>,
 }
 
-/// `argv` past leading `builtin` and `command` words, which run a builtin in this shell.
-/// `command -v` and `-V` only describe the command.
-fn shell_builtin(argv: &[String]) -> &[String] {
+/// How many possible directories the shell may be in before it is taken as unknown.
+const MAX_CWDS: usize = 16;
+
+/// `argv` past leading `builtin` and `command` words, which run a builtin in this shell:
+/// `builtin [--]` and `command [-p] [--]` (PR #50 review, G2), and whether the reading
+/// before this was the same. `builtin --` used to be read as running `--`, so a `cd` after
+/// it is in doubt: both readings are followed. `command -v` and `-V` only describe the
+/// command, and an option not known here leaves it in doubt, so both give nothing.
+fn shell_builtin(argv: &[String]) -> (&[String], bool) {
     let mut rest = argv;
+    let mut same = true;
     loop {
-        match rest {
-            [first, next, ..] if first == "builtin" && next != "--" => rest = &rest[1..],
-            [first, next, ..] if first == "command" && !next.starts_with('-') => rest = &rest[1..],
-            [first, dashes, _, ..]
-                if (first == "builtin" || first == "command") && dashes == "--" =>
-            {
-                rest = &rest[2..]
+        match rest.first().map(String::as_str) {
+            Some("builtin") => {
+                rest = &rest[1..];
+                if rest.first().is_some_and(|w| w == "--") {
+                    rest = &rest[1..];
+                    same = false;
+                }
             }
-            _ => return rest,
+            Some("command") => {
+                let mut k = 1;
+                while let Some(o) = rest.get(k) {
+                    if o == "--" {
+                        k += 1;
+                        break;
+                    }
+                    if !o.starts_with('-') || o == "-" {
+                        break;
+                    }
+                    if !o[1..].bytes().all(|b| b == b'p') {
+                        return (&[], same);
+                    }
+                    k += 1;
+                }
+                rest = &rest[k..];
+            }
+            _ => return (rest, same),
         }
     }
 }
 
 fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
     let home = normalize(&cx.p.home);
-    let mut cur = normalize(cwd);
-    let mut cwds = vec![cur.clone()];
+    let start = normalize(cwd);
+    // Every directory the shell may be in, and whether those are all (PR #50 review, G2).
+    let mut curs: Vec<PathBuf> = vec![start.clone()];
+    let mut known = true;
+    let mut cwds = vec![start];
     let mut taint_after: Option<usize> = None;
     let mut taint_all = false;
+    let mut unknown = Vec::with_capacity(cmds.len());
     let mut cdpath: Vec<PathBuf> = Vec::new();
     for (i, c) in cmds.iter().enumerate() {
+        unknown.push(!known);
         for (name, value) in &c.assignments {
             if name == "CDPATH" {
                 taint_after.get_or_insert(i);
-                cdpath.extend(value.split(':').map(|d| {
-                    normalize(&cur.join(expand_home(d, &home).unwrap_or_else(|| d.to_owned())))
-                }));
+                for base in &curs {
+                    cdpath.extend(value.split(':').map(|d| {
+                        normalize(&base.join(expand_home(d, &home).unwrap_or_else(|| d.to_owned())))
+                    }));
+                }
                 cwds.extend([home.clone(), PathBuf::from("/")]);
             }
         }
         // Only a bare `cd`, `pushd` or `popd`, alone or behind `builtin` or `command`,
-        // moves the shell (review Q4): `CD` is not the builtin, and any other wrapper
-        // (`nohup`, `env`, `timeout`) execs an external `cd` that cannot move it. A name that is one only folded or by path
-        // may still be one, so its target becomes a possible directory and nothing after
-        // it is approved automatically, but the tracked directory stays.
-        let exact = shell_builtin(&c.argv);
-        let moving = exact
+        // certainly moves the shell (review Q4): `CD` is not the builtin, and any other
+        // wrapper (`nohup`, `env`, `timeout`) execs an external `cd`. A name that is one
+        // only folded, by path or past another wrapper is in doubt: the possible
+        // directories fork into those where it moved and those where it did not, and
+        // nothing after it is approved automatically.
+        let (exact, same) = shell_builtin(&c.argv);
+        let builtin_cd = exact
             .first()
             .is_some_and(|n| matches!(n.as_str(), "cd" | "pushd" | "popd"));
-        let argv = if moving {
+        let moving = builtin_cd && same;
+        let argv = if builtin_cd {
             exact
         } else {
             strip_wrappers(&c.argv, Strip::All)
@@ -1414,19 +1467,6 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
             continue;
         }
         let target = args.iter().find(|a| !a.starts_with('-'));
-        if !moving {
-            taint_after.get_or_insert(i);
-            match target {
-                Some(t) if name != "popd" && !c.non_literal && !is_dynamic(t) => {
-                    let t = expand_home(t, &home).unwrap_or_else(|| t.clone());
-                    cwds.push(normalize(&cur.join(&t)));
-                    cwds.extend(cdpath.iter().map(|base| normalize(&base.join(&t))));
-                }
-                None if name == "cd" => cwds.push(home.clone()),
-                _ => cwds.extend([home.clone(), PathBuf::from("/")]),
-            }
-            continue;
-        }
         // In a loop or function body, a `cd` that is not to a fixed directory in the
         // project may run any number of times: `cd ..` three times reaches home. Every
         // directory above, home and `/` become possible cwds.
@@ -1434,34 +1474,48 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
             .filter(|t| name != "popd" && !c.non_literal && !is_dynamic(t))
             .map(|t| PathBuf::from(expand_home(t, &home).unwrap_or_else(|| t.clone())))
             .is_some_and(|t| t.is_absolute() && cx.inside_root(&t));
-        if c.repeats && !fixed_inside {
+        if moving && c.repeats && !fixed_inside {
             taint_all = true;
-            cwds.extend(cur.ancestors().map(Path::to_path_buf));
+            for d in &curs {
+                cwds.extend(d.ancestors().map(Path::to_path_buf));
+            }
             cwds.extend([home.clone(), PathBuf::from("/")]);
         }
-        match target {
+        // Where each possible directory leads; `None` where the target is not followed
+        // (`cd -`, `popd`, a target known only at run time), which stays put.
+        let next: Option<Vec<PathBuf>> = match target {
             Some(t) if name != "popd" && !c.non_literal && !is_dynamic(t) => {
                 let t = expand_home(t, &home).unwrap_or_else(|| t.clone());
-                let next = normalize(&cur.join(&t));
+                let mut d: Vec<PathBuf> = curs.iter().map(|b| normalize(&b.join(&t))).collect();
                 // With CDPATH set, a relative target may resolve under any of its entries.
-                for base in &cdpath {
-                    cwds.push(normalize(&base.join(&t)));
-                }
-                if !cx.inside_root(&cur.join(&t)) {
-                    taint_after.get_or_insert(i);
-                }
-                cwds.push(next.clone());
-                cur = next;
+                d.extend(cdpath.iter().map(|base| normalize(&base.join(&t))));
+                Some(d)
             }
-            None if name == "cd" => {
-                taint_after.get_or_insert(i);
-                cwds.push(home.clone());
-                cur = home.clone();
-            }
-            _ => {
-                taint_after.get_or_insert(i);
-                cwds.extend([home.clone(), PathBuf::from("/")]);
-            }
+            None if name == "cd" => Some(vec![home.clone()]),
+            _ => None,
+        };
+        let leaves = match &next {
+            Some(d) => (name == "cd" && target.is_none()) || d.iter().any(|d| !cx.inside_root(d)),
+            None => true,
+        };
+        if !moving || leaves {
+            taint_after.get_or_insert(i);
+        }
+        let Some(next) = next else {
+            cwds.extend([home.clone(), PathBuf::from("/")]);
+            continue;
+        };
+        cwds.extend(next.iter().cloned());
+        if moving {
+            curs = next;
+        } else {
+            curs.extend(next);
+        }
+        let mut seen = std::collections::HashSet::new();
+        curs.retain(|d| seen.insert(d.clone()));
+        if curs.len() > MAX_CWDS {
+            known = false;
+            curs.truncate(MAX_CWDS);
         }
     }
     let mut seen = std::collections::HashSet::new();
@@ -1470,7 +1524,21 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
         cwds,
         taint_after,
         taint_all,
+        unknown,
     }
+}
+
+/// Whether `c` names a path relative to the shell's directory: a relative path word or
+/// command name, or a relative redirect target.
+fn names_relative_path(c: &SimpleCommand) -> bool {
+    let relative = |w: &str| !w.is_empty() && !w.starts_with('/') && !w.starts_with('~');
+    let (skip, _) = non_path_words(c);
+    path_words(c, &skip).into_iter().any(relative)
+        || c.redirects
+            .iter()
+            .filter(|r| !r.is_data())
+            .filter_map(|r| r.output_file().or_else(|| r.input_file()))
+            .any(|t| relative(t) && t != "/dev/null")
 }
 
 /// The paths git reads from its objects, index or work tree: `REV:PATH`, `:PATH` and

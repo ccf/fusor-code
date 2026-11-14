@@ -98,7 +98,27 @@ fn runner(name: &str, rest: &[String], skip: usize) -> Option<Program> {
             ..Program::default()
         });
     }
-    let mut prog = program(cmd, args)?;
+    // The command's words skip the path checks only for its exact bare name; its hazard,
+    // program file and BSD sed file are detection, under any name it may be (PR #50
+    // review, G1).
+    let broad = programs(cmd, args);
+    let mut prog = match program(cmd, args) {
+        Some(p) => p,
+        None if !broad.is_empty() => Program::default(),
+        None => return None,
+    };
+    prog.hazard = prog
+        .hazard
+        .take()
+        .or_else(|| broad.iter().find_map(|p| p.hazard.clone()));
+    prog.script = prog
+        .script
+        .take()
+        .or_else(|| broad.iter().find_map(|p| p.script.clone()));
+    prog.bsd_file = prog
+        .bsd_file
+        .take()
+        .or_else(|| broad.iter().find_map(|p| p.bsd_file.clone()));
     // Indexes are into the runner's arguments: the subcommand and the command come first.
     for w in &mut prog.words {
         *w += skip;
@@ -738,6 +758,11 @@ mod tests {
         assert!(program("\u{17F}ed", &write).is_none());
         assert!(hazard("\u{17F}ed", &write).is_some());
         assert!(hazard("\u{17F}ed", &args(&["s/a/b/", "f"])).is_none());
+        // A runner's command keeps its hazard under any name (PR #50 review, G1).
+        for python in ["python3", "/usr/bin/python3", "PYTHON3", "\u{FF50}ython3"] {
+            let run = args(&["run", python, "-c", "print(1)"]);
+            assert!(hazard("uv", &run).is_some(), "{python}");
+        }
         // The shell exemption in the hazard check needs the exact bare word too.
         assert!(!crate::readonly::is_hazardous(&args(&["sh", "-c", "x"])));
         assert!(crate::readonly::is_hazardous(&args(&["./sh", "-c", "x"])));
