@@ -28,21 +28,24 @@ pub(crate) struct Program {
     pub bsd_file: Option<String>,
 }
 
-/// The program of `name args`, or `None` for a command that takes none. `name` is read
-/// narrowly ([`basename_narrow`]), since the program's words skip the path checks.
+/// The program of `name args`, or `None` for a command that takes none. `name` must be
+/// the exact bare word (no path, no folding), since the program's words skip the path
+/// checks (review P1).
 pub(crate) fn program(name: &str, args: &[String]) -> Option<Program> {
-    program_as(basename_narrow(name), args)
+    program_as(name.to_owned(), args)
 }
 
-/// The program of `name args` read under the folded name ([`basename`]) too, when that
-/// names another program: the checks that ask about a program's hazard or its file apply
-/// under either.
+/// The program of `name args` under each name it may be: the exact word, its lowercased
+/// basename ([`basename_narrow`]) and its folded one ([`basename`]). The checks that ask
+/// about a program's hazard or its file apply under any.
 pub(crate) fn programs(name: &str, args: &[String]) -> Vec<Program> {
-    let (narrow, folded) = (basename_narrow(name), basename(name));
-    let wide = (folded != narrow)
-        .then(|| program_as(folded, args))
-        .flatten();
-    program_as(narrow, args).into_iter().chain(wide).collect()
+    let mut names = vec![name.to_owned(), basename_narrow(name), basename(name)];
+    names.sort();
+    names.dedup();
+    names
+        .into_iter()
+        .filter_map(|n| program_as(n, args))
+        .collect()
 }
 
 /// Why the program of `name args` may write or run something, under either name.
@@ -728,12 +731,16 @@ mod tests {
         let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let write = args(&["s/a/b/w x", "f"]);
         assert!(program("sed", &write).is_some_and(|p| p.hazard.is_some()));
-        assert!(program("SED", &write).is_some());
+        // Only the exact bare word has program words; any name has the hazard.
+        assert!(program("SED", &write).is_none());
+        assert!(program("./sed", &write).is_none());
+        assert!(hazard("./SED", &write).is_some());
         assert!(program("\u{17F}ed", &write).is_none());
         assert!(hazard("\u{17F}ed", &write).is_some());
         assert!(hazard("\u{17F}ed", &args(&["s/a/b/", "f"])).is_none());
-        // The shell exemption in the hazard check reads the name narrowly too.
+        // The shell exemption in the hazard check needs the exact bare word too.
         assert!(!crate::readonly::is_hazardous(&args(&["sh", "-c", "x"])));
+        assert!(crate::readonly::is_hazardous(&args(&["./sh", "-c", "x"])));
         assert!(crate::readonly::is_hazardous(&args(&[
             "\u{17F}h", "-c", "x"
         ])));

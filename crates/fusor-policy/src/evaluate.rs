@@ -17,9 +17,9 @@ use crate::paths::{
 use crate::readonly::{grep_recurses, harmless_prefix, is_read_only};
 use crate::rule::{Rule, RuleError, RuleKind, parse_rule};
 use crate::shell::{
-    SHELLS, SimpleCommand, Strip, args_from_stdin, basename, basename_narrow, has_expansion,
-    is_dynamic, is_short_cluster, nested_script, reads_script_from_stdin, shell_args,
-    split_commands, strip_wrappers,
+    SHELLS, SimpleCommand, Strip, args_from_stdin, basename, has_expansion, is_dynamic,
+    is_short_cluster, nested_script, reads_script_from_stdin, shell_args, split_commands,
+    strip_wrappers,
 };
 use crate::worker::{LEAD_TOOLS, WORKER_TOOLS, WorkerCx, WorkerLimits, is_toolchain_secret};
 
@@ -465,7 +465,8 @@ pub fn evaluate(p: &Policy, call: &ToolCall) -> Decision {
 /// options abbreviate to any unambiguous prefix, so a long option that is a prefix of a
 /// writing one (`--o` for `--output`) counts as it (PRRT_kwDOVnmkic63JT0k).
 fn known_reader(c: &SimpleCommand) -> bool {
-    let argv = strip_wrappers(&c.argv, Strip::All);
+    // Being a known reader skips checks, so only exact bare words count (review B1, P1).
+    let argv = strip_wrappers(&c.argv, Strip::Exact);
     let Some((name, args)) = argv.split_first() else {
         return false;
     };
@@ -483,8 +484,7 @@ fn known_reader(c: &SimpleCommand) -> bool {
             }
         })
     };
-    // Being a known reader skips checks, so the name is read narrowly.
-    match basename_narrow(name).as_str() {
+    match name.as_str() {
         "grep" | "diff" | "cat" | "head" | "tail" | "wc" | "ls" | "du" | "stat" => true,
         // `--pre` runs a program on each file.
         "rg" => !uses(&["pre"], ""),
@@ -990,7 +990,7 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                 ));
             }
             let mut dirs: Vec<PathBuf> = Vec::new();
-            let (operands, reads_cwd) = reader_operands(argv);
+            let (operands, reads_cwd) = reader_operands(&c.argv);
             for a in &operands {
                 // Too many words to check: assume the worst.
                 let Some(words) = expand_braces(a, BRACE_LIMIT) else {
@@ -1253,10 +1253,10 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     // (review D1-gap). Words known only at run time keep their own asks.
     if cx.worker.is_none() && !cx.tasks.is_empty() {
         for c in &cmds {
-            // Moving skips the check, so the name is read narrowly.
-            let moves = strip_wrappers(&c.argv, Strip::All)
+            // Moving skips the check, so only an exact bare `cd` counts (review B1, P1).
+            let moves = strip_wrappers(&c.argv, Strip::Exact)
                 .first()
-                .is_some_and(|n| matches!(basename_narrow(n).as_str(), "cd" | "pushd" | "popd"));
+                .is_some_and(|n| matches!(n.as_str(), "cd" | "pushd" | "popd"));
             if moves || is_read_only(c) || known_reader(c) {
                 continue;
             }
@@ -1374,7 +1374,19 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
                 cwds.extend([home.clone(), PathBuf::from("/")]);
             }
         }
-        let argv = strip_wrappers(&c.argv, Strip::All);
+        // Only an exact bare `cd`, `pushd` or `popd`, past exact wrappers, moves the shell
+        // (review Q4): `CD` is not the builtin. A name that is one only folded or by path
+        // may still be one, so its target becomes a possible directory and nothing after
+        // it is approved automatically, but the tracked directory stays.
+        let exact = strip_wrappers(&c.argv, Strip::Exact);
+        let moving = exact
+            .first()
+            .is_some_and(|n| matches!(n.as_str(), "cd" | "pushd" | "popd"));
+        let argv = if moving {
+            exact
+        } else {
+            strip_wrappers(&c.argv, Strip::All)
+        };
         let Some((name, args)) = argv.split_first() else {
             continue;
         };
@@ -1383,6 +1395,19 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
             continue;
         }
         let target = args.iter().find(|a| !a.starts_with('-'));
+        if !moving {
+            taint_after.get_or_insert(i);
+            match target {
+                Some(t) if name != "popd" && !c.non_literal && !is_dynamic(t) => {
+                    let t = expand_home(t, &home).unwrap_or_else(|| t.clone());
+                    cwds.push(normalize(&cur.join(&t)));
+                    cwds.extend(cdpath.iter().map(|base| normalize(&base.join(&t))));
+                }
+                None if name == "cd" => cwds.push(home.clone()),
+                _ => cwds.extend([home.clone(), PathBuf::from("/")]),
+            }
+            continue;
+        }
         // In a loop or function body, a `cd` that is not to a fixed directory in the
         // project may run any number of times: `cd ..` three times reaches home. Every
         // directory above, home and `/` become possible cwds.
@@ -1914,19 +1939,27 @@ fn reads_recursively(argv: &[String]) -> bool {
 /// also reads the current directory. A searcher's first operand is its pattern unless an
 /// option gives the pattern; values of its known valued options are skipped; `--` ends the
 /// options. When unsure whether an option gave the pattern, nothing is skipped.
-fn reader_operands(argv: &[String]) -> (Vec<String>, bool) {
+fn reader_operands(full: &[String]) -> (Vec<String>, bool) {
+    let argv = strip_wrappers(full, Strip::All);
     let Some((name, args)) = argv.split_first() else {
         return (Vec::new(), true);
     };
-    let name = basename(name);
-    let (tool, args) = if name == "git" {
-        match git_args(args).sub {
-            Some(i) => (format!("git-{}", args[i]), &args[i + 1..]),
-            None => (name, args),
+    let tool_of = |name: String| {
+        if name == "git" {
+            match git_args(args).sub {
+                Some(i) => (format!("git-{}", args[i]), &args[i + 1..]),
+                None => (name, args),
+            }
+        } else {
+            (name, args)
         }
-    } else {
-        (name, args)
     };
+    // Whether it reads the working directory is detection: the folded name. Which words
+    // are patterns or option values, and so not scanned, is an exemption: only the exact
+    // bare word past exact wrappers (review B1, P1); any other name scans every operand.
+    let (folded_tool, _) = tool_of(basename(name));
+    let exact = strip_wrappers(full, Strip::Exact).len() == argv.len();
+    let (tool, args) = tool_of(if exact { name.clone() } else { String::new() });
     let (valued_short, valued_long, searcher): (&str, &[&str], bool) = match tool.as_str() {
         "grep" | "egrep" | "fgrep" => (
             "efmABCdD",
@@ -2035,8 +2068,10 @@ fn reader_operands(argv: &[String]) -> (Vec<String>, bool) {
     }
     // `find` starts at `.` when no path comes first; `fd` searches it by default.
     let reads_cwd = operands.is_empty()
-        || matches!(tool.as_str(), "fd" | "fdfind")
-        || (tool == "find" && args.first().is_none_or(|a| a.starts_with('-')));
+        || [&tool, &folded_tool].iter().any(|t| {
+            matches!(t.as_str(), "fd" | "fdfind")
+                || (*t == "find" && args.first().is_none_or(|a| a.starts_with('-')))
+        });
     (operands, reads_cwd)
 }
 
@@ -2541,16 +2576,19 @@ fn path_words<'c>(c: &'c SimpleCommand, skip: &[usize]) -> Vec<&'c str> {
 /// every argument of `echo` and `printf`. Also why the program text may write or run
 /// something.
 fn non_path_words(c: &SimpleCommand) -> (Vec<usize>, Option<String>) {
-    let stripped = strip_wrappers(&c.argv, Strip::All);
+    // A hazard is detection: past folded wrappers, under either name.
+    let hazard = strip_wrappers(&c.argv, Strip::All)
+        .split_first()
+        .and_then(|(name, args)| crate::program::hazard(name, args));
+    // The words skip the path checks, so only exact bare words count, past exact wrappers
+    // (review B1, P1): an agent's own `./nohup echo` or `./echo` gets none.
+    let stripped = strip_wrappers(&c.argv, Strip::Exact);
     let offset = c.argv.len() - stripped.len();
     let Some((name, args)) = stripped.split_first() else {
-        return (Vec::new(), None);
+        return (Vec::new(), hazard);
     };
     let base = offset + 1;
-    // The words skip the path checks, so the tool is read narrowly; a hazard counts under
-    // the folded name too.
-    let tool = basename_narrow(name);
-    let hazard = crate::program::hazard(name, args);
+    let tool = name.clone();
     if matches!(tool.as_str(), "echo" | "printf") {
         return ((base..c.argv.len()).collect(), hazard);
     }
@@ -2737,10 +2775,10 @@ fn worker_bash(
     };
     for c in cmds {
         // `cd` moves the shell and writes nothing; where it moves to is in `cwds`.
-        // Read narrowly: a move is taken not to write.
-        let moves = strip_wrappers(&c.argv, Strip::All)
+        // A move is taken not to write, so only an exact bare `cd` counts.
+        let moves = strip_wrappers(&c.argv, Strip::Exact)
             .first()
-            .is_some_and(|n| matches!(basename_narrow(n).as_str(), "cd" | "pushd" | "popd"));
+            .is_some_and(|n| matches!(n.as_str(), "cd" | "pushd" | "popd"));
         let writes = !moves && !is_read_only(c);
         for r in c.redirects.iter().filter(|r| !r.is_data()) {
             let Some(target) = r.output_file() else {

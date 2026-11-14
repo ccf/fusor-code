@@ -1,6 +1,9 @@
 //! The Denied class: commands no rule or mode approves without a person.
 
-use crate::shell::{SimpleCommand, Strip, basename, is_dynamic, is_short_cluster, strip_wrappers};
+use crate::shell::{
+    SimpleCommand, Strip, basename, command_candidates, is_dynamic, is_short_cluster,
+    strip_wrappers,
+};
 
 const GIT_PUSH: &str = "git push";
 const FORCE: &str = "force operation";
@@ -15,7 +18,13 @@ pub fn denied_class(c: &SimpleCommand) -> Option<&'static str> {
 }
 
 fn tool_class(c: &SimpleCommand) -> Option<&'static str> {
-    let argv = strip_wrappers(&c.argv, Strip::All);
+    // Past wrappers, and every later word too where a wrapper's options are not understood.
+    command_candidates(&c.argv)
+        .into_iter()
+        .find_map(tool_class_of)
+}
+
+fn tool_class_of(argv: &[String]) -> Option<&'static str> {
     let (name, args) = argv.split_first()?;
     let has = |words: &[&str]| args.iter().any(|a| words.contains(&a.as_str()));
     let deploy = |hit: bool| hit.then_some(DEPLOY);

@@ -1808,23 +1808,20 @@ fn bash_toolchain_directory_reads_skip_secret_files() {
 #[test]
 fn look_alike_names_get_no_reader_or_cd_exemption_under_the_tasks_root() {
     // Being a known reader, a `cd`, or `echo` (whose words are not paths) skips the
-    // tasks-root write check, so those are read from the name narrowly: a look-alike that
-    // only the fold turns into one is checked like any other command.
+    // tasks-root write check, so those need the exact bare word: a look-alike that only the
+    // fold or lowercasing turns into one is checked like any other command.
     let e = Env::new();
     fs::write(e.task.join("notes/x"), "x").unwrap();
     let base = e.lead(&[], PermissionMode::BypassPermissions, false);
     let overlay = PolicyOverlay::default();
     overlay.set_write_roots(vec![e.work.clone()]);
     let p = overlay.apply(&base, None);
-    for cmd in [
-        "cat ../notes/x",
-        "CAT ../notes/x",
-        "cd ../notes",
-        "echo ../notes/x",
-    ] {
+    for cmd in ["cat ../notes/x", "cd ../notes", "echo ../notes/x"] {
         assert_eq!(bash(&p, cmd, &e.work), Decision::Allow, "{cmd}");
     }
     for cmd in [
+        // Exact bare words only: `CAT` is not `cat` on a case-sensitive file system.
+        "CAT ../notes/x",
         "\u{FF43}at ../notes/x",
         "\u{17F}tat ../notes/x",
         "\u{FF43}\u{FF44} ../notes",
@@ -1885,4 +1882,103 @@ fn a_look_alike_cd_is_checked_as_a_write_in_a_worker() {
         &bash(&p, "\u{FF43}\u{FF44} ../../t2", &e.work),
         "a sidekick cannot write",
     );
+}
+
+/// Review B1 and P1: being a known reader, a `cd`, or a command whose words are not paths
+/// skips the tasks-root write checks, so it is read from the exact bare word: an agent's
+/// own `./nohup`, `./echo`, `./cat`, `/tmp/x/env` or a folded look-alike never earns it.
+#[test]
+fn exemptions_need_the_exact_bare_word() {
+    let e = Env::new();
+    fs::write(e.sibling.join("work/f"), "x").unwrap();
+    // A sidekick, from its work/, onto its sibling's work/.
+    let p = e.worker(PermissionMode::BypassPermissions, false);
+    let t = "../../t2/work/f";
+    // `echo`'s words are not paths: the exact word keeps its exemption.
+    assert_eq!(bash(&p, &format!("echo {t}"), &e.work), Decision::Allow);
+    for cmd in [
+        format!("./nohup echo {t}"),
+        format!("./NOHUP echo {t}"),
+        format!("./timeout 5 echo {t}"),
+        format!("./env echo {t}"),
+        format!("./nohup printf %s {t}"),
+        format!("./echo {t}"),
+        format!("/tmp/x/nohup echo {t}"),
+        format!("./\u{FF45}cho {t}"),
+    ] {
+        let d = bash(&p, &cmd, &e.work);
+        assert!(matches!(d, Decision::Deny { .. }), "{cmd}: {d:?}");
+    }
+    // A lead, onto a sibling task's file.
+    let p = e.lead(&[], PermissionMode::BypassPermissions, false);
+    let f = e.sibling.join("work/f");
+    let f = f.display();
+    for cmd in [
+        format!("./nohup cat {f}"),
+        format!("./nohup echo {f}"),
+        format!("/tmp/x/nohup cat {f}"),
+        format!("/tmp/env/env ./cat {f}"),
+        format!("/tmp/x/nohup grep x {f}"),
+        format!("/tmp/x/nohup ./cd {f}"),
+        format!("./\u{FF43}at {f}"),
+        format!("./\u{FF45}cho {f}"),
+        format!("./\u{FF47}rep x {f}"),
+        format!("\u{FF43}\u{FF44} {f}"),
+        format!("\u{17F}tat {f}"),
+        format!("./cat {f}"),
+        format!("./echo {f}"),
+        format!("./grep x {f}"),
+        format!("./cd {f}"),
+        format!("CD {f}"),
+        format!("NOHUP cat {f}"),
+        // A program's text is not a path only for the exact bare word.
+        format!("./sed {f} a"),
+        format!("SED {f} a"),
+        format!("./rg {f} a"),
+        // A `cd` past a path-qualified or folded wrapper is no `cd`.
+        format!("./nohup cd {f}"),
+        format!("NOHUP cd {f}"),
+    ] {
+        assert_ask(&bash(&p, &cmd, &e.repo));
+    }
+    // A searcher's first operand is its pattern, not a directory to scan, only for the
+    // exact bare word past exact wrappers.
+    let h = e.home.display();
+    // `env -P DIR` and `-a NAME` take a value, so the reader past them is found.
+    for cmd in [
+        format!("./nohup rg {h}"),
+        format!("NOHUP rg {h}"),
+        format!("env -P /x rg x {h}"),
+        format!("env -a x rg x {h}"),
+        format!("env -iP /x rg x {h}"),
+    ] {
+        assert_ask(&bash(&p, &cmd, &e.repo));
+    }
+    // In a sidekick, a `cd` past a path-qualified or folded wrapper is checked as a write.
+    let p = e.worker(PermissionMode::BypassPermissions, false);
+    for cmd in ["./nohup cd ../../t2/work", "NOHUP cd ../../t2/work"] {
+        assert_deny_with(&bash(&p, cmd, &e.work), "a sidekick cannot write");
+    }
+}
+
+/// Review Q4: only an exact `cd`, `pushd` or `popd` moves the tracked directory. A name
+/// that is one only folded or by path (`CD` is not the builtin) adds its target as a
+/// possible directory, and later relative words are judged from where the shell really is.
+#[test]
+fn only_an_exact_cd_moves_the_tracked_directory() {
+    let e = Env::new();
+    fs::write(e.sibling.join("work/f"), "x").unwrap();
+    fs::create_dir_all(e.repo.join("a")).unwrap();
+    let p = e.lead(&[], PermissionMode::BypassPermissions, false);
+    for cd in ["CD", "\u{FF43}\u{FF44}", "NOHUP cd", "/usr/bin/cd", "./cd"] {
+        let cmd = format!("{cd} a; cd ..; rm state/tasks/s1/t2/work/f");
+        let d = bash(&p, &cmd, &e.repo);
+        assert_ne!(d, Decision::Allow, "{cmd}");
+    }
+    // An exact cd, alone or after exact wrappers, still moves it.
+    for cd in ["cd", "builtin cd", "command cd", "nohup cd"] {
+        let cmd = format!("{cd} a; cd ..; rm f2");
+        let d = bash(&p, &cmd, &e.repo);
+        assert_eq!(d, Decision::Allow, "{cmd}");
+    }
 }

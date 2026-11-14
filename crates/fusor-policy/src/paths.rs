@@ -966,4 +966,20 @@ mod tests {
             fusor
         ));
     }
+
+    /// Review m1: the `lefthook` prefixes hold under either fold, with any combining mark
+    /// after the prefix's last letter (NFKC alone composes `k` and an acute into `ḱ`).
+    #[test]
+    fn lefthook_prefixes_hold_under_either_fold() {
+        let (root, fusor) = (Path::new("/w/r"), Path::new("/hm/u/.fusor"));
+        let marks = (0x300..0x2FFFFu32)
+            .filter_map(char::from_u32)
+            .filter(|&c| unicode_normalization::char::canonical_combining_class(c) != 0);
+        for m in marks {
+            for name in ["lefthook", ".lefthook", "LEFTHOOK", ".LeftHook"] {
+                let p = root.join(format!("{name}{m}.yml"));
+                assert!(is_protected_path(&p, root, fusor), "{p:?}");
+            }
+        }
+    }
 }

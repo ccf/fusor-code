@@ -4321,3 +4321,54 @@ fn path_checks_match_in_either_fold() {
         assert_ne!(kind(&got), "allow", "Write {}: {got:?}", path.display());
     }
 }
+
+/// Review M1: `env -P` and `-a` take a value, short clusters end in an option taking the
+/// next word, and options a wrapper's parser does not know make every later word a
+/// possible command name for deny rules and the Denied class (failing closed).
+#[test]
+fn wrapper_options_are_read_in_full_or_fail_closed() {
+    let p = deny_rm_allow_all();
+    for cmd in [
+        "env -P /bin rm a",
+        "/usr/bin/env -P /bin rm a",
+        "env -iu FOO rm a",
+        "env -iP /bin rm a",
+        "env -a x rm a",
+        "env --argv0 x rm a",
+        "env --argv0=x rm a",
+        "env -iS 'rm a'",
+        "env --weird x rm a",
+        "xargs -tn 1 rm",
+        "xargs -0tn 1 rm",
+        "sudo -nu root rm a",
+        "sudo --us root rm a",
+        "timeout --sig KILL 5 rm a",
+        "timeout -vs KILL 5 rm a",
+        "nice --adj 5 rm a",
+        "nice -n5 rm a",
+        "stdbuf -oL rm a",
+        "nohup -x rm a",
+        "npx -c x rm a",
+        "watch -zn 1 rm a",
+        // The reading before folding takes another word as the command: either holds.
+        "sudo -nh rm a",
+        "timeout --sig KILL 5 sh -c 'rm a'",
+    ] {
+        assert_bash(&p, cmd, "deny");
+    }
+    // The reading before this fix took `-P`'s value for the command; detection holds
+    // under either reading.
+    assert_bash(&p, "env -P rm echo ok", "deny");
+    let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+    for cmd in [
+        "env -P /usr/bin git push",
+        "/usr/bin/env -P /usr/bin git push",
+        "env -iS 'git push'",
+        "timeout --sig KILL 5 git push",
+        "sudo -nu root ls",
+        "xargs -tn 1 git push",
+        "env --weird x sh -c 'git push'",
+    ] {
+        assert_denied_class(&p, cmd);
+    }
+}

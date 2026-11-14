@@ -330,7 +330,7 @@ pub(crate) fn args_from_stdin(argv: &[String]) -> bool {
     let wrappers = &argv[..argv.len() - stripped.len()];
     wrappers
         .iter()
-        .chain(stripped.first())
+        .chain(command_candidates(argv).iter().filter_map(|c| c.first()))
         .any(|w| basename(w) == "xargs")
 }
 
@@ -338,7 +338,13 @@ pub(crate) const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "mksh",
 
 /// The script a command hands to a shell: `sh -c SCRIPT`, `eval ARGS` or `env -S STRING`.
 pub(crate) fn nested_script(argv: &[String]) -> Option<String> {
-    let argv = strip_wrappers(argv, Strip::All);
+    // Past wrappers, and every later word too where a wrapper's options are not understood.
+    command_candidates(argv)
+        .into_iter()
+        .find_map(nested_script_of)
+}
+
+fn nested_script_of(argv: &[String]) -> Option<String> {
     let name = basename(argv.first()?);
     let args = &argv[1..];
     match name.as_str() {
@@ -359,15 +365,13 @@ pub(crate) fn nested_script(argv: &[String]) -> Option<String> {
             (!listing && action != "-" && args.len() > 1).then(|| action.clone())
         }
         "env" => {
-            let i = args.iter().position(|a| {
-                a == "-S" || a.starts_with("-S") || a.starts_with("--split-string")
-            })?;
-            let a = &args[i];
+            let (i, held) = args
+                .iter()
+                .enumerate()
+                .find_map(|(i, a)| env_split_string(a).map(|v| (i, v)))?;
             let mut parts = Vec::new();
-            if let Some(v) = a.strip_prefix("--split-string=") {
-                parts.push(v.to_owned());
-            } else if a.len() > 2 && a.starts_with("-S") {
-                parts.push(a[2..].to_owned());
+            if !held.is_empty() {
+                parts.push(held.to_owned());
             }
             parts.extend(args[i + 1..].iter().cloned());
             Some(parts.join(" "))
@@ -1345,97 +1349,129 @@ impl Redirect {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Strip {
     /// The wrappers an allow rule sees past: `timeout`, `time`, `nice`, `nohup`, `stdbuf`,
-    /// `command`, `builtin`, `noglob` and a flagless `xargs`.
+    /// `command`, `builtin`, `noglob` and a flagless `xargs`, each named by its exact bare
+    /// word.
     Safe,
-    /// Those plus `env`, `sudo`, `exec`, `xargs` with flags and package runners, for deny
-    /// and ask rules and the Denied class.
+    /// Those plus `env`, `sudo`, `exec`, `xargs` with flags and package runners, each named
+    /// by its exact bare word and with the options read as before folding. For decisions
+    /// that make a command look safer (a known reader, a `cd`, words that are not paths):
+    /// an agent's own `./nohup` or `/tmp/x/env` never strips down to one.
+    Exact,
+    /// The [`Strip::Exact`] wrappers known by their folded [`basename`], as the file system
+    /// opens them (`/usr/bin/env`, `NOHUP`, `xargſ`), with short option clusters and the
+    /// value options read in full. For detection only: deny and ask rules, the Denied class,
+    /// nested shells, `xargs` and write targets. See [`command_candidates`] for options it
+    /// cannot read.
     All,
 }
 
-/// `argv` without its leading wrappers. [`Strip::All`] knows a wrapper by its folded
-/// [`basename`], as the file system opens it (`/usr/bin/env`, `NOHUP`, `xargſ`), since it
-/// only widens deny rules and the Denied class. [`Strip::Safe`] knows only the bare word as
-/// written, so `./nohup rm a` never strips down to a command an allow rule approves.
+/// `argv` without its leading wrappers.
 pub(crate) fn strip_wrappers(argv: &[String], how: Strip) -> &[String] {
-    const XARGS_VALUE: &[&str] = &[
-        "-I",
-        "-n",
-        "-P",
-        "-L",
-        "-s",
-        "-d",
-        "-E",
-        "-a",
-        "--arg-file",
-        "--delimiter",
-        "--max-args",
-        "--max-procs",
-        "--max-lines",
-        "--max-chars",
-    ];
-    const SUDO_VALUE: &[&str] = &[
-        "-u",
-        "-g",
-        "-h",
-        "-p",
-        "-C",
-        "-D",
-        "-r",
-        "-t",
-        "-U",
-        "-T",
-        "--user",
-        "--group",
-        "--host",
-        "--prompt",
-        "--chdir",
-        "--role",
-        "--type",
-        "--other-user",
-        "--command-timeout",
-    ];
-    let all = how == Strip::All;
+    match how {
+        Strip::All => strip_detect(argv).0,
+        Strip::Exact => strip_exact(argv, true),
+        Strip::Safe => strip_exact(argv, false),
+    }
+}
+
+/// Every argv a deny or ask rule or the Denied class must judge as a possible command:
+/// `argv` without its wrappers ([`Strip::All`]), and, when a wrapper's options were not
+/// all understood (or the reading before folding differs), every later word onward as a
+/// command name too, as written and past wrappers (failing closed).
+pub(crate) fn command_candidates(argv: &[String]) -> Vec<&[String]> {
+    let (stripped, doubt) = strip_detect(argv);
+    let mut out = vec![stripped];
+    if let Some(from) = doubt {
+        for k in from..argv.len() {
+            out.extend([&argv[k..], strip_detect(&argv[k..]).0]);
+        }
+    }
+    out
+}
+
+const XARGS_VALUE: &[&str] = &[
+    "-I",
+    "-n",
+    "-P",
+    "-L",
+    "-s",
+    "-d",
+    "-E",
+    "-a",
+    "--arg-file",
+    "--delimiter",
+    "--max-args",
+    "--max-procs",
+    "--max-lines",
+    "--max-chars",
+];
+const SUDO_VALUE: &[&str] = &[
+    "-u",
+    "-g",
+    "-h",
+    "-p",
+    "-C",
+    "-D",
+    "-r",
+    "-t",
+    "-U",
+    "-T",
+    "--user",
+    "--group",
+    "--host",
+    "--prompt",
+    "--chdir",
+    "--role",
+    "--type",
+    "--other-user",
+    "--command-timeout",
+];
+
+/// [`Strip::Exact`] and [`Strip::Safe`] (`all` false): wrappers by their exact bare word,
+/// options read as before folding.
+fn strip_exact(argv: &[String], all: bool) -> &[String] {
     let mut rest = argv;
     for _ in 0..16 {
         let Some(first) = rest.first() else { break };
-        let key = if all { basename(first) } else { first.clone() };
-        let next = match key.as_str() {
-            "timeout" => {
-                skip_options(rest, &["-s", "-k", "--signal", "--kill-after"]).map(|i| i + 1)
-            }
-            "time" => skip_options(rest, &[]),
-            "nice" => skip_options(rest, &["-n", "--adjustment"]),
-            "nohup" | "builtin" | "noglob" => Some(1),
-            "stdbuf" => skip_options(rest, &["-i", "-o", "-e", "--input", "--output", "--error"]),
-            "command" if matches!(rest.get(1).map(String::as_str), Some("-v" | "-V")) => None,
-            "command" => skip_options(rest, &[]),
-            "xargs" if rest.get(1).is_some_and(|a| !a.starts_with('-')) => Some(1),
-            "xargs" if all => skip_options(rest, XARGS_VALUE),
-            _ if !all => None,
-            "env" => skip_env(rest),
-            "sudo" | "doas" => skip_options(rest, SUDO_VALUE),
-            "exec" => skip_options(rest, &["-a"]),
-            "setsid" | "chronic" | "coproc" => skip_options(rest, &[]),
-            "ionice" => skip_options(
-                rest,
-                &["-c", "-n", "-p", "-P", "-u", "--class", "--classdata"],
-            ),
-            "watch" => skip_options(rest, &["-n", "--interval", "-q", "--equexit"]),
-            "caffeinate" => skip_options(rest, &["-t", "-w"]),
-            "npx" | "bunx" | "pnpx" => skip_options(rest, &["-p", "--package"]),
-            "npm" | "pnpm" | "yarn" | "bun"
-                if matches!(rest.get(1).map(String::as_str), Some("exec" | "dlx" | "x")) =>
-            {
-                skip_options(&rest[1..], &["-p", "--package"]).map(|i| i + 1)
-            }
-            _ => None,
-        };
-        match next {
+        match exact_step(first, rest, all) {
             Some(n) if n < rest.len() => rest = &rest[n..],
             _ => break,
         }
     }
     rest
+}
+
+/// How many words the wrapper `key` at the head of `rest` takes, read as before folding.
+fn exact_step(key: &str, rest: &[String], all: bool) -> Option<usize> {
+    match key {
+        "timeout" => skip_options(rest, &["-s", "-k", "--signal", "--kill-after"]).map(|i| i + 1),
+        "time" => skip_options(rest, &[]),
+        "nice" => skip_options(rest, &["-n", "--adjustment"]),
+        "nohup" | "builtin" | "noglob" => Some(1),
+        "stdbuf" => skip_options(rest, &["-i", "-o", "-e", "--input", "--output", "--error"]),
+        "command" if matches!(rest.get(1).map(String::as_str), Some("-v" | "-V")) => None,
+        "command" => skip_options(rest, &[]),
+        "xargs" if rest.get(1).is_some_and(|a| !a.starts_with('-')) => Some(1),
+        "xargs" if all => skip_options(rest, XARGS_VALUE),
+        _ if !all => None,
+        "env" => skip_env_exact(rest),
+        "sudo" | "doas" => skip_options(rest, SUDO_VALUE),
+        "exec" => skip_options(rest, &["-a"]),
+        "setsid" | "chronic" | "coproc" => skip_options(rest, &[]),
+        "ionice" => skip_options(
+            rest,
+            &["-c", "-n", "-p", "-P", "-u", "--class", "--classdata"],
+        ),
+        "watch" => skip_options(rest, &["-n", "--interval", "-q", "--equexit"]),
+        "caffeinate" => skip_options(rest, &["-t", "-w"]),
+        "npx" | "bunx" | "pnpx" => skip_options(rest, &["-p", "--package"]),
+        "npm" | "pnpm" | "yarn" | "bun"
+            if matches!(rest.get(1).map(String::as_str), Some("exec" | "dlx" | "x")) =>
+        {
+            skip_options(&rest[1..], &["-p", "--package"]).map(|i| i + 1)
+        }
+        _ => None,
+    }
 }
 
 /// The index after a command's options, where `value_flags` take the next word.
@@ -1457,7 +1493,7 @@ fn skip_options(argv: &[String], value_flags: &[&str]) -> Option<usize> {
     Some(i)
 }
 
-fn skip_env(argv: &[String]) -> Option<usize> {
+fn skip_env_exact(argv: &[String]) -> Option<usize> {
     let mut i = 1;
     while let Some(a) = argv.get(i) {
         if a == "--" {
@@ -1476,6 +1512,310 @@ fn skip_env(argv: &[String]) -> Option<usize> {
         }
     }
     Some(i)
+}
+
+/// A wrapper's options: those that take a value, and the known flags.
+struct Opts {
+    value: &'static [&'static str],
+    flag: &'static [&'static str],
+    /// `-5` is an option (nice's adjustment).
+    numeric: bool,
+}
+
+const fn opts(value: &'static [&'static str], flag: &'static [&'static str]) -> Opts {
+    Opts {
+        value,
+        flag,
+        numeric: false,
+    }
+}
+
+const NO_OPTS: Opts = opts(&[], &[]);
+const TIMEOUT: Opts = opts(
+    &["-s", "-k", "--signal", "--kill-after"],
+    &[
+        "--foreground",
+        "--preserve-status",
+        "-v",
+        "--verbose",
+        "-f",
+        "-p",
+    ],
+);
+const TIME: Opts = opts(
+    &["-f", "-o", "--format", "--output"],
+    &[
+        "-p",
+        "-a",
+        "-v",
+        "-q",
+        "--append",
+        "--verbose",
+        "--portability",
+        "--quiet",
+    ],
+);
+const NICE: Opts = Opts {
+    value: &["-n", "--adjustment"],
+    flag: &[],
+    numeric: true,
+};
+const STDBUF: Opts = opts(&["-i", "-o", "-e", "--input", "--output", "--error"], &[]);
+const COMMAND: Opts = opts(&[], &["-p"]);
+const XARGS: Opts = opts(
+    XARGS_VALUE,
+    &[
+        "-0",
+        "-t",
+        "-p",
+        "-r",
+        "-x",
+        "-o",
+        "--null",
+        "--verbose",
+        "--interactive",
+        "--no-run-if-empty",
+        "--exit",
+        "--open-tty",
+        "--show-limits",
+    ],
+);
+const SUDO: Opts = opts(
+    SUDO_VALUE,
+    &[
+        "-A",
+        "-B",
+        "-b",
+        "-E",
+        "-H",
+        "-i",
+        "-K",
+        "-k",
+        "-n",
+        "-P",
+        "-S",
+        "-s",
+        "--askpass",
+        "--bell",
+        "--background",
+        "--preserve-env",
+        "--set-home",
+        "--login",
+        "--remove-timestamp",
+        "--reset-timestamp",
+        "--non-interactive",
+        "--preserve-groups",
+        "--stdin",
+        "--shell",
+    ],
+);
+const DOAS: Opts = opts(&["-u", "-C"], &["-n", "-s", "-L"]);
+const EXEC: Opts = opts(&["-a"], &["-c", "-l"]);
+const SETSID: Opts = opts(&[], &["-c", "-f", "-w", "--ctty", "--fork", "--wait"]);
+const CHRONIC: Opts = opts(&[], &["-e", "-v", "-E"]);
+const IONICE: Opts = opts(
+    &["-c", "-n", "-p", "-P", "-u", "--class", "--classdata"],
+    &["-t", "--ignore"],
+);
+const WATCH: Opts = opts(
+    &["-n", "--interval", "-q", "--equexit"],
+    &[
+        "-b",
+        "-c",
+        "-C",
+        "-d",
+        "-e",
+        "-g",
+        "-t",
+        "-w",
+        "-x",
+        "-p",
+        "-r",
+        "--beep",
+        "--color",
+        "--no-color",
+        "--differences",
+        "--errexit",
+        "--chgexit",
+        "--no-title",
+        "--no-wrap",
+        "--exec",
+        "--precise",
+        "--no-rerun",
+    ],
+);
+const CAFFEINATE: Opts = opts(&["-t", "-w"], &["-d", "-i", "-m", "-s", "-u"]);
+const RUNNER: Opts = opts(
+    &["-p", "--package"],
+    &[
+        "-y",
+        "--yes",
+        "-q",
+        "--quiet",
+        "--no-install",
+        "--ignore-existing",
+        "--no",
+    ],
+);
+const ENV: Opts = opts(
+    &["-u", "-C", "-P", "-a", "--unset", "--chdir", "--argv0"],
+    &[
+        "-i",
+        "-0",
+        "-v",
+        "--ignore-environment",
+        "--null",
+        "--debug",
+        "--list-signal-handling",
+        "--default-signal",
+        "--ignore-signal",
+        "--block-signal",
+    ],
+);
+
+/// [`Strip::All`]: `argv` without its leading wrappers, known by their folded basename,
+/// and the index of the first word after a wrapper whose options were not all understood.
+fn strip_detect(argv: &[String]) -> (&[String], Option<usize>) {
+    let mut rest = argv;
+    let mut doubt: Option<usize> = None;
+    for _ in 0..16 {
+        let Some(first) = rest.first() else { break };
+        let mut unsure = false;
+        let key = basename(first);
+        let next = match key.as_str() {
+            "timeout" => read_options(rest, &TIMEOUT, &mut unsure).map(|i| i + 1),
+            "time" => read_options(rest, &TIME, &mut unsure),
+            "nice" => read_options(rest, &NICE, &mut unsure),
+            "nohup" | "builtin" | "noglob" | "coproc" => read_options(rest, &NO_OPTS, &mut unsure),
+            "stdbuf" => read_options(rest, &STDBUF, &mut unsure),
+            "command"
+                if rest
+                    .get(1)
+                    .is_some_and(|a| a.starts_with('-') && a.contains(['v', 'V'])) =>
+            {
+                None
+            }
+            "command" => read_options(rest, &COMMAND, &mut unsure),
+            "xargs" => read_options(rest, &XARGS, &mut unsure),
+            "env" => read_env(rest, &mut unsure),
+            "sudo" => read_options(rest, &SUDO, &mut unsure),
+            "doas" => read_options(rest, &DOAS, &mut unsure),
+            "exec" => read_options(rest, &EXEC, &mut unsure),
+            "setsid" => read_options(rest, &SETSID, &mut unsure),
+            "chronic" => read_options(rest, &CHRONIC, &mut unsure),
+            "ionice" => read_options(rest, &IONICE, &mut unsure),
+            "watch" => read_options(rest, &WATCH, &mut unsure),
+            "caffeinate" => read_options(rest, &CAFFEINATE, &mut unsure),
+            "npx" | "bunx" | "pnpx" => read_options(rest, &RUNNER, &mut unsure),
+            "npm" | "pnpm" | "yarn" | "bun"
+                if rest
+                    .get(1)
+                    .is_some_and(|w| matches!(basename(w).as_str(), "exec" | "dlx" | "x")) =>
+            {
+                read_options(&rest[1..], &RUNNER, &mut unsure).map(|i| i + 1)
+            }
+            _ => None,
+        };
+        // Where the old reading of the options would take another word as the command,
+        // the reading is in doubt too: detection holds under either.
+        if unsure || exact_step(&key, rest, true) != next {
+            doubt.get_or_insert(argv.len() - rest.len() + 1);
+        }
+        match next {
+            Some(n) if n < rest.len() => rest = &rest[n..],
+            _ => break,
+        }
+    }
+    (rest, doubt)
+}
+
+/// The index after a wrapper's options. A short cluster may bundle flags and end in an
+/// option that takes the next word (`-tn 1`) or holds its value (`-n1`); a long option
+/// may hold its value after `=`. `unsure` is set for an option not in `o`.
+fn read_options(argv: &[String], o: &Opts, unsure: &mut bool) -> Option<usize> {
+    let mut i = 1;
+    while let Some(a) = argv.get(i) {
+        if a == "--" {
+            return Some(i + 1);
+        }
+        if !a.starts_with('-') || a == "-" {
+            break;
+        }
+        i += 1;
+        i += read_option(a, o, unsure);
+    }
+    Some(i)
+}
+
+/// How many more words option `a` takes.
+fn read_option(a: &str, o: &Opts, unsure: &mut bool) -> usize {
+    if a.starts_with("--") {
+        let (name, attached) = match a.split_once('=') {
+            Some((n, _)) => (n, true),
+            None => (a, false),
+        };
+        if o.value.contains(&name) {
+            return usize::from(!attached);
+        }
+        *unsure |= !o.flag.contains(&name);
+        return 0;
+    }
+    if o.numeric && a[1..].bytes().all(|b| b.is_ascii_digit()) {
+        return 0;
+    }
+    for (k, ch) in a[1..].char_indices() {
+        let short = format!("-{ch}");
+        if o.value.contains(&short.as_str()) {
+            return usize::from(k + ch.len_utf8() == a.len() - 1);
+        }
+        *unsure |= !o.flag.contains(&short.as_str());
+    }
+    0
+}
+
+/// `env`'s options and `NAME=value` words. `-S` (`--split-string`), alone or ending a
+/// cluster, puts the command inside a string, which [`nested_script`] splits.
+fn read_env(argv: &[String], unsure: &mut bool) -> Option<usize> {
+    let mut i = 1;
+    while let Some(a) = argv.get(i) {
+        if a == "--" {
+            return Some(i + 1);
+        }
+        if env_split_string(a).is_some() {
+            return None;
+        }
+        if a == "-" {
+            i += 1;
+        } else if a.starts_with('-') {
+            i += 1 + read_option(a, &ENV, unsure);
+        } else if a.contains('=') && !a.starts_with('=') {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    Some(i)
+}
+
+/// The part of `env`'s `-S` (`--split-string`) option held in the word itself, if `a` is
+/// one: `Some("")` when the string is the next word. A short cluster reads its flags
+/// until `-S`, or until an option taking a value, which holds the rest.
+pub(crate) fn env_split_string(a: &str) -> Option<&str> {
+    if let Some(v) = a.strip_prefix("--split-string") {
+        return Some(v.strip_prefix('=').unwrap_or(""));
+    }
+    if a.starts_with("--") || !a.starts_with('-') {
+        return None;
+    }
+    for (k, ch) in a[1..].char_indices() {
+        if ch == 'S' {
+            return Some(&a[1 + k + 1..]);
+        }
+        if ENV.value.contains(&format!("-{ch}").as_str()) {
+            return None;
+        }
+    }
+    None
 }
 
 #[cfg(test)]

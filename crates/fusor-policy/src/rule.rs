@@ -10,7 +10,8 @@ use serde_json::Value;
 use crate::paths::{FOLDS, Fold, fold_path, forms};
 use crate::readonly::{harmless_prefix, is_hazardous};
 use crate::shell::{
-    Redirect, SimpleCommand, Strip, args_from_stdin, basename, basename_narrow, strip_wrappers,
+    Redirect, SimpleCommand, Strip, args_from_stdin, basename, basename_narrow, command_candidates,
+    strip_wrappers,
 };
 
 /// A parsed permission rule. `spec` is `None` for a bare tool name, and `Bash(*)` parses
@@ -180,25 +181,28 @@ impl Rule {
                     Some((name, args)) => format!("{} {args}", f(name)),
                     None => f(spec),
                 };
-                let stripped = strip_wrappers(&c.argv, Strip::All);
-                [&c.argv[..], stripped].iter().any(|argv| {
-                    if bash_pattern_matches(spec, &argv.join(" ")) {
-                        return true;
-                    }
-                    let Some((first, rest)) = argv.split_first() else {
-                        return false;
-                    };
-                    if bash_pattern_matches(spec, &with_name(basename_narrow(first), rest)) {
-                        return true;
-                    }
-                    let last = first.rsplit('/').next().unwrap_or(first);
-                    FOLDS.iter().any(|&f| {
-                        let spec = fold_spec(f);
-                        [f(first), f(last)]
-                            .into_iter()
-                            .any(|name| bash_pattern_matches(&spec, &with_name(name, rest)))
+                // Past wrappers, and every later word too where a wrapper's options are not
+                // understood ([`command_candidates`]).
+                std::iter::once(&c.argv[..])
+                    .chain(command_candidates(&c.argv))
+                    .any(|argv| {
+                        if bash_pattern_matches(spec, &argv.join(" ")) {
+                            return true;
+                        }
+                        let Some((first, rest)) = argv.split_first() else {
+                            return false;
+                        };
+                        if bash_pattern_matches(spec, &with_name(basename_narrow(first), rest)) {
+                            return true;
+                        }
+                        let last = first.rsplit('/').next().unwrap_or(first);
+                        FOLDS.iter().any(|&f| {
+                            let spec = fold_spec(f);
+                            [f(first), f(last)]
+                                .into_iter()
+                                .any(|name| bash_pattern_matches(&spec, &with_name(name, rest)))
+                        })
                     })
-                })
             }
         }
     }
