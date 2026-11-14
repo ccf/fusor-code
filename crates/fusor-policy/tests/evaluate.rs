@@ -4681,3 +4681,91 @@ fn every_nested_script_is_judged() {
     // approved by a prefix rule, so it asks.
     assert_bash(&p, "watch -x echo 'rm a'", "ask");
 }
+
+/// Every candidate's nested script is judged, but their number is bounded: a command
+/// whose scripts branch at every level is judged at once and asks.
+#[test]
+fn branching_nested_scripts_are_bounded() {
+    let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+    let cmd = format!("{}ls", "env --weird eval ".repeat(12));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(kind(&bash(&p, &cmd)));
+    });
+    let got = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("branching nested scripts must be judged within ten seconds");
+    assert_eq!(got, "ask");
+    let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+    let cmd = format!(
+        "env --weird {}",
+        (0..20).map(|i| format!("eval a{i} ")).collect::<String>()
+    );
+    assert_bash(&p, &cmd, "ask");
+}
+
+/// Wrappers that run an argv (`busybox`, `chroot DIR`, `unshare`, `nsenter`, `taskset
+/// MASK`, `chrt PRIO`, `systemd-run`, `screen`) are seen past for deny rules and the
+/// Denied class only, never for allow rules.
+#[test]
+fn argv_wrappers_are_seen_past_for_detection_only() {
+    let p = deny_rm_allow_all();
+    for cmd in [
+        "busybox rm a",
+        "/bin/busybox rm a",
+        "chroot /x rm a",
+        "chroot --userspec=a:b /x rm a",
+        "chroot --groups g /x rm a",
+        "unshare -r rm a",
+        "unshare --map-root-user --fork rm a",
+        "unshare -R /x rm a",
+        "nsenter -t 1 -m rm a",
+        "nsenter --target 1 --all rm a",
+        "taskset 0x1 rm a",
+        "taskset -c 0 rm a",
+        "chrt 10 rm a",
+        "chrt -f 10 rm a",
+        "systemd-run --user rm a",
+        "systemd-run -p X=1 --wait rm a",
+        "screen -dmS s rm a",
+        "screen rm a",
+        "sudo -s rm a",
+        "sudo -i rm a",
+    ] {
+        assert_bash(&p, cmd, "deny");
+    }
+    // `sudo -s` escapes each word for the shell, so it runs the same argv; quoted words
+    // keep the deny rule on `sudo`.
+    let rules = Rules {
+        deny: vec![("Bash(sudo *)", Scope::User)],
+        ..Rules::default()
+    };
+    let p = policy(rules, PermissionMode::BypassPermissions, false);
+    assert_bash(&p, "sudo -s python3 -c 'print(1)'", "deny");
+    assert_bash(&p, "sudo -i sh -c 'echo; ls'", "deny");
+    let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+    for cmd in [
+        "busybox git push",
+        "chroot / git push",
+        "unshare -r git push",
+        "nsenter -t 1 git push",
+        "taskset 1 git push",
+        "chrt 1 git push",
+        "systemd-run git push",
+        "screen git push",
+        "busybox sh -c 'git push'",
+    ] {
+        assert_denied_class(&p, cmd);
+    }
+    // Never seen past for an allow rule.
+    let p = policy(allow(&["Bash(rm *)"]), PermissionMode::Default, false);
+    for cmd in [
+        "busybox rm a",
+        "chroot /x rm a",
+        "unshare rm a",
+        "screen rm a",
+    ] {
+        assert_bash(&p, cmd, "ask");
+    }
+    assert_bash(&p, "rm a", "allow");
+}

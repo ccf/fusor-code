@@ -200,6 +200,9 @@ fn split_nested(
     Ok(out)
 }
 
+/// How many scripts one command may hand to a shell before it is refused.
+const MAX_SCRIPTS: usize = 8;
+
 /// Pushes `c`, then the commands it runs: a nested shell script, or the command after
 /// `find -exec` and the like or `fd -x`.
 fn push_with_children(
@@ -215,6 +218,16 @@ fn push_with_children(
     let nested = nested_scripts(&c.argv);
     let (tail, overflow) = tail_scripts(&c.argv);
     c.unjudged |= overflow;
+    // Each script is split and its commands may hold scripts again, so their number is
+    // bounded at every level (PR #50 review, Greptile round 2). Past the bound the first
+    // ones are still judged and the rest leave the command unjudged: deny rules match it
+    // and it is in the Denied class, rather than failing the whole reading, which would
+    // skip the deny rules on the command as written.
+    let mut nested = nested;
+    if nested.len() > MAX_SCRIPTS {
+        nested.truncate(MAX_SCRIPTS);
+        c.unjudged = true;
+    }
     let execs = exec_commands(&c.argv);
     // A trap action may run any number of times, whenever its signal arrives.
     let repeats = c.repeats
@@ -1875,6 +1888,175 @@ const WATCH: Opts = opts(
         "--no-rerun",
     ],
 );
+const CHROOT: Opts = opts(&["--userspec", "--groups"], &["--skip-chdir"]);
+const UNSHARE: Opts = opts(
+    &[
+        "-S",
+        "-G",
+        "-R",
+        "-w",
+        "--setuid",
+        "--setgid",
+        "--root",
+        "--wd",
+        "--propagation",
+        "--setgroups",
+        "--map-user",
+        "--map-group",
+        "--map-users",
+        "--map-groups",
+    ],
+    &[
+        "-m",
+        "-u",
+        "-i",
+        "-n",
+        "-p",
+        "-U",
+        "-C",
+        "-T",
+        "-f",
+        "-r",
+        "-c",
+        "--mount",
+        "--uts",
+        "--ipc",
+        "--net",
+        "--pid",
+        "--user",
+        "--cgroup",
+        "--time",
+        "--fork",
+        "--map-root-user",
+        "--map-current-user",
+        "--map-auto",
+        "--mount-proc",
+        "--kill-child",
+        "--keep-caps",
+    ],
+);
+const NSENTER: Opts = opts(
+    &["-t", "-S", "-G", "--target", "--setuid", "--setgid"],
+    &[
+        "-a",
+        "-m",
+        "-u",
+        "-i",
+        "-n",
+        "-p",
+        "-U",
+        "-C",
+        "-T",
+        "-r",
+        "-w",
+        "-F",
+        "-Z",
+        "--all",
+        "--mount",
+        "--uts",
+        "--ipc",
+        "--net",
+        "--pid",
+        "--user",
+        "--cgroup",
+        "--time",
+        "--root",
+        "--wd",
+        "--no-fork",
+        "--preserve-credentials",
+        "--follow-context",
+    ],
+);
+const TASKSET: Opts = opts(
+    &[],
+    &["-a", "-c", "-p", "--all-tasks", "--cpu-list", "--pid"],
+);
+const CHRT: Opts = opts(
+    &[
+        "-T",
+        "-P",
+        "-D",
+        "--sched-runtime",
+        "--sched-period",
+        "--sched-deadline",
+    ],
+    &[
+        "-a",
+        "-b",
+        "-d",
+        "-e",
+        "-f",
+        "-i",
+        "-o",
+        "-r",
+        "-R",
+        "-v",
+        "--all-tasks",
+        "--batch",
+        "--deadline",
+        "--ext",
+        "--fifo",
+        "--idle",
+        "--other",
+        "--rr",
+        "--reset-on-fork",
+        "--verbose",
+    ],
+);
+const SYSTEMD_RUN: Opts = opts(
+    &[
+        "-u",
+        "-p",
+        "-E",
+        "-M",
+        "-H",
+        "--unit",
+        "--property",
+        "--description",
+        "--slice",
+        "--setenv",
+        "--uid",
+        "--gid",
+        "--nice",
+        "--working-directory",
+        "--machine",
+        "--host",
+        "--on-active",
+        "--on-boot",
+        "--on-calendar",
+        "--timer-property",
+        "--path-property",
+        "--socket-property",
+    ],
+    &[
+        "-t",
+        "-P",
+        "-q",
+        "-G",
+        "-r",
+        "-d",
+        "--user",
+        "--system",
+        "--scope",
+        "--pty",
+        "--pipe",
+        "--quiet",
+        "--wait",
+        "--collect",
+        "--no-block",
+        "--same-dir",
+        "--remain-after-exit",
+        "--send-sighup",
+        "--no-ask-password",
+    ],
+);
+const SCREEN: Opts = opts(
+    &["-S", "-c", "-e", "-h", "-p", "-T", "-t", "-X", "-Logfile"],
+    &[
+        "-a", "-A", "-d", "-D", "-f", "-i", "-l", "-L", "-m", "-O", "-q", "-r", "-R", "-U", "-x",
+        "-wipe",
+    ],
+);
 const PKEXEC: Opts = opts(
     &["--user", "-u"],
     &["--disable-internal-agent", "--keep-cwd"],
@@ -2054,6 +2236,17 @@ fn strip_detect_heads(argv: &[String]) -> (&[String], Option<usize>, Vec<usize>)
                 read_options(&rest[1..], &UV_RUN, &mut unsure).map(|i| i + 1)
             }
             "pkexec" => read_options(rest, &PKEXEC, &mut unsure),
+            // Wrappers that run an argv, for detection only (never `Strip::Safe` or
+            // `Strip::Exact`). `busybox APPLET`, `chroot NEWROOT CMD`, `taskset MASK CMD`
+            // and `chrt PRIO CMD` take one operand before the command.
+            "busybox" => read_options(rest, &NO_OPTS, &mut unsure),
+            "chroot" => read_options(rest, &CHROOT, &mut unsure).map(|i| i + 1),
+            "unshare" => read_options(rest, &UNSHARE, &mut unsure),
+            "nsenter" => read_options(rest, &NSENTER, &mut unsure),
+            "taskset" => read_options(rest, &TASKSET, &mut unsure).map(|i| i + 1),
+            "chrt" => read_options(rest, &CHRT, &mut unsure).map(|i| i + 1),
+            "systemd-run" => read_options(rest, &SYSTEMD_RUN, &mut unsure),
+            "screen" => read_options(rest, &SCREEN, &mut unsure),
             // `runuser -u USER CMD` runs CMD; without `-u` the next word is a user and
             // the rest goes to a shell, so the reading is in doubt.
             "runuser" => {
