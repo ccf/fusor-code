@@ -1592,6 +1592,14 @@ async fn two_delegate_starts_run_one_sidekick_at_a_time() {
     let s1 = h.add_step("first").await;
     let s2 = h.add_step("second").await;
     assert!(!h.start(&s1, &done_brief()).await.is_error);
+    // t2 starts once t1 holds the one sidekick slot: two starts set up concurrently, and
+    // either may finish setup first and take the slot (the order is not ruled), so the test
+    // fixes it rather than assume it.
+    let end = std::time::Instant::now() + Duration::from_secs(30);
+    while !h.sup.task_holds_slot(TaskId(1)) {
+        assert!(std::time::Instant::now() < end, "t1 never held the slot");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert!(!h.start(&s2, &done_brief()).await.is_error);
     // While t1's sidekick runs, t2 is set up but holds no slot.
     let end = std::time::Instant::now() + Duration::from_secs(30);
