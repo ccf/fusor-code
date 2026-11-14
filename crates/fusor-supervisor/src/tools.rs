@@ -758,7 +758,8 @@ impl Tool for LandingTool {
             description: "The session's landings of merged work into the user's tree. `show` \
                 (optional `from`, such as L3) lists the landings and their states one page at a \
                 time, with their paths inside an untrusted-data envelope; the note after it \
-                names the `from` to continue with. `retry` (`landing`) lands again a landing the \
+                names the `from` (and, inside one landing, `from_line` and `from_column`) to \
+                continue with. `retry` (`landing`) lands again a landing the \
                 user's tree moved under, or whose branch changed, write failed or snapshot \
                 failed, once you have dealt with the cause. Only the user approves or reverts a \
                 held landing."
@@ -768,6 +769,8 @@ impl Tool for LandingTool {
                 "properties": {
                     "action": {"type": "string", "enum": LANDING_ACTIONS},
                     "from": id_schema("L", "show: the first landing to list"),
+                    "from_line": {"type": "integer", "minimum": 1, "description": "show: the line of `from`'s paths to continue from, as the note gives it"},
+                    "from_column": {"type": "integer", "minimum": 0, "description": "show: the column of that line, as the note gives it"},
                     "landing": id_schema("L", "retry: the landing")
                 },
                 "required": ["action"],
@@ -790,14 +793,34 @@ fn landing_id(tool: &str, s: &str) -> Result<LandingId, ToolOutput> {
 
 impl LandingTool {
     async fn run(&self, input: &Value, ctx: &ToolCtx) -> Result<ToolOutput, ToolOutput> {
-        let (action, m) = fields("Landing", input, &LANDING_ACTIONS, &["from", "landing"])?;
+        let (action, m) = fields(
+            "Landing",
+            input,
+            &LANDING_ACTIONS,
+            &["from", "from_line", "from_column", "landing"],
+        )?;
         if action == "show" {
             let from = match m.get("from").and_then(Value::as_str) {
                 Some(f) => landing_id("Landing", f)?,
                 None => LandingId(1),
             };
+            let num = |k: &str| {
+                m.get(k)
+                    .and_then(Value::as_u64)
+                    .map(|n| n.min(u64::from(u32::MAX)) as u32)
+            };
+            let at = Cursor {
+                line: num("from_line").unwrap_or(1).max(1),
+                column: num("from_column").unwrap_or(0),
+            };
             let list = self.0.landings().list();
-            return Ok(show_landings(&list, from, ctx.cap_chars(), &self.0.nonces));
+            return Ok(show_landings(
+                &list,
+                from,
+                at,
+                ctx.cap_chars(),
+                &self.0.nonces,
+            ));
         }
         let id = landing_id("Landing", need_str("Landing", action, m, "landing")?)?;
         match self
@@ -864,11 +887,18 @@ fn landing_block(l: &LandingInfo) -> String {
     b
 }
 
-/// `Landing show` from `from` (Rulings 69 and 84): the trusted state lines, then one `paths`
-/// envelope, within `page_cap`, stopping before the landing that would take it over, and a
-/// trusted note naming the next `from`. A first landing too large on its own is cut, so every
-/// call makes progress.
-fn show_landings(list: &[LandingInfo], from: LandingId, cap: usize, nonces: &Nonces) -> ToolOutput {
+/// `Landing show` from `from` at `at`, a cursor into its block of paths (Rulings 69 and 84):
+/// the trusted state lines, then one `paths` envelope, within `page_cap`, stopping before
+/// the landing that would take it over, and a trusted note naming where to continue. A
+/// landing too large for what is left of a page is paged inside, by line and column, so
+/// every call makes progress and every path appears once across the pages.
+fn show_landings(
+    list: &[LandingInfo],
+    from: LandingId,
+    at: Cursor,
+    cap: usize,
+    nonces: &Nonces,
+) -> ToolOutput {
     let rest: Vec<&LandingInfo> = list.iter().filter(|l| l.id.0 >= from.0).collect();
     if rest.is_empty() {
         return ToolOutput::ok(if list.is_empty() {
@@ -885,42 +915,53 @@ fn show_landings(list: &[LandingInfo], from: LandingId, cap: usize, nonces: &Non
     let mut used = head.chars().count();
     let (mut lines, mut body) = (String::new(), String::new());
     let mut shown = 0;
-    let mut cut = None;
-    for l in &rest {
-        let line = landing_line(l);
+    // Where the next page starts inside a landing cut short on this one.
+    let mut inside: Option<(LandingId, Cursor)> = None;
+    for (i, l) in rest.iter().enumerate() {
+        let first = i == 0;
+        let mut line = landing_line(l);
+        if first && (at.line > 1 || at.column > 0) {
+            line = format!("{} (continued)\n", line.trim_end());
+        }
         let block = landing_block(l);
-        let need = line.chars().count() + block.chars().count();
-        if used + need > budget {
-            if shown == 0 {
-                let room = budget.saturating_sub(used + line.chars().count());
-                let p = page(&block, Cursor { line: 1, column: 0 }, room);
-                lines.push_str(&line);
-                body.push_str(p.text);
-                shown = 1;
-                cut = Some(l.id);
-            }
+        let start = if first {
+            at
+        } else {
+            Cursor { line: 1, column: 0 }
+        };
+        let line_chars = line.chars().count();
+        if !first && used + line_chars >= budget {
             break;
         }
-        used += need;
+        let room = budget.saturating_sub(used + line_chars);
+        let p = page(&block, start, room.max(1));
+        let whole = p.next.is_none();
+        if !whole && !first {
+            break;
+        }
+        used += line_chars + p.text.chars().count();
         lines.push_str(&line);
-        body.push_str(&block);
+        body.push_str(p.text);
         shown += 1;
+        if let Some(next) = p.next {
+            inside = Some((l.id, next));
+            break;
+        }
     }
     let last = rest[shown - 1].id;
-    let mut note = match rest.get(shown) {
-        Some(next) => format!(
+    let note = match (inside, rest.get(shown)) {
+        (Some((id, c)), _) => format!(
+            "[fusor: landings {from} to {last} are shown, {id}'s paths only in part; call \
+             Landing show with from {id}, from_line {} and from_column {} for the rest]",
+            c.line, c.column
+        ),
+        (None, Some(next)) => format!(
             "[fusor: landings {from} to {last} are shown; call Landing show with from {} for \
              the rest]",
             next.id
         ),
-        None => format!("[fusor: landings {from} to {last} are shown; that is the last]"),
+        (None, None) => format!("[fusor: landings {from} to {last} are shown; that is the last]"),
     };
-    if let Some(c) = cut {
-        note.push_str(&format!(
-            "\n[fusor: the paths of {c} are cut short to fit one page; fusor land list shows \
-             them all]"
-        ));
-    }
     if body.is_empty() {
         return ToolOutput::ok(format!("{head}{lines}{note}"));
     }

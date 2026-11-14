@@ -25,6 +25,7 @@
 {"type":"landing_intent","landing":"L1","kind":{"revert":{"of":"L1","tip_before":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","superseding":"cccccccccccccccccccccccccccccccccccccccc"}},"files":[{"path":"src/parse.rs","before":[33188,"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"after":[33261,"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]},{"path":"new.rs","before":null,"after":[33188,"cccccccccccccccccccccccccccccccccccccccc"]},{"path":"old.rs","before":[33188,"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"after":null}],"stage":"/repo/.fusor-9f3c2a71d0e4-L1.stage","stage_nonce":"n0nce","branch":{"detached":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
 {"type":"landed","landing":"L1"}
 {"type":"landed","landing":"L1","fallback":["a"],"stage_kept":"/u/.fusor-x-L1.stage: slot 1 holds user content"}
+{"type":"landed","landing":"L1","not_landed":["vendor/lib"]}
 {"type":"landing_held","landing":"L1","reason":{"flagged":[{"kind":"symlink","path":"link"}]}}
 {"type":"landing_held","landing":"L1","reason":"gate_override"}
 {"type":"landing_held","landing":"L1","reason":{"tree_moved":{"paths":["a"],"landed_paths":["b"]}}}
@@ -35,6 +36,7 @@
 {"type":"landing_held","landing":"L1","reason":"requested"}
 {"type":"landing_held","landing":"L1","reason":{"reconciled":{"flags":[{"kind":"ungated"}]}}}
 {"type":"landing_reverted","landing":"L1","superseding":"cccccccccccccccccccccccccccccccccccccccc","unrestored":["a"]}
+{"type":"landing_reverted","landing":"L1","superseding":"cccccccccccccccccccccccccccccccccccccccc","unrestored":["a"],"error":"Permission denied (os error 13)","stage_kept":"/u/.fusor-x-L1-revert.stage: slot 1 holds user content"}
 {"type":"process_leftover","task":"t1","pid":4242,"cmd":"vim a.rs","marked":false}
 {"type":"parked","task":"t1","reason":"exec_config"}
 {"type":"reconciled","report":"1 landing settled"}

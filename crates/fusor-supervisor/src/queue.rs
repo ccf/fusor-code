@@ -345,7 +345,7 @@ fn rebase(
 /// `Filtered` for each changed path whose attributes at `to` convert content (`check-attr
 /// --source=<to>` with the work tree's attributes copy, Ruling 48): a filter another merged
 /// task brought in applies to this task's paths only in the merged tree.
-fn flags_between(
+pub(crate) fn flags_between(
     h: &HarnessRepo,
     user: &UserRepo,
     from: &GitSha,

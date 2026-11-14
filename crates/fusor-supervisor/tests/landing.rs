@@ -1349,6 +1349,12 @@ async fn a_gitlink_holds_and_an_approved_one_is_left_out() {
     };
     assert_eq!(paths, vec![PathBuf::from("g.txt")]);
     assert_eq!(not_landed, vec![PathBuf::from("vendor/lib")]);
+    // The journal names what was left out (review m7).
+    assert!(h.journal().iter().any(|e| matches!(
+        e,
+        JournalEntry::Landed { landing, not_landed, .. }
+            if *landing == id && not_landed == &vec![PathBuf::from("vendor/lib")]
+    )));
     assert_eq!(user_file(&h, "g.txt").as_deref(), Some("g\n"));
     assert!(fs::symlink_metadata(h.repo.user.join("vendor")).is_err());
 }
@@ -1500,7 +1506,7 @@ async fn fallback_writes_are_journalled() {
     h.sup.landings().set_write_fault_for_tests(None);
     assert!(h.journal().iter().any(|e| matches!(
         e,
-        JournalEntry::Landed { landing: LandingId(1), fallback, stage_kept: None }
+        JournalEntry::Landed { landing: LandingId(1), fallback, stage_kept: None, .. }
             if fallback == &vec![PathBuf::from("a.txt")]
     )));
     let (inside, _) = split_envelopes(&ev);
@@ -1591,4 +1597,503 @@ async fn an_ended_session_reopens_its_landings_from_the_journal() {
         LandingState::Held(HoldReason::Flagged(_))
     ));
     assert_eq!(opened[2].state, LandingState::Queued);
+}
+
+// ---- fix round 1 (the Task 18 review) ----
+
+fn is_root() -> bool {
+    rustix::process::geteuid().is_root()
+}
+
+/// Appends `e` to the lead session's journal, as another holder of its lock would.
+fn journal_raw(h: &H, e: JournalEntry) {
+    h.repo.store.journal_append(h.lead.lock(), &e).unwrap();
+}
+
+/// The session's tag, as stage names carry it.
+fn tag(h: &H) -> String {
+    let id: String = h.lead_id().chars().filter(|c| *c != '-').collect();
+    id[id.len() - 12..].to_owned()
+}
+
+fn snapshot_refs(h: &H) -> usize {
+    h.repo
+        .harness
+        .for_each_ref(&format!("refs/fusor/snapshot/{}/", h.lead_id()))
+        .unwrap()
+        .len()
+}
+
+fn reopen(h: &H) -> Vec<fusor_supervisor::landing::LandingInfo> {
+    let session: fusor_store::SessionId = h.lead_id().parse().unwrap();
+    fusor_supervisor::landing::Landings::open(
+        h.repo.store.clone(),
+        h.lead.lock(),
+        h.repo.harness.clone(),
+        h.repo.repo.clone(),
+        &session,
+    )
+    .unwrap()
+    .list()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lock_failure_never_lets_the_lead_skip_the_hold_check() {
+    // Review B1: the hold check runs before the lock is taken, so a lock that cannot be
+    // opened leaves a protected change Held for its flags, which the lead cannot retry.
+    if is_root() {
+        return;
+    }
+    let h = H::new(Opts::default()).await;
+    merge(&h, "t1", &[("CLAUDE.md", "evil\n")]).await;
+    let lp = LandingLock::path(&h.repo.fusor, &h.repo.repo);
+    fs::set_permissions(&lp, fs::Permissions::from_mode(0o000)).unwrap();
+    safe_point(&h).await;
+    fs::set_permissions(&lp, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        matches!(held(&h, 1), HoldReason::Flagged(_)),
+        "{:?}",
+        held(&h, 1)
+    );
+    let out = h
+        .tool("Landing", json!({"action": "retry", "landing": "L1"}))
+        .await;
+    assert!(out.is_error, "{}", out.content);
+    assert!(
+        out.content.contains("only the user approves"),
+        "{}",
+        out.content
+    );
+    assert_eq!(user_file(&h, "CLAUDE.md"), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_of_a_snapshot_failed_landing_checks_its_holds_again() {
+    // Review B1's backstop: a SnapshotFailed hold recorded however it was (here by another
+    // holder of the session's lock) never lets a retry skip step 1.
+    let h = H::new(Opts::default()).await;
+    merge(&h, "t1", &[("CLAUDE.md", "evil\n")]).await;
+    journal_raw(
+        &h,
+        JournalEntry::LandingHeld {
+            landing: LandingId(1),
+            reason: HoldReason::SnapshotFailed { reason: "x".into() },
+            stage_kept: None,
+        },
+    );
+    let out = h
+        .tool("Landing", json!({"action": "retry", "landing": "L1"}))
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert!(
+        out.content.contains("held again (flagged)"),
+        "{}",
+        out.content
+    );
+    assert!(matches!(held(&h, 1), HoldReason::Flagged(_)));
+    assert_eq!(user_file(&h, "CLAUDE.md"), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revert_intent_with_no_record_after_it_loads_as_interrupted() {
+    // Review M1, the load: a revert that stopped after its intent is Interrupted, so neither
+    // an apply nor a second revert runs over it.
+    let h = with_lines(Opts::default()).await;
+    merge(&h, "t1", &[("f.txt", &lines_with(2, "two"))]).await;
+    fs::write(h.repo.user.join("f.txt"), lines_with(2, "TWO")).unwrap();
+    safe_point(&h).await;
+    assert!(matches!(held(&h, 1), HoldReason::TreeMoved { .. }));
+    let t = tip(&h);
+    journal_raw(
+        &h,
+        JournalEntry::LandingIntent {
+            landing: LandingId(1),
+            kind: LandingKind::Revert {
+                of: LandingId(1),
+                tip_before: t.clone(),
+                superseding: t,
+            },
+            files: vec![],
+            stage: h.repo.user.join(".fusor-x-L1-revert.stage"),
+            stage_nonce: "n".into(),
+            branch: fusor_protocol::journal::BranchState::Branch("refs/heads/main".into()),
+        },
+    );
+    assert_eq!(reopen(&h)[0].state, LandingState::Interrupted);
+    for (r, by) in [
+        (Resolution::Apply, Resolver::User),
+        (Resolution::Revert, Resolver::User),
+    ] {
+        let err = h
+            .sup
+            .landings()
+            .resolve(LandingId(1), r, by)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("mid-write"), "{err}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revert_that_stops_after_its_intent_is_interrupted() {
+    // Review M1, live: the first try's intent is journalled, the ref moves under it, and the
+    // second try conflicts. The landing is Interrupted, not left as it was.
+    let h = H::new(Opts::default()).await;
+    merge(&h, "t1", &[("a.txt", "a\n")]).await;
+    safe_point(&h).await;
+    assert_eq!(state(&h, 1), LandingState::Landed);
+    let (hr, iref, session) = (
+        h.repo.harness.clone(),
+        h.sup.integration_ref().to_owned(),
+        h.lead_id(),
+    );
+    let once = Arc::new(AtomicBool::new(false));
+    h.sup
+        .landings()
+        .set_before_revert_advance_for_tests(Some(Box::new(move || {
+            if once.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let t = hr.resolve(&iref).unwrap().unwrap();
+            let name = format!("refs/fusor/test/{session}/moved");
+            let stream = format!(
+                "commit {name}\ncommitter T <t@example.com> 0 +0000\ndata 1\n\nfrom {t}\n\
+                 M 100644 inline \"a.txt\"\ndata 2\nb\n\n"
+            );
+            hr.fast_import(stream.as_bytes()).unwrap();
+            let c = hr.resolve(&name).unwrap().unwrap();
+            hr.update_ref(&iref, &c, Some(&t)).unwrap();
+        })));
+    let _ = h
+        .sup
+        .landings()
+        .resolve(LandingId(1), Resolution::Revert, Resolver::User)
+        .await;
+    h.sup.landings().set_before_revert_advance_for_tests(None);
+    assert_eq!(state(&h, 1), LandingState::Interrupted);
+    assert_eq!(reopen(&h)[0].state, LandingState::Interrupted);
+    let err = h
+        .sup
+        .landings()
+        .resolve(LandingId(1), Resolution::Revert, Resolver::User)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("mid-write"), "{err}");
+    assert_eq!(user_file(&h, "a.txt").as_deref(), Some("a\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_free_revert_is_honoured_by_the_live_session() {
+    // Review M2: a Queued landing reverted through `landing::revert` never lands.
+    let h = H::new(Opts::default()).await;
+    merge(&h, "t1", &[("a.txt", "a\n")]).await;
+    let out = revert(
+        h.repo.store.clone(),
+        h.lead.lock(),
+        h.repo.harness.clone(),
+        h.repo.repo.clone(),
+        LandingId(1),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(out, RevertOutcome::Reverted { .. }), "{out:?}");
+    safe_point(&h).await;
+    assert_eq!(state(&h, 1), LandingState::Reverted);
+    assert_eq!(user_file(&h, "a.txt"), None);
+    assert!(
+        !h.journal()
+            .iter()
+            .any(|e| matches!(e, JournalEntry::Landed { .. }))
+    );
+    // A Held(TreeMoved) one reverted that way cannot be retried.
+    let h = with_lines(Opts::default()).await;
+    merge(&h, "t1", &[("f.txt", &lines_with(2, "two"))]).await;
+    fs::write(h.repo.user.join("f.txt"), lines_with(2, "TWO")).unwrap();
+    safe_point(&h).await;
+    assert!(matches!(held(&h, 1), HoldReason::TreeMoved { .. }));
+    revert(
+        h.repo.store.clone(),
+        h.lead.lock(),
+        h.repo.harness.clone(),
+        h.repo.repo.clone(),
+        LandingId(1),
+    )
+    .await
+    .unwrap();
+    fs::write(h.repo.user.join("f.txt"), lines_with(2, "two")).unwrap();
+    let out = h
+        .tool("Landing", json!({"action": "retry", "landing": "L1"}))
+        .await;
+    assert!(out.is_error, "{}", out.content);
+    assert_eq!(state(&h, 1), LandingState::Reverted);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revert_after_a_kept_stage_restores_through_its_own_stage() {
+    // Review M3: the landing's kept stage does not block its revert.
+    let h = H::new(Opts::default()).await;
+    merge(&h, "t1", &[("a.txt", "a\n")]).await;
+    h.sup
+        .landings()
+        .set_write_fault_for_tests(Some(WriteFault::PlantInStage));
+    safe_point(&h).await;
+    h.sup.landings().set_write_fault_for_tests(None);
+    assert_eq!(state(&h, 1), LandingState::Landed);
+    let planted = h
+        .repo
+        .user
+        .join(format!(".fusor-{}-L1.stage/planted", tag(&h)));
+    assert!(planted.is_file());
+    let out = h
+        .sup
+        .landings()
+        .resolve(LandingId(1), Resolution::Revert, Resolver::User)
+        .await
+        .unwrap();
+    match out {
+        LandingOutcome::Reverted(RevertOutcome::Reverted { restored, .. }) => {
+            assert_eq!(restored, vec![PathBuf::from("a.txt")]);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(user_file(&h, "a.txt"), None);
+    assert!(planted.is_file(), "the kept stage is never removed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_io_error_in_a_revert_is_never_tree_moved() {
+    // Review M3: a write error is carried into the outcome, the journal and the event.
+    // A modification, so the restore writes a temp.
+    let h = with_lines(Opts::default()).await;
+    merge(&h, "t1", &[("f.txt", &lines_with(5, "five"))]).await;
+    safe_point(&h).await;
+    h.sup
+        .landings()
+        .set_write_fault_for_tests(Some(WriteFault::Temp(0)));
+    let out = h
+        .sup
+        .landings()
+        .resolve(LandingId(1), Resolution::Revert, Resolver::User)
+        .await
+        .unwrap();
+    h.sup.landings().set_write_fault_for_tests(None);
+    match out {
+        LandingOutcome::Reverted(RevertOutcome::RestoreFailed {
+            error, unrestored, ..
+        }) => {
+            assert!(error.contains("ermission denied"), "{error}");
+            assert_eq!(unrestored, vec![PathBuf::from("f.txt")]);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(h.journal().iter().any(|e| matches!(
+        e,
+        JournalEntry::LandingReverted { error: Some(err), unrestored, .. }
+            if err.contains("ermission denied") && unrestored.len() == 1
+    )));
+    let ev = safe_point(&h).await;
+    assert!(ev.contains("landing=\"L1\" state=\"reverted\""), "{ev}");
+    let (inside, outside) = split_envelopes(&ev);
+    assert!(inside.contains("ermission denied"), "{ev}");
+    assert!(!outside.contains("tree moved"), "{ev}");
+    assert_eq!(
+        user_file(&h, "f.txt").as_deref(),
+        Some(lines_with(5, "five").as_str())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_supervisor_runs_no_landing() {
+    // Review m1: after a journal failure (Ruling 63) a landing takes no snapshot or write.
+    let h = H::new(Opts::default()).await;
+    merge(&h, "t1", &[("a.txt", "a\n")]).await;
+    let before = snapshot_refs(&h);
+    h.sup.stop_for_tests("test stop");
+    safe_point(&h).await;
+    assert_eq!(snapshot_refs(&h), before);
+    assert_eq!(state(&h, 1), LandingState::Queued);
+    assert_eq!(user_file(&h, "a.txt"), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_landing_that_cannot_run_tells_the_lead_once() {
+    // Review m1: a landing whose merged change cannot be read stays queued, and the lead
+    // hears of it once, not at every safe point.
+    let h = H::new(Opts::default()).await;
+    let base = tip(&h);
+    let missing = GitSha::parse(&"1".repeat(base.as_str().len())).unwrap();
+    let m = MergedEntry {
+        task: TaskId(9),
+        commit: missing,
+        tip_before: base,
+        patch_id: "p".into(),
+        flags: Vec::new(),
+        holds: Vec::new(),
+    };
+    h.sup.landings().enqueue_merge_for_tests(&m, StepId(1));
+    let mut all = String::new();
+    for _ in 0..3 {
+        all.push_str(&safe_point(&h).await);
+    }
+    assert_eq!(all.matches("could not run").count(), 1, "{all}");
+    assert!(all.contains("landing=\"L1\""), "{all}");
+    assert_eq!(state(&h, 1), LandingState::Queued);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_io_error_with_a_kept_stage_tells_the_lead() {
+    // Review m2: a stage left in the tree after an Io error gets the trusted line too.
+    let h = H::new(Opts::default()).await;
+    merge(&h, "t1", &[("a.txt", "a\n")]).await;
+    let stage = h.repo.user.join(format!(".fusor-{}-L1.stage", tag(&h)));
+    fs::create_dir(&stage).unwrap();
+    let ev = safe_point(&h).await;
+    assert!(matches!(held(&h, 1), HoldReason::WriteFailed { .. }));
+    let (inside, outside) = split_envelopes(&ev);
+    assert!(outside.contains("Fusor does not remove it"), "{ev}");
+    assert!(inside.contains("stage kept"), "{ev}");
+    assert!(stage.is_dir());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reopened_merge_landing_recomputes_its_flags() {
+    // Review m4: an ended session's merge landing has the merged diff's flags, as the queue
+    // judged them, not only its result's.
+    let h = H::new(Opts::default()).await;
+    let base = tip(&h);
+    let name = format!("refs/fusor/test/{}/claude", h.lead_id());
+    let stream = format!(
+        "commit {name}\ncommitter T <t@example.com> 0 +0000\ndata 1\n\nfrom {base}\n\
+         M 100644 inline \"CLAUDE.md\"\ndata 2\nx\n\n"
+    );
+    h.repo.harness.fast_import(stream.as_bytes()).unwrap();
+    let commit = h.repo.harness.resolve(&name).unwrap().unwrap();
+    journal_raw(
+        &h,
+        JournalEntry::MergeIntent {
+            task: TaskId(9),
+            tip_before: base.clone(),
+            commit: commit.clone(),
+            patch_id: "p".into(),
+        },
+    );
+    let m = MergedEntry {
+        task: TaskId(9),
+        commit,
+        tip_before: base,
+        patch_id: "p".into(),
+        flags: Vec::new(),
+        holds: Vec::new(),
+    };
+    h.sup.landings().enqueue_merge_for_tests(&m, StepId(1));
+    let flags = &reopen(&h)[0].flags;
+    assert!(
+        flags.contains(&Flag::ProtectedPath {
+            path: "CLAUDE.md".into(),
+            class: ProtectedClass::Instructions,
+        }),
+        "{flags:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_landing_too_big_for_one_page_pages_fully() {
+    // Review m5: every path of one landing too big for a page appears once across the
+    // pages, and the note names only `Landing show`.
+    let h = H::new(Opts::default()).await;
+    let paths: Vec<String> = (0..1500)
+        .map(|i| format!("dir/{i:04}-{}", "q".repeat(71)))
+        .collect();
+    h.sup
+        .landings()
+        .insert_held_paths_for_tests(paths.iter().map(PathBuf::from).collect());
+    let ctx = h.ctx().with_cap_chars(30_000);
+    let tools = h.sup.lead_tools();
+    let tool = tools.iter().find(|t| t.name() == "Landing").unwrap();
+    let mut input = json!({"action": "show"});
+    let mut seen: Vec<String> = Vec::new();
+    for page in 0.. {
+        assert!(page < 100);
+        let out = tool.call(input.clone(), &ctx).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.chars().count() <= 30_000);
+        let (inside, outside) = split_envelopes(&out.content);
+        assert!(!outside.contains("fusor land"), "{outside}");
+        for l in inside.lines() {
+            if let Some(i) = l.find("dir/") {
+                seen.push(l[i..i + 80].to_owned());
+            }
+        }
+        let Some(rest) = outside.split("with from ").nth(1) else {
+            break;
+        };
+        let num = |key: &str| -> u64 {
+            rest.split(key)
+                .nth(1)
+                .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next())
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0)
+        };
+        let from = rest
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .next()
+            .unwrap();
+        input = json!({"action": "show", "from": from});
+        if rest.contains("from_line ") {
+            input["from_line"] = num("from_line ").into();
+            input["from_column"] = num("from_column ").into();
+        }
+    }
+    assert_eq!(seen, paths);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revert_on_a_changed_branch_restores_nothing() {
+    // Review m6: on a changed branch nothing is written, so nothing counts as restored, even
+    // a path the user put back themselves.
+    let h = H::new(Opts::default()).await;
+    merge(&h, "t1", &[("a.txt", "a\n")]).await;
+    safe_point(&h).await;
+    fs::remove_file(h.repo.user.join("a.txt")).unwrap();
+    ugit(&h, &["checkout", "-q", "-b", "other"]);
+    let out = h
+        .sup
+        .landings()
+        .resolve(LandingId(1), Resolution::Revert, Resolver::User)
+        .await
+        .unwrap();
+    assert!(
+        matches!(out, LandingOutcome::Reverted(RevertOutcome::TreeMoved { ref paths, .. }) if paths == &vec![PathBuf::from("a.txt")]),
+        "{out:?}"
+    );
+    assert!(h.journal().iter().any(|e| matches!(
+        e,
+        JournalEntry::LandingReverted { unrestored, .. } if unrestored == &vec![PathBuf::from("a.txt")]
+    )));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revert_names_the_tasks_its_supersede_moved() {
+    // Review m8: the revert's event names the tasks on the step its supersede moved.
+    let h = H::new(Opts::default()).await;
+    let s1 = merge(&h, "t1", &[("CLAUDE.md", "x\n")]).await;
+    safe_point(&h).await;
+    h.router.sidekick("t2", script(&[("b.txt", "b\n")], &[]));
+    let out = h
+        .start(&s1, &common::brief(&["b.txt"], &["test -f b.txt"], false))
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    h.until_state_within(2, TaskState::Review, 90).await;
+    h.sup
+        .landings()
+        .resolve(LandingId(1), Resolution::Revert, Resolver::User)
+        .await
+        .unwrap();
+    assert_ne!(h.sup.task_state(TaskId(2)), Some(TaskState::Review));
+    let ev = safe_point(&h).await;
+    let revert_ev = ev
+        .split("<fusor_event")
+        .find(|e| e.contains("state=\"reverted\""))
+        .unwrap_or_else(|| panic!("{ev}"));
+    assert!(revert_ev.contains("t2"), "{revert_ev}");
 }

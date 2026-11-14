@@ -44,9 +44,10 @@ use fusor_protocol::journal::{
     BranchState, FileChange, HoldReason, JournalEntry, LandMode, LandingId, LandingKind,
 };
 use fusor_protocol::plan::{Plan, PlanEntry, StepStatus};
-use fusor_protocol::task::{Flag, GitSha, ProtectedClass, StepId, TaskId};
+use fusor_protocol::task::{Flag, GitSha, ProtectedClass, StepId, TaskBrief, TaskId};
 use fusor_store::{LiveLock, SessionId, SessionStore};
 use fusor_tools::envelope::{NonceSource, Nonces, OsNonces};
+#[cfg(feature = "test-util")]
 use tokio::sync::Notify;
 
 use crate::events::{self, BlobSink, Item};
@@ -157,6 +158,16 @@ pub enum RevertOutcome {
         paths: Vec<PathBuf>,
         stage_kept: Option<KeptStage>,
     },
+    /// The superseding commit is on the integration branch, but writing the restores failed
+    /// with `error`: `unrestored` are the landed files still as landed.
+    RestoreFailed {
+        landing: LandingId,
+        superseding: GitSha,
+        error: String,
+        restored: Vec<PathBuf>,
+        unrestored: Vec<PathBuf>,
+        stage_kept: Option<KeptStage>,
+    },
     /// The integration-side revert conflicts with later landings: nothing was written.
     RevertFirst {
         landing: LandingId,
@@ -199,8 +210,15 @@ pub(crate) trait Host: BlobSink + Send + Sync {
     fn tree_moved_step(&self, _landing: LandingId) -> Option<StepId> {
         None
     }
-    /// Appends a `Supersede` plan entry for each step that is still active, in order.
-    async fn supersede(&self, steps: &[StepId], reason: &str) -> Result<(), String>;
+    /// Appends a `Supersede` plan entry for each step that is still active, in order, and
+    /// returns the tasks it moved, each as `t<n> (<from> to <to>)`.
+    async fn supersede(&self, steps: &[StepId], reason: &str) -> Result<Vec<String>, String>;
+    /// The session's journal, to fold records another holder of its lock wrote.
+    fn journal(&self) -> Option<Vec<JournalEntry>>;
+    /// Why nothing more may run, after a journal failure (Ruling 63).
+    fn stopped(&self) -> Option<String> {
+        None
+    }
     /// The landing wrote every file: `merged` (a commit of the tree `snap` became) now stands
     /// for the user's tree.
     fn landed(&self, _snap: &Snapshot, _merged: &GitSha, _tree: &GitSha) {}
@@ -246,6 +264,8 @@ struct Rec {
     /// Whether it may run: a merge's landing waits until the merge's own event is queued, so
     /// the lead hears of the merge before its landing.
     ready: bool,
+    /// Whether the lead was told it could not run.
+    told: bool,
 }
 
 impl Rec {
@@ -294,10 +314,14 @@ pub struct Landings<'a> {
     /// other processes out.
     run: tokio::sync::Mutex<()>,
     /// Notified when a landing waits for the landing lock, for tests.
+    #[cfg(feature = "test-util")]
     lock_wait: Mutex<Option<Arc<Notify>>>,
     /// A fault the next landing writes hit, for tests.
     #[cfg(feature = "test-util")]
     write_fault: Mutex<Option<WriteFault>>,
+    /// Run by a revert between its intent and its advance of the ref, for tests.
+    #[cfg(feature = "test-util")]
+    before_revert_advance: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 /// Where a test makes a landing's write fail, with `EACCES`, or what else it changes.
@@ -355,6 +379,23 @@ fn apply(
     land::apply(user, h, lk, files, stage, branch)
 }
 
+/// Marks a landing Interrupted when dropped armed: an exit after its intent with no terminal
+/// record, as `Landings::open` will read it (review M1).
+struct IntentGuard<'l, 'a> {
+    l: &'l Landings<'a>,
+    id: LandingId,
+    armed: bool,
+}
+
+impl Drop for IntentGuard<'_, '_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.l
+                .update(self.id, |r| r.state = LandingState::Interrupted);
+        }
+    }
+}
+
 /// The live supervisor's host.
 pub(crate) struct LiveHost(pub Weak<Supervisor>);
 
@@ -392,9 +433,23 @@ impl Host for LiveHost {
         ))
     }
 
-    async fn supersede(&self, steps: &[StepId], reason: &str) -> Result<(), String> {
+    async fn supersede(&self, steps: &[StepId], reason: &str) -> Result<Vec<String>, String> {
         let sup = self.0.upgrade().ok_or("the supervisor is gone")?;
         sup.supersede_steps(steps, reason).await
+    }
+
+    fn journal(&self) -> Option<Vec<JournalEntry>> {
+        let sup = self.0.upgrade()?;
+        let records = sup.store.read_journal(sup.lead.id()).ok()?;
+        Some(records.into_iter().map(|r| r.entry).collect())
+    }
+
+    fn stopped(&self) -> Option<String> {
+        let sup = self.0.upgrade()?;
+        let st = lock(&sup.state);
+        st.stopped
+            .clone()
+            .map(|r| crate::supervisor::Stopped(r).message())
     }
 
     fn landed(&self, snap: &Snapshot, merged: &GitSha, tree: &GitSha) {
@@ -441,7 +496,12 @@ impl Host for EndedHost<'_> {
         format!("{prefix}{}", n + 1)
     }
 
-    async fn supersede(&self, steps: &[StepId], reason: &str) -> Result<(), String> {
+    fn journal(&self) -> Option<Vec<JournalEntry>> {
+        let records = self.store.read_journal(self.lock.id()).ok()?;
+        Some(records.into_iter().map(|r| r.entry).collect())
+    }
+
+    async fn supersede(&self, steps: &[StepId], reason: &str) -> Result<Vec<String>, String> {
         for step in steps {
             let active = {
                 let plan = lock(&self.plan);
@@ -462,7 +522,7 @@ impl Host for EndedHost<'_> {
             })?;
             lock(&self.plan).push(entry);
         }
-        Ok(())
+        Ok(Vec::new())
     }
 }
 
@@ -573,6 +633,7 @@ pub(crate) fn terminal(
     files: &[FileChange],
     prev: &[PathBuf],
     stage: &Path,
+    stage_left: bool,
     settle: impl FnOnce() -> land::Settled,
 ) -> (Terminal, Vec<PathBuf>, Option<KeptStage>) {
     let all: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
@@ -620,15 +681,23 @@ pub(crate) fn terminal(
                 k,
             )
         }
-        Err(LandError::Io(e)) => (
-            Terminal::Held(HoldReason::WriteFailed {
-                error: e.to_string(),
-                paths: all,
-                landed_paths: with_prev(Vec::new()),
-            }),
-            Vec::new(),
-            None,
-        ),
+        Err(LandError::Io(e)) => {
+            // `land` names a kept stage only in the error's text: a stage still in the tree
+            // is reported as kept too, so the lead gets the trusted line (review m2).
+            let k = stage_left.then(|| KeptStage {
+                path: stage.to_path_buf(),
+                reason: format!("it is still in the tree after the error: {e}"),
+            });
+            (
+                Terminal::Held(HoldReason::WriteFailed {
+                    error: e.to_string(),
+                    paths: all,
+                    landed_paths: with_prev(Vec::new()),
+                }),
+                Vec::new(),
+                k,
+            )
+        }
         Err(LandError::Partial { error, .. }) => {
             let settled = settle();
             let k = kept(&settled.stage, stage);
@@ -676,6 +745,87 @@ pub(crate) fn terminal(
 pub(crate) enum Terminal {
     Landed { fallback: Vec<PathBuf> },
     Held(HoldReason),
+}
+
+/// What a revert's restores came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Restored {
+    pub restored: Vec<PathBuf>,
+    pub unrestored: Vec<PathBuf>,
+    /// A write error, which is never Tree moved (review M3).
+    pub error: Option<String>,
+    /// Whether the tree moved or the branch changed.
+    pub moved: bool,
+    pub kept: Option<KeptStage>,
+}
+
+/// A revert's restores from their `land::apply` result (Ruling 31). Nothing is restored
+/// on a changed branch or a moved tree, whatever a settle would find (review m6); an `Io` or
+/// a `Partial` carries its error.
+pub(crate) fn revert_terminal(
+    result: Result<land::Landed, LandError>,
+    files: &[FileChange],
+    stage: &Path,
+    stage_left: bool,
+    settle: impl FnOnce() -> land::Settled,
+) -> Restored {
+    let all: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
+    let none = |moved: bool, error: Option<String>, kept: Option<KeptStage>| Restored {
+        restored: Vec::new(),
+        unrestored: all.clone(),
+        error,
+        moved,
+        kept,
+    };
+    match result {
+        Ok(l) => Restored {
+            restored: all.clone(),
+            unrestored: Vec::new(),
+            error: None,
+            moved: false,
+            kept: kept(&l.stage, stage),
+        },
+        Err(LandError::Moved { stage: s, .. }) | Err(LandError::BranchChanged { stage: s }) => {
+            none(true, None, kept(&s, stage))
+        }
+        Err(LandError::Io(e)) => {
+            let k = stage_left.then(|| KeptStage {
+                path: stage.to_path_buf(),
+                reason: format!("it is still in the tree after the error: {e}"),
+            });
+            none(false, Some(e.to_string()), k)
+        }
+        Err(LandError::Partial { error, .. }) => {
+            let settled = settle();
+            let k = kept(&settled.stage, stage);
+            let at_after: Vec<PathBuf> = match &settled.state {
+                Settle::AllAfter => all.clone(),
+                Settle::Pending(rest) => {
+                    let rest: Vec<&PathBuf> = rest.iter().map(|f| &f.path).collect();
+                    all.iter().filter(|p| !rest.contains(p)).cloned().collect()
+                }
+                Settle::Moved { landed, .. } => landed.clone(),
+            };
+            let unrestored: Vec<PathBuf> = all
+                .iter()
+                .filter(|p| !at_after.contains(p))
+                .cloned()
+                .collect();
+            Restored {
+                restored: at_after,
+                error: (!unrestored.is_empty()).then(|| error.to_string()),
+                moved: matches!(settled.state, Settle::Moved { .. }),
+                unrestored,
+                kept: k,
+            }
+        }
+    }
+}
+
+/// `<user_root>/.fusor-<session_tag>-L<n>-revert.stage`: a revert's stage, apart from its
+/// landing's, so a stage the landing kept never blocks the revert (Ruling 61 as amended).
+pub fn revert_stage_dir(user_root: &Path, session_tag: &str, landing: LandingId) -> PathBuf {
+    user_root.join(format!(".fusor-{session_tag}-{landing}-revert.stage"))
 }
 
 /// A hold reason's name, as the journal writes it.
@@ -754,10 +904,20 @@ impl<'a> Landings<'a> {
             recs: Mutex::new(Vec::new()),
             known: Mutex::new(BTreeSet::new()),
             run: tokio::sync::Mutex::new(()),
+            #[cfg(feature = "test-util")]
             lock_wait: Mutex::new(None),
             #[cfg(feature = "test-util")]
             write_fault: Mutex::new(None),
+            #[cfg(feature = "test-util")]
+            before_revert_advance: Mutex::new(None),
         }
+    }
+
+    /// Runs `f` in each revert between its intent and its advance of the ref, for tests.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn set_before_revert_advance_for_tests(&self, f: Option<Box<dyn Fn() + Send + Sync>>) {
+        *lock(&self.before_revert_advance) = f;
     }
 
     /// Makes later landing writes fail at `f`, until cleared, for tests.
@@ -794,7 +954,7 @@ impl<'a> Landings<'a> {
             .into_iter()
             .map(|r| r.entry)
             .collect();
-        let fold = Fold::read(&entries)?;
+        let mut fold = Fold::read(&entries)?;
         let host = EndedHost {
             store,
             lock,
@@ -817,8 +977,14 @@ impl<'a> Landings<'a> {
             base: fold.base.clone(),
             cap: crate::result_cap(),
         };
+        // The flags the merge queue judged, over each merged diff (review m4): `Merged`
+        // journals none, so they are computed again as reconcile computes them.
+        let mut recs = std::mem::take(&mut fold.recs);
+        for r in &mut recs {
+            r.flags = merged_flags(&ctx.h, &ctx.user, &fold, r);
+        }
         let l = Landings::new(Box::new(host), ctx);
-        *lock_recs(&l.recs) = fold.recs;
+        *lock_recs(&l.recs) = recs;
         *crate::supervisor::lock(&l.known) = fold.known;
         Ok(l)
     }
@@ -829,6 +995,7 @@ impl<'a> Landings<'a> {
     }
 
     /// Notifies `n` each time a landing waits for the landing lock, for tests.
+    #[cfg(feature = "test-util")]
     #[doc(hidden)]
     pub fn set_lock_wait_for_tests(&self, n: Option<Arc<Notify>>) {
         *lock(&self.lock_wait) = n;
@@ -878,6 +1045,7 @@ impl<'a> Landings<'a> {
     }
 
     /// Enqueues a `Merge` landing of `m`, on `step`: journals `LandingQueued` first.
+    #[cfg(feature = "test-util")]
     pub(crate) fn enqueue_merge(&self, m: &MergedEntry, step: StepId) -> Result<LandingId, String> {
         let id = self.enqueue_merge_with(m, step, |e| self.host.append(e))?;
         self.ready(m.task);
@@ -922,6 +1090,7 @@ impl<'a> Landings<'a> {
             open_intent: Vec::new(),
             step: None,
             ready: false,
+            told: false,
         });
         Ok(id)
     }
@@ -979,6 +1148,7 @@ impl<'a> Landings<'a> {
             open_intent: Vec::new(),
             step: None,
             ready: true,
+            told: false,
         });
         Ok(id)
     }
@@ -1014,13 +1184,47 @@ impl<'a> Landings<'a> {
 
     /// Enqueues a `Merge` landing of `m` as a merge would, for tests of what a merge
     /// cannot easily make (a gitlink).
+    #[cfg(feature = "test-util")]
     #[doc(hidden)]
     pub fn enqueue_merge_for_tests(&self, m: &MergedEntry, step: StepId) -> LandingId {
         self.enqueue_merge(m, step).unwrap()
     }
 
+    /// Inserts one held landing flagged on every one of `paths`, with no journal record, for
+    /// tests of `Landing show`.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn insert_held_paths_for_tests(&self, paths: Vec<PathBuf>) {
+        let id = self.next_id();
+        let flags: Vec<Flag> = paths
+            .into_iter()
+            .map(|path| Flag::ProtectedPath {
+                path,
+                class: ProtectedClass::Tests,
+            })
+            .collect();
+        lock_recs(&self.recs).push(Rec {
+            id,
+            kind: LandingKind::Merge {
+                task: TaskId(id.0),
+                commit: self.ctx.base.clone(),
+            },
+            base: self.ctx.base.clone(),
+            theirs: self.ctx.base.clone(),
+            flags: flags.clone(),
+            steps: Vec::new(),
+            state: LandingState::Held(HoldReason::Flagged(flags)),
+            landed: Vec::new(),
+            open_intent: Vec::new(),
+            step: None,
+            ready: true,
+            told: false,
+        });
+    }
+
     /// Inserts held landings flagged on `paths` (one each), with no journal record, for tests
     /// of `Landing show`.
+    #[cfg(feature = "test-util")]
     #[doc(hidden)]
     pub fn insert_held_for_tests(&self, paths: Vec<PathBuf>) {
         for p in paths {
@@ -1044,6 +1248,7 @@ impl<'a> Landings<'a> {
                 open_intent: Vec::new(),
                 step: None,
                 ready: true,
+                told: false,
             });
         }
     }
@@ -1052,10 +1257,12 @@ impl<'a> Landings<'a> {
     /// point and wait call it.
     pub async fn run_pending(&self) {
         let _run = self.run.lock().await;
+        self.refresh();
         self.run_queued().await;
     }
 
-    /// [`Landings::run_pending`] with the run lock held.
+    /// [`Landings::run_pending`] with the run lock held. A landing that cannot run stays
+    /// queued, and the lead hears of it once.
     async fn run_queued(&self) {
         loop {
             let next = lock_recs(&self.recs)
@@ -1066,17 +1273,44 @@ impl<'a> Landings<'a> {
             let Some(id) = next else { return };
             match self.run_one(id, true, false).await {
                 Ok(LandingOutcome::Landed { .. }) => {}
-                Ok(_) => return,
-                Err(e) => {
+                Ok(_) | Err(LandingError::Refused(_)) | Err(LandingError::NoLanding(_)) => return,
+                Err(LandingError::Failed(e)) => {
                     tracing::error!(landing = %id, error = %e, "the landing could not run");
+                    self.cannot_run_event(id, &e);
                     return;
                 }
             }
         }
     }
 
-    /// Resolves landing `id` (Ruling 72): `Apply` runs steps 2 to 6 against a fresh snapshot
-    /// (step 1 too for a landing that never ran); `Revert` follows Ruling 31. The lead may
+    /// Re-reads the landing records from the journal, so a record written by anyone holding
+    /// the session's lock (`fusor land revert` on a live session) is honoured. Runs under the
+    /// run lock, so no landing of this process is part-way. Only the state and the landed
+    /// files come from the journal; a landing the journal does not know is left as it is.
+    fn refresh(&self) {
+        let Some(entries) = self.host.journal() else {
+            return;
+        };
+        let Ok(fold) = Fold::read_lenient(&entries) else {
+            return;
+        };
+        lock(&self.known).extend(fold.known);
+        let mut recs = lock_recs(&self.recs);
+        for f in fold.recs {
+            match recs.iter_mut().find(|r| r.id == f.id) {
+                Some(r) => {
+                    r.state = f.state;
+                    r.landed = f.landed;
+                }
+                None => recs.push(f),
+            }
+        }
+        recs.sort_by_key(|r| r.id.0);
+    }
+
+    /// Resolves landing `id` (Ruling 72): `Apply` runs steps 2 to 6 against a fresh snapshot,
+    /// and step 1 again unless the user approves a landing held for its flags (`Flagged`,
+    /// `GateOverride`, `Requested` or `Reconciled`); `Revert` follows Ruling 31. The lead may
     /// apply only a Tree-moved, branch-changed, write-failed or snapshot-failed landing, and
     /// may not revert. A landing that lands, or is reverted, lets the later ones run.
     pub async fn resolve(
@@ -1086,6 +1320,7 @@ impl<'a> Landings<'a> {
         by: Resolver,
     ) -> Result<LandingOutcome, LandingError> {
         let _run = self.run.lock().await;
+        self.refresh();
         let rec = self.rec(id)?;
         let out = match r {
             Resolution::Revert => {
@@ -1116,19 +1351,21 @@ impl<'a> Landings<'a> {
                     }
                     LandingState::Queued => true,
                     LandingState::Held(reason) => {
-                        let lead_may = matches!(
+                        let approval = matches!(
                             reason,
-                            HoldReason::TreeMoved { .. }
-                                | HoldReason::BranchChanged { .. }
-                                | HoldReason::WriteFailed { .. }
-                                | HoldReason::SnapshotFailed { .. }
+                            HoldReason::Flagged(_)
+                                | HoldReason::GateOverride
+                                | HoldReason::Requested
+                                | HoldReason::Reconciled { .. }
                         );
-                        if by == Resolver::Lead && !lead_may {
+                        if by == Resolver::Lead && approval {
                             return Err(LandingError::Refused(
                                 "only the user approves a held landing".into(),
                             ));
                         }
-                        false
+                        // Only the user's approval of a hold for its flags skips step 1:
+                        // every other hold is checked again, however it was recorded.
+                        !(by == Resolver::User && approval)
                     }
                 };
                 if let Some(b) = self.blocker(id) {
@@ -1142,8 +1379,11 @@ impl<'a> Landings<'a> {
         if matches!(
             out,
             LandingOutcome::Landed { .. }
-                | LandingOutcome::Reverted(RevertOutcome::Reverted { .. })
-                | LandingOutcome::Reverted(RevertOutcome::TreeMoved { .. })
+                | LandingOutcome::Reverted(
+                    RevertOutcome::Reverted { .. }
+                        | RevertOutcome::TreeMoved { .. }
+                        | RevertOutcome::RestoreFailed { .. }
+                )
         ) {
             self.run_queued().await;
         }
@@ -1160,14 +1400,31 @@ impl<'a> Landings<'a> {
     }
 
     async fn acquire(&self) -> Result<LandingLock, String> {
+        #[cfg(feature = "test-util")]
         let n = lock(&self.lock_wait).clone();
         LandingLock::acquire(&self.ctx.fusor_dir, &self.ctx.user, move || {
+            #[cfg(feature = "test-util")]
             if let Some(n) = n {
                 n.notify_one();
             }
         })
         .await
         .map_err(|e| format!("the landing lock cannot be taken: {e}"))
+    }
+
+    /// Takes the landing lock, then reads the journal again: another holder of the lock may
+    /// have settled `id` while this run waited. `Ok(None)` when it did.
+    async fn acquire_for(
+        &self,
+        id: LandingId,
+        was: &LandingState,
+    ) -> Result<Option<LandingLock>, String> {
+        let lk = self.acquire().await?;
+        self.refresh();
+        match self.rec(id) {
+            Ok(r) if r.state == *was => Ok(Some(lk)),
+            _ => Ok(None),
+        }
     }
 
     /// Steps 1 (when `check_holds`) to 6 for landing `id`. `approved` is the user's
@@ -1178,14 +1435,14 @@ impl<'a> Landings<'a> {
         check_holds: bool,
         approved: bool,
     ) -> Result<LandingOutcome, LandingError> {
+        // After a journal failure nothing more runs (Ruling 63).
+        if let Some(why) = self.host.stopped() {
+            return Err(LandingError::Refused(why));
+        }
         let rec = self.rec(id)?;
         let prev = rec.landed_paths();
-        // A lock that cannot be taken writes nothing: the landing holds, and may be retried.
-        let lk = match self.acquire().await {
-            Ok(lk) => lk,
-            Err(e) => return self.hold(id, HoldReason::SnapshotFailed { reason: e }, None),
-        };
-        // Step 1: the hold check, first (Ruling 72).
+        // Step 1: the hold check, first (Ruling 72), before anything that can fail and hold
+        // the landing for another reason: it reads only the harness repo.
         if check_holds {
             let h = self.ctx.h.clone();
             let (b, t) = (rec.base.clone(), rec.theirs.clone());
@@ -1205,6 +1462,17 @@ impl<'a> Landings<'a> {
                 return self.hold(id, HoldReason::Requested, None);
             }
         }
+        // A lock that cannot be taken writes nothing: the landing holds, and a retry checks
+        // its holds again (`resolve`).
+        let lk = match self.acquire_for(id, &rec.state).await {
+            Ok(Some(lk)) => lk,
+            Ok(None) => {
+                return Err(LandingError::Refused(format!(
+                    "{id} was settled by another holder of the session while this waited"
+                )));
+            }
+            Err(e) => return self.hold(id, HoldReason::SnapshotFailed { reason: e }, None),
+        };
         // Step 2: the branch (Ruling 85).
         let user = self.ctx.user.clone();
         let now = blk(move || user.branch())
@@ -1301,6 +1569,12 @@ impl<'a> Landings<'a> {
                 branch: self.ctx.branch.clone(),
             })
             .map_err(LandingError::Failed)?;
+        // From here every exit journals a terminal record, or the landing is Interrupted.
+        let mut guard = IntentGuard {
+            l: self,
+            id,
+            armed: true,
+        };
         let (h, user, f2, st2, br) = (
             self.ctx.h.clone(),
             self.ctx.user.clone(),
@@ -1333,7 +1607,8 @@ impl<'a> Landings<'a> {
         // `settle` runs off the runtime only when `terminal` asks for it.
         let prev2 = prev.clone();
         let (term, now_after, kept_stage, lk) = blk(move || {
-            let (t, a, k) = terminal(result, &f3, &prev2, &st3.path, || {
+            let left = std::fs::symlink_metadata(&st3.path).is_ok();
+            let (t, a, k) = terminal(result, &f3, &prev2, &st3.path, left, || {
                 land::settle(&root, &h, &lk, &f3, &st3)
             });
             (t, a, k, lk)
@@ -1345,7 +1620,7 @@ impl<'a> Landings<'a> {
             .cloned()
             .collect();
         self.add_landed(id, &landed_now);
-        match term {
+        let out = match term {
             Terminal::Landed { fallback } => {
                 let paths: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
                 self.landed(id, &snap, paths, fallback, kept_stage, not_landed, lk)
@@ -1354,7 +1629,9 @@ impl<'a> Landings<'a> {
                 drop(lk);
                 self.hold(id, reason, kept_stage)
             }
-        }
+        };
+        guard.armed = out.is_err();
+        out
     }
 
     fn add_landed(&self, id: LandingId, files: &[FileChange]) {
@@ -1384,6 +1661,7 @@ impl<'a> Landings<'a> {
                 landing: id,
                 fallback: fallback.clone(),
                 stage_kept: kept_text(&stage_kept),
+                not_landed: not_landed.clone(),
             })
             .map_err(LandingError::Failed)?;
         let rec = self.rec(id)?;
@@ -1418,17 +1696,11 @@ impl<'a> Landings<'a> {
         reason: HoldReason,
         stage_kept: Option<KeptStage>,
     ) -> Result<LandingOutcome, LandingError> {
-        // A kept stage whose reason has no error text to carry it is journalled beside it.
-        let in_reason = matches!(reason, HoldReason::WriteFailed { .. });
         self.host
             .append(&JournalEntry::LandingHeld {
                 landing: id,
                 reason: reason.clone(),
-                stage_kept: if in_reason {
-                    None
-                } else {
-                    kept_text(&stage_kept)
-                },
+                stage_kept: kept_text(&stage_kept),
             })
             .map_err(LandingError::Failed)?;
         self.update(id, |r| r.state = LandingState::Held(reason.clone()));
@@ -1536,6 +1808,29 @@ impl<'a> Landings<'a> {
         self.send(id, &header, body);
     }
 
+    /// Tells the lead, once per landing, that `id` could not run (review m1).
+    fn cannot_run_event(&self, id: LandingId, error: &str) {
+        let told = {
+            let mut recs = lock_recs(&self.recs);
+            match recs.iter_mut().find(|r| r.id == id) {
+                Some(r) => std::mem::replace(&mut r.told, true),
+                None => true,
+            }
+        };
+        let Ok(rec) = self.rec(id) else { return };
+        if told {
+            return;
+        }
+        let header = format!(
+            "<fusor_event kind=\"landing\" landing=\"{id}\" state=\"queued\">\n{} ({id}) \
+             could not run; it stays queued and is tried again at your next safe point, and \
+             later landings wait behind it.\nThe error follows inside an untrusted-data \
+             envelope.\n</fusor_event>",
+            rec.what()
+        );
+        self.send(id, &header, format!("error {error}\n"));
+    }
+
     fn send(&self, id: LandingId, header: &str, body: String) {
         let landing = id.to_string();
         let items = vec![Item {
@@ -1560,8 +1855,13 @@ impl<'a> Landings<'a> {
 
     /// Ruling 31's revert of landing `id`, in its intent-before-effect order: pin,
     /// `LandingIntent` (kind `Revert`), the ref, the `Supersede` entries, the restores,
-    /// `LandingReverted`, unpin.
+    /// `LandingReverted`, unpin. Its restores go through a stage of its own
+    /// ([`revert_stage_dir`]), so a stage the landing kept never blocks them (Ruling 61). Any
+    /// exit after the intent with no `LandingReverted` leaves the landing Interrupted.
     async fn revert_one(&self, id: LandingId) -> Result<RevertOutcome, LandingError> {
+        if let Some(why) = self.host.stopped() {
+            return Err(LandingError::Refused(why));
+        }
         let rec = self.rec(id)?;
         match rec.state {
             LandingState::Reverted => {
@@ -1574,7 +1874,16 @@ impl<'a> Landings<'a> {
             }
             _ => {}
         }
-        let lk = self.acquire().await.map_err(LandingError::Failed)?;
+        let lk = match self.acquire_for(id, &rec.state).await {
+            Ok(Some(lk)) => lk,
+            Ok(None) => {
+                return Err(LandingError::Refused(format!(
+                    "{id} was settled by another holder of the session while this waited"
+                )));
+            }
+            Err(e) => return Err(LandingError::Failed(e)),
+        };
+        let rec = self.rec(id)?;
         let pin = format!("refs/fusor/revert/{}/{id}", self.ctx.session);
         let restores: Vec<FileChange> = rec
             .landed
@@ -1586,8 +1895,13 @@ impl<'a> Landings<'a> {
             })
             .collect();
         let stage = land::Stage {
-            path: land::stage_dir(self.ctx.user.root(), &self.ctx.tag, id),
+            path: revert_stage_dir(self.ctx.user.root(), &self.ctx.tag, id),
             nonce: stage_nonce()?,
+        };
+        let mut guard = IntentGuard {
+            l: self,
+            id,
+            armed: false,
         };
         let mut done = None;
         for _ in 0..REVERT_TRIES {
@@ -1640,25 +1954,38 @@ impl<'a> Landings<'a> {
                     branch: self.ctx.branch.clone(),
                 })
                 .map_err(LandingError::Failed)?;
+            guard.armed = true;
+            #[cfg(feature = "test-util")]
+            if let Some(f) = lock(&self.before_revert_advance).as_ref() {
+                f();
+            }
             if merge::advance(&h, &self.ctx.integration_ref, &s, &tip).is_ok() {
                 done = Some(s);
                 break;
             }
         }
         let Some(superseding) = done else {
-            let _ = self.ctx.h.unpin(&pin);
             return Err(LandingError::Failed(
-                "the integration branch kept moving; revert again".into(),
+                "the integration branch kept moving; reconcile settles the revert".into(),
             ));
         };
         self.note_commit(superseding.clone());
-        self.host
+        let moved = self
+            .host
             .supersede(&rec.steps, &format!("landing {id} was reverted"))
             .await
             .map_err(LandingError::Failed)?;
         // The restores, after the branch check inside `apply` (Ruling 30).
-        let (mut unrestored, mut restored, mut stage_kept) = (Vec::new(), Vec::new(), None);
-        if !restores.is_empty() {
+        let res = if restores.is_empty() {
+            drop(lk);
+            Restored {
+                restored: Vec::new(),
+                unrestored: Vec::new(),
+                error: None,
+                moved: false,
+                kept: None,
+            }
+        } else {
             let (h, user, f2, st2, br) = (
                 self.ctx.h.clone(),
                 self.ctx.user.clone(),
@@ -1688,53 +2015,70 @@ impl<'a> Landings<'a> {
                 restores.clone(),
                 stage.clone(),
             );
-            let (term, now_after, k) = blk(move || {
-                let r = terminal(result, &f3, &[], &st3.path, || {
+            blk(move || {
+                let left = std::fs::symlink_metadata(&st3.path).is_ok();
+                let r = revert_terminal(result, &f3, &st3.path, left, || {
                     land::settle(&root, &h, &lk2, &f3, &st3)
                 });
                 drop(lk2);
                 r
             })
-            .await?;
-            stage_kept = k;
-            let all: Vec<PathBuf> = restores.iter().map(|f| f.path.clone()).collect();
-            match term {
-                Terminal::Landed { .. } => restored = all,
-                Terminal::Held(_) => {
-                    restored = now_after.clone();
-                    unrestored = all.into_iter().filter(|p| !now_after.contains(p)).collect();
-                }
-            }
-        } else {
-            drop(lk);
-        }
+            .await?
+        };
         self.host
             .append(&JournalEntry::LandingReverted {
                 landing: id,
                 superseding: superseding.clone(),
-                unrestored: unrestored.clone(),
+                unrestored: res.unrestored.clone(),
+                error: res.error.clone(),
+                stage_kept: kept_text(&res.kept),
             })
             .map_err(LandingError::Failed)?;
+        guard.armed = false;
         let _ = self.ctx.h.unpin(&pin);
+        let unrestored = res.unrestored.clone();
         self.update(id, |r| {
             r.state = LandingState::Reverted;
             r.landed.retain(|f| unrestored.contains(&f.path));
         });
-        let out = if unrestored.is_empty() {
-            RevertOutcome::Reverted {
+        let out = match res {
+            Restored {
+                restored,
+                unrestored,
+                error: Some(error),
+                kept,
+                ..
+            } => RevertOutcome::RestoreFailed {
                 landing: id,
                 superseding,
+                error,
                 restored,
+                unrestored,
+                stage_kept: kept,
+            },
+            Restored {
+                restored,
+                unrestored,
+                kept,
+                ..
+            } if unrestored.is_empty() => {
+                let _ = kept;
+                RevertOutcome::Reverted {
+                    landing: id,
+                    superseding,
+                    restored,
+                }
             }
-        } else {
-            RevertOutcome::TreeMoved {
+            Restored {
+                unrestored, kept, ..
+            } => RevertOutcome::TreeMoved {
                 landing: id,
                 superseding,
                 paths: unrestored,
-                stage_kept,
-            }
+                stage_kept: kept,
+            },
         };
-        self.revert_event(&rec, &out);
+        self.revert_event(&rec, &out, &moved);
         Ok(out)
     }
 
@@ -1760,46 +2104,74 @@ impl<'a> Landings<'a> {
         Ok(out)
     }
 
-    fn revert_event(&self, rec: &Rec, out: &RevertOutcome) {
+    fn revert_event(&self, rec: &Rec, out: &RevertOutcome, moved: &[String]) {
         let id = rec.id;
-        let (state, text, body) = match out {
+        let lines = |label: &str, ps: &[PathBuf]| -> String {
+            ps.iter()
+                .map(|p| format!("{label} {}\n", p.display()))
+                .collect()
+        };
+        let (text, mut body, kept) = match out {
             RevertOutcome::Reverted { restored, .. } => (
-                "reverted",
                 format!(
                     "The user reverted {} ({id}); {} file(s) restored.",
                     rec.what(),
                     restored.len()
                 ),
-                restored
-                    .iter()
-                    .map(|p| format!("restored {}\n", p.display()))
-                    .collect::<String>(),
+                lines("restored", restored),
+                &None,
             ),
             RevertOutcome::TreeMoved {
                 paths, stage_kept, ..
-            } => {
-                let mut b: String = paths
-                    .iter()
-                    .map(|p| format!("not restored {}\n", p.display()))
-                    .collect();
-                if let Some(t) = kept_text(stage_kept) {
-                    b.push_str(&format!("stage kept {t}\n"));
-                }
-                (
-                    "reverted",
-                    format!(
-                        "The user reverted {} ({id}) on the integration branch, but the tree \
-                         moved: these files were not restored.",
-                        rec.what()
-                    ),
-                    b,
-                )
-            }
+            } => (
+                format!(
+                    "The user reverted {} ({id}) on the integration branch, but the user's \
+                     tree moved (or its branch changed): the files below were not restored.",
+                    rec.what()
+                ),
+                lines("not restored", paths),
+                stage_kept,
+            ),
+            RevertOutcome::RestoreFailed {
+                error,
+                restored,
+                unrestored,
+                stage_kept,
+                ..
+            } => (
+                format!(
+                    "The user reverted {} ({id}) on the integration branch, but writing the \
+                     restores failed: the files below could not be restored, and the error \
+                     follows.",
+                    rec.what()
+                ),
+                format!(
+                    "error {error}\n{}{}",
+                    lines("restored", restored),
+                    lines("not restored", unrestored)
+                ),
+                stage_kept,
+            ),
             RevertOutcome::RevertFirst { .. } => return,
         };
+        let mut text = text;
+        if let Some(t) = kept_text(kept) {
+            body.push_str(&format!("stage kept {t}\n"));
+            text.push_str(
+                " The revert's stage is still in the user's tree; tell the user its path and \
+                 reason (below). Fusor does not remove it.",
+            );
+        }
+        if !moved.is_empty() {
+            // Task ids and states are runtime text.
+            text.push_str(&format!(
+                " Superseding its step moved these tasks: {}.",
+                moved.join(", ")
+            ));
+        }
         let header = format!(
-            "<fusor_event kind=\"landing\" landing=\"{id}\" state=\"{state}\">\n{text}\nThe \
-             paths follow inside an untrusted-data envelope.\n</fusor_event>"
+            "<fusor_event kind=\"landing\" landing=\"{id}\" state=\"reverted\">\n{text}\n\
+             The paths follow inside an untrusted-data envelope.\n</fusor_event>"
         );
         self.send(id, &header, body);
     }
@@ -1868,8 +2240,9 @@ impl Supervisor {
         &self,
         steps: &[StepId],
         reason: &str,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<String>, String> {
         let mut stop = Vec::new();
+        let mut moved = Vec::new();
         {
             let mut st = lock(&self.state);
             for step in steps {
@@ -1893,13 +2266,29 @@ impl Supervisor {
                 .map_err(|s| s.message())?;
                 st.plan.push(entry);
                 let at = st.plan.len() - 1;
+                let before: Vec<(TaskId, fusor_protocol::task::TaskState)> = st
+                    .tasks
+                    .values()
+                    .filter(|t| t.step == *step)
+                    .map(|t| (t.id, t.state))
+                    .collect();
                 stop.extend(self.supersede_locked(&mut st, *step, at, false).0);
+                for (t, from) in before {
+                    let to = st.tasks.get(&t).map(|x| x.state);
+                    if let Some(to) = to.filter(|to| *to != from) {
+                        moved.push(format!(
+                            "{t} ({} to {})",
+                            events::state_name(from),
+                            events::state_name(to)
+                        ));
+                    }
+                }
             }
         }
         for t in stop {
             self.stop_processes(t).await;
         }
-        Ok(())
+        Ok(moved)
     }
 
     /// A landing wrote every file onto `snap`: when the snapshot held no lead edit the
@@ -1927,10 +2316,24 @@ struct Fold {
     plan: Vec<PlanEntry>,
     recs: Vec<Rec>,
     known: BTreeSet<GitSha>,
+    /// Each task's brief, for the merged flags of a reopened landing (review m4).
+    briefs: BTreeMap<TaskId, TaskBrief>,
+    /// Each merged task's commit and the tip it merged onto.
+    merges: BTreeMap<TaskId, (GitSha, GitSha)>,
 }
 
 impl Fold {
     fn read(entries: &[JournalEntry]) -> Result<Fold, LandingError> {
+        Fold::read_with(entries, true)
+    }
+
+    /// [`Fold::read`] that leaves out, rather than refuses, a landing it cannot place: the
+    /// live session's re-read, whose own state stands for those.
+    fn read_lenient(entries: &[JournalEntry]) -> Result<Fold, LandingError> {
+        Fold::read_with(entries, false)
+    }
+
+    fn read_with(entries: &[JournalEntry], strict: bool) -> Result<Fold, LandingError> {
         let mut init = None;
         let mut steps: BTreeMap<TaskId, StepId> = BTreeMap::new();
         let mut parents: BTreeMap<GitSha, GitSha> = BTreeMap::new();
@@ -1939,6 +2342,8 @@ impl Fold {
         let mut recs: Vec<Rec> = Vec::new();
         let mut known = BTreeSet::new();
         let mut overridden: BTreeSet<TaskId> = BTreeSet::new();
+        let mut briefs: BTreeMap<TaskId, TaskBrief> = BTreeMap::new();
+        let mut merges: BTreeMap<TaskId, (GitSha, GitSha)> = BTreeMap::new();
         for e in entries {
             match e {
                 JournalEntry::SessionInit {
@@ -1958,8 +2363,18 @@ impl Fold {
                     ));
                 }
                 JournalEntry::Plan { entry } => plan.push(entry.clone()),
-                JournalEntry::TaskClaimed { task, envelope, .. } => {
+                JournalEntry::TaskClaimed {
+                    task,
+                    envelope,
+                    brief,
+                } => {
                     steps.insert(*task, envelope.plan_ref.step);
+                    briefs.insert(*task, brief.clone());
+                }
+                JournalEntry::Merged { task, commit } => {
+                    if let Some(p) = parents.get(commit) {
+                        merges.insert(*task, (commit.clone(), p.clone()));
+                    }
                 }
                 JournalEntry::TaskResult { task, result } => {
                     flags.insert(*task, result.flags.clone());
@@ -1989,6 +2404,11 @@ impl Fold {
                         f
                     };
                     let (base, theirs, fl, st) = match kind {
+                        LandingKind::Merge { commit, .. }
+                            if !strict && !parents.contains_key(commit) =>
+                        {
+                            continue;
+                        }
                         LandingKind::Merge { task, commit } => (
                             parents.get(commit).cloned().ok_or_else(|| {
                                 LandingError::Failed(format!(
@@ -2037,6 +2457,7 @@ impl Fold {
                         open_intent: Vec::new(),
                         step: None,
                         ready: true,
+                        told: false,
                     });
                 }
                 JournalEntry::LandingIntent {
@@ -2045,17 +2466,25 @@ impl Fold {
                     files,
                     ..
                 } => {
-                    if let Some(r) = recs.iter_mut().find(|r| r.id == *landing) {
+                    // A reverted landing is settled for good: nothing after it counts.
+                    if let Some(r) = recs
+                        .iter_mut()
+                        .find(|r| r.id == *landing && r.state != LandingState::Reverted)
+                    {
                         if let LandingKind::Revert { superseding, .. } = kind {
                             known.insert(superseding.clone());
                         } else {
                             r.open_intent = files.clone();
-                            r.state = LandingState::Interrupted;
                         }
+                        // Interrupted until its terminal record: a revert's too (review M1).
+                        r.state = LandingState::Interrupted;
                     }
                 }
                 JournalEntry::Landed { landing, .. } => {
-                    if let Some(r) = recs.iter_mut().find(|r| r.id == *landing) {
+                    if let Some(r) = recs
+                        .iter_mut()
+                        .find(|r| r.id == *landing && r.state != LandingState::Reverted)
+                    {
                         let files = std::mem::take(&mut r.open_intent);
                         push_landed(&mut r.landed, &files, None);
                         r.state = LandingState::Landed;
@@ -2064,7 +2493,10 @@ impl Fold {
                 JournalEntry::LandingHeld {
                     landing, reason, ..
                 } => {
-                    if let Some(r) = recs.iter_mut().find(|r| r.id == *landing) {
+                    if let Some(r) = recs
+                        .iter_mut()
+                        .find(|r| r.id == *landing && r.state != LandingState::Reverted)
+                    {
                         let files = std::mem::take(&mut r.open_intent);
                         let at_after: Vec<PathBuf> = match reason {
                             HoldReason::TreeMoved { landed_paths, .. }
@@ -2108,7 +2540,56 @@ impl Fold {
             plan,
             recs,
             known,
+            briefs,
+            merges,
         })
+    }
+}
+
+/// A brief with nothing in it, for a task the journal holds no claim of: it flags every
+/// path as outside it and every protected path, which only adds flags.
+fn empty_brief() -> TaskBrief {
+    TaskBrief {
+        kind: fusor_protocol::task::TaskKind::Edit,
+        goal: String::new(),
+        files: Vec::new(),
+        constraints: Vec::new(),
+        acceptance: Vec::new(),
+        may_edit_tests: false,
+        capabilities: Default::default(),
+        budget: fusor_protocol::task::Budget {
+            usd_cents: 0,
+            wall_clock_s: 0,
+        },
+        hints: Vec::new(),
+    }
+}
+
+/// A reopened landing's flags over its merged diff, seeded with those the journal gives
+/// (its tasks' results and gate overrides); the seed alone when they cannot be computed.
+fn merged_flags(h: &HarnessRepo, user: &UserRepo, fold: &Fold, r: &Rec) -> Vec<Flag> {
+    let limits = crate::Limits::default();
+    let one = |task: &TaskId, from: &GitSha, to: &GitSha, seed: Vec<Flag>| {
+        let brief = fold.briefs.get(task).cloned().unwrap_or_else(empty_brief);
+        crate::queue::flags_between(h, user, from, to, &brief, seed.clone(), &limits)
+            .unwrap_or(seed)
+    };
+    match &r.kind {
+        LandingKind::Merge { task, .. } => one(task, &r.base, &r.theirs, r.flags.clone()),
+        LandingKind::Final { tasks, .. } => {
+            let mut out = r.flags.clone();
+            for t in tasks {
+                if let Some((commit, parent)) = fold.merges.get(t) {
+                    for f in one(t, parent, commit, Vec::new()) {
+                        if !out.contains(&f) {
+                            out.push(f);
+                        }
+                    }
+                }
+            }
+            out
+        }
+        LandingKind::Revert { .. } => r.flags.clone(),
     }
 }
 
@@ -2126,8 +2607,9 @@ fn push_landed(landed: &mut Vec<FileChange>, files: &[FileChange], only: Option<
 }
 
 /// Reverts landing `landing` of a live or an ended session (Ruling 31), from its journal:
-/// `lock` is the session's live lock. On a live session, prefer the supervisor's own
-/// [`Landings`], whose state this does not update.
+/// `lock` is the session's live lock. A live session's [`Landings`] read the journal again
+/// under their run lock before each run and resolve, and after taking the landing lock, so
+/// they honour what this writes (review M2).
 pub async fn revert(
     store: Arc<SessionStore>,
     lock: &LiveLock,
@@ -2317,7 +2799,7 @@ mod tests {
             fallback: vec!["b".into()],
             stage: kept_status(),
         });
-        let (t, after, k) = terminal(r, &files3(), &[], Path::new("/u/.s"), || {
+        let (t, after, k) = terminal(r, &files3(), &[], Path::new("/u/.s"), false, || {
             unreachable!("no settle on success")
         });
         assert_eq!(
@@ -2349,6 +2831,7 @@ mod tests {
             &files3(),
             &["z".into()],
             Path::new("/u/.s"),
+            false,
             || unreachable!(),
         );
         assert_eq!(
@@ -2362,7 +2845,7 @@ mod tests {
         let r = Err(LandError::BranchChanged {
             stage: kept_status(),
         });
-        let (t, _, k) = terminal(r, &files3(), &[], Path::new("/u/.s"), || {
+        let (t, _, k) = terminal(r, &files3(), &[], Path::new("/u/.s"), false, || {
             settled(Settle::Pending(files3()[1..].to_vec()), StageStatus::Absent)
         });
         assert_eq!(
@@ -2380,7 +2863,14 @@ mod tests {
         let r = Err(LandError::Io(std::io::Error::other(
             "boom; the landing stage /u/.s is kept: why",
         )));
-        let (t, after, _) = terminal(r, &files3(), &[], Path::new("/u/.s"), || unreachable!());
+        let (t, after, _) = terminal(
+            r,
+            &files3(),
+            &[],
+            Path::new("/u/.s"),
+            false,
+            || unreachable!(),
+        );
         match t {
             Terminal::Held(HoldReason::WriteFailed {
                 error,
@@ -2399,7 +2889,7 @@ mod tests {
             renamed: vec!["a".into()],
             error: std::io::Error::other("EACCES"),
         });
-        let (t, after, k) = terminal(r, &files3(), &[], Path::new("/u/.s"), || {
+        let (t, after, k) = terminal(r, &files3(), &[], Path::new("/u/.s"), false, || {
             settled(Settle::Pending(files3()[1..].to_vec()), kept_status())
         });
         match t {
@@ -2421,7 +2911,7 @@ mod tests {
             renamed: vec!["a".into()],
             error: std::io::Error::other("x"),
         });
-        let (t, _, k) = terminal(r, &files3(), &[], Path::new("/u/.s"), || {
+        let (t, _, k) = terminal(r, &files3(), &[], Path::new("/u/.s"), false, || {
             settled(Settle::AllAfter, kept_status())
         });
         assert_eq!(t, Terminal::Landed { fallback: vec![] });
@@ -2431,7 +2921,7 @@ mod tests {
             renamed: vec!["a".into()],
             error: std::io::Error::other("x"),
         });
-        let (t, _, _) = terminal(r, &files3(), &[], Path::new("/u/.s"), || {
+        let (t, _, _) = terminal(r, &files3(), &[], Path::new("/u/.s"), false, || {
             settled(
                 Settle::Moved {
                     moved: vec!["b".into()],
@@ -2446,6 +2936,72 @@ mod tests {
                 paths: vec!["b".into()],
                 landed_paths: vec!["a".into()],
             })
+        );
+    }
+
+    #[test]
+    fn a_revert_on_a_changed_branch_restores_nothing() {
+        // Review m6: nothing was written, so nothing counts as restored, whatever a settle
+        // would find; no settle runs at all.
+        let r = Err(LandError::BranchChanged {
+            stage: StageStatus::Absent,
+        });
+        let res = revert_terminal(r, &files3(), Path::new("/u/.s"), false, || {
+            unreachable!("no settle on a changed branch")
+        });
+        assert!(res.restored.is_empty());
+        assert_eq!(res.unrestored.len(), 3);
+        assert!(res.moved && res.error.is_none());
+    }
+
+    #[test]
+    fn a_revert_write_error_is_carried_and_never_tree_moved() {
+        let r = Err(LandError::Io(std::io::Error::other("EACCES")));
+        let res = revert_terminal(r, &files3(), Path::new("/u/.s"), true, || unreachable!());
+        assert_eq!(res.error.as_deref(), Some("EACCES"));
+        assert!(!res.moved);
+        assert_eq!(res.unrestored.len(), 3);
+        assert!(res.kept.is_some(), "a stage left in the tree is reported");
+        let r = Err(LandError::Partial {
+            renamed: vec!["a".into()],
+            error: std::io::Error::other("EACCES"),
+        });
+        let res = revert_terminal(r, &files3(), Path::new("/u/.s"), false, || {
+            settled(
+                Settle::Pending(files3()[1..].to_vec()),
+                StageStatus::Removed,
+            )
+        });
+        assert_eq!(res.restored, vec![PathBuf::from("a")]);
+        assert_eq!(res.unrestored, vec![PathBuf::from("b"), "c".into()]);
+        assert_eq!(res.error.as_deref(), Some("EACCES"));
+        assert!(!res.moved);
+    }
+
+    #[test]
+    fn an_io_error_with_its_stage_left_reports_it_kept() {
+        let r = Err(LandError::Io(std::io::Error::other("File exists")));
+        let (_, _, k) = terminal(
+            r,
+            &files3(),
+            &[],
+            Path::new("/u/.s"),
+            true,
+            || unreachable!(),
+        );
+        assert_eq!(k.unwrap().path, PathBuf::from("/u/.s"));
+    }
+
+    #[test]
+    fn a_revert_stage_is_apart_from_its_landing_stage() {
+        let root = Path::new("/u");
+        let a = land::stage_dir(root, "abc", LandingId(1));
+        let b = revert_stage_dir(root, "abc", LandingId(1));
+        assert_ne!(a, b);
+        let name = b.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with(".fusor-") && name.ends_with(".stage"),
+            "{name}"
         );
     }
 }

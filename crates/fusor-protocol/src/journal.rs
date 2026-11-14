@@ -328,6 +328,9 @@ pub enum JournalEntry {
         fallback: Vec<PathBuf>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stage_kept: Option<String>,
+        /// Gitlinks the user approved, which a landing cannot write: left out.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        not_landed: Vec<PathBuf>,
     },
     /// `stage_kept`: why the landing's stage is still in the tree, when it is and the reason
     /// has no error text to carry it (Ruling 85).
@@ -337,12 +340,18 @@ pub enum JournalEntry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stage_kept: Option<String>,
     },
-    /// `unrestored`: landed paths the revert could not restore.
+    /// `unrestored`: landed paths the revert could not restore; `error`: why, when a write
+    /// failed rather than the tree moving; `stage_kept`: why the revert's stage is still in
+    /// the tree, when it is.
     LandingReverted {
         landing: LandingId,
         superseding: GitSha,
         #[serde(default)]
         unrestored: Vec<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage_kept: Option<String>,
     },
     ProcessLeftover {
         task: Option<TaskId>,
