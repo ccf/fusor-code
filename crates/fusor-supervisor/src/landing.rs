@@ -1904,19 +1904,10 @@ impl<'a> Landings<'a> {
             .map_err(LandingError::Failed)?;
         let rec = self.rec(id)?;
         self.update(id, |r| r.state = LandingState::Landed);
-        // The merged tree the user's tree now is, for the session's next sync. Not when a
-        // gitlink was left out: the tree then lacks what the merged tree holds, and a sync
-        // from it would take the gitlink's absence for the user's deletion (PR #51, G2).
-        if not_landed.is_empty()
-            && let Ok(MergeOutcome::Clean { tree }) =
-                merge::three_way(&self.ctx.h, &rec.base, &snap.commit, &rec.theirs)
-            && let Ok(c) = merge::commit(
-                &self.ctx.h,
-                &tree,
-                std::slice::from_ref(&snap.commit),
-                &format!("fusor: the user's tree after landing {id}\n"),
-            )
-        {
+        // The tree the user's tree now is, for the session's next sync: the merged tree,
+        // with each gitlink left out put back as the snapshot had it, since it was never
+        // written (PR #51, Greptile rounds 1 and 2).
+        if let Some((c, tree)) = self.written_tree(id, &rec, snap, &not_landed) {
             self.host.landed(snap, &c, &tree);
         }
         drop(lk);
@@ -1928,6 +1919,43 @@ impl<'a> Landings<'a> {
             stage_kept,
             not_landed,
         })
+    }
+
+    /// The commit and tree of what landing `id` wrote onto `snap`: the three-way merged tree,
+    /// with each path of `not_landed` as `snap` holds it. `None` if any step fails, which
+    /// leaves the session's sync as it was.
+    fn written_tree(
+        &self,
+        id: LandingId,
+        rec: &Rec,
+        snap: &Snapshot,
+        not_landed: &[PathBuf],
+    ) -> Option<(GitSha, GitSha)> {
+        let h = &self.ctx.h;
+        let MergeOutcome::Clean { tree } =
+            merge::three_way(h, &rec.base, &snap.commit, &rec.theirs).ok()?
+        else {
+            return None;
+        };
+        let msg = format!("fusor: the user's tree after landing {id}\n");
+        let merged = merge::commit(h, &tree, std::slice::from_ref(&snap.commit), &msg).ok()?;
+        if not_landed.is_empty() {
+            return Some((merged, tree));
+        }
+        let before = h.ls_tree(&snap.tree).ok()?;
+        let edits: Vec<merge::Edit> = not_landed
+            .iter()
+            .map(|p| merge::Edit {
+                path: p.clone(),
+                entry: before
+                    .iter()
+                    .find(|e| &e.path == p)
+                    .map(|e| (e.mode, e.sha.clone())),
+            })
+            .collect();
+        let c = merge::commit_edits(h, &merged, &edits, &self.host.snapshot_ref(), &msg).ok()?;
+        let tree = h.resolve(&format!("{c}^{{tree}}")).ok()??;
+        Some((c, tree))
     }
 
     /// Journals `LandingHeld`, adds a lead-owned step for Tree moved, and tells the lead.

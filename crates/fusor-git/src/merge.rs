@@ -6,7 +6,8 @@
 //! never borrow an identity from the host or the user's config.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, PathBuf};
 
 use fusor_protocol::task::GitSha;
 
@@ -69,4 +70,78 @@ pub fn commit(
 /// changed.
 pub fn advance(h: &HarnessRepo, r#ref: &str, new: &GitSha, old: &GitSha) -> Result<(), GitError> {
     h.update_ref(r#ref, new, Some(old))
+}
+
+/// One path of [`commit_edits`]: set to `entry`, `(mode, object ID)`, or deleted when `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edit {
+    pub path: PathBuf,
+    pub entry: Option<(u32, GitSha)>,
+}
+
+/// The modes [`commit_edits`] writes: a file, an executable, a symlink or a gitlink.
+const EDIT_MODES: [u32; 4] = [0o100644, 0o100755, 0o120000, 0o160000];
+
+/// Commits `base`'s tree with `edits` applied, as the harness identity, to `to_ref` (under
+/// `refs/fusor/`), and returns the commit. Each edit names an object already in the repo (or
+/// a gitlink's commit), so no content is streamed; each path is C-quoted as the capture
+/// quotes it, and must be a plain relative path with no `.git` name. Nothing touches a work
+/// tree. Landing uses it to record the tree it actually wrote (PR #51).
+pub fn commit_edits(
+    h: &HarnessRepo,
+    base: &GitSha,
+    edits: &[Edit],
+    to_ref: &str,
+    msg: &str,
+) -> Result<GitSha, GitError> {
+    if !to_ref.starts_with("refs/fusor/") {
+        return Err(GitError::Refused(format!("{to_ref} is not a harness ref")));
+    }
+    let mut lines = Vec::new();
+    for e in edits {
+        let mut plain = e.path.components().peekable();
+        let ok = plain.peek().is_some()
+            && e.path.components().all(|c| match c {
+                Component::Normal(n) => {
+                    !n.as_bytes().contains(&0)
+                        && !matches!(
+                            crate::gitname::classify(n.as_bytes()),
+                            crate::gitname::GitName::Exact | crate::gitname::GitName::Variant
+                        )
+                }
+                _ => false,
+            });
+        if !ok {
+            return Err(GitError::Refused(format!(
+                "{} is not a plain relative path",
+                e.path.display()
+            )));
+        }
+        match &e.entry {
+            Some((mode, sha)) => {
+                if !EDIT_MODES.contains(mode) {
+                    return Err(GitError::Refused(format!(
+                        "mode {mode:o} is not a file entry"
+                    )));
+                }
+                lines.extend_from_slice(format!("M {mode:o} {sha} ").as_bytes());
+            }
+            None => lines.extend_from_slice(b"D "),
+        }
+        crate::capture::quote(e.path.as_os_str().as_bytes(), &mut lines);
+        lines.push(b'\n');
+    }
+    let (name, email) = crate::HARNESS_IDENT;
+    let when = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut stream = format!(
+        "commit {to_ref}\ncommitter {name} <{email}> {when} +0000\ndata {}\n{msg}\nfrom {base}\n",
+        msg.len()
+    )
+    .into_bytes();
+    stream.extend_from_slice(&lines);
+    h.fast_import(&stream)?;
+    h.resolve(to_ref)?
+        .ok_or_else(|| GitError::Refused(format!("{to_ref} was not written")))
 }

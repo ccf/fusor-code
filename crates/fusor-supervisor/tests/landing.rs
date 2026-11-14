@@ -2518,3 +2518,70 @@ async fn a_revert_that_restores_everything_still_reports_its_kept_stage() {
     assert!(inside.contains("stage kept"), "{ev}");
     assert!(outside.contains("Fusor does not remove it"), "{ev}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mixed_landing_with_a_left_out_gitlink_syncs_later_edits() {
+    // PR #51, Greptile round 2: a landing that wrote g.txt and left a gitlink out records
+    // what it wrote as synced, so the user's later edit of g.txt syncs cleanly and is kept,
+    // and the gitlink stays on the integration branch.
+    let h = H::new(Opts::default()).await;
+    let base = tip(&h);
+    let name = format!("refs/fusor/test/{}/gitlink", h.lead_id());
+    let stream = format!(
+        "commit {name}\ncommitter T <t@example.com> 0 +0000\ndata 1\n\nfrom {base}\n\
+         M 160000 {base} \"vendor/lib\"\nM 100644 inline \"g.txt\"\ndata 2\ng\n\n"
+    );
+    h.repo.harness.fast_import(stream.as_bytes()).unwrap();
+    let commit = h.repo.harness.resolve(&name).unwrap().unwrap();
+    h.repo
+        .harness
+        .update_ref(h.sup.integration_ref(), &commit, Some(&base))
+        .unwrap();
+    journal_raw(
+        &h,
+        JournalEntry::MergeIntent {
+            task: TaskId(9),
+            tip_before: base.clone(),
+            commit: commit.clone(),
+            patch_id: "p".into(),
+        },
+    );
+    let m = MergedEntry {
+        task: TaskId(9),
+        commit,
+        tip_before: base,
+        patch_id: "p".into(),
+        flags: Vec::new(),
+        holds: Vec::new(),
+    };
+    let id = h.sup.landings().enqueue_merge_for_tests(&m, StepId(1));
+    safe_point(&h).await;
+    let out = h
+        .sup
+        .landings()
+        .resolve(id, Resolution::Apply, Resolver::User)
+        .await
+        .unwrap();
+    assert!(
+        matches!(out, LandingOutcome::Landed { ref not_landed, .. } if !not_landed.is_empty()),
+        "{out:?}"
+    );
+    assert_eq!(user_file(&h, "g.txt").as_deref(), Some("g\n"));
+    fs::write(h.repo.user.join("g.txt"), "edited\n").unwrap();
+    h.router.sidekick("t1", writes_done("ok"));
+    let s = h.add_step("more").await;
+    let out = h.start(&s, &done_brief()).await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(user_file(&h, "g.txt").as_deref(), Some("edited\n"));
+    let t = tip(&h);
+    assert_eq!(blob_at(&h, &t, "g.txt").as_deref(), Some("edited\n"));
+    assert!(
+        h.repo
+            .harness
+            .ls_tree(&t)
+            .unwrap()
+            .iter()
+            .any(|e| e.path == Path::new("vendor/lib")),
+        "the approved gitlink left the integration branch"
+    );
+}
