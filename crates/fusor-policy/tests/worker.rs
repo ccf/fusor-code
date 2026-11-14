@@ -2854,6 +2854,13 @@ fn and_or_lists_make_a_cd_certain_only_where_it_must_have_run() {
         // cd's (PR #55, Greptile): `cd missing` fails and `cd ..` runs in `repo`.
         format!("eval 'cd missing; (( 1 ))' && cd .. && {r}"),
         format!("eval 'cd missing; true' && cd .. && {r}"),
+        // The outer `cd a` is certain, the eval's cd is not: it fails, `true` succeeds,
+        // and `cd ../..` runs from `repo/a`, reaching `base` (real Bash agrees).
+        format!("cd a && eval 'cd nonexist; true' && cd ../.. && {r}"),
+        // The same past the strict lexer, which refuses the redirect: only the full parse
+        // reads it.
+        format!("cd a && eval 'cd nonexist; true' 2> err && cd ../.. && {r}"),
+        format!("eval 'cd missing; true' 2> err && cd .. && {r}"),
         format!("eval 'cd missing' && cd .. && {r}; cd ..; {r}"),
         format!("{{ cd missing; true; }} && cd .. && {r}"),
         format!("f() {{ cd missing; true; }}; f && cd .. && {r}"),
@@ -2878,6 +2885,9 @@ fn and_or_lists_make_a_cd_certain_only_where_it_must_have_run() {
     }
     // Where every cd before it must have run, the write stays in the project.
     for cmd in [
+        // The reviewer's row: from `repo/a`, or `repo/a/nonexist` if that exists, `cd ..`
+        // stays in the project, so the write cannot reach the sibling (real Bash agrees).
+        format!("cd a && eval 'cd nonexist; true' && cd .. && {r}"),
         format!("cd a && cd .. && {r}"),
         format!("cd a && ls && cd .. && {r}"),
         format!("cd a > /dev/null && cd .. && {r}"),

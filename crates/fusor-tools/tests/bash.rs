@@ -943,3 +943,42 @@ fn child_env_drops_cdpath() {
     assert!(!child.contains_key("CDPATH"));
     assert_eq!(child.get("PATH").map(String::as_str), Some("/bin"));
 }
+
+// And-or certainty (PR #55): the policy assumes Bash's own options and the builtin `cd`,
+// `pushd` and `popd`, so the environment cannot change them.
+#[test]
+fn child_env_drops_shell_options() {
+    let parent = map(&[
+        ("SHELLOPTS", "braceexpand:physical"),
+        ("BASHOPTS", "cdable_vars"),
+        ("PATH", "/bin"),
+    ]);
+    let child = child_env(&parent);
+    assert!(!child.contains_key("SHELLOPTS"));
+    assert!(!child.contains_key("BASHOPTS"));
+    assert_eq!(child.get("PATH").map(String::as_str), Some("/bin"));
+}
+
+#[test]
+fn child_env_drops_exported_directory_functions_only() {
+    let dropped = [
+        "BASH_FUNC_cd%%",
+        "BASH_FUNC_cd()",
+        "BASH_FUNC_pushd%%",
+        "BASH_FUNC_pushd()",
+        "BASH_FUNC_popd%%",
+        "BASH_FUNC_popd()",
+    ];
+    let kept = ["BASH_FUNC_mytool%%", "BASH_FUNC_cdx%%", "BASH_FUNC_xcd()"];
+    let mut parent = map(&[]);
+    for n in dropped.iter().chain(&kept) {
+        parent.insert(n.to_string(), "() {  :\n}".to_string());
+    }
+    let child = child_env(&parent);
+    for n in dropped {
+        assert!(!child.contains_key(n), "{n} reached the child");
+    }
+    for n in kept {
+        assert!(child.contains_key(n), "{n} was dropped");
+    }
+}
