@@ -1460,3 +1460,48 @@ fn a_large_change_is_too_large_by_bytes() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn names_that_fold_to_a_protected_name_are_protected() {
+    // APFS opens `build.r\u{17f}` (long s) as `build.rs` and `Ma\u{212A}efile` (Kelvin sign)
+    // as `Makefile`: a name is matched as the file system folds it, and compatibility forms
+    // (fullwidth letters) fold too, since a false match only adds a flag.
+    for (path, class) in [
+        ("build.r\u{17f}", ProtectedClass::BuildScripts),
+        ("Ma\u{212A}efile", ProtectedClass::BuildScripts),
+        (
+            "src/\u{ff42}\u{ff55}\u{ff49}\u{ff4c}\u{ff44}.rs",
+            ProtectedClass::BuildScripts,
+        ),
+        ("te\u{17f}ts/a.rs", ProtectedClass::Tests),
+        (".GITHUB/workflows/ci.yml", ProtectedClass::Ci),
+    ] {
+        assert!(classify(Path::new(path)).contains(&class), "{path}");
+    }
+    assert!(fusor_supervisor::protected::is_test_setup(Path::new(
+        "confte\u{17f}t.py"
+    )));
+    // The merge-time approval follows: a folded build script and a folded hooks path ask.
+    let programs = vec![("core.hookspath".to_owned(), PathBuf::from(".githooks"))];
+    let changes = vec![
+        modified("build.r\u{17f}"),
+        modified(".githoo\u{212A}s/pre-commit"),
+    ];
+    let b = brief(&["src/lib.rs"], &["true"], false);
+    let flags = compute(
+        &changes,
+        &b,
+        &programs,
+        vec![],
+        &no_blobs,
+        &Limits::default(),
+    );
+    let got = needs_merge_approval(&flags);
+    assert_eq!(
+        got,
+        vec![
+            PathBuf::from(".githoo\u{212A}s/pre-commit"),
+            PathBuf::from("build.r\u{17f}")
+        ]
+    );
+}

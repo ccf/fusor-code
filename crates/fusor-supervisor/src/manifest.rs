@@ -57,7 +57,7 @@ pub fn is_manifest(path: &Path) -> bool {
 
 fn lower_name(path: &Path) -> Option<String> {
     path.file_name()
-        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .map(|n| crate::protected::fold_name(&n.to_string_lossy()))
 }
 
 #[derive(Clone, Copy)]

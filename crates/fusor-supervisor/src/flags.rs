@@ -130,14 +130,16 @@ pub fn compute(
     flags
 }
 
-/// Whether `path` starts with `prefix`, component by component, ignoring ASCII case.
+/// Whether `path` starts with `prefix`, component by component, comparing names folded as
+/// the protected paths fold them ([`crate::protected::fold_name`]).
 fn starts_with_folded(path: &Path, prefix: &Path) -> bool {
     let mut p = path.components();
     prefix.components().all(|want| {
         p.next().is_some_and(|got| {
-            got.as_os_str()
-                .as_encoded_bytes()
-                .eq_ignore_ascii_case(want.as_os_str().as_encoded_bytes())
+            crate::protected::same_name(
+                &got.as_os_str().to_string_lossy(),
+                &want.as_os_str().to_string_lossy(),
+            )
         })
     })
 }
