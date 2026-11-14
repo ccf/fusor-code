@@ -4769,3 +4769,18 @@ fn argv_wrappers_are_seen_past_for_detection_only() {
     }
     assert_bash(&p, "rm a", "allow");
 }
+
+/// Past MAX_SCRIPTS the first scripts are still judged and the command needs a person:
+/// a deny on one of them, or on the command as written, still holds.
+#[test]
+fn too_many_scripts_keep_their_deny() {
+    let p = deny_rm_allow_all();
+    let rest: String = (1..20).map(|i| format!("eval a{i} ")).collect();
+    assert_bash(&p, &format!("env --weird eval rm a {rest}"), "deny");
+    let p = policy(
+        allow(&["Bash(*)"]),
+        PermissionMode::BypassPermissions,
+        false,
+    );
+    assert_bash(&p, &format!("env --weird eval ls {rest}"), "ask");
+}
