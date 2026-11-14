@@ -33,14 +33,15 @@ fn hfs_ignorable(c: char) -> bool {
     matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}')
 }
 
-/// The form both filesystems compare: ignorable code points dropped and case folded. Bytes that
+/// The form both filesystems compare: ignorable code points dropped and fully case folded
+/// ([`crate::fold::fold_name`]), so APFS's long s (`.gitmodule\u{17f}`) is an `s`. Bytes that
 /// are not UTF-8 stay as U+FFFD, which matches nothing.
 fn fold(part: &[u8]) -> String {
-    String::from_utf8_lossy(part)
+    let kept: String = String::from_utf8_lossy(part)
         .chars()
         .filter(|c| !hfs_ignorable(*c))
-        .flat_map(char::to_lowercase)
-        .collect()
+        .collect();
+    crate::fold::fold_name(&kept)
 }
 
 /// After `stem`, NTFS ignores trailing dots and spaces and anything from a `:` on.

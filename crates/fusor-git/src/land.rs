@@ -47,6 +47,7 @@ use fusor_protocol::task::GitSha;
 
 use crate::capture::Hasher;
 use crate::diff;
+use crate::fold;
 use crate::gitname::{self, GitName};
 use crate::harness::{HarnessRepo, ObjectFormat};
 use crate::lock::LandingLock;
@@ -576,14 +577,15 @@ fn stage_name(root: &Path, stage: &Stage) -> io::Result<Vec<u8>> {
     Ok(name)
 }
 
-/// Whether `name` is a landing stage's name, `.fusor-*.stage`, in any ASCII case: a
-/// case-insensitive filesystem resolves `.FUSOR-…STAGE` to the same directory.
+/// Whether `name` is a landing stage's name, `.fusor-*.stage`, once folded
+/// ([`fold::fold_bytes`]): a case-insensitive filesystem resolves `.FUSOR-…STAGE` to the same
+/// directory, and APFS resolves `.fu\u{17f}or-….\u{17f}tage` (the long s) too.
 fn is_stage_name(name: &[u8]) -> bool {
-    let n = name.to_ascii_lowercase();
-    n.len() > b".fusor-.stage".len()
-        && n.starts_with(b".fusor-")
-        && n.ends_with(b".stage")
-        && !n.contains(&b'/')
+    let n = fold::fold_bytes(name);
+    n.len() > ".fusor-.stage".len()
+        && n.starts_with(".fusor-")
+        && n.ends_with(".stage")
+        && !n.contains('/')
 }
 
 /// Each file's path as components, refusing an absolute or non-normal path, a `.git` name, a
@@ -600,7 +602,7 @@ fn check_files(files: &[FileChange], stage: &[u8]) -> io::Result<Vec<Vec<Vec<u8>
                 format!("cannot land {}: {why}", f.path.display()),
             )
         };
-        if comps[0].eq_ignore_ascii_case(stage) || is_stage_name(&comps[0]) {
+        if fold::same_name(&comps[0], stage) || is_stage_name(&comps[0]) {
             return Err(refuse("it is inside a landing stage"));
         }
         if !seen.insert(f.path.clone()) || !slots.insert(slot_name(&f.path)) {

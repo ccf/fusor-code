@@ -584,6 +584,7 @@ dependencies = [
 name = "fusor-git"
 version = "0.0.1"
 dependencies = [
+ "caseless",
  "fastrand",
  "fusor-git",
  "fusor-protocol",
@@ -593,6 +594,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "unicode-normalization",
 ]
 
 [[package]]

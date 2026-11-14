@@ -57,6 +57,10 @@ fn gitmodules_forms_are_their_own_class() {
         "GITMOD~4",
         "gi7eba~1",
         "x\\.gitmodules",
+        // APFS folds the long s to `s`: `.gitmodule\u{17f}` opens `.gitmodules`.
+        ".gitmodule\u{17f}",
+        ".GITMODULE\u{17f}",
+        "gitmod~1\\.gitmodule\u{17f}",
     ] {
         assert_eq!(classify(name.as_bytes()), GitName::Gitmodules, "{name:?}");
     }

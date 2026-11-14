@@ -35,6 +35,7 @@ use fusor_protocol::task::{Flag, GitSha};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use sha1::Digest;
 
+use crate::fold;
 use crate::gitname::{self, GitName};
 use crate::harness::{HARNESS_IDENT, HarnessRepo, ObjectFormat};
 use crate::runner::GitError;
@@ -1180,9 +1181,11 @@ impl Walker<'_, '_> {
         }
         let mut tainted = false;
         if self.guard_attrs {
+            // Every name a case-folding filesystem opens as `.gitattributes`, the long s
+            // (`.gitattribute\u{17f}`) included: git in an APFS checkout reads its rules.
             for name in names
                 .iter()
-                .filter(|n| n.eq_ignore_ascii_case(b".gitattributes"))
+                .filter(|n| fold::fold_bytes(n) == ".gitattributes")
             {
                 if let Some(reason) = self.check_attributes(dir, prefix, name)? {
                     self.attrs_taint.push(reason);
@@ -1364,9 +1367,12 @@ impl Walker<'_, '_> {
             }
             let mut h = Hasher::blob(self.format, data.len() as u64);
             h.update(&data);
-            if self
-                .base_blob(&path)
-                .is_some_and(|b| b.as_str() == h.finish())
+            // Only the exact name is exempt when committed: `check-attr --source=<base>` reads
+            // tree names exactly, so it applies no rule of a committed folded alias.
+            if name == b".gitattributes"
+                && self
+                    .base_blob(&path)
+                    .is_some_and(|b| b.as_str() == h.finish())
             {
                 return Ok(None);
             }
@@ -1374,7 +1380,13 @@ impl Walker<'_, '_> {
         })();
         match read {
             Ok(None) => Ok(None),
-            Ok(Some(why)) => Ok(Some(format!("{shown} is not committed and {why}"))),
+            Ok(Some(why)) if name == b".gitattributes" => {
+                Ok(Some(format!("{shown} is not committed and {why}")))
+            }
+            Ok(Some(why)) => Ok(Some(format!(
+                "{shown} is read as .gitattributes where names fold, no committed rule covers \
+                 it, and {why}"
+            ))),
             Err(Skip::Refuse(why)) => Ok(Some(format!("{shown} {why}"))),
             Err(Skip::Fatal(f)) => Err(f),
         }

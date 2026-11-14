@@ -40,12 +40,13 @@ fn secret_file_name(name: &str) -> bool {
 }
 
 /// Whether `path` (relative to the tree's root) is named like a secret: by its file name, or
-/// by lying under a secret directory at any depth.
+/// by lying under a secret directory at any depth. Each name is compared folded
+/// ([`crate::fold::fold_bytes`]), so `.aw\u{17f}` with APFS's long s is `.aws`.
 pub fn is_secret_name(path: &Path) -> bool {
     let mut parts: Vec<String> = path
         .components()
         .filter_map(|c| match c {
-            Component::Normal(n) => Some(String::from_utf8_lossy(n.as_bytes()).to_lowercase()),
+            Component::Normal(n) => Some(crate::fold::fold_bytes(n.as_bytes())),
             _ => None,
         })
         .collect();
@@ -90,6 +91,14 @@ mod tests {
             "h/.gnupg/pubring.kbx",
             ".aws/config",
             "x/.docker/config.json",
+            // APFS opens these as the ASCII names: the long s is `s`, the Kelvin sign `k`.
+            ".git-credential\u{17f}",
+            "id_r\u{17f}a",
+            ".aw\u{17f}/config",
+            "h/.\u{17f}sh/config",
+            "x.\u{212A}EY",
+            "a.\u{212A}ey\u{17f}tore",
+            "x/.doc\u{212A}er/config.json",
         ] {
             assert!(is_secret_name(Path::new(p)), "{p}");
         }

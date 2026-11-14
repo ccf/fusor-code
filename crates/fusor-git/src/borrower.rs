@@ -198,7 +198,7 @@ fn collisions_of(paths: impl IntoIterator<Item = PathBuf>) -> Vec<Vec<PathBuf>> 
     let mut groups: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
     for path in paths {
         for prefix in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
-            let folded = prefix.to_string_lossy().to_lowercase();
+            let folded = crate::fold::fold_name(&prefix.to_string_lossy());
             groups
                 .entry(folded)
                 .or_default()
@@ -261,5 +261,14 @@ mod tests {
             vec![paths(&["README", "readme"])]
         );
         assert!(collisions_of(paths(&["a/b", "a/c", "b"])).is_empty());
+        // APFS folds the long s to `s` and the Kelvin sign to `k`.
+        assert_eq!(
+            collisions_of(paths(&["build.rs", "build.r\u{17f}"])),
+            vec![paths(&["build.rs", "build.r\u{17f}"])]
+        );
+        assert_eq!(
+            collisions_of(paths(&["Ma\u{212A}efile", "makefile"])),
+            vec![paths(&["Ma\u{212A}efile", "makefile"])]
+        );
     }
 }

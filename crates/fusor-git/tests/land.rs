@@ -1148,6 +1148,28 @@ fn a_plan_path_inside_any_stage_is_refused_in_any_case() {
 }
 
 #[test]
+fn a_plan_path_inside_a_stage_spelled_with_a_long_s_is_refused() {
+    // APFS folds U+017F to `s`, so `.fu\u{17f}or-…\u{17f}tage` is the live stage there. Neither
+    // name holds a `k`, so the Kelvin sign has no stage spelling. On a case-sensitive
+    // filesystem these are other directories, and refusing them only fails closed.
+    let env = setup(&[]);
+    for path in [
+        ".fu\u{17f}or-9f3c2a71d0e4-L1.\u{17f}tage/0",
+        ".fusor-9f3c2a71d0e4-L1.\u{17f}tage/0",
+        ".FU\u{17f}OR-other-L7.STAGE/x",
+    ] {
+        let files = vec![env.change(path, None, Some((FILE, b"x\n")))];
+        match env.apply(&files) {
+            Err(LandError::Io(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{path}: {e}")
+            }
+            other => panic!("{path}: expected Io, got {other:?}"),
+        }
+        assert!(!env.stage_exists());
+    }
+}
+
+#[test]
 fn landing_and_snapshots_need_the_lock_of_their_own_repo() {
     let env = setup(&[("a.txt", FILE, b"a\n")]);
     let other_dir = env.fx.user_repo("v");
@@ -2316,6 +2338,72 @@ fn a_changed_root_gitattributes_with_a_filter_covers_the_whole_tree() {
     assert!(filtered(&snap, "README.md"), "{:?}", snap.flags);
     assert!(!in_harness(&env, b"edited readme\n"));
     assert!(!in_harness(&env, b"KEY\n"));
+}
+
+#[test]
+fn a_new_gitattributes_spelled_with_a_long_s_keeps_its_subtree_out() {
+    // APFS folds U+017F to `s`, so git in the user's checkout reads `.gitattribute\u{17f}` as
+    // `.gitattributes`. The name holds no `k`, so the Kelvin sign has no spelling of it. On a
+    // case-sensitive filesystem git ignores the file, and holding the subtree fails closed.
+    let env = setup(&[]);
+    put(
+        &env.dir,
+        "vault/.gitattribute\u{17f}",
+        FILE,
+        b"* filter=fake\n",
+    );
+    let secret = b"LONG S PLAINTEXT\n";
+    put(&env.dir, "vault/token", FILE, secret);
+    put(&env.dir, "elsewhere.txt", FILE, b"fine\n");
+    let snap = env.snapshot();
+    assert!(in_tree(&env, &snap, "vault/token").is_none());
+    assert!(filtered(&snap, "vault/token"), "{:?}", snap.flags);
+    assert!(!in_harness(&env, secret));
+    assert!(in_tree(&env, &snap, "elsewhere.txt").is_some());
+}
+
+/// The premise of the two tests around it, on the Mac itself: APFS opens
+/// `.gitattribute\u{17f}` as `.gitattributes`, so git in the checkout applies its rules.
+#[cfg(target_os = "macos")]
+#[test]
+fn apfs_git_reads_a_gitattributes_spelled_with_a_long_s() {
+    let env = setup(&[]);
+    if !case_insensitive(&env.dir) {
+        eprintln!("skipped: the temp filesystem is case-sensitive");
+        return;
+    }
+    put(
+        &env.dir,
+        "vault/.gitattribute\u{17f}",
+        FILE,
+        b"* filter=fake\n",
+    );
+    let out = env
+        .fx
+        .git(&env.dir, &["check-attr", "filter", "vault/token"]);
+    assert_eq!(out.trim(), "vault/token: filter: fake");
+}
+
+#[test]
+fn a_committed_gitattributes_spelled_with_a_long_s_is_still_checked() {
+    // `check-attr --source=<base>` matches tree names exactly, so it applies no rule of a
+    // committed `.gitattribute\u{17f}`, while git in an APFS checkout reads it. Being committed
+    // does not exempt it: its rules may convert content, so the tree fails closed.
+    let env = setup(&[(
+        ".gitattribute\u{17f}",
+        FILE,
+        b"secret/** filter=git-crypt\n",
+    )]);
+    put(&env.dir, "secret/key", FILE, b"KEY LONG S\n");
+    put(&env.dir, "README.md", FILE, b"edited readme long s\n");
+    let base_readme = env.h.hash_blob(b"hello\n").unwrap().to_string();
+    let snap = env.snapshot();
+    assert!(in_tree(&env, &snap, "secret/key").is_none());
+    assert!(filtered(&snap, "secret/key"), "{:?}", snap.flags);
+    assert_eq!(in_tree(&env, &snap, "README.md"), Some(base_readme));
+    assert!(filtered(&snap, "README.md"), "{:?}", snap.flags);
+    assert!(!in_harness(&env, b"KEY LONG S\n"));
+    assert!(!in_harness(&env, b"edited readme long s\n"));
 }
 
 #[test]
