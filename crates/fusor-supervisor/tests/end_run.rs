@@ -758,19 +758,23 @@ async fn p_sync_conflict_is_skipped_once_and_delegation_proceeds() {
         assert!(!out.content.contains("did not sync"), "{}", out.content);
         assert!(!out.content.contains("untrusted-data"), "{}", out.content);
         assert_eq!(skipped(&h), 2);
+    })
+    .await
+    .expect("the starts did not return within 10 s");
+    // The sidekicks and their gates run outside the bound (review M3).
+    h.until_state_within(2, TaskState::Review, 90).await;
+    h.until_state_within(3, TaskState::Review, 90).await;
+    for t in [2, 3] {
+        until("the results", || {
+            h.journal()
+                .iter()
+                .any(|e| matches!(e, JournalEntry::TaskResult { task, .. } if *task == TaskId(t)))
+        })
+        .await;
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
         // The run ends: the lead leaves t2 and t3 in Review twice, so they park, and the
-        // end of the run goes on.
-        h.until_state_within(2, TaskState::Review, 10).await;
-        h.until_state_within(3, TaskState::Review, 10).await;
-        for t in [2, 3] {
-            until("the results", || {
-                h.journal().iter().any(
-                    |e| matches!(e, JournalEntry::TaskResult { task, .. } if *task == TaskId(t)),
-                )
-            })
-            .await;
-        }
-        // Results still queued come first; then the reminder naming both.
+        // end of the run goes on. Results still queued come first; then the reminder.
         loop {
             let ev = end_turn(&h).await.expect("the reminder");
             if ev.iter().any(|e| e.text.contains("kind=\"waiting\"")) {
@@ -878,6 +882,16 @@ async fn an_unreadable_tip_still_journals_the_refused_final() {
     assert_eq!(user_file(&h, "done.txt"), None);
 }
 
+/// [`end_turn`] with room for gate runs that time out on purpose.
+async fn slow_end_turn(h: &H) -> Option<Vec<fusor_agent::LeadEvent>> {
+    tokio::time::timeout(
+        Duration::from_secs(120),
+        h.inbox.wait(Pause::EndTurn, &CancellationToken::new()),
+    )
+    .await
+    .expect("the wait did not answer within 120 s")
+}
+
 /// A `-p` run whose t1 is accepted by `cmd`, admitted through a human message that quotes
 /// it (Ruling 14).
 async fn p_with_command(cmd: &str) -> H {
@@ -913,7 +927,7 @@ async fn a_final_gate_timeout_runs_the_gates_once_more() {
     );
     let h = p_with_command(&cmd).await;
     fs::write(&arm, "").unwrap();
-    assert!(end_turn(&h).await.is_none());
+    assert!(slow_end_turn(&h).await.is_none());
     let j = h.journal();
     // The Timeout run, then the one more, which passes.
     assert_eq!(final_gates(&j), vec![false, true], "{j:?}");
@@ -930,9 +944,9 @@ async fn a_final_gate_timeout_runs_the_gates_once_more() {
     let h = p_with_command(&cmd).await;
     fs::write(&arm2, "").unwrap();
     // The first failure wakes the lead; the second ends the run.
-    let ev = end_turn(&h).await.expect("the lead is woken");
+    let ev = slow_end_turn(&h).await.expect("the lead is woken");
     assert!(ev.iter().any(|e| e.text.contains("kind=\"final_gates\"")));
-    assert!(end_turn(&h).await.is_none());
+    assert!(slow_end_turn(&h).await.is_none());
     let j = h.journal();
     // Each pass is a run and its one more: four runs, each journalled.
     assert_eq!(final_gates(&j), vec![false; 4]);
