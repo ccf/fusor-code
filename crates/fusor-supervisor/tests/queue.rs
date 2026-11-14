@@ -901,6 +901,48 @@ async fn unavailable_merge_approval_is_not_a_refusal() {
     assert_eq!(approvals[0].1, RecordedAnswer::Yes);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lone_unavailable_entry_asks_again_at_the_leads_next_call() {
+    // Attended, with no other entry to come: the lead's wait still returns, and the lead's
+    // next tool call asks again rather than leave the entry in the queue for good.
+    let approver = Scripted::yes();
+    approver
+        .script
+        .lock()
+        .unwrap()
+        .push_back(nobody_can_answer());
+    let h = H::new(Opts {
+        approver: Some(approver),
+        ..Opts::default()
+    })
+    .await;
+    to_review_with(&h, "t1", BUILD, &build_brief()).await;
+    drain(&h).await;
+    accept(&h, "t1").await;
+    let first = h
+        .next_events()
+        .await
+        .expect("the deferral reaches the lead");
+    let text: String = first.iter().map(|e| e.text.clone()).collect();
+    assert!(text.contains("nobody could answer"), "{text}");
+    assert_eq!(runtime_asks(&h).len(), 1);
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::MergeQueue));
+    // The lead ends its turn again: the wait returns, it does not wait for the entry.
+    assert!(h.next_events().await.is_none());
+    assert!(
+        !moves(&h.journal())
+            .iter()
+            .any(|m| m.3 == "ExecutableConfigRefused")
+    );
+    // The lead's next tool call asks again, and the Yes merges it.
+    h.inbox.before_call().await;
+    until_state(&h, 1, TaskState::Merged).await;
+    assert_eq!(runtime_asks(&h).len(), 2);
+    let approvals = keyed_approvals(&h.journal());
+    assert_eq!(approvals.len(), 1, "{approvals:?}");
+    assert_eq!(approvals[0].1, RecordedAnswer::Yes);
+}
+
 // ---- flags at merge time ----
 
 #[tokio::test(flavor = "multi_thread")]

@@ -112,7 +112,8 @@ pub(crate) struct Task {
     /// passing in that attempt's merged-tree gates (Task 10).
     pub overridden: Option<(u8, std::collections::BTreeSet<String>)>,
     /// Whether the task waits in Merge queue, out of the queue's order, for an approval
-    /// nobody could answer: it asks again on the queue's next run (Ruling 70).
+    /// nobody could answer: it asks again at the lead's next tool call, or when another
+    /// entry arrives (Ruling 70).
     pub merge_deferred: bool,
     /// Rebased commits kept for review, which name their refs.
     pub rebased: u32,

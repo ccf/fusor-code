@@ -457,6 +457,16 @@ impl Supervisor {
         !deferred.is_empty()
     }
 
+    /// The lead's tool call: every deferred entry asks again (Ruling 70). The lead's own
+    /// calls bound how often, so an approver that can never answer gives no loop, and a
+    /// lone deferred entry does not wait for another to enter the queue.
+    pub(crate) fn reask_deferred(&self) {
+        let mut st = lock(&self.state);
+        if Self::requeue_deferred_locked(&mut st) {
+            self.queue_wake.notify_one();
+        }
+    }
+
     /// Withdraws `task`'s entry, which has left Merge queue.
     pub(crate) fn withdraw_locked(st: &mut State, task: TaskId) {
         st.queue.entries.retain(|x| *x != task);
@@ -999,9 +1009,9 @@ impl Supervisor {
         }
         let lines = format!(
             "nobody could answer the approval of {id}'s executable config, so nothing was \
-             refused: {id} stays in the merge queue and is asked again when the queue next \
-             runs, once another task enters it. Delegate cancel withdraws it. Its paths are \
-             listed below"
+             refused: {id} stays in the merge queue and is asked again at your next tool \
+             call, or when another task enters the queue. Delegate cancel withdraws it. Its \
+             paths are listed below"
         );
         let items = vec![Item {
             source: "paths",

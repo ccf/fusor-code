@@ -2986,8 +2986,12 @@ impl Inbox for LeadInbox {
 
     /// Before each of the lead's tool calls: a policy change applies from this call (Ruling
     /// 87).
+    ///
+    /// An entry deferred after an approval nobody could answer asks again from here, so a
+    /// lone one never waits for another entry to arrive (Ruling 70).
     async fn before_call(&self) {
         self.0.check_policy().await;
+        self.0.reask_deferred();
     }
 
     async fn wait(&self, why: Pause, cancel: &CancellationToken) -> Option<Vec<LeadEvent>> {
