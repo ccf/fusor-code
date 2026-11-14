@@ -2783,6 +2783,61 @@ fn a_task_root_directory_named_as_an_attributes_alias_never_fails_its_capture() 
 }
 
 #[test]
+fn many_alias_rules_files_in_one_directory_share_one_byte_budget() {
+    // Greptile on PR #49: each alias's rules were read up to the cap and kept, so thousands of
+    // aliases in one directory could hold gigabytes. Aliases there read at most the cap
+    // together; past it their rules are unknown, so the directory fails closed as for an
+    // unreadable alias: untracked paths under ignore aliases are left out, new files under
+    // attributes aliases are held. HFS+'s ignored code points make many aliases on any
+    // filesystem.
+    let env = setup(&[("w/tracked.txt", FILE, b"tracked\n")]);
+    let benign = format!("*.md diff\n{}\n", "#".repeat(40));
+    for zw in ['\u{200c}', '\u{200d}', '\u{200e}'] {
+        put(
+            &env.dir,
+            &format!("v/.git{zw}attributes"),
+            FILE,
+            benign.as_bytes(),
+        );
+        put(
+            &env.dir,
+            &format!("w/.git{zw}ignore"),
+            FILE,
+            benign.as_bytes(),
+        );
+    }
+    put(&env.dir, "v/new.txt", FILE, b"NEW UNDER ATTR ALIASES\n");
+    put(&env.dir, "w/new.txt", FILE, b"NEW UNDER IGNORE ALIASES\n");
+    put(&env.dir, "w/tracked.txt", FILE, b"tracked edit\n");
+    put(&env.dir, "elsewhere.txt", FILE, b"fine\n");
+    let caps = Caps {
+        per_file: 100,
+        ..Caps::default()
+    };
+    let snap = snapshot::take(
+        &env.h,
+        &env.user,
+        &env.lock,
+        "refs/fusor/snapshot/s1/80",
+        caps,
+    )
+    .unwrap();
+    assert!(in_tree(&env, &snap, "v/new.txt").is_none());
+    assert!(filtered(&snap, "v/new.txt"), "{:?}", snap.flags);
+    assert!(
+        in_tree(&env, &snap, "w/new.txt").is_none(),
+        "{:?}",
+        snap.flags
+    );
+    assert!(!in_harness(&env, b"NEW UNDER IGNORE ALIASES\n"));
+    assert_eq!(
+        in_tree(&env, &snap, "w/tracked.txt"),
+        Some(env.h.hash_blob(b"tracked edit\n").unwrap().to_string())
+    );
+    assert!(in_tree(&env, &snap, "elsewhere.txt").is_some());
+}
+
+#[test]
 fn a_rule_in_info_attributes_keeps_a_new_file_out() {
     // info/attributes is read live by check-attr, --source or not.
     let env = setup(&[]);

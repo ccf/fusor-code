@@ -142,6 +142,31 @@ const MAX_DEPTH: usize = 128;
 const ALIAS_NOT_A_FILE: &str = "rules not read: named like a rules file but not a regular file; its entries are captured \
      as usual";
 
+/// The bytes the aliases of one rules file in one directory may be read for together: the
+/// per-file cap, so thousands of aliases (case variants on a case-sensitive filesystem, or
+/// HFS+'s ignored code points anywhere) cannot hold gigabytes. An alias past it is read as one
+/// whose rules cannot be read safely. The exact name is never charged.
+struct AliasBudget(u64);
+
+impl AliasBudget {
+    fn new(caps: Caps) -> AliasBudget {
+        AliasBudget(rules_cap(caps))
+    }
+
+    /// Charges `size` bytes, or says why the alias is not read.
+    fn charge(&mut self, size: u64) -> Result<(), String> {
+        if size > self.0 {
+            return Err(
+                "is not read: with the other aliases of this rules file here it is over the \
+                 rules cap"
+                    .into(),
+            );
+        }
+        self.0 -= size;
+        Ok(())
+    }
+}
+
 /// A `.gitignore` larger than this is not read.
 const MAX_IGNORE_FILE: u64 = 1 << 20;
 const CHUNK: usize = 1 << 20;
@@ -917,29 +942,52 @@ pub(crate) fn read_rules_at(dir: &Dir, name: &[u8], cap: u64) -> io::Result<Opti
     read_whole(&f, fst.size).map(Some)
 }
 
-/// The texts of the tree root's attributes files, for their macros: each entry `dir` lists
-/// whose name folds to `.gitattributes` as a filesystem folds names ([`fold::fs_fold_bytes`]),
-/// read by its name as listed, never by opening the exact spelling, which a case-folding
-/// filesystem would serve from a `.GITATTRIBUTES/` directory. The exact name is read as
-/// [`read_rules_at`] reads it, and an error says why it cannot be read safely. An alias
-/// gives nothing when it is not a file or cannot be read: the walk flags the one and holds
-/// the tree under the other, so no macro it might define can let a file through.
-pub(crate) fn root_attributes(dir: &Dir, cap: u64, max_entries: usize) -> io::Result<Vec<Vec<u8>>> {
-    let mut texts = Vec::new();
+/// The macro names the tree root's attributes files define: each entry `dir` lists whose name
+/// folds to `.gitattributes` as a filesystem folds names ([`fold::rules_fold_bytes`]), read by
+/// its name as listed, never by opening the exact spelling, which a case-folding filesystem
+/// would serve from a `.GITATTRIBUTES/` directory. Each file's names are taken as it is read,
+/// so no text is kept.
+///
+/// The exact name is read as [`read_rules_at`] reads it, and an error says why it cannot be
+/// read safely, one on another device than `root_dev` included: a FUSE or stalled remote
+/// mount could block the read. An alias gives nothing when it is not a file, is on another
+/// device, cannot be read, or would take the aliases past `cap` bytes together: the walk
+/// flags the first and holds the tree under the others ([`AliasBudget`]), so no macro it
+/// might define can let a file through.
+pub(crate) fn root_macros(
+    dir: &Dir,
+    cap: u64,
+    max_entries: usize,
+    root_dev: u64,
+) -> io::Result<Vec<String>> {
+    let mut found = Vec::new();
+    let mut budget = AliasBudget(cap);
     let names = dir.names(max_entries)?;
     for name in names
         .iter()
         .filter(|n| fold::rules_fold_bytes(n) == ".gitattributes")
     {
-        let read = read_rules_at(dir, name, cap);
-        let data = if name == b".gitattributes" {
-            read?
-        } else {
-            read.ok().flatten()
+        let exact = name == b".gitattributes";
+        let st = match dir.lstat(name) {
+            Ok(st) => st,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) if exact => return Err(e),
+            Err(_) => continue,
         };
-        texts.extend(data);
+        if crosses_device(root_dev, &st) {
+            if exact {
+                return Err(io::Error::other("is on another filesystem"));
+            }
+            continue;
+        }
+        if !exact && budget.charge(st.size).is_err() {
+            continue;
+        }
+        let read = read_rules_at(dir, name, cap);
+        let data = if exact { read? } else { read.ok().flatten() };
+        found.extend(data.iter().flat_map(|d| macro_names(d)));
     }
-    Ok(texts)
+    Ok(found)
 }
 
 /// Reads a rules file outside the tree (`info/attributes`, the user's global attributes
@@ -1208,11 +1256,12 @@ impl Walker<'_, '_> {
         // directory, as if ignored: its rules are unknown, and keeping the directory at its
         // base would let anyone who can write one freeze it. Tracked paths still flow.
         let mut unknown_rules = false;
+        let mut budget = AliasBudget::new(self.caps);
         let ignore_files = names
             .iter()
             .filter(|n| !in_ignored && fold::rules_fold_bytes(n) == ".gitignore");
         for name in ignore_files {
-            match self.read_gitignore(dir, prefix, name)? {
+            match self.read_gitignore(dir, prefix, name, &mut budget)? {
                 Rules::Read(gi) => read.push(gi),
                 Rules::None => {}
                 // Keeping the whole tree at its base would look like "no changes", so at the
@@ -1241,11 +1290,12 @@ impl Walker<'_, '_> {
             // (`.gitattribute\u{17f}`) included: git in an APFS checkout reads its rules. Picked
             // with the filesystem's fold, as the ignore files are, so a name no filesystem
             // serves as `.gitattributes` cannot hold a subtree.
+            let mut budget = AliasBudget::new(self.caps);
             for name in names
                 .iter()
                 .filter(|n| fold::rules_fold_bytes(n) == ".gitattributes")
             {
-                if let Some(reason) = self.check_attributes(dir, prefix, name)? {
+                if let Some(reason) = self.check_attributes(dir, prefix, name, &mut budget)? {
                     self.attrs_taint.push(reason);
                     tainted = true;
                     break;
@@ -1316,7 +1366,13 @@ impl Walker<'_, '_> {
     /// `.gitignore`) such rules leave out every untracked path in the directory instead, and
     /// one that is not a regular file holds no rules git could read (git reads a FIFO as
     /// empty): it is flagged and gives none.
-    fn read_gitignore(&mut self, dir: &Dir, prefix: &[u8], name: &[u8]) -> Result<Rules, Fatal> {
+    fn read_gitignore(
+        &mut self,
+        dir: &Dir,
+        prefix: &[u8],
+        name: &[u8],
+        budget: &mut AliasBudget,
+    ) -> Result<Rules, Fatal> {
         let path = join(prefix, name);
         let cap = self.caps.per_file.min(MAX_IGNORE_FILE);
         let refuse = |r: &str| Skip::Refuse(r.to_owned());
@@ -1354,10 +1410,14 @@ impl Walker<'_, '_> {
                 });
                 return Ok(Rules::KeepBase(format!("is over {cap} bytes")));
             }
+            let alias = name != b".gitignore";
+            if alias {
+                budget.charge(st.size).map_err(|r| refuse(&r))?;
+            }
             (self.hook)(&path_buf(&path));
             let f = dir.open_file(name).map_err(unreadable)?;
             let fst = walk::fstat(&f).map_err(unreadable)?;
-            if !fst.same_file(&st) || fst.size > cap {
+            if !fst.same_file(&st) || fst.size > cap || (alias && fst.size > st.size) {
                 return Err(refuse("changed while being read"));
             }
             let mut data = Vec::new();
@@ -1404,6 +1464,7 @@ impl Walker<'_, '_> {
         dir: &Dir,
         prefix: &[u8],
         name: &[u8],
+        budget: &mut AliasBudget,
     ) -> Result<Option<String>, Fatal> {
         let path = join(prefix, name);
         let shown = String::from_utf8_lossy(&path).into_owned();
@@ -1426,9 +1487,13 @@ impl Walker<'_, '_> {
             if st.size > cap {
                 return Err(Skip::Refuse(format!("is over {cap} bytes")));
             }
+            let alias = name != b".gitattributes";
+            if alias {
+                budget.charge(st.size).map_err(Skip::Refuse)?;
+            }
             let f = dir.open_file(name)?;
             let fst = walk::fstat(&f)?;
-            if !fst.same_file(&st) || fst.size > cap {
+            if !fst.same_file(&st) || fst.size > cap || (alias && fst.size > st.size) {
                 return Err(Skip::Refuse("changed while being read".into()));
             }
             let mut data = Vec::new();
@@ -1920,6 +1985,52 @@ mod device_tests {
 
 #[cfg(test)]
 mod tests {
+
+    /// A tree root holding `files` (name, bytes), opened as the walk opens it.
+    fn root_with(files: &[(&str, &[u8])]) -> (tempfile::TempDir, crate::walk::Dir, u64) {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, data) in files {
+            std::fs::write(tmp.path().join(name), data).unwrap();
+        }
+        let dir = crate::walk::Dir::open_root(tmp.path()).unwrap();
+        let dev = dir.stat().unwrap().dev;
+        (tmp, dir, dev)
+    }
+
+    #[test]
+    fn root_aliases_on_another_device_give_no_macros() {
+        // Greptile on PR #49: the root's aliases were opened before the walk's device check,
+        // so one on a FUSE or stalled remote mount could block. The exact name fails, as an
+        // unreadable root `.gitattributes` does; an alias gives nothing (the walk holds it).
+        use super::root_macros;
+        let alias = ".git\u{200c}attributes";
+        let (_t, dir, dev) = root_with(&[(alias, b"[attr]m filter=x\n")]);
+        assert_eq!(root_macros(&dir, 1000, 100, dev).unwrap(), vec!["m"]);
+        assert!(root_macros(&dir, 1000, 100, dev + 1).unwrap().is_empty());
+
+        let (_t, dir, dev) = root_with(&[(".gitattributes", b"[attr]e filter=y\n")]);
+        assert_eq!(root_macros(&dir, 1000, 100, dev).unwrap(), vec!["e"]);
+        let e = root_macros(&dir, 1000, 100, dev + 1).unwrap_err();
+        assert!(e.to_string().contains("another filesystem"), "{e}");
+    }
+
+    #[test]
+    fn root_aliases_share_one_byte_budget() {
+        // Greptile on PR #49: every alias's text was kept, each up to the cap, so thousands of
+        // aliases could hold gigabytes. Aliases read at most `cap` bytes together; the rest give
+        // no macros (the walk holds the tree under them). The exact name is not charged.
+        use super::root_macros;
+        let pad = |m: &str| format!("[attr]{m} filter=x\n{}\n", "#".repeat(40)).into_bytes();
+        let (a, b, e) = (pad("a"), pad("b"), pad("e"));
+        let (_t, dir, dev) = root_with(&[
+            (".git\u{200c}attributes", &a),
+            (".git\u{200d}attributes", &b),
+            (".gitattributes", &e),
+        ]);
+        let mut got = root_macros(&dir, 100, 100, dev).unwrap();
+        got.sort();
+        assert_eq!(got, vec!["a", "e"]);
+    }
 
     #[test]
     fn only_display_and_merge_attributes_are_harmless() {
