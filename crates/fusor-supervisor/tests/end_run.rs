@@ -646,23 +646,24 @@ async fn interrupt_cancels_running_sidekick_and_journals_it() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn end_of_run_sync_conflict_is_skipped_and_final_is_tree_moved() {
+    let h = p_run(
+        Repo::with(&[("a.txt", LINES)]),
+        LandMode::InPlace,
+        false,
+        &["Bash(grep -q one a.txt)"],
+    )
+    .await;
+    merge(
+        &h,
+        "t1",
+        &[("a.txt", &lines_with(1, "one"))],
+        &[],
+        &["a.txt"],
+        &common::brief(&["a.txt"], &["grep -q one a.txt"], false),
+    )
+    .await;
+    // The 10 s bound is on the end of the run only, not the setup and the merge before it.
     tokio::time::timeout(Duration::from_secs(10), async {
-        let h = p_run(
-            Repo::with(&[("a.txt", LINES)]),
-            LandMode::InPlace,
-            false,
-            &["Bash(grep -q one a.txt)"],
-        )
-        .await;
-        merge(
-            &h,
-            "t1",
-            &[("a.txt", &lines_with(1, "one"))],
-            &[],
-            &["a.txt"],
-            &common::brief(&["a.txt"], &["grep -q one a.txt"], false),
-        )
-        .await;
         let before = tip(&h);
         // The lead edits line 1 too, in place, and ends its turn.
         fs::write(h.repo.user.join("a.txt"), lines_with(1, "ONE")).unwrap();
@@ -807,4 +808,216 @@ async fn a_live_session_takes_no_reconciled_landing_from_outside() {
     assert!(h.sup.landings().list().is_empty());
     let settled = h.sup.landings().settle_interrupted().await;
     assert!(matches!(settled.as_slice(), [Err(_)]), "{settled:?}");
+}
+
+// ---- fix round 1 ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn held_reports_queued_and_interrupted_landings() {
+    // Review m2: a landing still queued, and one interrupted mid-write, both need the user.
+    let h = H::new(Opts::default()).await;
+    h.sup.landings().set_write_fault_for_tests(Some(
+        fusor_supervisor::landing::WriteFault::CrashAtRename("b.txt".into()),
+    ));
+    merge(
+        &h,
+        "t1",
+        &[("a.txt", "a\n"), ("b.txt", "b\n")],
+        &[],
+        &[],
+        &brief_for(&["a.txt", "b.txt"]),
+    )
+    .await;
+    h.sup.landings().set_write_fault_for_tests(None);
+    assert_eq!(state(&h, 1), LandingState::Interrupted);
+    // t2's merge is queued behind it, never run.
+    to_review(
+        &h,
+        "t2",
+        &[("c.txt", "c\n")],
+        &[],
+        &[],
+        &brief_for(&["c.txt"]),
+    )
+    .await;
+    let out = h
+        .tool("TaskReview", json!({"action": "accept", "task": "t2"}))
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    h.until_state_within(2, TaskState::Merged, 90).await;
+    until("the merge to end", || h.sup.merging_for_tests().is_none()).await;
+    assert_eq!(state(&h, 2), LandingState::Queued);
+    let r = end(&h, RunEnd::Done).await;
+    assert_eq!(r.held, vec![LandingId(1), LandingId(2)]);
+    assert!(r.needs_you());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_tip_still_journals_the_refused_final() {
+    // Review m4: the Final is refused when the integration branch cannot be read, and the
+    // refusal is journalled with the last tip known.
+    let h = p_run(Repo::new(), LandMode::InPlace, false, &[]).await;
+    merge(
+        &h,
+        "t1",
+        &[("done.txt", "done\n")],
+        &[],
+        &[],
+        &brief_for(&["done.txt"]),
+    )
+    .await;
+    let last = tip(&h);
+    h.repo.harness.unpin(h.sup.integration_ref()).unwrap();
+    assert!(end_turn(&h).await.is_none());
+    assert!(h.journal().iter().any(|e| matches!(
+        e,
+        JournalEntry::FinalRefused { tip, tasks, .. } if *tip == last && *tasks == vec![TaskId(1)]
+    )));
+    let r = end(&h, RunEnd::Done).await;
+    assert!(r.final_refused.is_some() && r.needs_you(), "{r:?}");
+    assert_eq!(user_file(&h, "done.txt"), None);
+}
+
+/// A `-p` run whose t1 is accepted by `cmd`, admitted through a human message that quotes
+/// it (Ruling 14).
+async fn p_with_command(cmd: &str) -> H {
+    let h = p_run(Repo::new(), LandMode::InPlace, false, &[]).await;
+    h.sup.record_human_message(cmd);
+    let mut b = brief_for(&["done.txt"]);
+    b.acceptance[0].command = cmd.into();
+    b.acceptance[0].timeout_s = 2;
+    merge(&h, "t1", &[("done.txt", "done\n")], &[], &[], &b).await;
+    h
+}
+
+fn final_gates(j: &[JournalEntry]) -> Vec<bool> {
+    j.iter()
+        .filter_map(|e| match e {
+            JournalEntry::FinalGates { passed, .. } => Some(*passed),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_final_gate_timeout_runs_the_gates_once_more() {
+    // Review m9, Ruling 22: a Timeout or Infra verdict runs the final gates once more; a
+    // pass then lands.
+    let dir = tempfile::tempdir().unwrap();
+    let (arm, fired) = (dir.path().join("arm"), dir.path().join("fired"));
+    let cmd = format!(
+        "if test -e {}; then test -e {} || {{ touch {}; sleep 30; }}; fi",
+        arm.display(),
+        fired.display(),
+        fired.display()
+    );
+    let h = p_with_command(&cmd).await;
+    fs::write(&arm, "").unwrap();
+    assert!(end_turn(&h).await.is_none());
+    let j = h.journal();
+    // The Timeout run, then the one more, which passes.
+    assert_eq!(final_gates(&j), vec![false, true], "{j:?}");
+    let runs = j
+        .iter()
+        .filter(|e| matches!(e, JournalEntry::GateRun { task: None, .. }))
+        .count();
+    assert_eq!(runs, 2);
+    assert_eq!(state(&h, 1), LandingState::Landed);
+    // Twice: a failure, with nothing landed.
+    let dir2 = tempfile::tempdir().unwrap();
+    let arm2 = dir2.path().join("arm");
+    let cmd = format!("if test -e {}; then sleep 30; fi", arm2.display());
+    let h = p_with_command(&cmd).await;
+    fs::write(&arm2, "").unwrap();
+    // The first failure wakes the lead; the second ends the run.
+    let ev = end_turn(&h).await.expect("the lead is woken");
+    assert!(ev.iter().any(|e| e.text.contains("kind=\"final_gates\"")));
+    assert!(end_turn(&h).await.is_none());
+    let j = h.journal();
+    // Each pass is a run and its one more: four runs, each journalled.
+    assert_eq!(final_gates(&j), vec![false; 4]);
+    assert_eq!(
+        j.iter()
+            .filter(|e| matches!(e, JournalEntry::GateRun { task: None, .. }))
+            .count(),
+        4
+    );
+    assert!(finals(&j).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_run_lands_nothing_at_its_end() {
+    // Review m10: once the run is interrupted, the end of the run lands nothing.
+    let h = p_run(Repo::new(), LandMode::InPlace, false, &[]).await;
+    merge(
+        &h,
+        "t1",
+        &[("done.txt", "done\n")],
+        &[],
+        &[],
+        &brief_for(&["done.txt"]),
+    )
+    .await;
+    h.cancel.cancel();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(10),
+        h.inbox.wait(Pause::EndTurn, &CancellationToken::new()),
+    )
+    .await
+    .expect("the wait did not answer");
+    let _ = end(&h, RunEnd::Done).await;
+    assert!(finals(&h.journal()).is_empty());
+    assert_eq!(user_file(&h, "done.txt"), None);
+    // An interrupt between the final gates passing and the Final lands nothing either.
+    let h = p_run(Repo::new(), LandMode::InPlace, false, &[]).await;
+    merge(
+        &h,
+        "t1",
+        &[("done.txt", "done\n")],
+        &[],
+        &[],
+        &brief_for(&["done.txt"]),
+    )
+    .await;
+    let token = h.cancel.clone();
+    h.sup
+        .set_after_final_gates_for_tests(Some(Box::new(move || token.cancel())));
+    assert!(end_turn(&h).await.is_none());
+    let j = h.journal();
+    assert!(
+        j.iter()
+            .any(|e| matches!(e, JournalEntry::FinalGates { passed: true, .. }))
+    );
+    assert!(finals(&j).is_empty());
+    assert_eq!(user_file(&h, "done.txt"), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_done_run_with_live_tasks_parks_and_reports_them() {
+    // Review m11: `end_run(Done)` with a task still live parks it, as Limit does.
+    let h = p_run(Repo::new(), LandMode::InPlace, false, &[]).await;
+    merge(
+        &h,
+        "t1",
+        &[("done.txt", "done\n")],
+        &[],
+        &[],
+        &brief_for(&["done.txt"]),
+    )
+    .await;
+    to_review(
+        &h,
+        "t2",
+        &[("two.txt", "2\n")],
+        &[],
+        &[],
+        &brief_for(&["two.txt"]),
+    )
+    .await;
+    let r = end(&h, RunEnd::Done).await;
+    assert_eq!(h.sup.task_state(TaskId(2)), Some(TaskState::Parked));
+    assert_eq!(r.parked, vec![TaskId(2)]);
+    assert!(r.needs_you());
+    assert_eq!(state(&h, 1), LandingState::Landed);
+    assert_eq!(user_file(&h, "two.txt"), None);
 }

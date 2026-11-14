@@ -72,6 +72,25 @@ pub struct SessionReconciled {
     pub queued: Vec<TaskId>,
     /// What failed, each in the runtime's words.
     pub errors: Vec<String>,
+    /// Processes of the user whose files cannot be read, so whether they are in the session's
+    /// directories is unknown: reported here, never journalled (review M2), never killed.
+    pub unreadable: Vec<i32>,
+    /// Process scans made for the session.
+    pub scans: usize,
+}
+
+impl SessionReconciled {
+    /// Whether reconcile did anything to the session, or found anything in it.
+    fn did_something(&self) -> bool {
+        !self.killed.is_empty()
+            || !self.spared.is_empty()
+            || !self.landings.is_empty()
+            || !self.gate_runs.is_empty()
+            || !self.refs.is_empty()
+            || !self.orphaned.is_empty()
+            || !self.merged.is_empty()
+            || !self.errors.is_empty()
+    }
 }
 
 /// What [`run`] did.
@@ -82,6 +101,9 @@ pub struct ReconcileReport {
     pub live: Vec<String>,
     /// Sessions that could not be read or locked, with why.
     pub errors: Vec<(String, String)>,
+    /// Process scans made in all, for every session covered: none for a run whose sessions
+    /// are all settled (review M2).
+    pub scans: usize,
 }
 
 impl ReconcileReport {
@@ -130,6 +152,27 @@ pub async fn run(
         if !ours {
             continue;
         }
+        // A settled session is left alone: nothing is scanned, locked or written (review M2).
+        if settled_journal(&name, &entries) {
+            let dir = paths
+                .check_tasks_dir(user.root())
+                .ok()
+                .map(|t| t.join(&name));
+            let gates_left = dir.is_some_and(|d| gate_dirs_left(&d));
+            let h = match &harness {
+                Some(h) => Some(h.clone()),
+                None => HarnessRepo::open_or_create(&paths.fusor_dir, user)
+                    .ok()
+                    .map(Arc::new),
+            };
+            if harness.is_none() {
+                harness.clone_from(&h);
+            }
+            let pins_left = h.is_none_or(|h| pins_left(&h, &name));
+            if !gates_left && !pins_left {
+                continue;
+            }
+        }
         let lock = match store.lock_session(&id) {
             Ok(Some(l)) => l,
             Ok(None) => {
@@ -164,10 +207,84 @@ pub async fn run(
             user: user.clone(),
             paths,
         };
-        report.sessions.push(s.reconcile(finish_queue).await);
+        let r = s.reconcile(finish_queue, &entries).await;
+        report.scans += r.scans;
+        report.sessions.push(r);
     }
     report
 }
+
+/// Whether a session's journal leaves nothing to reconcile (review M2): its last record is
+/// a clean `Reconciled` of reconcile's own, and no task is live or in Merge queue (a Parked
+/// one is settled: reconcile parked it, and keeps its directory for plan 5), no landing or
+/// revert intent is open, and no `Merge` landing is still queued.
+fn settled_journal(session: &str, entries: &[JournalEntry]) -> bool {
+    let clean = matches!(
+        entries.last(),
+        Some(JournalEntry::Reconciled { report })
+            if report.starts_with(RECONCILE) && !report.contains(ERRORS)
+    );
+    if !clean {
+        return false;
+    }
+    let _ = session;
+    let tasks = fold_tasks(entries);
+    if tasks
+        .values()
+        .any(|t| !t.state.is_terminal() && t.state != TaskState::Parked)
+    {
+        return false;
+    }
+    // The last record of each landing: an intent, or a queued `Merge`, is unsettled.
+    let mut last: std::collections::BTreeMap<LandingId, bool> = Default::default();
+    for e in entries {
+        match e {
+            JournalEntry::LandingQueued { landing, kind } => {
+                last.insert(
+                    *landing,
+                    !matches!(kind, fusor_protocol::journal::LandingKind::Merge { .. }),
+                );
+            }
+            JournalEntry::LandingIntent { landing, .. } => {
+                last.insert(*landing, false);
+            }
+            JournalEntry::Landed { landing, .. }
+            | JournalEntry::LandingHeld { landing, .. }
+            | JournalEntry::LandingReverted { landing, .. }
+            | JournalEntry::RevertAbandoned { landing, .. } => {
+                last.insert(*landing, true);
+            }
+            _ => {}
+        }
+    }
+    last.values().all(|ok| *ok)
+}
+
+/// Whether a gate run directory is left under `<session>/.gates/`.
+fn gate_dirs_left(session_dir: &Path) -> bool {
+    let gates = session_dir.join(".gates");
+    [gates.clone(), gates.join("logs")].iter().any(|d| {
+        std::fs::read_dir(d).is_ok_and(|rd| {
+            rd.flatten().any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.parse::<u32>().is_ok())
+            })
+        })
+    })
+}
+
+/// Whether a gate or revert pin of the session is left.
+fn pins_left(h: &HarnessRepo, session: &str) -> bool {
+    ["gate", "revert"].iter().any(|k| {
+        h.for_each_ref(&format!("refs/fusor/{k}/{session}/"))
+            .map_or(true, |r| !r.is_empty())
+    })
+}
+
+/// The start of reconcile's own `Reconciled` record, and of its errors.
+const RECONCILE: &str = "reconcile: ";
+const ERRORS: &str = "; errors: ";
 
 fn canonical(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
@@ -209,7 +326,11 @@ impl Session<'_> {
             .collect())
     }
 
-    async fn reconcile(&self, finish_queue: Option<&QueueDeps>) -> SessionReconciled {
+    async fn reconcile(
+        &self,
+        finish_queue: Option<&QueueDeps>,
+        entries: &[JournalEntry],
+    ) -> SessionReconciled {
         let mut rep = SessionReconciled {
             session: self.name.clone(),
             ..SessionReconciled::default()
@@ -217,8 +338,14 @@ impl Session<'_> {
         if let Err(e) = self.steps(finish_queue, &mut rep).await {
             rep.errors.push(e);
         }
+        // Nothing is written to a session that needed nothing, except once, to record it
+        // settled, so later runs skip it (review M2).
+        let marked_settled = settled_journal(&self.name, entries);
+        if !rep.did_something() && marked_settled {
+            return rep;
+        }
         let summary = format!(
-            "reconcile: {} process(es) killed, {} left, {} landing(s) settled, {} gate run(s) \
+            "{RECONCILE}{} process(es) killed, {} left, {} landing(s) settled, {} gate run(s) \
              removed, {} ref(s) dropped, {} task(s) orphaned, {} merge(s) finished and held, \
              {} task(s) left in the merge queue{}",
             rep.killed.len(),
@@ -232,7 +359,7 @@ impl Session<'_> {
             if rep.errors.is_empty() {
                 String::new()
             } else {
-                format!("; errors: {}", rep.errors.join("; "))
+                format!("{ERRORS}{}", rep.errors.join("; "))
             }
         );
         if let Err(e) = self.journal(&JournalEntry::Reconciled { report: summary }) {
@@ -255,7 +382,7 @@ impl Session<'_> {
         let session_dir = tasks_root.as_ref().map(|r| r.path().join(&self.name));
         // 1. Processes, first: nothing runs while the rest is settled.
         let markers = Arc::new(match &tasks_root {
-            Some(root) => self.reopen_markers(root, &entries),
+            Some(root) => self.reopen_markers(root, &entries, rep),
             None => Vec::new(),
         });
         self.kill(&markers, session_dir.as_deref(), &entries, rep)
@@ -275,13 +402,21 @@ impl Session<'_> {
                 Err(e) => rep.errors.push(format!("settling a landing: {e}")),
             }
         }
+        // A revert pin outlives its revert's record only after a crash between the two
+        // (review m7): every one of a landing that is not still Interrupted goes.
+        let interrupted: Vec<LandingId> = landings
+            .list()
+            .into_iter()
+            .filter(|l| l.state == crate::landing::LandingState::Interrupted)
+            .map(|l| l.id)
+            .collect();
         drop(landings);
         // 3. Gate runs, before any queue entry is finished (Ruling 83).
         if let Some(dir) = &session_dir {
             self.remove_gate_runs(dir, rep);
         }
         drop(markers);
-        self.drop_refs(rep);
+        self.drop_refs(&interrupted, rep);
         // 4. Orphans, and 5. the merge queue.
         let tasks = fold_tasks(&self.entries()?);
         for (id, t) in &tasks {
@@ -293,8 +428,10 @@ impl Session<'_> {
             rep.orphaned.push(*id);
         }
         if let Some(deps) = finish_queue {
-            let merged = MergeQueue::finish_pending(self.lock, deps).await?;
-            if !merged.is_empty() {
+            // Each merge is recorded as soon as it is `Merged`, before the next entry
+            // starts, so a reconcile cut short leaves none unrecorded (review M1).
+            let mut recorded = Vec::new();
+            let mut record = |m: &crate::queue::MergedEntry| -> Result<(), String> {
                 let l = Landings::open(
                     self.store.clone(),
                     self.lock,
@@ -303,12 +440,23 @@ impl Session<'_> {
                     &self.id,
                 )
                 .map_err(|e| format!("reading the landings: {e}"))?;
-                for m in merged {
-                    let id = l.enqueue_reconciled(&m)?;
-                    rep.merged.push((m.task, id));
-                }
-            }
+                recorded.push((m.task, l.enqueue_reconciled(m)?));
+                Ok(())
+            };
+            let finished = MergeQueue::finish_pending_with(self.lock, deps, &mut record).await;
+            rep.merged.extend(recorded);
+            finished?;
         }
+        // What a crash left between a merge and its landing record (review M1, m8).
+        let l = Landings::open(
+            self.store.clone(),
+            self.lock,
+            self.h.clone(),
+            self.user.clone(),
+            &self.id,
+        )
+        .map_err(|e| format!("reading the landings: {e}"))?;
+        rep.merged.extend(l.repair()?);
         rep.queued = fold_tasks(&self.entries()?)
             .into_iter()
             .filter(|(_, t)| t.state == TaskState::MergeQueue)
@@ -319,7 +467,12 @@ impl Session<'_> {
 
     /// Every marker of the session the journal names, reopened only while the file at its
     /// path is the very one journalled, with one link (Ruling 73).
-    fn reopen_markers(&self, root: &TasksRoot, entries: &[JournalEntry]) -> Vec<TaskMark> {
+    fn reopen_markers(
+        &self,
+        root: &TasksRoot,
+        entries: &[JournalEntry],
+        rep: &mut SessionReconciled,
+    ) -> Vec<TaskMark> {
         let prefix = format!("{}/", self.name);
         let session_dir = root.path().join(&self.name);
         entries
@@ -335,7 +488,17 @@ impl Session<'_> {
                     _ if rest.parse::<TaskId>().is_ok() => session_dir.join(rest),
                     _ => return None,
                 };
-                TaskMark::open(root, &run_dir, mark, id).ok().flatten()
+                match TaskMark::open(root, &run_dir, mark, id) {
+                    Ok(m) => m,
+                    // Reported, never swallowed (review m6): its processes are not killed.
+                    Err(e) => {
+                        rep.errors.push(format!(
+                            "reopening the marker of {mark} in {}: {e}",
+                            run_dir.display()
+                        ));
+                        None
+                    }
+                }
             })
             .collect()
     }
@@ -354,6 +517,7 @@ impl Session<'_> {
             mark.as_deref()?.strip_prefix(&prefix)?.parse().ok()
         };
         let (m, p) = (markers.clone(), prefix.clone());
+        rep.scans += 1;
         let kills = tokio::task::spawn_blocking(move || {
             let refs: Vec<&TaskMark> = m.iter().collect();
             reap::kill_marked(&p, &refs)
@@ -385,8 +549,24 @@ impl Session<'_> {
             .iter()
             .map(|u| u.pid.as_raw_nonzero().get())
             .collect();
-        // What is left in each task directory and gate run directory: never killed.
-        if let Some(dir) = session_dir {
+        // What is left in each task directory and gate run directory: never killed. One scan
+        // of the session's directory first; only when it finds something is each directory
+        // scanned, to say whose it is.
+        let anything = match session_dir.filter(|d| d.is_dir()) {
+            Some(d) => {
+                let (m, d) = (markers.clone(), d.to_path_buf());
+                rep.scans += 1;
+                let found = tokio::task::spawn_blocking(move || {
+                    let refs: Vec<&TaskMark> = m.iter().collect();
+                    reap::processes_in(&d, &refs)
+                })
+                .await
+                .map_err(|e| format!("the scan task failed: {e}"))?;
+                !found.found.is_empty()
+            }
+            None => false,
+        };
+        if let Some(dir) = session_dir.filter(|_| anything) {
             let mut dirs: Vec<(Option<TaskId>, PathBuf)> = entries
                 .iter()
                 .filter_map(|e| match e {
@@ -398,6 +578,7 @@ impl Session<'_> {
             dirs.push((None, dir.join(".gates")));
             for (task, d) in dirs.into_iter().filter(|(_, d)| d.is_dir()) {
                 let m = markers.clone();
+                rep.scans += 1;
                 let found = tokio::task::spawn_blocking(move || {
                     let refs: Vec<&TaskMark> = m.iter().collect();
                     reap::processes_in(&d, &refs)
@@ -420,14 +601,9 @@ impl Session<'_> {
                 }
             }
         }
-        for pid in unreadable {
-            rep.spared.push(Leftover {
-                task: None,
-                pid,
-                cmd: "(unreadable)".into(),
-                marked: false,
-            });
-        }
+        // Unreadable processes cannot be placed in the session's directories: reported,
+        // never journalled into every session (review M2).
+        rep.unreadable = unreadable;
         for l in rep.killed.iter().chain(rep.spared.iter()) {
             self.journal(&JournalEntry::ProcessLeftover {
                 task: l.task,
@@ -468,7 +644,7 @@ impl Session<'_> {
 
     /// Drops every `refs/fusor/gate/<session>/*` pin, and every temporary gate-commit ref
     /// whose process is gone (Ruling 83).
-    fn drop_refs(&self, rep: &mut SessionReconciled) {
+    fn drop_refs(&self, interrupted: &[LandingId], rep: &mut SessionReconciled) {
         let drop_ref = |name: String, rep: &mut SessionReconciled| match self.h.unpin(&name) {
             Ok(()) => rep.refs.push(name),
             Err(e) => rep.errors.push(format!("drop {name}: {e}")),
@@ -483,6 +659,22 @@ impl Session<'_> {
                 }
             }
             Err(e) => rep.errors.push(format!("listing the gate pins: {e}")),
+        }
+        let revert = format!("refs/fusor/revert/{}/", self.name);
+        match self.h.for_each_ref(&revert) {
+            Ok(refs) => {
+                for (name, _) in refs {
+                    let id = name
+                        .strip_prefix(&revert)
+                        .and_then(|l| l.strip_prefix('L'))
+                        .and_then(|n| n.parse::<u32>().ok())
+                        .map(LandingId);
+                    if id.is_some_and(|id| !interrupted.contains(&id)) {
+                        drop_ref(name, rep);
+                    }
+                }
+            }
+            Err(e) => rep.errors.push(format!("listing the revert pins: {e}")),
         }
         // `refs/fusor/tmp/gate-commit-<pid>-<random>`: another live run's is kept.
         if let Ok(refs) = self.h.for_each_ref("refs/fusor/tmp/gate-commit-") {

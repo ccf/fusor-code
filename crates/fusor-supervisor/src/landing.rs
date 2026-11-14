@@ -372,6 +372,8 @@ pub struct Landings<'a> {
     refused: Mutex<Vec<RefusedFinal>>,
     /// Each claimed task's step, for a merge reconcile records (an ended session's only).
     task_steps: BTreeMap<TaskId, StepId>,
+    /// An ended session's Merged tasks that no landing covers, with their merged flags.
+    uncovered: Vec<MergedEntry>,
     /// Run by a revert after its restores and before its `LandingReverted`, for tests.
     #[cfg(feature = "test-util")]
     before_reverted: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
@@ -1089,6 +1091,7 @@ impl<'a> Landings<'a> {
             known: Mutex::new(BTreeSet::new()),
             refused: Mutex::new(Vec::new()),
             task_steps: BTreeMap::new(),
+            uncovered: Vec::new(),
             #[cfg(feature = "test-util")]
             before_reverted: Mutex::new(None),
             run: tokio::sync::Mutex::new(()),
@@ -1262,7 +1265,50 @@ impl<'a> Landings<'a> {
         for r in &mut recs {
             r.flags = merged_flags(&ctx.h, &ctx.user, &fold, r);
         }
+        // Merged tasks no landing covers: a `-p` session that ended before its Final, or a
+        // crash between a merge and its landing record (Task 19 review M1).
+        let covered: BTreeSet<TaskId> = recs.iter().flat_map(Rec::tasks).collect();
+        let uncovered: Vec<MergedEntry> = fold
+            .states
+            .iter()
+            .filter(|(t, s)| **s == fusor_protocol::task::TaskState::Merged && !covered.contains(t))
+            .filter_map(|(t, _)| {
+                let (commit, parent) = fold.merges.get(t)?.clone();
+                let r = Rec {
+                    id: LandingId(0),
+                    kind: LandingKind::Merge {
+                        task: *t,
+                        commit: commit.clone(),
+                    },
+                    base: parent.clone(),
+                    theirs: commit.clone(),
+                    flags: fold.task_flags(t),
+                    steps: Vec::new(),
+                    state: LandingState::Queued,
+                    landed: Vec::new(),
+                    open_intent: Vec::new(),
+                    step: None,
+                    ready: true,
+                    told: false,
+                    approved: Vec::new(),
+                    approved_request: false,
+                    before_revert: None,
+                    superseding: None,
+                    intent: None,
+                };
+                let flags = merged_flags(&ctx.h, &ctx.user, &fold, &r);
+                Some(MergedEntry {
+                    task: *t,
+                    holds: crate::queue::holds(&flags),
+                    flags,
+                    commit,
+                    tip_before: parent,
+                    patch_id: String::new(),
+                })
+            })
+            .collect();
         let mut l = Landings::new(Box::new(host), ctx);
+        l.uncovered = uncovered;
         l.task_steps = std::mem::take(&mut fold.steps);
         *lock_recs(&l.recs) = recs;
         *crate::supervisor::lock(&l.known) = fold.known;
@@ -2391,6 +2437,35 @@ impl<'a> Landings<'a> {
         )
         .map_err(|e| e.to_string())?;
         Ok(id)
+    }
+
+    /// Repairs what a crash can leave between a merge and its landing record in an ended
+    /// session (Task 19 review M1 and m8): each Merged task that no landing covers is
+    /// recorded as a Held `Reconciled` landing, and each `Merge` landing left Queued is held
+    /// `Reconciled` with its flags, so only the user lands either. Refused on a live set.
+    pub fn repair(&self) -> Result<Vec<(TaskId, LandingId)>, String> {
+        if self.host.is_live() {
+            return Err("reconcile repairs only an ended session's landings".into());
+        }
+        let mut out = Vec::new();
+        let queued: Vec<(LandingId, TaskId, Vec<Flag>)> = lock_recs(&self.recs)
+            .iter()
+            .filter(|r| r.state == LandingState::Queued)
+            .filter_map(|r| match &r.kind {
+                LandingKind::Merge { task, .. } => Some((r.id, *task, r.flags.clone())),
+                _ => None,
+            })
+            .collect();
+        for (id, task, flags) in queued {
+            self.hold(id, HoldReason::Reconciled { flags }, None)
+                .map_err(|e| e.to_string())?;
+            out.push((task, id));
+        }
+        let covered = self.covered();
+        for m in self.uncovered.iter().filter(|m| !covered.contains(&m.task)) {
+            out.push((m.task, self.enqueue_reconciled(m)?));
+        }
+        Ok(out)
     }
 
     /// Settles every landing an ended session left Interrupted, in order (Rulings 30, 31 and
@@ -3535,6 +3610,16 @@ struct Fold {
     refused: Vec<RefusedFinal>,
     /// Each claimed task's step.
     steps: BTreeMap<TaskId, StepId>,
+    /// Each claimed task's state, as its last move left it.
+    states: BTreeMap<TaskId, fusor_protocol::task::TaskState>,
+    /// Each task's result flags, with `GateOverride` when its gates were overridden.
+    result_flags: BTreeMap<TaskId, Vec<Flag>>,
+}
+
+impl Fold {
+    fn task_flags(&self, t: &TaskId) -> Vec<Flag> {
+        self.result_flags.get(t).cloned().unwrap_or_default()
+    }
 }
 
 impl Fold {
@@ -3560,6 +3645,7 @@ impl Fold {
         let mut briefs: BTreeMap<TaskId, TaskBrief> = BTreeMap::new();
         let mut merges: BTreeMap<TaskId, (GitSha, GitSha)> = BTreeMap::new();
         let mut refused = Vec::new();
+        let mut states = BTreeMap::new();
         for e in entries {
             match e {
                 JournalEntry::SessionInit {
@@ -3761,6 +3847,9 @@ impl Fold {
                         r.state = LandingState::Held(reason.clone());
                     }
                 }
+                JournalEntry::TaskMoved { task, to, .. } => {
+                    states.insert(*task, *to);
+                }
                 JournalEntry::FinalRefused { tip, tasks, reason } => refused.push(RefusedFinal {
                     tip: tip.clone(),
                     tasks: tasks.clone(),
@@ -3822,6 +3911,17 @@ impl Fold {
             merges,
             refused,
             steps,
+            states,
+            result_flags: {
+                let mut out = flags;
+                for t in overridden {
+                    let f = out.entry(t).or_default();
+                    if !f.contains(&Flag::GateOverride) {
+                        f.push(Flag::GateOverride);
+                    }
+                }
+                out
+            },
         })
     }
 }

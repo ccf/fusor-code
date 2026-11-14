@@ -1938,6 +1938,18 @@ impl MergeQueue {
         session: &LiveLock,
         deps: &QueueDeps,
     ) -> Result<Vec<MergedEntry>, String> {
+        Self::finish_pending_with(session, deps, &mut |_| Ok(())).await
+    }
+
+    /// [`MergeQueue::finish_pending`], calling `on_merged` with each merge as soon as it is
+    /// journalled `Merged` and moved, before the next entry starts: reconcile records its
+    /// landing there, so a reconcile cut short never leaves a finished merge unrecorded
+    /// (Task 19 review M1). An error from `on_merged` stops the run.
+    pub async fn finish_pending_with(
+        session: &LiveLock,
+        deps: &QueueDeps,
+        on_merged: &mut (dyn FnMut(&MergedEntry) -> Result<(), String> + Send),
+    ) -> Result<Vec<MergedEntry>, String> {
         let entries: Vec<JournalEntry> = deps
             .store
             .read_journal(session.id())
@@ -1961,6 +1973,7 @@ impl MergeQueue {
         let mut merged = Vec::new();
         for id in pending {
             if let Settled::Merged(m) = p.settle(id).await? {
+                on_merged(&m)?;
                 merged.push(m);
             }
         }

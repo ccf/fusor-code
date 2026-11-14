@@ -803,9 +803,9 @@ async fn reconcile_removes_landing_temp_files() {
     // Both files count as landed, the one written before the crash too, so a revert
     // restores both.
     assert_eq!(l[0].landed, vec![PathBuf::from("a.txt"), "b.txt".into()]);
-    // Settled for good: a second reconcile does nothing to it.
+    // Settled for good: a second reconcile skips the session.
     let r = c.reconcile(false).await;
-    assert!(r.sessions[0].landings.is_empty());
+    assert!(r.sessions.iter().all(|s| s.landings.is_empty()), "{r:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -926,7 +926,12 @@ async fn revert_crash_then_branch_switch_is_held() {
     let c = crash(h).await;
     let tip = c.tip();
     ugit(&c, &["checkout", "-q", "-b", "other"]);
+    let intents =
+        |j: &[JournalEntry]| count(j, |e| matches!(e, JournalEntry::LandingIntent { .. }));
+    let before = intents(&c.journal());
     let r = c.reconcile(false).await;
+    // The branch check comes before any restore: no new intent (review m1).
+    assert_eq!(intents(&c.journal()), before);
     let s = &r.sessions[0].landings[0];
     assert_eq!(s.state, LandingState::Reverted);
     assert_eq!(s.moved, vec![PathBuf::from("x.txt"), "y.txt".into()]);
@@ -1087,4 +1092,253 @@ async fn revert_crash_before_the_ref_moves_is_abandoned() {
     assert!(c.repo.harness.resolve(&pin).unwrap().is_none());
     assert_eq!(c.user_file("x.txt").as_deref(), Some("X\n"));
     assert_eq!(c.landings()[0].state, LandingState::Landed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reconcile_cut_short_still_records_every_merge_once() {
+    // Review M1: reconcile is dropped once t1 has `Merged` and t2's gates run; the next one
+    // finishes t2. Each merge ends with one Held `Reconciled` landing.
+    let h = H::new(Opts::default()).await;
+    h.sup.hold_queue_for_tests(true);
+    to_review(&h, "t1", &[("done.txt", "done\n")], false, &done_brief()).await;
+    to_review(
+        &h,
+        "t2",
+        &[("two.txt", "2\n")],
+        false,
+        &brief(&["two.txt"], &["sleep 2; test -f two.txt"], false),
+    )
+    .await;
+    accept(&h, "t1").await;
+    accept(&h, "t2").await;
+    let c = crash(h).await;
+    let deps = c.deps();
+    let paths = c.repo.paths(None);
+    let mut first = Box::pin(reconcile::run(
+        &c.repo.store,
+        &paths,
+        &c.repo.repo,
+        Some(&deps),
+    ));
+    let cut = async {
+        loop {
+            let j = c.journal();
+            let merged = j.iter().position(|e| {
+                matches!(
+                    e,
+                    JournalEntry::Merged {
+                        task: TaskId(1),
+                        ..
+                    }
+                )
+            });
+            if let Some(at) = merged
+                && j[at..].iter().any(|e| {
+                    matches!(
+                        e,
+                        JournalEntry::GateRun {
+                            task: Some(TaskId(2)),
+                            ..
+                        }
+                    )
+                })
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        r = &mut first => panic!("reconcile finished before it could be cut short: {r:?}"),
+        _ = cut => {}
+    }
+    drop(first);
+    // t1's merge was recorded as it finished, before t2's gates started.
+    let rl: Vec<TaskId> = reconciled_landings(&c.journal())
+        .iter()
+        .map(|r| r.1)
+        .collect();
+    assert_eq!(rl, vec![TaskId(1)]);
+    let r = c.reconcile(true).await;
+    assert!(r.live.is_empty(), "{r:?}");
+    let j = c.journal();
+    let mut rl: Vec<TaskId> = reconciled_landings(&j).iter().map(|r| r.1).collect();
+    rl.sort();
+    assert_eq!(rl, vec![TaskId(1), TaskId(2)], "{j:#?}");
+    assert_eq!(merges(&j).1, 2);
+    // Once each, however often reconcile runs.
+    c.reconcile(true).await;
+    assert_eq!(reconciled_landings(&c.journal()).len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_holds_merges_and_queued_landings_no_record_covers() {
+    // Review M1 (2) and m8: an ended session's Merged task with no landing, and a Merge
+    // landing left Queued, are each held `Reconciled` once.
+    let h = H::new(Opts::default()).await;
+    merge(&h, "t1", &[("a.txt", "a\n")], false).await;
+    // t1's landing L1 is queued and never ran (no safe point before the crash).
+    let c = crash(h).await;
+    let r = c.reconcile(false).await;
+    let j = c.journal();
+    let rl = reconciled_landings(&j);
+    assert_eq!(rl.len(), 1, "{rl:?}");
+    assert_eq!((rl[0].0, rl[0].1), (LandingId(1), TaskId(1)));
+    assert!(r.sessions[0].errors.is_empty());
+    assert_eq!(c.user_file("a.txt"), None);
+    c.reconcile(false).await;
+    assert_eq!(reconciled_landings(&c.journal()).len(), 1);
+    // A `-p` session that crashed before its Final: t1 is Merged and no landing covers it.
+    let h = H::new(Opts {
+        attended: false,
+        land: fusor_protocol::journal::LandMode::InPlace,
+        ..Opts::default()
+    })
+    .await;
+    merge(&h, "t1", &[("a.txt", "a\n")], false).await;
+    let c = crash(h).await;
+    assert!(
+        !c.journal()
+            .iter()
+            .any(|e| matches!(e, JournalEntry::LandingQueued { .. }))
+    );
+    c.reconcile(false).await;
+    let rl = reconciled_landings(&c.journal());
+    assert_eq!(rl.len(), 1, "{rl:?}");
+    assert_eq!(rl[0].1, TaskId(1));
+    c.reconcile(false).await;
+    assert_eq!(reconciled_landings(&c.journal()).len(), 1);
+    assert_eq!(c.user_file("a.txt"), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_drops_a_revert_pin_its_record_left() {
+    // Review m7: a crash between `LandingReverted` and the unpin leaves the pin.
+    let h = landed_xy().await;
+    let out = h
+        .sup
+        .landings()
+        .resolve(LandingId(1), Resolution::Revert, Resolver::User)
+        .await
+        .unwrap();
+    assert!(matches!(out, LandingOutcome::Reverted(_)), "{out:?}");
+    let pin = format!("refs/fusor/revert/{}/L1", h.lead_id());
+    let t = h
+        .repo
+        .harness
+        .resolve(h.sup.integration_ref())
+        .unwrap()
+        .unwrap();
+    h.repo.harness.pin(&pin, &t).unwrap();
+    let c = crash(h).await;
+    c.reconcile(false).await;
+    assert!(c.repo.harness.resolve(&pin).unwrap().is_none());
+    assert_eq!(c.landings()[0].state, LandingState::Reverted);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_marker_that_cannot_be_reopened_is_reported() {
+    // Review m6: an error reopening a marker is reported, not swallowed.
+    use std::os::unix::fs::PermissionsExt;
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let h = H::new(Opts::default()).await;
+    to_review(&h, "t1", &[("done.txt", "done\n")], false, &done_brief()).await;
+    let c = crash(h).await;
+    let dir = c.task_dir(1);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let deps = c.deps();
+    let r = reconcile::run(
+        &c.repo.store,
+        &c.repo.paths(None),
+        &c.repo.repo,
+        Some(&deps),
+    )
+    .await;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let s = r.session(&c.session).expect("the session");
+    assert!(
+        s.errors.iter().any(|e| e.contains("reopening the marker")),
+        "{s:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settled_session_is_left_untouched_and_unscanned() {
+    // Review M2: once a session is settled, later reconciles write nothing to it, leave its
+    // journal's mtime alone (gc ages sessions by it), and scan no process for it.
+    let h = H::new(Opts::default()).await;
+    to_review(&h, "t1", &[("done.txt", "done\n")], false, &done_brief()).await;
+    let c = crash(h).await;
+    let first = c.reconcile(true).await;
+    assert!(first.scans > 0);
+    let path = c
+        .repo
+        .fusor
+        .join("sessions")
+        .join(&c.session)
+        .join("journal.jsonl");
+    let bytes = fs::read(&path).unwrap();
+    let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+    for _ in 0..3 {
+        let r = c.reconcile(true).await;
+        assert_eq!(r.scans, 0, "a settled session was scanned: {r:?}");
+        assert!(r.sessions.is_empty(), "{r:?}");
+    }
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_needs_nothing_gets_one_record_at_most() {
+    // Review M2: a session that ended cleanly is recorded settled once, then never again.
+    let h = H::new(Opts::default()).await;
+    merge(&h, "t1", &[("a.txt", "a\n")], false).await;
+    safe_point(&h).await;
+    let c = crash(h).await;
+    let len = |c: &Crashed| c.journal().len();
+    let before = len(&c);
+    let r = c.reconcile(false).await;
+    assert!(r.scans <= 2, "{r:?}");
+    let after = len(&c);
+    assert!(after <= before + 1, "{:?}", &c.journal()[before..]);
+    c.reconcile(false).await;
+    c.reconcile(false).await;
+    assert_eq!(len(&c), after);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_stage_holds_the_roll_forward_with_no_new_intent() {
+    // Review mutation M20: a stage `settle` keeps (it holds something the landing did not
+    // write) is reported and never removed, and the roll-forward is held before any new
+    // intent, rather than journalled and then refused by `apply`'s `mkdirat`.
+    let h = H::new(Opts::default()).await;
+    merge(&h, "t1", &[("a.txt", "a\n"), ("b.txt", "b\n")], false).await;
+    h.sup
+        .landings()
+        .set_write_fault_for_tests(Some(WriteFault::CrashAtRename("b.txt".into())));
+    safe_point(&h).await;
+    let c = crash(h).await;
+    let st = stages(&c.repo.user);
+    assert_eq!(st.len(), 1);
+    let stage = c.repo.user.join(&st[0]);
+    fs::write(stage.join("planted"), "x").unwrap();
+    let intents =
+        |j: &[JournalEntry]| count(j, |e| matches!(e, JournalEntry::LandingIntent { .. }));
+    let before = intents(&c.journal());
+    let r = c.reconcile(false).await;
+    let s = &r.sessions[0].landings[0];
+    assert!(
+        matches!(&s.state, LandingState::Held(HoldReason::WriteFailed { .. })),
+        "{s:?}"
+    );
+    assert!(s.stage_kept.is_some(), "{s:?}");
+    assert_eq!(
+        intents(&c.journal()),
+        before,
+        "an intent that could not run"
+    );
+    assert!(stage.join("planted").exists());
+    assert_eq!(c.user_file("b.txt"), None);
 }

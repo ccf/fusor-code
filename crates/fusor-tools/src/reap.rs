@@ -127,20 +127,75 @@ impl TaskMark {
         let one = |m: &std::fs::Metadata| {
             m.file_type().is_file() && m.nlink() == 1 && FileId::of(m) == want
         };
-        // `lstat` first, so a file that is not the marker (a FIFO among them) is never opened.
-        match std::fs::symlink_metadata(run_dir.join(MARK_FILE)) {
-            Ok(m) if one(&m) => {}
-            Ok(_) => return Ok(None),
+        // The run directory, opened from `root` with `O_NOFOLLOW` at every step.
+        let (Some(parent), Some(name)) = (run_dir.parent(), run_dir.file_name()) else {
+            return Ok(None);
+        };
+        let dir = match open_read(root, parent, Path::new(name)) {
+            Ok(d) => d,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        }
-        let file = match open_read(root, run_dir, Path::new(MARK_FILE)) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            // A link put there since the `lstat` (`O_NOFOLLOW`).
             Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
             Err(e) => return Err(e),
         };
+        if !dir.metadata()?.is_dir() {
+            return Ok(None);
+        }
+        let c_name = std::ffi::CString::new(MARK_FILE).map_err(io::Error::other)?;
+        // `lstat` first, so a file that is not the marker (a FIFO among them) is never opened.
+        // SAFETY: `dir` is an open directory, `c_name` NUL-terminated and `st` writable.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let r = unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                c_name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if r != 0 {
+            let e = io::Error::last_os_error();
+            return if e.kind() == io::ErrorKind::NotFound {
+                Ok(None)
+            } else {
+                Err(e)
+            };
+        }
+        #[cfg(target_os = "macos")]
+        let st_dev = u64::from(st.st_dev as u32);
+        #[cfg(not(target_os = "macos"))]
+        #[allow(clippy::unnecessary_cast)]
+        let st_dev = st.st_dev as u64;
+        #[allow(clippy::unnecessary_cast)]
+        let lstat_ok = (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+            && st.st_nlink as u64 == 1
+            && (FileId {
+                dev: st_dev,
+                ino: st.st_ino as u64,
+            }) == want;
+        if !lstat_ok {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        tests::between_lstat_and_open(run_dir);
+        // `O_NONBLOCK`, so a FIFO put there since the `lstat` never blocks the open (Task 19
+        // review m5); `O_NOFOLLOW`, so a link put there is refused.
+        // SAFETY: as above; the descriptor returned is owned by nothing else.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let e = io::Error::last_os_error();
+            return match e.raw_os_error() {
+                Some(libc::ENOENT) | Some(libc::ELOOP) | Some(libc::ENXIO) => Ok(None),
+                _ => Err(e),
+            };
+        }
+        // SAFETY: `fd` was just returned by `openat`.
+        let file = unsafe { <File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
         // Checked again on what was opened: the path may have changed between the two.
         let meta = file.metadata()?;
         if !one(&meta) {
@@ -1459,15 +1514,71 @@ mod tests {
         assert_eq!(m.id(), (named.dev, named.ino));
     }
 
+    /// A hook run between the `lstat` and the open.
+    type Between = Option<Box<dyn Fn(&Path)>>;
+
+    thread_local! {
+        static BETWEEN: std::cell::RefCell<Between> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Runs this thread's hook between `TaskMark::open`'s `lstat` and its open.
+    pub(super) fn between_lstat_and_open(run_dir: &Path) {
+        BETWEEN.with(|b| {
+            if let Some(f) = b.borrow().as_ref() {
+                f(run_dir)
+            }
+        });
+    }
+
+    /// A marker in `<root>/t1`, as a task's is in its directory under the tasks root.
+    fn sub_marker(mark: &str) -> (tempfile::TempDir, std::path::PathBuf, TaskMark) {
+        let t = tempfile::tempdir().unwrap();
+        let root = TasksRoot::open(t.path()).unwrap();
+        let run = fusor_git::task_fs::create_private_dir(&root, root.path(), "t1").unwrap();
+        let m = TaskMark::create(&root, &run, mark).unwrap();
+        (t, run, m)
+    }
+
+    #[test]
+    fn a_fifo_swapped_in_never_blocks_the_reopen() {
+        // Review m5: a FIFO put at the marker's path between the `lstat` and the open is
+        // opened without blocking and refused, its identity not the marker's.
+        let (t, run, m) = sub_marker("s/t1");
+        let id = m.id();
+        let dir = t.path().canonicalize().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let d2 = dir.clone();
+        std::thread::spawn(move || {
+            BETWEEN.with(|b| {
+                *b.borrow_mut() = Some(Box::new(|run_dir: &Path| {
+                    let p = run_dir.join(MARK_FILE);
+                    std::fs::remove_file(&p).unwrap();
+                    let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+                    // SAFETY: `c` is NUL-terminated.
+                    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+                }))
+            });
+            let root = TasksRoot::open(&d2).unwrap();
+            let r = TaskMark::open(&root, &run, "s/t1", id).map(|m| m.is_none());
+            let _ = tx.send(r);
+        });
+        let r = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the reopen blocked on a FIFO");
+        assert!(r.unwrap(), "a FIFO was adopted");
+        drop(m);
+    }
+
     #[test]
     fn a_left_marker_reopens_only_by_its_journalled_identity() {
         // Reconcile after a restart holds no markers: it reopens one only while the file at
         // the path is the very one journalled, with one link, never by the path alone
         // (Ruling 73, Task 19).
-        let (t, m) = marker("s/t1");
+        let (t, run, m) = sub_marker("s/t1");
         let root = TasksRoot::open(t.path()).unwrap();
         let id = m.id();
-        let back = TaskMark::open(&root, root.path(), "s/t1", id)
+        let back = TaskMark::open(&root, &run, "s/t1", id)
             .unwrap()
             .expect("the same file reopens");
         assert_eq!(back.id(), id);
@@ -1477,48 +1588,36 @@ mod tests {
         assert_eq!(flags & libc::O_ACCMODE, libc::O_RDONLY);
         // Another identity is not adopted.
         assert!(
-            TaskMark::open(&root, root.path(), "s/t1", (id.0, id.1 + 1))
+            TaskMark::open(&root, &run, "s/t1", (id.0, id.1 + 1))
                 .unwrap()
                 .is_none()
         );
         // A second link to it is not adopted either.
-        let path = root.path().join(MARK_FILE);
-        std::fs::hard_link(&path, root.path().join("other")).unwrap();
-        assert!(
-            TaskMark::open(&root, root.path(), "s/t1", id)
-                .unwrap()
-                .is_none()
-        );
-        std::fs::remove_file(root.path().join("other")).unwrap();
+        let path = run.join(MARK_FILE);
+        std::fs::hard_link(&path, run.join("other")).unwrap();
+        assert!(TaskMark::open(&root, &run, "s/t1", id).unwrap().is_none());
+        std::fs::remove_file(run.join("other")).unwrap();
         // A file put in its place, whatever it holds, is not adopted.
         drop(back);
         std::fs::remove_file(&path).unwrap();
         std::fs::write(&path, "s/t1").unwrap();
         let fresh = FileId::of(&std::fs::symlink_metadata(&path).unwrap());
         assert_ne!((fresh.dev, fresh.ino), id);
-        assert!(
-            TaskMark::open(&root, root.path(), "s/t1", id)
-                .unwrap()
-                .is_none()
-        );
+        assert!(TaskMark::open(&root, &run, "s/t1", id).unwrap().is_none());
         // Nor a link to a file with a journalled identity.
         std::fs::remove_file(&path).unwrap();
-        let keep = root.path().join("keep");
+        let keep = run.join("keep");
         std::fs::write(&keep, "s/t1").unwrap();
         std::os::unix::fs::symlink(&keep, &path).unwrap();
         let kid = FileId::of(&std::fs::metadata(&keep).unwrap());
         assert!(
-            TaskMark::open(&root, root.path(), "s/t1", (kid.dev, kid.ino))
+            TaskMark::open(&root, &run, "s/t1", (kid.dev, kid.ino))
                 .unwrap()
                 .is_none()
         );
         // A marker that is gone is no marker.
         std::fs::remove_file(&path).unwrap();
-        assert!(
-            TaskMark::open(&root, root.path(), "s/t1", id)
-                .unwrap()
-                .is_none()
-        );
+        assert!(TaskMark::open(&root, &run, "s/t1", id).unwrap().is_none());
         drop(m);
     }
 

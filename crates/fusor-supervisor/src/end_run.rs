@@ -67,9 +67,11 @@ pub struct RunReport {
 
 impl RunReport {
     /// Whether the run left something for a person: `-p` exits 7 (Rulings 34 and 55). A
-    /// stopped supervisor exits `FAILED` instead, which the CLI checks first.
+    /// stopped supervisor needs one too (review m3), though `-p` exits `FAILED` for it,
+    /// which the CLI checks first.
     pub fn needs_you(&self) -> bool {
-        !self.parked.is_empty()
+        self.stopped
+            || !self.parked.is_empty()
             || !self.held.is_empty()
             || !self.tree_moved.is_empty()
             || self.final_gates_failed
@@ -118,6 +120,12 @@ impl LogBlobs for LeadLogs {
 }
 
 impl Supervisor {
+    /// Runs `f` once the end of the run's final gates pass, before its Final, for tests.
+    #[doc(hidden)]
+    pub fn set_after_final_gates_for_tests(&self, f: Option<Box<dyn Fn() + Send + Sync>>) {
+        *lock(&self.after_final_gates) = f;
+    }
+
     /// Ends the run once the lead's `run` has returned, and reports what it left
     /// (Rulings 34, 55 and 64). Idempotent: a later call returns the first report.
     ///
@@ -140,13 +148,18 @@ impl Supervisor {
                 self.interrupt_all().await;
             }
             RunEnd::Limit if !stopped => {
-                self.run_limit().await;
+                self.run_limit("run_limit").await;
                 if !self.attended {
                     self.end_sequence(false).await;
                 }
             }
-            RunEnd::Done if !stopped && !self.attended => {
-                self.end_sequence(false).await;
+            RunEnd::Done if !stopped => {
+                // Whatever is still live is parked and reported, as at a limit, so the
+                // Final never lands over a run that had not finished (review m11).
+                self.run_limit("run_ended").await;
+                if !self.attended {
+                    self.end_sequence(false).await;
+                }
             }
             _ => {}
         }
@@ -176,6 +189,10 @@ impl Supervisor {
             if st.end.done || st.stopped.is_some() {
                 return EndStep::Done;
             }
+        }
+        // An interrupted run lands nothing (Ruling 64, review m10).
+        if self.cancel.is_cancelled() {
+            return EndStep::Done;
         }
         let covered = self.landings.covered();
         let (merged, set) = {
@@ -216,15 +233,28 @@ impl Supervisor {
         let tip = match self.tip() {
             Ok(t) => t,
             Err(e) => {
-                self.refuse_final(None, &merged, e);
+                // Journalled with the last tip known, the last merge's (review m4).
+                let known = lock(&self.state)
+                    .queue
+                    .for_landing
+                    .last()
+                    .map(|m| m.commit.clone());
+                self.refuse_final(known, &merged, e);
                 return EndStep::Done;
             }
         };
-        // 2. The final gates.
-        let Some((passed, failing)) = self.final_gates(&set, &tip).await else {
+        // 2. The final gates, once more on a Timeout or Infra verdict (Ruling 22's "gates
+        // once more", review m9): a second such verdict is the failure.
+        let Some((mut passed, mut failing, retry)) = self.final_gates(&set, &tip).await else {
             // A stop or an interrupt: nothing more runs.
             return EndStep::Done;
         };
+        if !passed && retry {
+            let Some((p, f, _)) = self.final_gates(&set, &tip).await else {
+                return EndStep::Done;
+            };
+            (passed, failing) = (p, f);
+        }
         if !passed {
             let first = {
                 let mut st = lock(&self.state);
@@ -240,7 +270,14 @@ impl Supervisor {
             st.end.done = true;
             return EndStep::Done;
         }
-        // 3. The Final landing, run at once; the user settles what it leaves.
+        if let Some(f) = lock(&self.after_final_gates).as_ref() {
+            f();
+        }
+        // 3. The Final landing, run at once; the user settles what it leaves. An interrupt
+        // since the gates passed lands nothing (review m10).
+        if self.cancel.is_cancelled() {
+            return EndStep::Done;
+        }
         match self.land_final() {
             Ok(id) => {
                 {
@@ -288,7 +325,7 @@ impl Supervisor {
         self: &Arc<Self>,
         set: &GateSet,
         tip: &GitSha,
-    ) -> Option<(bool, Vec<String>)> {
+    ) -> Option<(bool, Vec<String>, bool)> {
         let (checks, logs) = if set.acceptance.is_empty() && set.standard.is_empty() {
             (BTreeMap::new(), Vec::new())
         } else {
@@ -316,6 +353,14 @@ impl Supervisor {
             })
             .collect();
         let passed = failing.is_empty();
+        // Retry: nothing failed outright, only timed out or could not run.
+        let retry = !passed
+            && failing.iter().all(|c| {
+                matches!(
+                    checks.get(c),
+                    Some(CheckOutcome::Timeout | CheckOutcome::Infra) | None
+                )
+            });
         self.journal(&JournalEntry::FinalGates {
             tip: tip.clone(),
             passed,
@@ -323,7 +368,7 @@ impl Supervisor {
             logs: logs.clone(),
         })
         .ok()?;
-        Some((passed, failing))
+        Some((passed, failing, retry))
     }
 
     /// The final gates' one gate run, under the gate slot, cancelled by the supervisor's
@@ -331,8 +376,9 @@ impl Supervisor {
     async fn final_gate_run(self: &Arc<Self>, set: &GateSet, tip: &GitSha) -> Option<GateReport> {
         let token = self.cancel.clone();
         let _slot = tokio::select! {
-            p = self.gate_slot.clone().acquire_owned() => p.ok()?,
+            biased;
             _ = token.cancelled() => return None,
+            p = self.gate_slot.clone().acquire_owned() => p.ok()?,
         };
         let n = {
             let mut st = lock(&self.state);
@@ -459,7 +505,7 @@ impl Supervisor {
 
     /// Ruling 55: every live task outside Merge queue takes `RunLimit` to Parked, a running
     /// sidekick and a gate run cancelled with it; then the merge queue finishes its entries.
-    async fn run_limit(self: &Arc<Self>) {
+    async fn run_limit(self: &Arc<Self>, reason: &str) {
         let live: Vec<TaskId> = lock(&self.state)
             .tasks
             .values()
@@ -472,7 +518,7 @@ impl Supervisor {
                 .await;
             match moved {
                 Ok(TaskState::Parked) => {
-                    self.parked(id, "run_limit");
+                    self.parked(id, reason);
                     self.stop_processes(id).await;
                 }
                 Ok(_) | Err(MoveError::Invalid(_)) | Err(MoveError::NoTask) => {}
@@ -558,5 +604,26 @@ impl Supervisor {
             }
         }
         r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_queued_entry_or_a_stop_needs_you() {
+        // Review m2 and m3.
+        assert!(!RunReport::default().needs_you());
+        let queued = RunReport {
+            queued: vec![TaskId(1)],
+            ..RunReport::default()
+        };
+        assert!(queued.needs_you());
+        let stopped = RunReport {
+            stopped: true,
+            ..RunReport::default()
+        };
+        assert!(stopped.needs_you());
     }
 }

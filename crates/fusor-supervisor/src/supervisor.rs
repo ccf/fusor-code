@@ -303,6 +303,8 @@ pub struct Supervisor {
     pub(crate) landings: crate::landing::Landings<'static>,
     /// Held while the end of the run runs, so it runs once at a time (Task 19).
     pub(crate) end_lock: tokio::sync::Mutex<()>,
+    /// Run by the end of the run once its final gates pass, before the Final, for tests.
+    pub(crate) after_final_gates: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 /// A test hook run at a point in a task's driver.
@@ -509,6 +511,7 @@ impl Supervisor {
             worker_fault: Mutex::new(None),
             landings: crate::landing::Landings::live(weak.clone(), landing_ctx),
             end_lock: tokio::sync::Mutex::new(()),
+            after_final_gates: Mutex::new(None),
             lead: deps.lead,
         });
         sup.spawn_queue();
