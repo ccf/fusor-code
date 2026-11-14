@@ -2861,12 +2861,20 @@ impl Supervisor {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            {
+            let taken = {
                 let mut st = lock(&self.state);
                 if !st.events.is_empty() {
                     st.reminded = None;
-                    return Some(std::mem::take(&mut st.events));
+                    Some(std::mem::take(&mut st.events))
+                } else {
+                    None
                 }
+            };
+            if let Some(events) = taken {
+                return Some(self.with_ready_landings(events).await);
+            }
+            {
+                let mut st = lock(&self.state);
                 if why != Pause::EndTurn || st.stopped.is_some() {
                     return None;
                 }
@@ -2913,6 +2921,18 @@ impl Supervisor {
                 _ = notified => {}
             }
         }
+    }
+
+    /// `events`, taken for the lead, followed by those of every landing ready now: one a
+    /// merge event among them made ready runs here, so the lead gets the merge and its
+    /// landing in one batch, in order, whatever the timing (Task 18).
+    async fn with_ready_landings(&self, mut events: Vec<LeadEvent>) -> Vec<LeadEvent> {
+        if self.landings.runnable() {
+            self.landings.run_pending().await;
+            let mut st = lock(&self.state);
+            events.append(&mut st.events);
+        }
+        events
     }
 
     /// The runtime event naming the tasks that await the lead and their valid actions.
@@ -3039,7 +3059,9 @@ impl Inbox for LeadInbox {
         // Merged work lands here, between the lead's tool calls, never during one (Task 18);
         // a run follows the journal's plan first.
         self.0.landings.run_pending().await;
-        self.0.lead_safe_point()
+        let mut point = self.0.lead_safe_point();
+        point.events = self.0.with_ready_landings(point.events).await;
+        point
     }
 
     /// Before each of the lead's tool calls: a policy change applies from this call (Ruling

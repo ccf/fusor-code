@@ -1187,6 +1187,19 @@ impl Supervisor {
     /// Queues an event about task `id`, now in `state`: `lines` (runtime text only), the
     /// valid actions when it awaits the lead, then `items` in envelopes.
     fn task_event(&self, id: TaskId, state: TaskState, lines: &str, items: Vec<Item>) {
+        self.task_event_then(id, state, lines, items, || {});
+    }
+
+    /// [`Supervisor::task_event`], running `then` under the same state lock as the queueing,
+    /// so no waiter sees the event without what `then` did.
+    fn task_event_then(
+        &self,
+        id: TaskId,
+        state: TaskState,
+        lines: &str,
+        items: Vec<Item>,
+        then: impl FnOnce(),
+    ) {
         let actions = {
             let st = lock(&self.state);
             st.tasks
@@ -1205,6 +1218,7 @@ impl Supervisor {
         let text = events::build(&header, id, items, &self.nonces, crate::result_cap(), self);
         let mut st = lock(&self.state);
         self.queue(&mut st, LeadEvent::runtime(text));
+        then();
     }
 
     /// The merged change's flags (`tip..commit`) over the step-0 flags.
@@ -1685,9 +1699,12 @@ impl Supervisor {
         if let Some(h) = hook {
             h.await;
         }
-        self.task_event(id, TaskState::Merged, &lines, Vec::new());
-        // Its landing runs only once the lead has the merge's event (Task 18).
-        self.landings.ready(id);
+        // Its landing runs only once the lead has the merge's event, and becomes runnable in
+        // the same step that queues it: a wait or safe point that takes the event runs the
+        // landing before it returns, so the lead gets both, in order (Task 18).
+        self.task_event_then(id, TaskState::Merged, &lines, Vec::new(), || {
+            self.landings.ready(id)
+        });
         self.retire(id).await;
     }
 }

@@ -2648,3 +2648,108 @@ async fn a_free_revert_reads_landings_the_live_session_enqueued_meanwhile() {
         "{out:?}"
     );
 }
+
+/// The batch of lead events that carries t1's merged event, taken through `take` until one
+/// does.
+async fn batch_with_merged<F, Fut>(mut take: F) -> Vec<String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Vec<String>>,
+{
+    let end = std::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        let batch = take().await;
+        if batch
+            .iter()
+            .any(|e| e.contains("task=\"t1\" state=\"merged\""))
+        {
+            return batch;
+        }
+        assert!(std::time::Instant::now() < end, "no merged event");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn merged_then_landed(batch: &[String]) {
+    let merged = batch
+        .iter()
+        .position(|e| e.contains("task=\"t1\" state=\"merged\""))
+        .unwrap();
+    let landed = batch
+        .iter()
+        .position(|e| e.contains("kind=\"landing\" landing=\"L1\" state=\"landed\""));
+    assert!(
+        landed.is_some_and(|l| l > merged),
+        "the merge's landing is not in its batch, after it: {batch:#?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merges_landing_event_comes_in_the_same_wait_as_its_merge() {
+    // PR #51 CI: the wait that delivers a merge's event runs its landing and delivers that
+    // event too, so the lead never gets it later, batched with another task's.
+    let h = H::new(Opts::default()).await;
+    h.router.sidekick("t1", script(&[("a.txt", "a\n")], &[]));
+    let s = h.add_step("step of t1").await;
+    let out = h
+        .start(&s, &common::brief(&["a.txt"], &["test -f a.txt"], false))
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    h.until_state_within(1, TaskState::Review, 90).await;
+    // Take the result event so later waits only see the merge.
+    batch_until(&h, "task=\"t1\" state=\"review\"").await;
+    let out = h
+        .tool("TaskReview", json!({"action": "accept", "task": "t1"}))
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    let batch = batch_with_merged(|| async {
+        h.next_events()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| e.text)
+            .collect()
+    })
+    .await;
+    merged_then_landed(&batch);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merges_landing_event_comes_at_the_same_safe_point_as_its_merge() {
+    let h = H::new(Opts::default()).await;
+    h.router.sidekick("t1", script(&[("a.txt", "a\n")], &[]));
+    let s = h.add_step("step of t1").await;
+    let out = h
+        .start(&s, &common::brief(&["a.txt"], &["test -f a.txt"], false))
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    h.until_state_within(1, TaskState::Review, 90).await;
+    batch_until(&h, "task=\"t1\" state=\"review\"").await;
+    let out = h
+        .tool("TaskReview", json!({"action": "accept", "task": "t1"}))
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    let batch = batch_with_merged(|| async {
+        h.inbox
+            .at_safe_point()
+            .await
+            .events
+            .into_iter()
+            .map(|e| e.text)
+            .collect()
+    })
+    .await;
+    merged_then_landed(&batch);
+}
+
+/// Takes the lead's events at safe points until one holds `needle`.
+async fn batch_until(h: &H, needle: &str) {
+    let end = std::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        if safe_point(h).await.contains(needle) {
+            return;
+        }
+        assert!(std::time::Instant::now() < end, "no {needle}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
