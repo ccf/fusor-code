@@ -224,6 +224,10 @@ pub(crate) trait Host: BlobSink + Send + Sync {
     /// Applies to the live plan the `Supersede` entries another holder of the session's lock
     /// journalled (`landing::revert` on a live session), stopping the tasks they cancel.
     async fn follow_plan(&self) {}
+    /// Whether this is the live supervisor, the only place a live session enqueues landings.
+    fn is_live(&self) -> bool {
+        false
+    }
     /// The landing wrote every file: `merged` (a commit of the tree `snap` became) now stands
     /// for the user's tree.
     fn landed(&self, _snap: &Snapshot, _merged: &GitSha, _tree: &GitSha) {}
@@ -480,6 +484,10 @@ impl Host for LiveHost {
         let sup = self.0.upgrade()?;
         let records = sup.store.read_journal(sup.lead.id()).ok()?;
         Some(records.into_iter().map(|r| r.entry).collect())
+    }
+
+    fn is_live(&self) -> bool {
+        true
     }
 
     async fn follow_plan(&self) {
@@ -1442,10 +1450,13 @@ impl<'a> Landings<'a> {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         lock(&self.known).extend(fold.known);
         let mut recs = lock_recs(&self.recs);
-        // A live session's landings are created only through this set's enqueue paths, which
-        // journal `LandingQueued` and then add the record: the one landing the journal may
-        // hold ahead of this set is the next, part-way through its enqueue. Anything else was
-        // enqueued from outside, which nothing may do on a live session, and is skipped.
+        // A live session's landings are created only through the live set's enqueue paths,
+        // which journal `LandingQueued` and then add the record: the one landing the journal
+        // may hold ahead of the live set is the next, part-way through its enqueue. Anything
+        // else was enqueued from outside, which nothing may do, and is skipped. An ended
+        // session's set (`fusor land revert` on a live one) may meet any number of landings
+        // the live session enqueued since it opened, so the check is the live set's only
+        // (independent check S1).
         let next = recs.iter().map(|r| r.id.0).max().unwrap_or(0) + 1;
         let unknown: Vec<u32> = fold
             .recs
@@ -1454,7 +1465,7 @@ impl<'a> Landings<'a> {
             .filter(|id| !recs.iter().any(|r| r.id.0 == *id))
             .collect();
         debug_assert!(
-            unknown.iter().all(|id| *id == next),
+            !self.host.is_live() || unknown.iter().all(|id| *id == next),
             "landings {unknown:?} were enqueued from outside this set (next is L{next})"
         );
         for f in fold.recs {

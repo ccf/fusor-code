@@ -2585,3 +2585,66 @@ async fn a_mixed_landing_with_a_left_out_gitlink_syncs_later_edits() {
         "the approved gitlink left the integration branch"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_free_revert_reads_landings_the_live_session_enqueued_meanwhile() {
+    // Independent check S1: a `fusor land revert` on a live session opens its landings, then
+    // waits for the landing lock while the live session enqueues L2 and L3. Its re-read after
+    // the lock meets landings it never had, which is no breach for it: it must finish.
+    let h = H::new(Opts::default()).await;
+    merge(&h, "t1", &[("a.txt", "a\n")]).await;
+    safe_point(&h).await;
+    assert_eq!(state(&h, 1), LandingState::Landed);
+    for (t, f) in [("t2", "b.txt"), ("t3", "c.txt")] {
+        h.router.sidekick(t, script(&[(f, "x\n")], &[]));
+        let s = h.add_step(&format!("step of {t}")).await;
+        let out = h
+            .start(&s, &common::brief(&[f], &[&format!("test -f {f}")], false))
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        let n: u32 = t[1..].parse().unwrap();
+        h.until_state_within(n, TaskState::Review, 90).await;
+        until(&format!("{t}'s result"), || {
+            h.journal()
+                .iter()
+                .any(|e| matches!(e, JournalEntry::TaskResult { task, .. } if *task == TaskId(n)))
+        })
+        .await;
+    }
+    let held_lock = LandingLock::for_tests(&h.repo.fusor, &h.repo.repo).unwrap();
+    let session: fusor_store::SessionId = h.lead_id().parse().unwrap();
+    let ended = fusor_supervisor::landing::Landings::open(
+        h.repo.store.clone(),
+        h.lead.lock(),
+        h.repo.harness.clone(),
+        h.repo.repo.clone(),
+        &session,
+    )
+    .unwrap();
+    let waiting = Arc::new(Notify::new());
+    ended.set_lock_wait_for_tests(Some(waiting.clone()));
+    let revert = ended.resolve(LandingId(1), Resolution::Revert, Resolver::User);
+    let live = async {
+        waiting.notified().await;
+        for t in ["t2", "t3"] {
+            let out = h
+                .tool("TaskReview", json!({"action": "accept", "task": t}))
+                .await;
+            assert!(!out.is_error, "{}", out.content);
+        }
+        until("L2 and L3", || h.sup.landings().list().len() == 3).await;
+        drop(held_lock);
+    };
+    let (out, ()) = tokio::time::timeout(Duration::from_secs(120), async {
+        tokio::join!(revert, live)
+    })
+    .await
+    .expect("the free revert finishes");
+    assert!(
+        matches!(
+            out,
+            Ok(LandingOutcome::Reverted(RevertOutcome::Reverted { .. }))
+        ),
+        "{out:?}"
+    );
+}
