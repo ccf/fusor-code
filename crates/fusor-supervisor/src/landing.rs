@@ -233,9 +233,9 @@ pub(crate) trait Host: BlobSink + Send + Sync {
     fn is_live(&self) -> bool {
         false
     }
-    /// The landing wrote every file: `written`, each at its `after`, is in the user's tree
-    /// and on the integration branch alike, so the session's sync base takes them.
-    fn landed(&self, _written: &[FileChange]) {}
+    /// The landing wrote every file of `written` into the user's tree: the session's sync
+    /// base takes each of those paths as `theirs` (what landed) holds it.
+    fn landed(&self, _written: &[FileChange], _theirs: &GitSha) {}
 }
 
 /// What every landing of a session runs with.
@@ -524,9 +524,9 @@ impl Host for LiveHost {
             .map(|r| crate::supervisor::Stopped(r).message())
     }
 
-    fn landed(&self, written: &[FileChange]) {
+    fn landed(&self, written: &[FileChange], theirs: &GitSha) {
         if let Some(sup) = self.0.upgrade() {
-            sup.landed_sync(written);
+            sup.landed_sync(written, theirs);
         }
     }
 }
@@ -1207,6 +1207,14 @@ impl<'a> Landings<'a> {
             return Err(e);
         }
         Ok(self.first_runnable())
+    }
+
+    /// The first landing that is neither landed nor reverted.
+    pub(crate) fn first_unsettled(&self) -> Option<LandingId> {
+        lock_recs(&self.recs)
+            .iter()
+            .find(|r| !matches!(r.state, LandingState::Landed | LandingState::Reverted))
+            .map(|r| r.id)
     }
 
     /// The first unsettled landing, when it is queued and ready: the one a run would run.
@@ -2028,7 +2036,7 @@ impl<'a> Landings<'a> {
         // What it wrote, for the session's next sync (PR #51, Greptile rounds 1 to 3): only
         // those paths, so an edit the user made elsewhere before it still syncs, and a
         // gitlink left out is not recorded as written.
-        self.host.landed(&rec.landed);
+        self.host.landed(&rec.landed, &rec.theirs);
         drop(lk);
         self.landed_event(&rec, &paths, &fallback, &stage_kept, &not_landed);
         Ok(LandingOutcome::Landed {
@@ -2160,7 +2168,7 @@ impl<'a> Landings<'a> {
     }
 
     /// Tells the lead, once per landing, that `id` could not run (review m1).
-    fn cannot_run_event(&self, id: LandingId, error: &str) {
+    pub(crate) fn cannot_run_event(&self, id: LandingId, error: &str) {
         let told = {
             let mut recs = lock_recs(&self.recs);
             match recs.iter_mut().find(|r| r.id == id) {
@@ -2838,24 +2846,28 @@ impl Supervisor {
         }
     }
 
-    /// A landing wrote `written`, each at its `after`, into the user's tree, and the
-    /// integration branch holds them already: the sync base becomes the last synced tree
-    /// with those paths at `after`. Every other path keeps its synced state, so an edit the
-    /// user made before the landing is still a difference the next sync carries, and the
-    /// landed paths are no longer one (PR #51, Greptile round 3). Called under the landing
-    /// lock, which every sync takes too. If the commit cannot be made, the base stays.
-    pub(crate) fn landed_sync(&self, written: &[FileChange]) {
+    /// A landing wrote `written` into the user's tree, and `theirs`, what it landed, is on
+    /// the integration branch: the sync base becomes the last synced tree with each written
+    /// path as `theirs` holds it (absent there, deleted). Not its `after`: where the plan
+    /// merged a user edit into a landed file, `after` holds that edit too, and a base at
+    /// `after` would hide it from the next sync (scoped check of dd748ba, F1; Ruling 33).
+    /// Every other path keeps its synced state, so an edit the user made elsewhere before
+    /// the landing is still a difference the next sync carries (PR #51, Greptile round 3).
+    /// A gitlink left out is never in `written`. Called under the landing lock, which every
+    /// sync takes too. If any step fails, the base stays as it was.
+    pub(crate) fn landed_sync(&self, written: &[FileChange], theirs: &GitSha) {
+        let h = &self.harness;
+        let Ok(entries) = h.ls_tree(theirs) else {
+            return;
+        };
         let edits: Vec<merge::Edit> = written
             .iter()
-            .filter_map(|f| {
-                let entry = match &f.after {
-                    Some((mode, id)) => Some((*mode, GitSha::parse(id).ok()?)),
-                    None => None,
-                };
-                Some(merge::Edit {
-                    path: f.path.clone(),
-                    entry,
-                })
+            .map(|f| merge::Edit {
+                path: f.path.clone(),
+                entry: entries
+                    .iter()
+                    .find(|e| e.path == f.path)
+                    .map(|e| (e.mode, e.sha.clone())),
             })
             .collect();
         if edits.is_empty() {
@@ -2863,7 +2875,6 @@ impl Supervisor {
         }
         let base = lock(&self.state).synced.0.clone();
         let to_ref = self.next_snapshot_ref();
-        let h = &self.harness;
         let Ok(c) =
             merge::commit_edits(h, &base, &edits, &to_ref, "fusor: synced after a landing\n")
         else {

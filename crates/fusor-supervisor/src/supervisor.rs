@@ -2970,7 +2970,15 @@ impl Supervisor {
     /// task driver does.
     pub(crate) async fn run_landings(self: &Arc<Self>) {
         let sup = self.clone();
-        let _ = tokio::spawn(async move { sup.landings.run_pending().await }).await;
+        if let Err(e) = tokio::spawn(async move { sup.landings.run_pending().await }).await {
+            // A run that panicked or was cancelled: logged, and the lead hears of it once,
+            // naming the landing in front (scoped check of dd748ba, F2).
+            tracing::error!(error = %e, "a landing run failed");
+            if let Some(id) = self.landings.first_unsettled() {
+                self.landings
+                    .cannot_run_event(id, &format!("the landing run failed: {e}"));
+            }
+        }
     }
 
     /// [`crate::landing::Landings::resolve`] in a task of its own, as [`Supervisor::run_landings`].

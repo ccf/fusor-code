@@ -3101,3 +3101,50 @@ async fn a_landing_behind_one_reverted_outside_lands_in_a_wait() {
     assert_eq!(state(&h, 2), LandingState::Landed, "{ev}");
     assert!(ev.contains("landing=\"L2\" state=\"landed\""), "{ev}");
 }
+
+// ---- scoped check of dd748ba ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_edit_merged_into_a_landed_file_reaches_the_integration_branch() {
+    // F1: t1 changes line 2 of f.txt, the user line 5; the landing merges both into the
+    // tree. The sync base takes t1's version of f.txt, so the next sync still carries the
+    // user's line 5 to the integration branch (Ruling 33).
+    let h = with_lines(Opts::default()).await;
+    merge(&h, "t1", &[("f.txt", &lines_with(2, "two"))]).await;
+    fs::write(h.repo.user.join("f.txt"), lines_with(5, "FIVE")).unwrap();
+    safe_point(&h).await;
+    assert_eq!(state(&h, 1), LandingState::Landed);
+    let both = lines_with(2, "two").replace("5\n", "FIVE\n");
+    assert_eq!(user_file(&h, "f.txt").as_deref(), Some(both.as_str()));
+    h.router.sidekick("t2", writes_done("ok"));
+    let s = h.add_step("more").await;
+    let out = h.start(&s, &done_brief()).await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(
+        blob_at(&h, &tip(&h), "f.txt").as_deref(),
+        Some(both.as_str())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_landing_run_that_panics_tells_the_lead() {
+    // F2: a landing run that panics is logged and the lead is told once.
+    let h = H::new(Opts::default()).await;
+    merge(&h, "t1", &[("a.txt", "a\n")]).await;
+    let once = Arc::new(AtomicBool::new(false));
+    h.sup
+        .landings()
+        .set_after_intent_for_tests(Some(Box::new(move || {
+            if !once.swap(true, Ordering::SeqCst) {
+                panic!("test: a landing run panics");
+            }
+        })));
+    let mut ev = String::new();
+    for _ in 0..3 {
+        ev.push_str(&safe_point(&h).await);
+    }
+    h.sup.landings().set_after_intent_for_tests(None);
+    assert_eq!(ev.matches("could not run").count(), 1, "{ev}");
+    assert!(ev.contains("landing=\"L1\""), "{ev}");
+    assert_eq!(state(&h, 1), LandingState::Interrupted);
+}
