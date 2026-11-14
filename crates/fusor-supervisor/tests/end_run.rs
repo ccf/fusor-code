@@ -1065,3 +1065,56 @@ async fn an_attended_done_run_leaves_live_tasks_as_they_are() {
             .any(|e| matches!(e, JournalEntry::Parked { .. }))
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_the_queue_sends_back_at_the_limit_is_parked() {
+    // PR #54 G3: at the run limit, t2 waits in the merge queue and goes back to Lead decision
+    // when its rebase conflicts with t1's merge. It is parked, and the run needs you.
+    let h = p_run(
+        Repo::with(&[("f.txt", LINES)]),
+        LandMode::InPlace,
+        false,
+        &["Bash(grep -q one f.txt)", "Bash(grep -q uno f.txt)"],
+    )
+    .await;
+    h.sup.hold_queue_for_tests(true);
+    for (t, word) in [("t1", "one"), ("t2", "uno")] {
+        to_review(
+            &h,
+            t,
+            &[("f.txt", &lines_with(1, word))],
+            &[],
+            &["f.txt"],
+            &common::brief(&["f.txt"], &[&format!("grep -q {word} f.txt")], false),
+        )
+        .await;
+        let out = h
+            .tool("TaskReview", json!({"action": "accept", "task": t}))
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+    }
+    drain(&h).await;
+    let sup = h.sup.clone();
+    let ending = tokio::spawn(async move { sup.end_run(RunEnd::Limit).await });
+    h.sup.hold_queue_for_tests(false);
+    let r = tokio::time::timeout(Duration::from_secs(180), ending)
+        .await
+        .expect("end_run did not finish")
+        .unwrap();
+    let j = h.journal();
+    assert!(
+        j.iter().any(|e| matches!(
+            e,
+            JournalEntry::TaskMoved {
+                task: TaskId(2),
+                from: TaskState::MergeQueue,
+                ..
+            }
+        )),
+        "{j:?}"
+    );
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Merged));
+    assert_eq!(h.sup.task_state(TaskId(2)), Some(TaskState::Parked));
+    assert_eq!(r.parked, vec![TaskId(2)]);
+    assert!(r.needs_you());
+}

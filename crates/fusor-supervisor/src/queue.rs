@@ -1991,11 +1991,17 @@ impl Pending<'_> {
     }
 
     /// Journals a gate run's marker identity into the session as `MarkCreated` (Ruling 73).
-    fn journal_mark(&self, mark: &str, (dev, ino): (u64, u64)) -> Result<(), String> {
+    fn journal_mark(
+        &self,
+        mark: &str,
+        (dev, ino): (u64, u64),
+        born: (i64, u32),
+    ) -> Result<(), String> {
         self.journal(&JournalEntry::MarkCreated {
             mark: mark.to_owned(),
             dev,
             ino,
+            born: Some(born),
         })
     }
 
@@ -2285,7 +2291,7 @@ impl Pending<'_> {
             self.deps.checkouts.clone(),
             self.deps.exec.as_ref(),
             &run,
-            Some(&|m: &str, id: (u64, u64)| self.journal_mark(m, id)),
+            Some(&|m: &str, id: (u64, u64), b: (i64, u32)| self.journal_mark(m, id, b)),
         )
         .await;
         for f in r

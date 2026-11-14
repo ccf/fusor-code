@@ -72,6 +72,16 @@ impl FileId {
     }
 }
 
+/// The identity `TaskMark::open` sees for a file: the file's own, or, in a test, the one the
+/// test makes every file show (as a filesystem that reuses a freed inode at once would).
+fn seen(id: FileId) -> FileId {
+    #[cfg(test)]
+    if let Some(forced) = tests::forced_id() {
+        return forced;
+    }
+    id
+}
+
 /// A task's or gate run's marker file, held open while its processes may run.
 ///
 /// Hold it until the last reap of its mark has ended: while it is open its inode cannot be
@@ -80,6 +90,26 @@ pub struct TaskMark {
     mark: String,
     file: File,
     id: FileId,
+    /// When the file was made: its birth time where the platform gives one (`statx` on
+    /// Linux, `st_birthtime` on macOS), else its ctime.
+    born: (i64, u32),
+}
+
+/// A file's birth time, or, where the platform gives none, its ctime, as seconds and
+/// nanoseconds. A marker is never changed after it is made, so either is stable; a file made
+/// later at its path, even one given the same inode, has a later one (PR #54).
+fn born(m: &std::fs::Metadata) -> (i64, u32) {
+    match m
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+    {
+        Some(d) => (
+            i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+            d.subsec_nanos(),
+        ),
+        None => (m.ctime(), u32::try_from(m.ctime_nsec()).unwrap_or(0)),
+    }
 }
 
 impl TaskMark {
@@ -92,7 +122,8 @@ impl TaskMark {
     pub fn create(root: &TasksRoot, run_dir: &Path, mark: &str) -> io::Result<Self> {
         let mut made = create_new(root, run_dir, Path::new(MARK_FILE))?;
         made.write_all(mark.as_bytes())?;
-        let id = FileId::of(&made.metadata()?);
+        let meta = made.metadata()?;
+        let (id, made_at) = (FileId::of(&meta), born(&meta));
         drop(made);
         let file = open_read(root, run_dir, Path::new(MARK_FILE))?;
         if FileId::of(&file.metadata()?) != id {
@@ -105,6 +136,7 @@ impl TaskMark {
             mark: mark.to_owned(),
             file,
             id,
+            born: made_at,
         })
     }
 
@@ -113,19 +145,27 @@ impl TaskMark {
     /// while `lstat` of it shows the identity `id` journalled when it was made, as a regular
     /// file with a link count of 1, and the opened file is that same one. Its contents are
     /// never read, and nothing is adopted by its path alone. `None` when the file is gone or
-    /// is not that marker; `mark` is the journalled mark.
+    /// is not that marker; `mark` is the journalled mark. `born` is the birth time (or
+    /// ctime) journalled with the identity: the opened file must show it too, so a file made
+    /// at the path later is not taken for the marker even where the filesystem has given it
+    /// the freed inode (PR #54's Linux failure). With none journalled (a journal from before),
+    /// nothing is adopted.
     pub fn open(
         root: &TasksRoot,
         run_dir: &Path,
         mark: &str,
         id: (u64, u64),
+        born_at: Option<(i64, u32)>,
     ) -> io::Result<Option<Self>> {
+        let Some(born_at) = born_at else {
+            return Ok(None);
+        };
         let want = FileId {
             dev: id.0,
             ino: id.1,
         };
         let one = |m: &std::fs::Metadata| {
-            m.file_type().is_file() && m.nlink() == 1 && FileId::of(m) == want
+            m.file_type().is_file() && m.nlink() == 1 && seen(FileId::of(m)) == want
         };
         // The run directory, opened from `root` one name at a time with `O_DIRECTORY`,
         // `O_NOFOLLOW` and `O_NONBLOCK`, so a link is refused and a FIFO put where a
@@ -197,7 +237,7 @@ impl TaskMark {
         #[allow(clippy::unnecessary_cast)]
         let lstat_ok = (st.st_mode & libc::S_IFMT) == libc::S_IFREG
             && st.st_nlink as u64 == 1
-            && (FileId {
+            && seen(FileId {
                 dev: st_dev,
                 ino: st.st_ino as u64,
             }) == want;
@@ -227,13 +267,14 @@ impl TaskMark {
         let file = unsafe { <File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
         // Checked again on what was opened: the path may have changed between the two.
         let meta = file.metadata()?;
-        if !one(&meta) {
+        if !one(&meta) || born(&meta) != born_at {
             return Ok(None);
         }
         Ok(Some(Self {
             mark: mark.to_owned(),
             file,
             id: FileId::of(&meta),
+            born: born_at,
         }))
     }
 
@@ -241,6 +282,12 @@ impl TaskMark {
     /// matches only this (Ruling 73).
     pub fn id(&self) -> (u64, u64) {
         (self.id.dev, self.id.ino)
+    }
+
+    /// When the marker was made, for the journal with [`TaskMark::id`]: its birth time where
+    /// the platform gives one, else its ctime, as seconds and nanoseconds.
+    pub fn born(&self) -> (i64, u32) {
+        self.born
     }
 
     /// The mark: `<session>/<task>` or `<session>/g<n>`.
@@ -1543,6 +1590,64 @@ mod tests {
         assert_eq!(m.id(), (named.dev, named.ino));
     }
 
+    thread_local! {
+        static FORCED: std::cell::Cell<Option<FileId>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// The identity this thread's test makes every file show to `TaskMark::open`.
+    pub(super) fn forced_id() -> Option<FileId> {
+        FORCED.with(|f| f.get())
+    }
+
+    #[test]
+    fn a_stand_in_with_a_reused_inode_is_not_adopted() {
+        // PR #54's Ubuntu failure: Linux reuses a freed inode number at once, so a file made
+        // at the marker's path after the marker is gone can show its `(dev, ino)`. The
+        // marker's birth time (or ctime), journalled with it, tells them apart.
+        let (t, run, m) = sub_marker("s/t1");
+        let root = TasksRoot::open(t.path()).unwrap();
+        let (id, born) = (m.id(), m.born());
+        drop(m);
+        let path = run.join(MARK_FILE);
+        std::fs::remove_file(&path).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&path, "s/t1").unwrap();
+        FORCED.with(|f| {
+            f.set(Some(FileId {
+                dev: id.0,
+                ino: id.1,
+            }))
+        });
+        let adopted = TaskMark::open(&root, &run, "s/t1", id, Some(born)).unwrap();
+        let without = TaskMark::open(&root, &run, "s/t1", id, None).unwrap();
+        FORCED.with(|f| f.set(None));
+        assert!(
+            adopted.is_none(),
+            "a stand-in with the marker's inode was adopted"
+        );
+        // An identity journalled with no time (a journal from before) adopts nothing.
+        assert!(without.is_none());
+    }
+
+    #[test]
+    fn a_left_marker_reopens_with_its_birth_time() {
+        let (t, run, m) = sub_marker("s/t1");
+        let root = TasksRoot::open(t.path()).unwrap();
+        let (id, born) = (m.id(), m.born());
+        let back = TaskMark::open(&root, &run, "s/t1", id, Some(born))
+            .unwrap()
+            .expect("the marker itself reopens");
+        assert_eq!(back.born(), born);
+        // Another time is another file.
+        let other = (born.0, born.1.wrapping_add(1));
+        assert!(
+            TaskMark::open(&root, &run, "s/t1", id, Some(other))
+                .unwrap()
+                .is_none()
+        );
+        drop(m);
+    }
+
     /// A hook run between the `lstat` and the open.
     type Between = Option<Box<dyn Fn(&Path)>>;
 
@@ -1582,7 +1687,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let root = TasksRoot::open(&dir).unwrap();
-            let r = TaskMark::open(&root, &run, "s/t1", (1, 1)).map(|m| m.is_none());
+            let r = TaskMark::open(&root, &run, "s/t1", (1, 1), Some((0, 0))).map(|m| m.is_none());
             let _ = tx.send(r);
         });
         let r = rx
@@ -1596,7 +1701,7 @@ mod tests {
         // Review m5: a FIFO put at the marker's path between the `lstat` and the open is
         // opened without blocking and refused, its identity not the marker's.
         let (t, run, m) = sub_marker("s/t1");
-        let id = m.id();
+        let (id, born) = (m.id(), m.born());
         let dir = t.path().canonicalize().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let d2 = dir.clone();
@@ -1611,7 +1716,7 @@ mod tests {
                 }))
             });
             let root = TasksRoot::open(&d2).unwrap();
-            let r = TaskMark::open(&root, &run, "s/t1", id).map(|m| m.is_none());
+            let r = TaskMark::open(&root, &run, "s/t1", id, Some(born)).map(|m| m.is_none());
             let _ = tx.send(r);
         });
         let r = rx
@@ -1628,8 +1733,8 @@ mod tests {
         // (Ruling 73, Task 19).
         let (t, run, m) = sub_marker("s/t1");
         let root = TasksRoot::open(t.path()).unwrap();
-        let id = m.id();
-        let back = TaskMark::open(&root, &run, "s/t1", id)
+        let (id, born) = (m.id(), m.born());
+        let back = TaskMark::open(&root, &run, "s/t1", id, Some(born))
             .unwrap()
             .expect("the same file reopens");
         assert_eq!(back.id(), id);
@@ -1639,14 +1744,18 @@ mod tests {
         assert_eq!(flags & libc::O_ACCMODE, libc::O_RDONLY);
         // Another identity is not adopted.
         assert!(
-            TaskMark::open(&root, &run, "s/t1", (id.0, id.1 + 1))
+            TaskMark::open(&root, &run, "s/t1", (id.0, id.1 + 1), Some(born))
                 .unwrap()
                 .is_none()
         );
         // A second link to it is not adopted either.
         let path = run.join(MARK_FILE);
         std::fs::hard_link(&path, run.join("other")).unwrap();
-        assert!(TaskMark::open(&root, &run, "s/t1", id).unwrap().is_none());
+        assert!(
+            TaskMark::open(&root, &run, "s/t1", id, Some(born))
+                .unwrap()
+                .is_none()
+        );
         std::fs::remove_file(run.join("other")).unwrap();
         // A file put in its place, whatever it holds, is not adopted.
         drop(back);
@@ -1654,7 +1763,11 @@ mod tests {
         std::fs::write(&path, "s/t1").unwrap();
         let fresh = FileId::of(&std::fs::symlink_metadata(&path).unwrap());
         assert_ne!((fresh.dev, fresh.ino), id);
-        assert!(TaskMark::open(&root, &run, "s/t1", id).unwrap().is_none());
+        assert!(
+            TaskMark::open(&root, &run, "s/t1", id, Some(born))
+                .unwrap()
+                .is_none()
+        );
         // Nor a link to a file with a journalled identity.
         std::fs::remove_file(&path).unwrap();
         let keep = run.join("keep");
@@ -1662,13 +1775,23 @@ mod tests {
         std::os::unix::fs::symlink(&keep, &path).unwrap();
         let kid = FileId::of(&std::fs::metadata(&keep).unwrap());
         assert!(
-            TaskMark::open(&root, &run, "s/t1", (kid.dev, kid.ino))
-                .unwrap()
-                .is_none()
+            TaskMark::open(
+                &root,
+                &run,
+                "s/t1",
+                (kid.dev, kid.ino),
+                Some(super::born(&std::fs::metadata(&keep).unwrap()))
+            )
+            .unwrap()
+            .is_none()
         );
         // A marker that is gone is no marker.
         std::fs::remove_file(&path).unwrap();
-        assert!(TaskMark::open(&root, &run, "s/t1", id).unwrap().is_none());
+        assert!(
+            TaskMark::open(&root, &run, "s/t1", id, Some(born))
+                .unwrap()
+                .is_none()
+        );
         drop(m);
     }
 

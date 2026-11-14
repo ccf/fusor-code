@@ -2545,9 +2545,17 @@ impl<'a> Landings<'a> {
     async fn settle_landing(
         &self,
         id: LandingId,
-        it: OpenIntent,
+        mut it: OpenIntent,
     ) -> Result<SettledIntent, LandingError> {
         let rec = self.rec(id)?;
+        // Every file of the landing's interrupted intents, not only the last: a roll-forward
+        // that died names only what was left, and what an earlier write landed must still
+        // count as landed (PR #54 G2). The fold keeps their union.
+        for f in &rec.open_intent {
+            if !it.files.iter().any(|g| g.path == f.path) {
+                it.files.push(f.clone());
+            }
+        }
         let lk = self.acquire().await.map_err(LandingError::Failed)?;
         let user = self.ctx.user.clone();
         let now = blk(move || user.branch())

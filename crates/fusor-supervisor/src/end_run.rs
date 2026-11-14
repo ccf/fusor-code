@@ -418,7 +418,7 @@ impl Supervisor {
             self.checkouts.clone(),
             self.exec.as_ref(),
             &run,
-            Some(&|m: &str, id: (u64, u64)| self.journal_mark(m, id)),
+            Some(&|m: &str, id: (u64, u64), b: (i64, u32)| self.journal_mark(m, id, b)),
         )
         .await;
         for f in r
@@ -506,6 +506,19 @@ impl Supervisor {
     /// Ruling 55: every live task outside Merge queue takes `RunLimit` to Parked, a running
     /// sidekick and a gate run cancelled with it; then the merge queue finishes its entries.
     async fn run_limit(self: &Arc<Self>, reason: &str) {
+        if !self.park_live(reason).await {
+            return;
+        }
+        self.wait_queue_drained().await;
+        // A task the queue sent back (to Lead decision after a conflict or a failed check, or
+        // to Review after its patch changed) is parked too, so the report names it (PR #54
+        // G3).
+        self.park_live(reason).await;
+    }
+
+    /// Every live task outside Merge queue takes `RunLimit` to Parked, its sidekick and gate
+    /// run cancelled with it. `false` once the supervisor has stopped.
+    async fn park_live(self: &Arc<Self>, reason: &str) -> bool {
         let live: Vec<TaskId> = lock(&self.state)
             .tasks
             .values()
@@ -522,10 +535,10 @@ impl Supervisor {
                     self.stop_processes(id).await;
                 }
                 Ok(_) | Err(MoveError::Invalid(_)) | Err(MoveError::NoTask) => {}
-                Err(MoveError::Stopped(_)) => return,
+                Err(MoveError::Stopped(_)) => return false,
             }
         }
-        self.wait_queue_drained().await;
+        true
     }
 
     /// Waits until no task is in Merge queue but entries that wait on an approval nobody

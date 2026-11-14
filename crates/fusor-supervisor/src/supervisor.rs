@@ -1536,6 +1536,7 @@ impl Supervisor {
                 mark: mark.mark().to_owned(),
                 dev,
                 ino,
+                born: Some(mark.born()),
             });
             if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
                 t.mark = Some(Arc::new(mark));
@@ -1952,11 +1953,17 @@ impl Supervisor {
     }
 
     /// Journals a gate run's marker identity as `MarkCreated` (Ruling 73).
-    pub(crate) fn journal_mark(&self, mark: &str, (dev, ino): (u64, u64)) -> Result<(), String> {
+    pub(crate) fn journal_mark(
+        &self,
+        mark: &str,
+        (dev, ino): (u64, u64),
+        born: (i64, u32),
+    ) -> Result<(), String> {
         self.journal(&JournalEntry::MarkCreated {
             mark: mark.to_owned(),
             dev,
             ino,
+            born: Some(born),
         })
         .map_err(|s| s.message())
     }
@@ -2477,7 +2484,7 @@ impl Supervisor {
             self.checkouts.clone(),
             self.exec.as_ref(),
             &run,
-            Some(&|m: &str, id: (u64, u64)| self.journal_mark(m, id)),
+            Some(&|m: &str, id: (u64, u64), b: (i64, u32)| self.journal_mark(m, id, b)),
         )
         .await;
         if token.is_cancelled() {

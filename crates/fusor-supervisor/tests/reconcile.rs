@@ -47,7 +47,9 @@ fn marks(j: &[JournalEntry]) -> Vec<(usize, String, (u64, u64))> {
     j.iter()
         .enumerate()
         .filter_map(|(i, e)| match e {
-            JournalEntry::MarkCreated { mark, dev, ino } => Some((i, mark.clone(), (*dev, *ino))),
+            JournalEntry::MarkCreated { mark, dev, ino, .. } => {
+                Some((i, mark.clone(), (*dev, *ino)))
+            }
             _ => None,
         })
         .collect()
@@ -709,6 +711,7 @@ async fn reconcile_cleans_leftover_gate_runs() {
                     mark: mark.mark().to_owned(),
                     dev,
                     ino,
+                    born: Some(mark.born()),
                 },
             )
             .unwrap();
@@ -1482,4 +1485,171 @@ async fn a_repaired_landing_says_the_run_was_interrupted() {
     })
     .await;
     assert_eq!(repaired_why(&c).await, Some(NotLanded::Interrupted));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_marker_journalled_without_its_birth_time_is_never_adopted() {
+    // PR #54: a journal from before the birth time was journalled holds only `(dev, ino)`,
+    // which a file made later can share; its marker is not adopted, and a process holding it
+    // is reported, not killed.
+    let h = H::new(Opts::default()).await;
+    to_review(&h, "t1", &[("done.txt", "done\n")], false, &done_brief()).await;
+    assert!(
+        h.journal()
+            .iter()
+            .any(|e| matches!(e, JournalEntry::MarkCreated { born: Some(_), .. }))
+    );
+    let mut p = holding(&h.task_dir(1).join("mark"), Path::new("/"));
+    let c = crash(h).await;
+    let path = c
+        .repo
+        .fusor
+        .join("sessions")
+        .join(&c.session)
+        .join("journal.jsonl");
+    let text = fs::read_to_string(&path).unwrap();
+    let old: String = text
+        .lines()
+        .map(|l| {
+            let mut v: serde_json::Value = serde_json::from_str(l).unwrap();
+            if v["entry"]["type"] == "mark_created" {
+                v["entry"].as_object_mut().unwrap().remove("born");
+            }
+            format!("{}\n", serde_json::to_string(&v).unwrap())
+        })
+        .collect();
+    fs::write(&path, old).unwrap();
+    assert!(
+        c.journal()
+            .iter()
+            .all(|e| !matches!(e, JournalEntry::MarkCreated { born: Some(_), .. }))
+    );
+    let r = c.reconcile(false).await;
+    let s = &r.sessions[0];
+    assert!(
+        p.alive(),
+        "a marker with no birth time journalled was adopted"
+    );
+    assert!(s.killed.is_empty(), "{s:?}");
+    assert!(s.spared.iter().any(|l| l.pid == p.pid()), "{s:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gate_cleanup_never_follows_a_link() {
+    // PR #54 G1: a crashed session's `.gates` or `.gates/logs` that is a link is reported,
+    // and nothing it points at is removed.
+    for which in [".gates", ".gates/logs"] {
+        let h = H::new(Opts::default()).await;
+        to_review(&h, "t1", &[("done.txt", "done\n")], false, &done_brief()).await;
+        let c = crash(h).await;
+        let outside = c
+            .repo
+            .root
+            .join(format!("outside-{}", which.replace('/', "-")));
+        fs::create_dir_all(outside.join("1")).unwrap();
+        fs::create_dir_all(outside.join("logs").join("1")).unwrap();
+        let gates = c.tasks.join(&c.session).join(".gates");
+        let link = c.tasks.join(&c.session).join(which);
+        if link.exists() {
+            fs::remove_dir_all(&link).unwrap();
+        }
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let _ = &gates;
+        let deps = c.deps();
+        let r = reconcile::run(
+            &c.repo.store,
+            &c.repo.paths(None),
+            &c.repo.repo,
+            Some(&deps),
+        )
+        .await;
+        let s = r.session(&c.session).expect("the session");
+        assert!(
+            outside.join("1").is_dir(),
+            "{which}: removed through a link"
+        );
+        assert!(outside.join("logs").join("1").is_dir(), "{which}");
+        assert!(
+            s.errors.iter().any(|e| e.contains("link")),
+            "{which}: {s:?}"
+        );
+        assert!(s.gate_runs.is_empty(), "{which}: {s:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_crash_mid_roll_forward_keeps_what_the_first_landed() {
+    // PR #54 G2: the landing writes `a.txt` and dies before `b.txt`; reconcile journals the
+    // roll-forward's intent for `b.txt` alone and dies too; the user edits `b.txt`. The next
+    // reconcile holds the landing with `a.txt` still landed, and a revert restores it.
+    let h = H::new(Opts::default()).await;
+    merge(&h, "t1", &[("a.txt", "a\n"), ("b.txt", "b\n")], false).await;
+    h.sup
+        .landings()
+        .set_write_fault_for_tests(Some(WriteFault::CrashAtRename("b.txt".into())));
+    safe_point(&h).await;
+    let c = crash(h).await;
+    assert_eq!(c.user_file("a.txt").as_deref(), Some("a\n"));
+    // The roll-forward's intent, as reconcile journals it before it dies.
+    let first = c
+        .journal()
+        .into_iter()
+        .find_map(|e| match e {
+            JournalEntry::LandingIntent {
+                landing: LandingId(1),
+                kind,
+                files,
+                stage,
+                branch,
+                ..
+            } => Some((kind, files, stage, branch)),
+            _ => None,
+        })
+        .unwrap();
+    {
+        let lock = c.repo.store.lock_session(&c.id()).unwrap().unwrap();
+        let rest: Vec<_> = first
+            .1
+            .iter()
+            .filter(|f| f.path == Path::new("b.txt"))
+            .cloned()
+            .collect();
+        c.repo
+            .store
+            .journal_append(
+                &lock,
+                &JournalEntry::LandingIntent {
+                    landing: LandingId(1),
+                    kind: first.0.clone(),
+                    files: rest,
+                    stage: first.2.clone(),
+                    stage_nonce: "0".repeat(32),
+                    branch: first.3.clone(),
+                },
+            )
+            .unwrap();
+    }
+    for s in stages(&c.repo.user) {
+        let _ = fs::remove_dir_all(c.repo.user.join(s));
+    }
+    fs::write(c.repo.user.join("b.txt"), "mine\n").unwrap();
+    let r = c.reconcile(false).await;
+    match &r.sessions[0].landings[0].state {
+        LandingState::Held(HoldReason::TreeMoved {
+            paths,
+            landed_paths,
+        }) => {
+            assert_eq!(paths, &vec![PathBuf::from("b.txt")]);
+            assert_eq!(landed_paths, &vec![PathBuf::from("a.txt")]);
+        }
+        other => panic!("{other:?}"),
+    }
+    let out = c.revert(1).await;
+    assert!(
+        matches!(out, RevertOutcome::Reverted { ref restored, .. } if *restored == vec![PathBuf::from("a.txt")]),
+        "{out:?}"
+    );
+    assert_eq!(c.user_file("a.txt"), None);
+    assert_eq!(c.user_file("b.txt").as_deref(), Some("mine\n"));
 }

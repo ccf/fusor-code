@@ -49,6 +49,7 @@
 {"type":"task_restarted","task":"t1","new_task":"t2","policy_hashes":{"/repo/.fusor/settings.json":"cd34"}}
 {"type":"policy_rebuilt","policy_hashes":{"/repo/.fusor/settings.json":"ef56"}}
 {"type":"mark_created","mark":"s/t1","dev":16777232,"ino":4242}
+{"type":"mark_created","mark":"s/g2","dev":16777232,"ino":4243,"born":[1794403630,123456789]}
 {"type":"gate_cleanup_failed","n":3,"error":"remove /t/s/.gates/3: Directory not empty"}
 {"type":"final_refused","tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tasks":["t1","t2"],"reason":"the integration branch holds commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, which no recorded merge, sync or revert accounts for; nothing is landed"}
 {"type":"cancelled","task":"t3","reason":"interrupted"}

@@ -488,17 +488,24 @@ impl Session<'_> {
         entries
             .iter()
             .filter_map(|e| match e {
-                JournalEntry::MarkCreated { mark, dev, ino } => Some((mark, (*dev, *ino))),
+                JournalEntry::MarkCreated {
+                    mark,
+                    dev,
+                    ino,
+                    born,
+                } => Some((mark, (*dev, *ino), *born)),
                 _ => None,
             })
-            .filter_map(|(mark, id)| {
+            .filter_map(|(mark, id, born)| {
                 let rest = mark.strip_prefix(&prefix)?;
                 let run_dir = match rest.strip_prefix('g') {
                     Some(n) if n.parse::<u32>().is_ok() => session_dir.join(".gates").join(n),
                     _ if rest.parse::<TaskId>().is_ok() => session_dir.join(rest),
                     _ => return None,
                 };
-                match TaskMark::open(root, &run_dir, mark, id) {
+                // With no birth time journalled (a journal from before), nothing is adopted:
+                // its processes are reported, never killed.
+                match TaskMark::open(root, &run_dir, mark, id, born) {
                     Ok(m) => m,
                     // Reported, never swallowed (review m6): its processes are not killed.
                     Err(e) => {
@@ -629,7 +636,29 @@ impl Session<'_> {
     /// (Ruling 83). Only numbered entries, which only gate runs make.
     fn remove_gate_runs(&self, session_dir: &Path, rep: &mut SessionReconciled) {
         let gates = session_dir.join(".gates");
+        // Every directory on the way, from the tasks root down, must be a real directory,
+        // never a link: one would send the clean-up into another directory (PR #54 G1).
+        // What is reached through a link is reported and left.
+        let real = |d: &Path, rep: &mut SessionReconciled| -> bool {
+            match std::fs::symlink_metadata(d) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    rep.errors.push(format!(
+                        "{} is a link, so the gate runs under it are not cleaned up",
+                        d.display()
+                    ));
+                    false
+                }
+                Ok(m) => m.is_dir(),
+                Err(_) => false,
+            }
+        };
+        if !real(session_dir, rep) || !real(&gates, rep) {
+            return;
+        }
         for d in [gates.clone(), gates.join("logs")] {
+            if !real(&d, rep) {
+                continue;
+            }
             let Ok(rd) = std::fs::read_dir(&d) else {
                 continue;
             };
