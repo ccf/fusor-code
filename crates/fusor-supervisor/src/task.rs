@@ -100,6 +100,10 @@ pub(crate) struct Task {
     /// The overlay of the task's current sidekick session, which a policy rebuild reaches it
     /// through.
     pub overlay: Option<Arc<fusor_policy::PolicyOverlay>>,
+    /// Whether a sidekick session of the task runs now, paused or not: only such a task can
+    /// go on under an old policy, so only it is cancelled when a rebuild cannot build its
+    /// own (Task 17).
+    pub session_live: bool,
     /// The flags of the task's last result, which the merge queue computes again over.
     pub flags: Vec<fusor_protocol::task::Flag>,
     /// The range the lead reviewed when it is not `(base_sha, head)`: after the merge queue
@@ -115,6 +119,9 @@ pub(crate) struct Task {
     /// nobody could answer: it asks again at the lead's next tool call, or when another
     /// entry arrives (Ruling 70).
     pub merge_deferred: bool,
+    /// The `exec_key` whose deferral the lead was last told of: a re-ask that nobody can
+    /// answer again is silent, so it never wakes the lead again (Task 17).
+    pub deferral_told: Option<String>,
     /// Rebased commits kept for review, which name their refs.
     pub rebased: u32,
 }

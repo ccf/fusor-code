@@ -403,11 +403,19 @@ enum Intent {
     Stop,
 }
 
+impl Drop for Supervisor {
+    /// Wakes the queue's task, idle on its wake, so it sees the supervisor gone and ends.
+    fn drop(&mut self) {
+        self.queue_wake.notify_one();
+    }
+}
+
 impl Supervisor {
     // ---- the live queue ----
 
     /// Starts the queue's one tokio task. It runs outside every driver's scope, so no
-    /// task's driver generation judges its moves (review N1).
+    /// task's driver generation judges its moves (review N1). It holds the supervisor only
+    /// weakly, and ends once the supervisor is dropped (its `Drop` wakes it).
     pub(crate) fn spawn_queue(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         let wake = self.queue_wake.clone();
@@ -583,6 +591,32 @@ impl Supervisor {
     #[doc(hidden)]
     pub fn set_merge_start(&self, hook: crate::supervisor::IdleHook) {
         *lock(&self.merge_start) = Some(hook);
+    }
+
+    /// Runs `hook` between an entry's merged-tree gates and its `MergeIntent`, for tests.
+    #[doc(hidden)]
+    pub fn set_before_intent(&self, hook: crate::supervisor::IdleHook) {
+        *lock(&self.before_intent) = Some(hook);
+    }
+
+    /// Makes the flags over the merged change (not step 0's) fail with `error`, for tests.
+    #[doc(hidden)]
+    pub fn set_merge_flags_fault(&self, error: Option<String>) {
+        *lock(&self.merge_flags_fault) = error;
+    }
+
+    /// Cancels `task` straight through the machine, past every check a cancel makes (a
+    /// stand-in for any move that breaks the queue's invariants), for tests.
+    #[doc(hidden)]
+    pub fn cancel_unchecked_for_tests(&self, task: TaskId) {
+        let mut st = lock(&self.state);
+        let _ = self.move_locked(&mut st, task, Event::Cancel);
+    }
+
+    /// The notify that wakes the merge queue's task, for tests.
+    #[doc(hidden)]
+    pub fn queue_wake_for_tests(&self) -> Arc<tokio::sync::Notify> {
+        self.queue_wake.clone()
     }
 
     /// Runs `hook` between a merge's move to Merged and its event to the lead, for tests.
@@ -815,6 +849,10 @@ impl Supervisor {
                 }
             };
             // Step 6.
+            let hook = lock(&self.before_intent).as_ref().map(|h| h(id));
+            if let Some(h) = hook {
+                h.await;
+            }
             let superseded = match self.intend(id, &e, &tip, &commit, &patch_id, &built).await {
                 Intent::Go(s) => s,
                 Intent::Stop => return,
@@ -831,11 +869,27 @@ impl Supervisor {
             );
             match blocking(move || merge::advance(&h, &r, &c, &t2)).await {
                 Some(Ok(())) => {}
-                // The ref moved: from step 1 again.
-                _ => {
+                failed => {
                     lock(&self.state).queue.committing = false;
                     self.notify.notify_waiters();
-                    continue;
+                    // The ref moved: from step 1 again. One that has not moved failed for
+                    // another reason (a stale lock), which another try does not mend.
+                    if self.tip().is_ok_and(|now| now != tip) {
+                        continue;
+                    }
+                    let err = match failed {
+                        Some(Err(e)) => e.to_string(),
+                        _ => "the task panicked".into(),
+                    };
+                    self.merge_failed(
+                        id,
+                        Event::MergeFlaky,
+                        "the integration branch could not be advanced, though it had not moved",
+                        vec![error_item(&err)],
+                        "",
+                    )
+                    .await;
+                    return;
                 }
             }
             // Step 7.
@@ -941,8 +995,13 @@ impl Supervisor {
             a = self.approver.ask(req) => a,
             _ = e.token.cancelled() => return false,
         };
+        // The task may have left the queue while it was asked (a supersede): the answer no
+        // longer decides anything.
+        if !self.still_queued(id) {
+            return false;
+        }
         if answered.source == AnswerSource::Unavailable {
-            self.defer(id, &paths);
+            self.defer(id, &paths, &key);
             return false;
         }
         let yes = !matches!(answered.answer, Answer::No { .. });
@@ -1002,10 +1061,23 @@ impl Supervisor {
     }
 
     /// Leaves task `id` in Merge queue, out of the queue's order, after nobody could answer
-    /// its approval: it asks again on the queue's next run.
-    fn defer(&self, id: TaskId, paths: &[PathBuf]) {
-        if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
+    /// its approval of `key`: it asks again on the queue's next run. The lead is told once
+    /// per key.
+    fn defer(&self, id: TaskId, paths: &[PathBuf], key: &str) {
+        {
+            let mut st = lock(&self.state);
+            let Some(t) = st
+                .tasks
+                .get_mut(&id)
+                .filter(|t| t.state == TaskState::MergeQueue && !t.cancel.is_cancelled())
+            else {
+                return;
+            };
             t.merge_deferred = true;
+            if t.deferral_told.as_deref() == Some(key) {
+                return;
+            }
+            t.deferral_told = Some(key.to_owned());
         }
         let lines = format!(
             "nobody could answer the approval of {id}'s executable config, so nothing was \
@@ -1081,7 +1153,7 @@ impl Supervisor {
         brief: &TaskBrief,
         seed: Vec<Flag>,
     ) -> Result<Vec<Flag>, String> {
-        if let Some(e) = lock(&self.flags_fault).clone() {
+        if let Some(e) = lock(&self.merge_flags_fault).clone() {
             return Err(e);
         }
         let (h, user, t, c, b, lim) = (
@@ -1431,13 +1503,37 @@ impl Supervisor {
                 st.queue.committing = false;
                 return;
             }
-            let _ = self.move_locked(&mut st, id, Event::MergedGatesPass);
+            let moved = self.move_locked(&mut st, id, Event::MergedGatesPass);
             st.queue.committing = false;
+            // The commit is on the integration branch whatever happened to the task.
             st.queue.merges.push(MergeRecord {
                 step: e.step,
                 commit: commit.clone(),
                 acceptance: e.brief.acceptance.clone(),
             });
+            // Past its intent nothing moves the task: if something did, that is a breach,
+            // journalled as one, and the merge is neither handed to landing nor retired.
+            if let Err(err) = moved {
+                let now = st.tasks.get(&id).map(|t| t.state);
+                let state = now.map_or("gone".to_owned(), events::state_name);
+                let report = format!(
+                    "{id} merged as {commit} but could not move to Merged from {state} \
+                     ({err:?}): it is not handed to landing, and its directory and pin are kept"
+                );
+                let _ = self.append(&mut st, &JournalEntry::Reconciled { report });
+                drop(st);
+                self.task_event(
+                    id,
+                    now.unwrap_or(TaskState::Merged),
+                    &format!(
+                        "{id} merged into the integration branch as {commit}, but it had left \
+                         the merge queue ({state}): it is not handed to landing, and its \
+                         directory is kept"
+                    ),
+                    Vec::new(),
+                );
+                return;
+            }
             st.queue.for_landing.push(MergedEntry {
                 task: id,
                 commit: commit.clone(),
@@ -1535,6 +1631,8 @@ struct Fold {
     answers: QueueState,
     next_gate: u32,
     intents: Vec<(TaskId, GitSha, GitSha, String)>,
+    /// The tasks with a `Merged` entry: a crash may come before its move.
+    merged: BTreeSet<TaskId>,
 }
 
 impl Fold {
@@ -1634,6 +1732,7 @@ impl Fold {
                     patch_id,
                 } => f.intents.push((task, tip_before, commit, patch_id)),
                 JournalEntry::Merged { task, commit } => {
+                    f.merged.insert(task);
                     if let Some(t) = f.tasks.get(&task) {
                         f.merges.push(MergeRecord {
                             step: t.step,
@@ -1647,6 +1746,26 @@ impl Fold {
         }
         f
     }
+}
+
+/// The flags a merge lands with: `flags` over the merged change, plus each superseded step
+/// in `built` (what the result is built on) and `GateOverride` when checks were overridden.
+fn final_flags(
+    mut flags: Vec<Flag>,
+    built: &[StepId],
+    plan: &[PlanEntry],
+    overridden: &BTreeSet<String>,
+) -> Vec<Flag> {
+    for s in built.iter().filter(|s| supersede_at(plan, **s).is_some()) {
+        let f = Flag::BuiltOnSuperseded { step: *s };
+        if !flags.contains(&f) {
+            flags.push(f);
+        }
+    }
+    if !overridden.is_empty() && !flags.contains(&Flag::GateOverride) {
+        flags.push(Flag::GateOverride);
+    }
+    flags
 }
 
 /// What one reconciled entry came to.
@@ -1764,12 +1883,17 @@ impl Pending<'_> {
     async fn settle(&mut self, id: TaskId) -> Result<Settled, String> {
         let h = self.deps.harness.clone();
         let tip = self.tip()?;
-        // A merge whose advance the tip already holds is finished, not run again.
+        // A merge whose advance the tip already holds is finished, not run again; one whose
+        // `Merged` is journalled already is not journalled again.
         if let Some((_, before, commit, pid)) =
             self.fold.intents.iter().rev().find(|i| i.0 == id).cloned()
             && h.is_ancestor(&commit, &tip).unwrap_or(false)
         {
             let t = &self.fold.tasks[&id];
+            let overridden = match &t.overridden {
+                Some((a, c)) if *a == t.attempt => c.clone(),
+                _ => BTreeSet::new(),
+            };
             let flags = match flags_between(
                 &h,
                 &self.deps.user,
@@ -1780,9 +1904,27 @@ impl Pending<'_> {
                 &self.deps.limits,
             ) {
                 Ok(f) => f,
-                Err(_) => t.flags.clone(),
+                Err(e) => {
+                    let flags = t.flags.clone();
+                    self.journal(&JournalEntry::Reconciled {
+                        report: format!(
+                            "{id} merge queue: the merged change's flags could not be \
+                             computed ({e}), so its result's flags stand in for them"
+                        ),
+                    })?;
+                    flags
+                }
             };
-            return self.finish(id, before, commit, pid, flags).await;
+            // What the result is built on, as the live merge flags it.
+            let t = &self.fold.tasks[&id];
+            let from = t
+                .reviewed
+                .as_ref()
+                .map_or(t.envelope.base_sha.clone(), |r| r.0.clone());
+            let built = built_on(&h, &self.fold.merges, &from).unwrap_or_default();
+            let flags = final_flags(flags, &built, &self.fold.plan, &overridden);
+            let logged = self.fold.merged.contains(&id);
+            return self.finish(id, before, commit, pid, flags, logged).await;
         }
         let t = &self.fold.tasks[&id];
         let (brief, step, kept, envelope) =
@@ -1895,20 +2037,8 @@ impl Pending<'_> {
             if merge::advance(&h, &self.fold.integration_ref, &commit, &tip).is_err() {
                 continue;
             }
-            let mut flags = merged_flags;
-            for s in built
-                .iter()
-                .filter(|s| supersede_at(&self.fold.plan, **s).is_some())
-            {
-                let f = Flag::BuiltOnSuperseded { step: *s };
-                if !flags.contains(&f) {
-                    flags.push(f);
-                }
-            }
-            if !overridden.is_empty() && !flags.contains(&Flag::GateOverride) {
-                flags.push(Flag::GateOverride);
-            }
-            return self.finish(id, tip, commit, pid, flags).await;
+            let flags = final_flags(merged_flags, &built, &self.fold.plan, &overridden);
+            return self.finish(id, tip, commit, pid, flags, false).await;
         }
         self.park(id, "merge_flaky")
     }
@@ -2015,7 +2145,8 @@ impl Pending<'_> {
         Ok(r)
     }
 
-    /// Step 7 for reconcile: `Merged`, the move, then the task's directory and pin go.
+    /// Step 7 for reconcile: `Merged` (unless `logged`: journalled before a crash), the
+    /// move, then the task's directory and pin go.
     async fn finish(
         &mut self,
         id: TaskId,
@@ -2023,19 +2154,26 @@ impl Pending<'_> {
         commit: GitSha,
         patch_id: String,
         flags: Vec<Flag>,
+        logged: bool,
     ) -> Result<Settled, String> {
-        self.journal(&JournalEntry::Merged {
-            task: id,
-            commit: commit.clone(),
-        })?;
+        if !logged {
+            self.journal(&JournalEntry::Merged {
+                task: id,
+                commit: commit.clone(),
+            })?;
+        }
         self.moved(id, TaskState::Merged, "MergedGatesPass")?;
+        self.fold.merged.insert(id);
         if let Some(t) = self.fold.tasks.get_mut(&id) {
             t.state = TaskState::Merged;
-            self.fold.merges.push(MergeRecord {
-                step: t.step,
-                commit: commit.clone(),
-                acceptance: t.brief.acceptance.clone(),
-            });
+            // A journalled `Merged` is in the fold's merges already.
+            if !logged {
+                self.fold.merges.push(MergeRecord {
+                    step: t.step,
+                    commit: commit.clone(),
+                    acceptance: t.brief.acceptance.clone(),
+                });
+            }
         }
         let dir = self
             .deps

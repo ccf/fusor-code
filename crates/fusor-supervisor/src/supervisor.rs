@@ -284,6 +284,10 @@ pub struct Supervisor {
     /// Run by the merge queue as it starts an entry, before anything else and whatever the
     /// task's cancel token says, for tests.
     pub(crate) merge_start: Mutex<Option<IdleHook>>,
+    /// Run by the merge queue between an entry's gates and its `MergeIntent`, for tests.
+    pub(crate) before_intent: Mutex<Option<IdleHook>>,
+    /// An error the merge queue's flags over the merged change return, for tests.
+    pub(crate) merge_flags_fault: Mutex<Option<String>>,
     /// Run by the merge queue between a merge's move to Merged and its event, for tests.
     pub(crate) before_merged_event: Mutex<Option<IdleHook>>,
     /// Run by a takeover's finish between its move and its result, for tests.
@@ -474,6 +478,8 @@ impl Supervisor {
             queue_wake: Arc::new(Notify::new()),
             before_advance: Mutex::new(None),
             merge_start: Mutex::new(None),
+            before_intent: Mutex::new(None),
+            merge_flags_fault: Mutex::new(None),
             before_merged_event: Mutex::new(None),
             before_takeover_result: Mutex::new(None),
             merge_wait: Mutex::new(crate::queue::MERGE_WAIT),
@@ -1105,11 +1111,13 @@ impl Supervisor {
                 user_channel: false,
                 policy_gen,
                 overlay: None,
+                session_live: false,
                 flags: Vec::new(),
                 reviewed: None,
                 merge_checks: BTreeMap::new(),
                 overridden: None,
                 merge_deferred: false,
+                deferral_told: None,
                 rebased: 0,
                 brief,
             },
@@ -1326,6 +1334,9 @@ impl Supervisor {
                 }
             }
             let outcome = self.run_sidekick(id, &note).await;
+            if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
+                t.session_live = false;
+            }
             let outcome = match outcome {
                 Ok(o) => o,
                 Err(e) => match self.move_task(id, Event::Crashed) {
@@ -1530,6 +1541,7 @@ impl Supervisor {
                 .map_err(|e| e.to_string())?;
             if let Some(t) = st.tasks.get_mut(&id) {
                 t.overlay = Some(overlay.clone());
+                t.session_live = true;
             }
             p
         };

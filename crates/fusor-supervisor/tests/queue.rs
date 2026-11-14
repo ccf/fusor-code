@@ -16,6 +16,7 @@ use fusor_agent::approval::nobody_can_answer;
 use fusor_agent::{Answer, Asker, Pause};
 use fusor_git::{BorrowerFactory, CheckoutFactory, TasksRoot};
 use fusor_protocol::journal::{AnswerSource, JournalEntry, RecordedAnswer};
+use fusor_protocol::plan::PlanEntry;
 use fusor_protocol::task::{Flag, GitSha, ProtectedClass, TaskBrief, TaskId, TaskState};
 use fusor_supervisor::IdleHook;
 use fusor_supervisor::Limits;
@@ -150,6 +151,41 @@ fn held(started: &Arc<AtomicBool>, release: &Arc<Notify>) -> IdleHook {
             r.notified().await
         })
     })
+}
+
+/// Task `task`'s last `MergeIntent` as `(tip_before, commit)`.
+fn intent_of(j: &[JournalEntry], task: u32) -> (GitSha, GitSha) {
+    j.iter()
+        .rev()
+        .find_map(|e| match e {
+            JournalEntry::MergeIntent {
+                task: t,
+                tip_before,
+                commit,
+                ..
+            } if *t == TaskId(task) => Some((tip_before.clone(), commit.clone())),
+            _ => None,
+        })
+        .expect("a merge intent")
+}
+
+/// How many `Merged` entries the journal holds for `task`.
+fn merged_count(j: &[JournalEntry], task: u32) -> usize {
+    j.iter()
+        .filter(|e| matches!(e, JournalEntry::Merged { task: t, .. } if *t == TaskId(task)))
+        .count()
+}
+
+/// How many `MergeIntent` entries the journal holds for `task`.
+fn intent_count(j: &[JournalEntry], task: u32) -> usize {
+    j.iter()
+        .filter(|e| matches!(e, JournalEntry::MergeIntent { task: t, .. } if *t == TaskId(task)))
+        .count()
+}
+
+/// Appends `e` to the lead session's journal, as a crash leaves it.
+fn journal_raw(h: &H, e: JournalEntry) {
+    h.repo.store.journal_append(h.lead.lock(), &e).unwrap();
 }
 
 /// The integration tip.
@@ -943,6 +979,86 @@ async fn a_lone_unavailable_entry_asks_again_at_the_leads_next_call() {
     assert_eq!(approvals[0].1, RecordedAnswer::Yes);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deferral_is_told_once_per_key() {
+    // An approver that can never answer: each of the lead's calls asks again, but only the
+    // first deferral of a key reaches the lead, so nothing wakes it again and again.
+    let approver = Scripted::yes();
+    for _ in 0..4 {
+        approver
+            .script
+            .lock()
+            .unwrap()
+            .push_back(nobody_can_answer());
+    }
+    let h = H::new(Opts {
+        approver: Some(approver),
+        ..Opts::default()
+    })
+    .await;
+    to_review_with(&h, "t1", BUILD, &build_brief()).await;
+    drain(&h).await;
+    accept(&h, "t1").await;
+    let first = h
+        .next_events()
+        .await
+        .expect("the deferral reaches the lead");
+    let text: String = first.iter().map(|e| e.text.clone()).collect();
+    assert!(text.contains("nobody could answer"), "{text}");
+    for n in 2..=4 {
+        h.inbox.before_call().await;
+        until(&format!("ask {n}"), || {
+            runtime_asks(&h).len() == n && h.sup.merging_for_tests().is_none()
+        })
+        .await;
+    }
+    assert!(!drain(&h).await.contains("nobody could answer"));
+    assert!(h.next_events().await.is_none());
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::MergeQueue));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_answer_after_the_task_left_the_queue_is_dropped() {
+    // The step is superseded while its merge-time ask is open: the task is in Lead
+    // decision when nobody turns out to be able to answer, so it is not deferred and the
+    // lead is not told it stays in the queue.
+    let asked = Arc::new(AtomicBool::new(false));
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let go_rx = std::sync::Mutex::new(go_rx);
+    let approver = Scripted::yes();
+    approver
+        .script
+        .lock()
+        .unwrap()
+        .push_back(nobody_can_answer());
+    let a = asked.clone();
+    *approver.on_ask.lock().unwrap() = Some(Box::new(move |_| {
+        a.store(true, Ordering::SeqCst);
+        let _ = go_rx.lock().unwrap().recv();
+    }));
+    let h = H::new(Opts {
+        approver: Some(approver),
+        ..Opts::default()
+    })
+    .await;
+    let s = to_review_with(&h, "t1", BUILD, &build_brief()).await;
+    accept(&h, "t1").await;
+    until("the merge-time ask", || asked.load(Ordering::SeqCst)).await;
+    let out = h
+        .tool(
+            "Plan",
+            json!({"action": "supersede", "step": s, "reason": "redo"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::LeadDecision));
+    drain(&h).await;
+    go_tx.send(()).unwrap();
+    until("the merge to end", || h.sup.merging_for_tests().is_none()).await;
+    assert!(!drain(&h).await.contains("nobody could answer"));
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::LeadDecision));
+}
+
 // ---- flags at merge time ----
 
 #[tokio::test(flavor = "multi_thread")]
@@ -965,6 +1081,53 @@ async fn a_flag_error_at_merge_fails_closed() {
     ));
     let ev = drain(&h).await;
     assert!(ev.contains("flags could not be computed"), "{ev}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flag_error_on_the_merged_change_fails_closed() {
+    // Step 0's flags are fine; only those over the merged change fail.
+    let h = H::new(Opts::default()).await;
+    to_review(&h, "t1", &[("done.txt", "done\n")], "test -f done.txt").await;
+    let before = tip(&h);
+    h.sup
+        .set_merge_flags_fault(Some("test: no merged flags".into()));
+    accept(&h, "t1").await;
+    until_state(&h, 1, TaskState::LeadDecision).await;
+    assert_eq!(tip(&h), before);
+    assert!(merge_records(&h.journal()).is_empty());
+    let ev = drain(&h).await;
+    assert!(
+        ev.contains("merged change's flags could not be computed"),
+        "{ev}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_ref_lock_is_flaky_at_once() {
+    // An advance that fails while the ref has not moved (a stale `.lock`) is no race: it is
+    // MergeFlaky at once, not five more rebases, gate runs and intents.
+    let h = H::new(Opts::default()).await;
+    let lock_file = h
+        .repo
+        .harness
+        .path()
+        .join(format!("{}.lock", h.sup.integration_ref()));
+    let l = lock_file.clone();
+    h.sup.set_before_advance(Box::new(move |_| {
+        let l = l.clone();
+        Box::pin(async move {
+            std::fs::create_dir_all(l.parent().unwrap()).unwrap();
+            std::fs::write(&l, "").unwrap();
+        })
+    }));
+    to_review(&h, "t1", &[("a.txt", "a\n")], "test -f a.txt").await;
+    let before = tip(&h);
+    accept(&h, "t1").await;
+    until_state(&h, 1, TaskState::LeadDecision).await;
+    // One try, and the once-more of MergeFlaky.
+    assert_eq!(intent_count(&h.journal(), 1), 2);
+    assert_eq!(tip(&h), before);
+    let _ = std::fs::remove_file(&lock_file);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1286,6 +1449,94 @@ async fn cancel_waits_for_a_merge_past_its_intent() {
     assert!(out.is_error, "{}", out.content);
     assert!(out.content.contains("merged"), "{}", out.content);
     assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Merged));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_before_the_intent_stops_the_merge() {
+    // Cancelled after its gates passed and before its intent: the merge sees it and stops.
+    let h = H::new(Opts::default()).await;
+    let (started, release) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+    h.sup.set_before_intent(held(&started, &release));
+    to_review(&h, "t1", &[("a.txt", "a\n")], "test -f a.txt").await;
+    let before = tip(&h);
+    accept(&h, "t1").await;
+    until("t1's gates to pass", || started.load(Ordering::SeqCst)).await;
+    let sup = h.sup.clone();
+    let tools = sup.lead_tools();
+    let ctx = h.ctx();
+    let cancel = tokio::spawn(async move {
+        let t = tools.iter().find(|t| t.name() == "Delegate").unwrap();
+        t.call(
+            json!({"action": "cancel", "task": "t1", "reason": "no"}),
+            &ctx,
+        )
+        .await
+    });
+    until_state(&h, 1, TaskState::Cancelled).await;
+    release.notify_one();
+    let out = cancel.await.unwrap();
+    assert!(!out.is_error, "{}", out.content);
+    assert!(!merge_records(&h.journal()).contains(&("intent", TaskId(1))));
+    assert_eq!(tip(&h), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebuild_leaves_a_merge_past_its_intent() {
+    // A policy rebuild that cannot build t1's sidekick policy does not cancel t1: it has no
+    // sidekick session, and its merge is past its intent.
+    let h = H::new(Opts::default()).await;
+    let (started, release) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+    h.sup.set_before_advance(held(&started, &release));
+    to_review(&h, "t1", &[("a.txt", "a\n")], "test -f a.txt").await;
+    accept(&h, "t1").await;
+    until("t1's merge intent", || started.load(Ordering::SeqCst)).await;
+    h.sup.set_worker_policy_fault(Some(TaskId(1)));
+    change_policy(&h).await;
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::MergeQueue));
+    release.notify_one();
+    until_state(&h, 1, TaskState::Merged).await;
+    assert_eq!(h.sup.merged_for_landing().len(), 1);
+    assert!(!moves(&h.journal()).iter().any(|m| m.3 == "Cancel"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebuild_leaves_a_queued_entry() {
+    // Accepted and waiting in the queue, t1 runs no sidekick: a rebuild that cannot build
+    // its sidekick policy leaves it to merge.
+    let h = H::new(Opts::default()).await;
+    h.sup.hold_queue_for_tests(true);
+    to_review(&h, "t1", &[("a.txt", "a\n")], "test -f a.txt").await;
+    accept(&h, "t1").await;
+    h.sup.set_worker_policy_fault(Some(TaskId(1)));
+    change_policy(&h).await;
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::MergeQueue));
+    h.sup.hold_queue_for_tests(false);
+    until_state(&h, 1, TaskState::Merged).await;
+    assert!(!moves(&h.journal()).iter().any(|m| m.3 == "Cancel"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_move_to_merged_neither_lands_nor_retires() {
+    // Past its intent the task must still be in Merge queue when it merges. If something
+    // moved it anyway, the merge is journalled as the breach it is: not handed to landing,
+    // and its directory and pin are kept.
+    let h = H::new(Opts::default()).await;
+    let (started, release) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+    h.sup.set_before_advance(held(&started, &release));
+    to_review(&h, "t1", &[("a.txt", "a\n")], "test -f a.txt").await;
+    accept(&h, "t1").await;
+    until("t1's merge intent", || started.load(Ordering::SeqCst)).await;
+    h.sup.cancel_unchecked_for_tests(TaskId(1));
+    release.notify_one();
+    until("the merge to end", || h.sup.merging_for_tests().is_none()).await;
+    assert!(h.sup.merged_for_landing().is_empty());
+    assert!(h.task_dir(1).is_dir());
+    let pin = format!("refs/fusor/base/{}/t1", h.lead_id());
+    assert!(h.repo.harness.resolve(&pin).unwrap().is_some());
+    assert!(h.journal().iter().any(|e| matches!(
+        e,
+        JournalEntry::Reconciled { report } if report.contains("could not move to Merged")
+    )));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1665,6 +1916,207 @@ async fn reconcile_parks_conflicts_and_changed_patches() {
     assert_eq!(tip(&h), moved_tip);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_rolls_forward_an_advanced_intent() {
+    // A crash after the advance and before `Merged`: the tip holds the intent's commit, so
+    // reconcile finishes the merge once, and a second reconcile does nothing.
+    let h = H::new(Opts::default()).await;
+    let (started, release) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+    h.sup.set_before_advance(held(&started, &release));
+    to_review(&h, "t1", &[("done.txt", "done\n")], "test -f done.txt").await;
+    accept(&h, "t1").await;
+    until("t1's merge intent", || started.load(Ordering::SeqCst)).await;
+    let (before, commit) = intent_of(&h.journal(), 1);
+    h.repo
+        .harness
+        .update_ref(h.sup.integration_ref(), &commit, Some(&before))
+        .unwrap();
+    let deps = queue_deps(&h);
+    let merged = MergeQueue::finish_pending(h.lead.lock(), &deps)
+        .await
+        .unwrap();
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].commit, commit);
+    assert_eq!(merged[0].tip_before, before);
+    assert_eq!(tip(&h), commit);
+    assert_eq!(merged_count(&h.journal(), 1), 1);
+    let again = MergeQueue::finish_pending(h.lead.lock(), &deps)
+        .await
+        .unwrap();
+    assert!(again.is_empty());
+    assert_eq!(merged_count(&h.journal(), 1), 1);
+    assert_eq!(tip(&h), commit);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_reruns_an_intent_never_advanced() {
+    // A crash after the intent and before the advance: the tip does not hold it, so the
+    // entry runs again and merges once.
+    let h = H::new(Opts::default()).await;
+    let (started, release) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+    h.sup.set_before_advance(held(&started, &release));
+    to_review(&h, "t1", &[("done.txt", "done\n")], "test -f done.txt").await;
+    let before = tip(&h);
+    accept(&h, "t1").await;
+    until("t1's merge intent", || started.load(Ordering::SeqCst)).await;
+    assert_eq!(tip(&h), before);
+    let deps = queue_deps(&h);
+    let merged = MergeQueue::finish_pending(h.lead.lock(), &deps)
+        .await
+        .unwrap();
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].tip_before, before);
+    assert_eq!(tip(&h), merged[0].commit);
+    assert_eq!(merged_count(&h.journal(), 1), 1);
+    assert!(
+        MergeQueue::finish_pending(h.lead.lock(), &deps)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(merged_count(&h.journal(), 1), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_does_not_journal_merged_twice() {
+    // A crash after `Merged` and before its move: reconcile finishes the move and returns
+    // the merge, without a second `Merged`.
+    let h = H::new(Opts::default()).await;
+    let (started, release) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+    h.sup.set_before_advance(held(&started, &release));
+    to_review(&h, "t1", &[("done.txt", "done\n")], "test -f done.txt").await;
+    accept(&h, "t1").await;
+    until("t1's merge intent", || started.load(Ordering::SeqCst)).await;
+    let (before, commit) = intent_of(&h.journal(), 1);
+    h.repo
+        .harness
+        .update_ref(h.sup.integration_ref(), &commit, Some(&before))
+        .unwrap();
+    journal_raw(
+        &h,
+        JournalEntry::Merged {
+            task: TaskId(1),
+            commit: commit.clone(),
+        },
+    );
+    let merged = MergeQueue::finish_pending(h.lead.lock(), &queue_deps(&h))
+        .await
+        .unwrap();
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].commit, commit);
+    let j = h.journal();
+    assert_eq!(merged_count(&j, 1), 1);
+    assert!(moved(
+        &j,
+        1,
+        TaskState::MergeQueue,
+        TaskState::Merged,
+        "MergedGatesPass"
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_roll_forward_keeps_built_on_superseded() {
+    // t2, built on t1's superseded step and kept, crashed after its advance: the rolled
+    // forward merge carries BuiltOnSuperseded, as the live merge would.
+    let h = H::new(Opts::default()).await;
+    let s1 = to_review(&h, "t1", &[("a.txt", "a\n")], "test -f a.txt").await;
+    accept(&h, "t1").await;
+    until_state(&h, 1, TaskState::Merged).await;
+    to_review(&h, "t2", &[("b.txt", "b\n")], "test -f b.txt").await;
+    let out = h
+        .tool(
+            "Plan",
+            json!({"action": "supersede", "step": s1, "reason": "redo"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    accept(&h, "t2").await;
+    until_state(&h, 2, TaskState::LeadDecision).await;
+    let (started, release) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+    h.sup.set_before_advance(held(&started, &release));
+    let out = review(&h, "keep_superseded", "t2", json!({})).await;
+    assert!(!out.is_error, "{}", out.content);
+    until("t2's merge intent", || started.load(Ordering::SeqCst)).await;
+    let (before, commit) = intent_of(&h.journal(), 2);
+    h.repo
+        .harness
+        .update_ref(h.sup.integration_ref(), &commit, Some(&before))
+        .unwrap();
+    let merged = MergeQueue::finish_pending(h.lead.lock(), &queue_deps(&h))
+        .await
+        .unwrap();
+    assert_eq!(merged.len(), 1);
+    let f = Flag::BuiltOnSuperseded {
+        step: s1.parse().unwrap(),
+    };
+    assert!(merged[0].flags.contains(&f), "{:?}", merged[0].flags);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_judges_supersedes_as_the_live_queue_does() {
+    // Its own step superseded after the crash: Parked "superseded".
+    let h = H::new(Opts::default()).await;
+    h.sup.hold_queue_for_tests(true);
+    let s = to_review(&h, "t1", &[("a.txt", "a\n")], "test -f a.txt").await;
+    accept(&h, "t1").await;
+    journal_raw(
+        &h,
+        JournalEntry::Plan {
+            entry: PlanEntry::Supersede {
+                step: s.parse().unwrap(),
+                by: None,
+                reason: "redo".into(),
+            },
+        },
+    );
+    let merged = MergeQueue::finish_pending(h.lead.lock(), &queue_deps(&h))
+        .await
+        .unwrap();
+    assert!(merged.is_empty());
+    assert_eq!(parks(&h.journal()), vec![(TaskId(1), "superseded".into())]);
+
+    // Built on a superseded step: Parked "built_on_superseded"; kept: it merges.
+    for keep in [false, true] {
+        let h = H::new(Opts::default()).await;
+        let s1 = to_review(&h, "t1", &[("a.txt", "a\n")], "test -f a.txt").await;
+        accept(&h, "t1").await;
+        until_state(&h, 1, TaskState::Merged).await;
+        to_review(&h, "t2", &[("b.txt", "b\n")], "test -f b.txt").await;
+        let out = h
+            .tool(
+                "Plan",
+                json!({"action": "supersede", "step": s1, "reason": "redo"}),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        if keep {
+            accept(&h, "t2").await;
+            until_state(&h, 2, TaskState::LeadDecision).await;
+            h.sup.hold_queue_for_tests(true);
+            let out = review(&h, "keep_superseded", "t2", json!({})).await;
+            assert!(!out.is_error, "{}", out.content);
+        } else {
+            h.sup.hold_queue_for_tests(true);
+            accept(&h, "t2").await;
+        }
+        assert_eq!(h.sup.task_state(TaskId(2)), Some(TaskState::MergeQueue));
+        let merged = MergeQueue::finish_pending(h.lead.lock(), &queue_deps(&h))
+            .await
+            .unwrap();
+        if keep {
+            assert_eq!(merged.len(), 1, "{:?}", parks(&h.journal()));
+            assert_eq!(merged[0].task, TaskId(2));
+        } else {
+            assert!(merged.is_empty());
+            assert_eq!(
+                parks(&h.journal()),
+                vec![(TaskId(2), "built_on_superseded".into())]
+            );
+        }
+    }
+}
+
 /// A commit on `parent` writing each `(path, content)`, straight into the harness repo.
 fn harness_commit(h: &H, parent: &GitSha, files: &[(&str, &str)]) -> GitSha {
     let name = format!("refs/fusor/test/{}", fastrand_n());
@@ -1678,4 +2130,18 @@ fn harness_commit(h: &H, parent: &GitSha, files: &[(&str, &str)]) -> GitSha {
     }
     h.repo.harness.fast_import(s.as_bytes()).unwrap();
     h.repo.harness.resolve(&name).unwrap().unwrap()
+}
+
+// ---- the queue's task ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_queue_task_ends_with_the_supervisor() {
+    // Idle on its wake when the supervisor goes, the queue's task ends rather than wait
+    // for good.
+    let h = H::new(Opts::default()).await;
+    let wake = h.sup.queue_wake_for_tests();
+    let weak = Arc::downgrade(&h.sup);
+    drop(h);
+    until("the supervisor to drop", || weak.upgrade().is_none()).await;
+    until("the queue's task to end", || Arc::strong_count(&wake) == 1).await;
 }
