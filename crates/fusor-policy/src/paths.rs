@@ -100,6 +100,15 @@ const PROTECTED_FILES: &[&str] = &[
 /// decomposed form. NFKC also folds names APFS keeps apart (fullwidth letters), which only
 /// matters where matching more denies more. An ASCII string folds to its ASCII lowercase.
 pub fn fold(s: &str) -> String {
+    // NFKC leaves ASCII as it is and the full case fold of ASCII is its lowercase, so an
+    // ASCII string skips the normalisation (a test pins the two paths together).
+    if s.is_ascii() {
+        return s.to_ascii_lowercase();
+    }
+    fold_unicode(s)
+}
+
+fn fold_unicode(s: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     let compat: String = s.nfkc().collect();
     caseless::default_case_fold_str(&compat).nfkc().collect()
@@ -108,7 +117,37 @@ pub fn fold(s: &str) -> String {
 /// The full case fold alone, as names were compared before [`fold`]. Exemptions use only
 /// this narrow form.
 pub(crate) fn case_fold(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_ascii_lowercase();
+    }
     caseless::default_case_fold_str(s)
+}
+
+/// The forms of `s` a check that denies compares in ([`FOLDS`]), each once: an ASCII
+/// string has one, its ASCII lowercase, since every fold gives that.
+pub(crate) fn fold_forms(s: &str) -> Vec<String> {
+    if s.is_ascii() {
+        return vec![s.to_ascii_lowercase()];
+    }
+    let (narrow, wide) = (case_fold(s), fold_unicode(s));
+    if narrow == wide {
+        vec![narrow]
+    } else {
+        vec![narrow, wide]
+    }
+}
+
+/// The folds a check over `paths` needs: one when every path is ASCII (every fold gives
+/// the same string), otherwise [`FOLDS`].
+pub(crate) fn folds_for(paths: &[&Path]) -> &'static [Fold] {
+    if paths
+        .iter()
+        .all(|p| p.as_os_str().as_encoded_bytes().is_ascii())
+    {
+        &FOLDS[..1]
+    } else {
+        &FOLDS
+    }
 }
 
 /// A way to fold names for comparison.
@@ -131,7 +170,7 @@ pub fn is_secret_path(p: &Path, home: &Path, fusor_dir: &Path) -> bool {
     let p = normalize(p);
     p.components()
         .any(|c| is_env_name(&c.as_os_str().to_string_lossy()))
-        || FOLDS
+        || folds_for(&[&p, home, fusor_dir])
             .iter()
             .any(|&f| secret_path_in(&p, home, fusor_dir, f))
 }
@@ -158,18 +197,20 @@ fn secret_path_in(p: &Path, home: &Path, fusor_dir: &Path, f: Fold) -> bool {
 /// exceptions in the narrow form ([`case_fold`]), so a look-alike such as a fullwidth
 /// `.env.ｅxample` stays secret.
 pub(crate) fn is_env_name(name: &str) -> bool {
-    let env = FOLDS.iter().any(|f| {
-        let n = f(name);
-        n == ".env" || n.starts_with(".env.")
-    });
-    env && !ENV_EXCEPTIONS.contains(&case_fold(name).as_str())
+    // An ASCII name folds to its lowercase, which starts with `.env` only after a `.`.
+    if name.is_ascii() && !name.starts_with('.') {
+        return false;
+    }
+    let forms = fold_forms(name);
+    let env = forms.iter().any(|n| n == ".env" || n.starts_with(".env."));
+    env && !ENV_EXCEPTIONS.contains(&forms[0].as_str())
 }
 
 /// Whether `dir` is, or is an ancestor of, a secret under home, Fusor's trust file or a
 /// `/proc` secret, so a recursive reader given `dir` reaches it. `.env` files are left
 /// out: every directory may hold one.
 pub(crate) fn holds_secret(dir: &Path, home: &Path, fusor_dir: &Path) -> bool {
-    FOLDS
+    folds_for(&[dir, home, fusor_dir])
         .iter()
         .any(|&f| holds_secret_in(dir, home, fusor_dir, f))
 }
@@ -257,7 +298,8 @@ pub(crate) fn has_glob(s: &str) -> bool {
 
 fn component_matches(pattern: &str, name: &str) -> bool {
     if !has_glob(pattern) {
-        return FOLDS.iter().any(|f| f(pattern) == f(name));
+        let names = fold_forms(name);
+        return fold_forms(pattern).iter().any(|p| names.contains(p));
     }
     if name.starts_with('.') && !pattern.starts_with('.') {
         return false;
@@ -277,7 +319,7 @@ fn component_matches(pattern: &str, name: &str) -> bool {
 /// at any depth below the project root (or anywhere in the path outside it), or anything
 /// under `fusor_dir`.
 pub(crate) fn is_protected_path(p: &Path, project_root: &Path, fusor_dir: &Path) -> bool {
-    FOLDS
+    folds_for(&[p, project_root, fusor_dir])
         .iter()
         .any(|&f| protected_path_in(p, project_root, fusor_dir, f))
 }
@@ -567,7 +609,7 @@ const SCAN_ENTRIES: usize = 20_000;
 /// the example, sample and template names), SSH private keys, key and certificate stores
 /// (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.keystore`) and credential files.
 pub fn secret_file_name(name: &str) -> bool {
-    is_env_name(name) || FOLDS.iter().any(|f| secret_name_in(&f(name)))
+    is_env_name(name) || fold_forms(name).iter().any(|n| secret_name_in(n))
 }
 
 /// The secret file names other than `.env`, for a name already folded.
@@ -813,13 +855,14 @@ pub(crate) fn in_git_dir(path: &Path) -> bool {
             .any(|n| std::fs::symlink_metadata(d.join(n)).is_ok())
     };
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
-    if name
-        .as_deref()
-        .is_some_and(|n| FOLDS.iter().any(|f| GIT_DIR_FILES.contains(&f(n).as_str())))
-    {
+    if name.as_deref().is_some_and(|n| {
+        fold_forms(n)
+            .iter()
+            .any(|f| GIT_DIR_FILES.contains(&f.as_str()))
+    }) {
         return true;
     }
-    if name.is_some_and(|n| FOLDS.iter().any(|f| f(&n) == "config"))
+    if name.is_some_and(|n| fold_forms(&n).iter().any(|f| f == "config"))
         && path.parent().is_some_and(has_head)
     {
         return true;
@@ -981,5 +1024,105 @@ mod tests {
                 assert!(is_protected_path(&p, root, fusor), "{p:?}");
             }
         }
+    }
+
+    /// The ASCII fast paths give what the full folds give: for every ASCII string the
+    /// case fold, NFKC and the NFD/fold/NFC form are its ASCII lowercase, and the secret
+    /// and env name checks agree with their reading under every fold (PR #50, CI timing).
+    #[test]
+    fn ascii_fast_paths_match_the_full_folds() {
+        use super::{FOLDS, case_fold, fold_forms, fold_unicode, is_env_name, secret_name_in};
+        let canonical = |s: &str| -> String {
+            let d: String = s.nfd().collect();
+            caseless::default_case_fold_str(&d).nfc().collect()
+        };
+        let ascii: Vec<String> = (0u8..128)
+            .flat_map(|a| (0u8..128).map(move |b| format!("{}{}", a as char, b as char)))
+            .collect();
+        for s in &ascii {
+            assert_eq!(fold(s), fold_unicode(s), "{s:?}");
+            assert_eq!(case_fold(s), caseless::default_case_fold_str(s), "{s:?}");
+            assert_eq!(canonical(s), s.to_ascii_lowercase(), "{s:?}");
+        }
+        // The name checks against a slow reading: every fold, no shortcut.
+        let slow_env = |name: &str| {
+            let env = FOLDS.iter().any(|f| {
+                let n = f(name);
+                n == ".env" || n.starts_with(".env.")
+            });
+            env && !super::ENV_EXCEPTIONS.contains(&caseless::default_case_fold_str(name).as_str())
+        };
+        let slow_secret =
+            |name: &str| slow_env(name) || FOLDS.iter().any(|f| secret_name_in(&f(name)));
+        let bases = [
+            ".env",
+            ".env.local",
+            ".env.example",
+            ".env.sample",
+            ".env.template",
+            "env",
+            ".envrc",
+            "id_rsa",
+            "id_rsa.pub",
+            "id_ed25519",
+            "x.pem",
+            "x.key",
+            "a.p12",
+            "b.pfx",
+            "k.keystore",
+            "credentials",
+            "credentials.json",
+            ".netrc",
+            ".npmrc",
+            ".pypirc",
+            ".git-credentials",
+            "README.md",
+            "main.rs",
+            "f0.rs",
+            ".gitignore",
+            "config",
+            "HEAD",
+        ];
+        let mut names: Vec<String> = Vec::new();
+        for b in bases {
+            names.extend([
+                b.to_owned(),
+                b.to_ascii_uppercase(),
+                format!("x{b}"),
+                format!("{b}x"),
+                b.replace('s', "\u{17F}"),
+                b.replace('e', "\u{FF45}"),
+                format!("{b}\u{301}"),
+                b.replace('k', "\u{212A}"),
+            ]);
+        }
+        names.extend(ascii.iter().cloned());
+        for n in &names {
+            assert_eq!(is_env_name(n), slow_env(n), "{n:?}");
+            assert_eq!(secret_file_name(n), slow_secret(n), "{n:?}");
+            let forms = fold_forms(n);
+            for f in FOLDS {
+                assert!(forms.contains(&f(n)), "{n:?}");
+            }
+        }
+    }
+
+    /// The name and path checks a search makes per file stay cheap (PR #50, CI timing):
+    /// 20,000 of each run well within the bound in a debug build.
+    #[test]
+    fn per_file_secret_checks_are_cheap() {
+        let (home, fusor) = (Path::new("/hm/u"), Path::new("/hm/u/.fusor"));
+        let start = std::time::Instant::now();
+        let mut hits = 0;
+        for i in 0..20_000 {
+            let name = format!("f{i}.rs");
+            hits += usize::from(secret_file_name(&name));
+            let p = Path::new("/w/r/a/b/c/d/e/d1").join(&name);
+            hits += usize::from(super::is_secret_path(&p, home, fusor));
+        }
+        assert_eq!(hits, 0);
+        let took = start.elapsed();
+        // About 0.1 s with the ASCII fast paths and 1.1 s without them, in a debug build.
+        assert!(took < std::time::Duration::from_millis(500), "{took:?}");
     }
 }

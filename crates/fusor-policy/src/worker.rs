@@ -312,7 +312,13 @@ fn within(path: &Path, anchors: &[PathBuf]) -> bool {
 /// tests), and NFKC composes `x` and a combining mark where the case fold alone does not.
 fn folds(p: &Path) -> [PathBuf; 3] {
     use unicode_normalization::UnicodeNormalization;
-    let decomposed: String = p.to_string_lossy().nfd().collect();
+    // Every form of an ASCII path is its ASCII lowercase.
+    let text = p.to_string_lossy();
+    if text.is_ascii() {
+        let lower = PathBuf::from(text.to_ascii_lowercase());
+        return [lower.clone(), lower.clone(), lower];
+    }
+    let decomposed: String = text.nfd().collect();
     let canonical = caseless::default_case_fold_str(&decomposed)
         .nfc()
         .collect::<String>();
