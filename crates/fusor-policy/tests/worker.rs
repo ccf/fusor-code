@@ -1804,3 +1804,302 @@ fn bash_toolchain_directory_reads_skip_secret_files() {
         Decision::Allow
     );
 }
+
+#[test]
+fn look_alike_names_get_no_reader_or_cd_exemption_under_the_tasks_root() {
+    // Being a known reader, a `cd`, or `echo` (whose words are not paths) skips the
+    // tasks-root write check, so those need the exact bare word: a look-alike that only the
+    // fold or lowercasing turns into one is checked like any other command.
+    let e = Env::new();
+    fs::write(e.task.join("notes/x"), "x").unwrap();
+    let base = e.lead(&[], PermissionMode::BypassPermissions, false);
+    let overlay = PolicyOverlay::default();
+    overlay.set_write_roots(vec![e.work.clone()]);
+    let p = overlay.apply(&base, None);
+    for cmd in ["cat ../notes/x", "cd ../notes", "echo ../notes/x"] {
+        assert_eq!(bash(&p, cmd, &e.work), Decision::Allow, "{cmd}");
+    }
+    for cmd in [
+        // Exact bare words only: `CAT` is not `cat` on a case-sensitive file system.
+        "CAT ../notes/x",
+        "\u{FF43}at ../notes/x",
+        "\u{17F}tat ../notes/x",
+        "\u{FF43}\u{FF44} ../notes",
+        "\u{FF50}ushd ../notes",
+        "\u{FF45}cho ../notes/x",
+    ] {
+        assert_ask(&bash(&p, cmd, &e.work));
+    }
+}
+
+/// A never-write path matches in every form any fold gives: the case fold alone (around
+/// the combining iota subscript it equates names the others keep apart), and NFKC (which
+/// equates fullwidth letters).
+#[test]
+fn never_write_matches_in_every_fold() {
+    let e = Env::new();
+    for (root, spelled) in [
+        ("\u{345}\u{301}", "\u{3B9}\u{301}"),
+        ("repo2", "\u{FF52}\u{FF45}\u{FF50}\u{FF4F}2"),
+    ] {
+        let root = e.base.join(root);
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let lead = e.lead(&[], PermissionMode::BypassPermissions, false);
+        let p = Policy::for_worker(
+            &lead,
+            &e.task,
+            &e.work,
+            &e.paths(),
+            &root,
+            &Capabilities::default(),
+        )
+        .unwrap();
+        let other = e.base.join(spelled);
+        assert_deny_with(
+            &write(&p, &other.join("x"), &e.work),
+            "a sidekick cannot write",
+        );
+    }
+}
+
+/// A toolchain file the case fold names a secret stays one where NFKC would compose a
+/// combining mark into the name.
+#[test]
+fn toolchain_secrets_match_in_either_fold() {
+    use fusor_policy::is_toolchain_secret;
+    assert!(is_toolchain_secret(Path::new("/hm/u/.cargo/id_rsa\u{300}")));
+    assert!(is_toolchain_secret(Path::new("/hm/u/.cargo/.SSH/y")));
+    assert!(is_toolchain_secret(Path::new("/hm/u/.cargo/\u{FF54}oken")));
+}
+/// A worker's `cd` writes nothing, so that is read from the name narrowly: a look-alike
+/// that only the fold makes a `cd` has its words checked as writes.
+#[test]
+fn a_look_alike_cd_is_checked_as_a_write_in_a_worker() {
+    let e = Env::new();
+    let p = e.worker(PermissionMode::BypassPermissions, false);
+    assert_ask(&bash(&p, "cd ../../t2", &e.work));
+    assert_deny_with(
+        &bash(&p, "\u{FF43}\u{FF44} ../../t2", &e.work),
+        "a sidekick cannot write",
+    );
+}
+
+/// Review B1 and P1: being a known reader, a `cd`, or a command whose words are not paths
+/// skips the tasks-root write checks, so it is read from the exact bare word: an agent's
+/// own `./nohup`, `./echo`, `./cat`, `/tmp/x/env` or a folded look-alike never earns it.
+#[test]
+fn exemptions_need_the_exact_bare_word() {
+    let e = Env::new();
+    fs::write(e.sibling.join("work/f"), "x").unwrap();
+    // A sidekick, from its work/, onto its sibling's work/.
+    let p = e.worker(PermissionMode::BypassPermissions, false);
+    let t = "../../t2/work/f";
+    // `echo`'s words are not paths: the exact word keeps its exemption.
+    assert_eq!(bash(&p, &format!("echo {t}"), &e.work), Decision::Allow);
+    for cmd in [
+        format!("./nohup echo {t}"),
+        format!("./NOHUP echo {t}"),
+        format!("./timeout 5 echo {t}"),
+        format!("./env echo {t}"),
+        format!("./nohup printf %s {t}"),
+        format!("./echo {t}"),
+        format!("/tmp/x/nohup echo {t}"),
+        format!("./\u{FF45}cho {t}"),
+    ] {
+        let d = bash(&p, &cmd, &e.work);
+        assert!(matches!(d, Decision::Deny { .. }), "{cmd}: {d:?}");
+    }
+    // A lead, onto a sibling task's file.
+    let p = e.lead(&[], PermissionMode::BypassPermissions, false);
+    let f = e.sibling.join("work/f");
+    let f = f.display();
+    for cmd in [
+        format!("./nohup cat {f}"),
+        format!("./nohup echo {f}"),
+        format!("/tmp/x/nohup cat {f}"),
+        format!("/tmp/env/env ./cat {f}"),
+        format!("/tmp/x/nohup grep x {f}"),
+        format!("/tmp/x/nohup ./cd {f}"),
+        format!("./\u{FF43}at {f}"),
+        format!("./\u{FF45}cho {f}"),
+        format!("./\u{FF47}rep x {f}"),
+        format!("\u{FF43}\u{FF44} {f}"),
+        format!("\u{17F}tat {f}"),
+        format!("./cat {f}"),
+        format!("./echo {f}"),
+        format!("./grep x {f}"),
+        format!("./cd {f}"),
+        format!("CD {f}"),
+        format!("NOHUP cat {f}"),
+        // A program's text is not a path only for the exact bare word.
+        format!("./sed {f} a"),
+        format!("SED {f} a"),
+        format!("./rg {f} a"),
+        // A `cd` past a path-qualified or folded wrapper is no `cd`.
+        format!("./nohup cd {f}"),
+        format!("NOHUP cd {f}"),
+    ] {
+        assert_ask(&bash(&p, &cmd, &e.repo));
+    }
+    // A searcher's first operand is its pattern, not a directory to scan, only for the
+    // exact bare word past exact wrappers.
+    let h = e.home.display();
+    // `env -P DIR` and `-a NAME` take a value, so the reader past them is found.
+    for cmd in [
+        format!("./nohup rg {h}"),
+        format!("NOHUP rg {h}"),
+        format!("env -P /x rg x {h}"),
+        format!("env -a x rg x {h}"),
+        format!("env -iP /x rg x {h}"),
+    ] {
+        assert_ask(&bash(&p, &cmd, &e.repo));
+    }
+    // In a sidekick, a `cd` past a path-qualified or folded wrapper is checked as a write.
+    let p = e.worker(PermissionMode::BypassPermissions, false);
+    for cmd in ["./nohup cd ../../t2/work", "NOHUP cd ../../t2/work"] {
+        assert_deny_with(&bash(&p, cmd, &e.work), "a sidekick cannot write");
+    }
+}
+
+/// Review Q4: only an exact `cd`, `pushd` or `popd` moves the tracked directory. A name
+/// that is one only folded or by path (`CD` is not the builtin) adds its target as a
+/// possible directory, and later relative words are judged from where the shell really is.
+#[test]
+fn only_an_exact_cd_moves_the_tracked_directory() {
+    let e = Env::new();
+    fs::write(e.sibling.join("work/f"), "x").unwrap();
+    fs::create_dir_all(e.repo.join("a")).unwrap();
+    let p = e.lead(&[], PermissionMode::BypassPermissions, false);
+    // A wrapper other than `builtin` or `command` execs an external `cd`, which never
+    // moves the shell (re-review blocker).
+    for cd in [
+        "CD",
+        "\u{FF43}\u{FF44}",
+        "NOHUP cd",
+        "/usr/bin/cd",
+        "./cd",
+        "nohup cd",
+        "timeout 5 cd",
+        "env cd",
+        "env FOO=1 cd",
+        "nice -n 5 cd",
+    ] {
+        let cmd = format!("{cd} a; cd ..; rm state/tasks/s1/t2/work/f");
+        let d = bash(&p, &cmd, &e.repo);
+        assert_ne!(d, Decision::Allow, "{cmd}");
+    }
+    // A bare cd, alone or behind `builtin` or `command`, still moves it.
+    for cd in ["cd", "builtin cd", "command cd", "builtin command cd"] {
+        let cmd = format!("{cd} a; cd ..; rm f2");
+        let d = bash(&p, &cmd, &e.repo);
+        assert_eq!(d, Decision::Allow, "{cmd}");
+    }
+}
+
+/// PR #50 review (G2): `command -p cd`, `command -- cd` and `builtin -- cd` run the
+/// builtin and move the shell. A `cd` that may or may not move it (`CD`, `nohup cd`) forks
+/// the possible directories: every later `cd` applies to each, and every later path is
+/// checked against each.
+#[test]
+fn a_doubtful_cd_forks_the_possible_directories() {
+    let e = Env::new();
+    fs::write(e.sibling.join("work/f"), "x").unwrap();
+    fs::create_dir_all(e.repo.join("a/b")).unwrap();
+    let p = e.lead(&[], PermissionMode::BypassPermissions, false);
+    // From repo/a (moved, then `cd ..`) and from the base (not moved, then `cd ..`).
+    let moved = "../../state/tasks/s1/t2/work/f";
+    let stayed = "state/tasks/s1/t2/work/f";
+    for cd in [
+        "command -p cd",
+        "command -- cd",
+        "builtin -- cd",
+        "command -p -- cd",
+    ] {
+        let cmd = format!("{cd} a/b; cd ..; rm {moved}");
+        let d = bash(&p, &cmd, &e.repo);
+        assert!(!matches!(d, Decision::Allow), "{cmd}: {d:?}");
+    }
+    for cd in [
+        "CD",
+        "nohup cd",
+        "NOHUP cd",
+        "/usr/bin/cd",
+        "env cd",
+        "command -x cd",
+    ] {
+        for tail in [moved, stayed] {
+            let cmd = format!("{cd} a/b; cd ..; rm {tail}");
+            let d = bash(&p, &cmd, &e.repo);
+            assert!(!matches!(d, Decision::Allow), "{cmd}: {d:?}");
+        }
+    }
+    // `builtin --` was read as running `--`, so that reading is followed too.
+    let cmd = format!("builtin -- cd a/b; cd ..; rm {stayed}");
+    assert!(!matches!(bash(&p, &cmd, &e.repo), Decision::Allow), "{cmd}");
+    // A plain builtin cd still moves only the one way.
+    assert_eq!(
+        bash(&p, "command -p cd a/b; cd ..; rm f2", &e.repo),
+        Decision::Allow
+    );
+    // `command -v cd` only describes it.
+    assert_eq!(
+        bash(&p, "command -v cd; cd a; rm f2", &e.repo),
+        Decision::Allow
+    );
+    // `command -p cd` is certain, so nothing after it waits for a person; a doubtful
+    // `cd` taints what follows.
+    let p = e.lead(
+        &["Bash(cd *)", "Bash(rm *)"],
+        PermissionMode::Default,
+        false,
+    );
+    for cd in ["cd", "command -p cd", "command -- cd", "builtin cd"] {
+        let cmd = format!("{cd} a/b && rm f2");
+        assert_eq!(bash(&p, &cmd, &e.repo), Decision::Allow, "{cmd}");
+    }
+    for cd in ["CD", "nohup cd", "builtin -- cd"] {
+        let cmd = format!("{cd} a/b && rm f2");
+        assert!(
+            matches!(bash(&p, &cmd, &e.repo), Decision::Ask { .. }),
+            "{cmd}"
+        );
+    }
+}
+
+/// PR #50 review (G2): too many possible directories to follow make the directory
+/// unknown, and a relative path then asks (or, in a sidekick, is refused).
+#[test]
+fn too_many_possible_directories_make_the_directory_unknown() {
+    let e = Env::new();
+    fs::create_dir_all(e.repo.join("a")).unwrap();
+    let forks = "CD a; CD b; ".repeat(4);
+    let p = e.lead(&[], PermissionMode::BypassPermissions, false);
+    let d = bash(&p, &format!("{forks}rm f"), &e.repo);
+    assert!(matches!(d, Decision::Ask { .. }), "{d:?}");
+    let p = e.worker(PermissionMode::BypassPermissions, false);
+    assert_deny_with(
+        &bash(&p, &format!("{forks}rm f"), &e.work),
+        "a sidekick cannot",
+    );
+}
+
+/// PR #50 review (Greptile round 3): a runner is seen through as a wrapper and still
+/// judged as a program, so its own hazards (an option before the command, runners
+/// nested too deep) stand in a sidekick.
+#[test]
+fn runners_keep_their_hazards_when_seen_through() {
+    let e = Env::new();
+    let p = e.worker(PermissionMode::BypassPermissions, false);
+    for cmd in [
+        "uv run --with x ls".to_owned(),
+        format!("{}ls", "uv run ".repeat(5)),
+    ] {
+        let d = bash(&p, &cmd, &e.work);
+        assert!(!matches!(d, Decision::Allow), "{cmd}: {d:?}");
+    }
+    assert_eq!(bash(&p, "uv run ls", &e.work), Decision::Allow);
+    // A unique prefix of a long option that takes a value (`--uns` for `--unset`).
+    let p = e.lead(&[], PermissionMode::BypassPermissions, false);
+    let h = e.home.display();
+    assert_ask(&bash(&p, &format!("env --uns X rg x {h}"), &e.repo));
+}

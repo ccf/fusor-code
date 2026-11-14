@@ -16,7 +16,8 @@ use crate::lexer::lex;
 use crate::readonly::harmless_prefix;
 use crate::rule::{Rule, parse_rule};
 use crate::shell::{
-    Redirect, SHELLS, SimpleCommand, Strip, basename, nested_script, split_commands, strip_wrappers,
+    Redirect, SHELLS, SimpleCommand, Strip, basename, nested_script, split_commands,
+    strip_wrappers, tail_scripts,
 };
 
 /// Who a grant applies to.
@@ -208,6 +209,10 @@ fn exact_rule(c: &SimpleCommand) -> Result<Rule, String> {
     if SHELLS.contains(&name.as_str())
         || matches!(name.as_str(), "eval" | "source" | "." | "exec")
         || nested_script(&c.argv).is_some()
+        || {
+            let (tail, unjudged) = tail_scripts(&c.argv);
+            unjudged || !tail.is_empty()
+        }
     {
         return Err(format!("`{name}` runs any command it is given"));
     }

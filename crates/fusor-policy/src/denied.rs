@@ -1,6 +1,9 @@
 //! The Denied class: commands no rule or mode approves without a person.
 
-use crate::shell::{SimpleCommand, Strip, basename, is_dynamic, is_short_cluster, strip_wrappers};
+use crate::shell::{
+    SimpleCommand, Strip, basename, command_candidates, is_dynamic, is_short_cluster,
+    overflow_tail, strip_wrappers,
+};
 
 const GIT_PUSH: &str = "git push";
 const FORCE: &str = "force operation";
@@ -15,7 +18,48 @@ pub fn denied_class(c: &SimpleCommand) -> Option<&'static str> {
 }
 
 fn tool_class(c: &SimpleCommand) -> Option<&'static str> {
-    let argv = strip_wrappers(&c.argv, Strip::All);
+    // Past wrappers, and every later word too where a wrapper's options are not understood.
+    if let Some(class) = command_candidates(&c.argv)
+        .into_iter()
+        .find_map(tool_class_of)
+    {
+        return Some(class);
+    }
+    // Past the candidates read in full, each later word may still be the command (PR #50
+    // review, Greptile round 3): a word naming a Denied-class tool, or one run as another
+    // user, is judged with the rest of the line, up to a bound past which it counts.
+    // A script it may hand to a shell that was not judged may run anything.
+    if c.unjudged {
+        return Some(UNJUDGED_SCRIPT);
+    }
+    let (at, tail) = overflow_tail(&c.argv);
+    let mut hits = 0;
+    for (k, w) in tail.iter().enumerate() {
+        let name = basename(w);
+        if matches!(name.as_str(), "sudo" | "doas" | "su" | "runuser" | "pkexec") {
+            return Some(AS_ROOT);
+        }
+        if !is_denied_tool(&name) {
+            continue;
+        }
+        hits += 1;
+        if hits > MAX_TAIL_TOOLS {
+            return Some(TOO_MANY_TOOLS);
+        }
+        if let Some(class) = tool_class_of(&c.argv[at + k..]) {
+            return Some(class);
+        }
+    }
+    None
+}
+
+/// How many later words naming a Denied-class tool are judged before the command counts
+/// as one.
+const MAX_TAIL_TOOLS: usize = 64;
+const TOO_MANY_TOOLS: &str = "a Denied-class tool among more words than are judged";
+const UNJUDGED_SCRIPT: &str = "a script that cannot all be judged";
+
+fn tool_class_of(argv: &[String]) -> Option<&'static str> {
     let (name, args) = argv.split_first()?;
     let has = |words: &[&str]| args.iter().any(|a| words.contains(&a.as_str()));
     let deploy = |hit: bool| hit.then_some(DEPLOY);

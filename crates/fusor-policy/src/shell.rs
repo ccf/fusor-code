@@ -27,6 +27,14 @@ pub struct SimpleCommand {
     /// It sits in a loop or a function body, so it may run more than once, or later than
     /// its place in the list.
     pub repeats: bool,
+    /// A script it hands to a shell (`sh -c`, `eval`, ...) could not be parsed, and why.
+    /// What that script runs is not known, so it needs a person; deny rules and the
+    /// Denied class still judge the command as written.
+    pub unparsed_script: Option<String>,
+    /// Some script it may hand to a shell was not parsed: more of them than are judged,
+    /// one past the cap that does not parse, or the shared work budget ran out. Deny and
+    /// ask rules match it and it is in the Denied class (fail closed).
+    pub unjudged: bool,
 }
 
 /// A redirect such as `> out` (`op` `>`, `target` `out`) or `2>&1` (`>&`, `1`). For a
@@ -85,11 +93,58 @@ const MAX_NESTING: usize = 4;
 /// Splits `cmd` into simple commands, descending into subshells, command substitutions,
 /// control-flow and function bodies, and the scripts given to `sh -c` and `eval`.
 /// Process substitution, parse errors and dangling operators are `Unparseable`.
+/// A command whose nested script cannot be parsed or judged is `Unparseable` too, as it
+/// always was for every caller (PR #50 review, Greptile round 4): only the deny-rule path
+/// reads such a command, through [`split_commands_marked`].
 pub fn split_commands(cmd: &str) -> Result<Vec<SimpleCommand>, Unparseable> {
-    split_nested(cmd, 0)
+    let cmds = split_commands_marked(cmd)?;
+    if let Some(c) = cmds
+        .iter()
+        .find(|c| c.unparsed_script.is_some() || c.unjudged)
+    {
+        return Err(unparseable(c.unparsed_script.clone().unwrap_or_else(
+            || "it may hand a shell scripts that cannot all be judged".to_owned(),
+        )));
+    }
+    Ok(cmds)
 }
 
-fn split_nested(cmd: &str, depth: usize) -> Result<Vec<SimpleCommand>, Unparseable> {
+/// [`split_commands`], but a command whose nested script cannot be parsed is kept and
+/// marked ([`SimpleCommand::unparsed_script`], [`SimpleCommand::unjudged`]), so deny
+/// rules still judge it as written. For the deny-rule path only.
+pub(crate) fn split_commands_marked(cmd: &str) -> Result<Vec<SimpleCommand>, Unparseable> {
+    split_nested(
+        cmd,
+        0,
+        &mut Budget {
+            scripts: MAX_PARSED_SCRIPTS,
+        },
+    )
+}
+
+/// How many nested scripts one reading parses in all, across every level (PR #50 review,
+/// Greptile round 4). Past it, a command's scripts are unjudged.
+const MAX_PARSED_SCRIPTS: usize = 64;
+
+/// The work left to one reading.
+struct Budget {
+    scripts: usize,
+}
+
+impl Budget {
+    /// Takes one nested script's parse from the budget, if any is left.
+    fn take(&mut self) -> bool {
+        let left = self.scripts > 0;
+        self.scripts = self.scripts.saturating_sub(1);
+        left
+    }
+}
+
+fn split_nested(
+    cmd: &str,
+    depth: usize,
+    budget: &mut Budget,
+) -> Result<Vec<SimpleCommand>, Unparseable> {
     if depth > MAX_NESTING {
         return Err(unparseable("shell scripts are nested too deeply"));
     }
@@ -134,7 +189,7 @@ fn split_nested(cmd: &str, depth: usize) -> Result<Vec<SimpleCommand>, Unparseab
     }
     let mut out = Vec::with_capacity(walker.out.len());
     for c in walker.out {
-        push_with_children(c, depth, &mut out)?;
+        push_with_children(c, depth, &mut out, budget)?;
     }
     Ok(out)
 }
@@ -145,24 +200,53 @@ fn push_with_children(
     c: SimpleCommand,
     depth: usize,
     out: &mut Vec<SimpleCommand>,
+    budget: &mut Budget,
 ) -> Result<(), Unparseable> {
     if depth > MAX_NESTING {
         return Err(unparseable("commands are nested too deeply"));
     }
+    let mut c = c;
     let nested = nested_script(&c.argv);
+    let (tail, overflow) = tail_scripts(&c.argv);
+    c.unjudged |= overflow;
     let execs = exec_commands(&c.argv);
     // A trap action may run any number of times, whenever its signal arrives.
     let repeats = c.repeats
         || strip_wrappers(&c.argv, Strip::All)
             .first()
             .is_some_and(|n| basename(n) == "trap");
-    out.push(c);
+    // Each script is parsed once, against the reading's shared budget. One that does not
+    // parse marks the command rather than failing the whole reading, so deny rules still
+    // judge the command as written; a script past the cap that does not parse, or one
+    // the budget does not reach, leaves the command unjudged.
+    let mut children: Vec<SimpleCommand> = Vec::new();
     if let Some(script) = nested {
-        out.extend(split_nested(&script, depth + 1)?.into_iter().map(|mut n| {
-            n.repeats |= repeats;
-            n
-        }));
+        if !budget.take() {
+            c.unjudged = true;
+        } else {
+            match split_nested(&script, depth + 1, budget) {
+                Ok(cmds) => children.extend(cmds),
+                Err(e) => {
+                    c.unparsed_script.get_or_insert(e.reason);
+                }
+            }
+        }
     }
+    for script in tail {
+        if !budget.take() {
+            c.unjudged = true;
+            break;
+        }
+        match split_nested(&script, depth + 1, budget) {
+            Ok(cmds) => children.extend(cmds),
+            Err(_) => c.unjudged = true,
+        }
+    }
+    out.push(c);
+    out.extend(children.into_iter().map(|mut n| {
+        n.repeats |= repeats;
+        n
+    }));
     for argv in execs {
         // `find -exec` and `fd -x` fill in file names at run time.
         push_with_children(
@@ -174,6 +258,7 @@ fn push_with_children(
             },
             depth + 1,
             out,
+            budget,
         )?;
     }
     Ok(())
@@ -330,7 +415,7 @@ pub(crate) fn args_from_stdin(argv: &[String]) -> bool {
     let wrappers = &argv[..argv.len() - stripped.len()];
     wrappers
         .iter()
-        .chain(stripped.first())
+        .chain(command_candidates(argv).iter().filter_map(|c| c.first()))
         .any(|w| basename(w) == "xargs")
 }
 
@@ -338,7 +423,13 @@ pub(crate) const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "mksh",
 
 /// The script a command hands to a shell: `sh -c SCRIPT`, `eval ARGS` or `env -S STRING`.
 pub(crate) fn nested_script(argv: &[String]) -> Option<String> {
-    let argv = strip_wrappers(argv, Strip::All);
+    // Past wrappers, and every later word too where a wrapper's options are not understood.
+    command_candidates(argv)
+        .into_iter()
+        .find_map(nested_script_of)
+}
+
+fn nested_script_of(argv: &[String]) -> Option<String> {
     let name = basename(argv.first()?);
     let args = &argv[1..];
     match name.as_str() {
@@ -359,15 +450,13 @@ pub(crate) fn nested_script(argv: &[String]) -> Option<String> {
             (!listing && action != "-" && args.len() > 1).then(|| action.clone())
         }
         "env" => {
-            let i = args.iter().position(|a| {
-                a == "-S" || a.starts_with("-S") || a.starts_with("--split-string")
-            })?;
-            let a = &args[i];
+            let (i, held) = args
+                .iter()
+                .enumerate()
+                .find_map(|(i, a)| env_split_string(a).map(|v| (i, v)))?;
             let mut parts = Vec::new();
-            if let Some(v) = a.strip_prefix("--split-string=") {
-                parts.push(v.to_owned());
-            } else if a.len() > 2 && a.starts_with("-S") {
-                parts.push(a[2..].to_owned());
+            if !held.is_empty() {
+                parts.push(held.to_owned());
             }
             parts.extend(args[i + 1..].iter().cloned());
             Some(parts.join(" "))
@@ -1277,9 +1366,18 @@ pub(crate) fn is_short_cluster(a: &str) -> bool {
     a.len() > 1 && a.starts_with('-') && !a.starts_with("--")
 }
 
-/// The last path segment of a command name, lowercased because macOS file systems
-/// usually ignore case (`/usr/bin/GIT` runs git).
+/// The last path segment of a command name, folded ([`crate::paths::fold`]) because the
+/// macOS file system opens names case-insensitively and folded: `/usr/bin/GIT` runs git,
+/// and `ſudo` runs sudo. For checks that deny or ask: it names every ASCII command
+/// [`basename_narrow`] names (a test pins this), and more.
 pub(crate) fn basename(word: &str) -> String {
+    crate::paths::fold(word.rsplit('/').next().unwrap_or(word))
+}
+
+/// The last path segment of a command name, only lowercased. For decisions that make a
+/// command look safer (a known reader, a `cd`, the words that are program text rather
+/// than paths), which must not widen to look-alikes.
+pub(crate) fn basename_narrow(word: &str) -> String {
     word.rsplit('/').next().unwrap_or(word).to_lowercase()
 }
 
@@ -1336,93 +1434,187 @@ impl Redirect {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Strip {
     /// The wrappers an allow rule sees past: `timeout`, `time`, `nice`, `nohup`, `stdbuf`,
-    /// `command`, `builtin`, `noglob` and a flagless `xargs`.
+    /// `command`, `builtin`, `noglob` and a flagless `xargs`, each named by its exact bare
+    /// word.
     Safe,
-    /// Those plus `env`, `sudo`, `exec`, `xargs` with flags and package runners, for deny
-    /// and ask rules and the Denied class.
+    /// Those plus `env`, `sudo`, `exec`, `xargs` with flags and package runners, each named
+    /// by its exact bare word and with the options read as before folding. For decisions
+    /// that make a command look safer (a known reader, a `cd`, words that are not paths):
+    /// an agent's own `./nohup` or `/tmp/x/env` never strips down to one.
+    Exact,
+    /// The [`Strip::Exact`] wrappers known by their folded [`basename`], as the file system
+    /// opens them (`/usr/bin/env`, `NOHUP`, `xargſ`), with short option clusters and the
+    /// value options read in full. For detection only: deny and ask rules, the Denied class,
+    /// nested shells, `xargs` and write targets. See [`command_candidates`] for options it
+    /// cannot read.
     All,
 }
 
 /// `argv` without its leading wrappers.
 pub(crate) fn strip_wrappers(argv: &[String], how: Strip) -> &[String] {
-    const XARGS_VALUE: &[&str] = &[
-        "-I",
-        "-n",
-        "-P",
-        "-L",
-        "-s",
-        "-d",
-        "-E",
-        "-a",
-        "--arg-file",
-        "--delimiter",
-        "--max-args",
-        "--max-procs",
-        "--max-lines",
-        "--max-chars",
-    ];
-    const SUDO_VALUE: &[&str] = &[
-        "-u",
-        "-g",
-        "-h",
-        "-p",
-        "-C",
-        "-D",
-        "-r",
-        "-t",
-        "-U",
-        "-T",
-        "--user",
-        "--group",
-        "--host",
-        "--prompt",
-        "--chdir",
-        "--role",
-        "--type",
-        "--other-user",
-        "--command-timeout",
-    ];
-    let all = how == Strip::All;
+    match how {
+        Strip::All => strip_detect(argv).0,
+        Strip::Exact => strip_exact(argv, true),
+        Strip::Safe => strip_exact(argv, false),
+    }
+}
+
+/// Every argv a deny or ask rule or the Denied class must judge as a possible command:
+/// `argv` without its wrappers ([`Strip::All`]), and, when a wrapper's options were not
+/// all understood (or the reading before folding differs), every later word onward as a
+/// command name too, as written and past wrappers (failing closed).
+pub(crate) fn command_candidates(argv: &[String]) -> Vec<&[String]> {
+    let (stripped, doubt, heads) = strip_detect_heads(argv);
+    let mut out = vec![stripped];
+    // Each wrapper on the way, as the command the reading before it took.
+    out.extend(heads.into_iter().skip(1).map(|k| &argv[k..]));
+    if let Some(from) = doubt {
+        for k in from..argv.len().min(from + MAX_CANDIDATES) {
+            out.extend([&argv[k..], strip_detect(&argv[k..]).0]);
+        }
+    }
+    out
+}
+
+/// The words after those [`command_candidates`] reads in full, with the index of the
+/// first: each may still be the command, and is matched cheaply, word by word, against
+/// deny and ask rules and the Denied class.
+pub(crate) fn overflow_tail(argv: &[String]) -> (usize, &[String]) {
+    match strip_detect(argv).1 {
+        Some(from) if argv.len() - from > MAX_CANDIDATES => {
+            let at = from + MAX_CANDIDATES;
+            (at, &argv[at..])
+        }
+        _ => (argv.len(), &[]),
+    }
+}
+
+/// How many scripts past the candidates read in full are parsed and judged.
+const MAX_TAIL_SCRIPTS: usize = 8;
+
+/// The scripts that later words past [`command_candidates`]' cap may hand to a shell
+/// (`sh -c`, `eval`, `trap`, `env -S`, by folded name), up to [`MAX_TAIL_SCRIPTS`]
+/// distinct ones, to be parsed and judged as nested commands; and whether there were
+/// more (re-review of PR #50). Nothing is parsed here.
+pub(crate) fn tail_scripts(argv: &[String]) -> (Vec<String>, bool) {
+    let (at, tail) = overflow_tail(argv);
+    let mut scripts: Vec<String> = Vec::new();
+    let mut overflow = false;
+    for k in 0..tail.len() {
+        let name = basename(&tail[k]);
+        if !(SHELLS.contains(&name.as_str()) || matches!(name.as_str(), "eval" | "trap" | "env")) {
+            continue;
+        }
+        let Some(script) = nested_script_of(&argv[at + k..]) else {
+            continue;
+        };
+        if scripts.contains(&script) {
+            continue;
+        }
+        if scripts.len() >= MAX_TAIL_SCRIPTS {
+            overflow = true;
+            break;
+        }
+        scripts.push(script);
+    }
+    (scripts, overflow)
+}
+
+/// How many later words [`command_candidates`] reads as possible commands. Past it,
+/// [`too_many_candidates`] fails closed (PR #50 review, Greptile round 2).
+const MAX_CANDIDATES: usize = 64;
+
+/// Whether more words follow a wrapper whose options are not understood than
+/// [`command_candidates`] reads: no rule or check can be sure what runs.
+pub(crate) fn too_many_candidates(argv: &[String]) -> bool {
+    strip_detect(argv)
+        .1
+        .is_some_and(|from| argv.len() - from > MAX_CANDIDATES)
+}
+
+const XARGS_VALUE: &[&str] = &[
+    "-I",
+    "-n",
+    "-P",
+    "-L",
+    "-s",
+    "-d",
+    "-E",
+    "-a",
+    "--arg-file",
+    "--delimiter",
+    "--max-args",
+    "--max-procs",
+    "--max-lines",
+    "--max-chars",
+];
+const SUDO_VALUE: &[&str] = &[
+    "-u",
+    "-g",
+    "-h",
+    "-p",
+    "-C",
+    "-D",
+    "-r",
+    "-t",
+    "-U",
+    "-T",
+    "--user",
+    "--group",
+    "--host",
+    "--prompt",
+    "--chdir",
+    "--role",
+    "--type",
+    "--other-user",
+    "--command-timeout",
+];
+
+/// [`Strip::Exact`] and [`Strip::Safe`] (`all` false): wrappers by their exact bare word,
+/// options read as before folding.
+fn strip_exact(argv: &[String], all: bool) -> &[String] {
     let mut rest = argv;
     for _ in 0..16 {
         let Some(first) = rest.first() else { break };
-        let next = match first.as_str() {
-            "timeout" => {
-                skip_options(rest, &["-s", "-k", "--signal", "--kill-after"]).map(|i| i + 1)
-            }
-            "time" => skip_options(rest, &[]),
-            "nice" => skip_options(rest, &["-n", "--adjustment"]),
-            "nohup" | "builtin" | "noglob" => Some(1),
-            "stdbuf" => skip_options(rest, &["-i", "-o", "-e", "--input", "--output", "--error"]),
-            "command" if matches!(rest.get(1).map(String::as_str), Some("-v" | "-V")) => None,
-            "command" => skip_options(rest, &[]),
-            "xargs" if rest.get(1).is_some_and(|a| !a.starts_with('-')) => Some(1),
-            "xargs" if all => skip_options(rest, XARGS_VALUE),
-            _ if !all => None,
-            "env" => skip_env(rest),
-            "sudo" | "doas" => skip_options(rest, SUDO_VALUE),
-            "exec" => skip_options(rest, &["-a"]),
-            "setsid" | "chronic" | "coproc" => skip_options(rest, &[]),
-            "ionice" => skip_options(
-                rest,
-                &["-c", "-n", "-p", "-P", "-u", "--class", "--classdata"],
-            ),
-            "watch" => skip_options(rest, &["-n", "--interval", "-q", "--equexit"]),
-            "caffeinate" => skip_options(rest, &["-t", "-w"]),
-            "npx" | "bunx" | "pnpx" => skip_options(rest, &["-p", "--package"]),
-            "npm" | "pnpm" | "yarn" | "bun"
-                if matches!(rest.get(1).map(String::as_str), Some("exec" | "dlx" | "x")) =>
-            {
-                skip_options(&rest[1..], &["-p", "--package"]).map(|i| i + 1)
-            }
-            _ => None,
-        };
-        match next {
+        match exact_step(first, rest, all) {
             Some(n) if n < rest.len() => rest = &rest[n..],
             _ => break,
         }
     }
     rest
+}
+
+/// How many words the wrapper `key` at the head of `rest` takes, read as before folding.
+fn exact_step(key: &str, rest: &[String], all: bool) -> Option<usize> {
+    match key {
+        "timeout" => skip_options(rest, &["-s", "-k", "--signal", "--kill-after"]).map(|i| i + 1),
+        "time" => skip_options(rest, &[]),
+        "nice" => skip_options(rest, &["-n", "--adjustment"]),
+        "nohup" | "builtin" | "noglob" => Some(1),
+        "stdbuf" => skip_options(rest, &["-i", "-o", "-e", "--input", "--output", "--error"]),
+        "command" if matches!(rest.get(1).map(String::as_str), Some("-v" | "-V")) => None,
+        "command" => skip_options(rest, &[]),
+        "xargs" if rest.get(1).is_some_and(|a| !a.starts_with('-')) => Some(1),
+        "xargs" if all => skip_options(rest, XARGS_VALUE),
+        _ if !all => None,
+        "env" => skip_env_exact(rest),
+        "sudo" | "doas" => skip_options(rest, SUDO_VALUE),
+        "exec" => skip_options(rest, &["-a"]),
+        "setsid" | "chronic" | "coproc" => skip_options(rest, &[]),
+        "ionice" => skip_options(
+            rest,
+            &["-c", "-n", "-p", "-P", "-u", "--class", "--classdata"],
+        ),
+        "watch" => skip_options(rest, &["-n", "--interval", "-q", "--equexit"]),
+        "caffeinate" => skip_options(rest, &["-t", "-w"]),
+        "npx" | "bunx" | "pnpx" => skip_options(rest, &["-p", "--package"]),
+        "npm" | "pnpm" | "yarn" | "bun"
+            if matches!(rest.get(1).map(String::as_str), Some("exec" | "dlx" | "x")) =>
+        {
+            skip_options(&rest[1..], &["-p", "--package"]).map(|i| i + 1)
+        }
+        _ => None,
+    }
 }
 
 /// The index after a command's options, where `value_flags` take the next word.
@@ -1444,7 +1636,7 @@ fn skip_options(argv: &[String], value_flags: &[&str]) -> Option<usize> {
     Some(i)
 }
 
-fn skip_env(argv: &[String]) -> Option<usize> {
+fn skip_env_exact(argv: &[String]) -> Option<usize> {
     let mut i = 1;
     while let Some(a) = argv.get(i) {
         if a == "--" {
@@ -1463,4 +1655,496 @@ fn skip_env(argv: &[String]) -> Option<usize> {
         }
     }
     Some(i)
+}
+
+/// A wrapper's options: those that take a value, and the known flags.
+struct Opts {
+    value: &'static [&'static str],
+    flag: &'static [&'static str],
+    /// `-5` is an option (nice's adjustment).
+    numeric: bool,
+}
+
+const fn opts(value: &'static [&'static str], flag: &'static [&'static str]) -> Opts {
+    Opts {
+        value,
+        flag,
+        numeric: false,
+    }
+}
+
+const NO_OPTS: Opts = opts(&[], &[]);
+const TIMEOUT: Opts = opts(
+    &["-s", "-k", "--signal", "--kill-after"],
+    &[
+        "--foreground",
+        "--preserve-status",
+        "-v",
+        "--verbose",
+        "-f",
+        "-p",
+    ],
+);
+const TIME: Opts = opts(
+    &["-f", "-o", "--format", "--output"],
+    &[
+        "-p",
+        "-a",
+        "-v",
+        "-q",
+        "--append",
+        "--verbose",
+        "--portability",
+        "--quiet",
+    ],
+);
+const NICE: Opts = Opts {
+    value: &["-n", "--adjustment"],
+    flag: &[],
+    numeric: true,
+};
+const STDBUF: Opts = opts(&["-i", "-o", "-e", "--input", "--output", "--error"], &[]);
+const COMMAND: Opts = opts(&[], &["-p"]);
+const XARGS: Opts = opts(
+    XARGS_VALUE,
+    &[
+        "-0",
+        "-t",
+        "-p",
+        "-r",
+        "-x",
+        "-o",
+        "--null",
+        "--verbose",
+        "--interactive",
+        "--no-run-if-empty",
+        "--exit",
+        "--open-tty",
+        "--show-limits",
+    ],
+);
+const SUDO: Opts = opts(
+    SUDO_VALUE,
+    &[
+        "-A",
+        "-B",
+        "-b",
+        "-E",
+        "-H",
+        "-i",
+        "-K",
+        "-k",
+        "-n",
+        "-P",
+        "-S",
+        "-s",
+        "--askpass",
+        "--bell",
+        "--background",
+        "--preserve-env",
+        "--set-home",
+        "--login",
+        "--remove-timestamp",
+        "--reset-timestamp",
+        "--non-interactive",
+        "--preserve-groups",
+        "--stdin",
+        "--shell",
+    ],
+);
+const DOAS: Opts = opts(&["-u", "-C"], &["-n", "-s", "-L"]);
+const EXEC: Opts = opts(&["-a"], &["-c", "-l"]);
+const SETSID: Opts = opts(&[], &["-c", "-f", "-w", "--ctty", "--fork", "--wait"]);
+const CHRONIC: Opts = opts(&[], &["-e", "-v", "-E"]);
+const IONICE: Opts = opts(
+    &["-c", "-n", "-p", "-P", "-u", "--class", "--classdata"],
+    &["-t", "--ignore"],
+);
+const WATCH: Opts = opts(
+    &["-n", "--interval", "-q", "--equexit"],
+    &[
+        "-b",
+        "-c",
+        "-C",
+        "-d",
+        "-e",
+        "-g",
+        "-t",
+        "-w",
+        "-x",
+        "-p",
+        "-r",
+        "--beep",
+        "--color",
+        "--no-color",
+        "--differences",
+        "--errexit",
+        "--chgexit",
+        "--no-title",
+        "--no-wrap",
+        "--exec",
+        "--precise",
+        "--no-rerun",
+    ],
+);
+const CAFFEINATE: Opts = opts(&["-t", "-w"], &["-d", "-i", "-m", "-s", "-u"]);
+const UV_RUN: Opts = opts(
+    &[
+        "-p",
+        "-w",
+        "--with",
+        "--with-editable",
+        "--with-requirements",
+        "--python",
+        "--project",
+        "--directory",
+        "--env-file",
+        "--extra",
+        "--group",
+        "--package",
+        "--index",
+        "--index-url",
+        "--from",
+        "--spec",
+    ],
+    &[
+        "-q",
+        "-v",
+        "--quiet",
+        "--verbose",
+        "--no-project",
+        "--isolated",
+        "--frozen",
+        "--locked",
+        "--no-sync",
+        "--all-extras",
+        "--no-dev",
+    ],
+);
+const RUNNER: Opts = opts(
+    &["-p", "--package"],
+    &[
+        "-y",
+        "--yes",
+        "-q",
+        "--quiet",
+        "--no-install",
+        "--ignore-existing",
+        "--no",
+    ],
+);
+const ENV: Opts = opts(
+    &["-u", "-C", "-P", "-a", "--unset", "--chdir", "--argv0"],
+    &[
+        "-i",
+        "-0",
+        "-v",
+        "--ignore-environment",
+        "--null",
+        "--debug",
+        "--list-signal-handling",
+        "--default-signal",
+        "--ignore-signal",
+        "--block-signal",
+    ],
+);
+
+/// [`Strip::All`]: `argv` without its leading wrappers, known by their folded basename,
+/// and the index of the first word after a wrapper whose options were not all understood.
+fn strip_detect(argv: &[String]) -> (&[String], Option<usize>) {
+    let (rest, doubt, _) = strip_detect_heads(argv);
+    (rest, doubt)
+}
+
+/// [`strip_detect`], with where each wrapper starts.
+fn strip_detect_heads(argv: &[String]) -> (&[String], Option<usize>, Vec<usize>) {
+    let mut heads = Vec::new();
+    let mut rest = argv;
+    let mut doubt: Option<usize> = None;
+    let mut exhausted = true;
+    for _ in 0..16 {
+        let Some(first) = rest.first() else { break };
+        let mut unsure = false;
+        let key = basename(first);
+        let next = match key.as_str() {
+            "timeout" => read_options(rest, &TIMEOUT, &mut unsure).map(|i| i + 1),
+            "time" => read_options(rest, &TIME, &mut unsure),
+            "nice" => read_options(rest, &NICE, &mut unsure),
+            "nohup" | "builtin" | "noglob" | "coproc" => read_options(rest, &NO_OPTS, &mut unsure),
+            "stdbuf" => read_options(rest, &STDBUF, &mut unsure),
+            "command"
+                if rest
+                    .get(1)
+                    .is_some_and(|a| a.starts_with('-') && a.contains(['v', 'V'])) =>
+            {
+                None
+            }
+            "command" => read_options(rest, &COMMAND, &mut unsure),
+            "xargs" => read_options(rest, &XARGS, &mut unsure),
+            "env" => read_env(rest, &mut unsure),
+            "sudo" => read_options(rest, &SUDO, &mut unsure),
+            "doas" => read_options(rest, &DOAS, &mut unsure),
+            "exec" => read_options(rest, &EXEC, &mut unsure),
+            "setsid" => read_options(rest, &SETSID, &mut unsure),
+            "chronic" => read_options(rest, &CHRONIC, &mut unsure),
+            "ionice" => read_options(rest, &IONICE, &mut unsure),
+            "watch" => read_options(rest, &WATCH, &mut unsure),
+            "caffeinate" => read_options(rest, &CAFFEINATE, &mut unsure),
+            "npx" | "bunx" | "pnpx" => read_options(rest, &RUNNER, &mut unsure),
+            // Package runners: `uv run`, `uv tool run`, `uvx`, `poetry`/`pipx`/`hatch
+            // run` (PR #50 review, Greptile round 3).
+            "uv" if rest.get(1).is_some_and(|w| w == "run") => {
+                read_options(&rest[1..], &UV_RUN, &mut unsure).map(|i| i + 1)
+            }
+            "uv" if rest.get(1).is_some_and(|w| w == "tool")
+                && rest.get(2).is_some_and(|w| w == "run") =>
+            {
+                read_options(&rest[2..], &UV_RUN, &mut unsure).map(|i| i + 2)
+            }
+            "uvx" => read_options(rest, &UV_RUN, &mut unsure),
+            "poetry" | "pipx" | "hatch" if rest.get(1).is_some_and(|w| w == "run") => {
+                read_options(&rest[1..], &UV_RUN, &mut unsure).map(|i| i + 1)
+            }
+            "npm" | "pnpm" | "yarn" | "bun"
+                if rest
+                    .get(1)
+                    .is_some_and(|w| matches!(basename(w).as_str(), "exec" | "dlx" | "x")) =>
+            {
+                read_options(&rest[1..], &RUNNER, &mut unsure).map(|i| i + 1)
+            }
+            _ => None,
+        };
+        // Where the old reading of the options would take another word as the command,
+        // the reading is in doubt too: detection holds under either. A wrapper the old
+        // reading did not know (`exact_step` gives nothing) took itself as the command,
+        // which [`command_candidates`] keeps as a candidate.
+        let old = exact_step(&key, rest, true);
+        if next.is_some() {
+            heads.push(argv.len() - rest.len());
+        }
+        if unsure || (old.is_some() && old != next) {
+            doubt.get_or_insert(argv.len() - rest.len() + 1);
+        }
+        match next {
+            Some(n) if n < rest.len() => rest = &rest[n..],
+            _ => {
+                exhausted = false;
+                break;
+            }
+        }
+    }
+    // More wrappers than are followed: every later word may be the command.
+    if exhausted {
+        doubt.get_or_insert(argv.len() - rest.len());
+    }
+    (rest, doubt, heads)
+}
+
+/// The index after a wrapper's options. A short cluster may bundle flags and end in an
+/// option that takes the next word (`-tn 1`) or holds its value (`-n1`); a long option
+/// may hold its value after `=`. `unsure` is set for an option not in `o`.
+fn read_options(argv: &[String], o: &Opts, unsure: &mut bool) -> Option<usize> {
+    let mut i = 1;
+    while let Some(a) = argv.get(i) {
+        if a == "--" {
+            return Some(i + 1);
+        }
+        if !a.starts_with('-') || a == "-" {
+            break;
+        }
+        i += 1;
+        i += read_option(a, o, unsure);
+    }
+    Some(i)
+}
+
+/// How many more words option `a` takes.
+fn read_option(a: &str, o: &Opts, unsure: &mut bool) -> usize {
+    if a.starts_with("--") {
+        let (name, attached) = match a.split_once('=') {
+            Some((n, _)) => (n, true),
+            None => (a, false),
+        };
+        if o.value.contains(&name) {
+            return usize::from(!attached);
+        }
+        if o.flag.contains(&name) {
+            return 0;
+        }
+        // GNU accepts any unambiguous prefix of a long option (`--un` for `--unset`). The
+        // tables may not list every option, so the reading stays in doubt.
+        *unsure = true;
+        let mut long = o.value.iter().chain(o.flag).filter(|l| l.starts_with(name));
+        if name.len() > 2
+            && let (Some(only), None) = (long.next(), long.next())
+            && o.value.contains(only)
+        {
+            return usize::from(!attached);
+        }
+        return 0;
+    }
+    if o.numeric && a[1..].bytes().all(|b| b.is_ascii_digit()) {
+        return 0;
+    }
+    for (k, ch) in a[1..].char_indices() {
+        let short = format!("-{ch}");
+        if o.value.contains(&short.as_str()) {
+            return usize::from(k + ch.len_utf8() == a.len() - 1);
+        }
+        *unsure |= !o.flag.contains(&short.as_str());
+    }
+    0
+}
+
+/// `env`'s options and `NAME=value` words. `-S` (`--split-string`), alone or ending a
+/// cluster, puts the command inside a string, which [`nested_script`] splits.
+fn read_env(argv: &[String], unsure: &mut bool) -> Option<usize> {
+    let mut i = 1;
+    while let Some(a) = argv.get(i) {
+        if a == "--" {
+            return Some(i + 1);
+        }
+        if env_split_string(a).is_some() {
+            return None;
+        }
+        if a == "-" {
+            i += 1;
+        } else if a.starts_with('-') {
+            i += 1 + read_option(a, &ENV, unsure);
+        } else if a.contains('=') && !a.starts_with('=') {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    Some(i)
+}
+
+/// The part of `env`'s `-S` (`--split-string`) option held in the word itself, if `a` is
+/// one: `Some("")` when the string is the next word. A short cluster reads its flags
+/// until `-S`, or until an option taking a value, which holds the rest.
+pub(crate) fn env_split_string(a: &str) -> Option<&str> {
+    if let Some(v) = a.strip_prefix("--split-string") {
+        return Some(v.strip_prefix('=').unwrap_or(""));
+    }
+    if a.starts_with("--") || !a.starts_with('-') {
+        return None;
+    }
+    for (k, ch) in a[1..].char_indices() {
+        if ch == 'S' {
+            return Some(&a[1 + k + 1..]);
+        }
+        if ENV.value.contains(&format!("-{ch}").as_str()) {
+            return None;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{basename, basename_narrow};
+
+    /// The command names the policy compares a basename against: every lowercase ASCII
+    /// string literal in the modules that compare one.
+    fn names() -> Vec<String> {
+        let sources = [
+            include_str!("denied.rs"),
+            include_str!("evaluate.rs"),
+            include_str!("shell.rs"),
+            include_str!("program.rs"),
+            include_str!("readonly.rs"),
+            include_str!("overlay.rs"),
+            include_str!("rule.rs"),
+        ];
+        let mut out: Vec<String> = sources
+            .iter()
+            .flat_map(|s| s.split('"').skip(1).step_by(2))
+            .filter(|w| {
+                (1..=20).contains(&w.len())
+                    && w.starts_with(|c: char| c.is_ascii_lowercase())
+                    && w.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.+-".contains(&b)
+                    })
+            })
+            .map(str::to_owned)
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Every name the lowercased basename gave one of those names, the folded basename
+    /// gives too: the only scalar values whose lowercase is ASCII are ASCII and the Kelvin
+    /// sign, and both fold as they lowercase. No scalar value after `git-` changes that
+    /// prefix, so the `git-` prefix check is kept as well.
+    #[test]
+    fn folded_basename_names_every_command_the_lowercased_one_named() {
+        let ascii_lowercase: Vec<char> = (0..=0x10FFFFu32)
+            .filter_map(char::from_u32)
+            .filter(|c| c.to_lowercase().all(|l| l.is_ascii()))
+            .collect();
+        for &c in &ascii_lowercase {
+            assert!(c.is_ascii() || c == '\u{212A}', "{c:?}");
+            assert_eq!(basename(&c.to_string()), basename_narrow(&c.to_string()));
+        }
+        for name in names() {
+            let upper = name.to_ascii_uppercase();
+            let kelvin = name.replace('k', "\u{212A}");
+            for n in [&name, &upper, &kelvin, &format!("/usr/bin/{upper}")] {
+                assert_eq!(basename_narrow(n), name, "{n:?}");
+                assert_eq!(basename(n), name, "{n:?}");
+            }
+        }
+        // A `/` starts a new segment for both.
+        for c in (0..=0x10FFFFu32)
+            .filter_map(char::from_u32)
+            .filter(|&c| c != '/')
+        {
+            for prefix in ["git-", "GIT-"] {
+                assert!(
+                    basename(&format!("{prefix}{c}")).starts_with("git-"),
+                    "{c:?}"
+                );
+            }
+        }
+    }
+
+    /// The brute-force form of the test above: every scalar value up to U+2FFFF inserted
+    /// into, replacing a character of, or around each name. Slow; run with `--ignored`.
+    #[test]
+    #[ignore]
+    fn folded_basename_names_every_command_the_lowercased_one_named_brute_force() {
+        let names = names();
+        let mut checked = 0u64;
+        for c in (0..=0x2FFFFu32).filter_map(char::from_u32) {
+            let c = c.to_string();
+            for name in &names {
+                let chars: Vec<char> = name.chars().collect();
+                let mut candidates = Vec::new();
+                for i in 0..=chars.len() {
+                    let (a, b) = (&chars[..i], &chars[i..]);
+                    let (a, b): (String, String) = (a.iter().collect(), b.iter().collect());
+                    candidates.push(format!("{a}{c}{b}"));
+                    if !b.is_empty() {
+                        candidates.push(format!(
+                            "{a}{c}{}",
+                            &b[b.chars().next().unwrap().len_utf8()..]
+                        ));
+                    }
+                }
+                for x in candidates {
+                    checked += 1;
+                    let old = basename_narrow(&x);
+                    if old == *name {
+                        assert_eq!(basename(&x), *name, "{x:?}");
+                    }
+                    if old.starts_with("git-") {
+                        assert!(basename(&x).starts_with("git-"), "{x:?}");
+                    }
+                }
+            }
+        }
+        eprintln!("checked {checked} names around {} commands", names.len());
+    }
 }

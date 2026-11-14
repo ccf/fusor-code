@@ -4052,3 +4052,564 @@ fn r16_restore_operands_are_always_paths() {
         assert_eq!(kind(&got), "allow", "{cmd:?}: {got:?}");
     }
 }
+
+/// The reason a Bash command gets, or "" for Allow.
+fn reason(d: &Decision) -> &str {
+    match d {
+        Decision::Allow => "",
+        Decision::Ask { reason } | Decision::Deny { reason } => reason,
+    }
+}
+
+/// Not Allow, and refused as the Denied class (or, under `xargs`, as a Denied-class tool
+/// given words known only at run time), as the plain ASCII form is.
+#[track_caller]
+fn assert_denied_class(p: &Policy, command: &str) {
+    let got = bash(p, command);
+    let why = reason(&got);
+    assert!(
+        kind(&got) != "allow"
+            && (why.contains("Denied class") || why.contains("known only at run time")),
+        "{command:?} gave {got:?}"
+    );
+}
+
+fn deny_rm_allow_all() -> Policy {
+    let rules = Rules {
+        deny: vec![("Bash(rm *)", Scope::User)],
+        ..allow(&["Bash(*)"])
+    };
+    policy(rules, PermissionMode::Default, false)
+}
+
+/// Deny rules see past wrappers named by path or in another case, as the file system
+/// opens them, and through wrappers with their options and assignments.
+#[test]
+fn deny_rules_see_past_wrappers_by_path_and_case() {
+    let p = deny_rm_allow_all();
+    for cmd in [
+        "/usr/bin/nohup rm a",
+        "/usr/bin/env rm a",
+        "/usr/bin/timeout 5 rm a",
+        "NOHUP rm a",
+        "ENV rm a",
+        "./nohup rm a",
+        "/tmp/x/env rm a",
+        // A wrapper after a wrapper.
+        "/usr/bin/env NOHUP rm a",
+        "NOHUP /usr/bin/env TIMEOUT 5 rm a",
+        // Options and assignments.
+        "env -i FOO=1 rm a",
+        "/usr/bin/env -i FOO=1 rm a",
+        "ENV -i FOO=1 rm a",
+        "env -u HOME -C /tmp rm a",
+        "ENV -u HOME rm a",
+        "timeout -s KILL 5 rm a",
+        "/usr/bin/timeout -s KILL 5 rm a",
+        "TIMEOUT -s KILL -k 3 5 rm a",
+        "nice -n 5 rm a",
+        "/usr/bin/nice -n 5 rm a",
+        "NICE -n 5 rm a",
+        "STDBUF -o 0 rm a",
+        "/usr/bin/stdbuf -o0 rm a",
+        "COMMAND rm a",
+        "/usr/bin/time rm a",
+        "/usr/bin/xargs -n1 rm",
+        "XARGS -n1 rm",
+        "XARGS -n 1 rm",
+        "/usr/bin/xargs rm",
+        "/usr/bin/sudo -u root rm a",
+        "SUDO rm a",
+        "/usr/bin/caffeinate -t 5 rm a",
+        "/usr/local/bin/npx rm a",
+        "NPX -p x rm a",
+        // Folded wrapper names.
+        "\u{17F}udo rm a",
+        "\u{FF4E}ohup rm a",
+    ] {
+        assert_bash(&p, cmd, "deny");
+    }
+    assert_bash(&p, "echo ok", "allow");
+}
+
+/// Under bypass, the Denied class sees past wrappers by path and case.
+#[test]
+fn denied_class_sees_past_wrappers_by_path_and_case() {
+    let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+    for cmd in [
+        "/usr/bin/env git push",
+        "NOHUP git push",
+        "/usr/bin/xargs git push",
+        "XARGS git push",
+        "/usr/bin/env NOHUP git push",
+        "ENV -i FOO=1 git push",
+        "/usr/bin/timeout -s KILL 5 git push",
+        "NICE -n 5 git push",
+        "/usr/bin/xargs -n1 git push",
+        "XARGS -n 1 git push",
+    ] {
+        assert_denied_class(&p, cmd);
+    }
+}
+
+/// Names fold as APFS opens them (and wider, NFKC), so a look-alike of a Denied-class
+/// tool or a shell is that tool or shell.
+#[test]
+fn denied_class_folds_names_as_the_file_system_opens_them() {
+    let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+    for cmd in [
+        "\u{17F}udo ls",
+        "/usr/bin/\u{17F}udo ls",
+        "doa\u{17F} ls",
+        "\u{17F}h -c 'git push'",
+        "ba\u{17F}h -c 'git push origin main'",
+        "xarg\u{17F} git push",
+        "\u{FB02}y deploy",
+        "\u{17F}UDO ls",
+        "SUDO ls",
+        "/USR/BIN/SUDO ls",
+        // Wider than APFS: NFKC folds the fullwidth letter too.
+        "\u{FF53}udo ls",
+        "\u{212A}ubectl apply -f x",
+    ] {
+        assert_denied_class(&p, cmd);
+    }
+}
+
+/// User deny rules hold against folded look-alikes under bypass.
+#[test]
+fn deny_rules_hold_for_folded_names_under_bypass() {
+    let rules = Rules {
+        deny: vec![("Bash(sudo *)", Scope::User), ("Bash(rm *)", Scope::User)],
+        ..Rules::default()
+    };
+    let p = policy(rules, PermissionMode::BypassPermissions, false);
+    for cmd in [
+        "\u{17F}udo ls",
+        "\u{17F}udo rm a",
+        "\u{17F}h -c 'rm a'",
+        "xarg\u{17F} rm < f",
+        "/usr/bin/\u{17F}udo ls",
+        "\u{FF4E}ohup rm a",
+        "RM a",
+        "/bin/RM a",
+    ] {
+        assert_bash(&p, cmd, "deny");
+    }
+}
+
+/// A deny or ask rule's command name folds; its arguments do not.
+#[test]
+fn deny_and_ask_rule_names_fold() {
+    let rules = Rules {
+        deny: vec![
+            ("Bash(Sudo *)", Scope::User),
+            ("Bash(RM -rf *)", Scope::User),
+        ],
+        ..allow(&["Bash(*)"])
+    };
+    let p = policy(rules, PermissionMode::Default, false);
+    assert_bash(&p, "sudo ls", "deny");
+    assert_bash(&p, "SUDO ls", "deny");
+    assert_bash(&p, "/usr/bin/sudo ls", "deny");
+    assert_bash(&p, "rm -rf a", "deny");
+    assert_bash(&p, "/bin/rm -rf a", "deny");
+    // Arguments stay exact.
+    assert_bash(&p, "rm -RF a", "allow");
+
+    let rules = Rules {
+        ask: vec![("Bash(Curl *)", Scope::User)],
+        ..allow(&["Bash(*)"])
+    };
+    let p = policy(rules, PermissionMode::Default, false);
+    assert_bash(&p, "curl x", "ask");
+    assert_bash(&p, "CURL x", "ask");
+    assert_bash(&p, "echo curl", "allow");
+}
+
+/// An allow rule never approves a look-alike, a path or another case of its command, and
+/// sees past only the bare wrapper words.
+#[test]
+fn allow_rules_never_approve_look_alikes() {
+    let p = policy(allow(&["Bash(sort *)"]), PermissionMode::Default, false);
+    assert_bash(&p, "sort a", "allow");
+    assert_bash(&p, "nohup sort a", "allow");
+    for cmd in [
+        "\u{17F}ort a",
+        "./SORT a",
+        "SORT a",
+        "./sort a",
+        "/tmp/x/sort a",
+        "NOHUP sort a",
+        "./nohup sort a",
+        "/usr/bin/nohup sort a",
+        "nohup ./sort a",
+        "nohup \u{17F}ort a",
+    ] {
+        assert_bash(&p, cmd, "ask");
+    }
+}
+
+/// Deny rules, hook directories and protected names match in either fold: the case fold
+/// alone catches names NFKC would change (a combining mark composed into the letter
+/// before it, the combining iota subscript moved past one).
+#[test]
+fn path_checks_match_in_either_fold() {
+    let rules = Rules {
+        deny: vec![("Read(**/notes*)", Scope::Project)],
+        ..allow(&["Read(**)"])
+    };
+    let p = policy(rules, PermissionMode::Default, false);
+    let read = |path: &str| {
+        call(
+            &p,
+            "Read",
+            json!({ "file_path": format!("{ROOT}/k/{path}") }),
+        )
+    };
+    assert_eq!(kind(&read("other")), "allow");
+    let got = read("NOTES\u{301}x");
+    assert_eq!(kind(&got), "deny", "{got:?}");
+    // Only the case fold alone equates these: the glob's own case-insensitive match does
+    // not fold `ß` to `ss`, and NFKC moves the iota subscript past the accent.
+    let rules = Rules {
+        deny: vec![("Read(**/\u{345}\u{301}\u{DF}*)", Scope::Project)],
+        ..allow(&["Read(**)"])
+    };
+    let p = policy(rules, PermissionMode::Default, false);
+    let got = call(
+        &p,
+        "Read",
+        json!({ "file_path": format!("{ROOT}/k/\u{3B9}\u{301}ssx") }),
+    );
+    assert_eq!(kind(&got), "deny", "{got:?}");
+
+    let rules = Rules {
+        deny: vec![("Bash(rm\u{300} *)", Scope::User)],
+        ..allow(&["Bash(*)"])
+    };
+    let p = policy(rules, PermissionMode::BypassPermissions, false);
+    assert_bash(&p, "RM\u{300} a", "deny");
+    let rules = Rules {
+        deny: vec![("Bash(\u{345}\u{301}x *)", Scope::User)],
+        ..allow(&["Bash(*)"])
+    };
+    let p = policy(rules, PermissionMode::BypassPermissions, false);
+    assert_bash(&p, "\u{3B9}\u{301}x a", "deny");
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let home = base.join("home");
+    let root = home.join("git/repo");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::write(
+        root.join(".git/config"),
+        "[core]\n\thooksPath = \u{345}\u{301}hooks\n",
+    )
+    .unwrap();
+    let p = tree_policy(&home, &root, &[], PermissionMode::AcceptEdits, false);
+    for path in [
+        root.join("\u{3B9}\u{301}hooks/pre-commit"),
+        root.join("LEFTHOOK\u{301}.yml"),
+    ] {
+        let got = tree_call(
+            &p,
+            &root,
+            "Write",
+            json!({ "file_path": path, "content": "x" }),
+        );
+        assert_ne!(kind(&got), "allow", "Write {}: {got:?}", path.display());
+    }
+}
+
+/// Review M1: `env -P` and `-a` take a value, short clusters end in an option taking the
+/// next word, and options a wrapper's parser does not know make every later word a
+/// possible command name for deny rules and the Denied class (failing closed).
+#[test]
+fn wrapper_options_are_read_in_full_or_fail_closed() {
+    let p = deny_rm_allow_all();
+    for cmd in [
+        "env -P /bin rm a",
+        "/usr/bin/env -P /bin rm a",
+        "env -iu FOO rm a",
+        "env -iP /bin rm a",
+        "env -a x rm a",
+        "env --argv0 x rm a",
+        "env --argv0=x rm a",
+        "env -iS 'rm a'",
+        "env --weird x rm a",
+        "xargs -tn 1 rm",
+        "xargs -0tn 1 rm",
+        "sudo -nu root rm a",
+        "sudo --us root rm a",
+        "timeout --sig KILL 5 rm a",
+        "timeout -vs KILL 5 rm a",
+        "nice --adj 5 rm a",
+        "nice -n5 rm a",
+        "stdbuf -oL rm a",
+        "nohup -x rm a",
+        "npx -c x rm a",
+        "watch -zn 1 rm a",
+        // The reading before folding takes another word as the command: either holds.
+        "sudo -nh rm a",
+        "timeout --sig KILL 5 sh -c 'rm a'",
+    ] {
+        assert_bash(&p, cmd, "deny");
+    }
+    // The reading before this fix took `-P`'s value for the command; detection holds
+    // under either reading.
+    assert_bash(&p, "env -P rm echo ok", "deny");
+    let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+    for cmd in [
+        "env -P /usr/bin git push",
+        "/usr/bin/env -P /usr/bin git push",
+        "env -iS 'git push'",
+        "timeout --sig KILL 5 git push",
+        "sudo -nu root ls",
+        "xargs -tn 1 git push",
+        "env --weird x sh -c 'git push'",
+    ] {
+        assert_denied_class(&p, cmd);
+    }
+}
+
+/// PR #50 review (G1): a runner's command keeps its hazard under every name it may be (a
+/// path, another case, a folded look-alike); only the words that skip path checks need
+/// the exact name.
+#[test]
+fn runner_commands_keep_their_hazard_under_any_name() {
+    for (rule, runner) in [
+        ("Bash(uv *)", "uv run"),
+        ("Bash(uv *)", "uv tool run"),
+        ("Bash(poetry *)", "poetry run"),
+        ("Bash(pipx *)", "pipx run"),
+        ("Bash(hatch *)", "hatch run"),
+        ("Bash(uvx *)", "uvx"),
+    ] {
+        let p = policy(allow(&[rule]), PermissionMode::Default, false);
+        for python in [
+            "python3",
+            "/usr/bin/python3",
+            "./python3",
+            "PYTHON3",
+            "/usr/bin/PYTHON3",
+        ] {
+            let cmd = format!("{runner} {python} -c 'print(1)'");
+            assert_bash(&p, &cmd, "ask");
+        }
+    }
+}
+
+/// PR #50 review (Greptile round 2): deeply nested runners are judged at once and are
+/// never approved by a prefix rule.
+#[test]
+fn deeply_nested_runners_ask() {
+    let p = policy(allow(&["Bash(uv *)"]), PermissionMode::Default, false);
+    let cmd = format!("{}echo ok", "uv run ".repeat(30));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(kind(&bash(&p, &cmd)));
+    });
+    let got = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("thirty nested runners must be judged within ten seconds");
+    assert_eq!(got, "ask");
+}
+
+/// PR #50 review (Greptile round 2): every word after a wrapper whose options are not
+/// understood is a possible command, up to a bound; past it the command asks, and a long
+/// one is judged at once.
+#[test]
+fn too_many_candidate_commands_ask() {
+    let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+    assert_bash(&p, "env --weird a b ls", "allow");
+    let cmd = format!("env --weird {}ls", "x ".repeat(200));
+    assert_bash(&p, &cmd, "ask");
+    let long = format!("env --weird {}ls", "x ".repeat(20_000));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(kind(&bash(&p, &long)));
+    });
+    let got = rx
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("a long command must be judged within twenty seconds");
+    assert_eq!(got, "ask");
+}
+
+/// PR #50 review (Greptile round 3): past the cap on possible commands, every later
+/// word is still matched against deny rules and the Denied class, so a long command
+/// never turns a Deny into an Ask.
+#[test]
+fn long_commands_keep_their_deny() {
+    let p = deny_rm_allow_all();
+    for n in [10, 65, 200, 2_000] {
+        let cmd = format!("env --un FOO {}rm a", "X=1 ".repeat(n));
+        assert_bash(&p, &cmd, "deny");
+        let cmd = format!("env --weird {}rm -rf /", "x ".repeat(n));
+        assert_bash(&p, &cmd, "deny");
+    }
+    let rules = Rules {
+        deny: vec![("Bash(RM *)", Scope::User)],
+        ..allow(&["Bash(*)"])
+    };
+    let p = policy(rules, PermissionMode::Default, false);
+    assert_bash(
+        &p,
+        &format!("env --weird {}/bin/RM a", "x ".repeat(200)),
+        "deny",
+    );
+    let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+    for tail in ["git push", "sudo ls", "fly deploy"] {
+        let cmd = format!("env --weird {}{tail}", "x ".repeat(200));
+        assert_denied_class(&p, &cmd);
+    }
+    // A deny rule whose command name is a pattern cannot be matched word by word: past
+    // the cap, any Bash deny rule makes the command a Deny.
+    let rules = Rules {
+        deny: vec![("Bash(*rm *)", Scope::User)],
+        ..allow(&["Bash(*)"])
+    };
+    let p = policy(rules, PermissionMode::Default, false);
+    assert_bash(&p, &format!("env --weird {}ls", "x ".repeat(200)), "deny");
+    // A nested shell past the cap is judged too (re-review of e53f424), in Default mode
+    // and under bypass.
+    for mode in [PermissionMode::Default, PermissionMode::BypassPermissions] {
+        let rules = Rules {
+            deny: vec![("Bash(rm *)", Scope::User)],
+            ..allow(&["Bash(*)"])
+        };
+        let p = policy(rules, mode, false);
+        for cmd in [
+            format!("env --weird {}sh -c 'echo; rm a'", "x ".repeat(100)),
+            format!("env --weird {}eval 'echo; rm a'", "x ".repeat(100)),
+            format!("{}sh -c 'echo; rm a'", "nohup ".repeat(200)),
+            format!("env --weird {}bash -c 'echo; rm a'", "x ".repeat(100)),
+            format!("env --weird {}env -S 'rm a'", "x ".repeat(100)),
+            format!("env --weird {}trap 'rm a' EXIT", "x ".repeat(100)),
+            // An unparseable script, or more scripts than are parsed, matches outright.
+            format!("env --weird {}sh -c 'rm a; ('", "x ".repeat(100)),
+            format!(
+                "env --weird {}{}",
+                "x ".repeat(100),
+                (0..12)
+                    .map(|i| format!("sh -c 'echo {i}' "))
+                    .collect::<String>()
+            ),
+        ] {
+            assert_bash(&p, &cmd, "deny");
+        }
+    }
+    let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+    for cmd in [
+        format!("env --weird {}sh -c 'git push'", "x ".repeat(100)),
+        format!("env --weird {}eval 'git push'", "x ".repeat(100)),
+        format!("{}sh -c 'git push'", "nohup ".repeat(200)),
+        // Unparseable past the cap: the class holds outright.
+        format!("env --weird {}sh -c 'git push; ('", "x ".repeat(100)),
+    ] {
+        let got = bash(&p, &cmd);
+        assert!(
+            kind(&got) != "allow" && reason(&got).contains("Denied class"),
+            "{cmd:?} gave {got:?}"
+        );
+    }
+    // Judged at once.
+    let p = deny_rm_allow_all();
+    let cmd = format!("env --weird {}rm a", "x ".repeat(10_000));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(kind(&bash(&p, &cmd)));
+    });
+    let got = rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("a long command must be judged within thirty seconds");
+    assert_eq!(got, "deny");
+}
+
+/// PR #50 review (Greptile round 3): deny rules and the Denied class see through
+/// runners (`uv run`, `uv tool run`, `uvx`, `poetry`/`pipx`/`hatch run`), however deep.
+#[test]
+fn deny_rules_see_through_runners() {
+    let p = deny_rm_allow_all();
+    for cmd in [
+        "uv run rm a",
+        "uv run --with x rm a",
+        "uv tool run rm a",
+        "uvx rm a",
+        "poetry run rm a",
+        "pipx run rm a",
+        "hatch run rm a",
+        "/usr/bin/UV run rm a",
+    ] {
+        assert_bash(&p, cmd, "deny");
+    }
+    for n in [5, 20] {
+        assert_bash(&p, &format!("{}rm a", "uv run ".repeat(n)), "deny");
+    }
+    let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+    assert_denied_class(&p, "uv run git push");
+    assert_denied_class(&p, &format!("{}git push", "uv run ".repeat(20)));
+}
+
+/// A script handed to a shell that cannot be parsed needs a person, but deny rules still
+/// apply to the command as written, so it is never weaker than a Deny the outer command
+/// earns.
+#[test]
+fn unparseable_nested_scripts_keep_the_outer_deny() {
+    let rules = Rules {
+        deny: vec![("Bash(*rm *)", Scope::User)],
+        ..allow(&["Bash(*)"])
+    };
+    let p = policy(rules, PermissionMode::Default, false);
+    for cmd in [
+        "nohup sh -c 'rm a; ('",
+        "./nohup sh -c 'rm a; ('",
+        "env -P /bin sh -c 'rm a; ('",
+        "sh -c 'rm a; ('",
+    ] {
+        assert_bash(&p, cmd, "deny");
+    }
+    for mode in [PermissionMode::Default, PermissionMode::BypassPermissions] {
+        let p = policy(allow(&["Bash(*)"]), mode, false);
+        assert_bash(&p, "nohup sh -c 'ls; ('", "ask");
+        assert_bash(&p, "sh -c 'ls; ('", "ask");
+    }
+    let p = policy(Rules::default(), PermissionMode::Plan, false);
+    assert_bash(&p, "sh -c 'ls; ('", "deny");
+}
+
+/// PR #50 review (Greptile round 4): scripts past the cap that hold further blocks past
+/// the cap are parsed against one shared budget, so many blocks are judged at once; a
+/// deny on the innermost command still holds.
+#[test]
+fn chained_tail_scripts_are_bounded() {
+    let block = format!("env --weird {}eval ", "x ".repeat(65));
+    // Where the budget does not reach the innermost script, every deny rule matches (fail
+    // closed); with no deny rule, it asks.
+    for (n, inner, rules, want) in [
+        (30, "rm a", true, "deny"),
+        (30, "echo ok", true, "deny"),
+        (30, "echo ok", false, "ask"),
+        (3, "rm a", true, "deny"),
+        (3, "echo ok", false, "ask"),
+    ] {
+        let p = if rules {
+            deny_rm_allow_all()
+        } else {
+            policy(
+                allow(&["Bash(*)"]),
+                PermissionMode::BypassPermissions,
+                false,
+            )
+        };
+        let cmd = format!("{}{inner}", block.repeat(n));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(kind(&bash(&p, &cmd)));
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("chained tail scripts must be judged within twenty seconds");
+        assert_eq!(got, want, "{n} blocks of {inner}, rules {rules}");
+    }
+}

@@ -909,10 +909,8 @@ pub(crate) fn is_hazardous(argv: &[String]) -> bool {
         // input, a here-string). The shells M0 re-parses (`sh -c`, `bash -c`) keep that
         // stricter path: their nested commands are judged one by one, and a script read
         // from standard input is Sticky.
-        n => {
-            !crate::shell::SHELLS.contains(&crate::shell::basename(n).as_str())
-                && crate::program::program(name, args).is_some_and(|p| p.hazard.is_some())
-        }
+        // The shell exemption needs the exact bare word; the hazard counts under any name.
+        n => !crate::shell::SHELLS.contains(&n) && crate::program::hazard(name, args).is_some(),
     }
 }
 

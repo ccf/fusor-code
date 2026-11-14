@@ -33,7 +33,9 @@ use fusor_config::{ConfigPaths, RuleOrigin, Scope};
 use fusor_protocol::task::Capabilities;
 
 use crate::evaluate::Policy;
-use crate::paths::{fold, forms, has_broken_link, has_unresolved_link, secret_file_name};
+use crate::paths::{
+    FOLDS, fold_path, forms, has_broken_link, has_unresolved_link, secret_file_name,
+};
 use crate::rule::{RuleError, parse_rule};
 
 /// The lead's harness tools: Allow for a lead unless a deny or ask rule names them, Deny
@@ -159,18 +161,25 @@ impl Policy {
 /// Whether a path under a toolchain directory is secret: M0's secret file names, Spike
 /// 17's secret-name rule, any file named `token` (which covers `*/huggingface/token`).
 pub fn is_toolchain_secret(path: &Path) -> bool {
-    let parts: Vec<String> = path
+    let raw: Vec<String> = path
         .components()
         .filter_map(|c| match c {
-            std::path::Component::Normal(n) => Some(fold(&n.to_string_lossy())),
+            std::path::Component::Normal(n) => Some(n.to_string_lossy().into_owned()),
             _ => None,
         })
         .collect();
+    raw.last().is_some_and(|n| secret_file_name(n))
+        || FOLDS
+            .iter()
+            .any(|f| toolchain_secret_in(&raw.iter().map(|n| f(n)).collect::<Vec<_>>()))
+}
+
+/// [`is_toolchain_secret`] for path components already folded.
+fn toolchain_secret_in(parts: &[String]) -> bool {
     let Some((name, dirs)) = parts.split_last() else {
         return false;
     };
     name == "token"
-        || secret_file_name(name)
         || spike17_secret_name(name)
         || dirs
             .iter()
@@ -238,8 +247,8 @@ impl WorkerCx {
 
     /// The never-write entry a write to `path` (joined, not normalized) falls under, if
     /// any. A path through a link loop or an unreadable link may lead anywhere, so it
-    /// counts as under the first entry. Names are compared case-folded and in NFC, the
-    /// exemption for the task directory exactly, so folding can only deny more.
+    /// counts as under the first entry. Names are compared in every form [`folds`] gives,
+    /// the exemption for the task directory exactly, so folding can only deny more.
     pub(crate) fn never_write(&self, path: &Path) -> Option<&Path> {
         if has_broken_link(path) {
             return self.never.first().map(|(e, _, _)| e.as_path());
@@ -249,22 +258,27 @@ impl WorkerCx {
             .iter()
             .find(|(_, entry_forms, is_tasks)| {
                 path_forms.iter().any(|f| {
-                    let ff = folded(f);
-                    entry_forms.iter().any(|e| ff.starts_with(folded(e)))
-                        && !(*is_tasks && self.task.iter().any(|t| f.starts_with(t)))
+                    entry_forms.iter().any(|e| {
+                        folds(f)
+                            .iter()
+                            .zip(folds(e))
+                            .any(|(ff, fe)| ff.starts_with(fe))
+                    }) && !(*is_tasks && self.task.iter().any(|t| f.starts_with(t)))
                 })
             })
             .map(|(e, _, _)| e.as_path())
     }
 
     /// Whether some never-write entry lies under `path`, so writing all of `path` (`rm -rf`)
-    /// writes it. Compared case-folded and in NFC.
+    /// writes it. Compared in every form [`folds`] gives.
     pub(crate) fn holds_never_write(&self, path: &Path) -> bool {
-        let path_forms: Vec<PathBuf> = forms(path).iter().map(|f| folded(f)).collect();
+        let path_forms: Vec<[PathBuf; 3]> = forms(path).iter().map(|f| folds(f)).collect();
         self.never.iter().any(|(_, entry_forms, _)| {
-            entry_forms
-                .iter()
-                .any(|e| path_forms.iter().any(|f| folded(e).starts_with(f)))
+            entry_forms.iter().any(|e| {
+                path_forms
+                    .iter()
+                    .any(|f| folds(e).iter().zip(f).any(|(fe, ff)| fe.starts_with(ff)))
+            })
         })
     }
 
@@ -291,10 +305,26 @@ fn within(path: &Path, anchors: &[PathBuf]) -> bool {
             .all(|f| anchors.iter().any(|a| f.starts_with(a)))
 }
 
-/// `p` case-folded and in Unicode NFC, so `ö` and `o` with a combining diaeresis compare
-/// equal, as APFS compares names. Used only where matching more denies more.
-fn folded(p: &Path) -> PathBuf {
+/// `p` in each form the never-write checks compare in; an entry matched in any is hit.
+/// Case-folded and in NFC (so `ö` and `o` with a combining diaeresis compare equal, as
+/// APFS compares names), plus [`FOLDS`]. No one form is wider than the others: around
+/// U+0345, the combining iota subscript, they equate different names (see the paths
+/// tests), and NFKC composes `x` and a combining mark where the case fold alone does not.
+fn folds(p: &Path) -> [PathBuf; 3] {
     use unicode_normalization::UnicodeNormalization;
-    let decomposed: String = p.to_string_lossy().nfd().collect();
-    PathBuf::from(fold(&decomposed).nfc().collect::<String>())
+    // Every form of an ASCII path is its ASCII lowercase.
+    let text = p.to_string_lossy();
+    if text.is_ascii() {
+        let lower = PathBuf::from(text.to_ascii_lowercase());
+        return [lower.clone(), lower.clone(), lower];
+    }
+    let decomposed: String = text.nfd().collect();
+    let canonical = caseless::default_case_fold_str(&decomposed)
+        .nfc()
+        .collect::<String>();
+    [
+        PathBuf::from(canonical),
+        fold_path(p, FOLDS[0]),
+        fold_path(p, FOLDS[1]),
+    ]
 }

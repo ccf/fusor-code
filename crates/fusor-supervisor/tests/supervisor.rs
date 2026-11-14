@@ -403,6 +403,22 @@ async fn denied_class_acceptance_refused_even_if_user_typed_it() {
     assert!(h.approver.asked().is_empty());
 }
 
+/// A Denied-class command inside a nested script that cannot be parsed is not judged, so
+/// the acceptance command is refused as unparseable (PR #50, G2).
+#[tokio::test(flavor = "multi_thread")]
+async fn acceptance_with_an_unparseable_nested_script_is_refused() {
+    let h = H::new(Opts::default()).await;
+    for command in [
+        "bash -c 'git push origin main; cat <(true)'",
+        "sh -c $'git push\\n('",
+    ] {
+        let mut b = done_brief();
+        b.acceptance[0].command = command.into();
+        refused(&h, &b, "cannot be parsed").await;
+        assert!(h.approver.asked().is_empty(), "{command}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn unparsable_capability_rule_refuses_the_brief() {
     let h = H::new(Opts::default()).await;

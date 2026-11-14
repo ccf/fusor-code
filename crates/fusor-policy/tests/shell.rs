@@ -577,6 +577,12 @@ fn r6_control_characters_and_escaped_comments_are_unparseable() {
         "ls\u{1}",
         "ls\u{7f}",
         "bash -c $'ls\\r'",
+        // A nested script that does not parse (here: process substitution) fails the
+        // whole reading for every caller that is not the deny-rule path (PR #50, G2).
+        "bash -c 'cd /w/tasks/t2/work; ./run <(true)'",
+        "bash -c 'git push; cat <(true)'",
+        "sh -c 'x; ('",
+        "sh -c $'git push\\n('",
         "echo \\ #; git push origin main",
         "echo \\\t#; touch /tmp/PWN",
     ] {
@@ -590,4 +596,26 @@ fn r6_control_characters_and_escaped_comments_are_unparseable() {
     assert_eq!(argvs("echo \\\\ # x"), [vec!["echo", "\\"]]);
     assert_eq!(argvs("echo \\\\\\ # x"), [vec!["echo", "\\ #", "x"]]);
     assert_eq!(argvs("echo a\t# x"), [vec!["echo", "a"]]);
+}
+
+/// Scripts past the cap on possible commands that are not all parsed and judged fail the
+/// whole reading for every caller but the deny-rule path (PR #50, G2).
+#[test]
+fn unjudged_tail_scripts_fail_the_reading() {
+    let pad = "x ".repeat(100);
+    for cmd in [
+        format!("env --weird {pad}sh -c 'git push; ('"),
+        format!(
+            "env --weird {pad}{}",
+            (0..12)
+                .map(|i| format!("sh -c 'echo {i}' "))
+                .collect::<String>()
+        ),
+    ] {
+        assert!(
+            split_commands(&cmd).is_err(),
+            "{cmd:?} should be unparseable"
+        );
+    }
+    assert!(split_commands(&format!("env --weird {pad}sh -c 'git push'")).is_ok());
 }

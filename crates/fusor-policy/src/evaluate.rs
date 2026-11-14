@@ -9,17 +9,17 @@ use serde_json::Value;
 use crate::denied::{denied_class, git_args, is_denied_tool};
 use crate::lexer::lex;
 use crate::paths::{
-    configured_remotes, embedded_git_dir, expand_braces, expand_home, file_negates_secret, fold,
-    forms, glob_may_hit_secret, global_excludes, has_broken_link, has_glob, has_unresolved_link,
-    holds_secret, hooks_paths, in_git_dir, is_protected_path, is_secret_path, looks_like_git_dir,
-    negates_ignore, normalize, resolve, scan_for_secrets,
+    FOLDS, configured_remotes, embedded_git_dir, expand_braces, expand_home, file_negates_secret,
+    fold_path, forms, glob_may_hit_secret, global_excludes, has_broken_link, has_glob,
+    has_unresolved_link, holds_secret, hooks_paths, in_git_dir, is_protected_path, is_secret_path,
+    looks_like_git_dir, negates_ignore, normalize, resolve, scan_for_secrets,
 };
 use crate::readonly::{grep_recurses, harmless_prefix, is_read_only};
 use crate::rule::{Rule, RuleError, RuleKind, parse_rule};
 use crate::shell::{
-    SHELLS, SimpleCommand, Strip, args_from_stdin, basename, has_expansion, is_dynamic,
-    is_short_cluster, nested_script, reads_script_from_stdin, shell_args, split_commands,
-    strip_wrappers,
+    SHELLS, SimpleCommand, Strip, args_from_stdin, basename, command_candidates, has_expansion,
+    is_dynamic, is_short_cluster, nested_script, reads_script_from_stdin, shell_args,
+    split_commands_marked, strip_wrappers, too_many_candidates,
 };
 use crate::worker::{LEAD_TOOLS, WORKER_TOOLS, WorkerCx, WorkerLimits, is_toolchain_secret};
 
@@ -296,7 +296,11 @@ impl<'a> Ctx<'a> {
                 self.roots
                     .iter()
                     .any(|r| self.fusor_dirs.iter().any(|d| is_protected_path(f, r, d)))
-                    || self.hooks.iter().any(|h| folded(f).starts_with(folded(h)))
+                    || self.hooks.iter().any(|h| {
+                        FOLDS
+                            .iter()
+                            .any(|&g| fold_path(f, g).starts_with(fold_path(h, g)))
+                    })
                     || in_git_dir(f)
             })
     }
@@ -309,13 +313,16 @@ impl<'a> Ctx<'a> {
             return false;
         };
         let dir_forms = forms(dir);
-        self.hooks
-            .iter()
-            .any(|h| dir_forms.iter().any(|d| folded(h).starts_with(folded(d))))
-            || entries
-                .flatten()
-                .filter(|e| e.file_name() != ".git")
-                .any(|e| self.is_protected(&e.path()))
+        self.hooks.iter().any(|h| {
+            dir_forms.iter().any(|d| {
+                FOLDS
+                    .iter()
+                    .any(|&g| fold_path(h, g).starts_with(fold_path(d, g)))
+            })
+        }) || entries
+            .flatten()
+            .filter(|e| e.file_name() != ".git")
+            .any(|e| self.is_protected(&e.path()))
     }
 
     /// The first directory git may discover as a repository it was not meant to find,
@@ -360,11 +367,6 @@ impl<'a> Ctx<'a> {
                 .iter()
                 .all(|f| self.roots.iter().any(|r| f.starts_with(r)))
     }
-}
-
-/// `p` case-folded as APFS compares names.
-fn folded(p: &Path) -> PathBuf {
-    PathBuf::from(fold(&p.to_string_lossy()))
 }
 
 /// Whether a path names a secret.
@@ -463,7 +465,8 @@ pub fn evaluate(p: &Policy, call: &ToolCall) -> Decision {
 /// options abbreviate to any unambiguous prefix, so a long option that is a prefix of a
 /// writing one (`--o` for `--output`) counts as it (PRRT_kwDOVnmkic63JT0k).
 fn known_reader(c: &SimpleCommand) -> bool {
-    let argv = strip_wrappers(&c.argv, Strip::All);
+    // Being a known reader skips checks, so only exact bare words count (review B1, P1).
+    let argv = strip_wrappers(&c.argv, Strip::Exact);
     let Some((name, args)) = argv.split_first() else {
         return false;
     };
@@ -481,7 +484,7 @@ fn known_reader(c: &SimpleCommand) -> bool {
             }
         })
     };
-    match basename(name).as_str() {
+    match name.as_str() {
         "grep" | "diff" | "cat" | "head" | "tail" | "wc" | "ls" | "du" | "stat" => true,
         // `--pre` runs a program on each file.
         "rg" => !uses(&["pre"], ""),
@@ -530,7 +533,7 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
         return Outcome::Ask(AskKind::Plain, "the Bash call has no command string".into());
     };
     // 1. A command that cannot be parsed needs a person.
-    let ts_cmds = match split_commands(command) {
+    let ts_cmds = match split_commands_marked(command) {
         Ok(cmds) => cmds,
         Err(e) if plan => {
             return Outcome::Deny(format!(
@@ -568,6 +571,36 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     let mut cwds = ts_track.cwds.clone();
     cwds.extend(gate_track.cwds.iter().cloned());
     let mut asks: Vec<(AskKind, String)> = Vec::new();
+    // A script handed to a shell that cannot be parsed: what it runs is not known.
+    if let Some((c, why)) = cmds.iter().find_map(|c| {
+        c.unparsed_script.clone().map(|w| (c, w)).or_else(|| {
+            c.unjudged.then(|| {
+                (
+                    c,
+                    "it may hand a shell scripts that cannot all be judged".to_owned(),
+                )
+            })
+        })
+    }) {
+        let why = format!(
+            "`{}` hands a shell a script that cannot be parsed safely: {why}",
+            show(c)
+        );
+        if plan {
+            return Outcome::Deny(format!("plan mode runs only read-only commands, and {why}"));
+        }
+        asks.push((AskKind::Sticky, why));
+    }
+    // Too many words to judge each as the command a wrapper runs (PR #50 review).
+    if let Some(c) = cmds.iter().find(|c| too_many_candidates(&c.argv)) {
+        asks.push((
+            AskKind::Sticky,
+            format!(
+                "`{}` has a wrapper option this policy does not know and too many words after it to judge each as the command it runs",
+                show(c)
+            ),
+        ));
+    }
     // Directories a `cd`, `pushd` or `popd` moves to, before the git directories join.
     let start = normalize(call.cwd);
     let moved_to: Vec<PathBuf> = cwds.iter().filter(|d| **d != start).cloned().collect();
@@ -602,6 +635,22 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     cwds.extend(git_runs_in);
     let mut seen = std::collections::HashSet::new();
     cwds.retain(|d| seen.insert(d.clone()));
+    // A relative path where the shell's directory cannot be known (PR #50 review, G2).
+    let unknown_cwd = cmds
+        .iter()
+        .zip(ts_track.unknown.iter().chain(&gate_track.unknown))
+        .find(|(c, unknown)| **unknown && names_relative_path(c))
+        .map(|(c, _)| c);
+    if let Some(c) = unknown_cwd {
+        let why = format!(
+            "`{}` names a relative path, and where the shell is when it runs cannot be known",
+            show(c)
+        );
+        if cx.worker.is_some() {
+            return Outcome::Deny(format!("a sidekick cannot run this: {why}"));
+        }
+        asks.push((AskKind::Sticky, why));
+    }
     if let Some(w) = &cx.worker
         && let Some(denied) = worker_bash(cx, w, &cmds, &cwds, &mut asks)
     {
@@ -987,7 +1036,7 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                 ));
             }
             let mut dirs: Vec<PathBuf> = Vec::new();
-            let (operands, reads_cwd) = reader_operands(argv);
+            let (operands, reads_cwd) = reader_operands(&c.argv);
             for a in &operands {
                 // Too many words to check: assume the worst.
                 let Some(words) = expand_braces(a, BRACE_LIMIT) else {
@@ -1250,9 +1299,10 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     // (review D1-gap). Words known only at run time keep their own asks.
     if cx.worker.is_none() && !cx.tasks.is_empty() {
         for c in &cmds {
-            let moves = strip_wrappers(&c.argv, Strip::All)
+            // Moving skips the check, so only an exact bare `cd` counts (review B1, P1).
+            let moves = strip_wrappers(&c.argv, Strip::Exact)
                 .first()
-                .is_some_and(|n| matches!(basename(n).as_str(), "cd" | "pushd" | "popd"));
+                .is_some_and(|n| matches!(n.as_str(), "cd" | "pushd" | "popd"));
             if moves || is_read_only(c) || known_reader(c) {
                 continue;
             }
@@ -1340,7 +1390,7 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
 
 /// Where a command's relative words may resolve, and where approval stops.
 struct CwdTrack {
-    /// The call's cwd and every directory a `cd`, `pushd` or `popd` may move to, tracked in
+    /// The call's cwd and every directory the shell may be in at any point, tracked in
     /// order so `cd .. && cd ..` reaches two levels up. A target known only at run time,
     /// `cd -`, `popd` and a `CDPATH` assignment add home and `/`.
     cwds: Vec<PathBuf>,
@@ -1351,26 +1401,94 @@ struct CwdTrack {
     /// A `cd` in a loop or function body may leave the project before any command of the
     /// list runs again, so nothing in it is approved automatically.
     taint_all: bool,
+    /// For each command, whether the shell's directory is unknown when it runs: there
+    /// were more possible directories than [`MAX_CWDS`]. Its relative paths cannot be
+    /// resolved.
+    unknown: Vec<bool>,
+}
+
+/// How many possible directories the shell may be in before it is taken as unknown.
+const MAX_CWDS: usize = 16;
+
+/// `argv` past leading `builtin` and `command` words, which run a builtin in this shell:
+/// `builtin [--]` and `command [-p] [--]` (PR #50 review, G2), and whether the reading
+/// before this was the same. `builtin --` used to be read as running `--`, so a `cd` after
+/// it is in doubt: both readings are followed. `command -v` and `-V` only describe the
+/// command, and an option not known here leaves it in doubt, so both give nothing.
+fn shell_builtin(argv: &[String]) -> (&[String], bool) {
+    let mut rest = argv;
+    let mut same = true;
+    loop {
+        match rest.first().map(String::as_str) {
+            Some("builtin") => {
+                rest = &rest[1..];
+                if rest.first().is_some_and(|w| w == "--") {
+                    rest = &rest[1..];
+                    same = false;
+                }
+            }
+            Some("command") => {
+                let mut k = 1;
+                while let Some(o) = rest.get(k) {
+                    if o == "--" {
+                        k += 1;
+                        break;
+                    }
+                    if !o.starts_with('-') || o == "-" {
+                        break;
+                    }
+                    if !o[1..].bytes().all(|b| b == b'p') {
+                        return (&[], same);
+                    }
+                    k += 1;
+                }
+                rest = &rest[k..];
+            }
+            _ => return (rest, same),
+        }
+    }
 }
 
 fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
     let home = normalize(&cx.p.home);
-    let mut cur = normalize(cwd);
-    let mut cwds = vec![cur.clone()];
+    let start = normalize(cwd);
+    // Every directory the shell may be in, and whether those are all (PR #50 review, G2).
+    let mut curs: Vec<PathBuf> = vec![start.clone()];
+    let mut known = true;
+    let mut cwds = vec![start];
     let mut taint_after: Option<usize> = None;
     let mut taint_all = false;
+    let mut unknown = Vec::with_capacity(cmds.len());
     let mut cdpath: Vec<PathBuf> = Vec::new();
     for (i, c) in cmds.iter().enumerate() {
+        unknown.push(!known);
         for (name, value) in &c.assignments {
             if name == "CDPATH" {
                 taint_after.get_or_insert(i);
-                cdpath.extend(value.split(':').map(|d| {
-                    normalize(&cur.join(expand_home(d, &home).unwrap_or_else(|| d.to_owned())))
-                }));
+                for base in &curs {
+                    cdpath.extend(value.split(':').map(|d| {
+                        normalize(&base.join(expand_home(d, &home).unwrap_or_else(|| d.to_owned())))
+                    }));
+                }
                 cwds.extend([home.clone(), PathBuf::from("/")]);
             }
         }
-        let argv = strip_wrappers(&c.argv, Strip::All);
+        // Only a bare `cd`, `pushd` or `popd`, alone or behind `builtin` or `command`,
+        // certainly moves the shell (review Q4): `CD` is not the builtin, and any other
+        // wrapper (`nohup`, `env`, `timeout`) execs an external `cd`. A name that is one
+        // only folded, by path or past another wrapper is in doubt: the possible
+        // directories fork into those where it moved and those where it did not, and
+        // nothing after it is approved automatically.
+        let (exact, same) = shell_builtin(&c.argv);
+        let builtin_cd = exact
+            .first()
+            .is_some_and(|n| matches!(n.as_str(), "cd" | "pushd" | "popd"));
+        let moving = builtin_cd && same;
+        let argv = if builtin_cd {
+            exact
+        } else {
+            strip_wrappers(&c.argv, Strip::All)
+        };
         let Some((name, args)) = argv.split_first() else {
             continue;
         };
@@ -1386,34 +1504,48 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
             .filter(|t| name != "popd" && !c.non_literal && !is_dynamic(t))
             .map(|t| PathBuf::from(expand_home(t, &home).unwrap_or_else(|| t.clone())))
             .is_some_and(|t| t.is_absolute() && cx.inside_root(&t));
-        if c.repeats && !fixed_inside {
+        if moving && c.repeats && !fixed_inside {
             taint_all = true;
-            cwds.extend(cur.ancestors().map(Path::to_path_buf));
+            for d in &curs {
+                cwds.extend(d.ancestors().map(Path::to_path_buf));
+            }
             cwds.extend([home.clone(), PathBuf::from("/")]);
         }
-        match target {
+        // Where each possible directory leads; `None` where the target is not followed
+        // (`cd -`, `popd`, a target known only at run time), which stays put.
+        let next: Option<Vec<PathBuf>> = match target {
             Some(t) if name != "popd" && !c.non_literal && !is_dynamic(t) => {
                 let t = expand_home(t, &home).unwrap_or_else(|| t.clone());
-                let next = normalize(&cur.join(&t));
+                let mut d: Vec<PathBuf> = curs.iter().map(|b| normalize(&b.join(&t))).collect();
                 // With CDPATH set, a relative target may resolve under any of its entries.
-                for base in &cdpath {
-                    cwds.push(normalize(&base.join(&t)));
-                }
-                if !cx.inside_root(&cur.join(&t)) {
-                    taint_after.get_or_insert(i);
-                }
-                cwds.push(next.clone());
-                cur = next;
+                d.extend(cdpath.iter().map(|base| normalize(&base.join(&t))));
+                Some(d)
             }
-            None if name == "cd" => {
-                taint_after.get_or_insert(i);
-                cwds.push(home.clone());
-                cur = home.clone();
-            }
-            _ => {
-                taint_after.get_or_insert(i);
-                cwds.extend([home.clone(), PathBuf::from("/")]);
-            }
+            None if name == "cd" => Some(vec![home.clone()]),
+            _ => None,
+        };
+        let leaves = match &next {
+            Some(d) => (name == "cd" && target.is_none()) || d.iter().any(|d| !cx.inside_root(d)),
+            None => true,
+        };
+        if !moving || leaves {
+            taint_after.get_or_insert(i);
+        }
+        let Some(next) = next else {
+            cwds.extend([home.clone(), PathBuf::from("/")]);
+            continue;
+        };
+        cwds.extend(next.iter().cloned());
+        if moving {
+            curs = next;
+        } else {
+            curs.extend(next);
+        }
+        let mut seen = std::collections::HashSet::new();
+        curs.retain(|d| seen.insert(d.clone()));
+        if curs.len() > MAX_CWDS {
+            known = false;
+            curs.truncate(MAX_CWDS);
         }
     }
     let mut seen = std::collections::HashSet::new();
@@ -1422,7 +1554,21 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
         cwds,
         taint_after,
         taint_all,
+        unknown,
     }
+}
+
+/// Whether `c` names a path relative to the shell's directory: a relative path word or
+/// command name, or a relative redirect target.
+fn names_relative_path(c: &SimpleCommand) -> bool {
+    let relative = |w: &str| !w.is_empty() && !w.starts_with('/') && !w.starts_with('~');
+    let (skip, _) = non_path_words(c);
+    path_words(c, &skip).into_iter().any(relative)
+        || c.redirects
+            .iter()
+            .filter(|r| !r.is_data())
+            .filter_map(|r| r.output_file().or_else(|| r.input_file()))
+            .any(|t| relative(t) && t != "/dev/null")
 }
 
 /// The paths git reads from its objects, index or work tree: `REV:PATH`, `:PATH` and
@@ -1910,19 +2056,27 @@ fn reads_recursively(argv: &[String]) -> bool {
 /// also reads the current directory. A searcher's first operand is its pattern unless an
 /// option gives the pattern; values of its known valued options are skipped; `--` ends the
 /// options. When unsure whether an option gave the pattern, nothing is skipped.
-fn reader_operands(argv: &[String]) -> (Vec<String>, bool) {
+fn reader_operands(full: &[String]) -> (Vec<String>, bool) {
+    let argv = strip_wrappers(full, Strip::All);
     let Some((name, args)) = argv.split_first() else {
         return (Vec::new(), true);
     };
-    let name = basename(name);
-    let (tool, args) = if name == "git" {
-        match git_args(args).sub {
-            Some(i) => (format!("git-{}", args[i]), &args[i + 1..]),
-            None => (name, args),
+    let tool_of = |name: String| {
+        if name == "git" {
+            match git_args(args).sub {
+                Some(i) => (format!("git-{}", args[i]), &args[i + 1..]),
+                None => (name, args),
+            }
+        } else {
+            (name, args)
         }
-    } else {
-        (name, args)
     };
+    // Whether it reads the working directory is detection: the folded name. Which words
+    // are patterns or option values, and so not scanned, is an exemption: only the exact
+    // bare word past exact wrappers (review B1, P1); any other name scans every operand.
+    let (folded_tool, _) = tool_of(basename(name));
+    let exact = strip_wrappers(full, Strip::Exact).len() == argv.len();
+    let (tool, args) = tool_of(if exact { name.clone() } else { String::new() });
     let (valued_short, valued_long, searcher): (&str, &[&str], bool) = match tool.as_str() {
         "grep" | "egrep" | "fgrep" => (
             "efmABCdD",
@@ -2031,8 +2185,10 @@ fn reader_operands(argv: &[String]) -> (Vec<String>, bool) {
     }
     // `find` starts at `.` when no path comes first; `fd` searches it by default.
     let reads_cwd = operands.is_empty()
-        || matches!(tool.as_str(), "fd" | "fdfind")
-        || (tool == "find" && args.first().is_none_or(|a| a.starts_with('-')));
+        || [&tool, &folded_tool].iter().any(|t| {
+            matches!(t.as_str(), "fd" | "fdfind")
+                || (*t == "find" && args.first().is_none_or(|a| a.starts_with('-')))
+        });
     (operands, reads_cwd)
 }
 
@@ -2537,23 +2693,33 @@ fn path_words<'c>(c: &'c SimpleCommand, skip: &[usize]) -> Vec<&'c str> {
 /// every argument of `echo` and `printf`. Also why the program text may write or run
 /// something.
 fn non_path_words(c: &SimpleCommand) -> (Vec<usize>, Option<String>) {
-    let stripped = strip_wrappers(&c.argv, Strip::All);
+    // A hazard is detection: as written, past folded wrappers and at each wrapper on the
+    // way (a runner such as `uv run` is a wrapper and a program), under any name.
+    let hazard = std::iter::once(&c.argv[..])
+        .chain(command_candidates(&c.argv))
+        .find_map(|argv| {
+            let (name, args) = argv.split_first()?;
+            crate::program::hazard(name, args)
+        });
+    // The words skip the path checks, so only exact bare words count, past exact wrappers
+    // (review B1, P1): an agent's own `./nohup echo` or `./echo` gets none.
+    let stripped = strip_wrappers(&c.argv, Strip::Exact);
     let offset = c.argv.len() - stripped.len();
     let Some((name, args)) = stripped.split_first() else {
-        return (Vec::new(), None);
+        return (Vec::new(), hazard);
     };
     let base = offset + 1;
-    let tool = basename(name);
+    let tool = name.clone();
     if matches!(tool.as_str(), "echo" | "printf") {
-        return ((base..c.argv.len()).collect(), None);
+        return ((base..c.argv.len()).collect(), hazard);
     }
     if let Some(prog) = crate::program::program(name, args) {
-        return (prog.words.iter().map(|i| base + i).collect(), prog.hazard);
+        return (prog.words.iter().map(|i| base + i).collect(), hazard);
     }
     let (args, base, tool) = if tool == "git" {
         match git_args(args).sub {
             Some(i) if args[i] == "grep" => (&args[i + 1..], base + i + 1, "git-grep".to_owned()),
-            _ => return (Vec::new(), None),
+            _ => return (Vec::new(), hazard),
         }
     } else {
         (args, base, tool)
@@ -2617,7 +2783,7 @@ fn non_path_words(c: &SimpleCommand) -> (Vec<usize>, Option<String>) {
                 "--before-context",
             ],
         ),
-        _ => return (Vec::new(), None),
+        _ => return (Vec::new(), hazard),
     };
     let abbrev = |w: &str, full: &str| w.len() > 2 && full.starts_with(w);
     let mut skip = Vec::new();
@@ -2664,7 +2830,7 @@ fn non_path_words(c: &SimpleCommand) -> (Vec<usize>, Option<String>) {
     if !pattern_given && let Some(f) = first_operand {
         skip.push(f);
     }
-    (skip.into_iter().map(|i| base + i).collect(), None)
+    (skip.into_iter().map(|i| base + i).collect(), hazard)
 }
 
 /// Commands that write or remove every operand they name.
@@ -2730,9 +2896,10 @@ fn worker_bash(
     };
     for c in cmds {
         // `cd` moves the shell and writes nothing; where it moves to is in `cwds`.
-        let moves = strip_wrappers(&c.argv, Strip::All)
+        // A move is taken not to write, so only an exact bare `cd` counts.
+        let moves = strip_wrappers(&c.argv, Strip::Exact)
             .first()
-            .is_some_and(|n| matches!(basename(n).as_str(), "cd" | "pushd" | "popd"));
+            .is_some_and(|n| matches!(n.as_str(), "cd" | "pushd" | "popd"));
         let writes = !moves && !is_read_only(c);
         for r in c.redirects.iter().filter(|r| !r.is_data()) {
             let Some(target) = r.output_file() else {
@@ -2770,9 +2937,13 @@ fn worker_bash(
         }
         // An interpreter's program file must lie in `work/`. Perl's and ruby's `-I`
         // directories are path words, so containment keeps them in the task directory.
-        if let Some((name, args)) = strip_wrappers(&c.argv, Strip::All).split_first()
-            && let Some(prog) = crate::program::program(name, args)
-        {
+        // Under the narrow name and the folded one.
+        let programs: Vec<crate::program::Program> = std::iter::once(&c.argv[..])
+            .chain(command_candidates(&c.argv))
+            .filter_map(|argv| argv.split_first())
+            .flat_map(|(name, args)| crate::program::programs(name, args))
+            .collect();
+        for prog in &programs {
             let resolved = |word: &String| -> Vec<PathBuf> {
                 cwds.iter()
                     .flat_map(|cwd| resolve(word, cwd, &p.home))

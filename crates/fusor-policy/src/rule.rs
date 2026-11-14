@@ -7,14 +7,16 @@ use fusor_config::RuleOrigin;
 use globset::GlobBuilder;
 use serde_json::Value;
 
-use crate::paths::{fold, forms};
-
-/// `p` case-folded as APFS compares names (see [`fold`]).
-fn fold_path(p: &Path) -> PathBuf {
-    PathBuf::from(fold(&p.to_string_lossy()))
-}
+use crate::paths::{FOLDS, Fold, fold_path, forms};
 use crate::readonly::{harmless_prefix, is_hazardous};
-use crate::shell::{Redirect, SimpleCommand, Strip, args_from_stdin, basename, strip_wrappers};
+use crate::shell::{
+    Redirect, SimpleCommand, Strip, args_from_stdin, basename, basename_narrow, command_candidates,
+    overflow_tail, strip_wrappers,
+};
+
+/// How many later words named like a deny or ask rule's command are matched in full
+/// before the rule is taken to match.
+const MAX_TAIL_HITS: usize = 64;
 
 /// A parsed permission rule. `spec` is `None` for a bare tool name, and `Bash(*)` parses
 /// as bare `Bash`.
@@ -171,19 +173,79 @@ impl Rule {
             }
             RuleKind::Ask | RuleKind::Deny => {
                 let Some(spec) = &self.spec else { return true };
-                let stripped = strip_wrappers(&c.argv, Strip::All);
-                [&c.argv[..], stripped].iter().any(|argv| {
-                    let text = argv.join(" ");
-                    if bash_pattern_matches(spec, &text) {
+                // The command name folds as the file system opens it (`Bash(Sudo *)`
+                // matches `sudo ls`), in either form; the arguments stay exact. The raw
+                // spec against the lowercased basename is the match from before folding.
+                let with_name = |name: String, rest: &[String]| {
+                    let mut words = vec![name];
+                    words.extend(rest.iter().cloned());
+                    words.join(" ")
+                };
+                let fold_spec = |f: Fold| match spec.split_once(' ') {
+                    Some((name, args)) => format!("{} {args}", f(name)),
+                    None => f(spec),
+                };
+                // Past wrappers, and every later word too where a wrapper's options are not
+                // understood ([`command_candidates`]).
+                let full = |argv: &[String]| {
+                    if bash_pattern_matches(spec, &argv.join(" ")) {
                         return true;
                     }
                     let Some((first, rest)) = argv.split_first() else {
                         return false;
                     };
-                    let mut based = vec![basename(first)];
-                    based.extend(rest.iter().cloned());
-                    bash_pattern_matches(spec, &based.join(" "))
-                })
+                    if bash_pattern_matches(spec, &with_name(basename_narrow(first), rest)) {
+                        return true;
+                    }
+                    let last = first.rsplit('/').next().unwrap_or(first);
+                    FOLDS.iter().any(|&f| {
+                        let spec = fold_spec(f);
+                        [f(first), f(last)]
+                            .into_iter()
+                            .any(|name| bash_pattern_matches(&spec, &with_name(name, rest)))
+                    })
+                };
+                // A script it may hand to a shell that was not judged may run anything.
+                if c.unjudged
+                    || std::iter::once(&c.argv[..])
+                        .chain(command_candidates(&c.argv))
+                        .any(full)
+                {
+                    return true;
+                }
+                // Past the candidates read in full, each later word may still be the
+                // command (PR #50 review, Greptile round 3): only a word whose name is the
+                // spec's is matched in full, so the work stays linear, and a spec whose
+                // name is a pattern, or too many such words, match outright.
+                let (at, tail) = overflow_tail(&c.argv);
+                if tail.is_empty() {
+                    return false;
+                }
+                let name = spec.split_once(' ').map_or(spec.as_str(), |(n, _)| n);
+                let name = name.strip_suffix(":*").unwrap_or(name);
+                if name.contains('*') {
+                    return true;
+                }
+                let names: Vec<String> = FOLDS
+                    .iter()
+                    .map(|f| f(name))
+                    .chain([name.to_owned()])
+                    .collect();
+                let mut hits = 0;
+                for (k, w) in tail.iter().enumerate() {
+                    let last = w.rsplit('/').next().unwrap_or(w);
+                    let forms = [w.clone(), basename_narrow(w), basename(w)]
+                        .into_iter()
+                        .chain(FOLDS.iter().flat_map(|f| [f(w), f(last)]));
+                    if !forms.into_iter().any(|form| names.contains(&form)) {
+                        continue;
+                    }
+                    hits += 1;
+                    if hits > MAX_TAIL_HITS || full(&c.argv[at + k..]) {
+                        return true;
+                    }
+                }
+                false
             }
         }
     }
@@ -222,16 +284,18 @@ impl Rule {
         if glob_below(&anchor, pattern, any_depth, path, kind) {
             return true;
         }
-        // Deny and ask rules also match case-folded as APFS compares names, so
-        // `ſecrets/x` cannot pass `Read(secrets/**)`. Allow rules keep exact matching.
+        // Deny and ask rules also match folded, in either form, as APFS compares names,
+        // so `ſecrets/x` cannot pass `Read(secrets/**)`. Allow rules keep exact matching.
         if kind != RuleKind::Allow
-            && glob_below(
-                &fold_path(&anchor),
-                &fold(pattern),
-                any_depth,
-                &fold_path(path),
-                kind,
-            )
+            && FOLDS.iter().any(|&f| {
+                glob_below(
+                    &fold_path(&anchor, f),
+                    &f(pattern),
+                    any_depth,
+                    &fold_path(path, f),
+                    kind,
+                )
+            })
         {
             return true;
         }
@@ -246,11 +310,18 @@ impl Rule {
         } else {
             literal_prefix(&anchor, pattern)
         };
-        let (folded_rest, folded_path) = (fold(rest), fold_path(path));
-        forms(&literal).iter().any(|f| {
-            *f != literal
-                && (glob_below(f, rest, any_depth, path, kind)
-                    || glob_below(&fold_path(f), &folded_rest, any_depth, &folded_path, kind))
+        forms(&literal).iter().any(|form| {
+            *form != literal
+                && (glob_below(form, rest, any_depth, path, kind)
+                    || FOLDS.iter().any(|&f| {
+                        glob_below(
+                            &fold_path(form, f),
+                            &f(rest),
+                            any_depth,
+                            &fold_path(path, f),
+                            kind,
+                        )
+                    }))
         })
     }
 
@@ -277,14 +348,15 @@ impl Rule {
         if !prefixes.contains(&prefix) {
             prefixes.push(prefix);
         }
-        let folded = fold_path(path);
         prefixes.iter().any(|prefix| {
-            let folded_prefix = fold_path(prefix);
-            prefix.starts_with(path)
-                || folded_prefix.starts_with(&folded)
-                || (any_depth
-                    && (path.starts_with(prefix) || folded.starts_with(&folded_prefix))
-                    && path.is_dir())
+            FOLDS.iter().any(|&f| {
+                let (folded, folded_prefix) = (fold_path(path, f), fold_path(prefix, f));
+                prefix.starts_with(path)
+                    || folded_prefix.starts_with(&folded)
+                    || (any_depth
+                        && (path.starts_with(prefix) || folded.starts_with(&folded_prefix))
+                        && path.is_dir())
+            })
         })
     }
 
