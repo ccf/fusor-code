@@ -916,6 +916,31 @@ pub(crate) fn read_rules_at(dir: &Dir, name: &[u8], cap: u64) -> io::Result<Opti
     read_whole(&f, fst.size).map(Some)
 }
 
+/// The texts of the tree root's attributes files, for their macros: each entry `dir` lists
+/// whose name folds to `.gitattributes` as a filesystem folds names ([`fold::fs_fold_bytes`]),
+/// read by its name as listed, never by opening the exact spelling, which a case-folding
+/// filesystem would serve from a `.GITATTRIBUTES/` directory. The exact name is read as
+/// [`read_rules_at`] reads it, and an error says why it cannot be read safely. An alias
+/// gives nothing when it is not a file or cannot be read: the walk flags the one and holds
+/// the tree under the other, so no macro it might define can let a file through.
+pub(crate) fn root_attributes(dir: &Dir, cap: u64, max_entries: usize) -> io::Result<Vec<Vec<u8>>> {
+    let mut texts = Vec::new();
+    let names = dir.names(max_entries)?;
+    for name in names
+        .iter()
+        .filter(|n| fold::fs_fold_bytes(n) == ".gitattributes")
+    {
+        let read = read_rules_at(dir, name, cap);
+        let data = if name == b".gitattributes" {
+            read?
+        } else {
+            read.ok().flatten()
+        };
+        texts.extend(data);
+    }
+    Ok(texts)
+}
+
 /// Reads a rules file outside the tree (`info/attributes`, the user's global attributes
 /// file), which git follows through a link: opened `O_NONBLOCK | O_NOCTTY`, so a FIFO cannot
 /// block, then required by `fstat` to be a regular file of at most `cap` bytes. `None` if

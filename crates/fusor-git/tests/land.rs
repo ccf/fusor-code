@@ -2658,6 +2658,69 @@ fn a_directory_named_as_a_gitattributes_alias_taints_nothing() {
 }
 
 #[test]
+fn a_root_directory_named_as_a_rules_alias_never_fails_a_snapshot() {
+    // Greptile on PR #49: the snapshot read the root's macros by opening the exact
+    // `.gitattributes`, which a case-folding filesystem serves from a `.GITATTRIBUTES/`
+    // directory, and failed on "is not a regular file". The root's entry is decided by its
+    // name as listed: an alias that is not a file gives no macros. `.GITIGNORE/` too.
+    for alias in [".GITATTRIBUTES", ".GITIGNORE", ".gitattribute\u{17f}"] {
+        let env = setup(&[]);
+        put(&env.dir, &format!("{alias}/inner.txt"), FILE, b"inner\n");
+        put(&env.dir, "new.txt", FILE, b"NEW AT ROOT\n");
+        let snap = snapshot::take(
+            &env.h,
+            &env.user,
+            &env.lock,
+            "refs/fusor/snapshot/s1/79",
+            Caps::default(),
+        )
+        .unwrap_or_else(|e| panic!("{alias}: {e}"));
+        for p in ["new.txt".to_owned(), format!("{alias}/inner.txt")] {
+            assert!(
+                in_tree(&env, &snap, &p).is_some(),
+                "{alias}: {p}: {:?}",
+                snap.flags
+            );
+            assert!(!filtered(&snap, &p), "{alias}: {p}: {:?}", snap.flags);
+        }
+        assert!(rules_not_read(&snap, alias), "{alias}: {:?}", snap.flags);
+    }
+}
+
+#[test]
+fn a_task_root_directory_named_as_an_attributes_alias_never_fails_its_capture() {
+    // `capture_task` reads its work tree's root macros the same way.
+    let env = setup(&[]);
+    let snap = env.snapshot();
+    let work = env.fx.root.join("work");
+    put(&work, "README.md", FILE, b"hello\n");
+    put(&work, "src/lib.rs", FILE, b"lib\n");
+    put(&work, ".GITATTRIBUTES/inner.txt", FILE, b"inner\n");
+    put(&work, "new.txt", FILE, b"NEW IN TASK\n");
+    let c = snapshot::capture_task(
+        &env.h,
+        &env.user,
+        &work,
+        &snap.commit,
+        "refs/fusor/task/t1/1",
+        Caps::default(),
+    )
+    .unwrap();
+    let tree = env.tree(&c.tree);
+    for p in ["new.txt", ".GITATTRIBUTES/inner.txt"] {
+        assert!(
+            tree.iter().any(|(q, ..)| q == Path::new(p)),
+            "{p}: {tree:?}"
+        );
+    }
+    assert!(
+        !c.flags.iter().any(|f| matches!(f, Flag::Filtered { .. })),
+        "{:?}",
+        c.flags
+    );
+}
+
+#[test]
 fn a_rule_in_info_attributes_keeps_a_new_file_out() {
     // info/attributes is read live by check-attr, --source or not.
     let env = setup(&[]);

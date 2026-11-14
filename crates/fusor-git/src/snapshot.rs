@@ -9,7 +9,8 @@ use fusor_protocol::task::{Flag, GitSha};
 use std::collections::BTreeSet;
 
 use crate::capture::{
-    Caps, CaptureError, capture_with_attrs, macro_names, read_rules_at, read_rules_file, rules_cap,
+    Caps, CaptureError, capture_with_attrs, macro_names, read_rules_file, root_attributes,
+    rules_cap,
 };
 use crate::harness::HarnessRepo;
 use crate::lock::LandingLock;
@@ -20,6 +21,12 @@ use crate::walk::Dir;
 /// The landing stages at the top of the user's tree (Ruling 61), which no snapshot holds.
 /// Anchored at the root, where [`crate::land::stage_dir`] puts them.
 pub const STAGE_PATTERN: &str = "/.fusor-*.stage/";
+
+/// The most root entries listed for its attributes files: past the capture's entry cap the
+/// walk fails anyway.
+fn max_entries(caps: Caps) -> usize {
+    usize::try_from(caps.entries).unwrap_or(usize::MAX)
+}
 
 /// A snapshot commit: its parent is the user's `HEAD` as fed just before the walk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,8 +93,8 @@ pub fn take(
     };
     let root_attrs = user.root().join(".gitattributes");
     let root = Dir::open_root(user.root()).map_err(CaptureError::Io)?;
-    if let Some(data) =
-        read_rules_at(&root, b".gitattributes", cap).map_err(|e| refused(&root_attrs, e))?
+    for data in
+        root_attributes(&root, cap, max_entries(caps)).map_err(|e| refused(&root_attrs, e))?
     {
         redefined.extend(macro_names(&data));
     }
@@ -156,7 +163,7 @@ pub fn capture_task(
         ))
     };
     let root = Dir::open_root(work).map_err(CaptureError::Io)?;
-    if let Some(data) = read_rules_at(&root, b".gitattributes", cap)
+    for data in root_attributes(&root, cap, max_entries(caps))
         .map_err(|e| refused(&work.join(".gitattributes"), e))?
     {
         redefined.extend(macro_names(&data));
