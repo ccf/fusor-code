@@ -100,6 +100,22 @@ pub(crate) struct Task {
     /// The overlay of the task's current sidekick session, which a policy rebuild reaches it
     /// through.
     pub overlay: Option<Arc<fusor_policy::PolicyOverlay>>,
+    /// The flags of the task's last result, which the merge queue computes again over.
+    pub flags: Vec<fusor_protocol::task::Flag>,
+    /// The range the lead reviewed when it is not `(base_sha, head)`: after the merge queue
+    /// changed the patch ID, the tip it rebased onto and the rebased commit (Ruling 37).
+    pub reviewed: Option<(fusor_protocol::task::GitSha, fusor_protocol::task::GitSha)>,
+    /// The outcomes of the task's last merged-tree gate run, which `override_gate` journals
+    /// from a merge-gate failure (Task 17).
+    pub merge_checks: BTreeMap<String, CheckOutcome>,
+    /// The checks a `GateOverride` named, with the attempt it was given in: they count as
+    /// passing in that attempt's merged-tree gates (Task 10).
+    pub overridden: Option<(u8, std::collections::BTreeSet<String>)>,
+    /// Whether the task waits in Merge queue, out of the queue's order, for an approval
+    /// nobody could answer: it asks again on the queue's next run (Ruling 70).
+    pub merge_deferred: bool,
+    /// Rebased commits kept for review, which name their refs.
+    pub rebased: u32,
 }
 
 impl Task {
@@ -107,6 +123,7 @@ impl Task {
     pub fn runtime_advances(&self) -> bool {
         self.busy
             || !self.paused
+                && !self.merge_deferred
                 && matches!(
                     self.state,
                     TaskState::Queued

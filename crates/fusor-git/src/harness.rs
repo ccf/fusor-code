@@ -382,6 +382,24 @@ impl HarnessRepo {
             })
     }
 
+    /// Whether commit `a` is an ancestor of commit `b`, or `b` itself (`merge-base
+    /// --is-ancestor`). Exit 0 is `true` and exit 1 `false`; anything else, such as a missing
+    /// object, is an error, never `false`.
+    pub fn is_ancestor(&self, a: &GitSha, b: &GitSha) -> Result<bool, GitError> {
+        let args = ["merge-base", "--is-ancestor", a.as_str(), b.as_str()].map(OsStr::new);
+        let out = self.git.output(&args, None)?;
+        match out.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(runner::failed(
+                args.iter()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect(),
+                &out,
+            )),
+        }
+    }
+
     /// Every ref under `prefix` (which must start with `refs/`), as `(name, object)`.
     pub fn for_each_ref(&self, prefix: &str) -> Result<Vec<(String, GitSha)>, GitError> {
         if !prefix.starts_with("refs/") {

@@ -221,6 +221,8 @@ pub(crate) struct State {
     /// The hashes a rebuild last failed for, with why: admissions and restarts are refused
     /// until the files change again.
     pub rebuild_failed: Option<(PolicyHashes, String)>,
+    /// The merge queue (Task 17).
+    pub queue: crate::queue::QueueState,
     rng: fastrand::Rng,
 }
 
@@ -252,6 +254,8 @@ pub struct Supervisor {
     pub(crate) limits: Limits,
     sidekick: SidekickConfig,
     pub(crate) attended: bool,
+    /// `--approve-exec-config` (Ruling 68), which only an unattended session has.
+    pub(crate) approve_exec_config: bool,
     pub(crate) nonces: Arc<Nonces>,
     pub(crate) stored: Arc<StoredBlobs>,
     pub(crate) session_meter: Arc<SpendMeter>,
@@ -272,7 +276,11 @@ pub struct Supervisor {
     /// Run by a driver between a Query's move to Delivered and its result, for tests.
     before_delivery: Mutex<Option<IdleHook>>,
     /// An error `compute_flags` returns instead of computing, for tests.
-    flags_fault: Mutex<Option<String>>,
+    pub(crate) flags_fault: Mutex<Option<String>>,
+    /// Wakes the merge queue's task when an entry arrives or the queue is let go.
+    pub(crate) queue_wake: Arc<Notify>,
+    /// Run by the merge queue between an entry's `MergeIntent` and its advance, for tests.
+    pub(crate) before_advance: Mutex<Option<IdleHook>>,
     /// A task whose sidekick policy a rebuild cannot build, for tests.
     worker_fault: Mutex<Option<TaskId>>,
 }
@@ -418,6 +426,7 @@ impl Supervisor {
             limits: deps.limits,
             sidekick: deps.sidekick,
             attended: deps.attended,
+            approve_exec_config: deps.approve_exec_config,
             nonces: deps.nonces,
             stored: deps.stored,
             session_meter: deps.session_meter,
@@ -443,6 +452,7 @@ impl Supervisor {
                 policy_hashes,
                 policy_gen: 0,
                 rebuild_failed: None,
+                queue: Default::default(),
                 rng: fastrand::Rng::with_seed(deps.rng_seed),
             }),
             notify: Notify::new(),
@@ -452,9 +462,12 @@ impl Supervisor {
             before_capture: Mutex::new(None),
             before_delivery: Mutex::new(None),
             flags_fault: Mutex::new(None),
+            queue_wake: Arc::new(Notify::new()),
+            before_advance: Mutex::new(None),
             worker_fault: Mutex::new(None),
             lead: deps.lead,
         });
+        sup.spawn_queue();
         // The lead's cancel token is the supervisor's (Ruling 64).
         let weak = Arc::downgrade(&sup);
         let cancel = deps.cancel;
@@ -627,7 +640,8 @@ impl Supervisor {
         .map_err(|e| e.to_string())
     }
 
-    /// Runs `hook` between a Query's move to Delivered and its result, for tests.
+    /// Runs `hook` between a task's move and its result reaching the lead (a Query's move to
+    /// Delivered, an Edit's gates deciding), for tests.
     #[doc(hidden)]
     pub fn set_before_delivery(&self, hook: IdleHook) {
         *lock(&self.before_delivery) = Some(hook);
@@ -809,6 +823,10 @@ impl Supervisor {
             t.head = None;
             t.checked = None;
         }
+        // A rebased range a lead reviewed (Task 17) describes no new work or capture.
+        if matches!(s.to, TaskState::Running | TaskState::Takeover) {
+            t.reviewed = None;
+        }
         // A parked or waiting task returns to the state it left (Rulings 80 and 87).
         if matches!(s.to, TaskState::Parked | TaskState::Waiting) && from != s.to {
             t.cx.saved = Some(from);
@@ -830,6 +848,13 @@ impl Supervisor {
         }
         // The lead's write roots follow the tasks in Takeover, so every way out removes one.
         self.sync_write_roots(st);
+        // Every way into Merge queue enters the merge queue, and every way out withdraws the
+        // entry (Task 17).
+        if s.to == TaskState::MergeQueue && from != TaskState::MergeQueue {
+            self.enqueue_locked(st, task);
+        } else if from == TaskState::MergeQueue && s.to != TaskState::MergeQueue {
+            Self::withdraw_locked(st, task);
+        }
         self.notify.notify_waiters();
         Ok(s.to)
     }
@@ -1061,6 +1086,12 @@ impl Supervisor {
                 user_channel: false,
                 policy_gen,
                 overlay: None,
+                flags: Vec::new(),
+                reviewed: None,
+                merge_checks: BTreeMap::new(),
+                overridden: None,
+                merge_deferred: false,
+                rebased: 0,
                 brief,
             },
         );
@@ -1795,7 +1826,7 @@ impl Supervisor {
     /// Deletes a Delivered Query's directory and drops its pin, after a last reap of its mark
     /// (as every session end does); the mark is let go with the directory. What cannot be
     /// removed is journalled for reconcile.
-    async fn retire(&self, id: TaskId) {
+    pub(crate) async fn retire(&self, id: TaskId) {
         self.reap_after_session(id).await;
         let Some((dir, mark)) = lock(&self.state)
             .tasks
@@ -2184,6 +2215,10 @@ impl Supervisor {
             checks: events::checks_line(order, &checks),
             notes,
         };
+        let hook = lock(&self.before_delivery).as_ref().map(|h| h(id));
+        if let Some(h) = hook {
+            h.await;
+        }
         self.hand_back(
             id,
             state,
@@ -2269,7 +2304,7 @@ impl Supervisor {
     /// journal failure returns `None` before anything runs. A cancel of the task, or a stop,
     /// kills the run's `g<n>`-marked processes through `GateRun.cancel`. Its leftovers, failed
     /// kills and cleanup errors are journalled after.
-    async fn one_gate_run(
+    pub(crate) async fn one_gate_run(
         &self,
         id: TaskId,
         set: &GateSet,
@@ -2437,7 +2472,12 @@ impl Supervisor {
         let t = &st.tasks[&id];
         TaskResult {
             task_id: id,
-            base_sha: t.envelope.base_sha.clone(),
+            // The reviewed range's base: after a changed patch ID, the tip it was rebased
+            // onto (Task 17).
+            base_sha: t
+                .reviewed
+                .as_ref()
+                .map_or_else(|| t.envelope.base_sha.clone(), |r| r.0.clone()),
             head_sha: t.head.clone(),
             plan_ref: t.envelope.plan_ref,
             status,
@@ -2612,6 +2652,7 @@ impl Supervisor {
         if let Some(t) = st.tasks.get_mut(&id) {
             t.delivered = true;
             t.busy = false;
+            t.flags = flags;
         }
         self.queue(&mut st, LeadEvent::runtime(text));
     }
@@ -2673,21 +2714,26 @@ impl Supervisor {
     /// `Delegate cancel` (and the interrupt): cancels the task, kills and reaps its processes
     /// and keeps its directory.
     pub(crate) async fn cancel_task(&self, task: TaskId, reason: &str) -> Result<String, String> {
-        {
-            let mut st = lock(&self.state);
-            match self.move_locked(&mut st, task, Event::Cancel) {
-                Ok(_) => {}
-                Err(MoveError::Invalid(i)) => {
-                    return Err(format!(
-                        "{task} cannot be cancelled in {}",
-                        events::state_name(i.from)
-                    ));
-                }
-                Err(MoveError::Stopped(s)) => return Err(s.message()),
-                Err(MoveError::NoTask) => return Err(format!("there is no task {task}")),
+        // A merge of the task past its `MergeIntent` finishes first; one before it stops at
+        // its next step once the task is cancelled (Task 17).
+        let moved = self
+            .when_not_committing(task, |st| self.move_locked(st, task, Event::Cancel))
+            .await;
+        match moved {
+            Ok(_) => {}
+            Err(MoveError::Invalid(i)) => {
+                return Err(format!(
+                    "{task} cannot be cancelled in {}",
+                    events::state_name(i.from)
+                ));
             }
+            Err(MoveError::Stopped(s)) => return Err(s.message()),
+            Err(MoveError::NoTask) => return Err(format!("there is no task {task}")),
         }
         self.stop_processes(task).await;
+        // Its merge-gate run is killed by its mark through the cancel token; the merge has
+        // stopped before the cancel returns.
+        self.wait_merge_end(task).await;
         Ok(format!(
             "{{\"task\":\"{task}\",\"state\":\"cancelled\",\"reason\":{}}}",
             serde_json::Value::String(reason.to_owned())
@@ -2750,7 +2796,8 @@ impl Supervisor {
                 if why != Pause::EndTurn || st.stopped.is_some() {
                     return None;
                 }
-                let runtime = st.tasks.values().any(Task::runtime_advances);
+                let runtime =
+                    st.tasks.values().any(Task::runtime_advances) || st.queue.merging.is_some();
                 if !runtime {
                     let waiting: Vec<TaskId> = st
                         .tasks
@@ -2840,6 +2887,9 @@ impl Supervisor {
             .tasks
             .get(&task)
             .ok_or_else(|| format!("there is no task {task}"))?;
+        if let Some((from, head)) = &t.reviewed {
+            return Ok((from.clone(), head.clone()));
+        }
         let head = t
             .head
             .clone()

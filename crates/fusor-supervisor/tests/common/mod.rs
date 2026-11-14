@@ -362,14 +362,22 @@ pub mod sup {
         pub answer: Answer,
         /// Run with each request before it is answered.
         pub on_ask: Mutex<Option<OnAsk>>,
+        /// Answers given first, in order, before `answer` (from `AnswerSource::User`).
+        pub script: Mutex<std::collections::VecDeque<Answered>>,
     }
 
     impl Scripted {
         pub fn yes() -> Arc<Scripted> {
+            Scripted::answering(Answer::Yes)
+        }
+
+        /// A user who answers every approval with `answer`.
+        pub fn answering(answer: Answer) -> Arc<Scripted> {
             Arc::new(Scripted {
                 asked: Mutex::new(Vec::new()),
-                answer: Answer::Yes,
+                answer,
                 on_ask: Mutex::new(None),
+                script: Mutex::new(std::collections::VecDeque::new()),
             })
         }
 
@@ -385,6 +393,9 @@ pub mod sup {
                 f(&req);
             }
             self.asked.lock().unwrap().push(req);
+            if let Some(a) = self.script.lock().unwrap().pop_front() {
+                return a;
+            }
             Answered {
                 answer: self.answer.clone(),
                 source: AnswerSource::User,
