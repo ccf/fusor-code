@@ -19,7 +19,7 @@ use crate::rule::{Rule, RuleError, RuleKind, parse_rule};
 use crate::shell::{
     SHELLS, SimpleCommand, Strip, args_from_stdin, basename, command_candidates, has_expansion,
     is_dynamic, is_short_cluster, nested_script, reads_script_from_stdin, shell_args,
-    split_commands, strip_wrappers, too_many_candidates,
+    split_commands_marked, strip_wrappers, too_many_candidates,
 };
 use crate::worker::{LEAD_TOOLS, WORKER_TOOLS, WorkerCx, WorkerLimits, is_toolchain_secret};
 
@@ -533,7 +533,7 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
         return Outcome::Ask(AskKind::Plain, "the Bash call has no command string".into());
     };
     // 1. A command that cannot be parsed needs a person.
-    let ts_cmds = match split_commands(command) {
+    let ts_cmds = match split_commands_marked(command) {
         Ok(cmds) => cmds,
         Err(e) if plan => {
             return Outcome::Deny(format!(
@@ -572,10 +572,16 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     cwds.extend(gate_track.cwds.iter().cloned());
     let mut asks: Vec<(AskKind, String)> = Vec::new();
     // A script handed to a shell that cannot be parsed: what it runs is not known.
-    if let Some((c, why)) = cmds
-        .iter()
-        .find_map(|c| c.unparsed_script.as_ref().map(|w| (c, w)))
-    {
+    if let Some((c, why)) = cmds.iter().find_map(|c| {
+        c.unparsed_script.clone().map(|w| (c, w)).or_else(|| {
+            c.unjudged.then(|| {
+                (
+                    c,
+                    "it may hand a shell scripts that cannot all be judged".to_owned(),
+                )
+            })
+        })
+    }) {
         let why = format!(
             "`{}` hands a shell a script that cannot be parsed safely: {why}",
             show(c)

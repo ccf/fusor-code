@@ -667,3 +667,25 @@ impl Drop for TempPath {
         let _ = std::fs::remove_file(&self.0);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::in_tasks_dir;
+    use std::path::Path;
+
+    /// A command whose nested script cannot be parsed may run in the tasks root (PR #50,
+    /// Greptile round 4): the policy's parser refuses it, so this errs toward yes.
+    #[test]
+    fn an_unparseable_nested_script_may_run_in_the_tasks_root() {
+        let env = Default::default();
+        let (cwd, tasks) = (Path::new("/w/repo"), Path::new("/w/tasks"));
+        assert!(!in_tasks_dir("ls", cwd, tasks, &env));
+        for command in [
+            "sh -c 'x; ('",
+            "sh -c 'rm -rf /w/tasks/s1/t2/work; ('",
+            "bash -c 'cd /w/tasks/t2/work; ./run <(true)'",
+        ] {
+            assert!(in_tasks_dir(command, cwd, tasks, &env), "{command}");
+        }
+    }
+}

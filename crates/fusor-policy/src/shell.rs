@@ -31,6 +31,10 @@ pub struct SimpleCommand {
     /// What that script runs is not known, so it needs a person; deny rules and the
     /// Denied class still judge the command as written.
     pub unparsed_script: Option<String>,
+    /// Some script it may hand to a shell was not parsed: more of them than are judged,
+    /// one past the cap that does not parse, or the shared work budget ran out. Deny and
+    /// ask rules match it and it is in the Denied class (fail closed).
+    pub unjudged: bool,
 }
 
 /// A redirect such as `> out` (`op` `>`, `target` `out`) or `2>&1` (`>&`, `1`). For a
@@ -89,11 +93,58 @@ const MAX_NESTING: usize = 4;
 /// Splits `cmd` into simple commands, descending into subshells, command substitutions,
 /// control-flow and function bodies, and the scripts given to `sh -c` and `eval`.
 /// Process substitution, parse errors and dangling operators are `Unparseable`.
+/// A command whose nested script cannot be parsed or judged is `Unparseable` too, as it
+/// always was for every caller (PR #50 review, Greptile round 4): only the deny-rule path
+/// reads such a command, through [`split_commands_marked`].
 pub fn split_commands(cmd: &str) -> Result<Vec<SimpleCommand>, Unparseable> {
-    split_nested(cmd, 0)
+    let cmds = split_commands_marked(cmd)?;
+    if let Some(c) = cmds
+        .iter()
+        .find(|c| c.unparsed_script.is_some() || c.unjudged)
+    {
+        return Err(unparseable(c.unparsed_script.clone().unwrap_or_else(
+            || "it may hand a shell scripts that cannot all be judged".to_owned(),
+        )));
+    }
+    Ok(cmds)
 }
 
-fn split_nested(cmd: &str, depth: usize) -> Result<Vec<SimpleCommand>, Unparseable> {
+/// [`split_commands`], but a command whose nested script cannot be parsed is kept and
+/// marked ([`SimpleCommand::unparsed_script`], [`SimpleCommand::unjudged`]), so deny
+/// rules still judge it as written. For the deny-rule path only.
+pub(crate) fn split_commands_marked(cmd: &str) -> Result<Vec<SimpleCommand>, Unparseable> {
+    split_nested(
+        cmd,
+        0,
+        &mut Budget {
+            scripts: MAX_PARSED_SCRIPTS,
+        },
+    )
+}
+
+/// How many nested scripts one reading parses in all, across every level (PR #50 review,
+/// Greptile round 4). Past it, a command's scripts are unjudged.
+const MAX_PARSED_SCRIPTS: usize = 64;
+
+/// The work left to one reading.
+struct Budget {
+    scripts: usize,
+}
+
+impl Budget {
+    /// Takes one nested script's parse from the budget, if any is left.
+    fn take(&mut self) -> bool {
+        let left = self.scripts > 0;
+        self.scripts = self.scripts.saturating_sub(1);
+        left
+    }
+}
+
+fn split_nested(
+    cmd: &str,
+    depth: usize,
+    budget: &mut Budget,
+) -> Result<Vec<SimpleCommand>, Unparseable> {
     if depth > MAX_NESTING {
         return Err(unparseable("shell scripts are nested too deeply"));
     }
@@ -138,7 +189,7 @@ fn split_nested(cmd: &str, depth: usize) -> Result<Vec<SimpleCommand>, Unparseab
     }
     let mut out = Vec::with_capacity(walker.out.len());
     for c in walker.out {
-        push_with_children(c, depth, &mut out)?;
+        push_with_children(c, depth, &mut out, budget)?;
     }
     Ok(out)
 }
@@ -149,44 +200,53 @@ fn push_with_children(
     c: SimpleCommand,
     depth: usize,
     out: &mut Vec<SimpleCommand>,
+    budget: &mut Budget,
 ) -> Result<(), Unparseable> {
     if depth > MAX_NESTING {
         return Err(unparseable("commands are nested too deeply"));
     }
     let mut c = c;
     let nested = nested_script(&c.argv);
-    let (tail, _) = tail_scripts(&c.argv);
+    let (tail, overflow) = tail_scripts(&c.argv);
+    c.unjudged |= overflow;
     let execs = exec_commands(&c.argv);
     // A trap action may run any number of times, whenever its signal arrives.
     let repeats = c.repeats
         || strip_wrappers(&c.argv, Strip::All)
             .first()
             .is_some_and(|n| basename(n) == "trap");
-    // A nested script that does not parse marks the command rather than failing the whole
-    // reading, so deny rules still judge the command as written.
-    let children = match nested.map(|script| split_nested(&script, depth + 1)) {
-        Some(Ok(cmds)) => cmds,
-        Some(Err(e)) => {
-            c.unparsed_script = Some(e.reason);
-            Vec::new()
+    // Each script is parsed once, against the reading's shared budget. One that does not
+    // parse marks the command rather than failing the whole reading, so deny rules still
+    // judge the command as written; a script past the cap that does not parse, or one
+    // the budget does not reach, leaves the command unjudged.
+    let mut children: Vec<SimpleCommand> = Vec::new();
+    if let Some(script) = nested {
+        if !budget.take() {
+            c.unjudged = true;
+        } else {
+            match split_nested(&script, depth + 1, budget) {
+                Ok(cmds) => children.extend(cmds),
+                Err(e) => {
+                    c.unparsed_script.get_or_insert(e.reason);
+                }
+            }
         }
-        None => Vec::new(),
-    };
+    }
+    for script in tail {
+        if !budget.take() {
+            c.unjudged = true;
+            break;
+        }
+        match split_nested(&script, depth + 1, budget) {
+            Ok(cmds) => children.extend(cmds),
+            Err(_) => c.unjudged = true,
+        }
+    }
     out.push(c);
     out.extend(children.into_iter().map(|mut n| {
         n.repeats |= repeats;
         n
     }));
-    // Scripts past the candidates read in full; one that does not parse here is left
-    // to [`tail_scripts`]' "unjudged", which deny rules and the Denied class match.
-    for script in tail {
-        if let Ok(cmds) = split_nested(&script, depth + 1) {
-            out.extend(cmds.into_iter().map(|mut n| {
-                n.repeats |= repeats;
-                n
-            }));
-        }
-    }
     for argv in execs {
         // `find -exec` and `fd -x` fill in file names at run time.
         push_with_children(
@@ -198,6 +258,7 @@ fn push_with_children(
             },
             depth + 1,
             out,
+            budget,
         )?;
     }
     Ok(())
@@ -1432,14 +1493,13 @@ pub(crate) fn overflow_tail(argv: &[String]) -> (usize, &[String]) {
 const MAX_TAIL_SCRIPTS: usize = 8;
 
 /// The scripts that later words past [`command_candidates`]' cap may hand to a shell
-/// (`sh -c`, `eval`, `trap`, `env -S`, by folded name), parsed and judged as nested
-/// commands, up to [`MAX_TAIL_SCRIPTS`]; and whether some script was not judged (more
-/// of them, or one that does not parse), which deny rules and the Denied class then
-/// match outright (re-review of PR #50).
+/// (`sh -c`, `eval`, `trap`, `env -S`, by folded name), up to [`MAX_TAIL_SCRIPTS`]
+/// distinct ones, to be parsed and judged as nested commands; and whether there were
+/// more (re-review of PR #50). Nothing is parsed here.
 pub(crate) fn tail_scripts(argv: &[String]) -> (Vec<String>, bool) {
     let (at, tail) = overflow_tail(argv);
     let mut scripts: Vec<String> = Vec::new();
-    let mut unjudged = false;
+    let mut overflow = false;
     for k in 0..tail.len() {
         let name = basename(&tail[k]);
         if !(SHELLS.contains(&name.as_str()) || matches!(name.as_str(), "eval" | "trap" | "env")) {
@@ -1451,13 +1511,13 @@ pub(crate) fn tail_scripts(argv: &[String]) -> (Vec<String>, bool) {
         if scripts.contains(&script) {
             continue;
         }
-        if scripts.len() >= MAX_TAIL_SCRIPTS || split_commands(&script).is_err() {
-            unjudged = true;
+        if scripts.len() >= MAX_TAIL_SCRIPTS {
+            overflow = true;
             break;
         }
         scripts.push(script);
     }
-    (scripts, unjudged)
+    (scripts, overflow)
 }
 
 /// How many later words [`command_candidates`] reads as possible commands. Past it,

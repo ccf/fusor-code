@@ -903,3 +903,33 @@ async fn tracked_directories_stay_bounded() {
     let out = f.call("Bash", json!({ "command": chain })).await;
     assert!(!out.content.contains("lead-profile"), "{out:?}");
 }
+
+/// A command whose nested script cannot be parsed (here, process substitution inside
+/// `bash -c`) may run in the tasks root, so it gets the sidekick's stripping (PR #50, G2).
+#[tokio::test]
+async fn lead_bash_with_an_unparseable_nested_script_is_stripped() {
+    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    let parent = map(&[
+        ("PATH", &path),
+        ("SSH_AUTH_SOCK", "/tmp/lead-agent.sock"),
+        ("FUSOR_PLAIN", "kept"),
+    ]);
+    let mut f = fixture();
+    let tasks = f.base.join("tasks");
+    let work = tasks.join("s1/t2/work");
+    std::fs::create_dir_all(&work).unwrap();
+    f.ctx = f.ctx.with_parent_env(parent);
+    f.ctx.set_tasks_dir(Some(tasks.clone()));
+    let w = work.display().to_string();
+    for command in [format!("bash -c 'cd {w}; env; true <(true)'")] {
+        let out = f.call("Bash", json!({ "command": command })).await;
+        assert!(
+            out.content.contains("FUSOR_PLAIN=kept"),
+            "{command}: {out:?}"
+        );
+        assert!(
+            !out.content.contains("lead-agent.sock"),
+            "{command}: {out:?}"
+        );
+    }
+}

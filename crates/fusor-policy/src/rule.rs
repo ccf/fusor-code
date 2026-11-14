@@ -11,7 +11,7 @@ use crate::paths::{FOLDS, Fold, fold_path, forms};
 use crate::readonly::{harmless_prefix, is_hazardous};
 use crate::shell::{
     Redirect, SimpleCommand, Strip, args_from_stdin, basename, basename_narrow, command_candidates,
-    overflow_tail, strip_wrappers, tail_scripts,
+    overflow_tail, strip_wrappers,
 };
 
 /// How many later words named like a deny or ask rule's command are matched in full
@@ -205,9 +205,11 @@ impl Rule {
                             .any(|name| bash_pattern_matches(&spec, &with_name(name, rest)))
                     })
                 };
-                if std::iter::once(&c.argv[..])
-                    .chain(command_candidates(&c.argv))
-                    .any(full)
+                // A script it may hand to a shell that was not judged may run anything.
+                if c.unjudged
+                    || std::iter::once(&c.argv[..])
+                        .chain(command_candidates(&c.argv))
+                        .any(full)
                 {
                     return true;
                 }
@@ -218,10 +220,6 @@ impl Rule {
                 let (at, tail) = overflow_tail(&c.argv);
                 if tail.is_empty() {
                     return false;
-                }
-                // A script past the cap that was not parsed and judged may run anything.
-                if tail_scripts(&c.argv).1 {
-                    return true;
                 }
                 let name = spec.split_once(' ').map_or(spec.as_str(), |(n, _)| n);
                 let name = name.strip_suffix(":*").unwrap_or(name);

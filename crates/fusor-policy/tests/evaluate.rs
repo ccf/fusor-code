@@ -4577,3 +4577,39 @@ fn unparseable_nested_scripts_keep_the_outer_deny() {
     let p = policy(Rules::default(), PermissionMode::Plan, false);
     assert_bash(&p, "sh -c 'ls; ('", "deny");
 }
+
+/// PR #50 review (Greptile round 4): scripts past the cap that hold further blocks past
+/// the cap are parsed against one shared budget, so many blocks are judged at once; a
+/// deny on the innermost command still holds.
+#[test]
+fn chained_tail_scripts_are_bounded() {
+    let block = format!("env --weird {}eval ", "x ".repeat(65));
+    // Where the budget does not reach the innermost script, every deny rule matches (fail
+    // closed); with no deny rule, it asks.
+    for (n, inner, rules, want) in [
+        (30, "rm a", true, "deny"),
+        (30, "echo ok", true, "deny"),
+        (30, "echo ok", false, "ask"),
+        (3, "rm a", true, "deny"),
+        (3, "echo ok", false, "ask"),
+    ] {
+        let p = if rules {
+            deny_rm_allow_all()
+        } else {
+            policy(
+                allow(&["Bash(*)"]),
+                PermissionMode::BypassPermissions,
+                false,
+            )
+        };
+        let cmd = format!("{}{inner}", block.repeat(n));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(kind(&bash(&p, &cmd)));
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("chained tail scripts must be judged within twenty seconds");
+        assert_eq!(got, want, "{n} blocks of {inner}, rules {rules}");
+    }
+}
