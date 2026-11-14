@@ -382,9 +382,6 @@ impl HarnessRepo {
             })
     }
 
-    /// Whether commit `a` is an ancestor of commit `b`, or `b` itself (`merge-base
-    /// --is-ancestor`). Exit 0 is `true` and exit 1 `false`; anything else, such as a missing
-    /// object, is an error, never `false`.
     /// The commits on `tip`'s first-parent chain down to, not including, `base`, newest
     /// first, at most `max` of them: one `git rev-list --first-parent`.
     pub fn first_parents_since(
@@ -418,6 +415,9 @@ impl HarnessRepo {
             .collect()
     }
 
+    /// Whether commit `a` is an ancestor of commit `b`, or `b` itself (`merge-base
+    /// --is-ancestor`). Exit 0 is `true` and exit 1 `false`; anything else, such as a missing
+    /// object, is an error, never `false`.
     pub fn is_ancestor(&self, a: &GitSha, b: &GitSha) -> Result<bool, GitError> {
         let args = ["merge-base", "--is-ancestor", a.as_str(), b.as_str()].map(OsStr::new);
         let out = self.git.output(&args, None)?;
