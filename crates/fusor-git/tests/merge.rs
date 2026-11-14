@@ -305,3 +305,58 @@ fn is_ancestor_follows_history() {
     let missing = GitSha::parse(&"1".repeat(env.base.as_str().len())).unwrap();
     assert!(env.h.is_ancestor(&missing, &c2).is_err());
 }
+
+#[test]
+fn commit_edits_sets_and_deletes_paths_by_object_only() {
+    // A tree with some paths set to existing objects and others deleted, written without a
+    // work tree; paths with quotes, backslashes, newlines and non-ASCII bytes stay exact.
+    let env = setup();
+    let base = env.commit(
+        &env.base,
+        &[("keep.txt", Some("k\n")), ("gone.txt", Some("g\n"))],
+    );
+    let blob = env.h.hash_blob(b"new\n").unwrap();
+    let odd = "we\"ird\\na\nme \u{e9}.txt";
+    let edits = vec![
+        merge::Edit {
+            path: PathBuf::from(odd),
+            entry: Some((0o100644, blob.clone())),
+        },
+        merge::Edit {
+            path: PathBuf::from("dir/link"),
+            entry: Some((0o160000, env.base.clone())),
+        },
+        merge::Edit {
+            path: PathBuf::from("gone.txt"),
+            entry: None,
+        },
+    ];
+    let c = merge::commit_edits(&env.h, &base, &edits, "refs/fusor/test/edits", "edits\n").unwrap();
+    assert_eq!(
+        env.h.resolve("refs/fusor/test/edits").unwrap(),
+        Some(c.clone())
+    );
+    assert_eq!(env.blob_at(&c, odd).as_deref(), Some(&b"new\n"[..]));
+    assert_eq!(env.blob_at(&c, "keep.txt").as_deref(), Some(&b"k\n"[..]));
+    assert_eq!(env.blob_at(&c, "gone.txt"), None);
+    let link = env
+        .h
+        .ls_tree(&c)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.path == Path::new("dir/link"))
+        .unwrap();
+    assert_eq!(link.sha, env.base);
+    // A path that is not a plain relative one is refused, and so is a ref outside refs/fusor/.
+    for bad in ["/abs", "a/../b", ""] {
+        let e = vec![merge::Edit {
+            path: PathBuf::from(bad),
+            entry: None,
+        }];
+        assert!(
+            merge::commit_edits(&env.h, &base, &e, "refs/fusor/test/bad", "x\n").is_err(),
+            "{bad:?}"
+        );
+    }
+    assert!(merge::commit_edits(&env.h, &base, &[], "refs/heads/main", "x\n").is_err());
+}

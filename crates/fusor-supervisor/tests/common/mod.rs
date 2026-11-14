@@ -534,6 +534,8 @@ pub mod sup {
         /// Whether the base policy is unattended, when it differs from `!attended`: an
         /// unattended run whose policy still asks, as a daemon run in `auto` will.
         pub policy_unattended: Option<bool>,
+        /// `--land`.
+        pub land: LandMode,
     }
 
     impl Default for Opts {
@@ -554,6 +556,7 @@ pub mod sup {
                 reviewer: None,
                 reload_policy: None,
                 policy_unattended: None,
+                land: LandMode::Attended,
             }
         }
     }
@@ -762,14 +765,23 @@ pub mod sup {
             exec: o.exec.clone().unwrap_or_else(|| Arc::new(LocalExec)),
             checkouts: o.checkouts.clone(),
             clock: clock.clone() as Arc<dyn Clock>,
-            limits: o.limits.clone(),
+            limits: {
+                // The free-space floor reads the real disk, and CI runners can have under
+                // 5 GiB free: a test that leaves it at its default gets a floor of one byte,
+                // and one that sets it (`low_disk_refuses_the_brief`) keeps its own.
+                let mut l = o.limits.clone();
+                if l.min_free_bytes == Limits::default().min_free_bytes {
+                    l.min_free_bytes = 1;
+                }
+                l
+            },
             sidekick: SidekickConfig {
                 model: model(),
                 effort: Effort::Medium,
                 keep_remote: o.keep_remote,
             },
             attended: o.attended,
-            land: LandMode::Attended,
+            land: o.land,
             approve_exec_config: o.approve_exec_config,
             nonces: nonces.clone(),
             stored: stored.clone(),

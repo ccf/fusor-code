@@ -438,6 +438,8 @@ fn journal_fixture_round_trips_every_variant() {
             JournalEntry::Landed { .. } => "landed",
             JournalEntry::LandingHeld { .. } => "landing_held",
             JournalEntry::LandingReverted { .. } => "landing_reverted",
+            JournalEntry::RevertAbandoned { .. } => "revert_abandoned",
+            JournalEntry::LandingApproved { .. } => "landing_approved",
             JournalEntry::ProcessLeftover { .. } => "process_leftover",
             JournalEntry::Parked { .. } => "parked",
             JournalEntry::Reconciled { .. } => "reconciled",
@@ -446,7 +448,7 @@ fn journal_fixture_round_trips_every_variant() {
             JournalEntry::PolicyRebuilt { .. } => "policy_rebuilt",
         }
     }
-    const ALL: [&str; 27] = [
+    const ALL: [&str; 29] = [
         "session_init",
         "human_message",
         "plan",
@@ -468,6 +470,8 @@ fn journal_fixture_round_trips_every_variant() {
         "landed",
         "landing_held",
         "landing_reverted",
+        "revert_abandoned",
+        "landing_approved",
         "process_leftover",
         "parked",
         "reconciled",

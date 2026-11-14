@@ -345,7 +345,7 @@ fn rebase(
 /// `Filtered` for each changed path whose attributes at `to` convert content (`check-attr
 /// --source=<to>` with the work tree's attributes copy, Ruling 48): a filter another merged
 /// task brought in applies to this task's paths only in the merged tree.
-fn flags_between(
+pub(crate) fn flags_between(
     h: &HarnessRepo,
     user: &UserRepo,
     from: &GitSha,
@@ -907,6 +907,9 @@ impl Supervisor {
             if let Some(h) = hook {
                 h.await;
             }
+            // A step superseded outside this session's tools (a landing revert on a live
+            // session) is in the live plan before step 5's check (PR #51, G1).
+            self.follow_journal_plan().await;
             let superseded = match self.intend(id, &e, &tip, &commit, &patch_id, &built).await {
                 Intent::Go(s) => s,
                 Intent::Stop => return,
@@ -1184,6 +1187,19 @@ impl Supervisor {
     /// Queues an event about task `id`, now in `state`: `lines` (runtime text only), the
     /// valid actions when it awaits the lead, then `items` in envelopes.
     fn task_event(&self, id: TaskId, state: TaskState, lines: &str, items: Vec<Item>) {
+        self.task_event_then(id, state, lines, items, || {});
+    }
+
+    /// [`Supervisor::task_event`], running `then` under the same state lock as the queueing,
+    /// so no waiter sees the event without what `then` did.
+    fn task_event_then(
+        &self,
+        id: TaskId,
+        state: TaskState,
+        lines: &str,
+        items: Vec<Item>,
+        then: impl FnOnce(),
+    ) {
         let actions = {
             let st = lock(&self.state);
             st.tasks
@@ -1202,6 +1218,7 @@ impl Supervisor {
         let text = events::build(&header, id, items, &self.nonces, crate::result_cap(), self);
         let mut st = lock(&self.state);
         self.queue(&mut st, LeadEvent::runtime(text));
+        then();
     }
 
     /// The merged change's flags (`tip..commit`) over the step-0 flags.
@@ -1641,16 +1658,27 @@ impl Supervisor {
                 );
                 return;
             }
-            st.queue.for_landing.push(MergedEntry {
+            let entry = MergedEntry {
                 task: id,
                 commit: commit.clone(),
                 tip_before: tip,
                 patch_id,
                 flags: flags.clone(),
                 holds: holds.clone(),
-            });
+            };
+            st.queue.for_landing.push(entry.clone());
             if let Some(t) = st.tasks.get_mut(&id) {
                 t.flags = flags.clone();
+            }
+            // Attended, the merge is a landing at once, under this lock, which runs at the
+            // lead's next safe point or wait (Task 18); `-p` lands once, at the end (Ruling
+            // 34).
+            if self.attended
+                && let Err(err) = self.landings.enqueue_merge_with(&entry, e.step, |je| {
+                    self.append(&mut st, je).map_err(|s| s.message())
+                })
+            {
+                tracing::error!(task = %id, error = %err, "the landing could not be queued");
             }
         }
         let mut lines = format!(
@@ -1671,7 +1699,12 @@ impl Supervisor {
         if let Some(h) = hook {
             h.await;
         }
-        self.task_event(id, TaskState::Merged, &lines, Vec::new());
+        // Its landing runs only once the lead has the merge's event, and becomes runnable in
+        // the same step that queues it: a wait or safe point that takes the event runs the
+        // landing before it returns, so the lead gets both, in order (Task 18).
+        self.task_event_then(id, TaskState::Merged, &lines, Vec::new(), || {
+            self.landings.ready(id)
+        });
         self.retire(id).await;
     }
 }

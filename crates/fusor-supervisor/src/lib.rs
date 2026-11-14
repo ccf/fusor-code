@@ -7,7 +7,8 @@
 //! commands in a fresh gate checkout, [`flags`] raises what the lead and the user review, and
 //! [`packet`] builds the review packet the lead reads. [`Supervisor`] starts a session's
 //! delegation, gives the lead its tools and inbox, and runs each task's sidekick, and
-//! [`queue`] merges accepted results into the integration branch one at a time.
+//! [`queue`] merges accepted results into the integration branch one at a time, and
+//! [`landing`] lands merged work in the user's tree.
 
 pub mod admit;
 mod approvals;
@@ -17,6 +18,7 @@ pub mod clock;
 pub mod events;
 pub mod flags;
 pub mod gates;
+pub mod landing;
 pub mod limits;
 pub mod machine;
 pub mod manifest;

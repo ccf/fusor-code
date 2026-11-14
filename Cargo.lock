@@ -675,6 +675,7 @@ dependencies = [
  "fusor-protocol",
  "fusor-provider",
  "fusor-store",
+ "fusor-supervisor",
  "fusor-tools",
  "futures",
  "ignore",

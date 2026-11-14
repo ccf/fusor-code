@@ -320,19 +320,52 @@ pub enum JournalEntry {
         stage_nonce: String,
         branch: BranchState,
     },
+    /// `fallback`: the paths written without an atomic call. `stage_kept`: why the landing's
+    /// stage is still in the tree, when it is.
     Landed {
         landing: LandingId,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        fallback: Vec<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage_kept: Option<String>,
+        /// Gitlinks the user approved, which a landing cannot write: left out.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        not_landed: Vec<PathBuf>,
     },
+    /// `stage_kept`: why the landing's stage is still in the tree, when it is and the reason
+    /// has no error text to carry it (Ruling 85).
     LandingHeld {
         landing: LandingId,
         reason: HoldReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage_kept: Option<String>,
     },
-    /// `unrestored`: landed paths the revert could not restore.
+    /// `unrestored`: landed paths the revert could not restore; `error`: why, when a write
+    /// failed rather than the tree moving; `stage_kept`: why the revert's stage is still in
+    /// the tree, when it is.
     LandingReverted {
         landing: LandingId,
         superseding: GitSha,
         #[serde(default)]
         unrestored: Vec<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage_kept: Option<String>,
+    },
+    /// A revert of `landing` stopped before it advanced the integration ref: its intent is
+    /// abandoned and the landing is as it was before the revert.
+    RevertAbandoned {
+        landing: LandingId,
+        reason: String,
+    },
+    /// The user approved held `landing` with these flags (and, with `requested`, a `--land
+    /// hold` request): step 1 does not hold it on them again.
+    LandingApproved {
+        landing: LandingId,
+        flags: Vec<Flag>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        requested: bool,
     },
     ProcessLeftover {
         task: Option<TaskId>,
