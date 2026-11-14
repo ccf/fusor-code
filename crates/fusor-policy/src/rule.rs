@@ -7,9 +7,11 @@ use fusor_config::RuleOrigin;
 use globset::GlobBuilder;
 use serde_json::Value;
 
-use crate::paths::{fold, fold_path, forms};
+use crate::paths::{FOLDS, Fold, fold_path, forms};
 use crate::readonly::{harmless_prefix, is_hazardous};
-use crate::shell::{Redirect, SimpleCommand, Strip, args_from_stdin, basename, strip_wrappers};
+use crate::shell::{
+    Redirect, SimpleCommand, Strip, args_from_stdin, basename, basename_narrow, strip_wrappers,
+};
 
 /// A parsed permission rule. `spec` is `None` for a bare tool name, and `Bash(*)` parses
 /// as bare `Bash`.
@@ -167,10 +169,16 @@ impl Rule {
             RuleKind::Ask | RuleKind::Deny => {
                 let Some(spec) = &self.spec else { return true };
                 // The command name folds as the file system opens it (`Bash(Sudo *)`
-                // matches `sudo ls`); the arguments stay exact.
-                let folded_spec = match spec.split_once(' ') {
-                    Some((name, args)) => format!("{} {args}", fold(name)),
-                    None => fold(spec),
+                // matches `sudo ls`), in either form; the arguments stay exact. The raw
+                // spec against the lowercased basename is the match from before folding.
+                let with_name = |name: String, rest: &[String]| {
+                    let mut words = vec![name];
+                    words.extend(rest.iter().cloned());
+                    words.join(" ")
+                };
+                let fold_spec = |f: Fold| match spec.split_once(' ') {
+                    Some((name, args)) => format!("{} {args}", f(name)),
+                    None => f(spec),
                 };
                 let stripped = strip_wrappers(&c.argv, Strip::All);
                 [&c.argv[..], stripped].iter().any(|argv| {
@@ -180,10 +188,15 @@ impl Rule {
                     let Some((first, rest)) = argv.split_first() else {
                         return false;
                     };
-                    [fold(first), basename(first)].into_iter().any(|name| {
-                        let mut words = vec![name];
-                        words.extend(rest.iter().cloned());
-                        bash_pattern_matches(&folded_spec, &words.join(" "))
+                    if bash_pattern_matches(spec, &with_name(basename_narrow(first), rest)) {
+                        return true;
+                    }
+                    let last = first.rsplit('/').next().unwrap_or(first);
+                    FOLDS.iter().any(|&f| {
+                        let spec = fold_spec(f);
+                        [f(first), f(last)]
+                            .into_iter()
+                            .any(|name| bash_pattern_matches(&spec, &with_name(name, rest)))
                     })
                 })
             }
@@ -224,16 +237,18 @@ impl Rule {
         if glob_below(&anchor, pattern, any_depth, path, kind) {
             return true;
         }
-        // Deny and ask rules also match case-folded as APFS compares names, so
-        // `ſecrets/x` cannot pass `Read(secrets/**)`. Allow rules keep exact matching.
+        // Deny and ask rules also match folded, in either form, as APFS compares names,
+        // so `ſecrets/x` cannot pass `Read(secrets/**)`. Allow rules keep exact matching.
         if kind != RuleKind::Allow
-            && glob_below(
-                &fold_path(&anchor),
-                &fold(pattern),
-                any_depth,
-                &fold_path(path),
-                kind,
-            )
+            && FOLDS.iter().any(|&f| {
+                glob_below(
+                    &fold_path(&anchor, f),
+                    &f(pattern),
+                    any_depth,
+                    &fold_path(path, f),
+                    kind,
+                )
+            })
         {
             return true;
         }
@@ -248,11 +263,18 @@ impl Rule {
         } else {
             literal_prefix(&anchor, pattern)
         };
-        let (folded_rest, folded_path) = (fold(rest), fold_path(path));
-        forms(&literal).iter().any(|f| {
-            *f != literal
-                && (glob_below(f, rest, any_depth, path, kind)
-                    || glob_below(&fold_path(f), &folded_rest, any_depth, &folded_path, kind))
+        forms(&literal).iter().any(|form| {
+            *form != literal
+                && (glob_below(form, rest, any_depth, path, kind)
+                    || FOLDS.iter().any(|&f| {
+                        glob_below(
+                            &fold_path(form, f),
+                            &f(rest),
+                            any_depth,
+                            &fold_path(path, f),
+                            kind,
+                        )
+                    }))
         })
     }
 
@@ -279,14 +301,15 @@ impl Rule {
         if !prefixes.contains(&prefix) {
             prefixes.push(prefix);
         }
-        let folded = fold_path(path);
         prefixes.iter().any(|prefix| {
-            let folded_prefix = fold_path(prefix);
-            prefix.starts_with(path)
-                || folded_prefix.starts_with(&folded)
-                || (any_depth
-                    && (path.starts_with(prefix) || folded.starts_with(&folded_prefix))
-                    && path.is_dir())
+            FOLDS.iter().any(|&f| {
+                let (folded, folded_prefix) = (fold_path(path, f), fold_path(prefix, f));
+                prefix.starts_with(path)
+                    || folded_prefix.starts_with(&folded)
+                    || (any_depth
+                        && (path.starts_with(prefix) || folded.starts_with(&folded_prefix))
+                        && path.is_dir())
+            })
         })
     }
 

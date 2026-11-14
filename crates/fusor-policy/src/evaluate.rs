@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::denied::{denied_class, git_args, is_denied_tool};
 use crate::lexer::lex;
 use crate::paths::{
-    configured_remotes, embedded_git_dir, expand_braces, expand_home, file_negates_secret,
+    FOLDS, configured_remotes, embedded_git_dir, expand_braces, expand_home, file_negates_secret,
     fold_path, forms, glob_may_hit_secret, global_excludes, has_broken_link, has_glob,
     has_unresolved_link, holds_secret, hooks_paths, in_git_dir, is_protected_path, is_secret_path,
     looks_like_git_dir, negates_ignore, normalize, resolve, scan_for_secrets,
@@ -17,9 +17,9 @@ use crate::paths::{
 use crate::readonly::{grep_recurses, harmless_prefix, is_read_only};
 use crate::rule::{Rule, RuleError, RuleKind, parse_rule};
 use crate::shell::{
-    SHELLS, SimpleCommand, Strip, args_from_stdin, basename, has_expansion, is_dynamic,
-    is_short_cluster, nested_script, reads_script_from_stdin, shell_args, split_commands,
-    strip_wrappers,
+    SHELLS, SimpleCommand, Strip, args_from_stdin, basename, basename_narrow, has_expansion,
+    is_dynamic, is_short_cluster, nested_script, reads_script_from_stdin, shell_args,
+    split_commands, strip_wrappers,
 };
 use crate::worker::{LEAD_TOOLS, WORKER_TOOLS, WorkerCx, WorkerLimits, is_toolchain_secret};
 
@@ -296,10 +296,11 @@ impl<'a> Ctx<'a> {
                 self.roots
                     .iter()
                     .any(|r| self.fusor_dirs.iter().any(|d| is_protected_path(f, r, d)))
-                    || self
-                        .hooks
-                        .iter()
-                        .any(|h| fold_path(f).starts_with(fold_path(h)))
+                    || self.hooks.iter().any(|h| {
+                        FOLDS
+                            .iter()
+                            .any(|&g| fold_path(f, g).starts_with(fold_path(h, g)))
+                    })
                     || in_git_dir(f)
             })
     }
@@ -313,9 +314,11 @@ impl<'a> Ctx<'a> {
         };
         let dir_forms = forms(dir);
         self.hooks.iter().any(|h| {
-            dir_forms
-                .iter()
-                .any(|d| fold_path(h).starts_with(fold_path(d)))
+            dir_forms.iter().any(|d| {
+                FOLDS
+                    .iter()
+                    .any(|&g| fold_path(h, g).starts_with(fold_path(d, g)))
+            })
         }) || entries
             .flatten()
             .filter(|e| e.file_name() != ".git")
@@ -480,7 +483,8 @@ fn known_reader(c: &SimpleCommand) -> bool {
             }
         })
     };
-    match basename(name).as_str() {
+    // Being a known reader skips checks, so the name is read narrowly.
+    match basename_narrow(name).as_str() {
         "grep" | "diff" | "cat" | "head" | "tail" | "wc" | "ls" | "du" | "stat" => true,
         // `--pre` runs a program on each file.
         "rg" => !uses(&["pre"], ""),
@@ -1249,9 +1253,10 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     // (review D1-gap). Words known only at run time keep their own asks.
     if cx.worker.is_none() && !cx.tasks.is_empty() {
         for c in &cmds {
+            // Moving skips the check, so the name is read narrowly.
             let moves = strip_wrappers(&c.argv, Strip::All)
                 .first()
-                .is_some_and(|n| matches!(basename(n).as_str(), "cd" | "pushd" | "popd"));
+                .is_some_and(|n| matches!(basename_narrow(n).as_str(), "cd" | "pushd" | "popd"));
             if moves || is_read_only(c) || known_reader(c) {
                 continue;
             }
@@ -2542,17 +2547,20 @@ fn non_path_words(c: &SimpleCommand) -> (Vec<usize>, Option<String>) {
         return (Vec::new(), None);
     };
     let base = offset + 1;
-    let tool = basename(name);
+    // The words skip the path checks, so the tool is read narrowly; a hazard counts under
+    // the folded name too.
+    let tool = basename_narrow(name);
+    let hazard = crate::program::hazard(name, args);
     if matches!(tool.as_str(), "echo" | "printf") {
-        return ((base..c.argv.len()).collect(), None);
+        return ((base..c.argv.len()).collect(), hazard);
     }
     if let Some(prog) = crate::program::program(name, args) {
-        return (prog.words.iter().map(|i| base + i).collect(), prog.hazard);
+        return (prog.words.iter().map(|i| base + i).collect(), hazard);
     }
     let (args, base, tool) = if tool == "git" {
         match git_args(args).sub {
             Some(i) if args[i] == "grep" => (&args[i + 1..], base + i + 1, "git-grep".to_owned()),
-            _ => return (Vec::new(), None),
+            _ => return (Vec::new(), hazard),
         }
     } else {
         (args, base, tool)
@@ -2616,7 +2624,7 @@ fn non_path_words(c: &SimpleCommand) -> (Vec<usize>, Option<String>) {
                 "--before-context",
             ],
         ),
-        _ => return (Vec::new(), None),
+        _ => return (Vec::new(), hazard),
     };
     let abbrev = |w: &str, full: &str| w.len() > 2 && full.starts_with(w);
     let mut skip = Vec::new();
@@ -2663,7 +2671,7 @@ fn non_path_words(c: &SimpleCommand) -> (Vec<usize>, Option<String>) {
     if !pattern_given && let Some(f) = first_operand {
         skip.push(f);
     }
-    (skip.into_iter().map(|i| base + i).collect(), None)
+    (skip.into_iter().map(|i| base + i).collect(), hazard)
 }
 
 /// Commands that write or remove every operand they name.
@@ -2729,9 +2737,10 @@ fn worker_bash(
     };
     for c in cmds {
         // `cd` moves the shell and writes nothing; where it moves to is in `cwds`.
+        // Read narrowly: a move is taken not to write.
         let moves = strip_wrappers(&c.argv, Strip::All)
             .first()
-            .is_some_and(|n| matches!(basename(n).as_str(), "cd" | "pushd" | "popd"));
+            .is_some_and(|n| matches!(basename_narrow(n).as_str(), "cd" | "pushd" | "popd"));
         let writes = !moves && !is_read_only(c);
         for r in c.redirects.iter().filter(|r| !r.is_data()) {
             let Some(target) = r.output_file() else {
@@ -2769,9 +2778,12 @@ fn worker_bash(
         }
         // An interpreter's program file must lie in `work/`. Perl's and ruby's `-I`
         // directories are path words, so containment keeps them in the task directory.
-        if let Some((name, args)) = strip_wrappers(&c.argv, Strip::All).split_first()
-            && let Some(prog) = crate::program::program(name, args)
-        {
+        // Under the narrow name and the folded one.
+        let programs = strip_wrappers(&c.argv, Strip::All)
+            .split_first()
+            .map(|(name, args)| crate::program::programs(name, args))
+            .unwrap_or_default();
+        for prog in &programs {
             let resolved = |word: &String| -> Vec<PathBuf> {
                 cwds.iter()
                     .flat_map(|cwd| resolve(word, cwd, &p.home))

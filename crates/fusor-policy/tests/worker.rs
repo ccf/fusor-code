@@ -1804,3 +1804,85 @@ fn bash_toolchain_directory_reads_skip_secret_files() {
         Decision::Allow
     );
 }
+
+#[test]
+fn look_alike_names_get_no_reader_or_cd_exemption_under_the_tasks_root() {
+    // Being a known reader, a `cd`, or `echo` (whose words are not paths) skips the
+    // tasks-root write check, so those are read from the name narrowly: a look-alike that
+    // only the fold turns into one is checked like any other command.
+    let e = Env::new();
+    fs::write(e.task.join("notes/x"), "x").unwrap();
+    let base = e.lead(&[], PermissionMode::BypassPermissions, false);
+    let overlay = PolicyOverlay::default();
+    overlay.set_write_roots(vec![e.work.clone()]);
+    let p = overlay.apply(&base, None);
+    for cmd in [
+        "cat ../notes/x",
+        "CAT ../notes/x",
+        "cd ../notes",
+        "echo ../notes/x",
+    ] {
+        assert_eq!(bash(&p, cmd, &e.work), Decision::Allow, "{cmd}");
+    }
+    for cmd in [
+        "\u{FF43}at ../notes/x",
+        "\u{17F}tat ../notes/x",
+        "\u{FF43}\u{FF44} ../notes",
+        "\u{FF50}ushd ../notes",
+        "\u{FF45}cho ../notes/x",
+    ] {
+        assert_ask(&bash(&p, cmd, &e.work));
+    }
+}
+
+/// A never-write path matches in every form any fold gives: the case fold alone (around
+/// the combining iota subscript it equates names the others keep apart), and NFKC (which
+/// equates fullwidth letters).
+#[test]
+fn never_write_matches_in_every_fold() {
+    let e = Env::new();
+    for (root, spelled) in [
+        ("\u{345}\u{301}", "\u{3B9}\u{301}"),
+        ("repo2", "\u{FF52}\u{FF45}\u{FF50}\u{FF4F}2"),
+    ] {
+        let root = e.base.join(root);
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let lead = e.lead(&[], PermissionMode::BypassPermissions, false);
+        let p = Policy::for_worker(
+            &lead,
+            &e.task,
+            &e.work,
+            &e.paths(),
+            &root,
+            &Capabilities::default(),
+        )
+        .unwrap();
+        let other = e.base.join(spelled);
+        assert_deny_with(
+            &write(&p, &other.join("x"), &e.work),
+            "a sidekick cannot write",
+        );
+    }
+}
+
+/// A toolchain file the case fold names a secret stays one where NFKC would compose a
+/// combining mark into the name.
+#[test]
+fn toolchain_secrets_match_in_either_fold() {
+    use fusor_policy::is_toolchain_secret;
+    assert!(is_toolchain_secret(Path::new("/hm/u/.cargo/id_rsa\u{300}")));
+    assert!(is_toolchain_secret(Path::new("/hm/u/.cargo/.SSH/y")));
+    assert!(is_toolchain_secret(Path::new("/hm/u/.cargo/\u{FF54}oken")));
+}
+/// A worker's `cd` writes nothing, so that is read from the name narrowly: a look-alike
+/// that only the fold makes a `cd` has its words checked as writes.
+#[test]
+fn a_look_alike_cd_is_checked_as_a_write_in_a_worker() {
+    let e = Env::new();
+    let p = e.worker(PermissionMode::BypassPermissions, false);
+    assert_ask(&bash(&p, "cd ../../t2", &e.work));
+    assert_deny_with(
+        &bash(&p, "\u{FF43}\u{FF44} ../../t2", &e.work),
+        "a sidekick cannot write",
+    );
+}

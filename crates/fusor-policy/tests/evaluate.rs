@@ -4249,3 +4249,75 @@ fn allow_rules_never_approve_look_alikes() {
         assert_bash(&p, cmd, "ask");
     }
 }
+
+/// Deny rules, hook directories and protected names match in either fold: the case fold
+/// alone catches names NFKC would change (a combining mark composed into the letter
+/// before it, the combining iota subscript moved past one).
+#[test]
+fn path_checks_match_in_either_fold() {
+    let rules = Rules {
+        deny: vec![("Read(**/notes*)", Scope::Project)],
+        ..allow(&["Read(**)"])
+    };
+    let p = policy(rules, PermissionMode::Default, false);
+    let read = |path: &str| {
+        call(
+            &p,
+            "Read",
+            json!({ "file_path": format!("{ROOT}/k/{path}") }),
+        )
+    };
+    assert_eq!(kind(&read("other")), "allow");
+    let got = read("NOTES\u{301}x");
+    assert_eq!(kind(&got), "deny", "{got:?}");
+    // Only the case fold alone equates these: the glob's own case-insensitive match does
+    // not fold `ß` to `ss`, and NFKC moves the iota subscript past the accent.
+    let rules = Rules {
+        deny: vec![("Read(**/\u{345}\u{301}\u{DF}*)", Scope::Project)],
+        ..allow(&["Read(**)"])
+    };
+    let p = policy(rules, PermissionMode::Default, false);
+    let got = call(
+        &p,
+        "Read",
+        json!({ "file_path": format!("{ROOT}/k/\u{3B9}\u{301}ssx") }),
+    );
+    assert_eq!(kind(&got), "deny", "{got:?}");
+
+    let rules = Rules {
+        deny: vec![("Bash(rm\u{300} *)", Scope::User)],
+        ..allow(&["Bash(*)"])
+    };
+    let p = policy(rules, PermissionMode::BypassPermissions, false);
+    assert_bash(&p, "RM\u{300} a", "deny");
+    let rules = Rules {
+        deny: vec![("Bash(\u{345}\u{301}x *)", Scope::User)],
+        ..allow(&["Bash(*)"])
+    };
+    let p = policy(rules, PermissionMode::BypassPermissions, false);
+    assert_bash(&p, "\u{3B9}\u{301}x a", "deny");
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let home = base.join("home");
+    let root = home.join("git/repo");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::write(
+        root.join(".git/config"),
+        "[core]\n\thooksPath = \u{345}\u{301}hooks\n",
+    )
+    .unwrap();
+    let p = tree_policy(&home, &root, &[], PermissionMode::AcceptEdits, false);
+    for path in [
+        root.join("\u{3B9}\u{301}hooks/pre-commit"),
+        root.join("LEFTHOOK\u{301}.yml"),
+    ] {
+        let got = tree_call(
+            &p,
+            &root,
+            "Write",
+            json!({ "file_path": path, "content": "x" }),
+        );
+        assert_ne!(kind(&got), "allow", "Write {}: {got:?}", path.display());
+    }
+}

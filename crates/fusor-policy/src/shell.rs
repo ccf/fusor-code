@@ -1279,9 +1279,17 @@ pub(crate) fn is_short_cluster(a: &str) -> bool {
 
 /// The last path segment of a command name, folded ([`crate::paths::fold`]) because the
 /// macOS file system opens names case-insensitively and folded: `/usr/bin/GIT` runs git,
-/// and `ſudo` runs sudo.
+/// and `ſudo` runs sudo. For checks that deny or ask: it names every ASCII command
+/// [`basename_narrow`] names (a test pins this), and more.
 pub(crate) fn basename(word: &str) -> String {
     crate::paths::fold(word.rsplit('/').next().unwrap_or(word))
+}
+
+/// The last path segment of a command name, only lowercased. For decisions that make a
+/// command look safer (a known reader, a `cd`, the words that are program text rather
+/// than paths), which must not widen to look-alikes.
+pub(crate) fn basename_narrow(word: &str) -> String {
+    word.rsplit('/').next().unwrap_or(word).to_lowercase()
 }
 
 /// A word whose value Bash only knows at run time: an expansion, a substitution, a glob,
@@ -1468,4 +1476,112 @@ fn skip_env(argv: &[String]) -> Option<usize> {
         }
     }
     Some(i)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{basename, basename_narrow};
+
+    /// The command names the policy compares a basename against: every lowercase ASCII
+    /// string literal in the modules that compare one.
+    fn names() -> Vec<String> {
+        let sources = [
+            include_str!("denied.rs"),
+            include_str!("evaluate.rs"),
+            include_str!("shell.rs"),
+            include_str!("program.rs"),
+            include_str!("readonly.rs"),
+            include_str!("overlay.rs"),
+            include_str!("rule.rs"),
+        ];
+        let mut out: Vec<String> = sources
+            .iter()
+            .flat_map(|s| s.split('"').skip(1).step_by(2))
+            .filter(|w| {
+                (1..=20).contains(&w.len())
+                    && w.starts_with(|c: char| c.is_ascii_lowercase())
+                    && w.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.+-".contains(&b)
+                    })
+            })
+            .map(str::to_owned)
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Every name the lowercased basename gave one of those names, the folded basename
+    /// gives too: the only scalar values whose lowercase is ASCII are ASCII and the Kelvin
+    /// sign, and both fold as they lowercase. No scalar value after `git-` changes that
+    /// prefix, so the `git-` prefix check is kept as well.
+    #[test]
+    fn folded_basename_names_every_command_the_lowercased_one_named() {
+        let ascii_lowercase: Vec<char> = (0..=0x10FFFFu32)
+            .filter_map(char::from_u32)
+            .filter(|c| c.to_lowercase().all(|l| l.is_ascii()))
+            .collect();
+        for &c in &ascii_lowercase {
+            assert!(c.is_ascii() || c == '\u{212A}', "{c:?}");
+            assert_eq!(basename(&c.to_string()), basename_narrow(&c.to_string()));
+        }
+        for name in names() {
+            let upper = name.to_ascii_uppercase();
+            let kelvin = name.replace('k', "\u{212A}");
+            for n in [&name, &upper, &kelvin, &format!("/usr/bin/{upper}")] {
+                assert_eq!(basename_narrow(n), name, "{n:?}");
+                assert_eq!(basename(n), name, "{n:?}");
+            }
+        }
+        // A `/` starts a new segment for both.
+        for c in (0..=0x10FFFFu32)
+            .filter_map(char::from_u32)
+            .filter(|&c| c != '/')
+        {
+            for prefix in ["git-", "GIT-"] {
+                assert!(
+                    basename(&format!("{prefix}{c}")).starts_with("git-"),
+                    "{c:?}"
+                );
+            }
+        }
+    }
+
+    /// The brute-force form of the test above: every scalar value up to U+2FFFF inserted
+    /// into, replacing a character of, or around each name. Slow; run with `--ignored`.
+    #[test]
+    #[ignore]
+    fn folded_basename_names_every_command_the_lowercased_one_named_brute_force() {
+        let names = names();
+        let mut checked = 0u64;
+        for c in (0..=0x2FFFFu32).filter_map(char::from_u32) {
+            let c = c.to_string();
+            for name in &names {
+                let chars: Vec<char> = name.chars().collect();
+                let mut candidates = Vec::new();
+                for i in 0..=chars.len() {
+                    let (a, b) = (&chars[..i], &chars[i..]);
+                    let (a, b): (String, String) = (a.iter().collect(), b.iter().collect());
+                    candidates.push(format!("{a}{c}{b}"));
+                    if !b.is_empty() {
+                        candidates.push(format!(
+                            "{a}{c}{}",
+                            &b[b.chars().next().unwrap().len_utf8()..]
+                        ));
+                    }
+                }
+                for x in candidates {
+                    checked += 1;
+                    let old = basename_narrow(&x);
+                    if old == *name {
+                        assert_eq!(basename(&x), *name, "{x:?}");
+                    }
+                    if old.starts_with("git-") {
+                        assert!(basename(&x).starts_with("git-"), "{x:?}");
+                    }
+                }
+            }
+        }
+        eprintln!("checked {checked} names around {} commands", names.len());
+    }
 }
