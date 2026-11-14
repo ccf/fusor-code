@@ -2234,7 +2234,7 @@ fn long_cd_chains_stay_cheap() {
     let e = Env::new();
     let p = e.lead(&[], PermissionMode::BypassPermissions, false);
     for n in [30, 200] {
-        let chain: String = (0..n).map(|i| format!("cd d{i} && ")).collect();
+        let chain: String = (0..n).map(|i| format!("cd d{i}; ")).collect();
         let cmd = format!("{chain}rm state/tasks/s1/t2/work/f");
         let t = std::time::Instant::now();
         let d = bash(&p, &cmd, &e.repo);
@@ -2245,6 +2245,16 @@ fn long_cd_chains_stay_cheap() {
         );
         assert!(!matches!(d, Decision::Allow), "{n}: {d:?}");
     }
+    // In an and-or list each cd must have run, so the write is under `repo/d0/.../d29`.
+    let chain: String = (0..30).map(|i| format!("cd d{i} && ")).collect();
+    let t = std::time::Instant::now();
+    let d = bash(&p, &format!("{chain}rm state/tasks/s1/t2/work/f"), &e.repo);
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        t.elapsed()
+    );
+    assert!(matches!(d, Decision::Allow), "{d:?}");
     // Past the directories one line is judged against, it is refused, not judged slowly.
     let chain: String = (0..200).map(|i| format!("cd d{i} && ")).collect();
     assert_deny_with(
@@ -2252,8 +2262,9 @@ fn long_cd_chains_stay_cheap() {
         "changes directory too many times to check",
     );
     // An ordinary long line is far from the limit: ten `cd x && make && cd ..` steps keep
-    // the verdict a plain judgement gives. That is Ask, since no cd is certain to run and
-    // `cd ..` may then leave the project, not the refusal.
+    // the verdict a plain judgement gives, not the refusal. Joined by `&&`, every cd must
+    // have run, so it is allowed; joined by `;`, a cd may have failed and `cd ..` may
+    // leave the project, so it asks.
     for d in 0..10 {
         fs::create_dir_all(e.repo.join(format!("m{d}"))).unwrap();
     }
@@ -2265,12 +2276,14 @@ fn long_cd_chains_stay_cheap() {
         PermissionMode::Default,
         false,
     );
-    for cmd in [steps.join(" && "), steps.join("; ")] {
+    for (cmd, want) in [(steps.join(" && "), "allow"), (steps.join("; "), "ask")] {
         let d = bash(&lead, &cmd, &e.repo);
-        assert!(
-            matches!(&d, Decision::Ask { reason } if !reason.contains("too many times")),
-            "{cmd}: {d:?}"
-        );
+        let got = match &d {
+            Decision::Allow => "allow",
+            Decision::Ask { reason } if !reason.contains("too many times") => "ask",
+            _ => "other",
+        };
+        assert_eq!(got, want, "{cmd}: {d:?}");
     }
     // The 40 child-shell cds of `many_child_shell_cds_stay_followable` stay under it.
 }
@@ -2535,6 +2548,8 @@ fn ordinary_commands_keep_their_verdicts() {
     let e = Env::new();
     fs::create_dir_all(e.repo.join("src")).unwrap();
     fs::create_dir_all(e.repo.join("build")).unwrap();
+    fs::create_dir_all(e.repo.join("crates/x")).unwrap();
+    fs::create_dir_all(e.repo.join("crates/y")).unwrap();
     let p = e.lead(
         &[
             "Bash(cargo test:*)",
@@ -2595,11 +2610,17 @@ const ORDINARY: &[(&str, &str)] = &[
     ("(cd src && ls)", "ask"),
     ("pushd src && ls && popd", "allow"),
     ("cd src; cd -; ls", "ask"),
-    // No cd is certain to run (PR #53 re-review of c86362e), so `repo/..` is possible
-    // and `ls` there reads outside the project: these ask now.
-    ("cd src && cd ../build && ls", "ask"),
+    // What runs after `cd X &&` runs only where the cd succeeded, so these are back to
+    // their db18a23 verdict (and-or certainty).
+    ("cd src && cd ../build && ls", "allow"),
+    ("cd src && ls && cd ../build && ls", "allow"),
+    (
+        "cd crates/x && cargo test && cd ../y && cargo test",
+        "allow",
+    ),
+    // After `;` the cd may have failed, so `repo/..` is possible and `ls` there reads
+    // outside the project: this still asks.
     ("ls; cd src; ls; cd ..; ls", "ask"),
-    ("cd src && ls && cd ../build && ls", "ask"),
     ("cd src; cargo test; cd ..; git status", "ask"),
     ("(cd build && cargo build --release)", "ask"),
     ("cargo build 2>&1 | tail -20", "allow"),
@@ -2777,5 +2798,91 @@ fn builtins_that_evaluate_strings_are_judged() {
             Decision::Deny { .. } => "deny",
         };
         assert_eq!(got, want, "{cmd}");
+    }
+}
+
+/// And-or certainty: in `cd X && R`, R runs only if the cd succeeded, so for R the shell
+/// is in X. Where the shell really ends up is worked out for each row in a comment; none
+/// may allow a write that reaches the sibling task.
+#[test]
+fn and_or_lists_make_a_cd_certain_only_where_it_must_have_run() {
+    let e = Env::new();
+    fs::write(e.sibling.join("work/f"), "x").unwrap();
+    fs::create_dir_all(e.repo.join("a")).unwrap();
+    fs::create_dir_all(e.repo.join("deep/x")).unwrap();
+    std::os::unix::fs::symlink(e.repo.join("deep/x"), e.repo.join("link")).unwrap();
+    let p = e.lead(&[], PermissionMode::BypassPermissions, false);
+    let r = "rm state/tasks/s1/t2/work/f";
+    for cmd in [
+        // `cd a` may fail; then `;` goes on in `repo` and `cd ..` reaches `base`.
+        format!("cd a && false; cd ..; {r}"),
+        format!("cd a && ls; cd ..; {r}"),
+        // `cd nonexist` fails, `cd ..` after `;` runs in `repo`.
+        format!("cd nonexist && cd ..; cd ..; {r}"),
+        // `! cd a` succeeds when the cd fails: `cd ..` runs in `repo`.
+        format!("! cd a && cd ..; {r}"),
+        // A failed `cd a` goes to `|| true`, then `cd ..` from `repo`.
+        format!("cd a && cd .. || true; cd ..; {r}"),
+        format!("cd a || true && cd ..; {r}"),
+        // `true || cd a` skips the cd and succeeds, so `cd ..` runs in `repo`.
+        format!("true || cd a && cd .. && {r}"),
+        format!("false && cd a || cd .. && {r}"),
+        // `|| exit` would stop the shell; this policy does not take it as certain.
+        format!("cd a || exit; cd ..; {r}"),
+        // `return` outside a function goes on in `bash -c`.
+        format!("cd a || return; cd ..; {r}"),
+        // The group's status is `true`'s: `cd ..` may run in `repo`.
+        format!("{{ cd a; true; }} && cd ..; {r}"),
+        format!("{{ cd a; true; }} && cd .. && {r}"),
+        // A cd in a child shell moves nothing here.
+        format!("(cd a) && cd ..; {r}"),
+        format!("(cd a) && cd .. && {r}"),
+        format!("cd a | true && cd .. && {r}"),
+        format!("x=$(cd a) && cd .. && {r}"),
+        // The list runs in the background: this shell stays in `repo`.
+        format!("cd a && ls & cd ..; {r}"),
+        // A child shell after the list starts where the list may have left the shell.
+        format!("cd a && ls; (cd ..; {r})"),
+        // `cd` is a function that does nothing: the shell stays in `repo`, and the
+        // builtin cd then reaches the sibling's work directory.
+        "cd() { :; }; cd x && builtin cd ../state/tasks/s1/t2/work && rm f".to_owned(),
+        "enable -n cd; cd x && builtin cd ../state/tasks/s1/t2/work && rm f".to_owned(),
+        // CDPATH sends `cd state` to `base/state`.
+        "CDPATH=.. cd state && cd tasks/s1/t2/work && rm f".to_owned(),
+        "printf -v CDPATH ..; cd state && cd tasks/s1/t2/work && rm f".to_owned(),
+        // `-P` goes to `deep`, the kernel's `link/..`; `../..` from there is `base`.
+        format!("cd -P link/.. && cd ../.. && {r}"),
+        format!("set -P; cd link/.. && cd ../.. && {r}"),
+        // `cd -`, `pushd` and `popd` are not certain.
+        format!("cd a && cd - && cd .. && {r}"),
+        format!("pushd a && cd .. && cd .. && {r}"),
+        // A redirect that fails makes the cd fail; nothing after `&&` runs, but `;` does.
+        format!("cd a < nofile && ls; cd ..; {r}"),
+        // A loop body may run any number of times.
+        format!("for i in 1 2; do cd a && cd ..; done; {r}"),
+    ] {
+        let d = bash(&p, &cmd, &e.repo);
+        assert!(!matches!(d, Decision::Allow), "{cmd}: {d:?}");
+    }
+    // Where every cd before it must have run, the write stays in the project.
+    for cmd in [
+        format!("cd a && cd .. && {r}"),
+        format!("cd a && ls && cd .. && {r}"),
+        format!("cd a > /dev/null && cd .. && {r}"),
+    ] {
+        let d = bash(&p, &cmd, &e.repo);
+        assert!(matches!(d, Decision::Allow), "{cmd}: {d:?}");
+    }
+    // A sidekick from its work directory, as at db18a23.
+    fs::create_dir_all(e.work.join("build")).unwrap();
+    let w = e.worker(PermissionMode::BypassPermissions, false);
+    let d = bash(&w, "cd build && cargo test && cd ..", &e.work);
+    assert!(matches!(d, Decision::Allow), "{d:?}");
+    for cmd in [
+        "false && cd a/b/c; cd ..; rm ../t2/work/f",
+        "cd build && true; cd ..; rm ../t2/work/f",
+    ] {
+        let d = bash(&w, cmd, &e.work);
+        assert!(!matches!(d, Decision::Allow), "{cmd}: {d:?}");
     }
 }

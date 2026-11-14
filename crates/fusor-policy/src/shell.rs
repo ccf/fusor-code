@@ -48,6 +48,33 @@ pub struct SimpleCommand {
     /// It gives a builtin a variable name whose subscript holds an expansion, which Bash
     /// evaluates as code ([`names_subscript_code`]). It is also [`Self::unjudged`].
     pub subscript_code: bool,
+    /// The and-or lists (`a && b || c`) it is part of, outermost first.
+    pub lists: Vec<ListPos>,
+    /// The names of functions defined in its script since the command before it.
+    pub defines: Vec<String>,
+}
+
+/// Where a command sits in one and-or list (`a && b || c`): which list, which element
+/// (counting from 0, left to right as Bash groups them), the operator before that element,
+/// whether the command is the whole element (not part of a pipeline, a negation or a
+/// compound command; a redirect on it is fine), and the last element at or before it
+/// that follows a `||`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListPos {
+    pub list: u32,
+    pub elem: u32,
+    pub op: ListOp,
+    pub whole: bool,
+    pub last_or: Option<u32>,
+}
+
+/// The operator before an element of an and-or list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListOp {
+    /// The first element.
+    Start,
+    And,
+    Or,
 }
 
 /// A redirect such as `> out` (`op` `>`, `target` `out`) or `2>&1` (`>&`, `1`). For a
@@ -148,6 +175,7 @@ pub(crate) fn split_commands_marked(cmd: &str) -> Result<Vec<SimpleCommand>, Unp
             scripts: MAX_PARSED_SCRIPTS,
             shells: FIRST_SCRIPT_SHELL,
             walked: 0,
+            lists: 0,
         },
     )
 }
@@ -166,6 +194,8 @@ struct Budget {
     /// directly under the caller's, so ids that restarted per script would meet (PR #53,
     /// Greptile round 3).
     walked: u32,
+    /// The last id given to an and-or list, in any script of the reading.
+    lists: u32,
 }
 
 /// The first id given to a nested script's shell; the walker's own ids count up from 1
@@ -228,9 +258,25 @@ fn split_nested(
         detaching: 0,
         shell: Vec::new(),
         next_shell: budget.walked,
+        lists: Vec::new(),
+        next_list: budget.lists,
+        defines: Vec::new(),
     };
     walker.walk(root, &[])?;
     budget.walked = walker.next_shell;
+    budget.lists = walker.next_list;
+    if !walker.defines.is_empty() {
+        // A function defined after the last command still counts for the script that
+        // ran this one (`eval 'cd() { :; }'`).
+        match walker.out.last_mut() {
+            Some(c) => c.defines.append(&mut walker.defines),
+            None => {
+                return Err(unparseable(
+                    "a function definition with no simple command in or after it",
+                ));
+            }
+        }
+    }
     if walker.evaluates && walker.code_text {
         // Arithmetic, `[[ ]]`, subscripts and `${x@P}` evaluate variable values as code,
         // so quoted text that looks like a substitution could run.
@@ -315,6 +361,8 @@ fn push_with_children(
         }
     }
     for (cmds, same) in parsed {
+        // A nested script runs where its command does, inside the same and-or lists.
+        let lists = c.lists.clone();
         let shell = if same {
             c.shell.clone()
         } else {
@@ -324,12 +372,14 @@ fn push_with_children(
             let mut path = shell.clone();
             path.append(&mut n.shell);
             n.shell = path;
+            n.lists = [lists.clone(), n.lists].concat();
             n.repeats |= repeats;
             n.detached |= !same || c.detached;
             n
         }));
     }
     let exec_shell = c.shell.clone();
+    let exec_lists = c.lists.clone();
     out.push(c);
     out.extend(children);
     for argv in execs {
@@ -341,6 +391,7 @@ fn push_with_children(
                 repeats,
                 detached: true,
                 shell: [exec_shell.clone(), vec![budget.shell()]].concat(),
+                lists: exec_lists.clone(),
                 ..Default::default()
             },
             depth + 1,
@@ -834,6 +885,28 @@ fn nested_of(argv: &[String]) -> (Option<String>, bool) {
     (plain_script_of(argv), false)
 }
 
+/// The elements of the and-or list `node` and the operator before each, left to right
+/// (Bash groups `a && b || c` as `(a && b) || c`); comments go to `others`.
+fn flatten_list<'t>(
+    node: Node<'t>,
+    elems: &mut Vec<(Node<'t>, ListOp)>,
+    others: &mut Vec<Node<'t>>,
+) {
+    let mut op = ListOp::Start;
+    let mut cursor = node.walk();
+    let children: Vec<Node> = node.children(&mut cursor).collect();
+    for (k, child) in children.into_iter().enumerate() {
+        match child.kind() {
+            "&&" => op = ListOp::And,
+            "||" => op = ListOp::Or,
+            "comment" => others.push(child),
+            "list" if k == 0 => flatten_list(child, elems, others),
+            _ if child.is_named() => elems.push((child, op)),
+            _ => {}
+        }
+    }
+}
+
 /// Whether some reading of `argv` gives a builtin a variable name whose subscript holds an
 /// expansion or a substitution: Bash evaluates the subscript as arithmetic, command
 /// substitutions included (`declare 'a[$(cmd)]=1'`, `read 'a[$(cmd)]'`), in this shell,
@@ -1006,6 +1079,12 @@ struct Walker<'s> {
     shell: Vec<u32>,
     /// The last shell id given.
     next_shell: u32,
+    /// The and-or lists enclosing the node being walked ([`SimpleCommand::lists`]).
+    lists: Vec<ListPos>,
+    /// The last and-or list id given.
+    next_list: u32,
+    /// Functions defined since the last command pushed.
+    defines: Vec<String>,
 }
 
 impl<'s> Walker<'s> {
@@ -1069,6 +1148,7 @@ impl<'s> Walker<'s> {
                 return Err(unparseable("process substitution is not supported"));
             }
             "command" => return self.command(node, redirects),
+            "list" => return self.list(node, redirects),
             "declaration_command" | "unset_command" => return self.declaration(node, redirects),
             "variable_assignment" => {
                 let a = self.assignment(node);
@@ -1131,6 +1211,12 @@ impl<'s> Walker<'s> {
                 return Ok(());
             }
             "function_definition" => {
+                // A function named `cd` makes no `cd` after it certain to move the shell.
+                if let Some(name) = node.child_by_field_name("name") {
+                    self.defines.push(self.text(name).to_owned());
+                } else {
+                    self.defines.push(String::new());
+                }
                 // The definition's redirects apply to its body whenever it is called.
                 let mut inherited = redirects.to_vec();
                 let mut cursor = node.walk();
@@ -1352,7 +1438,44 @@ impl<'s> Walker<'s> {
         c.repeats |= self.repeating > 0;
         c.detached |= self.detaching > 0;
         c.shell = self.shell.clone();
+        c.lists = self.lists.clone();
+        c.defines = std::mem::take(&mut self.defines);
         self.out.push(c);
+    }
+
+    /// An and-or list: each element walked with its place in the list.
+    fn list(&mut self, node: Node, redirects: &[Redirect]) -> Result<(), Unparseable> {
+        let mut elems: Vec<(Node, ListOp)> = Vec::new();
+        let mut others: Vec<Node> = Vec::new();
+        flatten_list(node, &mut elems, &mut others);
+        self.next_list += 1;
+        let list = self.next_list;
+        let mut last_or = None;
+        for (k, (elem, op)) in elems.into_iter().enumerate() {
+            let k = k as u32;
+            if op == ListOp::Or {
+                last_or = Some(k);
+            }
+            let whole = elem.kind() == "command"
+                || (elem.kind() == "redirected_statement"
+                    && elem
+                        .child_by_field_name("body")
+                        .is_some_and(|b| b.kind() == "command"));
+            self.lists.push(ListPos {
+                list,
+                elem: k,
+                op,
+                whole,
+                last_or,
+            });
+            let walked = self.walk(elem, redirects);
+            self.lists.pop();
+            walked?;
+        }
+        for n in others {
+            self.walk(n, redirects)?;
+        }
+        Ok(())
     }
 
     fn command(&mut self, node: Node, redirects: &[Redirect]) -> Result<(), Unparseable> {
