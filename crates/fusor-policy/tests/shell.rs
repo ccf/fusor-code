@@ -619,3 +619,12 @@ fn unjudged_tail_scripts_fail_the_reading() {
     }
     assert!(split_commands(&format!("env --weird {pad}sh -c 'git push'")).is_ok());
 }
+
+/// More scripts than MAX_SCRIPTS leave the command unjudged, which fails the public
+/// reading as an unparsed script does (PR #50, Greptile round 4).
+#[test]
+fn too_many_nested_scripts_fail_the_reading() {
+    let evals: String = (0..20).map(|i| format!("eval a{i} ")).collect();
+    assert!(split_commands(&format!("env --weird {evals}")).is_err());
+    assert!(split_commands("env --weird eval a0 eval a1").is_ok());
+}
