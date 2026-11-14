@@ -1970,13 +1970,26 @@ fn only_an_exact_cd_moves_the_tracked_directory() {
     fs::write(e.sibling.join("work/f"), "x").unwrap();
     fs::create_dir_all(e.repo.join("a")).unwrap();
     let p = e.lead(&[], PermissionMode::BypassPermissions, false);
-    for cd in ["CD", "\u{FF43}\u{FF44}", "NOHUP cd", "/usr/bin/cd", "./cd"] {
+    // A wrapper other than `builtin` or `command` execs an external `cd`, which never
+    // moves the shell (re-review blocker).
+    for cd in [
+        "CD",
+        "\u{FF43}\u{FF44}",
+        "NOHUP cd",
+        "/usr/bin/cd",
+        "./cd",
+        "nohup cd",
+        "timeout 5 cd",
+        "env cd",
+        "env FOO=1 cd",
+        "nice -n 5 cd",
+    ] {
         let cmd = format!("{cd} a; cd ..; rm state/tasks/s1/t2/work/f");
         let d = bash(&p, &cmd, &e.repo);
         assert_ne!(d, Decision::Allow, "{cmd}");
     }
-    // An exact cd, alone or after exact wrappers, still moves it.
-    for cd in ["cd", "builtin cd", "command cd", "nohup cd"] {
+    // A bare cd, alone or behind `builtin` or `command`, still moves it.
+    for cd in ["cd", "builtin cd", "command cd", "builtin command cd"] {
         let cmd = format!("{cd} a; cd ..; rm f2");
         let d = bash(&p, &cmd, &e.repo);
         assert_eq!(d, Decision::Allow, "{cmd}");

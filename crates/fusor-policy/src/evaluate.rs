@@ -1357,6 +1357,24 @@ struct CwdTrack {
     taint_all: bool,
 }
 
+/// `argv` past leading `builtin` and `command` words, which run a builtin in this shell.
+/// `command -v` and `-V` only describe the command.
+fn shell_builtin(argv: &[String]) -> &[String] {
+    let mut rest = argv;
+    loop {
+        match rest {
+            [first, next, ..] if first == "builtin" && next != "--" => rest = &rest[1..],
+            [first, next, ..] if first == "command" && !next.starts_with('-') => rest = &rest[1..],
+            [first, dashes, _, ..]
+                if (first == "builtin" || first == "command") && dashes == "--" =>
+            {
+                rest = &rest[2..]
+            }
+            _ => return rest,
+        }
+    }
+}
+
 fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
     let home = normalize(&cx.p.home);
     let mut cur = normalize(cwd);
@@ -1374,11 +1392,12 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
                 cwds.extend([home.clone(), PathBuf::from("/")]);
             }
         }
-        // Only an exact bare `cd`, `pushd` or `popd`, past exact wrappers, moves the shell
-        // (review Q4): `CD` is not the builtin. A name that is one only folded or by path
+        // Only a bare `cd`, `pushd` or `popd`, alone or behind `builtin` or `command`,
+        // moves the shell (review Q4): `CD` is not the builtin, and any other wrapper
+        // (`nohup`, `env`, `timeout`) execs an external `cd` that cannot move it. A name that is one only folded or by path
         // may still be one, so its target becomes a possible directory and nothing after
         // it is approved automatically, but the tracked directory stays.
-        let exact = strip_wrappers(&c.argv, Strip::Exact);
+        let exact = shell_builtin(&c.argv);
         let moving = exact
             .first()
             .is_some_and(|n| matches!(n.as_str(), "cd" | "pushd" | "popd"));
