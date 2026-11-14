@@ -35,6 +35,7 @@ use fusor_protocol::task::{Flag, GitSha};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use sha1::Digest;
 
+use crate::fold;
 use crate::gitname::{self, GitName};
 use crate::harness::{HARNESS_IDENT, HarnessRepo, ObjectFormat};
 use crate::runner::GitError;
@@ -472,9 +473,18 @@ fn rule_text(bytes: &[u8]) -> String {
 }
 
 fn add_lines(b: &mut GitignoreBuilder, data: &[u8]) {
+    add_rules(b, data, true);
+}
+
+/// [`add_lines`], with `!` lines (negations) dropped unless `negations`: rules that may only
+/// leave more out.
+fn add_rules(b: &mut GitignoreBuilder, data: &[u8], negations: bool) {
     let data = data.strip_prefix("\u{feff}".as_bytes()).unwrap_or(data);
     for line in data.split(|c| *c == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if !negations && line.starts_with(b"!") {
+            continue;
+        }
         // A pattern that does not parse matches nothing, as in git.
         let _ = b.add_line(None, &rule_text(line));
     }
@@ -1156,13 +1166,16 @@ impl Walker<'_, '_> {
                 cap: self.caps.entries,
             }));
         }
-        let mut pushed = false;
-        if !in_ignored && names.iter().any(|n| n == b".gitignore") {
-            match self.read_gitignore(dir, prefix)? {
-                Rules::Read(gi) => {
-                    self.ignore.dirs.push(gi);
-                    pushed = true;
-                }
+        // Every name a case-folding filesystem opens as `.gitignore` (`.GITIGNORE`): git in such
+        // a checkout reads its rules. Where names do not fold, git reads only the exact name,
+        // so the others' negations are dropped and their rules only leave more out.
+        let mut read = Vec::new();
+        let ignore_files = names
+            .iter()
+            .filter(|n| !in_ignored && fold::fold_bytes(n) == ".gitignore");
+        for name in ignore_files {
+            match self.read_gitignore(dir, prefix, name)? {
+                Rules::Read(gi) => read.push(gi),
                 Rules::None => {}
                 // Keeping the whole tree at its base would look like "no changes", so at the
                 // root the capture fails, saying what to fix.
@@ -1178,11 +1191,15 @@ impl Walker<'_, '_> {
                 }
             }
         }
+        let pushed = read.len();
+        self.ignore.dirs.extend(read);
         let mut tainted = false;
         if self.guard_attrs {
+            // Every name a case-folding filesystem opens as `.gitattributes`, the long s
+            // (`.gitattribute\u{17f}`) included: git in an APFS checkout reads its rules.
             for name in names
                 .iter()
-                .filter(|n| n.eq_ignore_ascii_case(b".gitattributes"))
+                .filter(|n| fold::fold_bytes(n) == ".gitattributes")
             {
                 if let Some(reason) = self.check_attributes(dir, prefix, name)? {
                     self.attrs_taint.push(reason);
@@ -1195,9 +1212,7 @@ impl Walker<'_, '_> {
         if tainted {
             self.attrs_taint.pop();
         }
-        if pushed {
-            self.ignore.dirs.pop();
-        }
+        self.ignore.dirs.truncate(self.ignore.dirs.len() - pushed);
         result
     }
 
@@ -1248,15 +1263,13 @@ impl Walker<'_, '_> {
         Ok(())
     }
 
-    /// Reads `<prefix>.gitignore` as data through `dir`. Like git, never through a link: a
-    /// symlinked one is flagged and not followed (the link itself is captured as a link).
-    /// Reads `<prefix>.gitignore` as data through `dir`. Like git, never through a link: a
-    /// symlinked one is flagged and not followed (the link itself is captured as a link), and
-    /// the directory is walked without it. Rules that cannot be read safely (on another device,
+    /// Reads `<prefix><name>` (a `.gitignore`, spelled as listed) as data through `dir`. Like
+    /// git, never through a link: a symlinked one is flagged and not followed (the link itself
+    /// is captured as a link), and the directory is walked without it. Rules that cannot be read safely (on another device,
     /// over the size cap, not a regular file, changed or unreadable) are never read and keep
     /// the whole directory at its base: walking it without them could capture what they ignore.
-    fn read_gitignore(&mut self, dir: &Dir, prefix: &[u8]) -> Result<Rules, Fatal> {
-        let path = join(prefix, b".gitignore");
+    fn read_gitignore(&mut self, dir: &Dir, prefix: &[u8], name: &[u8]) -> Result<Rules, Fatal> {
+        let path = join(prefix, name);
         let cap = self.caps.per_file.min(MAX_IGNORE_FILE);
         let refuse = |r: &str| Skip::Refuse(r.to_owned());
         // `Skip::from` makes running out of descriptors fatal; anything else refuses the rules.
@@ -1266,7 +1279,7 @@ impl Walker<'_, '_> {
                 Skip::Refuse(r) => Skip::Refuse(format!("could not be read ({r})")),
                 fatal => fatal,
             };
-            let st = dir.lstat(b".gitignore").map_err(unreadable)?;
+            let st = dir.lstat(name).map_err(unreadable)?;
             if crosses_device(self.root_dev, &st) {
                 self.flag(Flag::CrossDevice {
                     path: path_buf(&path),
@@ -1290,7 +1303,7 @@ impl Walker<'_, '_> {
                 return Ok(Rules::KeepBase(format!("is over {cap} bytes")));
             }
             (self.hook)(&path_buf(&path));
-            let f = dir.open_file(b".gitignore").map_err(unreadable)?;
+            let f = dir.open_file(name).map_err(unreadable)?;
             let fst = walk::fstat(&f).map_err(unreadable)?;
             if !fst.same_file(&st) || fst.size > cap {
                 return Err(refuse("changed while being read"));
@@ -1306,7 +1319,9 @@ impl Walker<'_, '_> {
             let mut b = self
                 .ignore
                 .builder(&self.ignore.root.join(OsStr::from_bytes(prefix)));
-            add_lines(&mut b, &data);
+            // Only the exact name may re-include. Where names do not fold, git reads no other
+            // spelling, so a `!` there must not bring back what `.gitignore` ignores.
+            add_rules(&mut b, &data, name == b".gitignore");
             Ok(Rules::Read(build(&b)))
         })();
         match read {
@@ -1364,9 +1379,12 @@ impl Walker<'_, '_> {
             }
             let mut h = Hasher::blob(self.format, data.len() as u64);
             h.update(&data);
-            if self
-                .base_blob(&path)
-                .is_some_and(|b| b.as_str() == h.finish())
+            // Only the exact name is exempt when committed: `check-attr --source=<base>` reads
+            // tree names exactly, so it applies no rule of a committed folded alias.
+            if name == b".gitattributes"
+                && self
+                    .base_blob(&path)
+                    .is_some_and(|b| b.as_str() == h.finish())
             {
                 return Ok(None);
             }
@@ -1374,7 +1392,13 @@ impl Walker<'_, '_> {
         })();
         match read {
             Ok(None) => Ok(None),
-            Ok(Some(why)) => Ok(Some(format!("{shown} is not committed and {why}"))),
+            Ok(Some(why)) if name == b".gitattributes" => {
+                Ok(Some(format!("{shown} is not committed and {why}")))
+            }
+            Ok(Some(why)) => Ok(Some(format!(
+                "{shown} is read as .gitattributes where names fold, no committed rule covers \
+                 it, and {why}"
+            ))),
             Err(Skip::Refuse(why)) => Ok(Some(format!("{shown} {why}"))),
             Err(Skip::Fatal(f)) => Err(f),
         }

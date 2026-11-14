@@ -25,6 +25,7 @@
 mod borrower;
 mod capture;
 pub mod diff;
+pub mod fold;
 pub mod gitname;
 mod harness;
 pub mod land;

@@ -1148,6 +1148,32 @@ fn a_plan_path_inside_any_stage_is_refused_in_any_case() {
 }
 
 #[test]
+fn a_plan_path_inside_a_stage_spelled_with_a_long_s_is_refused() {
+    // APFS folds case fully: U+017F is `s` and the U+FB06 ligature is `st`, so
+    // `.fu\u{17f}or-…\u{17f}tage` and `.fusor-….\u{fb06}age` are the live stage there. On a
+    // case-sensitive filesystem these are other directories, and refusing them only fails closed.
+    let env = setup(&[]);
+    for path in [
+        ".fu\u{17f}or-9f3c2a71d0e4-L1.\u{17f}tage/0",
+        ".fusor-9f3c2a71d0e4-L1.\u{17f}tage/0",
+        ".FU\u{17f}OR-other-L7.STAGE/x",
+        ".fusor-x.\u{fb06}age/0",
+        // The fold may only widen what is refused, never narrow it: NFKC makes U+FF0F a `/`,
+        // which the folded name must not count against it (the sweep after Greptile on PR #48).
+        ".fusor-a\u{ff0f}b.stage/0",
+    ] {
+        let files = vec![env.change(path, None, Some((FILE, b"x\n")))];
+        match env.apply(&files) {
+            Err(LandError::Io(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{path}: {e}")
+            }
+            other => panic!("{path}: expected Io, got {other:?}"),
+        }
+        assert!(!env.stage_exists());
+    }
+}
+
+#[test]
 fn landing_and_snapshots_need_the_lock_of_their_own_repo() {
     let env = setup(&[("a.txt", FILE, b"a\n")]);
     let other_dir = env.fx.user_repo("v");
@@ -2316,6 +2342,167 @@ fn a_changed_root_gitattributes_with_a_filter_covers_the_whole_tree() {
     assert!(filtered(&snap, "README.md"), "{:?}", snap.flags);
     assert!(!in_harness(&env, b"edited readme\n"));
     assert!(!in_harness(&env, b"KEY\n"));
+}
+
+#[test]
+fn a_new_gitattributes_spelled_with_a_long_s_keeps_its_subtree_out() {
+    // APFS folds U+017F to `s`, so git in the user's checkout reads `.gitattribute\u{17f}` as
+    // `.gitattributes`. On a case-sensitive filesystem git ignores the file, and holding the
+    // subtree fails closed.
+    let env = setup(&[]);
+    put(
+        &env.dir,
+        "vault/.gitattribute\u{17f}",
+        FILE,
+        b"* filter=fake\n",
+    );
+    let secret = b"LONG S PLAINTEXT\n";
+    put(&env.dir, "vault/token", FILE, secret);
+    put(&env.dir, "elsewhere.txt", FILE, b"fine\n");
+    let snap = env.snapshot();
+    assert!(in_tree(&env, &snap, "vault/token").is_none());
+    assert!(filtered(&snap, "vault/token"), "{:?}", snap.flags);
+    assert!(!in_harness(&env, secret));
+    assert!(in_tree(&env, &snap, "elsewhere.txt").is_some());
+}
+
+/// The premise of the two tests around it, on the Mac itself: APFS opens
+/// `.gitattribute\u{17f}` as `.gitattributes`, so git in the checkout applies its rules.
+#[cfg(target_os = "macos")]
+#[test]
+fn apfs_git_reads_a_gitattributes_spelled_with_a_long_s() {
+    let env = setup(&[]);
+    if !case_insensitive(&env.dir) {
+        eprintln!("skipped: the temp filesystem is case-sensitive");
+        return;
+    }
+    put(
+        &env.dir,
+        "vault/.gitattribute\u{17f}",
+        FILE,
+        b"* filter=fake\n",
+    );
+    let out = env
+        .fx
+        .git(&env.dir, &["check-attr", "filter", "vault/token"]);
+    assert_eq!(out.trim(), "vault/token: filter: fake");
+}
+
+#[test]
+fn a_committed_gitattributes_spelled_with_a_long_s_is_still_checked() {
+    // `check-attr --source=<base>` matches tree names exactly, so it applies no rule of a
+    // committed `.gitattribute\u{17f}`, while git in an APFS checkout reads it. Being committed
+    // does not exempt it: its rules may convert content, so the tree fails closed.
+    let env = setup(&[(
+        ".gitattribute\u{17f}",
+        FILE,
+        b"secret/** filter=git-crypt\n",
+    )]);
+    put(&env.dir, "secret/key", FILE, b"KEY LONG S\n");
+    put(&env.dir, "README.md", FILE, b"edited readme long s\n");
+    let base_readme = env.h.hash_blob(b"hello\n").unwrap().to_string();
+    let snap = env.snapshot();
+    assert!(in_tree(&env, &snap, "secret/key").is_none());
+    assert!(filtered(&snap, "secret/key"), "{:?}", snap.flags);
+    assert_eq!(in_tree(&env, &snap, "README.md"), Some(base_readme));
+    assert!(filtered(&snap, "README.md"), "{:?}", snap.flags);
+    assert!(!in_harness(&env, b"KEY LONG S\n"));
+    assert!(!in_harness(&env, b"edited readme long s\n"));
+}
+
+#[test]
+fn a_committed_gitattributes_in_upper_case_is_still_checked() {
+    // Review m1: on bb45328 the guard matched `.GITATTRIBUTES` by ASCII case and then exempted
+    // it as committed, though `check-attr --source=<base>` reads only the exact name.
+    let env = setup(&[(".GITATTRIBUTES", FILE, b"secret/** filter=git-crypt\n")]);
+    put(&env.dir, "secret/key", FILE, b"KEY UPPER\n");
+    let snap = env.snapshot();
+    assert!(in_tree(&env, &snap, "secret/key").is_none());
+    assert!(filtered(&snap, "secret/key"), "{:?}", snap.flags);
+    assert!(!in_harness(&env, b"KEY UPPER\n"));
+}
+
+#[test]
+fn a_gitignore_in_upper_case_keeps_what_it_ignores_out() {
+    // Review m2: git in a case-insensitive checkout reads `.GITIGNORE` as `.gitignore`. On a
+    // case-sensitive filesystem git does not, and leaving the files out only fails closed.
+    let env = setup(&[]);
+    put(&env.dir, ".GITIGNORE", FILE, b"local.cfg\n");
+    put(&env.dir, "local.cfg", FILE, b"LOCAL SETTING\n");
+    put(&env.dir, "sub/.gitignor\u{e9}", FILE, b"other.cfg\n");
+    put(&env.dir, "sub/other.cfg", FILE, b"OTHER\n");
+    put(&env.dir, "kept.txt", FILE, b"kept\n");
+    let snap = env.snapshot();
+    assert!(
+        in_tree(&env, &snap, "local.cfg").is_none(),
+        "{:?}",
+        snap.flags
+    );
+    assert!(!in_harness(&env, b"LOCAL SETTING\n"));
+    assert!(in_tree(&env, &snap, ".GITIGNORE").is_some());
+    assert!(in_tree(&env, &snap, "kept.txt").is_some());
+    // A name that only looks alike is not an ignore file.
+    assert!(in_tree(&env, &snap, "sub/other.cfg").is_some());
+}
+
+#[test]
+fn an_alias_gitignore_never_re_includes_what_a_real_one_ignores() {
+    // PR #48: where names do not fold, git reads only `.gitignore`, so a `!` line in a
+    // `.GITIGNORE` must not bring back a file git ignores. A deeper directory's rules are
+    // checked first, so `sub/.GITIGNORE` would otherwise undo the root's `*.cfg`. Both files
+    // exist on any filesystem; where names fold, git reads the alias and would capture
+    // `sub/local.cfg`, so leaving it out there only fails closed.
+    let env = setup(&[]);
+    put(&env.dir, ".gitignore", FILE, b"*.cfg\n");
+    put(&env.dir, "sub/.GITIGNORE", FILE, b"!local.cfg\n");
+    put(&env.dir, "sub/local.cfg", FILE, b"LOCAL NESTED\n");
+    put(&env.dir, "sub/kept.txt", FILE, b"kept\n");
+    let snap = env.snapshot();
+    assert!(
+        in_tree(&env, &snap, "sub/local.cfg").is_none(),
+        "{:?}",
+        snap.flags
+    );
+    assert!(!in_harness(&env, b"LOCAL NESTED\n"));
+    assert!(in_tree(&env, &snap, "sub/kept.txt").is_some());
+}
+
+#[test]
+fn an_alias_gitignore_beside_the_real_one_never_re_includes() {
+    // The same directory, possible only where names do not fold.
+    let env = setup(&[]);
+    if case_insensitive(&env.dir) {
+        eprintln!("skipped: the temp filesystem folds case, so both files cannot exist");
+        return;
+    }
+    put(&env.dir, ".gitignore", FILE, b"local.cfg\n");
+    put(&env.dir, ".GITIGNORE", FILE, b"!local.cfg\n");
+    put(&env.dir, "local.cfg", FILE, b"LOCAL BESIDE\n");
+    let snap = env.snapshot();
+    assert!(
+        in_tree(&env, &snap, "local.cfg").is_none(),
+        "{:?}",
+        snap.flags
+    );
+    assert!(!in_harness(&env, b"LOCAL BESIDE\n"));
+}
+
+#[test]
+fn an_alias_gitignore_applies_only_its_ignore_lines() {
+    // Runs on any filesystem: an alias's negations are dropped, so `!local.cfg` cannot undo
+    // its own `*.cfg`. Where names fold git would capture `local.cfg`; leaving it out only
+    // fails closed.
+    let env = setup(&[]);
+    put(&env.dir, ".GITIGNORE", FILE, b"*.cfg\n!local.cfg\n");
+    put(&env.dir, "local.cfg", FILE, b"LOCAL ALONE\n");
+    put(&env.dir, "kept.txt", FILE, b"kept\n");
+    let snap = env.snapshot();
+    assert!(
+        in_tree(&env, &snap, "local.cfg").is_none(),
+        "{:?}",
+        snap.flags
+    );
+    assert!(in_tree(&env, &snap, "kept.txt").is_some());
 }
 
 #[test]
