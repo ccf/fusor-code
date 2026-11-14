@@ -2187,3 +2187,26 @@ fn directory_tracking_follows_the_shell() {
         assert_deny_with(&bash(&p, cmd, &e.work), "a sidekick cannot");
     }
 }
+
+/// A builtin `cd` in each of many child shells does not fork the possible directories
+/// each time: this shell stays, and the earlier reading (every `cd` moved) is followed as
+/// one chain. So many child shells stay followable, and quickly.
+#[test]
+fn many_child_shell_cds_stay_followable() {
+    let e = Env::new();
+    let forks: String = (0..40).map(|i| format!("(cd d{i}); ")).collect();
+    let p = e.lead(&[], PermissionMode::BypassPermissions, false);
+    let t = std::time::Instant::now();
+    assert_eq!(bash(&p, &format!("{forks}rm f"), &e.repo), Decision::Allow);
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        t.elapsed()
+    );
+    // The earlier reading still reaches a sibling task through the chain.
+    let chain = "(cd ..); (cd state); (cd tasks/s1/t2/work); rm f";
+    assert!(
+        !matches!(bash(&p, chain, &e.repo), Decision::Allow),
+        "{chain}"
+    );
+}

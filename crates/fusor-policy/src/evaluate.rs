@@ -1477,6 +1477,11 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
     // (`cd -` as `cd`, `popd` and `pushd` as staying put), that reading stays among the
     // possibilities, so no verdict is looser than before.
     let mut curs: Vec<PathBuf> = vec![start.clone()];
+    // Where the shell would be if every builtin `cd`, in a child shell too, moved it: the
+    // reading before child shells were told apart. Followed beside the possible
+    // directories, so no verdict loosens, without forking at every child shell; it also
+    // follows a `cd` chain inside one child (`(cd a; cd b; rm f)`).
+    let mut chain: Vec<PathBuf> = vec![start.clone()];
     let mut known = true;
     let mut oldpwd: Option<Vec<PathBuf>> = None;
     let mut stack: Vec<(Vec<PathBuf>, bool)> = Vec::new();
@@ -1541,6 +1546,19 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
                     && !(t.starts_with('-') && t.len() > 1)
             })
             .map(|t| expand_home(t, &home).unwrap_or_else(|| t.clone()));
+        // Where `chain` goes: a literal target or `cd` alone; anything else leaves it.
+        let chain_next: Option<Vec<PathBuf>> = match (&literal, name.as_str(), target) {
+            (Some(t), _, _) if Path::new(t).is_absolute() => Some(vec![normalize(Path::new(t))]),
+            (Some(t), _, _) => Some(
+                chain
+                    .iter()
+                    .chain(&cdpath)
+                    .map(|d| normalize(&d.join(t)))
+                    .collect(),
+            ),
+            (None, "cd", None) => Some(vec![home.clone()]),
+            _ => None,
+        };
         // Where the shell may be next, and whether that is all.
         let (mut next, mut next_known): (Vec<PathBuf>, bool) = match (name.as_str(), target) {
             (_, Some(_)) if literal.is_some() => {
@@ -1592,12 +1610,9 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
             }
             curs.extend(next);
             known &= next_known;
-            let mut seen = std::collections::HashSet::new();
-            curs.retain(|d| seen.insert(d.clone()));
-            if curs.len() > MAX_CWDS {
-                known = false;
-                curs.truncate(MAX_CWDS);
-            }
+            chain.extend(chain_next.into_iter().flatten());
+            known &= bound(&mut curs) && bound(&mut chain);
+            cwds.extend(chain.iter().cloned());
             continue;
         }
         // In a loop or function body, a `cd` that is not to a fixed directory in the
@@ -1645,26 +1660,22 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
             // Where a child shell's `cd` cannot be followed, nor can what runs after it
             // there; this shell is taken as unknown too, which only asks more.
             (curs, known, oldpwd, stack) = (c0, k0 && next_known, o0, s0);
-            // The commands after it in the child run where it went, and it was read as
-            // moving this shell before, so the possible directories fork: those where it
-            // moved and those where it did not. A later `cd` in the same child chains from
-            // there.
-            curs.extend(next);
-            let mut seen = std::collections::HashSet::new();
-            curs.retain(|d| seen.insert(d.clone()));
-            if curs.len() > MAX_CWDS {
-                known = false;
-                curs.truncate(MAX_CWDS);
+            // It was read as moving this shell before: `chain` follows that reading.
+            if let Some(d) = chain_next {
+                chain = d;
             }
+            known &= bound(&mut chain);
+            cwds.extend(chain.iter().cloned());
             continue;
         }
         oldpwd = known.then(|| curs.clone());
         curs = next;
         known = next_known;
-        if curs.len() > MAX_CWDS {
-            known = false;
-            curs.truncate(MAX_CWDS);
+        if let Some(d) = chain_next {
+            chain = d;
         }
+        known &= bound(&mut curs) && bound(&mut chain);
+        cwds.extend(chain.iter().cloned());
     }
     let mut seen = std::collections::HashSet::new();
     cwds.retain(|d| seen.insert(d.clone()));
@@ -1674,6 +1685,16 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
         taint_all,
         unknown,
     }
+}
+
+/// Removes repeats from `dirs` and keeps it to [`MAX_CWDS`]; `false` when there were
+/// more, so the shell's directory is no longer known.
+fn bound(dirs: &mut Vec<PathBuf>) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    dirs.retain(|d| seen.insert(d.clone()));
+    let within = dirs.len() <= MAX_CWDS;
+    dirs.truncate(MAX_CWDS);
+    within
 }
 
 /// Whether `c` names a path relative to the shell's directory: a relative path word or
