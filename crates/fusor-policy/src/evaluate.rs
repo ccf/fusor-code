@@ -1520,12 +1520,13 @@ fn may_set(c: &SimpleCommand, var: &str) -> bool {
     }
     let (exact, _) = shell_builtin(&c.argv);
     // `printf` reads options only before its first operand, so one whose first word is a
-    // literal that is not an option sets nothing (PR #53 review of b3ae4bf).
+    // literal that is not an option sets nothing (PR #53 review of b3ae4bf), unless the
+    // format stores a count with `%n` (Greptile round 7).
     let data_printf = |head: &str| {
         head == "printf"
             && exact
                 .get(1)
-                .is_some_and(|a| !is_dynamic(a) && !a.starts_with('-'))
+                .is_some_and(|a| !is_dynamic(a) && !a.starts_with('-') && format_stores_nothing(a))
     };
     let surely_not = exact.first().is_some_and(|head| {
         !is_dynamic(head)
@@ -1566,6 +1567,57 @@ fn physical_dirs(curs: &[PathBuf], target: &str) -> Vec<PathBuf> {
                 .then_some(physical)
         })
         .collect()
+}
+
+/// Whether the `printf` format `fmt` surely has no `%n` conversion, which stores the
+/// count of characters written so far in a variable. Each conversion is read as
+/// `%[flags][width][.precision][length]letter`, with `*` for a width or precision; `%%`
+/// is a percent sign. An escape that may make a `%` (`\045`, `\x25`, `\u0025`) or a
+/// conversion that does not end reads as storing.
+fn format_stores_nothing(fmt: &str) -> bool {
+    let b = fmt.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => match b.get(i + 1) {
+                Some(c) if b"abcefnrtv\\\"'?".contains(c) => i += 2,
+                _ => return false,
+            },
+            b'%' => {
+                i += 1;
+                if b.get(i) == Some(&b'%') {
+                    i += 1;
+                    continue;
+                }
+                while b.get(i).is_some_and(|c| b"-+ #0'".contains(c)) {
+                    i += 1;
+                }
+                let digits = |i: &mut usize| {
+                    if b.get(*i) == Some(&b'*') {
+                        *i += 1;
+                    } else {
+                        while b.get(*i).is_some_and(u8::is_ascii_digit) {
+                            *i += 1;
+                        }
+                    }
+                };
+                digits(&mut i);
+                if b.get(i) == Some(&b'.') {
+                    i += 1;
+                    digits(&mut i);
+                }
+                while b.get(i).is_some_and(|c| b"hlLqjzt".contains(c)) {
+                    i += 1;
+                }
+                match b.get(i) {
+                    Some(c) if c.is_ascii_alphabetic() && *c != b'n' => i += 1,
+                    _ => return false,
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    true
 }
 
 /// The operand of `cd`, `pushd` or `popd`: the first word after its options (`-L`, `-P`,
@@ -3520,6 +3572,13 @@ mod tests {
         for cmd in [
             "printf -v x -v OLDPWD %s ../..",
             "printf {-v,OLDPWD} %s ../..",
+            "printf %n OLDPWD",
+            "printf '%s%n' x OLDPWD",
+            "printf '%*n' 1 OLDPWD",
+            "printf '%-3.2ln' OLDPWD",
+            "printf '%5hn' OLDPWD",
+            "printf 'a\\045n' OLDPWD",
+            "printf '%' OLDPWD",
             "printf \"$opt\" OLDPWD %s ../..",
             "read -r x OLDPWD",
             "declare -x OLDPWD=/x",
@@ -3538,6 +3597,8 @@ mod tests {
             "printf '%s\\n' OLDPWD",
             "printf '%s\\n' \"$HOME\"",
             "printf x -v OLDPWD",
+            "printf '%%n' OLDPWD",
+            "printf 'n%s\\n' OLDPWD",
         ] {
             assert!(!sets(cmd), "{cmd}");
         }

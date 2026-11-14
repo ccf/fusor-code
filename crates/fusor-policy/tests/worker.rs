@@ -2325,6 +2325,9 @@ fn the_tracker_never_drops_a_possible_directory() {
     // `link/..` is `deep` to the kernel and `repo` once folded.
     fs::create_dir_all(e.repo.join("deep/x")).unwrap();
     std::os::unix::fs::symlink(e.repo.join("deep/x"), e.repo.join("link")).unwrap();
+    // `0/out` leads to another task's work directory, and `out` itself is absent.
+    fs::create_dir_all(e.repo.join("0")).unwrap();
+    std::os::unix::fs::symlink(e.sibling.join("work"), e.repo.join("0/out")).unwrap();
     // A directory that cannot be entered; its mode is put back when the test ends.
     let _locked = Locked::new(e.repo.join("locked"));
     let p = e.lead(&[], PermissionMode::BypassPermissions, false);
@@ -2406,6 +2409,13 @@ fn the_tracker_never_drops_a_possible_directory() {
         // An option known only at run time may be `-v` (PR #53, Greptile round 4).
         format!("cd a; opt=-v; printf \"$opt\" OLDPWD %s ../..; cd -; {r}"),
         format!("cd a; printf {{-v,OLDPWD}} %s {base}; cd -; {r}"),
+        // A literal format with `%n` stores a count in the next name (PR #53, Greptile
+        // round 7): `printf %n CDPATH` sets CDPATH to `0`.
+        "printf %n CDPATH; cd out; rm f".to_owned(),
+        "printf %n CDPATH; cd state; cd tasks/s1/t2/work; rm f".to_owned(),
+        format!("cd a; printf '%s%n' x OLDPWD; cd -; {r}"),
+        "printf '%*n' 1 CDPATH; cd state; cd tasks/s1/t2/work; rm f".to_owned(),
+        "printf '%-3.2ln' CDPATH; cd state; cd tasks/s1/t2/work; rm f".to_owned(),
         format!("cd a; opt=-v; printf $opt OLDPWD %s {base}; cd -; {r}"),
         format!("cd a; printf ${{x:--v}} OLDPWD %s {base}; cd -; {r}"),
         format!("cd a; opt=-v; v=OLDPWD; printf $opt \"$v\" %s {base}; cd -; {r}"),
@@ -2561,6 +2571,8 @@ fn ordinary_commands_keep_their_verdicts() {
         "printf '%s\\n' \"$HOME\"; ls src",
         "printf '%s\\n' \"$HOME\"; cd src && ls",
         "printf '%s\\n' OLDPWD; pwd",
+        "printf '%%n'; ls src",
+        "printf 'n%s\\n' x; ls src",
     ] {
         let d = bash(&w, cmd, &e.work);
         assert!(matches!(d, Decision::Allow), "{cmd}: {d:?}");
