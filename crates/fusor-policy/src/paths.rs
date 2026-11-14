@@ -93,14 +93,20 @@ const PROTECTED_FILES: &[&str] = &[
     "remote-settings.json",
 ];
 
-/// `s` case-folded as the default macOS file system (APFS) compares names: full Unicode
-/// case folding (CaseFolding.txt statuses C and F), so `ß` and `ẞ` are `ss`, the `ﬁ`
-/// ligature is `fi`, `ﬆ` is `st`, the long s is `s` and the Kelvin sign is `k`.
+/// `s` folded at least as widely as the default macOS file system (APFS) opens names: in
+/// NFKC, fully case-folded (CaseFolding.txt statuses C and F) and in NFKC again. So `ß`
+/// and `ẞ` are `ss`, the `ﬁ` ligature is `fi`, `ﬆ` is `st`, the long s is `s`, the Kelvin
+/// sign is `k`, the Greek question mark is `;`, and a precomposed letter equals its
+/// decomposed form. NFKC also folds names APFS keeps apart (fullwidth letters), which only
+/// matters where matching more denies more. An ASCII string folds to its ASCII lowercase.
 pub fn fold(s: &str) -> String {
-    caseless::default_case_fold_str(s)
+    use unicode_normalization::UnicodeNormalization;
+    let compat: String = s.nfkc().collect();
+    caseless::default_case_fold_str(&compat).nfkc().collect()
 }
 
-fn lower(p: &Path) -> PathBuf {
+/// `p` folded as [`fold`] folds names.
+pub(crate) fn fold_path(p: &Path) -> PathBuf {
     PathBuf::from(fold(&p.to_string_lossy()))
 }
 
@@ -108,15 +114,15 @@ fn lower(p: &Path) -> PathBuf {
 /// file under `fusor_dir`, and `.env` files other than the example, sample and template.
 /// `p` is compared lexically after removing `.` and `..`.
 pub fn is_secret_path(p: &Path, home: &Path, fusor_dir: &Path) -> bool {
-    let p = lower(&normalize(p));
-    let home = lower(&normalize(home));
+    let p = fold_path(&normalize(p));
+    let home = fold_path(&normalize(home));
     if SECRET_DIRS.iter().any(|d| p.starts_with(home.join(d))) {
         return true;
     }
     if SECRET_FILES.iter().any(|f| p == home.join(f)) {
         return true;
     }
-    if p == lower(&normalize(fusor_dir)).join("trust.json") {
+    if p == fold_path(&normalize(fusor_dir)).join("trust.json") {
         return true;
     }
     if p.starts_with("/proc")
@@ -130,16 +136,20 @@ pub fn is_secret_path(p: &Path, home: &Path, fusor_dir: &Path) -> bool {
 }
 
 pub(crate) fn is_env_name(name: &str) -> bool {
-    let name = fold(name);
-    name == ".env" || (name.starts_with(".env.") && !ENV_EXCEPTIONS.contains(&name.as_str()))
+    let folded = fold(name);
+    // The exceptions hold only for ASCII names: [`fold`] is wider than APFS, so a
+    // look-alike such as a fullwidth `.env.ｅxample` is a different file, and secret.
+    folded == ".env"
+        || (folded.starts_with(".env.")
+            && !(name.is_ascii() && ENV_EXCEPTIONS.contains(&folded.as_str())))
 }
 
 /// Whether `dir` is, or is an ancestor of, a secret under home, Fusor's trust file or a
 /// `/proc` secret, so a recursive reader given `dir` reaches it. `.env` files are left
 /// out: every directory may hold one.
 pub(crate) fn holds_secret(dir: &Path, home: &Path, fusor_dir: &Path) -> bool {
-    let dir = lower(&normalize(dir));
-    let home = lower(&normalize(home));
+    let dir = fold_path(&normalize(dir));
+    let home = fold_path(&normalize(home));
     if dir.starts_with("/proc") || Path::new("/proc").starts_with(&dir) {
         return true;
     }
@@ -147,7 +157,7 @@ pub(crate) fn holds_secret(dir: &Path, home: &Path, fusor_dir: &Path) -> bool {
         .iter()
         .chain(SECRET_FILES)
         .map(|s| home.join(s))
-        .chain([lower(&normalize(fusor_dir)).join("trust.json")])
+        .chain([fold_path(&normalize(fusor_dir)).join("trust.json")])
         .any(|secret| secret.starts_with(&dir))
 }
 
@@ -240,11 +250,11 @@ fn component_matches(pattern: &str, name: &str) -> bool {
 /// at any depth below the project root (or anywhere in the path outside it), or anything
 /// under `fusor_dir`.
 pub(crate) fn is_protected_path(p: &Path, project_root: &Path, fusor_dir: &Path) -> bool {
-    let p = lower(&normalize(p));
-    if p.starts_with(lower(&normalize(fusor_dir))) {
+    let p = fold_path(&normalize(p));
+    if p.starts_with(fold_path(&normalize(fusor_dir))) {
         return true;
     }
-    let root = lower(&normalize(project_root));
+    let root = fold_path(&normalize(project_root));
     let rel = p.strip_prefix(&root).unwrap_or(&p);
     let comps: Vec<String> = rel
         .components()
@@ -524,11 +534,11 @@ const SCAN_ENTRIES: usize = 20_000;
 /// the example, sample and template names), SSH private keys, key and certificate stores
 /// (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.keystore`) and credential files.
 pub fn secret_file_name(name: &str) -> bool {
+    let env = is_env_name(name);
     let name = fold(name);
-    is_env_name(&name)
-        || ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
-            .iter()
-            .any(|k| name.starts_with(k))
+    env || ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
+        .iter()
+        .any(|k| name.starts_with(k))
         || [".pem", ".key", ".p12", ".pfx", ".keystore"]
             .iter()
             .any(|ext| name.ends_with(ext))
@@ -808,7 +818,8 @@ pub(crate) fn configured_remotes(project_root: &Path) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::fold;
+    use super::{fold, secret_file_name};
+    use unicode_normalization::UnicodeNormalization;
 
     /// Every full case fold that yields ASCII, as APFS compares names.
     #[test]
@@ -825,11 +836,68 @@ mod tests {
             ("\u{FB06}", "st"),
             ("\u{17F}", "s"),
             ("\u{212A}", "k"),
+            ("\u{37E}", ";"),
+            ("\u{1FEF}", "`"),
             ("ABC", "abc"),
         ] {
             assert_eq!(fold(from), to, "{from:?}");
         }
         assert_eq!(fold(".\u{DF}h/id_rsa"), ".ssh/id_rsa");
         assert_eq!(fold("tru\u{FB06}.json"), "trust.json");
+    }
+
+    /// The fold equates everything the case fold it replaced, and the NFD, case fold, NFC
+    /// form the worker limits keep, equate: each string folds the same as its image under
+    /// them. And folding twice changes nothing. Checked for every scalar value alone and
+    /// among combining marks. The three disagree only on U+0345, the combining iota
+    /// subscript, whose full case fold is a starter (`ι`) and so moves it across combining
+    /// marks; strings holding it, alone or inside a precomposed Greek letter, are left out
+    /// of the comparison. No fixed name the policy compares against holds one.
+    #[test]
+    fn fold_is_wider_than_the_folds_it_replaced_and_idempotent() {
+        let canonical = |s: &str| -> String {
+            let d: String = s.nfd().collect();
+            caseless::default_case_fold_str(&d).nfc().collect()
+        };
+        let iota = |s: &str| s.nfd().any(|c| c == '\u{345}');
+        let mut left_out = 0;
+        // A scalar value no fold changes and that combines with nothing cannot tell them
+        // apart, so only the others are tried (which keeps the test fast).
+        let interesting = |c: char| {
+            let s = c.to_string();
+            unicode_normalization::char::canonical_combining_class(c) != 0
+                || fold(&s) != s
+                || canonical(&s) != s
+                || caseless::default_case_fold_str(&s) != s
+        };
+        for c in (0..=0x10FFFFu32)
+            .filter_map(char::from_u32)
+            .filter(|&c| interesting(c))
+        {
+            for s in [c.to_string(), format!("{c}\u{301}"), format!("a{c}\u{308}")] {
+                let f = fold(&s);
+                assert_eq!(fold(&f), f, "{s:?}");
+                if iota(&s) {
+                    left_out += 1;
+                    continue;
+                }
+                assert_eq!(fold(&caseless::default_case_fold_str(&s)), f, "{s:?}");
+                assert_eq!(fold(&canonical(&s)), f, "{s:?}");
+            }
+        }
+        // Only the Greek iota-subscript letters and U+0345 itself are left out.
+        assert!(left_out < 300, "{left_out}");
+    }
+
+    /// `.env.example` and its kin are not secret, but only as ASCII: a look-alike that
+    /// folds to one is another file.
+    #[test]
+    fn env_exceptions_hold_only_for_ascii_names() {
+        assert!(!secret_file_name(".env.example"));
+        assert!(!secret_file_name(".env.EXAMPLE"));
+        assert!(secret_file_name(".env.\u{FF45}xample"));
+        assert!(secret_file_name(".env.\u{17F}ample"));
+        assert!(secret_file_name(".\u{FF45}nv"));
+        assert!(secret_file_name(".env.local"));
     }
 }

@@ -9,10 +9,10 @@ use serde_json::Value;
 use crate::denied::{denied_class, git_args, is_denied_tool};
 use crate::lexer::lex;
 use crate::paths::{
-    configured_remotes, embedded_git_dir, expand_braces, expand_home, file_negates_secret, fold,
-    forms, glob_may_hit_secret, global_excludes, has_broken_link, has_glob, has_unresolved_link,
-    holds_secret, hooks_paths, in_git_dir, is_protected_path, is_secret_path, looks_like_git_dir,
-    negates_ignore, normalize, resolve, scan_for_secrets,
+    configured_remotes, embedded_git_dir, expand_braces, expand_home, file_negates_secret,
+    fold_path, forms, glob_may_hit_secret, global_excludes, has_broken_link, has_glob,
+    has_unresolved_link, holds_secret, hooks_paths, in_git_dir, is_protected_path, is_secret_path,
+    looks_like_git_dir, negates_ignore, normalize, resolve, scan_for_secrets,
 };
 use crate::readonly::{grep_recurses, harmless_prefix, is_read_only};
 use crate::rule::{Rule, RuleError, RuleKind, parse_rule};
@@ -296,7 +296,10 @@ impl<'a> Ctx<'a> {
                 self.roots
                     .iter()
                     .any(|r| self.fusor_dirs.iter().any(|d| is_protected_path(f, r, d)))
-                    || self.hooks.iter().any(|h| folded(f).starts_with(folded(h)))
+                    || self
+                        .hooks
+                        .iter()
+                        .any(|h| fold_path(f).starts_with(fold_path(h)))
                     || in_git_dir(f)
             })
     }
@@ -309,13 +312,14 @@ impl<'a> Ctx<'a> {
             return false;
         };
         let dir_forms = forms(dir);
-        self.hooks
-            .iter()
-            .any(|h| dir_forms.iter().any(|d| folded(h).starts_with(folded(d))))
-            || entries
-                .flatten()
-                .filter(|e| e.file_name() != ".git")
-                .any(|e| self.is_protected(&e.path()))
+        self.hooks.iter().any(|h| {
+            dir_forms
+                .iter()
+                .any(|d| fold_path(h).starts_with(fold_path(d)))
+        }) || entries
+            .flatten()
+            .filter(|e| e.file_name() != ".git")
+            .any(|e| self.is_protected(&e.path()))
     }
 
     /// The first directory git may discover as a repository it was not meant to find,
@@ -360,11 +364,6 @@ impl<'a> Ctx<'a> {
                 .iter()
                 .all(|f| self.roots.iter().any(|r| f.starts_with(r)))
     }
-}
-
-/// `p` case-folded as APFS compares names.
-fn folded(p: &Path) -> PathBuf {
-    PathBuf::from(fold(&p.to_string_lossy()))
 }
 
 /// Whether a path names a secret.

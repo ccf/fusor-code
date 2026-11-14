@@ -292,9 +292,16 @@ fn within(path: &Path, anchors: &[PathBuf]) -> bool {
 }
 
 /// `p` case-folded and in Unicode NFC, so `ö` and `o` with a combining diaeresis compare
-/// equal, as APFS compares names. Used only where matching more denies more.
+/// equal, as APFS compares names. Used only where matching more denies more. Kept apart
+/// from [`fold`]: around U+0345, the combining iota subscript, this form equates names
+/// that [`fold`] keeps apart (see the paths tests), so replacing it would narrow the
+/// never-write check.
 fn folded(p: &Path) -> PathBuf {
     use unicode_normalization::UnicodeNormalization;
     let decomposed: String = p.to_string_lossy().nfd().collect();
-    PathBuf::from(fold(&decomposed).nfc().collect::<String>())
+    PathBuf::from(
+        caseless::default_case_fold_str(&decomposed)
+            .nfc()
+            .collect::<String>(),
+    )
 }

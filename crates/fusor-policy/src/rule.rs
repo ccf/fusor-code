@@ -7,12 +7,7 @@ use fusor_config::RuleOrigin;
 use globset::GlobBuilder;
 use serde_json::Value;
 
-use crate::paths::{fold, forms};
-
-/// `p` case-folded as APFS compares names (see [`fold`]).
-fn fold_path(p: &Path) -> PathBuf {
-    PathBuf::from(fold(&p.to_string_lossy()))
-}
+use crate::paths::{fold, fold_path, forms};
 use crate::readonly::{harmless_prefix, is_hazardous};
 use crate::shell::{Redirect, SimpleCommand, Strip, args_from_stdin, basename, strip_wrappers};
 
@@ -171,18 +166,25 @@ impl Rule {
             }
             RuleKind::Ask | RuleKind::Deny => {
                 let Some(spec) = &self.spec else { return true };
+                // The command name folds as the file system opens it (`Bash(Sudo *)`
+                // matches `sudo ls`); the arguments stay exact.
+                let folded_spec = match spec.split_once(' ') {
+                    Some((name, args)) => format!("{} {args}", fold(name)),
+                    None => fold(spec),
+                };
                 let stripped = strip_wrappers(&c.argv, Strip::All);
                 [&c.argv[..], stripped].iter().any(|argv| {
-                    let text = argv.join(" ");
-                    if bash_pattern_matches(spec, &text) {
+                    if bash_pattern_matches(spec, &argv.join(" ")) {
                         return true;
                     }
                     let Some((first, rest)) = argv.split_first() else {
                         return false;
                     };
-                    let mut based = vec![basename(first)];
-                    based.extend(rest.iter().cloned());
-                    bash_pattern_matches(spec, &based.join(" "))
+                    [fold(first), basename(first)].into_iter().any(|name| {
+                        let mut words = vec![name];
+                        words.extend(rest.iter().cloned());
+                        bash_pattern_matches(&folded_spec, &words.join(" "))
+                    })
                 })
             }
         }

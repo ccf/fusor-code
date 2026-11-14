@@ -1277,10 +1277,11 @@ pub(crate) fn is_short_cluster(a: &str) -> bool {
     a.len() > 1 && a.starts_with('-') && !a.starts_with("--")
 }
 
-/// The last path segment of a command name, lowercased because macOS file systems
-/// usually ignore case (`/usr/bin/GIT` runs git).
+/// The last path segment of a command name, folded ([`crate::paths::fold`]) because the
+/// macOS file system opens names case-insensitively and folded: `/usr/bin/GIT` runs git,
+/// and `ſudo` runs sudo.
 pub(crate) fn basename(word: &str) -> String {
-    word.rsplit('/').next().unwrap_or(word).to_lowercase()
+    crate::paths::fold(word.rsplit('/').next().unwrap_or(word))
 }
 
 /// A word whose value Bash only knows at run time: an expansion, a substitution, a glob,
@@ -1343,7 +1344,10 @@ pub(crate) enum Strip {
     All,
 }
 
-/// `argv` without its leading wrappers.
+/// `argv` without its leading wrappers. [`Strip::All`] knows a wrapper by its folded
+/// [`basename`], as the file system opens it (`/usr/bin/env`, `NOHUP`, `xargſ`), since it
+/// only widens deny rules and the Denied class. [`Strip::Safe`] knows only the bare word as
+/// written, so `./nohup rm a` never strips down to a command an allow rule approves.
 pub(crate) fn strip_wrappers(argv: &[String], how: Strip) -> &[String] {
     const XARGS_VALUE: &[&str] = &[
         "-I",
@@ -1386,7 +1390,8 @@ pub(crate) fn strip_wrappers(argv: &[String], how: Strip) -> &[String] {
     let mut rest = argv;
     for _ in 0..16 {
         let Some(first) = rest.first() else { break };
-        let next = match first.as_str() {
+        let key = if all { basename(first) } else { first.clone() };
+        let next = match key.as_str() {
             "timeout" => {
                 skip_options(rest, &["-s", "-k", "--signal", "--kill-after"]).map(|i| i + 1)
             }

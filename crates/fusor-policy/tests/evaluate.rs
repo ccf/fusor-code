@@ -4052,3 +4052,200 @@ fn r16_restore_operands_are_always_paths() {
         assert_eq!(kind(&got), "allow", "{cmd:?}: {got:?}");
     }
 }
+
+/// The reason a Bash command gets, or "" for Allow.
+fn reason(d: &Decision) -> &str {
+    match d {
+        Decision::Allow => "",
+        Decision::Ask { reason } | Decision::Deny { reason } => reason,
+    }
+}
+
+/// Not Allow, and refused as the Denied class (or, under `xargs`, as a Denied-class tool
+/// given words known only at run time), as the plain ASCII form is.
+#[track_caller]
+fn assert_denied_class(p: &Policy, command: &str) {
+    let got = bash(p, command);
+    let why = reason(&got);
+    assert!(
+        kind(&got) != "allow"
+            && (why.contains("Denied class") || why.contains("known only at run time")),
+        "{command:?} gave {got:?}"
+    );
+}
+
+fn deny_rm_allow_all() -> Policy {
+    let rules = Rules {
+        deny: vec![("Bash(rm *)", Scope::User)],
+        ..allow(&["Bash(*)"])
+    };
+    policy(rules, PermissionMode::Default, false)
+}
+
+/// Deny rules see past wrappers named by path or in another case, as the file system
+/// opens them, and through wrappers with their options and assignments.
+#[test]
+fn deny_rules_see_past_wrappers_by_path_and_case() {
+    let p = deny_rm_allow_all();
+    for cmd in [
+        "/usr/bin/nohup rm a",
+        "/usr/bin/env rm a",
+        "/usr/bin/timeout 5 rm a",
+        "NOHUP rm a",
+        "ENV rm a",
+        "./nohup rm a",
+        "/tmp/x/env rm a",
+        // A wrapper after a wrapper.
+        "/usr/bin/env NOHUP rm a",
+        "NOHUP /usr/bin/env TIMEOUT 5 rm a",
+        // Options and assignments.
+        "env -i FOO=1 rm a",
+        "/usr/bin/env -i FOO=1 rm a",
+        "ENV -i FOO=1 rm a",
+        "env -u HOME -C /tmp rm a",
+        "ENV -u HOME rm a",
+        "timeout -s KILL 5 rm a",
+        "/usr/bin/timeout -s KILL 5 rm a",
+        "TIMEOUT -s KILL -k 3 5 rm a",
+        "nice -n 5 rm a",
+        "/usr/bin/nice -n 5 rm a",
+        "NICE -n 5 rm a",
+        "STDBUF -o 0 rm a",
+        "/usr/bin/stdbuf -o0 rm a",
+        "COMMAND rm a",
+        "/usr/bin/time rm a",
+        "/usr/bin/xargs -n1 rm",
+        "XARGS -n1 rm",
+        "XARGS -n 1 rm",
+        "/usr/bin/xargs rm",
+        "/usr/bin/sudo -u root rm a",
+        "SUDO rm a",
+        "/usr/bin/caffeinate -t 5 rm a",
+        "/usr/local/bin/npx rm a",
+        "NPX -p x rm a",
+        // Folded wrapper names.
+        "\u{17F}udo rm a",
+        "\u{FF4E}ohup rm a",
+    ] {
+        assert_bash(&p, cmd, "deny");
+    }
+    assert_bash(&p, "echo ok", "allow");
+}
+
+/// Under bypass, the Denied class sees past wrappers by path and case.
+#[test]
+fn denied_class_sees_past_wrappers_by_path_and_case() {
+    let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+    for cmd in [
+        "/usr/bin/env git push",
+        "NOHUP git push",
+        "/usr/bin/xargs git push",
+        "XARGS git push",
+        "/usr/bin/env NOHUP git push",
+        "ENV -i FOO=1 git push",
+        "/usr/bin/timeout -s KILL 5 git push",
+        "NICE -n 5 git push",
+        "/usr/bin/xargs -n1 git push",
+        "XARGS -n 1 git push",
+    ] {
+        assert_denied_class(&p, cmd);
+    }
+}
+
+/// Names fold as APFS opens them (and wider, NFKC), so a look-alike of a Denied-class
+/// tool or a shell is that tool or shell.
+#[test]
+fn denied_class_folds_names_as_the_file_system_opens_them() {
+    let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+    for cmd in [
+        "\u{17F}udo ls",
+        "/usr/bin/\u{17F}udo ls",
+        "doa\u{17F} ls",
+        "\u{17F}h -c 'git push'",
+        "ba\u{17F}h -c 'git push origin main'",
+        "xarg\u{17F} git push",
+        "\u{FB02}y deploy",
+        "\u{17F}UDO ls",
+        "SUDO ls",
+        "/USR/BIN/SUDO ls",
+        // Wider than APFS: NFKC folds the fullwidth letter too.
+        "\u{FF53}udo ls",
+        "\u{212A}ubectl apply -f x",
+    ] {
+        assert_denied_class(&p, cmd);
+    }
+}
+
+/// User deny rules hold against folded look-alikes under bypass.
+#[test]
+fn deny_rules_hold_for_folded_names_under_bypass() {
+    let rules = Rules {
+        deny: vec![("Bash(sudo *)", Scope::User), ("Bash(rm *)", Scope::User)],
+        ..Rules::default()
+    };
+    let p = policy(rules, PermissionMode::BypassPermissions, false);
+    for cmd in [
+        "\u{17F}udo ls",
+        "\u{17F}udo rm a",
+        "\u{17F}h -c 'rm a'",
+        "xarg\u{17F} rm < f",
+        "/usr/bin/\u{17F}udo ls",
+        "\u{FF4E}ohup rm a",
+        "RM a",
+        "/bin/RM a",
+    ] {
+        assert_bash(&p, cmd, "deny");
+    }
+}
+
+/// A deny or ask rule's command name folds; its arguments do not.
+#[test]
+fn deny_and_ask_rule_names_fold() {
+    let rules = Rules {
+        deny: vec![
+            ("Bash(Sudo *)", Scope::User),
+            ("Bash(RM -rf *)", Scope::User),
+        ],
+        ..allow(&["Bash(*)"])
+    };
+    let p = policy(rules, PermissionMode::Default, false);
+    assert_bash(&p, "sudo ls", "deny");
+    assert_bash(&p, "SUDO ls", "deny");
+    assert_bash(&p, "/usr/bin/sudo ls", "deny");
+    assert_bash(&p, "rm -rf a", "deny");
+    assert_bash(&p, "/bin/rm -rf a", "deny");
+    // Arguments stay exact.
+    assert_bash(&p, "rm -RF a", "allow");
+
+    let rules = Rules {
+        ask: vec![("Bash(Curl *)", Scope::User)],
+        ..allow(&["Bash(*)"])
+    };
+    let p = policy(rules, PermissionMode::Default, false);
+    assert_bash(&p, "curl x", "ask");
+    assert_bash(&p, "CURL x", "ask");
+    assert_bash(&p, "echo curl", "allow");
+}
+
+/// An allow rule never approves a look-alike, a path or another case of its command, and
+/// sees past only the bare wrapper words.
+#[test]
+fn allow_rules_never_approve_look_alikes() {
+    let p = policy(allow(&["Bash(sort *)"]), PermissionMode::Default, false);
+    assert_bash(&p, "sort a", "allow");
+    assert_bash(&p, "nohup sort a", "allow");
+    for cmd in [
+        "\u{17F}ort a",
+        "./SORT a",
+        "SORT a",
+        "./sort a",
+        "/tmp/x/sort a",
+        "NOHUP sort a",
+        "./nohup sort a",
+        "/usr/bin/nohup sort a",
+        "nohup ./sort a",
+        "nohup \u{17F}ort a",
+    ] {
+        assert_bash(&p, cmd, "ask");
+    }
+}
