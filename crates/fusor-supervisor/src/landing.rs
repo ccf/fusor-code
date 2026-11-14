@@ -235,7 +235,8 @@ pub(crate) trait Host: BlobSink + Send + Sync {
     }
     /// The landing wrote every file of `written` into the user's tree: the session's sync
     /// base takes each of those paths as `theirs` (what landed) holds it.
-    fn landed(&self, _written: &[FileChange], _theirs: &GitSha) {}
+    /// Paths at or under `not_landed`, gitlinks left out, are not taken.
+    fn landed(&self, _written: &[FileChange], _theirs: &GitSha, _not_landed: &[PathBuf]) {}
 }
 
 /// What every landing of a session runs with.
@@ -359,6 +360,9 @@ pub struct Landings<'a> {
     /// Run by a landing just after its `LandingIntent`, for tests.
     #[cfg(feature = "test-util")]
     after_intent: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Run by a landing just before its `LandingIntent`, for tests.
+    #[cfg(feature = "test-util")]
+    before_intent: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// Taken and run once at the end of a `run_pending`, for tests.
     #[cfg(feature = "test-util")]
     after_run_pending: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -524,9 +528,9 @@ impl Host for LiveHost {
             .map(|r| crate::supervisor::Stopped(r).message())
     }
 
-    fn landed(&self, written: &[FileChange], theirs: &GitSha) {
+    fn landed(&self, written: &[FileChange], theirs: &GitSha, not_landed: &[PathBuf]) {
         if let Some(sup) = self.0.upgrade() {
-            sup.landed_sync(written, theirs);
+            sup.landed_sync(written, theirs, not_landed);
         }
     }
 }
@@ -1031,6 +1035,8 @@ impl<'a> Landings<'a> {
             #[cfg(feature = "test-util")]
             after_intent: Mutex::new(None),
             #[cfg(feature = "test-util")]
+            before_intent: Mutex::new(None),
+            #[cfg(feature = "test-util")]
             after_run_pending: Mutex::new(None),
         }
     }
@@ -1040,6 +1046,13 @@ impl<'a> Landings<'a> {
     #[doc(hidden)]
     pub fn set_after_run_pending_for_tests(&self, f: Option<Box<dyn FnOnce() + Send>>) {
         *lock(&self.after_run_pending) = f;
+    }
+
+    /// Runs `f` in each landing just before its `LandingIntent`, for tests.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn set_before_intent_for_tests(&self, f: Option<Box<dyn Fn() + Send + Sync>>) {
+        *lock(&self.before_intent) = f;
     }
 
     /// Runs `f` in each landing just after its `LandingIntent`, for tests.
@@ -1923,6 +1936,10 @@ impl<'a> Landings<'a> {
             nonce: stage_nonce()?,
         };
         let kind = rec.kind.clone();
+        #[cfg(feature = "test-util")]
+        if let Some(f) = lock(&self.before_intent).as_ref() {
+            f();
+        }
         self.host
             .append(&JournalEntry::LandingIntent {
                 landing: id,
@@ -1933,16 +1950,16 @@ impl<'a> Landings<'a> {
                 branch: self.ctx.branch.clone(),
             })
             .map_err(LandingError::Failed)?;
-        #[cfg(feature = "test-util")]
-        if let Some(f) = lock(&self.after_intent).as_ref() {
-            f();
-        }
         // From here every exit journals a terminal record, or the landing is Interrupted.
         let mut guard = IntentGuard {
             l: self,
             id,
             armed: true,
         };
+        #[cfg(feature = "test-util")]
+        if let Some(f) = lock(&self.after_intent).as_ref() {
+            f();
+        }
         let (h, user, f2, st2, br) = (
             self.ctx.h.clone(),
             self.ctx.user.clone(),
@@ -2036,7 +2053,7 @@ impl<'a> Landings<'a> {
         // What it wrote, for the session's next sync (PR #51, Greptile rounds 1 to 3): only
         // those paths, so an edit the user made elsewhere before it still syncs, and a
         // gitlink left out is not recorded as written.
-        self.host.landed(&rec.landed, &rec.theirs);
+        self.host.landed(&rec.landed, &rec.theirs, &not_landed);
         drop(lk);
         self.landed_event(&rec, &paths, &fallback, &stage_kept, &not_landed);
         Ok(LandingOutcome::Landed {
@@ -2180,13 +2197,25 @@ impl<'a> Landings<'a> {
         if told {
             return;
         }
-        let header = format!(
-            "<fusor_event kind=\"landing\" landing=\"{id}\" state=\"queued\">\n{} ({id}) \
-             could not run; it stays queued and is tried again at your next safe point, and \
-             later landings wait behind it.\nThe error follows inside an untrusted-data \
-             envelope.\n</fusor_event>",
-            rec.what()
-        );
+        // The landing's real state after the failed run (PR #51 Greptile): one stopped after
+        // its intent is Interrupted, which no automatic run takes up again.
+        let header = match rec.state {
+            LandingState::Interrupted => format!(
+                "<fusor_event kind=\"landing\" landing=\"{id}\" state=\"interrupted\">\n{} \
+                 ({id}) could not run: it stopped part-way through its write and is \
+                 interrupted, which needs reconcile or a person; nothing applies or reverts it \
+                 until then, and later landings wait behind it.\nThe error follows inside an \
+                 untrusted-data envelope.\n</fusor_event>",
+                rec.what()
+            ),
+            _ => format!(
+                "<fusor_event kind=\"landing\" landing=\"{id}\" state=\"queued\">\n{} ({id}) \
+                 could not run; it stays queued and is tried again at your next safe point, \
+                 and later landings wait behind it.\nThe error follows inside an \
+                 untrusted-data envelope.\n</fusor_event>",
+                rec.what()
+            ),
+        };
         self.send(id, &header, format!("error {error}\n"));
     }
 
@@ -2853,15 +2882,24 @@ impl Supervisor {
     /// `after` would hide it from the next sync (scoped check of dd748ba, F1; Ruling 33).
     /// Every other path keeps its synced state, so an edit the user made elsewhere before
     /// the landing is still a difference the next sync carries (PR #51, Greptile round 3).
-    /// A gitlink left out is never in `written`. Called under the landing lock, which every
-    /// sync takes too. If any step fails, the base stays as it was.
-    pub(crate) fn landed_sync(&self, written: &[FileChange], theirs: &GitSha) {
+    /// A gitlink left out (`not_landed`) is never in `written`, and no written path at or
+    /// under one is taken either: the base keeps the gitlink, as the next snapshot, which
+    /// never enters a gitlink, still sees it, so the sync leaves the tip's files there alone
+    /// (independent check of 1578c01, G1). Called under the landing lock, which every sync
+    /// takes too. If any step fails, the base stays as it was.
+    pub(crate) fn landed_sync(
+        &self,
+        written: &[FileChange],
+        theirs: &GitSha,
+        not_landed: &[PathBuf],
+    ) {
         let h = &self.harness;
         let Ok(entries) = h.ls_tree(theirs) else {
             return;
         };
         let edits: Vec<merge::Edit> = written
             .iter()
+            .filter(|f| !not_landed.iter().any(|g| f.path.starts_with(g)))
             .map(|f| merge::Edit {
                 path: f.path.clone(),
                 entry: entries

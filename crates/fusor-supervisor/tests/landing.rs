@@ -3128,23 +3128,132 @@ async fn a_user_edit_merged_into_a_landed_file_reaches_the_integration_branch() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_landing_run_that_panics_tells_the_lead() {
-    // F2: a landing run that panics is logged and the lead is told once.
-    let h = H::new(Opts::default()).await;
-    merge(&h, "t1", &[("a.txt", "a\n")]).await;
-    let once = Arc::new(AtomicBool::new(false));
-    h.sup
-        .landings()
-        .set_after_intent_for_tests(Some(Box::new(move || {
+    // F2: a landing run that panics is logged and the lead is told once, with the landing's
+    // real state (PR #51 Greptile): after its intent it is Interrupted, which needs
+    // reconcile or a person; before it, still queued, and tried again.
+    for after in [true, false] {
+        let h = H::new(Opts::default()).await;
+        merge(&h, "t1", &[("a.txt", "a\n")]).await;
+        let once = Arc::new(AtomicBool::new(false));
+        let hook: Box<dyn Fn() + Send + Sync> = Box::new(move || {
             if !once.swap(true, Ordering::SeqCst) {
                 panic!("test: a landing run panics");
             }
-        })));
-    let mut ev = String::new();
-    for _ in 0..3 {
-        ev.push_str(&safe_point(&h).await);
+        });
+        if after {
+            h.sup.landings().set_after_intent_for_tests(Some(hook));
+        } else {
+            h.sup.landings().set_before_intent_for_tests(Some(hook));
+        }
+        let ev = safe_point(&h).await;
+        h.sup.landings().set_after_intent_for_tests(None);
+        h.sup.landings().set_before_intent_for_tests(None);
+        assert_eq!(ev.matches("could not run").count(), 1, "{ev}");
+        if after {
+            assert_eq!(state(&h, 1), LandingState::Interrupted);
+            assert!(ev.contains("landing=\"L1\" state=\"interrupted\""), "{ev}");
+            assert!(ev.contains("needs reconcile or a person"), "{ev}");
+            assert!(!ev.contains("tried again"), "{ev}");
+        } else {
+            assert_eq!(state(&h, 1), LandingState::Queued);
+            assert!(ev.contains("landing=\"L1\" state=\"queued\""), "{ev}");
+            assert!(ev.contains("tried again at your next safe point"), "{ev}");
+            // And it is: the next safe point lands it, with no second "could not run".
+            let ev = safe_point(&h).await;
+            assert_eq!(state(&h, 1), LandingState::Landed, "{ev}");
+            assert!(!ev.contains("could not run"), "{ev}");
+        }
     }
-    h.sup.landings().set_after_intent_for_tests(None);
-    assert_eq!(ev.matches("could not run").count(), 1, "{ev}");
-    assert!(ev.contains("landing=\"L1\""), "{ev}");
-    assert_eq!(state(&h, 1), LandingState::Interrupted);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gitlink_replaced_by_files_keeps_its_files_on_the_integration_branch() {
+    // Independent check of 1578c01, G1: the merge removes gitlink d and adds d/x; the user
+    // approves, the gitlink's removal is left out and d/x is written into the submodule's
+    // directory. The sync base must not take d/x over gitlink d, or the next sync, whose
+    // snapshot still sees gitlink d, would undo the merge on the integration branch.
+    let repo = Repo::new();
+    let d = repo.user.join("d");
+    git(
+        &repo.home,
+        &repo.root,
+        &["init", "-q", "-b", "main", d.to_str().unwrap()],
+    );
+    fs::write(d.join("inner.txt"), "inner\n").unwrap();
+    git(&repo.home, &d, &["add", "-A"]);
+    git(&repo.home, &d, &["commit", "-q", "-m", "inner"]);
+    git(&repo.home, &repo.user, &["add", "d"]);
+    git(
+        &repo.home,
+        &repo.user,
+        &["commit", "-q", "-m", "submodule d"],
+    );
+    let h = H::try_new(repo, Opts::default()).await.unwrap();
+    let base = tip(&h);
+    assert!(
+        h.repo
+            .harness
+            .ls_tree(&base)
+            .unwrap()
+            .iter()
+            .any(|e| e.path == Path::new("d") && e.mode == 0o160000),
+        "the fixture's gitlink d"
+    );
+    let name = format!("refs/fusor/test/{}/ungitlink", h.lead_id());
+    let stream = format!(
+        "commit {name}\ncommitter T <t@example.com> 0 +0000\ndata 1\n\nfrom {base}\n\
+         D \"d\"\nM 100644 inline \"d/x\"\ndata 2\nx\n\n"
+    );
+    h.repo.harness.fast_import(stream.as_bytes()).unwrap();
+    let commit = h.repo.harness.resolve(&name).unwrap().unwrap();
+    h.repo
+        .harness
+        .update_ref(h.sup.integration_ref(), &commit, Some(&base))
+        .unwrap();
+    journal_raw(
+        &h,
+        JournalEntry::MergeIntent {
+            task: TaskId(9),
+            tip_before: base.clone(),
+            commit: commit.clone(),
+            patch_id: "p".into(),
+        },
+    );
+    let m = MergedEntry {
+        task: TaskId(9),
+        commit,
+        tip_before: base,
+        patch_id: "p".into(),
+        flags: Vec::new(),
+        holds: Vec::new(),
+    };
+    let id = h.sup.landings().enqueue_merge_for_tests(&m, StepId(1));
+    safe_point(&h).await;
+    assert!(matches!(held(&h, id.0), HoldReason::Flagged(_)));
+    let out = h
+        .sup
+        .landings()
+        .resolve(id, Resolution::Apply, Resolver::User)
+        .await
+        .unwrap();
+    assert!(
+        matches!(out, LandingOutcome::Landed { ref not_landed, .. } if not_landed == &vec![PathBuf::from("d")]),
+        "{out:?}"
+    );
+    assert_eq!(user_file(&h, "d/x").as_deref(), Some("x\n"));
+    h.router.sidekick("t1", writes_done("ok"));
+    let s = h.add_step("more").await;
+    let out = h.start(&s, &done_brief()).await;
+    assert!(!out.is_error, "{}", out.content);
+    let entries = h.repo.harness.ls_tree(&tip(&h)).unwrap();
+    assert!(
+        entries.iter().any(|e| e.path == Path::new("d/x")),
+        "d/x left the integration branch: {entries:?}"
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e.path == Path::new("d") && e.mode == 0o160000),
+        "gitlink d came back: {entries:?}"
+    );
 }

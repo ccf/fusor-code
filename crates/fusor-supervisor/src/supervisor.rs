@@ -2974,6 +2974,8 @@ impl Supervisor {
             // A run that panicked or was cancelled: logged, and the lead hears of it once,
             // naming the landing in front (scoped check of dd748ba, F2).
             tracing::error!(error = %e, "a landing run failed");
+            // The journal again first, so the event tells the landing's real state.
+            let _ = self.landings.next_runnable().await;
             if let Some(id) = self.landings.first_unsettled() {
                 self.landings
                     .cannot_run_event(id, &format!("the landing run failed: {e}"));
