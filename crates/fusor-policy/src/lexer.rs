@@ -213,11 +213,16 @@ fn mark_lists(out: &mut [SimpleCommand], seps: &[&str]) {
         if elem > 0 {
             list += 1;
             let mut last_or = None;
+            // How many commands each element (pipeline) holds, counted once.
+            let mut sizes = vec![0usize; elem as usize + 1];
+            for &(_, e, _) in &elems {
+                sizes[e as usize] += 1;
+            }
             for &(j, e, o) in &elems {
                 if o == ListOp::Or {
                     last_or = Some(e);
                 }
-                let alone = elems.iter().filter(|(_, f, _)| *f == e).count() == 1;
+                let alone = sizes[e as usize] == 1;
                 out[j].lists = vec![ListPos {
                     list,
                     elem: e,
@@ -511,5 +516,22 @@ mod tests {
             want.sort();
             assert_eq!(got, want, "{cmd:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::lex;
+
+    // PR #55, Greptile: marking list positions is linear in the commands.
+    #[test]
+    fn long_lists_are_marked_in_one_pass() {
+        let cmd = vec!["true"; 20_000].join(" && ");
+        let start = std::time::Instant::now();
+        let cmds = lex(&cmd).unwrap();
+        let took = start.elapsed();
+        assert_eq!(cmds.len(), 20_000);
+        assert!(cmds.iter().all(|c| c.lists.len() == 1 && c.lists[0].whole));
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
     }
 }

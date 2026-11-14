@@ -2809,6 +2809,7 @@ fn and_or_lists_make_a_cd_certain_only_where_it_must_have_run() {
     let e = Env::new();
     fs::write(e.sibling.join("work/f"), "x").unwrap();
     fs::create_dir_all(e.repo.join("a")).unwrap();
+    fs::create_dir_all(e.repo.join("x")).unwrap();
     fs::create_dir_all(e.repo.join("deep/x")).unwrap();
     std::os::unix::fs::symlink(e.repo.join("deep/x"), e.repo.join("link")).unwrap();
     let p = e.lead(&[], PermissionMode::BypassPermissions, false);
@@ -2846,7 +2847,18 @@ fn and_or_lists_make_a_cd_certain_only_where_it_must_have_run() {
         // `cd` is a function that does nothing: the shell stays in `repo`, and the
         // builtin cd then reaches the sibling's work directory.
         "cd() { :; }; cd x && builtin cd ../state/tasks/s1/t2/work && rm f".to_owned(),
-        "enable -n cd; cd x && builtin cd ../state/tasks/s1/t2/work && rm f".to_owned(),
+        // With the builtin off, `cd x` runs an external `cd` that moves nothing; `enable cd`
+        // turns it back on, and the next cd reaches the sibling's work directory.
+        "enable -n cd; cd x && enable cd && cd ../state/tasks/s1/t2/work && rm f".to_owned(),
+        // A nested script, a group or a function's status is its last command's, not the
+        // cd's (PR #55, Greptile): `cd missing` fails and `cd ..` runs in `repo`.
+        format!("eval 'cd missing; (( 1 ))' && cd .. && {r}"),
+        format!("eval 'cd missing; true' && cd .. && {r}"),
+        format!("eval 'cd missing' && cd .. && {r}; cd ..; {r}"),
+        format!("{{ cd missing; true; }} && cd .. && {r}"),
+        format!("f() {{ cd missing; true; }}; f && cd .. && {r}"),
+        format!("cd missing; true && cd .. && {r}"),
+        format!("trap 'cd missing; true' EXIT; true && cd .. && {r}"),
         // CDPATH sends `cd state` to `base/state`.
         "CDPATH=.. cd state && cd tasks/s1/t2/work && rm f".to_owned(),
         "printf -v CDPATH ..; cd state && cd tasks/s1/t2/work && rm f".to_owned(),

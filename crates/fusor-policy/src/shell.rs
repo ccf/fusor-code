@@ -261,6 +261,7 @@ fn split_nested(
         lists: Vec::new(),
         next_list: budget.lists,
         defines: Vec::new(),
+        places: places(root),
     };
     walker.walk(root, &[])?;
     budget.walked = walker.next_shell;
@@ -361,8 +362,10 @@ fn push_with_children(
         }
     }
     for (cmds, same) in parsed {
-        // A nested script runs where its command does, inside the same and-or lists.
-        let lists = c.lists.clone();
+        // A nested script runs where its command does, inside the same and-or lists, but
+        // none of its commands is the element itself: the element's status is the
+        // script's last command's (PR #55, Greptile).
+        let lists = outer_lists(&c.lists);
         let shell = if same {
             c.shell.clone()
         } else {
@@ -379,7 +382,7 @@ fn push_with_children(
         }));
     }
     let exec_shell = c.shell.clone();
-    let exec_lists = c.lists.clone();
+    let exec_lists = outer_lists(&c.lists);
     out.push(c);
     out.extend(children);
     for argv in execs {
@@ -885,6 +888,15 @@ fn nested_of(argv: &[String]) -> (Option<String>, bool) {
     (plain_script_of(argv), false)
 }
 
+/// `lists` as seen from a command nested inside the command they belong to: the same
+/// lists, but never as their whole element.
+fn outer_lists(lists: &[ListPos]) -> Vec<ListPos> {
+    lists
+        .iter()
+        .map(|p| ListPos { whole: false, ..*p })
+        .collect()
+}
+
 /// The elements of the and-or list `node` and the operator before each, left to right
 /// (Bash groups `a && b || c` as `(a && b) || c`); comments go to `others`.
 fn flatten_list<'t>(
@@ -892,17 +904,30 @@ fn flatten_list<'t>(
     elems: &mut Vec<(Node<'t>, ListOp)>,
     others: &mut Vec<Node<'t>>,
 ) {
-    let mut op = ListOp::Start;
-    let mut cursor = node.walk();
-    let children: Vec<Node> = node.children(&mut cursor).collect();
-    for (k, child) in children.into_iter().enumerate() {
-        match child.kind() {
-            "&&" => op = ListOp::And,
-            "||" => op = ListOp::Or,
-            "comment" => others.push(child),
-            "list" if k == 0 => flatten_list(child, elems, others),
-            _ if child.is_named() => elems.push((child, op)),
-            _ => {}
+    // `a && b || c` nests to the left, one `list` per operator, so the leftmost list is
+    // found first and the rest are read back out from there: no recursion, however long
+    // the list.
+    let mut lists = vec![node];
+    while let Some(first) = lists
+        .last()
+        .and_then(|l| l.child(0))
+        .filter(|c| c.kind() == "list")
+    {
+        lists.push(first);
+    }
+    for (depth, list) in lists.iter().rev().enumerate() {
+        let mut op = ListOp::Start;
+        let mut cursor = list.walk();
+        for (k, child) in list.children(&mut cursor).enumerate() {
+            match child.kind() {
+                "&&" => op = ListOp::And,
+                "||" => op = ListOp::Or,
+                "comment" => others.push(child),
+                // The inner list, already read.
+                "list" if k == 0 && depth > 0 => {}
+                _ if child.is_named() => elems.push((child, op)),
+                _ => {}
+            }
         }
     }
 }
@@ -1085,6 +1110,39 @@ struct Walker<'s> {
     next_list: u32,
     /// Functions defined since the last command pushed.
     defines: Vec<String>,
+    /// Each node's [`Place`], read once from the tree ([`places`]).
+    places: std::collections::HashMap<usize, Place>,
+}
+
+/// What `walk` needs to know of a node's surroundings: whether an `&` follows it and
+/// whether its parent is a pipeline. Read for every node in one pass, since asking the
+/// tree for a node's parent or next sibling walks down from the root each time, which is
+/// quadratic in a long list (PR #55, Greptile).
+#[derive(Clone, Copy, Default)]
+struct Place {
+    backgrounded: bool,
+    in_pipeline: bool,
+}
+
+/// Every node's [`Place`] under `root`, without recursion.
+fn places(root: Node) -> std::collections::HashMap<usize, Place> {
+    let mut out = std::collections::HashMap::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let mut cursor = node.walk();
+        let children: Vec<Node> = node.children(&mut cursor).collect();
+        for (k, child) in children.iter().enumerate() {
+            out.insert(
+                child.id(),
+                Place {
+                    backgrounded: children.get(k + 1).is_some_and(|s| s.kind() == "&"),
+                    in_pipeline: node.kind() == "pipeline",
+                },
+            );
+            stack.push(*child);
+        }
+    }
+    out
 }
 
 impl<'s> Walker<'s> {
@@ -1098,17 +1156,18 @@ impl<'s> Walker<'s> {
             "for_statement" | "c_style_for_statement" | "while_statement" | "function_definition"
         );
         // A pipeline node has two commands or more; `cmd &` is followed by an `&` token.
+        let place = self.places.get(&node.id()).copied().unwrap_or_default();
         let detaches = matches!(
             node.kind(),
             "subshell" | "pipeline" | "command_substitution" | "process_substitution"
-        ) || node.next_sibling().is_some_and(|s| s.kind() == "&");
+        ) || place.backgrounded;
         // Each subshell, substitution, background job and pipeline member is a shell of
         // its own.
         let new_shell = matches!(
             node.kind(),
             "subshell" | "command_substitution" | "process_substitution"
-        ) || node.next_sibling().is_some_and(|s| s.kind() == "&")
-            || node.parent().is_some_and(|p| p.kind() == "pipeline");
+        ) || place.backgrounded
+            || place.in_pipeline;
         if new_shell {
             self.next_shell += 1;
             self.shell.push(self.next_shell);
