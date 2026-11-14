@@ -1455,19 +1455,34 @@ fn shell_builtin(argv: &[String]) -> (&[String], bool) {
     }
 }
 
+/// The builtins that set a variable they are given the name of.
+const SETTERS: &[&str] = &[
+    "printf",
+    "read",
+    "declare",
+    "typeset",
+    "local",
+    "export",
+    "readonly",
+    "unset",
+    "let",
+    "mapfile",
+    "readarray",
+    "getopts",
+    "wait",
+    "compgen",
+];
+
 /// Whether `c` may set or unset the variable `var` (OLDPWD or CDPATH) other than by an
-/// assignment before it (PR #53 review, B4 and B5; Greptile rounds 3 and 4; re-review).
-/// Only a builtin that names a variable to set can: `export`, `declare`, `typeset`,
-/// `local`, `readonly`, `unset`, `read`, `mapfile`, `readarray`, `getopts`, `let`,
-/// `wait -p`, `printf -v` and `compgen -V`, with `var` as a name or a name known only at
-/// run time. An expansion that assigns (`${OLDPWD:=DIR}`) does so in any command. Where
-/// the command cannot be told apart from one of these (a wrapper, `eval`, a name known
-/// only at run time, an option of `command` not known here), or one of these has a word
-/// known only at run time, any word naming `var` counts. `echo OLDPWD` and
-/// `grep OLDPWD f` set nothing.
+/// assignment before it (PR #53 review, B4 and B5; Greptile rounds 3 to 5; re-review).
+/// Only a command that is surely not one of the [`SETTERS`] is read narrowly, as setting
+/// nothing: a literal, bare name outside them, with no wrapper (`echo OLDPWD`,
+/// `grep OLDPWD f`). Anything else, a setter (its options are not parsed), a wrapper,
+/// `eval`, a path or a name known only at run time, counts if any word names `var` or is
+/// known only at run time. An expansion that assigns (`${OLDPWD:=DIR}`) counts in any
+/// command.
 fn may_set(c: &SimpleCommand, var: &str) -> bool {
     let names = |w: &str| w.contains(var);
-    let any_names = || c.argv.iter().skip(1).any(|w| names(w));
     if c.argv
         .iter()
         .any(|w| names(w) && w.contains('$') && w.contains('='))
@@ -1475,91 +1490,23 @@ fn may_set(c: &SimpleCommand, var: &str) -> bool {
         return true;
     }
     let (exact, _) = shell_builtin(&c.argv);
-    let Some((head, args)) = exact.split_first() else {
-        return any_names();
-    };
-    if is_dynamic(head)
-        || c.argv.first().is_some_and(|w| is_dynamic(w))
-        || strip_wrappers(&c.argv, Strip::All).first() != Some(head)
-    {
-        return any_names();
+    let surely_not = exact.first().is_some_and(|head| {
+        !is_dynamic(head)
+            && !head.contains('/')
+            && !SETTERS.contains(&head.as_str())
+            && c.argv.first().is_some_and(|w| !is_dynamic(w))
+            && strip_wrappers(&c.argv, Strip::All).first() == Some(head)
+    });
+    if surely_not {
+        return false;
     }
-    // The name a word sets: what is before `=` in `NAME=VALUE`, the word itself otherwise.
-    let name_of = |w: &str| w.split_once('=').map_or(w, |(n, _)| n).to_owned();
-    let sets = |w: &String| {
-        let n = name_of(w);
-        names(&n) || is_dynamic(&n)
-    };
-    let setter = matches!(
-        head.as_str(),
-        "export"
-            | "declare"
-            | "typeset"
-            | "local"
-            | "readonly"
-            | "unset"
-            | "let"
-            | "read"
-            | "mapfile"
-            | "readarray"
-            | "getopts"
-            | "wait"
-            | "printf"
-            | "compgen"
-    );
-    // The options are read only where every word is literal: a word known only at run
-    // time may be an option (`opt=-v; printf "$opt" OLDPWD`, `read $flags OLDPWD`), so
-    // any word naming OLDPWD counts (PR #53, Greptile round 4).
-    if setter && args.iter().any(|w| is_dynamic(w)) && any_names() {
-        return true;
-    }
-    match head.as_str() {
-        "export" | "declare" | "typeset" | "local" | "readonly" | "unset" | "let" => {
-            args.iter().any(sets)
-        }
-        "read" | "mapfile" | "readarray" | "getopts" | "wait" => {
-            args.iter().any(|w| names(w) || is_dynamic(w))
-        }
-        "printf" => printf_sets(args, |w| names(w) || is_dynamic(w)),
-        // `compgen -V NAME` (Bash 5.3): any option word holding `V` may name it.
-        "compgen" => {
-            args.iter()
-                .take_while(|w| *w != "--")
-                .any(|w| w.starts_with('-') && w.contains('V'))
-                && args.iter().any(|w| names(w) || is_dynamic(w))
-        }
-        _ => false,
-    }
-}
-
-/// Whether `printf ARGS` may set a variable `may_name` accepts: `-v NAME`, `-vNAME`, or a
-/// word before the format known only at run time (it may be `-v`) followed by one.
-fn printf_sets(args: &[String], may_name: impl Fn(&str) -> bool) -> bool {
-    let mut k = 0;
-    while let Some(w) = args.get(k) {
-        if w == "--" {
-            return false;
-        }
-        let next = args.get(k + 1).is_some_and(|n| may_name(n));
-        if is_dynamic(w) {
-            if next {
-                return true;
-            }
-        } else if let Some(attached) = w.strip_prefix("-v") {
-            if if attached.is_empty() {
-                next
-            } else {
-                may_name(attached)
-            } {
-                return true;
-            }
-        } else if !w.starts_with('-') || w == "-" {
-            // The format: what follows it is data.
-            return false;
-        }
-        k += 1;
-    }
-    false
+    let setter = exact
+        .first()
+        .is_some_and(|head| SETTERS.contains(&head.as_str()));
+    c.argv
+        .iter()
+        .skip(1)
+        .any(|w| names(w) || (setter && is_dynamic(w)))
 }
 
 /// How many operands `cd`, `pushd` or `popd` has after its options: Bash 4.4 and later
@@ -3534,14 +3481,24 @@ mod tests {
         ] {
             assert!(sets(cmd), "{cmd}");
         }
+        // Any setter naming OLDPWD or with a word known only at run time counts, its
+        // options unread (PR #53, Greptile round 5).
+        for cmd in [
+            "printf -v x -v OLDPWD %s ../..",
+            "printf '%s\\n' OLDPWD",
+            "read -r x OLDPWD",
+            "declare -x OLDPWD=/x",
+            "compgen -d OLDPWD",
+            "/bin/echo OLDPWD",
+        ] {
+            assert!(sets(cmd), "{cmd}");
+        }
+        // Only a literal, bare name outside the setters is read as setting nothing.
         for cmd in [
             "echo OLDPWD",
             "grep OLDPWD f",
-            "printf '%s\\n' OLDPWD",
-            "printf '%s' \"$x\"",
-            "export PATH=$PATH:/x",
-            "declare -a xs=(\"$a\")",
-            "compgen -d OLDPWD",
+            "cat OLDPWD",
+            "ls -la OLDPWD",
         ] {
             assert!(!sets(cmd), "{cmd}");
         }

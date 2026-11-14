@@ -799,11 +799,14 @@ fn nested_of(argv: &[String]) -> (Option<String>, bool) {
         // command substitutions included (`declare 'a[$(cmd)]=1'`, `read 'a[$(cmd)]'`), in
         // this shell; the code is not read here (PR #53 re-review sweep).
         "declare" | "typeset" | "local" | "export" | "readonly" | "unset" | "read" | "mapfile"
-        | "readarray" | "getopts" | "wait" | "let" | "compgen" | "test" | "["
+        | "readarray" | "getopts" | "wait" | "let" | "compgen"
             if args.iter().any(|w| subscript_code(w)) =>
         {
             return (None, true);
         }
+        // `test` and `[` take a name only after `-v` or `-R`; elsewhere such a word is a
+        // string (PR #53, Greptile round 5). A word known only at run time may be `-v`.
+        "test" | "[" if test_names_code(args) => return (None, true),
         "printf"
             if args.iter().any(|w| w.starts_with("-v"))
                 && args.iter().any(|w| subscript_code(w)) =>
@@ -825,6 +828,22 @@ fn nested_of(argv: &[String]) -> (Option<String>, bool) {
         _ => {}
     }
     (plain_script_of(argv), false)
+}
+
+/// Whether `test ARGS` may evaluate a subscript with code in it as a variable name: a
+/// [`subscript_code`] word after `-v` or `-R`, or anywhere beside a word known only at
+/// run time.
+fn test_names_code(args: &[String]) -> bool {
+    args.iter().enumerate().any(|(k, w)| {
+        subscript_code(w)
+            && (k
+                .checked_sub(1)
+                .is_some_and(|p| matches!(args[p].as_str(), "-v" | "-R"))
+                || args
+                    .iter()
+                    .enumerate()
+                    .any(|(j, o)| j != k && is_dynamic(o)))
+    })
 }
 
 /// Whether `word` holds a subscript with an expansion or a substitution in it.

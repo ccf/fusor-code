@@ -2297,6 +2297,13 @@ fn the_tracker_never_drops_a_possible_directory() {
         "opt=-v; printf $opt CDPATH ..; cd state; cd tasks/s1/t2/work; rm f".to_owned(),
         "compgen -V CDPATH -W ..; cd state; cd tasks/s1/t2/work; rm f".to_owned(),
         "mapfile -t CDPATH <<< ..; cd state; cd tasks/s1/t2/work; rm f".to_owned(),
+        // A builtin that sets variables is read broadly: its options are not parsed
+        // (PR #53, Greptile round 5).
+        format!("cd a; printf -v x -v OLDPWD %s ../..; cd -; {r}"),
+        "printf -v x -v CDPATH ..; cd state; cd tasks/s1/t2/work; rm f".to_owned(),
+        format!("cd a; read -r x OLDPWD <<< 'y {base}'; cd -; {r}"),
+        format!("cd a; declare -x OLDPWD={base}; cd -; {r}"),
+        format!("cd a; compgen -W {base} -V OLDPWD; cd -; {r}"),
         // `compgen -V NAME` (Bash 5.3) sets NAME.
         format!("cd a; compgen -V OLDPWD -d {base}; cd -; {r}"),
         format!("cd a; compgen -dV OLDPWD {base}; cd -; {r}"),
@@ -2627,12 +2634,34 @@ fn builtins_that_evaluate_strings_are_judged() {
     ] {
         assert_deny(&bash(&p, cmd, &e.repo));
     }
+    // `test` and `[` read a name only after `-v` or `-R` (PR #53, Greptile round 5).
     for cmd in [
-        "printf '%s' 'a[$x]'",
-        "unset 'arr[1]'",
-        "compgen -W 'a b' a",
+        "test -v 'a[$(rm a)]'",
+        "test ! -v 'a[$(rm a)]'",
+        "test -R 'a[$(rm a)]'",
+        "test $op 'a[$(rm a)]'",
     ] {
+        assert_deny(&bash(&p, cmd, &e.repo));
+    }
+    // `[ ]` is a test the parser itself refuses to read with code in quotes.
+    for cmd in ["[ -v 'a[$(rm a)]' ]", "[ -R 'a[$(rm a)]' ]"] {
         let d = bash(&p, cmd, &e.repo);
-        assert!(matches!(d, Decision::Allow), "{cmd}: {d:?}");
+        assert!(!matches!(d, Decision::Allow), "{cmd}: {d:?}");
+    }
+    for (cmd, want) in [
+        ("printf '%s' 'a[$x]'", "allow"),
+        ("unset 'arr[1]'", "allow"),
+        ("compgen -W 'a b' a", "allow"),
+        ("test -n 'a[$x]'", "allow"),
+        ("test 'a[$x]' = b", "allow"),
+        ("[ -z 'a[$(x)]' ]", "ask"),
+        ("[ 'a[$x]' = b ]", "ask"),
+    ] {
+        let got = match bash(&p, cmd, &e.repo) {
+            Decision::Allow => "allow",
+            Decision::Ask { .. } => "ask",
+            Decision::Deny { .. } => "deny",
+        };
+        assert_eq!(got, want, "{cmd}");
     }
 }
