@@ -581,12 +581,15 @@ fn stage_name(root: &Path, stage: &Stage) -> io::Result<Vec<u8>> {
 /// ([`fold::fold_bytes`]): a case-insensitive filesystem resolves `.FUSOR-…STAGE` to the same
 /// directory, and APFS, which folds case fully, resolves `.fu\u{17f}or-….\u{17f}tage` (the long
 /// s) and `.fusor-….\u{fb06}age` (the `st` ligature) too.
+///
+/// Only the name's ends are read folded. The `/` guard reads the raw bytes: NFKC makes U+FF0F
+/// a `/`, and the fold may only widen what is a stage, never narrow it.
 fn is_stage_name(name: &[u8]) -> bool {
     let n = fold::fold_bytes(name);
     n.len() > ".fusor-.stage".len()
         && n.starts_with(".fusor-")
         && n.ends_with(".stage")
-        && !n.contains('/')
+        && !name.contains(&b'/')
 }
 
 /// Each file's path as components, refusing an absolute or non-normal path, a `.git` name, a

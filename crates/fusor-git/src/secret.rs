@@ -28,11 +28,14 @@ pub const SSH_KEYS: [&str; 4] = ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
 /// Directories everything under which is secret, compared case-insensitively.
 pub const SECRET_DIRS: [&str; 4] = [".ssh", ".gnupg", ".aws", ".docker"];
 
-fn secret_file_name(name: &str) -> bool {
+/// `name` is folded and detects; `lower` is the same name only lowercased, and is all the
+/// `.pub` exemption reads, so the fold can widen what is secret but never what is exempt
+/// (`id_rsa.\u{ff50}\u{ff55}\u{ff42}` folds to `id_rsa.pub` yet is another file).
+fn secret_file_name(name: &str, lower: &str) -> bool {
     if SECRET_NAMES.contains(&name) || name.starts_with(".env.") {
         return true;
     }
-    if SSH_KEYS.iter().any(|k| name.starts_with(k)) && !name.ends_with(".pub") {
+    if SSH_KEYS.iter().any(|k| name.starts_with(k)) && !lower.ends_with(".pub") {
         return true;
     }
     name.rsplit_once('.')
@@ -41,19 +44,32 @@ fn secret_file_name(name: &str) -> bool {
 
 /// Whether `path` (relative to the tree's root) is named like a secret: by its file name, or
 /// by lying under a secret directory at any depth. Each name is compared folded
-/// ([`crate::fold::fold_bytes`]), so `.aw\u{17f}` with APFS's long s is `.aws`.
+/// ([`crate::fold::fold_bytes`]), so `.aw\u{17f}` with APFS's long s is `.aws`, and also only
+/// lowercased, as before the fold: NFKC composes `id_rsa` and a combining accent into another
+/// word, and the fold may only widen what is secret. The `.pub` exemption reads only the
+/// lowercased name, so the fold never widens what is exempt.
 pub fn is_secret_name(path: &Path) -> bool {
-    let mut parts: Vec<String> = path
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(n) => Some(crate::fold::fold_bytes(n.as_bytes())),
-            _ => None,
-        })
-        .collect();
-    let Some(name) = parts.pop() else {
+    let names = |f: fn(&[u8]) -> String| -> Vec<String> {
+        path.components()
+            .filter_map(|c| match c {
+                Component::Normal(n) => Some(f(n.as_bytes())),
+                _ => None,
+            })
+            .collect()
+    };
+    let lowered = names(|n| String::from_utf8_lossy(n).to_lowercase());
+    let Some(lower) = lowered.last() else {
         return false;
     };
-    secret_file_name(&name) || parts.iter().any(|d| SECRET_DIRS.contains(&d.as_str()))
+    [names(crate::fold::fold_bytes), lowered.clone()]
+        .iter()
+        .any(|parts| match parts.split_last() {
+            Some((name, dirs)) => {
+                secret_file_name(name, lower)
+                    || dirs.iter().any(|d| SECRET_DIRS.contains(&d.as_str()))
+            }
+            None => false,
+        })
 }
 
 #[cfg(test)]
@@ -102,12 +118,23 @@ mod tests {
             "x/.doc\u{212A}er/config.json",
             ".\u{df}h/config",
             "a.key\u{fb06}ore",
+            // Greptile on PR #48: the fold must not widen the `.pub` exemption. A fullwidth
+            // `.\u{ff50}\u{ff55}\u{ff42}` is another file on every filesystem and may hold a key.
+            "id_rsa.\u{ff50}\u{ff55}\u{ff42}",
+            "id_ed25519.\u{ff30}\u{ff35}\u{ff22}",
+            "id_r\u{17f}a.\u{ff50}ub",
+            // NFKC composes `a` and U+0300 into `\u{e0}`; the name still starts with `id_rsa`.
+            "id_rsa\u{300}",
         ] {
             assert!(is_secret_name(Path::new(p)), "{p}");
         }
         for p in [
             "id_rsa.pub",
             "id_ed25519.pub",
+            // The exemption still reads the name as before: ASCII `.pub` in any case, with the
+            // key name matched folded (APFS opens `id_r\u{17f}a.pub` as `id_rsa.pub`).
+            "id_rsa.PUB",
+            "id_r\u{17f}a.pub",
             "src/env.rs",
             "environment",
             "README.md",

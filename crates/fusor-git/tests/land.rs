@@ -1158,6 +1158,9 @@ fn a_plan_path_inside_a_stage_spelled_with_a_long_s_is_refused() {
         ".fusor-9f3c2a71d0e4-L1.\u{17f}tage/0",
         ".FU\u{17f}OR-other-L7.STAGE/x",
         ".fusor-x.\u{fb06}age/0",
+        // The fold may only widen what is refused, never narrow it: NFKC makes U+FF0F a `/`,
+        // which the folded name must not count against it (the sweep after Greptile on PR #48).
+        ".fusor-a\u{ff0f}b.stage/0",
     ] {
         let files = vec![env.change(path, None, Some((FILE, b"x\n")))];
         match env.apply(&files) {
