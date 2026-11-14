@@ -2443,6 +2443,66 @@ fn a_gitignore_in_upper_case_keeps_what_it_ignores_out() {
 }
 
 #[test]
+fn an_alias_gitignore_never_re_includes_what_a_real_one_ignores() {
+    // PR #48: where names do not fold, git reads only `.gitignore`, so a `!` line in a
+    // `.GITIGNORE` must not bring back a file git ignores. A deeper directory's rules are
+    // checked first, so `sub/.GITIGNORE` would otherwise undo the root's `*.cfg`. Both files
+    // exist on any filesystem; where names fold, git reads the alias and would capture
+    // `sub/local.cfg`, so leaving it out there only fails closed.
+    let env = setup(&[]);
+    put(&env.dir, ".gitignore", FILE, b"*.cfg\n");
+    put(&env.dir, "sub/.GITIGNORE", FILE, b"!local.cfg\n");
+    put(&env.dir, "sub/local.cfg", FILE, b"LOCAL NESTED\n");
+    put(&env.dir, "sub/kept.txt", FILE, b"kept\n");
+    let snap = env.snapshot();
+    assert!(
+        in_tree(&env, &snap, "sub/local.cfg").is_none(),
+        "{:?}",
+        snap.flags
+    );
+    assert!(!in_harness(&env, b"LOCAL NESTED\n"));
+    assert!(in_tree(&env, &snap, "sub/kept.txt").is_some());
+}
+
+#[test]
+fn an_alias_gitignore_beside_the_real_one_never_re_includes() {
+    // The same directory, possible only where names do not fold.
+    let env = setup(&[]);
+    if case_insensitive(&env.dir) {
+        eprintln!("skipped: the temp filesystem folds case, so both files cannot exist");
+        return;
+    }
+    put(&env.dir, ".gitignore", FILE, b"local.cfg\n");
+    put(&env.dir, ".GITIGNORE", FILE, b"!local.cfg\n");
+    put(&env.dir, "local.cfg", FILE, b"LOCAL BESIDE\n");
+    let snap = env.snapshot();
+    assert!(
+        in_tree(&env, &snap, "local.cfg").is_none(),
+        "{:?}",
+        snap.flags
+    );
+    assert!(!in_harness(&env, b"LOCAL BESIDE\n"));
+}
+
+#[test]
+fn an_alias_gitignore_applies_only_its_ignore_lines() {
+    // Runs on any filesystem: an alias's negations are dropped, so `!local.cfg` cannot undo
+    // its own `*.cfg`. Where names fold git would capture `local.cfg`; leaving it out only
+    // fails closed.
+    let env = setup(&[]);
+    put(&env.dir, ".GITIGNORE", FILE, b"*.cfg\n!local.cfg\n");
+    put(&env.dir, "local.cfg", FILE, b"LOCAL ALONE\n");
+    put(&env.dir, "kept.txt", FILE, b"kept\n");
+    let snap = env.snapshot();
+    assert!(
+        in_tree(&env, &snap, "local.cfg").is_none(),
+        "{:?}",
+        snap.flags
+    );
+    assert!(in_tree(&env, &snap, "kept.txt").is_some());
+}
+
+#[test]
 fn a_rule_in_info_attributes_keeps_a_new_file_out() {
     // info/attributes is read live by check-attr, --source or not.
     let env = setup(&[]);

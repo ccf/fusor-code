@@ -473,9 +473,18 @@ fn rule_text(bytes: &[u8]) -> String {
 }
 
 fn add_lines(b: &mut GitignoreBuilder, data: &[u8]) {
+    add_rules(b, data, true);
+}
+
+/// [`add_lines`], with `!` lines (negations) dropped unless `negations`: rules that may only
+/// leave more out.
+fn add_rules(b: &mut GitignoreBuilder, data: &[u8], negations: bool) {
     let data = data.strip_prefix("\u{feff}".as_bytes()).unwrap_or(data);
     for line in data.split(|c| *c == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if !negations && line.starts_with(b"!") {
+            continue;
+        }
         // A pattern that does not parse matches nothing, as in git.
         let _ = b.add_line(None, &rule_text(line));
     }
@@ -1159,7 +1168,7 @@ impl Walker<'_, '_> {
         }
         // Every name a case-folding filesystem opens as `.gitignore` (`.GITIGNORE`): git in such
         // a checkout reads its rules. Where names do not fold, git reads only the exact name,
-        // and the others' rules only leave more out.
+        // so the others' negations are dropped and their rules only leave more out.
         let mut read = Vec::new();
         let ignore_files = names
             .iter()
@@ -1310,7 +1319,9 @@ impl Walker<'_, '_> {
             let mut b = self
                 .ignore
                 .builder(&self.ignore.root.join(OsStr::from_bytes(prefix)));
-            add_lines(&mut b, &data);
+            // Only the exact name may re-include. Where names do not fold, git reads no other
+            // spelling, so a `!` there must not bring back what `.gitignore` ignores.
+            add_rules(&mut b, &data, name == b".gitignore");
             Ok(Rules::Read(build(&b)))
         })();
         match read {
