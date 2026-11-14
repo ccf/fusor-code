@@ -587,8 +587,24 @@ async fn accept_waits_for_the_rebased_packet() {
         "accepted before the fresh packet: {}",
         out.content
     );
+    // The fresh result is journalled with its delivery, under one lock.
+    let results = |h: &H| {
+        h.journal()
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    JournalEntry::TaskResult {
+                        task: TaskId(2),
+                        ..
+                    }
+                )
+            })
+            .count()
+    };
+    let before = results(&h);
     release.notify_one();
-    until_event(&h, "task=\"t2\" state=\"review\"").await;
+    until("the fresh packet", || results(&h) > before).await;
     accept(&h, "t2").await;
     until_state(&h, 2, TaskState::Merged).await;
 }
