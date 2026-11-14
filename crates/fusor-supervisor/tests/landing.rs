@@ -268,8 +268,27 @@ async fn attended_clean_merge_lands_between_lead_tool_calls() {
     );
     assert_eq!(state(&h, 1), LandingState::Queued);
     assert_eq!(user_file(&h, "a.txt"), None);
-    // The safe point after that tool call lands it, and tells the lead.
-    let ev = safe_point(&h).await;
+    // The lead's session: its first tool call runs with the landing still queued; the safe
+    // point after it lands it, and its event reaches the lead with the next request.
+    const LOOK: &str = "cat a.txt 2>/dev/null || echo MISSING_$((40+2))";
+    let lead = h.router.lead_script(vec![
+        call("b1", "Bash", json!({ "command": LOOK })),
+        call("b2", "Bash", json!({ "command": LOOK })),
+        end("one"),
+        end("two"),
+        end("three"),
+    ]);
+    h.run_lead("look").await;
+    let reqs = lead.requests();
+    let text = |i: usize| serde_json::to_string(&reqs[i].messages).unwrap();
+    assert_eq!(text(1).matches("MISSING_42").count(), 1, "{}", text(1));
+    assert!(
+        text(1).contains(r#"kind=\"landing\" landing=\"L1\" state=\"landed\""#),
+        "{}",
+        text(1)
+    );
+    // The second call saw the landed file.
+    assert_eq!(text(2).matches("MISSING_42").count(), 1, "{}", text(2));
     assert_eq!(user_file(&h, "a.txt").as_deref(), Some("a\n"));
     assert_eq!(state(&h, 1), LandingState::Landed);
     let j = h.journal();
@@ -302,13 +321,20 @@ async fn attended_clean_merge_lands_between_lead_tool_calls() {
         &j[landed],
         JournalEntry::Landed { fallback, stage_kept: None, .. } if fallback.is_empty()
     ));
-    assert!(
-        ev.contains("kind=\"landing\" landing=\"L1\" state=\"landed\""),
-        "{ev}"
-    );
-    let (inside, outside) = split_envelopes(&ev);
-    assert!(inside.contains("a.txt"), "{ev}");
-    assert!(!outside.contains("a.txt"), "{ev}");
+    // The event's paths are enveloped.
+    let texts: String = reqs[1]
+        .messages
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter_map(|b| match b {
+            fusor_protocol::ContentBlock::Text { text, .. } => Some(format!("{text}\n")),
+            _ => None,
+        })
+        .collect();
+    let (inside, outside) = split_envelopes(&texts);
+    assert!(inside.contains("a.txt"), "{texts}");
+    assert!(outside.contains("state=\"landed\""), "{texts}");
+    assert!(!outside.contains("a.txt"), "{texts}");
     // No stage is left behind.
     assert!(!fs::read_dir(&h.repo.user).unwrap().any(|e| {
         e.unwrap()
