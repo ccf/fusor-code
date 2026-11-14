@@ -450,7 +450,7 @@ fn reconciled_landings(j: &[JournalEntry]) -> Vec<(LandingId, TaskId, usize)> {
         .filter_map(|e| match e {
             JournalEntry::LandingHeld {
                 landing,
-                reason: HoldReason::Reconciled { flags },
+                reason: HoldReason::Reconciled { flags, .. },
                 ..
             } => {
                 let task = j.iter().find_map(|q| match q {
@@ -1341,4 +1341,145 @@ async fn a_kept_stage_holds_the_roll_forward_with_no_new_intent() {
     );
     assert!(stage.join("planted").exists());
     assert_eq!(c.user_file("b.txt"), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_breach_merge_gets_no_repaired_landing() {
+    // Re-review N3: a merge whose task was moved out from under it (Task 17's breach) never
+    // moves its task to Merged, so reconcile's repair gives it no landing.
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let h = H::new(Opts::default()).await;
+    let (started, release) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let (s2, r2) = (started.clone(), release.clone());
+    h.sup.set_before_advance(Box::new(move |_| {
+        let (s, r) = (s2.clone(), r2.clone());
+        Box::pin(async move {
+            s.store(true, Ordering::SeqCst);
+            r.notified().await
+        })
+    }));
+    to_review(&h, "t1", &[("done.txt", "done\n")], false, &done_brief()).await;
+    accept(&h, "t1").await;
+    until("t1's merge intent", || started.load(Ordering::SeqCst)).await;
+    h.sup.cancel_unchecked_for_tests(TaskId(1));
+    release.notify_one();
+    until("the merge to end", || h.sup.merging_for_tests().is_none()).await;
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Cancelled));
+    let c = crash(h).await;
+    assert!(c.journal().iter().any(|e| matches!(
+        e,
+        JournalEntry::Merged {
+            task: TaskId(1),
+            ..
+        }
+    )));
+    c.reconcile(false).await;
+    assert!(reconciled_landings(&c.journal()).is_empty());
+    assert!(c.landings().is_empty());
+}
+
+/// A `-p` session over `repo`, with `allow` added, whose t1 (writing `done.txt`, accepted by
+/// `accept`) has merged; `end` then ends its run, and it crashes.
+async fn p_merged_then(
+    repo: Repo,
+    allow: &[&str],
+    accept_cmd: &str,
+    end: impl AsyncFnOnce(&H),
+) -> Crashed {
+    let mut o = Opts {
+        attended: false,
+        land: fusor_protocol::journal::LandMode::InPlace,
+        ..Opts::default()
+    };
+    o.allow.extend(allow.iter().map(|a| a.to_string()));
+    let h = H::try_new(repo, o).await.unwrap();
+    let b = brief(&["done.txt"], &[accept_cmd], false);
+    to_review(&h, "t1", &[("done.txt", "done\n")], false, &b).await;
+    accept(&h, "t1").await;
+    h.until_state_within(1, TaskState::Merged, 90).await;
+    until("the merge to end", || h.sup.merging_for_tests().is_none()).await;
+    h.inbox.at_safe_point().await;
+    end(&h).await;
+    crash(h).await
+}
+
+async fn end_turn(h: &H) -> Option<Vec<fusor_agent::LeadEvent>> {
+    tokio::time::timeout(
+        Duration::from_secs(120),
+        h.inbox.wait(
+            fusor_agent::Pause::EndTurn,
+            &tokio_util::sync::CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("the wait did not answer")
+}
+
+/// The one repaired landing's reason, in the report and in the landing's listing.
+async fn repaired_why(c: &Crashed) -> Option<fusor_protocol::journal::NotLanded> {
+    let r = c.reconcile(false).await;
+    let s = r.session(&c.session).expect("the session");
+    assert_eq!(s.repaired.len(), 1, "{s:?}");
+    let (task, id, why) = s.repaired[0];
+    assert_eq!(task, TaskId(1));
+    let l = c.landings();
+    let listed = l.iter().find(|i| i.id == id).unwrap();
+    match &listed.state {
+        LandingState::Held(HoldReason::Reconciled { not_landed, .. }) => {
+            assert_eq!(*not_landed, why)
+        }
+        other => panic!("{other:?}"),
+    }
+    why
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repaired_landing_says_the_final_gates_failed() {
+    use fusor_protocol::journal::NotLanded;
+    let c = p_merged_then(
+        Repo::with(&[("keep.txt", "k\n")]),
+        &["Bash(cat keep.txt)"],
+        "cat keep.txt",
+        async |h: &H| {
+            fs::remove_file(h.repo.user.join("keep.txt")).unwrap();
+            assert!(end_turn(h).await.is_some());
+            assert!(end_turn(h).await.is_none());
+        },
+    )
+    .await;
+    assert_eq!(repaired_why(&c).await, Some(NotLanded::FinalGatesFailed));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repaired_landing_says_the_final_was_refused() {
+    use fusor_protocol::journal::NotLanded;
+    let c = p_merged_then(Repo::new(), &[], "test -f done.txt", async |h: &H| {
+        let iref = h.sup.integration_ref().to_owned();
+        let t = h.repo.harness.resolve(&iref).unwrap().unwrap();
+        let name = format!("refs/fusor/test/{}/stray", h.lead_id());
+        let stream = format!(
+            "commit {name}\ncommitter T <t@example.com> 0 +0000\ndata 1\n\nfrom {t}\n\
+             M 100644 inline \"stray.txt\"\ndata 2\ns\n\n"
+        );
+        h.repo.harness.fast_import(stream.as_bytes()).unwrap();
+        let c = h.repo.harness.resolve(&name).unwrap().unwrap();
+        h.repo.harness.update_ref(&iref, &c, Some(&t)).unwrap();
+        assert!(end_turn(h).await.is_none());
+    })
+    .await;
+    assert_eq!(repaired_why(&c).await, Some(NotLanded::FinalRefused));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repaired_landing_says_the_run_was_interrupted() {
+    use fusor_protocol::journal::NotLanded;
+    let c = p_merged_then(Repo::new(), &[], "test -f done.txt", async |h: &H| {
+        h.cancel.cancel();
+        let _ = h.sup.end_run(fusor_supervisor::RunEnd::Interrupted).await;
+    })
+    .await;
+    assert_eq!(repaired_why(&c).await, Some(NotLanded::Interrupted));
 }

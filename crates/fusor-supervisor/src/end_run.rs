@@ -153,13 +153,13 @@ impl Supervisor {
                     self.end_sequence(false).await;
                 }
             }
-            RunEnd::Done if !stopped => {
-                // Whatever is still live is parked and reported, as at a limit, so the
-                // Final never lands over a run that had not finished (review m11).
+            RunEnd::Done if !stopped && !self.attended => {
+                // In `-p`, whatever is still live is parked and reported, as at a limit, so
+                // the Final never lands over a run that had not finished (review m11).
+                // Attended, live tasks stay as they are: Task 22 decides that exit (re-review
+                // N4).
                 self.run_limit("run_ended").await;
-                if !self.attended {
-                    self.end_sequence(false).await;
-                }
+                self.end_sequence(false).await;
             }
             _ => {}
         }
@@ -552,6 +552,10 @@ impl Supervisor {
     /// Ruling 64: every live task is cancelled with reason `interrupted`, and each driver is
     /// waited for (up to a minute), so each sidekick session ends and logs it.
     async fn interrupt_all(&self) {
+        // Recorded first, so a later reconcile can say why nothing landed (re-review N2).
+        let _ = self.journal(&JournalEntry::SupervisorStopped {
+            reason: "interrupted".into(),
+        });
         self.interrupt().await;
         let wait = async {
             loop {

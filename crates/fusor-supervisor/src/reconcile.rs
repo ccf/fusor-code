@@ -68,6 +68,13 @@ pub struct SessionReconciled {
     pub orphaned: Vec<TaskId>,
     /// The merges it finished, each with the Held landing that records it.
     pub merged: Vec<(TaskId, LandingId)>,
+    /// Of those, the ones its repair recorded, each with why its run did not land it, when
+    /// the journal says (re-review N2).
+    pub repaired: Vec<(
+        TaskId,
+        LandingId,
+        Option<fusor_protocol::journal::NotLanded>,
+    )>,
     /// The tasks left in Merge queue: no queue was finished, or an entry was parked.
     pub queued: Vec<TaskId>,
     /// What failed, each in the runtime's words.
@@ -456,7 +463,10 @@ impl Session<'_> {
             &self.id,
         )
         .map_err(|e| format!("reading the landings: {e}"))?;
-        rep.merged.extend(l.repair()?);
+        for (task, id, why) in l.repair()? {
+            rep.merged.push((task, id));
+            rep.repaired.push((task, id, why));
+        }
         rep.queued = fold_tasks(&self.entries()?)
             .into_iter()
             .filter(|(_, t)| t.state == TaskState::MergeQueue)

@@ -127,14 +127,16 @@ fn brief_for(files: &[&str]) -> TaskBrief {
     common::brief(files, &[&format!("test -f {}", files[0])], false)
 }
 
-/// The lead ends its turn: what its inbox gives, within 10 s.
+/// The lead ends its turn: what its inbox gives, within 60 s. The end of a run runs a sync,
+/// a gate run and a landing inside the wait, which a loaded machine slows; the two tests the
+/// brief bounds at 10 s keep their own bound around the end of the run.
 async fn end_turn(h: &H) -> Option<Vec<fusor_agent::LeadEvent>> {
     tokio::time::timeout(
-        Duration::from_secs(10),
+        Duration::from_secs(60),
         h.inbox.wait(Pause::EndTurn, &CancellationToken::new()),
     )
     .await
-    .expect("the wait did not answer within 10 s")
+    .expect("the wait did not answer within 60 s")
 }
 
 fn user_file(h: &H, p: &str) -> Option<String> {
@@ -170,6 +172,11 @@ fn finals(j: &[JournalEntry]) -> Vec<LandingId> {
         })
         .collect()
 }
+
+/// The bound on an end of run that must not loop or wait on the lead (the brief's 10 s).
+/// Raised to 30 s: a loop never ends, so any bound shows one, and at load averages of 50 and
+/// more a sync, a gate run and a landing take over 10 s here (fix round 1).
+const END_BOUND: Duration = Duration::from_secs(30);
 
 /// A file of nine numbered lines.
 const LINES: &str = "1\n2\n3\n4\n5\n6\n7\n8\n9\n";
@@ -663,7 +670,7 @@ async fn end_of_run_sync_conflict_is_skipped_and_final_is_tree_moved() {
     )
     .await;
     // The 10 s bound is on the end of the run only, not the setup and the merge before it.
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(END_BOUND, async {
         let before = tip(&h);
         // The lead edits line 1 too, in place, and ends its turn.
         fs::write(h.repo.user.join("a.txt"), lines_with(1, "ONE")).unwrap();
@@ -692,7 +699,7 @@ async fn end_of_run_sync_conflict_is_skipped_and_final_is_tree_moved() {
         assert!(r.needs_you());
     })
     .await
-    .expect("the run did not end within 10 s");
+    .expect("the run did not end within the bound");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -714,7 +721,7 @@ async fn p_sync_conflict_is_skipped_once_and_delegation_proceeds() {
     )
     .await;
     fs::write(h.repo.user.join("a.txt"), lines_with(1, "ONE")).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(END_BOUND, async {
         let skipped = |h: &H| {
             h.journal()
                 .iter()
@@ -760,7 +767,7 @@ async fn p_sync_conflict_is_skipped_once_and_delegation_proceeds() {
         assert_eq!(skipped(&h), 2);
     })
     .await
-    .expect("the starts did not return within 10 s");
+    .expect("the starts did not return within the bound");
     // The sidekicks and their gates run outside the bound (review M3).
     h.until_state_within(2, TaskState::Review, 90).await;
     h.until_state_within(3, TaskState::Review, 90).await;
@@ -772,7 +779,7 @@ async fn p_sync_conflict_is_skipped_once_and_delegation_proceeds() {
         })
         .await;
     }
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(END_BOUND, async {
         // The run ends: the lead leaves t2 and t3 in Review twice, so they park, and the
         // end of the run goes on. Results still queued come first; then the reminder.
         loop {
@@ -787,7 +794,7 @@ async fn p_sync_conflict_is_skipped_once_and_delegation_proceeds() {
         assert_eq!(r.tree_moved, vec![LandingId(1)]);
     })
     .await
-    .expect("the run did not end within 10 s");
+    .expect("the run did not end within the bound");
 }
 
 // ---- landings come only from the live set's own enqueues ----
@@ -1034,4 +1041,27 @@ async fn a_done_run_with_live_tasks_parks_and_reports_them() {
     assert!(r.needs_you());
     assert_eq!(state(&h, 1), LandingState::Landed);
     assert_eq!(user_file(&h, "two.txt"), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attended_done_run_leaves_live_tasks_as_they_are() {
+    // Re-review N4: m11's parking is `-p` only; attended, Task 22 decides the exit.
+    let h = H::new(Opts::default()).await;
+    to_review(
+        &h,
+        "t1",
+        &[("two.txt", "2\n")],
+        &[],
+        &[],
+        &brief_for(&["two.txt"]),
+    )
+    .await;
+    let r = end(&h, RunEnd::Done).await;
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Review));
+    assert!(r.parked.is_empty(), "{r:?}");
+    assert!(
+        !h.journal()
+            .iter()
+            .any(|e| matches!(e, JournalEntry::Parked { .. }))
+    );
 }

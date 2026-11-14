@@ -41,7 +41,7 @@ use fusor_git::snapshot;
 use fusor_git::{Caps, HarnessRepo, LandingLock, UserRepo, diff};
 use fusor_protocol::BlobRef;
 use fusor_protocol::journal::{
-    BranchState, FileChange, HoldReason, JournalEntry, LandMode, LandingId, LandingKind,
+    BranchState, FileChange, HoldReason, JournalEntry, LandMode, LandingId, LandingKind, NotLanded,
 };
 use fusor_protocol::plan::{Plan, PlanEntry, StepStatus};
 use fusor_protocol::task::{Flag, GitSha, ProtectedClass, StepId, TaskBrief, TaskId};
@@ -374,6 +374,8 @@ pub struct Landings<'a> {
     task_steps: BTreeMap<TaskId, StepId>,
     /// An ended session's Merged tasks that no landing covers, with their merged flags.
     uncovered: Vec<MergedEntry>,
+    /// Why an ended `-p` session's run did not land what it merged, when its journal says.
+    not_landed: Option<NotLanded>,
     /// Run by a revert after its restores and before its `LandingReverted`, for tests.
     #[cfg(feature = "test-util")]
     before_reverted: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
@@ -1014,6 +1016,14 @@ pub fn revert_stage_dir(user_root: &Path, session_tag: &str, landing: LandingId)
     user_root.join(format!(".fusor-{session_tag}-{landing}-revert.stage"))
 }
 
+/// Why a run did not land, as the journal writes it.
+pub fn not_landed_name(n: NotLanded) -> String {
+    serde_json::to_value(n)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
 /// A hold reason's name, as the journal writes it.
 pub fn reason_name(r: &HoldReason) -> String {
     serde_json::to_value(r)
@@ -1037,7 +1047,16 @@ pub(crate) fn reason_lines(r: &HoldReason, flags: &[Flag]) -> Vec<String> {
         }
     };
     match r {
-        HoldReason::Flagged(fl) | HoldReason::Reconciled { flags: fl } => flag_lines(fl, &mut out),
+        HoldReason::Flagged(fl) => flag_lines(fl, &mut out),
+        HoldReason::Reconciled {
+            flags: fl,
+            not_landed,
+        } => {
+            if let Some(n) = not_landed {
+                out.push(format!("not landed by its run: {}", not_landed_name(*n)));
+            }
+            flag_lines(fl, &mut out)
+        }
         HoldReason::GateOverride | HoldReason::Requested => flag_lines(flags, &mut out),
         HoldReason::TreeMoved {
             paths,
@@ -1092,6 +1111,7 @@ impl<'a> Landings<'a> {
             refused: Mutex::new(Vec::new()),
             task_steps: BTreeMap::new(),
             uncovered: Vec::new(),
+            not_landed: None,
             #[cfg(feature = "test-util")]
             before_reverted: Mutex::new(None),
             run: tokio::sync::Mutex::new(()),
@@ -1309,6 +1329,7 @@ impl<'a> Landings<'a> {
             .collect();
         let mut l = Landings::new(Box::new(host), ctx);
         l.uncovered = uncovered;
+        l.not_landed = fold.not_landed;
         l.task_steps = std::mem::take(&mut fold.steps);
         *lock_recs(&l.recs) = recs;
         *crate::supervisor::lock(&l.known) = fold.known;
@@ -1840,7 +1861,9 @@ impl<'a> Landings<'a> {
     /// flags approves nothing.
     fn approve(&self, rec: &Rec, reason: &HoldReason) -> Result<(), LandingError> {
         let (flags, requested) = match reason {
-            HoldReason::Flagged(fl) | HoldReason::Reconciled { flags: fl } => (fl.clone(), false),
+            HoldReason::Flagged(fl) | HoldReason::Reconciled { flags: fl, .. } => {
+                (fl.clone(), false)
+            }
             HoldReason::GateOverride => (vec![Flag::GateOverride], false),
             HoldReason::Requested => (Vec::new(), true),
             _ => return Ok(()),
@@ -2393,6 +2416,15 @@ impl<'a> Landings<'a> {
     /// so only the user lands it. Refused on a live session's set, whose landings only its
     /// own merges enqueue (Task 19).
     pub fn enqueue_reconciled(&self, m: &MergedEntry) -> Result<LandingId, String> {
+        self.enqueue_reconciled_why(m, None)
+    }
+
+    /// [`Landings::enqueue_reconciled`], with why the run did not land it.
+    fn enqueue_reconciled_why(
+        &self,
+        m: &MergedEntry,
+        not_landed: Option<NotLanded>,
+    ) -> Result<LandingId, String> {
         if self.host.is_live() {
             return Err(
                 "a live session's landings are enqueued only by its own merges; reconcile \
@@ -2432,6 +2464,7 @@ impl<'a> Landings<'a> {
             id,
             HoldReason::Reconciled {
                 flags: m.flags.clone(),
+                not_landed,
             },
             None,
         )
@@ -2442,8 +2475,11 @@ impl<'a> Landings<'a> {
     /// Repairs what a crash can leave between a merge and its landing record in an ended
     /// session (Task 19 review M1 and m8): each Merged task that no landing covers is
     /// recorded as a Held `Reconciled` landing, and each `Merge` landing left Queued is held
-    /// `Reconciled` with its flags, so only the user lands either. Refused on a live set.
-    pub fn repair(&self) -> Result<Vec<(TaskId, LandingId)>, String> {
+    /// `Reconciled` with its flags, so only the user lands either. A `-p` run's Merged task
+    /// that its run did not land carries why: its final gates failed twice, its Final was
+    /// refused, or it was interrupted (re-review N2). Refused on a live set. Returns each
+    /// repair with the reason it carries.
+    pub fn repair(&self) -> Result<Vec<(TaskId, LandingId, Option<NotLanded>)>, String> {
         if self.host.is_live() {
             return Err("reconcile repairs only an ended session's landings".into());
         }
@@ -2457,13 +2493,21 @@ impl<'a> Landings<'a> {
             })
             .collect();
         for (id, task, flags) in queued {
-            self.hold(id, HoldReason::Reconciled { flags }, None)
-                .map_err(|e| e.to_string())?;
-            out.push((task, id));
+            self.hold(
+                id,
+                HoldReason::Reconciled {
+                    flags,
+                    not_landed: None,
+                },
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+            out.push((task, id, None));
         }
         let covered = self.covered();
         for m in self.uncovered.iter().filter(|m| !covered.contains(&m.task)) {
-            out.push((m.task, self.enqueue_reconciled(m)?));
+            let id = self.enqueue_reconciled_why(m, self.not_landed)?;
+            out.push((m.task, id, self.not_landed));
         }
         Ok(out)
     }
@@ -3614,6 +3658,9 @@ struct Fold {
     states: BTreeMap<TaskId, fusor_protocol::task::TaskState>,
     /// Each task's result flags, with `GateOverride` when its gates were overridden.
     result_flags: BTreeMap<TaskId, Vec<Flag>>,
+    /// Why a `-p` run ended without landing: the last of a failed `FinalGates` (cleared by a
+    /// later pass), a `FinalRefused` and an interrupt, in journal order.
+    not_landed: Option<NotLanded>,
 }
 
 impl Fold {
@@ -3646,6 +3693,8 @@ impl Fold {
         let mut merges: BTreeMap<TaskId, (GitSha, GitSha)> = BTreeMap::new();
         let mut refused = Vec::new();
         let mut states = BTreeMap::new();
+        let mut not_landed: Option<NotLanded> = None;
+        let mut unattended = false;
         for e in entries {
             match e {
                 JournalEntry::SessionInit {
@@ -3654,8 +3703,10 @@ impl Fold {
                     branch,
                     land,
                     approve_exec_config,
+                    attended,
                     ..
                 } => {
+                    unattended = !*attended;
                     init = Some((
                         integration_ref.clone(),
                         branch.clone(),
@@ -3850,11 +3901,23 @@ impl Fold {
                 JournalEntry::TaskMoved { task, to, .. } => {
                     states.insert(*task, *to);
                 }
-                JournalEntry::FinalRefused { tip, tasks, reason } => refused.push(RefusedFinal {
-                    tip: tip.clone(),
-                    tasks: tasks.clone(),
-                    reason: reason.clone(),
-                }),
+                JournalEntry::FinalGates { passed, .. } => {
+                    not_landed = (!passed).then_some(NotLanded::FinalGatesFailed);
+                }
+                JournalEntry::Cancelled { reason, .. }
+                | JournalEntry::SupervisorStopped { reason }
+                    if reason == "interrupted" =>
+                {
+                    not_landed = Some(NotLanded::Interrupted);
+                }
+                JournalEntry::FinalRefused { tip, tasks, reason } => {
+                    not_landed = Some(NotLanded::FinalRefused);
+                    refused.push(RefusedFinal {
+                        tip: tip.clone(),
+                        tasks: tasks.clone(),
+                        reason: reason.clone(),
+                    })
+                }
                 JournalEntry::LandingApproved {
                     landing,
                     flags: fl,
@@ -3912,6 +3975,7 @@ impl Fold {
             refused,
             steps,
             states,
+            not_landed: not_landed.filter(|_| unattended),
             result_flags: {
                 let mut out = flags;
                 for t in overridden {

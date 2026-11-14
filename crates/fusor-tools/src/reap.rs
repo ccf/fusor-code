@@ -127,18 +127,47 @@ impl TaskMark {
         let one = |m: &std::fs::Metadata| {
             m.file_type().is_file() && m.nlink() == 1 && FileId::of(m) == want
         };
-        // The run directory, opened from `root` with `O_NOFOLLOW` at every step.
-        let (Some(parent), Some(name)) = (run_dir.parent(), run_dir.file_name()) else {
-            return Ok(None);
+        // The run directory, opened from `root` one name at a time with `O_DIRECTORY`,
+        // `O_NOFOLLOW` and `O_NONBLOCK`, so a link is refused and a FIFO put where a
+        // directory should be is never waited on (re-review N1).
+        let rel = run_dir.strip_prefix(root.path()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{} is not under the tasks root {}",
+                    run_dir.display(),
+                    root.path().display()
+                ),
+            )
+        })?;
+        let dir_flags = libc::O_RDONLY
+            | libc::O_DIRECTORY
+            | libc::O_NOFOLLOW
+            | libc::O_NONBLOCK
+            | libc::O_CLOEXEC;
+        let mut dir = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
+                .open(root.path())?
         };
-        let dir = match open_read(root, parent, Path::new(name)) {
-            Ok(d) => d,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        if !dir.metadata()?.is_dir() {
-            return Ok(None);
+        for c in rel.components() {
+            let std::path::Component::Normal(n) = c else {
+                return Ok(None);
+            };
+            let n = std::ffi::CString::new(n.as_encoded_bytes()).map_err(io::Error::other)?;
+            // SAFETY: `dir` is an open directory and `n` NUL-terminated.
+            let fd = unsafe { libc::openat(dir.as_raw_fd(), n.as_ptr(), dir_flags) };
+            if fd < 0 {
+                let e = io::Error::last_os_error();
+                return match e.raw_os_error() {
+                    Some(libc::ENOENT) | Some(libc::ELOOP) | Some(libc::ENOTDIR) => Ok(None),
+                    _ => Err(e),
+                };
+            }
+            // SAFETY: `fd` was just returned by `openat`.
+            dir = unsafe { <File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
         }
         let c_name = std::ffi::CString::new(MARK_FILE).map_err(io::Error::other)?;
         // `lstat` first, so a file that is not the marker (a FIFO among them) is never opened.
@@ -1538,6 +1567,28 @@ mod tests {
         let run = fusor_git::task_fs::create_private_dir(&root, root.path(), "t1").unwrap();
         let m = TaskMark::create(&root, &run, mark).unwrap();
         (t, run, m)
+    }
+
+    #[test]
+    fn a_fifo_as_the_run_directory_never_blocks_the_reopen() {
+        // Re-review N1: a FIFO where the run directory (`<s>/t1`, `.gates/<n>`) should be is
+        // never waited on.
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().canonicalize().unwrap();
+        let run = dir.join("t1");
+        let c = std::ffi::CString::new(run.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c` is NUL-terminated.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let root = TasksRoot::open(&dir).unwrap();
+            let r = TaskMark::open(&root, &run, "s/t1", (1, 1)).map(|m| m.is_none());
+            let _ = tx.send(r);
+        });
+        let r = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the reopen blocked on a FIFO run directory");
+        assert!(r.unwrap_or(true), "a FIFO run directory gave a marker");
     }
 
     #[test]

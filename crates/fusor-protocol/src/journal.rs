@@ -172,9 +172,26 @@ pub enum HoldReason {
         landed_paths: Vec<PathBuf>,
     },
     Requested,
+    /// A merge reconcile finished or repaired, with its flags. `not_landed`: why the run
+    /// that merged it did not land it, when the journal says (Task 19 re-review N2); absent
+    /// in journals written before.
     Reconciled {
         flags: Vec<Flag>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        not_landed: Option<NotLanded>,
     },
+}
+
+/// Why a `-p` run ended without landing what it merged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotLanded {
+    /// The final gates failed twice (Ruling 54).
+    FinalGatesFailed,
+    /// The `Final` landing was refused before it was queued.
+    FinalRefused,
+    /// The run was interrupted (Ruling 64).
+    Interrupted,
 }
 
 /// A journalled answer to an approval prompt.
