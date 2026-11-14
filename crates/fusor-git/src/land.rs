@@ -579,7 +579,8 @@ fn stage_name(root: &Path, stage: &Stage) -> io::Result<Vec<u8>> {
 
 /// Whether `name` is a landing stage's name, `.fusor-*.stage`, once folded
 /// ([`fold::fold_bytes`]): a case-insensitive filesystem resolves `.FUSOR-…STAGE` to the same
-/// directory, and APFS resolves `.fu\u{17f}or-….\u{17f}tage` (the long s) too.
+/// directory, and APFS, which folds case fully, resolves `.fu\u{17f}or-….\u{17f}tage` (the long
+/// s) and `.fusor-….\u{fb06}age` (the `st` ligature) too.
 fn is_stage_name(name: &[u8]) -> bool {
     let n = fold::fold_bytes(name);
     n.len() > ".fusor-.stage".len()

@@ -1149,14 +1149,15 @@ fn a_plan_path_inside_any_stage_is_refused_in_any_case() {
 
 #[test]
 fn a_plan_path_inside_a_stage_spelled_with_a_long_s_is_refused() {
-    // APFS folds U+017F to `s`, so `.fu\u{17f}or-…\u{17f}tage` is the live stage there. Neither
-    // name holds a `k`, so the Kelvin sign has no stage spelling. On a case-sensitive
-    // filesystem these are other directories, and refusing them only fails closed.
+    // APFS folds case fully: U+017F is `s` and the U+FB06 ligature is `st`, so
+    // `.fu\u{17f}or-…\u{17f}tage` and `.fusor-….\u{fb06}age` are the live stage there. On a
+    // case-sensitive filesystem these are other directories, and refusing them only fails closed.
     let env = setup(&[]);
     for path in [
         ".fu\u{17f}or-9f3c2a71d0e4-L1.\u{17f}tage/0",
         ".fusor-9f3c2a71d0e4-L1.\u{17f}tage/0",
         ".FU\u{17f}OR-other-L7.STAGE/x",
+        ".fusor-x.\u{fb06}age/0",
     ] {
         let files = vec![env.change(path, None, Some((FILE, b"x\n")))];
         match env.apply(&files) {
@@ -2343,8 +2344,8 @@ fn a_changed_root_gitattributes_with_a_filter_covers_the_whole_tree() {
 #[test]
 fn a_new_gitattributes_spelled_with_a_long_s_keeps_its_subtree_out() {
     // APFS folds U+017F to `s`, so git in the user's checkout reads `.gitattribute\u{17f}` as
-    // `.gitattributes`. The name holds no `k`, so the Kelvin sign has no spelling of it. On a
-    // case-sensitive filesystem git ignores the file, and holding the subtree fails closed.
+    // `.gitattributes`. On a case-sensitive filesystem git ignores the file, and holding the
+    // subtree fails closed.
     let env = setup(&[]);
     put(
         &env.dir,
@@ -2404,6 +2405,41 @@ fn a_committed_gitattributes_spelled_with_a_long_s_is_still_checked() {
     assert!(filtered(&snap, "README.md"), "{:?}", snap.flags);
     assert!(!in_harness(&env, b"KEY LONG S\n"));
     assert!(!in_harness(&env, b"edited readme long s\n"));
+}
+
+#[test]
+fn a_committed_gitattributes_in_upper_case_is_still_checked() {
+    // Review m1: on bb45328 the guard matched `.GITATTRIBUTES` by ASCII case and then exempted
+    // it as committed, though `check-attr --source=<base>` reads only the exact name.
+    let env = setup(&[(".GITATTRIBUTES", FILE, b"secret/** filter=git-crypt\n")]);
+    put(&env.dir, "secret/key", FILE, b"KEY UPPER\n");
+    let snap = env.snapshot();
+    assert!(in_tree(&env, &snap, "secret/key").is_none());
+    assert!(filtered(&snap, "secret/key"), "{:?}", snap.flags);
+    assert!(!in_harness(&env, b"KEY UPPER\n"));
+}
+
+#[test]
+fn a_gitignore_in_upper_case_keeps_what_it_ignores_out() {
+    // Review m2: git in a case-insensitive checkout reads `.GITIGNORE` as `.gitignore`. On a
+    // case-sensitive filesystem git does not, and leaving the files out only fails closed.
+    let env = setup(&[]);
+    put(&env.dir, ".GITIGNORE", FILE, b"local.cfg\n");
+    put(&env.dir, "local.cfg", FILE, b"LOCAL SETTING\n");
+    put(&env.dir, "sub/.gitignor\u{e9}", FILE, b"other.cfg\n");
+    put(&env.dir, "sub/other.cfg", FILE, b"OTHER\n");
+    put(&env.dir, "kept.txt", FILE, b"kept\n");
+    let snap = env.snapshot();
+    assert!(
+        in_tree(&env, &snap, "local.cfg").is_none(),
+        "{:?}",
+        snap.flags
+    );
+    assert!(!in_harness(&env, b"LOCAL SETTING\n"));
+    assert!(in_tree(&env, &snap, ".GITIGNORE").is_some());
+    assert!(in_tree(&env, &snap, "kept.txt").is_some());
+    // A name that only looks alike is not an ignore file.
+    assert!(in_tree(&env, &snap, "sub/other.cfg").is_some());
 }
 
 #[test]

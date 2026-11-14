@@ -261,7 +261,7 @@ mod tests {
             vec![paths(&["README", "readme"])]
         );
         assert!(collisions_of(paths(&["a/b", "a/c", "b"])).is_empty());
-        // APFS folds the long s to `s` and the Kelvin sign to `k`.
+        // APFS folds case fully: among others the long s is `s`, the Kelvin sign `k`.
         assert_eq!(
             collisions_of(paths(&["build.rs", "build.r\u{17f}"])),
             vec![paths(&["build.rs", "build.r\u{17f}"])]

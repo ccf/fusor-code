@@ -57,7 +57,7 @@ fn gitmodules_forms_are_their_own_class() {
         "GITMOD~4",
         "gi7eba~1",
         "x\\.gitmodules",
-        // APFS folds the long s to `s`: `.gitmodule\u{17f}` opens `.gitmodules`.
+        // APFS folds case fully, so `.gitmodule\u{17f}` (the long s) opens `.gitmodules`.
         ".gitmodule\u{17f}",
         ".GITMODULE\u{17f}",
         "gitmod~1\\.gitmodule\u{17f}",

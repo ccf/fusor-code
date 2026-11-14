@@ -1157,13 +1157,16 @@ impl Walker<'_, '_> {
                 cap: self.caps.entries,
             }));
         }
-        let mut pushed = false;
-        if !in_ignored && names.iter().any(|n| n == b".gitignore") {
-            match self.read_gitignore(dir, prefix)? {
-                Rules::Read(gi) => {
-                    self.ignore.dirs.push(gi);
-                    pushed = true;
-                }
+        // Every name a case-folding filesystem opens as `.gitignore` (`.GITIGNORE`): git in such
+        // a checkout reads its rules. Where names do not fold, git reads only the exact name,
+        // and the others' rules only leave more out.
+        let mut read = Vec::new();
+        let ignore_files = names
+            .iter()
+            .filter(|n| !in_ignored && fold::fold_bytes(n) == ".gitignore");
+        for name in ignore_files {
+            match self.read_gitignore(dir, prefix, name)? {
+                Rules::Read(gi) => read.push(gi),
                 Rules::None => {}
                 // Keeping the whole tree at its base would look like "no changes", so at the
                 // root the capture fails, saying what to fix.
@@ -1179,6 +1182,8 @@ impl Walker<'_, '_> {
                 }
             }
         }
+        let pushed = read.len();
+        self.ignore.dirs.extend(read);
         let mut tainted = false;
         if self.guard_attrs {
             // Every name a case-folding filesystem opens as `.gitattributes`, the long s
@@ -1198,9 +1203,7 @@ impl Walker<'_, '_> {
         if tainted {
             self.attrs_taint.pop();
         }
-        if pushed {
-            self.ignore.dirs.pop();
-        }
+        self.ignore.dirs.truncate(self.ignore.dirs.len() - pushed);
         result
     }
 
@@ -1251,15 +1254,13 @@ impl Walker<'_, '_> {
         Ok(())
     }
 
-    /// Reads `<prefix>.gitignore` as data through `dir`. Like git, never through a link: a
-    /// symlinked one is flagged and not followed (the link itself is captured as a link).
-    /// Reads `<prefix>.gitignore` as data through `dir`. Like git, never through a link: a
-    /// symlinked one is flagged and not followed (the link itself is captured as a link), and
-    /// the directory is walked without it. Rules that cannot be read safely (on another device,
+    /// Reads `<prefix><name>` (a `.gitignore`, spelled as listed) as data through `dir`. Like
+    /// git, never through a link: a symlinked one is flagged and not followed (the link itself
+    /// is captured as a link), and the directory is walked without it. Rules that cannot be read safely (on another device,
     /// over the size cap, not a regular file, changed or unreadable) are never read and keep
     /// the whole directory at its base: walking it without them could capture what they ignore.
-    fn read_gitignore(&mut self, dir: &Dir, prefix: &[u8]) -> Result<Rules, Fatal> {
-        let path = join(prefix, b".gitignore");
+    fn read_gitignore(&mut self, dir: &Dir, prefix: &[u8], name: &[u8]) -> Result<Rules, Fatal> {
+        let path = join(prefix, name);
         let cap = self.caps.per_file.min(MAX_IGNORE_FILE);
         let refuse = |r: &str| Skip::Refuse(r.to_owned());
         // `Skip::from` makes running out of descriptors fatal; anything else refuses the rules.
@@ -1269,7 +1270,7 @@ impl Walker<'_, '_> {
                 Skip::Refuse(r) => Skip::Refuse(format!("could not be read ({r})")),
                 fatal => fatal,
             };
-            let st = dir.lstat(b".gitignore").map_err(unreadable)?;
+            let st = dir.lstat(name).map_err(unreadable)?;
             if crosses_device(self.root_dev, &st) {
                 self.flag(Flag::CrossDevice {
                     path: path_buf(&path),
@@ -1293,7 +1294,7 @@ impl Walker<'_, '_> {
                 return Ok(Rules::KeepBase(format!("is over {cap} bytes")));
             }
             (self.hook)(&path_buf(&path));
-            let f = dir.open_file(b".gitignore").map_err(unreadable)?;
+            let f = dir.open_file(name).map_err(unreadable)?;
             let fst = walk::fstat(&f).map_err(unreadable)?;
             if !fst.same_file(&st) || fst.size > cap {
                 return Err(refuse("changed while being read"));

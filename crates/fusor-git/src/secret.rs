@@ -91,7 +91,8 @@ mod tests {
             "h/.gnupg/pubring.kbx",
             ".aws/config",
             "x/.docker/config.json",
-            // APFS opens these as the ASCII names: the long s is `s`, the Kelvin sign `k`.
+            // APFS folds case fully, so it opens these as the ASCII names: the long s is `s`,
+            // the Kelvin sign `k`, `\u{df}` is `ss` and the `\u{fb06}` ligature `st`.
             ".git-credential\u{17f}",
             "id_r\u{17f}a",
             ".aw\u{17f}/config",
@@ -99,6 +100,8 @@ mod tests {
             "x.\u{212A}EY",
             "a.\u{212A}ey\u{17f}tore",
             "x/.doc\u{212A}er/config.json",
+            ".\u{df}h/config",
+            "a.key\u{fb06}ore",
         ] {
             assert!(is_secret_name(Path::new(p)), "{p}");
         }
