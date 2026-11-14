@@ -122,6 +122,9 @@ pub(crate) struct Task {
     /// The identity of the task's queue entry, while it has one: each move into Merge queue
     /// makes a new entry, so a merge run of an entry withdrawn since writes nothing (PR #47).
     pub queue_entry: Option<u64>,
+    /// The cancel token of that entry, a child of the task's: withdrawing the entry cancels
+    /// it, so a run of the entry stops waiting on an ask or a gate run at once.
+    pub entry_cancel: Option<tokio_util::sync::CancellationToken>,
     /// The `exec_key` whose deferral the lead was last told of: a re-ask that nobody can
     /// answer again is silent, so it never wakes the lead again (Task 17).
     pub deferral_told: Option<String>,

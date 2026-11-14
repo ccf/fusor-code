@@ -273,8 +273,9 @@ pub struct Supervisor {
     before_idle: Mutex<Option<IdleHook>>,
     /// Run by a driver before it captures a task's work, for tests.
     before_capture: Mutex<Option<IdleHook>>,
-    /// Run by a driver between a Query's move to Delivered and its result, for tests.
-    before_delivery: Mutex<Option<IdleHook>>,
+    /// Run between a task's move and its result reaching the lead (a Query's move to
+    /// Delivered, an Edit's gates deciding, a changed patch ID's move to Review), for tests.
+    pub(crate) before_delivery: Mutex<Option<IdleHook>>,
     /// An error `compute_flags` returns instead of computing, for tests.
     pub(crate) flags_fault: Mutex<Option<String>>,
     /// Wakes the merge queue's task when an entry arrives or the queue is let go.
@@ -1118,6 +1119,7 @@ impl Supervisor {
                 overridden: None,
                 merge_deferred: false,
                 queue_entry: None,
+                entry_cancel: None,
                 deferral_told: None,
                 rebased: 0,
                 brief,
@@ -2345,6 +2347,22 @@ impl Supervisor {
         mode: GateMode,
     ) -> Option<GateReport> {
         let token = lock(&self.state).tasks.get(&id)?.cancel.clone();
+        self.one_gate_run_on(id, set, at, baseline, mode, &token)
+            .await
+    }
+
+    /// [`Self::one_gate_run`] cancelled by `token` (a merge-queue entry's, a child of the
+    /// task's) rather than the task's own.
+    pub(crate) async fn one_gate_run_on(
+        &self,
+        id: TaskId,
+        set: &GateSet,
+        at: &GitSha,
+        baseline: &mut Baseline,
+        mode: GateMode,
+        token: &CancellationToken,
+    ) -> Option<GateReport> {
+        let token = token.clone();
         let _slot = tokio::select! {
             p = self.gate_slot.clone().acquire_owned() => p.ok()?,
             _ = token.cancelled() => return None,

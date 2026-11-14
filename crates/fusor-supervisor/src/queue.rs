@@ -475,6 +475,7 @@ impl Supervisor {
         let entry = st.queue.last_entry;
         if let Some(t) = st.tasks.get_mut(&task) {
             t.queue_entry = Some(entry);
+            t.entry_cancel = Some(t.cancel.child_token());
         }
         st.queue.entries.push_back(task);
         Self::requeue_deferred_locked(st);
@@ -517,6 +518,11 @@ impl Supervisor {
         if let Some(t) = st.tasks.get_mut(&task) {
             t.merge_deferred = false;
             t.queue_entry = None;
+            // A run of this entry stops waiting at once: its ask is dropped, and its gate run
+            // is killed by its mark and reaped.
+            if let Some(c) = t.entry_cancel.take() {
+                c.cancel();
+            }
         }
     }
 
@@ -697,7 +703,7 @@ impl Supervisor {
             head,
             flags: t.flags.clone(),
             overridden,
-            token: t.cancel.clone(),
+            token: t.entry_cancel.clone().unwrap_or_else(|| t.cancel.clone()),
         })
     }
 
@@ -1272,6 +1278,8 @@ impl Supervisor {
             let Some(t) = st.tasks.get_mut(&id) else {
                 return;
             };
+            // Nothing is delivered until the fresh packet is: accept waits for it (Ruling 37).
+            t.delivered = false;
             t.reviewed = Some((tip.clone(), commit.clone()));
             t.head = Some(commit.clone());
             t.checks.clone()
@@ -1312,6 +1320,10 @@ impl Supervisor {
             checks: events::checks_line(&order, &checks),
             notes,
         };
+        let hook = lock(&self.before_delivery).as_ref().map(|h| h(id));
+        if let Some(h) = hook {
+            h.await;
+        }
         self.hand_back(
             id,
             TaskState::Review,
@@ -1343,7 +1355,7 @@ impl Supervisor {
         }
         let mut baseline = Baseline::new(tip.clone());
         let Some(b) = self
-            .one_gate_run(id, &set, tip, &mut baseline, GateMode::Baseline)
+            .one_gate_run_on(id, &set, tip, &mut baseline, GateMode::Baseline, &e.token)
             .await
         else {
             return Gated::Stop;
@@ -1355,8 +1367,16 @@ impl Supervisor {
                 if !Self::current_locked(&st, id) {
                     return Gated::Stop;
                 }
+                // Only the checks that could not run: at the tip the task's own acceptance
+                // commands fail as a matter of course (its work is not there yet), and an
+                // override must never cover them.
                 if let Some(t) = st.tasks.get_mut(&id) {
-                    t.merge_checks = b.checks.clone();
+                    t.merge_checks = b
+                        .checks
+                        .iter()
+                        .filter(|(_, o)| **o == CheckOutcome::Infra)
+                        .map(|(c, o)| (c.clone(), *o))
+                        .collect();
                 }
             }
             let logs = self.store_gate_logs(id, &b, &order).await;
@@ -1392,7 +1412,14 @@ impl Supervisor {
             }
         };
         let r = self
-            .one_gate_run(id, &set, &gc.sha, &mut baseline, GateMode::Compare)
+            .one_gate_run_on(
+                id,
+                &set,
+                &gc.sha,
+                &mut baseline,
+                GateMode::Compare,
+                &e.token,
+            )
             .await;
         let h = self.harness.clone();
         if let Some(Err(e)) = blocking(move || gc.release(&h)).await {

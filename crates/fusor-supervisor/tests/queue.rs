@@ -5,6 +5,7 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -105,10 +106,7 @@ async fn until(what: &str, mut f: impl FnMut() -> bool) {
 }
 
 async fn until_state(h: &H, task: u32, s: TaskState) {
-    until(&format!("t{task} in {s:?}"), || {
-        h.sup.task_state(TaskId(task)) == Some(s)
-    })
-    .await;
+    h.until_state_within(task, s, 90).await;
 }
 
 /// Every event queued for the lead so far, joined, without waiting.
@@ -555,6 +553,44 @@ async fn changed_patch_id_goes_back_to_review() {
     until_state(&h, 2, TaskState::Merged).await;
     let f = blob_at(&h, &tip(&h), "f.txt").unwrap();
     assert!(f.contains("three\n") && f.contains("five\n"), "{f}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn accept_waits_for_the_rebased_packet() {
+    // Back in Review after a changed patch ID, t2 cannot be accepted until the fresh packet
+    // of the rebased change has reached the lead (Ruling 37).
+    let h = with_lines(Opts::default()).await;
+    let three = LINES.replace("3\n", "three\n");
+    let five = LINES.replace("5\n", "five\n");
+    to_review(&h, "t1", &[("f.txt", &three)], "grep -q three f.txt").await;
+    to_review(&h, "t2", &[("f.txt", &five)], "grep -q five f.txt").await;
+    accept(&h, "t1").await;
+    until_state(&h, 1, TaskState::Merged).await;
+    let (armed, release) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+    let (a, r) = (armed.clone(), release.clone());
+    h.sup.set_before_delivery(Box::new(move |_| {
+        let (a, r) = (a.clone(), r.clone());
+        Box::pin(async move {
+            if !a.swap(false, Ordering::SeqCst) {
+                return;
+            }
+            r.notified().await
+        })
+    }));
+    armed.store(true, Ordering::SeqCst);
+    accept(&h, "t2").await;
+    until_state(&h, 2, TaskState::Review).await;
+    until("the packet to be held", || !armed.load(Ordering::SeqCst)).await;
+    let out = review(&h, "accept", "t2", json!({})).await;
+    assert!(
+        out.is_error,
+        "accepted before the fresh packet: {}",
+        out.content
+    );
+    release.notify_one();
+    until_event(&h, "task=\"t2\" state=\"review\"").await;
+    accept(&h, "t2").await;
+    until_state(&h, 2, TaskState::Merged).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1152,6 +1188,106 @@ async fn a_stale_merge_run_never_writes_over_a_new_entry() {
     assert_eq!(tip(&h), moved_tip);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_withdrawn_entry_frees_the_queue_at_once() {
+    // t1's merge-time ask stays open for good. Its step is superseded, and the lead takes it
+    // over and finishes: the withdrawal cancels the old run's ask, so the new entry runs
+    // (and merges once kept) while that ask is still unanswered.
+    let approver = Scripted::yes();
+    let held = Arc::new(Notify::new());
+    *approver.hold_next.lock().unwrap() = Some(held.clone());
+    let h = H::new(Opts {
+        approver: Some(approver),
+        ..Opts::default()
+    })
+    .await;
+    let s = to_review_with(&h, "t1", BUILD, &build_brief()).await;
+    accept(&h, "t1").await;
+    until("the merge-time ask", || runtime_asks(&h).len() == 1).await;
+    let out = h
+        .tool(
+            "Plan",
+            json!({"action": "supersede", "step": s, "reason": "redo"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    let out = review(&h, "take_over", "t1", json!({})).await;
+    assert!(!out.is_error, "{}", out.content);
+    let newer = "fn main() { new() }\n";
+    std::fs::write(h.task_dir(1).join("work/build.rs"), newer).unwrap();
+    let out = review(&h, "finish_takeover", "t1", json!({})).await;
+    assert!(!out.is_error, "{}", out.content);
+    // The new entry runs: its own step is superseded, so it waits for the lead (the first
+    // Superseded is the withdrawal of the old entry).
+    until("the new entry to leave the queue", || {
+        moves(&h.journal())
+            .iter()
+            .filter(|m| m.0 == TaskId(1) && m.3 == "Superseded")
+            .count()
+            == 2
+    })
+    .await;
+    until("t1's takeover result", || {
+        h.journal()
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    JournalEntry::TaskResult {
+                        task: TaskId(1),
+                        ..
+                    }
+                )
+            })
+            .count()
+            >= 2
+    })
+    .await;
+    let out = review(&h, "keep_superseded", "t1", json!({})).await;
+    assert!(!out.is_error, "{}", out.content);
+    until_state(&h, 1, TaskState::Merged).await;
+    assert_eq!(blob_at(&h, &tip(&h), "build.rs").as_deref(), Some(newer));
+    // The first ask was never answered, and nothing came of it.
+    assert_eq!(runtime_asks(&h).len(), 2);
+    assert!(!drain(&h).await.contains("nobody could answer"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_withdrawn_entry_kills_its_gate_run() {
+    // A merge's gate run, slow at the tip, is killed and reaped as soon as its entry is
+    // withdrawn by a supersede (no cancel of the task), and the queue is free at once.
+    let h = H::new(Opts::default()).await;
+    let slow = h.repo.root.join("slow");
+    let s = to_review(&h, "t1", &[("a.txt", "a\n")], &slow_command(&slow)).await;
+    std::fs::write(&slow, "").unwrap();
+    let runs = h
+        .journal()
+        .iter()
+        .filter(|e| matches!(e, JournalEntry::GateRun { .. }))
+        .count();
+    accept(&h, "t1").await;
+    until("the merge's gates", || {
+        h.journal()
+            .iter()
+            .filter(|e| matches!(e, JournalEntry::GateRun { .. }))
+            .count()
+            > runs
+    })
+    .await;
+    let started = std::time::Instant::now();
+    let out = h
+        .tool(
+            "Plan",
+            json!({"action": "supersede", "step": s, "reason": "redo"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::LeadDecision));
+    until("the merge to stop", || h.sup.merging_for_tests().is_none()).await;
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert!(merge_records(&h.journal()).is_empty());
+}
+
 // ---- flags at merge time ----
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1249,6 +1385,114 @@ async fn an_override_covers_a_check_that_cannot_run_at_the_tip() {
         "{:?}",
         landed[0].flags
     );
+}
+
+/// t1 with two acceptance commands: `a`, which kills itself (Infra) once `broken` exists,
+/// and `b`, which fails once the tip holds z.txt. Both pass in t1's own gates; then
+/// `broken` is made and z.txt is merged meanwhile.
+async fn infra_and_a_new_failure(h: &H) -> (String, String) {
+    let broken = h.repo.root.join("broken");
+    let a = format!("if [ -e {} ]; then kill -9 $$; fi; true", broken.display());
+    let b = "test -f a.txt && test ! -f z.txt".to_owned();
+    to_review_with(
+        h,
+        "t1",
+        &[("a.txt", "a\n")],
+        &brief(&["a.txt"], &[a.as_str(), b.as_str()], false),
+    )
+    .await;
+    std::fs::write(&broken, "").unwrap();
+    let old = tip(h);
+    let new = harness_commit(h, &old, &[("z.txt", "z\n")]);
+    h.repo
+        .harness
+        .update_ref(h.sup.integration_ref(), &new, Some(&old))
+        .unwrap();
+    (a, b)
+}
+
+/// The checks of t1's journalled `GateOverride`.
+fn override_checks(h: &H) -> BTreeMap<String, fusor_protocol::task::CheckOutcome> {
+    h.journal()
+        .into_iter()
+        .find_map(|e| match e {
+            JournalEntry::GateOverride {
+                task: TaskId(1),
+                checks,
+                ..
+            } => Some(checks),
+            _ => None,
+        })
+        .expect("a GateOverride")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_override_of_a_check_that_cannot_run_never_covers_the_others() {
+    // At the tip `a` cannot run (Infra) and `b` fails, as an acceptance command does before
+    // the work is there. The override names only `a`: `b`'s new failure on the merged tree
+    // is still MergeGatesFailed.
+    let h = H::new(Opts::default()).await;
+    let (a, b) = infra_and_a_new_failure(&h).await;
+    let before = tip(&h);
+    accept(&h, "t1").await;
+    until_state(&h, 1, TaskState::LeadDecision).await;
+    let out = review(
+        &h,
+        "override_gate",
+        "t1",
+        json!({"reason": "the check cannot run here"}),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.content);
+    let checks = override_checks(&h);
+    assert_eq!(
+        checks.keys().cloned().collect::<Vec<_>>(),
+        vec![a.clone()],
+        "{checks:?}"
+    );
+    until("t1's merge gates to fail", || {
+        moved(
+            &h.journal(),
+            1,
+            TaskState::MergeQueue,
+            TaskState::LeadDecision,
+            "MergeGatesFailed",
+        )
+    })
+    .await;
+    assert_eq!(tip(&h), before);
+    assert!(!checks.contains_key(&b));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_never_lets_an_infra_override_cover_a_new_failure() {
+    let h = H::new(Opts::default()).await;
+    let (a, _) = infra_and_a_new_failure(&h).await;
+    let before = tip(&h);
+    accept(&h, "t1").await;
+    until_state(&h, 1, TaskState::LeadDecision).await;
+    h.sup.hold_queue_for_tests(true);
+    let out = review(
+        &h,
+        "override_gate",
+        "t1",
+        json!({"reason": "the check cannot run here"}),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(
+        override_checks(&h).keys().cloned().collect::<Vec<_>>(),
+        vec![a]
+    );
+    let merged = MergeQueue::finish_pending(h.lead.lock(), &queue_deps(&h))
+        .await
+        .unwrap();
+    assert!(merged.is_empty());
+    assert_eq!(
+        parks(&h.journal()),
+        vec![(TaskId(1), "merge_gates_failed".into())]
+    );
+    assert_eq!(tip(&h), before);
 }
 
 #[tokio::test(flavor = "multi_thread")]
