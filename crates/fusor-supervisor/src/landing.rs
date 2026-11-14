@@ -1348,13 +1348,17 @@ impl<'a> Landings<'a> {
         // on the integration branch's first-parent chain, deepest (oldest) first, not by the
         // order `Merged` was journalled, which reconcile itself can get out of branch order.
         let mut uncovered = uncovered;
-        let depth = ctx
-            .h
-            .resolve(&fold.integration_ref)
-            .ok()
-            .flatten()
-            .map(|tip| crate::queue::branch_depths(&ctx.h, &tip))
-            .unwrap_or_default();
+        // Only when there is an order to choose (PR #54).
+        let depth = if uncovered.len() >= 2 {
+            ctx.h
+                .resolve(&fold.integration_ref)
+                .ok()
+                .flatten()
+                .map(|tip| crate::queue::branch_depths(&ctx.h, &tip, &fold.base))
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
         let at = |t: &TaskId| fold.merge_order.iter().position(|m| m == t);
         uncovered.sort_by_key(|m| {
             (

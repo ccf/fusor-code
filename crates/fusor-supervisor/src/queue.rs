@@ -1764,6 +1764,8 @@ struct Folded {
 /// An ended session's journal, as `finish_pending` needs it.
 #[derive(Default)]
 struct Fold {
+    /// The session's first integration commit, below which no merge can sit.
+    base: Option<GitSha>,
     integration_ref: String,
     attended: bool,
     approve_exec_config: bool,
@@ -1789,8 +1791,10 @@ impl Fold {
                     integration_ref,
                     attended,
                     approve_exec_config,
+                    base,
                     ..
                 } => {
+                    f.base = Some(base);
                     f.integration_ref = integration_ref;
                     f.attended = attended;
                     f.approve_exec_config = approve_exec_config;
@@ -1914,24 +1918,22 @@ fn final_flags(
     flags
 }
 
-/// Each commit on `tip`'s first-parent chain with its depth (the tip is 0), up to a bound.
-/// Merges are rebased onto the tip, so every merge commit is on that chain.
-pub(crate) fn branch_depths(
+/// Each commit on `tip`'s first-parent chain above `base` (the session's first integration
+/// commit, below which no merge can sit), with its depth (the tip is 0). One `git rev-list`,
+/// bounded; on an error, no commit gets a depth (PR #54: a walk through the user's history
+/// cost one subprocess per commit).
+pub fn branch_depths(
     h: &HarnessRepo,
     tip: &GitSha,
+    base: &GitSha,
 ) -> std::collections::BTreeMap<GitSha, usize> {
-    let mut out = std::collections::BTreeMap::new();
-    let mut c = Some(tip.clone());
-    let mut d = 0;
-    while let Some(sha) = c {
-        if d >= 100_000 {
-            break;
+    match h.first_parents_since(tip, base, 100_000) {
+        Ok(chain) => chain.into_iter().enumerate().map(|(d, c)| (c, d)).collect(),
+        Err(e) => {
+            tracing::warn!(error = %e, "the integration branch's order cannot be read");
+            Default::default()
         }
-        c = h.resolve(&format!("{sha}^")).ok().flatten();
-        out.insert(sha, d);
-        d += 1;
     }
-    out
 }
 
 /// What one reconciled entry came to.
@@ -2009,7 +2011,17 @@ impl Pending<'_> {
     fn order_pending(&self) -> Result<Vec<TaskId>, String> {
         let h = &self.deps.harness;
         let tip = self.tip()?;
-        let depth = branch_depths(h, &tip);
+        let pending = self
+            .fold
+            .tasks
+            .values()
+            .filter(|t| t.state == TaskState::MergeQueue)
+            .count();
+        // Only when there is an order to choose (PR #54).
+        let depth = match &self.fold.base {
+            Some(base) if pending >= 2 => branch_depths(h, &tip, base),
+            _ => Default::default(),
+        };
         let mut advanced: Vec<(usize, TaskId)> = Vec::new();
         let mut queued: Vec<(usize, TaskId)> = Vec::new();
         for (id, t) in self

@@ -2039,3 +2039,77 @@ async fn repaired_landings_follow_the_branch_not_the_merged_records() {
     }
     assert_eq!(c.user_file("a.txt").as_deref(), Some("2\n"));
 }
+
+/// A repo whose history is `n` commits deep, made with one `git fast-import`.
+fn deep_repo(n: usize) -> Repo {
+    let repo = Repo::new();
+    let mut stream = String::new();
+    for i in 0..n {
+        stream.push_str(&format!(
+            "commit refs/heads/main\ncommitter T <t@example.com> {i} +0000\ndata 2\nc\n\
+             M 100644 inline \"h.txt\"\ndata {}\n{i}\n\n",
+            i.to_string().len() + 1
+        ));
+    }
+    let head = git(&repo.home, &repo.user, &["rev-parse", "HEAD"]);
+    stream = format!("reset refs/heads/main\nfrom {}\n\n{stream}", head.trim());
+    let mut child = Command::new("git")
+        .args(["fast-import", "--quiet"])
+        .current_dir(&repo.user)
+        .env("HOME", &repo.home)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stream.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    git(&repo.home, &repo.user, &["reset", "-q", "--hard", "main"]);
+    repo
+}
+
+/// How long `branch_depths` takes over a started session's integration branch, best of 3.
+async fn depths_cost(repo: Repo) -> Duration {
+    let h = H::try_new(repo, Opts::default()).await.unwrap();
+    let base = h
+        .journal()
+        .iter()
+        .find_map(|e| match e {
+            JournalEntry::SessionInit { base, .. } => Some(base.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let tip = h
+        .repo
+        .harness
+        .resolve(h.sup.integration_ref())
+        .unwrap()
+        .unwrap();
+    (0..3)
+        .map(|_| {
+            let t = std::time::Instant::now();
+            let d = fusor_supervisor::queue::branch_depths(&h.repo.harness, &tip, &base);
+            // Nothing at or below the session's base is walked.
+            assert!(!d.contains_key(&base));
+            t.elapsed()
+        })
+        .min()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn branch_depths_cost_does_not_grow_with_the_user_history() {
+    // PR #54 review: the walk stops at the session's first integration commit and runs one
+    // `git rev-list`, so a 2,000-commit user history costs about what a 1-commit one does.
+    let shallow = depths_cost(Repo::new()).await;
+    let deep = depths_cost(deep_repo(2_000)).await;
+    eprintln!("branch_depths: shallow {shallow:?}, deep {deep:?}");
+    assert!(
+        deep < shallow * 5 + Duration::from_millis(200),
+        "deep {deep:?} against shallow {shallow:?}"
+    );
+}
