@@ -1016,6 +1016,22 @@ pub fn revert_stage_dir(user_root: &Path, session_tag: &str, landing: LandingId)
     user_root.join(format!(".fusor-{session_tag}-{landing}-revert.stage"))
 }
 
+/// The reason of the supervisor's `SupervisorStopped` record for an interrupt (Ruling 64).
+pub(crate) const INTERRUPTED: &str = "interrupted";
+
+/// Why a run did not land, as the listing words it (PR #54 N2a): one reason for failed final
+/// gates, whether they failed twice or the run ended in the lead's fix round after one
+/// failure.
+pub fn not_landed_text(n: NotLanded) -> &'static str {
+    match n {
+        NotLanded::FinalGatesFailed => {
+            "the final gates failed, and the run ended before they passed"
+        }
+        NotLanded::FinalRefused => "its Final landing was refused",
+        NotLanded::Interrupted => "the run was interrupted",
+    }
+}
+
 /// Why a run did not land, as the journal writes it.
 pub fn not_landed_name(n: NotLanded) -> String {
     serde_json::to_value(n)
@@ -1053,7 +1069,7 @@ pub(crate) fn reason_lines(r: &HoldReason, flags: &[Flag]) -> Vec<String> {
             not_landed,
         } => {
             if let Some(n) = not_landed {
-                out.push(format!("not landed by its run: {}", not_landed_name(*n)));
+                out.push(format!("not landed by its run: {}", not_landed_text(*n)));
             }
             flag_lines(fl, &mut out)
         }
@@ -3912,10 +3928,9 @@ impl Fold {
                 JournalEntry::FinalGates { passed, .. } => {
                     not_landed = (!passed).then_some(NotLanded::FinalGatesFailed);
                 }
-                JournalEntry::Cancelled { reason, .. }
-                | JournalEntry::SupervisorStopped { reason }
-                    if reason == "interrupted" =>
-                {
+                // Only the supervisor's own stop record, never a task's cancel, whose reason is
+                // the lead's free text (PR #54 N2b).
+                JournalEntry::SupervisorStopped { reason } if reason == INTERRUPTED => {
                     not_landed = Some(NotLanded::Interrupted);
                 }
                 JournalEntry::FinalRefused { tip, tasks, reason } => {

@@ -2905,6 +2905,20 @@ impl Supervisor {
 
     /// The lead's cancel token fired (Ruling 64): every live task is cancelled.
     pub(crate) async fn interrupt(&self) {
+        // Recorded first, once, so a later reconcile can say why nothing landed (re-review
+        // N2): the supervisor's own record, which no lead text can stand in for (PR #54 N2b).
+        {
+            let mut st = lock(&self.state);
+            if !st.end.interrupt_journalled {
+                st.end.interrupt_journalled = true;
+                let _ = self.append(
+                    &mut st,
+                    &JournalEntry::SupervisorStopped {
+                        reason: crate::landing::INTERRUPTED.into(),
+                    },
+                );
+            }
+        }
         let live: Vec<TaskId> = lock(&self.state)
             .tasks
             .values()

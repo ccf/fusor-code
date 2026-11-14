@@ -96,6 +96,8 @@ pub(crate) struct EndState {
     pub landing_final: bool,
     /// The report, once `end_run` has made it: later calls return it.
     report: Option<RunReport>,
+    /// Whether the interrupt's `SupervisorStopped` record is journalled.
+    pub interrupt_journalled: bool,
 }
 
 /// What one pass of the sequence came to.
@@ -565,10 +567,6 @@ impl Supervisor {
     /// Ruling 64: every live task is cancelled with reason `interrupted`, and each driver is
     /// waited for (up to a minute), so each sidekick session ends and logs it.
     async fn interrupt_all(&self) {
-        // Recorded first, so a later reconcile can say why nothing landed (re-review N2).
-        let _ = self.journal(&JournalEntry::SupervisorStopped {
-            reason: "interrupted".into(),
-        });
         self.interrupt().await;
         let wait = async {
             loop {

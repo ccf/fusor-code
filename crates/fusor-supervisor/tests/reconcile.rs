@@ -1653,3 +1653,66 @@ async fn a_second_crash_mid_roll_forward_keeps_what_the_first_landed() {
     assert_eq!(c.user_file("a.txt"), None);
     assert_eq!(c.user_file("b.txt").as_deref(), Some("mine\n"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lead_cancel_saying_interrupted_is_no_run_interrupt() {
+    // PR #54 N2b: only the supervisor's own stop record marks the run interrupted, never a
+    // lead's `Delegate cancel` whose reason happens to read "interrupted".
+    let c = p_merged_then(Repo::new(), &[], "test -f done.txt", async |h: &H| {
+        h.router.sidekick(
+            "t2",
+            vec![
+                call("b1", "Bash", serde_json::json!({"command": "sleep 300"})),
+                call("r1", "Report", report("never")),
+            ],
+        );
+        let s = h.add_step("step of t2").await;
+        assert!(
+            !h.start(&s, &brief(&["x.txt"], &["test -f done.txt"], false))
+                .await
+                .is_error
+        );
+        let out = h
+            .tool(
+                "Delegate",
+                serde_json::json!({"action": "cancel", "task": "t2", "reason": "interrupted"}),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+    })
+    .await;
+    assert!(c.journal().iter().any(|e| matches!(
+        e,
+        JournalEntry::Cancelled { reason, .. } if reason == "interrupted"
+    )));
+    assert_eq!(repaired_why(&c).await, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_in_the_fix_round_says_the_final_gates_failed() {
+    // PR #54 N2a: the run ended in the lead's fix round, after one failure, before the gates
+    // ran again: the reason is the one for failed final gates, which reads as "failed, and
+    // the run ended before they passed".
+    use fusor_protocol::journal::NotLanded;
+    let c = p_merged_then(
+        Repo::with(&[("keep.txt", "k\n")]),
+        &["Bash(cat keep.txt)"],
+        "cat keep.txt",
+        async |h: &H| {
+            fs::remove_file(h.repo.user.join("keep.txt")).unwrap();
+            assert!(end_turn(h).await.is_some());
+        },
+    )
+    .await;
+    let fg = c
+        .journal()
+        .iter()
+        .filter(|e| matches!(e, JournalEntry::FinalGates { .. }))
+        .count();
+    assert_eq!(fg, 1);
+    assert_eq!(repaired_why(&c).await, Some(NotLanded::FinalGatesFailed));
+    assert_eq!(
+        fusor_supervisor::landing::not_landed_text(NotLanded::FinalGatesFailed),
+        "the final gates failed, and the run ended before they passed"
+    );
+}
