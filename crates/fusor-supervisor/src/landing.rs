@@ -2193,6 +2193,51 @@ mod tests {
     }
 
     #[test]
+    fn a_reopened_merge_landing_keeps_its_gate_override() {
+        // The merge queue adds `GateOverride` to the merged flags; the task's result never
+        // had it, so an ended session's fold takes it from the journal's `GateOverride`.
+        let sha = |c: char| GitSha::parse(&c.to_string().repeat(40)).unwrap();
+        let entries = vec![
+            JournalEntry::SessionInit {
+                repo: "/r".into(),
+                harness_repo: "/h".into(),
+                integration_ref: "refs/fusor/integration/s".into(),
+                base: sha('a'),
+                branch: BranchState::Branch("refs/heads/main".into()),
+                attended: true,
+                land: LandMode::Attended,
+                approve_exec_config: false,
+                policy_hashes: Default::default(),
+            },
+            JournalEntry::GateOverride {
+                task: TaskId(1),
+                reason: "flaky".into(),
+                checks: Default::default(),
+            },
+            JournalEntry::MergeIntent {
+                task: TaskId(1),
+                tip_before: sha('a'),
+                commit: sha('b'),
+                patch_id: "p".into(),
+            },
+            JournalEntry::LandingQueued {
+                landing: LandingId(1),
+                kind: LandingKind::Merge {
+                    task: TaskId(1),
+                    commit: sha('b'),
+                },
+            },
+        ];
+        let fold = Fold::read(&entries).unwrap();
+        assert_eq!(fold.recs[0].flags, vec![Flag::GateOverride]);
+        assert_eq!(fold.recs[0].base, sha('a'));
+        assert_eq!(
+            crate::queue::holds(&fold.recs[0].flags),
+            vec![Flag::GateOverride]
+        );
+    }
+
+    #[test]
     fn gitlinks_on_either_side_are_flagged_and_hold() {
         let changes = vec![
             change("vendor/lib", None, Some(MODE_GITLINK)),
