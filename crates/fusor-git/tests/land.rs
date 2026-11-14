@@ -2505,6 +2505,338 @@ fn an_alias_gitignore_applies_only_its_ignore_lines() {
     assert!(in_tree(&env, &snap, "kept.txt").is_some());
 }
 
+fn mkfifo(path: &Path) {
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c` is a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+}
+
+/// Whether `snap` flags `path` as not read for its rules, without refusing it.
+fn rules_not_read(snap: &Snapshot, path: &str) -> bool {
+    snap.flags.iter().any(|f| {
+        matches!(f, Flag::CaptureRefused { path: p, reason }
+            if p == Path::new(path) && reason.contains("not a regular file"))
+    })
+}
+
+#[test]
+fn a_directory_named_with_a_fullwidth_dot_is_not_an_ignore_file() {
+    // Post-merge review of PR #48: U+FF0E folds to `.` under NFKC only, which no filesystem
+    // does, so "\u{ff0e}gitignore" is an ordinary name. As a directory at the root it made every
+    // snapshot fail; in `sub/` it kept `sub/` at its base.
+    let env = setup(&[]);
+    put(&env.dir, "\u{ff0e}gitignore/inner.txt", FILE, b"inner\n");
+    put(&env.dir, "sub/\u{ff0e}gitignore/x", FILE, b"x\n");
+    put(&env.dir, "sub/new.txt", FILE, b"SUB NEW\n");
+    put(
+        &env.dir,
+        "README.md",
+        FILE,
+        b"edited past a fullwidth dot\n",
+    );
+    // As a file it holds rules no git reads, on any filesystem.
+    put(&env.dir, "other/\u{ff0e}gitignore", FILE, b"*.cfg\n");
+    put(&env.dir, "other/local.cfg", FILE, b"NOT IGNORED\n");
+    let snap = env.snapshot();
+    for p in [
+        "other/local.cfg",
+        "\u{ff0e}gitignore/inner.txt",
+        "sub/\u{ff0e}gitignore/x",
+        "sub/new.txt",
+    ] {
+        assert!(in_tree(&env, &snap, p).is_some(), "{p}: {:?}", snap.flags);
+    }
+    assert_eq!(
+        in_tree(&env, &snap, "README.md"),
+        Some(
+            env.h
+                .hash_blob(b"edited past a fullwidth dot\n")
+                .unwrap()
+                .to_string()
+        )
+    );
+    assert!(snap.flags.is_empty(), "{:?}", snap.flags);
+}
+
+#[test]
+fn a_directory_named_as_an_alias_gitignore_gives_no_rules_and_a_flag() {
+    // `.GITIGNORE/` folds to `.gitignore` on every filesystem, but git reads no rules from a
+    // directory: it is walked as one and flagged, never refused, at the root or below.
+    let env = setup(&[]);
+    put(&env.dir, ".GITIGNORE/inner.txt", FILE, b"root inner\n");
+    put(&env.dir, "sub/.GITIGNORE/x", FILE, b"sub inner\n");
+    put(&env.dir, "sub/new.txt", FILE, b"SUB NEW 2\n");
+    put(&env.dir, "README.md", FILE, b"edited past an alias dir\n");
+    let snap = env.snapshot();
+    for p in [".GITIGNORE/inner.txt", "sub/.GITIGNORE/x", "sub/new.txt"] {
+        assert!(in_tree(&env, &snap, p).is_some(), "{p}: {:?}", snap.flags);
+    }
+    assert!(rules_not_read(&snap, ".GITIGNORE"), "{:?}", snap.flags);
+    assert!(rules_not_read(&snap, "sub/.GITIGNORE"), "{:?}", snap.flags);
+    assert_eq!(
+        in_tree(&env, &snap, "README.md"),
+        Some(
+            env.h
+                .hash_blob(b"edited past an alias dir\n")
+                .unwrap()
+                .to_string()
+        )
+    );
+}
+
+#[test]
+fn an_unreadable_alias_gitignore_leaves_out_everything_untracked_under_it() {
+    // PR #49 review Q4: rules that cannot be read safely are unknown, so every untracked path
+    // under an alias holding them is left out, as if ignored, and flagged; tracked edits still
+    // flow, and the tree is not frozen at its base. Only the exact `.gitignore` keeps its
+    // directory at its base (and fails the snapshot at the root).
+    let env = setup(&[("sub/tracked.txt", FILE, b"tracked\n")]);
+    let mut big = b"local.cfg\n".to_vec();
+    big.extend(std::iter::repeat_n(b'#', 200));
+    put(&env.dir, ".GITIGNORE", FILE, &big);
+    put(&env.dir, "local.cfg", FILE, b"OVERSIZE ALIAS\n");
+    put(&env.dir, "sub/new.txt", FILE, b"UNTRACKED UNDER ALIAS\n");
+    put(&env.dir, "README.md", FILE, b"edited under an alias\n");
+    put(&env.dir, "sub/tracked.txt", FILE, b"tracked edit\n");
+    let caps = Caps {
+        per_file: 100,
+        ..Caps::default()
+    };
+    let snap = snapshot::take(
+        &env.h,
+        &env.user,
+        &env.lock,
+        "refs/fusor/snapshot/s1/78",
+        caps,
+    )
+    .unwrap();
+    for p in ["local.cfg", "sub/new.txt"] {
+        assert!(in_tree(&env, &snap, p).is_none(), "{p}: {:?}", snap.flags);
+    }
+    assert!(!in_harness(&env, b"OVERSIZE ALIAS\n"));
+    assert!(!in_harness(&env, b"UNTRACKED UNDER ALIAS\n"));
+    for (p, data) in [
+        ("README.md", &b"edited under an alias\n"[..]),
+        ("sub/tracked.txt", b"tracked edit\n"),
+    ] {
+        assert_eq!(
+            in_tree(&env, &snap, p),
+            Some(env.h.hash_blob(data).unwrap().to_string()),
+            "{p}: {:?}",
+            snap.flags
+        );
+    }
+    assert!(
+        snap.flags
+            .iter()
+            .any(|f| matches!(f, Flag::Oversize { path } if path == Path::new(".GITIGNORE"))),
+        "{:?}",
+        snap.flags
+    );
+}
+
+#[test]
+fn an_alias_gitattributes_that_is_a_fifo_still_holds_its_subtree() {
+    // PR #49 review m1: git reads a FIFO `.GITATTRIBUTES` (check-attr gives its filter), so only
+    // a directory alias holds no rules. Any other kind still holds the subtree.
+    let env = setup(&[]);
+    fs::create_dir_all(env.dir.join("v")).unwrap();
+    mkfifo(&env.dir.join("v/.GITATTRIBUTES"));
+    put(&env.dir, "v/token", FILE, b"FIFO TOKEN\n");
+    let snap = env.snapshot();
+    assert!(in_tree(&env, &snap, "v/token").is_none());
+    assert!(filtered(&snap, "v/token"), "{:?}", snap.flags);
+    assert!(!in_harness(&env, b"FIFO TOKEN\n"));
+}
+
+#[test]
+fn rules_files_named_with_hfs_ignorable_code_points_are_read() {
+    // PR #49 review: HFS+ ignores the TN1150 zero-width code points, so
+    // `.git\u{200c}attributes` and `.gitignore\u{feff}` open the exact names there and git
+    // applies them. The fold decides, so this holds on any filesystem.
+    let env = setup(&[]);
+    put(
+        &env.dir,
+        "v/.git\u{200c}attributes",
+        FILE,
+        b"* filter=fake\n",
+    );
+    put(&env.dir, "v/token", FILE, b"ZWNJ TOKEN\n");
+    put(
+        &env.dir,
+        "w/.gitignore\u{feff}",
+        FILE,
+        b"*.cfg\n!keep.cfg\n",
+    );
+    put(&env.dir, "w/local.cfg", FILE, b"BOM IGNORED\n");
+    put(&env.dir, "w/keep.cfg", FILE, b"BOM NEGATED\n");
+    put(&env.dir, "w/kept.txt", FILE, b"kept\n");
+    let snap = env.snapshot();
+    assert!(in_tree(&env, &snap, "v/token").is_none());
+    assert!(filtered(&snap, "v/token"), "{:?}", snap.flags);
+    assert!(!in_harness(&env, b"ZWNJ TOKEN\n"));
+    // Its `!` lines are dropped, as any alias's are.
+    for p in ["w/local.cfg", "w/keep.cfg"] {
+        assert!(in_tree(&env, &snap, p).is_none(), "{p}: {:?}", snap.flags);
+    }
+    assert!(in_tree(&env, &snap, "w/kept.txt").is_some());
+}
+
+#[test]
+fn a_directory_named_as_a_gitattributes_alias_taints_nothing() {
+    // The `.gitattributes` equivalents: a fullwidth-dot name is not an alias at all, and an
+    // alias that is a directory holds no rules, so neither holds its subtree's new files.
+    let env = setup(&[]);
+    put(&env.dir, "\u{ff0e}gitattributes/x", FILE, b"x\n");
+    put(&env.dir, "new-root.txt", FILE, b"NEW ROOT\n");
+    put(&env.dir, "a/\u{ff0e}gitattributes/x", FILE, b"x\n");
+    put(&env.dir, "a/new.txt", FILE, b"NEW A\n");
+    put(&env.dir, "b/.GITATTRIBUTES/x", FILE, b"x\n");
+    put(&env.dir, "b/new.txt", FILE, b"NEW B\n");
+    // As a file it holds rules no git reads, on any filesystem.
+    put(
+        &env.dir,
+        "c/\u{ff0e}gitattributes",
+        FILE,
+        b"* filter=fake\n",
+    );
+    put(&env.dir, "c/new.txt", FILE, b"NEW C\n");
+    let snap = env.snapshot();
+    for p in [
+        "new-root.txt",
+        "a/new.txt",
+        "b/new.txt",
+        "b/.GITATTRIBUTES/x",
+        "c/new.txt",
+    ] {
+        assert!(in_tree(&env, &snap, p).is_some(), "{p}: {:?}", snap.flags);
+        assert!(!filtered(&snap, p), "{p}: {:?}", snap.flags);
+    }
+    assert!(
+        rules_not_read(&snap, "b/.GITATTRIBUTES"),
+        "{:?}",
+        snap.flags
+    );
+}
+
+#[test]
+fn a_root_directory_named_as_a_rules_alias_never_fails_a_snapshot() {
+    // Greptile on PR #49: the snapshot read the root's macros by opening the exact
+    // `.gitattributes`, which a case-folding filesystem serves from a `.GITATTRIBUTES/`
+    // directory, and failed on "is not a regular file". The root's entry is decided by its
+    // name as listed: an alias that is not a file gives no macros. `.GITIGNORE/` too.
+    for alias in [".GITATTRIBUTES", ".GITIGNORE", ".gitattribute\u{17f}"] {
+        let env = setup(&[]);
+        put(&env.dir, &format!("{alias}/inner.txt"), FILE, b"inner\n");
+        put(&env.dir, "new.txt", FILE, b"NEW AT ROOT\n");
+        let snap = snapshot::take(
+            &env.h,
+            &env.user,
+            &env.lock,
+            "refs/fusor/snapshot/s1/79",
+            Caps::default(),
+        )
+        .unwrap_or_else(|e| panic!("{alias}: {e}"));
+        for p in ["new.txt".to_owned(), format!("{alias}/inner.txt")] {
+            assert!(
+                in_tree(&env, &snap, &p).is_some(),
+                "{alias}: {p}: {:?}",
+                snap.flags
+            );
+            assert!(!filtered(&snap, &p), "{alias}: {p}: {:?}", snap.flags);
+        }
+        assert!(rules_not_read(&snap, alias), "{alias}: {:?}", snap.flags);
+    }
+}
+
+#[test]
+fn a_task_root_directory_named_as_an_attributes_alias_never_fails_its_capture() {
+    // `capture_task` reads its work tree's root macros the same way.
+    let env = setup(&[]);
+    let snap = env.snapshot();
+    let work = env.fx.root.join("work");
+    put(&work, "README.md", FILE, b"hello\n");
+    put(&work, "src/lib.rs", FILE, b"lib\n");
+    put(&work, ".GITATTRIBUTES/inner.txt", FILE, b"inner\n");
+    put(&work, "new.txt", FILE, b"NEW IN TASK\n");
+    let c = snapshot::capture_task(
+        &env.h,
+        &env.user,
+        &work,
+        &snap.commit,
+        "refs/fusor/task/t1/1",
+        Caps::default(),
+    )
+    .unwrap();
+    let tree = env.tree(&c.tree);
+    for p in ["new.txt", ".GITATTRIBUTES/inner.txt"] {
+        assert!(
+            tree.iter().any(|(q, ..)| q == Path::new(p)),
+            "{p}: {tree:?}"
+        );
+    }
+    assert!(
+        !c.flags.iter().any(|f| matches!(f, Flag::Filtered { .. })),
+        "{:?}",
+        c.flags
+    );
+}
+
+#[test]
+fn many_alias_rules_files_in_one_directory_share_one_byte_budget() {
+    // Greptile on PR #49: each alias's rules were read up to the cap and kept, so thousands of
+    // aliases in one directory could hold gigabytes. Aliases there read at most the cap
+    // together; past it their rules are unknown, so the directory fails closed as for an
+    // unreadable alias: untracked paths under ignore aliases are left out, new files under
+    // attributes aliases are held. HFS+'s ignored code points make many aliases on any
+    // filesystem.
+    let env = setup(&[("w/tracked.txt", FILE, b"tracked\n")]);
+    let benign = format!("*.md diff\n{}\n", "#".repeat(40));
+    for zw in ['\u{200c}', '\u{200d}', '\u{200e}'] {
+        put(
+            &env.dir,
+            &format!("v/.git{zw}attributes"),
+            FILE,
+            benign.as_bytes(),
+        );
+        put(
+            &env.dir,
+            &format!("w/.git{zw}ignore"),
+            FILE,
+            benign.as_bytes(),
+        );
+    }
+    put(&env.dir, "v/new.txt", FILE, b"NEW UNDER ATTR ALIASES\n");
+    put(&env.dir, "w/new.txt", FILE, b"NEW UNDER IGNORE ALIASES\n");
+    put(&env.dir, "w/tracked.txt", FILE, b"tracked edit\n");
+    put(&env.dir, "elsewhere.txt", FILE, b"fine\n");
+    let caps = Caps {
+        per_file: 100,
+        ..Caps::default()
+    };
+    let snap = snapshot::take(
+        &env.h,
+        &env.user,
+        &env.lock,
+        "refs/fusor/snapshot/s1/80",
+        caps,
+    )
+    .unwrap();
+    assert!(in_tree(&env, &snap, "v/new.txt").is_none());
+    assert!(filtered(&snap, "v/new.txt"), "{:?}", snap.flags);
+    assert!(
+        in_tree(&env, &snap, "w/new.txt").is_none(),
+        "{:?}",
+        snap.flags
+    );
+    assert!(!in_harness(&env, b"NEW UNDER IGNORE ALIASES\n"));
+    assert_eq!(
+        in_tree(&env, &snap, "w/tracked.txt"),
+        Some(env.h.hash_blob(b"tracked edit\n").unwrap().to_string())
+    );
+    assert!(in_tree(&env, &snap, "elsewhere.txt").is_some());
+}
+
 #[test]
 fn a_rule_in_info_attributes_keeps_a_new_file_out() {
     // info/attributes is read live by check-attr, --source or not.

@@ -136,6 +136,37 @@ impl From<GitError> for CaptureError {
 
 /// Directories nested deeper than this are refused: each level holds a descriptor open.
 const MAX_DEPTH: usize = 128;
+/// Why an entry whose name folds to `.gitignore` or `.gitattributes`, but is not spelled so,
+/// gives no rules: git reads none from a directory, and an ignore FIFO as empty. It is walked
+/// as any entry.
+const ALIAS_NOT_A_FILE: &str = "rules not read: named like a rules file but not a regular file; its entries are captured \
+     as usual";
+
+/// The bytes the aliases of one rules file in one directory may be read for together: the
+/// per-file cap, so thousands of aliases (case variants on a case-sensitive filesystem, or
+/// HFS+'s ignored code points anywhere) cannot hold gigabytes. An alias past it is read as one
+/// whose rules cannot be read safely. The exact name is never charged.
+struct AliasBudget(u64);
+
+impl AliasBudget {
+    fn new(caps: Caps) -> AliasBudget {
+        AliasBudget(rules_cap(caps))
+    }
+
+    /// Charges `size` bytes, or says why the alias is not read.
+    fn charge(&mut self, size: u64) -> Result<(), String> {
+        if size > self.0 {
+            return Err(
+                "is not read: with the other aliases of this rules file here it is over the \
+                 rules cap"
+                    .into(),
+            );
+        }
+        self.0 -= size;
+        Ok(())
+    }
+}
+
 /// A `.gitignore` larger than this is not read.
 const MAX_IGNORE_FILE: u64 = 1 << 20;
 const CHUNK: usize = 1 << 20;
@@ -911,6 +942,54 @@ pub(crate) fn read_rules_at(dir: &Dir, name: &[u8], cap: u64) -> io::Result<Opti
     read_whole(&f, fst.size).map(Some)
 }
 
+/// The macro names the tree root's attributes files define: each entry `dir` lists whose name
+/// folds to `.gitattributes` as a filesystem folds names ([`fold::rules_fold_bytes`]), read by
+/// its name as listed, never by opening the exact spelling, which a case-folding filesystem
+/// would serve from a `.GITATTRIBUTES/` directory. Each file's names are taken as it is read,
+/// so no text is kept.
+///
+/// The exact name is read as [`read_rules_at`] reads it, and an error says why it cannot be
+/// read safely, one on another device than `root_dev` included: a FUSE or stalled remote
+/// mount could block the read. An alias gives nothing when it is not a file, is on another
+/// device, cannot be read, or would take the aliases past `cap` bytes together: the walk
+/// flags the first and holds the tree under the others ([`AliasBudget`]), so no macro it
+/// might define can let a file through.
+pub(crate) fn root_macros(
+    dir: &Dir,
+    cap: u64,
+    max_entries: usize,
+    root_dev: u64,
+) -> io::Result<Vec<String>> {
+    let mut found = Vec::new();
+    let mut budget = AliasBudget(cap);
+    let names = dir.names(max_entries)?;
+    for name in names
+        .iter()
+        .filter(|n| fold::rules_fold_bytes(n) == ".gitattributes")
+    {
+        let exact = name == b".gitattributes";
+        let st = match dir.lstat(name) {
+            Ok(st) => st,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) if exact => return Err(e),
+            Err(_) => continue,
+        };
+        if crosses_device(root_dev, &st) {
+            if exact {
+                return Err(io::Error::other("is on another filesystem"));
+            }
+            continue;
+        }
+        if !exact && budget.charge(st.size).is_err() {
+            continue;
+        }
+        let read = read_rules_at(dir, name, cap);
+        let data = if exact { read? } else { read.ok().flatten() };
+        found.extend(data.iter().flat_map(|d| macro_names(d)));
+    }
+    Ok(found)
+}
+
 /// Reads a rules file outside the tree (`info/attributes`, the user's global attributes
 /// file), which git follows through a link: opened `O_NONBLOCK | O_NOCTTY`, so a FIFO cannot
 /// block, then required by `fstat` to be a regular file of at most `cap` bytes. `None` if
@@ -1168,23 +1247,35 @@ impl Walker<'_, '_> {
         }
         // Every name a case-folding filesystem opens as `.gitignore` (`.GITIGNORE`): git in such
         // a checkout reads its rules. Where names do not fold, git reads only the exact name,
-        // so the others' negations are dropped and their rules only leave more out.
+        // so the others' negations are dropped and their rules only leave more out. The names
+        // are picked with the filesystems' own fold ([`fold::rules_fold_bytes`]: case, canonical
+        // normalization and HFS+'s ignored code points), no wider, so a name no filesystem
+        // serves as `.gitignore` (`\u{ff0e}gitignore`) cannot change what is captured.
         let mut read = Vec::new();
+        // An alias whose rules cannot be read safely leaves out every untracked path in this
+        // directory, as if ignored: its rules are unknown, and keeping the directory at its
+        // base would let anyone who can write one freeze it. Tracked paths still flow.
+        let mut unknown_rules = false;
+        let mut budget = AliasBudget::new(self.caps);
         let ignore_files = names
             .iter()
-            .filter(|n| !in_ignored && fold::fold_bytes(n) == ".gitignore");
+            .filter(|n| !in_ignored && fold::rules_fold_bytes(n) == ".gitignore");
         for name in ignore_files {
-            match self.read_gitignore(dir, prefix, name)? {
+            match self.read_gitignore(dir, prefix, name, &mut budget)? {
                 Rules::Read(gi) => read.push(gi),
                 Rules::None => {}
                 // Keeping the whole tree at its base would look like "no changes", so at the
-                // root the capture fails, saying what to fix.
-                Rules::KeepBase(reason) if prefix.is_empty() => {
+                // root the exact `.gitignore` fails the capture, saying what to fix. An alias
+                // there keeps the tree at its base, flagged: anyone who can make one could
+                // otherwise stop every snapshot.
+                Rules::KeepBase(reason) if prefix.is_empty() && name == b".gitignore" => {
                     return Err(Fatal::Capture(CaptureError::Io(io::Error::other(format!(
-                        "root .gitignore {reason}; its rules cannot be applied, so nothing was \
-                         captured"
+                        "root {} {reason}; its rules cannot be applied, so nothing was \
+                         captured",
+                        String::from_utf8_lossy(name)
                     )))));
                 }
+                Rules::KeepBase(_) if name != b".gitignore" => unknown_rules = true,
                 Rules::KeepBase(_) => {
                     self.keep_base_under(prefix.strip_suffix(b"/").unwrap_or(prefix));
                     return Ok(());
@@ -1196,19 +1287,22 @@ impl Walker<'_, '_> {
         let mut tainted = false;
         if self.guard_attrs {
             // Every name a case-folding filesystem opens as `.gitattributes`, the long s
-            // (`.gitattribute\u{17f}`) included: git in an APFS checkout reads its rules.
+            // (`.gitattribute\u{17f}`) included: git in an APFS checkout reads its rules. Picked
+            // with the filesystem's fold, as the ignore files are, so a name no filesystem
+            // serves as `.gitattributes` cannot hold a subtree.
+            let mut budget = AliasBudget::new(self.caps);
             for name in names
                 .iter()
-                .filter(|n| fold::fold_bytes(n) == ".gitattributes")
+                .filter(|n| fold::rules_fold_bytes(n) == ".gitattributes")
             {
-                if let Some(reason) = self.check_attributes(dir, prefix, name)? {
+                if let Some(reason) = self.check_attributes(dir, prefix, name, &mut budget)? {
                     self.attrs_taint.push(reason);
                     tainted = true;
                     break;
                 }
             }
         }
-        let result = self.walk_names(dir, prefix, &names, in_ignored, depth);
+        let result = self.walk_names(dir, prefix, &names, in_ignored || unknown_rules, depth);
         if tainted {
             self.attrs_taint.pop();
         }
@@ -1265,10 +1359,20 @@ impl Walker<'_, '_> {
 
     /// Reads `<prefix><name>` (a `.gitignore`, spelled as listed) as data through `dir`. Like
     /// git, never through a link: a symlinked one is flagged and not followed (the link itself
-    /// is captured as a link), and the directory is walked without it. Rules that cannot be read safely (on another device,
-    /// over the size cap, not a regular file, changed or unreadable) are never read and keep
-    /// the whole directory at its base: walking it without them could capture what they ignore.
-    fn read_gitignore(&mut self, dir: &Dir, prefix: &[u8], name: &[u8]) -> Result<Rules, Fatal> {
+    /// is captured as a link), and the directory is walked without it. Rules that cannot be
+    /// read safely (on another device, over the size cap, not a regular file, changed or
+    /// unreadable) are never read and keep the whole directory at its base: walking it without
+    /// them could capture what they ignore. For an alias (a name not spelled exactly
+    /// `.gitignore`) such rules leave out every untracked path in the directory instead, and
+    /// one that is not a regular file holds no rules git could read (git reads a FIFO as
+    /// empty): it is flagged and gives none.
+    fn read_gitignore(
+        &mut self,
+        dir: &Dir,
+        prefix: &[u8],
+        name: &[u8],
+        budget: &mut AliasBudget,
+    ) -> Result<Rules, Fatal> {
         let path = join(prefix, name);
         let cap = self.caps.per_file.min(MAX_IGNORE_FILE);
         let refuse = |r: &str| Skip::Refuse(r.to_owned());
@@ -1280,6 +1384,10 @@ impl Walker<'_, '_> {
                 fatal => fatal,
             };
             let st = dir.lstat(name).map_err(unreadable)?;
+            if name != b".gitignore" && !matches!(st.kind, Kind::File | Kind::Symlink) {
+                self.refuse(&path, ALIAS_NOT_A_FILE);
+                return Ok(Rules::None);
+            }
             if crosses_device(self.root_dev, &st) {
                 self.flag(Flag::CrossDevice {
                     path: path_buf(&path),
@@ -1302,10 +1410,14 @@ impl Walker<'_, '_> {
                 });
                 return Ok(Rules::KeepBase(format!("is over {cap} bytes")));
             }
+            let alias = name != b".gitignore";
+            if alias {
+                budget.charge(st.size).map_err(|r| refuse(&r))?;
+            }
             (self.hook)(&path_buf(&path));
             let f = dir.open_file(name).map_err(unreadable)?;
             let fst = walk::fstat(&f).map_err(unreadable)?;
-            if !fst.same_file(&st) || fst.size > cap {
+            if !fst.same_file(&st) || fst.size > cap || (alias && fst.size > st.size) {
                 return Err(refuse("changed while being read"));
             }
             let mut data = Vec::new();
@@ -1327,10 +1439,12 @@ impl Walker<'_, '_> {
         match read {
             Ok(rules) => Ok(rules),
             Err(Skip::Refuse(reason)) => {
-                self.refuse(
-                    &path,
-                    &format!("ignore rules not read: {reason}; directory kept at base"),
-                );
+                let then = if name == b".gitignore" {
+                    "directory kept at base"
+                } else {
+                    "every untracked path under it left out"
+                };
+                self.refuse(&path, &format!("ignore rules not read: {reason}; {then}"));
                 Ok(Rules::KeepBase(reason))
             }
             Err(Skip::Fatal(f)) => Err(f),
@@ -1342,18 +1456,26 @@ impl Walker<'_, '_> {
     /// it is new or differs from the base's blob, and a line may make git convert content
     /// ([`risky_attributes`]), or it cannot be read safely. Committed rules need no answer
     /// here: `check-attr --source=<base>` applies them. A symlinked one is not followed by git
-    /// either, and leaves the base's rules in force.
+    /// either, and leaves the base's rules in force. An alias that is a directory holds no rules
+    /// git could read: it is flagged and holds nothing. Git does read an alias FIFO, so that
+    /// and any other kind still fail closed.
     fn check_attributes(
         &mut self,
         dir: &Dir,
         prefix: &[u8],
         name: &[u8],
+        budget: &mut AliasBudget,
     ) -> Result<Option<String>, Fatal> {
         let path = join(prefix, name);
         let shown = String::from_utf8_lossy(&path).into_owned();
         let cap = self.caps.per_file.min(MAX_IGNORE_FILE);
         let read = (|| -> Result<Option<String>, Skip> {
             let st = dir.lstat(name)?;
+            // Only a directory: git reads a FIFO alias (`check-attr` gives its filter).
+            if name != b".gitattributes" && st.kind == Kind::Dir {
+                self.refuse(&path, ALIAS_NOT_A_FILE);
+                return Ok(None);
+            }
             if crosses_device(self.root_dev, &st) {
                 return Err(Skip::Refuse("is on another filesystem".into()));
             }
@@ -1365,9 +1487,13 @@ impl Walker<'_, '_> {
             if st.size > cap {
                 return Err(Skip::Refuse(format!("is over {cap} bytes")));
             }
+            let alias = name != b".gitattributes";
+            if alias {
+                budget.charge(st.size).map_err(Skip::Refuse)?;
+            }
             let f = dir.open_file(name)?;
             let fst = walk::fstat(&f)?;
-            if !fst.same_file(&st) || fst.size > cap {
+            if !fst.same_file(&st) || fst.size > cap || (alias && fst.size > st.size) {
                 return Err(Skip::Refuse("changed while being read".into()));
             }
             let mut data = Vec::new();
@@ -1859,6 +1985,52 @@ mod device_tests {
 
 #[cfg(test)]
 mod tests {
+
+    /// A tree root holding `files` (name, bytes), opened as the walk opens it.
+    fn root_with(files: &[(&str, &[u8])]) -> (tempfile::TempDir, crate::walk::Dir, u64) {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, data) in files {
+            std::fs::write(tmp.path().join(name), data).unwrap();
+        }
+        let dir = crate::walk::Dir::open_root(tmp.path()).unwrap();
+        let dev = dir.stat().unwrap().dev;
+        (tmp, dir, dev)
+    }
+
+    #[test]
+    fn root_aliases_on_another_device_give_no_macros() {
+        // Greptile on PR #49: the root's aliases were opened before the walk's device check,
+        // so one on a FUSE or stalled remote mount could block. The exact name fails, as an
+        // unreadable root `.gitattributes` does; an alias gives nothing (the walk holds it).
+        use super::root_macros;
+        let alias = ".git\u{200c}attributes";
+        let (_t, dir, dev) = root_with(&[(alias, b"[attr]m filter=x\n")]);
+        assert_eq!(root_macros(&dir, 1000, 100, dev).unwrap(), vec!["m"]);
+        assert!(root_macros(&dir, 1000, 100, dev + 1).unwrap().is_empty());
+
+        let (_t, dir, dev) = root_with(&[(".gitattributes", b"[attr]e filter=y\n")]);
+        assert_eq!(root_macros(&dir, 1000, 100, dev).unwrap(), vec!["e"]);
+        let e = root_macros(&dir, 1000, 100, dev + 1).unwrap_err();
+        assert!(e.to_string().contains("another filesystem"), "{e}");
+    }
+
+    #[test]
+    fn root_aliases_share_one_byte_budget() {
+        // Greptile on PR #49: every alias's text was kept, each up to the cap, so thousands of
+        // aliases could hold gigabytes. Aliases read at most `cap` bytes together; the rest give
+        // no macros (the walk holds the tree under them). The exact name is not charged.
+        use super::root_macros;
+        let pad = |m: &str| format!("[attr]{m} filter=x\n{}\n", "#".repeat(40)).into_bytes();
+        let (a, b, e) = (pad("a"), pad("b"), pad("e"));
+        let (_t, dir, dev) = root_with(&[
+            (".git\u{200c}attributes", &a),
+            (".git\u{200d}attributes", &b),
+            (".gitattributes", &e),
+        ]);
+        let mut got = root_macros(&dir, 100, 100, dev).unwrap();
+        got.sort();
+        assert_eq!(got, vec!["a", "e"]);
+    }
 
     #[test]
     fn only_display_and_merge_attributes_are_harmless() {
