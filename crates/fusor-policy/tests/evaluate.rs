@@ -4435,3 +4435,76 @@ fn too_many_candidate_commands_ask() {
         .expect("a long command must be judged within twenty seconds");
     assert_eq!(got, "ask");
 }
+
+/// PR #50 review (Greptile round 3): past the cap on possible commands, every later
+/// word is still matched against deny rules and the Denied class, so a long command
+/// never turns a Deny into an Ask.
+#[test]
+fn long_commands_keep_their_deny() {
+    let p = deny_rm_allow_all();
+    for n in [10, 65, 200, 2_000] {
+        let cmd = format!("env --un FOO {}rm a", "X=1 ".repeat(n));
+        assert_bash(&p, &cmd, "deny");
+        let cmd = format!("env --weird {}rm -rf /", "x ".repeat(n));
+        assert_bash(&p, &cmd, "deny");
+    }
+    let rules = Rules {
+        deny: vec![("Bash(RM *)", Scope::User)],
+        ..allow(&["Bash(*)"])
+    };
+    let p = policy(rules, PermissionMode::Default, false);
+    assert_bash(
+        &p,
+        &format!("env --weird {}/bin/RM a", "x ".repeat(200)),
+        "deny",
+    );
+    let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+    for tail in ["git push", "sudo ls", "fly deploy"] {
+        let cmd = format!("env --weird {}{tail}", "x ".repeat(200));
+        assert_denied_class(&p, &cmd);
+    }
+    // A deny rule whose command name is a pattern cannot be matched word by word: past
+    // the cap, any Bash deny rule makes the command a Deny.
+    let rules = Rules {
+        deny: vec![("Bash(*rm *)", Scope::User)],
+        ..allow(&["Bash(*)"])
+    };
+    let p = policy(rules, PermissionMode::Default, false);
+    assert_bash(&p, &format!("env --weird {}ls", "x ".repeat(200)), "deny");
+    // Judged at once.
+    let p = deny_rm_allow_all();
+    let cmd = format!("env --weird {}rm a", "x ".repeat(10_000));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(kind(&bash(&p, &cmd)));
+    });
+    let got = rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("a long command must be judged within thirty seconds");
+    assert_eq!(got, "deny");
+}
+
+/// PR #50 review (Greptile round 3): deny rules and the Denied class see through
+/// runners (`uv run`, `uv tool run`, `uvx`, `poetry`/`pipx`/`hatch run`), however deep.
+#[test]
+fn deny_rules_see_through_runners() {
+    let p = deny_rm_allow_all();
+    for cmd in [
+        "uv run rm a",
+        "uv run --with x rm a",
+        "uv tool run rm a",
+        "uvx rm a",
+        "poetry run rm a",
+        "pipx run rm a",
+        "hatch run rm a",
+        "/usr/bin/UV run rm a",
+    ] {
+        assert_bash(&p, cmd, "deny");
+    }
+    for n in [5, 20] {
+        assert_bash(&p, &format!("{}rm a", "uv run ".repeat(n)), "deny");
+    }
+    let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+    assert_denied_class(&p, "uv run git push");
+    assert_denied_class(&p, &format!("{}git push", "uv run ".repeat(20)));
+}

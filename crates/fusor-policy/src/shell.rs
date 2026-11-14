@@ -1379,14 +1379,29 @@ pub(crate) fn strip_wrappers(argv: &[String], how: Strip) -> &[String] {
 /// all understood (or the reading before folding differs), every later word onward as a
 /// command name too, as written and past wrappers (failing closed).
 pub(crate) fn command_candidates(argv: &[String]) -> Vec<&[String]> {
-    let (stripped, doubt) = strip_detect(argv);
+    let (stripped, doubt, heads) = strip_detect_heads(argv);
     let mut out = vec![stripped];
+    // Each wrapper on the way, as the command the reading before it took.
+    out.extend(heads.into_iter().skip(1).map(|k| &argv[k..]));
     if let Some(from) = doubt {
         for k in from..argv.len().min(from + MAX_CANDIDATES) {
             out.extend([&argv[k..], strip_detect(&argv[k..]).0]);
         }
     }
     out
+}
+
+/// The words after those [`command_candidates`] reads in full, with the index of the
+/// first: each may still be the command, and is matched cheaply, word by word, against
+/// deny and ask rules and the Denied class.
+pub(crate) fn overflow_tail(argv: &[String]) -> (usize, &[String]) {
+    match strip_detect(argv).1 {
+        Some(from) if argv.len() - from > MAX_CANDIDATES => {
+            let at = from + MAX_CANDIDATES;
+            (at, &argv[at..])
+        }
+        _ => (argv.len(), &[]),
+    }
 }
 
 /// How many later words [`command_candidates`] reads as possible commands. Past it,
@@ -1657,6 +1672,39 @@ const WATCH: Opts = opts(
     ],
 );
 const CAFFEINATE: Opts = opts(&["-t", "-w"], &["-d", "-i", "-m", "-s", "-u"]);
+const UV_RUN: Opts = opts(
+    &[
+        "-p",
+        "-w",
+        "--with",
+        "--with-editable",
+        "--with-requirements",
+        "--python",
+        "--project",
+        "--directory",
+        "--env-file",
+        "--extra",
+        "--group",
+        "--package",
+        "--index",
+        "--index-url",
+        "--from",
+        "--spec",
+    ],
+    &[
+        "-q",
+        "-v",
+        "--quiet",
+        "--verbose",
+        "--no-project",
+        "--isolated",
+        "--frozen",
+        "--locked",
+        "--no-sync",
+        "--all-extras",
+        "--no-dev",
+    ],
+);
 const RUNNER: Opts = opts(
     &["-p", "--package"],
     &[
@@ -1688,8 +1736,16 @@ const ENV: Opts = opts(
 /// [`Strip::All`]: `argv` without its leading wrappers, known by their folded basename,
 /// and the index of the first word after a wrapper whose options were not all understood.
 fn strip_detect(argv: &[String]) -> (&[String], Option<usize>) {
+    let (rest, doubt, _) = strip_detect_heads(argv);
+    (rest, doubt)
+}
+
+/// [`strip_detect`], with where each wrapper starts.
+fn strip_detect_heads(argv: &[String]) -> (&[String], Option<usize>, Vec<usize>) {
+    let mut heads = Vec::new();
     let mut rest = argv;
     let mut doubt: Option<usize> = None;
+    let mut exhausted = true;
     for _ in 0..16 {
         let Some(first) = rest.first() else { break };
         let mut unsure = false;
@@ -1719,6 +1775,20 @@ fn strip_detect(argv: &[String]) -> (&[String], Option<usize>) {
             "watch" => read_options(rest, &WATCH, &mut unsure),
             "caffeinate" => read_options(rest, &CAFFEINATE, &mut unsure),
             "npx" | "bunx" | "pnpx" => read_options(rest, &RUNNER, &mut unsure),
+            // Package runners: `uv run`, `uv tool run`, `uvx`, `poetry`/`pipx`/`hatch
+            // run` (PR #50 review, Greptile round 3).
+            "uv" if rest.get(1).is_some_and(|w| w == "run") => {
+                read_options(&rest[1..], &UV_RUN, &mut unsure).map(|i| i + 1)
+            }
+            "uv" if rest.get(1).is_some_and(|w| w == "tool")
+                && rest.get(2).is_some_and(|w| w == "run") =>
+            {
+                read_options(&rest[2..], &UV_RUN, &mut unsure).map(|i| i + 2)
+            }
+            "uvx" => read_options(rest, &UV_RUN, &mut unsure),
+            "poetry" | "pipx" | "hatch" if rest.get(1).is_some_and(|w| w == "run") => {
+                read_options(&rest[1..], &UV_RUN, &mut unsure).map(|i| i + 1)
+            }
             "npm" | "pnpm" | "yarn" | "bun"
                 if rest
                     .get(1)
@@ -1729,16 +1799,29 @@ fn strip_detect(argv: &[String]) -> (&[String], Option<usize>) {
             _ => None,
         };
         // Where the old reading of the options would take another word as the command,
-        // the reading is in doubt too: detection holds under either.
-        if unsure || exact_step(&key, rest, true) != next {
+        // the reading is in doubt too: detection holds under either. A wrapper the old
+        // reading did not know (`exact_step` gives nothing) took itself as the command,
+        // which [`command_candidates`] keeps as a candidate.
+        let old = exact_step(&key, rest, true);
+        if next.is_some() {
+            heads.push(argv.len() - rest.len());
+        }
+        if unsure || (old.is_some() && old != next) {
             doubt.get_or_insert(argv.len() - rest.len() + 1);
         }
         match next {
             Some(n) if n < rest.len() => rest = &rest[n..],
-            _ => break,
+            _ => {
+                exhausted = false;
+                break;
+            }
         }
     }
-    (rest, doubt)
+    // More wrappers than are followed: every later word may be the command.
+    if exhausted {
+        doubt.get_or_insert(argv.len() - rest.len());
+    }
+    (rest, doubt, heads)
 }
 
 /// The index after a wrapper's options. A short cluster may bundle flags and end in an
@@ -1769,7 +1852,19 @@ fn read_option(a: &str, o: &Opts, unsure: &mut bool) -> usize {
         if o.value.contains(&name) {
             return usize::from(!attached);
         }
-        *unsure |= !o.flag.contains(&name);
+        if o.flag.contains(&name) {
+            return 0;
+        }
+        // GNU accepts any unambiguous prefix of a long option (`--un` for `--unset`). The
+        // tables may not list every option, so the reading stays in doubt.
+        *unsure = true;
+        let mut long = o.value.iter().chain(o.flag).filter(|l| l.starts_with(name));
+        if name.len() > 2
+            && let (Some(only), None) = (long.next(), long.next())
+            && o.value.contains(only)
+        {
+            return usize::from(!attached);
+        }
         return 0;
     }
     if o.numeric && a[1..].bytes().all(|b| b.is_ascii_digit()) {

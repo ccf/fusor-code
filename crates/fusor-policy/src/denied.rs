@@ -2,7 +2,7 @@
 
 use crate::shell::{
     SimpleCommand, Strip, basename, command_candidates, is_dynamic, is_short_cluster,
-    strip_wrappers,
+    overflow_tail, strip_wrappers,
 };
 
 const GIT_PUSH: &str = "git push";
@@ -19,10 +19,40 @@ pub fn denied_class(c: &SimpleCommand) -> Option<&'static str> {
 
 fn tool_class(c: &SimpleCommand) -> Option<&'static str> {
     // Past wrappers, and every later word too where a wrapper's options are not understood.
-    command_candidates(&c.argv)
+    if let Some(class) = command_candidates(&c.argv)
         .into_iter()
         .find_map(tool_class_of)
+    {
+        return Some(class);
+    }
+    // Past the candidates read in full, each later word may still be the command (PR #50
+    // review, Greptile round 3): a word naming a Denied-class tool, or one run as another
+    // user, is judged with the rest of the line, up to a bound past which it counts.
+    let (at, tail) = overflow_tail(&c.argv);
+    let mut hits = 0;
+    for (k, w) in tail.iter().enumerate() {
+        let name = basename(w);
+        if matches!(name.as_str(), "sudo" | "doas" | "su" | "runuser" | "pkexec") {
+            return Some(AS_ROOT);
+        }
+        if !is_denied_tool(&name) {
+            continue;
+        }
+        hits += 1;
+        if hits > MAX_TAIL_TOOLS {
+            return Some(TOO_MANY_TOOLS);
+        }
+        if let Some(class) = tool_class_of(&c.argv[at + k..]) {
+            return Some(class);
+        }
+    }
+    None
 }
+
+/// How many later words naming a Denied-class tool are judged before the command counts
+/// as one.
+const MAX_TAIL_TOOLS: usize = 64;
+const TOO_MANY_TOOLS: &str = "a Denied-class tool among more words than are judged";
 
 fn tool_class_of(argv: &[String]) -> Option<&'static str> {
     let (name, args) = argv.split_first()?;

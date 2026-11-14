@@ -17,9 +17,9 @@ use crate::paths::{
 use crate::readonly::{grep_recurses, harmless_prefix, is_read_only};
 use crate::rule::{Rule, RuleError, RuleKind, parse_rule};
 use crate::shell::{
-    SHELLS, SimpleCommand, Strip, args_from_stdin, basename, has_expansion, is_dynamic,
-    is_short_cluster, nested_script, reads_script_from_stdin, shell_args, split_commands,
-    strip_wrappers, too_many_candidates,
+    SHELLS, SimpleCommand, Strip, args_from_stdin, basename, command_candidates, has_expansion,
+    is_dynamic, is_short_cluster, nested_script, reads_script_from_stdin, shell_args,
+    split_commands, strip_wrappers, too_many_candidates,
 };
 use crate::worker::{LEAD_TOOLS, WORKER_TOOLS, WorkerCx, WorkerLimits, is_toolchain_secret};
 
@@ -2673,10 +2673,14 @@ fn path_words<'c>(c: &'c SimpleCommand, skip: &[usize]) -> Vec<&'c str> {
 /// every argument of `echo` and `printf`. Also why the program text may write or run
 /// something.
 fn non_path_words(c: &SimpleCommand) -> (Vec<usize>, Option<String>) {
-    // A hazard is detection: past folded wrappers, under either name.
-    let hazard = strip_wrappers(&c.argv, Strip::All)
-        .split_first()
-        .and_then(|(name, args)| crate::program::hazard(name, args));
+    // A hazard is detection: as written, past folded wrappers and at each wrapper on the
+    // way (a runner such as `uv run` is a wrapper and a program), under any name.
+    let hazard = std::iter::once(&c.argv[..])
+        .chain(command_candidates(&c.argv))
+        .find_map(|argv| {
+            let (name, args) = argv.split_first()?;
+            crate::program::hazard(name, args)
+        });
     // The words skip the path checks, so only exact bare words count, past exact wrappers
     // (review B1, P1): an agent's own `./nohup echo` or `./echo` gets none.
     let stripped = strip_wrappers(&c.argv, Strip::Exact);
@@ -2914,10 +2918,11 @@ fn worker_bash(
         // An interpreter's program file must lie in `work/`. Perl's and ruby's `-I`
         // directories are path words, so containment keeps them in the task directory.
         // Under the narrow name and the folded one.
-        let programs = strip_wrappers(&c.argv, Strip::All)
-            .split_first()
-            .map(|(name, args)| crate::program::programs(name, args))
-            .unwrap_or_default();
+        let programs: Vec<crate::program::Program> = std::iter::once(&c.argv[..])
+            .chain(command_candidates(&c.argv))
+            .filter_map(|argv| argv.split_first())
+            .flat_map(|(name, args)| crate::program::programs(name, args))
+            .collect();
         for prog in &programs {
             let resolved = |word: &String| -> Vec<PathBuf> {
                 cwds.iter()

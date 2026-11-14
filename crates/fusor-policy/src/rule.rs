@@ -11,8 +11,12 @@ use crate::paths::{FOLDS, Fold, fold_path, forms};
 use crate::readonly::{harmless_prefix, is_hazardous};
 use crate::shell::{
     Redirect, SimpleCommand, Strip, args_from_stdin, basename, basename_narrow, command_candidates,
-    strip_wrappers,
+    overflow_tail, strip_wrappers,
 };
+
+/// How many later words named like a deny or ask rule's command are matched in full
+/// before the rule is taken to match.
+const MAX_TAIL_HITS: usize = 64;
 
 /// A parsed permission rule. `spec` is `None` for a bare tool name, and `Bash(*)` parses
 /// as bare `Bash`.
@@ -183,26 +187,63 @@ impl Rule {
                 };
                 // Past wrappers, and every later word too where a wrapper's options are not
                 // understood ([`command_candidates`]).
-                std::iter::once(&c.argv[..])
-                    .chain(command_candidates(&c.argv))
-                    .any(|argv| {
-                        if bash_pattern_matches(spec, &argv.join(" ")) {
-                            return true;
-                        }
-                        let Some((first, rest)) = argv.split_first() else {
-                            return false;
-                        };
-                        if bash_pattern_matches(spec, &with_name(basename_narrow(first), rest)) {
-                            return true;
-                        }
-                        let last = first.rsplit('/').next().unwrap_or(first);
-                        FOLDS.iter().any(|&f| {
-                            let spec = fold_spec(f);
-                            [f(first), f(last)]
-                                .into_iter()
-                                .any(|name| bash_pattern_matches(&spec, &with_name(name, rest)))
-                        })
+                let full = |argv: &[String]| {
+                    if bash_pattern_matches(spec, &argv.join(" ")) {
+                        return true;
+                    }
+                    let Some((first, rest)) = argv.split_first() else {
+                        return false;
+                    };
+                    if bash_pattern_matches(spec, &with_name(basename_narrow(first), rest)) {
+                        return true;
+                    }
+                    let last = first.rsplit('/').next().unwrap_or(first);
+                    FOLDS.iter().any(|&f| {
+                        let spec = fold_spec(f);
+                        [f(first), f(last)]
+                            .into_iter()
+                            .any(|name| bash_pattern_matches(&spec, &with_name(name, rest)))
                     })
+                };
+                if std::iter::once(&c.argv[..])
+                    .chain(command_candidates(&c.argv))
+                    .any(full)
+                {
+                    return true;
+                }
+                // Past the candidates read in full, each later word may still be the
+                // command (PR #50 review, Greptile round 3): only a word whose name is the
+                // spec's is matched in full, so the work stays linear, and a spec whose
+                // name is a pattern, or too many such words, match outright.
+                let (at, tail) = overflow_tail(&c.argv);
+                if tail.is_empty() {
+                    return false;
+                }
+                let name = spec.split_once(' ').map_or(spec.as_str(), |(n, _)| n);
+                let name = name.strip_suffix(":*").unwrap_or(name);
+                if name.contains('*') {
+                    return true;
+                }
+                let names: Vec<String> = FOLDS
+                    .iter()
+                    .map(|f| f(name))
+                    .chain([name.to_owned()])
+                    .collect();
+                let mut hits = 0;
+                for (k, w) in tail.iter().enumerate() {
+                    let last = w.rsplit('/').next().unwrap_or(w);
+                    let forms = [w.clone(), basename_narrow(w), basename(w)]
+                        .into_iter()
+                        .chain(FOLDS.iter().flat_map(|f| [f(w), f(last)]));
+                    if !forms.into_iter().any(|form| names.contains(&form)) {
+                        continue;
+                    }
+                    hits += 1;
+                    if hits > MAX_TAIL_HITS || full(&c.argv[at + k..]) {
+                        return true;
+                    }
+                }
+                false
             }
         }
     }

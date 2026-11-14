@@ -2082,3 +2082,24 @@ fn too_many_possible_directories_make_the_directory_unknown() {
         "a sidekick cannot",
     );
 }
+
+/// PR #50 review (Greptile round 3): a runner is seen through as a wrapper and still
+/// judged as a program, so its own hazards (an option before the command, runners
+/// nested too deep) stand in a sidekick.
+#[test]
+fn runners_keep_their_hazards_when_seen_through() {
+    let e = Env::new();
+    let p = e.worker(PermissionMode::BypassPermissions, false);
+    for cmd in [
+        "uv run --with x ls".to_owned(),
+        format!("{}ls", "uv run ".repeat(5)),
+    ] {
+        let d = bash(&p, &cmd, &e.work);
+        assert!(!matches!(d, Decision::Allow), "{cmd}: {d:?}");
+    }
+    assert_eq!(bash(&p, "uv run ls", &e.work), Decision::Allow);
+    // A unique prefix of a long option that takes a value (`--uns` for `--unset`).
+    let p = e.lead(&[], PermissionMode::BypassPermissions, false);
+    let h = e.home.display();
+    assert_ask(&bash(&p, &format!("env --uns X rg x {h}"), &e.repo));
+}
