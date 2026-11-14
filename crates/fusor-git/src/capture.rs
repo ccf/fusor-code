@@ -136,6 +136,11 @@ impl From<GitError> for CaptureError {
 
 /// Directories nested deeper than this are refused: each level holds a descriptor open.
 const MAX_DEPTH: usize = 128;
+/// Why an entry whose name folds to `.gitignore` or `.gitattributes`, but is not spelled so,
+/// gives no rules: git reads none from what is not a file. It is walked as any entry.
+const ALIAS_NOT_A_FILE: &str = "rules not read: named like a rules file but not a regular file; its entries are captured \
+     as usual";
+
 /// A `.gitignore` larger than this is not read.
 const MAX_IGNORE_FILE: u64 = 1 << 20;
 const CHUNK: usize = 1 << 20;
@@ -1168,21 +1173,27 @@ impl Walker<'_, '_> {
         }
         // Every name a case-folding filesystem opens as `.gitignore` (`.GITIGNORE`): git in such
         // a checkout reads its rules. Where names do not fold, git reads only the exact name,
-        // so the others' negations are dropped and their rules only leave more out.
+        // so the others' negations are dropped and their rules only leave more out. The names
+        // are picked with the filesystem's own fold ([`fold::fs_fold_bytes`]), no wider, so a
+        // name no filesystem serves as `.gitignore` (`\u{ff0e}gitignore`) cannot keep a tree at
+        // its base.
         let mut read = Vec::new();
         let ignore_files = names
             .iter()
-            .filter(|n| !in_ignored && fold::fold_bytes(n) == ".gitignore");
+            .filter(|n| !in_ignored && fold::fs_fold_bytes(n) == ".gitignore");
         for name in ignore_files {
             match self.read_gitignore(dir, prefix, name)? {
                 Rules::Read(gi) => read.push(gi),
                 Rules::None => {}
                 // Keeping the whole tree at its base would look like "no changes", so at the
-                // root the capture fails, saying what to fix.
-                Rules::KeepBase(reason) if prefix.is_empty() => {
+                // root the exact `.gitignore` fails the capture, saying what to fix. An alias
+                // there keeps the tree at its base, flagged: anyone who can make one could
+                // otherwise stop every snapshot.
+                Rules::KeepBase(reason) if prefix.is_empty() && name == b".gitignore" => {
                     return Err(Fatal::Capture(CaptureError::Io(io::Error::other(format!(
-                        "root .gitignore {reason}; its rules cannot be applied, so nothing was \
-                         captured"
+                        "root {} {reason}; its rules cannot be applied, so nothing was \
+                         captured",
+                        String::from_utf8_lossy(name)
                     )))));
                 }
                 Rules::KeepBase(_) => {
@@ -1196,10 +1207,12 @@ impl Walker<'_, '_> {
         let mut tainted = false;
         if self.guard_attrs {
             // Every name a case-folding filesystem opens as `.gitattributes`, the long s
-            // (`.gitattribute\u{17f}`) included: git in an APFS checkout reads its rules.
+            // (`.gitattribute\u{17f}`) included: git in an APFS checkout reads its rules. Picked
+            // with the filesystem's fold, as the ignore files are, so a name no filesystem
+            // serves as `.gitattributes` cannot hold a subtree.
             for name in names
                 .iter()
-                .filter(|n| fold::fold_bytes(n) == ".gitattributes")
+                .filter(|n| fold::fs_fold_bytes(n) == ".gitattributes")
             {
                 if let Some(reason) = self.check_attributes(dir, prefix, name)? {
                     self.attrs_taint.push(reason);
@@ -1265,9 +1278,11 @@ impl Walker<'_, '_> {
 
     /// Reads `<prefix><name>` (a `.gitignore`, spelled as listed) as data through `dir`. Like
     /// git, never through a link: a symlinked one is flagged and not followed (the link itself
-    /// is captured as a link), and the directory is walked without it. Rules that cannot be read safely (on another device,
-    /// over the size cap, not a regular file, changed or unreadable) are never read and keep
-    /// the whole directory at its base: walking it without them could capture what they ignore.
+    /// is captured as a link), and the directory is walked without it. Rules that cannot be
+    /// read safely (on another device, over the size cap, not a regular file, changed or
+    /// unreadable) are never read and keep the whole directory at its base: walking it without
+    /// them could capture what they ignore. An alias (a name not spelled exactly `.gitignore`)
+    /// that is not a regular file holds no rules git could read: it is flagged and gives none.
     fn read_gitignore(&mut self, dir: &Dir, prefix: &[u8], name: &[u8]) -> Result<Rules, Fatal> {
         let path = join(prefix, name);
         let cap = self.caps.per_file.min(MAX_IGNORE_FILE);
@@ -1280,6 +1295,10 @@ impl Walker<'_, '_> {
                 fatal => fatal,
             };
             let st = dir.lstat(name).map_err(unreadable)?;
+            if name != b".gitignore" && !matches!(st.kind, Kind::File | Kind::Symlink) {
+                self.refuse(&path, ALIAS_NOT_A_FILE);
+                return Ok(Rules::None);
+            }
             if crosses_device(self.root_dev, &st) {
                 self.flag(Flag::CrossDevice {
                     path: path_buf(&path),
@@ -1342,7 +1361,8 @@ impl Walker<'_, '_> {
     /// it is new or differs from the base's blob, and a line may make git convert content
     /// ([`risky_attributes`]), or it cannot be read safely. Committed rules need no answer
     /// here: `check-attr --source=<base>` applies them. A symlinked one is not followed by git
-    /// either, and leaves the base's rules in force.
+    /// either, and leaves the base's rules in force. An alias that is not a regular file holds
+    /// no rules git could read: it is flagged and holds nothing.
     fn check_attributes(
         &mut self,
         dir: &Dir,
@@ -1354,6 +1374,10 @@ impl Walker<'_, '_> {
         let cap = self.caps.per_file.min(MAX_IGNORE_FILE);
         let read = (|| -> Result<Option<String>, Skip> {
             let st = dir.lstat(name)?;
+            if name != b".gitattributes" && !matches!(st.kind, Kind::File | Kind::Symlink) {
+                self.refuse(&path, ALIAS_NOT_A_FILE);
+                return Ok(None);
+            }
             if crosses_device(self.root_dev, &st) {
                 return Err(Skip::Refuse("is on another filesystem".into()));
             }
