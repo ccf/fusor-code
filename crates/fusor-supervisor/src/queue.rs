@@ -1757,6 +1757,8 @@ struct Folded {
     flags: Vec<Flag>,
     kept_at: Option<usize>,
     overridden: Option<(u8, BTreeSet<String>)>,
+    /// Where in the journal the task last moved into Merge queue: its place in the queue.
+    queued_at: usize,
 }
 
 /// An ended session's journal, as `finish_pending` needs it.
@@ -1781,7 +1783,7 @@ impl Fold {
             next_gate: 1,
             ..Fold::default()
         };
-        for e in entries {
+        for (at, e) in entries.into_iter().enumerate() {
             match e {
                 JournalEntry::SessionInit {
                     integration_ref,
@@ -1811,6 +1813,7 @@ impl Fold {
                             flags: Vec::new(),
                             kept_at: None,
                             overridden: None,
+                            queued_at: 0,
                         },
                     );
                 }
@@ -1827,6 +1830,9 @@ impl Fold {
                         t.attempt = attempt;
                         if to == TaskState::MergeQueue && event == "KeepSuperseded" {
                             t.kept_at = Some(plan_len);
+                        }
+                        if to == TaskState::MergeQueue {
+                            t.queued_at = at;
                         }
                         if matches!(to, TaskState::Running | TaskState::Takeover) {
                             t.reviewed = None;
@@ -1908,6 +1914,26 @@ fn final_flags(
     flags
 }
 
+/// Each commit on `tip`'s first-parent chain with its depth (the tip is 0), up to a bound.
+/// Merges are rebased onto the tip, so every merge commit is on that chain.
+pub(crate) fn branch_depths(
+    h: &HarnessRepo,
+    tip: &GitSha,
+) -> std::collections::BTreeMap<GitSha, usize> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut c = Some(tip.clone());
+    let mut d = 0;
+    while let Some(sha) = c {
+        if d >= 100_000 {
+            break;
+        }
+        c = h.resolve(&format!("{sha}^")).ok().flatten();
+        out.insert(sha, d);
+        d += 1;
+    }
+    out
+}
+
 /// What one reconciled entry came to.
 enum Settled {
     Merged(MergedEntry),
@@ -1963,13 +1989,7 @@ impl MergeQueue {
             session: session.id().to_string(),
             fold: Fold::read(entries),
         };
-        let pending: Vec<TaskId> = p
-            .fold
-            .tasks
-            .iter()
-            .filter(|(_, t)| t.state == TaskState::MergeQueue)
-            .map(|(id, _)| *id)
-            .collect();
+        let pending = p.order_pending()?;
         let mut merged = Vec::new();
         for id in pending {
             if let Settled::Merged(m) = p.settle(id).await? {
@@ -1982,6 +2002,44 @@ impl MergeQueue {
 }
 
 impl Pending<'_> {
+    /// The entries to settle, in branch order (Task 19 re-review of 4f49fd1): first each
+    /// whose last intent's commit the tip already holds (a roll-forward), oldest on the branch
+    /// first; then the rest in the order they entered the queue, never by task id, so each
+    /// merge is journalled, and its landing numbered, in its order on the branch.
+    fn order_pending(&self) -> Result<Vec<TaskId>, String> {
+        let h = &self.deps.harness;
+        let tip = self.tip()?;
+        let depth = branch_depths(h, &tip);
+        let mut advanced: Vec<(usize, TaskId)> = Vec::new();
+        let mut queued: Vec<(usize, TaskId)> = Vec::new();
+        for (id, t) in self
+            .fold
+            .tasks
+            .iter()
+            .filter(|(_, t)| t.state == TaskState::MergeQueue)
+        {
+            let commit = self
+                .fold
+                .intents
+                .iter()
+                .rev()
+                .find(|i| i.0 == *id)
+                .map(|i| i.2.clone());
+            match commit.and_then(|c| depth.get(&c).copied()) {
+                Some(d) => advanced.push((d, *id)),
+                None => queued.push((t.queued_at, *id)),
+            }
+        }
+        // Deepest first: the oldest commit on the branch.
+        advanced.sort_by_key(|a| std::cmp::Reverse(a.0));
+        queued.sort();
+        Ok(advanced
+            .into_iter()
+            .chain(queued)
+            .map(|(_, id)| id)
+            .collect())
+    }
+
     fn journal(&self, e: &JournalEntry) -> Result<(), String> {
         self.deps
             .store

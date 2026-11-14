@@ -1343,11 +1343,25 @@ impl<'a> Landings<'a> {
                 })
             })
             .collect();
-        // In merge order, as the landings must be numbered (PR #54 G-a): a later merge built
-        // on an earlier one lands only after it.
+        // In branch order, as the landings must be numbered (PR #54 G-a and its re-review):
+        // a later merge built on an earlier one lands only after it. By each commit's place
+        // on the integration branch's first-parent chain, deepest (oldest) first, not by the
+        // order `Merged` was journalled, which reconcile itself can get out of branch order.
         let mut uncovered = uncovered;
+        let depth = ctx
+            .h
+            .resolve(&fold.integration_ref)
+            .ok()
+            .flatten()
+            .map(|tip| crate::queue::branch_depths(&ctx.h, &tip))
+            .unwrap_or_default();
         let at = |t: &TaskId| fold.merge_order.iter().position(|m| m == t);
-        uncovered.sort_by_key(|m| at(&m.task));
+        uncovered.sort_by_key(|m| {
+            (
+                std::cmp::Reverse(depth.get(&m.commit).copied()),
+                at(&m.task),
+            )
+        });
         let mut l = Landings::new(Box::new(host), ctx);
         l.uncovered = uncovered;
         l.not_landed = fold.not_landed;

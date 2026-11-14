@@ -1829,3 +1829,213 @@ async fn repaired_landings_follow_merge_order_not_task_order() {
         );
     }
 }
+
+/// Makes the next merge advance the integration ref and then die before its `Merged` is
+/// journalled, as a crash right after the `update-ref` leaves it. Returns the flag the hook
+/// sets once it has.
+fn die_after_advance(h: &H) -> Arc<std::sync::atomic::AtomicBool> {
+    let (hr, iref, store, lead) = (
+        h.repo.harness.clone(),
+        h.sup.integration_ref().to_owned(),
+        h.repo.store.clone(),
+        h.lead_id(),
+    );
+    let died = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let d = died.clone();
+    h.sup.set_before_advance(Box::new(move |_| {
+        let (hr, iref, store, lead, d) = (
+            hr.clone(),
+            iref.clone(),
+            store.clone(),
+            lead.clone(),
+            d.clone(),
+        );
+        Box::pin(async move {
+            let j: Vec<JournalEntry> = store
+                .read_journal(&lead.parse().unwrap())
+                .unwrap()
+                .into_iter()
+                .map(|r| r.entry)
+                .collect();
+            let (before, commit) = j
+                .iter()
+                .rev()
+                .find_map(|e| match e {
+                    JournalEntry::MergeIntent {
+                        tip_before, commit, ..
+                    } => Some((tip_before.clone(), commit.clone())),
+                    _ => None,
+                })
+                .unwrap();
+            hr.update_ref(&iref, &commit, Some(&before)).unwrap();
+            d.store(true, std::sync::atomic::Ordering::SeqCst);
+            panic!("test: the process dies after its update-ref");
+        })
+    }));
+    died
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rolled_forward_merge_lands_before_a_later_queued_one() {
+    // Re-review of 4f49fd1: t2 advanced the ref and died before `Merged`; t1 was queued
+    // after it, built on its change. Reconcile settles t2 first, so its landing is L1, and
+    // the landings apply in number order.
+    let h = H::new(p_opts()).await;
+    let died = die_after_advance(&h);
+    // t1 is claimed first, so it has the lower id; it is accepted only after t2 advanced.
+    to_review(
+        &h,
+        "t1",
+        &[("x.txt", "x\n")],
+        false,
+        &brief(&["x.txt"], &["test -f x.txt"], false),
+    )
+    .await;
+    to_review(
+        &h,
+        "t2",
+        &[("a.txt", "two\n")],
+        false,
+        &brief(&["a.txt"], &["test -f a.txt"], false),
+    )
+    .await;
+    accept(&h, "t2").await;
+    until("t2's advance", || {
+        died.load(std::sync::atomic::Ordering::SeqCst)
+    })
+    .await;
+    // t1 is queued behind t2, and rebases onto the tip, which holds t2.
+    accept(&h, "t1").await;
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::MergeQueue));
+    let c = crash(h).await;
+    c.reconcile(true).await;
+    let order = landing_tasks(&c.journal());
+    assert_eq!(
+        order,
+        vec![(LandingId(1), TaskId(2)), (LandingId(2), TaskId(1))],
+        "{order:?}"
+    );
+    for id in [1, 2] {
+        let out = apply_landing(&c, id).await.unwrap();
+        assert!(
+            matches!(out, LandingOutcome::Landed { .. }),
+            "L{id}: {out:?}"
+        );
+    }
+    assert_eq!(c.user_file("a.txt").as_deref(), Some("two\n"));
+    assert_eq!(c.user_file("x.txt").as_deref(), Some("x\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn three_kinds_of_merge_land_in_branch_order() {
+    // Re-review of 4f49fd1: tA merged with no landing, tB advanced with no `Merged`, tC
+    // queued and not started, each changing a.txt on top of the one before. Reconcile
+    // numbers them A, B, C, and they apply in that order.
+    let h = H::new(p_opts()).await;
+    merge(&h, "t1", &[("a.txt", "1\n")], false).await;
+    let died = die_after_advance(&h);
+    to_review(
+        &h,
+        "t2",
+        &[("a.txt", "2\n")],
+        true,
+        &brief(&["a.txt"], &["test -f a.txt"], false),
+    )
+    .await;
+    accept(&h, "t2").await;
+    until("t2's advance", || {
+        died.load(std::sync::atomic::Ordering::SeqCst)
+    })
+    .await;
+    to_review(
+        &h,
+        "t3",
+        &[("a.txt", "3\n")],
+        true,
+        &brief(&["a.txt"], &["test -f a.txt"], false),
+    )
+    .await;
+    accept(&h, "t3").await;
+    let c = crash(h).await;
+    c.reconcile(true).await;
+    assert_eq!(
+        landing_tasks(&c.journal()),
+        vec![
+            (LandingId(1), TaskId(1)),
+            (LandingId(2), TaskId(2)),
+            (LandingId(3), TaskId(3))
+        ]
+    );
+    for id in [1, 2, 3] {
+        let out = apply_landing(&c, id).await.unwrap();
+        assert!(
+            matches!(out, LandingOutcome::Landed { .. }),
+            "L{id}: {out:?}"
+        );
+    }
+    assert_eq!(c.user_file("a.txt").as_deref(), Some("3\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repaired_landings_follow_the_branch_not_the_merged_records() {
+    // Re-review of 4f49fd1: the order `Merged` records were journalled is not always branch
+    // order (an older reconcile could journal them out of it). Repaired landings are numbered
+    // by each commit's place on the integration branch.
+    let h = H::new(p_opts()).await;
+    merge(&h, "t1", &[("a.txt", "1\n")], false).await;
+    to_review(
+        &h,
+        "t2",
+        &[("a.txt", "2\n")],
+        true,
+        &brief(&["a.txt"], &["test -f a.txt"], false),
+    )
+    .await;
+    accept(&h, "t2").await;
+    h.until_state_within(2, TaskState::Merged, 90).await;
+    until("t2's merge to end", || h.sup.merging_for_tests().is_none()).await;
+    let c = crash(h).await;
+    // Move t1's `Merged` entry after t2's, keeping every record's sequence number (each
+    // entry in between moves up one place).
+    let path = c
+        .repo
+        .fusor
+        .join("sessions")
+        .join(&c.session)
+        .join("journal.jsonl");
+    let mut lines: Vec<serde_json::Value> = fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let at: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v["entry"]["type"] == "merged")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(at.len(), 2);
+    let first = lines[at[0]]["entry"].clone();
+    for i in at[0]..at[1] {
+        lines[i]["entry"] = lines[i + 1]["entry"].clone();
+    }
+    lines[at[1]]["entry"] = first;
+    let text: String = lines
+        .iter()
+        .map(|v| format!("{}\n", serde_json::to_string(v).unwrap()))
+        .collect();
+    fs::write(&path, text).unwrap();
+    c.reconcile(false).await;
+    assert_eq!(
+        landing_tasks(&c.journal()),
+        vec![(LandingId(1), TaskId(1)), (LandingId(2), TaskId(2))]
+    );
+    for id in [1, 2] {
+        let out = apply_landing(&c, id).await.unwrap();
+        assert!(
+            matches!(out, LandingOutcome::Landed { .. }),
+            "L{id}: {out:?}"
+        );
+    }
+    assert_eq!(c.user_file("a.txt").as_deref(), Some("2\n"));
+}
