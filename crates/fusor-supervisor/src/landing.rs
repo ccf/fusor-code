@@ -983,6 +983,17 @@ impl<'a> Landings<'a> {
             .store(on, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Adds a second record for landing `id`, the state the no-progress guard stops on, for
+    /// tests.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn duplicate_for_tests(&self, id: LandingId) {
+        let mut recs = lock_recs(&self.recs);
+        if let Some(r) = recs.iter().find(|r| r.id == id).cloned() {
+            recs.push(r);
+        }
+    }
+
     /// Adds `f` to landing `id`'s recorded flags, as if its merged change raised it, for
     /// tests.
     #[cfg(feature = "test-util")]
@@ -1378,6 +1389,11 @@ impl<'a> Landings<'a> {
                     if first_unsettled().is_some_and(|(next, _)| next == id) =>
                 {
                     tracing::error!(landing = %id, "a landing ran and is still first; stopping");
+                    self.cannot_run_event(
+                        id,
+                        "it ran and was still first in line afterwards, so the run stopped \
+                         rather than run it again",
+                    );
                     return;
                 }
                 Ok(LandingOutcome::Landed { .. }) => {}
@@ -1414,6 +1430,21 @@ impl<'a> Landings<'a> {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         lock(&self.known).extend(fold.known);
         let mut recs = lock_recs(&self.recs);
+        // A live session's landings are created only through this set's enqueue paths, which
+        // journal `LandingQueued` and then add the record: the one landing the journal may
+        // hold ahead of this set is the next, part-way through its enqueue. Anything else was
+        // enqueued from outside, which nothing may do on a live session, and is skipped.
+        let next = recs.iter().map(|r| r.id.0).max().unwrap_or(0) + 1;
+        let unknown: Vec<u32> = fold
+            .recs
+            .iter()
+            .map(|f| f.id.0)
+            .filter(|id| !recs.iter().any(|r| r.id.0 == *id))
+            .collect();
+        debug_assert!(
+            unknown.iter().all(|id| *id == next),
+            "landings {unknown:?} were enqueued from outside this set (next is L{next})"
+        );
         for f in fold.recs {
             if let Some(r) = recs.iter_mut().find(|r| r.id == f.id) {
                 r.state = f.state;
@@ -1595,8 +1626,8 @@ impl<'a> Landings<'a> {
         tracing::error!(error = %e, "landings stopped: the journal cannot be read again");
         // The reason is the store's or the fold's own text, which may name a path.
         let header = "<fusor_event kind=\"landing\" state=\"stopped\">\nThe session's journal \
-                      cannot be read again, so no landing runs or resolves until it can. The \
-                      error follows inside an untrusted-data envelope.\n</fusor_event>";
+                      cannot be read again, so no landing runs or resolves until it can: that \
+                      needs reconcile or a person. The error follows inside an untrusted-data envelope.\n</fusor_event>";
         let items = vec![Item {
             source: "paths",
             field: "error",
@@ -1734,12 +1765,15 @@ impl<'a> Landings<'a> {
         let (links, files): (Vec<FileChange>, Vec<FileChange>) =
             files.into_iter().partition(gitlink);
         let not_landed: Vec<PathBuf> = links.iter().map(|f| f.path.clone()).collect();
-        if !links.is_empty() && !approved {
-            let flags: Vec<Flag> = not_landed
-                .iter()
-                .map(|p| Flag::Submodule { path: p.clone() })
-                .collect();
-            return self.hold(id, HoldReason::Flagged(flags), None);
+        // A gitlink the user approved, now or in a journalled approval, is left out on any
+        // retry, the lead's too (re-review R1).
+        let unapproved: Vec<Flag> = not_landed
+            .iter()
+            .map(|p| Flag::Submodule { path: p.clone() })
+            .filter(|f| !approved && !rec.approved.contains(f))
+            .collect();
+        if !unapproved.is_empty() {
+            return self.hold(id, HoldReason::Flagged(unapproved), None);
         }
         if files.is_empty() {
             return self.landed(id, &snap, Vec::new(), Vec::new(), None, not_landed, lk);
@@ -2097,6 +2131,7 @@ impl<'a> Landings<'a> {
         // Every exit before the ref advanced abandons the intent in the journal, so the
         // landing is as it was (re-review N2); only one after it, or an unknown outcome,
         // leaves it Interrupted.
+        let mut last: Option<GitSha> = None;
         let advanced: Result<GitSha, Result<RevertOutcome, LandingError>> = 'tries: {
             for _ in 0..REVERT_TRIES {
                 let h = self.ctx.h.clone();
@@ -2163,6 +2198,7 @@ impl<'a> Landings<'a> {
                     break 'tries Err(Err(LandingError::Failed(e)));
                 }
                 guard.armed = true;
+                last = Some(s.clone());
                 #[cfg(feature = "test-util")]
                 if let Some(f) = lock(&self.before_revert_advance).as_ref() {
                     f();
@@ -2182,6 +2218,12 @@ impl<'a> Landings<'a> {
         let superseding = match advanced {
             Ok(s) => s,
             Err(exit) => {
+                // The ref read again: at the revert's own commit, the advance happened after
+                // all (an error that hid it), so the landing stays Interrupted for reconcile.
+                let now = self.ctx.h.resolve(&self.ctx.integration_ref).ok().flatten();
+                if last.is_some() && now == last {
+                    return exit;
+                }
                 let _ = self.ctx.h.unpin(&pin);
                 if guard.armed {
                     let reason = match &exit {

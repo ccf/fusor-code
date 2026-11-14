@@ -2283,3 +2283,86 @@ async fn a_journal_that_cannot_be_read_again_stops_landings() {
     safe_point(&h).await;
     assert_eq!(state(&h, 1), LandingState::Landed);
 }
+
+// ---- final round (the Task 18 re-review, round 2) ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lead_retry_of_an_approved_gitlink_landing_lands() {
+    // R1: the user approved the Submodule flag; the landing then meets Tree moved, and the
+    // lead's retry leaves the gitlink out instead of holding on it again.
+    let h = H::new(Opts::default()).await;
+    let base = tip(&h);
+    let name = format!("refs/fusor/test/{}/gitlink", h.lead_id());
+    let stream = format!(
+        "commit {name}\ncommitter T <t@example.com> 0 +0000\ndata 1\n\nfrom {base}\n\
+         M 160000 {base} \"vendor/lib\"\nM 100644 inline \"g.txt\"\ndata 2\ng\n\n"
+    );
+    h.repo.harness.fast_import(stream.as_bytes()).unwrap();
+    let commit = h.repo.harness.resolve(&name).unwrap().unwrap();
+    journal_raw(
+        &h,
+        JournalEntry::MergeIntent {
+            task: TaskId(9),
+            tip_before: base.clone(),
+            commit: commit.clone(),
+            patch_id: "p".into(),
+        },
+    );
+    let m = MergedEntry {
+        task: TaskId(9),
+        commit,
+        tip_before: base,
+        patch_id: "p".into(),
+        flags: Vec::new(),
+        holds: Vec::new(),
+    };
+    let id = h.sup.landings().enqueue_merge_for_tests(&m, StepId(1));
+    safe_point(&h).await;
+    assert!(matches!(held(&h, id.0), HoldReason::Flagged(_)));
+    fs::write(h.repo.user.join("g.txt"), "mine\n").unwrap();
+    let out = h
+        .sup
+        .landings()
+        .resolve(id, Resolution::Apply, Resolver::User)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            out,
+            LandingOutcome::Held {
+                reason: HoldReason::TreeMoved { .. },
+                ..
+            }
+        ),
+        "{out:?}"
+    );
+    fs::write(h.repo.user.join("g.txt"), "g\n").unwrap();
+    let out = h
+        .tool(
+            "Landing",
+            json!({"action": "retry", "landing": id.to_string()}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert!(out.content.contains("landed"), "{}", out.content);
+    assert_eq!(state(&h, id.0), LandingState::Landed);
+    assert!(fs::symlink_metadata(h.repo.user.join("vendor")).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_no_progress_guard_tells_the_lead_once() {
+    // R2: a landing that ran and is still first stops the run, and the lead hears of it.
+    let h = H::new(Opts::default()).await;
+    merge(&h, "t1", &[("a.txt", "a\n")]).await;
+    h.sup.landings().duplicate_for_tests(LandingId(1));
+    let mut ev = String::new();
+    for _ in 0..2 {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            ev.push_str(&safe_point(&h).await);
+        })
+        .await
+        .expect("the run ends");
+    }
+    assert_eq!(ev.matches("could not run").count(), 1, "{ev}");
+    assert!(ev.contains("landing=\"L1\" state=\"queued\""), "{ev}");
+}
