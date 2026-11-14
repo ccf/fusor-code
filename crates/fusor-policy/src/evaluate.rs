@@ -1524,7 +1524,16 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
     let mut unknown = Vec::with_capacity(cmds.len());
     let mut cdpath: Vec<PathBuf> = Vec::new();
     let anywhere = [home.clone(), PathBuf::from("/")];
+    // Whether an earlier command may have changed the file system (made, removed or
+    // locked a directory), so a `cd` target's existence now says nothing about then.
+    let mut fs_may_change = false;
     for (i, c) in cmds.iter().enumerate() {
+        if let Some(prev) = i.checked_sub(1).map(|k| &cmds[k]) {
+            let moves_only = strip_wrappers(&prev.argv, Strip::All)
+                .first()
+                .is_some_and(|n| matches!(basename(n).as_str(), "cd" | "pushd" | "popd"));
+            fs_may_change |= !moves_only && !is_read_only(prev);
+        }
         let sh = shell_dir(&mut shells, &c.shell);
         unknown.push(!(sh.known && chain_known));
         for (name, value) in &c.assignments {
@@ -1541,6 +1550,17 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
                 taint_after.get_or_insert(i);
                 sh.oldpwd = None;
             }
+        }
+        // OLDPWD set or unset without an assignment (`printf -v OLDPWD`, `read OLDPWD`,
+        // `unset`, `declare`, `local`, `typeset`, `readonly`, `mapfile`): any word naming
+        // it leaves `cd -` unknown (PR #53 review, B4 and B5).
+        if c.argv
+            .iter()
+            .skip(1)
+            .any(|w| w == "OLDPWD" || w.starts_with("OLDPWD=") || w.ends_with("OLDPWD"))
+        {
+            taint_after.get_or_insert(i);
+            sh.oldpwd = None;
         }
         // Only a bare `cd`, `pushd` or `popd`, alone or behind `builtin` or `command`,
         // moves the shell it runs in (review Q4): `CD` is not the builtin, and any other
@@ -1628,6 +1648,20 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
             },
             _ => (sh.curs.clone(), false),
         };
+        // `pushd -n DIR` only adds DIR to the stack, and `popd -n` only drops an entry:
+        // neither moves the shell (PR #53 review, B3).
+        let no_move = matches!(name.as_str(), "pushd" | "popd")
+            && args
+                .iter()
+                .take_while(|a| *a != "--")
+                .any(|a| a.starts_with('-') && a.len() > 1 && a[1..].contains('n'));
+        if no_move {
+            if name == "pushd" && literal.is_some() {
+                sh.stack.push((next.clone(), next_known));
+            }
+            next = sh.curs.clone();
+            next_known = sh.known;
+        }
         // A `cd` that may or may not move the shell (a folded name, a path, another
         // wrapper, or `builtin --`, which was read as not moving before) forks the
         // possible directories: those where it moved, and those where it did not (PR #50
@@ -1660,7 +1694,7 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
             }
             cwds.extend(anywhere.iter().cloned());
         }
-        if name == "pushd" && literal.is_some() {
+        if name == "pushd" && literal.is_some() && !no_move {
             sh.stack.push((sh.curs.clone(), sh.known));
         }
         if name == "popd" && target.is_some() {
@@ -1687,9 +1721,29 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
         let mut seen = std::collections::HashSet::new();
         next.retain(|d| seen.insert(d.clone()));
         cwds.extend(next.iter().cloned());
-        sh.oldpwd = sh.known.then(|| sh.curs.clone());
-        sh.curs = next;
-        sh.known = next_known && bound(&mut sh.curs);
+        // The move may fail and leave the shell where it was, so the shell's possible
+        // directories only grow (PR #53 review, B1). OLDPWD is then where the shell was,
+        // or, if the move failed, what it was before; the environment's is not known, so
+        // it stays unknown until a value of it is known.
+        // Only a move to a literal directory that exists from every possible directory,
+        // with nothing earlier able to change the file system, is taken to succeed.
+        let succeeds =
+            literal.is_some() && !no_move && !fs_may_change && next.iter().all(|d| d.is_dir());
+        if succeeds {
+            sh.oldpwd = sh.known.then(|| sh.curs.clone());
+            sh.curs = next;
+            sh.known = next_known && bound(&mut sh.curs);
+        } else {
+            sh.oldpwd = match (sh.known, sh.oldpwd.take()) {
+                (true, Some(mut old)) => {
+                    old.extend(sh.curs.iter().cloned());
+                    Some(old)
+                }
+                _ => None,
+            };
+            sh.curs.extend(next);
+            sh.known = sh.known && next_known && bound(&mut sh.curs);
+        }
         if let Some(d) = chain_next {
             chain = d;
         }

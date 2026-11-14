@@ -2181,6 +2181,15 @@ fn directory_tracking_follows_the_shell() {
     ] {
         assert_eq!(bash(&p, cmd, &e.repo), Decision::Allow, "{cmd}");
     }
+    // A `cd` to a directory that does not exist, or after a command that may change the
+    // file system, may fail and leave the shell where it was, so `cd -` after it is not
+    // known and a relative path asks (PR #53 review, B1).
+    for cmd in ["cd nope; cd -; rm f2", "touch t; cd a; cd -; rm f2"] {
+        assert!(
+            matches!(bash(&p, cmd, &e.repo), Decision::Ask { .. }),
+            "{cmd}"
+        );
+    }
     // A sidekick refuses a relative path where the directory cannot be known.
     let p = e.worker(PermissionMode::BypassPermissions, false);
     for cmd in ["cd -; rm f", "popd; touch f", "cd -; echo x > f"] {
@@ -2245,5 +2254,42 @@ fn each_child_shell_keeps_its_own_directory() {
         "cd a; (cd b; rm f2); rm f3",
     ] {
         assert_eq!(bash(&p, cmd, &e.repo), Decision::Allow, "{cmd}");
+    }
+}
+
+/// PR #53 review (B1 to B5): the tracker never drops a possible directory. A `cd` may
+/// fail and leave the shell where it was, `pushd -n` and `popd -n` do not move it, and
+/// OLDPWD may change without an assignment, so `cd -` is then unknown.
+#[test]
+fn the_tracker_never_drops_a_possible_directory() {
+    let e = Env::new();
+    fs::write(e.sibling.join("work/f"), "x").unwrap();
+    fs::create_dir_all(e.repo.join("a")).unwrap();
+    fs::create_dir_all(e.repo.join("x")).unwrap();
+    fs::write(e.repo.join("afile"), "x").unwrap();
+    let p = e.lead(&[], PermissionMode::BypassPermissions, false);
+    let r = "rm state/tasks/s1/t2/work/f";
+    let base = e.base.display();
+    for cmd in [
+        // B1: a failed cd.
+        format!("cd nonexist; cd ..; {r}"),
+        format!("cd afile; cd ..; {r}"),
+        format!("cd /nonexistent/dir; cd ..; {r}"),
+        format!("cd nonexist || true; cd ..; {r}"),
+        // B2: child shells.
+        "(cd x); (cd .. && cd state/tasks/s1/t2/work && rm f)".to_owned(),
+        "(cd x); (cd ..; cd state/tasks/s1/t2/work; rm f)".to_owned(),
+        "cd x | true; (cd .. && cd state/tasks/s1/t2/work && rm f)".to_owned(),
+        // B3: pushd -n does not move.
+        format!("pushd -n a; cd ..; {r}"),
+        // B4: OLDPWD set without an assignment.
+        format!("cd a; printf -v OLDPWD %s {base}; cd -; {r}"),
+        format!("cd a; read OLDPWD <<< {base}; cd -; {r}"),
+        format!("cd a; declare OLDPWD={base}; cd -; {r}"),
+        // B5: unset OLDPWD.
+        "(cd x); cd ..; unset OLDPWD; cd -; cd state/tasks/s1/t2/work; rm f".to_owned(),
+    ] {
+        let d = bash(&p, &cmd, &e.repo);
+        assert!(!matches!(d, Decision::Allow), "{cmd}: {d:?}");
     }
 }
