@@ -267,9 +267,19 @@ async fn takeover_write_root_is_removed_when_step_leaves() {
         "{ev}"
     );
     assert!(h.overlay.write_roots().is_empty());
-    // The merge queue merges it (Task 17); its event comes before the next task's.
-    let ev = one_event(&h).await;
-    assert!(header(&ev).contains("task=\"t3\" state=\"merged\""), "{ev}");
+    // The merge queue merges it (Task 17); its event comes before the next task's. Its
+    // landing runs in the same wait (Task 18), so that landing's event may follow it.
+    let evs = h.next_events().await.expect("an event");
+    assert!(
+        header(&evs[0].text).contains("task=\"t3\" state=\"merged\""),
+        "{evs:?}"
+    );
+    assert!(
+        evs[1..].iter().all(|e| e
+            .text
+            .starts_with("<fusor_event kind=\"landing\" landing=\"L1\"")),
+        "{evs:?}"
+    );
 
     // Two at once, then a supervisor stop.
     blocked_task(&h, "t4").await;
