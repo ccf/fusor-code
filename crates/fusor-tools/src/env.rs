@@ -18,6 +18,23 @@ const PROVIDER_KEYS: [&str; 6] = [
 /// Files bash or sh source on startup, which could re-export what was removed.
 const STARTUP_FILES: [&str; 2] = ["BASH_ENV", "ENV"];
 
+/// Variables that change how `cd` moves the shell.
+const SHELL_STATE: [&str; 3] = ["CDPATH", "SHELLOPTS", "BASHOPTS"];
+
+/// Whether `name` exports a shell function named `cd`, `pushd` or `popd`, or `builtin`,
+/// `command` or `enable`, through which a command reaches those builtins, in either form
+/// Bash has used (`BASH_FUNC_cd%%`, and the older `BASH_FUNC_cd()`).
+fn overrides_dir_builtin(name: &str) -> bool {
+    name.strip_prefix("BASH_FUNC_")
+        .and_then(|f| f.strip_suffix("%%").or_else(|| f.strip_suffix("()")))
+        .is_some_and(|f| {
+            matches!(
+                f,
+                "cd" | "pushd" | "popd" | "builtin" | "command" | "enable"
+            )
+        })
+}
+
 /// Git configuration added at command-line scope, which repository config cannot override.
 /// `safe.bareRepository=explicit` stops git from using a bare repository planted in the
 /// working tree, whose config could run commands.
@@ -29,7 +46,8 @@ const GIT_GUARD_PARAMETERS: &str = "'safe.bareRepository'='explicit'";
 
 /// The environment for a child process, from the parent's.
 ///
-/// Provider keys, secret-named variables, `BASH_ENV`/`ENV` and `CDPATH` are removed, and
+/// Provider keys, secret-named variables, `BASH_ENV`/`ENV`, `CDPATH`, `SHELLOPTS`,
+/// `BASHOPTS` and exported `cd`, `pushd` and `popd` functions are removed, and
 /// `GIT_TERMINAL_PROMPT=0` is set. The user's own
 /// `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>` entries are kept in index
 /// order (`GIT_CONFIG_KEY_<n>` is secret-named by the segment rule, so they are carried over
@@ -41,8 +59,11 @@ pub fn child_env(parent: &BTreeMap<String, String>) -> BTreeMap<String, String> 
         .filter(|(k, _)| {
             !PROVIDER_KEYS.contains(&k.as_str())
                 && !STARTUP_FILES.contains(&k.as_str())
-                // The permission policy follows `cd` with CDPATH unset.
-                && k.as_str() != "CDPATH"
+                // The permission policy follows `cd` with CDPATH unset, the shell options
+                // as Bash starts them (no `physical` or `cdable_vars`), and the builtin
+                // `cd`, `pushd` and `popd`, not exported functions of those names.
+                && !SHELL_STATE.contains(&k.as_str())
+                && !overrides_dir_builtin(k)
                 && !is_secret_name(k)
                 && !is_git_config(k)
         })

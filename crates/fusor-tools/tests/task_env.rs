@@ -294,3 +294,35 @@ async fn guard_setup_comes_out_of_the_capped_time() {
         deadline - setup
     );
 }
+
+// PR #55: a sidekick's and a gate's commands get Bash's own options and directory
+// builtins too, through `child_env`.
+#[test]
+fn sidekick_env_drops_shell_options_and_directory_functions() {
+    let parent: BTreeMap<String, String> = [
+        ("SHELLOPTS", "physical"),
+        ("BASHOPTS", "cdable_vars"),
+        ("CDPATH", ".."),
+        ("BASH_FUNC_cd%%", "() {  :\n}"),
+        ("BASH_FUNC_popd()", "() {  :\n}"),
+        ("BASH_FUNC_builtin%%", "() {  :\n}"),
+        ("BASH_FUNC_command()", "() {  :\n}"),
+        ("BASH_FUNC_mytool%%", "() {  :\n}"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .collect();
+    let env = sidekick_env(&parent, Path::new("/run/t1"), "s1/t1", false);
+    for gone in [
+        "SHELLOPTS",
+        "BASHOPTS",
+        "CDPATH",
+        "BASH_FUNC_cd%%",
+        "BASH_FUNC_popd()",
+        "BASH_FUNC_builtin%%",
+        "BASH_FUNC_command()",
+    ] {
+        assert!(!env.contains_key(gone), "{gone} reached the sidekick");
+    }
+    assert!(env.contains_key("BASH_FUNC_mytool%%"));
+}

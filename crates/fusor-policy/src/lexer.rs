@@ -24,7 +24,7 @@
 //! and brace characters, parentheses, `<<`, `&` alone, newlines, control characters and
 //! anything outside ASCII.
 
-use crate::shell::{Redirect, SimpleCommand, Unparseable};
+use crate::shell::{ListOp, ListPos, Redirect, SimpleCommand, Unparseable};
 
 /// Bash's reserved words, which change what follows them when they name a command.
 const RESERVED: &[&str] = &[
@@ -69,6 +69,8 @@ pub(crate) fn lex(cmd: &str) -> Result<Vec<SimpleCommand>, Unparseable> {
     let mut pending_sep: Option<&str> = None;
     // The commands a `|` joins: each runs in a child of the shell.
     let mut piped: Vec<usize> = Vec::new();
+    // The separator after each command, `;` for the last.
+    let mut seps: Vec<&str> = Vec::new();
     let mut i = 0;
     loop {
         while i < n && matches!(b[i], b' ' | b'\t') {
@@ -129,6 +131,10 @@ pub(crate) fn lex(cmd: &str) -> Result<Vec<SimpleCommand>, Unparseable> {
                     )));
                 }
                 end_command(&mut words, &mut redirects, &mut out)?;
+                seps.resize(out.len(), ";");
+                if let Some(last) = seps.last_mut() {
+                    *last = sep;
+                }
                 if sep == "|" {
                     piped.extend([out.len() - 1, out.len()]);
                 }
@@ -168,6 +174,8 @@ pub(crate) fn lex(cmd: &str) -> Result<Vec<SimpleCommand>, Unparseable> {
     if !words.is_empty() || !redirects.is_empty() {
         end_command(&mut words, &mut redirects, &mut out)?;
     }
+    seps.resize(out.len(), ";");
+    mark_lists(&mut out, &seps);
     // Each command a `|` joins runs in a shell of its own.
     for k in piped {
         if let Some(c) = out.get_mut(k) {
@@ -176,6 +184,56 @@ pub(crate) fn lex(cmd: &str) -> Result<Vec<SimpleCommand>, Unparseable> {
         }
     }
     Ok(out)
+}
+
+/// Each command's place in its and-or list ([`SimpleCommand::lists`]): pipelines joined
+/// by `&&` and `||`, up to a `;`. A command is the whole element only outside a pipeline.
+fn mark_lists(out: &mut [SimpleCommand], seps: &[&str]) {
+    let mut list = 0;
+    let mut start = 0;
+    while start < out.len() {
+        // The commands of one list, and each one's element and the operator before it.
+        let mut elems: Vec<(usize, u32, ListOp)> = Vec::new();
+        let (mut elem, mut op) = (0, ListOp::Start);
+        let mut k = start;
+        loop {
+            elems.push((k, elem, op));
+            let sep = seps.get(k).copied().unwrap_or(";");
+            k += 1;
+            match sep {
+                "|" => {}
+                "&&" => (elem, op) = (elem + 1, ListOp::And),
+                "||" => (elem, op) = (elem + 1, ListOp::Or),
+                _ => break,
+            }
+            if k >= out.len() {
+                break;
+            }
+        }
+        if elem > 0 {
+            list += 1;
+            let mut last_or = None;
+            // How many commands each element (pipeline) holds, counted once.
+            let mut sizes = vec![0usize; elem as usize + 1];
+            for &(_, e, _) in &elems {
+                sizes[e as usize] += 1;
+            }
+            for &(j, e, o) in &elems {
+                if o == ListOp::Or {
+                    last_or = Some(e);
+                }
+                let alone = sizes[e as usize] == 1;
+                out[j].lists = vec![ListPos {
+                    list,
+                    elem: e,
+                    op: o,
+                    whole: alone,
+                    last_or,
+                }];
+            }
+        }
+        start = k;
+    }
 }
 
 /// The word starting at `i` and the index after it.
@@ -458,5 +516,22 @@ mod tests {
             want.sort();
             assert_eq!(got, want, "{cmd:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::lex;
+
+    // PR #55, Greptile: marking list positions is linear in the commands.
+    #[test]
+    fn long_lists_are_marked_in_one_pass() {
+        let cmd = vec!["true"; 20_000].join(" && ");
+        let start = std::time::Instant::now();
+        let cmds = lex(&cmd).unwrap();
+        let took = start.elapsed();
+        assert_eq!(cmds.len(), 20_000);
+        assert!(cmds.iter().all(|c| c.lists.len() == 1 && c.lists[0].whole));
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
     }
 }

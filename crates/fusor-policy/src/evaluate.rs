@@ -18,9 +18,9 @@ use crate::paths::{
 use crate::readonly::{grep_recurses, harmless_prefix, is_read_only};
 use crate::rule::{Rule, RuleError, RuleKind, parse_rule};
 use crate::shell::{
-    SHELLS, SimpleCommand, Strip, args_from_stdin, basename, command_candidates, has_expansion,
-    is_dynamic, is_short_cluster, nested_scripts, reads_script_from_stdin, shell_args,
-    split_commands_marked, strip_wrappers, too_many_candidates,
+    ListOp, SHELLS, SimpleCommand, Strip, args_from_stdin, basename, command_candidates,
+    has_expansion, is_dynamic, is_short_cluster, nested_scripts, reads_script_from_stdin,
+    shell_args, split_commands_marked, strip_wrappers, too_many_candidates,
 };
 use crate::worker::{LEAD_TOOLS, WORKER_TOOLS, WorkerCx, WorkerLimits, is_toolchain_secret};
 
@@ -1620,6 +1620,69 @@ fn format_stores_nothing(fmt: &str) -> bool {
     true
 }
 
+/// Whether the options before `cd`'s operand are only `-L` (the default) and `--`.
+fn plain_cd_options(args: &[String]) -> bool {
+    for a in args {
+        if a == "--"
+            || a == "-"
+            || !a.starts_with('-')
+            || a[1..].bytes().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+        if a != "-L" {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `c` may make `cd` other than the builtin: it follows a function definition
+/// named `cd`, `pushd`, `popd`, `builtin`, `command` or `enable` (or one whose name
+/// cannot be read), or is `enable`, `alias` or `shopt`
+/// naming `cd`, `expand_aliases` or a word known only at run time.
+fn overrides_cd(c: &SimpleCommand) -> bool {
+    // `builtin cd`, `command cd` and `enable cd` reach the builtin only while those three
+    // are not functions themselves (PR #55 review).
+    let named_cd = |n: &String| {
+        matches!(
+            n.trim_matches(|ch| matches!(ch, '"' | '\'' | '\\')),
+            "cd" | "pushd" | "popd" | "builtin" | "command" | "enable"
+        ) || n.is_empty()
+            || is_dynamic(n)
+    };
+    if c.defines.iter().any(named_cd) {
+        return true;
+    }
+    let (exact, _) = shell_builtin(&c.argv);
+    let argv = if exact.is_empty() { &c.argv[..] } else { exact };
+    let Some((head, args)) = argv.split_first() else {
+        return false;
+    };
+    matches!(
+        basename(head).as_str(),
+        "enable" | "alias" | "shopt" | "unalias"
+    ) && args
+        .iter()
+        .any(|w| w.contains("cd") || w.contains("expand_aliases") || is_dynamic(w))
+}
+
+/// Whether `c` may turn on the physical mode in which `cd` follows symbolic links before
+/// `..` (`set -P`, `set -o physical`).
+fn sets_physical(c: &SimpleCommand) -> bool {
+    let (exact, _) = shell_builtin(&c.argv);
+    let argv = if exact.is_empty() { &c.argv[..] } else { exact };
+    let Some((head, args)) = argv.split_first() else {
+        return false;
+    };
+    basename(head) == "set"
+        && args.iter().any(|w| {
+            is_dynamic(w)
+                || w.contains("physical")
+                || ((w.starts_with('-') || w.starts_with('+')) && w.contains('P'))
+        })
+}
+
 /// The operand of `cd`, `pushd` or `popd`: the first word after its options (`-L`, `-P`,
 /// `-e`, `-@`, `-n`), `-` itself, or any word after `--`.
 fn cd_operand(args: &[String]) -> Option<&String> {
@@ -1644,6 +1707,30 @@ struct ShellDir {
     known: bool,
     oldpwd: Option<Vec<PathBuf>>,
     stack: Vec<(Vec<PathBuf>, bool)>,
+    /// The and-or spans the shell is in, outermost first ([`Span`]).
+    spans: Vec<Span>,
+}
+
+/// The rest of an and-or list after a `cd X` that is certain within it: in
+/// `cd X && R`, R runs only if the cd succeeded, so for R the shell is in X. `acc` holds
+/// every directory the shell may have been in along the list, so that where the list
+/// ends (it may have stopped at any element) the shell may be in any of them again.
+#[derive(Clone)]
+struct Span {
+    list: u32,
+    from: u32,
+    acc: Vec<PathBuf>,
+    acc_known: bool,
+}
+
+impl Span {
+    /// Whether `c` runs only where the list got past the cd: it is in a later element of
+    /// the same list, with no `||` from the cd up to it.
+    fn holds_for(&self, c: &SimpleCommand) -> bool {
+        c.lists.iter().any(|p| {
+            p.list == self.list && p.elem > self.from && p.last_or.is_none_or(|o| o < self.from)
+        })
+    }
 }
 
 /// The state of shell `path`, made on its first command from its nearest enclosing shell
@@ -1676,6 +1763,7 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
             known: true,
             oldpwd: None,
             stack: Vec::new(),
+            spans: Vec::new(),
         },
     );
     // Where the shell would be if every builtin `cd`, in a child shell too, moved one
@@ -1693,7 +1781,24 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
     let mut cdpath_unknown = false;
     let mut largest = 0;
     let anywhere = [home.clone(), PathBuf::from("/")];
+    // `cd` may not be the builtin (a function, `enable -n cd`, an alias), or the shell may
+    // follow paths physically (`set -P`): no cd after that is certain.
+    let mut cd_overridden = false;
+    let mut physical = false;
     for (i, c) in cmds.iter().enumerate() {
+        // An and-or span ends at the first command that may run without the cd having
+        // succeeded; the shell may then be anywhere the list could have left it.
+        for sh in shells.values_mut() {
+            if let Some(k) = sh.spans.iter().position(|sp| !sp.holds_for(c)) {
+                for sp in sh.spans.drain(k..).rev() {
+                    sh.curs.extend(sp.acc);
+                    sh.known &= sp.acc_known;
+                }
+                sh.known &= bound(&mut sh.curs);
+            }
+        }
+        cd_overridden |= overrides_cd(c);
+        physical |= sets_physical(c);
         let sh = shell_dir(&mut shells, &c.shell);
         unknown.push(!(sh.known && chain_known));
         // Once a shell's directory is unknown, its relative paths need approval whatever
@@ -1917,11 +2022,50 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
         // c86362e). OLDPWD is then where the shell was, or what it was before, the
         // environment's, which is not known: `cd -` after any move is unknown.
         sh.oldpwd = None;
-        // Every set is bounded on every move, known or not, so a long chain of moves
-        // stays linear (PR #53, Greptile round 6).
-        sh.curs.extend(next);
-        let within = bound(&mut sh.curs);
-        sh.known = sh.known && next_known && within;
+        // And-or certainty: a `cd` that is a whole element of an and-or list, first or
+        // after `&&`, makes every later element up to a `||` run only where it succeeded,
+        // so for those the shell is in the target from each possible directory. Only a
+        // plain builtin `cd` to a literal target, with no CDPATH and no physical mode,
+        // ends up there; anything else adds as below.
+        let span_at = c.lists.last().filter(|p| p.whole && p.op != ListOp::Or);
+        let certain = name == "cd"
+            && builtin_cd
+            && same
+            && literal.is_some()
+            && plain_cd_options(args)
+            && cdpath.is_empty()
+            && !cdpath_unknown
+            && !cd_overridden
+            && !physical
+            && !c.repeats;
+        if let Some(p) = span_at.filter(|_| certain) {
+            let before = std::mem::take(&mut sh.curs);
+            match sh.spans.last_mut() {
+                Some(sp) if sp.list == p.list => {
+                    sp.acc.extend(before);
+                    sp.acc_known &= sh.known && bound(&mut sp.acc);
+                }
+                _ => {
+                    let mut acc = before;
+                    let acc_known = sh.known && bound(&mut acc);
+                    sh.spans.push(Span {
+                        list: p.list,
+                        from: p.elem,
+                        acc,
+                        acc_known,
+                    });
+                }
+            }
+            sh.curs = next;
+            let within = bound(&mut sh.curs);
+            sh.known = next_known && within;
+        } else {
+            // Every set is bounded on every move, known or not, so a long chain of moves
+            // stays linear (PR #53, Greptile round 6).
+            sh.curs.extend(next);
+            let within = bound(&mut sh.curs);
+            sh.known = sh.known && next_known && within;
+        }
         if sh.stack.len() > MAX_CWDS {
             // The oldest entries go; a `popd` past them finds the stack unknown.
             sh.stack.drain(..sh.stack.len() - MAX_CWDS);
@@ -3509,7 +3653,11 @@ mod tests {
         );
         let cx = Ctx::new(&p);
         for n in [12, 30, 200] {
-            for (step, tail) in [("cd d{i} && ", "rm f"), ("pushd d{i} && ", "popd; rm f")] {
+            for (step, tail) in [
+                ("cd d{i}; ", "rm f"),
+                ("cd d{i} || true; ", "rm f"),
+                ("pushd d{i} && ", "popd; rm f"),
+            ] {
                 let cmd: String = (0..n)
                     .map(|i| step.replace("{i}", &i.to_string()))
                     .collect();
@@ -3530,6 +3678,12 @@ mod tests {
                 );
                 assert!(track.unknown.last().copied().unwrap_or(false), "{n} {step}");
             }
+            // Certain cds in an and-or list keep one directory each.
+            let cmd: String = (0..n).map(|i| format!("cd d{i} && ")).collect();
+            let cmds = split_commands(&format!("{cmd}rm f")).unwrap();
+            let track = track_cwds(&cx, &cmds, root);
+            assert!(track.largest <= MAX_CWDS, "{n} &&: {}", track.largest);
+            assert!(track.cwds.len() <= n + 4, "{n} &&: {}", track.cwds.len());
         }
     }
 

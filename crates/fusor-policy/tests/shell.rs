@@ -691,3 +691,62 @@ fn subscript_code_fails_the_reading_with_its_reason() {
         );
     }
 }
+
+// PR #55, Greptile: a command inside a nested script, a group or a function body is never
+// the whole element of an outer and-or list, since the element's status is the script's
+// or group's last command's.
+#[test]
+fn nested_and_grouped_commands_are_not_whole_list_elements() {
+    let whole_in = |cmd: &str, argv: &[&str]| -> Vec<bool> {
+        let cmds = split(cmd);
+        let c = cmds
+            .iter()
+            .find(|c| c.argv == argv)
+            .unwrap_or_else(|| panic!("no {argv:?} in {cmds:?}"));
+        c.lists.iter().map(|p| p.whole).collect()
+    };
+    for (cmd, argv) in [
+        (
+            "eval 'cd missing; true' && cd .. && ls",
+            &["cd", "missing"][..],
+        ),
+        ("eval 'cd missing' && cd .. && ls", &["cd", "missing"][..]),
+        ("sh -c 'cd missing' && cd .. && ls", &["cd", "missing"][..]),
+        (
+            "{ cd missing; true; } && cd .. && ls",
+            &["cd", "missing"][..],
+        ),
+        ("{ cd missing; } && cd .. && ls", &["cd", "missing"][..]),
+        ("(cd missing) && cd .. && ls", &["cd", "missing"][..]),
+        (
+            r"find . -exec cd missing \; && cd .. && ls",
+            &["cd", "missing"][..],
+        ),
+    ] {
+        let whole = whole_in(cmd, argv);
+        assert!(
+            !whole.is_empty() && whole.iter().all(|w| !w),
+            "{cmd}: {whole:?}"
+        );
+    }
+    // Written directly as the element, a cd is whole; inside its own script's list it is
+    // whole there and only there.
+    assert_eq!(whole_in("cd a && cd .. && ls", &["cd", ".."]), [true]);
+    assert_eq!(
+        whole_in("eval 'cd a && ls' && cd .. && ls", &["cd", "a"]),
+        [false, true]
+    );
+}
+
+// PR #55, Greptile: a long and-or list is read in one pass, without recursing once per
+// operator (at 5ce7470, 2,000 `&&`s overflowed an 8 MB stack).
+#[test]
+fn long_and_or_lists_are_read_quickly() {
+    let cmd = vec!["true"; 20_000].join(" && ");
+    let start = std::time::Instant::now();
+    let cmds = split_commands(&cmd).unwrap();
+    let took = start.elapsed();
+    assert_eq!(cmds.len(), 20_000);
+    assert!(cmds.iter().all(|c| c.lists.len() == 1 && c.lists[0].whole));
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+}
