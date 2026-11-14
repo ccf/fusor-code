@@ -907,6 +907,9 @@ impl Supervisor {
             if let Some(h) = hook {
                 h.await;
             }
+            // A step superseded outside this session's tools (a landing revert on a live
+            // session) is in the live plan before step 5's check (PR #51, G1).
+            self.follow_journal_plan().await;
             let superseded = match self.intend(id, &e, &tip, &commit, &patch_id, &built).await {
                 Intent::Go(s) => s,
                 Intent::Stop => return,

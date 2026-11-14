@@ -2109,3 +2109,25 @@ fn a_header_over_the_cap_is_stored_and_the_event_stays_under_it() {
         3
     );
 }
+
+#[test]
+fn the_harness_floors_free_space_low_unless_a_test_sets_it() {
+    // CI runners can have under 5 GiB free: the harness keeps admission off the real disk,
+    // except where a test sets the floor itself (`low_disk_refuses_the_brief`).
+    let repo = Repo::new();
+    let router = Router::new(Vec::new());
+    let approver = Scripted::yes();
+    let lead = repo.lead(true, false);
+    let mut o = Opts::default();
+    let (d, ..) = deps(&repo, &mut o, &router, &approver, &lead);
+    assert_eq!(d.limits.min_free_bytes, 1);
+    let mut o = Opts {
+        limits: Limits {
+            min_free_bytes: u64::MAX,
+            ..Limits::default()
+        },
+        ..Opts::default()
+    };
+    let (d, ..) = deps(&repo, &mut o, &router, &approver, &lead);
+    assert_eq!(d.limits.min_free_bytes, u64::MAX);
+}

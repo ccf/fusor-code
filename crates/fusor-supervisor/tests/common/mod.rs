@@ -765,7 +765,16 @@ pub mod sup {
             exec: o.exec.clone().unwrap_or_else(|| Arc::new(LocalExec)),
             checkouts: o.checkouts.clone(),
             clock: clock.clone() as Arc<dyn Clock>,
-            limits: o.limits.clone(),
+            limits: {
+                // The free-space floor reads the real disk, and CI runners can have under
+                // 5 GiB free: a test that leaves it at its default gets a floor of one byte,
+                // and one that sets it (`low_disk_refuses_the_brief`) keeps its own.
+                let mut l = o.limits.clone();
+                if l.min_free_bytes == Limits::default().min_free_bytes {
+                    l.min_free_bytes = 1;
+                }
+                l
+            },
             sidekick: SidekickConfig {
                 model: model(),
                 effort: Effort::Medium,

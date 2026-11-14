@@ -145,10 +145,12 @@ pub enum LandingOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RevertOutcome {
     /// The superseding commit is on the integration branch and every landed file restored.
+    /// `stage_kept`: the revert's stage, when it is still in the tree.
     Reverted {
         landing: LandingId,
         superseding: GitSha,
         restored: Vec<PathBuf>,
+        stage_kept: Option<KeptStage>,
     },
     /// The superseding commit is on the integration branch, but these landed files changed
     /// since (or the branch did), so nothing more was restored.
@@ -219,6 +221,9 @@ pub(crate) trait Host: BlobSink + Send + Sync {
     fn stopped(&self) -> Option<String> {
         None
     }
+    /// Applies to the live plan the `Supersede` entries another holder of the session's lock
+    /// journalled (`landing::revert` on a live session), stopping the tasks they cancel.
+    async fn follow_plan(&self) {}
     /// The landing wrote every file: `merged` (a commit of the tree `snap` became) now stands
     /// for the user's tree.
     fn landed(&self, _snap: &Snapshot, _merged: &GitSha, _tree: &GitSha) {}
@@ -475,6 +480,12 @@ impl Host for LiveHost {
         let sup = self.0.upgrade()?;
         let records = sup.store.read_journal(sup.lead.id()).ok()?;
         Some(records.into_iter().map(|r| r.entry).collect())
+    }
+
+    async fn follow_plan(&self) {
+        if let Some(sup) = self.0.upgrade() {
+            sup.follow_journal_plan().await;
+        }
     }
 
     fn stopped(&self) -> Option<String> {
@@ -1366,6 +1377,7 @@ impl<'a> Landings<'a> {
             self.unreadable_event(&e);
             return;
         }
+        self.host.follow_plan().await;
         self.run_queued().await;
     }
 
@@ -1476,6 +1488,7 @@ impl<'a> Landings<'a> {
             self.unreadable_event(&e);
             return Err(LandingError::Failed(e));
         }
+        self.host.follow_plan().await;
         let rec = self.rec(id)?;
         let out = match r {
             Resolution::Revert => {
@@ -1891,9 +1904,12 @@ impl<'a> Landings<'a> {
             .map_err(LandingError::Failed)?;
         let rec = self.rec(id)?;
         self.update(id, |r| r.state = LandingState::Landed);
-        // The merged tree the user's tree now is, for the session's next sync.
-        if let Ok(MergeOutcome::Clean { tree }) =
-            merge::three_way(&self.ctx.h, &rec.base, &snap.commit, &rec.theirs)
+        // The merged tree the user's tree now is, for the session's next sync. Not when a
+        // gitlink was left out: the tree then lacks what the merged tree holds, and a sync
+        // from it would take the gitlink's absence for the user's deletion (PR #51, G2).
+        if not_landed.is_empty()
+            && let Ok(MergeOutcome::Clean { tree }) =
+                merge::three_way(&self.ctx.h, &rec.base, &snap.commit, &rec.theirs)
             && let Ok(c) = merge::commit(
                 &self.ctx.h,
                 &tree,
@@ -2337,14 +2353,12 @@ impl<'a> Landings<'a> {
                 unrestored,
                 kept,
                 ..
-            } if unrestored.is_empty() => {
-                let _ = kept;
-                RevertOutcome::Reverted {
-                    landing: id,
-                    superseding,
-                    restored,
-                }
-            }
+            } if unrestored.is_empty() => RevertOutcome::Reverted {
+                landing: id,
+                superseding,
+                restored,
+                stage_kept: kept,
+            },
             Restored {
                 unrestored, kept, ..
             } => RevertOutcome::TreeMoved {
@@ -2388,14 +2402,18 @@ impl<'a> Landings<'a> {
                 .collect()
         };
         let (text, mut body, kept) = match out {
-            RevertOutcome::Reverted { restored, .. } => (
+            RevertOutcome::Reverted {
+                restored,
+                stage_kept,
+                ..
+            } => (
                 format!(
                     "The user reverted {} ({id}); {} file(s) restored.",
                     rec.what(),
                     restored.len()
                 ),
                 lines("restored", restored),
-                &None,
+                stage_kept,
             ),
             RevertOutcome::TreeMoved {
                 paths, stage_kept, ..
@@ -2565,6 +2583,62 @@ impl Supervisor {
             self.stop_processes(t).await;
         }
         Ok(moved)
+    }
+
+    /// Applies to the live plan every `Supersede` the journal holds for a step the live plan
+    /// still has active: one another holder of the session's lock wrote (`landing::revert`
+    /// on a live session, PR #51 G1). Each is pushed as journalled, not journalled again, and
+    /// moves the step's tasks as `Plan supersede` does; the lead is told. Runs at the lead's
+    /// safe points, before each landing run and resolve, and before each merge's intent.
+    pub(crate) async fn follow_journal_plan(&self) {
+        let Ok(records) = self.store.read_journal(self.lead.id()) else {
+            // The landings refuse to run on an unreadable journal (re-review N4); the queue's
+            // own plan checks stand.
+            return;
+        };
+        let journalled: Vec<PlanEntry> = records
+            .into_iter()
+            .filter_map(|r| match r.entry {
+                JournalEntry::Plan { entry } => Some(entry),
+                _ => None,
+            })
+            .collect();
+        let from_journal = Plan::fold(&journalled);
+        let mut stop = Vec::new();
+        {
+            let mut st = lock(&self.state);
+            let live = Plan::fold(&st.plan);
+            for js in from_journal.steps() {
+                let active = live
+                    .step(js.step)
+                    .is_some_and(|s| s.status == StepStatus::Active);
+                if js.status != StepStatus::Superseded || !active {
+                    continue;
+                }
+                let Some(entry) = journalled
+                    .iter()
+                    .rev()
+                    .find(|e| matches!(e, PlanEntry::Supersede { step, .. } if *step == js.step))
+                    .cloned()
+                else {
+                    continue;
+                };
+                st.plan.push(entry);
+                let at = st.plan.len() - 1;
+                let (s, _) = self.supersede_locked(&mut st, js.step, at, false);
+                stop.extend(s);
+                let text = format!(
+                    "<fusor_event kind=\"plan\" step=\"{}\">\nstep {} was superseded outside \
+                     this session's tools (a landing revert); its tasks moved as for Plan \
+                     supersede\n</fusor_event>",
+                    js.step, js.step
+                );
+                self.queue(&mut st, fusor_agent::LeadEvent::runtime(text));
+            }
+        }
+        for t in stop {
+            self.stop_processes(t).await;
+        }
     }
 
     /// A landing wrote every file onto `snap`: when the snapshot held no lead edit the

@@ -2366,3 +2366,155 @@ async fn the_no_progress_guard_tells_the_lead_once() {
     assert_eq!(ev.matches("could not run").count(), 1, "{ev}");
     assert!(ev.contains("landing=\"L1\" state=\"queued\""), "{ev}");
 }
+
+// ---- PR #51 review (Greptile round 1) ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_on_a_step_reverted_from_outside_does_not_merge() {
+    // G1: `landing::revert` on a live session supersedes the step in the journal; the live
+    // plan follows before the queue merges anything more, so a task on that step stops.
+    let h = H::new(Opts::default()).await;
+    let s1 = merge(&h, "t1", &[("CLAUDE.md", "x\n")]).await;
+    safe_point(&h).await;
+    assert!(matches!(held(&h, 1), HoldReason::Flagged(_)));
+    h.router.sidekick("t2", script(&[("b.txt", "b\n")], &[]));
+    let out = h
+        .start(&s1, &common::brief(&["b.txt"], &["test -f b.txt"], false))
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    h.until_state_within(2, TaskState::Review, 90).await;
+    until("t2's result", || {
+        h.journal().iter().any(|e| {
+            matches!(
+                e,
+                JournalEntry::TaskResult {
+                    task: TaskId(2),
+                    ..
+                }
+            )
+        })
+    })
+    .await;
+    let out = revert(
+        h.repo.store.clone(),
+        h.lead.lock(),
+        h.repo.harness.clone(),
+        h.repo.repo.clone(),
+        LandingId(1),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(out, RevertOutcome::Reverted { .. }), "{out:?}");
+    let out = h
+        .tool("TaskReview", json!({"action": "accept", "task": "t2"}))
+        .await;
+    if !out.is_error {
+        until("t2 to leave the merge queue", || {
+            h.sup.task_state(TaskId(2)) != Some(TaskState::MergeQueue)
+                && h.sup.merging_for_tests().is_none()
+        })
+        .await;
+    }
+    assert_ne!(h.sup.task_state(TaskId(2)), Some(TaskState::Merged));
+    assert!(!h.journal().iter().any(|e| matches!(
+        e,
+        JournalEntry::Merged {
+            task: TaskId(2),
+            ..
+        }
+    )));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_gitlink_stays_on_the_integration_branch_after_a_sync() {
+    // G2: the gitlink left out of the tree is not recorded as synced, so the next
+    // delegation's sync does not take its absence for a deletion.
+    let h = H::new(Opts::default()).await;
+    let base = tip(&h);
+    let name = format!("refs/fusor/test/{}/gitlink", h.lead_id());
+    let stream = format!(
+        "commit {name}\ncommitter T <t@example.com> 0 +0000\ndata 1\n\nfrom {base}\n\
+         M 160000 {base} \"vendor/lib\"\nM 100644 inline \"g.txt\"\ndata 2\ng\n\n"
+    );
+    h.repo.harness.fast_import(stream.as_bytes()).unwrap();
+    let commit = h.repo.harness.resolve(&name).unwrap().unwrap();
+    h.repo
+        .harness
+        .update_ref(h.sup.integration_ref(), &commit, Some(&base))
+        .unwrap();
+    journal_raw(
+        &h,
+        JournalEntry::MergeIntent {
+            task: TaskId(9),
+            tip_before: base.clone(),
+            commit: commit.clone(),
+            patch_id: "p".into(),
+        },
+    );
+    let m = MergedEntry {
+        task: TaskId(9),
+        commit,
+        tip_before: base,
+        patch_id: "p".into(),
+        flags: Vec::new(),
+        holds: Vec::new(),
+    };
+    let id = h.sup.landings().enqueue_merge_for_tests(&m, StepId(1));
+    safe_point(&h).await;
+    let out = h
+        .sup
+        .landings()
+        .resolve(id, Resolution::Apply, Resolver::User)
+        .await
+        .unwrap();
+    assert!(matches!(out, LandingOutcome::Landed { .. }), "{out:?}");
+    h.router.sidekick("t1", writes_done("ok"));
+    let s = h.add_step("more").await;
+    let out = h.start(&s, &done_brief()).await;
+    assert!(!out.is_error, "{}", out.content);
+    let gitlink = h
+        .repo
+        .harness
+        .ls_tree(&tip(&h))
+        .unwrap()
+        .into_iter()
+        .any(|e| e.path == Path::new("vendor/lib"));
+    assert!(gitlink, "the approved gitlink left the integration branch");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revert_that_restores_everything_still_reports_its_kept_stage() {
+    // G3.
+    let h = H::new(Opts::default()).await;
+    merge(&h, "t1", &[("a.txt", "a\n")]).await;
+    safe_point(&h).await;
+    h.sup
+        .landings()
+        .set_write_fault_for_tests(Some(WriteFault::PlantInStage));
+    let out = h
+        .sup
+        .landings()
+        .resolve(LandingId(1), Resolution::Revert, Resolver::User)
+        .await
+        .unwrap();
+    h.sup.landings().set_write_fault_for_tests(None);
+    match out {
+        LandingOutcome::Reverted(RevertOutcome::Reverted {
+            restored,
+            stage_kept,
+            ..
+        }) => {
+            assert_eq!(restored, vec![PathBuf::from("a.txt")]);
+            let k = stage_kept.expect("the kept stage is reported");
+            assert!(
+                k.path.to_string_lossy().ends_with("-L1-revert.stage"),
+                "{k:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    let ev = safe_point(&h).await;
+    let (inside, outside) = split_envelopes(&ev);
+    assert!(inside.contains("stage kept"), "{ev}");
+    assert!(outside.contains("Fusor does not remove it"), "{ev}");
+}

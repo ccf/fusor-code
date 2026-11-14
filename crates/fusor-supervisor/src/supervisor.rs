@@ -3036,7 +3036,8 @@ impl Inbox for LeadInbox {
     async fn at_safe_point(&self) -> SafePoint {
         // A lead safe point re-checks the policy files (Ruling 87).
         self.0.check_policy().await;
-        // Merged work lands here, between the lead's tool calls, never during one (Task 18).
+        // Merged work lands here, between the lead's tool calls, never during one (Task 18);
+        // a run follows the journal's plan first.
         self.0.landings.run_pending().await;
         self.0.lead_safe_point()
     }
