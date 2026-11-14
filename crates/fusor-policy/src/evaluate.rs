@@ -19,7 +19,7 @@ use crate::rule::{Rule, RuleError, RuleKind, parse_rule};
 use crate::shell::{
     SHELLS, SimpleCommand, Strip, args_from_stdin, basename, has_expansion, is_dynamic,
     is_short_cluster, nested_script, reads_script_from_stdin, shell_args, split_commands,
-    strip_wrappers,
+    strip_wrappers, too_many_candidates,
 };
 use crate::worker::{LEAD_TOOLS, WORKER_TOOLS, WorkerCx, WorkerLimits, is_toolchain_secret};
 
@@ -571,6 +571,16 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     let mut cwds = ts_track.cwds.clone();
     cwds.extend(gate_track.cwds.iter().cloned());
     let mut asks: Vec<(AskKind, String)> = Vec::new();
+    // Too many words to judge each as the command a wrapper runs (PR #50 review).
+    if let Some(c) = cmds.iter().find(|c| too_many_candidates(&c.argv)) {
+        asks.push((
+            AskKind::Sticky,
+            format!(
+                "`{}` has a wrapper option this policy does not know and too many words after it to judge each as the command it runs",
+                show(c)
+            ),
+        ));
+    }
     // Directories a `cd`, `pushd` or `popd` moves to, before the git directories join.
     let start = normalize(call.cwd);
     let moved_to: Vec<PathBuf> = cwds.iter().filter(|d| **d != start).cloned().collect();

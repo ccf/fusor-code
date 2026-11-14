@@ -4399,3 +4399,39 @@ fn runner_commands_keep_their_hazard_under_any_name() {
         }
     }
 }
+
+/// PR #50 review (Greptile round 2): deeply nested runners are judged at once and are
+/// never approved by a prefix rule.
+#[test]
+fn deeply_nested_runners_ask() {
+    let p = policy(allow(&["Bash(uv *)"]), PermissionMode::Default, false);
+    let cmd = format!("{}echo ok", "uv run ".repeat(30));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(kind(&bash(&p, &cmd)));
+    });
+    let got = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("thirty nested runners must be judged within ten seconds");
+    assert_eq!(got, "ask");
+}
+
+/// PR #50 review (Greptile round 2): every word after a wrapper whose options are not
+/// understood is a possible command, up to a bound; past it the command asks, and a long
+/// one is judged at once.
+#[test]
+fn too_many_candidate_commands_ask() {
+    let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+    assert_bash(&p, "env --weird a b ls", "allow");
+    let cmd = format!("env --weird {}ls", "x ".repeat(200));
+    assert_bash(&p, &cmd, "ask");
+    let long = format!("env --weird {}ls", "x ".repeat(20_000));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(kind(&bash(&p, &long)));
+    });
+    let got = rx
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("a long command must be judged within twenty seconds");
+    assert_eq!(got, "ask");
+}

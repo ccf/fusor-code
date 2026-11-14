@@ -1382,11 +1382,23 @@ pub(crate) fn command_candidates(argv: &[String]) -> Vec<&[String]> {
     let (stripped, doubt) = strip_detect(argv);
     let mut out = vec![stripped];
     if let Some(from) = doubt {
-        for k in from..argv.len() {
+        for k in from..argv.len().min(from + MAX_CANDIDATES) {
             out.extend([&argv[k..], strip_detect(&argv[k..]).0]);
         }
     }
     out
+}
+
+/// How many later words [`command_candidates`] reads as possible commands. Past it,
+/// [`too_many_candidates`] fails closed (PR #50 review, Greptile round 2).
+const MAX_CANDIDATES: usize = 64;
+
+/// Whether more words follow a wrapper whose options are not understood than
+/// [`command_candidates`] reads: no rule or check can be sure what runs.
+pub(crate) fn too_many_candidates(argv: &[String]) -> bool {
+    strip_detect(argv)
+        .1
+        .is_some_and(|from| argv.len() - from > MAX_CANDIDATES)
 }
 
 const XARGS_VALUE: &[&str] = &[

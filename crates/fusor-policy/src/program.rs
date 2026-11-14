@@ -32,19 +32,33 @@ pub(crate) struct Program {
 /// the exact bare word (no path, no folding), since the program's words skip the path
 /// checks (review P1).
 pub(crate) fn program(name: &str, args: &[String]) -> Option<Program> {
-    program_as(name.to_owned(), args)
+    program_as(name.to_owned(), args, 0)
 }
 
 /// The program of `name args` under each name it may be: the exact word, its lowercased
 /// basename ([`basename_narrow`]) and its folded one ([`basename`]). The checks that ask
 /// about a program's hazard or its file apply under any.
 pub(crate) fn programs(name: &str, args: &[String]) -> Vec<Program> {
+    programs_at(name, args, 0)
+        .into_iter()
+        .map(|(_, p)| p)
+        .collect()
+}
+
+/// How many runners (`uv run`, `poetry run`, `uvx`, ...) may nest before what they run is
+/// taken as a hazard. Each layer judges its command under up to three names, so the
+/// bound also bounds the work (PR #50 review, Greptile round 2).
+const MAX_RUNNER_DEPTH: usize = 4;
+
+/// [`programs`] inside `depth` runners, with the name each was read under, each name read
+/// once.
+fn programs_at(name: &str, args: &[String], depth: usize) -> Vec<(String, Program)> {
     let mut names = vec![name.to_owned(), basename_narrow(name), basename(name)];
     names.sort();
     names.dedup();
     names
         .into_iter()
-        .filter_map(|n| program_as(n, args))
+        .filter_map(|n| program_as(n.clone(), args, depth).map(|p| (n, p)))
         .collect()
 }
 
@@ -53,12 +67,12 @@ pub(crate) fn hazard(name: &str, args: &[String]) -> Option<String> {
     programs(name, args).into_iter().find_map(|p| p.hazard)
 }
 
-fn program_as(name: String, args: &[String]) -> Option<Program> {
+fn program_as(name: String, args: &[String], depth: usize) -> Option<Program> {
     match name.as_str() {
         "sed" | "gsed" => Some(sed(args)),
         "awk" | "gawk" | "mawk" | "nawk" => Some(awk(args)),
-        "uv" | "poetry" | "pipx" | "hatch" => runner_subcommand(&name, args),
-        "uvx" => runner(&name, args, 1),
+        "uv" | "poetry" | "pipx" | "hatch" => runner_subcommand(&name, args, depth),
+        "uvx" => runner(&name, args, 1, depth),
         n => interpreter(n, args),
     }
 }
@@ -67,7 +81,7 @@ fn program_as(name: String, args: &[String]) -> Option<Program> {
 /// or change what runs, so it is a hazard. `run`, `exec` and `uv tool run` run a program,
 /// judged as its own command; any other subcommand (`uv sync`, `poetry install`) is an
 /// ordinary command.
-fn runner_subcommand(name: &str, args: &[String]) -> Option<Program> {
+fn runner_subcommand(name: &str, args: &[String], depth: usize) -> Option<Program> {
     let first = args.first()?;
     if first.starts_with('-') {
         return Some(Program {
@@ -78,8 +92,8 @@ fn runner_subcommand(name: &str, args: &[String]) -> Option<Program> {
         });
     }
     match (first.as_str(), args.get(1).map(String::as_str)) {
-        ("tool", Some("run")) if name == "uv" => runner(name, &args[2..], 3),
-        ("run" | "exec", _) => runner(name, &args[1..], 2),
+        ("tool", Some("run")) if name == "uv" => runner(name, &args[2..], 3, depth),
+        ("run" | "exec", _) => runner(name, &args[1..], 2, depth),
         _ => None,
     }
 }
@@ -88,8 +102,16 @@ fn runner_subcommand(name: &str, args: &[String]) -> Option<Program> {
 /// runner's arguments come before it, plus the command itself. An option before the
 /// command (`--with PKG`, `--spec PKG`) may take a value, so where the command starts
 /// cannot be told: a hazard.
-fn runner(name: &str, rest: &[String], skip: usize) -> Option<Program> {
+fn runner(name: &str, rest: &[String], skip: usize, depth: usize) -> Option<Program> {
     let (cmd, args) = rest.split_first()?;
+    if depth >= MAX_RUNNER_DEPTH {
+        return Some(Program {
+            hazard: Some(format!(
+                "{name} runs runners nested more than {MAX_RUNNER_DEPTH} deep, which are not followed"
+            )),
+            ..Program::default()
+        });
+    }
     if cmd.starts_with('-') {
         return Some(Program {
             hazard: Some(format!(
@@ -101,8 +123,14 @@ fn runner(name: &str, rest: &[String], skip: usize) -> Option<Program> {
     // The command's words skip the path checks only for its exact bare name; its hazard,
     // program file and BSD sed file are detection, under any name it may be (PR #50
     // review, G1).
-    let broad = programs(cmd, args);
-    let mut prog = match program(cmd, args) {
+    // Each name is judged once, the exact one among them.
+    let mut broad = programs_at(cmd, args, depth + 1);
+    let exact = broad
+        .iter()
+        .position(|(n, _)| n == cmd)
+        .map(|i| broad.remove(i).1);
+    let broad: Vec<Program> = broad.into_iter().map(|(_, p)| p).collect();
+    let mut prog = match exact {
         Some(p) => p,
         None if !broad.is_empty() => Program::default(),
         None => return None,
@@ -769,5 +797,28 @@ mod tests {
         assert!(crate::readonly::is_hazardous(&args(&[
             "\u{17F}h", "-c", "x"
         ])));
+    }
+
+    /// PR #50 review (Greptile round 2): each runner layer checks its child once, and
+    /// runners nested past a bound are a hazard. Thirty layers return at once.
+    #[test]
+    fn nested_runners_are_bounded() {
+        let mut words: Vec<String> = Vec::new();
+        for _ in 0..30 {
+            words.extend(["uv".to_string(), "run".to_string()]);
+        }
+        words.extend(["echo".to_string(), "ok".to_string()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(hazard(&words[0], &words[1..]));
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("thirty nested runners must be judged within five seconds");
+        assert!(got.is_some_and(|h| h.contains("nested")), "fails closed");
+        // A few layers are judged as before.
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(hazard("uv", &args(&["run", "uv", "run", "echo", "ok"])).is_none());
+        assert!(hazard("uv", &args(&["run", "uv", "run", "python3", "-c", "x"])).is_some());
     }
 }
