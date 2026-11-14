@@ -98,6 +98,11 @@ pub struct TaskMark {
 /// A file's birth time, or, where the platform gives none, its ctime, as seconds and
 /// nanoseconds. A marker is never changed after it is made, so either is stable; a file made
 /// later at its path, even one given the same inode, has a later one (PR #54).
+///
+/// On the ctime fallback, anything that changes the marker's ctime after it was made makes
+/// reconcile miss it: a security module rewriting extended attributes on close, a chmod, a
+/// link or a rename. Missing it is the safe direction: its processes are reported, never
+/// killed.
 fn born(m: &std::fs::Metadata) -> (i64, u32) {
     match m
         .created()

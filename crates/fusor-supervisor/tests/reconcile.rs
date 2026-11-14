@@ -1716,3 +1716,116 @@ async fn a_crash_in_the_fix_round_says_the_final_gates_failed() {
         "the final gates failed, and the run ended before they passed"
     );
 }
+
+/// The user applies landing `id` of the crashed session, as `fusor land apply` does.
+async fn apply_landing(c: &Crashed, id: u32) -> Result<LandingOutcome, String> {
+    let lock = c.repo.store.lock_session(&c.id()).unwrap().unwrap();
+    let l = fusor_supervisor::landing::Landings::open(
+        c.repo.store.clone(),
+        &lock,
+        c.repo.harness.clone(),
+        c.repo.repo.clone(),
+        &c.id(),
+    )
+    .unwrap();
+    l.resolve(LandingId(id), Resolution::Apply, Resolver::User)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Each reconciled landing's task, in landing order.
+fn landing_tasks(j: &[JournalEntry]) -> Vec<(LandingId, TaskId)> {
+    j.iter()
+        .filter_map(|e| match e {
+            JournalEntry::LandingQueued {
+                landing,
+                kind: LandingKind::Merge { task, .. },
+            } => Some((*landing, *task)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn p_opts() -> Opts {
+    Opts {
+        attended: false,
+        land: fusor_protocol::journal::LandMode::InPlace,
+        ..Opts::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reconciled_landings_follow_merge_order() {
+    // PR #54 G-a: t1 merged (adding a.txt) before the crash and no landing covers it; t2,
+    // changing a.txt, waits in the merge queue. Reconcile numbers t1's landing first, so the
+    // user can apply L1 and then L2.
+    let h = H::new(p_opts()).await;
+    merge(&h, "t1", &[("a.txt", "one\n")], false).await;
+    h.sup.hold_queue_for_tests(true);
+    to_review(
+        &h,
+        "t2",
+        &[("a.txt", "two\n")],
+        true,
+        &brief(&["a.txt"], &["test -f a.txt"], false),
+    )
+    .await;
+    accept(&h, "t2").await;
+    let c = crash(h).await;
+    c.reconcile(true).await;
+    let order = landing_tasks(&c.journal());
+    assert_eq!(
+        order,
+        vec![(LandingId(1), TaskId(1)), (LandingId(2), TaskId(2))],
+        "{order:?}"
+    );
+    let first = apply_landing(&c, 1).await.unwrap();
+    assert!(matches!(first, LandingOutcome::Landed { .. }), "{first:?}");
+    let second = apply_landing(&c, 2).await.unwrap();
+    assert!(
+        matches!(second, LandingOutcome::Landed { .. }),
+        "{second:?}"
+    );
+    assert_eq!(c.user_file("a.txt").as_deref(), Some("two\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repaired_landings_follow_merge_order_not_task_order() {
+    // PR #54 G-a: t2 merged before t1; the repair numbers t2's landing first.
+    let h = H::new(p_opts()).await;
+    to_review(
+        &h,
+        "t1",
+        &[("b.txt", "b\n")],
+        false,
+        &brief(&["b.txt"], &["test -f b.txt"], false),
+    )
+    .await;
+    to_review(
+        &h,
+        "t2",
+        &[("c.txt", "c\n")],
+        false,
+        &brief(&["c.txt"], &["test -f c.txt"], false),
+    )
+    .await;
+    accept(&h, "t2").await;
+    h.until_state_within(2, TaskState::Merged, 90).await;
+    until("t2's merge to end", || h.sup.merging_for_tests().is_none()).await;
+    accept(&h, "t1").await;
+    h.until_state_within(1, TaskState::Merged, 90).await;
+    until("t1's merge to end", || h.sup.merging_for_tests().is_none()).await;
+    let c = crash(h).await;
+    c.reconcile(false).await;
+    assert_eq!(
+        landing_tasks(&c.journal()),
+        vec![(LandingId(1), TaskId(2)), (LandingId(2), TaskId(1))]
+    );
+    for id in [1, 2] {
+        let out = apply_landing(&c, id).await.unwrap();
+        assert!(
+            matches!(out, LandingOutcome::Landed { .. }),
+            "L{id}: {out:?}"
+        );
+    }
+}

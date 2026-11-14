@@ -434,6 +434,10 @@ impl Session<'_> {
             self.orphan(*id, t)?;
             rep.orphaned.push(*id);
         }
+        // What a crash left between a merge and its landing record (review M1, m8), first:
+        // those merges came before any queue entry finished now, and landings are numbered in
+        // merge order (PR #54 G-a).
+        self.repair(rep)?;
         if let Some(deps) = finish_queue {
             // Each merge is recorded as soon as it is `Merged`, before the next entry
             // starts, so a reconcile cut short leaves none unrecorded (review M1).
@@ -454,19 +458,8 @@ impl Session<'_> {
             rep.merged.extend(recorded);
             finished?;
         }
-        // What a crash left between a merge and its landing record (review M1, m8).
-        let l = Landings::open(
-            self.store.clone(),
-            self.lock,
-            self.h.clone(),
-            self.user.clone(),
-            &self.id,
-        )
-        .map_err(|e| format!("reading the landings: {e}"))?;
-        for (task, id, why) in l.repair()? {
-            rep.merged.push((task, id));
-            rep.repaired.push((task, id, why));
-        }
+        // Nothing is left for it now; a merge `on_merged` could not record would be.
+        self.repair(rep)?;
         rep.queued = fold_tasks(&self.entries()?)
             .into_iter()
             .filter(|(_, t)| t.state == TaskState::MergeQueue)
@@ -628,6 +621,23 @@ impl Session<'_> {
                 cmd: l.cmd.clone(),
                 marked: l.marked,
             })?;
+        }
+        Ok(())
+    }
+
+    /// Repairs the session's landing records (review M1, m8; re-review N2), in merge order.
+    fn repair(&self, rep: &mut SessionReconciled) -> Result<(), String> {
+        let l = Landings::open(
+            self.store.clone(),
+            self.lock,
+            self.h.clone(),
+            self.user.clone(),
+            &self.id,
+        )
+        .map_err(|e| format!("reading the landings: {e}"))?;
+        for (task, id, why) in l.repair()? {
+            rep.merged.push((task, id));
+            rep.repaired.push((task, id, why));
         }
         Ok(())
     }

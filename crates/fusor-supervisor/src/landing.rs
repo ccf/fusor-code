@@ -1343,6 +1343,11 @@ impl<'a> Landings<'a> {
                 })
             })
             .collect();
+        // In merge order, as the landings must be numbered (PR #54 G-a): a later merge built
+        // on an earlier one lands only after it.
+        let mut uncovered = uncovered;
+        let at = |t: &TaskId| fold.merge_order.iter().position(|m| m == t);
+        uncovered.sort_by_key(|m| at(&m.task));
         let mut l = Landings::new(Box::new(host), ctx);
         l.uncovered = uncovered;
         l.not_landed = fold.not_landed;
@@ -3685,6 +3690,9 @@ struct Fold {
     /// Why a `-p` run ended without landing: the last of a failed `FinalGates` (cleared by a
     /// later pass), a `FinalRefused` and an interrupt, in journal order.
     not_landed: Option<NotLanded>,
+    /// The merged tasks in the order their `Merged` was journalled: their order on the
+    /// integration branch.
+    merge_order: Vec<TaskId>,
 }
 
 impl Fold {
@@ -3718,6 +3726,7 @@ impl Fold {
         let mut refused = Vec::new();
         let mut states = BTreeMap::new();
         let mut not_landed: Option<NotLanded> = None;
+        let mut merge_order: Vec<TaskId> = Vec::new();
         let mut unattended = false;
         for e in entries {
             match e {
@@ -3751,6 +3760,9 @@ impl Fold {
                 JournalEntry::Merged { task, commit } => {
                     if let Some(p) = parents.get(commit) {
                         merges.insert(*task, (commit.clone(), p.clone()));
+                    }
+                    if !merge_order.contains(task) {
+                        merge_order.push(*task);
                     }
                 }
                 JournalEntry::TaskResult { task, result } => {
@@ -3999,6 +4011,7 @@ impl Fold {
             steps,
             states,
             not_landed: not_landed.filter(|_| unattended),
+            merge_order,
             result_flags: {
                 let mut out = flags;
                 for t in overridden {

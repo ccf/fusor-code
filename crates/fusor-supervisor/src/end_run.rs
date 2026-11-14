@@ -245,8 +245,8 @@ impl Supervisor {
                 return EndStep::Done;
             }
         };
-        // 2. The final gates, once more on a Timeout or Infra verdict (Ruling 22's "gates
-        // once more", review m9): a second such verdict is the failure.
+        // 2. The final gates, once more on a Flaky, Timeout or Infra verdict (Ruling 22's
+        // "gates once more", review m9, PR #54 G-b): a second such verdict is the failure.
         let Some((mut passed, mut failing, retry)) = self.final_gates(&set, &tip).await else {
             // A stop or an interrupt: nothing more runs.
             return EndStep::Done;
@@ -347,20 +347,16 @@ impl Supervisor {
             .iter()
             .chain(set.standard.iter())
             .map(|c| c.command.clone())
-            .filter(|c| {
-                !matches!(
-                    checks.get(c),
-                    Some(CheckOutcome::Pass | CheckOutcome::Flaky)
-                )
-            })
+            .filter(|c| checks.get(c) != Some(&CheckOutcome::Pass))
             .collect();
         let passed = failing.is_empty();
-        // Retry: nothing failed outright, only timed out or could not run.
+        // Retry, as the task and merge gates judge it (Ruling 22): nothing failed outright,
+        // only passed on its re-run (Flaky), timed out or could not run (PR #54 G-b).
         let retry = !passed
             && failing.iter().all(|c| {
                 matches!(
                     checks.get(c),
-                    Some(CheckOutcome::Timeout | CheckOutcome::Infra) | None
+                    Some(CheckOutcome::Flaky | CheckOutcome::Timeout | CheckOutcome::Infra) | None
                 )
             });
         self.journal(&JournalEntry::FinalGates {

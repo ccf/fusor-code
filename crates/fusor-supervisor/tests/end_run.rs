@@ -1118,3 +1118,41 @@ async fn a_task_the_queue_sends_back_at_the_limit_is_parked() {
     assert_eq!(r.parked, vec![TaskId(2)]);
     assert!(r.needs_you());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flaky_final_gate_runs_the_gates_once_more() {
+    // PR #54 G-b, Ruling 22: Flaky, like Timeout and Infra, runs the final gates once more.
+    let dir = tempfile::tempdir().unwrap();
+    let (arm, fired) = (dir.path().join("arm"), dir.path().join("fired"));
+    // Once armed, the first try fails and the re-run in the same run passes: Flaky; the next
+    // run passes outright.
+    let cmd = format!(
+        "if test -e {a}; then test -e {f} || {{ touch {f}; false; }}; fi",
+        a = arm.display(),
+        f = fired.display()
+    );
+    let h = p_with_command(&cmd).await;
+    fs::write(&arm, "").unwrap();
+    assert!(slow_end_turn(&h).await.is_none());
+    let j = h.journal();
+    assert_eq!(final_gates(&j), vec![false, true], "{j:?}");
+    assert_eq!(state(&h, 1), LandingState::Landed);
+    // Flaky every time: one lead round, then the failure, with nothing landed.
+    let dir2 = tempfile::tempdir().unwrap();
+    let (arm2, t2) = (dir2.path().join("arm"), dir2.path().join("toggle"));
+    let cmd = format!(
+        "if test -e {a}; then if test -e {t}; then rm {t}; else touch {t}; false; fi; fi",
+        a = arm2.display(),
+        t = t2.display()
+    );
+    let h = p_with_command(&cmd).await;
+    fs::write(&arm2, "").unwrap();
+    let ev = slow_end_turn(&h).await.expect("the lead is woken");
+    assert!(ev.iter().any(|e| e.text.contains("kind=\"final_gates\"")));
+    assert!(slow_end_turn(&h).await.is_none());
+    let j = h.journal();
+    assert_eq!(final_gates(&j), vec![false; 4]);
+    assert!(finals(&j).is_empty());
+    let r = end(&h, RunEnd::Done).await;
+    assert!(r.final_gates_failed && r.needs_you(), "{r:?}");
+}
