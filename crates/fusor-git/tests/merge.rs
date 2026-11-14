@@ -288,3 +288,20 @@ fn capped_patch_stops_past_the_cap() {
         diff::patch_id(&env.h, &env.base, &head).unwrap()
     );
 }
+
+#[test]
+fn is_ancestor_follows_history() {
+    let env = setup();
+    let c1 = env.commit(&env.base, &[("a.txt", Some("1\n"))]);
+    let c2 = env.commit(&c1, &[("a.txt", Some("2\n"))]);
+    let side = env.commit(&env.base, &[("b.txt", Some("b\n"))]);
+    assert!(env.h.is_ancestor(&env.base, &c2).unwrap());
+    assert!(env.h.is_ancestor(&c1, &c2).unwrap());
+    // A commit is its own ancestor, as `merge-base --is-ancestor` counts it.
+    assert!(env.h.is_ancestor(&c2, &c2).unwrap());
+    assert!(!env.h.is_ancestor(&c2, &c1).unwrap());
+    assert!(!env.h.is_ancestor(&side, &c2).unwrap());
+    // An object that is not there is an error, never `false`.
+    let missing = GitSha::parse(&"1".repeat(env.base.as_str().len())).unwrap();
+    assert!(env.h.is_ancestor(&missing, &c2).is_err());
+}

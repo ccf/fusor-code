@@ -425,10 +425,19 @@ impl Supervisor {
             if ev == Event::NoGate {
                 flags.push(Flag::Ungated);
             }
+            // The merge queue may take the task as soon as it moves: it computes the merge's
+            // flags over these (Task 17).
+            if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
+                t.flags = flags.clone();
+            }
         }
         let Ok(mut state) = self.move_task(id, ev) else {
             return;
         };
+        let hook = lock(&self.before_takeover_result).as_ref().map(|h| h(id));
+        if let Some(h) = hook {
+            h.await;
+        }
         // A fail-back past the takeover budget is abandoned here, in this one result.
         let mut spent = over;
         if state == TaskState::Takeover {

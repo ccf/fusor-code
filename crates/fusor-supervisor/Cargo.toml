@@ -31,6 +31,8 @@ sha2.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "macros"] }
 tokio-util.workspace = true
 tracing.workspace = true
+# Path names folded as APFS folds them, and compatibility forms too (`protected.rs`).
+unicode-normalization.workspace = true
 
 [dev-dependencies]
 rustix.workspace = true

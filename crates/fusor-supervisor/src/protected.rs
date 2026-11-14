@@ -1,13 +1,29 @@
 //! Protected paths: the classes of path whose change the runtime flags for review (Ruling 21).
 //!
-//! Every pattern matches at any depth and without regard to ASCII case: a false match only
-//! adds a flag, and a case-insensitive filesystem or tool (`makefile`, `Claude.md`) reads a
-//! name in any case. A path can fall in more than one class (`tests/Makefile`, `tox.ini`);
+//! Every pattern matches at any depth and without regard to case, over names folded by
+//! [`fold_name`]: full Unicode case folding, as APFS compares names (`build.r\u{17f}` with a
+//! long s opens `build.rs`, `Ma\u{212A}efile` with a Kelvin sign opens `Makefile`), and
+//! compatibility normalization (NFKC) on top. A false match only adds a flag, and a
+//! case-insensitive filesystem or tool (`makefile`, `Claude.md`) reads a name in any case. A path can fall in more than one class (`tests/Makefile`, `tox.ini`);
 //! [`classify`] returns every one, executable classes first.
 
 use std::path::{Component, Path};
 
 use fusor_protocol::task::ProtectedClass;
+use unicode_normalization::UnicodeNormalization;
+
+/// `name` as the protected-path tables compare it: in NFKC, fully case-folded (as APFS
+/// folds names), and in NFKC again. It folds more names together than any file system does,
+/// which only adds flags; an ASCII name folds to its ASCII lowercase.
+pub fn fold_name(name: &str) -> String {
+    let compat: String = name.nfkc().collect();
+    fusor_policy::fold(&compat).nfkc().collect()
+}
+
+/// Whether the folded forms of `a` and `b` are equal.
+pub fn same_name(a: &str, b: &str) -> bool {
+    fold_name(a) == fold_name(b)
+}
 
 /// Directory names, any one of which puts every path under it in the class.
 const DIRS: [(&str, ProtectedClass); 14] = [
@@ -101,7 +117,7 @@ pub fn classify(path: &Path) -> Vec<ProtectedClass> {
     let parts: Vec<String> = path
         .components()
         .filter_map(|c| match c {
-            Component::Normal(n) => Some(n.to_string_lossy().to_ascii_lowercase()),
+            Component::Normal(n) => Some(fold_name(&n.to_string_lossy())),
             _ => None,
         })
         .collect();
@@ -120,7 +136,7 @@ pub fn classify(path: &Path) -> Vec<ProtectedClass> {
         .collect()
 }
 
-/// The classes a lowercased file name's glob patterns put it in.
+/// The classes a folded file name's glob patterns put it in.
 fn by_pattern(name: &str) -> Vec<ProtectedClass> {
     let mut found = Vec::new();
     // `*_test.*`, `test_*.py`, `*.test.*`, `*.spec.*`
@@ -198,16 +214,12 @@ pub const CONFTEST: &str = "conftest.py";
 /// depth, and `setup.*` directly in a `test/` (`src/test/` too), `tests/` or `__tests__/`
 /// directory, in any case.
 pub fn is_test_setup(path: &Path) -> bool {
-    let Some(name) = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_ascii_lowercase())
-    else {
+    let Some(name) = path.file_name().map(|n| fold_name(&n.to_string_lossy())) else {
         return false;
     };
     let in_test_dir = path.parent().and_then(Path::file_name).is_some_and(|d| {
-        ["test", "tests", "__tests__"]
-            .iter()
-            .any(|t| d.eq_ignore_ascii_case(t))
+        let d = fold_name(&d.to_string_lossy());
+        ["test", "tests", "__tests__"].contains(&d.as_str())
     });
     name == CONFTEST
         || ["setuptests.", "jest.setup.", "vitest.setup.", "test-setup."]
@@ -239,7 +251,7 @@ pub fn restores_base(path: &Path, may_edit_tests: bool, in_base: bool) -> bool {
             ProtectedClass::Tests | ProtectedClass::Snapshots => !may_edit_tests,
             ProtectedClass::LintConfig => !path
                 .file_name()
-                .is_some_and(|n| n.eq_ignore_ascii_case("pyproject.toml")),
+                .is_some_and(|n| same_name(&n.to_string_lossy(), "pyproject.toml")),
             _ => false,
         })
 }

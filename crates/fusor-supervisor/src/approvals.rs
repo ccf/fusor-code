@@ -294,10 +294,14 @@ impl Supervisor {
             // Each session uses it from its next tool call: the lead's, and every sidekick
             // session's, paused or not, with its own task's limits.
             self.lead_overlay.set_base(Some(policy.clone()));
+            // Only a task whose sidekick session runs, paused or not, can go on under the old
+            // policy; a merge past its `MergeIntent` finishes whatever happens (Task 17).
+            let committing = st.queue.merging.filter(|_| st.queue.committing);
             let sessions: Vec<(TaskId, Arc<PolicyOverlay>)> = st
                 .tasks
                 .values()
-                .filter(|t| !t.state.is_terminal())
+                .filter(|t| !t.state.is_terminal() && t.session_live)
+                .filter(|t| committing != Some(t.id))
                 .filter_map(|t| Some((t.id, t.overlay.clone()?)))
                 .collect();
             // A task whose own policy cannot be built from the rebuild must not go on under

@@ -316,14 +316,30 @@ impl Supervisor {
         Ok(new.saturating_sub(limit))
     }
 
-    /// `override_gate`: journals `GateOverride` with the last gate run's outcomes, for the
-    /// user as a labelled event, parks an unattended task, and tells the lead.
+    /// `override_gate`: journals `GateOverride` with the outcomes of the gate run that failed
+    /// (the merged-tree run's for a merge-gate failure, Task 17), for the user as a labelled
+    /// event, parks an unattended task, and tells the lead. The overridden checks count as
+    /// passing in this attempt's merged-tree gates, and the result carries `GateOverride`.
     fn overridden_locked(&self, st: &mut State, task: TaskId, to: TaskState, reason: &str) {
         let checks = st
             .tasks
             .get(&task)
-            .map(|t| t.checks.clone())
+            .map(|t| match t.cx.entered_by {
+                Some(Event::MergeFlaky | Event::MergeGatesFailed) => t.merge_checks.clone(),
+                _ => t.checks.clone(),
+            })
             .unwrap_or_default();
+        if let Some(t) = st.tasks.get_mut(&task) {
+            let names = checks
+                .iter()
+                .filter(|(_, o)| **o != CheckOutcome::Pass)
+                .map(|(c, _)| c.clone())
+                .collect();
+            t.overridden = Some((t.counters.attempt, names));
+            if !t.flags.contains(&fusor_protocol::task::Flag::GateOverride) {
+                t.flags.push(fusor_protocol::task::Flag::GateOverride);
+            }
+        }
         let failed: Vec<String> = checks
             .iter()
             .filter(|(_, o)| **o != CheckOutcome::Pass)
@@ -466,30 +482,29 @@ impl Supervisor {
             .map_err(|r| format!("TaskReview rebrief refused: {r}"))?;
         let note = self.snapshot_and_sync().await?;
         let tip = self.tip()?;
-        let new = {
-            let mut st = lock(&self.state);
-            // Still live and from before the rebuild: it may have finished meanwhile.
-            if !st
-                .tasks
-                .get(&task)
-                .is_some_and(|t| self.restartable(&st, t))
-            {
-                return Err(format!(
-                    "TaskReview rebrief refused: {task} can no longer be restarted"
-                ));
-            }
-            self.move_locked(&mut st, task, Event::Cancel)
-                .map_err(|e| self.move_error(&st, task, "rebrief", e))?;
-            let e = JournalEntry::TaskRestarted {
-                task,
-                new_task: TaskId(st.next_task),
-                policy_hashes: st.policy_hashes.clone(),
-            };
-            self.append(&mut st, &e).map_err(|s| s.message())?;
-            let mut b = brief;
-            b.budget = Self::step_left(&st, step);
-            self.claim_locked(&mut st, step, b, tip, None)?
-        };
+        // A merge of the task past its `MergeIntent` finishes first, and the task is then no
+        // longer restartable; one before it stops once the task is cancelled (Task 17).
+        let new = self
+            .when_not_committing(task, |st| -> Result<TaskId, String> {
+                // Still live and from before the rebuild: it may have finished meanwhile.
+                if !st.tasks.get(&task).is_some_and(|t| self.restartable(st, t)) {
+                    return Err(format!(
+                        "TaskReview rebrief refused: {task} can no longer be restarted"
+                    ));
+                }
+                self.move_locked(st, task, Event::Cancel)
+                    .map_err(|e| self.move_error(st, task, "rebrief", e))?;
+                let e = JournalEntry::TaskRestarted {
+                    task,
+                    new_task: TaskId(st.next_task),
+                    policy_hashes: st.policy_hashes.clone(),
+                };
+                self.append(st, &e).map_err(|s| s.message())?;
+                let mut b = brief;
+                b.budget = Self::step_left(st, step);
+                self.claim_locked(st, step, b, tip, None)
+            })
+            .await?;
         // The old task's session, paused or not, ends.
         self.notify.notify_waiters();
         self.discard(task).await;
@@ -512,7 +527,9 @@ impl Supervisor {
     /// keeps its pin and refs, as a cancelled task's do.
     async fn discard(&self, id: TaskId) {
         self.stop_processes(id).await;
-        if !self.wait_idle(id).await {
+        // A merge of the task reads its capture refs and base: it stops (its gate run killed
+        // through the cancel token) before they are deleted (Task 17).
+        if !self.wait_idle(id).await || !self.wait_merge_end(id).await {
             let _ = self.journal(&JournalEntry::Reconciled {
                 report: format!(
                     "{id} restart: its driver did not stop, so its directory and refs are kept"
@@ -906,6 +923,10 @@ impl Supervisor {
                     Event::Superseded
                 }
                 TaskState::MergeQueue if kept.is_some_and(|k| k > at) => continue,
+                // A merge past its `MergeIntent` finishes (Task 17).
+                TaskState::MergeQueue if st.queue.merging == Some(id) && st.queue.committing => {
+                    continue;
+                }
                 TaskState::MergeQueue => Event::Superseded,
                 TaskState::Setup => Event::Cancel,
                 // A retracted step's findings must not reach the lead (Task 14).

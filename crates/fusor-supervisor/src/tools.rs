@@ -453,6 +453,9 @@ pub(crate) fn valid_actions(sup: &Supervisor, st: &State, t: &Task) -> Vec<&'sta
                 // spends nothing more (review N2).
                 "answer" | "raise_budget" => !in_flight(t) && !retracted,
                 "reject" => !in_flight(t),
+                // Only a delivered result is accepted: the merge queue computes its flags
+                // again over the result's own (Task 17).
+                "accept" => t.delivered,
                 // A Query is never taken over: the lead can read at the base itself, and
                 // Takeover leads to the merge queue (Task 15).
                 "take_over" => t.brief.kind != TaskKind::Query,

@@ -267,6 +267,9 @@ async fn takeover_write_root_is_removed_when_step_leaves() {
         "{ev}"
     );
     assert!(h.overlay.write_roots().is_empty());
+    // The merge queue merges it (Task 17); its event comes before the next task's.
+    let ev = one_event(&h).await;
+    assert!(header(&ev).contains("task=\"t3\" state=\"merged\""), "{ev}");
 
     // Two at once, then a supervisor stop.
     blocked_task(&h, "t4").await;

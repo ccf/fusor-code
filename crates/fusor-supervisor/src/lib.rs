@@ -6,7 +6,8 @@
 //! state change they make goes through [`machine::next`]. [`gates`] runs a task's acceptance
 //! commands in a fresh gate checkout, [`flags`] raises what the lead and the user review, and
 //! [`packet`] builds the review packet the lead reads. [`Supervisor`] starts a session's
-//! delegation, gives the lead its tools and inbox, and runs each task's sidekick.
+//! delegation, gives the lead its tools and inbox, and runs each task's sidekick, and
+//! [`queue`] merges accepted results into the integration branch one at a time.
 
 pub mod admit;
 mod approvals;
@@ -21,6 +22,7 @@ pub mod machine;
 pub mod manifest;
 pub mod packet;
 pub mod protected;
+pub mod queue;
 mod review;
 mod supervisor;
 mod takeover;
@@ -30,6 +32,6 @@ mod tools;
 pub use admit::{QUOTES_A_NONCE, Refusal};
 pub use limits::Limits;
 pub use supervisor::{
-    PREPARING_COPY, ReloadPolicy, SidekickConfig, Supervisor, SupervisorDeps, SupervisorError,
-    result_cap,
+    IdleHook, PREPARING_COPY, ReloadPolicy, SidekickConfig, Supervisor, SupervisorDeps,
+    SupervisorError, result_cap,
 };

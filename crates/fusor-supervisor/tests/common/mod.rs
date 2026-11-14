@@ -362,14 +362,25 @@ pub mod sup {
         pub answer: Answer,
         /// Run with each request before it is answered.
         pub on_ask: Mutex<Option<OnAsk>>,
+        /// Answers given first, in order, before `answer` (from `AnswerSource::User`).
+        pub script: Mutex<std::collections::VecDeque<Answered>>,
+        /// When set, the next ask waits for this notify before it is answered (once).
+        pub hold_next: Mutex<Option<Arc<tokio::sync::Notify>>>,
     }
 
     impl Scripted {
         pub fn yes() -> Arc<Scripted> {
+            Scripted::answering(Answer::Yes)
+        }
+
+        /// A user who answers every approval with `answer`.
+        pub fn answering(answer: Answer) -> Arc<Scripted> {
             Arc::new(Scripted {
                 asked: Mutex::new(Vec::new()),
-                answer: Answer::Yes,
+                answer,
                 on_ask: Mutex::new(None),
+                hold_next: Mutex::new(None),
+                script: Mutex::new(std::collections::VecDeque::new()),
             })
         }
 
@@ -385,6 +396,13 @@ pub mod sup {
                 f(&req);
             }
             self.asked.lock().unwrap().push(req);
+            let hold = self.hold_next.lock().unwrap().take();
+            if let Some(n) = hold {
+                n.notified().await;
+            }
+            if let Some(a) = self.script.lock().unwrap().pop_front() {
+                return a;
+            }
             Answered {
                 answer: self.answer.clone(),
                 source: AnswerSource::User,
@@ -798,6 +816,51 @@ pub mod sup {
 
         pub fn journal(&self) -> Vec<JournalEntry> {
             self.repo.journal(&self.lead_id())
+        }
+
+        /// Waits up to `secs` for task `t` to be in `s`. On a timeout it panics with the
+        /// task's state, its moves and the journal's last entries, to show where it stopped.
+        pub async fn until_state_within(
+            &self,
+            t: u32,
+            s: fusor_protocol::task::TaskState,
+            secs: u64,
+        ) {
+            let end = std::time::Instant::now() + Duration::from_secs(secs);
+            while self.sup.task_state(TaskId(t)) != Some(s) {
+                if std::time::Instant::now() >= end {
+                    let j = self.journal();
+                    let moves: Vec<String> = j
+                        .iter()
+                        .filter_map(|e| match e {
+                            JournalEntry::TaskMoved {
+                                task,
+                                from,
+                                to,
+                                event,
+                                ..
+                            } if *task == TaskId(t) => {
+                                Some(format!("{from:?} -> {to:?} ({event})"))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let tail: Vec<String> = j
+                        .iter()
+                        .skip(j.len().saturating_sub(30))
+                        .map(|e| format!("{e:?}").chars().take(400).collect())
+                        .collect();
+                    panic!(
+                        "timed out waiting for t{t} in {s:?}: it is in {:?}, holds the sidekick \
+                         slot: {}\nits moves: {moves:#?}\nthe journal's last {} entries: \
+                         {tail:#?}",
+                        self.sup.task_state(TaskId(t)),
+                        self.sup.task_holds_slot(TaskId(t)),
+                        tail.len()
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
         }
 
         pub fn task_dir(&self, t: u32) -> PathBuf {
