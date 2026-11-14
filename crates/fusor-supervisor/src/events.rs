@@ -25,8 +25,8 @@ const POINTER_RESERVE: usize = 400;
 
 /// One item of an event, before it is wrapped.
 pub struct Item {
-    /// The envelope's `source` and the blob's label: `report`, `findings`, `diff` or
-    /// `process`.
+    /// The envelope's `source` and the blob's label: `report`, `findings`, `diff`,
+    /// `process` or `paths`.
     pub source: &'static str,
     /// What the item is, for the envelope's `field` attribute and the pointer line.
     pub field: &'static str,
@@ -57,6 +57,19 @@ pub fn build(
     sink: &dyn BlobSink,
 ) -> String {
     let task = task.to_string();
+    build_with(header, &[("task", &task)], items, nonces, cap, sink)
+}
+
+/// [`build`] with `attrs` on each envelope in place of the task, then the item's `field`: a
+/// landing's events name the landing (Task 18).
+pub fn build_with(
+    header: &str,
+    attrs: &[(&str, &str)],
+    items: Vec<Item>,
+    nonces: &Nonces,
+    cap: usize,
+    sink: &dyn BlobSink,
+) -> String {
     let items: Vec<Item> = items.into_iter().filter(|i| !i.body.is_empty()).collect();
     let count = items.len();
     // The header holds runtime text only, but it grows with the checks and gate logs: past
@@ -71,12 +84,9 @@ pub fn build(
         let piece = if chars > item.limit {
             pointer(&item, chars, sink)
         } else {
-            match untrusted(
-                nonces,
-                item.source,
-                &[("task", &task), ("field", item.field)],
-                &item.body,
-            ) {
+            let mut all: Vec<(&str, &str)> = attrs.to_vec();
+            all.push(("field", item.field));
+            match untrusted(nonces, item.source, &all, &item.body) {
                 Ok(w) if w.text.chars().count() <= room => w.text,
                 Ok(_) => pointer(&item, chars, sink),
                 Err(e) if e.withheld() => withheld_notice(item.source),

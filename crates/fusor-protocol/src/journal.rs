@@ -320,12 +320,22 @@ pub enum JournalEntry {
         stage_nonce: String,
         branch: BranchState,
     },
+    /// `fallback`: the paths written without an atomic call. `stage_kept`: why the landing's
+    /// stage is still in the tree, when it is.
     Landed {
         landing: LandingId,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        fallback: Vec<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage_kept: Option<String>,
     },
+    /// `stage_kept`: why the landing's stage is still in the tree, when it is and the reason
+    /// has no error text to carry it (Ruling 85).
     LandingHeld {
         landing: LandingId,
         reason: HoldReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage_kept: Option<String>,
     },
     /// `unrestored`: landed paths the revert could not restore.
     LandingReverted {

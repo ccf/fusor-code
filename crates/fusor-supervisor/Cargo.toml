@@ -34,7 +34,14 @@ tracing.workspace = true
 # Path names folded as APFS folds them, and compatibility forms too (`protected.rs`).
 unicode-normalization.workspace = true
 
+[features]
+# Exposes `Landings::set_write_fault_for_tests`, which fails a landing's write through
+# `land::apply_with_hooks`, to tests.
+test-util = ["fusor-git/test-util"]
+
 [dev-dependencies]
+# Self-dependency so this crate's own integration tests get `test-util`.
+fusor-supervisor = { path = ".", features = ["test-util"] }
 rustix.workspace = true
 chrono.workspace = true
 fusor-git = { workspace = true, features = ["test-util"] }

@@ -198,7 +198,7 @@ pub(crate) struct State {
     pub plan: Vec<PlanEntry>,
     pub next_step: u32,
     pub next_task: u32,
-    next_snapshot: u32,
+    pub(crate) next_snapshot: u32,
     next_gate: u32,
     pub tasks: BTreeMap<TaskId, Task>,
     pub steps: BTreeMap<StepId, StepState>,
@@ -208,7 +208,7 @@ pub(crate) struct State {
     reminded: Option<Vec<TaskId>>,
     pub stopped: Option<String>,
     /// The last snapshot applied to the tip, and its tree.
-    synced: (GitSha, GitSha),
+    pub(crate) synced: (GitSha, GitSha),
     /// Path sets already noted as conflicting (Ruling 86).
     noted_conflicts: HashSet<Vec<PathBuf>>,
     /// Takeovers per kind, for the circuit breaker (Task 15 counts them).
@@ -297,6 +297,8 @@ pub struct Supervisor {
     pub(crate) merge_wait: Mutex<std::time::Duration>,
     /// A task whose sidekick policy a rebuild cannot build, for tests.
     worker_fault: Mutex<Option<TaskId>>,
+    /// The session's landings (Task 18).
+    pub(crate) landings: crate::landing::Landings<'static>,
 }
 
 /// A test hook run at a point in a task's driver.
@@ -396,7 +398,7 @@ impl Supervisor {
             harness_repo: deps.harness.path().to_path_buf(),
             integration_ref: integration_ref.clone(),
             base: snap.commit.clone(),
-            branch,
+            branch: branch.clone(),
             attended: deps.attended,
             land: deps.land,
             approve_exec_config: deps.approve_exec_config,
@@ -418,7 +420,22 @@ impl Supervisor {
             Arc::new(BorrowerFactory::new(deps.harness.clone(), &root)) as Arc<dyn CheckoutFactory>
         });
         let cache_ttl = deps.lead.meta().cache_ttl;
-        let sup = Arc::new(Supervisor {
+        let landing_ctx = crate::landing::Ctx {
+            h: deps.harness.clone(),
+            user: deps.user.clone(),
+            fusor_dir: deps.paths.fusor_dir.clone(),
+            session: session.clone(),
+            tag: deps.lead.id().tag(),
+            integration_ref: integration_ref.clone(),
+            branch: branch.clone(),
+            caps: deps.limits.capture,
+            approve_exec_config: deps.approve_exec_config,
+            land: deps.land,
+            nonces: deps.nonces.clone(),
+            base: snap.commit.clone(),
+            cap: result_cap(),
+        };
+        let sup = Arc::new_cyclic(|weak| Supervisor {
             store: deps.store,
             session,
             harness: deps.harness,
@@ -485,6 +502,7 @@ impl Supervisor {
             before_takeover_result: Mutex::new(None),
             merge_wait: Mutex::new(crate::queue::MERGE_WAIT),
             worker_fault: Mutex::new(None),
+            landings: crate::landing::Landings::live(weak.clone(), landing_ctx),
             lead: deps.lead,
         });
         sup.spawn_queue();
@@ -501,7 +519,8 @@ impl Supervisor {
         Ok((sup, inbox))
     }
 
-    /// The lead's harness tools, in order: `Plan`, `Delegate`, `TaskReview` and `ReadDiff`.
+    /// The lead's harness tools, in order: `Plan`, `Delegate`, `TaskReview`, `ReadDiff` and
+    /// `Landing`.
     pub fn lead_tools(self: &Arc<Self>) -> Vec<Box<dyn Tool>> {
         crate::tools::lead_tools(self)
     }
@@ -1266,6 +1285,7 @@ impl Supervisor {
                 .map_err(|s| s.message())?;
                 merge::advance(&h, &self.integration_ref, &commit, &tip)
                     .map_err(|e| self.wrapped_error("the sync failed", &e.to_string()))?;
+                self.landings.note_commit(commit);
                 lock(&self.state).synced = (snap.commit, snap.tree);
                 Ok(None)
             }
@@ -2834,6 +2854,10 @@ impl Supervisor {
 
     async fn lead_wait(&self, why: Pause, cancel: &CancellationToken) -> Option<Vec<LeadEvent>> {
         loop {
+            // A landing runs inside the lead's wait, as at its safe points (Task 18).
+            if self.landings.runnable() {
+                self.landings.run_pending().await;
+            }
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -3012,6 +3036,8 @@ impl Inbox for LeadInbox {
     async fn at_safe_point(&self) -> SafePoint {
         // A lead safe point re-checks the policy files (Ruling 87).
         self.0.check_policy().await;
+        // Merged work lands here, between the lead's tool calls, never during one (Task 18).
+        self.0.landings.run_pending().await;
         self.0.lead_safe_point()
     }
 

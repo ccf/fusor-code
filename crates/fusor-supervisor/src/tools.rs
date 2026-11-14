@@ -1,5 +1,5 @@
-//! The lead's harness tools (`Plan`, `Delegate`, `TaskReview`, `ReadDiff`) and the
-//! sidekick's `Report`.
+//! The lead's harness tools (`Plan`, `Delegate`, `TaskReview`, `ReadDiff`, `Landing`) and
+//! the sidekick's `Report`.
 //!
 //! Each lead tool's schema is a flat object: an `action` enum, the per-action fields optional,
 //! and `additionalProperties: false` (Ruling 50). Per-action required fields are checked here,
@@ -12,16 +12,20 @@ use async_trait::async_trait;
 use fusor_agent::LeadEvent;
 use fusor_protocol::ToolSpec;
 use fusor_protocol::journal::JournalEntry;
+use fusor_protocol::journal::{LandingId, LandingKind};
 use fusor_protocol::plan::{PlanEntry, StepStatus};
 use fusor_protocol::task::{
     SidekickReport, StepId, TaskBrief, TaskId, TaskKind, TaskState, brief_schema, parse_model_input,
 };
-use fusor_tools::envelope::{Cursor, PAGE_RESERVE, page_cap, untrusted, withheld_notice};
+use fusor_tools::envelope::{
+    Cursor, Nonces, PAGE_RESERVE, page, page_cap, untrusted, withheld_notice,
+};
 use fusor_tools::{Tool, ToolCtx, ToolOutput};
 use schemars::generate::SchemaSettings;
 use serde_json::{Map, Value, json};
 
 use crate::admit::QUOTES_A_NONCE;
+use crate::landing::{LandingInfo, LandingOutcome, LandingState, Resolution, Resolver};
 use crate::machine::{self, Counters, Event};
 use crate::review::{Decision, in_flight};
 use crate::supervisor::{State, Supervisor};
@@ -33,6 +37,7 @@ pub(crate) fn lead_tools(sup: &Arc<Supervisor>) -> Vec<Box<dyn Tool>> {
         Box::new(DelegateTool(sup.clone())),
         Box::new(TaskReviewTool(sup.clone())),
         Box::new(ReadDiffTool(sup.clone())),
+        Box::new(LandingTool(sup.clone())),
     ]
 }
 
@@ -732,6 +737,201 @@ impl ReadDiffTool {
             }),
             Err(_) => Err(ToolOutput::error(withheld_notice("diff"))),
         }
+    }
+}
+
+// ---- Landing ----
+
+pub(crate) struct LandingTool(Arc<Supervisor>);
+
+const LANDING_ACTIONS: [&str; 2] = ["show", "retry"];
+
+#[async_trait]
+impl Tool for LandingTool {
+    fn name(&self) -> &'static str {
+        "Landing"
+    }
+
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "Landing".into(),
+            description: "The session's landings of merged work into the user's tree. `show` \
+                (optional `from`, such as L3) lists the landings and their states one page at a \
+                time, with their paths inside an untrusted-data envelope; the note after it \
+                names the `from` to continue with. `retry` (`landing`) lands again a landing the \
+                user's tree moved under, or whose branch changed, write failed or snapshot \
+                failed, once you have dealt with the cause. Only the user approves or reverts a \
+                held landing."
+                .into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": LANDING_ACTIONS},
+                    "from": id_schema("L", "show: the first landing to list"),
+                    "landing": id_schema("L", "retry: the landing")
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn call(&self, input: Value, ctx: &ToolCtx) -> ToolOutput {
+        match self.run(&input, ctx).await {
+            Ok(o) | Err(o) => o,
+        }
+    }
+}
+
+fn landing_id(tool: &str, s: &str) -> Result<LandingId, ToolOutput> {
+    s.parse()
+        .map_err(|e| ToolOutput::error(format!("{tool}: {e}")))
+}
+
+impl LandingTool {
+    async fn run(&self, input: &Value, ctx: &ToolCtx) -> Result<ToolOutput, ToolOutput> {
+        let (action, m) = fields("Landing", input, &LANDING_ACTIONS, &["from", "landing"])?;
+        if action == "show" {
+            let from = match m.get("from").and_then(Value::as_str) {
+                Some(f) => landing_id("Landing", f)?,
+                None => LandingId(1),
+            };
+            let list = self.0.landings().list();
+            return Ok(show_landings(&list, from, ctx.cap_chars(), &self.0.nonces));
+        }
+        let id = landing_id("Landing", need_str("Landing", action, m, "landing")?)?;
+        match self
+            .0
+            .landings()
+            .resolve(id, Resolution::Apply, Resolver::Lead)
+            .await
+        {
+            Ok(LandingOutcome::Landed { paths, .. }) => Ok(ToolOutput::ok(format!(
+                "{id} landed: {} file(s) changed; its event follows with the paths",
+                paths.len()
+            ))),
+            Ok(LandingOutcome::Held { reason, .. }) => Ok(ToolOutput::ok(format!(
+                "{id} is held again ({}); its event follows with the paths and reason",
+                crate::landing::reason_name(&reason)
+            ))),
+            Ok(LandingOutcome::Reverted(_)) => Ok(ToolOutput::ok(format!("{id} was reverted"))),
+            Err(e) => Err(ToolOutput::error(format!("Landing retry: {e}"))),
+        }
+    }
+}
+
+/// A landing's kind and state as trusted runtime text.
+fn landing_line(l: &LandingInfo) -> String {
+    let kind = match &l.kind {
+        LandingKind::Merge { task, .. } => format!("merge of {task}"),
+        LandingKind::Final { tasks, .. } => format!("final landing of {} task(s)", tasks.len()),
+        LandingKind::Revert { of, .. } => format!("revert of {of}"),
+    };
+    let state = match &l.state {
+        LandingState::Queued => "queued".to_owned(),
+        LandingState::Landed => "landed".to_owned(),
+        LandingState::Reverted => "reverted".to_owned(),
+        LandingState::Interrupted => "interrupted mid-write".to_owned(),
+        LandingState::Held(r) => {
+            let mut s = format!("held ({})", crate::landing::reason_name(r));
+            if let fusor_protocol::journal::HoldReason::Flagged(fl) = r {
+                s.push_str(&format!(", {}", crate::events::flags_line(fl)));
+            }
+            s
+        }
+    };
+    format!("{} {kind}: {state}\n", l.id)
+}
+
+/// A landing's paths and reasons, for the envelope: empty when it has none.
+fn landing_block(l: &LandingInfo) -> String {
+    let lines: Vec<String> = match &l.state {
+        LandingState::Held(r) => crate::landing::reason_lines(r, &l.flags),
+        _ => l
+            .landed
+            .iter()
+            .map(|p| format!("landed {}", p.display()))
+            .collect(),
+    };
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut b = format!("{}\n", l.id);
+    for line in lines {
+        b.push_str(&line);
+        b.push('\n');
+    }
+    b
+}
+
+/// `Landing show` from `from` (Rulings 69 and 84): the trusted state lines, then one `paths`
+/// envelope, within `page_cap`, stopping before the landing that would take it over, and a
+/// trusted note naming the next `from`. A first landing too large on its own is cut, so every
+/// call makes progress.
+fn show_landings(list: &[LandingInfo], from: LandingId, cap: usize, nonces: &Nonces) -> ToolOutput {
+    let rest: Vec<&LandingInfo> = list.iter().filter(|l| l.id.0 >= from.0).collect();
+    if rest.is_empty() {
+        return ToolOutput::ok(if list.is_empty() {
+            "the session has no landings yet".to_owned()
+        } else {
+            format!(
+                "[fusor: no landing from {from}; the last is {}]",
+                list[list.len() - 1].id
+            )
+        });
+    }
+    let head = format!("landings from {from}, in order:\n");
+    let budget = page_cap(cap) - PAGE_RESERVE;
+    let mut used = head.chars().count();
+    let (mut lines, mut body) = (String::new(), String::new());
+    let mut shown = 0;
+    let mut cut = None;
+    for l in &rest {
+        let line = landing_line(l);
+        let block = landing_block(l);
+        let need = line.chars().count() + block.chars().count();
+        if used + need > budget {
+            if shown == 0 {
+                let room = budget.saturating_sub(used + line.chars().count());
+                let p = page(&block, Cursor { line: 1, column: 0 }, room);
+                lines.push_str(&line);
+                body.push_str(p.text);
+                shown = 1;
+                cut = Some(l.id);
+            }
+            break;
+        }
+        used += need;
+        lines.push_str(&line);
+        body.push_str(&block);
+        shown += 1;
+    }
+    let last = rest[shown - 1].id;
+    let mut note = match rest.get(shown) {
+        Some(next) => format!(
+            "[fusor: landings {from} to {last} are shown; call Landing show with from {} for \
+             the rest]",
+            next.id
+        ),
+        None => format!("[fusor: landings {from} to {last} are shown; that is the last]"),
+    };
+    if let Some(c) = cut {
+        note.push_str(&format!(
+            "\n[fusor: the paths of {c} are cut short to fit one page; fusor land list shows \
+             them all]"
+        ));
+    }
+    if body.is_empty() {
+        return ToolOutput::ok(format!("{head}{lines}{note}"));
+    }
+    match untrusted(nonces, "paths", &[], &body) {
+        Ok(w) => ToolOutput {
+            content: format!("{head}{lines}{}\n{note}", w.text),
+            is_error: false,
+            pointer: None,
+            untrusted: Some("paths".into()),
+        },
+        Err(_) => ToolOutput::ok(format!("{head}{lines}{}\n{note}", withheld_notice("paths"))),
     }
 }
 

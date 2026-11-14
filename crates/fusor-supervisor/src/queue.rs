@@ -1641,16 +1641,27 @@ impl Supervisor {
                 );
                 return;
             }
-            st.queue.for_landing.push(MergedEntry {
+            let entry = MergedEntry {
                 task: id,
                 commit: commit.clone(),
                 tip_before: tip,
                 patch_id,
                 flags: flags.clone(),
                 holds: holds.clone(),
-            });
+            };
+            st.queue.for_landing.push(entry.clone());
             if let Some(t) = st.tasks.get_mut(&id) {
                 t.flags = flags.clone();
+            }
+            // Attended, the merge is a landing at once, under this lock, which runs at the
+            // lead's next safe point or wait (Task 18); `-p` lands once, at the end (Ruling
+            // 34).
+            if self.attended
+                && let Err(err) = self.landings.enqueue_merge_with(&entry, e.step, |je| {
+                    self.append(&mut st, je).map_err(|s| s.message())
+                })
+            {
+                tracing::error!(task = %id, error = %err, "the landing could not be queued");
             }
         }
         let mut lines = format!(
@@ -1672,6 +1683,8 @@ impl Supervisor {
             h.await;
         }
         self.task_event(id, TaskState::Merged, &lines, Vec::new());
+        // Its landing runs only once the lead has the merge's event (Task 18).
+        self.landings.ready(id);
         self.retire(id).await;
     }
 }

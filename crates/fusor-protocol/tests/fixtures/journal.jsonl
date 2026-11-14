@@ -24,9 +24,11 @@
 {"type":"landing_queued","landing":"L2","kind":{"final":{"tip":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","tasks":["t1","t2"]}}}
 {"type":"landing_intent","landing":"L1","kind":{"revert":{"of":"L1","tip_before":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","superseding":"cccccccccccccccccccccccccccccccccccccccc"}},"files":[{"path":"src/parse.rs","before":[33188,"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"after":[33261,"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]},{"path":"new.rs","before":null,"after":[33188,"cccccccccccccccccccccccccccccccccccccccc"]},{"path":"old.rs","before":[33188,"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"after":null}],"stage":"/repo/.fusor-9f3c2a71d0e4-L1.stage","stage_nonce":"n0nce","branch":{"detached":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
 {"type":"landed","landing":"L1"}
+{"type":"landed","landing":"L1","fallback":["a"],"stage_kept":"/u/.fusor-x-L1.stage: slot 1 holds user content"}
 {"type":"landing_held","landing":"L1","reason":{"flagged":[{"kind":"symlink","path":"link"}]}}
 {"type":"landing_held","landing":"L1","reason":"gate_override"}
 {"type":"landing_held","landing":"L1","reason":{"tree_moved":{"paths":["a"],"landed_paths":["b"]}}}
+{"type":"landing_held","landing":"L1","reason":{"tree_moved":{"paths":["a"],"landed_paths":[]}},"stage_kept":"/u/.fusor-x-L1.stage: slot 1 holds user content"}
 {"type":"landing_held","landing":"L1","reason":{"write_failed":{"error":"EXDEV","paths":["a"],"landed_paths":[]}}}
 {"type":"landing_held","landing":"L1","reason":{"snapshot_failed":{"reason":"walk failed"}}}
 {"type":"landing_held","landing":"L1","reason":{"branch_changed":{"landed_paths":["b"]}}}
