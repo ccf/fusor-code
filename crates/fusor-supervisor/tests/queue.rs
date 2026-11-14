@@ -1059,6 +1059,99 @@ async fn a_late_answer_after_the_task_left_the_queue_is_dropped() {
     assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::LeadDecision));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_merge_run_never_writes_over_a_new_entry() {
+    // t1's merge-time ask is open when its step is superseded, and the lead takes it over
+    // and finishes new work, which puts t1 back in the queue as a new entry. Then the tip
+    // moves, so the old change's patch ID changes when rebased. The old run's late Yes must
+    // not send the old change back for review over the new one: only the new entry
+    // decides t1.
+    let asked = Arc::new(AtomicBool::new(false));
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let go_rx = std::sync::Mutex::new(go_rx);
+    let approver = Scripted::yes();
+    let a = asked.clone();
+    *approver.on_ask.lock().unwrap() = Some(Box::new(move |_| {
+        // Only the first ask waits.
+        if !a.swap(true, Ordering::SeqCst) {
+            let _ = go_rx.lock().unwrap().recv();
+        }
+    }));
+    let h = with_lines(Opts {
+        approver: Some(approver),
+        ..Opts::default()
+    })
+    .await;
+    let five = LINES.replace("5\n", "five\n");
+    let files = [
+        ("build.rs", "fn main() {}\n"),
+        ("done.txt", "done\n"),
+        ("f.txt", five.as_str()),
+    ];
+    let s = to_review_with(
+        &h,
+        "t1",
+        &files,
+        &brief(
+            &["build.rs", "done.txt", "f.txt"],
+            &["test -f done.txt"],
+            false,
+        ),
+    )
+    .await;
+    accept(&h, "t1").await;
+    until("the merge-time ask", || asked.load(Ordering::SeqCst)).await;
+    let out = h
+        .tool(
+            "Plan",
+            json!({"action": "supersede", "step": s, "reason": "redo"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::LeadDecision));
+    let out = review(&h, "take_over", "t1", json!({})).await;
+    assert!(!out.is_error, "{}", out.content);
+    let newer = "fn main() { new() }\n";
+    std::fs::write(h.task_dir(1).join("work/build.rs"), newer).unwrap();
+    let out = review(&h, "finish_takeover", "t1", json!({})).await;
+    assert!(!out.is_error, "{}", out.content);
+    until_state(&h, 1, TaskState::MergeQueue).await;
+    let results = |h: &H| {
+        h.journal()
+            .into_iter()
+            .filter_map(|e| match e {
+                JournalEntry::TaskResult {
+                    task: TaskId(1),
+                    result,
+                } => Some(result),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    until("the takeover's result", || results(&h).len() >= 2).await;
+    let taken = results(&h).len();
+    // Work merged meanwhile changes line 3, which both changes carry as context.
+    let old = tip(&h);
+    let three = LINES.replace("3\n", "three\n");
+    let moved_tip = harness_commit(&h, &old, &[("f.txt", &three)]);
+    h.repo
+        .harness
+        .update_ref(h.sup.integration_ref(), &moved_tip, Some(&old))
+        .unwrap();
+    // The old ask is answered now.
+    go_tx.send(()).unwrap();
+    until("t1 back in review", || {
+        h.sup.merging_for_tests().is_none()
+            && h.sup.task_state(TaskId(1)) == Some(TaskState::Review)
+            && results(&h).len() > taken
+    })
+    .await;
+    let r = results(&h).pop().unwrap();
+    let head = r.head_sha.expect("a head");
+    assert_eq!(blob_at(&h, &head, "build.rs").as_deref(), Some(newer));
+    assert_eq!(tip(&h), moved_tip);
+}
+
 // ---- flags at merge time ----
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1099,6 +1192,62 @@ async fn a_flag_error_on_the_merged_change_fails_closed() {
     assert!(
         ev.contains("merged change's flags could not be computed"),
         "{ev}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_override_covers_a_check_that_cannot_run_at_the_tip() {
+    // t1's check kills itself (Infra) once `broken` exists, at the tip as at the merge.
+    // MergeFlaky twice sends t1 to the lead; the override records that check and lets the
+    // baseline run past it, so the merge goes through.
+    let h = H::new(Opts::default()).await;
+    let broken = h.repo.root.join("broken");
+    let cmd = format!(
+        "if [ -e {} ]; then kill -9 $$; fi; test -f a.txt",
+        broken.display()
+    );
+    to_review(&h, "t1", &[("a.txt", "a\n")], &cmd).await;
+    std::fs::write(&broken, "").unwrap();
+    accept(&h, "t1").await;
+    until_state(&h, 1, TaskState::LeadDecision).await;
+    assert!(moved(
+        &h.journal(),
+        1,
+        TaskState::MergeQueue,
+        TaskState::LeadDecision,
+        "MergeFlaky"
+    ));
+    let out = review(
+        &h,
+        "override_gate",
+        "t1",
+        json!({"reason": "the check cannot run here"}),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.content);
+    let checks = h
+        .journal()
+        .into_iter()
+        .find_map(|e| match e {
+            JournalEntry::GateOverride {
+                task: TaskId(1),
+                checks,
+                ..
+            } => Some(checks),
+            _ => None,
+        })
+        .expect("a GateOverride");
+    assert_eq!(
+        checks.get(&cmd),
+        Some(&fusor_protocol::task::CheckOutcome::Infra),
+        "{checks:?}"
+    );
+    until_state(&h, 1, TaskState::Merged).await;
+    let landed = h.sup.merged_for_landing();
+    assert!(
+        landed[0].flags.contains(&Flag::GateOverride),
+        "{:?}",
+        landed[0].flags
     );
 }
 
@@ -2115,6 +2264,41 @@ async fn reconcile_judges_supersedes_as_the_live_queue_does() {
             );
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_honors_an_override_of_a_check_that_cannot_run_at_the_tip() {
+    // As `an_override_covers_a_check_that_cannot_run_at_the_tip`, but the session crashes
+    // with t1 back in the queue after the override: reconcile merges it too.
+    let h = H::new(Opts::default()).await;
+    let broken = h.repo.root.join("broken");
+    let cmd = format!(
+        "if [ -e {} ]; then kill -9 $$; fi; test -f done.txt",
+        broken.display()
+    );
+    to_review(&h, "t1", &[("done.txt", "done\n")], &cmd).await;
+    std::fs::write(&broken, "").unwrap();
+    accept(&h, "t1").await;
+    until_state(&h, 1, TaskState::LeadDecision).await;
+    h.sup.hold_queue_for_tests(true);
+    let out = review(
+        &h,
+        "override_gate",
+        "t1",
+        json!({"reason": "the check cannot run here"}),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::MergeQueue));
+    let merged = MergeQueue::finish_pending(h.lead.lock(), &queue_deps(&h))
+        .await
+        .unwrap();
+    assert_eq!(merged.len(), 1, "{:?}", parks(&h.journal()));
+    assert!(
+        merged[0].flags.contains(&Flag::GateOverride),
+        "{:?}",
+        merged[0].flags
+    );
 }
 
 /// A commit on `parent` writing each `(path, content)`, straight into the harness repo.

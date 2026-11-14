@@ -1117,6 +1117,7 @@ impl Supervisor {
                 merge_checks: BTreeMap::new(),
                 overridden: None,
                 merge_deferred: false,
+                queue_entry: None,
                 deferral_told: None,
                 rebased: 0,
                 brief,

@@ -106,6 +106,10 @@ pub(crate) struct QueueState {
     pub entries: VecDeque<TaskId>,
     /// The entry being merged.
     pub merging: Option<TaskId>,
+    /// The identity of that entry ([`crate::task::Task::queue_entry`]).
+    pub merging_entry: u64,
+    /// The last entry identity given out.
+    pub last_entry: u64,
     /// Whether that merge has journalled `MergeIntent`, so it finishes whatever happens.
     pub committing: bool,
     /// Every merge of the session, in order.
@@ -283,6 +287,33 @@ pub(crate) fn merge_verdict(
     }
 }
 
+/// A merged-tree baseline run's verdict with each command in `overridden` counted as
+/// passing: `Retry` only for an `Infra` check not overridden. When only overridden checks
+/// were `Infra`, `baseline` is filled from the others, as a clean baseline run fills it, so
+/// an override given after a MergeFlaky at the tip lets the merge go on (PR #47).
+pub(crate) fn baseline_verdict(
+    r: &GateReport,
+    baseline: &mut Baseline,
+    overridden: &BTreeSet<String>,
+) -> GateVerdict {
+    if r.verdict != GateVerdict::Retry {
+        return r.verdict;
+    }
+    if r.checks
+        .iter()
+        .any(|(c, o)| *o == CheckOutcome::Infra && !overridden.contains(c))
+    {
+        return GateVerdict::Retry;
+    }
+    baseline.outcomes.extend(
+        r.checks
+            .iter()
+            .filter(|(c, _)| !overridden.contains(*c))
+            .map(|(c, o)| (c.clone(), *o)),
+    );
+    GateVerdict::Pass
+}
+
 /// What steps 1 to 3 made.
 enum Rebased {
     /// The rebased commit on `tip` and its patch ID.
@@ -440,6 +471,11 @@ impl Supervisor {
     /// Puts `task`, which has just entered Merge queue, at the end of the queue, with every
     /// entry that waits for an answer nobody could give (they ask again now), and wakes it.
     pub(crate) fn enqueue_locked(&self, st: &mut State, task: TaskId) {
+        st.queue.last_entry += 1;
+        let entry = st.queue.last_entry;
+        if let Some(t) = st.tasks.get_mut(&task) {
+            t.queue_entry = Some(entry);
+        }
         st.queue.entries.push_back(task);
         Self::requeue_deferred_locked(st);
         self.queue_wake.notify_one();
@@ -480,6 +516,7 @@ impl Supervisor {
         st.queue.entries.retain(|x| *x != task);
         if let Some(t) = st.tasks.get_mut(&task) {
             t.merge_deferred = false;
+            t.queue_entry = None;
         }
     }
 
@@ -490,12 +527,14 @@ impl Supervisor {
             return None;
         }
         while let Some(id) = st.queue.entries.pop_front() {
-            if st
+            let entry = st
                 .tasks
                 .get(&id)
-                .is_some_and(|t| t.state == TaskState::MergeQueue)
-            {
+                .filter(|t| t.state == TaskState::MergeQueue)
+                .and_then(|t| t.queue_entry);
+            if let Some(entry) = entry {
                 st.queue.merging = Some(id);
+                st.queue.merging_entry = entry;
                 st.queue.committing = false;
                 return Some(id);
             }
@@ -662,12 +701,21 @@ impl Supervisor {
         })
     }
 
-    /// Whether task `id` is still in Merge queue.
+    /// Whether the entry being merged is still task `id`'s entry: the task has not left
+    /// Merge queue since the run began, nor left and come back as a new entry, and is not
+    /// cancelled. A run whose entry is gone writes nothing to the task.
+    fn current_locked(st: &State, id: TaskId) -> bool {
+        st.queue.merging == Some(id)
+            && st.tasks.get(&id).is_some_and(|t| {
+                t.state == TaskState::MergeQueue
+                    && t.queue_entry == Some(st.queue.merging_entry)
+                    && !t.cancel.is_cancelled()
+            })
+    }
+
+    /// Whether task `id`'s entry is still the one being merged ([`Self::current_locked`]).
     fn still_queued(&self, id: TaskId) -> bool {
-        lock(&self.state)
-            .tasks
-            .get(&id)
-            .is_some_and(|t| t.state == TaskState::MergeQueue && !t.cancel.is_cancelled())
+        Self::current_locked(&lock(&self.state), id)
     }
 
     /// Steps 0 to 7 for task `id`.
@@ -1025,6 +1073,9 @@ impl Supervisor {
         yes: bool,
     ) -> bool {
         let mut st = lock(&self.state);
+        if !Self::current_locked(&st, id) {
+            return false;
+        }
         let e = JournalEntry::Approval {
             task: Some(id),
             command: command.to_owned(),
@@ -1066,11 +1117,10 @@ impl Supervisor {
     fn defer(&self, id: TaskId, paths: &[PathBuf], key: &str) {
         {
             let mut st = lock(&self.state);
-            let Some(t) = st
-                .tasks
-                .get_mut(&id)
-                .filter(|t| t.state == TaskState::MergeQueue && !t.cancel.is_cancelled())
-            else {
+            if !Self::current_locked(&st, id) {
+                return;
+            }
+            let Some(t) = st.tasks.get_mut(&id) else {
                 return;
             };
             t.merge_deferred = true;
@@ -1101,6 +1151,9 @@ impl Supervisor {
     async fn merge_failed(&self, id: TaskId, ev: Event, what: &str, items: Vec<Item>, park: &str) {
         let to = {
             let mut st = lock(&self.state);
+            if !Self::current_locked(&st, id) {
+                return;
+            }
             let Ok(to) = self.move_locked(&mut st, id, ev) else {
                 return;
             };
@@ -1183,6 +1236,9 @@ impl Supervisor {
     ) {
         let k = {
             let mut st = lock(&self.state);
+            if !Self::current_locked(&st, id) {
+                return;
+            }
             let Some(t) = st.tasks.get_mut(&id) else {
                 return;
             };
@@ -1208,7 +1264,9 @@ impl Supervisor {
             .unwrap_or(flags);
         let checks = {
             let mut st = lock(&self.state);
-            if self.move_locked(&mut st, id, Event::PatchChanged).is_err() {
+            if !Self::current_locked(&st, id)
+                || self.move_locked(&mut st, id, Event::PatchChanged).is_err()
+            {
                 return;
             }
             let Some(t) = st.tasks.get_mut(&id) else {
@@ -1290,7 +1348,17 @@ impl Supervisor {
         else {
             return Gated::Stop;
         };
-        if b.verdict == GateVerdict::Retry {
+        if baseline_verdict(&b, &mut baseline, &e.overridden) == GateVerdict::Retry {
+            // The checks an override names come from this run (`override_gate`).
+            {
+                let mut st = lock(&self.state);
+                if !Self::current_locked(&st, id) {
+                    return Gated::Stop;
+                }
+                if let Some(t) = st.tasks.get_mut(&id) {
+                    t.merge_checks = b.checks.clone();
+                }
+            }
             let logs = self.store_gate_logs(id, &b, &order).await;
             self.gates_failed(
                 id,
@@ -1334,8 +1402,14 @@ impl Supervisor {
             return Gated::Stop;
         };
         let logs = self.store_gate_logs(id, &r, &order).await;
-        if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
-            t.merge_checks = r.checks.clone();
+        {
+            let mut st = lock(&self.state);
+            if !Self::current_locked(&st, id) {
+                return Gated::Stop;
+            }
+            if let Some(t) = st.tasks.get_mut(&id) {
+                t.merge_checks = r.checks.clone();
+            }
         }
         match merge_verdict(&set, &baseline, &r.checks, &e.overridden) {
             GateVerdict::Pass => Gated::Pass {
@@ -1406,12 +1480,12 @@ impl Supervisor {
     ) -> Intent {
         let stop = {
             let mut st = lock(&self.state);
+            if !Self::current_locked(&st, id) {
+                return Intent::Stop;
+            }
             let Some(t) = st.tasks.get(&id) else {
                 return Intent::Stop;
             };
-            if t.state != TaskState::MergeQueue || t.cancel.is_cancelled() {
-                return Intent::Stop;
-            }
             let kept = t.kept_at;
             let own = blocked(&st.plan, e.step, kept);
             let on: Vec<StepId> = built
@@ -1446,6 +1520,9 @@ impl Supervisor {
         // The result's flags carry what it is built on, for the lead and, if kept, landing.
         {
             let mut st = lock(&self.state);
+            if !Self::current_locked(&st, id) {
+                return Intent::Stop;
+            }
             if let Some(t) = st.tasks.get_mut(&id) {
                 for step in &on {
                     let f = Flag::BuiltOnSuperseded { step: *step };
@@ -2061,7 +2138,7 @@ impl Pending<'_> {
             let b = self
                 .run(id, &set, tip, &mut baseline, GateMode::Baseline)
                 .await?;
-            if b.verdict == GateVerdict::Retry {
+            if baseline_verdict(&b, &mut baseline, overridden) == GateVerdict::Retry {
                 continue;
             }
             let Ok(gc) = gate_commit(&self.deps.harness, tip, commit, brief.may_edit_tests) else {

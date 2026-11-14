@@ -119,6 +119,9 @@ pub(crate) struct Task {
     /// nobody could answer: it asks again at the lead's next tool call, or when another
     /// entry arrives (Ruling 70).
     pub merge_deferred: bool,
+    /// The identity of the task's queue entry, while it has one: each move into Merge queue
+    /// makes a new entry, so a merge run of an entry withdrawn since writes nothing (PR #47).
+    pub queue_entry: Option<u64>,
     /// The `exec_key` whose deferral the lead was last told of: a re-ask that nobody can
     /// answer again is silent, so it never wakes the lead again (Task 17).
     pub deferral_told: Option<String>,
