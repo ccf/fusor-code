@@ -353,6 +353,20 @@ pub enum JournalEntry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stage_kept: Option<String>,
     },
+    /// A revert of `landing` stopped before it advanced the integration ref: its intent is
+    /// abandoned and the landing is as it was before the revert.
+    RevertAbandoned {
+        landing: LandingId,
+        reason: String,
+    },
+    /// The user approved held `landing` with these flags (and, with `requested`, a `--land
+    /// hold` request): step 1 does not hold it on them again.
+    LandingApproved {
+        landing: LandingId,
+        flags: Vec<Flag>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        requested: bool,
+    },
     ProcessLeftover {
         task: Option<TaskId>,
         pid: i32,

@@ -37,6 +37,9 @@
 {"type":"landing_held","landing":"L1","reason":{"reconciled":{"flags":[{"kind":"ungated"}]}}}
 {"type":"landing_reverted","landing":"L1","superseding":"cccccccccccccccccccccccccccccccccccccccc","unrestored":["a"]}
 {"type":"landing_reverted","landing":"L1","superseding":"cccccccccccccccccccccccccccccccccccccccc","unrestored":["a"],"error":"Permission denied (os error 13)","stage_kept":"/u/.fusor-x-L1-revert.stage: slot 1 holds user content"}
+{"type":"revert_abandoned","landing":"L1","reason":"the revert conflicts with later landings"}
+{"type":"landing_approved","landing":"L1","flags":[{"kind":"symlink","path":"link"}]}
+{"type":"landing_approved","landing":"L1","flags":[],"requested":true}
 {"type":"process_leftover","task":"t1","pid":4242,"cmd":"vim a.rs","marked":false}
 {"type":"parked","task":"t1","reason":"exec_config"}
 {"type":"reconciled","report":"1 landing settled"}

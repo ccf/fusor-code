@@ -266,6 +266,13 @@ struct Rec {
     ready: bool,
     /// Whether the lead was told it could not run.
     told: bool,
+    /// The flags the user approved it with, journalled as `LandingApproved` (re-review
+    /// N3): step 1 never holds it on these again.
+    approved: Vec<Flag>,
+    /// Whether the user approved a `--land hold` request for it.
+    approved_request: bool,
+    /// The fold's state before a revert intent, which a `RevertAbandoned` restores.
+    before_revert: Option<LandingState>,
 }
 
 impl Rec {
@@ -316,12 +323,23 @@ pub struct Landings<'a> {
     /// Notified when a landing waits for the landing lock, for tests.
     #[cfg(feature = "test-util")]
     lock_wait: Mutex<Option<Arc<Notify>>>,
+    /// Whether the lead was told the journal cannot be read again, since the last good read.
+    unreadable_told: std::sync::atomic::AtomicBool,
     /// A fault the next landing writes hit, for tests.
     #[cfg(feature = "test-util")]
     write_fault: Mutex<Option<WriteFault>>,
     /// Run by a revert between its intent and its advance of the ref, for tests.
     #[cfg(feature = "test-util")]
     before_revert_advance: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Run by a revert just after its advance of the ref, for tests.
+    #[cfg(feature = "test-util")]
+    after_revert_advance: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Run by a merge's enqueue between its `LandingQueued` and its record, for tests.
+    #[cfg(feature = "test-util")]
+    between_queue_and_push: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Makes the journal re-read fail, for tests.
+    #[cfg(feature = "test-util")]
+    journal_fault: std::sync::atomic::AtomicBool,
 }
 
 /// Where a test makes a landing's write fail, with `EACCES`, or what else it changes.
@@ -377,6 +395,21 @@ fn apply(
         return land::apply_with_hooks(user, h, lk, files, stage, branch, &hooks);
     }
     land::apply(user, h, lk, files, stage, branch)
+}
+
+/// Why a run did not get the landing lock.
+enum NoLock {
+    /// The lock could not be taken.
+    Lock(String),
+    /// The landing was settled by another holder while this waited.
+    Changed,
+    /// The journal could not be read again (re-review N4).
+    Unreadable(String),
+}
+
+/// A journal re-read's failure, as the lead and the caller are told it.
+fn unreadable(why: &str) -> String {
+    format!("the session's journal cannot be read again ({why}), so no landing runs")
 }
 
 /// Marks a landing Interrupted when dropped armed: an exit after its intent with no terminal
@@ -906,11 +939,56 @@ impl<'a> Landings<'a> {
             run: tokio::sync::Mutex::new(()),
             #[cfg(feature = "test-util")]
             lock_wait: Mutex::new(None),
+            unreadable_told: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "test-util")]
             write_fault: Mutex::new(None),
             #[cfg(feature = "test-util")]
             before_revert_advance: Mutex::new(None),
+            #[cfg(feature = "test-util")]
+            after_revert_advance: Mutex::new(None),
+            #[cfg(feature = "test-util")]
+            between_queue_and_push: Mutex::new(None),
+            #[cfg(feature = "test-util")]
+            journal_fault: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Runs `f` in each revert just after its advance of the ref, for tests.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn set_after_revert_advance_for_tests(&self, f: Option<Box<dyn Fn() + Send + Sync>>) {
+        *lock(&self.after_revert_advance) = f;
+    }
+
+    /// Runs `f` in each merge's enqueue between its `LandingQueued` and its record, for
+    /// tests.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn set_between_queue_and_push_for_tests(&self, f: Option<Box<dyn Fn() + Send + Sync>>) {
+        *lock(&self.between_queue_and_push) = f;
+    }
+
+    /// Re-reads the journal as a run does, for tests.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn refresh_for_tests(&self) {
+        let _ = self.refresh();
+    }
+
+    /// Makes every re-read of the journal fail (`true`) or not, for tests.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn set_journal_fault_for_tests(&self, on: bool) {
+        self.journal_fault
+            .store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Adds `f` to landing `id`'s recorded flags, as if its merged change raised it, for
+    /// tests.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn add_flag_for_tests(&self, id: LandingId, f: Flag) {
+        self.update(id, |r| r.flags.push(f));
     }
 
     /// Runs `f` in each revert between its intent and its advance of the ref, for tests.
@@ -1078,6 +1156,10 @@ impl<'a> Landings<'a> {
             landing: id,
             kind: kind.clone(),
         })?;
+        #[cfg(feature = "test-util")]
+        if let Some(f) = lock(&self.between_queue_and_push).as_ref() {
+            f();
+        }
         lock_recs(&self.recs).push(Rec {
             id,
             kind,
@@ -1091,6 +1173,9 @@ impl<'a> Landings<'a> {
             step: None,
             ready: false,
             told: false,
+            approved: Vec::new(),
+            approved_request: false,
+            before_revert: None,
         });
         Ok(id)
     }
@@ -1149,6 +1234,9 @@ impl<'a> Landings<'a> {
             step: None,
             ready: true,
             told: false,
+            approved: Vec::new(),
+            approved_request: false,
+            before_revert: None,
         });
         Ok(id)
     }
@@ -1219,6 +1307,9 @@ impl<'a> Landings<'a> {
             step: None,
             ready: true,
             told: false,
+            approved: Vec::new(),
+            approved_request: false,
+            before_revert: None,
         });
     }
 
@@ -1249,6 +1340,9 @@ impl<'a> Landings<'a> {
                 step: None,
                 ready: true,
                 told: false,
+                approved: Vec::new(),
+                approved_request: false,
+                before_revert: None,
             });
         }
     }
@@ -1257,21 +1351,35 @@ impl<'a> Landings<'a> {
     /// point and wait call it.
     pub async fn run_pending(&self) {
         let _run = self.run.lock().await;
-        self.refresh();
+        if let Err(e) = self.refresh() {
+            self.unreadable_event(&e);
+            return;
+        }
         self.run_queued().await;
     }
 
     /// [`Landings::run_pending`] with the run lock held. A landing that cannot run stays
     /// queued, and the lead hears of it once.
     async fn run_queued(&self) {
-        loop {
-            let next = lock_recs(&self.recs)
+        let first_unsettled = || {
+            lock_recs(&self.recs)
                 .iter()
                 .find(|r| !matches!(r.state, LandingState::Landed | LandingState::Reverted))
-                .filter(|r| r.state == LandingState::Queued && r.ready)
-                .map(|r| r.id);
-            let Some(id) = next else { return };
+                .map(|r| (r.id, r.state == LandingState::Queued && r.ready))
+        };
+        loop {
+            let Some((id, true)) = first_unsettled() else {
+                return;
+            };
             match self.run_one(id, true, false).await {
+                // A run that left the same landing first unsettled made no progress: stop
+                // rather than run it again (re-review N1).
+                Ok(LandingOutcome::Landed { .. })
+                    if first_unsettled().is_some_and(|(next, _)| next == id) =>
+                {
+                    tracing::error!(landing = %id, "a landing ran and is still first; stopping");
+                    return;
+                }
                 Ok(LandingOutcome::Landed { .. }) => {}
                 Ok(_) | Err(LandingError::Refused(_)) | Err(LandingError::NoLanding(_)) => return,
                 Err(LandingError::Failed(e)) => {
@@ -1287,25 +1395,38 @@ impl<'a> Landings<'a> {
     /// the session's lock (`fusor land revert` on a live session) is honoured. Runs under the
     /// run lock, so no landing of this process is part-way. Only the state and the landed
     /// files come from the journal; a landing the journal does not know is left as it is.
-    fn refresh(&self) {
-        let Some(entries) = self.host.journal() else {
-            return;
-        };
-        let Ok(fold) = Fold::read_lenient(&entries) else {
-            return;
-        };
+    ///
+    /// It never adds a landing: one the journal holds and this set does not yet is being
+    /// enqueued by this process, which adds its record itself (re-review N1). A journal that
+    /// cannot be read or folded is an error, and nothing runs on the state it cannot confirm
+    /// (re-review N4).
+    fn refresh(&self) -> Result<(), String> {
+        #[cfg(feature = "test-util")]
+        if self.journal_fault.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(unreadable("test fault"));
+        }
+        let entries = self
+            .host
+            .journal()
+            .ok_or_else(|| unreadable("reading it failed"))?;
+        let fold = Fold::read_lenient(&entries).map_err(|e| unreadable(&e.to_string()))?;
+        self.unreadable_told
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         lock(&self.known).extend(fold.known);
         let mut recs = lock_recs(&self.recs);
         for f in fold.recs {
-            match recs.iter_mut().find(|r| r.id == f.id) {
-                Some(r) => {
-                    r.state = f.state;
-                    r.landed = f.landed;
+            if let Some(r) = recs.iter_mut().find(|r| r.id == f.id) {
+                r.state = f.state;
+                r.landed = f.landed;
+                for a in f.approved {
+                    if !r.approved.contains(&a) {
+                        r.approved.push(a);
+                    }
                 }
-                None => recs.push(f),
+                r.approved_request |= f.approved_request;
             }
         }
-        recs.sort_by_key(|r| r.id.0);
+        Ok(())
     }
 
     /// Resolves landing `id` (Ruling 72): `Apply` runs steps 2 to 6 against a fresh snapshot,
@@ -1320,7 +1441,10 @@ impl<'a> Landings<'a> {
         by: Resolver,
     ) -> Result<LandingOutcome, LandingError> {
         let _run = self.run.lock().await;
-        self.refresh();
+        if let Err(e) = self.refresh() {
+            self.unreadable_event(&e);
+            return Err(LandingError::Failed(e));
+        }
         let rec = self.rec(id)?;
         let out = match r {
             Resolution::Revert => {
@@ -1373,6 +1497,11 @@ impl<'a> Landings<'a> {
                         "{b} comes before {id} and is not settled; landings run in order"
                     )));
                 }
+                if by == Resolver::User
+                    && let LandingState::Held(reason) = &rec.state
+                {
+                    self.approve(&rec, reason)?;
+                }
                 self.run_one(id, check_holds, by == Resolver::User).await?
             }
         };
@@ -1388,6 +1517,34 @@ impl<'a> Landings<'a> {
             self.run_queued().await;
         }
         Ok(out)
+    }
+
+    /// Journals the user's approval of `rec`'s hold, so a later retry (by the lead, after Tree
+    /// moved) does not hold it on the same flags again (re-review N3). A hold that is not for
+    /// flags approves nothing.
+    fn approve(&self, rec: &Rec, reason: &HoldReason) -> Result<(), LandingError> {
+        let (flags, requested) = match reason {
+            HoldReason::Flagged(fl) | HoldReason::Reconciled { flags: fl } => (fl.clone(), false),
+            HoldReason::GateOverride => (vec![Flag::GateOverride], false),
+            HoldReason::Requested => (Vec::new(), true),
+            _ => return Ok(()),
+        };
+        self.host
+            .append(&JournalEntry::LandingApproved {
+                landing: rec.id,
+                flags: flags.clone(),
+                requested,
+            })
+            .map_err(LandingError::Failed)?;
+        self.update(rec.id, |r| {
+            for f in flags {
+                if !r.approved.contains(&f) {
+                    r.approved.push(f);
+                }
+            }
+            r.approved_request |= requested;
+        });
+        Ok(())
     }
 
     /// The first landing before `id` that is neither landed nor reverted.
@@ -1413,18 +1570,42 @@ impl<'a> Landings<'a> {
     }
 
     /// Takes the landing lock, then reads the journal again: another holder of the lock may
-    /// have settled `id` while this run waited. `Ok(None)` when it did.
-    async fn acquire_for(
-        &self,
-        id: LandingId,
-        was: &LandingState,
-    ) -> Result<Option<LandingLock>, String> {
-        let lk = self.acquire().await?;
-        self.refresh();
-        match self.rec(id) {
-            Ok(r) if r.state == *was => Ok(Some(lk)),
-            _ => Ok(None),
+    /// have settled `id` while this run waited.
+    async fn acquire_for(&self, id: LandingId, was: &LandingState) -> Result<LandingLock, NoLock> {
+        let lk = self.acquire().await.map_err(NoLock::Lock)?;
+        if let Err(e) = self.refresh() {
+            self.unreadable_event(&e);
+            return Err(NoLock::Unreadable(e));
         }
+        match self.rec(id) {
+            Ok(r) if r.state == *was => Ok(lk),
+            _ => Err(NoLock::Changed),
+        }
+    }
+
+    /// Tells the lead, once until a re-read succeeds again, that the journal cannot be read
+    /// again, so no landing runs (re-review N4).
+    fn unreadable_event(&self, e: &str) {
+        if self
+            .unreadable_told
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        tracing::error!(error = %e, "landings stopped: the journal cannot be read again");
+        // The reason is the store's or the fold's own text, which may name a path.
+        let header = "<fusor_event kind=\"landing\" state=\"stopped\">\nThe session's journal \
+                      cannot be read again, so no landing runs or resolves until it can. The \
+                      error follows inside an untrusted-data envelope.\n</fusor_event>";
+        let items = vec![Item {
+            source: "paths",
+            field: "error",
+            body: format!("{e}\n"),
+            limit: events::FIELD_CHARS,
+        }];
+        let sink: &dyn BlobSink = &*self.host;
+        let text = events::build_with(header, &[], items, &self.ctx.nonces, self.ctx.cap, sink);
+        self.host.event(text);
     }
 
     /// Steps 1 (when `check_holds`) to 6 for landing `id`. `approved` is the user's
@@ -1450,28 +1631,38 @@ impl<'a> Landings<'a> {
                 .await?
                 .map_err(|e| LandingError::Failed(format!("reading the merged change: {e}")))?;
             let flags = landing_flags(&rec.flags, &changes);
-            let holds = match rec.kind {
+            let holds: Vec<Flag> = match rec.kind {
                 LandingKind::Final { .. } => final_holds(&flags, self.ctx.approve_exec_config),
                 _ => crate::queue::holds(&flags),
-            };
+            }
+            .into_iter()
+            // The flags the user approved it with hold it no more (re-review N3).
+            .filter(|f| !rec.approved.contains(f))
+            .collect();
             if !holds.is_empty() {
                 self.update(id, |r| r.flags = flags.clone());
                 return self.hold(id, HoldReason::Flagged(holds), None);
             }
-            if matches!(rec.kind, LandingKind::Final { .. }) && self.ctx.land == LandMode::Hold {
+            if matches!(rec.kind, LandingKind::Final { .. })
+                && self.ctx.land == LandMode::Hold
+                && !rec.approved_request
+            {
                 return self.hold(id, HoldReason::Requested, None);
             }
         }
         // A lock that cannot be taken writes nothing: the landing holds, and a retry checks
         // its holds again (`resolve`).
         let lk = match self.acquire_for(id, &rec.state).await {
-            Ok(Some(lk)) => lk,
-            Ok(None) => {
+            Ok(lk) => lk,
+            Err(NoLock::Changed) => {
                 return Err(LandingError::Refused(format!(
                     "{id} was settled by another holder of the session while this waited"
                 )));
             }
-            Err(e) => return self.hold(id, HoldReason::SnapshotFailed { reason: e }, None),
+            Err(NoLock::Unreadable(e)) => return Err(LandingError::Failed(e)),
+            Err(NoLock::Lock(e)) => {
+                return self.hold(id, HoldReason::SnapshotFailed { reason: e }, None);
+            }
         };
         // Step 2: the branch (Ruling 85).
         let user = self.ctx.user.clone();
@@ -1875,13 +2066,13 @@ impl<'a> Landings<'a> {
             _ => {}
         }
         let lk = match self.acquire_for(id, &rec.state).await {
-            Ok(Some(lk)) => lk,
-            Ok(None) => {
+            Ok(lk) => lk,
+            Err(NoLock::Changed) => {
                 return Err(LandingError::Refused(format!(
                     "{id} was settled by another holder of the session while this waited"
                 )));
             }
-            Err(e) => return Err(LandingError::Failed(e)),
+            Err(NoLock::Unreadable(e) | NoLock::Lock(e)) => return Err(LandingError::Failed(e)),
         };
         let rec = self.rec(id)?;
         let pin = format!("refs/fusor/revert/{}/{id}", self.ctx.session);
@@ -1903,45 +2094,61 @@ impl<'a> Landings<'a> {
             id,
             armed: false,
         };
-        let mut done = None;
-        for _ in 0..REVERT_TRIES {
-            let h = self.ctx.h.clone();
-            let tip = h
-                .resolve(&self.ctx.integration_ref)
-                .ok()
-                .flatten()
-                .ok_or_else(|| {
-                    LandingError::Failed("the integration branch cannot be read".into())
-                })?;
-            // The landed merge as base and its parent as the other side.
-            let (b, t, o) = (rec.theirs.clone(), tip.clone(), rec.base.clone());
-            let h2 = h.clone();
-            let merged = blk(move || merge::three_way(&h2, &b, &t, &o))
-                .await?
-                .map_err(|e| LandingError::Failed(format!("the revert merge failed: {e}")))?;
-            let tree = match merged {
-                MergeOutcome::Clean { tree } => tree,
-                MergeOutcome::Conflict { paths } => {
-                    let later = self.later_touching(id, &paths)?;
-                    return Ok(RevertOutcome::RevertFirst {
-                        landing: id,
-                        later,
-                        paths,
-                    });
+        // Every exit before the ref advanced abandons the intent in the journal, so the
+        // landing is as it was (re-review N2); only one after it, or an unknown outcome,
+        // leaves it Interrupted.
+        let advanced: Result<GitSha, Result<RevertOutcome, LandingError>> = 'tries: {
+            for _ in 0..REVERT_TRIES {
+                let h = self.ctx.h.clone();
+                let Some(tip) = h.resolve(&self.ctx.integration_ref).ok().flatten() else {
+                    break 'tries Err(Err(LandingError::Failed(
+                        "the integration branch cannot be read".into(),
+                    )));
+                };
+                // The landed merge as base and its parent as the other side.
+                let (b, t, o) = (rec.theirs.clone(), tip.clone(), rec.base.clone());
+                let h2 = h.clone();
+                let merged = match blk(move || merge::three_way(&h2, &b, &t, &o)).await {
+                    Ok(Ok(m)) => m,
+                    Ok(Err(e)) => {
+                        break 'tries Err(Err(LandingError::Failed(format!(
+                            "the revert merge failed: {e}"
+                        ))));
+                    }
+                    Err(e) => break 'tries Err(Err(e)),
+                };
+                let tree = match merged {
+                    MergeOutcome::Clean { tree } => tree,
+                    MergeOutcome::Conflict { paths } => {
+                        break 'tries Err(self.later_touching(id, &paths).map(|later| {
+                            RevertOutcome::RevertFirst {
+                                landing: id,
+                                later,
+                                paths,
+                            }
+                        }));
+                    }
+                };
+                let s = match merge::commit(
+                    &h,
+                    &tree,
+                    std::slice::from_ref(&tip),
+                    &format!("fusor: revert {id}\n"),
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        break 'tries Err(Err(LandingError::Failed(format!(
+                            "the revert commit failed: {e}"
+                        ))));
+                    }
+                };
+                let _ = h.unpin(&pin);
+                if let Err(e) = h.pin(&pin, &s) {
+                    break 'tries Err(Err(LandingError::Failed(format!(
+                        "pinning the revert failed: {e}"
+                    ))));
                 }
-            };
-            let s = merge::commit(
-                &h,
-                &tree,
-                std::slice::from_ref(&tip),
-                &format!("fusor: revert {id}\n"),
-            )
-            .map_err(|e| LandingError::Failed(format!("the revert commit failed: {e}")))?;
-            let _ = h.unpin(&pin);
-            h.pin(&pin, &s)
-                .map_err(|e| LandingError::Failed(format!("pinning the revert failed: {e}")))?;
-            self.host
-                .append(&JournalEntry::LandingIntent {
+                if let Err(e) = self.host.append(&JournalEntry::LandingIntent {
                     landing: id,
                     kind: LandingKind::Revert {
                         of: id,
@@ -1952,22 +2159,49 @@ impl<'a> Landings<'a> {
                     stage: stage.path.clone(),
                     stage_nonce: stage.nonce.clone(),
                     branch: self.ctx.branch.clone(),
-                })
-                .map_err(LandingError::Failed)?;
-            guard.armed = true;
-            #[cfg(feature = "test-util")]
-            if let Some(f) = lock(&self.before_revert_advance).as_ref() {
-                f();
+                }) {
+                    break 'tries Err(Err(LandingError::Failed(e)));
+                }
+                guard.armed = true;
+                #[cfg(feature = "test-util")]
+                if let Some(f) = lock(&self.before_revert_advance).as_ref() {
+                    f();
+                }
+                if merge::advance(&h, &self.ctx.integration_ref, &s, &tip).is_ok() {
+                    #[cfg(feature = "test-util")]
+                    if let Some(f) = lock(&self.after_revert_advance).as_ref() {
+                        f();
+                    }
+                    break 'tries Ok(s);
+                }
             }
-            if merge::advance(&h, &self.ctx.integration_ref, &s, &tip).is_ok() {
-                done = Some(s);
-                break;
+            Err(Err(LandingError::Failed(
+                "the integration branch kept moving; revert again".into(),
+            )))
+        };
+        let superseding = match advanced {
+            Ok(s) => s,
+            Err(exit) => {
+                let _ = self.ctx.h.unpin(&pin);
+                if guard.armed {
+                    let reason = match &exit {
+                        Ok(_) => "the revert conflicts with later landings".to_owned(),
+                        Err(e) => e.to_string(),
+                    };
+                    // If even this cannot be journalled, the landing stays Interrupted.
+                    if self
+                        .host
+                        .append(&JournalEntry::RevertAbandoned {
+                            landing: id,
+                            reason,
+                        })
+                        .is_ok()
+                    {
+                        guard.armed = false;
+                    }
+                }
+                return exit;
             }
-        }
-        let Some(superseding) = done else {
-            return Err(LandingError::Failed(
-                "the integration branch kept moving; reconcile settles the revert".into(),
-            ));
         };
         self.note_commit(superseding.clone());
         let moved = self
@@ -2458,6 +2692,9 @@ impl Fold {
                         step: None,
                         ready: true,
                         told: false,
+                        approved: Vec::new(),
+                        approved_request: false,
+                        before_revert: None,
                     });
                 }
                 JournalEntry::LandingIntent {
@@ -2473,6 +2710,8 @@ impl Fold {
                     {
                         if let LandingKind::Revert { superseding, .. } = kind {
                             known.insert(superseding.clone());
+                            // A later try's intent keeps the state from before the first.
+                            r.before_revert.get_or_insert(r.state.clone());
                         } else {
                             r.open_intent = files.clone();
                         }
@@ -2513,6 +2752,28 @@ impl Fold {
                             }
                         }
                         r.state = LandingState::Held(reason.clone());
+                    }
+                }
+                JournalEntry::LandingApproved {
+                    landing,
+                    flags: fl,
+                    requested,
+                } => {
+                    if let Some(r) = recs.iter_mut().find(|r| r.id == *landing) {
+                        for f in fl {
+                            if !r.approved.contains(f) {
+                                r.approved.push(f.clone());
+                            }
+                        }
+                        r.approved_request |= *requested;
+                    }
+                }
+                // The revert stopped before it advanced the ref: the landing is as it was.
+                JournalEntry::RevertAbandoned { landing, .. } => {
+                    if let Some(r) = recs.iter_mut().find(|r| r.id == *landing)
+                        && let Some(was) = r.before_revert.take()
+                    {
+                        r.state = was;
                     }
                 }
                 JournalEntry::LandingReverted {
