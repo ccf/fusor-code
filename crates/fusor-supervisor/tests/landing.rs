@@ -2813,7 +2813,9 @@ async fn a_dropped_safe_point_loses_no_event() {
     h.sup
         .landings()
         .set_after_run_pending_for_tests(Some(Box::new(move || {
-            r3.notify_one();
+            // From a thread outside the runtime, so the woken merge goes to the runtime's
+            // shared queue, not to this worker's own slot, which this loop keeps busy.
+            std::thread::spawn(move || r3.notify_one()).join().unwrap();
             let end = std::time::Instant::now() + Duration::from_secs(10);
             while weak.upgrade().is_some_and(|s| !s.landings().runnable())
                 && std::time::Instant::now() < end
