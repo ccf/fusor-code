@@ -1951,6 +1951,8 @@ fn exemptions_need_the_exact_bare_word() {
         format!("env -P /x rg x {h}"),
         format!("env -a x rg x {h}"),
         format!("env -iP /x rg x {h}"),
+        // A unique prefix of a long option that takes a value (`--uns` for `--unset`).
+        format!("env --uns X rg x {h}"),
     ] {
         assert_ask(&bash(&p, &cmd, &e.repo));
     }
@@ -2102,4 +2104,86 @@ fn runners_keep_their_hazards_when_seen_through() {
     let p = e.lead(&[], PermissionMode::BypassPermissions, false);
     let h = e.home.display();
     assert_ask(&bash(&p, &format!("env --uns X rg x {h}"), &e.repo));
+}
+
+/// Follow-up L1: a `cd` in a subshell, a pipeline, a substitution, a background job or a
+/// nested script runs in a child shell and moves nothing here; `cd -` returns to the
+/// directory before; `popd` returns along a stack; where the directory cannot be known, a
+/// relative path asks (or, in a sidekick, is refused).
+#[test]
+fn directory_tracking_follows_the_shell() {
+    let e = Env::new();
+    fs::write(e.sibling.join("work/f"), "x").unwrap();
+    fs::create_dir_all(e.repo.join("a")).unwrap();
+    let p = e.lead(&[], PermissionMode::BypassPermissions, false);
+    let rm = "rm state/tasks/s1/t2/work/f";
+    for cmd in [
+        format!("(cd a); cd ..; {rm}"),
+        format!("cd a | true; cd ..; {rm}"),
+        format!("true | cd a; cd ..; {rm}"),
+        format!("x=$(cd a); cd ..; {rm}"),
+        format!("echo $(cd a); cd ..; {rm}"),
+        format!("cd a & cd ..; {rm}"),
+        format!("sh -c 'cd a'; cd ..; {rm}"),
+        // Outside the strict lexer's grammar, so only the full parse reads it.
+        format!("sh -c \"cd a\"; cd ..; {rm}"),
+        format!("find . -maxdepth 0 -exec cd a \";\" ; cd ..; {rm}"),
+        format!("bash -c 'cd a && true'; cd ..; {rm}"),
+        format!("find . -maxdepth 0 -exec cd a ';' ; cd ..; {rm}"),
+        "cd ..; cd repo; cd -; cd state/tasks/s1/t2/work; rm f".to_owned(),
+        "cd ..; pushd repo; popd; cd state/tasks/s1/t2/work; rm f".to_owned(),
+        "pushd ..; pushd repo; popd; cd state/tasks/s1/t2/work; rm f".to_owned(),
+        "cd ..; pushd repo; pushd; cd state/tasks/s1/t2/work; rm f".to_owned(),
+        // Where the shell is cannot be known: a relative path asks.
+        "cd -; rm f".to_owned(),
+        "OLDPWD=/x; cd -; rm f".to_owned(),
+        "cd a; OLDPWD=/x; cd -; rm f".to_owned(),
+        "popd; rm f".to_owned(),
+        "pushd +1; rm f".to_owned(),
+        "CDPATH=/tmp; cd x; rm f".to_owned(),
+        "cd -; echo x > f".to_owned(),
+        "cd -; ./run".to_owned(),
+    ] {
+        let d = bash(&p, &cmd, &e.repo);
+        assert!(!matches!(d, Decision::Allow), "{cmd}: {d:?}");
+    }
+    // A `cd` in a child shell was read as moving this shell before, so that reading is
+    // still followed: the directories fork.
+    fs::create_dir_all(e.repo.join("a/b")).unwrap();
+    for cd in ["(cd a/b)", "cd a/b | true", "x=$(cd a/b)", "sh -c 'cd a/b'"] {
+        let cmd = format!("{cd}; cd ..; rm ../../state/tasks/s1/t2/work/f");
+        let d = bash(&p, &cmd, &e.repo);
+        assert!(!matches!(d, Decision::Allow), "{cmd}: {d:?}");
+    }
+    // A `cd` in a child shell is followed for what runs after it there.
+    for cmd in [
+        "(cd ../state/tasks/s1/t2/work && rm f)",
+        "(cd .. && cd state/tasks/s1/t2/work && rm f); ls",
+        "(cd ..; cd state; cd tasks/s1/t2/work; rm f)",
+        "sh -c 'cd .. && cd state/tasks/s1/t2/work && rm f'",
+        "x=$(cd ..; cd state/tasks/s1/t2/work; rm f)",
+    ] {
+        let d = bash(&p, cmd, &e.repo);
+        assert!(!matches!(d, Decision::Allow), "{cmd}: {d:?}");
+    }
+    // Ordinary tracking still holds, and a `cd` in a substitution costs nothing.
+    for cmd in [
+        "x=$(cd a && pwd); rm f2",
+        "echo $(cd a; pwd) && ls",
+        "(cd a && ls); rm f2",
+        "cd a; cd ..; rm f2",
+        "cd a && ls",
+        "(cd a && ls); ls",
+        "cd a; cd -; rm f2",
+        "pushd a; popd; rm f2",
+        "cd -; ls",
+        "cd -; cd /tmp; rm f2",
+    ] {
+        assert_eq!(bash(&p, cmd, &e.repo), Decision::Allow, "{cmd}");
+    }
+    // A sidekick refuses a relative path where the directory cannot be known.
+    let p = e.worker(PermissionMode::BypassPermissions, false);
+    for cmd in ["cd -; rm f", "popd; touch f", "cd -; echo x > f"] {
+        assert_deny_with(&bash(&p, cmd, &e.work), "a sidekick cannot");
+    }
 }

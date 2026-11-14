@@ -686,11 +686,12 @@ fn builtin_targets(argv: &[String]) -> Vec<String> {
 fn program_env(c: &SimpleCommand) -> Option<&'static str> {
     let stripped = strip_wrappers(&c.argv, Strip::All);
     let wrappers = &c.argv[..c.argv.len() - stripped.len()];
-    if wrappers
-        .iter()
-        .chain(stripped.first())
-        .any(|w| matches!(basename(w).as_str(), "sudo" | "doas"))
-    {
+    if wrappers.iter().chain(stripped.first()).any(|w| {
+        matches!(
+            basename(w).as_str(),
+            "sudo" | "doas" | "su" | "runuser" | "pkexec"
+        )
+    }) {
         return Some(AS_ROOT);
     }
     let words = c

@@ -4613,3 +4613,71 @@ fn chained_tail_scripts_are_bounded() {
         assert_eq!(got, want, "{n} blocks of {inner}, rules {rules}");
     }
 }
+
+/// Follow-up L2 and L3: every candidate's nested script is judged, and whole-command
+/// strings handed to `watch`, `npx -c`, `npm exec -c`, `su -c`, `runuser -c`,
+/// `script -c` and `flock -c` are parsed as scripts. `su`, `runuser` and `pkexec` run a
+/// command as another user.
+#[test]
+fn every_nested_script_is_judged() {
+    let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+    for cmd in [
+        "env --un eval sh -c 'git push'",
+        "env --weird eval sh -c 'git push'",
+        "env --uns X sh -c 'git push'",
+        "timeout --sig KILL 5 eval sh -c 'git push'",
+        "watch 'git push'",
+        "watch -n 1 'echo hi; git push'",
+        "watch -n1 git push origin main",
+        "npx -c 'git push'",
+        "npx --call 'git push'",
+        "npx --call='git push'",
+        "npm exec -c 'git push'",
+        "pnpm exec --call 'git push'",
+        "script -qc 'git push' /dev/null",
+        "script -c 'git push'",
+        "script --command 'git push' /dev/null",
+        "flock /tmp/l -c 'git push'",
+        "flock -c 'git push' /tmp/l",
+        "flock -x /tmp/l git push",
+        "flock -w 5 /tmp/l -c 'git push'",
+    ] {
+        assert_denied_class(&p, cmd);
+    }
+    for cmd in [
+        "su -c 'git push'",
+        "su -lc 'ls'",
+        "su root",
+        "su - root -c ls",
+        "runuser -u nobody ls",
+        "runuser -l nobody -c ls",
+        "pkexec ls",
+        "/usr/bin/pkexec --user root ls",
+        "PKEXEC ls",
+    ] {
+        let got = bash(&p, cmd);
+        assert!(
+            kind(&got) != "allow" && reason(&got).contains("another user"),
+            "{cmd:?} gave {got:?}"
+        );
+    }
+    let p = deny_rm_allow_all();
+    for cmd in [
+        "watch 'echo; rm a'",
+        "npx -c 'echo; rm a'",
+        "su -c 'echo; rm a'",
+        "runuser -u x -- rm a",
+        "pkexec rm a",
+        "script -qc 'rm a' /dev/null",
+        "flock /tmp/l -c 'echo; rm a'",
+        "flock /tmp/l rm a",
+        "env --un eval sh -c 'rm a'",
+    ] {
+        assert_bash(&p, cmd, "deny");
+    }
+    // `watch -x` runs its operands as an argv, not a string.
+    assert_bash(&p, "watch -x rm a", "deny");
+    // Its string is not a script, so no deny rule meets `rm` there; `watch` is never
+    // approved by a prefix rule, so it asks.
+    assert_bash(&p, "watch -x echo 'rm a'", "ask");
+}

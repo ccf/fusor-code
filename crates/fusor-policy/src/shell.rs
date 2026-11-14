@@ -35,6 +35,11 @@ pub struct SimpleCommand {
     /// one past the cap that does not parse, or the shared work budget ran out. Deny and
     /// ask rules match it and it is in the Denied class (fail closed).
     pub unjudged: bool,
+    /// It runs in a child of the shell whose directory the policy tracks: in a subshell,
+    /// a pipeline of more than one command, a command substitution, a background job, a
+    /// nested script, or as the command `find -exec` or `fd -x` runs. A `cd` there moves
+    /// nothing for the commands after it.
+    pub detached: bool,
 }
 
 /// A redirect such as `> out` (`op` `>`, `target` `out`) or `2>&1` (`>&`, `1`). For a
@@ -178,6 +183,7 @@ fn split_nested(
         evaluates: false,
         code_text: false,
         repeating: 0,
+        detaching: 0,
     };
     walker.walk(root, &[])?;
     if walker.evaluates && walker.code_text {
@@ -206,7 +212,7 @@ fn push_with_children(
         return Err(unparseable("commands are nested too deeply"));
     }
     let mut c = c;
-    let nested = nested_script(&c.argv);
+    let nested = nested_scripts(&c.argv);
     let (tail, overflow) = tail_scripts(&c.argv);
     c.unjudged |= overflow;
     let execs = exec_commands(&c.argv);
@@ -220,15 +226,15 @@ fn push_with_children(
     // judge the command as written; a script past the cap that does not parse, or one
     // the budget does not reach, leaves the command unjudged.
     let mut children: Vec<SimpleCommand> = Vec::new();
-    if let Some(script) = nested {
+    for script in &nested {
         if !budget.take() {
             c.unjudged = true;
-        } else {
-            match split_nested(&script, depth + 1, budget) {
-                Ok(cmds) => children.extend(cmds),
-                Err(e) => {
-                    c.unparsed_script.get_or_insert(e.reason);
-                }
+            break;
+        }
+        match split_nested(script, depth + 1, budget) {
+            Ok(cmds) => children.extend(cmds),
+            Err(e) => {
+                c.unparsed_script.get_or_insert(e.reason);
             }
         }
     }
@@ -245,6 +251,7 @@ fn push_with_children(
     out.push(c);
     out.extend(children.into_iter().map(|mut n| {
         n.repeats |= repeats;
+        n.detached = true;
         n
     }));
     for argv in execs {
@@ -254,6 +261,7 @@ fn push_with_children(
                 argv,
                 non_literal: true,
                 repeats,
+                detached: true,
                 ..Default::default()
             },
             depth + 1,
@@ -421,12 +429,59 @@ pub(crate) fn args_from_stdin(argv: &[String]) -> bool {
 
 pub(crate) const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash"];
 
-/// The script a command hands to a shell: `sh -c SCRIPT`, `eval ARGS` or `env -S STRING`.
-pub(crate) fn nested_script(argv: &[String]) -> Option<String> {
-    // Past wrappers, and every later word too where a wrapper's options are not understood.
-    command_candidates(argv)
-        .into_iter()
-        .find_map(nested_script_of)
+/// The scripts a command hands to a shell: `sh -c SCRIPT`, `eval ARGS`, `env -S STRING`,
+/// `trap ACTION`, and the command strings of `watch`, `npx -c`, `npm exec -c`, `su -c`,
+/// `runuser -c`, `script -c` and `flock -c`. Every candidate command is read
+/// ([`command_candidates`]), so a wrapper whose options are not understood yields the
+/// script of each later word that may be the command (follow-up L2).
+pub(crate) fn nested_scripts(argv: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    // Each wrapper on the way too: `watch` and `flock` are stripped as wrappers, but their
+    // command string is theirs to give.
+    let wrappers = argv.len() - strip_wrappers(argv, Strip::All).len();
+    for script in (0..wrappers)
+        .map(|k| &argv[k..])
+        .chain(command_candidates(argv))
+        .filter_map(nested_script_of)
+    {
+        if !out.contains(&script) {
+            out.push(script);
+        }
+    }
+    out
+}
+
+/// The value of an option that holds a command string: `-c CMD`, a short cluster ending
+/// in `c` (`-qc CMD`, `-lc CMD`), `-cCMD`, or a long option in `longs` as `--opt CMD` or
+/// `--opt=CMD`, anywhere among `args` before `--`.
+fn command_option(args: &[String], short: char, longs: &[&str]) -> Option<String> {
+    let mut words = args.iter();
+    while let Some(a) = words.next() {
+        if a == "--" {
+            return None;
+        }
+        if a.starts_with("--") {
+            let (name, value) = match a.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (a.as_str(), None),
+            };
+            if longs.contains(&name) {
+                return value.map(str::to_owned).or_else(|| words.next().cloned());
+            }
+            continue;
+        }
+        if let Some(cluster) = a.strip_prefix('-')
+            && let Some(k) = cluster.find(short)
+        {
+            let held = &cluster[k + short.len_utf8()..];
+            return if held.is_empty() {
+                words.next().cloned()
+            } else {
+                Some(held.to_owned())
+            };
+        }
+    }
+    None
 }
 
 fn nested_script_of(argv: &[String]) -> Option<String> {
@@ -461,6 +516,28 @@ fn nested_script_of(argv: &[String]) -> Option<String> {
             parts.extend(args[i + 1..].iter().cloned());
             Some(parts.join(" "))
         }
+        // `watch` runs its operands joined by spaces through `sh -c`, unless `-x`
+        // (`--exec`) runs them as an argv, which stripping it already sees past.
+        "watch" => {
+            let mut unsure = false;
+            let from = read_options(argv, &WATCH, &mut unsure)?;
+            let options = &argv[1..from.min(argv.len())];
+            let exec = options.iter().any(|o| {
+                o == "--exec" || (!o.starts_with("--") && o.starts_with('-') && o.contains('x'))
+            });
+            (!exec && from < argv.len()).then(|| argv[from..].join(" "))
+        }
+        "npx" | "bunx" | "pnpx" => command_option(args, 'c', &["--call"]),
+        "npm" | "pnpm" | "yarn" | "bun"
+            if args
+                .first()
+                .is_some_and(|w| matches!(basename(w).as_str(), "exec" | "x" | "dlx")) =>
+        {
+            command_option(&args[1..], 'c', &["--call"])
+        }
+        "su" | "runuser" => command_option(args, 'c', &["--command", "--session-command"]),
+        "script" => command_option(args, 'c', &["--command"]),
+        "flock" => command_option(args, 'c', &["--command"]),
         _ => None,
     }
 }
@@ -474,6 +551,9 @@ struct Walker<'s> {
     code_text: bool,
     /// How many loops and function bodies enclose the node being walked.
     repeating: usize,
+    /// How many subshells, multi-command pipelines, command substitutions and background
+    /// jobs enclose the node being walked.
+    detaching: usize,
 }
 
 impl<'s> Walker<'s> {
@@ -486,9 +566,16 @@ impl<'s> Walker<'s> {
             node.kind(),
             "for_statement" | "c_style_for_statement" | "while_statement" | "function_definition"
         );
+        // A pipeline node has two commands or more; `cmd &` is followed by an `&` token.
+        let detaches = matches!(
+            node.kind(),
+            "subshell" | "pipeline" | "command_substitution" | "process_substitution"
+        ) || node.next_sibling().is_some_and(|s| s.kind() == "&");
         self.repeating += usize::from(repeats);
+        self.detaching += usize::from(detaches);
         let walked = self.walk_node(node, redirects);
         self.repeating -= usize::from(repeats);
+        self.detaching -= usize::from(detaches);
         walked
     }
 
@@ -797,6 +884,7 @@ impl<'s> Walker<'s> {
 
     fn push(&mut self, mut c: SimpleCommand) {
         c.repeats |= self.repeating > 0;
+        c.detached |= self.detaching > 0;
         self.out.push(c);
     }
 
@@ -1787,6 +1875,66 @@ const WATCH: Opts = opts(
         "--no-rerun",
     ],
 );
+const PKEXEC: Opts = opts(
+    &["--user", "-u"],
+    &["--disable-internal-agent", "--keep-cwd"],
+);
+const RUNUSER: Opts = opts(
+    &[
+        "-u",
+        "-g",
+        "-G",
+        "-c",
+        "-s",
+        "-w",
+        "--user",
+        "--group",
+        "--supp-group",
+        "--command",
+        "--session-command",
+        "--shell",
+        "--whitelist-environment",
+    ],
+    &[
+        "-l",
+        "-m",
+        "-p",
+        "-P",
+        "-f",
+        "--login",
+        "--preserve-environment",
+        "--pty",
+        "--fast",
+    ],
+);
+const FLOCK: Opts = opts(
+    &[
+        "-w",
+        "-E",
+        "-c",
+        "--timeout",
+        "--wait",
+        "--conflict-exit-code",
+        "--command",
+    ],
+    &[
+        "-s",
+        "-x",
+        "-e",
+        "-n",
+        "-u",
+        "-o",
+        "-F",
+        "--shared",
+        "--exclusive",
+        "--nonblock",
+        "--nb",
+        "--unlock",
+        "--close",
+        "--no-fork",
+        "--verbose",
+    ],
+);
 const CAFFEINATE: Opts = opts(&["-t", "-w"], &["-d", "-i", "-m", "-s", "-u"]);
 const UV_RUN: Opts = opts(
     &[
@@ -1905,6 +2053,19 @@ fn strip_detect_heads(argv: &[String]) -> (&[String], Option<usize>, Vec<usize>)
             "poetry" | "pipx" | "hatch" if rest.get(1).is_some_and(|w| w == "run") => {
                 read_options(&rest[1..], &UV_RUN, &mut unsure).map(|i| i + 1)
             }
+            "pkexec" => read_options(rest, &PKEXEC, &mut unsure),
+            // `runuser -u USER CMD` runs CMD; without `-u` the next word is a user and
+            // the rest goes to a shell, so the reading is in doubt.
+            "runuser" => {
+                let n = read_options(rest, &RUNUSER, &mut unsure);
+                let by_user = rest[1..n.unwrap_or(1).min(rest.len())]
+                    .iter()
+                    .any(|o| o == "-u" || o.starts_with("--user"));
+                unsure |= !by_user;
+                n
+            }
+            // `flock [OPTIONS] FILE CMD...`; `-c CMD` is a string `nested_script` reads.
+            "flock" => read_options(rest, &FLOCK, &mut unsure).map(|i| i + 1),
             "npm" | "pnpm" | "yarn" | "bun"
                 if rest
                     .get(1)

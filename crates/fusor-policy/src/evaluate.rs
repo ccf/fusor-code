@@ -18,7 +18,7 @@ use crate::readonly::{grep_recurses, harmless_prefix, is_read_only};
 use crate::rule::{Rule, RuleError, RuleKind, parse_rule};
 use crate::shell::{
     SHELLS, SimpleCommand, Strip, args_from_stdin, basename, command_candidates, has_expansion,
-    is_dynamic, is_short_cluster, nested_script, reads_script_from_stdin, shell_args,
+    is_dynamic, is_short_cluster, nested_scripts, reads_script_from_stdin, shell_args,
     split_commands_marked, strip_wrappers, too_many_candidates,
 };
 use crate::worker::{LEAD_TOOLS, WORKER_TOOLS, WorkerCx, WorkerLimits, is_toolchain_secret};
@@ -557,8 +557,9 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     // nested commands are in the list themselves, so every level is checked.
     let gate_error = lexed.as_ref().err().cloned().or_else(|| {
         cmds.iter().find_map(|c| {
-            let script = nested_script(&c.argv)?;
-            lex(&script).err()
+            nested_scripts(&c.argv)
+                .iter()
+                .find_map(|script| lex(script).err())
         })
     });
 
@@ -635,7 +636,8 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     cwds.extend(git_runs_in);
     let mut seen = std::collections::HashSet::new();
     cwds.retain(|d| seen.insert(d.clone()));
-    // A relative path where the shell's directory cannot be known (PR #50 review, G2).
+    // A relative path where the shell's directory cannot be known (PR #50 review G2,
+    // follow-up L1).
     let unknown_cwd = cmds
         .iter()
         .zip(ts_track.unknown.iter().chain(&gate_track.unknown))
@@ -1390,9 +1392,9 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
 
 /// Where a command's relative words may resolve, and where approval stops.
 struct CwdTrack {
-    /// The call's cwd and every directory the shell may be in at any point, tracked in
+    /// The call's cwd and every directory a `cd`, `pushd` or `popd` may move to, tracked in
     /// order so `cd .. && cd ..` reaches two levels up. A target known only at run time,
-    /// `cd -`, `popd` and a `CDPATH` assignment add home and `/`.
+    /// a `cd` whose directory cannot be known and a `CDPATH` assignment add home and `/`.
     cwds: Vec<PathBuf>,
     /// The index of the first command after a `cd` that leaves the project or cannot be
     /// followed, or after a `CDPATH` assignment. From there on nothing is approved
@@ -1401,9 +1403,11 @@ struct CwdTrack {
     /// A `cd` in a loop or function body may leave the project before any command of the
     /// list runs again, so nothing in it is approved automatically.
     taint_all: bool,
-    /// For each command, whether the shell's directory is unknown when it runs: there
-    /// were more possible directories than [`MAX_CWDS`]. Its relative paths cannot be
-    /// resolved.
+    /// For each command, whether the shell's directory is unknown when it runs: after a
+    /// `cd -` with no known previous directory, an `OLDPWD` assignment, a `popd` or
+    /// `pushd` the stack cannot follow, a relative `cd` with `CDPATH` set, a target known
+    /// only at run time, or more possible directories than [`MAX_CWDS`]. Its relative path
+    /// words cannot be resolved.
     unknown: Vec<bool>,
 }
 
@@ -1449,17 +1453,39 @@ fn shell_builtin(argv: &[String]) -> (&[String], bool) {
     }
 }
 
+/// The operand of `cd`, `pushd` or `popd`: the first word after its options (`-L`, `-P`,
+/// `-e`, `-@`, `-n`), `-` itself, or any word after `--`.
+fn cd_operand(args: &[String]) -> Option<&String> {
+    let mut words = args.iter();
+    while let Some(a) = words.next() {
+        if a == "--" {
+            return words.next();
+        }
+        if a == "-" || !a.starts_with('-') || a[1..].bytes().all(|b| b.is_ascii_digit()) {
+            return Some(a);
+        }
+    }
+    None
+}
+
 fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
     let home = normalize(&cx.p.home);
     let start = normalize(cwd);
-    // Every directory the shell may be in, and whether those are all (PR #50 review, G2).
+    // Every directory the shell may be in, and whether it may be somewhere else as well
+    // (`known` false); `cd -`'s targets, `None` when unknown; the `pushd` stack. The
+    // environment's OLDPWD is not known. Where a move used to be read more loosely
+    // (`cd -` as `cd`, `popd` and `pushd` as staying put), that reading stays among the
+    // possibilities, so no verdict is looser than before.
     let mut curs: Vec<PathBuf> = vec![start.clone()];
     let mut known = true;
+    let mut oldpwd: Option<Vec<PathBuf>> = None;
+    let mut stack: Vec<(Vec<PathBuf>, bool)> = Vec::new();
     let mut cwds = vec![start];
     let mut taint_after: Option<usize> = None;
     let mut taint_all = false;
     let mut unknown = Vec::with_capacity(cmds.len());
     let mut cdpath: Vec<PathBuf> = Vec::new();
+    let anywhere = [home.clone(), PathBuf::from("/")];
     for (i, c) in cmds.iter().enumerate() {
         unknown.push(!known);
         for (name, value) in &c.assignments {
@@ -1470,20 +1496,27 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
                         normalize(&base.join(expand_home(d, &home).unwrap_or_else(|| d.to_owned())))
                     }));
                 }
-                cwds.extend([home.clone(), PathBuf::from("/")]);
+                cwds.extend(anywhere.iter().cloned());
+            }
+            if name == "OLDPWD" && !c.detached {
+                taint_after.get_or_insert(i);
+                oldpwd = None;
             }
         }
-        // Only a bare `cd`, `pushd` or `popd`, alone or behind `builtin` or `command`,
-        // certainly moves the shell (review Q4): `CD` is not the builtin, and any other
-        // wrapper (`nohup`, `env`, `timeout`) execs an external `cd`. A name that is one
-        // only folded, by path or past another wrapper is in doubt: the possible
-        // directories fork into those where it moved and those where it did not, and
-        // nothing after it is approved automatically.
+        // Only a bare `cd`, `pushd` or `popd`, alone or behind `builtin` or `command`, and
+        // in this shell rather than a subshell, pipeline, substitution, background job or
+        // nested script, moves the shell (review Q4, follow-up L1): `CD` is not the
+        // builtin, and any other wrapper (`nohup`, `env`, `timeout`) execs an external
+        // `cd`. A name that is one only otherwise may still be one, so its target becomes
+        // a possible directory and nothing after it is approved automatically.
         let (exact, same) = shell_builtin(&c.argv);
         let builtin_cd = exact
             .first()
             .is_some_and(|n| matches!(n.as_str(), "cd" | "pushd" | "popd"));
-        let moving = builtin_cd && same;
+        // A builtin `cd` in a child shell moves that shell; this shell's OLDPWD and stack
+        // stay as they were.
+        let in_child = builtin_cd && same && c.detached;
+        let saved = in_child.then(|| (curs.clone(), known, oldpwd.clone(), stack.clone()));
         let argv = if builtin_cd {
             exact
         } else {
@@ -1496,53 +1529,138 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
         if !matches!(name.as_str(), "cd" | "pushd" | "popd") {
             continue;
         }
-        let target = args.iter().find(|a| !a.starts_with('-'));
+        let target = cd_operand(args);
+        // A literal target that names a directory (not `-` or a stack index).
+        let literal = target
+            .filter(|t| {
+                name != "popd"
+                    && !c.non_literal
+                    && !is_dynamic(t)
+                    && *t != "-"
+                    && !t.starts_with('+')
+                    && !(t.starts_with('-') && t.len() > 1)
+            })
+            .map(|t| expand_home(t, &home).unwrap_or_else(|| t.clone()));
+        // Where the shell may be next, and whether that is all.
+        let (mut next, mut next_known): (Vec<PathBuf>, bool) = match (name.as_str(), target) {
+            (_, Some(_)) if literal.is_some() => {
+                let t = literal.as_deref().unwrap_or_default();
+                if Path::new(t).is_absolute() {
+                    (vec![normalize(Path::new(t))], true)
+                } else {
+                    // With CDPATH set, a relative target may resolve under any entry.
+                    let mut d: Vec<PathBuf> = curs.iter().map(|d| normalize(&d.join(t))).collect();
+                    d.extend(cdpath.iter().map(|base| normalize(&base.join(t))));
+                    (d, known && cdpath.is_empty())
+                }
+            }
+            ("cd", None) => (vec![home.clone()], true),
+            // `cd -` was read as `cd`, so home stays possible.
+            ("cd", Some(t)) if t == "-" => match &oldpwd {
+                Some(d) => (d.iter().cloned().chain([home.clone()]).collect(), true),
+                None => (vec![home.clone()], false),
+            },
+            // `popd` and `pushd` with no operand were read as staying put.
+            ("popd", None) => match stack.pop() {
+                Some((d, k)) => (
+                    d.into_iter().chain(curs.iter().cloned()).collect(),
+                    k && known,
+                ),
+                None => (curs.clone(), false),
+            },
+            ("pushd", None) => match stack.pop() {
+                Some((d, k)) => {
+                    stack.push((curs.clone(), known));
+                    (
+                        d.into_iter().chain(curs.iter().cloned()).collect(),
+                        k && known,
+                    )
+                }
+                None => (curs.clone(), false),
+            },
+            _ => (curs.clone(), false),
+        };
+        // A `cd` that may or may not move the shell (a folded name, a path, another
+        // wrapper, or `builtin --`, which was read as not moving before) forks the
+        // possible directories: those where it moved, and those where it did not (PR #50
+        // review, G2).
+        if !builtin_cd || !same {
+            taint_after.get_or_insert(i);
+            cwds.extend(next.iter().cloned());
+            if !next_known {
+                cwds.extend(anywhere.iter().cloned());
+            }
+            curs.extend(next);
+            known &= next_known;
+            let mut seen = std::collections::HashSet::new();
+            curs.retain(|d| seen.insert(d.clone()));
+            if curs.len() > MAX_CWDS {
+                known = false;
+                curs.truncate(MAX_CWDS);
+            }
+            continue;
+        }
         // In a loop or function body, a `cd` that is not to a fixed directory in the
         // project may run any number of times: `cd ..` three times reaches home. Every
         // directory above, home and `/` become possible cwds.
-        let fixed_inside = target
-            .filter(|t| name != "popd" && !c.non_literal && !is_dynamic(t))
-            .map(|t| PathBuf::from(expand_home(t, &home).unwrap_or_else(|| t.clone())))
+        let fixed_inside = literal
+            .as_ref()
+            .map(PathBuf::from)
             .is_some_and(|t| t.is_absolute() && cx.inside_root(&t));
-        if moving && c.repeats && !fixed_inside {
+        if c.repeats && !fixed_inside {
             taint_all = true;
             for d in &curs {
                 cwds.extend(d.ancestors().map(Path::to_path_buf));
             }
-            cwds.extend([home.clone(), PathBuf::from("/")]);
+            cwds.extend(anywhere.iter().cloned());
         }
-        // Where each possible directory leads; `None` where the target is not followed
-        // (`cd -`, `popd`, a target known only at run time), which stays put.
-        let next: Option<Vec<PathBuf>> = match target {
-            Some(t) if name != "popd" && !c.non_literal && !is_dynamic(t) => {
-                let t = expand_home(t, &home).unwrap_or_else(|| t.clone());
-                let mut d: Vec<PathBuf> = curs.iter().map(|b| normalize(&b.join(&t))).collect();
-                // With CDPATH set, a relative target may resolve under any of its entries.
-                d.extend(cdpath.iter().map(|base| normalize(&base.join(&t))));
-                Some(d)
-            }
-            None if name == "cd" => Some(vec![home.clone()]),
-            _ => None,
-        };
-        let leaves = match &next {
-            Some(d) => (name == "cd" && target.is_none()) || d.iter().any(|d| !cx.inside_root(d)),
-            None => true,
-        };
-        if !moving || leaves {
+        if name == "pushd" && literal.is_some() {
+            stack.push((curs.clone(), known));
+        }
+        if name == "popd" && target.is_some() {
+            // `popd +N` and `-N` drop an entry; which one is not followed.
+            stack.clear();
+            next_known = false;
+        }
+        // `cd -`, `popd`, `pushd` without a directory and a target known only at run time
+        // keep what they did before this was tracked: home and `/` may be the shell's
+        // directory, and nothing after them is approved automatically.
+        if literal.is_none() && !(name == "cd" && target.is_none()) {
+            taint_after.get_or_insert(i);
+            cwds.extend(anywhere.iter().cloned());
+        }
+        if !next_known
+            || next.iter().any(|d| !cx.inside_root(d))
+            || (name == "cd" && target.is_none())
+        {
             taint_after.get_or_insert(i);
         }
-        let Some(next) = next else {
-            cwds.extend([home.clone(), PathBuf::from("/")]);
-            continue;
-        };
-        cwds.extend(next.iter().cloned());
-        if moving {
-            curs = next;
-        } else {
-            curs.extend(next);
+        if !next_known {
+            cwds.extend(anywhere.iter().cloned());
         }
         let mut seen = std::collections::HashSet::new();
-        curs.retain(|d| seen.insert(d.clone()));
+        next.retain(|d| seen.insert(d.clone()));
+        cwds.extend(next.iter().cloned());
+        if let Some((c0, k0, o0, s0)) = saved {
+            // Where a child shell's `cd` cannot be followed, nor can what runs after it
+            // there; this shell is taken as unknown too, which only asks more.
+            (curs, known, oldpwd, stack) = (c0, k0 && next_known, o0, s0);
+            // The commands after it in the child run where it went, and it was read as
+            // moving this shell before, so the possible directories fork: those where it
+            // moved and those where it did not. A later `cd` in the same child chains from
+            // there.
+            curs.extend(next);
+            let mut seen = std::collections::HashSet::new();
+            curs.retain(|d| seen.insert(d.clone()));
+            if curs.len() > MAX_CWDS {
+                known = false;
+                curs.truncate(MAX_CWDS);
+            }
+            continue;
+        }
+        oldpwd = known.then(|| curs.clone());
+        curs = next;
+        known = next_known;
         if curs.len() > MAX_CWDS {
             known = false;
             curs.truncate(MAX_CWDS);

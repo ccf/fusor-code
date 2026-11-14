@@ -67,6 +67,8 @@ pub(crate) fn lex(cmd: &str) -> Result<Vec<SimpleCommand>, Unparseable> {
     let mut redirects: Vec<Redirect> = Vec::new();
     // The separator that ended the last command, if nothing has followed it yet.
     let mut pending_sep: Option<&str> = None;
+    // The commands a `|` joins: each runs in a child of the shell.
+    let mut piped: Vec<usize> = Vec::new();
     let mut i = 0;
     loop {
         while i < n && matches!(b[i], b' ' | b'\t') {
@@ -127,6 +129,9 @@ pub(crate) fn lex(cmd: &str) -> Result<Vec<SimpleCommand>, Unparseable> {
                     )));
                 }
                 end_command(&mut words, &mut redirects, &mut out)?;
+                if sep == "|" {
+                    piped.extend([out.len() - 1, out.len()]);
+                }
                 pending_sep = Some(sep);
             }
             b'<' => {
@@ -162,6 +167,11 @@ pub(crate) fn lex(cmd: &str) -> Result<Vec<SimpleCommand>, Unparseable> {
     }
     if !words.is_empty() || !redirects.is_empty() {
         end_command(&mut words, &mut redirects, &mut out)?;
+    }
+    for k in piped {
+        if let Some(c) = out.get_mut(k) {
+            c.detached = true;
+        }
     }
     Ok(out)
 }
@@ -262,6 +272,14 @@ mod tests {
             .into_iter()
             .map(|c| c.argv)
             .collect()
+    }
+
+    /// Follow-up L1: the commands a `|` joins run in child shells.
+    #[test]
+    fn piped_commands_are_detached() {
+        let cmds = lex("cd a | true; ls && cat f|wc -l").unwrap();
+        let detached: Vec<bool> = cmds.iter().map(|c| c.detached).collect();
+        assert_eq!(detached, [true, true, false, true, true]);
     }
 
     #[test]
