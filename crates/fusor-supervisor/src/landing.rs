@@ -208,6 +208,11 @@ pub(crate) trait Host: BlobSink + Send + Sync {
     fn snapshot_ref(&self) -> String;
     /// Queues an event for the lead; an ended session has none.
     fn event(&self, _text: String) {}
+    /// Queues an event of task `task`'s landing right after that task's merged event when it
+    /// is still queued, so nothing else sits between them (E3); otherwise as [`Host::event`].
+    fn event_after_merge(&self, _task: TaskId, text: String) {
+        self.event(text);
+    }
     /// Adds the lead-owned step that resolves Tree-moved `landing` (Ruling 54).
     fn tree_moved_step(&self, _landing: LandingId) -> Option<StepId> {
         None
@@ -349,6 +354,12 @@ pub struct Landings<'a> {
     /// Makes the journal re-read fail, for tests.
     #[cfg(feature = "test-util")]
     journal_fault: std::sync::atomic::AtomicBool,
+    /// Run by a landing just after its `LandingIntent`, for tests.
+    #[cfg(feature = "test-util")]
+    after_intent: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Taken and run once at the end of a `run_pending`, for tests.
+    #[cfg(feature = "test-util")]
+    after_run_pending: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Where a test makes a landing's write fail, with `EACCES`, or what else it changes.
@@ -465,6 +476,13 @@ impl Host for LiveHost {
         if let Some(sup) = self.0.upgrade() {
             let mut st = lock(&sup.state);
             sup.queue(&mut st, fusor_agent::LeadEvent::runtime(text));
+        }
+    }
+
+    fn event_after_merge(&self, task: TaskId, text: String) {
+        if let Some(sup) = self.0.upgrade() {
+            let mut st = lock(&sup.state);
+            sup.queue_after_merge(&mut st, task, fusor_agent::LeadEvent::runtime(text));
         }
     }
 
@@ -969,7 +987,25 @@ impl<'a> Landings<'a> {
             between_queue_and_push: Mutex::new(None),
             #[cfg(feature = "test-util")]
             journal_fault: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "test-util")]
+            after_intent: Mutex::new(None),
+            #[cfg(feature = "test-util")]
+            after_run_pending: Mutex::new(None),
         }
+    }
+
+    /// Runs `f` once, at the end of the next `run_pending`, for tests.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn set_after_run_pending_for_tests(&self, f: Option<Box<dyn FnOnce() + Send>>) {
+        *lock(&self.after_run_pending) = f;
+    }
+
+    /// Runs `f` in each landing just after its `LandingIntent`, for tests.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn set_after_intent_for_tests(&self, f: Option<Box<dyn Fn() + Send + Sync>>) {
+        *lock(&self.after_intent) = f;
     }
 
     /// Runs `f` in each revert just after its advance of the ref, for tests.
@@ -1116,10 +1152,16 @@ impl<'a> Landings<'a> {
 
     /// Whether the first unsettled landing is queued, so a run would do something.
     pub fn runnable(&self) -> bool {
+        self.first_runnable().is_some()
+    }
+
+    /// The first unsettled landing, when it is queued and ready: the one a run would run.
+    pub fn first_runnable(&self) -> Option<LandingId> {
         lock_recs(&self.recs)
             .iter()
             .find(|r| !matches!(r.state, LandingState::Landed | LandingState::Reverted))
-            .is_some_and(|r| r.state == LandingState::Queued && r.ready)
+            .filter(|r| r.state == LandingState::Queued && r.ready)
+            .map(|r| r.id)
     }
 
     /// The tasks some landing already covers.
@@ -1387,6 +1429,10 @@ impl<'a> Landings<'a> {
         }
         self.host.follow_plan().await;
         self.run_queued().await;
+        #[cfg(feature = "test-util")]
+        if let Some(f) = lock(&self.after_run_pending).take() {
+            f();
+        }
     }
 
     /// [`Landings::run_pending`] with the run lock held. A landing that cannot run stays
@@ -1818,6 +1864,10 @@ impl<'a> Landings<'a> {
                 branch: self.ctx.branch.clone(),
             })
             .map_err(LandingError::Failed)?;
+        #[cfg(feature = "test-util")]
+        if let Some(f) = lock(&self.after_intent).as_ref() {
+            f();
+        }
         // From here every exit journals a terminal record, or the landing is Interrupted.
         let mut guard = IntentGuard {
             l: self,
@@ -2128,7 +2178,10 @@ impl<'a> Landings<'a> {
             self.ctx.cap,
             sink,
         );
-        self.host.event(text);
+        match self.rec(id).map(|r| r.kind) {
+            Ok(LandingKind::Merge { task, .. }) => self.host.event_after_merge(task, text),
+            _ => self.host.event(text),
+        }
     }
 
     // ---- revert ----

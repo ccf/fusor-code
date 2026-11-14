@@ -794,6 +794,29 @@ impl Supervisor {
         });
     }
 
+    /// Queues `ev`, an event of `task`'s landing, right after `task`'s merged event if that
+    /// is still queued (and after any landing events already following it), so the lead
+    /// gets a merge and its landing together, in order (Task 18); at the end otherwise.
+    pub(crate) fn queue_after_merge(&self, st: &mut State, task: TaskId, ev: LeadEvent) {
+        let merged = format!("<fusor_event kind=\"task\" task=\"{task}\" state=\"merged\">");
+        match st.events.iter().rposition(|e| e.text.starts_with(&merged)) {
+            Some(at) => {
+                let mut i = at + 1;
+                while st
+                    .events
+                    .get(i)
+                    .is_some_and(|e| e.text.starts_with("<fusor_event kind=\"landing\""))
+                {
+                    i += 1;
+                }
+                st.events.insert(i, ev);
+                st.reminded = None;
+                self.notify.notify_waiters();
+            }
+            None => self.queue(st, ev),
+        }
+    }
+
     /// Queues an event for the lead and wakes its inbox.
     pub(crate) fn queue(&self, st: &mut State, ev: LeadEvent) {
         st.events.push(ev);
@@ -2852,29 +2875,42 @@ impl Supervisor {
 
     // ---- the lead's inbox ----
 
-    async fn lead_wait(&self, why: Pause, cancel: &CancellationToken) -> Option<Vec<LeadEvent>> {
+    async fn lead_wait(
+        self: &Arc<Self>,
+        why: Pause,
+        cancel: &CancellationToken,
+    ) -> Option<Vec<LeadEvent>> {
+        // The landing tried last, so one that cannot run is not run again in a loop.
+        let mut tried = None;
         loop {
             // A landing runs inside the lead's wait, as at its safe points (Task 18).
-            if self.landings.runnable() {
-                self.landings.run_pending().await;
+            if let Some(id) = self.landings.first_runnable()
+                && tried != Some(id)
+            {
+                tried = Some(id);
+                self.run_landings().await;
+                continue;
             }
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let taken = {
-                let mut st = lock(&self.state);
-                if !st.events.is_empty() {
-                    st.reminded = None;
-                    Some(std::mem::take(&mut st.events))
-                } else {
-                    None
-                }
-            };
-            if let Some(events) = taken {
-                return Some(self.with_ready_landings(events).await);
-            }
             {
                 let mut st = lock(&self.state);
+                // Events are taken only here, under the lock that a merge's event and its
+                // landing's readiness are set under, and returned with no await between: a
+                // landing a merge just made ready runs first, so the lead gets both, and a
+                // dropped wait loses nothing (scoped check of e6b7190, E1).
+                if self
+                    .landings
+                    .first_runnable()
+                    .is_some_and(|id| tried != Some(id))
+                {
+                    continue;
+                }
+                if !st.events.is_empty() {
+                    st.reminded = None;
+                    return Some(std::mem::take(&mut st.events));
+                }
                 if why != Pause::EndTurn || st.stopped.is_some() {
                     return None;
                 }
@@ -2923,16 +2959,28 @@ impl Supervisor {
         }
     }
 
-    /// `events`, taken for the lead, followed by those of every landing ready now: one a
-    /// merge event among them made ready runs here, so the lead gets the merge and its
-    /// landing in one batch, in order, whatever the timing (Task 18).
-    async fn with_ready_landings(&self, mut events: Vec<LeadEvent>) -> Vec<LeadEvent> {
-        if self.landings.runnable() {
-            self.landings.run_pending().await;
-            let mut st = lock(&self.state);
-            events.append(&mut st.events);
-        }
-        events
+    /// Runs the queued landings in a task of their own and waits for it: a waiter dropped
+    /// on an interrupt never cuts a landing short between its intent and its terminal record
+    /// (scoped check of e6b7190, E2). The task holds the supervisor until the run ends, as a
+    /// task driver does.
+    pub(crate) async fn run_landings(self: &Arc<Self>) {
+        let sup = self.clone();
+        let _ = tokio::spawn(async move { sup.landings.run_pending().await }).await;
+    }
+
+    /// [`crate::landing::Landings::resolve`] in a task of its own, as [`Supervisor::run_landings`].
+    pub(crate) async fn resolve_landing(
+        self: &Arc<Self>,
+        id: fusor_protocol::journal::LandingId,
+        r: crate::landing::Resolution,
+        by: crate::landing::Resolver,
+    ) -> Result<crate::landing::LandingOutcome, crate::landing::LandingError> {
+        let sup = self.clone();
+        tokio::spawn(async move { sup.landings.resolve(id, r, by).await })
+            .await
+            .map_err(|e| {
+                crate::landing::LandingError::Failed(format!("the landing task failed: {e}"))
+            })?
     }
 
     /// The runtime event naming the tasks that await the lead and their valid actions.
@@ -2961,17 +3009,30 @@ impl Supervisor {
         s
     }
 
-    fn lead_safe_point(&self) -> SafePoint {
+    /// The safe point's events, or `None` while a landing other than `tried` is ready to
+    /// run: checked under the same lock the events are taken under, as
+    /// [`Supervisor::lead_wait`] does (E1).
+    fn lead_safe_point(
+        &self,
+        tried: Option<fusor_protocol::journal::LandingId>,
+    ) -> Option<SafePoint> {
         let mut st = lock(&self.state);
+        if self
+            .landings
+            .first_runnable()
+            .is_some_and(|id| tried != Some(id))
+        {
+            return None;
+        }
         // A lead tool-call boundary: a takeover past its budget ends here (review M1).
         self.check_takeovers_locked(&mut st);
         if !st.events.is_empty() {
             st.reminded = None;
         }
-        SafePoint {
+        Some(SafePoint {
             events: std::mem::take(&mut st.events),
             deadline: false,
-        }
+        })
     }
 
     /// A task's base and head, for `ReadDiff`.
@@ -3057,11 +3118,21 @@ impl Inbox for LeadInbox {
         // A lead safe point re-checks the policy files (Ruling 87).
         self.0.check_policy().await;
         // Merged work lands here, between the lead's tool calls, never during one (Task 18);
-        // a run follows the journal's plan first.
-        self.0.landings.run_pending().await;
-        let mut point = self.0.lead_safe_point();
-        point.events = self.0.with_ready_landings(point.events).await;
-        point
+        // a run follows the journal's plan first. Events are taken only once no landing is
+        // ready, with no await after, so a dropped safe point loses none (E1).
+        let mut tried = None;
+        loop {
+            if let Some(id) = self.0.landings.first_runnable()
+                && tried != Some(id)
+            {
+                tried = Some(id);
+                self.0.run_landings().await;
+                continue;
+            }
+            if let Some(point) = self.0.lead_safe_point(tried) {
+                return point;
+            }
+        }
     }
 
     /// Before each of the lead's tool calls: a policy change applies from this call (Ruling

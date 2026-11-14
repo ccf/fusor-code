@@ -2678,9 +2678,11 @@ fn merged_then_landed(batch: &[String]) {
     let landed = batch
         .iter()
         .position(|e| e.contains("kind=\"landing\" landing=\"L1\" state=\"landed\""));
-    assert!(
-        landed.is_some_and(|l| l > merged),
-        "the merge's landing is not in its batch, after it: {batch:#?}"
+    // Right after it, with no other event between (E3).
+    assert_eq!(
+        landed,
+        Some(merged + 1),
+        "the merge's landing is not right after it: {batch:#?}"
     );
 }
 
@@ -2725,6 +2727,16 @@ async fn a_merges_landing_event_comes_at_the_same_safe_point_as_its_merge() {
     assert!(!out.is_error, "{}", out.content);
     h.until_state_within(1, TaskState::Review, 90).await;
     batch_until(&h, "task=\"t1\" state=\"review\"").await;
+    // Another event is queued while the landing runs (E3): it must not sit between the
+    // merge and its landing.
+    let weak = Arc::downgrade(&h.sup);
+    h.sup
+        .landings()
+        .set_after_intent_for_tests(Some(Box::new(move || {
+            if let Some(s) = weak.upgrade() {
+                s.human_message("queued during the landing");
+            }
+        })));
     let out = h
         .tool("TaskReview", json!({"action": "accept", "task": "t1"}))
         .await;
@@ -2752,4 +2764,135 @@ async fn batch_until(h: &H, needle: &str) {
         assert!(std::time::Instant::now() < end, "no {needle}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+// ---- the cancel path (scoped check of e6b7190) ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_safe_point_loses_no_event() {
+    // E1: the session drops a safe point's future on an interrupt. The reviewer's
+    // interleaving: the safe point's landing run finds nothing ready; the merge's event and
+    // its landing become ready; the safe point goes on, and its landing waits for a lock held
+    // elsewhere; the future is dropped there. The merge's event must not be lost with it.
+    let h = H::new(Opts::default()).await;
+    let release = Arc::new(Notify::new());
+    let (started, r2) = (Arc::new(AtomicBool::new(false)), release.clone());
+    let s2 = started.clone();
+    h.sup.set_before_merged_event(Box::new(move |_| {
+        let (s, r) = (s2.clone(), r2.clone());
+        Box::pin(async move {
+            s.store(true, Ordering::SeqCst);
+            r.notified().await
+        })
+    }));
+    h.router.sidekick("t1", script(&[("a.txt", "a\n")], &[]));
+    let s = h.add_step("step of t1").await;
+    let out = h
+        .start(&s, &common::brief(&["a.txt"], &["test -f a.txt"], false))
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    h.until_state_within(1, TaskState::Review, 90).await;
+    batch_until(&h, "task=\"t1\" state=\"review\"").await;
+    let out = h
+        .tool("TaskReview", json!({"action": "accept", "task": "t1"}))
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    until("t1's merged event to be held", || {
+        started.load(Ordering::SeqCst)
+    })
+    .await;
+    let held_lock = LandingLock::for_tests(&h.repo.fusor, &h.repo.repo).unwrap();
+    let waiting = Arc::new(Notify::new());
+    h.sup
+        .landings()
+        .set_lock_wait_for_tests(Some(waiting.clone()));
+    // After the safe point's first landing run: let the merge's event out, and wait (on
+    // this thread, as the run's own continuation) until its landing is ready.
+    let weak = Arc::downgrade(&h.sup);
+    let r3 = release.clone();
+    h.sup
+        .landings()
+        .set_after_run_pending_for_tests(Some(Box::new(move || {
+            r3.notify_one();
+            let end = std::time::Instant::now() + Duration::from_secs(10);
+            while weak.upgrade().is_some_and(|s| !s.landings().runnable())
+                && std::time::Instant::now() < end
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })));
+    let mut batch: Vec<String> = Vec::new();
+    let returned = tokio::select! {
+        p = h.inbox.at_safe_point() => Some(p),
+        _ = waiting.notified() => None,
+    };
+    h.sup.landings().set_after_run_pending_for_tests(None);
+    if let Some(p) = returned {
+        // Nothing was ready, so the safe point took its events and returned: the merge is
+        // let out now, and a safe point that waits on the held lock is dropped instead.
+        batch.extend(p.events.into_iter().map(|e| e.text));
+        release.notify_one();
+        until("t1's landing to be ready", || h.sup.landings().runnable()).await;
+        tokio::select! {
+            _ = h.inbox.at_safe_point() => panic!("the safe point returned under a held lock"),
+            _ = waiting.notified() => {}
+        }
+    }
+    h.sup.landings().set_lock_wait_for_tests(None);
+    drop(held_lock);
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    while !batch
+        .iter()
+        .any(|e| e.contains("landing=\"L1\" state=\"landed\""))
+    {
+        assert!(std::time::Instant::now() < end, "{batch:#?}");
+        batch.extend(
+            h.inbox
+                .at_safe_point()
+                .await
+                .events
+                .into_iter()
+                .map(|e| e.text),
+        );
+    }
+    merged_then_landed(&batch);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_landing_whose_waiter_is_dropped_after_its_intent_still_lands() {
+    // E2: an interrupt that drops the safe point after a landing's intent does not cut the
+    // landing short: it lands, journals one terminal record, and its event comes later.
+    let h = H::new(Opts::default()).await;
+    merge(&h, "t1", &[("a.txt", "a\n")]).await;
+    let fired = Arc::new(Notify::new());
+    let f2 = fired.clone();
+    h.sup
+        .landings()
+        .set_after_intent_for_tests(Some(Box::new(move || f2.notify_one())));
+    tokio::select! {
+        _ = h.inbox.at_safe_point() => panic!("the safe point returned before the intent"),
+        _ = fired.notified() => {}
+    }
+    h.sup.landings().set_after_intent_for_tests(None);
+    until("L1's terminal record", || {
+        !terminals(&h.journal(), 1).is_empty()
+    })
+    .await;
+    let t = terminals(&h.journal(), 1);
+    assert!(
+        matches!(t.as_slice(), [JournalEntry::Landed { .. }]),
+        "{t:?}"
+    );
+    let mut ev = String::new();
+    until("L1 landed", || state(&h, 1) == LandingState::Landed).await;
+    assert_eq!(user_file(&h, "a.txt").as_deref(), Some("a\n"));
+    merge(&h, "t2", &[("b.txt", "b\n")]).await;
+    ev.push_str(&safe_point(&h).await);
+    ev.push_str(&safe_point(&h).await);
+    assert_eq!(state(&h, 2), LandingState::Landed);
+    assert_eq!(
+        ev.matches("landing=\"L1\" state=\"landed\"").count(),
+        1,
+        "{ev}"
+    );
 }

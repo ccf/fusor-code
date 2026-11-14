@@ -825,8 +825,7 @@ impl LandingTool {
         let id = landing_id("Landing", need_str("Landing", action, m, "landing")?)?;
         match self
             .0
-            .landings()
-            .resolve(id, Resolution::Apply, Resolver::Lead)
+            .resolve_landing(id, Resolution::Apply, Resolver::Lead)
             .await
         {
             Ok(LandingOutcome::Landed { paths, .. }) => Ok(ToolOutput::ok(format!(
