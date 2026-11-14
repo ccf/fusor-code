@@ -2898,3 +2898,134 @@ async fn a_landing_whose_waiter_is_dropped_after_its_intent_still_lands() {
         "{ev}"
     );
 }
+
+// ---- PR #51 review (Greptile round 3) ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn earlier_user_edits_do_not_block_a_later_sync_of_landed_files() {
+    // G1: the user edits README.md before t1's g.txt lands, then edits g.txt. The landing
+    // still records what it wrote, and the next delegation syncs both edits.
+    let h = H::new(Opts::default()).await;
+    merge(&h, "t1", &[("g.txt", "g\n")]).await;
+    fs::write(h.repo.user.join("README.md"), "mine\n").unwrap();
+    safe_point(&h).await;
+    assert_eq!(state(&h, 1), LandingState::Landed);
+    fs::write(h.repo.user.join("g.txt"), "edited\n").unwrap();
+    h.router.sidekick("t2", writes_done("ok"));
+    let s = h.add_step("more").await;
+    let out = h.start(&s, &done_brief()).await;
+    assert!(!out.is_error, "{}", out.content);
+    let t = tip(&h);
+    assert_eq!(blob_at(&h, &t, "g.txt").as_deref(), Some("edited\n"));
+    assert_eq!(blob_at(&h, &t, "README.md").as_deref(), Some("mine\n"));
+    assert_eq!(user_file(&h, "g.txt").as_deref(), Some("edited\n"));
+}
+
+/// The superseding commits and `Supersede` entries the journal holds for L1.
+fn revert_counts(h: &H) -> (usize, usize) {
+    let j = h.journal();
+    let commits: std::collections::BTreeSet<GitSha> = j
+        .iter()
+        .filter_map(|e| match e {
+            JournalEntry::LandingReverted { superseding, .. } => Some(superseding.clone()),
+            _ => None,
+        })
+        .collect();
+    let supersedes = plan_entries(&j)
+        .iter()
+        .filter(|e| matches!(e, PlanEntry::Supersede { .. }))
+        .count();
+    (commits.len(), supersedes)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revert_left_by_a_changed_branch_restores_later() {
+    // G2, Ruling 31 (Restart): a later revert of a landing whose LandingReverted left paths
+    // unrestored restores only those, with no new commit, ref move or Supersede.
+    let h = H::new(Opts::default()).await;
+    merge(&h, "t1", &[("a.txt", "a\n")]).await;
+    safe_point(&h).await;
+    ugit(&h, &["checkout", "-q", "-b", "other"]);
+    let out = h
+        .sup
+        .landings()
+        .resolve(LandingId(1), Resolution::Revert, Resolver::User)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            out,
+            LandingOutcome::Reverted(RevertOutcome::TreeMoved { .. })
+        ),
+        "{out:?}"
+    );
+    let after_first = tip(&h);
+    ugit(&h, &["checkout", "-q", "main"]);
+    let out = h
+        .sup
+        .landings()
+        .resolve(LandingId(1), Resolution::Revert, Resolver::User)
+        .await
+        .unwrap();
+    assert!(
+        matches!(out, LandingOutcome::Reverted(RevertOutcome::Reverted { ref restored, .. }) if restored == &vec![PathBuf::from("a.txt")]),
+        "{out:?}"
+    );
+    assert_eq!(user_file(&h, "a.txt"), None);
+    assert_eq!(tip(&h), after_first);
+    assert_eq!(revert_counts(&h), (1, 1));
+    assert!(h.journal().iter().any(|e| matches!(
+        e,
+        JournalEntry::LandingReverted { unrestored, .. } if unrestored.is_empty()
+    )));
+    // Nothing is left to restore: a third revert is refused.
+    assert!(
+        h.sup
+            .landings()
+            .resolve(LandingId(1), Resolution::Revert, Resolver::User)
+            .await
+            .is_err()
+    );
+    assert_eq!(reopen(&h)[0].state, LandingState::Reverted);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revert_left_by_a_write_error_restores_later() {
+    let h = with_lines(Opts::default()).await;
+    merge(&h, "t1", &[("f.txt", &lines_with(5, "five"))]).await;
+    safe_point(&h).await;
+    h.sup
+        .landings()
+        .set_write_fault_for_tests(Some(WriteFault::Temp(0)));
+    let out = h
+        .sup
+        .landings()
+        .resolve(LandingId(1), Resolution::Revert, Resolver::User)
+        .await
+        .unwrap();
+    h.sup.landings().set_write_fault_for_tests(None);
+    assert!(
+        matches!(
+            out,
+            LandingOutcome::Reverted(RevertOutcome::RestoreFailed { .. })
+        ),
+        "{out:?}"
+    );
+    let after_first = tip(&h);
+    let out = h
+        .sup
+        .landings()
+        .resolve(LandingId(1), Resolution::Revert, Resolver::User)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            out,
+            LandingOutcome::Reverted(RevertOutcome::Reverted { .. })
+        ),
+        "{out:?}"
+    );
+    assert_eq!(user_file(&h, "f.txt").as_deref(), Some(LINES));
+    assert_eq!(tip(&h), after_first);
+    assert_eq!(revert_counts(&h), (1, 1));
+}
