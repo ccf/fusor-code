@@ -555,6 +555,115 @@ async fn changed_patch_id_goes_back_to_review() {
     assert!(f.contains("three\n") && f.contains("five\n"), "{f}");
 }
 
+/// t2 back in Review after a changed patch ID (t1 merged first, and its line is now t2's
+/// context), with the fresh packet held at `before_delivery` until the returned notify.
+async fn rebased_packet_held(h: &H) -> Arc<Notify> {
+    let three = LINES.replace("3\n", "three\n");
+    let five = LINES.replace("5\n", "five\n");
+    to_review(h, "t1", &[("f.txt", &three)], "grep -q three f.txt").await;
+    to_review(h, "t2", &[("f.txt", &five)], "grep -q five f.txt").await;
+    accept(h, "t1").await;
+    until_state(h, 1, TaskState::Merged).await;
+    let (armed, release) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+    let (a, r) = (armed.clone(), release.clone());
+    h.sup.set_before_delivery(Box::new(move |_| {
+        let (a, r) = (a.clone(), r.clone());
+        Box::pin(async move {
+            if !a.swap(false, Ordering::SeqCst) {
+                return;
+            }
+            r.notified().await
+        })
+    }));
+    armed.store(true, Ordering::SeqCst);
+    accept(h, "t2").await;
+    until_state(h, 2, TaskState::Review).await;
+    until("the packet to be held", || !armed.load(Ordering::SeqCst)).await;
+    release
+}
+
+/// How many results t2 has journalled.
+fn t2_results(h: &H) -> usize {
+    h.journal()
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                JournalEntry::TaskResult {
+                    task: TaskId(2),
+                    ..
+                }
+            )
+        })
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reject_and_answer_wait_for_the_rebased_packet() {
+    // While the fresh packet is built, the task is in flight: a reject or an answer would
+    // start a driver whose work the late result then overwrites. Once it is delivered they
+    // are valid again.
+    let h = with_lines(Opts::default()).await;
+    let release = rebased_packet_held(&h).await;
+    for (action, input) in [
+        ("reject", json!({"hints": ["again"]})),
+        ("answer", json!({"text": "go on"})),
+    ] {
+        let out = review(&h, action, "t2", input).await;
+        assert!(out.is_error, "{action} during the build: {}", out.content);
+    }
+    let before = t2_results(&h);
+    release.notify_one();
+    until("the fresh packet", || t2_results(&h) > before).await;
+    let out = review(&h, "reject", "t2", json!({"hints": ["again"]})).await;
+    assert!(!out.is_error, "{}", out.content);
+    assert!(moved(
+        &h.journal(),
+        2,
+        TaskState::Review,
+        TaskState::Running,
+        "Reject"
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_and_restart_work_while_the_rebased_packet_is_built() {
+    for restart in [false, true] {
+        let h = with_lines(Opts::default()).await;
+        let release = rebased_packet_held(&h).await;
+        if restart {
+            change_policy(&h).await;
+        }
+        let sup = h.sup.clone();
+        let tools = sup.lead_tools();
+        let ctx = h.ctx();
+        let call = tokio::spawn(async move {
+            let (tool, input) = if restart {
+                ("TaskReview", json!({"action": "rebrief", "task": "t2"}))
+            } else {
+                (
+                    "Delegate",
+                    json!({"action": "cancel", "task": "t2", "reason": "no"}),
+                )
+            };
+            let t = tools.iter().find(|t| t.name() == tool).unwrap();
+            t.call(input, &ctx).await
+        });
+        until_state(&h, 2, TaskState::Cancelled).await;
+        release.notify_one();
+        let out = tokio::time::timeout(Duration::from_secs(60), call)
+            .await
+            .expect("the call returned")
+            .unwrap();
+        assert!(!out.is_error, "{restart}: {}", out.content);
+        assert_eq!(h.sup.task_state(TaskId(2)), Some(TaskState::Cancelled));
+        assert_eq!(h.sup.merging_for_tests(), None, "{restart}");
+        if restart {
+            assert!(!h.task_dir(2).exists(), "the restart discarded t2's work");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn accept_waits_for_the_rebased_packet() {
     // Back in Review after a changed patch ID, t2 cannot be accepted until the fresh packet

@@ -1279,7 +1279,10 @@ impl Supervisor {
                 return;
             };
             // Nothing is delivered until the fresh packet is: accept waits for it (Ruling 37).
+            // The task is in flight until then, so no reject or answer starts a driver whose
+            // work the late result would overwrite; `hand_back` clears it.
             t.delivered = false;
+            t.busy = true;
             t.reviewed = Some((tip.clone(), commit.clone()));
             t.head = Some(commit.clone());
             t.checks.clone()
