@@ -1638,12 +1638,17 @@ fn plain_cd_options(args: &[String]) -> bool {
 }
 
 /// Whether `c` may make `cd` other than the builtin: it follows a function definition
-/// named `cd` (or one whose name cannot be read), or is `enable`, `alias` or `shopt`
+/// named `cd`, `pushd`, `popd`, `builtin`, `command` or `enable` (or one whose name
+/// cannot be read), or is `enable`, `alias` or `shopt`
 /// naming `cd`, `expand_aliases` or a word known only at run time.
 fn overrides_cd(c: &SimpleCommand) -> bool {
+    // `builtin cd`, `command cd` and `enable cd` reach the builtin only while those three
+    // are not functions themselves (PR #55 review).
     let named_cd = |n: &String| {
-        n.trim_matches(|ch| matches!(ch, '"' | '\'' | '\\')) == "cd"
-            || n.is_empty()
+        matches!(
+            n.trim_matches(|ch| matches!(ch, '"' | '\'' | '\\')),
+            "cd" | "pushd" | "popd" | "builtin" | "command" | "enable"
+        ) || n.is_empty()
             || is_dynamic(n)
     };
     if c.defines.iter().any(named_cd) {

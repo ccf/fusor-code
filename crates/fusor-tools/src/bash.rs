@@ -28,19 +28,25 @@ use crate::{Tool, ToolCtx, ToolOutput, lock, parse};
 
 /// The environment for `command` run from `cwd`: [`child_env`] of the parent, stripped as a
 /// sidekick's is (remote credentials kept only with `keepRemoteCredentials`, as for gate
-/// children) when the command may run in the tasks root (review D2).
+/// children) when the command may run in the tasks root (review D2), with `PWD` set to
+/// `cwd`.
 fn command_env(
     ctx: &ToolCtx,
     command: &str,
     cwd: &Path,
 ) -> std::collections::BTreeMap<String, String> {
     let parent = ctx.parent_env();
-    match ctx.tasks_dir() {
+    let mut env = match ctx.tasks_dir() {
         Some(tasks) if in_tasks_dir(command, cwd, &tasks, &parent) => {
             crate::task_env::stripped_env(&parent, ctx.keep_remote())
         }
         _ => child_env(&parent),
-    }
+    };
+    // Bash starts in the directory `PWD` names if that is the one it runs in, and a
+    // logical `cd ..` then follows that name; the policy judged the command from `cwd`
+    // (PR #55 review).
+    env.insert("PWD".into(), cwd.to_string_lossy().into_owned());
+    env
 }
 
 /// Whether `command`, run from `cwd`, may run in the tasks root, erring toward yes:

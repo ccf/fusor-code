@@ -21,12 +21,18 @@ const STARTUP_FILES: [&str; 2] = ["BASH_ENV", "ENV"];
 /// Variables that change how `cd` moves the shell.
 const SHELL_STATE: [&str; 3] = ["CDPATH", "SHELLOPTS", "BASHOPTS"];
 
-/// Whether `name` exports a shell function named `cd`, `pushd` or `popd`, in either form
+/// Whether `name` exports a shell function named `cd`, `pushd` or `popd`, or `builtin`,
+/// `command` or `enable`, through which a command reaches those builtins, in either form
 /// Bash has used (`BASH_FUNC_cd%%`, and the older `BASH_FUNC_cd()`).
 fn overrides_dir_builtin(name: &str) -> bool {
     name.strip_prefix("BASH_FUNC_")
         .and_then(|f| f.strip_suffix("%%").or_else(|| f.strip_suffix("()")))
-        .is_some_and(|f| matches!(f, "cd" | "pushd" | "popd"))
+        .is_some_and(|f| {
+            matches!(
+                f,
+                "cd" | "pushd" | "popd" | "builtin" | "command" | "enable"
+            )
+        })
 }
 
 /// Git configuration added at command-line scope, which repository config cannot override.

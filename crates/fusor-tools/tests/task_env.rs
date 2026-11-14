@@ -305,6 +305,8 @@ fn sidekick_env_drops_shell_options_and_directory_functions() {
         ("CDPATH", ".."),
         ("BASH_FUNC_cd%%", "() {  :\n}"),
         ("BASH_FUNC_popd()", "() {  :\n}"),
+        ("BASH_FUNC_builtin%%", "() {  :\n}"),
+        ("BASH_FUNC_command()", "() {  :\n}"),
         ("BASH_FUNC_mytool%%", "() {  :\n}"),
     ]
     .into_iter()
@@ -317,6 +319,8 @@ fn sidekick_env_drops_shell_options_and_directory_functions() {
         "CDPATH",
         "BASH_FUNC_cd%%",
         "BASH_FUNC_popd()",
+        "BASH_FUNC_builtin%%",
+        "BASH_FUNC_command()",
     ] {
         assert!(!env.contains_key(gone), "{gone} reached the sidekick");
     }

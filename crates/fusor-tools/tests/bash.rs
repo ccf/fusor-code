@@ -968,8 +968,22 @@ fn child_env_drops_exported_directory_functions_only() {
         "BASH_FUNC_pushd()",
         "BASH_FUNC_popd%%",
         "BASH_FUNC_popd()",
+        // These reach the builtin `cd` (`builtin cd`, `command cd`, `enable`).
+        "BASH_FUNC_builtin%%",
+        "BASH_FUNC_builtin()",
+        "BASH_FUNC_command%%",
+        "BASH_FUNC_command()",
+        "BASH_FUNC_enable%%",
+        "BASH_FUNC_enable()",
     ];
-    let kept = ["BASH_FUNC_mytool%%", "BASH_FUNC_cdx%%", "BASH_FUNC_xcd()"];
+    let kept = [
+        "BASH_FUNC_mytool%%",
+        "BASH_FUNC_cdx%%",
+        "BASH_FUNC_xcd()",
+        "BASH_FUNC_builtins%%",
+        "BASH_FUNC_mycommand()",
+        "BASH_FUNC_enabled%%",
+    ];
     let mut parent = map(&[]);
     for n in dropped.iter().chain(&kept) {
         parent.insert(n.to_string(), "() {  :\n}".to_string());
@@ -981,4 +995,27 @@ fn child_env_drops_exported_directory_functions_only() {
     for n in kept {
         assert!(child.contains_key(n), "{n} was dropped");
     }
+}
+
+/// PR #55 review: a command starts with `PWD` naming the directory it is launched in, as
+/// the policy judged it, so an inherited `PWD` naming that directory through another link
+/// does not decide where a logical `cd ..` goes.
+#[tokio::test]
+async fn bash_sets_pwd_to_the_judged_directory() {
+    let mut f = fixture();
+    let real = f.base.join("real/inner");
+    std::fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(&real, f.root.join("lnk")).unwrap();
+    std::os::unix::fs::symlink(&real, f.base.join("other")).unwrap();
+    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    let other = f.base.join("other");
+    f.ctx = f
+        .ctx
+        .with_parent_env(map(&[("PATH", &path), ("PWD", other.to_str().unwrap())]));
+    *f.ctx.cwd.lock().unwrap() = f.root.join("lnk");
+    let out = f.call("Bash", json!({ "command": "cd .. && pwd" })).await;
+    assert!(
+        out.content.lines().any(|l| l == f.root.to_str().unwrap()),
+        "{out:?}"
+    );
 }

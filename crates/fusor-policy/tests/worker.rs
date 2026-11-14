@@ -2850,6 +2850,14 @@ fn and_or_lists_make_a_cd_certain_only_where_it_must_have_run() {
         // With the builtin off, `cd x` runs an external `cd` that moves nothing; `enable cd`
         // turns it back on, and the next cd reaches the sibling's work directory.
         "enable -n cd; cd x && enable cd && cd ../state/tasks/s1/t2/work && rm f".to_owned(),
+        // A function named `builtin`, `command` or `enable` turns `builtin cd x` into
+        // nothing: the shell stays in `repo` and the next cd reaches the sibling (real
+        // Bash 3.2 agrees).
+        "builtin() { :; }; builtin cd x && cd ../state/tasks/s1/t2/work && rm f".to_owned(),
+        "function builtin { :; }; builtin cd x && cd ../state/tasks/s1/t2/work && rm f".to_owned(),
+        "command() { :; }; command cd x && cd ../state/tasks/s1/t2/work && rm f".to_owned(),
+        "function command { :; }; command cd x && cd ../state/tasks/s1/t2/work && rm f".to_owned(),
+        "enable() { :; }; builtin cd x && cd ../state/tasks/s1/t2/work && rm f".to_owned(),
         // A nested script, a group or a function's status is its last command's, not the
         // cd's (PR #55, Greptile): `cd missing` fails and `cd ..` runs in `repo`.
         format!("eval 'cd missing; (( 1 ))' && cd .. && {r}"),
