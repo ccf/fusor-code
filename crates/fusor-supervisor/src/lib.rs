@@ -32,6 +32,6 @@ mod tools;
 pub use admit::{QUOTES_A_NONCE, Refusal};
 pub use limits::Limits;
 pub use supervisor::{
-    PREPARING_COPY, ReloadPolicy, SidekickConfig, Supervisor, SupervisorDeps, SupervisorError,
-    result_cap,
+    IdleHook, PREPARING_COPY, ReloadPolicy, SidekickConfig, Supervisor, SupervisorDeps,
+    SupervisorError, result_cap,
 };

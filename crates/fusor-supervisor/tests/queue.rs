@@ -7,6 +7,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use common::sup::*;
@@ -16,10 +17,12 @@ use fusor_agent::{Answer, Asker, Pause};
 use fusor_git::{BorrowerFactory, CheckoutFactory, TasksRoot};
 use fusor_protocol::journal::{AnswerSource, JournalEntry, RecordedAnswer};
 use fusor_protocol::task::{Flag, GitSha, ProtectedClass, TaskBrief, TaskId, TaskState};
+use fusor_supervisor::IdleHook;
 use fusor_supervisor::Limits;
 use fusor_supervisor::queue::{MergeQueue, QueueDeps};
 use fusor_tools::LocalExec;
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 /// Every `TaskMoved` as `(task, from, to, event)`.
@@ -134,6 +137,19 @@ async fn until_event(h: &H, needle: &str) -> String {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// A test hook that marks `started` and then waits for `release`, whatever the task's
+/// cancel token says.
+fn held(started: &Arc<AtomicBool>, release: &Arc<Notify>) -> IdleHook {
+    let (s, r) = (started.clone(), release.clone());
+    Box::new(move |_| {
+        let (s, r) = (s.clone(), r.clone());
+        Box::pin(async move {
+            s.store(true, Ordering::SeqCst);
+            r.notified().await
+        })
+    })
 }
 
 /// The integration tip.
@@ -994,6 +1010,38 @@ async fn takeover_without_gate_merges_flagged_ungated() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn takeover_flags_are_the_tasks_before_the_queue_takes_it() {
+    // The queue may take a finished takeover the moment it moves into Merge queue, before
+    // the takeover's result is handed back: the merge is judged on the takeover's flags.
+    let h = H::new(Opts::default()).await;
+    h.router.sidekick("t1", vec![call("r1", "Report", json!({"claimed_status": "blocked", "findings": [], "open_questions": ["how?"], "notes": "stuck"}))]);
+    let s = h.add_step("write done.txt").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    until_state(&h, 1, TaskState::LeadDecision).await;
+    let out = review(&h, "take_over", "t1", json!({})).await;
+    assert!(!out.is_error, "{}", out.content);
+    std::fs::write(h.task_dir(1).join("work/done.txt"), "done\n").unwrap();
+    h.sup.clear_acceptance_for_tests(TaskId(1));
+    // The result waits until the merge has read its entry (its intent is journalled).
+    let (started, release) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+    h.sup.set_before_takeover_result(held(&started, &release));
+    let out = review(&h, "finish_takeover", "t1", json!({})).await;
+    assert!(!out.is_error, "{}", out.content);
+    until("t1's merge intent", || {
+        merge_records(&h.journal()).contains(&("intent", TaskId(1)))
+    })
+    .await;
+    assert!(started.load(Ordering::SeqCst));
+    release.notify_one();
+    until_state(&h, 1, TaskState::Merged).await;
+    let landed = h.sup.merged_for_landing();
+    assert_eq!(landed.len(), 1);
+    for f in [Flag::SelfReviewed, Flag::Ungated] {
+        assert!(landed[0].flags.contains(&f), "{f:?}: {:?}", landed[0].flags);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn merged_task_dir_is_deleted_and_unpinned() {
     let h = H::new(Opts::default()).await;
     to_review(&h, "t1", &[("done.txt", "done\n")], "test -f done.txt").await;
@@ -1293,6 +1341,42 @@ async fn restart_from_the_merge_queue_withdraws_then_discards() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_waits_for_a_running_merge_to_stop() {
+    // A merge that cannot stop at once (held at its start, past the cancel token) still runs
+    // when the restart discards: discard waits for it, and keeps the directory, pin and refs
+    // the merge reads when it does not stop within the wait.
+    let h = H::new(Opts::default()).await;
+    h.sup.set_merge_wait_for_tests(Duration::from_secs(1));
+    let (started, release) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+    h.sup.set_merge_start(held(&started, &release));
+    to_review(&h, "t1", &[("a.txt", "a\n")], "test -f a.txt").await;
+    let before = tip(&h);
+    accept(&h, "t1").await;
+    until("t1's merge to start", || started.load(Ordering::SeqCst)).await;
+    change_policy(&h).await;
+    let out = review(&h, "rebrief", "t1", json!({})).await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Cancelled));
+    // The merge still runs, so nothing it reads is gone.
+    assert_eq!(h.sup.merging_for_tests(), Some(TaskId(1)));
+    assert!(h.task_dir(1).is_dir());
+    let session = h.lead_id();
+    let pin = format!("refs/fusor/base/{session}/t1");
+    assert!(h.repo.harness.resolve(&pin).unwrap().is_some());
+    let captures = format!("refs/fusor/capture/{session}/t1");
+    assert!(!h.repo.harness.for_each_ref(&captures).unwrap().is_empty());
+    assert!(h.journal().iter().any(|e| matches!(
+        e,
+        JournalEntry::Reconciled { report } if report.contains("t1 restart")
+    )));
+    // Let go, the merge sees the task cancelled and stops without merging.
+    release.notify_one();
+    until("t1's merge to stop", || h.sup.merging_for_tests().is_none()).await;
+    assert!(merge_records(&h.journal()).is_empty());
+    assert_eq!(tip(&h), before);
+}
+
 // ---- the lead's wait ----
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1351,6 +1435,43 @@ async fn the_leads_wait_wakes_when_an_entry_settles() {
             "{text}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_leads_wait_covers_a_merge_between_its_move_and_event() {
+    // Merged, and its event not yet queued: no task advances, none awaits the lead, yet the
+    // merge still runs, so the wait goes on until its event arrives.
+    let h = H::new(Opts::default()).await;
+    let (started, release) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+    h.sup.set_before_merged_event(held(&started, &release));
+    h.sup.hold_queue_for_tests(true);
+    to_review(&h, "t1", &[("a.txt", "a\n")], "test -f a.txt").await;
+    accept(&h, "t1").await;
+    drain(&h).await;
+    let inbox = h.inbox.clone();
+    let mut wait =
+        tokio::spawn(async move { inbox.wait(Pause::EndTurn, &CancellationToken::new()).await });
+    h.sup.hold_queue_for_tests(false);
+    until("t1's merged event to be held", || {
+        started.load(Ordering::SeqCst)
+    })
+    .await;
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Merged));
+    // The move to Merged woke the wait; it waits on.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), &mut wait)
+            .await
+            .is_err(),
+        "the lead's wait ended before the merge's event"
+    );
+    release.notify_one();
+    let ev = tokio::time::timeout(Duration::from_secs(60), wait)
+        .await
+        .expect("the wait woke")
+        .unwrap()
+        .expect("events");
+    let text: String = ev.iter().map(|e| e.text.clone()).collect();
+    assert!(text.contains("task=\"t1\" state=\"merged\""), "{text}");
 }
 
 // ---- reconcile ----

@@ -62,7 +62,7 @@ const ADVANCE_TRIES: usize = 5;
 const GOAL_CHARS: usize = 200;
 
 /// How long a cancel or restart waits for a merge of its task to stop.
-const MERGE_WAIT: Duration = Duration::from_secs(60);
+pub(crate) const MERGE_WAIT: Duration = Duration::from_secs(60);
 
 /// A merge the queue finished, handed to landing (Task 18), or returned by
 /// [`MergeQueue::finish_pending`] for Task 19 to record as a Held landing.
@@ -433,21 +433,28 @@ impl Supervisor {
     /// entry that waits for an answer nobody could give (they ask again now), and wakes it.
     pub(crate) fn enqueue_locked(&self, st: &mut State, task: TaskId) {
         st.queue.entries.push_back(task);
+        Self::requeue_deferred_locked(st);
+        self.queue_wake.notify_one();
+    }
+
+    /// Puts every entry that waits for an answer nobody could give back at the end of the
+    /// queue, to ask again; `true` if there was one.
+    fn requeue_deferred_locked(st: &mut State) -> bool {
         let deferred: Vec<TaskId> = st
             .tasks
             .values()
-            .filter(|t| t.merge_deferred && t.state == TaskState::MergeQueue && t.id != task)
+            .filter(|t| t.merge_deferred && t.state == TaskState::MergeQueue)
             .map(|t| t.id)
             .collect();
-        for id in deferred {
-            if let Some(t) = st.tasks.get_mut(&id) {
+        for id in &deferred {
+            if let Some(t) = st.tasks.get_mut(id) {
                 t.merge_deferred = false;
             }
-            if !st.queue.entries.contains(&id) {
-                st.queue.entries.push_back(id);
+            if !st.queue.entries.contains(id) {
+                st.queue.entries.push_back(*id);
             }
         }
-        self.queue_wake.notify_one();
+        !deferred.is_empty()
     }
 
     /// Withdraws `task`'s entry, which has left Merge queue.
@@ -514,9 +521,9 @@ impl Supervisor {
 
     /// Waits until no merge of `task` runs: one that saw the task leave Merge queue stops at
     /// its next step, and its gate run is killed through the task's cancel token. `false` if
-    /// it is still running after [`MERGE_WAIT`].
+    /// it is still running after [`MERGE_WAIT`] (or the wait a test set).
     pub(crate) async fn wait_merge_end(&self, task: TaskId) -> bool {
-        let end = tokio::time::Instant::now() + MERGE_WAIT;
+        let end = tokio::time::Instant::now() + *lock(&self.merge_wait);
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
@@ -561,6 +568,25 @@ impl Supervisor {
         *lock(&self.before_advance) = Some(hook);
     }
 
+    /// Runs `hook` as the queue starts an entry, before it reads the entry and whatever the
+    /// task's cancel token says, for tests.
+    #[doc(hidden)]
+    pub fn set_merge_start(&self, hook: crate::supervisor::IdleHook) {
+        *lock(&self.merge_start) = Some(hook);
+    }
+
+    /// Runs `hook` between a merge's move to Merged and its event to the lead, for tests.
+    #[doc(hidden)]
+    pub fn set_before_merged_event(&self, hook: crate::supervisor::IdleHook) {
+        *lock(&self.before_merged_event) = Some(hook);
+    }
+
+    /// Sets how long a restart or cancel waits for a merge of its task to stop, for tests.
+    #[doc(hidden)]
+    pub fn set_merge_wait_for_tests(&self, wait: Duration) {
+        *lock(&self.merge_wait) = wait;
+    }
+
     /// The merges handed to landing so far, in order (Task 18 takes them).
     pub fn merged_for_landing(&self) -> Vec<MergedEntry> {
         lock(&self.state).queue.for_landing.clone()
@@ -602,6 +628,10 @@ impl Supervisor {
 
     /// Steps 0 to 7 for task `id`.
     async fn merge_entry(self: &Arc<Self>, id: TaskId) {
+        let hook = lock(&self.merge_start).as_ref().map(|h| h(id));
+        if let Some(h) = hook {
+            h.await;
+        }
         let Some(e) = self.entry(id) else { return };
         let Some(head) = e.head.clone() else {
             self.merge_failed(
@@ -1423,6 +1453,10 @@ impl Supervisor {
         }
         for l in &logs {
             lines.push_str(&format!("\ngate log {}: {}", l.label, l.blob));
+        }
+        let hook = lock(&self.before_merged_event).as_ref().map(|h| h(id));
+        if let Some(h) = hook {
+            h.await;
         }
         self.task_event(id, TaskState::Merged, &lines, Vec::new());
         self.retire(id).await;

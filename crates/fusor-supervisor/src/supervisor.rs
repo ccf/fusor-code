@@ -281,6 +281,15 @@ pub struct Supervisor {
     pub(crate) queue_wake: Arc<Notify>,
     /// Run by the merge queue between an entry's `MergeIntent` and its advance, for tests.
     pub(crate) before_advance: Mutex<Option<IdleHook>>,
+    /// Run by the merge queue as it starts an entry, before anything else and whatever the
+    /// task's cancel token says, for tests.
+    pub(crate) merge_start: Mutex<Option<IdleHook>>,
+    /// Run by the merge queue between a merge's move to Merged and its event, for tests.
+    pub(crate) before_merged_event: Mutex<Option<IdleHook>>,
+    /// Run by a takeover's finish between its move and its result, for tests.
+    pub(crate) before_takeover_result: Mutex<Option<IdleHook>>,
+    /// How long a restart or cancel waits for a merge of the task to stop.
+    pub(crate) merge_wait: Mutex<std::time::Duration>,
     /// A task whose sidekick policy a rebuild cannot build, for tests.
     worker_fault: Mutex<Option<TaskId>>,
 }
@@ -464,6 +473,10 @@ impl Supervisor {
             flags_fault: Mutex::new(None),
             queue_wake: Arc::new(Notify::new()),
             before_advance: Mutex::new(None),
+            merge_start: Mutex::new(None),
+            before_merged_event: Mutex::new(None),
+            before_takeover_result: Mutex::new(None),
+            merge_wait: Mutex::new(crate::queue::MERGE_WAIT),
             worker_fault: Mutex::new(None),
             lead: deps.lead,
         });
@@ -645,6 +658,12 @@ impl Supervisor {
     #[doc(hidden)]
     pub fn set_before_delivery(&self, hook: IdleHook) {
         *lock(&self.before_delivery) = Some(hook);
+    }
+
+    /// Runs `hook` between a takeover finish's move and its result, for tests.
+    #[doc(hidden)]
+    pub fn set_before_takeover_result(&self, hook: IdleHook) {
+        *lock(&self.before_takeover_result) = Some(hook);
     }
 
     /// Hands `report` back for `task` without a citation check, as a path that skipped one
