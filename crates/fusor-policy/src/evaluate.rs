@@ -571,6 +571,20 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     let mut cwds = ts_track.cwds.clone();
     cwds.extend(gate_track.cwds.iter().cloned());
     let mut asks: Vec<(AskKind, String)> = Vec::new();
+    // A script handed to a shell that cannot be parsed: what it runs is not known.
+    if let Some((c, why)) = cmds
+        .iter()
+        .find_map(|c| c.unparsed_script.as_ref().map(|w| (c, w)))
+    {
+        let why = format!(
+            "`{}` hands a shell a script that cannot be parsed safely: {why}",
+            show(c)
+        );
+        if plan {
+            return Outcome::Deny(format!("plan mode runs only read-only commands, and {why}"));
+        }
+        asks.push((AskKind::Sticky, why));
+    }
     // Too many words to judge each as the command a wrapper runs (PR #50 review).
     if let Some(c) = cmds.iter().find(|c| too_many_candidates(&c.argv)) {
         asks.push((

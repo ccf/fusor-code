@@ -4471,6 +4471,48 @@ fn long_commands_keep_their_deny() {
     };
     let p = policy(rules, PermissionMode::Default, false);
     assert_bash(&p, &format!("env --weird {}ls", "x ".repeat(200)), "deny");
+    // A nested shell past the cap is judged too (re-review of e53f424), in Default mode
+    // and under bypass.
+    for mode in [PermissionMode::Default, PermissionMode::BypassPermissions] {
+        let rules = Rules {
+            deny: vec![("Bash(rm *)", Scope::User)],
+            ..allow(&["Bash(*)"])
+        };
+        let p = policy(rules, mode, false);
+        for cmd in [
+            format!("env --weird {}sh -c 'echo; rm a'", "x ".repeat(100)),
+            format!("env --weird {}eval 'echo; rm a'", "x ".repeat(100)),
+            format!("{}sh -c 'echo; rm a'", "nohup ".repeat(200)),
+            format!("env --weird {}bash -c 'echo; rm a'", "x ".repeat(100)),
+            format!("env --weird {}env -S 'rm a'", "x ".repeat(100)),
+            format!("env --weird {}trap 'rm a' EXIT", "x ".repeat(100)),
+            // An unparseable script, or more scripts than are parsed, matches outright.
+            format!("env --weird {}sh -c 'rm a; ('", "x ".repeat(100)),
+            format!(
+                "env --weird {}{}",
+                "x ".repeat(100),
+                (0..12)
+                    .map(|i| format!("sh -c 'echo {i}' "))
+                    .collect::<String>()
+            ),
+        ] {
+            assert_bash(&p, &cmd, "deny");
+        }
+    }
+    let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+    for cmd in [
+        format!("env --weird {}sh -c 'git push'", "x ".repeat(100)),
+        format!("env --weird {}eval 'git push'", "x ".repeat(100)),
+        format!("{}sh -c 'git push'", "nohup ".repeat(200)),
+        // Unparseable past the cap: the class holds outright.
+        format!("env --weird {}sh -c 'git push; ('", "x ".repeat(100)),
+    ] {
+        let got = bash(&p, &cmd);
+        assert!(
+            kind(&got) != "allow" && reason(&got).contains("Denied class"),
+            "{cmd:?} gave {got:?}"
+        );
+    }
     // Judged at once.
     let p = deny_rm_allow_all();
     let cmd = format!("env --weird {}rm a", "x ".repeat(10_000));
@@ -4507,4 +4549,31 @@ fn deny_rules_see_through_runners() {
     let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
     assert_denied_class(&p, "uv run git push");
     assert_denied_class(&p, &format!("{}git push", "uv run ".repeat(20)));
+}
+
+/// A script handed to a shell that cannot be parsed needs a person, but deny rules still
+/// apply to the command as written, so it is never weaker than a Deny the outer command
+/// earns.
+#[test]
+fn unparseable_nested_scripts_keep_the_outer_deny() {
+    let rules = Rules {
+        deny: vec![("Bash(*rm *)", Scope::User)],
+        ..allow(&["Bash(*)"])
+    };
+    let p = policy(rules, PermissionMode::Default, false);
+    for cmd in [
+        "nohup sh -c 'rm a; ('",
+        "./nohup sh -c 'rm a; ('",
+        "env -P /bin sh -c 'rm a; ('",
+        "sh -c 'rm a; ('",
+    ] {
+        assert_bash(&p, cmd, "deny");
+    }
+    for mode in [PermissionMode::Default, PermissionMode::BypassPermissions] {
+        let p = policy(allow(&["Bash(*)"]), mode, false);
+        assert_bash(&p, "nohup sh -c 'ls; ('", "ask");
+        assert_bash(&p, "sh -c 'ls; ('", "ask");
+    }
+    let p = policy(Rules::default(), PermissionMode::Plan, false);
+    assert_bash(&p, "sh -c 'ls; ('", "deny");
 }

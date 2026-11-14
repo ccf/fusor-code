@@ -27,6 +27,10 @@ pub struct SimpleCommand {
     /// It sits in a loop or a function body, so it may run more than once, or later than
     /// its place in the list.
     pub repeats: bool,
+    /// A script it hands to a shell (`sh -c`, `eval`, ...) could not be parsed, and why.
+    /// What that script runs is not known, so it needs a person; deny rules and the
+    /// Denied class still judge the command as written.
+    pub unparsed_script: Option<String>,
 }
 
 /// A redirect such as `> out` (`op` `>`, `target` `out`) or `2>&1` (`>&`, `1`). For a
@@ -149,19 +153,39 @@ fn push_with_children(
     if depth > MAX_NESTING {
         return Err(unparseable("commands are nested too deeply"));
     }
+    let mut c = c;
     let nested = nested_script(&c.argv);
+    let (tail, _) = tail_scripts(&c.argv);
     let execs = exec_commands(&c.argv);
     // A trap action may run any number of times, whenever its signal arrives.
     let repeats = c.repeats
         || strip_wrappers(&c.argv, Strip::All)
             .first()
             .is_some_and(|n| basename(n) == "trap");
+    // A nested script that does not parse marks the command rather than failing the whole
+    // reading, so deny rules still judge the command as written.
+    let children = match nested.map(|script| split_nested(&script, depth + 1)) {
+        Some(Ok(cmds)) => cmds,
+        Some(Err(e)) => {
+            c.unparsed_script = Some(e.reason);
+            Vec::new()
+        }
+        None => Vec::new(),
+    };
     out.push(c);
-    if let Some(script) = nested {
-        out.extend(split_nested(&script, depth + 1)?.into_iter().map(|mut n| {
-            n.repeats |= repeats;
-            n
-        }));
+    out.extend(children.into_iter().map(|mut n| {
+        n.repeats |= repeats;
+        n
+    }));
+    // Scripts past the candidates read in full; one that does not parse here is left
+    // to [`tail_scripts`]' "unjudged", which deny rules and the Denied class match.
+    for script in tail {
+        if let Ok(cmds) = split_nested(&script, depth + 1) {
+            out.extend(cmds.into_iter().map(|mut n| {
+                n.repeats |= repeats;
+                n
+            }));
+        }
     }
     for argv in execs {
         // `find -exec` and `fd -x` fill in file names at run time.
@@ -1402,6 +1426,38 @@ pub(crate) fn overflow_tail(argv: &[String]) -> (usize, &[String]) {
         }
         _ => (argv.len(), &[]),
     }
+}
+
+/// How many scripts past the candidates read in full are parsed and judged.
+const MAX_TAIL_SCRIPTS: usize = 8;
+
+/// The scripts that later words past [`command_candidates`]' cap may hand to a shell
+/// (`sh -c`, `eval`, `trap`, `env -S`, by folded name), parsed and judged as nested
+/// commands, up to [`MAX_TAIL_SCRIPTS`]; and whether some script was not judged (more
+/// of them, or one that does not parse), which deny rules and the Denied class then
+/// match outright (re-review of PR #50).
+pub(crate) fn tail_scripts(argv: &[String]) -> (Vec<String>, bool) {
+    let (at, tail) = overflow_tail(argv);
+    let mut scripts: Vec<String> = Vec::new();
+    let mut unjudged = false;
+    for k in 0..tail.len() {
+        let name = basename(&tail[k]);
+        if !(SHELLS.contains(&name.as_str()) || matches!(name.as_str(), "eval" | "trap" | "env")) {
+            continue;
+        }
+        let Some(script) = nested_script_of(&argv[at + k..]) else {
+            continue;
+        };
+        if scripts.contains(&script) {
+            continue;
+        }
+        if scripts.len() >= MAX_TAIL_SCRIPTS || split_commands(&script).is_err() {
+            unjudged = true;
+            break;
+        }
+        scripts.push(script);
+    }
+    (scripts, unjudged)
 }
 
 /// How many later words [`command_candidates`] reads as possible commands. Past it,

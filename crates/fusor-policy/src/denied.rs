@@ -2,7 +2,7 @@
 
 use crate::shell::{
     SimpleCommand, Strip, basename, command_candidates, is_dynamic, is_short_cluster,
-    overflow_tail, strip_wrappers,
+    overflow_tail, strip_wrappers, tail_scripts,
 };
 
 const GIT_PUSH: &str = "git push";
@@ -29,6 +29,10 @@ fn tool_class(c: &SimpleCommand) -> Option<&'static str> {
     // review, Greptile round 3): a word naming a Denied-class tool, or one run as another
     // user, is judged with the rest of the line, up to a bound past which it counts.
     let (at, tail) = overflow_tail(&c.argv);
+    // A script past the cap that was not parsed and judged may run anything.
+    if !tail.is_empty() && tail_scripts(&c.argv).1 {
+        return Some(UNJUDGED_SCRIPT);
+    }
     let mut hits = 0;
     for (k, w) in tail.iter().enumerate() {
         let name = basename(w);
@@ -53,6 +57,7 @@ fn tool_class(c: &SimpleCommand) -> Option<&'static str> {
 /// as one.
 const MAX_TAIL_TOOLS: usize = 64;
 const TOO_MANY_TOOLS: &str = "a Denied-class tool among more words than are judged";
+const UNJUDGED_SCRIPT: &str = "a script among more words than are judged";
 
 fn tool_class_of(argv: &[String]) -> Option<&'static str> {
     let (name, args) = argv.split_first()?;

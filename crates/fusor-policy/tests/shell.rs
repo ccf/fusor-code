@@ -576,7 +576,6 @@ fn r6_control_characters_and_escaped_comments_are_unparseable() {
         "ls\u{b}rm x",
         "ls\u{1}",
         "ls\u{7f}",
-        "bash -c $'ls\\r'",
         "echo \\ #; git push origin main",
         "echo \\\t#; touch /tmp/PWN",
     ] {
@@ -585,6 +584,10 @@ fn r6_control_characters_and_escaped_comments_are_unparseable() {
             "{cmd:?} should be unparseable"
         );
     }
+    // A nested script that does not parse marks its command, which then needs a person,
+    // rather than failing the whole reading, so deny rules still judge the outer command.
+    let marked = split_commands("bash -c $'ls\\r'").unwrap();
+    assert!(marked[0].unparsed_script.is_some(), "{marked:?}");
     // An escaped backslash before the blank leaves a real comment, and tree-sitter reads
     // an escaped blank after one as Bash does.
     assert_eq!(argvs("echo \\\\ # x"), [vec!["echo", "\\"]]);
