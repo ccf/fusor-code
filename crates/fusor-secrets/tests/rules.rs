@@ -380,3 +380,56 @@ fn a_match_that_starts_inside_a_known_value_s_extension_is_covered() {
         (1, text.len() - " after".len())
     );
 }
+
+#[test]
+fn a_known_value_inside_a_longer_one_is_redacted_whole() {
+    let scanner = Scanner::new(KnownSecrets::from_env(
+        &env(&[
+            ("DB_PASSWORD", "s3cretpassw0rd"),
+            (
+                "DB_URL_SECRET",
+                "postgres://app:s3cretpassw0rd@db.internal/prod",
+            ),
+        ]),
+        &[],
+    ));
+    let text = "url=postgres://app:s3cretpassw0rd@db.internal/prod done";
+    let redacted = scanner.redact(text);
+    assert_eq!(redacted.text, "url=[redacted: DB_URL_SECRET] done");
+    for hits in [redacted.hits, scanner.known_hits(text)] {
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(
+            (hits[0].kind.as_str(), hits[0].start, hits[0].end),
+            ("DB_URL_SECRET", 4, text.len() - " done".len())
+        );
+    }
+}
+
+#[test]
+fn an_input_that_ends_in_a_secret_reports_it() {
+    let scanner = Scanner::new(KnownSecrets::from_env(
+        &env(&[("MY_TOKEN", "s3cretvalue99")]),
+        &[],
+    ));
+    let text = "curl -H x:s3cretvalue99";
+    for hits in [scanner.scan(text), scanner.known_hits(text)] {
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(
+            (hits[0].kind.as_str(), hits[0].start, hits[0].end),
+            ("MY_TOKEN", 10, text.len())
+        );
+    }
+    let redacted = scanner.redact(text);
+    assert_eq!(redacted.text, "curl -H x:[redacted: MY_TOKEN]");
+    assert_eq!(redacted.hits.len(), 1);
+
+    let text = common::unsplit(&format!("t=ghp_%%{}", "A".repeat(36)));
+    let redacted = scanner.redact(&text);
+    assert_eq!(redacted.text, "t=[redacted: github_token]");
+    assert_eq!(redacted.hits.len(), 1, "{:?}", redacted.hits);
+    assert_eq!(
+        (redacted.hits[0].start, redacted.hits[0].end),
+        (2, text.len())
+    );
+    assert_eq!(scanner.scan(&text), redacted.hits);
+}
