@@ -1225,6 +1225,49 @@ async fn reconcile_holds_merges_and_queued_landings_no_record_covers() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_final_left_queued_needs_no_reconcile_and_still_applies() {
+    // PR #59: a `-p` crash between the Final's `LandingQueued` and its run leaves it Queued.
+    // Repair leaves a Final alone, so the listing must not ask for reconcile, which would
+    // make `fusor land apply` refuse it forever.
+    let h = H::new(Opts {
+        attended: false,
+        land: fusor_protocol::journal::LandMode::InPlace,
+        ..Opts::default()
+    })
+    .await;
+    merge(&h, "t1", &[("a.txt", "a\n")], false).await;
+    let id = h.sup.land_final().unwrap();
+    let c = crash(h).await;
+    let needs = |c: &Crashed| {
+        fusor_supervisor::landing::journal_landings(&c.journal())
+            .unwrap()
+            .needs_reconcile
+    };
+    assert!(!needs(&c));
+    c.reconcile(false).await;
+    assert!(!needs(&c));
+    assert_eq!(c.landings()[0].state, LandingState::Queued);
+    // The user's apply, as `fusor land apply` runs it, lands it.
+    let lock = c.repo.store.lock_session(&c.id()).unwrap().unwrap();
+    let l = fusor_supervisor::landing::Landings::open(
+        c.repo.store.clone(),
+        &lock,
+        c.repo.harness.clone(),
+        c.repo.repo.clone(),
+        &c.id(),
+    )
+    .unwrap();
+    let out = l
+        .resolve(id, Resolution::Apply, Resolver::User)
+        .await
+        .unwrap();
+    assert!(matches!(out, LandingOutcome::Landed { .. }), "{out:?}");
+    drop(l);
+    drop(lock);
+    assert_eq!(c.user_file("a.txt").as_deref(), Some("a\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn reconcile_drops_a_revert_pin_its_record_left() {
     // Review m7: a crash between `LandingReverted` and the unpin leaves the pin.
     let h = landed_xy().await;

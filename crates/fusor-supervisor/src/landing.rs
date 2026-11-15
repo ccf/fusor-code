@@ -4320,6 +4320,37 @@ mod tests {
     }
 
     #[test]
+    fn reconcile_settles_a_queued_merge_and_an_open_intent_but_not_a_queued_final() {
+        // PR #59: repair holds only a Queued `Merge`; a Queued `Final` is left for `fusor
+        // land apply`, so flagging it would refuse that apply forever.
+        let sha = GitSha::parse(&"b".repeat(40)).unwrap();
+        let info = |kind: LandingKind, state: LandingState| LandingInfo {
+            id: LandingId(1),
+            kind,
+            state,
+            flags: vec![],
+            landed: vec![],
+        };
+        let merge = || LandingKind::Merge {
+            task: TaskId(1),
+            commit: sha.clone(),
+        };
+        let fin = || LandingKind::Final {
+            tip: sha.clone(),
+            tasks: vec![TaskId(1)],
+        };
+        assert!(reconcile_settles(&info(merge(), LandingState::Queued)));
+        assert!(!reconcile_settles(&info(fin(), LandingState::Queued)));
+        assert!(reconcile_settles(&info(fin(), LandingState::Interrupted)));
+        assert!(reconcile_settles(&info(merge(), LandingState::Interrupted)));
+        assert!(!reconcile_settles(&info(merge(), LandingState::Landed)));
+        assert!(!reconcile_settles(&info(
+            fin(),
+            LandingState::Held(HoldReason::Requested)
+        )));
+    }
+
+    #[test]
     fn gitlinks_on_either_side_are_flagged_and_hold() {
         let changes = vec![
             change("vendor/lib", None, Some(MODE_GITLINK)),
