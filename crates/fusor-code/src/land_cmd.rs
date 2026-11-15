@@ -754,7 +754,7 @@ fn list_json(found: &Found) -> Value {
                 "flags": serde_json::to_value(&l.flags).unwrap_or_default(),
                 "paths": path_strings(&reason.map(hold_paths).unwrap_or_default()),
                 "landed_paths": path_strings(&l.landed),
-                "needs_reconcile": l.state == LandingState::Interrupted,
+                "needs_reconcile": landing::reconcile_settles(l),
             }));
         }
     }
@@ -786,6 +786,9 @@ fn list_text(found: &Found) -> String {
             let state = match &l.state {
                 LandingState::Held(r) => format!("held ({})", reason_text(r)),
                 LandingState::Interrupted => "interrupted (needs reconcile)".into(),
+                LandingState::Queued if landing::reconcile_settles(l) => {
+                    "queued (needs reconcile if its session has ended)".into()
+                }
                 other => state_name(other).into(),
             };
             out.push_str(&format!(
@@ -916,6 +919,32 @@ mod tests {
         };
         let text = list_text(&found);
         assert!(text.contains("still running"), "{text}");
+    }
+
+    #[test]
+    fn a_queued_merge_is_listed_as_needing_reconcile_once_its_session_ends() {
+        // PR #59: reconcile's repair holds a Merge left Queued in an ended session; in a
+        // running one it may be waiting its turn, which `list` cannot tell apart.
+        let (id, mut landings) = one_session(true, LandingState::Queued);
+        landings.landings[0].kind = LandingKind::Merge {
+            task: fusor_protocol::task::TaskId(1),
+            commit: fusor_protocol::task::GitSha::parse(&"b".repeat(40)).unwrap(),
+        };
+        let found = Found {
+            sessions: vec![Session {
+                id,
+                tag: id.tag(),
+                landings,
+            }],
+            errors: vec![],
+        };
+        let text = list_text(&found);
+        assert!(
+            text.contains("merge of t1  queued (needs reconcile if its session has ended)"),
+            "{text}"
+        );
+        let v = list_json(&found);
+        assert_eq!(v["landings"][0]["needs_reconcile"], true, "{v:#}");
     }
 
     #[test]

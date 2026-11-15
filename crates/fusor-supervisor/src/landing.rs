@@ -3687,10 +3687,21 @@ fn lock_recs(m: &Mutex<Vec<Rec>>) -> std::sync::MutexGuard<'_, Vec<Rec>> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JournalLandings {
     pub landings: Vec<LandingInfo>,
-    /// Whether reconcile has something to settle here: a landing or revert intent with no
-    /// terminal record (a revert intent followed by `RevertAbandoned` is settled), or a
-    /// merged task no landing covers, which reconcile records as a Held landing.
+    /// Whether reconcile has something to settle here: a landing [`reconcile_settles`], or a
+    /// merged task no landing covers, which reconcile records as a Held landing. In a session
+    /// still running, a queued merge may only be waiting its turn.
     pub needs_reconcile: bool,
+}
+
+/// Whether reconcile changes this landing of an ended session: a landing or revert intent
+/// with no terminal record (a revert intent followed by `RevertAbandoned` is settled), which
+/// it settles, or a `Merge` left Queued, which its repair holds `Reconciled`.
+pub fn reconcile_settles(l: &LandingInfo) -> bool {
+    match l.state {
+        LandingState::Interrupted => true,
+        LandingState::Queued => matches!(l.kind, LandingKind::Merge { .. }),
+        _ => false,
+    }
 }
 
 /// Folds a session's journal into its landings, for `fusor land list` (Task 22): it takes no
@@ -3707,10 +3718,7 @@ pub fn journal_landings(entries: &[JournalEntry]) -> Result<JournalLandings, Lan
             && fold.merges.contains_key(t)
     });
     let landings: Vec<LandingInfo> = fold.recs.iter().map(Rec::info).collect();
-    let needs_reconcile = uncovered
-        || landings
-            .iter()
-            .any(|l| l.state == LandingState::Interrupted);
+    let needs_reconcile = uncovered || landings.iter().any(reconcile_settles);
     Ok(JournalLandings {
         landings,
         needs_reconcile,

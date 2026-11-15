@@ -1182,7 +1182,15 @@ async fn reconcile_holds_merges_and_queued_landings_no_record_covers() {
     merge(&h, "t1", &[("a.txt", "a\n")], false).await;
     // t1's landing L1 is queued and never ran (no safe point before the crash).
     let c = crash(h).await;
+    // `fusor land list` reads it as needing reconcile, and reconcile clears that (PR #59).
+    let needs = |c: &Crashed| {
+        fusor_supervisor::landing::journal_landings(&c.journal())
+            .unwrap()
+            .needs_reconcile
+    };
+    assert!(needs(&c));
     let r = c.reconcile(false).await;
+    assert!(!needs(&c));
     let j = c.journal();
     let rl = reconciled_landings(&j);
     assert_eq!(rl.len(), 1, "{rl:?}");
@@ -1205,7 +1213,9 @@ async fn reconcile_holds_merges_and_queued_landings_no_record_covers() {
             .iter()
             .any(|e| matches!(e, JournalEntry::LandingQueued { .. }))
     );
+    assert!(needs(&c));
     c.reconcile(false).await;
+    assert!(!needs(&c));
     let rl = reconciled_landings(&c.journal());
     assert_eq!(rl.len(), 1, "{rl:?}");
     assert_eq!(rl[0].1, TaskId(1));
