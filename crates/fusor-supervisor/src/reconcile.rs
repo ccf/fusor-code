@@ -410,15 +410,25 @@ impl Session<'_> {
             .kill(&markers, &alone, session_dir.as_deref(), &entries, rep)
             .await;
         // Every adopted cgroup goes once its members are dead; one that cannot is reported.
-        for cg in markers
-            .iter()
-            .filter_map(|m| m.cgroup())
-            .chain(alone.iter())
-        {
-            if let Err(e) = cg.remove() {
-                rep.errors
-                    .push(format!("removing the cgroup {}: {e}", cg.dir().display()));
-            }
+        // Off the runtime: a removal waits up to seconds on a member still exiting.
+        let (m, a) = (markers.clone(), alone.clone());
+        let removed = tokio::task::spawn_blocking(move || {
+            m.iter()
+                .filter_map(|m| m.cgroup())
+                .chain(a.iter())
+                .filter_map(|cg| {
+                    cg.remove()
+                        .err()
+                        .map(|e| format!("removing the cgroup {}: {e}", cg.dir().display()))
+                })
+                .collect::<Vec<_>>()
+        })
+        .await;
+        match removed {
+            Ok(errors) => rep.errors.extend(errors),
+            Err(e) => rep
+                .errors
+                .push(format!("the cgroup removal task failed: {e}")),
         }
         killed?;
         // 2. Landing and revert intents.
