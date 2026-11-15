@@ -19,6 +19,7 @@ use fusor_git::task_fs::{self, TasksRoot};
 use fusor_git::{CheckoutFactory, GitError, HARNESS_IDENT, HarnessRepo, diff};
 use fusor_protocol::BlobRef;
 use fusor_protocol::task::{AcceptanceCommand, CheckOutcome, Flag, GitSha};
+use fusor_secrets::Scanner;
 use fusor_tools::reap::{Found, TaskMark, Unreadable, kill_marked};
 use fusor_tools::task_env::sidekick_env;
 use fusor_tools::{Exec, ExecOutcome, ExecSpec, ProcessGroups};
@@ -130,6 +131,20 @@ impl std::fmt::Debug for LogSink {
 /// matches only that. An `Err` (the journal failed) runs no command.
 pub type MarkJournal<'a> = &'a (dyn Fn(&TaskMark) -> Result<(), String> + Sync);
 
+/// What a [`CleanupHook`] runs: given the run's staging directory.
+pub type CleanupFn = Arc<dyn Fn(&Path) + Send + Sync>;
+
+/// Run with a gate run's staging directory just before the run cleans it up, so a test can
+/// read the staged logs while they still exist.
+#[derive(Clone)]
+pub struct CleanupHook(pub CleanupFn);
+
+impl std::fmt::Debug for CleanupHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CleanupHook")
+    }
+}
+
 /// One gate run, built by the supervisor from the next `<n>` after journalling `GateRun`
 /// (Ruling 83).
 #[derive(Debug, Clone)]
@@ -155,6 +170,11 @@ pub struct GateRun {
     /// The task's cancel token, if any: once it fires, the command running is killed by the
     /// run's mark and no later command runs (each is `Infra`); cleanup runs as usual.
     pub cancel: Option<tokio_util::sync::CancellationToken>,
+    /// Redacts every log before its first byte reaches the staged file, and again as it is
+    /// copied to `logs` (Ruling S10).
+    pub scanner: Arc<Scanner>,
+    /// Run with the staging directory just before the clean-up (tests).
+    pub cleanup_hook: Option<CleanupHook>,
 }
 
 impl GateRun {
@@ -447,6 +467,9 @@ pub async fn run_gates(
                 }
             }
             let (root, dir, staging) = (run.root.clone(), run.run_dir.clone(), run.staging_dir());
+            if let Some(CleanupHook(hook)) = &run.cleanup_hook {
+                hook(&staging);
+            }
             let removed = tokio::task::spawn_blocking(move || {
                 [dir, staging]
                     .into_iter()
@@ -574,6 +597,8 @@ async fn run_try(
         stderr: staged,
         mark: Some(mark.clone()),
         log_cap: Some(run.log_bytes),
+        // Redacted before the first byte reaches the staged log (Ruling S10).
+        scanner: Some(run.scanner.clone()),
     };
     // Nothing is started once the run is cancelled.
     if run.cancelled() {
@@ -622,11 +647,13 @@ async fn run_try(
 }
 
 /// Copies one staged log (opened without following a link) to the run's sink, cut at
-/// `log_bytes` as [`GateLog::truncated`] says. Returns where it went and, when cut, the cap.
+/// `log_bytes` as [`GateLog::truncated`] says, and redacted with the run's scanner (Ruling
+/// S10). Returns where it went and, when cut, the cap.
 ///
-/// `LocalExec` already cut the staged log (Ruling S30): it is at most `log_bytes` bytes, or
-/// exactly the first `log_bytes` bytes and the cut note, so the copy is that log whole. A
-/// staged log over `log_bytes` by any other route is cut the same way here.
+/// `LocalExec` already cut and redacted the staged log (Rulings S10 and S30): it is at most
+/// `log_bytes` bytes, or exactly the first `log_bytes` bytes and the cut note, so the copy is
+/// that log whole. A staged log over `log_bytes`, or holding a secret, by any other route
+/// (an `Exec` that does not redact) is cut and redacted the same way here.
 fn copy_log(run: &GateRun, i: usize, try_no: u8) -> io::Result<(LogAt, Option<u64>)> {
     let staged = format!("{i}-{try_no}.log");
     let mut src = task_fs::open_read(&run.root, &run.staging_dir(), Path::new(&staged))?;
@@ -636,20 +663,39 @@ fn copy_log(run: &GateRun, i: usize, try_no: u8) -> io::Result<(LogAt, Option<u6
         LogSink::TaskNotes(notes) => {
             let name = format!("gate-{}-{i}-{try_no}.log", run.n);
             let mut out = task_fs::create_new(&run.root, notes, Path::new(&name))?;
-            copy_head(&mut src, run.log_bytes, cut, &mut out)?;
+            copy_head(&mut src, run.log_bytes, cut, &run.scanner, &mut out)?;
             Ok((LogAt::File(notes.join(name)), truncated))
         }
         LogSink::LeadBlobs(blobs) => {
             let mut bytes = Vec::new();
-            copy_head(&mut src, run.log_bytes, cut, &mut bytes)?;
+            copy_head(&mut src, run.log_bytes, cut, &run.scanner, &mut bytes)?;
             Ok((LogAt::Blob(blobs.store(&bytes, "gate_log")?), truncated))
         }
     }
 }
 
-/// Copies the first `cap` bytes of `src` to `out`, then, when `cut`, the cut note.
-fn copy_head(src: &mut File, cap: u64, cut: bool, out: &mut dyn Write) -> io::Result<()> {
-    io::copy(&mut Read::by_ref(src).take(cap), out)?;
+/// Copies the first `cap` bytes of `src` to `out` through `scanner`'s redactor, then, when
+/// `cut`, the cut note.
+fn copy_head(
+    src: &mut File,
+    cap: u64,
+    cut: bool,
+    scanner: &Scanner,
+    out: &mut dyn Write,
+) -> io::Result<()> {
+    let mut head = Read::by_ref(src).take(cap);
+    let mut redactor = scanner.stream();
+    let mut buf = vec![0u8; 64 << 10];
+    loop {
+        let n = match head.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        out.write_all(&redactor.push(&buf[..n]))?;
+    }
+    out.write_all(&redactor.finish().0)?;
     if cut {
         out.write_all(fusor_tools::log_cut_note(cap).as_bytes())?;
     }

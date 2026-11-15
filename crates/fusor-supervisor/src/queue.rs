@@ -98,6 +98,9 @@ pub struct QueueDeps {
     pub parent_env: BTreeMap<String, String>,
     /// `sidekick.keepRemoteCredentials` (Ruling 16).
     pub keep_remote: bool,
+    /// The run's secret scanner: gate logs and the journal's free text are redacted with it
+    /// (Ruling S10).
+    pub scanner: Arc<fusor_secrets::Scanner>,
     /// Runs on each gate run's reap result before it is journalled, for tests: it can add
     /// an unreadable process no test can make for real. `None` outside tests.
     #[doc(hidden)]
@@ -2064,9 +2067,10 @@ impl Pending<'_> {
     }
 
     fn journal(&self, e: &JournalEntry) -> Result<(), String> {
+        let e = crate::redact::journal_entry(&self.deps.scanner, e);
         self.deps
             .store
-            .journal_append(self.lock, e)
+            .journal_append(self.lock, &e)
             .map(drop)
             .map_err(|e| format!("writing the journal failed: {e}"))
     }
@@ -2362,6 +2366,8 @@ impl Pending<'_> {
             mode,
             log_bytes: self.deps.limits.gate_log_bytes,
             cancel: None,
+            scanner: self.deps.scanner.clone(),
+            cleanup_hook: None,
         };
         let mut r = run_gates(
             set,

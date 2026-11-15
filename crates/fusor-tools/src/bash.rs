@@ -561,6 +561,9 @@ async fn run(
 
     let mut captured =
         Captured::new(ctx.store.clone(), ctx.lock.clone()).with_limit(ctx.store_limit);
+    if let Some(scanner) = ctx.scanner() {
+        captured = captured.with_scanner(scanner);
+    }
     let mut buf = vec![0u8; READ_BYTES];
     let mut eof = false;
     let mut status: Option<ExitStatus> = None;

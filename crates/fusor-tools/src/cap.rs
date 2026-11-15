@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fusor_protocol::BlobRef;
+use fusor_secrets::{Scanner, StreamRedactor};
 use fusor_store::{LiveLock, SessionStore};
 
 use crate::{ToolOutput, truncate_chars};
@@ -25,9 +26,13 @@ const MAX_CHAR_BYTES: usize = 4;
 /// Output captured so far: in memory up to 1 MiB, then in a spill file of the session, up to
 /// a store limit (64 MiB by default). Past the limit the output is still consumed, so the
 /// command never blocks on a full pipe, but only counted, with its last 1 MiB kept for the
-/// tail of the result.
+/// tail of the result. With a scanner, every byte goes through a [`StreamRedactor`] before
+/// it is kept, so neither memory nor the spill file ever holds a secret the scanner knows
+/// (Ruling S10).
 pub struct Captured {
     sink: Sink,
+    /// Redacts the output before anything is kept or counted; `None` keeps it as it comes.
+    redactor: Option<StreamRedactor>,
     /// Bytes seen, kept or not.
     len: u64,
     limit: u64,
@@ -50,6 +55,7 @@ impl Captured {
     pub fn new(store: Arc<SessionStore>, lock: Arc<LiveLock>) -> Self {
         Self {
             sink: Sink::Memory(Vec::new()),
+            redactor: None,
             len: 0,
             limit: STORE_LIMIT,
             dropped: 0,
@@ -63,6 +69,7 @@ impl Captured {
         Self {
             len: bytes.len() as u64,
             sink: Sink::Memory(bytes),
+            redactor: None,
             limit: u64::MAX,
             dropped: 0,
             rolling: Vec::new(),
@@ -70,9 +77,39 @@ impl Captured {
         }
     }
 
-    /// Appends `bytes`: kept up to the store limit, spilling everything to a file once memory
-    /// would pass 1 MiB, and counted past it.
+    /// Redacts everything written from now on with `scanner` before it is kept: the store
+    /// limit, the spill and the result's cut then count redacted bytes (Ruling S10).
+    pub fn with_scanner(mut self, scanner: &Scanner) -> Self {
+        self.redactor = Some(scanner.stream());
+        self
+    }
+
+    /// Appends `bytes`: redacted if there is a scanner, then kept up to the store limit,
+    /// spilling everything to a file once memory would pass 1 MiB, and counted past it. The
+    /// redactor holds back the bytes a later write could still make part of a secret, until
+    /// the next write or [`cap_output`].
     pub fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        match &mut self.redactor {
+            Some(r) => {
+                let out = r.push(bytes);
+                self.put(&out)
+            }
+            None => self.put(bytes),
+        }
+    }
+
+    /// Ends the redacted stream: keeps what the redactor still held back.
+    fn end_redaction(&mut self) -> io::Result<()> {
+        match self.redactor.take() {
+            Some(r) => {
+                let (tail, _) = r.finish();
+                self.put(&tail)
+            }
+            None => Ok(()),
+        }
+    }
+
+    fn put(&mut self, bytes: &[u8]) -> io::Result<()> {
         let room = self.limit.saturating_sub(self.stored());
         let (keep, rest) = bytes.split_at(room.min(bytes.len() as u64) as usize);
         self.keep(keep)?;
@@ -240,6 +277,9 @@ pub fn cap_output(
         untrusted: None,
     };
     let fail = |e: io::Error| result(format!("reading the command's output failed: {e}"), None);
+    if let Err(e) = captured.end_redaction() {
+        return fail(e);
+    }
 
     // Every character takes at least one byte, so output within `cap_chars` bytes fits; past
     // `cap_chars * 4` bytes it cannot.

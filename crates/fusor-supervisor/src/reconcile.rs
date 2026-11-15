@@ -33,6 +33,7 @@ use fusor_config::ConfigPaths;
 use fusor_git::{HarnessRepo, TasksRoot, UserRepo, task_fs};
 use fusor_protocol::journal::{JournalEntry, LandingId};
 use fusor_protocol::task::{TaskId, TaskKind, TaskState};
+use fusor_secrets::Scanner;
 use fusor_store::{LiveLock, SessionId, SessionStore};
 use fusor_tools::cgroup::TaskCgroup;
 use fusor_tools::reap::{self, TaskMark};
@@ -216,6 +217,9 @@ pub async fn run(
             h,
             user: user.clone(),
             paths,
+            scanner: finish_queue
+                .map(|d| d.scanner.clone())
+                .unwrap_or_else(|| Arc::new(Scanner::empty())),
         };
         let r = s.reconcile(finish_queue, &entries).await;
         report.scans += r.scans;
@@ -309,6 +313,9 @@ struct Session<'a> {
     h: Arc<HarnessRepo>,
     user: UserRepo,
     paths: &'a ConfigPaths,
+    /// Redacts the journal's free text (Ruling S10): the run's scanner when reconcile
+    /// finishes the queue (`fusor -p`), the format rules otherwise.
+    scanner: Arc<Scanner>,
 }
 
 /// A task as the journal leaves it.
@@ -320,8 +327,9 @@ struct Folded {
 
 impl Session<'_> {
     fn journal(&self, e: &JournalEntry) -> Result<(), String> {
+        let e = crate::redact::journal_entry(&self.scanner, e);
         self.store
-            .journal_append(self.lock, e)
+            .journal_append(self.lock, &e)
             .map(drop)
             .map_err(|e| format!("writing the journal failed: {e}"))
     }

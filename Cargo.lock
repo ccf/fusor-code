@@ -730,6 +730,7 @@ dependencies = [
  "fusor-git",
  "fusor-policy",
  "fusor-protocol",
+ "fusor-secrets",
  "fusor-store",
  "getrandom 0.3.4",
  "globset",

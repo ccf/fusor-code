@@ -1152,3 +1152,180 @@ async fn bash_sets_pwd_to_the_judged_directory() {
         "{out:?}"
     );
 }
+
+// ---- secrets (Rulings S9 and S10) ----
+
+const SECRET_NAME: &str = "MY_SECRET_TOKEN";
+const MARKER: &str = "[redacted: MY_SECRET_TOKEN]";
+
+/// A made-up known value, kept split so this file never holds it whole.
+fn known_value() -> String {
+    ["fake-known-", "value-7d41e2c9"].concat()
+}
+
+/// A scanner whose one known value is [`known_value`], under [`SECRET_NAME`].
+fn known_scanner() -> Arc<fusor_secrets::Scanner> {
+    let env = map(&[(SECRET_NAME, &known_value())]);
+    Arc::new(fusor_secrets::Scanner::new(
+        fusor_secrets::KnownSecrets::from_env(&env, &[]),
+    ))
+}
+
+/// Whether `bytes` holds `needle`.
+fn holds(bytes: &[u8], needle: &str) -> bool {
+    bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
+}
+
+/// Every file under `dir` whose bytes hold `needle`.
+fn files_holding(dir: &std::path::Path, needle: &str) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in rd {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if std::fs::read(&path).is_ok_and(|b| holds(&b, needle)) {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// Ruling S10: Bash's output streams through the redactor before its first write, so the
+/// stored blob (and the spill file it came from) holds the marker, never the value. One
+/// value sits at byte 40,000 of a 100 KB output; another straddles the 64 KiB read size,
+/// so it may arrive split across two reads; a 2 MiB output spills to a file first.
+#[tokio::test]
+async fn spilled_bash_output_is_redacted() {
+    let mut f = fixture();
+    f.ctx = f.ctx.with_scanner(known_scanner());
+    let value = known_value();
+    for (total, at) in [
+        (100_000usize, vec![40_000usize, 65_530]),
+        (2 << 20, vec![40_000, 1_048_570]),
+    ] {
+        let mut body = Vec::new();
+        let mut want = Vec::new();
+        for &a in &at {
+            let fill = vec![b'x'; a - body.len()];
+            body.extend_from_slice(&fill);
+            want.extend_from_slice(&fill);
+            body.extend_from_slice(value.as_bytes());
+            want.extend_from_slice(MARKER.as_bytes());
+        }
+        let fill = vec![b'y'; total - body.len()];
+        body.extend_from_slice(&fill);
+        want.extend_from_slice(&fill);
+        let src = f.base.join("out.bin");
+        std::fs::write(&src, &body).unwrap();
+        let out = f
+            .call(
+                "Bash",
+                json!({"command": format!("cat '{}'", src.display())}),
+            )
+            .await;
+        assert!(!out.is_error, "{}", &out.content[..200]);
+        assert!(!out.content.contains(&value));
+        let r = out
+            .pointer
+            .expect("the output is over the cap, so it is stored");
+        let blob = f.store.get_blob(&f.id, &r, None).unwrap();
+        assert!(!holds(&blob, &value));
+        assert_eq!(blob.len(), want.len());
+        assert!(blob == want, "the stored output is not the redacted output");
+        std::fs::remove_file(&src).unwrap();
+        // No file in the store, the spill directory included, ever held it.
+        assert_eq!(
+            files_holding(&f.base.join("fusor"), &value),
+            Vec::<std::path::PathBuf>::new()
+        );
+    }
+}
+
+fn exec_spec(dir: &std::path::Path, script: &str, log_cap: Option<u64>) -> fusor_tools::ExecSpec {
+    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    let log = dir.join("out.log");
+    fusor_tools::ExecSpec {
+        argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+        cwd: dir.to_path_buf(),
+        env: map(&[("PATH", &path), (SECRET_NAME, &known_value())]),
+        timeout: Duration::from_secs(60),
+        stdout: log.clone(),
+        stderr: log,
+        mark: None,
+        log_cap,
+        scanner: Some(known_scanner()),
+    }
+}
+
+/// Ruling S10: with a scanner on the spec, `LocalExec` redacts the command's output before
+/// the first write to its log, a value printed in two writes included, with a cap and
+/// without one.
+#[tokio::test]
+async fn local_exec_redacts_before_writing_the_log() {
+    use fusor_tools::{Exec, ExecOutcome, LocalExec};
+    // The first half, a pause, then the rest: two writes, most likely two reads. The
+    // redactor's look-back catches it however it is read.
+    let script = format!(
+        "printf %s \"${SECRET_NAME}\" | cut -c1-8 | tr -d '\\n'; sleep 0.2; \
+         printf '%s\\n' \"${SECRET_NAME}\" | cut -c9-; echo \"then ${SECRET_NAME} alone\" >&2"
+    );
+    for cap in [Some(1 << 20), None] {
+        let t = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(t.path()).unwrap();
+        let groups = ProcessGroups::new();
+        let outcome = LocalExec.run(exec_spec(&dir, &script, cap), &groups).await;
+        assert_eq!(outcome, ExecOutcome::Exited(0), "cap {cap:?}");
+        let log = std::fs::read_to_string(dir.join("out.log")).unwrap();
+        assert_eq!(
+            log,
+            format!("{MARKER}\nthen {MARKER} alone\n"),
+            "cap {cap:?}"
+        );
+    }
+}
+
+/// The cap counts redacted bytes, so a cut log is still exactly the cap and the cut note,
+/// even where markers are much shorter than the values they replace, and a value the cut
+/// falls inside never reaches the log, not even its first part.
+#[tokio::test]
+async fn local_exec_cut_redacted_log_keeps_the_cap_and_no_part_of_a_value() {
+    use fusor_tools::{Exec, ExecOutcome, LocalExec};
+    let cap: u64 = 4096;
+    // Three times as long as its marker: 4 KiB of raw output redacts to about 1.5 KiB.
+    let value = known_value().repeat(3);
+    let t = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(t.path()).unwrap();
+    let mut spec = exec_spec(
+        &dir,
+        &format!("i=0; while [ $i -lt 2000 ]; do echo \"${SECRET_NAME}\"; i=$((i+1)); done"),
+        Some(cap),
+    );
+    spec.env.insert(SECRET_NAME.into(), value.clone());
+    spec.scanner = Some(Arc::new(fusor_secrets::Scanner::new(
+        fusor_secrets::KnownSecrets::from_env(&map(&[(SECRET_NAME, &value)]), &[]),
+    )));
+    let log = dir.join("out.log");
+    let outcome = LocalExec.run(spec, &ProcessGroups::new()).await;
+    assert_eq!(outcome, ExecOutcome::Exited(0));
+    let log = std::fs::read(&log).unwrap();
+    let note = fusor_tools::log_cut_note(cap);
+    assert_eq!(log.len() as u64, cap + note.len() as u64);
+    assert!(log.ends_with(note.as_bytes()));
+    // No prefix of the value of 8 bytes or more is left anywhere.
+    assert!(
+        !holds(&log, &value[..8]),
+        "{}",
+        String::from_utf8_lossy(&log)
+    );
+    let line = format!("{MARKER}\n");
+    let kept = String::from_utf8_lossy(&log[..cap as usize]).into_owned();
+    let whole = kept.len() / line.len() * line.len();
+    assert_eq!(kept[..whole], line.repeat(whole / line.len()));
+    assert!(line.starts_with(&kept[whole..]), "{kept:?}");
+}

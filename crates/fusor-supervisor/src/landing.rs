@@ -618,8 +618,10 @@ impl BlobSink for EndedHost<'_> {
 #[async_trait]
 impl Host for EndedHost<'_> {
     fn append(&self, e: &JournalEntry) -> Result<(), String> {
+        // No launch environment here (`fusor land`, reconcile): the format rules only.
+        let e = crate::redact::journal_entry(&fusor_secrets::Scanner::empty(), e);
         self.store
-            .journal_append(self.lock, e)
+            .journal_append(self.lock, &e)
             .map(drop)
             .map_err(|e| format!("writing the journal failed: {e}"))
     }

@@ -322,6 +322,8 @@ pub struct Supervisor {
     pub(crate) after_final_gates: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// Run inside each reap of a task's marked processes, before it scans, for tests.
     reap_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Run with each gate run's staging directory just before its clean-up, for tests.
+    gate_cleanup_hook: Mutex<Option<crate::gates::CleanupFn>>,
 }
 
 /// A test hook run at a point in a task's driver.
@@ -501,7 +503,13 @@ impl Supervisor {
             paths,
             root,
             session_dir,
-            provider: deps.provider,
+            // Every sidekick request is scanned, whoever built the provider: one that still
+            // holds a known value is refused, never sent (Ruling S10). Headless has wrapped
+            // it already; a second scan costs a pass over the request.
+            provider: Arc::new(fusor_agent::ScanningProvider {
+                inner: deps.provider,
+                scanner: deps.scanner.clone(),
+            }),
             prices: deps.prices,
             base_policy: Mutex::new(base_policy),
             reload_policy: deps.reload_policy,
@@ -568,6 +576,7 @@ impl Supervisor {
             end_lock: tokio::sync::Mutex::new(()),
             after_final_gates: Mutex::new(None),
             reap_hook: Mutex::new(None),
+            gate_cleanup_hook: Mutex::new(None),
             lead: deps.lead,
         });
         sup.spawn_queue();
@@ -663,6 +672,20 @@ impl Supervisor {
     #[doc(hidden)]
     pub fn set_reap_for_tests(&self, f: Option<Arc<dyn Fn() + Send + Sync>>) {
         *lock(&self.reap_hook) = f;
+    }
+
+    /// Runs `f` with each gate run's staging directory just before the run cleans it up, so
+    /// a test can read the staged logs while they exist.
+    #[doc(hidden)]
+    pub fn set_gate_cleanup_hook_for_tests(&self, f: Option<crate::gates::CleanupFn>) {
+        *lock(&self.gate_cleanup_hook) = f;
+    }
+
+    /// The gate clean-up hook, for a [`GateRun`].
+    pub(crate) fn gate_cleanup_hook(&self) -> Option<crate::gates::CleanupHook> {
+        lock(&self.gate_cleanup_hook)
+            .clone()
+            .map(crate::gates::CleanupHook)
     }
 
     /// Runs `hook` before each task's first capture of a Report Done (Edit) or its citation
@@ -825,14 +848,16 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Appends `e` to the lead session's journal. The first failure stops the supervisor
-    /// (Ruling 63): nothing is journalled after it, live tasks are cancelled and their
-    /// processes reaped, they count as Parked in memory, and the lead is told.
+    /// Appends `e` to the lead session's journal, its free text redacted (Ruling S10). The
+    /// first failure stops the supervisor (Ruling 63): nothing is journalled after it, live
+    /// tasks are cancelled and their processes reaped, they count as Parked in memory, and
+    /// the lead is told.
     pub(crate) fn append(&self, st: &mut State, e: &JournalEntry) -> Result<(), Stopped> {
         if let Some(r) = &st.stopped {
             return Err(Stopped(r.clone()));
         }
-        match self.store.journal_append(self.lead.lock(), e) {
+        let e = crate::redact::journal_entry(&self.scanner, e);
+        match self.store.journal_append(self.lead.lock(), &e) {
             Ok(_) => Ok(()),
             Err(err) => {
                 let reason = format!("writing the journal failed: {err}");
@@ -2551,6 +2576,8 @@ impl Supervisor {
             log_bytes: self.limits.gate_log_bytes,
             // A cancel or a stop kills the run's processes by its mark (review M4).
             cancel: Some(token.clone()),
+            scanner: self.scanner.clone(),
+            cleanup_hook: self.gate_cleanup_hook(),
         };
         let r = run_gates(
             set,
@@ -2633,7 +2660,10 @@ impl Supervisor {
                     })
                     .await
                     .flatten();
-                    bytes.and_then(|b| self.store_blob(&b, "gate_log"))
+                    // A sidekick can write notes/: redacted again as it is stored (Ruling S10).
+                    bytes.and_then(|b| {
+                        self.store_blob(&crate::redact::bytes(&self.scanner, &b), "gate_log")
+                    })
                 }
             };
             if let Some(r) = r {

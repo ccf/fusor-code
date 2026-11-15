@@ -49,6 +49,7 @@ async fn a_log_that_cannot_be_written_fails_the_run() {
         stderr: log.clone(),
         mark: None,
         log_cap: Some(1 << 20),
+        scanner: None,
     };
     let old = limit_file_size(LIMIT);
     let outcome = LocalExec.run(spec, &ProcessGroups::new()).await;

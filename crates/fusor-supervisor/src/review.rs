@@ -808,11 +808,15 @@ impl Supervisor {
                 continue;
             };
             let (root, dir, n) = (self.root.clone(), notes.clone(), name.clone());
+            let scanner = self.scanner.clone();
             let tail = blocking(move || -> Option<String> {
                 use std::io::Read;
                 let mut f = task_fs::open_read(&root, &dir, &n).ok()?;
                 let mut buf = Vec::new();
                 f.read_to_end(&mut buf).ok()?;
+                // The retry's prompt is not redacted again, so the tail is redacted here,
+                // at its source, before it is cut (Ruling S10).
+                let buf = crate::redact::bytes(&scanner, &buf);
                 let text = String::from_utf8_lossy(&buf);
                 let skip = text.chars().count().saturating_sub(LOG_TAIL_CHARS);
                 Some(text.chars().skip(skip).collect())
@@ -847,14 +851,19 @@ impl Supervisor {
         let transcript = match session {
             Some(sid) => {
                 let name = format!("transcript-{attempt}.jsonl");
-                let (root, d, n, src) = (
+                let (root, d, n, src, scanner) = (
                     self.root.clone(),
                     notes.clone(),
                     name.clone(),
                     self.store.log_path(&sid),
+                    self.scanner.clone(),
                 );
+                // Redacted as it is copied: the log keeps the prompt and the model's output
+                // as they were (Ruling S10).
                 let copied = blocking(move || -> std::io::Result<()> {
-                    let bytes = std::fs::read(src)?;
+                    let src = std::io::BufReader::new(std::fs::File::open(src)?);
+                    let mut bytes = Vec::new();
+                    crate::redact::transcript(&scanner, src, &mut bytes)?;
                     task_fs::write_new(&root, &d, Path::new(&n), &bytes)
                 })
                 .await
