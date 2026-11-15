@@ -433,3 +433,60 @@ fn an_input_that_ends_in_a_secret_reports_it() {
     );
     assert_eq!(scanner.scan(&text), redacted.hits);
 }
+
+#[test]
+fn token_after_a_terminal_colour_or_quoted_printable_escape_is_still_a_token() {
+    let gh = common::unsplit(&format!("ghp_%%{}", "A".repeat(36)));
+    let aws = common::unsplit("AKIA%%FAKEEXAMPLE00000");
+    let scanner = Scanner::empty();
+    let redact = |text: &str| scanner.redact(text).text;
+
+    // ANSI CSI sequences (bold, a colour, several parameters, a 24-bit colour) and a
+    // quoted-printable `=XX`: the letter before the token ends the escape.
+    for escape in [
+        "\x1b[1m",
+        "\x1b[32m",
+        "\x1b[0;1;32m",
+        "\x1b[38;2;255;100;0m",
+        "\x1b[K",
+        "=3D",
+        "=3d",
+    ] {
+        assert_eq!(
+            redact(&format!("a{escape}{aws}")),
+            format!("a{escape}[redacted: aws_access_key_id]"),
+            "{escape:?}"
+        );
+    }
+    assert_eq!(
+        redact(&format!("token=3D{gh}")),
+        "token=3D[redacted: github_token]"
+    );
+
+    // A CSI sequence longer than the look-back, or whose ESC falls just outside it, is still
+    // a boundary: past the bound the scanner assumes an escape (fails closed).
+    for long in [
+        format!("\x1b[{}m", "38;2;".repeat(12)),
+        format!("\x1b[{}m", "38;2;".repeat(6)),
+    ] {
+        assert_eq!(
+            redact(&format!("a{long}{aws}")),
+            format!("a{long}[redacted: aws_access_key_id]"),
+            "{long:?}"
+        );
+    }
+
+    // Near misses stay glued to the word: no ESC, no `[`, a short or non-hex `=` escape.
+    for glued in [
+        "[1m",
+        "[38;2;255;100;0m",
+        "\x1b1m",
+        "\x1b[1;zm",
+        "=3",
+        "=zz",
+        "=G0",
+    ] {
+        let text = format!("a{glued}{aws}");
+        assert_eq!(scanner.scan(&text), vec![], "{text:?}");
+    }
+}

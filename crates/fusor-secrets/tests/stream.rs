@@ -120,6 +120,21 @@ fn redaction_holds_across_chunk_boundaries() {
         1,
     );
 
+    // A token after a terminal colour, a CSI sequence longer than the look-back, a run of
+    // parameter bytes longer than the look-back (which may be a CSI sequence's tail, so it
+    // is a boundary: the bound fails closed, whatever the chunking), and a quoted-printable
+    // escape, each split anywhere.
+    let long = format!("\x1b[{}m", "38;2;".repeat(12));
+    let params = format!("{}m", "1".repeat(40));
+    for escape in ["\x1b[0;1;32m", &long, &params, "=3D"] {
+        every_split(
+            &scanner,
+            &format!("{f}t{escape}{token};{f}"),
+            &format!("{f}t{escape}[redacted: github_token];{f}"),
+            1,
+        );
+    }
+
     // A PEM block the size of a 2048-bit RSA key, longer than the look-back, so its footer
     // arrives after its header was decided; header and footer split anywhere.
     let body = vec!["FAKE".repeat(16); 26].join("\n");

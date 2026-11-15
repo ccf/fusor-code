@@ -8,7 +8,8 @@
 //! Every rule needs a byte that is not ASCII alphanumeric (or the start of the text) just
 //! before its prefix, so a prefix in the middle of a longer word or a base64 run is not a
 //! token. The last byte of an escape counts as not alphanumeric (`\n`, `\t`, `%3D`, `\x3d`,
-//! `\u003d`): JSON and URL-encoded tool output put such a letter or digit right before a
+//! `\u003d`, quoted-printable `=3D`, and an ANSI CSI sequence such as `ESC[1m`): JSON,
+//! URL-encoded, mail and coloured terminal output put such a letter or digit right before a
 //! token whose own bytes are intact.
 //!
 //! A rule whose length is fixed also needs the byte after the body to be outside its class;
@@ -237,14 +238,18 @@ pub(crate) fn may_start(b: u8) -> bool {
             .any(|r| r.prefixes.iter().any(|p| p.as_bytes()[0] == b))
 }
 
-/// The most input bytes before a token that [`left_boundary`] reads: a `\u003d` escape.
-pub(crate) const LEFT_MAX: usize = 6;
+/// The most input bytes before a token that [`left_boundary`] reads: enough for every escape
+/// it knows and for an ANSI CSI sequence with a 24-bit colour (`ESC[38;2;255;255;255m`) and
+/// more. A longer CSI sequence is still a boundary: see [`csi_end`].
+pub(crate) const LEFT_MAX: usize = 32;
 
-/// Whether a token may start after `left`, the input bytes before it (its last
-/// [`LEFT_MAX`], or all there are): at the start of the text, after a byte that is not ASCII
-/// alphanumeric, or after the last byte of a backslash escape of one letter or digit
-/// (`\n`), a URL escape (`%3D`), or a hex or Unicode escape (`\x3d`, `\u003d`).
+/// Whether a token may start after `left`, the input bytes before it (only its last
+/// [`LEFT_MAX`] are read, so any longer slice gives the same answer): at the start of the
+/// text, after a byte that is not ASCII alphanumeric, or after the last byte of a backslash
+/// escape of one letter or digit (`\n`), a URL escape (`%3D`), a hex or Unicode escape
+/// (`\x3d`, `\u003d`), a quoted-printable escape (`=3D`) or an ANSI CSI sequence (`ESC[1m`).
 fn left_boundary(left: &[u8]) -> bool {
+    let left = &left[left.len().saturating_sub(LEFT_MAX)..];
     let n = left.len();
     let Some(&last) = left.last() else {
         return true;
@@ -252,9 +257,38 @@ fn left_boundary(left: &[u8]) -> bool {
     let hex = |s: &[u8]| s.iter().all(u8::is_ascii_hexdigit);
     !last.is_ascii_alphanumeric()
         || (n >= 2 && left[n - 2] == b'\\')
-        || (n >= 3 && left[n - 3] == b'%' && hex(&left[n - 2..]))
+        || (n >= 3 && matches!(left[n - 3], b'%' | b'=') && hex(&left[n - 2..]))
         || (n >= 4 && left[n - 4..n - 2] == *b"\\x" && hex(&left[n - 2..]))
         || (n >= 6 && left[n - 6..n - 4] == *b"\\u" && hex(&left[n - 4..]))
+        || csi_end(left)
+}
+
+/// Whether `left` (at most [`LEFT_MAX`] bytes) ends with the final byte of an ANSI CSI
+/// sequence: `ESC [`, parameter and intermediate bytes (`0x20..=0x3F`), then a letter. When
+/// the window is full and holds no start for the run of parameter bytes, the sequence may
+/// have begun before it, so this answers yes (fails closed).
+fn csi_end(left: &[u8]) -> bool {
+    let n = left.len();
+    if n == 0 || !left[n - 1].is_ascii_alphabetic() {
+        return false;
+    }
+    let full = n == LEFT_MAX;
+    let params = left[..n - 1]
+        .iter()
+        .rev()
+        .take_while(|&&b| (0x20..=0x3F).contains(&b))
+        .count();
+    // The byte before the parameters, which must be `[` after an ESC.
+    let Some(k) = (n - 1).checked_sub(params + 1) else {
+        return full;
+    };
+    if left[k] != b'[' {
+        return false;
+    }
+    match k.checked_sub(1) {
+        Some(e) => left[e] == 0x1b,
+        None => full,
+    }
 }
 
 /// The length of the longest token any rule matches at `data[i..]`, with its rule name.
