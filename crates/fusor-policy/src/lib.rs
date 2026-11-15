@@ -164,7 +164,7 @@ pub use denied::denied_class;
 pub use evaluate::{PermissionMode, Policy, ToolCall, UNATTENDED_PREFIX, evaluate};
 pub use overlay::{GrantError, GrantScope, PolicyOverlay, hash_policy_files};
 pub use paths::{
-    fold, fold_forms, home_secret_paths, is_env_name, is_secret_path,
+    expand_braces, fold, fold_forms, home_secret_paths, is_env_name, is_secret_path, resolve_links,
     secret_file_name as is_secret_name,
 };
 pub use readonly::is_read_only;

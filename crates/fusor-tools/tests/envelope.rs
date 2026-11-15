@@ -518,6 +518,93 @@ async fn takeover_bash_detection_errs_toward_yes() {
     }
 }
 
+/// A link in the project to `work/sub`, so `link/../a.rs` is work's `a.rs` while the
+/// project has an `a.rs` of its own, a link that loops, and a directory three levels down.
+fn linked_takeover() -> (common::Fixture, PathBuf) {
+    let (f, work) = takeover();
+    fs::write(work.join("a.rs"), "do X\n").unwrap();
+    fs::create_dir(work.join("sub")).unwrap();
+    fs::write(f.root.join("a.rs"), "own\n").unwrap();
+    std::os::unix::fs::symlink(work.join("sub"), f.root.join("link")).unwrap();
+    std::os::unix::fs::symlink(f.root.join("loop"), f.root.join("loop")).unwrap();
+    fs::create_dir_all(f.root.join("sub/a/b")).unwrap();
+    (f, work)
+}
+
+#[tokio::test]
+async fn takeover_bash_detection_resolves_links_dollars_and_braces() {
+    let (f, work) = linked_takeover();
+    let w = work.display();
+    let deep = f.root.join("sub/a/b");
+    for (cwd, command) in [
+        // A `..` after a link goes to the link target's parent, as the kernel resolves it.
+        (&f.root, "cat link/../a.rs".to_string()),
+        // A link that cannot be resolved counts.
+        (&f.root, "cat loop/x; true".into()),
+        // A run-time part may expand to `..`, or be empty beside one.
+        (&f.root, "grep -r 'do X' ..$NOPE 2>/dev/null; true".into()),
+        (&f.root, "grep -r 'do X' $NOPE.. 2>/dev/null; true".into()),
+        (
+            &f.root,
+            "grep -r 'do X' {..,$NOPE} 2>/dev/null; true".into(),
+        ),
+        (&f.root, "grep -r 'do X' ..`true` 2>/dev/null; true".into()),
+        // Each brace alternative is a word of its own.
+        (&deep, format!("cat {{nothing,{w}/a.rs}} 2>/dev/null; true")),
+    ] {
+        *f.ctx.cwd.lock().unwrap() = cwd.clone();
+        let out = f.call("Bash", json!({"command": command})).await;
+        assert_eq!(
+            out.untrusted.as_deref(),
+            Some("task_command"),
+            "{command}: {}",
+            out.content
+        );
+        let (_, _, body, _) = split_envelope(&out.content);
+        if command.starts_with("cat link") || command.starts_with("cat {") {
+            assert_eq!(body, "do X\n", "{command}");
+        }
+        *f.ctx.cwd.lock().unwrap() = cwd.clone();
+        assert!(
+            f.ctx.takes_over("Bash", &json!({"command": command})),
+            "{command}"
+        );
+    }
+    // The project's own file, and a run-time part after a directory too deep to climb out
+    // of, are not takeover reads.
+    *f.ctx.cwd.lock().unwrap() = f.root.clone();
+    for command in ["cat a.rs", "cat sub/a/$X; true"] {
+        assert!(
+            !f.ctx.takes_over("Bash", &json!({"command": command})),
+            "{command}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn takeover_read_and_search_resolve_links_before_dotdot() {
+    // Read, Grep and Glob canonicalize the path as given, so `link/..` is the link
+    // target's parent, as the kernel resolves it.
+    let (f, _) = linked_takeover();
+    let out = f.call("Read", json!({"file_path": "link/../a.rs"})).await;
+    let (_, _, body, _) = split_envelope(&out.content);
+    assert_eq!(body, "do X\n");
+    for (tool, input) in [
+        ("Read", json!({"file_path": "link/../a.rs"})),
+        ("Grep", json!({"pattern": "do X", "path": "link/.."})),
+        ("Glob", json!({"pattern": "*.rs", "path": "link/.."})),
+    ] {
+        assert!(f.ctx.takes_over(tool, &input), "{tool} {input}");
+        let out = f.call(tool, input.clone()).await;
+        assert_eq!(
+            out.untrusted.as_deref(),
+            Some("task_file"),
+            "{tool} {input}: {}",
+            out.content
+        );
+    }
+}
+
 #[tokio::test]
 async fn takeover_results_keep_trusted_notes_outside_the_envelope() {
     let (f, work) = takeover();
