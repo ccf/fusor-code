@@ -5574,6 +5574,112 @@ mod fusorignore {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// `**` is a superset of what any Bash expands it to: as a whole component it matches
+    /// one component as `*` does (files, directories and links; bash 3.2, and bash 5 with
+    /// globstar off) and any depth of real directories (globstar on); with other text in
+    /// the component (`**.txt`, `d**`) it is `*`. A link to a directory is entered one
+    /// component at a time, as `data/*/x` enters it. Each is denied as listed, for lead and
+    /// worker, in default mode and in bypass, attended or not; a `**` that reaches nothing
+    /// listed is decided as with nothing listed.
+    #[test]
+    fn a_double_star_bash_expands_to_a_listed_path_is_denied() {
+        let fx = Fx::listing("data/customer.txt\nlogs/sec/\nvault/\n");
+        for root in [&fx.user, &fx.work] {
+            fs::create_dir_all(root.join("data/sub")).unwrap();
+            fs::write(root.join("data/customer.txt"), "listed\n").unwrap();
+            fs::write(root.join("data/sub/a.txt"), "fine\n").unwrap();
+            fs::create_dir_all(root.join("logs/sec")).unwrap();
+            fs::write(root.join("logs/a.txt"), "fine\n").unwrap();
+            fs::write(root.join("logs/sec/b.txt"), "listed\n").unwrap();
+            fs::create_dir_all(root.join("vault/inner")).unwrap();
+            fs::write(root.join("vault/customer.txt"), "listed\n").unwrap();
+            fs::write(root.join("vault/inner/customer.txt"), "listed\n").unwrap();
+            // `pub/` reaches `vault/` only through a link.
+            fs::create_dir_all(root.join("pub")).unwrap();
+            fs::write(root.join("pub/readme"), "fine\n").unwrap();
+            symlink("../vault", root.join("pub/lnk")).unwrap();
+            // Nothing listed below `plain/`, its linked directory included.
+            fs::create_dir_all(root.join("plain/sub")).unwrap();
+            fs::create_dir_all(root.join("other")).unwrap();
+            fs::write(root.join("plain/sub/x.txt"), "fine\n").unwrap();
+            fs::write(root.join("other/x.txt"), "fine\n").unwrap();
+            symlink("../other", root.join("plain/lnk")).unwrap();
+            // A link loop: `**` reads it as `*` does.
+            fs::create_dir_all(root.join("looped")).unwrap();
+            symlink("loop", root.join("looped/loop")).unwrap();
+        }
+        let listed = [
+            "cat data/**",
+            "cat data/**/customer.txt",
+            "cat **/customer.txt",
+            "cat data/**.txt",
+            "cat d**/customer.txt",
+            "cat 'data/**'",
+            "ls -la logs/**",
+            "cat pub/**",
+            "cat pub/**/customer.txt",
+            "cat pub/**/inner/customer.txt",
+            "cat pub/**/**/customer.txt",
+            "cat pub/**/**",
+            "git show 'HEAD:data/**'",
+        ];
+        let mut wrong = Vec::new();
+        for (mode, unattended) in [
+            (PermissionMode::Default, false),
+            (PermissionMode::Default, true),
+            (PermissionMode::BypassPermissions, false),
+            (PermissionMode::BypassPermissions, true),
+        ] {
+            let lead = fx.lead(mode, unattended);
+            let worker = fx.worker_of(&lead);
+            for (who, p, cwd) in [("lead", &lead, &fx.user), ("worker", &worker, &fx.work)] {
+                for cmd in listed {
+                    match decide(p, "Bash", json!({ "command": cmd }), cwd) {
+                        Decision::Deny { reason } if reason.contains("listed in .fusorignore") => {}
+                        got => wrong.push(format!(
+                            "{cmd:?} {who} in {mode:?}, unattended {unattended}: {got:?}"
+                        )),
+                    }
+                }
+                // Unquoted, git's own ask for a run-time word comes first: never an allow.
+                let cmd = "git show HEAD:data/**";
+                match decide(p, "Bash", json!({ "command": cmd }), cwd) {
+                    Decision::Ask { .. } if !unattended => {}
+                    Decision::Deny { .. } => {}
+                    got => wrong.push(format!(
+                        "{cmd:?} {who} in {mode:?}, unattended {unattended}: {got:?}"
+                    )),
+                }
+                for cmd in [
+                    "cat plain/**",
+                    "cat plain/**/x.txt",
+                    "cat plain/**/**",
+                    "cat plain/**.txt",
+                ] {
+                    let (got, base) = with_and_without(p, cmd, cwd);
+                    if got != base {
+                        wrong.push(format!("{cmd:?} {who}: {got:?}, without {base:?}"));
+                    }
+                }
+                for (star, double) in [
+                    ("cat looped/*", "cat looped/**"),
+                    ("cat looped/*/x", "cat looped/**/x"),
+                ] {
+                    let star_got = decide(p, "Bash", json!({ "command": star }), cwd);
+                    let double_got = decide(p, "Bash", json!({ "command": double }), cwd);
+                    let same =
+                        format!("{star_got:?}").replace("/*", "/**") == format!("{double_got:?}");
+                    if !same {
+                        wrong.push(format!(
+                            "{double:?} {who}: {double_got:?}, {star:?}: {star_got:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// A glob whose expansion cannot be finished, past the entry bound or at a directory
     /// that cannot be listed, may name a listed path: a person decides, in bypass too, and
     /// the reason says why.
@@ -5593,6 +5699,8 @@ mod fusorignore {
         for (cmd, why) in [
             ("cat big/*", "more than 20000 entries"),
             ("cat locked/*", "cannot be listed"),
+            ("cat big/**", "more than 20000 entries"),
+            ("cat big/**/x", "more than 20000 entries"),
             // git's own ask for a run-time word comes first; it is Sticky too.
             ("git show HEAD:big/*", "known only at run time"),
         ] {

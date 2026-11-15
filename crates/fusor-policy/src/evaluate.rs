@@ -336,7 +336,8 @@ impl<'a> Ctx<'a> {
     /// checked; then it is expanded against the file system as Bash would expand it, and
     /// each match checked. Broad: a component is read every way quoting could make it
     /// ([`ComponentGlob`]), components match ignoring case, `*` matches a leading dot, and
-    /// `**` matches any depth. A component with no wildcard in any reading names only
+    /// a whole-component `**` matches one component as `*` does and also any depth of
+    /// real directories, a superset of Bash with `globstar` off or on. A component with no wildcard in any reading names only
     /// itself (`[`, `a[b`). With nothing listed the file system is not read.
     fn glob_ignored(&self, pattern: &Path) -> Secrecy {
         if self.p.ignored.as_ref().is_none_or(|m| m.lists_nothing()) {
@@ -434,11 +435,17 @@ impl<'a> Ctx<'a> {
             }
             let path = entry.path();
             let hit = if any_depth {
-                // Never through a link, so a loop cannot run on.
-                if !entry.file_type().is_ok_and(|t| t.is_dir()) {
-                    continue;
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    // Any depth of real directories (globstar on). The `**` also matching
+                    // no directory below covers this one as a single component.
+                    self.expand_ignored(&path, rest, exact, budget)?
+                } else if tail.is_empty() || path.is_dir() {
+                    // One component, as `*` (globstar off): a file, or a link entered as
+                    // `*/` enters it. Never deeper through a link, so a loop cannot run on.
+                    self.expand_ignored(&path, tail, exact, budget)?
+                } else {
+                    Hit::None
                 }
-                self.expand_ignored(&path, rest, exact, budget)?
             } else {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
