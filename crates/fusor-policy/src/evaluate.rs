@@ -217,6 +217,9 @@ struct Ctx<'a> {
     tasks: Vec<PathBuf>,
     /// The extra write roots alone (a takeover's `work/`), in all their forms.
     extra: Vec<PathBuf>,
+    /// The entries and matching work the call's glob expansions for the `.fusorignore`
+    /// check have done so far.
+    glob_spent: std::cell::Cell<GlobBudget>,
 }
 
 impl<'a> Ctx<'a> {
@@ -239,6 +242,7 @@ impl<'a> Ctx<'a> {
                 _ => Vec::new(),
             },
             extra: p.extra_write_roots.iter().flat_map(|r| forms(r)).collect(),
+            glob_spent: std::cell::Cell::default(),
         }
     }
 
@@ -357,8 +361,20 @@ impl<'a> Ctx<'a> {
             .filter(|c| **c != Component::CurDir)
             .map(|c| c.as_os_str().to_string_lossy().into_owned())
             .collect();
-        let mut budget = GlobBudget::default();
-        match self.expand_ignored(&prefix, &rest, true, &mut budget) {
+        // Each operand has its own bound, and every operand of the call shares one more.
+        let spent = self.glob_spent.get();
+        let mut budget = GlobBudget {
+            entry_limit: GLOB_ENTRIES.min(GLOB_CALL_ENTRIES.saturating_sub(spent.entries)),
+            work_limit: GLOB_WORK.min(GLOB_CALL_WORK.saturating_sub(spent.work)),
+            ..GlobBudget::default()
+        };
+        let found = self.expand_ignored(&prefix, &rest, true, &mut budget);
+        self.glob_spent.set(GlobBudget {
+            entries: spent.entries + budget.entries,
+            work: spent.work.saturating_add(budget.work),
+            ..spent
+        });
+        match found {
             Ok(Hit::Exact) => Secrecy::Ignored,
             Ok(Hit::Quoted) => Secrecy::Unexpanded(Unchecked::Quoting),
             Ok(Hit::None) => Secrecy::Not,
@@ -383,7 +399,8 @@ impl<'a> Ctx<'a> {
                 (true, false) => Hit::Quoted,
             });
         };
-        let glob = ComponentGlob::new(head);
+        let mut glob = ComponentGlob::new(head);
+        let one_reading = !glob.has_bracket();
         if !glob.is_pattern() {
             return self.expand_ignored(&dir.join(head), tail, exact, budget);
         }
@@ -412,7 +429,7 @@ impl<'a> Ctx<'a> {
         for entry in entries {
             let entry = entry.map_err(|_| Unchecked::Unlistable)?;
             budget.entries += 1;
-            if budget.entries > GLOB_ENTRIES {
+            if budget.entries > budget.entry_limit {
                 return Err(Unchecked::Bound);
             }
             let path = entry.path();
@@ -425,14 +442,17 @@ impl<'a> Ctx<'a> {
             } else {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
+                let limit = budget.work_limit;
                 let mut matches = |broad| {
-                    glob.matches_within(&name, broad, &mut budget.work, GLOB_WORK)
+                    glob.matches_within(&name, broad, &mut budget.work, limit)
                         .ok_or(Unchecked::Bound)
                 };
-                let exact = exact && matches(false)?;
-                if !exact && !matches(true)? {
+                let exact_here = exact && matches(false)?;
+                // With no `[`, every reading is the exact one.
+                if !exact_here && ((exact && one_reading) || !matches(true)?) {
                     continue;
                 }
+                let exact = exact_here;
                 if tail.is_empty() || path.is_dir() {
                     self.expand_ignored(&path, tail, exact, budget)?
                 } else {
@@ -582,6 +602,11 @@ const GLOB_ENTRIES: usize = 20_000;
 /// The steps are real ones, so this bounds the check's time per operand.
 const GLOB_WORK: usize = 20_000_000;
 
+/// The most entries and matching work all of one call's glob expansions do together for
+/// the `.fusorignore` check; past it, each later operand counts as unknown.
+const GLOB_CALL_ENTRIES: usize = 2 * GLOB_ENTRIES;
+const GLOB_CALL_WORK: usize = 2 * GLOB_WORK;
+
 /// Why a glob's expansion could not settle the `.fusorignore` check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Unchecked {
@@ -606,11 +631,14 @@ enum Hit {
     Exact,
 }
 
-/// The work one glob operand's expansion has done.
-#[derive(Default)]
+/// The work one glob operand's expansion has done, and the most it may do; or, in
+/// [`Ctx`], the work every expansion of the call has done.
+#[derive(Debug, Default, Clone, Copy)]
 struct GlobBudget {
     entries: usize,
     work: usize,
+    entry_limit: usize,
+    work_limit: usize,
 }
 
 /// A tool call to decide on. `cwd` is the session's working directory at the call.
@@ -758,7 +786,7 @@ fn unchecked_reason(why: Unchecked) -> String {
         Unchecked::Climbs => "a `..` follows a glob in it".to_owned(),
         Unchecked::Unlistable => "a directory it reads cannot be listed".to_owned(),
         Unchecked::Bound => format!(
-            "it reaches more than {GLOB_ENTRIES} entries, or more matching than the check allows"
+            "it reaches more than {GLOB_ENTRIES} entries, or more matching than the check allows, alone or with the call's other globs"
         ),
         Unchecked::Quoting => "it reaches a listed path if a `[` in it was quoted text, and which of its characters were quoted is not known".to_owned(),
     }

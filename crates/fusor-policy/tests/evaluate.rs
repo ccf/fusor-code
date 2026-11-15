@@ -5290,6 +5290,11 @@ mod fusorignore {
 
     impl Fx {
         fn new() -> Fx {
+            Fx::listing("")
+        }
+
+        /// [`Fx::new`], with `more` lines in `.fusorignore`.
+        fn listing(more: &str) -> Fx {
             let tmp = TempDir::new().unwrap();
             let base = tmp.path().canonicalize().unwrap();
             let home = base.join("home");
@@ -5309,7 +5314,11 @@ mod fusorignore {
                 symlink("secret.yaml", root.join("cur")).unwrap();
                 symlink("private", root.join("pv")).unwrap();
             }
-            fs::write(user.join(".fusorignore"), "secret.yaml\nprivate/\n").unwrap();
+            fs::write(
+                user.join(".fusorignore"),
+                format!("secret.yaml\nprivate/\n{more}"),
+            )
+            .unwrap();
             let ig = SessionIgnore::load(&user, &fusor, Some(&tasks), Some("s1")).unwrap();
             let matcher: Arc<dyn IgnoredPaths> = Arc::new(Listed {
                 ig,
@@ -5563,32 +5572,35 @@ mod fusorignore {
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    /// A word that reaches a listed path only if a `[` in it was quoted, in a command
-    /// with an unquoted glob elsewhere, is asked about: the parse does not keep which
-    /// characters of a word were quoted.
+    /// A word that reaches a listed path only if a `[` in it was quoted is asked about:
+    /// the parse does not keep which characters of a word were quoted. A word no quoting
+    /// brings to a listed path is decided as with nothing listed.
     #[test]
     fn a_bracket_that_may_be_quoted_is_a_sticky_ask() {
-        let fx = Fx::new();
-        let cmd = "cat \"[a]\"ecret.yaml ok*";
-        let input = json!({ "command": cmd });
-        match decide(
-            &fx.lead(PermissionMode::BypassPermissions, false),
-            "Bash",
-            input.clone(),
-            &fx.user,
-        ) {
-            Decision::Ask { reason } => assert!(reason.contains("was quoted"), "{reason}"),
-            other => panic!("{other:?}"),
+        let fx = Fx::listing("*xb\n");
+        fs::write(fx.user.join("[a]xb"), "").unwrap();
+        let attended = fx.lead(PermissionMode::BypassPermissions, false);
+        let unattended = fx.lead(PermissionMode::BypassPermissions, true);
+        for cmd in ["cat \"[a]\"x[b] ok*", "cat '[a]x'[b]"] {
+            let input = json!({ "command": cmd });
+            match decide(&attended, "Bash", input.clone(), &fx.user) {
+                Decision::Ask { reason } => assert!(reason.contains("was quoted"), "{reason}"),
+                other => panic!("{cmd}: {other:?}"),
+            }
+            assert!(
+                matches!(
+                    decide(&unattended, "Bash", input, &fx.user),
+                    Decision::Deny { .. }
+                ),
+                "{cmd}"
+            );
         }
-        assert!(matches!(
-            decide(
-                &fx.lead(PermissionMode::BypassPermissions, true),
-                "Bash",
-                input,
-                &fx.user
-            ),
-            Decision::Deny { .. }
-        ));
+        for cmd in ["cat \"[a]\"ecret.yaml ok*", "cat [ab][ab] ok*"] {
+            for p in [&attended, &unattended] {
+                let (got, base) = with_and_without(p, cmd, &fx.user);
+                assert_eq!(got, base, "{cmd}");
+            }
+        }
     }
 
     /// `cmd` from `cwd` as `p` decides it, and as the same policy with no `.fusorignore`.
@@ -6027,26 +6039,92 @@ mod fusorignore {
         }
     }
 
-    /// The matching work a glob's expansion is charged is the work it does: a long quoted
-    /// one-liner with brackets, in a line where Bash expands a word, is decided as with
-    /// nothing listed, in a directory of a few dozen entries.
+    /// The matching work a glob's expansion is charged is the work it does, and a name
+    /// is turned away on its literal prefix or first character before the matcher runs:
+    /// a long quoted one-liner with brackets and a run-time word, and an unquoted run of
+    /// two hundred bracket expressions, are decided as with nothing listed in a directory
+    /// of two thousand entries.
     #[test]
-    fn a_long_bracketed_one_liner_is_decided_as_without_patterns() {
+    fn a_long_bracketed_word_is_decided_as_without_patterns() {
         let fx = Fx::new();
-        for i in 0..30 {
-            fs::write(fx.user.join(format!("entry{i}.txt")), "").unwrap();
+        for i in 0..2000 {
+            let lead = ["a", "b", "x", "e"][i % 4];
+            fs::write(fx.user.join(format!("{lead}{i:04}.txt")), "").unwrap();
         }
-        let script = "a[0] = b[1] + c[i]; ".repeat(50);
-        assert!(script.len() >= 1000);
-        let cmd = format!("python3 -c '{script}' \"$f\"");
+        let script = format!(
+            "import sys; d = dict(); {}",
+            "x = d.get(\"k\", [0])[0] * 2; y = [i*i for i in range(9)][1:3]; ".repeat(81)
+        );
+        assert!(script.len() >= 5000, "{}", script.len());
+        let one_liner = format!("python3 -c '{script}' \"$f\"");
+        let brackets = format!("cat {} \"$f\"", "[ab]".repeat(200));
         for (mode, unattended) in [
             (PermissionMode::Default, false),
             (PermissionMode::BypassPermissions, false),
             (PermissionMode::BypassPermissions, true),
         ] {
             let p = fx.lead(mode, unattended);
-            let (got, base) = with_and_without(&p, &cmd, &fx.user);
-            assert_eq!(got, base, "{mode:?}, unattended {unattended}");
+            for cmd in [&one_liner, &brackets] {
+                let (got, base) = with_and_without(&p, cmd, &fx.user);
+                assert_eq!(
+                    got,
+                    base,
+                    "{mode:?}, unattended {unattended}: {}",
+                    &cmd[..40]
+                );
+            }
+        }
+    }
+
+    /// The globs of one call share a bound on entries and matching work, past which the
+    /// next one asks: many operands, each under its own bound, cannot together take
+    /// longer than one may. Under it, they are decided as with nothing listed.
+    #[test]
+    fn the_globs_of_one_call_share_a_bound() {
+        let fx = Fx::new();
+        let huge = fx.user.join("huge");
+        let wide = fx.user.join("wide");
+        fs::create_dir_all(&huge).unwrap();
+        fs::create_dir_all(&wide).unwrap();
+        for i in 0..200 {
+            fs::write(huge.join(format!("{i:04}{}", "n".repeat(246))), "").unwrap();
+        }
+        for i in 0..15_000 {
+            fs::write(wide.join(format!("w{i}")), "").unwrap();
+        }
+        let heavy = format!("huge/{}", "?*".repeat(80));
+        let attended = fx.lead(PermissionMode::BypassPermissions, false);
+        let unattended = fx.lead(PermissionMode::BypassPermissions, true);
+        for (under, over, why) in [
+            (
+                format!("cat {heavy} {heavy}"),
+                format!("cat {heavy} {heavy} {heavy}"),
+                "more matching than",
+            ),
+            (
+                "cat wide/a* wide/b*".to_owned(),
+                "cat wide/a* wide/b* wide/c*".to_owned(),
+                "more than 20000 entries",
+            ),
+        ] {
+            for p in [&attended, &unattended] {
+                let (got, base) = with_and_without(p, &under, &fx.user);
+                assert_eq!(got, base, "{}", &under[..30]);
+            }
+            let input = json!({ "command": over });
+            match decide(&attended, "Bash", input.clone(), &fx.user) {
+                Decision::Ask { reason } => {
+                    assert!(
+                        reason.contains(why) && reason.contains("other globs"),
+                        "{reason}"
+                    )
+                }
+                other => panic!("{other:?}"),
+            }
+            assert!(matches!(
+                decide(&unattended, "Bash", input, &fx.user),
+                Decision::Deny { .. }
+            ));
         }
     }
 
