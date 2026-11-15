@@ -1261,6 +1261,8 @@ fn ignore_matcher_maps_the_user_root_and_task_work_trees() {
         assert!(m.is_ignored(&root.join("secret.yaml")));
         assert!(m.is_ignored(&root.join("a/b/SECRET.yaml")));
         assert!(m.is_ignored(&root.join("private/x/y")));
+        // The listed directory itself, as a Glob or Grep root names it.
+        assert!(m.is_ignored(&root.join("private")));
         assert!(!m.is_ignored(&root.join("ok.txt")));
         assert!(!m.is_ignored(root));
         // A link into a listed path, dangling or not, and a loop, count as listed.
@@ -1291,4 +1293,69 @@ fn ignore_matcher_maps_the_user_root_and_task_work_trees() {
     let none =
         fusor_tools::IgnoreMatcher::new(session_ignore(&empty, &base.join("fusor"), None, ""));
     assert!(!none.is_ignored(&empty.join("loop")));
+}
+
+/// A tasks root given through a link and made after the matcher was built, as on a first
+/// run, still maps by its canonical path, which is the one task paths are built from.
+#[test]
+fn ignore_matcher_maps_a_tasks_root_made_after_it_through_a_link() {
+    use fusor_policy::IgnoredPaths;
+    let tmp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(tmp.path()).unwrap();
+    let (user, real) = (base.join("user"), base.join("state"));
+    for d in [&user, &real, &base.join("fusor")] {
+        fs::create_dir_all(d).unwrap();
+    }
+    std::os::unix::fs::symlink(&real, base.join("state-link")).unwrap();
+    let given = base.join("state-link/fusor/tasks");
+    let ignore = session_ignore(&user, &base.join("fusor"), Some(&given), "secret.yaml\n");
+    let m = fusor_tools::IgnoreMatcher::new(ignore);
+    fs::create_dir_all(given.join("s1/t1/work")).unwrap();
+    let canonical = real.join("fusor/tasks");
+    assert!(m.is_ignored(&given.join("s1/t1/work/secret.yaml")));
+    assert!(m.is_ignored(&canonical.join("s1/t1/work/secret.yaml")));
+    assert!(!m.is_ignored(&canonical.join("s1/t1/work/ok.txt")));
+}
+
+/// With nothing listed, a glob over a tree too large to expand is decided as it was before
+/// `.fusorignore`: bypass allows `ls **/*.rs` over a big `target/`, unattended too.
+#[test]
+fn an_empty_fusorignore_leaves_a_large_glob_alone() {
+    use fusor_policy::{PermissionMode, Policy, ToolCall};
+    let tmp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(tmp.path()).unwrap();
+    let (user, home) = (base.join("user"), base.join("home"));
+    let target = user.join("target/debug");
+    for d in [&user.join("src"), &target, &home.join(".fusor")] {
+        fs::create_dir_all(d).unwrap();
+    }
+    for i in 0..21_000 {
+        File::create(target.join(format!("f{i}.rs"))).unwrap();
+    }
+    let ignore = session_ignore(&user, &home.join(".fusor"), None, "");
+    for unattended in [false, true] {
+        let mut p = Policy::from_settings(
+            &fusor_config::PermissionSettings::default(),
+            PermissionMode::BypassPermissions,
+            unattended,
+            &user,
+            &home,
+            &home.join(".fusor"),
+        );
+        p.ignored = Some(Arc::new(fusor_tools::IgnoreMatcher::new(ignore.clone())));
+        let input = json!({ "command": "ls src/**/*.rs **/*.rs" });
+        let d = fusor_policy::evaluate(
+            &p,
+            &ToolCall {
+                tool: "Bash",
+                input: &input,
+                cwd: &user,
+            },
+        );
+        assert_eq!(
+            d,
+            fusor_protocol::Decision::Allow,
+            "unattended {unattended}"
+        );
+    }
 }
