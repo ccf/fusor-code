@@ -1544,6 +1544,11 @@ mod tests {
             ("[!1]", "1", false, true),
             ("[a-]x", "-x", true, true),
             ("[x-z]", "Y", true, true),
+            ("secret*", "SECRET.yaml", true, true),
+            ("secret*", "public.yaml", false, false),
+            ("secret*", "secre", false, false),
+            ("*.yaml", "x.yml", false, false),
+            ("s*[.]yaml", "secret.YAML", true, true),
             ("[ab]", "c", false, false),
             ("[ab]", "B", true, true),
             ("[a]x[b]", "[a]xb", false, true),
@@ -1587,6 +1592,20 @@ mod tests {
                 Some(false)
             );
             assert!(work <= 4, "{name}: {work}");
+        }
+        // A name too short for the literal text, or one that leaves it, costs no more
+        // than reading that text.
+        for (pattern, name, most) in [
+            ("abc*xyz", "ab", 1),
+            ("abcdefghij*[ab]", "abcdefghiX", 11),
+            ("[ab]*klmnopqrst", "a0123456789", 2),
+        ] {
+            let mut work = 0;
+            assert_eq!(
+                ComponentGlob::new(pattern).matches_within(name, true, &mut work, usize::MAX),
+                Some(false)
+            );
+            assert!(work <= most, "{pattern} ~ {name}: {work}");
         }
         let mut brackets = ComponentGlob::new(&"[ab]".repeat(50));
         // No member of any reading holds `s`: the whole pattern is read to learn it.
