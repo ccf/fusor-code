@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, getpid, kill_process_group, test_kill_process_group};
+use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 
 use crate::lock;
@@ -318,6 +320,17 @@ pub struct ExecSpec {
     pub stderr: PathBuf,
     /// The run's marker, installed on [`crate::reap::MARK_FD`] in the command (Ruling 73).
     pub mark: Option<Arc<TaskMark>>,
+    /// The most bytes of output each log file keeps (Ruling S30). With a cap, the command
+    /// writes to a pipe (one for both streams when they share a file) that is copied into
+    /// the log up to the cap and then read and dropped, so the command neither blocks nor
+    /// fills the disk; a cut log ends with [`log_cut_note`]. `None` gives the command the
+    /// files themselves.
+    pub log_cap: Option<u64>,
+}
+
+/// What a log capped at `cap` bytes ends with once output past the cap was dropped.
+pub fn log_cut_note(cap: u64) -> String {
+    format!("\n[log cut at {cap} bytes]\n")
 }
 
 /// How a command ended.
@@ -360,15 +373,7 @@ impl Exec for LocalExec {
         let Some((program, args)) = spec.argv.split_first() else {
             return ExecOutcome::SpawnFailed("no program given".into());
         };
-        let logs = create_log(&spec.stdout).and_then(|out| {
-            let err = if spec.stderr == spec.stdout {
-                out.try_clone()?
-            } else {
-                create_log(&spec.stderr)?
-            };
-            Ok((out, err))
-        });
-        let (out, err) = match logs {
+        let (out, err, pumps) = match open_logs(&spec) {
             Ok(l) => l,
             Err(e) => return ExecOutcome::SpawnFailed(format!("log: {e}")),
         };
@@ -432,7 +437,97 @@ impl Exec for LocalExec {
             }
         };
         running.done();
+        pumps.finish().await;
         outcome
+    }
+}
+
+/// The command's stdout and stderr, and the copies that fill capped logs from their pipes.
+fn open_logs(spec: &ExecSpec) -> io::Result<(Stdio, Stdio, Pumps)> {
+    let shared = spec.stderr == spec.stdout;
+    let out = create_log(&spec.stdout)?;
+    let err = if shared {
+        None
+    } else {
+        Some(create_log(&spec.stderr)?)
+    };
+    let Some(cap) = spec.log_cap else {
+        let err = match err {
+            Some(e) => e,
+            None => out.try_clone()?,
+        };
+        return Ok((out.into(), err.into(), Pumps::default()));
+    };
+    let mut pumps = Pumps::default();
+    let out_w = pumps.pipe(out, cap)?;
+    let err_w = match err {
+        Some(e) => pumps.pipe(e, cap)?,
+        None => out_w.try_clone()?,
+    };
+    Ok((out_w.into(), err_w.into(), pumps))
+}
+
+/// The copies from a command's pipes into its capped logs. Dropping it stops them.
+#[derive(Default)]
+struct Pumps(Vec<tokio::task::JoinHandle<()>>);
+
+impl Pumps {
+    /// A new pipe whose read end is copied into `log` up to `cap` bytes; returns its write
+    /// end, for the command.
+    fn pipe(&mut self, log: File, cap: u64) -> io::Result<io::PipeWriter> {
+        let (r, w) = io::pipe()?;
+        let r = tokio::net::unix::pipe::Receiver::from_owned_fd(OwnedFd::from(r))?;
+        self.0.push(tokio::spawn(pump(r, log, cap)));
+        Ok(w)
+    }
+
+    /// Waits for every copy to reach the end of its pipe, once the command's group is gone.
+    /// A process that left the group may still hold a pipe open, so the wait lasts at most
+    /// [`GRACE`]; a copy still running then is stopped, and its log keeps what it has.
+    async fn finish(mut self) {
+        let end = tokio::time::Instant::now() + GRACE;
+        for h in &mut self.0 {
+            let _ = tokio::time::timeout_at(end, h).await;
+        }
+    }
+}
+
+impl Drop for Pumps {
+    fn drop(&mut self) {
+        for h in &self.0 {
+            h.abort();
+        }
+    }
+}
+
+/// Copies `pipe` into `log` up to `cap` bytes and then, if more comes, appends
+/// [`log_cut_note`]. It reads the pipe to its end either way, dropping what is past the cap,
+/// so the writer never blocks on it. A failed write to the log stops the writing but not the
+/// reading.
+async fn pump(mut pipe: tokio::net::unix::pipe::Receiver, mut log: File, cap: u64) {
+    let mut buf = vec![0u8; 64 << 10];
+    let mut kept = 0u64;
+    let mut writing = true;
+    loop {
+        let n = match pipe.read(&mut buf).await {
+            Ok(0) => return,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        };
+        if !writing {
+            continue;
+        }
+        let take = usize::try_from(cap - kept).map_or(n, |room| room.min(n));
+        kept += take as u64;
+        let mut wrote = log.write_all(&buf[..take]);
+        if take < n {
+            writing = false;
+            wrote = wrote.and_then(|()| log.write_all(log_cut_note(cap).as_bytes()));
+        }
+        if wrote.is_err() {
+            writing = false;
+        }
     }
 }
 

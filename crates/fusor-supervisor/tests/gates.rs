@@ -641,12 +641,16 @@ async fn a_huge_log_is_capped_head_and_tail() {
     let gr = gate_run(&fx, 1, LogSink::TaskNotes(notes.clone()));
     let r = run_vs_failing_base(&fx, &acceptance(&[&command]), &head, &mut baseline, &gr).await;
     assert_eq!(r.verdict, GateVerdict::Pass, "{r:?}");
+    // The staged log stops at `log_bytes` and ends with the cut note (Ruling S30), so the
+    // copy keeps the head and tail of that, and the whole length it reports is the staged
+    // log's, not the command's.
+    let note = fusor_tools::log_cut_note(gr.log_bytes);
     let log = &r.logs[0];
-    assert_eq!(log.truncated, Some(total));
+    assert_eq!(log.truncated, Some(gr.log_bytes + note.len() as u64));
     let LogAt::File(p) = &log.at else { panic!() };
     let bytes = fs::read(p).unwrap();
     assert_eq!(bytes.len() as u64, gr.log_bytes);
-    assert!(bytes.starts_with(b"y\ny\n") && bytes.ends_with(b"y\ny\n"));
+    assert!(bytes.starts_with(b"y\ny\n") && bytes.ends_with(note.as_bytes()));
 
     // A short log is whole and not marked.
     let gr = gate_run(&fx, 2, LogSink::TaskNotes(notes));
@@ -654,24 +658,118 @@ async fn a_huge_log_is_capped_head_and_tail() {
     assert_eq!(r.logs[0].truncated, None);
 }
 
+/// One command's staged log, seen once the command has ended and before the run copies and
+/// removes it.
+#[derive(Debug)]
+struct Staged {
+    path: PathBuf,
+    cap: Option<u64>,
+    size: u64,
+    /// Its last 64 bytes.
+    end: Vec<u8>,
+}
+
+/// Runs each command locally and records its [`Staged`] log.
+#[derive(Default)]
+struct StagedLogs(Mutex<Vec<Staged>>);
+
+#[async_trait::async_trait]
+impl fusor_tools::Exec for StagedLogs {
+    async fn run(
+        &self,
+        spec: fusor_tools::ExecSpec,
+        groups: &fusor_tools::ProcessGroups,
+    ) -> fusor_tools::ExecOutcome {
+        let (cap, path) = (spec.log_cap, spec.stdout.clone());
+        let outcome = LocalExec.run(spec, groups).await;
+        let bytes = fs::read(&path).unwrap();
+        self.0.lock().unwrap().push(Staged {
+            path,
+            cap,
+            size: bytes.len() as u64,
+            end: bytes[bytes.len().saturating_sub(64)..].to_vec(),
+        });
+        outcome
+    }
+}
+
+#[tokio::test]
+async fn gate_log_on_disk_never_passes_the_cap() {
+    let fx = Fx::new();
+    let mut baseline = Baseline::new(fx.base.clone());
+    let head = fx.commit(&fx.base, &[("a", Some("a\n"))]);
+    let gr = gate_run(&fx, 1, LogSink::TaskNotes(notes(&fx)));
+    // Sixteen times the cap, so a staged log that kept everything could not pass.
+    let command = format!("yes | head -c {}", gr.log_bytes * 16);
+    let set = acceptance(&[&command]);
+    for c in &set.acceptance {
+        baseline
+            .outcomes
+            .insert(c.command.clone(), CheckOutcome::Fail);
+    }
+    let exec = StagedLogs::default();
+    let factory = Arc::new(BorrowerFactory::new(fx.h.clone(), &fx.tasks));
+    let r = run_gates(
+        &set,
+        &head,
+        &mut baseline,
+        fx.h.clone(),
+        factory,
+        &exec,
+        &gr,
+        None,
+    )
+    .await;
+    assert_eq!(r.verdict, GateVerdict::Pass, "{r:?}");
+    let note = fusor_tools::log_cut_note(gr.log_bytes);
+    let staged = std::mem::take(&mut *exec.0.lock().unwrap());
+    assert_eq!(staged.len(), 1, "{staged:?}");
+    let s = &staged[0];
+    assert_eq!(s.cap, Some(gr.log_bytes));
+    assert!(s.size <= gr.log_bytes + note.len() as u64, "{s:?}");
+    assert!(s.end.ends_with(note.as_bytes()), "{s:?}");
+}
+
 #[tokio::test]
 async fn logs_live_outside_the_run_directory() {
     let fx = Fx::new();
     let mut baseline = Baseline::new(fx.base.clone());
     let head = fx.commit(&fx.base, &[("a", Some("a\n"))]);
-    // The command sees where its own log is being written.
+    // The command's output is staged in the logs directory. The command itself writes to a
+    // pipe (Ruling S30), so it sees no log path at all.
     let gr = gate_run(&fx, 1, LogSink::TaskNotes(notes(&fx)));
-    let r = run_vs_failing_base(
-        &fx,
-        &acceptance(&["ls -l /dev/fd/1 2>/dev/null || readlink /proc/self/fd/1; lsof -p $$ -a -d 1 -Fn 2>/dev/null | grep ^n"]),
+    let set = acceptance(&[
+        "ls -l /dev/fd/1 2>/dev/null || readlink /proc/self/fd/1; lsof -p $$ -a -d 1 -Fn 2>/dev/null | grep ^n",
+    ]);
+    for c in &set.acceptance {
+        baseline
+            .outcomes
+            .insert(c.command.clone(), CheckOutcome::Fail);
+    }
+    let exec = StagedLogs::default();
+    let factory = Arc::new(BorrowerFactory::new(fx.h.clone(), &fx.tasks));
+    let r = run_gates(
+        &set,
         &head,
         &mut baseline,
+        fx.h.clone(),
+        factory,
+        &exec,
         &gr,
+        None,
     )
     .await;
     let text = &log_texts(&r)[0];
     let logs_dir = fx.session_dir().join(".gates/logs/1");
-    assert!(text.contains(logs_dir.to_str().unwrap()), "{text}");
+    let staged = std::mem::take(&mut *exec.0.lock().unwrap());
+    assert_eq!(staged.len(), 1, "{staged:?}");
+    assert_eq!(
+        staged[0].path.parent(),
+        Some(logs_dir.as_path()),
+        "{staged:?}"
+    );
+    assert!(!staged[0].path.starts_with(&gr.run_dir), "{staged:?}");
+    assert!(!text.contains(logs_dir.to_str().unwrap()), "{text}");
     assert!(
         !text.contains(gr.run_dir.join("logs").to_str().unwrap()),
         "{text}"

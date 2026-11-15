@@ -565,6 +565,7 @@ async fn run_try(
         stdout: staged.clone(),
         stderr: staged,
         mark: Some(mark.clone()),
+        log_cap: Some(run.log_bytes),
     };
     // Nothing is started once the run is cancelled.
     if run.cancelled() {
