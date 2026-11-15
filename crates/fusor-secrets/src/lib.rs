@@ -10,7 +10,8 @@
 //! A hit is replaced by `[redacted: <kind>]`, where the kind is the rule's name or the
 //! variable's name, never the value. Matches are leftmost, then longest, and never overlap;
 //! at one position a known value wins a tie with a format, and a PEM header wins over both
-//! and runs to its footer. [`StreamRedactor`] gives the same result over any chunking of the
+//! and runs to its footer. A match also runs over any known value that starts inside it and
+//! ends past it, so no tail of a known value is left. [`StreamRedactor`] gives the same result over any chunking of the
 //! same bytes. Matching is exact: an encoded, split or otherwise transformed copy is not
 //! caught. The scanner prevents accidents, not deliberate exfiltration.
 

@@ -200,3 +200,33 @@ fn stream_output_equals_whole_redaction() {
         assert_eq!(hits, whole.hits, "seed {seed}");
     }
 }
+
+#[test]
+fn overlapping_known_values_longer_than_the_look_back_are_one_hit_in_a_stream() {
+    // Each copy of the value starts inside the one before, so the hit grows past the
+    // look-back one value at a time.
+    let scanner = scanner_with(&[("MY_SECRET", "zzzzzzzz")]);
+    let run = "z".repeat(3 * MAX_SECRET_BYTES);
+    let f = filler();
+    let text = format!("{f}a {run} b{f}");
+    let expect = format!("{f}a [redacted: MY_SECRET] b{f}");
+    let whole = scanner.redact(&text);
+    assert_eq!(whole.text, expect);
+    assert_eq!(whole.hits.len(), 1);
+    assert_eq!(&text[whole.hits[0].start..whole.hits[0].end], run);
+    assert_eq!(scanner.known_hits(&text), whole.hits);
+    let bytes = text.as_bytes();
+    for i in (0..=bytes.len()).step_by(7) {
+        let (out, hits) = stream(&scanner, bytes, &[i]);
+        assert_eq!(String::from_utf8(out).unwrap(), expect, "two chunks at {i}");
+        assert_eq!(hits, whole.hits, "two chunks at {i}");
+    }
+    let cuts: Vec<usize> = (1..bytes.len()).collect();
+    let (out, hits) = stream(&scanner, bytes, &cuts);
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        expect,
+        "one byte at a time"
+    );
+    assert_eq!(hits, whole.hits, "one byte at a time");
+}

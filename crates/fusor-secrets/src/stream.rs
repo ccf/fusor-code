@@ -8,8 +8,11 @@ use crate::{Found, Hit, Scanner, rules};
 /// whatever the chunking. It holds back the last [`Scanner::hold`] bytes (the larger of
 /// [`crate::MAX_SECRET_BYTES`] and the longest known value) until the next chunk or
 /// [`StreamRedactor::finish`] can decide them, so it never emits a byte a later chunk could
-/// make part of a secret. Inside a PEM block it emits the marker at the header and drops
-/// bytes until the footer, keeping only enough to recognise a footer split across chunks.
+/// make part of a secret. A match runs on over any known value that starts inside it and
+/// ends past it, so no tail of a known value is left; it emits the marker at the match's
+/// start and drops bytes until it ends. Inside a PEM block it emits the marker at the header
+/// and drops bytes until the footer, keeping only enough to recognise a footer split across
+/// chunks.
 pub struct StreamRedactor {
     scanner: Scanner,
     known_only: bool,
@@ -21,6 +24,9 @@ pub struct StreamRedactor {
     /// The last input bytes before `buf[0]`, up to `rules::LEFT_MAX`, for the rules' left
     /// boundary.
     before: Vec<u8>,
+    /// The match being decided, while inside one: it ends at `end` unless a known value
+    /// that starts before then runs further.
+    span: Option<Span>,
     /// The input offset of the open PEM block's header, while inside one.
     pem_start: Option<usize>,
     hits: Vec<Hit>,
@@ -35,6 +41,7 @@ impl StreamRedactor {
             buf: Vec::new(),
             offset: 0,
             before: Vec::new(),
+            span: None,
             pem_start: None,
             hits: Vec::new(),
         }
@@ -79,6 +86,19 @@ impl StreamRedactor {
         let mut i = 0;
         let mut opened = false;
         while i < self.buf.len() && (eof || self.buf.len() - i >= self.hold) {
+            let at = self.offset + i;
+            if let Some(span) = &mut self.span {
+                if at < span.end {
+                    if let Some(Found::Token(len, _)) =
+                        self.scanner.found_at(&self.buf, i, &[], true)
+                    {
+                        span.end = span.end.max(at + len);
+                    }
+                    i += 1;
+                    continue;
+                }
+                self.close_span();
+            }
             let left = if i >= rules::LEFT_MAX {
                 Cow::Borrowed(&self.buf[i - rules::LEFT_MAX..i])
             } else {
@@ -87,12 +107,12 @@ impl StreamRedactor {
             match self.scanner.found_at(&self.buf, i, &left, self.known_only) {
                 Some(Found::Token(len, kind)) => {
                     out.extend_from_slice(format!("[redacted: {kind}]").as_bytes());
-                    self.hits.push(Hit {
+                    self.span = Some(Span {
                         kind: kind.to_owned(),
-                        start: self.offset + i,
-                        end: self.offset + i + len,
+                        start: at,
+                        end: at + len,
                     });
-                    i += len;
+                    i += 1;
                 }
                 Some(Found::PemHeader(len)) => {
                     out.extend_from_slice(format!("[redacted: {}]", rules::PEM_RULE).as_bytes());
@@ -107,8 +127,25 @@ impl StreamRedactor {
                 }
             }
         }
+        if self
+            .span
+            .as_ref()
+            .is_some_and(|span| self.offset + i >= span.end)
+        {
+            self.close_span();
+        }
         self.consume(i);
         opened
+    }
+
+    /// Records the match that has ended as a hit.
+    fn close_span(&mut self) {
+        let span = self.span.take().expect("inside a match");
+        self.hits.push(Hit {
+            kind: span.kind,
+            start: span.start,
+            end: span.end,
+        });
     }
 
     /// Inside a PEM block: drops bytes up to and through the footer. Returns whether the
@@ -145,4 +182,11 @@ impl StreamRedactor {
         self.offset += n;
         self.buf.drain(..n);
     }
+}
+
+/// A match whose end is not yet decided.
+struct Span {
+    kind: String,
+    start: usize,
+    end: usize,
 }

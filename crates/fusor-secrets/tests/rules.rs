@@ -249,3 +249,39 @@ fn token_after_an_escape_is_still_a_token() {
         assert_eq!(scanner.scan(&text), vec![], "{text}");
     }
 }
+
+#[test]
+fn a_known_value_starting_inside_a_match_is_covered_whole() {
+    // A known value that starts inside a format token and runs past its end.
+    let token = common::unsplit(&format!("ghp_%%{}", "A".repeat(36)));
+    let scanner = Scanner::new(KnownSecrets::from_env(
+        &env(&[("MY_TOKEN", "AAAA-tail-of-secret")]),
+        &[],
+    ));
+    let text = format!("t={token}-tail-of-secret;");
+    let redacted = scanner.redact(&text);
+    assert_eq!(redacted.text, "t=[redacted: github_token];");
+    assert_eq!(redacted.hits.len(), 1, "{:?}", redacted.hits);
+    assert_eq!(
+        (redacted.hits[0].start, redacted.hits[0].end),
+        (2, text.len() - 1)
+    );
+    assert_eq!(scanner.known_hits(&redacted.text), vec![]);
+
+    // Two known values that overlap: one hit, under the first, over both.
+    let scanner = Scanner::new(KnownSecrets::from_env(
+        &env(&[("A_SECRET", "AAAAAAAA1111"), ("B_SECRET", "1111BBBBBBBB")]),
+        &[],
+    ));
+    let text = "xAAAAAAAA1111BBBBBBBBx";
+    for hits in [scanner.scan(text), scanner.known_hits(text)] {
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(
+            (hits[0].kind.as_str(), hits[0].start, hits[0].end),
+            ("A_SECRET", 1, 21)
+        );
+    }
+    let redacted = scanner.redact(text);
+    assert_eq!(redacted.text, "x[redacted: A_SECRET]x");
+    assert_eq!(scanner.known_hits(&redacted.text), vec![]);
+}
