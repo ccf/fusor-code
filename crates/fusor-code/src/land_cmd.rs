@@ -438,9 +438,15 @@ async fn resolve(
 /// Why the locked `target` must not be acted on yet: reconcile found it in use (`live`), or
 /// its journal, read again under the lock, still has something to settle.
 fn unreconciled(target: &SessionId, live: &[String], now: &JournalLandings) -> Option<String> {
-    let skipped = live.iter().any(|l| *l == target.to_string());
-    (skipped || now.needs_reconcile).then(|| {
-        "the session was busy while reconcile ran, so it is not settled yet; run this again"
+    if live.iter().any(|l| *l == target.to_string()) {
+        return Some(
+            "the session was busy while reconcile ran, so it is not settled yet; run this again"
+                .to_owned(),
+        );
+    }
+    now.needs_reconcile.then(|| {
+        "reconcile could not settle the session; see the error printed above, which must be \
+         fixed before its landings can be resolved"
             .to_owned()
     })
 }
@@ -887,8 +893,12 @@ mod tests {
         assert!(unreconciled(&id, &[], &settled).is_none());
         let busy = unreconciled(&id, &[id.to_string()], &settled).unwrap();
         assert!(busy.contains("run this again"), "{busy}");
-        let busy = unreconciled(&id, &["other".into()], &open).unwrap();
-        assert!(busy.contains("run this again"), "{busy}");
+        assert!(!busy.contains("could not settle"), "{busy}");
+        // Reconcile ran on it and left it unsettled: that names the error, not a busy lock.
+        let stuck = unreconciled(&id, &["other".into()], &open).unwrap();
+        assert!(stuck.contains("reconcile could not settle"), "{stuck}");
+        assert!(stuck.contains("error printed above"), "{stuck}");
+        assert!(!stuck.contains("busy"), "{stuck}");
         assert!(unreconciled(&id, &["other".into()], &settled).is_none());
     }
 
