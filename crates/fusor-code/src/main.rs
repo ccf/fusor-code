@@ -87,8 +87,8 @@ fn main() -> ExitCode {
         }
         None => {
             eprintln!(
-                "fusor: the interactive TUI arrives in M1. In M0, run one prompt headlessly \
-                 with `fusor -p PROMPT --land in-place` (or `--land hold`)."
+                "fusor: the interactive TUI arrives later in M1. For now, run one prompt \
+                 headlessly with `fusor -p PROMPT --land in-place` (or `--land hold`)."
             );
             exit::USAGE
         }

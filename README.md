@@ -44,8 +44,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow.
 `fusor -p PROMPT --land in-place` runs one prompt unattended. The lead model
 plans the work and hands tasks to a sidekick model. Each task runs in its own
 checkout outside your repo. Its acceptance commands must pass and the lead must
-accept its diff before it merges into a private integration branch. Your
-working tree is not touched until the end of the run.
+accept its diff before it merges into a private integration branch. The lead's
+own edits go straight into your working tree, as in a lead-only run; the
+sidekicks' merged work reaches it only at the end of the run.
 
 - `--land in-place` runs the final gates on the merged work, then writes it
   into your working tree. `--land hold` runs the same gates and records the
