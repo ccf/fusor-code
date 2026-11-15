@@ -230,3 +230,18 @@ fn overlapping_known_values_longer_than_the_look_back_are_one_hit_in_a_stream() 
     );
     assert_eq!(hits, whole.hits, "one byte at a time");
 }
+
+#[test]
+fn the_look_back_covers_the_longest_known_value_whatever_its_name() {
+    // The long value comes after the short one by name.
+    let value: String = (0..2048).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+    let scanner = scanner_with(&[("A_SECRET", "short-secret"), ("Z_SECRET", &value)]);
+    let text = format!("head {value} short-secret tail");
+    let expect = "head [redacted: Z_SECRET] [redacted: A_SECRET] tail";
+    let bytes = text.as_bytes();
+    for i in 0..=bytes.len() {
+        let (out, hits) = stream(&scanner, bytes, &[i]);
+        assert_eq!(String::from_utf8(out).unwrap(), expect, "split at {i}");
+        assert_eq!(hits.len(), 2, "split at {i}");
+    }
+}

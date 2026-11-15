@@ -35,7 +35,8 @@ pub const MAX_SECRET_BYTES: usize = 512;
 /// names only.
 #[derive(Clone, Default)]
 pub struct KnownSecrets {
-    /// `(name, value)`, longest value first; each value once.
+    /// `(name, value)`, longest value first, so the first that matches at a position is the
+    /// longest there; each value once.
     entries: Vec<(String, Vec<u8>)>,
 }
 
@@ -69,8 +70,9 @@ impl KnownSecrets {
         self.entries.is_empty()
     }
 
+    /// The longest value's length, which sets the stream's look-back.
     fn longest(&self) -> usize {
-        self.entries.first().map_or(0, |(_, v)| v.len())
+        self.entries.iter().map(|(_, v)| v.len()).max().unwrap_or(0)
     }
 }
 

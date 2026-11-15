@@ -285,3 +285,35 @@ fn a_known_value_starting_inside_a_match_is_covered_whole() {
     assert_eq!(redacted.text, "x[redacted: A_SECRET]x");
     assert_eq!(scanner.known_hits(&redacted.text), vec![]);
 }
+
+#[test]
+fn the_longest_known_value_wins_and_a_known_value_wins_a_tie() {
+    // One value is a prefix of the other, and the shorter comes first by name.
+    let scanner = Scanner::new(KnownSecrets::from_env(
+        &env(&[("A_TOKEN", "abcdefgh12"), ("B_TOKEN", "abcdefgh12345")]),
+        &[],
+    ));
+    for hits in [
+        scanner.scan("x abcdefgh12345 y"),
+        scanner.known_hits("x abcdefgh12345 y"),
+    ] {
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(
+            (hits[0].kind.as_str(), hits[0].start, hits[0].end),
+            ("B_TOKEN", 2, 15)
+        );
+    }
+
+    // A known value that is also a format token is reported under the variable's name.
+    let fixtures = common::fixtures();
+    let token = fixtures["github_token"]
+        .text
+        .lines()
+        .next()
+        .unwrap()
+        .to_owned();
+    let scanner = Scanner::new(KnownSecrets::from_env(&env(&[("GH_TOKEN", &token)]), &[]));
+    let redacted = scanner.redact(&format!("t={token};"));
+    assert_eq!(redacted.text, "t=[redacted: GH_TOKEN];");
+    assert_eq!(redacted.hits.len(), 1);
+}
