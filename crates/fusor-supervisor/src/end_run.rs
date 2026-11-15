@@ -9,9 +9,10 @@
 //!    session, as one gate run at the tip with the next `<n>`, `task: None`, and its logs
 //!    stored as lead blobs labelled `gate_log`. `GateRun` is journalled first, `FinalGates`
 //!    after.
-//! 3. **On a failure** (Ruling 54), the first time, a lead-owned plan step naming the failing
-//!    commands, and an event that wakes the lead; when the lead ends its turn again, the
-//!    sequence runs once more, and a second failure ends the run with nothing landed.
+//! 3. **On a failure** (Ruling 54), for each of `Limits.final_gate_fix_rounds` fix rounds (one
+//!    by default), a lead-owned plan step naming the failing commands, and an event that wakes
+//!    the lead; when the lead ends its turn again, the sequence runs once more. A failure
+//!    after the last fix round ends the run with nothing landed.
 //! 4. **The `Final` landing** of the tip, which runs at once: Held `Requested` under
 //!    `--land hold`, and Held on the union of the merged flags (Rulings 53 and 68). The user
 //!    settles it, with `fusor land`; the lead is not woken for it. A `Final` refused because
@@ -55,7 +56,8 @@ pub struct RunReport {
     pub held: Vec<LandingId>,
     /// Landings left Tree moved.
     pub tree_moved: Vec<LandingId>,
-    /// The final gates failed twice, or once with no lead to fix them: nothing landed.
+    /// The final gates failed after the last fix round (the second failure, by default), or
+    /// with no lead to fix them: nothing landed.
     pub final_gates_failed: bool,
     /// The supervisor stopped on a journal failure (Ruling 63): `-p` exits `FAILED`.
     pub stopped: bool,
@@ -258,13 +260,15 @@ impl Supervisor {
             (passed, failing) = (p, f);
         }
         if !passed {
-            let first = {
+            // Each failure up to the limit is a fix round for the lead (final review m3).
+            let rounds = self.limits.final_gate_fix_rounds;
+            let failures = {
                 let mut st = lock(&self.state);
-                st.end.failures += 1;
-                st.end.failures == 1
+                st.end.failures = st.end.failures.saturating_add(1);
+                st.end.failures
             };
-            if with_lead && first {
-                self.final_gates_failed_event(&failing);
+            if with_lead && failures <= rounds {
+                self.final_gates_failed_event(&failing, failures == rounds);
                 return EndStep::NeedsLead;
             }
             let mut st = lock(&self.state);
@@ -454,16 +458,21 @@ impl Supervisor {
     /// Ruling 54's first final-gate failure: a lead-owned step naming the failing commands
     /// and an event that wakes the lead. The commands are the lead's own acceptance
     /// commands; the logs are named only by their pointers, which read back enveloped.
-    fn final_gates_failed_event(&self, failing: &[String]) {
+    /// `last`: this is the last fix round, so another failure ends the run.
+    fn final_gates_failed_event(&self, failing: &[String], last: bool) {
         let list = failing
             .iter()
             .map(|c| format!("`{c}`"))
             .collect::<Vec<_>>()
             .join(", ");
+        let then = if last {
+            "if they fail again, the run ends with nothing landed"
+        } else {
+            "if they fail again, you get another fix round"
+        };
         let step = self.add_lead_step(&format!(
             "Fix the final gates: these acceptance commands failed at the integration tip: \
-             {list}. End your turn when done; the final gates run once more, and a second \
-             failure ends the run with nothing landed."
+             {list}. End your turn when done; the final gates run once more, and {then}."
         ));
         let logs: Vec<String> = self
             .store
@@ -486,10 +495,9 @@ impl Supervisor {
         if let Some(step) = step {
             text.push_str(&format!(" Lead-owned plan step {step} tracks the fix."));
         }
-        text.push_str(
-            " Fix it, then end your turn: the final gates run once more, and a second failure \
-             ends the run with nothing landed.",
-        );
+        text.push_str(&format!(
+            " Fix it, then end your turn: the final gates run once more, and {then}."
+        ));
         if !logs.is_empty() {
             text.push_str(&format!(
                 " The logs are stored; read them with ReadStored: {}.",

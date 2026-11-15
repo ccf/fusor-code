@@ -265,6 +265,47 @@ async fn final_gate_failure_adds_lead_step_and_reruns_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn final_gate_fix_rounds_follow_the_limit() {
+    // Final review m3: `Limits.final_gate_fix_rounds` sets how many times a failure wakes the
+    // lead before the run ends with nothing landed.
+    for rounds in [0u8, 2] {
+        let mut o = Opts {
+            attended: false,
+            land: LandMode::InPlace,
+            ..Opts::default()
+        };
+        o.allow.push("Bash(cat keep.txt)".into());
+        o.limits.final_gate_fix_rounds = rounds;
+        let h = H::try_new(Repo::with(&[("keep.txt", "k\n")]), o)
+            .await
+            .unwrap();
+        let b = common::brief(&["done.txt"], &["cat keep.txt"], false);
+        merge(&h, "t1", &[("done.txt", "done\n")], &[], &[], &b).await;
+        fs::remove_file(h.repo.user.join("keep.txt")).unwrap();
+        for round in 0..rounds {
+            let ev = end_turn(&h)
+                .await
+                .unwrap_or_else(|| panic!("rounds {rounds}: round {round} woke no lead"));
+            assert!(
+                ev.iter()
+                    .any(|e| e.text.contains("kind=\"final_gates\" state=\"failed\"")),
+                "{ev:?}"
+            );
+        }
+        assert!(end_turn(&h).await.is_none(), "rounds {rounds}");
+        let r = end(&h, RunEnd::Done).await;
+        assert!(r.final_gates_failed, "{r:?}");
+        let passes: Vec<bool> = final_gates(&h.journal());
+        assert_eq!(
+            passes,
+            vec![false; usize::from(rounds) + 1],
+            "rounds {rounds}"
+        );
+        assert_eq!(user_file(&h, "done.txt"), None);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn final_gates_have_their_own_run_and_logs() {
     let h = p_run(Repo::new(), LandMode::InPlace, false, &[]).await;
     merge(
