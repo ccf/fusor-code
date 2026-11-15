@@ -209,6 +209,9 @@ fn an_uncertain_option_lists_every_later_word_as_run() {
         // A value letter that ends its word takes the next word (`-c`, `-e`) as its value.
         ("python3 -X -c t.py", "t.py"),
         ("python3 -W -c t.py", "t.py"),
+        // Where `evaluate` finds no program file to back the reading up.
+        ("python3 -vX -c t.py", "t.py"),
+        ("python3 -vW -c t.py", "t.py"),
         ("lua -l -e t.lua", "t.lua"),
         // `-I` takes the rest of its word or the next: `e` is its value, not `-e`.
         ("perl -Iinclude t.pl", "t.pl"),
@@ -223,6 +226,9 @@ fn an_uncertain_option_lists_every_later_word_as_run() {
         // node takes no clusters, and an option it does not know may take a value.
         ("node -ie t.js", "t.js"),
         ("node --inspect t.js", "t.js"),
+        // With `-i`, node runs the file after the `-e` code (found by the harness).
+        ("node -i -e 1 t.js", "t.js"),
+        ("node -e 1 -i t.js", "t.js"),
         // A runner whose options come first.
         ("uvx --with x python t.py", "t.py"),
         ("uv --quiet run python t.py", "t.py"),
@@ -231,6 +237,9 @@ fn an_uncertain_option_lists_every_later_word_as_run() {
         // A shell option that may take a value (ksh `-R FILE`, mksh `-T TTY`).
         ("ksh -R db t.sh", "t.sh"),
         ("bash -o errexit t.sh", "t.sh"),
+        // Every interpreter `evaluate` knows, not only those with inline code.
+        ("tclsh -encoding utf-8 t.tcl", "t.tcl"),
+        ("tclsh8.6 t.tcl", "t.tcl"),
     ] {
         let ops = operands(&d, command);
         assert!(runs(&ops, &d.cwd.join(script)), "`{command}`: {ops:?}");

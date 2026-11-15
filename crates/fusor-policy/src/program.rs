@@ -871,8 +871,9 @@ fn interpreter_code(name: &str, args: &[String]) -> InlineCode {
     } else if matches!(name, "node" | "nodejs") {
         Options {
             code: "ep",
-            // node takes no clusters: `-c`, `-i`, `-v` and `-h` stand alone.
-            plain: "civh",
+            // node takes no clusters: `-c`, `-v` and `-h` stand alone. `-i` is doubt: with
+            // it node runs the file after the `-e` code too.
+            plain: "cvh",
             code_words: &["-pe", "--eval", "--print"],
             code_longs: &["--eval", "--print"],
             plain_words: &["--enable-source-maps", "--no-warnings"],
@@ -907,6 +908,9 @@ fn interpreter_code(name: &str, args: &[String]) -> InlineCode {
         exact(&["-e"], false)
     } else if name == "fish" {
         exact(&["-c", "-C", "--command", "--init-command"], false)
+    } else if versioned("tclsh") {
+        // No inline code: `-encoding NAME`, or any option, is doubt.
+        exact(&[], false)
     } else {
         return InlineCode::default();
     };
