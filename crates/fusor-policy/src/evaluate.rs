@@ -802,6 +802,15 @@ fn show(c: &SimpleCommand) -> String {
             .collect::<Vec<_>>()
             .join(" ");
     }
+    // A command of redirects alone (`$(< file)`, `[[ ]] < file`).
+    if s.is_empty() {
+        s = c
+            .redirects
+            .iter()
+            .map(|r| format!("{}{}", r.op, r.target))
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
     if s.chars().count() > 80 {
         s = s.chars().take(77).collect::<String>() + "...";
     }
@@ -1125,6 +1134,12 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                 Secrecy::Secret => {
                     return Outcome::Deny(format!(
                         "`{}` touches a secret path ({w}); this is never allowed",
+                        show(c)
+                    ));
+                }
+                Secrecy::Ignored if has_expansion(w) => {
+                    return Outcome::Deny(format!(
+                        "`{}` names {w}, a path known only at run time that may be listed in .fusorignore; this is never allowed",
                         show(c)
                     ));
                 }
@@ -2632,11 +2647,13 @@ fn expanded_word_secrecy(cx: &Ctx, word: &str, cwds: &[PathBuf]) -> Secrecy {
     if dynamic {
         for (i, _) in word.match_indices('/') {
             let tail = &word[i + 1..];
-            if tail.is_empty() || tail.contains(['$', '`']) {
+            if tail.is_empty() {
                 continue;
             }
             for b in cwds.iter().chain([&cx.p.project_root]) {
-                let found = if has_glob(tail) {
+                let found = if tail.contains(['$', '`']) {
+                    dynamic_ignored(cx, tail, b)
+                } else if has_glob(tail) {
                     cx.glob_ignored(&b.join(tail))
                 } else if cx.ignored(&b.join(tail)) {
                     Secrecy::Ignored
@@ -2678,7 +2695,8 @@ fn expanded_word_secrecy(cx: &Ctx, word: &str, cwds: &[PathBuf]) -> Secrecy {
             None => expand_home(&candidate, &cx.p.home).unwrap_or(candidate),
         };
         // Each expansion or substitution stands for any text.
-        let candidate = dynamic_as_glob(&candidate);
+        let raw = candidate;
+        let candidate = dynamic_as_glob(&raw);
         if candidate.is_empty() {
             continue;
         }
@@ -2689,10 +2707,10 @@ fn expanded_word_secrecy(cx: &Ctx, word: &str, cwds: &[PathBuf]) -> Secrecy {
             let path = cwd.join(&candidate);
             let found = if globbed {
                 // A pattern is expanded for `.fusorignore`, quoted or not, after the word
-                // as written is checked; a word known only at run time could be anything,
-                // and only its static tails are checked (above).
+                // as written is checked; a word known only at run time is read by its
+                // static text, here and in its tails (above).
                 let ignored = if dynamic {
-                    Secrecy::Not
+                    dynamic_ignored(cx, &raw, cwd)
                 } else {
                     cx.glob_ignored(&path)
                 };
@@ -3224,8 +3242,40 @@ fn sets_shell_variable(c: &SimpleCommand) -> bool {
     bare && c.assignments.iter().any(|(n, _)| !harmless_prefix(n))
 }
 
+/// Whether a word known only at run time may name a path `.fusorignore` lists, from
+/// `base`, by its static text: read with each expansion empty, as Bash reads an unset
+/// variable, and with each expansion as `*` when every path component it is in also
+/// has static text. A component that is only expansions could be anything, so a word
+/// with one is read only the first way, and a word that empties to an absolute path it
+/// did not start with (`$d/x`) not at all: its tails are checked instead.
+fn dynamic_ignored(cx: &Ctx, word: &str, base: &Path) -> Secrecy {
+    let empty = dynamic_as(word, None);
+    let mut worst = Secrecy::Not;
+    if !empty.is_empty() && (word.starts_with('/') || !empty.starts_with('/')) {
+        worst = worst.max(cx.glob_ignored(&base.join(&empty)));
+    }
+    let marked = dynamic_as(word, Some(DYNAMIC));
+    let only_dynamic = marked
+        .split('/')
+        .any(|c| c.contains(DYNAMIC) && c.chars().all(|ch| matches!(ch, DYNAMIC | '*' | '?')));
+    if !only_dynamic {
+        let glob = marked.replace(DYNAMIC, "*");
+        worst = worst.max(cx.glob_ignored(&base.join(glob)));
+    }
+    worst
+}
+
+/// Marks where an expansion stood, for [`dynamic_ignored`].
+const DYNAMIC: char = '\u{0}';
+
 /// `word` with each `$name`, `${...}`, `$(...)` and backtick span replaced by `*`.
 fn dynamic_as_glob(word: &str) -> String {
+    dynamic_as(word, Some('*'))
+}
+
+/// `word` with each `$name`, `${...}`, `$(...)` and backtick span replaced by `fill`, once
+/// for a run of them, or removed.
+fn dynamic_as(word: &str, fill: Option<char>) -> String {
     let chars: Vec<char> = word.chars().collect();
     let mut out = String::new();
     let mut i = 0;
@@ -3266,8 +3316,10 @@ fn dynamic_as_glob(word: &str) -> String {
                 continue;
             }
         }
-        if !out.ends_with('*') {
-            out.push('*');
+        if let Some(fill) = fill
+            && !out.ends_with(fill)
+        {
+            out.push(fill);
         }
     }
     out

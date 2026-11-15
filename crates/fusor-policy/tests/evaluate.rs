@@ -5515,6 +5515,64 @@ mod fusorignore {
         }
     }
 
+    /// A word with an expansion may name a listed path through its static text: read with
+    /// each expansion empty, as Bash reads an unset variable, and with each expansion as
+    /// `*` in a component that also has static text. Each is denied as listed, for lead
+    /// and worker, in default mode and in bypass, attended or not. A word whose path
+    /// components are only expansions is not read so: it could be anything.
+    #[test]
+    fn a_dynamic_word_is_checked_by_its_static_text() {
+        let fx = Fx::new();
+        let listed = [
+            "cat secret.yaml$x",
+            "cat ${x}secret.yaml",
+            "cat \"$x\"secret.yaml",
+            "cat $(true)secret.yaml",
+            "cat `true`secret.yaml",
+            "cat secr*$x",
+            "cat private/$x",
+            "cat \"private/$f\"",
+            "cat secret.$ext",
+            "cat \"${n}.yaml\"",
+            "cat secr${x}t.yaml",
+            "cat $d/secret.$ext",
+            "x=secret.yaml$y",
+            "git show HEAD:secret.$ext",
+        ];
+        let mut wrong = Vec::new();
+        for (mode, unattended) in [
+            (PermissionMode::Default, false),
+            (PermissionMode::BypassPermissions, false),
+            (PermissionMode::BypassPermissions, true),
+        ] {
+            let lead = fx.lead(mode, unattended);
+            let worker = fx.worker_of(&lead);
+            for (who, p, cwd) in [("lead", &lead, &fx.user), ("worker", &worker, &fx.work)] {
+                for cmd in listed {
+                    match decide(p, "Bash", json!({ "command": cmd }), cwd) {
+                        Decision::Deny { reason } if reason.contains("listed in .fusorignore") => {}
+                        got => wrong.push(format!(
+                            "{cmd:?} {who} in {mode:?}, unattended {unattended}: {got:?}"
+                        )),
+                    }
+                }
+                for cmd in [
+                    "cat \"$f\"",
+                    "cat \"$d/$f\"",
+                    "cat \"$d\"/*",
+                    "python3 -c 'print(1)' \"$f\"",
+                    "cat ok$x.txt",
+                ] {
+                    let (got, base) = with_and_without(p, cmd, cwd);
+                    if got != base {
+                        wrong.push(format!("{cmd:?} {who}: {got:?}, without {base:?}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// A glob whose expansion cannot be finished, past the entry bound or at a directory
     /// that cannot be listed, may name a listed path: a person decides, in bypass too, and
     /// the reason says why.
@@ -5965,7 +6023,7 @@ mod fusorignore {
             "cat <<'EOF'\n`cat secret.yaml`\nEOF",
             "cat <<\"EOF\"\n`cat .env`\nEOF",
             "cat <<\\EOF\n`cat .env`\nEOF",
-            "cat <<EOF\n\\`cat secret.yaml\\`\nEOF",
+            "cat <<EOF\nx \\`cat secret.yaml\\`\nEOF",
             "cat <<EOF\nno command here\nEOF",
         ];
         let mut wrong = Vec::new();
@@ -6008,6 +6066,16 @@ mod fusorignore {
                     }
                 }
             }
+        }
+        // The reason names what reads the file.
+        match decide(
+            &fx.lead(PermissionMode::BypassPermissions, true),
+            "Bash",
+            json!({ "command": "echo $(<secret.yaml)" }),
+            &fx.user,
+        ) {
+            Decision::Deny { reason } => assert!(reason.contains("`<secret.yaml`"), "{reason}"),
+            other => panic!("{other:?}"),
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
