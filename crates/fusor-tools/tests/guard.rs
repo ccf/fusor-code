@@ -975,6 +975,77 @@ async fn local_exec_cap_does_not_block_the_command() {
     };
     assert_eq!(LocalExec.run(spec, &groups).await, ExecOutcome::Exited(0));
     assert_eq!(fs::read_to_string(&small).unwrap(), "hi\nthere\n");
+
+    // Output of exactly the cap was not cut: it is kept whole, with no note.
+    let full = dir.join("full.log");
+    let spec = ExecSpec {
+        argv: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!("head -c {cap} /dev/zero"),
+        ],
+        cwd: dir.clone(),
+        env: process_env(),
+        timeout: Duration::from_secs(30),
+        stdout: full.clone(),
+        stderr: full.clone(),
+        mark: None,
+        log_cap: Some(cap),
+    };
+    assert_eq!(LocalExec.run(spec, &groups).await, ExecOutcome::Exited(0));
+    let bytes = fs::read(&full).unwrap();
+    assert_eq!(
+        bytes.len() as u64,
+        cap,
+        "{:?}",
+        &bytes[bytes.len().saturating_sub(40)..]
+    );
+    assert!(bytes.iter().all(|&b| b == 0));
+    assert!(groups.is_empty());
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // one test at a time, on a current-thread runtime
+async fn local_exec_cap_keeps_the_end_of_output_written_just_before_exit() {
+    let _s = serial();
+    let (_t, dir) = tempdir();
+    let groups = Arc::new(ProcessGroups::new());
+    // Each command writes below the cap and exits at once, so its last bytes may still be in
+    // the pipe when its wait returns. The run waits for the copy to reach the pipe's end; a
+    // run that stopped the copy there would lose them. Twenty run at once, so the copies
+    // and the waits interleave: with the wait for the copies taken out, about two rounds in
+    // three had a short log, and none did in a thousand runs with it (Task 5 review). Ten
+    // rounds miss that change with odds near 3e-5.
+    let n: u64 = 60_000;
+    for round in 0..10 {
+        let mut runs = tokio::task::JoinSet::new();
+        for i in 0..20 {
+            let log = dir.join(format!("out-{round}-{i}.log"));
+            let spec = ExecSpec {
+                argv: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    format!("head -c {n} /dev/zero"),
+                ],
+                cwd: dir.clone(),
+                env: process_env(),
+                timeout: Duration::from_secs(30),
+                stdout: log.clone(),
+                stderr: log.clone(),
+                mark: None,
+                log_cap: Some(1 << 20),
+            };
+            let groups = groups.clone();
+            runs.spawn(async move { (log, LocalExec.run(spec, &groups).await) });
+        }
+        while let Some(r) = runs.join_next().await {
+            let (log, outcome) = r.unwrap();
+            assert_eq!(outcome, ExecOutcome::Exited(0), "{}", log.display());
+            let bytes = fs::read(&log).unwrap();
+            assert_eq!(bytes.len() as u64, n, "{}", log.display());
+            assert!(bytes.iter().all(|&b| b == 0), "{}", log.display());
+        }
+    }
     assert!(groups.is_empty());
 }
 
