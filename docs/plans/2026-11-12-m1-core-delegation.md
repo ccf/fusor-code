@@ -1759,7 +1759,6 @@ Each line names the interface plan 1 leaves open and the plan that fills it.
   - `parse_model_input` (`crates/fusor-protocol/src/model_input.rs`) walks a schema in time exponential in the depth of a recursive optional type, and overlapping untagged enums pass it. No contract type is either today; adding one needs the walk bounded first.
   - Three policy sites that compare in either fold have no test of their own: the link-resolved branch of `Rule::matches_path` and `covers_below` (`rule.rs`), and `dir_holds_protected` (`evaluate.rs`). A change that drops a fold there would pass the suite.
   - Over-asks left by the policy's directory tracking: `cd X || exit` and `{ cd X; } && R` give no certainty, chains such as `cd a && t; cd ../b && t` ask, a line holding only a function definition is refused, and a `source` or `.` makes every later command on the line ask, since the file is not read. Each costs an approval, or a denial in `-p`, on an ordinary command.
-  - The case-collision check (`fusor-git`'s `borrower.rs`) does not treat NFC and NFD spellings of a name as one; it needs a normalisation dependency, and only the report is affected.
   - An unreadable session of another repository blocks a bare `fusor land` address; narrowing the block by `meta.project_root` would let it through, and blocking fails safe meanwhile.
 
 ### Known flaky tests
