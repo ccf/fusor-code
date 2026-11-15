@@ -52,6 +52,9 @@ pub struct SimpleCommand {
     pub lists: Vec<ListPos>,
     /// The names of functions defined in its script since the command before it.
     pub defines: Vec<String>,
+    /// It runs in a script tmux hands a shell in one of its sessions (Ruling S33), whose
+    /// directory is the session's, not known here: its relative paths cannot be resolved.
+    pub elsewhere: bool,
 }
 
 /// Where a command sits in one and-or list (`a && b || c`): which list, which element
@@ -338,30 +341,32 @@ fn push_with_children(
     let mut children: Vec<SimpleCommand> = Vec::new();
     // A script `eval` or `trap` runs is in the command's own shell, so a `cd` there moves
     // it; any other script runs in a shell of its own, under the command's.
-    let mut parsed: Vec<(Vec<SimpleCommand>, bool)> = Vec::new();
-    for (script, same) in &nested {
+    let mut parsed: Vec<(Vec<SimpleCommand>, Runs)> = Vec::new();
+    for (script, runs) in &nested {
         if !budget.take() {
             c.unjudged = true;
             break;
         }
         match split_nested(script, depth + 1, budget) {
-            Ok(cmds) => parsed.push((cmds, *same)),
+            Ok(cmds) => parsed.push((cmds, *runs)),
             Err(e) => {
                 c.unparsed_script.get_or_insert(e.reason);
             }
         }
     }
-    for (script, same) in tail {
+    for (script, runs) in tail {
         if !budget.take() {
             c.unjudged = true;
             break;
         }
         match split_nested(&script, depth + 1, budget) {
-            Ok(cmds) => parsed.push((cmds, same)),
+            Ok(cmds) => parsed.push((cmds, runs)),
             Err(_) => c.unjudged = true,
         }
     }
-    for (cmds, same) in parsed {
+    for (cmds, runs) in parsed {
+        let same = runs == Runs::Here;
+        let elsewhere = runs == Runs::Elsewhere || c.elsewhere;
         // A nested script runs where its command does, inside the same and-or lists, but
         // none of its commands is the element itself: the element's status is the
         // script's last command's (PR #55, Greptile).
@@ -378,11 +383,13 @@ fn push_with_children(
             n.lists = [lists.clone(), n.lists].concat();
             n.repeats |= repeats;
             n.detached |= !same || c.detached;
+            n.elsewhere |= elsewhere;
             n
         }));
     }
     let exec_shell = c.shell.clone();
     let exec_lists = outer_lists(&c.lists);
+    let exec_elsewhere = c.elsewhere;
     out.push(c);
     out.extend(children);
     for argv in execs {
@@ -395,6 +402,7 @@ fn push_with_children(
                 detached: true,
                 shell: [exec_shell.clone(), vec![budget.shell()]].concat(),
                 lists: exec_lists.clone(),
+                elsewhere: exec_elsewhere,
                 ..Default::default()
             },
             depth + 1,
@@ -562,14 +570,26 @@ pub(crate) fn args_from_stdin(argv: &[String]) -> bool {
 
 pub(crate) const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash"];
 
+/// Where a script a command hands to a shell runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Runs {
+    /// In the command's own shell (`eval`, a `trap` action): a `cd` there moves it.
+    Here,
+    /// In a new shell under the command's, starting in its directory (`sh -c`, the string
+    /// wrappers).
+    Child,
+    /// In a new shell in a tmux session, whose directory is not known here (Ruling S33).
+    Elsewhere,
+}
+
 /// The scripts a command hands to a shell: `sh -c SCRIPT`, `eval ARGS`, `env -S STRING`,
-/// `trap ACTION`, and the command strings of `watch`, `npx -c`, `npm exec -c`, `su -c`,
-/// `runuser -c`, `script -c` and `flock -c`. Every candidate command is read
-/// ([`command_candidates`]), so a wrapper whose options are not understood yields the
-/// script of each later word that may be the command (follow-up L2). Each script comes
-/// with whether it runs in the command's own shell ([`runs_in_this_shell`]).
-pub(crate) fn nested_scripts(argv: &[String]) -> (Vec<(String, bool)>, bool) {
-    let mut out: Vec<(String, bool)> = Vec::new();
+/// `trap ACTION`, the command strings of `watch`, `npx -c`, `npm exec -c`, `su -c`,
+/// `runuser -c`, `script -c` and `flock -c`, and the shell commands of tmux (Ruling S33).
+/// Every candidate command is read ([`command_candidates`]), so a wrapper whose options
+/// are not understood yields the script of each later word that may be the command
+/// (follow-up L2). Each script comes with where it runs ([`Runs`]).
+pub(crate) fn nested_scripts(argv: &[String]) -> (Vec<(String, Runs)>, bool) {
+    let mut out: Vec<(String, Runs)> = Vec::new();
     let mut unjudged = false;
     // Each wrapper on the way too (`watch` and `flock` are stripped as wrappers, but their
     // command string is theirs to give): the wrappers' own positions only, never a word
@@ -580,13 +600,18 @@ pub(crate) fn nested_scripts(argv: &[String]) -> (Vec<(String, bool)>, bool) {
         .map(|k| &argv[k..])
         .chain(command_candidates(argv))
     {
-        let (script, unsure) = nested_of(argv);
+        let (scripts, unsure) = nested_of(argv);
         unjudged |= unsure;
-        if let Some(script) = script {
-            let same = runs_in_this_shell(argv);
-            match out.iter_mut().find(|(s, _)| *s == script) {
-                Some((_, seen)) => *seen |= same,
-                None => out.push((script, same)),
+        for (script, runs) in scripts {
+            // The same script read twice runs in the command's shell if either reading
+            // says so; one run in a tmux session is judged apart.
+            let seen = out.iter_mut().find(|(s, r)| {
+                *s == script && (*r == Runs::Elsewhere) == (runs == Runs::Elsewhere)
+            });
+            match seen {
+                Some((_, r)) if runs == Runs::Here => *r = Runs::Here,
+                Some(_) => {}
+                None => out.push((script, runs)),
             }
         }
     }
@@ -849,9 +874,33 @@ fn watch_string(argv: &[String]) -> (Option<String>, bool) {
     (script, unsure)
 }
 
-/// The script `argv` hands to a shell, and whether its string wrapper's options could
-/// not all be read (the command is then unjudged).
-fn nested_of(argv: &[String]) -> (Option<String>, bool) {
+/// The scripts `argv` hands to a shell, with where each runs, and whether its options
+/// could not all be read (the command is then unjudged).
+fn nested_of(argv: &[String]) -> (Vec<(String, Runs)>, bool) {
+    let Some(first) = argv.first() else {
+        return (Vec::new(), false);
+    };
+    if basename(first) == "tmux" {
+        let t = crate::tmux::tmux(&argv[1..]);
+        let runs = |elsewhere| match elsewhere {
+            true => Runs::Elsewhere,
+            false => Runs::Child,
+        };
+        let scripts = t.scripts.into_iter().map(|(s, e)| (s, runs(e))).collect();
+        return (scripts, t.unread);
+    }
+    let (script, unsure) = string_of(argv);
+    let runs = if runs_in_this_shell(argv) {
+        Runs::Here
+    } else {
+        Runs::Child
+    };
+    (script.into_iter().map(|s| (s, runs)).collect(), unsure)
+}
+
+/// The one script `argv` hands to a shell, other than tmux's, and whether its string
+/// wrapper's options could not all be read.
+fn string_of(argv: &[String]) -> (Option<String>, bool) {
     let Some(first) = argv.first() else {
         return (None, false);
     };
@@ -2230,16 +2279,16 @@ pub(crate) fn overflow_tail(argv: &[String]) -> (usize, &[String]) {
 const MAX_TAIL_SCRIPTS: usize = 8;
 
 /// The scripts that later words past [`command_candidates`]' cap may hand to a shell
-/// (`sh -c`, `eval`, `trap`, `env -S` and the string wrappers, by folded name), up to
+/// (`sh -c`, `eval`, `trap`, `env -S`, the string wrappers and tmux, by folded name), up to
 /// [`MAX_TAIL_SCRIPTS`]
 /// distinct ones, to be parsed and judged as nested commands; and whether there were
 /// more, or a string wrapper's options could not be read (re-review of PR #50). Nothing
 /// is parsed here.
-pub(crate) fn tail_scripts(argv: &[String]) -> (Vec<(String, bool)>, bool) {
+pub(crate) fn tail_scripts(argv: &[String]) -> (Vec<(String, Runs)>, bool) {
     let (at, tail) = overflow_tail(argv);
-    let mut scripts: Vec<(String, bool)> = Vec::new();
+    let mut scripts: Vec<(String, Runs)> = Vec::new();
     let mut overflow = false;
-    for k in 0..tail.len() {
+    'words: for k in 0..tail.len() {
         let name = basename(&tail[k]);
         let string_wrapper = matches!(
             name.as_str(),
@@ -2258,24 +2307,30 @@ pub(crate) fn tail_scripts(argv: &[String]) -> (Vec<(String, bool)>, bool) {
                 | "runuser"
                 | "script"
                 | "flock"
+                | "tmux"
         );
         if !(SHELLS.contains(&name.as_str()) || string_wrapper) {
             continue;
         }
-        let (script, unsure) = nested_of(&argv[at + k..]);
+        let (found, unsure) = nested_of(&argv[at + k..]);
         overflow |= unsure;
-        let Some(script) = script else {
-            continue;
-        };
-        if scripts.iter().any(|(s, _)| *s == script) {
-            continue;
+        for (script, runs) in found {
+            // Each is taken to start a process of its own, as before, and one run in a
+            // tmux session to start in that session's directory.
+            let runs = if runs == Runs::Elsewhere {
+                Runs::Elsewhere
+            } else {
+                Runs::Child
+            };
+            if scripts.iter().any(|(s, r)| *s == script && *r == runs) {
+                continue;
+            }
+            if scripts.len() >= MAX_TAIL_SCRIPTS {
+                overflow = true;
+                break 'words;
+            }
+            scripts.push((script, runs));
         }
-        if scripts.len() >= MAX_TAIL_SCRIPTS {
-            overflow = true;
-            break;
-        }
-        // Shells and string wrappers only: each starts a process of its own.
-        scripts.push((script, false));
     }
     (scripts, overflow)
 }
@@ -3165,5 +3220,27 @@ mod tests {
             }
         }
         eprintln!("checked {checked} names around {} commands", names.len());
+    }
+
+    /// Every wrapper head is the whole command (the first) or a candidate already, so a
+    /// reader that walks the command as written and its candidates sees each wrapper.
+    #[test]
+    fn every_wrapper_head_is_the_command_or_a_candidate() {
+        for line in [
+            "screen -X stuff ls",
+            "nohup screen -X stuff ls",
+            "timeout 5 nice screen -X stuff ls",
+            "env -i FOO=1 sudo -u u nohup tmux send-keys ls",
+            "env --weird nohup screen -X stuff ls",
+            "make test",
+        ] {
+            let argv: Vec<String> = line.split(' ').map(str::to_owned).collect();
+            let heads = super::wrapper_heads(&argv);
+            assert!(heads.first().is_none_or(|&k| k == 0), "{line}: {heads:?}");
+            let candidates = super::command_candidates(&argv);
+            for &k in heads.iter().skip(1) {
+                assert!(candidates.contains(&&argv[k..]), "{line}: head {k}");
+            }
+        }
     }
 }

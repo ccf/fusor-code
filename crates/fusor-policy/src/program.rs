@@ -1,6 +1,6 @@
 //! Program text and programs handed to an interpreter on the command line: a sed script,
-//! an awk program, and the program of perl, python, node, ruby, php, lua, the shells and
-//! the other interpreters in [`interpreter`].
+//! an awk program, and the program of perl, python, node, ruby, php, lua, expect, the
+//! shells and the other interpreters in [`interpreter`].
 //!
 //! Program text is not a path, so the path checks skip it. It is judged instead by whether
 //! it provably cannot write a file or run a command: sed by an allowlist of its commands,
@@ -65,6 +65,19 @@ fn programs_at(name: &str, args: &[String], depth: usize) -> Vec<(String, Progra
 /// Why the program of `name args` may write or run something, under either name.
 pub(crate) fn hazard(name: &str, args: &[String]) -> Option<String> {
     programs(name, args).into_iter().find_map(|p| p.hazard)
+}
+
+/// Why `expect args` may run a program this policy cannot read: inline `-c` code, a
+/// script on standard input or known only at run time, or any option (Ruling S33).
+/// expect spawns programs and types into them, so for the lead too this is a Sticky Ask,
+/// not only a form a prefix rule cannot approve. Under any name `name` may be.
+pub(crate) fn expect_hazard(name: &str, args: &[String]) -> Option<String> {
+    let names = [name.to_owned(), basename_narrow(name), basename(name)];
+    names
+        .iter()
+        .find(|n| is_expect(n))
+        .and_then(|n| interpreter(n, args))
+        .and_then(|p| p.hazard)
 }
 
 fn program_as(name: String, args: &[String], depth: usize) -> Option<Program> {
@@ -165,17 +178,24 @@ enum Family {
     PerlRuby,
     /// `deno run FILE` and `bun run FILE`.
     RunFile,
-    /// No options at all: php, lua, Rscript, tclsh, osascript, pypy, ipython and the shells.
+    /// No options at all: php, lua, Rscript, tclsh, expect (Ruling S33), osascript, pypy,
+    /// ipython and the shells.
     Bare,
 }
 
+/// Whether `name` is `program` or `program` with a version (`python3.12`, `expect5.45`).
+fn is_versioned(name: &str, program: &str) -> bool {
+    name.strip_prefix(program)
+        .is_some_and(|r| r.chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
+
+/// Whether `name` is expect or expectk, versioned or not.
+fn is_expect(name: &str) -> bool {
+    is_versioned(name, "expect") || is_versioned(name, "expectk")
+}
+
 fn family(name: &str) -> Option<Family> {
-    let versioned = |p: &str| {
-        name == p
-            || name
-                .strip_prefix(p)
-                .is_some_and(|r| r.chars().all(|c| c.is_ascii_digit() || c == '.'))
-    };
+    let versioned = |p: &str| is_versioned(name, p);
     if versioned("python") {
         Some(Family::Python)
     } else if matches!(name, "node" | "nodejs") {
@@ -189,6 +209,7 @@ fn family(name: &str) -> Option<Family> {
         || name == "ipython"
         || name.starts_with("lua")
         || versioned("tclsh")
+        || is_expect(name)
         || matches!(name, "Rscript" | "osascript" | "fish")
         || SHELLS.contains(&name)
     {

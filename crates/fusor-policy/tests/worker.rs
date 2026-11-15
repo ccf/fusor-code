@@ -2916,3 +2916,26 @@ fn and_or_lists_make_a_cd_certain_only_where_it_must_have_run() {
         assert!(!matches!(d, Decision::Allow), "{cmd}: {d:?}");
     }
 }
+
+/// Ruling S33: `expect` is an interpreter. Its inline code, a script on standard input
+/// and a script known only at run time are Sticky for a sidekick whatever the rules say,
+/// and a literal script file in `work/` stays approvable; one outside is not.
+#[test]
+fn expect_is_an_interpreter_for_a_sidekick() {
+    let e = Env::new();
+    fs::write(e.work.join("t.exp"), "spawn true").unwrap();
+    let allow = ["Bash(expect:*)"];
+    let elsewhere = e.base.join("elsewhere").display().to_string();
+    for cmd in [
+        "expect -c 'spawn git push'".to_string(),
+        "echo 'spawn ls' | expect".to_string(),
+        "expect - < t.exp".to_string(),
+        "expect $F".to_string(),
+        "expect -d t.exp".to_string(),
+        format!("expect {elsewhere}/t.exp"),
+    ] {
+        assert_sticky(&e, &allow, &cmd);
+    }
+    assert_allowed_du(&e, &allow, "expect ./t.exp");
+    assert_allowed_du(&e, &allow, "expect t.exp arg");
+}
