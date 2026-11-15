@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use fusor_agent::scanning::ScanningProvider;
 use fusor_agent::{
     Answer, Answered, ApprovalRequest, Approver, Asker, ChannelApprover, CreatedSession,
     DELEGATION_PROMPT, DenyAll, FakeProvider, Inbox, LeadConfig, LeadEvent, Pause, SafePoint,
@@ -26,7 +27,8 @@ use fusor_protocol::{
 use fusor_provider::anthropic::build_body;
 use fusor_provider::pricing::{ModelPrice, PriceTable, Rates, turn_cost};
 use fusor_provider::retry::{Clock, FakeClock, RetryPolicy};
-use fusor_provider::{ProviderError, SystemBlock};
+use fusor_provider::{ModelRequest, Provider, ProviderError, SystemBlock};
+use fusor_secrets::{KnownSecrets, Scanner};
 use fusor_store::{SessionId, SessionStore};
 use fusor_tools::envelope::{NonceSource, Nonces, OsNonces, RandomError, untrusted};
 use fusor_tools::{ProcessGroups, StoredBlobs, Tool, ToolCtx, ToolOutput, ToolRegistry};
@@ -152,6 +154,7 @@ fn deps(e: &Env, fake: &Arc<FakeProvider>, policy: Policy) -> SessionDeps {
         nonces: None,
         on_demand_fs: None,
         task_mark: None,
+        scanner: None,
     }
 }
 
@@ -1736,4 +1739,473 @@ async fn shared_meter_exhausted_during_backoff_sends_no_retry() {
         .filter(|ev| matches!(ev, LogEvent::ProviderError { .. }))
         .count();
     assert_eq!(errors, 1);
+}
+
+// ---- secrets (Ruling S10) ----
+
+const SECRET_NAME: &str = "MY_SECRET_TOKEN";
+const MARKER: &str = "[redacted: MY_SECRET_TOKEN]";
+
+/// A made-up known value, kept split so this file never holds it whole.
+fn known_value() -> String {
+    ["fake-known-", "value-7d41e2c9"].concat()
+}
+
+/// A made-up GitHub-token-shaped string, split for the same reason.
+fn format_token() -> String {
+    ["ghp_", "FAKE00000000000000000000000000000000"].concat()
+}
+
+/// A scanner whose one known value is [`known_value`], under [`SECRET_NAME`].
+fn known_scanner() -> Arc<Scanner> {
+    let env = BTreeMap::from([(SECRET_NAME.to_owned(), known_value())]);
+    Arc::new(Scanner::new(KnownSecrets::from_env(&env, &[])))
+}
+
+/// Every file under `dir` whose bytes hold `needle`.
+fn files_holding(dir: &std::path::Path, needle: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in fs::read_dir(&d).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if fs::read(&path)
+                .unwrap()
+                .windows(needle.len())
+                .any(|w| w == needle.as_bytes())
+            {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// The `SecretRedacted` records of a session, in order.
+fn redactions(store: &SessionStore, id: &SessionId) -> Vec<(Vec<String>, u32)> {
+    events(store, id)
+        .into_iter()
+        .filter_map(|ev| match ev {
+            LogEvent::SecretRedacted { kinds, count } => Some((kinds, count)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The wire body of a request, as text.
+fn wire(req: &ModelRequest) -> String {
+    serde_json::to_string(&build_body(req)).unwrap()
+}
+
+#[tokio::test]
+async fn known_value_in_a_tool_result_never_reaches_the_request_or_log() {
+    let e = env();
+    let value = known_value();
+    // Over the cap, so the result is spilled to a blob and that blob is checked too.
+    let body = format!("key = {value}\n{}", "filler line\n".repeat(200));
+    fs::write(e.root.join("cfg.txt"), &body).unwrap();
+    let fake = Arc::new(FakeProvider::new(vec![
+        calls(vec![tool_use(
+            "r1",
+            "Read",
+            json!({"file_path": "cfg.txt"}),
+        )]),
+        end("done"),
+    ]));
+    let mut d = deps(&e, &fake, bypass(&e));
+    d.scanner = Some(known_scanner());
+    let mut c = cfg();
+    c.cap_chars = 500;
+    let mut s = Session::new(d, c).unwrap();
+    assert_eq!(s.run("go".into(), go()).await, completed("done"));
+
+    // The request carries the marker, never the value.
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 2);
+    for r in &reqs {
+        assert!(!wire(r).contains(&value));
+    }
+    let r = results(last_user(&reqs[1]));
+    assert!(r[0].1.contains(MARKER), "{}", r[0].1);
+
+    // The result record holds the marker too, and points to the spilled blob.
+    let (content, pointer) = events(&e.store, s.id())
+        .into_iter()
+        .find_map(|ev| match ev {
+            LogEvent::ToolResult {
+                id,
+                content,
+                pointer,
+                ..
+            } if id == "r1" => Some((content, pointer)),
+            _ => None,
+        })
+        .unwrap();
+    assert!(content.contains(MARKER), "{content}");
+    let pointer = pointer.expect("the result was spilled");
+    let blob = String::from_utf8(e.store.get_blob(s.id(), &pointer, None).unwrap()).unwrap();
+    assert!(blob.contains(MARKER), "{blob}");
+    assert!(!blob.contains(&value));
+
+    // Nothing the store wrote holds the value: not log.jsonl, not a blob.
+    assert_eq!(
+        files_holding(&e.base.join("fusor"), &value),
+        Vec::<PathBuf>::new()
+    );
+    assert!(!files_holding(&e.base.join("fusor"), MARKER).is_empty());
+
+    // Logged once, naming the kind, before the result record.
+    assert_eq!(
+        redactions(&e.store, s.id()),
+        vec![(vec![SECRET_NAME.to_owned()], 1)]
+    );
+    let log = events(&e.store, s.id());
+    let at = |f: &dyn Fn(&LogEvent) -> bool| log.iter().position(f).unwrap();
+    assert!(
+        at(&|ev| matches!(ev, LogEvent::SecretRedacted { .. }))
+            < at(&|ev| matches!(ev, LogEvent::ToolResult { .. }))
+    );
+}
+
+#[tokio::test]
+async fn enveloped_result_is_redacted_inside_its_envelope() {
+    let e = env();
+    let nonces = Arc::new(Nonces::default());
+    let token = format_token();
+    let hunk = format!("@@ -1 +1 @@\n-token = x\n+token = {token}\n");
+    let wrapped = untrusted(&nonces, "diff", &[], &hunk).unwrap();
+    let fake = Arc::new(FakeProvider::new(vec![
+        calls(vec![tool_use("d1", "ReadDiff", json!({}))]),
+        end("done"),
+    ]));
+    let mut d = deps(&e, &fake, bypass(&e));
+    d.tools = ToolRegistry::m0_default().with(enveloping("ReadDiff", wrapped.text.clone(), "diff"));
+    d.nonces = Some(nonces);
+    // No scanner given: the format rules still apply.
+    let mut s = Session::new(d, cfg()).unwrap();
+    assert_eq!(s.run("go".into(), go()).await, completed("done"));
+
+    let r = results(last_user(&fake.requests()[1]));
+    let got = &r[0].1;
+    // Only the token changed: the marker sits inside, and the closing tag is intact.
+    assert_eq!(
+        *got,
+        wrapped.text.replace(&token, "[redacted: github_token]")
+    );
+    assert!(is_wrapped(got, "diff"), "{got}");
+    assert!(
+        got.ends_with(&format!("</untrusted-data id=\"{}\">", wrapped.nonce)),
+        "{got}"
+    );
+    assert!(!got.contains(&token));
+    assert_eq!(
+        files_holding(&e.base.join("fusor"), &token),
+        Vec::<PathBuf>::new()
+    );
+    assert_eq!(
+        redactions(&e.store, s.id()),
+        vec![(vec!["github_token".to_owned()], 1)]
+    );
+
+    // One over the page cap is stored whole as a labelled blob: redacted before it is.
+    let e = env();
+    let nonces = Arc::new(Nonces::default());
+    let big = format!("{hunk}{}", "+filler\n".repeat(1_000));
+    let wrapped = untrusted(&nonces, "diff", &[], &big).unwrap();
+    let fake = Arc::new(FakeProvider::new(vec![
+        calls(vec![tool_use("d1", "ReadDiff", json!({}))]),
+        end("done"),
+    ]));
+    let mut d = deps(&e, &fake, bypass(&e));
+    d.tools = ToolRegistry::m0_default().with(enveloping("ReadDiff", wrapped.text.clone(), "diff"));
+    d.nonces = Some(nonces);
+    let mut c = cfg();
+    c.cap_chars = 50;
+    let mut s = Session::new(d, c).unwrap();
+    assert_eq!(s.run("go".into(), go()).await, completed("done"));
+    let pointer = events(&e.store, s.id())
+        .into_iter()
+        .find_map(|ev| match ev {
+            LogEvent::ToolResult { id, pointer, .. } if id == "d1" => pointer,
+            _ => None,
+        })
+        .expect("stored whole");
+    let blob = String::from_utf8(e.store.get_blob(s.id(), &pointer, None).unwrap()).unwrap();
+    assert_eq!(
+        blob,
+        wrapped.text.replace(&token, "[redacted: github_token]")
+    );
+    let sha = pointer.to_string();
+    let sha = sha.strip_prefix("fusor://blob/").unwrap();
+    assert_eq!(s.stored().get(sha).unwrap().1.as_deref(), Some("diff"));
+    assert_eq!(
+        files_holding(&e.base.join("fusor"), &token),
+        Vec::<PathBuf>::new()
+    );
+}
+
+#[tokio::test]
+async fn runtime_event_is_redacted_before_history() {
+    let e = env();
+    let value = known_value();
+    let event = format!("t1 finished; its log says {value}");
+    let fake = Arc::new(FakeProvider::new(vec![
+        calls(vec![tool_use("g1", "Glob", json!({"pattern": "*"}))]),
+        end("done"),
+    ]));
+    let inbox = Arc::new(ScriptInbox::new(
+        vec![SafePoint {
+            events: vec![LeadEvent::runtime(event.clone())],
+            deadline: false,
+        }],
+        vec![None],
+    ));
+    let mut d = deps(&e, &fake, bypass(&e));
+    d.inbox = Some(inbox);
+    d.scanner = Some(known_scanner());
+    let mut s = Session::new(d, cfg()).unwrap();
+    assert_eq!(s.run("go".into(), go()).await, completed("done"));
+    let reqs = fake.requests();
+    let m = last_user(&reqs[1]);
+    assert_eq!(
+        m.content[1],
+        text(&event.replace(&value, MARKER)),
+        "{:?}",
+        m.content
+    );
+    assert!(!wire(&reqs[1]).contains(&value));
+    assert_eq!(
+        redactions(&e.store, s.id()),
+        vec![(vec![SECRET_NAME.to_owned()], 1)]
+    );
+    assert_eq!(
+        files_holding(&e.base.join("fusor"), &value),
+        Vec::<PathBuf>::new()
+    );
+
+    // An event no request carries is logged as undelivered, redacted too.
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![
+        calls(vec![tool_use("g1", "Glob", json!({"pattern": "*"}))]),
+        end("never"),
+    ]));
+    let inbox = Arc::new(ScriptInbox::new(
+        vec![SafePoint {
+            events: vec![LeadEvent::runtime(event.clone())],
+            deadline: true,
+        }],
+        vec![None],
+    ));
+    let mut d = deps(&e, &fake, bypass(&e));
+    d.inbox = Some(inbox);
+    d.scanner = Some(known_scanner());
+    let mut s = Session::new(d, cfg()).unwrap();
+    assert_eq!(s.run("go".into(), go()).await, TurnOutcome::Interrupted);
+    let (texts, _) = undelivered(&e.store, s.id(), "");
+    assert_eq!(texts, vec![event.replace(&value, MARKER)]);
+    assert_eq!(
+        files_holding(&e.base.join("fusor"), &value),
+        Vec::<PathBuf>::new()
+    );
+}
+
+#[tokio::test]
+async fn user_typed_message_without_a_known_value_is_never_redacted() {
+    let e = env();
+    let token = format_token();
+    let prompt = format!("why does {token} fail the format check?");
+    let typed = format!("the fixture is {token}, keep it as is");
+    let fake = Arc::new(FakeProvider::new(vec![
+        calls(vec![tool_use("g1", "Glob", json!({"pattern": "*"}))]),
+        end("done"),
+    ]));
+    let inbox = Arc::new(ScriptInbox::new(
+        vec![SafePoint {
+            events: vec![LeadEvent::human(typed.clone())],
+            deadline: false,
+        }],
+        vec![None],
+    ));
+    let mut d = deps(&e, &fake, bypass(&e));
+    d.inbox = Some(inbox);
+    d.scanner = Some(known_scanner());
+    let mut s = Session::new(d, cfg()).unwrap();
+    assert_eq!(s.run(prompt.clone(), go()).await, completed("done"));
+    let reqs = fake.requests();
+    // The prompt and the typed message reach the model as typed.
+    assert_eq!(reqs[0].messages[0].content.last(), Some(&text(&prompt)));
+    assert_eq!(last_user(&reqs[1]).content[1], text(&typed));
+    // And are logged as typed, with nothing redacted.
+    let logged: Vec<Message> = events(&e.store, s.id())
+        .into_iter()
+        .filter_map(|ev| match ev {
+            LogEvent::HistoryMessage { message } => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert!(logged[0].content.contains(&text(&prompt)));
+    assert!(logged.iter().any(|m| m.content.contains(&text(&typed))));
+    assert!(redactions(&e.store, s.id()).is_empty());
+}
+
+#[tokio::test]
+async fn request_holding_a_known_value_is_refused() {
+    let e = env();
+    let value = known_value();
+    let fake = Arc::new(FakeProvider::new(vec![end("never")]));
+    let provider = Arc::new(ScanningProvider {
+        inner: fake.clone(),
+        scanner: known_scanner(),
+    });
+    let mut d = deps(&e, &fake, bypass(&e));
+    d.provider = provider.clone();
+    d.system = Some(vec![SystemBlock {
+        text: format!("the deploy key is {value}"),
+        cache: true,
+    }]);
+    let mut s = Session::new(d, cfg()).unwrap();
+    assert_eq!(
+        s.run("go".into(), go()).await,
+        TurnOutcome::Failed {
+            class: fusor_protocol::ErrorClass::Invalid
+        }
+    );
+    // Nothing was sent, and the failure is logged, not retried.
+    assert!(fake.requests().is_empty());
+    let errors: Vec<_> = events(&e.store, s.id())
+        .into_iter()
+        .filter_map(|ev| match ev {
+            LogEvent::ProviderError { class, .. } => Some(class),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(errors, vec![fusor_protocol::ErrorClass::Invalid]);
+
+    // The error names the variable, never the value, wherever in the request it is.
+    let base = ModelRequest {
+        model: MODEL.into(),
+        system: vec![],
+        messages: vec![Message {
+            role: Role::User,
+            content: vec![text("go")],
+        }],
+        tools: vec![],
+        max_tokens: 100,
+        effort: Effort::Medium,
+        cache_ttl: CacheTtl::OneHour,
+    };
+    let mut in_system = base.clone();
+    in_system.system = vec![SystemBlock {
+        text: format!("key {value}"),
+        cache: false,
+    }];
+    let mut in_tool_input = base.clone();
+    in_tool_input.messages.push(Message {
+        role: Role::Assistant,
+        content: vec![tool_use(
+            "b1",
+            "Bash",
+            json!({"command": format!("echo {value}")}),
+        )],
+    });
+    let mut in_nested = base.clone();
+    in_nested.messages.push(Message {
+        role: Role::Assistant,
+        content: vec![tool_use("t1", "T", json!({"args": [["-k", value]]}))],
+    });
+    let mut in_result = base.clone();
+    in_result.messages.push(Message {
+        role: Role::User,
+        content: vec![ContentBlock::ToolResult {
+            tool_use_id: "b1".into(),
+            content: format!("out: {value}"),
+            is_error: false,
+            extra: Map::new(),
+        }],
+    });
+    let mut in_spec = base.clone();
+    in_spec.tools = vec![ToolSpec {
+        name: "T".into(),
+        description: format!("uses {value}"),
+        input_schema: json!({"type": "object"}),
+    }];
+    // A value that JSON would escape is still matched as written.
+    let quoted = ["fake\"quoted", "-value-0001"].concat();
+    let env = BTreeMap::from([("QUOTED_SECRET".to_owned(), quoted.clone())]);
+    let quoting = ScanningProvider {
+        inner: fake.clone(),
+        scanner: Arc::new(Scanner::new(KnownSecrets::from_env(&env, &[]))),
+    };
+    let mut in_quotes = base.clone();
+    in_quotes.messages[0].content = vec![text(&format!("x {quoted} y"))];
+    let refused = |r: Result<(), ProviderError>, name: &str, value: &str| {
+        let err = r.expect_err("refused");
+        assert_eq!(err.class, fusor_protocol::ErrorClass::Invalid);
+        assert_eq!(
+            err.message,
+            format!("the request was not sent: it held the value of {name}")
+        );
+        assert!(!err.to_string().contains(value));
+    };
+    for req in [&in_system, &in_tool_input, &in_nested, &in_result, &in_spec] {
+        refused(provider.stream(req).await.map(|_| ()), SECRET_NAME, &value);
+    }
+    refused(
+        quoting.stream(&in_quotes).await.map(|_| ()),
+        "QUOTED_SECRET",
+        &quoted,
+    );
+    assert!(fake.requests().is_empty());
+
+    // A format hit alone is sent: it may be a fixture the user asked about.
+    let mut format_only = base.clone();
+    format_only.messages[0].content = vec![text(&format_token())];
+    assert!(provider.stream(&format_only).await.is_ok());
+    assert_eq!(fake.requests(), vec![format_only]);
+}
+
+#[tokio::test]
+async fn rebuild_reproduces_redacted_requests_byte_for_byte() {
+    let e = env();
+    let value = known_value();
+    fs::write(e.root.join("cfg.txt"), format!("key = {value}\n")).unwrap();
+    let fake = Arc::new(FakeProvider::new(vec![
+        calls(vec![tool_use(
+            "r1",
+            "Read",
+            json!({"file_path": "cfg.txt"}),
+        )]),
+        calls(vec![tool_use("g1", "Glob", json!({"pattern": "*"}))]),
+        end("done"),
+    ]));
+    let inbox = Arc::new(ScriptInbox::new(
+        vec![
+            SafePoint {
+                events: vec![LeadEvent::runtime(format!("event {value}"))],
+                deadline: false,
+            },
+            SafePoint::default(),
+        ],
+        vec![None],
+    ));
+    let mut d = deps(&e, &fake, bypass(&e));
+    d.inbox = Some(inbox);
+    d.scanner = Some(known_scanner());
+    let mut s = Session::new(d, cfg()).unwrap();
+    assert_eq!(s.run("go".into(), go()).await, completed("done"));
+    let sent = fake.requests();
+    assert_eq!(sent.len(), 3);
+    // What was sent is the redacted form.
+    assert!(wire(&sent[2]).contains(MARKER));
+    assert!(!wire(&sent[2]).contains(&value));
+    let rebuilt = rebuild_requests(&e.store, s.id()).unwrap();
+    assert_eq!(rebuilt.len(), sent.len());
+    for (a, b) in rebuilt.iter().zip(&sent) {
+        assert_eq!(
+            serde_json::to_vec(&build_body(a)).unwrap(),
+            serde_json::to_vec(&build_body(b)).unwrap()
+        );
+    }
 }

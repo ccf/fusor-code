@@ -184,6 +184,13 @@ pub enum LogEvent {
     UndeliveredEvents {
         events: Vec<UndeliveredEvent>,
     },
+    /// The secret scanner redacted `count` hits in one item, a tool result or an event,
+    /// before it was logged or sent (Ruling S10). `kinds` names each rule or variable that
+    /// matched, once each, in order of first hit; never a value.
+    SecretRedacted {
+        kinds: Vec<String>,
+        count: u32,
+    },
 }
 
 /// An inbox event that never reached the model.

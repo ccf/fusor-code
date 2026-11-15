@@ -14,8 +14,8 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use fusor_agent::{
-    Approver, CreatedSession, Inbox, LeadConfig, LeadEvent, Pause, SafePoint, Session, SessionDeps,
-    SpendMeter, TurnOutcome, sidekick_system,
+    Approver, CreatedSession, Inbox, InputRefused, LeadConfig, LeadEvent, Pause, SafePoint,
+    Session, SessionDeps, SpendMeter, TurnOutcome, check_input, sidekick_system,
 };
 use fusor_config::{
     ConfigPaths, DEFAULT_CAP_CHARS, OnDemand, TasksDirError, TrustState, load_launch_instructions,
@@ -38,6 +38,7 @@ use fusor_protocol::{AgentRole, CacheTtl, Effort, ErrorClass, ModelRef, ParentRe
 use fusor_provider::Provider;
 use fusor_provider::pricing::PriceTable;
 use fusor_provider::retry::{Clock, RetryPolicy};
+use fusor_secrets::Scanner;
 use fusor_store::SessionStore;
 use fusor_tools::envelope::{Cursor, Nonces, PAGE_RESERVE, page, page_cap, untrusted};
 use fusor_tools::reap::{self, TaskMark};
@@ -138,6 +139,8 @@ pub struct SupervisorDeps {
     /// The `--settings` file, relative to `paths.cwd` as the loader reads it: hashed and
     /// reloaded with the other policy files (Ruling 87).
     pub settings_flag: Option<PathBuf>,
+    /// The secret scanner, built once from the launch environment (Ruling S10).
+    pub scanner: Arc<Scanner>,
 }
 
 /// Why the supervisor could not start.
@@ -268,6 +271,7 @@ pub struct Supervisor {
     pub(crate) session_meter: Arc<SpendMeter>,
     pub(crate) cancel: CancellationToken,
     pub(crate) parent_env: BTreeMap<String, String>,
+    pub(crate) scanner: Arc<Scanner>,
     integration_ref: String,
     cache_ttl: CacheTtl,
     pub(crate) state: Mutex<State>,
@@ -478,6 +482,7 @@ impl Supervisor {
             session_meter: deps.session_meter,
             cancel: deps.cancel.clone(),
             parent_env: deps.parent_env.unwrap_or_else(process_env),
+            scanner: deps.scanner,
             integration_ref,
             cache_ttl,
             state: Mutex::new(State {
@@ -764,8 +769,10 @@ impl Supervisor {
         }
     }
 
-    /// Journals a human message typed mid-session and queues it for the lead.
-    pub fn human_message(&self, text: &str) {
+    /// Journals a human message typed mid-session and queues it for the lead. One holding a
+    /// known secret value is refused first, unjournalled and unqueued (Ruling S10).
+    pub fn human_message(&self, text: &str) -> Result<(), InputRefused> {
+        check_input(&self.scanner, text)?;
         let mut st = lock(&self.state);
         let e = JournalEntry::HumanMessage {
             text: text.to_owned(),
@@ -774,6 +781,7 @@ impl Supervisor {
             st.human.push(text.to_owned());
             self.queue(&mut st, LeadEvent::human(text));
         }
+        Ok(())
     }
 
     /// Appends `e` to the lead session's journal. The first failure stops the supervisor
@@ -1722,6 +1730,7 @@ impl Supervisor {
             nonces: None,
             on_demand_fs: Some(base_fs),
             task_mark: Some(mark),
+            scanner: Some(self.scanner.clone()),
         };
         let mut session = Session::new(deps, cfg).map_err(|e| e.to_string())?;
         let prompt = render_brief(&envelope, &brief, note);

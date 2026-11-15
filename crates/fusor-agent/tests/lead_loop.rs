@@ -156,6 +156,7 @@ fn deps_with(
         nonces: None,
         on_demand_fs: None,
         task_mark: None,
+        scanner: None,
     };
     (deps, fake, groups)
 }

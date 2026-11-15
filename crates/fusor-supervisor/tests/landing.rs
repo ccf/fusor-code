@@ -2802,7 +2802,7 @@ async fn a_merges_landing_event_comes_at_the_same_safe_point_as_its_merge() {
         .landings()
         .set_after_intent_for_tests(Some(Box::new(move || {
             if let Some(s) = weak.upgrade() {
-                s.human_message("queued during the landing");
+                s.human_message("queued during the landing").unwrap();
             }
         })));
     let out = h

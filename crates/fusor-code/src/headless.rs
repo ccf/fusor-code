@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use clap::{Args, ValueEnum};
 use fusor_agent::{
-    Approver, ChannelApprover, CreatedSession, DenyAll, Inbox, LeadConfig, Session, SessionDeps,
-    SessionError, SpendMeter, TurnOutcome,
+    Approver, ChannelApprover, CreatedSession, DenyAll, Inbox, LeadConfig, ScanningProvider,
+    Session, SessionDeps, SessionError, SpendMeter, TurnOutcome, check_input,
 };
 use fusor_config::{
     ConfigPaths, MergedSettings, OnDemand, StdFs, TrustState, load_launch_instructions,
@@ -30,6 +30,7 @@ use fusor_provider::anthropic::AnthropicProvider;
 use fusor_provider::models::{Choice, OverrideError, choose, opusplan_note};
 use fusor_provider::pricing::PriceTable;
 use fusor_provider::retry::{RetryPolicy, SystemClock};
+use fusor_secrets::{KnownSecrets, Scanner};
 use fusor_store::{SessionId, SessionStore, StoreError};
 use fusor_supervisor::landing::{self, LandingState, PendingMerge};
 use fusor_supervisor::queue::QueueDeps;
@@ -436,6 +437,17 @@ async fn prepare(args: RunArgs) -> Result<Plan, u8> {
         eprintln!("fusor: no prompt: give it after -p or on stdin");
         return Err(exit::USAGE);
     }
+    // The run's one scanner: the launch environment's secret values and the provider key
+    // (Ruling S9). A prompt holding one is refused before anything is logged or sent
+    // (Ruling S10).
+    let scanner = Arc::new(Scanner::new(KnownSecrets::from_env(
+        &launch.env,
+        &[("ANTHROPIC_API_KEY", key.as_str())],
+    )));
+    if let Err(e) = check_input(&scanner, &prompt) {
+        eprintln!("fusor: the prompt was refused: {e}");
+        return Err(exit::USAGE);
+    }
 
     let store = SessionStore::open(&paths.fusor_dir).map_err(|e| {
         eprintln!("fusor: {e}");
@@ -449,8 +461,11 @@ async fn prepare(args: RunArgs) -> Result<Plan, u8> {
         eprintln!("fusor: cannot listen for signals: {e}");
         return Err(exit::FAILED);
     }
-    let provider: Arc<dyn Provider> =
-        Arc::new(AnthropicProvider::new(base_url, SecretString::from(key)));
+    // Every request, the lead's and each sidekick's, passes the backstop (Ruling S10).
+    let provider: Arc<dyn Provider> = Arc::new(ScanningProvider {
+        inner: Arc::new(AnthropicProvider::new(base_url, SecretString::from(key))),
+        scanner: scanner.clone(),
+    });
     let mut cfg = LeadConfig {
         model: ModelRef {
             provider: ProviderId::Anthropic,
@@ -506,6 +521,7 @@ async fn prepare(args: RunArgs) -> Result<Plan, u8> {
             budget: args.max_budget_usd,
             cancel: cancel.clone(),
             settings_flag: args.settings.clone(),
+            scanner: scanner.clone(),
         };
         let d = start_delegation(&input, UserRepo::discover(root), run_limits(&launch.env)).await?;
         if d.on.is_none() {
@@ -554,6 +570,7 @@ async fn prepare(args: RunArgs) -> Result<Plan, u8> {
         nonces: None,
         on_demand_fs: None,
         task_mark: None,
+        scanner: Some(scanner),
     };
     let sup = match delegation.on {
         Some(on) => {
@@ -662,6 +679,8 @@ struct DelegationIn {
     budget: Option<Decimal>,
     cancel: CancellationToken,
     settings_flag: Option<PathBuf>,
+    /// The run's one scanner, the lead's too (Ruling S10).
+    scanner: Arc<Scanner>,
 }
 
 /// The supervisor's side of the lead session, when the run delegates.
@@ -809,6 +828,7 @@ async fn start_delegation(
         cancel: d.cancel.clone(),
         parent_env: Some(d.env.clone()),
         settings_flag: d.settings_flag.clone(),
+        scanner: d.scanner.clone(),
     };
     match Supervisor::start(deps).await {
         Ok((sup, inbox)) => Ok(Delegation {
@@ -1443,6 +1463,7 @@ mod tests {
                 budget: None,
                 cancel: CancellationToken::new(),
                 settings_flag: None,
+                scanner: Arc::new(Scanner::empty()),
             }
         }
     }

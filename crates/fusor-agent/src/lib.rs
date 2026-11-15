@@ -6,6 +6,7 @@ pub mod inbox;
 pub mod meter;
 mod prompt;
 mod rebuild;
+pub mod scanning;
 mod session;
 
 pub use approval::{Answer, Answered, ApprovalRequest, Approver, Asker, ChannelApprover, DenyAll};
@@ -17,4 +18,5 @@ pub use prompt::{
     system_prompt,
 };
 pub use rebuild::rebuild_requests;
+pub use scanning::{InputRefused, ScanningProvider, check_input};
 pub use session::{CreatedSession, LeadConfig, Session, SessionDeps, SessionError, TurnOutcome};

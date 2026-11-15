@@ -23,6 +23,7 @@ use fusor_provider::errors::{RetryAction, retry_action};
 use fusor_provider::pricing::{ModelPrice, PriceError, PriceTable, turn_cost};
 use fusor_provider::retry::{Clock, RetryPolicy, with_retries};
 use fusor_provider::{ModelRequest, Provider, ProviderError, StreamEvent, SystemBlock};
+use fusor_secrets::Scanner;
 use fusor_store::{LiveLock, SessionId, SessionStore, StoreError};
 use fusor_tools::envelope::{Nonces, page_cap, withheld_notice};
 use fusor_tools::reap::TaskMark;
@@ -201,7 +202,8 @@ impl CreatedSession {
 /// the `ConfigPaths` that `on_demand` was built from.
 ///
 /// With no inbox, `session`, `parent_env`, `timeout_cap`, `system`, `stored` and `nonces`
-/// all `None`, and `LeadConfig.delegation` false, a session behaves as M0's lead.
+/// all `None`, and `LeadConfig.delegation` false, a session behaves as M0's lead, except
+/// that the scanner's format rules redact tool results and runtime events (Ruling S10).
 pub struct SessionDeps {
     pub provider: Arc<dyn Provider>,
     pub tools: ToolRegistry,
@@ -242,6 +244,9 @@ pub struct SessionDeps {
     pub on_demand_fs: Option<Arc<dyn ReadFs + Send + Sync>>,
     /// The task's marker, installed in every Bash command of a sidekick (Ruling 73).
     pub task_mark: Option<Arc<TaskMark>>,
+    /// Redacts tool results and runtime events before they are logged or sent (Ruling S10);
+    /// `None` is `Scanner::empty()`, whose format rules still apply.
+    pub scanner: Option<Arc<Scanner>>,
 }
 
 #[derive(Debug)]
@@ -311,6 +316,7 @@ pub struct Session {
     meter: Arc<SpendMeter>,
     task: Option<TaskId>,
     stored: Arc<StoredBlobs>,
+    scanner: Arc<Scanner>,
     /// Every billed attempt of this session so far, failed ones included, in USD.
     spend: Decimal,
     /// Model turns that completed.
@@ -410,6 +416,7 @@ impl Session {
             meter: deps.meter,
             task: deps.task,
             stored,
+            scanner: deps.scanner.unwrap_or_else(|| Arc::new(Scanner::empty())),
             spend: Decimal::ZERO,
             turns: 0,
             ran: false,
@@ -503,10 +510,15 @@ impl Session {
             content.push(text(env_facts(&self.cwd, self.clock.utc_now())));
         }
         content.push(text(prompt));
-        self.push_history(Message {
-            role: Role::User,
-            content,
-        })?;
+        // The prompt is the user's (or, for a sidekick, the lead's brief) and goes as given.
+        let typed = [content.len() - 1];
+        self.push_history(
+            Message {
+                role: Role::User,
+                content,
+            },
+            &typed,
+        )?;
 
         // Whether the next request resends a paused turn, which takes no new user message.
         let mut resend = false;
@@ -760,42 +772,59 @@ impl Session {
     fn flush(&mut self) -> Result<(), StoreError> {
         let mut content = std::mem::take(&mut self.outbox);
         // Human messages and runtime events both go as text; a runtime event's text already
-        // carries any envelope it needs.
-        content.extend(self.events.drain(..).map(|ev| text(ev.text)));
-        self.push_answers(content)
+        // carries any envelope it needs. Only a human message goes unredacted.
+        let mut typed = Vec::new();
+        for ev in self.events.drain(..) {
+            if ev.human {
+                typed.push(content.len());
+            }
+            content.push(text(ev.text));
+        }
+        self.push_answers(content, &typed)
     }
 
     /// At the end of a run: logs the tool results not yet sent, so history holds no dangling
     /// call, and the queued events as undelivered, since no request will carry them.
     fn settle(&mut self) -> Result<(), StoreError> {
         let content = std::mem::take(&mut self.outbox);
-        self.push_answers(content)?;
+        self.push_answers(content, &[])?;
         if !self.events.is_empty() {
-            let events = self
-                .events
-                .drain(..)
-                .map(|ev| UndeliveredEvent {
-                    text: ev.text,
+            let mut events = Vec::new();
+            for ev in std::mem::take(&mut self.events) {
+                let text = if ev.human {
+                    ev.text
+                } else {
+                    self.redact(ev.text)?
+                };
+                events.push(UndeliveredEvent {
+                    text,
                     human: ev.human,
-                })
-                .collect();
+                });
+            }
             self.log(&LogEvent::UndeliveredEvents { events })?;
         }
         Ok(())
     }
 
     /// Appends `content` as a user message, if it has anything, then the pending system
-    /// messages.
-    fn push_answers(&mut self, content: Vec<ContentBlock>) -> Result<(), StoreError> {
+    /// messages. The blocks at the indices in `typed` are a human's messages.
+    fn push_answers(
+        &mut self,
+        content: Vec<ContentBlock>,
+        typed: &[usize],
+    ) -> Result<(), StoreError> {
         if !content.is_empty() {
-            self.push_history(Message {
-                role: Role::User,
-                content,
-            })?;
+            self.push_history(
+                Message {
+                    role: Role::User,
+                    content,
+                },
+                typed,
+            )?;
         }
         for body in std::mem::take(&mut self.pending_system) {
             if let Some(m) = place_system(&self.history, &mut self.outbox, body) {
-                self.push_history(m)?;
+                self.push_history(m, &[])?;
             }
         }
         Ok(())
@@ -880,6 +909,12 @@ impl Session {
                         ToolOutput::error("interrupted by the user; the call was stopped")
                     }
                 }
+            };
+            // A tool's own result was redacted as it returned; this covers the harness's
+            // answers too, so the record matches what history gets.
+            let out = ToolOutput {
+                content: self.redact(out.content)?,
+                ..out
             };
             self.log(&LogEvent::ToolResult {
                 id: id.clone(),
@@ -1029,6 +1064,12 @@ impl Session {
             _ = cancel.cancelled() => return Ok(None),
             out = tool.call(input.clone(), &self.ctx) => out,
         };
+        // Redacted before anything below stores, logs or sends it, an envelope included: its
+        // nonce check has passed, and a marker cannot hold a nonce (Ruling S10).
+        let out = ToolOutput {
+            content: self.redact(out.content)?,
+            ..out
+        };
         // An enveloped result sized itself under the cap and is never cut (Ruling 69).
         if let Some(source) = out.untrusted.clone() {
             return Ok(Some(self.backstop(out, &source)));
@@ -1134,13 +1175,46 @@ impl Session {
         })
     }
 
-    /// Logs `message` as sent, then appends it to history.
-    fn push_history(&mut self, message: Message) -> Result<(), StoreError> {
+    /// Redacts `message`, then logs it as sent and appends it to history. Every text and
+    /// tool-result block is redacted, except the blocks at the indices in `typed`, which a
+    /// person typed and go as given (Ruling S10).
+    fn push_history(&mut self, mut message: Message, typed: &[usize]) -> Result<(), StoreError> {
+        for (i, block) in message.content.iter_mut().enumerate() {
+            if typed.contains(&i) {
+                continue;
+            }
+            if let ContentBlock::Text { text: t, .. }
+            | ContentBlock::ToolResult { content: t, .. } = block
+            {
+                *t = self.redact(std::mem::take(t))?;
+            }
+        }
         self.log(&LogEvent::HistoryMessage {
             message: message.clone(),
         })?;
         self.history.push(message);
         Ok(())
+    }
+
+    /// `text` with every secret the scanner finds replaced by its marker. A redaction is
+    /// logged as `SecretRedacted`, naming the kinds and never a value; text with no hit is
+    /// returned as it was.
+    fn redact(&self, text: String) -> Result<String, StoreError> {
+        let r = self.scanner.redact(&text);
+        if r.hits.is_empty() {
+            return Ok(text);
+        }
+        let mut kinds: Vec<String> = Vec::new();
+        for h in &r.hits {
+            if !kinds.contains(&h.kind) {
+                kinds.push(h.kind.clone());
+            }
+        }
+        self.log(&LogEvent::SecretRedacted {
+            kinds,
+            count: u32::try_from(r.hits.len()).unwrap_or(u32::MAX),
+        })?;
+        Ok(r.text)
     }
 
     fn log(&self, ev: &LogEvent) -> Result<(), StoreError> {
