@@ -1535,6 +1535,9 @@ fn capture_does_not_flag_an_unchanged_file() {
         c.flags
     );
     // A file over the per-file cap is never read, so never scanned: it is `Oversize` only.
+    // A fresh repository: a second capture to the same ref, a second later, is not a
+    // fast-forward of the first, and fast-import refuses it.
+    let env = setup(&[("fixtures/creds.txt", 0o644, held.as_bytes())]);
     env.write("huge.txt", format!("{key}\n{}", "x".repeat(200)).as_bytes());
     let caps = Caps {
         per_file: 100,
