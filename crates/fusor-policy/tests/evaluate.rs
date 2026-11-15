@@ -2719,6 +2719,50 @@ fn r9_scan_gaps_links_tar_directory_and_rg_config() {
     assert_eq!(kind(&got), "allow", "rg TOKEN src: {got:?}");
 }
 
+/// A reader that follows links but skips hidden entries (`rg -L`, `ag -f`) still reads a
+/// hidden secret through a link inside the tree that points at it, under the link's own
+/// name: the secret scan checks the link's target and walks a linked directory under
+/// the link's name. A reader that does not follow links is not asked about them.
+/// A link back to an ancestor never finishes for a following reader, so it is asked.
+#[test]
+fn r9_a_followed_link_to_a_hidden_entry_inside_the_tree_is_scanned() {
+    use std::os::unix::fs::symlink;
+    let (_dir, home, root) = link_scan_tree();
+    // A link to a hidden secret file.
+    std::fs::create_dir_all(root.join("d1")).unwrap();
+    std::fs::write(root.join("d1/.env"), "TOKEN=x").unwrap();
+    symlink(".env", root.join("d1/view")).unwrap();
+    // A link to a hidden directory that holds a file with a secret name.
+    std::fs::create_dir_all(root.join("d2/.hid")).unwrap();
+    std::fs::write(root.join("d2/.hid/id_rsa"), "KEY").unwrap();
+    symlink(".hid", root.join("d2/cfg")).unwrap();
+    // The same, one link further on and a level down.
+    std::fs::create_dir_all(root.join("d3/sub/.hid")).unwrap();
+    std::fs::write(root.join("d3/sub/.hid/id_rsa"), "KEY").unwrap();
+    symlink(".hid", root.join("d3/sub/cfg")).unwrap();
+    symlink("sub", root.join("d3/hop")).unwrap();
+    // A link to a hidden directory that is itself a secret path.
+    std::fs::create_dir_all(root.join("d4/.env")).unwrap();
+    std::fs::write(root.join("d4/.env/prod"), "TOKEN=x").unwrap();
+    symlink(".env", root.join("d4/cfg")).unwrap();
+    // A link back to an ancestor: a following reader's walk runs into the bounds.
+    std::fs::create_dir_all(root.join("d5/sub")).unwrap();
+    symlink("..", root.join("d5/sub/up")).unwrap();
+    for d in ["d1", "d2", "d3", "d4", "d5"] {
+        for cmd in [
+            format!("rg -L KEY {d}"),
+            format!("rg --follow KEY {d}"),
+            format!("ag -f KEY {d}"),
+        ] {
+            let got = tree_bash(&home, &root, &[], PermissionMode::BypassPermissions, &cmd);
+            assert_eq!(kind(&got), "deny", "{cmd:?}: {got:?}");
+        }
+        let cmd = format!("rg KEY {d}");
+        let got = tree_bash(&home, &root, &[], PermissionMode::BypassPermissions, &cmd);
+        assert_eq!(kind(&got), "allow", "{cmd:?}: {got:?}");
+    }
+}
+
 #[test]
 fn r9_curl_file_references_strip_quotes_and_split_lists() {
     for cmd in [
