@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1345,6 +1346,27 @@ async fn cancel_kills_tools_and_returns_interrupted() {
             outcome: SessionOutcome::Interrupted
         })
     );
+}
+
+/// Session end closes the lead's process groups (Ruling S32): a command whose group registers
+/// after the session has ended is killed at once and refused.
+#[tokio::test]
+async fn session_end_closes_its_process_groups() {
+    let e = env();
+    let (mut s, b) = session(&e, vec![end("done")], cfg());
+    s.run("go".into(), CancellationToken::new()).await;
+
+    let mut child = std::process::Command::new("sleep")
+        .arg("100")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pgid = rustix::process::Pid::from_raw(child.id() as i32).unwrap();
+    let err = b.groups.register(pgid).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+    assert!(b.groups.is_empty());
+    let status = child.wait().unwrap();
+    assert_eq!(status.signal(), Some(9), "{status:?}");
 }
 
 /// Whether no `sleep <marker>` process is left, waiting up to 3 seconds for it to exit.

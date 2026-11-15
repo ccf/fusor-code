@@ -481,7 +481,9 @@ impl Session {
             };
         }
         let groups = self.groups.clone();
-        let _ = tokio::task::spawn_blocking(move || groups.kill_all()).await;
+        // Closed, not only emptied: a command still being spawned is killed when it registers
+        // (Ruling S32).
+        let _ = tokio::task::spawn_blocking(move || groups.close()).await;
         let ended = LogEvent::SessionEnded {
             outcome: SessionOutcome::from(&outcome),
         };

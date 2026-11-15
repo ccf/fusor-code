@@ -513,6 +513,7 @@ dependencies = [
  "fusor-tools",
  "futures",
  "rust_decimal",
+ "rustix",
  "serde_json",
  "tempfile",
  "tokio",

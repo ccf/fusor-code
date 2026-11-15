@@ -475,6 +475,139 @@ async fn session_end_kills_leftover_groups() {
     assert!(groups.is_empty());
 }
 
+/// Review Focus 11 (Ruling S32): a lead command spawned while its session is being closed
+/// does not outlive the session. Each round races a Bash command's spawn against `close` on
+/// a fresh set, with the close landing at a different point of the spawn each time. After
+/// the close returns nothing may register in the set, and the command's group is gone once
+/// Bash returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kill_all_reaches_a_group_registered_during_it() {
+    const ROUNDS: u32 = 1000;
+    const REFUSED: &str = "[command cancelled; its processes were killed]";
+    let mut survived = Vec::new();
+    let mut refused = 0;
+    for round in 0..ROUNDS {
+        let groups = Arc::new(ProcessGroups::new());
+        let mut f = fixture();
+        f.ctx = f.ctx.with_groups(groups.clone());
+        let f = Arc::new(f);
+        let bash = {
+            let f = f.clone();
+            tokio::spawn(async move {
+                f.call(
+                    "Bash",
+                    // Written whole by the rename, so a kill can never leave `pid` empty, and
+                    // `sleep` never starts without it.
+                    json!({
+                        "command": "echo $$ > pid.tmp && mv pid.tmp pid; exec sleep 100",
+                        "timeout": 600000
+                    }),
+                )
+                .await
+            })
+        };
+        // Where the close lands: from before the spawn starts to after the group registers.
+        let delay = Duration::from_micros(u64::from(round % 40) * 100);
+        let g = groups.clone();
+        tokio::task::spawn_blocking(move || {
+            std::thread::sleep(delay);
+            g.close();
+        })
+        .await
+        .unwrap();
+
+        // Wait for Bash to end; a group in the set now was registered after the close.
+        let waited = Instant::now();
+        let out = loop {
+            if !groups.is_empty() {
+                survived.push(round);
+                f.ctx.cancel.cancel();
+                let _ = bash.await;
+                break None;
+            }
+            if bash.is_finished() {
+                break Some(bash.await.unwrap());
+            }
+            assert!(
+                waited.elapsed() < Duration::from_secs(20),
+                "round {round}: Bash neither ended nor registered after the close"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        };
+        let Some(out) = out else { continue };
+        assert!(out.is_error, "round {round}: {out:?}");
+        if out.content == REFUSED {
+            refused += 1;
+        }
+        assert!(
+            groups.is_empty(),
+            "round {round}: a group registered after the close"
+        );
+        if let Ok(pid) = std::fs::read_to_string(f.root.join("pid")) {
+            let pgid: i32 = pid.trim().parse().unwrap();
+            assert!(
+                group_gone(pgid, Duration::from_secs(3)),
+                "round {round}: group {pgid} survived the close"
+            );
+        }
+    }
+    assert!(
+        survived.is_empty(),
+        "{} of {ROUNDS} rounds registered a group after the close: {survived:?}",
+        survived.len()
+    );
+    // The close landed before the register in some rounds, so the refusal was exercised.
+    eprintln!("{refused} of {ROUNDS} rounds were refused at register");
+    assert!(refused > 0, "no round closed the set before the register");
+}
+
+/// A mid-session `kill_all` (cancel or a signal) stops what runs, and the set stays usable.
+#[tokio::test]
+async fn kill_all_leaves_the_set_usable() {
+    let groups = Arc::new(ProcessGroups::new());
+    let mut f = fixture();
+    f.ctx = f.ctx.with_groups(groups.clone());
+    let f = Arc::new(f);
+    let running = {
+        let f = f.clone();
+        tokio::spawn(async move {
+            f.call(
+                "Bash",
+                json!({"command": "exec sleep 100", "timeout": 600000}),
+            )
+            .await
+        })
+    };
+    let wait = Instant::now();
+    while groups.is_empty() {
+        assert!(
+            wait.elapsed() < Duration::from_secs(5),
+            "Bash never registered"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let pgid = groups.registered()[0].as_raw_nonzero().get();
+    let g = groups.clone();
+    tokio::task::spawn_blocking(move || g.kill_all())
+        .await
+        .unwrap();
+    let out = tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("Bash did not return after kill_all")
+        .unwrap();
+    assert!(out.is_error, "{out:?}");
+    assert!(
+        group_gone(pgid, Duration::from_secs(3)),
+        "group {pgid} survived"
+    );
+
+    // The set is still open: the next command registers, runs and completes.
+    let out = f.call("Bash", json!({"command": "echo again"})).await;
+    assert!(!out.is_error, "{out:?}");
+    assert_eq!(out.content, "again\n");
+    assert!(groups.is_empty());
+}
+
 #[tokio::test]
 async fn timeout_above_max_is_reduced() {
     let f = fixture();
