@@ -1218,7 +1218,9 @@ fn quiet_opts(sub: &str) -> Option<(Opts, bool)> {
             ],
             ..NONE
         }),
-        // Not `-s`/`-X` (a strategy may be a program), `-e`/`--edit`.
+        // Not `-s`/`-X` (a strategy may be a program), `-e`/`--edit`, or `--continue`,
+        // which runs the editor on the commit template even with no terminal, and the
+        // template holds the staged diff under `commit.verbose`, as plain `commit` does.
         "merge" => prefix(Opts {
             flags: "qvn",
             valued: "m",
@@ -1234,7 +1236,6 @@ fn quiet_opts(sub: &str) -> Option<(Opts, bool)> {
                 "stat",
                 "no-stat",
                 "abort",
-                "continue",
                 "quit",
                 "quiet",
                 "verbose",
@@ -1248,12 +1249,12 @@ fn quiet_opts(sub: &str) -> Option<(Opts, bool)> {
             ],
             ..NONE
         }),
-        // Not `-i`, `-x`/`--exec`, `--edit-todo`, `--show-current-patch` (the patch) or
-        // `--apply` (whose failures quote the lines they looked for).
+        // Not `-i`, `-x`/`--exec`, `--edit-todo`, `--show-current-patch` (the patch),
+        // `--apply` (whose failures quote the lines they looked for) or `--continue` (the
+        // editor, as for `merge --continue`).
         "rebase" => prefix(Opts {
             flags: "qvfn",
             long: &[
-                "continue",
                 "abort",
                 "skip",
                 "quit",
@@ -2142,11 +2143,19 @@ mod tests {
             ),
             (
                 &["merge x", "merge --no-ff -m x y", "merge --abort"],
-                &["merge -s ours x", "merge -X ours x", "merge -e x"],
+                &[
+                    "merge -s ours x",
+                    "merge -X ours x",
+                    "merge -e x",
+                    "merge --continue",
+                    "merge --con",
+                ],
             ),
             (
-                &["rebase main", "rebase --continue", "rebase --onto a b"],
+                &["rebase main", "rebase --skip", "rebase --onto a b"],
                 &[
+                    "rebase --continue",
+                    "rebase --cont",
                     "rebase -i main",
                     "rebase --interactive",
                     "rebase -x make",

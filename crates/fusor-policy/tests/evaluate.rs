@@ -7238,6 +7238,8 @@ mod fusorignore {
             "git restore -p",
             "git reset -p",
             "git rebase --show-current-patch",
+            "git rebase --continue",
+            "git merge --continue",
             "git tag --format='%(contents)'",
             "git branch --format='%(raw)'",
             "git config --blob HEAD:docs/readme.md --list",
@@ -7262,6 +7264,8 @@ mod fusorignore {
                 "git commit -v -m x",
                 "git checkout -p",
                 "git rev-list --header HEAD",
+                "git rebase --continue",
+                "git merge --continue",
             ],
         );
     }
@@ -7312,7 +7316,6 @@ mod fusorignore {
             "git merge --no-ff x",
             "git merge --abort",
             "git rebase main",
-            "git rebase --continue",
             "git rebase --onto a b",
             "git cherry-pick abc",
             "git cherry-pick --continue",
