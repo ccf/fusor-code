@@ -218,8 +218,8 @@ impl FixedDenies {
 
     fn all(&self) -> Vec<PathBuf> {
         let mut all = self.secrets.clone();
-        all.push(self.fusor_dir.clone());
-        all.push(self.tasks_dir.clone());
+        all.extend(deny_forms(&self.fusor_dir));
+        all.extend(deny_forms(&self.tasks_dir));
         sorted(all)
     }
 
@@ -266,8 +266,9 @@ pub struct LeadScopeInputs {
 /// What one sandboxed command may reach. Every list is sorted and holds canonical paths
 /// (a path that does not exist yet: its longest existing ancestor canonicalised, the rest
 /// appended). A protected or masked entry that is a link is listed twice: as the link
-/// itself, its directory canonical, so it cannot be replaced, and as its target. See the
-/// module documentation for how the lists combine.
+/// itself, its directory canonical, so it cannot be replaced, and as its target (for a link
+/// that does not resolve yet, where it would lead). See the module documentation for how the
+/// lists combine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopePolicy {
     pub kind: ScopeKind,
@@ -286,6 +287,16 @@ pub struct ScopePolicy {
     pub absent_must_stay: Vec<PathBuf>,
     pub git_entry_id: Vec<(PathBuf, u64, u64)>,
     pub network: Option<ProxyEndpoint>,
+    /// Every protected entry wherever it lies, and every one of them that does not exist:
+    /// `read_only` and `absent_must_stay` are the ones under a write root, recomputed when
+    /// widening adds a root, so a widened root above a protected entry never lifts it.
+    protected: Vec<ReadOnly>,
+    protected_absent: Vec<PathBuf>,
+    /// `Some(roots)` when the builder could not tell what to protect (a link chain it cannot
+    /// follow, an unreadable hook directory, a path it cannot expand): the scope gets no write
+    /// roots and widening grants none. `roots` are the write roots it would have had, which
+    /// its protected entries are still listed under.
+    withheld: Option<Vec<PathBuf>>,
 }
 
 /// The entries every git directory the lead can write keeps read-only.
@@ -310,7 +321,16 @@ impl ScopePolicy {
             absent_must_stay: vec![],
             git_entry_id: vec![],
             network: None,
+            protected: vec![],
+            protected_absent: vec![],
+            withheld: None,
         }
+    }
+
+    /// Whether the builder withheld every write root because it could not tell what to
+    /// protect; widening then grants no write either.
+    pub fn writes_withheld(&self) -> bool {
+        self.withheld.is_some()
     }
 
     /// A sidekick's scope: it writes `task_dir`, reads that, the harness repo's `objects/`
@@ -371,6 +391,7 @@ impl ScopePolicy {
         s.masks.extend(shared.toolchain_denies.iter().cloned());
         // A directory that cannot be resolved, or lies in a home secret, gets no roots.
         let Some(dir) = canonical(dir).filter(|d| !fixed.in_secret(d)) else {
+            s.withheld = Some(vec![]);
             s.finish();
             return s;
         };
@@ -379,7 +400,7 @@ impl ScopePolicy {
         s.read
             .extend(canonical(harness_objects).filter(|o| !fixed.in_secret(o)));
         s.add_shared(shared);
-        s.read_only = deny_forms(&dir.join("work/.git"))
+        s.protected = deny_forms(&dir.join("work/.git"))
             .into_iter()
             .map(ReadOnly::Subpath)
             .collect();
@@ -401,6 +422,7 @@ impl ScopePolicy {
         s.masks.extend(shared.toolchain_denies.iter().cloned());
 
         let Some(root) = canonical(&inputs.project_root).filter(|r| !fixed.in_secret(r)) else {
+            s.withheld = Some(vec![]);
             s.finish();
             return s;
         };
@@ -422,24 +444,27 @@ impl ScopePolicy {
         s.read = s.write.clone();
         s.add_shared(shared);
 
-        // A relative input is the work tree's, as git reads a relative `core.hooksPath`.
-        let input = |p: &Path| match p.strip_prefix("~") {
-            Ok(rest) => inputs.home.join(rest),
-            Err(_) => inputs.project_root.join(p),
+        // A relative input is the work tree's, as git reads a relative `core.hooksPath`; a
+        // leading `~` is home's. `None` for a form git expands that the builder cannot.
+        let input = |p: &Path| match p.to_str() {
+            Some(t) => expand_git_path(t, &inputs.home).map(|e| inputs.project_root.join(e)),
+            None => Some(inputs.project_root.join(p)),
         };
         let mut ro: Vec<ReadOnly> = Vec::new();
-        let mut absent: Vec<PathBuf> = inputs
-            .missing
-            .iter()
-            .map(|m| deny_form(&input(m)))
-            .collect();
-        // Set when a protected path's links cannot be followed: the scope then gets no
-        // write roots.
+        let mut absent: Vec<PathBuf> = Vec::new();
+        // Set when the builder cannot tell what to protect: a protected path's links cannot
+        // be followed, a hook directory cannot be listed, or an input cannot be expanded.
+        // The scope then gets no write roots, and widening grants none.
         let mut unresolved = false;
+        let mut cannot_tell = false;
         // A protected path: read-only in its as-found and resolved forms, and listed as
         // must-stay-absent when it does not exist. A link that does not resolve (yet) is
         // followed to where it would lead, which the platform checks once it exists.
         let mut protect = |p: &Path, make: fn(PathBuf) -> ReadOnly, ro: &mut Vec<ReadOnly>| {
+            if !p.is_absolute() {
+                unresolved = true;
+                return;
+            }
             for f in deny_forms(p) {
                 ro.push(make(f));
             }
@@ -478,8 +503,13 @@ impl ScopePolicy {
                         protect(&dir.join(name), ReadOnly::Literal, &mut ro);
                     }
                     // Every link inside `hooks/` (itself perhaps a link), and its target.
-                    for link in links_in(&dir.join("hooks")) {
-                        protect(&link, ReadOnly::Subpath, &mut ro);
+                    match links_in(&dir.join("hooks")) {
+                        Some(links) => {
+                            for link in links {
+                                protect(&link, ReadOnly::Subpath, &mut ro);
+                            }
+                        }
+                        None => cannot_tell = true,
                     }
                 }
                 let entry_kind = if g.entry_is_file {
@@ -500,39 +530,40 @@ impl ScopePolicy {
             }
             None => protect(&root.join(".git"), ReadOnly::Subpath, &mut ro),
         }
-        if let Some(h) = &inputs.hooks_path {
-            protect(&input(h), ReadOnly::Subpath, &mut ro);
-        }
-        for p in inputs.git_targets.iter().chain(&inputs.nested_git) {
-            protect(&input(p), ReadOnly::Subpath, &mut ro);
+        let protected_inputs = inputs
+            .hooks_path
+            .iter()
+            .chain(&inputs.git_targets)
+            .chain(&inputs.nested_git)
+            .chain(&inputs.missing);
+        for p in protected_inputs {
+            match input(p) {
+                Some(p) => protect(&p, ReadOnly::Subpath, &mut ro),
+                None => cannot_tell = true,
+            }
         }
 
-        let config_reads = git_config_reads(&inputs.git_config_reads, &inputs.home);
-        for c in &config_reads {
-            ro.push(ReadOnly::Subpath(c.clone()));
+        // The git user config and its includes, each protected as a hook is: read-only in
+        // every form, its dangling link's target too, and must-stay-absent when absent.
+        let (config_paths, config_unresolved) =
+            git_config_reads(&inputs.git_config_reads, &inputs.home);
+        for c in &config_paths {
+            protect(c, ReadOnly::Subpath, &mut ro);
         }
+        unresolved |= config_unresolved || cannot_tell;
         // An include that points into a fixed deny never opens it.
-        let config_reads: Vec<PathBuf> = config_reads
+        let config_reads: Vec<PathBuf> = sorted(config_paths.iter().flat_map(|c| deny_forms(c)))
             .into_iter()
             .filter(|c| !s.fixed_denies.iter().any(|d| c.starts_with(d)))
             .collect();
         s.read.extend(config_reads.iter().cloned());
 
+        s.protected = ro;
+        s.protected_absent = absent;
         let roots = s.write.clone();
         if unresolved {
-            s.write.clear();
+            s.withheld = Some(std::mem::take(&mut s.write));
         }
-        // Only entries a write root can reach need to be read-only.
-        let write = s.write.clone();
-        s.read_only = ro
-            .into_iter()
-            .filter(|r| write.iter().any(|w| r.path().starts_with(w)))
-            .collect();
-        s.absent_must_stay = sorted(
-            absent
-                .into_iter()
-                .filter(|a| write.iter().any(|w| a.starts_with(w))),
-        );
         s.mask_roots = roots;
         s.mask_roots.extend(s.allowed_read_paths(shared));
         s.mask_roots.extend(config_reads);
@@ -562,22 +593,40 @@ impl ScopePolicy {
     }
 
     fn add_fixed_read_only(&mut self, fixed: &FixedDenies) {
-        for p in &fixed.read_only {
-            if self.write.iter().any(|w| p.starts_with(w)) {
-                self.read_only.push(ReadOnly::Subpath(p.clone()));
-            }
-        }
+        self.protected
+            .extend(fixed.read_only.iter().cloned().map(ReadOnly::Subpath));
     }
 
-    /// Sorts every list and recomputes `ancestors`.
+    /// Sorts every list and recomputes `read_only`, `absent_must_stay` and `ancestors` from
+    /// the protected entries and the write roots (the withheld ones included).
     fn finish(&mut self) {
         self.read = sorted(std::mem::take(&mut self.read));
         self.write = sorted(std::mem::take(&mut self.write));
-        self.read_only = sorted(std::mem::take(&mut self.read_only));
+        self.protected = sorted(std::mem::take(&mut self.protected));
+        self.protected_absent = sorted(std::mem::take(&mut self.protected_absent));
         self.masks = sorted(std::mem::take(&mut self.masks));
         self.mask_roots = sorted(std::mem::take(&mut self.mask_roots));
         self.fixed_denies = sorted(std::mem::take(&mut self.fixed_denies));
-        self.absent_must_stay = sorted(std::mem::take(&mut self.absent_must_stay));
+        let reach: Vec<PathBuf> = self
+            .write
+            .iter()
+            .chain(self.withheld.iter().flatten())
+            .cloned()
+            .collect();
+        let under = |p: &Path| reach.iter().any(|w| p.starts_with(w));
+        // Only entries a write root can reach need to be read-only.
+        self.read_only = self
+            .protected
+            .iter()
+            .filter(|r| under(r.path()))
+            .cloned()
+            .collect();
+        self.absent_must_stay = self
+            .protected_absent
+            .iter()
+            .filter(|a| under(a))
+            .cloned()
+            .collect();
         let guarded = self
             .read_only
             .iter()
@@ -587,7 +636,7 @@ impl ScopePolicy {
             .chain(self.absent_must_stay.iter().map(PathBuf::as_path));
         let mut ancestors = BTreeSet::new();
         for e in guarded {
-            for w in &self.write {
+            for w in &reach {
                 if e == w || !e.starts_with(w) {
                     continue;
                 }
@@ -647,12 +696,14 @@ impl ScopePolicy {
         self.masked(path) || self.fixed_denies.iter().any(|d| path.starts_with(d))
     }
 
-    /// Whether widening may never add `path` for writing: also inside a read-only entry, or
-    /// one of the literals or ancestors.
+    /// Whether widening may never add `path` for writing: also inside a protected entry
+    /// (under a write root or not), one of the literals or ancestors, or any path at all when
+    /// the scope's writes are withheld.
     pub(crate) fn write_protected(&self, path: &Path) -> bool {
-        self.read_protected(path)
+        self.withheld.is_some()
+            || self.read_protected(path)
             || self.ancestors.iter().any(|a| a == path)
-            || self.read_only.iter().any(|r| match r {
+            || self.protected.iter().any(|r| match r {
                 ReadOnly::Subpath(p) => path.starts_with(p),
                 ReadOnly::Literal(p) | ReadOnly::GitEntry(p) => p == path,
             })
@@ -743,18 +794,39 @@ fn deny_form(p: &Path) -> PathBuf {
 }
 
 /// A protected entry's forms: the entry itself (its parent resolved, so a link is
-/// protected as a link) and, when it differs, what it resolves to.
+/// protected as a link) and, when they differ, what it resolves to and, for a link that does
+/// not resolve (yet), where it would lead ([`resolve_through`]).
 fn deny_forms(p: &Path) -> Vec<PathBuf> {
     let own = match (p.parent(), p.file_name()) {
         (Some(parent), Some(name)) => deny_form(parent).join(name),
         _ => deny_form(p),
     };
-    let resolved = deny_form(p);
-    if own == resolved {
-        vec![own]
-    } else {
-        vec![own, resolved]
+    let mut forms = vec![own];
+    for f in [Some(deny_form(p)), resolve_through(p)]
+        .into_iter()
+        .flatten()
+    {
+        if !forms.contains(&f) {
+            forms.push(f);
+        }
     }
+    forms
+}
+
+/// A path-valued git setting as git expands it (`interpolate_path`): a leading `~` or
+/// `~/` is home. `None` for the forms the builder cannot expand: `~user/` and
+/// `%(prefix)/`.
+fn expand_git_path(text: &str, home: &Path) -> Option<PathBuf> {
+    if let Some(rest) = text.strip_prefix('~') {
+        if !(rest.is_empty() || rest.starts_with('/')) {
+            return None;
+        }
+        return Some(home.join(rest.trim_start_matches('/')));
+    }
+    if text.starts_with("%(prefix)/") {
+        return None;
+    }
+    Some(PathBuf::from(text))
 }
 
 fn normalize(p: &Path) -> PathBuf {
@@ -806,30 +878,42 @@ fn resolve_through(p: &Path) -> Option<PathBuf> {
     None
 }
 
-/// The links inside the directory `hooks` (itself perhaps a link).
-fn links_in(hooks: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(hooks) else {
-        return vec![];
+/// The links inside the directory `hooks` (itself perhaps a link). `None` when it exists
+/// but cannot be listed, so its links are unknown.
+fn links_in(hooks: &Path) -> Option<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(hooks) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(vec![]),
+        // Not a directory: git runs no hook from it.
+        Err(_) if std::fs::metadata(hooks).is_ok_and(|m| !m.is_dir()) => return Some(vec![]),
+        Err(_) => return None,
     };
-    entries
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_symlink()))
-        .map(|e| e.path())
-        .collect()
+    let mut links = Vec::new();
+    for e in entries {
+        let e = e.ok()?;
+        if e.file_type().ok()?.is_symlink() {
+            links.push(e.path());
+        }
+    }
+    Some(links)
 }
 
-/// The git user config reads, each in both of its forms, with the targets of their
-/// `include.path` and `includeIf` paths, followed to git's depth limit. A directory read
-/// (`$XDG_CONFIG_HOME/git/`) has its `config` file's includes followed.
-fn git_config_reads(reads: &[PathBuf], home: &Path) -> Vec<PathBuf> {
-    let mut out = BTreeSet::new();
+/// The git user config reads and the targets of their `include.path` and `includeIf`
+/// paths, followed to git's depth limit, each as found (a directory read,
+/// `$XDG_CONFIG_HOME/git/`, also yields its `config` file). The flag is set when an include
+/// names a path the builder cannot expand (`~user/`, `%(prefix)/`).
+fn git_config_reads(reads: &[PathBuf], home: &Path) -> (Vec<PathBuf>, bool) {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    let mut unresolved = false;
     let mut queue: Vec<(PathBuf, usize)> = reads.iter().map(|r| (r.clone(), 0)).collect();
     while let Some((p, depth)) = queue.pop() {
         let forms = deny_forms(&p);
-        if forms.iter().all(|f| out.contains(f)) {
+        if forms.iter().all(|f| seen.contains(f)) {
             continue;
         }
-        out.extend(forms.iter().cloned());
+        seen.extend(forms);
+        out.push(p.clone());
         if depth >= MAX_INCLUDE_DEPTH {
             continue;
         }
@@ -838,6 +922,9 @@ fn git_config_reads(reads: &[PathBuf], home: &Path) -> Vec<PathBuf> {
         } else {
             p.clone()
         };
+        if file != p {
+            out.push(file.clone());
+        }
         let Ok(text) = std::fs::read_to_string(&file) else {
             continue;
         };
@@ -849,29 +936,30 @@ fn git_config_reads(reads: &[PathBuf], home: &Path) -> Vec<PathBuf> {
             .chain(file.parent().map(Path::to_path_buf))
             .collect();
         for inc in include_paths(&text) {
-            let targets: Vec<PathBuf> = if let Some(rest) = inc.strip_prefix("~/") {
-                vec![home.join(rest)]
-            } else if Path::new(&inc).is_absolute() {
-                vec![PathBuf::from(&inc)]
+            let Some(target) = expand_git_path(&inc, home) else {
+                unresolved = true;
+                continue;
+            };
+            let targets: Vec<PathBuf> = if target.is_absolute() {
+                vec![target]
             } else {
-                dirs.iter().map(|d| d.join(&inc)).collect()
+                dirs.iter().map(|d| d.join(&target)).collect()
             };
             queue.extend(targets.into_iter().map(|t| (t, depth + 1)));
         }
-        if file != p {
-            out.extend(deny_forms(&file));
-        }
     }
-    out.into_iter().collect()
+    (out, unresolved)
 }
 
 /// The `path` values of `[include]` and `[includeIf "…"]` sections, read with git's own
 /// syntax (`config.c`): a key may follow its section header on the same line, `#` and `;`
 /// start a comment outside quotes, `"` toggles quoting, `\\`, `\"`, `\t`, `\n` and `\b`
 /// are escapes, a backslash before a newline continues the value, and unquoted whitespace
-/// is dropped at the ends and each such character inside becomes a space. A line git would
-/// reject yields no value.
+/// (space, tab, carriage return) is dropped at the ends and kept as itself inside, as git
+/// 2.54 does. A leading UTF-8 byte order mark is skipped. A line git would reject yields
+/// no value.
 fn include_paths(text: &str) -> Vec<String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let text = text.replace("\r\n", "\n");
     let mut chars = text.chars().peekable();
     let mut in_include = false;
@@ -942,7 +1030,8 @@ fn include_paths(text: &str) -> Vec<String> {
 /// git's `parse_value` reads it. `None` for an unknown escape or an unclosed quote.
 fn config_value(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<String> {
     let mut v = String::new();
-    let (mut quote, mut comment, mut space, mut bad) = (false, false, 0usize, false);
+    let mut space = String::new();
+    let (mut quote, mut comment, mut bad) = (false, false, false);
     loop {
         let c = chars.next().unwrap_or('\n');
         if c == '\n' {
@@ -951,9 +1040,10 @@ fn config_value(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<
         if comment {
             continue;
         }
-        if c.is_ascii_whitespace() && !quote {
+        // Git's `isspace`: a form feed or a vertical tab is part of the value.
+        if matches!(c, ' ' | '\t' | '\r') && !quote {
             if !v.is_empty() {
-                space += 1;
+                space.push(c);
             }
             continue;
         }
@@ -961,8 +1051,8 @@ fn config_value(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<
             comment = true;
             continue;
         }
-        v.extend(std::iter::repeat_n(' ', space));
-        space = 0;
+        v.push_str(&space);
+        space.clear();
         match c {
             '\\' => match chars.next().unwrap_or('\n') {
                 // A continuation, which git takes even past the end of the text.

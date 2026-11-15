@@ -537,11 +537,246 @@ fn lead_scope_protects_the_targets_of_dangling_hook_links() {
     symlink("loop-a", root.join("loop-b")).unwrap();
     let mut inputs = fx.lead_inputs(&root, Some(plain_git(&root)));
     inputs.hooks_path = Some(root.join("loop-a"));
-    let s = ScopePolicy::lead(&inputs, &shared(&fx), &fx.fixed());
+    let mut s = ScopePolicy::lead(&inputs, &shared(&fx), &fx.fixed());
     assert!(s.write.is_empty());
+    assert!(s.writes_withheld());
     assert!(!s.writable(&root.join("src/a.rs")));
     assert!(s.readable(&root.join("src/a.rs")));
     assert!(s.mask_roots.contains(&root));
+    // The git entries stay listed, and the baseline stays whole.
+    assert!(
+        s.read_only
+            .contains(&ReadOnly::Subpath(root.join(".git/hooks")))
+    );
+    assert!(s.absent_must_stay.contains(&root.join(".git/commondir")));
+    // No widening grants a write while the scope cannot tell what to protect: not the root,
+    // not a git entry, not a path outside the root.
+    let out = fx.dir("out");
+    let ops = [
+        op(".", Access::Write, true),
+        op(".git/hooks/pre-commit", Access::Write, true),
+        op(&out.to_string_lossy(), Access::Write, true),
+    ];
+    let w = widen_operands(&ops, std::slice::from_ref(&root), &root, &s);
+    assert!(w.write.is_empty(), "{:?}", w.write);
+    assert_eq!(w.not_widened.len(), 3);
+    assert!(
+        w.not_widened
+            .iter()
+            .all(|n| n.reason == NotWidenedReason::Protected)
+    );
+    let w = Widen {
+        read: vec![],
+        write: vec![
+            root.clone(),
+            root.join(".git/hooks/pre-commit"),
+            out.clone(),
+        ],
+        not_widened: vec![],
+    };
+    let refused = s.widen(&w, vec![]);
+    assert_eq!(refused.len(), 3);
+    assert!(s.write.is_empty());
+    for p in [
+        root.join(".git/hooks/pre-commit"),
+        root.join(".git/config"),
+        root.join("src/a.rs"),
+        out.join("x"),
+    ] {
+        assert!(!s.writable(&p), "{p:?} writable after widening");
+    }
+    // Reads still widen.
+    let w = Widen {
+        read: vec![out.clone()],
+        write: vec![],
+        not_widened: vec![],
+    };
+    assert!(s.widen(&w, vec![]).is_empty());
+    assert!(s.readable(&out.join("x")));
+}
+
+#[test]
+fn lead_scope_protects_git_config_reads_through_dangling_links_and_absent_includes() {
+    let shared = |fx: &Fx| fx.shared(&settings());
+    let dotfiles_repo = |fx: &Fx| {
+        let root = fx.dir("home/dotfiles");
+        fx.dir("home/dotfiles/.git/hooks");
+        fx.file("home/dotfiles/.git/HEAD");
+        fx.file("home/dotfiles/.git/config");
+        root
+    };
+
+    // (i) `~/.gitconfig` links into the project root, to a file that does not exist.
+    let fx = Fx::new();
+    let root = dotfiles_repo(&fx);
+    symlink("dotfiles/gitconfig", fx.p("home/.gitconfig")).unwrap();
+    let mut inputs = fx.lead_inputs(&root, Some(plain_git(&root)));
+    inputs.git_config_reads = vec![fx.p("home/.gitconfig")];
+    let s = ScopePolicy::lead(&inputs, &shared(&fx), &fx.fixed());
+    assert!(!s.writable(&root.join("gitconfig")));
+    assert!(s.absent_must_stay.contains(&root.join("gitconfig")));
+    assert!(s.writable(&root.join("other")));
+
+    // (ii) an include links to a target that does not exist; (iii) an include that does
+    // not exist.
+    let fx = Fx::new();
+    let root = dotfiles_repo(&fx);
+    fs::write(
+        root.join("gitconfig"),
+        "[include]\n\tpath = ~/dotfiles/work.inc\n\tpath = ~/dotfiles/local.gitconfig\n",
+    )
+    .unwrap();
+    symlink("work-real.inc", root.join("work.inc")).unwrap();
+    symlink("dotfiles/gitconfig", fx.p("home/.gitconfig")).unwrap();
+    let mut inputs = fx.lead_inputs(&root, Some(plain_git(&root)));
+    inputs.git_config_reads = vec![fx.p("home/.gitconfig")];
+    let s = ScopePolicy::lead(&inputs, &shared(&fx), &fx.fixed());
+    assert!(!s.writable(&root.join("gitconfig")));
+    assert!(!s.writable(&root.join("work-real.inc")));
+    assert!(s.absent_must_stay.contains(&root.join("work-real.inc")));
+    assert!(!s.writable(&root.join("local.gitconfig")));
+    assert!(s.absent_must_stay.contains(&root.join("local.gitconfig")));
+    assert!(s.writable(&root.join("other")));
+    assert!(!s.writes_withheld());
+
+    // An include whose link chain loops, or that names another user's home or git's
+    // install prefix, cannot be followed: the scope gets no write roots.
+    for (looped, value) in [
+        (true, "~/dotfiles/loop-a"),
+        (false, "~nobody/x.inc"),
+        (false, "%(prefix)/etc/x.inc"),
+    ] {
+        let fx = Fx::new();
+        let root = dotfiles_repo(&fx);
+        if looped {
+            symlink("loop-b", root.join("loop-a")).unwrap();
+            symlink("loop-a", root.join("loop-b")).unwrap();
+        }
+        fs::write(
+            fx.p("home/.gitconfig"),
+            format!("[include]\n\tpath = {value}\n"),
+        )
+        .unwrap();
+        let mut inputs = fx.lead_inputs(&root, Some(plain_git(&root)));
+        inputs.git_config_reads = vec![fx.p("home/.gitconfig")];
+        let s = ScopePolicy::lead(&inputs, &shared(&fx), &fx.fixed());
+        assert!(s.write.is_empty(), "{value}: write roots kept");
+        assert!(s.writes_withheld(), "{value}");
+        assert!(!s.writable(&root.join("x")), "{value}");
+    }
+}
+
+#[test]
+fn lead_scope_protects_entries_outside_the_roots_after_widening() {
+    // A `core.hooksPath`, the git user config and the Claude directory outside the project
+    // root are not in `read_only`; widening a root above them must not make them writable.
+    let fx = Fx::new();
+    let root = fx.plain_repo();
+    let hooks = fx.dir("shared-hooks");
+    let gitconfig = fx.file("home/.gitconfig");
+    let claude = fx.file("home/.claude/settings.json");
+    let mut inputs = fx.lead_inputs(&root, Some(plain_git(&root)));
+    inputs.hooks_path = Some(hooks.clone());
+    inputs.git_config_reads = vec![gitconfig.clone(), fx.p("home/.config/git")];
+    let mut s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
+    assert!(!s.read_only.contains(&ReadOnly::Subpath(hooks.clone())));
+    // A direct widening of one of them is refused, before and after a root above it widens.
+    let direct = Widen {
+        read: vec![],
+        write: vec![hooks.join("pre-commit"), gitconfig.clone()],
+        not_widened: vec![],
+    };
+    assert_eq!(s.clone().widen(&direct, vec![]).len(), 2);
+    let w = Widen {
+        read: vec![],
+        write: vec![fx.base.clone(), fx.home()],
+        not_widened: vec![],
+    };
+    let refused = s.widen(&w, vec![]);
+    assert!(refused.is_empty(), "{refused:?}");
+    assert!(s.writable(&fx.p("elsewhere/x")));
+    assert!(s.writable(&fx.p("home/notes.txt")));
+    for p in [
+        hooks.join("pre-commit"),
+        hooks.clone(),
+        gitconfig.clone(),
+        claude.clone(),
+        fx.p("home/.config/git/config"),
+    ] {
+        assert!(!s.writable(&p), "{p:?} writable after widening");
+    }
+    assert!(s.read_only.contains(&ReadOnly::Subpath(hooks.clone())));
+    assert!(s.absent_must_stay.contains(&fx.p("home/.config/git")));
+    assert!(s.ancestors.contains(&fx.p("home/.claude")) || s.ancestors.contains(&fx.home()));
+
+    assert_eq!(s.widen(&direct, vec![]).len(), 2);
+}
+
+#[test]
+fn masks_and_fixed_denies_cover_the_targets_of_dangling_links() {
+    let fx = Fx::new();
+    let home = fx.home();
+    fx.file("home/.git/HEAD");
+    fx.dir("home/.git/hooks");
+    // `~/.ssh` links to a volume that is not mounted; a mask links to a file not made yet.
+    symlink("keys/ssh", home.join(".ssh")).unwrap();
+    symlink("secret.txt", home.join("masked-link")).unwrap();
+    // Fusor's directory links to one that is not made yet.
+    symlink("fusor-real", home.join(".fusor")).unwrap();
+    let mut inputs = fx.lead_inputs(&home, Some(plain_git(&home)));
+    inputs.masks = vec![home.join("masked-link")];
+    let s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
+    let key = home.join("keys/ssh/id_rsa");
+    assert!(!s.readable(&key) && !s.writable(&key));
+    assert!(s.masks.contains(&home.join("secret.txt")));
+    assert!(!s.readable(&home.join("secret.txt")));
+    assert!(!s.readable(&home.join("masked-link")));
+    let settings_file = home.join("fusor-real/settings.json");
+    assert!(!s.readable(&settings_file) && !s.writable(&settings_file));
+    assert!(s.writable(&home.join("notes.txt")));
+}
+
+#[test]
+fn lead_scope_fails_closed_on_an_unreadable_hooks_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fx::new();
+    let root = fx.plain_repo();
+    let hooks = root.join(".git/hooks");
+    fs::set_permissions(&hooks, fs::Permissions::from_mode(0o000)).unwrap();
+    let s = ScopePolicy::lead(
+        &fx.lead_inputs(&root, Some(plain_git(&root))),
+        &fx.shared(&settings()),
+        &fx.fixed(),
+    );
+    fs::set_permissions(&hooks, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(s.write.is_empty());
+    assert!(s.writes_withheld());
+}
+
+#[test]
+fn lead_scope_expands_a_leading_tilde_in_protected_inputs_against_home() {
+    let fx = Fx::new();
+    let home = fx.home();
+    fx.file("home/.git/HEAD");
+    fx.dir("home/.git/hooks");
+    fx.dir("home/hooks");
+    fx.file("home/fsmon.sh");
+    let mut inputs = fx.lead_inputs(&home, Some(plain_git(&home)));
+    inputs.hooks_path = Some(PathBuf::from("~/hooks"));
+    inputs.git_targets = vec![PathBuf::from("~/fsmon.sh")];
+    let s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
+    assert!(!s.writable(&home.join("hooks/pre-commit")));
+    assert!(!s.writable(&home.join("fsmon.sh")));
+    assert!(s.writable(&home.join("notes.txt")));
+
+    // Another user's home, or git's install prefix, cannot be resolved: no write roots.
+    for h in ["~nobody/hooks", "%(prefix)/hooks"] {
+        let mut inputs = fx.lead_inputs(&home, Some(plain_git(&home)));
+        inputs.hooks_path = Some(PathBuf::from(h));
+        let s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
+        assert!(s.writes_withheld(), "{h}");
+        assert!(s.write.is_empty(), "{h}");
+    }
 }
 
 #[test]
@@ -750,6 +985,26 @@ fn git_config_include_values_are_read_as_git_reads_them() {
     for p in [&commented, &user] {
         assert!(s.writable(p), "{p:?} read as an include");
     }
+
+    // Git skips a UTF-8 byte order mark at the start of a file.
+    let bom = fx.p("home/bom.gitconfig");
+    fs::write(&bom, "\u{feff}[include]\n\tpath = ~/bom.inc\n").unwrap();
+    let mut inputs = fx.lead_inputs(&home, Some(plain_git(&home)));
+    inputs.git_config_reads = vec![bom];
+    let s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
+    assert!(!s.writable(&home.join("bom.inc")));
+    assert!(s.writable(&home.join("notes.txt")));
+
+    // Git 2.54 keeps unquoted whitespace inside a value as the character itself: the target
+    // holds a tab, which no path list carries, so the scope gets no write roots (rather
+    // than protecting `a b.inc`, which git never reads).
+    let tab = fx.p("home/tab.gitconfig");
+    fs::write(&tab, "[include]\n\tpath = ~/a\tb.inc\n").unwrap();
+    let mut inputs = fx.lead_inputs(&home, Some(plain_git(&home)));
+    inputs.git_config_reads = vec![tab];
+    let s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
+    assert!(s.writes_withheld());
+    assert!(!s.writable(&home.join("a\tb.inc")));
 }
 
 #[test]
