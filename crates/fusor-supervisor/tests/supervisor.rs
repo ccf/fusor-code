@@ -2578,10 +2578,15 @@ async fn human_message_holding_a_known_value_is_refused_at_input() {
         .arg(&h.repo.fusor)
         .output()
         .unwrap();
+    // grep exits 1 when it found nothing, and 2 when it failed.
+    assert_eq!(on_disk.status.code(), Some(1), "{on_disk:?}");
     assert!(on_disk.stdout.is_empty(), "{on_disk:?}");
 
-    // A message without it is taken as before.
-    h.sup.human_message("deploy with the usual key").unwrap();
+    // A message without it is taken as before, a format hit included: a format can match a
+    // fixture the user asks about, so it is never refused at input (Ruling S10).
+    let token = ["ghp_", "FAKE00000000000000000000000000000000"].concat();
+    let clean = format!("deploy with the usual key, not {token}");
+    h.sup.human_message(&clean).unwrap();
     let typed: Vec<String> = h
         .journal()
         .into_iter()
@@ -2590,7 +2595,7 @@ async fn human_message_holding_a_known_value_is_refused_at_input() {
             _ => None,
         })
         .collect();
-    assert_eq!(typed, vec!["deploy with the usual key".to_owned()]);
+    assert_eq!(typed, vec![clean]);
     let events = h.inbox.at_safe_point().await.events;
     assert_eq!(events.len(), 1);
     assert!(events[0].human);

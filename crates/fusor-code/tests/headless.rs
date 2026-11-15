@@ -801,6 +801,26 @@ fn p_prompt_holding_a_known_value_is_refused_at_input() {
 }
 
 #[test]
+fn p_prompt_with_only_a_format_hit_is_accepted() {
+    // A format can match a fixture the user asks about: never refused at input, and sent
+    // as typed (Ruling S10).
+    let env = Env::new();
+    env.respond(end_turn("done", usage(10, 0, 0, 5)));
+    let token = ["ghp_", "FAKE00000000000000000000000000000000"].concat();
+    let prompt = format!("why does {token} fail the format check?");
+    let out = env
+        .fusor()
+        .env("MY_SECRET_TOKEN", known_value())
+        .args(["-p", &prompt, "--land", "in-place", "--trust"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let reqs = env.requests();
+    assert_eq!(reqs.len(), 1);
+    assert!(body(&reqs[0])["messages"].to_string().contains(&prompt));
+}
+
+#[test]
 fn p_lead_tool_result_with_a_known_value_is_redacted() {
     let env = Env::new();
     let value = known_value();
