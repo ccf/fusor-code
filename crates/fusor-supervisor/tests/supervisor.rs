@@ -2404,6 +2404,51 @@ async fn partial_capture_journals_what_it_killed() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_journals_what_it_killed() {
+    // Ruling S28 (review of Task 2, M1): the cancel's reap journals the marked escapee it
+    // killed. The session is held in its third request until the journal has been read, so
+    // the reap after the session cannot be the one that journals it.
+    let h = H::new(Opts::default()).await;
+    h.router.sidekick(
+        "t1",
+        vec![
+            call(
+                "w0",
+                "Write",
+                json!({"file_path": "spawn.sh", "content": ESCAPEE}),
+            ),
+            call("b0", "Bash", json!({"command": "sh spawn.sh"})),
+            call("r1", "Report", report("never")),
+        ],
+    );
+    let (up_tx, up_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    h.router.before("t1", 3, move || {
+        let _ = up_tx.send(());
+        let _ = go_rx.recv_timeout(Duration::from_secs(60));
+    });
+    let s = h.add_step("x").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    up_rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the escapee never came up");
+    let out = h
+        .tool(
+            "Delegate",
+            json!({"action": "cancel", "task": "t1", "reason": "changed my mind"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    let j = h.journal();
+    let _ = go_tx.send(());
+    let pid = escapee_pid(&h);
+    assert!(
+        kill_journalled(&j, pid),
+        "the kill of {pid} was not journalled: {j:?}"
+    );
+}
+
 /// A sink that keeps what it stores and names it by a running number.
 #[derive(Default)]
 struct Sink(std::sync::Mutex<Vec<(String, Option<String>)>>);

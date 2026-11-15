@@ -2913,8 +2913,8 @@ impl Supervisor {
     }
 
     /// Ends a task the machine has just cancelled: cancels its sidekick session and its gate
-    /// run, then kills and reaps its marked processes, journalling what is left. Its
-    /// directory is kept.
+    /// run, then kills and reaps its marked processes, journalling what it killed and what is
+    /// left (Ruling S28). Its directory is kept.
     pub(crate) async fn stop_processes(&self, task: TaskId) {
         let Some((dir, mark, token)) = lock(&self.state)
             .tasks
@@ -2928,14 +2928,7 @@ impl Supervisor {
             let reaped = blocking(move || reap::kill_marked_in(&dir, m.mark(), &[&m]))
                 .await
                 .unwrap_or_default();
-            for f in &reaped.spared {
-                let _ = self.journal(&JournalEntry::ProcessLeftover {
-                    task: Some(task),
-                    pid: f.pid.as_raw_nonzero().get(),
-                    cmd: f.cmd.clone(),
-                    marked: f.marked.is_some(),
-                });
-            }
+            self.journal_reap(Some(task), &reaped, ReapSite::Cancel);
         }
     }
 
@@ -3307,6 +3300,7 @@ pub(crate) enum ReapSite {
     Partial,
     FinishTakeover,
     MergeGateRun,
+    Cancel,
 }
 
 /// The `ProcessLeftover` records of a reap (Ruling S28): each process it killed (marked as
