@@ -1761,7 +1761,8 @@ async fn gate_cleanup_never_follows_a_link() {
 async fn reconcile_gate_cleanup_never_follows_links() {
     // Ruling S29: a crashed session's leftover gate runs are removed by walking from the
     // tasks root. A link at each level the removal descends through is unlinked, never
-    // followed; a link above the runs refuses their removal, and is reported.
+    // followed. (A link above the runs, which refuses their removal and is reported, is
+    // `gate_cleanup_never_follows_a_link`'s case.)
     let h = H::new(Opts::default()).await;
     to_review(&h, "t1", &[("done.txt", "done\n")], false, &done_brief()).await;
     let c = crash(h).await;
