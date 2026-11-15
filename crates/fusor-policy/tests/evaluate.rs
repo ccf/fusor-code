@@ -2957,6 +2957,47 @@ fn r10_pathspec_operands_and_outside_toplevels() {
     assert_eq!(kind(&got), "allow", "git log --oneline: {got:?}");
 }
 
+/// The content-printing forms read the repository git finds, so one above the project
+/// that holds `.env` makes each a person ask (denied in an unattended `auto` run); forms
+/// that print no contents are not.
+#[test]
+fn r10_content_printing_forms_under_a_secret_holding_toplevel() {
+    let (_dir, home, root) = embedded_tree();
+    std::fs::remove_dir_all(root.join(".git")).unwrap();
+    std::fs::remove_dir_all(home.join(".ssh")).unwrap();
+    std::fs::write(home.join(".env"), "TOKEN=x\n").unwrap();
+    let p = tree_policy(&home, &root, &[], PermissionMode::Auto, true);
+    for cmd in [
+        "git stash show",
+        "git stash show -p",
+        "git stash list -p",
+        "git reflog -p",
+        "git reflog show -p",
+        "git whatchanged -p",
+        "git range-diff A...B",
+        "git format-patch --stdout -1",
+        "git bundle create - HEAD",
+        "git fast-export HEAD",
+        "git notes show HEAD",
+    ] {
+        let got = tree_call(&p, &root.join("src"), "Bash", json!({ "command": cmd }));
+        assert_eq!(
+            kind(&got),
+            "deny",
+            "{cmd:?} under a toplevel holding .env: {got:?}"
+        );
+    }
+    for cmd in [
+        "git stash list",
+        "git reflog",
+        "git cherry -v",
+        "git notes list",
+    ] {
+        let got = tree_call(&p, &root.join("src"), "Bash", json!({ "command": cmd }));
+        assert_ne!(kind(&got), "deny", "{cmd:?} prints no contents: {got:?}");
+    }
+}
+
 #[test]
 fn r10_tar_cd_and_curl_segments() {
     for cmd in [
@@ -6655,15 +6696,16 @@ mod fusorignore {
         assert_eq!(shape(&d), "ask-person", "{d:?}");
     }
 
-    /// A git content reader reads the whole repository when its pathspecs after `--` only
-    /// exclude (`:!x`, `:^x`, `:(exclude)x`), and when the `--` is an option's value
-    /// rather than the separator: both read the listed `docs/secret.yaml`. A positive
-    /// pathspec, with or without excludes, still narrows the read.
+    /// A git content reader is judged as reading the whole repository and the directories
+    /// it runs in, whatever pathspecs follow `--`: git can widen them (magic, global
+    /// options, the environment, `log.follow`, a tree operand, a blob revision), so the
+    /// listed `docs/secret.yaml` makes every one of these a person ask.
     #[test]
-    fn git_exclude_pathspecs_and_option_dashes_read_the_whole_repository() {
+    fn git_content_reads_read_the_whole_repository_whatever_the_pathspecs() {
         let fx = Fx::new();
         add_docs(&fx);
         let whole = [
+            // Exclude magic, or an option's `--`.
             "git grep MARK -- ':!other'",
             "git grep MARK -- ':(exclude)other'",
             "git grep MARK -- ':(top,exclude)other'",
@@ -6673,13 +6715,78 @@ mod fusorignore {
             "git grep -e -- HEAD",
             "git grep -e MARK -e -- HEAD",
             "git log -p --grep -- HEAD",
-        ];
-        let narrow = [
-            "git grep MARK -- other",
+            "git log -p -S -- other",
+            // Any magic at all, an exclude beside a plain pathspec included.
             "git grep MARK -- other ':!other/x'",
-            "git grep -e MARK -- other",
-            "git diff --cached -- other",
+            "git grep MARK -- ':(icase)other'",
+            "git log -p -- ':(icase)other'",
+            "git diff -- ':(literal)other'",
+            "git diff -- ':(glob)other'",
+            "git diff -- ':(top)other'",
+            "git diff -- ':/other'",
+            "git diff -- ':(attr:x)other'",
+            // A global option or environment that changes what a pathspec means.
+            "git --icase-pathspecs grep MARK -- other",
+            "git --glob-pathspecs diff -- other",
+            "git --noglob-pathspecs diff -- other",
+            "git --literal-pathspecs grep MARK -- other",
+            "GIT_ICASE_PATHSPECS=1 git grep MARK -- other",
+            "GIT_GLOB_PATHSPECS=1 git diff -- other",
+            "GIT_NOGLOB_PATHSPECS=1 git diff -- other",
+            "GIT_LITERAL_PATHSPECS=1 git log -p -- other other/readme.md",
+            "env GIT_ICASE_PATHSPECS=1 git grep MARK -- other",
+            "export GIT_ICASE_PATHSPECS=1; git grep MARK -- other",
+            // grep: a `--` before any pattern ends the options; the pattern follows.
+            "git grep -- MARK",
+            "git grep --cached -- MARK",
+            "git grep -- MARK HEAD",
+            "git grep -p -- MARK",
+            "git grep -n -A 1 -- MARK",
+            "git grep -nA 1 -- MARK",
+            "git grep --max-count 3 -- MARK",
+            "git grep --max-c 3 MARK -- other",
+            "git grep -- MARK --",
+            // grep: a revision before the separator may name a blob, printed whole.
+            "git grep MARK HEAD -- other",
+            "git grep -e MARK HEAD -- other",
+            "git grep -- MARK HEAD -- other",
+            // A glob pathspec reads every directory it can reach.
+            "git diff -- 'oth*'",
+            "git diff -- '*.md'",
+            // A backslash makes a pathspec a glob: `do\cs` matches `docs`.
+            "git grep MARK -- 'do\\cs/*'",
+            "git log -p -- 'docs/secret.yam\\l' other",
+            // Subcommands whose words after `--` do not bound what they print.
+            "git show HEAD -- other",
+            "git blame -- other/readme.md",
+            "git archive HEAD -- other",
+            "git format-patch -1 --stdout -- other",
+            "git range-diff A...B -- other",
+            "git cat-file -p HEAD -- other",
+            "git difftool -- other",
+            // log: following, the full diff, or pathspecs read from stdin.
+            "git log -p --follow -- other/readme.md",
+            "git log -p --full-diff -- other other/readme.md",
+            "git log -p --stdin -- other other/readme.md",
             "git log -p -- other",
+            "git whatchanged -p -- other",
+            // Plain pathspecs after the separator, which earlier rounds narrowed to.
+            "git grep MARK -- other",
+            "git grep -e MARK -- other",
+            "git grep -n -A 1 MARK -- other",
+            "git grep -i -C2 --cached -e MARK -- other",
+            "git grep -- MARK -- other",
+            "git grep MARK -- 'other/*.md'",
+            "git diff --cached -- other",
+            "git diff HEAD~1 -- other",
+            "git diff -- other other/readme.md",
+            "git log -p -- other other/readme.md",
+            "git log -p --no-follow -- other",
+            "git whatchanged -p --no-follow -- other",
+            // A tree operand: git reads the pathspecs relative to it.
+            "git diff fde4874 -- readme.md",
+            "git diff --cached fde4874 -- readme.md",
+            "git diff 4b825dc..fde4874 -- readme.md",
         ];
         for (mode, unattended) in [
             (PermissionMode::Default, false),
@@ -6700,7 +6807,76 @@ mod fusorignore {
                     let d = decide(p, "Bash", json!({ "command": cmd }), cwd);
                     assert_eq!(shape(&d), want, "{mode:?} {}: {cmd}: {d:?}", cwd.display());
                 }
-                for cmd in narrow {
+                // An option's file read whatever follows `--`: named, so denied.
+                for cmd in [
+                    "git blame --contents docs/secret.yaml -- other/readme.md",
+                    "git archive --add-file=docs/secret.yaml HEAD -- other",
+                ] {
+                    let d = decide(p, "Bash", json!({ "command": cmd }), cwd);
+                    assert_eq!(
+                        shape(&d),
+                        "deny",
+                        "{mode:?} {}: {cmd}: {d:?}",
+                        cwd.display()
+                    );
+                }
+            }
+        }
+    }
+
+    /// The forms that print file contents beyond `show`/`diff`/`log -p`: each reads the
+    /// whole repository, so the listed `docs/secret.yaml` makes it a person ask. Forms that
+    /// print no contents stay as they were.
+    #[test]
+    fn git_content_printing_forms_read_the_whole_repository() {
+        let fx = Fx::new();
+        add_docs(&fx);
+        let content = [
+            "git stash show",
+            "git stash show stash@{1}",
+            "git stash show -p",
+            "git stash list -p",
+            "git stash list --patch",
+            "git reflog -p",
+            "git reflog show -p",
+            "git reflog show --patch HEAD",
+            "git reflog -U3",
+            "git whatchanged -p",
+            "git range-diff A...B",
+            "git format-patch --stdout -1",
+            "git bundle create - HEAD",
+            "git fast-export HEAD",
+            "git fast-export --all -- other",
+            "git notes show HEAD",
+            "git notes --ref x show HEAD",
+        ];
+        let not_content = [
+            "git stash list",
+            "git reflog",
+            "git reflog expire --all",
+            "git notes list",
+            "git cherry -v",
+            "git whatchanged",
+        ];
+        for (mode, unattended) in [
+            (PermissionMode::Default, false),
+            (PermissionMode::Auto, true),
+        ] {
+            let mut lead = fx.lead(mode, unattended);
+            lead.ignored = Some(fx.matcher.clone());
+            let mut worker = fx.worker_of(&lead);
+            worker.ignored = Some(fx.matcher.clone());
+            let want = if unattended {
+                "deny-unattended"
+            } else {
+                "ask-person"
+            };
+            for (p, cwd) in [(&lead, &fx.user), (&worker, &fx.work)] {
+                for cmd in content {
+                    let d = decide(p, "Bash", json!({ "command": cmd }), cwd);
+                    assert_eq!(shape(&d), want, "{mode:?} {}: {cmd}: {d:?}", cwd.display());
+                }
+                for cmd in not_content {
                     let d = decide(p, "Bash", json!({ "command": cmd }), cwd);
                     assert_ne!(shape(&d), want, "{mode:?} {}: {cmd}: {d:?}", cwd.display());
                 }

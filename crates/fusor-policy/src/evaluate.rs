@@ -1272,10 +1272,11 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
         .find(|t| !cx.inside_root(t) && cx.holds_secret(t));
     for c in &cmds {
         let argv = strip_wrappers(&c.argv, Strip::All);
-        // A git command that prints file contents reads every path below what it names:
-        // its pathspecs when it gives them after `--`, otherwise the whole repository
-        // and the directories it runs in. A glob pathspec reads below its literal
-        // directories. Any listed path there makes it a person ask (Ruling S13).
+        // A git command that prints file contents reads the whole repository and the
+        // directories it runs in, whatever pathspecs follow `--` (magic, global options,
+        // the environment, `log.follow`, a tree operand or a blob revision can widen
+        // them), and every path it names; a glob reads below its literal directories.
+        // Any listed path there makes it a person ask (Ruling S13).
         if let Some((name, args)) = argv.split_first()
             && basename(name) == "git"
             && let Some(sub) = git_args(args).sub
@@ -1302,12 +1303,7 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                     .take_while(|c| !has_glob(&c.as_os_str().to_string_lossy()))
                     .collect()
             };
-            let pathspecs = narrows_to_pathspecs(&args[sub..]);
-            let mut read: Vec<PathBuf> = if pathspecs {
-                Vec::new()
-            } else {
-                rev_bases.clone()
-            };
+            let mut read = rev_bases.clone();
             for path in git_rev_paths(&c.argv) {
                 read.extend(rev_bases.iter().map(|b| b.join(literal(&path))));
             }
@@ -2633,81 +2629,57 @@ fn git_rev_paths(argv: &[String]) -> Vec<String> {
     out
 }
 
-/// Whether `git SUB ARGS` reads only the pathspecs it gives after `--`: the `--` is the
-/// separator, not the value of an option before it such as `-e --` (any option word
-/// other than a few known to take no value counts as taking one), and at least one
-/// pathspec after it is not an exclude (`:!x`, `:^x`, `:(exclude)x`); with only
-/// excludes, git reads the whole repository except them.
-fn narrows_to_pathspecs(sub_and_args: &[String]) -> bool {
-    const NO_VALUE: &[&str] = &[
-        "-p",
-        "-u",
-        "--patch",
-        "--cached",
-        "--staged",
-        "--stat",
-        "--name-only",
-        "--name-status",
-        "--no-index",
-    ];
-    let Some(i) = sub_and_args.iter().skip(1).position(|a| a == "--") else {
-        return false;
-    };
-    let before = &sub_and_args[i];
-    if i > 0
-        && before.starts_with('-')
-        && !before.contains('=')
-        && !NO_VALUE.contains(&before.as_str())
-    {
-        return false;
-    }
-    sub_and_args[i + 2..].iter().any(|a| !excludes(a))
-}
-
-/// Whether pathspec `a` carries exclude magic: `:!x` or `:^x` (with any other short
-/// magic, such as `:/!x`), or `exclude` in a `:(...)` list.
-fn excludes(a: &str) -> bool {
-    let Some(rest) = a.strip_prefix(':') else {
-        return false;
-    };
-    match rest.strip_prefix('(') {
-        Some(magic) => magic
-            .split_once(')')
-            .is_some_and(|(list, _)| list.split(',').any(|m| m.trim() == "exclude")),
-        None => rest
-            .chars()
-            .take_while(|c| matches!(c, '/' | '!' | '^'))
-            .any(|c| c != '/'),
-    }
+/// Whether `ARGS` of a `log`-like command print patches: `-p`, `-u`, `-L`, `-U<n>`,
+/// `--patch`, `--cc`, `--unified`, `--word-diff`, `--line-prefix`, `--diff-merges`,
+/// `-c`, `-m` and the like.
+fn prints_patches(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        (is_short_cluster(a) && a.contains(['p', 'u', 'L']))
+            || a.starts_with("-U")
+            || [
+                "--patch",
+                "--cc",
+                "--unified",
+                "--word-diff",
+                "--line-prefix",
+                "--diff-merges",
+            ]
+            .iter()
+            .any(|o| a.starts_with(o))
+            || a == "-c"
+            || a == "-m"
+            || a.starts_with("--pat")
+    })
 }
 
 /// Whether `git SUB ARGS` prints file contents from the repository: `show`, `grep`,
-/// `diff`, `archive`, `blame`, `cat-file`, `format-patch`, `difftool`, `range-diff`, and
-/// `log`/`whatchanged` with a patch (`-p`, `-u`, `-L`, `--patch`, `--cc` and the like).
+/// `diff`, `archive`, `blame`, `cat-file`, `format-patch`, `difftool`, `range-diff`,
+/// `fast-export`, `bundle create` (a pack of them), `notes show`, `stash show` (a patch
+/// with `-p` or `stash.showPatch`), and `log`/`whatchanged`/`stash list`/`reflog` with a
+/// patch. The list is known to be incomplete (`log --dd`, `diff-tree -p`, `merge-tree`
+/// and more are missing); the gap is recorded in the M1 safety plan's follow-ups.
 fn reads_git_content(sub_and_args: &[String]) -> bool {
     let Some((sub, rest)) = sub_and_args.split_first() else {
         return false;
     };
+    let names = |word: &str| rest.iter().any(|a| a == word);
     match sub.as_str() {
         "show" | "grep" | "diff" | "archive" | "blame" | "annotate" | "cat-file"
-        | "format-patch" | "difftool" | "range-diff" => true,
-        "log" | "whatchanged" | "shortlog" => rest.iter().any(|a| {
-            (is_short_cluster(a) && a.contains(['p', 'u', 'L']))
-                || a.starts_with("-U")
-                || [
-                    "--patch",
-                    "--cc",
-                    "--unified",
-                    "--word-diff",
-                    "--line-prefix",
-                    "--diff-merges",
-                ]
-                .iter()
-                .any(|o| a.starts_with(o))
-                || a == "-c"
-                || a == "-m"
-                || a.starts_with("--pat")
-        }),
+        | "format-patch" | "difftool" | "range-diff" | "fast-export" => true,
+        "log" | "whatchanged" | "shortlog" => prints_patches(rest),
+        "bundle" => names("create"),
+        "notes" => names("show"),
+        "stash" => match rest.first().map(String::as_str) {
+            Some("show") => true,
+            Some("list") => prints_patches(rest),
+            _ => false,
+        },
+        "reflog" => {
+            !matches!(
+                rest.first().map(String::as_str),
+                Some("expire" | "delete" | "exists" | "drop" | "list")
+            ) && prints_patches(rest)
+        }
         _ => false,
     }
 }
