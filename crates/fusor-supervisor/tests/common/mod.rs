@@ -801,6 +801,15 @@ pub mod sup {
                 .scanner
                 .clone()
                 .unwrap_or_else(|| Arc::new(Scanner::empty())),
+            fusorignore: Arc::new(
+                fusor_git::fusorignore::SessionIgnore::load(
+                    &repo.user,
+                    &repo.fusor,
+                    None,
+                    Some(&lead.id().to_string()),
+                )
+                .unwrap(),
+            ),
         };
         (d, nonces, stored, meter, overlay, policy, cancel, clock)
     }

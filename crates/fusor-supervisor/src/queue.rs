@@ -2453,7 +2453,7 @@ impl Pending<'_> {
             errors.push(format!("remove {}: {e}", dir.display()));
         }
         if errors.is_empty()
-            && let Err(e) = self.deps.harness.unpin(&pin)
+            && let Err(e) = self.deps.harness.unpin_checkout(&pin)
         {
             errors.push(format!("unpin {pin}: {e}"));
         }

@@ -352,6 +352,58 @@ impl HarnessRepo {
         self.update_ref(name, sha, None)
     }
 
+    /// Writes, through `fast-import`, a root commit (no parent) whose tree is `base`'s tree
+    /// without each of `drop`, and pins it as `pin` (under `refs/fusor/`), which must not
+    /// exist yet: a task or gate checkout built from it never holds the dropped paths, nor any
+    /// history that names them (Ruling S13). The same inputs give the same commit.
+    pub fn filtered_commit(
+        &self,
+        base: &GitSha,
+        drop: &[PathBuf],
+        pin: &str,
+    ) -> Result<GitSha, GitError> {
+        check_ref_name(pin)?;
+        if self.resolve(pin)?.is_some() {
+            return Err(GitError::Refused(format!("{pin} is already in use")));
+        }
+        let tree = self
+            .resolve(&format!("{base}^{{tree}}"))?
+            .ok_or_else(|| GitError::Refused(format!("{base} is not a commit")))?;
+        let (name, email) = HARNESS_IDENT;
+        let message = "fusor: filtered checkout\n";
+        let mut s = format!(
+            "commit {pin}\ncommitter {name} <{email}> 0 +0000\ndata {}\n{message}\
+             M 040000 {tree} \"\"\n",
+            message.len()
+        )
+        .into_bytes();
+        for p in drop {
+            s.extend_from_slice(b"D ");
+            crate::capture::quote(p.as_os_str().as_bytes(), &mut s);
+            s.push(b'\n');
+        }
+        let written = self.fast_import(&s);
+        match (written, self.resolve(pin)) {
+            (Ok(()), Ok(Some(sha))) => Ok(sha),
+            (written, resolved) => {
+                let _ = self.unpin(pin);
+                Err(written.err().unwrap_or_else(|| match resolved {
+                    Err(e) => e,
+                    _ => GitError::Refused(format!("{pin} was not written")),
+                }))
+            }
+        }
+    }
+
+    /// Deletes a checkout's pin `name` and the pin of the filtered commit it was built from
+    /// ([`crate::fusorignore::filtered_pin`]), if there is one: a task's and a gate run's
+    /// cleanup.
+    pub fn unpin_checkout(&self, name: &str) -> Result<(), GitError> {
+        let base = self.unpin(name);
+        let filtered = self.unpin(&crate::fusorignore::filtered_pin(name));
+        base.and(filtered)
+    }
+
     /// Deletes the harness ref `name` (under `refs/fusor/`).
     pub fn unpin(&self, name: &str) -> Result<(), GitError> {
         check_ref_name(name)?;

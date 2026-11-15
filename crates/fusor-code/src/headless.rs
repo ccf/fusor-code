@@ -20,6 +20,7 @@ use fusor_config::{
     ConfigPaths, MergedSettings, OnDemand, StdFs, TrustState, load_launch_instructions,
     load_settings,
 };
+use fusor_git::fusorignore::SessionIgnore;
 use fusor_git::{BorrowerFactory, CheckoutFactory, GitError, HarnessRepo, TasksRoot, UserRepo};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
 use fusor_protocol::journal::{HoldReason, LandMode, NotLanded};
@@ -449,6 +450,18 @@ async fn prepare(args: RunArgs) -> Result<Plan, u8> {
         return Err(exit::USAGE);
     }
 
+    // `.fusorignore` is read before anything else runs, delegation or not (Ruling S12): one
+    // that exists and cannot be read safely stops the run, since a lead without the matcher
+    // would read the paths it lists.
+    let discovered = UserRepo::discover(root);
+    let user_root = discovered.as_ref().map_or(root.as_path(), |u| u.root());
+    let fusorignore =
+        SessionIgnore::load(user_root, &paths.fusor_dir, Some(&paths.tasks_dir), None)
+            .map(Arc::new)
+            .map_err(|e| {
+                eprintln!("fusor: {e}; fix or remove it");
+                exit::USAGE
+            })?;
     let store = SessionStore::open(&paths.fusor_dir).map_err(|e| {
         eprintln!("fusor: {e}");
         exit::FAILED
@@ -522,8 +535,9 @@ async fn prepare(args: RunArgs) -> Result<Plan, u8> {
             cancel: cancel.clone(),
             settings_flag: args.settings.clone(),
             scanner: scanner.clone(),
+            fusorignore,
         };
-        let d = start_delegation(&input, UserRepo::discover(root), run_limits(&launch.env)).await?;
+        let d = start_delegation(&input, discovered, run_limits(&launch.env)).await?;
         if d.on.is_none() {
             eprintln!("fusor: delegation {}", d.status);
         }
@@ -681,6 +695,8 @@ struct DelegationIn {
     settings_flag: Option<PathBuf>,
     /// The run's one scanner, the lead's too (Ruling S10).
     scanner: Arc<Scanner>,
+    /// The session's `.fusorignore` matcher (Ruling S12).
+    fusorignore: Arc<SessionIgnore>,
 }
 
 /// The supervisor's side of the lead session, when the run delegates.
@@ -772,8 +788,9 @@ async fn start_delegation(
         store: d.store.clone(),
         harness: harness.clone(),
         exec: Arc::new(LocalExec),
-        checkouts: Arc::new(BorrowerFactory::new(harness.clone(), &root))
-            as Arc<dyn CheckoutFactory>,
+        checkouts: Arc::new(
+            BorrowerFactory::new(harness.clone(), &root).with_ignore(d.fusorignore.clone()),
+        ) as Arc<dyn CheckoutFactory>,
         limits: limits.clone(),
         tasks: root,
         user: user.clone(),
@@ -829,6 +846,7 @@ async fn start_delegation(
         parent_env: Some(d.env.clone()),
         settings_flag: d.settings_flag.clone(),
         scanner: d.scanner.clone(),
+        fusorignore: d.fusorignore.clone(),
     };
     match Supervisor::start(deps).await {
         Ok((sup, inbox)) => Ok(Delegation {
@@ -1464,6 +1482,9 @@ mod tests {
                 cancel: CancellationToken::new(),
                 settings_flag: None,
                 scanner: Arc::new(Scanner::empty()),
+                fusorignore: Arc::new(
+                    SessionIgnore::load(&self.repo, &self.paths.fusor_dir, None, None).unwrap(),
+                ),
             }
         }
     }

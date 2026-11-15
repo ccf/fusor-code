@@ -852,3 +852,63 @@ fn p_lead_tool_result_with_a_known_value_is_redacted() {
     assert!(files_holding(&env.fusor_dir(), &value).is_empty());
     assert_eq!(events(&env.log(), "secret_redacted").len(), 1);
 }
+
+/// Runs `-p` in `env`, which must stop with exit 2 naming `file` before any request or
+/// session log.
+fn refused_before_any_request(env: &Env, file: &std::path::Path) {
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env.fusor().args(RUN).arg("--trust").output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&file.display().to_string()),
+        "{} not named: {stderr}",
+        file.display()
+    );
+    assert!(env.requests().is_empty(), "a request was made");
+    assert!(env.sessions().is_empty(), "{:?}", env.sessions());
+}
+
+#[test]
+fn p_unreadable_fusorignore_runs_nothing() {
+    // A link at the repo's `.fusorignore`, in a discovered git repo.
+    let env = Env::git(&[("secret.yaml", "s\n")]);
+    fs::write(env.home.path().join("patterns"), "secret.yaml\n").unwrap();
+    std::os::unix::fs::symlink(
+        env.home.path().join("patterns"),
+        env.repo_path().join(".fusorignore"),
+    )
+    .unwrap();
+    refused_before_any_request(&env, &env.repo_path().join(".fusorignore"));
+    // With no repo found, the project root's file is read, and an unreadable one stops too.
+    let env = Env::new();
+    let file = env.repo_path().join(".fusorignore");
+    fs::write(&file, "secret.yaml\n").unwrap();
+    // Root reads a mode-0000 file all the same.
+    let as_root = std::os::unix::fs::MetadataExt::uid(&fs::metadata(&file).unwrap()) == 0;
+    if !as_root {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        refused_before_any_request(&env, &file);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    // `~/.fusor/fusorignore` that is not a regular file, with `--no-delegate`, where the
+    // matcher is loaded all the same.
+    let env = Env::new();
+    let user_file = env.fusor_dir().join("fusorignore");
+    fs::create_dir(&user_file).unwrap();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--no-delegate"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&user_file.display().to_string()),
+        "{out:?}"
+    );
+    assert!(env.requests().is_empty());
+    assert!(env.sessions().is_empty());
+}

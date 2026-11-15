@@ -9,8 +9,10 @@ use fusor_protocol::task::{Flag, GitSha};
 use std::collections::BTreeSet;
 
 use crate::capture::{
-    Caps, CaptureError, capture_with_attrs, macro_names, read_rules_file, root_macros, rules_cap,
+    Caps, CaptureError, Listed, capture_listed, macro_names, read_rules_file, root_macros,
+    rules_cap,
 };
+use crate::fusorignore::SessionIgnore;
 use crate::harness::HarnessRepo;
 use crate::lock::LandingLock;
 use crate::runner::GitError;
@@ -52,6 +54,12 @@ pub struct Snapshot {
 ///    changed, and may convert content (or cannot be read), fails closed for its subtree: no
 ///    new file there is read, and no changed tracked file is streamed; each is flagged.
 ///
+/// 4. `.fusorignore` (Rulings S12 and S13): `ignore` is refreshed first, and a refresh that
+///    fails fails the snapshot. A tracked path it lists keeps the base's entry, is never read
+///    and is flagged `Filtered { attr: ".fusorignore" }`; an untracked one is left out, as an
+///    ignored file is. An untracked link whose target resolves, lexically in the tree, into a
+///    listed path is left out too ([`SessionIgnore::link_listed`]).
+///
 /// A [`CaptureError`] is returned to the caller (Ruling 85).
 pub fn take(
     h: &HarnessRepo,
@@ -59,8 +67,14 @@ pub fn take(
     lock: &LandingLock,
     to_ref: &str,
     caps: Caps,
+    ignore: &SessionIgnore,
 ) -> Result<Snapshot, CaptureError> {
     lock.check(h, Some(user)).map_err(CaptureError::Io)?;
+    ignore.refresh().map_err(|e| {
+        CaptureError::Io(std::io::Error::other(format!(
+            "{e}; .fusorignore could not be read again, so nothing was captured"
+        )))
+    })?;
     h.feed(user, lock)?;
     let head_ref = format!("refs/fusor/user/head/{}", user.worktree_hash());
     let base = h
@@ -102,13 +116,20 @@ pub fn take(
         }
     }
     let paths: Vec<PathBuf> = entries.into_iter().map(|e| e.path).collect();
-    let keep_base = user.conversion_attrs(&paths, &base)?;
+    let mut keep_base = user.conversion_attrs(&paths, &base)?;
+    for p in paths.iter().filter(|p| ignore.matches(p, false)) {
+        keep_base
+            .entry(p.clone())
+            .or_insert_with(|| crate::fusorignore::ATTR.to_owned());
+    }
     let mut src = user.ignore_sources()?;
     src.extra.push(STAGE_PATTERN.to_owned());
     // New files are asked about too, before they are read: one under a filter rule (an
     // untracked file in a git-crypt directory) is left out and flagged, never streamed.
     let mut attrs = user.conversion_checker(&base)?;
-    let c = capture_with_attrs(
+    let listed = |p: &Path, is_dir: bool| ignore.matches_as_written(p, is_dir);
+    let links = |p: &Path, target: &Path| ignore.link_listed(user.root(), p, target);
+    let c = capture_listed(
         h,
         user.root(),
         &base,
@@ -119,6 +140,12 @@ pub fn take(
         "fusor: snapshot of the user's tree\n",
         &mut |p| attrs.check(p),
         &redefined,
+        &Listed {
+            matches: &listed,
+            links: &links,
+            keep: &[],
+            refuse: false,
+        },
     )?;
     Ok(Snapshot {
         commit: c.commit,
@@ -134,6 +161,18 @@ pub fn take(
 /// changed `.gitattributes` fails closed for its subtree. The ignore sources are the user's
 /// plus the harness repo's `info/exclude`. The `info/attributes` used is the copy the last
 /// feed made; every snapshot feeds, and a task's base comes from one.
+///
+/// `.fusorignore` (Ruling S13): the paths the task's checkout left out keep their base entries
+/// without being read or flagged, so a merge never deletes them. Those are the paths of `base`
+/// missing from the filtered commit the checkout was built from (pinned as
+/// [`crate::fusorignore::filtered_pin`] of `pin`, the checkout's pin), together with
+/// [`crate::fusorignore::checkout_drops`] of `base` now. The recomputed drops alone are not
+/// enough: the patterns only grow, but a link is resolved against the user's current tree, so
+/// a link dropped at checkout may no longer resolve into a listed path. A listed path, or a
+/// dropped one, found in `work` was made by the sidekick: it is left out and flagged
+/// `CaptureRefused`, as is a link whose target resolves, lexically in `work`, into a listed
+/// path ([`SessionIgnore::link_listed`]).
+#[allow(clippy::too_many_arguments)]
 pub fn capture_task(
     h: &HarnessRepo,
     user: &UserRepo,
@@ -141,6 +180,8 @@ pub fn capture_task(
     base: &GitSha,
     to_ref: &str,
     caps: Caps,
+    ignore: &SessionIgnore,
+    pin: &str,
 ) -> Result<crate::capture::Capture, CaptureError> {
     let entries = h.ls_tree(base)?;
     let mut redefined = BTreeSet::new();
@@ -179,7 +220,15 @@ pub fn capture_task(
     let mut src = user.ignore_sources()?;
     src.info_exclude.push(h.path().join("info").join("exclude"));
     let mut attrs = h.conversion_checker(user, base)?;
-    capture_with_attrs(
+    let mut dropped = crate::fusorignore::checkout_drops(h, base, Some(ignore))?;
+    if let Some(filtered) = h.resolve(&crate::fusorignore::filtered_pin(pin))? {
+        let checked_out: BTreeSet<PathBuf> =
+            h.ls_tree(&filtered)?.into_iter().map(|e| e.path).collect();
+        dropped.extend(paths.iter().filter(|p| !checked_out.contains(*p)).cloned());
+    }
+    let listed = |p: &Path, is_dir: bool| ignore.matches_as_written(p, is_dir);
+    let links = |p: &Path, target: &Path| ignore.link_listed(work, p, target);
+    capture_listed(
         h,
         work,
         base,
@@ -190,5 +239,11 @@ pub fn capture_task(
         "fusor: capture of a task's work\n",
         &mut |p| attrs.check(p),
         &redefined,
+        &Listed {
+            matches: &listed,
+            links: &links,
+            keep: &dropped,
+            refuse: true,
+        },
     )
 }

@@ -685,7 +685,8 @@ impl Session<'_> {
         rep.gate_runs.sort_unstable();
     }
 
-    /// Drops every `refs/fusor/gate/<session>/*` pin, and every temporary gate-commit ref
+    /// Drops every `refs/fusor/gate/<session>/*` pin, with the `refs/fusor/filtered/<session>/g*`
+    /// pin of its run's filtered checkout (Ruling S13), and every temporary gate-commit ref
     /// whose process is gone (Ruling 83).
     fn drop_refs(&self, interrupted: &[LandingId], rep: &mut SessionReconciled) {
         let drop_ref = |name: String, rep: &mut SessionReconciled| match self.h.unpin(&name) {
@@ -702,6 +703,23 @@ impl Session<'_> {
                 }
             }
             Err(e) => rep.errors.push(format!("listing the gate pins: {e}")),
+        }
+        let filtered = format!("refs/fusor/filtered/{}/", self.name);
+        match self.h.for_each_ref(&filtered) {
+            Ok(refs) => {
+                for (name, _) in refs {
+                    if name
+                        .strip_prefix(&filtered)
+                        .and_then(|n| n.strip_prefix('g'))
+                        .is_some_and(|n| n.parse::<u32>().is_ok())
+                    {
+                        drop_ref(name, rep);
+                    }
+                }
+            }
+            Err(e) => rep
+                .errors
+                .push(format!("listing the filtered gate pins: {e}")),
         }
         let revert = format!("refs/fusor/revert/{}/", self.name);
         match self.h.for_each_ref(&revert) {

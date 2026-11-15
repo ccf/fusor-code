@@ -35,6 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 use async_trait::async_trait;
+use fusor_git::fusorignore::SessionIgnore;
 use fusor_git::land::{self, LandError, LandPlan, Settle, StageStatus};
 use fusor_git::merge::{self, MergeOutcome};
 use fusor_git::snapshot;
@@ -257,6 +258,8 @@ pub(crate) struct Ctx {
     pub base: GitSha,
     /// The most characters one event holds.
     pub cap: usize,
+    /// The session's `.fusorignore` matcher, refreshed at each snapshot (Ruling S12).
+    pub fusorignore: Arc<SessionIgnore>,
 }
 
 /// One landing.
@@ -1271,6 +1274,15 @@ impl<'a> Landings<'a> {
             .map(|r| r.entry)
             .collect();
         let mut fold = Fold::read(&entries)?;
+        // The ended session's matcher is gone: the files are read afresh, and one that cannot
+        // be read refuses the landings rather than snapshot with fewer patterns (Ruling S12).
+        let fusorignore = SessionIgnore::load(
+            user.root(),
+            &fusor_dir_of(&h),
+            None,
+            Some(&session.to_string()),
+        )
+        .map_err(|e| LandingError::Refused(format!("{e}; .fusorignore must be fixed first")))?;
         let host = EndedHost {
             store,
             lock,
@@ -1292,6 +1304,7 @@ impl<'a> Landings<'a> {
             nonces: Arc::new(Nonces::default()),
             base: fold.base.clone(),
             cap: crate::result_cap(),
+            fusorignore: Arc::new(fusorignore),
         };
         // The flags the merge queue judged, over each merged diff (review m4): `Merged`
         // journals none, so they are computed again as reconcile computes them.
@@ -2049,14 +2062,15 @@ impl<'a> Landings<'a> {
             return self.hold(id, HoldReason::BranchChanged { landed_paths: prev }, None);
         }
         // Step 3: the snapshot.
-        let (h, user, caps, to_ref) = (
+        let (h, user, caps, to_ref, ignore) = (
             self.ctx.h.clone(),
             self.ctx.user.clone(),
             self.ctx.caps,
             self.host.snapshot_ref(),
+            self.ctx.fusorignore.clone(),
         );
         let (snap, lk) = blk(move || {
-            let s = snapshot::take(&h, &user, &lk, &to_ref, caps);
+            let s = snapshot::take(&h, &user, &lk, &to_ref, caps, &ignore);
             (s, lk)
         })
         .await?;
