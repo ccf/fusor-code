@@ -194,10 +194,20 @@ fn secret_path_in(p: &Path, home: &Path, fusor_dir: &Path, f: Fold) -> bool {
             .is_some_and(|n| PROC_SECRETS.contains(&n.to_string_lossy().as_ref()))
 }
 
+/// The fixed secret paths under `home` that [`is_secret_path`] denies, as written: its
+/// secret directories and files. The sandbox denies each whole (Ruling S16), with no walk.
+pub fn home_secret_paths(home: &Path) -> Vec<PathBuf> {
+    SECRET_DIRS
+        .iter()
+        .chain(SECRET_FILES)
+        .map(|s| home.join(s))
+        .collect()
+}
+
 /// Whether `name` is `.env` or `.env.*` in either form ([`FOLDS`]), and not one of the
 /// exceptions in the narrow form ([`case_fold`]), so a look-alike such as a fullwidth
 /// `.env.ｅxample` stays secret.
-pub(crate) fn is_env_name(name: &str) -> bool {
+pub fn is_env_name(name: &str) -> bool {
     // An ASCII name folds to its lowercase, which starts with `.env` only after a `.`.
     if name.is_ascii() && !name.starts_with('.') {
         return false;
@@ -900,6 +910,22 @@ pub(crate) fn configured_remotes(project_root: &Path) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_home_secret_path_is_a_secret_path() {
+        let home = Path::new("/home/u");
+        let all = super::home_secret_paths(home);
+        assert_eq!(
+            all.len(),
+            super::SECRET_DIRS.len() + super::SECRET_FILES.len()
+        );
+        for p in all {
+            assert!(
+                super::is_secret_path(&p, home, Path::new("/home/u/.fusor")),
+                "{p:?}"
+            );
+        }
+    }
+
     use super::{fold, is_protected_path, secret_file_name};
     use std::path::Path;
     use unicode_normalization::UnicodeNormalization;
