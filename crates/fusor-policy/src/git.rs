@@ -1219,8 +1219,9 @@ fn quiet_opts(sub: &str) -> Option<(Opts, bool)> {
             ..NONE
         }),
         // Not `-s`/`-X` (a strategy may be a program), `-e`/`--edit`, or `--continue`
-        // (listed, and refused: see `refused`), which runs the editor on the commit template even with no terminal, and the
-        // template holds the staged diff under `commit.verbose`, as plain `commit` does.
+        // (listed, and refused: see `refused`), which runs the editor on the commit
+        // template even with no terminal, and the template holds the staged diff under
+        // `commit.verbose`, as plain `commit` does.
         "merge" => prefix(Opts {
             flags: "qvn",
             valued: "m",
@@ -1827,7 +1828,6 @@ pub(crate) fn quiet_form(sub: &str, rest: &[String]) -> bool {
             };
             parse(&o, args).is_some()
         }
-        "config" => quiet_config(rest),
         // Bare, or a subcommand that changes the remotes and prints no URL. Not `-v`,
         // `get-url`, `show` or `prune`, which print a remote's URL as written, credentials
         // included, from whatever file the config includes; nor `update` (a fetch), or
@@ -1856,61 +1856,6 @@ pub(crate) fn quiet_form(sub: &str, rest: &[String]) -> bool {
         _ => quiet_opts(sub).is_some_and(|(o, exact)| {
             parse_as(&o, rest, exact).is_some_and(|p| !p.longs.iter().any(|(n, _)| refused(sub, n)))
         }),
-    }
-}
-
-/// `git config` reading: `get`, `list`, `--get*`, `--list`, or one key, with
-/// `--no-includes` written in full; not `--file`, `--blob` (any file or blob read as
-/// config), `--edit` or a write. Without `--no-includes` git follows `include.path` and
-/// `includeIf`, and prints an included file's values without naming the file.
-fn quiet_config(rest: &[String]) -> bool {
-    const READS: Opts = Opts {
-        flags: "lz",
-        long: &[
-            "no-includes",
-            "list",
-            "get",
-            "get-all",
-            "get-regexp",
-            "global",
-            "local",
-            "system",
-            "worktree",
-            "show-origin",
-            "show-scope",
-            "name-only",
-            "null",
-            "bool",
-            "int",
-            "bool-or-int",
-            "path",
-            "all",
-            "regexp",
-        ],
-        long_valued: &["type", "default"],
-        ..NONE
-    };
-    let Some(p) = parse(&READS, rest) else {
-        return false;
-    };
-    // `--includes` is not on the list, so a later one cannot turn includes back on.
-    if !rest
-        .iter()
-        .take_while(|a| *a != "--")
-        .any(|a| a == "--no-includes")
-    {
-        return false;
-    }
-    let action = p.shorts.iter().any(|(f, _)| *f == 'l')
-        || p.longs
-            .iter()
-            .any(|(n, _)| matches!(*n, "list" | "get" | "get-all" | "get-regexp"));
-    match p.operands.first().map(|o| o.as_str()) {
-        Some("get" | "list") => true,
-        _ if action => true,
-        // `git config KEY` reads; `git config KEY VALUE` writes.
-        Some(_) => p.operands.len() == 1,
-        None => false,
     }
 }
 
@@ -2521,26 +2466,12 @@ mod tests {
         }
     }
 
-    /// `config` reads only, and only with `--no-includes` written in full: never a file,
-    /// a blob, an included file, an editor or a write.
+    /// `config` is a reader in every form, read or write, with any options: git follows
+    /// `include.path` and `includeIf` and prints an included file's values without its
+    /// name, and an option such as `--default` can take `--no-includes` as its value.
     #[test]
-    fn config_reads_only() {
+    fn config_is_always_a_reader() {
         for cmd in [
-            "config --no-includes user.name",
-            "config --no-includes --get user.email",
-            "config --get-all --no-includes remote.origin.fetch",
-            "config --no-includes --get-regexp ^user",
-            "config --no-includes --list",
-            "config -l --no-includes",
-            "config --global --list --show-origin --no-includes",
-            "config get --no-includes user.name",
-            "config list --no-includes",
-        ] {
-            assert!(!reads(cmd), "quiet: git {cmd}");
-        }
-        for cmd in [
-            // git follows `include.path` and `includeIf` by default: an included file's
-            // values are printed without its name.
             "config user.name",
             "config --get user.email",
             "config --get-all remote.origin.fetch",
@@ -2550,7 +2481,23 @@ mod tests {
             "config --global --list --show-origin",
             "config get user.name",
             "config list",
-            // Abbreviated, or turned back on.
+            "config --no-includes user.name",
+            "config --no-includes --get user.name",
+            "config --no-includes --get user.email",
+            "config --get-all --no-includes remote.origin.fetch",
+            "config --no-includes --get-regexp ^user",
+            "config --no-includes --list",
+            "config -l --no-includes",
+            "config --global --list --show-origin --no-includes",
+            "config get --no-includes user.name",
+            "config list --no-includes",
+            // `--default` takes `--no-includes` as its value and leaves includes on.
+            "config --default --no-includes --get user.name",
+            "config --def --no-includes --get user.name",
+            "config get --default --no-includes user.name",
+            // After the key `--no-includes` is a value: a write, or a value regex.
+            "config user.name --no-includes",
+            "config --get user.name --no-includes",
             "config --no-inc --list",
             "config --no-includes --includes --list",
             "config --includes --no-includes --list",
