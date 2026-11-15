@@ -73,12 +73,13 @@ async fn attended_delegation(mode: PermissionMode) {
     let repo = Repo::with(&[("a.txt", "one\n"), ("check.sh", "grep -q EDITED a.txt\n")]);
     assert!(!repo.home.join(".claude").exists());
     assert!(!repo.user.join(".claude").exists());
-    let h = harness(repo, mode).await;
-    let index = h.repo.user.join(".git/index");
+    // The index baseline is read before the supervisor starts, so a write during start shows.
+    let index = repo.user.join(".git/index");
     let (index_bytes, index_mtime) = (
         fs::read(&index).unwrap(),
         fs::metadata(&index).unwrap().modified().unwrap(),
     );
+    let h = harness(repo, mode).await;
     let b = common::brief(&["a.txt"], &["sh check.sh"], false);
     h.router.sidekick(
         "t1",

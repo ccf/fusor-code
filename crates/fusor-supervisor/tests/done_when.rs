@@ -341,6 +341,9 @@ async fn in_tree_hook_change_is_held_and_never_runs() {
         &repo.user,
         &["config", "core.hooksPath", ".githooks"],
     );
+    // The index baseline is read before the supervisor starts, so a write during start shows.
+    let index = repo.user.join(".git/index");
+    let index_bytes = fs::read(&index).unwrap();
     let h = H::try_new(
         repo,
         Opts {
@@ -350,8 +353,6 @@ async fn in_tree_hook_change_is_held_and_never_runs() {
     )
     .await
     .unwrap();
-    let index = h.repo.user.join(".git/index");
-    let index_bytes = fs::read(&index).unwrap();
     let base_hook = fs::read(h.repo.user.join(".githooks/pre-commit")).unwrap();
     // The sidekick changes the pre-commit hook.
     let planted = format!("{hook}echo planted >> '{}'\n", marker.display());
@@ -433,6 +434,8 @@ async fn in_tree_hook_change_is_held_and_never_runs() {
         panic!("{:?}", state(&h, 1))
     };
     assert!(holds.contains(&want), "{holds:?}");
+    // Holding asked nothing more.
+    assert_eq!(h.approver.asked().len(), 2, "{:#?}", h.approver.asked());
     assert!(!h.journal().iter().any(|e| matches!(
         e,
         JournalEntry::LandingIntent { .. } | JournalEntry::Landed { .. }
@@ -589,6 +592,8 @@ async fn crash_mid_landing_rolls_forward_once() {
         vec![vec![PathBuf::from("a.txt"), PathBuf::from("b.txt")]]
     );
     assert_eq!(landed_count(&j), 0);
+    // The crash cut the landing short: no terminal landing record follows its intent.
+    assert!(landing_records(&j).is_empty(), "{j:?}");
     assert_eq!(
         user_bytes(&c.repo.user, "a.txt").as_deref(),
         Some(&b"a\n"[..])
