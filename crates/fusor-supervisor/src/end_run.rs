@@ -261,14 +261,12 @@ impl Supervisor {
         }
         if !passed {
             // Each failure up to the limit is a fix round for the lead (final review m3).
-            let rounds = self.limits.final_gate_fix_rounds;
-            let failures = {
+            let round = {
                 let mut st = lock(&self.state);
-                st.end.failures = st.end.failures.saturating_add(1);
-                st.end.failures
+                fix_round(&mut st.end.failures, self.limits.final_gate_fix_rounds)
             };
-            if with_lead && failures <= rounds {
-                self.final_gates_failed_event(&failing, failures == rounds);
+            if with_lead && let Some(last) = round {
+                self.final_gates_failed_event(&failing, last);
                 return EndStep::NeedsLead;
             }
             let mut st = lock(&self.state);
@@ -626,6 +624,16 @@ impl Supervisor {
     }
 }
 
+/// Counts one more final-gate failure in `failures` and says whether it gets a fix round
+/// for the lead under a limit of `rounds`: `Some(last)`, with `last` when it is the final
+/// one, or `None` when the rounds are used up. It decides from the count before this
+/// failure, so a limit at `u8::MAX` still ends, though the count saturates there (PR #61).
+fn fix_round(failures: &mut u8, rounds: u8) -> Option<bool> {
+    let before = *failures;
+    *failures = failures.saturating_add(1);
+    (before < rounds).then(|| before + 1 == rounds)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -644,5 +652,31 @@ mod tests {
             ..RunReport::default()
         };
         assert!(stopped.needs_you());
+    }
+
+    #[test]
+    fn fix_rounds_end_at_the_limit_for_every_limit() {
+        // PR #61 Greptile: a saturating counter at the type's maximum must still end.
+        for rounds in [0u8, 1, 2, 254, u8::MAX] {
+            let mut failures = 0u8;
+            let mut given = Vec::new();
+            for _ in 0..300 {
+                match fix_round(&mut failures, rounds) {
+                    Some(last) => given.push(last),
+                    None => break,
+                }
+            }
+            assert_eq!(given.len(), usize::from(rounds), "rounds {rounds}");
+            // Only the last round given says so.
+            for (i, last) in given.iter().enumerate() {
+                assert_eq!(
+                    *last,
+                    i + 1 == usize::from(rounds),
+                    "rounds {rounds}, round {i}"
+                );
+            }
+            // Once used up, they stay used up.
+            assert_eq!(fix_round(&mut failures, rounds), None, "rounds {rounds}");
+        }
     }
 }
