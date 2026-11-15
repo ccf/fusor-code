@@ -1421,12 +1421,6 @@ fn quiet_opts(sub: &str) -> Option<(Opts, bool)> {
             ],
             ..NONE
         }),
-        // Any subcommand word (`add`, `remove`, `get-url`, ...) is an operand.
-        "remote" => prefix(Opts {
-            flags: "v",
-            long: &["verbose"],
-            ..NONE
-        }),
         // Not `--header`, `--pretty`, `--format` or `--objects`.
         "rev-list" => Some((
             Opts {
@@ -1816,6 +1810,18 @@ pub(crate) fn quiet_form(sub: &str, rest: &[String]) -> bool {
             parse(&o, args).is_some()
         }
         "config" => quiet_config(rest),
+        // Bare, or a subcommand that changes the remotes and prints no URL. Not `-v`,
+        // `get-url`, `show` or `prune`, which print a remote's URL as written, credentials
+        // included, from whatever file the config includes; nor `update` (a fetch), or
+        // any option after the subcommand (`add -f` fetches).
+        "remote" => parse(&NONE, rest).is_some_and(|p| {
+            matches!(
+                p.operands.first().map(|o| o.as_str()),
+                None | Some(
+                    "add" | "rename" | "remove" | "rm" | "set-url" | "set-head" | "set-branches"
+                )
+            )
+        }),
         "commit" => {
             let Some((o, _)) = quiet_opts(sub) else {
                 return false;
@@ -1833,12 +1839,15 @@ pub(crate) fn quiet_form(sub: &str, rest: &[String]) -> bool {
     }
 }
 
-/// `git config` reading: `get`, `list`, `--get*`, `--list`, or one key; not `--file`,
-/// `--blob` (any file or blob read as config), `--edit` or a write.
+/// `git config` reading: `get`, `list`, `--get*`, `--list`, or one key, with
+/// `--no-includes` written in full; not `--file`, `--blob` (any file or blob read as
+/// config), `--edit` or a write. Without `--no-includes` git follows `include.path` and
+/// `includeIf`, and prints an included file's values without naming the file.
 fn quiet_config(rest: &[String]) -> bool {
     const READS: Opts = Opts {
         flags: "lz",
         long: &[
+            "no-includes",
             "list",
             "get",
             "get-all",
@@ -1864,6 +1873,14 @@ fn quiet_config(rest: &[String]) -> bool {
     let Some(p) = parse(&READS, rest) else {
         return false;
     };
+    // `--includes` is not on the list, so a later one cannot turn includes back on.
+    if !rest
+        .iter()
+        .take_while(|a| *a != "--")
+        .any(|a| a == "--no-includes")
+    {
+        return false;
+    }
     let action = p.shorts.iter().any(|(f, _)| *f == 'l')
         || p.longs
             .iter()
@@ -2210,11 +2227,27 @@ mod tests {
             (
                 &[
                     "remote",
-                    "remote -v",
                     "remote add origin u",
-                    "remote get-url origin",
+                    "remote rename a b",
+                    "remote remove a",
+                    "remote rm a",
+                    "remote set-url origin u",
+                    "remote set-head origin main",
+                    "remote set-branches origin main",
                 ],
-                &["remote add -f origin u"],
+                // A remote's URL as written, credentials included, from whatever file the
+                // config includes (fetch, pull and push print it without credentials).
+                &[
+                    "remote add -f origin u",
+                    "remote -v",
+                    "remote --verbose",
+                    "remote get-url origin",
+                    "remote show origin",
+                    "remote show -n origin",
+                    "remote prune origin",
+                    "remote update",
+                    "remote frob",
+                ],
             ),
             (&["rev-parse HEAD", "rev-parse --anything --at-all"], &[]),
             (
@@ -2404,10 +2437,26 @@ mod tests {
         }
     }
 
-    /// `config` reads only: never a file, a blob, an editor or a write.
+    /// `config` reads only, and only with `--no-includes` written in full: never a file,
+    /// a blob, an included file, an editor or a write.
     #[test]
     fn config_reads_only() {
         for cmd in [
+            "config --no-includes user.name",
+            "config --no-includes --get user.email",
+            "config --get-all --no-includes remote.origin.fetch",
+            "config --no-includes --get-regexp ^user",
+            "config --no-includes --list",
+            "config -l --no-includes",
+            "config --global --list --show-origin --no-includes",
+            "config get --no-includes user.name",
+            "config list --no-includes",
+        ] {
+            assert!(!reads(cmd), "quiet: git {cmd}");
+        }
+        for cmd in [
+            // git follows `include.path` and `includeIf` by default: an included file's
+            // values are printed without its name.
             "config user.name",
             "config --get user.email",
             "config --get-all remote.origin.fetch",
@@ -2417,10 +2466,11 @@ mod tests {
             "config --global --list --show-origin",
             "config get user.name",
             "config list",
-        ] {
-            assert!(!reads(cmd), "quiet: git {cmd}");
-        }
-        for cmd in [
+            // Abbreviated, or turned back on.
+            "config --no-inc --list",
+            "config --no-includes --includes --list",
+            "config --includes --no-includes --list",
+            "config -- --no-includes",
             "config",
             "config user.name x",
             "config set user.name x",
