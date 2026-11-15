@@ -2848,7 +2848,27 @@ async fn sidekick_created_fusorignored_path_is_left_out_and_flagged() {
             call("r1", "Report", report("ok")),
         ],
     );
+    // The policy denies both Writes (Task 12), so the files are made as a process the policy
+    // cannot see would make them, before the Report: the capture must still leave them out.
+    let work = h.task_dir(1).join("work");
+    h.router.before("t1", 4, move || {
+        fs::write(
+            work.join("secret.yaml"),
+            "made by the sidekick
+",
+        )
+        .unwrap();
+        fs::create_dir_all(work.join("private")).unwrap();
+        fs::write(
+            work.join("private/new.txt"),
+            "new private
+",
+        )
+        .unwrap();
+    });
     run_one(&h, &done_brief()).await;
+    let sent = request_text(&h.router.sidekick_requests("t1")[3]);
+    assert_eq!(sent.matches("listed in .fusorignore").count(), 2, "{sent}");
     let r = task_result(&h, 1);
     for p in ["secret.yaml", "private"] {
         assert!(
@@ -3238,4 +3258,164 @@ async fn retry_note_and_transcript_copy_are_redacted() {
     for line in transcript.lines() {
         serde_json::from_str::<Value>(line).unwrap_or_else(|e| panic!("{e}: {line}"));
     }
+}
+
+// ---- .fusorignore in tool reads (Task 12) ----
+
+/// The decision `policy` gives a `Read` of `path`.
+fn read_decision(
+    policy: &fusor_policy::Policy,
+    path: &std::path::Path,
+) -> fusor_protocol::Decision {
+    fusor_policy::evaluate(
+        policy,
+        &fusor_policy::ToolCall {
+            tool: "Read",
+            input: &json!({ "file_path": path }),
+            cwd: path.parent().unwrap(),
+        },
+    )
+}
+
+#[track_caller]
+fn assert_listed_deny(d: fusor_protocol::Decision) {
+    match d {
+        fusor_protocol::Decision::Deny { reason } => {
+            assert!(reason.contains("listed in .fusorignore"), "{reason}")
+        }
+        other => panic!("not denied as listed: {other:?}"),
+    }
+}
+
+/// Waits up to 60 s for `task`'s sidekick to have made `n` requests.
+async fn until_sidekick_requests(h: &H, task: &str, n: usize) {
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    while h.router.sidekick_requests(task).len() < n {
+        assert!(
+            std::time::Instant::now() < end,
+            "{task} made {} of {n} requests",
+            h.router.sidekick_requests(task).len()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The last message of request `n` (from 0) of `task`'s sidekick: the latest tool result.
+fn last_message(h: &H, task: &str, n: usize) -> String {
+    let r = &h.router.sidekick_requests(task)[n];
+    serde_json::to_string(r.messages.last().unwrap()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rebuilt_policy_keeps_the_fusorignore_matcher() {
+    let h = listed_harness(Opts::default()).await;
+    h.router.sidekick(
+        "t1",
+        vec![
+            call("r1", "Read", json!({"file_path": "secret.yaml"})),
+            call("r2", "Read", json!({"file_path": "secret.yaml"})),
+            call("b1", "Bash", json!({"command": "cat private/keys/a.txt"})),
+            call("r3", "Report", report("ok")),
+        ],
+    );
+    // The policy file changes while the sidekick's second request is answered, so its second
+    // call is the first under the rebuilt policy.
+    let settings = h.repo.fusor.join("settings.json");
+    h.router.before("t1", 2, move || {
+        fs::write(
+            &settings,
+            r#"{"permissions": {"deny": ["Bash(rm -rf /nowhere)"]}}"#,
+        )
+        .unwrap()
+    });
+    let s = h.add_step("the step").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    until_sidekick_requests(&h, "t1", 4).await;
+    let rebuilt = h
+        .journal()
+        .iter()
+        .filter(|e| matches!(e, JournalEntry::PolicyRebuilt { .. }))
+        .count();
+    assert_eq!(rebuilt, 1);
+    // Before the rebuild, and after it, each read was denied as listed.
+    for n in 1..=3 {
+        let m = last_message(&h, "t1", n);
+        assert!(m.contains("listed in .fusorignore"), "request {n}: {m}");
+        assert!(
+            !m.contains("top: secret") && !m.contains("private key text"),
+            "{m}"
+        );
+    }
+    // The lead's overlay gives its matcher over the rebuilt base too: the user's file and
+    // the task's `work/` path.
+    let lead = h.overlay.apply(&h.policy, None);
+    assert!(lead.ignored.is_some());
+    assert_listed_deny(read_decision(&lead, &h.repo.user.join("secret.yaml")));
+    assert_listed_deny(read_decision(
+        &lead,
+        &h.task_dir(1).join("work/secret.yaml"),
+    ));
+    assert_listed_deny(read_decision(
+        &lead,
+        &h.repo.user.join("private/keys/a.txt"),
+    ));
+    // No request carried the listed bytes.
+    for r in h.router.sidekick_requests("t1") {
+        let t = request_text(&r);
+        assert!(!t.contains("top: secret") && !t.contains("private key text"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn line_added_mid_session_reaches_a_running_sidekick() {
+    let repo = Repo::with(&[
+        (".fusorignore", "secret.yaml\n"),
+        ("later.txt", "LATER-MARK one\n"),
+        ("other.txt", "LATER-MARK two\n"),
+    ]);
+    let h = H::try_new(repo, Opts::default()).await.unwrap();
+    h.router.sidekick(
+        "t1",
+        vec![
+            call("r1", "Read", json!({"file_path": "later.txt"})),
+            call("r2", "Read", json!({"file_path": "later.txt"})),
+            call(
+                "g1",
+                "Grep",
+                json!({"pattern": "LATER-MARK", "output_mode": "content"}),
+            ),
+            call("r3", "Report", report("ok")),
+        ],
+    );
+    // Before the second request: a line is added to the user's `.fusorignore` and the
+    // matcher refreshed, as a snapshot does.
+    let (file, ignore) = (h.repo.user.join(".fusorignore"), h.fusorignore.clone());
+    h.router.before("t1", 2, move || {
+        fs::write(&file, "secret.yaml\nlater.txt\n").unwrap();
+        ignore.refresh().unwrap();
+    });
+    let lead = h.overlay.apply(&h.policy, None);
+    assert_eq!(
+        read_decision(&lead, &h.repo.user.join("later.txt")),
+        fusor_protocol::Decision::Allow
+    );
+    let s = h.add_step("the step").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    until_sidekick_requests(&h, "t1", 4).await;
+    // The first read, before the line, saw the file.
+    assert!(last_message(&h, "t1", 1).contains("LATER-MARK one"));
+    // The running sidekick's next read is denied, and its search skips the file.
+    let m = last_message(&h, "t1", 2);
+    assert!(m.contains("listed in .fusorignore"), "{m}");
+    assert!(!m.contains("LATER-MARK one"), "{m}");
+    let m = last_message(&h, "t1", 3);
+    assert!(m.contains("LATER-MARK two"), "{m}");
+    assert!(
+        !m.contains("LATER-MARK one") && !m.contains("later.txt"),
+        "{m}"
+    );
+    // The lead's reads see the line too: the one matcher is shared.
+    let lead = h.overlay.apply(&h.policy, None);
+    assert_listed_deny(read_decision(&lead, &h.repo.user.join("later.txt")));
+    assert_listed_deny(read_decision(&lead, &h.task_dir(1).join("work/later.txt")));
 }

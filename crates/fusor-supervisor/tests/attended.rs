@@ -31,6 +31,7 @@ async fn harness(repo: Repo, mode: PermissionMode) -> H {
     d.base_policy = policy.clone();
     let p = policy.clone();
     d.reload_policy = Arc::new(move || Ok(p.clone())) as ReloadPolicy;
+    let fusorignore = d.fusorignore.clone();
     let (sup, inbox) = Supervisor::start(d).await.unwrap();
     H {
         repo,
@@ -46,6 +47,7 @@ async fn harness(repo: Repo, mode: PermissionMode) -> H {
         policy,
         cancel,
         clock,
+        fusorignore,
     }
 }
 

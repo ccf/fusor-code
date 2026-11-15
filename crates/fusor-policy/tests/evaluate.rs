@@ -5231,3 +5231,366 @@ fn expect_with_a_script_file_in_work_is_allowed_by_rule() {
     let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
     assert_bash(&p, "expect ./t.exp", "allow");
 }
+
+// ---- .fusorignore (Rulings S12 and S13) ----
+
+mod fusorignore {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use fusor_config::{ConfigPaths, PermissionSettings, RuleOrigin, Scope};
+    use fusor_git::fusorignore::SessionIgnore;
+    use fusor_policy::{IgnoredPaths, PermissionMode, Policy, PolicyOverlay, ToolCall, evaluate};
+    use fusor_protocol::Decision;
+    use fusor_protocol::task::Capabilities;
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+
+    fn origin_at(scope: Scope, base_dir: &Path) -> RuleOrigin {
+        RuleOrigin {
+            scope,
+            base_dir: base_dir.to_path_buf(),
+        }
+    }
+
+    /// The session's matcher as the tools build it, over the user root and one task's
+    /// `work/`: a path under either is checked relative to it, as written and resolved.
+    #[derive(Debug)]
+    struct Listed {
+        ig: SessionIgnore,
+        work: PathBuf,
+    }
+
+    impl IgnoredPaths for Listed {
+        fn is_ignored(&self, abs: &Path) -> bool {
+            if self.ig.matches(abs, false) || self.ig.matches(abs, true) {
+                return true;
+            }
+            abs.strip_prefix(&self.work).is_ok_and(|r| {
+                self.ig.matches_as_written(r, false) || self.ig.matches_as_written(r, true)
+            })
+        }
+    }
+
+    /// A user repo listing `secret.yaml` and `private/`, with a link `cur -> secret.yaml`, a
+    /// link `pv -> private`, and a task whose `work/` has the same layout.
+    struct Fx {
+        _tmp: TempDir,
+        home: PathBuf,
+        fusor: PathBuf,
+        user: PathBuf,
+        tasks: PathBuf,
+        task: PathBuf,
+        work: PathBuf,
+        matcher: Arc<dyn IgnoredPaths>,
+    }
+
+    impl Fx {
+        fn new() -> Fx {
+            let tmp = TempDir::new().unwrap();
+            let base = tmp.path().canonicalize().unwrap();
+            let home = base.join("home");
+            let fusor = home.join(".fusor");
+            let user = base.join("user");
+            let tasks = base.join("tasks");
+            let task = tasks.join("s1").join("t1");
+            let work = task.join("work");
+            for d in [&fusor, &user, &work] {
+                fs::create_dir_all(d).unwrap();
+            }
+            for root in [&user, &work] {
+                fs::create_dir_all(root.join("private")).unwrap();
+                fs::write(root.join("secret.yaml"), "listed: value\n").unwrap();
+                fs::write(root.join("private/key"), "key text\n").unwrap();
+                fs::write(root.join("ok.txt"), "fine\n").unwrap();
+                symlink("secret.yaml", root.join("cur")).unwrap();
+                symlink("private", root.join("pv")).unwrap();
+            }
+            fs::write(user.join(".fusorignore"), "secret.yaml\nprivate/\n").unwrap();
+            let ig = SessionIgnore::load(&user, &fusor, Some(&tasks), Some("s1")).unwrap();
+            let matcher: Arc<dyn IgnoredPaths> = Arc::new(Listed {
+                ig,
+                work: work.clone(),
+            });
+            Fx {
+                _tmp: tmp,
+                home,
+                fusor,
+                user,
+                tasks,
+                task,
+                work,
+                matcher,
+            }
+        }
+
+        fn lead_with(&self, mode: PermissionMode, unattended: bool, allow: &[&str]) -> Policy {
+            let settings = PermissionSettings {
+                allow: allow
+                    .iter()
+                    .map(|r| (r.to_string(), origin_at(Scope::User, &self.user)))
+                    .collect(),
+                ..PermissionSettings::default()
+            };
+            let mut p = Policy::from_settings(
+                &settings,
+                mode,
+                unattended,
+                &self.user,
+                &self.home,
+                &self.fusor,
+            );
+            p.tasks_dir = Some(self.tasks.clone());
+            p.ignored = Some(self.matcher.clone());
+            p
+        }
+
+        fn lead(&self, mode: PermissionMode, unattended: bool) -> Policy {
+            self.lead_with(mode, unattended, &[])
+        }
+
+        fn worker_of(&self, lead: &Policy) -> Policy {
+            let paths = ConfigPaths {
+                home: self.home.clone(),
+                claude_dir: self.home.join(".claude"),
+                fusor_dir: self.fusor.clone(),
+                managed_dir: None,
+                cwd: self.user.clone(),
+                project_root: self.user.clone(),
+                tasks_dir: self.tasks.clone(),
+            };
+            Policy::for_worker(
+                lead,
+                &self.task,
+                &self.work,
+                &paths,
+                &self.user,
+                &Capabilities::default(),
+            )
+            .unwrap()
+        }
+    }
+
+    fn decide(p: &Policy, tool: &str, input: Value, cwd: &Path) -> Decision {
+        evaluate(
+            p,
+            &ToolCall {
+                tool,
+                input: &input,
+                cwd,
+            },
+        )
+    }
+
+    /// Every way the tests read or write `rel` from `cwd`.
+    fn readers(rel: &str) -> Vec<(&'static str, Value)> {
+        vec![
+            ("Read", json!({ "file_path": rel })),
+            ("Grep", json!({ "pattern": "x", "path": rel })),
+            ("Glob", json!({ "pattern": "*", "path": rel })),
+            (
+                "Edit",
+                json!({ "file_path": rel, "old_string": "a", "new_string": "b" }),
+            ),
+            ("Write", json!({ "file_path": rel, "content": "b" })),
+            ("Bash", json!({ "command": format!("cat {rel}") })),
+        ]
+    }
+
+    #[track_caller]
+    fn assert_listed_deny(p: &Policy, tool: &str, input: Value, cwd: &Path) {
+        match decide(p, tool, input.clone(), cwd) {
+            Decision::Deny { reason } => assert!(
+                reason.contains("listed in .fusorignore"),
+                "{tool} {input}: {reason}"
+            ),
+            other => panic!("{tool} {input} from {}: {other:?}", cwd.display()),
+        }
+    }
+
+    #[test]
+    fn fusorignored_paths_are_denied_to_every_reader() {
+        let fx = Fx::new();
+        let lead = fx.lead(PermissionMode::Default, false);
+        let worker = fx.worker_of(&lead);
+        for (p, cwd) in [(&lead, &fx.user), (&worker, &fx.work)] {
+            for (tool, input) in readers("secret.yaml") {
+                assert_listed_deny(p, tool, input, cwd);
+            }
+            // Absolute paths too.
+            let abs = cwd.join("secret.yaml");
+            assert_listed_deny(p, "Read", json!({ "file_path": abs }), cwd);
+            assert_listed_deny(
+                p,
+                "Bash",
+                json!({ "command": format!("cat {}", abs.display()) }),
+                cwd,
+            );
+            // A redirect into or out of it, and git reading it from the objects.
+            for cmd in [
+                "echo x > secret.yaml",
+                "wc -l < secret.yaml",
+                "cp ok.txt secret.yaml",
+                "git show HEAD:secret.yaml",
+            ] {
+                assert_listed_deny(p, "Bash", json!({ "command": cmd }), cwd);
+            }
+            // A path not listed is not denied for being listed.
+            for (tool, input) in readers("ok.txt") {
+                if let Decision::Deny { reason } = decide(p, tool, input.clone(), cwd) {
+                    assert!(!reason.contains(".fusorignore"), "{tool} {input}: {reason}");
+                }
+            }
+        }
+        // Without the matcher the same read is allowed: the deny is the matcher's.
+        let mut plain = fx.lead(PermissionMode::Default, false);
+        plain.ignored = None;
+        assert_eq!(
+            decide(
+                &plain,
+                "Read",
+                json!({ "file_path": "secret.yaml" }),
+                &fx.user
+            ),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn listed_directory_and_linked_paths_are_denied() {
+        let fx = Fx::new();
+        let lead = fx.lead(PermissionMode::Default, false);
+        let worker = fx.worker_of(&lead);
+        for (p, cwd) in [(&lead, &fx.user), (&worker, &fx.work)] {
+            // `private/` listed covers everything below it, and the directory itself.
+            for (tool, input) in readers("private/key") {
+                assert_listed_deny(p, tool, input, cwd);
+            }
+            assert_listed_deny(p, "Glob", json!({ "pattern": "*", "path": "private" }), cwd);
+            // Through a link to the listed file, and through a link to the directory.
+            for rel in ["cur", "pv/key"] {
+                for (tool, input) in readers(rel) {
+                    assert_listed_deny(p, tool, input, cwd);
+                }
+            }
+            // Matching ignores case, and a literal glob is expanded as the shell would.
+            for cmd in [
+                "cat SECRET.YAML",
+                "cat secr*",
+                "cat private/*",
+                "cat ./p*/k?y",
+                "cat {ok.txt,secret.yaml}",
+            ] {
+                assert_listed_deny(p, "Bash", json!({ "command": cmd }), cwd);
+            }
+        }
+    }
+
+    #[test]
+    fn bypass_mode_does_not_override_the_fusorignore_deny() {
+        let fx = Fx::new();
+        let allow = [
+            "Read",
+            "Edit",
+            "Write",
+            "Bash(cat:*)",
+            "Bash(cat secret.yaml)",
+        ];
+        for mode in [
+            PermissionMode::BypassPermissions,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Auto,
+            PermissionMode::DontAsk,
+            PermissionMode::Plan,
+            PermissionMode::Default,
+        ] {
+            for unattended in [false, true] {
+                let lead = fx.lead_with(mode, unattended, &allow);
+                let worker = fx.worker_of(&lead);
+                for (p, cwd) in [(&lead, &fx.user), (&worker, &fx.work)] {
+                    for rel in ["secret.yaml", "private/key", "cur"] {
+                        for (tool, input) in readers(rel) {
+                            assert_listed_deny(p, tool, input, cwd);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn writing_fusorignore_is_a_protected_ask() {
+        let fx = Fx::new();
+        let lead = fx.lead(PermissionMode::Default, false);
+        let edit = json!({ "file_path": ".fusorignore", "old_string": "a", "new_string": "b" });
+        let write = json!({ "file_path": ".fusorignore", "content": "" });
+        for (tool, input) in [
+            ("Edit", edit.clone()),
+            ("Write", write.clone()),
+            (
+                "Bash",
+                json!({ "command": "echo '!secret.yaml' >> .fusorignore" }),
+            ),
+            ("Bash", json!({ "command": "cp ok.txt .fusorignore" })),
+            ("Bash", json!({ "command": "echo x > sub/.FusorIgnore" })),
+            ("Bash", json!({ "command": "echo x | tee .fusorignore" })),
+            ("Bash", json!({ "command": "sed -i s/a/b/ .fusorignore" })),
+        ] {
+            match decide(&lead, tool, input.clone(), &fx.user) {
+                Decision::Ask { reason } => {
+                    assert!(reason.contains("protected"), "{tool} {input}: {reason}")
+                }
+                other => panic!("{tool} {input}: {other:?}"),
+            }
+        }
+        // Protected: bypass allows it only with someone there; unattended it is denied.
+        let bypass = fx.lead(PermissionMode::BypassPermissions, true);
+        assert!(matches!(
+            decide(&bypass, "Edit", edit.clone(), &fx.user),
+            Decision::Deny { .. }
+        ));
+        // acceptEdits does not write it unasked.
+        let accept = fx.lead(PermissionMode::AcceptEdits, false);
+        assert!(matches!(
+            decide(&accept, "Write", write, &fx.user),
+            Decision::Ask { .. }
+        ));
+        // Reading it stays allowed.
+        assert_eq!(
+            decide(
+                &lead,
+                "Read",
+                json!({ "file_path": ".fusorignore" }),
+                &fx.user
+            ),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn the_overlay_keeps_the_matcher_across_a_rebuilt_base() {
+        let fx = Fx::new();
+        let overlay = PolicyOverlay::new();
+        overlay.set_ignored(Some(fx.matcher.clone()));
+        let mut base = fx.lead(PermissionMode::Default, false);
+        base.ignored = None;
+        // A rebuilt base, as a policy-file change sets it, has no matcher of its own.
+        overlay.set_base(Some(base.clone()));
+        let applied = overlay.apply(&base, None);
+        assert!(applied.ignored.is_some());
+        assert_listed_deny(
+            &applied,
+            "Read",
+            json!({ "file_path": "secret.yaml" }),
+            &fx.user,
+        );
+        // The matcher is never removed: `None` leaves it in place.
+        overlay.set_ignored(None);
+        assert!(overlay.apply(&base, None).ignored.is_some());
+        // Equality compares the matcher by identity.
+        assert_eq!(applied, overlay.apply(&base, None));
+        assert_ne!(applied, base);
+    }
+}

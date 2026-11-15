@@ -1,7 +1,9 @@
 //! The decision for one tool call.
 
 use std::collections::HashMap;
+use std::fmt::Debug;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use fusor_config::PermissionSettings;
 use fusor_protocol::Decision;
@@ -62,9 +64,18 @@ impl PermissionMode {
     }
 }
 
+/// The paths a session's `.fusorignore` lists (Rulings S12 and S13), as the policy asks about
+/// them. Every reader the policy judges (`Read`, `Grep`, `Glob`, `Edit`, `Write` and Bash's
+/// path operands) is denied a path for which this is true, in every mode.
+pub trait IgnoredPaths: Send + Sync + Debug {
+    /// Whether the absolute path `abs` is listed. The policy asks about each path both as
+    /// written and with its links resolved; an implementation errs toward true.
+    fn is_ignored(&self, abs: &Path) -> bool;
+}
+
 /// Rules, mode and the paths the policy needs. Rules that do not parse are left out of the
 /// lists and recorded in `invalid_rules`, so the caller can report them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Policy {
     pub deny: Vec<Rule>,
     pub ask: Vec<Rule>,
@@ -85,7 +96,39 @@ pub struct Policy {
     /// The tasks root. For a lead, a git command that runs in it needs a person, whatever
     /// `extra_write_roots` holds (Ruling 79).
     pub tasks_dir: Option<PathBuf>,
+    /// The session's `.fusorignore` matcher, which [`crate::PolicyOverlay::apply`] copies
+    /// in: a path it lists is denied to every reader, whatever the rules and the mode.
+    pub ignored: Option<Arc<dyn IgnoredPaths>>,
 }
+
+/// Hand-written because the derive cannot compare a trait object: two policies are equal
+/// when every other field is, and they hold the same matcher (the same `Arc`) or none. A
+/// matcher is the session's one shared object, so pointer identity is what "the same"
+/// means for it.
+impl PartialEq for Policy {
+    fn eq(&self, other: &Self) -> bool {
+        let same_ignored = match (&self.ignored, &other.ignored) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        same_ignored
+            && self.deny == other.deny
+            && self.ask == other.ask
+            && self.allow == other.allow
+            && self.mode == other.mode
+            && self.unattended == other.unattended
+            && self.project_root == other.project_root
+            && self.home == other.home
+            && self.fusor_dir == other.fusor_dir
+            && self.invalid_rules == other.invalid_rules
+            && self.worker == other.worker
+            && self.extra_write_roots == other.extra_write_roots
+            && self.tasks_dir == other.tasks_dir
+    }
+}
+
+impl Eq for Policy {}
 
 impl Policy {
     pub fn from_settings(
@@ -121,6 +164,7 @@ impl Policy {
             worker: None,
             extra_write_roots: Vec::new(),
             tasks_dir: None,
+            ignored: None,
         }
     }
 
@@ -213,15 +257,19 @@ impl<'a> Ctx<'a> {
     }
 
     /// Whether `path` (joined but not normalized) is a secret, read lexically and with its
-    /// links resolved, `..` targets included. A link loop or unreadable link may hide one.
+    /// links resolved, `..` targets included, or a path `.fusorignore` lists. A link loop or
+    /// unreadable link may hide one.
     fn secrecy(&self, path: &Path) -> Secrecy {
-        let secret = forms(path).iter().any(|f| {
+        let path_forms = forms(path);
+        let secret = path_forms.iter().any(|f| {
             self.homes
                 .iter()
                 .any(|h| self.fusor_dirs.iter().any(|d| is_secret_path(f, h, d)))
         });
         if secret {
             Secrecy::Secret
+        } else if self.forms_ignored(&path_forms) {
+            Secrecy::Ignored
         } else if has_broken_link(path) {
             Secrecy::Unknown
         } else {
@@ -257,6 +305,125 @@ impl<'a> Ctx<'a> {
         } else {
             Secrecy::Not
         }
+    }
+
+    /// Whether `.fusorignore` lists `path` (joined but not normalized), as written or with
+    /// its links resolved (Ruling S13).
+    fn ignored(&self, path: &Path) -> bool {
+        self.p.ignored.is_some() && self.forms_ignored(&forms(path))
+    }
+
+    /// Whether `.fusorignore` lists any of a path's `forms`.
+    fn forms_ignored(&self, path_forms: &[PathBuf]) -> bool {
+        self.p
+            .ignored
+            .as_ref()
+            .is_some_and(|m| path_forms.iter().any(|f| m.is_ignored(f)))
+    }
+
+    /// Whether a literal glob operand (joined but not normalized) may name a path
+    /// `.fusorignore` lists: it is expanded against the file system as the shell would
+    /// expand it, and each match checked. Broad: components match ignoring case, `*` matches
+    /// a leading dot, and `**` matches any depth. A `..` after a glob, a pattern globset
+    /// cannot read, a directory that cannot be listed or more than [`GLOB_ENTRIES`] entries
+    /// leave it unknown.
+    fn glob_ignored(&self, pattern: &Path) -> Secrecy {
+        if self.p.ignored.is_none() {
+            return Secrecy::Not;
+        }
+        let comps: Vec<Component> = pattern.components().collect();
+        let first_glob = comps
+            .iter()
+            .position(|c| has_glob(&c.as_os_str().to_string_lossy()))
+            .unwrap_or(comps.len());
+        if comps[first_glob..].contains(&Component::ParentDir) {
+            return Secrecy::Unknown;
+        }
+        let prefix: PathBuf = comps[..first_glob].iter().collect();
+        let rest: Vec<String> = comps[first_glob..]
+            .iter()
+            .filter(|c| **c != Component::CurDir)
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        let mut seen = 0;
+        match self.expand_ignored(&prefix, &rest, &mut seen) {
+            Ok(true) => Secrecy::Ignored,
+            Ok(false) => Secrecy::Not,
+            Err(()) => Secrecy::Unknown,
+        }
+    }
+
+    /// Whether any path `rest` matches below `dir` is listed; `Err` when that cannot be
+    /// known within the bound.
+    fn expand_ignored(&self, dir: &Path, rest: &[String], seen: &mut usize) -> Result<bool, ()> {
+        let Some((head, tail)) = rest.split_first() else {
+            return Ok(self.ignored(dir));
+        };
+        if !has_glob(head) {
+            return self.expand_ignored(&dir.join(head), tail, seen);
+        }
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            // A directory that is not there matches nothing; one that cannot be listed may.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(false);
+            }
+            Err(_) => return Err(()),
+        };
+        let any_depth = head == "**";
+        let matcher = if any_depth {
+            None
+        } else {
+            Some(
+                globset::GlobBuilder::new(head)
+                    .case_insensitive(true)
+                    .literal_separator(true)
+                    .build()
+                    .map_err(|_| ())?
+                    .compile_matcher(),
+            )
+        };
+        // `**` also matches no directory at all.
+        if any_depth && self.expand_ignored(dir, tail, seen)? {
+            return Ok(true);
+        }
+        for entry in entries {
+            let entry = entry.map_err(|_| ())?;
+            *seen += 1;
+            if *seen > GLOB_ENTRIES {
+                return Err(());
+            }
+            let path = entry.path();
+            if any_depth {
+                // Never through a link, so a loop cannot run on.
+                if entry.file_type().is_ok_and(|t| t.is_dir())
+                    && self.expand_ignored(&path, rest, seen)?
+                {
+                    return Ok(true);
+                }
+                continue;
+            }
+            if !matcher
+                .as_ref()
+                .is_some_and(|m| m.is_match(entry.file_name()))
+            {
+                continue;
+            }
+            let hit = if tail.is_empty() {
+                self.ignored(&path)
+            } else {
+                path.is_dir() && self.expand_ignored(&path, tail, seen)?
+            };
+            if hit {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether a bounded scan of `dir` finds a secret-looking file, a link out of the
@@ -377,8 +544,14 @@ enum Secrecy {
     /// It passes through a link loop or an unreadable link, or a glob climbs out of a
     /// match with `..`: it may name a secret.
     Unknown,
+    /// `.fusorignore` lists it (Ruling S13): denied in every mode, as a secret is.
+    Ignored,
     Secret,
 }
+
+/// The most directory entries one glob operand's expansion reads for the `.fusorignore`
+/// check before it counts as unknown.
+const GLOB_ENTRIES: usize = 20_000;
 
 /// A tool call to decide on. `cwd` is the session's working directory at the call.
 #[derive(Debug, Clone, Copy)]
@@ -842,6 +1015,12 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                         show(c)
                     ));
                 }
+                Secrecy::Ignored => {
+                    return Outcome::Deny(format!(
+                        "`{}` names {w}, a path listed in .fusorignore; this is never allowed",
+                        show(c)
+                    ));
+                }
                 Secrecy::Unknown => asks.push((
                     AskKind::Sticky,
                     format!(
@@ -911,6 +1090,12 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                 Secrecy::Secret => {
                     return Outcome::Deny(format!(
                         "`{}` reads the secret path {path} from git; this is never allowed",
+                        show(c)
+                    ));
+                }
+                Secrecy::Ignored => {
+                    return Outcome::Deny(format!(
+                        "`{}` reads {path} from git, a path listed in .fusorignore; this is never allowed",
                         show(c)
                     ));
                 }
@@ -2325,8 +2510,26 @@ fn expanded_word_secrecy(cx: &Ctx, word: &str, cwds: &[PathBuf]) -> Secrecy {
         .collect();
     candidates.extend(file_refs);
     // A word that substitutes its directory (`$(cmd)/.ssh/id_rsa`) could start at home or
-    // at the Fusor directory, so each static tail after a `/` is tried from both.
-    if word.contains(['$', '`']) {
+    // at the Fusor directory, so each static tail after a `/` is tried from both; and from
+    // each directory the command may run in and the project root, for `.fusorignore`
+    // (`$(pwd)/secret.yaml`).
+    let dynamic = word.contains(['$', '`']);
+    if dynamic {
+        for (i, _) in word.match_indices('/') {
+            let tail = &word[i + 1..];
+            if tail.is_empty() || tail.contains(['$', '`']) || has_glob(tail) {
+                continue;
+            }
+            if cwds
+                .iter()
+                .chain([&cx.p.project_root])
+                .any(|b| cx.ignored(&b.join(tail)))
+            {
+                worst = worst.max(Secrecy::Ignored);
+            }
+        }
+    }
+    if dynamic {
         for (i, _) in word.match_indices('/') {
             let tail = &word[i + 1..];
             if tail.contains(['$', '`']) {
@@ -2367,7 +2570,14 @@ fn expanded_word_secrecy(cx: &Ctx, word: &str, cwds: &[PathBuf]) -> Secrecy {
             // normalization before the link walk.
             let path = cwd.join(&candidate);
             let found = if globbed {
-                cx.glob_secrecy(&path)
+                // A literal glob is expanded for `.fusorignore`; a word known only at run
+                // time could be anything, and only its static tails are checked (below).
+                let ignored = if dynamic {
+                    Secrecy::Not
+                } else {
+                    cx.glob_ignored(&path)
+                };
+                cx.glob_secrecy(&path).max(ignored)
             } else {
                 cx.secrecy(&path)
             };
@@ -3000,6 +3210,10 @@ fn secret_outcome(cx: &Ctx, paths: &[PathBuf]) -> Option<Outcome> {
     match worst {
         (Secrecy::Secret, path) => Some(Outcome::Deny(format!(
             "{} is a secret path; this is never allowed",
+            path.display()
+        ))),
+        (Secrecy::Ignored, path) => Some(Outcome::Deny(format!(
+            "{} is listed in .fusorignore; this is never allowed",
             path.display()
         ))),
         (Secrecy::Unknown, path) => Some(Outcome::Ask(

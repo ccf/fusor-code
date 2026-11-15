@@ -259,7 +259,9 @@ impl SessionIgnore {
         self.generations.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn has_patterns(&self) -> bool {
+    /// Whether any generation holds a pattern that ignores: with none, nothing is listed and
+    /// a reader can skip every check.
+    pub fn has_patterns(&self) -> bool {
         self.generations()
             .iter()
             .any(|g| g.exact.num_ignores() > 0 || g.folded.num_ignores() > 0)

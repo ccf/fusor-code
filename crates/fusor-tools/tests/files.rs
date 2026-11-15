@@ -1133,3 +1133,162 @@ async fn write_through_a_dangling_link_is_refused() {
     assert!(out.is_error);
     assert!(!outside.exists());
 }
+
+// ---- .fusorignore (Rulings S12 and S13) ----
+
+/// The session's matcher over a user root holding `.fusorignore` with `lines`.
+fn session_ignore(
+    root: &Path,
+    fusor_dir: &Path,
+    tasks: Option<&Path>,
+    lines: &str,
+) -> Arc<fusor_git::fusorignore::SessionIgnore> {
+    fs::write(root.join(".fusorignore"), lines).unwrap();
+    Arc::new(
+        fusor_git::fusorignore::SessionIgnore::load(root, fusor_dir, tasks, Some("s1")).unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn glob_and_grep_skip_fusorignored_files() {
+    let fx = fixture();
+    for (rel, text) in [
+        ("ok.txt", "MARK ok\n"),
+        ("secret.yaml", "MARK listed\n"),
+        ("sub/Secret.YAML", "MARK nested\n"),
+        ("private/key", "MARK key\n"),
+        ("private/deep/more.txt", "MARK more\n"),
+    ] {
+        fx.write(rel, text);
+    }
+    let ignore = session_ignore(
+        &fx.root,
+        &fx.root.join("fusor-dir"),
+        None,
+        "secret.yaml\nprivate/\n",
+    );
+    // Unreadable, so a search that opened it would report it.
+    let as_root = std::os::unix::fs::MetadataExt::uid(&fs::metadata(&fx.root).unwrap()) == 0;
+    if !as_root {
+        fs::set_permissions(
+            fx.root.join("secret.yaml"),
+            fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+    }
+    // Without the matcher, the search reaches every file: the fixture would show them.
+    let plain = fx
+        .call("Grep", json!({"pattern": "MARK", "output_mode": "content"}))
+        .await;
+    assert!(plain.content.contains("MARK nested"), "{}", plain.content);
+    assert!(plain.content.contains("MARK key"), "{}", plain.content);
+    assert!(plain.content.contains("secret.yaml"), "{}", plain.content);
+
+    let fx = Fixture {
+        ctx: fx
+            .ctx
+            .with_ignored(Arc::new(fusor_tools::IgnoreMatcher::new(ignore))),
+        ..fx
+    };
+    for mode in ["files_with_matches", "content", "count"] {
+        let out = fx
+            .call("Grep", json!({"pattern": "MARK", "output_mode": mode}))
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("ok.txt"), "{mode}: {}", out.content);
+        // On macOS the temporary directory itself is under `/private`, so whole paths.
+        for hidden in [
+            fx.path("secret.yaml"),
+            fx.path("sub/Secret.YAML"),
+            fx.path("private"),
+            "MARK listed".into(),
+            "MARK nested".into(),
+            "MARK key".into(),
+            "MARK more".into(),
+        ] {
+            assert!(
+                !out.content.contains(&hidden),
+                "{mode}: {hidden}: {}",
+                out.content
+            );
+        }
+        assert!(
+            !out.content.contains("could not be read"),
+            "{}",
+            out.content
+        );
+    }
+    let out = fx.call("Glob", json!({"pattern": "**/*"})).await;
+    assert!(out.content.contains("ok.txt"), "{}", out.content);
+    for hidden in [
+        fx.path("secret.yaml"),
+        fx.path("sub/Secret.YAML"),
+        fx.path("private"),
+    ] {
+        assert!(!out.content.contains(&hidden), "{hidden}: {}", out.content);
+    }
+    // A listed search root is refused outright, without naming what is under it.
+    for tool in ["Grep", "Glob"] {
+        for root in ["private", "secret.yaml", "private/deep"] {
+            let out = fx
+                .call(tool, json!({"pattern": "MARK", "path": fx.path(root)}))
+                .await;
+            assert!(out.is_error, "{tool} {root}: {}", out.content);
+            assert!(out.content.contains(".fusorignore"), "{}", out.content);
+            assert!(!out.content.contains("MARK"), "{}", out.content);
+        }
+    }
+}
+
+#[test]
+fn ignore_matcher_maps_the_user_root_and_task_work_trees() {
+    use fusor_policy::IgnoredPaths;
+    let tmp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(tmp.path()).unwrap();
+    let (user, tasks) = (base.join("user"), base.join("tasks"));
+    let work = tasks.join("s1/t1/work");
+    for d in [&user, &work, &base.join("fusor"), &base.join("elsewhere")] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let ignore = session_ignore(
+        &user,
+        &base.join("fusor"),
+        Some(&tasks),
+        "secret.yaml\nprivate/\n",
+    );
+    let m = fusor_tools::IgnoreMatcher::new(ignore);
+    for root in [&user, &work] {
+        assert!(m.is_ignored(&root.join("secret.yaml")));
+        assert!(m.is_ignored(&root.join("a/b/SECRET.yaml")));
+        assert!(m.is_ignored(&root.join("private/x/y")));
+        assert!(!m.is_ignored(&root.join("ok.txt")));
+        assert!(!m.is_ignored(root));
+        // A link into a listed path, dangling or not, and a loop, count as listed.
+        std::os::unix::fs::symlink("secret.yaml", root.join("cur")).unwrap();
+        std::os::unix::fs::symlink("private", root.join("pv")).unwrap();
+        std::os::unix::fs::symlink("loop", root.join("loop")).unwrap();
+        assert!(m.is_ignored(&root.join("cur")));
+        assert!(m.is_ignored(&root.join("pv/anything")));
+        assert!(m.is_ignored(&root.join("loop")));
+        assert!(m.is_ignored(&root.join("loop/below")));
+    }
+    // Only a task's `work/` maps: its notes and the tasks root itself do not.
+    assert!(!m.is_ignored(&tasks.join("s1/t1/notes/secret.yaml")));
+    assert!(!m.is_ignored(&tasks.join("secret.yaml")));
+    // Another session's task's `work/` is laid out the same way, and maps too.
+    assert!(m.is_ignored(&tasks.join("s2/t9/work/secret.yaml")));
+    // Outside both trees nothing is listed.
+    assert!(!m.is_ignored(&base.join("elsewhere/secret.yaml")));
+    // A tasks root the supervisor opened elsewhere is mapped once it is given.
+    let other = base.join("other-tasks");
+    assert!(!m.is_ignored(&other.join("s1/t1/work/secret.yaml")));
+    let m = m.with_tasks_root(&other);
+    assert!(m.is_ignored(&other.join("s1/t1/work/secret.yaml")));
+    // With no patterns at all, even a loop is not listed.
+    let empty = base.join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    std::os::unix::fs::symlink("loop", empty.join("loop")).unwrap();
+    let none =
+        fusor_tools::IgnoreMatcher::new(session_ignore(&empty, &base.join("fusor"), None, ""));
+    assert!(!none.is_ignored(&empty.join("loop")));
+}

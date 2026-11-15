@@ -45,6 +45,9 @@ const PROTECTED_DIRS: &[&str] = &[
 ];
 /// Files Edit and Write never change without asking, at any depth.
 const PROTECTED_FILES: &[&str] = &[
+    // The session's ignore list (Ruling S12): a write could un-list a path for later
+    // sessions or list one to hide it.
+    ".fusorignore",
     ".gitconfig",
     ".gitmodules",
     ".bashrc",

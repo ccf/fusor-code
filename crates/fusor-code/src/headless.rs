@@ -41,7 +41,7 @@ use fusor_supervisor::{
     SupervisorDeps, SupervisorError,
 };
 use fusor_tools::envelope::Nonces;
-use fusor_tools::{LocalExec, ProcessGroups, StoredBlobs, ToolRegistry};
+use fusor_tools::{IgnoreMatcher, LocalExec, ProcessGroups, StoredBlobs, ToolRegistry};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use secrecy::SecretString;
@@ -508,6 +508,10 @@ async fn prepare(args: RunArgs) -> Result<Plan, u8> {
     // The lead's meter is the session ceiling, the end of every sidekick's meter chain.
     let meter = Arc::new(SpendMeter::new(args.max_budget_usd, None));
     let overlay = Arc::new(PolicyOverlay::new());
+    // The lead is denied what `.fusorignore` lists in every mode, delegation on or off
+    // (Ruling S13); with delegation off nothing refreshes it. Its tools share this matcher
+    // through the overlay, and the supervisor's sidekicks share it too.
+    overlay.set_ignored(Some(Arc::new(IgnoreMatcher::new(fusorignore.clone()))));
 
     let mut delegation = if let Some(sidekick) = sidekick {
         let input = DelegationIn {

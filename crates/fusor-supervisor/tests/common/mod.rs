@@ -717,6 +717,8 @@ pub mod sup {
         pub policy: Policy,
         pub cancel: CancellationToken,
         pub clock: Arc<FakeClock>,
+        /// The session's `.fusorignore` matcher, as the supervisor holds it.
+        pub fusorignore: Arc<fusor_git::fusorignore::SessionIgnore>,
     }
 
     /// The supervisor's deps for `repo` with `o`; `None` when they cannot be built.
@@ -825,6 +827,7 @@ pub mod sup {
             let lead = repo.lead(o.attended, o.approve_exec_config);
             let (d, nonces, stored, meter, overlay, policy, cancel, clock) =
                 deps(&repo, &mut o, &router, &approver, &lead);
+            let fusorignore = d.fusorignore.clone();
             let (sup, inbox) = Supervisor::start(d).await?;
             Ok(H {
                 repo,
@@ -840,6 +843,7 @@ pub mod sup {
                 policy,
                 cancel,
                 clock,
+                fusorignore,
             })
         }
 

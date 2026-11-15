@@ -41,6 +41,7 @@ pub use env::{child_env, is_secret_name};
 pub use process::{Exec, ExecOutcome, ExecSpec, LocalExec, ProcessGroups, log_cut_note};
 pub use registry::ToolRegistry;
 pub use stored::StoredBlobs;
+pub use walk::IgnoreMatcher;
 
 use envelope::Nonces;
 
@@ -96,6 +97,8 @@ pub struct ToolCtx {
     /// For a lead in a takeover, the task's `work/`: while one is set, reads from the tasks
     /// root arrive enveloped (Ruling S34). Its session sets it at each call.
     takeover_roots: Arc<Mutex<Vec<PathBuf>>>,
+    /// The session's `.fusorignore` matcher: Glob and Grep never list or open what it lists.
+    ignored: Option<Arc<dyn fusor_policy::IgnoredPaths>>,
 }
 
 /// Reads the step's remaining time at each Bash call; `None` for no cap.
@@ -144,7 +147,15 @@ impl ToolCtx {
             keep_remote: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             scanner: None,
             takeover_roots: Arc::new(Mutex::new(Vec::new())),
+            ignored: None,
         }
+    }
+
+    /// Glob and Grep skip every path `matcher` lists, and refuse a listed search root
+    /// (Ruling S13). The session's one matcher, so a refresh reaches every reader.
+    pub fn with_ignored(mut self, matcher: Arc<dyn fusor_policy::IgnoredPaths>) -> Self {
+        self.ignored = Some(matcher);
+        self
     }
 
     /// Sets the tasks root a lead's Bash checks its commands against (review D2); `None`
@@ -328,6 +339,16 @@ impl ToolCtx {
         walk::is_secret(p, &self.home, &self.fusor_dir)
     }
 
+    /// Whether the session's `.fusorignore` lists `p`.
+    pub(crate) fn is_ignored(&self, p: &Path) -> bool {
+        self.ignored.as_ref().is_some_and(|m| m.is_ignored(p))
+    }
+
+    /// The session's `.fusorignore` matcher, if any.
+    pub(crate) fn ignored(&self) -> Option<&Arc<dyn fusor_policy::IgnoredPaths>> {
+        self.ignored.as_ref()
+    }
+
     /// The canonical search root for an optional `path`, or an error message.
     pub(crate) fn search_root(&self, path: Option<&str>) -> Result<PathBuf, String> {
         let p = match path {
@@ -337,6 +358,12 @@ impl ToolCtx {
         let root = std::fs::canonicalize(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         if self.is_secret(&p) || self.is_secret(&root) {
             return Err(format!("{}: a secret path is never searched", p.display()));
+        }
+        if self.is_ignored(&p) || self.is_ignored(&root) {
+            return Err(format!(
+                "{}: a path listed in .fusorignore is never searched",
+                p.display()
+            ));
         }
         Ok(root)
     }

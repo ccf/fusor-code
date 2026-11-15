@@ -44,7 +44,7 @@ use fusor_store::SessionStore;
 use fusor_tools::envelope::{Cursor, Nonces, PAGE_RESERVE, page, page_cap, untrusted};
 use fusor_tools::reap::{self, TaskMark};
 use fusor_tools::task_env::sidekick_env;
-use fusor_tools::{Exec, ProcessGroups, StoredBlobs, Tool, ToolRegistry};
+use fusor_tools::{Exec, IgnoreMatcher, ProcessGroups, StoredBlobs, Tool, ToolRegistry};
 use rust_decimal::Decimal;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -472,6 +472,14 @@ impl Supervisor {
         // That stripping honours keepRemoteCredentials, as for gate children (review D2).
         deps.lead_overlay
             .set_keep_remote_credentials(deps.sidekick.keep_remote);
+        // Every reader is denied what `.fusorignore` lists (Ruling S13): the lead keeps the
+        // matcher its caller set, and one over this tasks root is set when there is none.
+        // Sidekicks share the lead's, so a refresh at a snapshot reaches every reader.
+        if deps.lead_overlay.ignored().is_none() {
+            deps.lead_overlay.set_ignored(Some(Arc::new(
+                IgnoreMatcher::new(deps.fusorignore.clone()).with_tasks_root(root.path()),
+            )));
+        }
         let checkouts = deps.checkouts.clone().unwrap_or_else(|| {
             Arc::new(
                 BorrowerFactory::new(deps.harness.clone(), &root)
@@ -1696,6 +1704,7 @@ impl Supervisor {
         // a rebuild either comes before and is built from, or comes after and reaches the
         // session through its overlay (Ruling 87, amended 2026-11-13).
         let overlay = Arc::new(PolicyOverlay::new());
+        overlay.set_ignored(self.lead_overlay.ignored());
         let policy = {
             let mut st = lock(&self.state);
             let p = self
