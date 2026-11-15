@@ -1359,3 +1359,43 @@ fn an_empty_fusorignore_leaves_a_large_glob_alone() {
         );
     }
 }
+
+/// With something listed, the real matcher says so, and the policy expands a glob against
+/// it: unattended bypass denies `cat secret*` when `secret.yaml` is listed and present.
+#[test]
+fn a_listing_fusorignore_has_its_globs_expanded() {
+    use fusor_policy::{IgnoredPaths, PermissionMode, Policy, ToolCall};
+    let tmp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(tmp.path()).unwrap();
+    let (user, home) = (base.join("user"), base.join("home"));
+    for d in [&user, &home.join(".fusor")] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(user.join("secret.yaml"), "listed\n").unwrap();
+    let ignore = session_ignore(&user, &home.join(".fusor"), None, "secret.yaml\n");
+    let m = fusor_tools::IgnoreMatcher::new(ignore);
+    assert!(!m.lists_nothing());
+    let mut p = Policy::from_settings(
+        &fusor_config::PermissionSettings::default(),
+        PermissionMode::BypassPermissions,
+        true,
+        &user,
+        &home,
+        &home.join(".fusor"),
+    );
+    p.ignored = Some(Arc::new(m));
+    let input = json!({ "command": "cat secret*" });
+    match fusor_policy::evaluate(
+        &p,
+        &ToolCall {
+            tool: "Bash",
+            input: &input,
+            cwd: &user,
+        },
+    ) {
+        fusor_protocol::Decision::Deny { reason } => {
+            assert!(reason.contains("listed in .fusorignore"), "{reason}")
+        }
+        other => panic!("{other:?}"),
+    }
+}
