@@ -1218,13 +1218,14 @@ fn quiet_opts(sub: &str) -> Option<(Opts, bool)> {
             ],
             ..NONE
         }),
-        // Not `-s`/`-X` (a strategy may be a program), `-e`/`--edit`, or `--continue`,
-        // which runs the editor on the commit template even with no terminal, and the
+        // Not `-s`/`-X` (a strategy may be a program), `-e`/`--edit`, or `--continue`
+        // (listed, and refused: see `refused`), which runs the editor on the commit template even with no terminal, and the
         // template holds the staged diff under `commit.verbose`, as plain `commit` does.
         "merge" => prefix(Opts {
             flags: "qvn",
             valued: "m",
             long: &[
+                "continue",
                 "no-edit",
                 "ff",
                 "no-ff",
@@ -1252,10 +1253,13 @@ fn quiet_opts(sub: &str) -> Option<(Opts, bool)> {
         // Not `-i`, `-x`/`--exec`, `--edit-todo`, `--show-current-patch` (the patch),
         // `--apply` (whose failures quote the lines they looked for), `--continue` (the
         // editor, as for `merge --continue`) or `--skip`, which goes on with the todo
-        // list and opens the editor for a `reword` or `squash` left in it.
+        // list and opens the editor for a `reword` or `squash` left in it (both listed,
+        // and refused: see `refused`).
         "rebase" => prefix(Opts {
             flags: "qvfn",
             long: &[
+                "continue",
+                "skip",
                 "abort",
                 "quit",
                 "root",
@@ -1281,13 +1285,16 @@ fn quiet_opts(sub: &str) -> Option<(Opts, bool)> {
             long_valued: &["onto"],
             ..NONE
         }),
-        // Not `-e`, `--continue` or `--skip`: the sequencer remembers an `-e` given when a
+        // Not `-e`, `--continue` or `--skip` (the last two listed, and refused: see
+        // `refused`): the sequencer remembers an `-e` given when a
         // range began, and goes on to open the editor without a terminal, on a template
         // that holds the diff under `commit.verbose`.
         "cherry-pick" => prefix(Opts {
             flags: "xns",
             valued: "m",
             long: &[
+                "continue",
+                "skip",
                 "abort",
                 "quit",
                 "no-commit",
@@ -1305,6 +1312,8 @@ fn quiet_opts(sub: &str) -> Option<(Opts, bool)> {
             flags: "ns",
             valued: "m",
             long: &[
+                "continue",
+                "skip",
                 "abort",
                 "quit",
                 "no-edit",
@@ -1610,6 +1619,15 @@ fn quiet_opts(sub: &str) -> Option<(Opts, bool)> {
     }
 }
 
+/// An option a quiet entry lists only so that an abbreviation resolves as git resolves it
+/// (`cherry-pick --s` is ambiguous, `merge --co` too), and that makes the form a reader.
+fn refused(sub: &str, name: &str) -> bool {
+    matches!(
+        (sub, name),
+        ("merge", "continue") | ("rebase" | "cherry-pick" | "revert", "continue" | "skip")
+    )
+}
+
 /// `log` and the `reflog` that shows: only options that print no patch, notes or other
 /// file contents, written in full (the revision options are never abbreviated). Not
 /// `-p`, `-u`, `-m`, `-c`, `--cc`, `--dd`, `-L`, `--remerge-diff`, `--notes` or any other
@@ -1835,7 +1853,9 @@ pub(crate) fn quiet_form(sub: &str, rest: &[String]) -> bool {
                         .any(|(n, _)| matches!(*n, "message" | "no-edit"))
             })
         }
-        _ => quiet_opts(sub).is_some_and(|(o, exact)| parse_as(&o, rest, exact).is_some()),
+        _ => quiet_opts(sub).is_some_and(|(o, exact)| {
+            parse_as(&o, rest, exact).is_some_and(|p| !p.longs.iter().any(|(n, _)| refused(sub, n)))
+        }),
     }
 }
 
@@ -2207,6 +2227,8 @@ mod tests {
                     "merge -e x",
                     "merge --continue",
                     "merge --con",
+                    // Ambiguous in git (`--commit`, `--continue`): it refuses.
+                    "merge --co",
                 ],
             ),
             (
@@ -2219,6 +2241,7 @@ mod tests {
                 &[
                     "rebase --skip",
                     "rebase --sk",
+                    "rebase --co",
                     "rebase --continue",
                     "rebase --cont",
                     "rebase -i main",
@@ -2243,6 +2266,8 @@ mod tests {
                     "cherry-pick --cont",
                     "cherry-pick --skip",
                     "cherry-pick --sk",
+                    // Ambiguous in git (`--skip`, `--signoff`, `--strategy`): it refuses.
+                    "cherry-pick --s",
                 ],
             ),
             (
@@ -2257,6 +2282,7 @@ mod tests {
                     "revert --continue",
                     "revert --cont",
                     "revert --skip",
+                    "revert --s",
                 ],
             ),
             (
