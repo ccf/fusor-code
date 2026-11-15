@@ -5560,6 +5560,7 @@ mod fusorignore {
                     "cat \"$f\"",
                     "cat \"$d/$f\"",
                     "cat \"$d\"/*",
+                    "ls \"$d\"/**",
                     "python3 -c 'print(1)' \"$f\"",
                     "cat ok$x.txt",
                 ] {
