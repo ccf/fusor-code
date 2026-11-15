@@ -818,3 +818,165 @@ fn land_reconcile_exits_1_when_reconcile_fails() {
     let name = lead.file_name().unwrap().to_str().unwrap().to_owned();
     assert!(stderr(&out).contains(&name), "{}", trace(&env, &out));
 }
+
+// ---- the other endings without a Final (final-fixes review m3) ----
+
+/// A fix repo whose check, in its third run over the fixed file, runs `then`: the task's
+/// own gate and the merge gate are the first two, so the third is the final gates'.
+fn fix_repo_running_in_the_final_gates(then: impl FnOnce(&Env) -> String) -> Env {
+    let env = Env::git(&[("a.txt", "broken\n")]);
+    let then = then(&env);
+    let check = format!(
+        "if grep -q fixed a.txt; then\n\
+         \x20 n=$(( $(cat '{c}' 2>/dev/null || echo 0) + 1 )); echo $n > '{c}'\n\
+         \x20 if [ $n -ge 3 ]; then\n{then}\n\x20 fi\n\
+         fi\n\
+         grep -q fixed a.txt\n",
+        c = env.markers.path().join("fixed-runs").display(),
+    );
+    fs::write(env.repo_path().join("check.sh"), check).unwrap();
+    env.git_cmd(&["add", "-A"]);
+    env.git_cmd(&["commit", "-q", "-m", "check"]);
+    env.permissions(&[&format!("Bash({CHECK})")], &[]);
+    script_fix(&env);
+    env
+}
+
+/// `fusor -p` as [`run`] starts it, without waiting.
+fn spawn_run(env: &Env) -> Child {
+    env.fusor_std()
+        .args([
+            "-p",
+            "fix a.txt please",
+            "--land",
+            "in-place",
+            "--trust",
+            "--output-format",
+            "json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// Starts the run, waits until its final gates run (the check touches `started`), and
+/// sends `signal`; returns the run's output.
+fn signalled_in_the_final_gates(signal: &str) -> (Env, Output) {
+    let started = tempfile::tempdir().unwrap();
+    let marker = started.path().join("started");
+    let env =
+        fix_repo_running_in_the_final_gates(|_| format!("touch '{}'; sleep 50", marker.display()));
+    let child = spawn_run(&env);
+    let end = Instant::now() + Duration::from_secs(90);
+    while !marker.exists() {
+        assert!(Instant::now() < end, "the final gates never started");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let sent = Command::new("kill")
+        .args([signal, &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let out = child.wait_with_output().unwrap();
+    (env, out)
+}
+
+/// The run left t1 merged with no landing: the listing names it with `state`, as a
+/// pending row with `not_landed`; the first apply records and shows it (exit 7), naming
+/// `approves` the second time, which lands it.
+fn pending_then_applied_on_the_second_try(
+    env: &Env,
+    state: &str,
+    not_landed: Value,
+    approves: &str,
+) {
+    let tag = tag_of(&lead_dirs(env)[0]);
+    let addr = format!("{tag}/L1");
+    let out = land(env, &["list"]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(env, &out));
+    let text = stdout(&out);
+    assert!(
+        text.contains(&format!("{tag}  merge of t1  {state}")),
+        "{}",
+        trace(env, &out)
+    );
+    let v = list_json(env);
+    assert_eq!(v["pending"][0]["task"], "t1", "{v:#}");
+    assert_eq!(v["pending"][0]["not_landed"], not_landed, "{v:#}");
+    let out = land(env, &["apply", &addr]);
+    assert_eq!(out.status.code(), Some(7), "{}", trace(env, &out));
+    assert!(
+        stderr(&out).contains("run this command again"),
+        "{}",
+        trace(env, &out)
+    );
+    assert_eq!(user_file(env, "a.txt").as_deref(), Some("broken\n"));
+    let out = land(env, &["apply", &addr]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(env, &out));
+    let text = stdout(&out);
+    let approval = text.find("approves:").unwrap_or_else(|| panic!("{text}"));
+    assert!(text[approval..].contains(approves), "{text}");
+    assert_eq!(user_file(env, "a.txt").as_deref(), Some("fixed\n"));
+}
+
+#[test]
+fn an_interrupted_run_lists_its_merge_and_applies_it_once_listed() {
+    let (env, out) = signalled_in_the_final_gates("-INT");
+    assert_eq!(out.status.code(), Some(130), "{}", trace(&env, &out));
+    assert_eq!(user_file(&env, "a.txt").as_deref(), Some("broken\n"));
+    pending_then_applied_on_the_second_try(
+        &env,
+        "pending: not landed by its run, because the run was interrupted",
+        json!("interrupted"),
+        "the run was interrupted",
+    );
+}
+
+#[test]
+fn a_crashed_run_lists_its_merge_and_applies_it_once_listed() {
+    // A kill leaves no stop record, so the journal gives no reason.
+    let (env, out) = signalled_in_the_final_gates("-KILL");
+    assert_ne!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    assert_eq!(user_file(&env, "a.txt").as_deref(), Some("broken\n"));
+    pending_then_applied_on_the_second_try(
+        &env,
+        "pending: merged, and no landing records it yet",
+        Value::Null,
+        "a merge its run ended without landing",
+    );
+}
+
+#[test]
+fn a_refused_final_lists_its_merge_and_applies_it_once_listed() {
+    // The final gates' check puts a commit on the integration branch that nothing explains,
+    // so the Final is refused. The harness repo lives under the Fusor directory.
+    let env = fix_repo_running_in_the_final_gates(|env| {
+        format!(
+            "H=$(ls -d '{}'/repos/*.git | head -1)\n\
+             R=$(git --git-dir=\"$H\" for-each-ref --format='%(refname)' refs/fusor/integration/)\n\
+             T=$(git --git-dir=\"$H\" rev-parse \"$R\")\n\
+             C=$(git --git-dir=\"$H\" -c user.name=t -c user.email=t@example.com \
+             commit-tree \"$T^{{tree}}\" -p \"$T\" -m stray)\n\
+             git --git-dir=\"$H\" update-ref \"$R\" \"$C\" \"$T\"",
+            env.fusor_dir().display()
+        )
+    });
+    let out = spawn_run(&env).wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(7), "{}", trace(&env, &out));
+    assert!(
+        stderr(&out).contains("the final landing was refused"),
+        "{}",
+        trace(&env, &out)
+    );
+    assert_eq!(user_file(&env, "a.txt").as_deref(), Some("broken\n"));
+    // The refused Final is listed too.
+    let text = stdout(&land(&env, &["list"]));
+    assert!(text.contains("final of t1  refused"), "{text}");
+    pending_then_applied_on_the_second_try(
+        &env,
+        "pending: not landed by its run, because its Final landing was refused",
+        json!("final_refused"),
+        "its Final landing was refused",
+    );
+}
