@@ -625,46 +625,50 @@ async fn takeover_large_bash_output_is_paged_through_read_stored() {
     ctx.set_tasks_dir(Some(base.join("tasks")));
     ctx.set_takeover_roots(vec![work.clone()]);
     let cap = page_cap(ctx.cap_chars());
-    let out = reg
-        .get("Bash")
-        .unwrap()
-        .call(
-            json!({"command": format!("cd {} && seq 1 3000", work.display())}),
-            &ctx,
-        )
-        .await;
-    assert!(out.content.chars().count() <= cap, "{}", out.content);
-    let (source, _, mut joined, after) = split_envelope(&out.content);
-    assert_eq!(source, "task_command");
-    let pointer = out
-        .pointer
-        .as_ref()
-        .expect("the whole output stored")
-        .to_string();
-    assert!(after.contains(&pointer), "{after}");
-    let mut at = after.split("from offset ").nth(1).map(cursor);
-    assert!(at.is_some(), "{after}");
-    let rs = reg.get("ReadStored").unwrap();
-    while let Some((offset, column)) = at {
-        let out = rs
+    // Past the bytes the first page reads ahead, and between one page and that: both are
+    // stored whole.
+    for n in [3000, 400] {
+        let out = reg
+            .get("Bash")
+            .unwrap()
             .call(
-                json!({"pointer": pointer, "offset": offset, "column": column}),
+                json!({"command": format!("cd {} && seq 1 {n}", work.display())}),
                 &ctx,
             )
             .await;
-        assert_eq!(
-            out.untrusted.as_deref(),
-            Some("task_command"),
-            "{}",
-            out.content
-        );
-        assert!(out.content.chars().count() <= cap);
-        let (_, _, body, after) = split_envelope(&out.content);
-        joined.push_str(&body);
-        at = after.split("continue with offset ").nth(1).map(cursor);
+        assert!(out.content.chars().count() <= cap, "{}", out.content);
+        let (source, _, mut joined, after) = split_envelope(&out.content);
+        assert_eq!(source, "task_command");
+        let pointer = out
+            .pointer
+            .as_ref()
+            .expect("the whole output stored")
+            .to_string();
+        assert!(after.contains(&pointer), "{after}");
+        let mut at = after.split("from offset ").nth(1).map(cursor);
+        assert!(at.is_some(), "{after}");
+        let rs = reg.get("ReadStored").unwrap();
+        while let Some((offset, column)) = at {
+            let out = rs
+                .call(
+                    json!({"pointer": pointer, "offset": offset, "column": column}),
+                    &ctx,
+                )
+                .await;
+            assert_eq!(
+                out.untrusted.as_deref(),
+                Some("task_command"),
+                "{}",
+                out.content
+            );
+            assert!(out.content.chars().count() <= cap);
+            let (_, _, body, after) = split_envelope(&out.content);
+            joined.push_str(&body);
+            at = after.split("continue with offset ").nth(1).map(cursor);
+        }
+        let expected: String = (1..=n).map(|i| format!("{i}\n")).collect();
+        assert_eq!(joined, expected);
     }
-    let expected: String = (1..=3000).map(|i| format!("{i}\n")).collect();
-    assert_eq!(joined, expected);
 }
 
 #[tokio::test]
