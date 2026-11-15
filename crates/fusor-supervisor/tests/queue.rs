@@ -2341,6 +2341,7 @@ fn queue_deps(h: &H) -> QueueDeps {
         ]
         .into(),
         keep_remote: false,
+        scanner: std::sync::Arc::new(fusor_secrets::Scanner::empty()),
         gate_reap_for_tests: None,
     }
 }

@@ -409,6 +409,7 @@ fn spawn_escapee(
         stderr: out.clone(),
         mark: mark.cloned(),
         log_cap: None,
+        scanner: None,
     });
     let text = fs::read_to_string(&out).unwrap();
     assert_eq!(outcome, ExecOutcome::Exited(0), "{text}");
@@ -461,6 +462,7 @@ fn platform_binary_escapee_is_killed_by_its_descriptor_mark() {
         stderr: out.clone(),
         mark: Some(m.clone()),
         log_cap: None,
+        scanner: None,
     });
     let text = fs::read_to_string(&out).unwrap();
     assert_eq!(outcome, ExecOutcome::Exited(0), "{text}");
@@ -666,6 +668,7 @@ fn the_mark_moves_when_fusor_holds_descriptor_250() {
         stderr: run.parent().unwrap().join("fd250.err"),
         mark: Some(m),
         log_cap: None,
+        scanner: None,
     });
     let seen = fs::read_to_string(&out).unwrap();
     let r = std::panic::catch_unwind(descriptor_mark_alone_finds_the_escapee);
@@ -713,6 +716,7 @@ fn a_spawn_error_is_reported_when_the_spawn_pipe_lands_on_250() {
             stderr: log,
             mark: Some(m.clone()),
             log_cap: None,
+            scanner: None,
         });
         for fd in fillers {
             // SAFETY: closing the fillers opened above.
@@ -824,6 +828,7 @@ async fn local_exec_times_out_and_kills_group() {
         stderr: dir.join("err.log"),
         mark: None,
         log_cap: None,
+        scanner: None,
     };
     let start = Instant::now();
     let outcome = LocalExec.run(spec, &groups).await;
@@ -861,6 +866,7 @@ async fn local_exec_reports_exit_code_and_signal() {
         stderr: dir.join(format!("{n}.log")),
         mark: None,
         log_cap: None,
+        scanner: None,
     };
     assert_eq!(
         LocalExec.run(spec("echo hi; exit 3", 1), &groups).await,
@@ -910,6 +916,7 @@ async fn local_exec_caps_the_log_and_keeps_draining() {
         stderr: log.clone(),
         mark: None,
         log_cap: Some(cap),
+        scanner: None,
     };
     assert_eq!(LocalExec.run(spec, &groups).await, ExecOutcome::Exited(0));
     let bytes = fs::read(&log).unwrap();
@@ -947,6 +954,7 @@ async fn local_exec_cap_does_not_block_the_command() {
         stderr: err.clone(),
         mark: None,
         log_cap: Some(cap),
+        scanner: None,
     };
     assert_eq!(LocalExec.run(spec, &groups).await, ExecOutcome::Exited(0));
     assert!(done.exists());
@@ -978,6 +986,7 @@ async fn local_exec_cap_does_not_block_the_command() {
         stderr: small.clone(),
         mark: None,
         log_cap: Some(cap),
+        scanner: None,
     };
     assert_eq!(LocalExec.run(spec, &groups).await, ExecOutcome::Exited(0));
     assert_eq!(fs::read_to_string(&small).unwrap(), "hi\nthere\n");
@@ -997,6 +1006,7 @@ async fn local_exec_cap_does_not_block_the_command() {
         stderr: full.clone(),
         mark: None,
         log_cap: Some(cap),
+        scanner: None,
     };
     assert_eq!(LocalExec.run(spec, &groups).await, ExecOutcome::Exited(0));
     let bytes = fs::read(&full).unwrap();
@@ -1040,6 +1050,7 @@ async fn local_exec_cap_keeps_the_end_of_output_written_just_before_exit() {
                 stderr: log.clone(),
                 mark: None,
                 log_cap: Some(1 << 20),
+                scanner: None,
             };
             let groups = groups.clone();
             runs.spawn(async move { (log, LocalExec.run(spec, &groups).await) });
@@ -1075,6 +1086,7 @@ async fn local_exec_cap_does_not_wait_on_an_escapee_holding_the_pipe() {
         stderr: log.clone(),
         mark: None,
         log_cap: Some(1 << 20),
+        scanner: None,
     };
     let start = Instant::now();
     let outcome = LocalExec.run(spec, &groups).await;

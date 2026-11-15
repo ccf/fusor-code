@@ -121,6 +121,7 @@ impl Crashed {
             ]
             .into(),
             keep_remote: false,
+            scanner: std::sync::Arc::new(fusor_secrets::Scanner::empty()),
             gate_reap_for_tests: None,
         }
     }
@@ -784,6 +785,47 @@ async fn reconcile_kills_a_journalled_cgroups_members() {
         !Path::new(&dir).exists(),
         "the cgroup was not removed: {s:?}"
     );
+}
+
+/// Ruling S10: a leftover's command line is journalled redacted. With no run scanner the
+/// format rules still apply, so a token in its arguments reaches the journal as a marker.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leftover_command_line_is_journalled_redacted() {
+    let h = H::new(Opts::default()).await;
+    to_review(&h, "t1", &[("done.txt", "done\n")], false, &done_brief()).await;
+    // A made-up GitHub-token-shaped string, split so this file never holds it whole. The
+    // shell stays (the `:` after `sleep` keeps it from exec'ing), its argv holding the token.
+    let token = ["ghp_", "FAKE00000000000000000000000000000000"].concat();
+    let work = h.task_dir(1).join("work");
+    let p = Proc(
+        Command::new("sh")
+            .args(["-c", "sleep 60; :", &token])
+            .current_dir(&work)
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap())
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let c = crash(h).await;
+    let r = c.reconcile(false).await;
+    let pid = p.pid();
+    assert!(
+        r.sessions[0].spared.iter().any(|l| l.pid == pid),
+        "{:?}",
+        r.sessions[0]
+    );
+    let cmds: Vec<String> = c
+        .journal()
+        .into_iter()
+        .filter_map(|e| match e {
+            JournalEntry::ProcessLeftover { pid: q, cmd, .. } if q == pid => Some(cmd),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cmds.len(), 1, "{cmds:?}");
+    assert!(!cmds[0].contains(&token), "{}", cmds[0]);
+    assert!(cmds[0].contains("[redacted: github_token]"), "{}", cmds[0]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -28,6 +28,7 @@ pub mod packet;
 pub mod protected;
 pub mod queue;
 pub mod reconcile;
+mod redact;
 mod review;
 mod supervisor;
 mod takeover;

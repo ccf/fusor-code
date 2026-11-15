@@ -12,6 +12,7 @@ fusor-config.workspace = true
 fusor-git.workspace = true
 fusor-policy.workspace = true
 fusor-protocol.workspace = true
+fusor-secrets.workspace = true
 fusor-store.workspace = true
 getrandom.workspace = true
 globset.workspace = true

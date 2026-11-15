@@ -2898,3 +2898,344 @@ async fn gate_checkout_lacks_fusorignored_paths() {
         assert_eq!(present, "README.md", "{}", cwd.display());
     }
 }
+
+// ---- secrets in sidekicks, gate logs and the journal (Rulings S9 and S10) ----
+
+const SECRET_NAME: &str = "MY_SECRET_TOKEN";
+const MARKER: &str = "[redacted: MY_SECRET_TOKEN]";
+
+/// A scanner whose one known value is [`known_value`], under [`SECRET_NAME`].
+fn known_scanner() -> Arc<Scanner> {
+    let env = BTreeMap::from([(SECRET_NAME.to_owned(), known_value())]);
+    Arc::new(Scanner::new(KnownSecrets::from_env(&env, &[])))
+}
+
+/// A made-up GitHub-token-shaped string, split so this file never holds it whole.
+fn format_token() -> String {
+    ["ghp_", "FAKE00000000000000000000000000000000"].concat()
+}
+
+/// Every file under `dir` (links not followed) whose bytes hold `needle`.
+fn files_holding(dir: &std::path::Path, needle: &str) -> Vec<std::path::PathBuf> {
+    all_files(dir)
+        .into_iter()
+        .filter(|(_, b)| b.windows(needle.len()).any(|w| w == needle.as_bytes()))
+        .map(|(p, _)| p)
+        .collect()
+}
+
+/// Review Focus 6: a sidekick Reads a file in `work/` holding a known value. Its next
+/// request, its session log and every blob hold only the marker.
+#[tokio::test(flavor = "multi_thread")]
+async fn sidekick_tool_result_with_a_known_value_never_reaches_its_request() {
+    let value = known_value();
+    let repo = Repo::with(&[("cfg.txt", &format!("key = {value}\n"))]);
+    let h = H::try_new(
+        repo,
+        Opts {
+            scanner: Some(known_scanner()),
+            ..Opts::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut script = vec![call("c0", "Read", json!({"file_path": "cfg.txt"}))];
+    script.extend(writes_done("read it"));
+    h.router.sidekick("t1", script);
+    let ev = run_one(&h, &done_brief()).await;
+    assert!(header(&ev).contains("status=\"done\""), "{ev}");
+    let reqs = h.router.sidekick_requests("t1");
+    assert_eq!(reqs.len(), 3, "{reqs:?}");
+    for r in &reqs {
+        assert!(!request_text(r).contains(&value));
+    }
+    assert!(request_text(&reqs[1]).contains(MARKER));
+    // Neither the child's log.jsonl nor any blob or journal holds the value; the child's
+    // log holds the marker.
+    assert_eq!(
+        files_holding(&h.repo.fusor, &value),
+        Vec::<std::path::PathBuf>::new()
+    );
+    let lead_log = h.repo.store.log_path(h.lead.id());
+    let marked = files_holding(&h.repo.fusor, MARKER);
+    assert!(
+        marked
+            .iter()
+            .any(|p| p.ends_with("log.jsonl") && *p != lead_log),
+        "{marked:?}"
+    );
+}
+
+/// The sidekick's provider is the scanning one: a request holding a known value (here from
+/// the lead's brief, which the sidekick's prompt carries as typed) is refused and nothing
+/// is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn sidekick_request_holding_a_known_value_is_refused() {
+    let value = known_value();
+    let h = H::new(Opts {
+        scanner: Some(known_scanner()),
+        ..Opts::default()
+    })
+    .await;
+    h.router.sidekick("t1", writes_done("never"));
+    let mut b = done_brief();
+    b.goal = format!("deploy with {value}");
+    let ev = run_one(&h, &b).await;
+    assert!(!header(&ev).contains("status=\"done\""), "{ev}");
+    assert!(h.router.sidekick_requests("t1").is_empty());
+    // Each sidekick session logged the refusal, naming the variable.
+    let children = h.repo.store.children(h.lead.id()).unwrap();
+    assert!(!children.ids.is_empty());
+    for child in &children.ids {
+        let refusals: Vec<Option<String>> = h
+            .repo
+            .store
+            .read_log(child)
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| match r.event {
+                LogEvent::ProviderError { message, .. } => Some(message),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            refusals,
+            vec![Some(format!(
+                "the request was not sent: it held the value of {SECRET_NAME}"
+            ))]
+        );
+    }
+}
+
+/// A repo whose `secret.txt` holds the known value, and a harness whose gates print it:
+/// the gate environment never holds a secret-named variable (Ruling 16), so the value
+/// reaches the gate's output from a file, as it would from a config the command reads.
+async fn gate_prints_the_value() -> H {
+    let value = known_value();
+    let repo = Repo::with(&[("secret.txt", &format!("{value}\n"))]);
+    H::try_new(
+        repo,
+        Opts {
+            scanner: Some(known_scanner()),
+            allow: vec![
+                "Bash(test -f done.txt)".into(),
+                "Bash(cat secret.txt)".into(),
+            ],
+            ..Opts::default()
+        },
+    )
+    .await
+    .unwrap()
+}
+
+/// Review Focus 6: a gate that prints a known value never writes it to its staged log in
+/// `.gates/logs/<n>/`, read by the cleanup hook while the log still exists.
+#[tokio::test(flavor = "multi_thread")]
+async fn staged_gate_log_never_holds_a_known_value() {
+    let value = known_value();
+    let h = gate_prints_the_value().await;
+    type Seen = Vec<(std::path::PathBuf, Vec<u8>)>;
+    let seen: Arc<std::sync::Mutex<Seen>> = Arc::default();
+    let s = seen.clone();
+    h.sup
+        .set_gate_cleanup_hook_for_tests(Some(Arc::new(move |staging: &std::path::Path| {
+            s.lock().unwrap().extend(all_files(staging));
+        })));
+    h.router.sidekick("t1", writes_done("done"));
+    let b = common::brief(
+        &["done.txt"],
+        &["cat secret.txt && test -f done.txt"],
+        false,
+    );
+    let ev = run_one(&h, &b).await;
+    assert!(header(&ev).contains("status=\"done\""), "{ev}");
+    let seen = seen.lock().unwrap().clone();
+    // The baseline run and the compare run each staged a log, and each printed the value.
+    assert!(seen.len() >= 2, "{seen:?}");
+    for (p, bytes) in &seen {
+        let text = String::from_utf8_lossy(bytes);
+        assert!(!text.contains(&value), "{}: {text}", p.display());
+        assert!(text.contains(MARKER), "{}: {text}", p.display());
+    }
+}
+
+/// Review Focus 6: the copies of a gate log, in the task's `notes/` and as `gate_log`
+/// blobs in the lead session, hold the marker, and no file Fusor wrote holds the value.
+#[tokio::test(flavor = "multi_thread")]
+async fn gate_log_copies_are_redacted() {
+    let value = known_value();
+    let h = gate_prints_the_value().await;
+    h.router.sidekick("t1", writes_done("done"));
+    let b = common::brief(
+        &["done.txt"],
+        &["cat secret.txt && test -f done.txt"],
+        false,
+    );
+    let ev = run_one(&h, &b).await;
+    assert!(header(&ev).contains("status=\"done\""), "{ev}");
+    let notes = h.task_dir(1).join("notes");
+    let copies: Vec<(std::path::PathBuf, Vec<u8>)> = all_files(&notes)
+        .into_iter()
+        .filter(|(p, _)| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("gate-"))
+        })
+        .collect();
+    assert!(!copies.is_empty(), "no gate log in notes/");
+    for (p, bytes) in &copies {
+        let text = String::from_utf8_lossy(bytes);
+        assert!(!text.contains(&value), "{}: {text}", p.display());
+        assert!(text.contains(MARKER), "{}: {text}", p.display());
+    }
+    // The result's logs are the gate_log blobs; each holds the marker.
+    let blobs: Vec<String> = ev
+        .split("fusor://blob/")
+        .skip(1)
+        .filter_map(|r| r.get(..64))
+        .map(str::to_owned)
+        .collect();
+    assert!(!blobs.is_empty(), "{ev}");
+    let stored: Vec<Vec<u8>> = all_files(&h.repo.fusor)
+        .into_iter()
+        .filter(|(p, _)| {
+            p.file_name()
+                .is_some_and(|n| blobs.iter().any(|b| n.to_string_lossy() == *b))
+        })
+        .map(|(_, b)| b)
+        .collect();
+    assert!(!stored.is_empty(), "no blob file named in {blobs:?}");
+    assert!(
+        stored
+            .iter()
+            .any(|b| String::from_utf8_lossy(b).contains(MARKER))
+    );
+    // Not the journal, a blob, a log, the notes or the staged logs: the value is nowhere
+    // but in the repo's own file and the checkouts made from it.
+    assert_eq!(
+        files_holding(&h.repo.fusor, &value),
+        Vec::<std::path::PathBuf>::new()
+    );
+    let in_tasks: Vec<_> = files_holding(&h.repo.tasks, &value)
+        .into_iter()
+        .filter(|p| !p.ends_with("secret.txt"))
+        .collect();
+    assert_eq!(in_tasks, Vec::<std::path::PathBuf>::new());
+}
+
+/// Ruling S10: the journal's free text is redacted as it is appended. A sidekick leaves a
+/// process holding a token on its command line, and reports with the token in its notes:
+/// `ProcessLeftover.cmd` and the `TaskResult`'s report hold the marker.
+#[tokio::test(flavor = "multi_thread")]
+async fn journal_free_text_is_redacted() {
+    let token = format_token();
+    let h = H::new(Opts::default()).await;
+    // ESCAPEE, with the token on the escaped process's command line.
+    let spawn = ESCAPEE.replace(
+        "exec \"sleep\", \"300\"",
+        &format!("exec \"perl\", \"-e\", \"sleep 300\", \"{token}\""),
+    );
+    assert_ne!(spawn, ESCAPEE);
+    h.router.sidekick(
+        "t1",
+        vec![
+            call(
+                "w0",
+                "Write",
+                json!({"file_path": "spawn.sh", "content": spawn}),
+            ),
+            call("b0", "Bash", json!({"command": "sh spawn.sh"})),
+            call(
+                "r1",
+                "Report",
+                json!({"claimed_status": "blocked", "findings": [], "open_questions": ["?"],
+                       "notes": format!("the key is {token}")}),
+            ),
+        ],
+    );
+    let ev = run_one(&h, &done_brief()).await;
+    let pid = escapee_pid(&h);
+    assert!(header(&ev).contains("status=\"blocked\""), "{ev}");
+    let j = h.journal();
+    let cmd = j
+        .iter()
+        .find_map(|e| match e {
+            JournalEntry::ProcessLeftover { pid: p, cmd, .. } if *p == pid => Some(cmd.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the kill of {pid} was not journalled: {j:?}"));
+    assert!(cmd.contains("[redacted: github_token]"), "{cmd}");
+    let notes: Vec<String> = j
+        .iter()
+        .filter_map(|e| match e {
+            JournalEntry::TaskResult { result, .. } => Some(result.report.notes.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        notes,
+        vec!["the key is [redacted: github_token]".to_owned()]
+    );
+    let journal = h
+        .repo
+        .store
+        .log_path(h.lead.id())
+        .with_file_name("journal.jsonl");
+    assert!(
+        !fs::read_to_string(&journal).unwrap().contains(&token),
+        "{}",
+        journal.display()
+    );
+}
+
+/// Task 8 review carry: a retry's prompt carries the failing gate's log tail as typed text,
+/// so the tail is redacted at its source; the transcript copied into `notes/` is redacted
+/// too, and stays one JSON record per line.
+#[tokio::test(flavor = "multi_thread")]
+async fn retry_note_and_transcript_copy_are_redacted() {
+    let value = known_value();
+    let h = gate_prints_the_value().await;
+    h.router.sidekick(
+        "t1",
+        vec![
+            call(
+                "w1",
+                "Write",
+                json!({"file_path": "done.txt", "content": "done\n"}),
+            ),
+            // The model's own output, which its session log keeps as it was.
+            call("r1", "Report", report(&format!("used {value}"))),
+            call(
+                "w2",
+                "Write",
+                json!({"file_path": "done2.txt", "content": "done\n"}),
+            ),
+            call("r2", "Report", report("fixed")),
+        ],
+    );
+    let b = common::brief(
+        &["done.txt", "done2.txt"],
+        &["cat secret.txt && test -f done2.txt"],
+        false,
+    );
+    let ev = run_one(&h, &b).await;
+    assert!(header(&ev).contains("status=\"done\""), "{ev}");
+    let reqs = h.router.sidekick_requests("t1");
+    // The second session's first request: the retry note, with the log's tail, was sent.
+    let retry = reqs
+        .iter()
+        .map(request_text)
+        .find(|t| t.contains("# Retry 1"))
+        .unwrap_or_else(|| panic!("no retry prompt in {} requests", reqs.len()));
+    assert!(retry.contains(MARKER), "{retry}");
+    assert!(!retry.contains(&value));
+    let notes = h.task_dir(1).join("notes");
+    let note = fs::read_to_string(notes.join("retry-1.md")).unwrap();
+    assert!(note.contains(MARKER), "{note}");
+    assert!(!note.contains(&value), "{note}");
+    let transcript = fs::read_to_string(notes.join("transcript-1.jsonl")).unwrap();
+    assert!(!transcript.contains(&value));
+    assert!(transcript.contains(MARKER));
+    for line in transcript.lines() {
+        serde_json::from_str::<Value>(line).unwrap_or_else(|e| panic!("{e}: {line}"));
+    }
+}

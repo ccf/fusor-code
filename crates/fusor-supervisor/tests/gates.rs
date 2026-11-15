@@ -39,6 +39,8 @@ fn gate_run(fx: &Fx, n: u32, logs: LogSink) -> GateRun {
         mode: GateMode::Compare,
         log_bytes: Limits::default().gate_log_bytes,
         cancel: None,
+        scanner: Arc::new(fusor_secrets::Scanner::empty()),
+        cleanup_hook: None,
     }
 }
 
@@ -1276,4 +1278,189 @@ async fn gate_cleanup_removes_through_the_root() {
         "{:?}",
         r.cleanup_errors
     );
+}
+
+// ---- secrets (Ruling S10) ----
+
+const MARKER: &str = "[redacted: MY_SECRET_TOKEN]";
+
+/// A made-up known value, kept split so this file never holds it whole.
+fn known_value() -> String {
+    ["fake-known-", "value-7d41e2c9"].concat()
+}
+
+fn known_scanner() -> Arc<fusor_secrets::Scanner> {
+    let env = std::collections::BTreeMap::from([("MY_SECRET_TOKEN".to_owned(), known_value())]);
+    Arc::new(fusor_secrets::Scanner::new(
+        fusor_secrets::KnownSecrets::from_env(&env, &[]),
+    ))
+}
+
+/// Runs each command with its scanner taken off, as an `Exec` that does not redact would.
+struct Unredacted(Mutex<Vec<Option<Arc<fusor_secrets::Scanner>>>>);
+
+#[async_trait::async_trait]
+impl fusor_tools::Exec for Unredacted {
+    async fn run(
+        &self,
+        mut spec: fusor_tools::ExecSpec,
+        groups: &fusor_tools::ProcessGroups,
+    ) -> fusor_tools::ExecOutcome {
+        self.0.lock().unwrap().push(spec.scanner.take());
+        LocalExec.run(spec, groups).await
+    }
+}
+
+/// Review Focus 6: every gate command is run with the run's scanner, and a log staged by an
+/// `Exec` that ignores it is still redacted as it is copied, to `notes/` and to a
+/// `gate_log` blob.
+#[tokio::test]
+async fn gate_log_copies_are_redacted_whatever_staged_them() {
+    let fx = Fx::new();
+    let value = known_value();
+    let head = fx.commit(&fx.base, &[("secret.txt", Some(&format!("{value}\n")))]);
+    let set = acceptance(&["cat secret.txt"]);
+    let notes = notes(&fx);
+    let blobs = Arc::new(Blobs::default());
+    for (n, sink) in [
+        (1, LogSink::TaskNotes(notes.clone())),
+        (2, LogSink::LeadBlobs(blobs.clone())),
+    ] {
+        let mut baseline = Baseline::new(fx.base.clone());
+        for c in &set.acceptance {
+            baseline
+                .outcomes
+                .insert(c.command.clone(), CheckOutcome::Fail);
+        }
+        let exec = Unredacted(Mutex::default());
+        let gr = GateRun {
+            scanner: known_scanner(),
+            ..gate_run(&fx, n, sink)
+        };
+        let factory = Arc::new(BorrowerFactory::new(fx.h.clone(), &fx.tasks));
+        let r = run_gates(
+            &set,
+            &head,
+            &mut baseline,
+            fx.h.clone(),
+            factory,
+            &exec,
+            &gr,
+            None,
+        )
+        .await;
+        assert_eq!(r.verdict, GateVerdict::Pass, "{r:?}");
+        // The command was handed the run's scanner.
+        let given = exec.0.lock().unwrap();
+        assert_eq!(given.len(), 1);
+        assert!(
+            given[0]
+                .as_ref()
+                .is_some_and(|s| Arc::ptr_eq(s, &gr.scanner)),
+            "{given:?}"
+        );
+    }
+    let copied = fs::read_to_string(notes.join("gate-1-1-1.log")).unwrap();
+    assert_eq!(copied, format!("{MARKER}\n"));
+    assert_eq!(
+        *blobs.0.lock().unwrap(),
+        vec![(format!("{MARKER}\n").into_bytes(), "gate_log".to_owned())]
+    );
+}
+
+/// Runs each command with its scanner and its log cap taken off, as an `Exec` that neither
+/// redacts nor cuts would: the staged log is the command's raw output, whole.
+struct Uncapped;
+
+#[async_trait::async_trait]
+impl fusor_tools::Exec for Uncapped {
+    async fn run(
+        &self,
+        mut spec: fusor_tools::ExecSpec,
+        groups: &fusor_tools::ProcessGroups,
+    ) -> fusor_tools::ExecOutcome {
+        spec.scanner = None;
+        spec.log_cap = None;
+        LocalExec.run(spec, groups).await
+    }
+}
+
+/// A known value that the log cap falls inside leaves no first part in the copy of a log
+/// staged by an `Exec` that does not redact. Staged already cut at the cap, the copy
+/// withholds the value and everything after it; staged whole, the copy is cut at the cap
+/// counted on redacted bytes, so it is exactly the cap and the cut note.
+#[tokio::test]
+async fn a_value_the_cap_cuts_leaves_no_part_in_a_gate_log_copy() {
+    let fx = Fx::new();
+    let value = known_value();
+    let head = fx.commit(&fx.base, &[("secret.txt", Some(&format!("{value}\n")))]);
+    let cap: u64 = 4096;
+    let before = usize::try_from(cap).unwrap() - 10;
+    let command = format!(
+        "head -c {before} /dev/zero | tr '\\0' y; cat secret.txt; \
+         head -c 100000 /dev/zero | tr '\\0' z"
+    );
+    let set = acceptance(&[&command]);
+    let note = fusor_tools::log_cut_note(cap);
+    let cut_whole = {
+        let mut v = "y".repeat(before);
+        v.push_str(MARKER);
+        v.push('\n');
+        v.push_str(&"z".repeat(usize::try_from(cap).unwrap()));
+        v.truncate(usize::try_from(cap).unwrap());
+        v
+    };
+    let unredacted = Unredacted(Mutex::default());
+    for (n, exec, want) in [
+        (
+            1,
+            &unredacted as &dyn fusor_tools::Exec,
+            format!("{}{note}", "y".repeat(before)),
+        ),
+        (
+            2,
+            &Uncapped as &dyn fusor_tools::Exec,
+            format!("{cut_whole}{note}"),
+        ),
+    ] {
+        let mut baseline = Baseline::new(fx.base.clone());
+        for c in &set.acceptance {
+            baseline
+                .outcomes
+                .insert(c.command.clone(), CheckOutcome::Fail);
+        }
+        let notes = notes(&fx);
+        let gr = GateRun {
+            scanner: known_scanner(),
+            log_bytes: cap,
+            ..gate_run(&fx, n, LogSink::TaskNotes(notes.clone()))
+        };
+        let factory = Arc::new(BorrowerFactory::new(fx.h.clone(), &fx.tasks));
+        let r = run_gates(
+            &set,
+            &head,
+            &mut baseline,
+            fx.h.clone(),
+            factory,
+            exec,
+            &gr,
+            None,
+        )
+        .await;
+        assert_eq!(r.verdict, GateVerdict::Pass, "{r:?}");
+        let log = &r.logs[0];
+        assert_eq!(log.truncated, Some(cap), "exec {n}");
+        let LogAt::File(p) = &log.at else { panic!() };
+        let copied = fs::read_to_string(p).unwrap();
+        assert!(
+            !copied.contains("fake-"),
+            "exec {n}: a part of the value is left"
+        );
+        assert!(
+            copied == want,
+            "exec {n}: {} bytes, want {}",
+            copied.len(),
+            want.len()
+        );
+    }
 }

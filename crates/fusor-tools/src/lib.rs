@@ -90,6 +90,8 @@ pub struct ToolCtx {
     tasks_dir: Arc<Mutex<Option<PathBuf>>>,
     /// `sidekick.keepRemoteCredentials`, which that stripping honours as gate children's does.
     keep_remote: Arc<std::sync::atomic::AtomicBool>,
+    /// Redacts Bash's output as it streams in, before its first write (Ruling S10).
+    scanner: Option<Arc<fusor_secrets::Scanner>>,
 }
 
 /// Reads the step's remaining time at each Bash call; `None` for no cap.
@@ -136,6 +138,7 @@ impl ToolCtx {
             task_mark: None,
             tasks_dir: Arc::new(Mutex::new(None)),
             keep_remote: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            scanner: None,
         }
     }
 
@@ -198,6 +201,18 @@ impl ToolCtx {
         if let Some(probe) = &self.deadline_probe {
             probe(deadline);
         }
+    }
+
+    /// Streams Bash's output through `scanner`'s redactor before it is held or spilled, so
+    /// the spill file and the stored blob never hold a secret it knows (Ruling S10).
+    pub fn with_scanner(mut self, scanner: Arc<fusor_secrets::Scanner>) -> Self {
+        self.scanner = Some(scanner);
+        self
+    }
+
+    /// The scanner Bash's output streams through, if any.
+    pub(crate) fn scanner(&self) -> Option<&fusor_secrets::Scanner> {
+        self.scanner.as_deref()
     }
 
     /// Installs `mark` on [`reap::MARK_FD`] in every Bash command, so everything a sidekick

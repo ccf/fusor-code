@@ -44,6 +44,10 @@ use crate::scanning::redact_framed;
 /// The tools whose `file_path` or `path` input brings in on-demand instruction files.
 const FILE_TOOLS: [&str; 5] = ["Read", "Write", "Edit", "Glob", "Grep"];
 
+/// The most characters of a provider error's message logged. The message is redacted
+/// first, so a cut never leaves part of a secret.
+const PROVIDER_MESSAGE_CHARS: usize = 2_000;
+
 /// The lead's model and limits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeadConfig {
@@ -378,6 +382,10 @@ impl Session {
         if let Some(mark) = deps.task_mark {
             ctx = ctx.with_task_mark(mark);
         }
+        let scanner = deps.scanner.unwrap_or_else(|| Arc::new(Scanner::empty()));
+        // Bash's spill is redacted as it is written, before the session sees the result
+        // (Ruling S10).
+        ctx = ctx.with_scanner(scanner.clone());
         *guard(&ctx.cwd) = deps.cwd.clone();
         deps.store
             .append(&lock, &LogEvent::SessionStarted { meta })?;
@@ -417,7 +425,7 @@ impl Session {
             meter: deps.meter,
             task: deps.task,
             stored,
-            scanner: deps.scanner.unwrap_or_else(|| Arc::new(Scanner::empty())),
+            scanner,
             spend: Decimal::ZERO,
             turns: 0,
             ran: false,
@@ -603,7 +611,14 @@ impl Session {
                         class: e.class.clone(),
                         attempt,
                         usage: e.usage,
-                        message: Some(scanner.redact(&e.message).text),
+                        message: Some(
+                            scanner
+                                .redact(&e.message)
+                                .text
+                                .chars()
+                                .take(PROVIDER_MESSAGE_CHARS)
+                                .collect(),
+                        ),
                     };
                     if let Err(err) = store.append(lock, &ev) {
                         halted = Some(Halt::Log(err));

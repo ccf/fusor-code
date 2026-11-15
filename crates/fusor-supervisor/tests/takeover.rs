@@ -670,6 +670,60 @@ async fn a_transcript_holding_an_issued_nonce_is_never_read_raw() {
     );
 }
 
+/// Review Focus 6 and Ruling S10: a sidekick's own log keeps its model output as written,
+/// so a Report holding a known value and a format token leaves both there. The takeover's
+/// `transcript` blob, which the lead reads, holds only markers; so does every other file
+/// under `fusor/`, the lead session's spill directory included.
+#[tokio::test(flavor = "multi_thread")]
+async fn takeover_transcript_holds_only_markers() {
+    // A made-up known value and GitHub-token-shaped string, split so this file never holds
+    // either whole.
+    let value = ["fake-known-", "value-7d41e2c9"].concat();
+    let token = ["ghp_", "FAKE00000000000000000000000000000000"].concat();
+    let env = std::collections::BTreeMap::from([("MY_SECRET_TOKEN".to_owned(), value.clone())]);
+    let h = H::new(Opts {
+        scanner: Some(std::sync::Arc::new(fusor_secrets::Scanner::new(
+            fusor_secrets::KnownSecrets::from_env(&env, &[]),
+        ))),
+        ..Opts::default()
+    })
+    .await;
+    h.router.sidekick(
+        "t1",
+        vec![blocked("rb", &format!("deploy with {value} or {token}?"))],
+    );
+    let s = h.add_step("x").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    one_event(&h).await;
+    let text = take_over(&h, "t1").await;
+    let transcripts = pointers(&text, "transcript");
+    assert_eq!(transcripts.len(), 1, "{text}");
+    let sha = transcripts[0].trim_start_matches("fusor://blob/");
+    let (r, _) = h.stored.get(sha).unwrap();
+    let blob = h.repo.store.get_blob(h.lead.id(), &r, None).unwrap();
+    let blob = String::from_utf8_lossy(&blob);
+    assert!(!blob.contains(&value), "{blob}");
+    assert!(!blob.contains(&token), "{blob}");
+    assert!(blob.contains("[redacted: MY_SECRET_TOKEN]"), "{blob}");
+    assert!(blob.contains("[redacted: github_token]"), "{blob}");
+    // Only the sidekick's own log holds them.
+    let children = h.repo.store.children(h.lead.id()).unwrap();
+    let logs: Vec<PathBuf> = children
+        .ids
+        .iter()
+        .map(|c| h.repo.store.log_path(c))
+        .collect();
+    for needle in [&value, &token] {
+        let holding: Vec<PathBuf> = all_files(&h.repo.fusor)
+            .into_iter()
+            .filter(|(_, b)| b.windows(needle.len()).any(|w| w == needle.as_bytes()))
+            .map(|(p, _)| p)
+            .collect();
+        assert!(!holding.is_empty());
+        assert!(holding.iter().all(|p| logs.contains(p)), "{holding:?}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn takeover_after_failed_gates_points_at_their_logs() {
     let h = H::new(Opts {

@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,6 +19,7 @@ use fusor_git::task_fs::{self, TasksRoot};
 use fusor_git::{CheckoutFactory, GitError, HARNESS_IDENT, HarnessRepo, diff};
 use fusor_protocol::BlobRef;
 use fusor_protocol::task::{AcceptanceCommand, CheckOutcome, Flag, GitSha};
+use fusor_secrets::Scanner;
 use fusor_tools::reap::{Found, TaskMark, Unreadable, kill_marked};
 use fusor_tools::task_env::sidekick_env;
 use fusor_tools::{Exec, ExecOutcome, ExecSpec, ProcessGroups};
@@ -130,6 +131,20 @@ impl std::fmt::Debug for LogSink {
 /// matches only that. An `Err` (the journal failed) runs no command.
 pub type MarkJournal<'a> = &'a (dyn Fn(&TaskMark) -> Result<(), String> + Sync);
 
+/// What a [`CleanupHook`] runs: given the run's staging directory.
+pub type CleanupFn = Arc<dyn Fn(&Path) + Send + Sync>;
+
+/// Run with a gate run's staging directory just before the run cleans it up, so a test can
+/// read the staged logs while they still exist.
+#[derive(Clone)]
+pub struct CleanupHook(pub CleanupFn);
+
+impl std::fmt::Debug for CleanupHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CleanupHook")
+    }
+}
+
 /// One gate run, built by the supervisor from the next `<n>` after journalling `GateRun`
 /// (Ruling 83).
 #[derive(Debug, Clone)]
@@ -155,6 +170,11 @@ pub struct GateRun {
     /// The task's cancel token, if any: once it fires, the command running is killed by the
     /// run's mark and no later command runs (each is `Infra`); cleanup runs as usual.
     pub cancel: Option<tokio_util::sync::CancellationToken>,
+    /// Redacts every log before its first byte reaches the staged file, and again as it is
+    /// copied to `logs` (Ruling S10).
+    pub scanner: Arc<Scanner>,
+    /// Run with the staging directory just before the clean-up (tests).
+    pub cleanup_hook: Option<CleanupHook>,
 }
 
 impl GateRun {
@@ -447,6 +467,9 @@ pub async fn run_gates(
                 }
             }
             let (root, dir, staging) = (run.root.clone(), run.run_dir.clone(), run.staging_dir());
+            if let Some(CleanupHook(hook)) = &run.cleanup_hook {
+                hook(&staging);
+            }
             let removed = tokio::task::spawn_blocking(move || {
                 [dir, staging]
                     .into_iter()
@@ -574,6 +597,8 @@ async fn run_try(
         stderr: staged,
         mark: Some(mark.clone()),
         log_cap: Some(run.log_bytes),
+        // Redacted before the first byte reaches the staged log (Ruling S10).
+        scanner: Some(run.scanner.clone()),
     };
     // Nothing is started once the run is cancelled.
     if run.cancelled() {
@@ -621,39 +646,92 @@ async fn run_try(
     }
 }
 
-/// Copies one staged log (opened without following a link) to the run's sink, cut at
-/// `log_bytes` as [`GateLog::truncated`] says. Returns where it went and, when cut, the cap.
+/// Copies one staged log (opened without following a link) to the run's sink, redacted with
+/// the run's scanner (Ruling S10) and cut at `log_bytes` as [`GateLog::truncated`] says.
+/// Returns where it went and, when cut, the cap.
 ///
-/// `LocalExec` already cut the staged log (Ruling S30): it is at most `log_bytes` bytes, or
-/// exactly the first `log_bytes` bytes and the cut note, so the copy is that log whole. A
-/// staged log over `log_bytes` by any other route is cut the same way here.
+/// `LocalExec` already cut and redacted the staged log (Rulings S10 and S30): it is at most
+/// `log_bytes` bytes, or exactly the first `log_bytes` bytes and the cut note, so the copy is
+/// that log whole. A staged log over `log_bytes`, or holding a secret, by any other route
+/// (an `Exec` that does not redact) is redacted and cut the same way here, without leaving
+/// any part of a value the cut falls inside (see [`copy_head`]).
 fn copy_log(run: &GateRun, i: usize, try_no: u8) -> io::Result<(LogAt, Option<u64>)> {
     let staged = format!("{i}-{try_no}.log");
     let mut src = task_fs::open_read(&run.root, &run.staging_dir(), Path::new(&staged))?;
-    let cut = src.metadata()?.len() > run.log_bytes;
-    let truncated = cut.then_some(run.log_bytes);
     match &run.logs {
         LogSink::TaskNotes(notes) => {
             let name = format!("gate-{}-{i}-{try_no}.log", run.n);
             let mut out = task_fs::create_new(&run.root, notes, Path::new(&name))?;
-            copy_head(&mut src, run.log_bytes, cut, &mut out)?;
-            Ok((LogAt::File(notes.join(name)), truncated))
+            let cut = copy_head(&mut src, run.log_bytes, &run.scanner, &mut out)?;
+            Ok((LogAt::File(notes.join(name)), cut.then_some(run.log_bytes)))
         }
         LogSink::LeadBlobs(blobs) => {
             let mut bytes = Vec::new();
-            copy_head(&mut src, run.log_bytes, cut, &mut bytes)?;
-            Ok((LogAt::Blob(blobs.store(&bytes, "gate_log")?), truncated))
+            let cut = copy_head(&mut src, run.log_bytes, &run.scanner, &mut bytes)?;
+            let at = LogAt::Blob(blobs.store(&bytes, "gate_log")?);
+            Ok((at, cut.then_some(run.log_bytes)))
         }
     }
 }
 
-/// Copies the first `cap` bytes of `src` to `out`, then, when `cut`, the cut note.
-fn copy_head(src: &mut File, cap: u64, cut: bool, out: &mut dyn Write) -> io::Result<()> {
-    io::copy(&mut Read::by_ref(src).take(cap), out)?;
-    if cut {
-        out.write_all(fusor_tools::log_cut_note(cap).as_bytes())?;
+/// Copies `src` to `out` through `scanner`'s redactor, keeping the first `cap` redacted
+/// bytes and then, if there were more, the cut note; returns whether it cut. It reads no
+/// further than it needs, so at most the cap and a chunk past it.
+///
+/// A source that was already cut (over `cap` and ending with the cut note) is the start of
+/// output whose rest is gone: its end is a cut, not the end of the output, so the
+/// redactor's undecidable tail (from where a value could begin and run past the cut) is
+/// withheld, not emitted, and the copy is marked cut. Where this copy itself cuts, past the
+/// cap, the redactor's held bytes are dropped, as `LocalExec` does. Either way no first part
+/// of a value the cut falls inside reaches the copy.
+fn copy_head(src: &mut File, cap: u64, scanner: &Scanner, out: &mut dyn Write) -> io::Result<bool> {
+    let note = fusor_tools::log_cut_note(cap);
+    let len = src.metadata()?.len();
+    let staged_cut = len > cap && len >= note.len() as u64 && {
+        let mut end = vec![0u8; note.len()];
+        src.seek(io::SeekFrom::Start(len - note.len() as u64))?;
+        src.read_exact(&mut end)?;
+        src.seek(io::SeekFrom::Start(0))?;
+        end == note.as_bytes()
+    };
+    let body = if staged_cut {
+        len - note.len() as u64
+    } else {
+        len
+    };
+    let mut redactor = scanner.stream_without_hits();
+    let mut kept = 0u64;
+    // Writes `chunk` up to the cap; returns whether it passed the cap, having written the note.
+    let mut keep = |chunk: &[u8], out: &mut dyn Write| -> io::Result<bool> {
+        let room = usize::try_from(cap - kept).map_or(chunk.len(), |r| r.min(chunk.len()));
+        out.write_all(&chunk[..room])?;
+        kept += room as u64;
+        if room < chunk.len() {
+            out.write_all(note.as_bytes())?;
+            return Ok(true);
+        }
+        Ok(false)
+    };
+    let mut body_src = Read::by_ref(src).take(body);
+    let mut buf = vec![0u8; 64 << 10];
+    loop {
+        let n = match body_src.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if keep(&redactor.push(&buf[..n]), out)? {
+            return Ok(true);
+        }
     }
-    Ok(())
+    if staged_cut {
+        if !keep(&redactor.finish_cut(), out)? {
+            out.write_all(note.as_bytes())?;
+        }
+        return Ok(true);
+    }
+    keep(&redactor.finish().0, out)
 }
 
 /// The flags and verdict of a run's `checks`, filling `baseline` in a baseline run. In a

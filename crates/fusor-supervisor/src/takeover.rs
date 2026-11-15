@@ -210,16 +210,27 @@ impl Supervisor {
         )];
         for (i, sid) in sessions.iter().enumerate() {
             // The store's own log, which the sidekick cannot write, not the copy in notes/,
-            // streamed into the blob rather than read whole (review m8).
-            let (store, lead, path) = (
+            // streamed into the blob rather than read whole (review m8), redacted on the way
+            // through a spill file (Ruling S10).
+            let (store, lead, path, scanner) = (
                 self.store.clone(),
                 self.lead.lock().clone(),
                 self.store.log_path(sid),
+                self.scanner.clone(),
             );
-            let stored = blocking(move || store.put_blob_from_file(&lead, &path).ok())
-                .await
-                .flatten()
-                .filter(|r| self.stored.remember_labelled(r, "transcript").is_ok());
+            let stored = blocking(move || {
+                let src = std::io::BufReader::new(std::fs::File::open(&path).ok()?);
+                let (mut file, spill) = store.spill_file(&lead).ok()?;
+                let written = crate::redact::transcript(&scanner, src, &mut file)
+                    .and_then(|()| file.sync_all())
+                    .ok()
+                    .and_then(|()| store.put_blob_from_file(&lead, &spill).ok());
+                let _ = std::fs::remove_file(&spill);
+                written
+            })
+            .await
+            .flatten()
+            .filter(|r| self.stored.remember_labelled(r, "transcript").is_ok());
             match stored {
                 Some(r) => out.push(format!("transcript of sidekick session {}: {r}", i + 1)),
                 None => out.push(format!(

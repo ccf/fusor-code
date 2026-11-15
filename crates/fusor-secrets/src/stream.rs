@@ -14,6 +14,9 @@ use crate::{Found, Hit, Scanner, rules};
 /// turns the match into a PEM block from its start. Inside a PEM block it emits the marker
 /// at the header and drops bytes until the footer, keeping only enough to recognise a footer
 /// split across chunks.
+///
+/// Made by [`Scanner::stream_without_hits`], it records no hit, so its memory is bounded by
+/// the look-back and the chunk however many secrets it redacts.
 pub struct StreamRedactor {
     scanner: Scanner,
     known_only: bool,
@@ -30,11 +33,13 @@ pub struct StreamRedactor {
     span: Option<Span>,
     /// The open PEM block, while inside one.
     pem: Option<Pem>,
+    /// Whether hits are recorded; when not, `hits` stays empty.
+    record: bool,
     hits: Vec<Hit>,
 }
 
 impl StreamRedactor {
-    pub(crate) fn new(scanner: &Scanner, known_only: bool) -> StreamRedactor {
+    pub(crate) fn new(scanner: &Scanner, known_only: bool, record: bool) -> StreamRedactor {
         StreamRedactor {
             scanner: scanner.clone(),
             known_only,
@@ -44,8 +49,15 @@ impl StreamRedactor {
             before: Vec::new(),
             span: None,
             pem: None,
+            record,
             hits: Vec::new(),
         }
+    }
+
+    /// The hits recorded so far and held until [`StreamRedactor::finish`]: always 0 for a
+    /// stream made by [`Scanner::stream_without_hits`].
+    pub fn hits_held(&self) -> usize {
+        self.hits.len()
     }
 
     /// Takes the next chunk; returns the redacted bytes that are now decided.
@@ -56,19 +68,35 @@ impl StreamRedactor {
         out
     }
 
-    /// Ends the input; returns the rest of the redacted bytes and every hit, in order. A PEM
-    /// block with no footer runs to the end.
+    /// Ends the input; returns the rest of the redacted bytes and every hit, in order (none
+    /// for a stream without hits). A PEM block with no footer runs to the end.
     pub fn finish(mut self) -> (Vec<u8>, Vec<Hit>) {
         let mut out = Vec::new();
         self.run(true, &mut out);
         if let Some(pem) = self.pem.take() {
-            self.hits.push(Hit {
-                kind: pem.kind,
-                start: pem.start,
-                end: self.offset + self.buf.len(),
-            });
+            let end = self.offset + self.buf.len();
+            self.hit(pem.kind, pem.start, end);
         }
         (out, self.hits)
+    }
+
+    /// Ends the input at a cut, where more would have followed but will never be seen:
+    /// returns the rest of the redacted bytes up to the first position where a match could
+    /// still begin and run past the cut, and drops the bytes from there. So no first part of
+    /// a secret the cut falls inside is ever emitted, and bytes nothing could make part of a
+    /// secret all are. What it returns, after what `push` returned, is a prefix of the
+    /// redaction of the input with any continuation.
+    pub fn finish_cut(mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            if self.pem.is_some() && !self.close_pem(true) {
+                break;
+            }
+            if !self.scan(true, true, &mut out) {
+                break;
+            }
+        }
+        out
     }
 
     fn run(&mut self, eof: bool, out: &mut Vec<u8>) {
@@ -76,14 +104,23 @@ impl StreamRedactor {
             if self.pem.is_some() && !self.close_pem(eof) {
                 return;
             }
-            if !self.scan(eof, out) {
+            if !self.scan(eof, false, out) {
                 return;
             }
         }
     }
 
-    /// Decides every position it can; returns whether it stopped at a PEM header.
-    fn scan(&mut self, eof: bool, out: &mut Vec<u8>) -> bool {
+    /// Records a hit, if this stream records them.
+    fn hit(&mut self, kind: String, start: usize, end: usize) {
+        if self.record {
+            self.hits.push(Hit { kind, start, end });
+        }
+    }
+
+    /// Decides every position it can; returns whether it stopped at a PEM header. At a `cut`
+    /// (with `eof`) it also stops, outside a match, at the first position where a match could
+    /// still begin and run past the end.
+    fn scan(&mut self, eof: bool, cut: bool, out: &mut Vec<u8>) -> bool {
         let mut i = 0;
         let mut opened = false;
         while i < self.buf.len() && (eof || self.buf.len() - i >= self.hold) {
@@ -96,6 +133,14 @@ impl StreamRedactor {
             } else {
                 Cow::Owned([&self.before[..], &self.buf[..i]].concat())
             };
+            if cut
+                && self.span.is_none()
+                && self
+                    .scanner
+                    .may_continue(&self.buf, i, &left, self.known_only)
+            {
+                break;
+            }
             let found = self.scanner.found_at(&self.buf, i, &left, self.known_only);
             if let Some(span) = &mut self.span {
                 // Inside a match: the same matching as outside, with the real left context,
@@ -161,11 +206,7 @@ impl StreamRedactor {
     /// Records the match that has ended as a hit.
     fn close_span(&mut self) {
         let span = self.span.take().expect("inside a match");
-        self.hits.push(Hit {
-            kind: span.kind,
-            start: span.start,
-            end: span.end,
-        });
+        self.hit(span.kind, span.start, span.end);
     }
 
     /// Inside a PEM block: drops bytes up to and through the footer. Returns whether the
@@ -185,11 +226,7 @@ impl StreamRedactor {
                         end: pem.floor,
                     });
                 } else {
-                    self.hits.push(Hit {
-                        kind: pem.kind,
-                        start: pem.start,
-                        end,
-                    });
+                    self.hit(pem.kind, pem.start, end);
                 }
                 self.consume(j + len);
                 return true;

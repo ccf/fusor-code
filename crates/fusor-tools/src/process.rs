@@ -302,7 +302,7 @@ impl Drop for Running<'_> {
 }
 
 /// One command for [`Exec::run`]: gates use it, and plan 2 wraps it with the sandbox.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ExecSpec {
     /// The program and its arguments; the program is looked up on the `PATH` in `env`.
     pub argv: Vec<String>,
@@ -326,6 +326,11 @@ pub struct ExecSpec {
     /// fills the disk; a cut log ends with [`log_cut_note`]. `None` gives the command the
     /// files themselves.
     pub log_cap: Option<u64>,
+    /// Redacts the command's output before its first write to a log (Ruling S10). With it,
+    /// the output always goes through a pipe, capped or not, and through a
+    /// [`fusor_secrets::StreamRedactor`] before the cap is counted, so no log ever holds a
+    /// secret it knows, not even for a moment.
+    pub scanner: Option<Arc<fusor_secrets::Scanner>>,
 }
 
 /// What a log capped at `cap` bytes ends with once output past the cap was dropped.
@@ -462,17 +467,24 @@ fn open_logs(spec: &ExecSpec) -> io::Result<(Stdio, Stdio, Pumps)> {
     } else {
         Some(create_log(&spec.stderr)?)
     };
-    let Some(cap) = spec.log_cap else {
-        let err = match err {
-            Some(e) => e,
-            None => out.try_clone()?,
-        };
-        return Ok((out.into(), err.into(), Pumps::default()));
+    // A scanner needs the output to pass through Fusor before it reaches the file, so it
+    // gets a pipe even without a cap.
+    let scanner = spec.scanner.as_deref();
+    let cap = match (spec.log_cap, scanner) {
+        (Some(cap), _) => cap,
+        (None, Some(_)) => u64::MAX,
+        (None, None) => {
+            let err = match err {
+                Some(e) => e,
+                None => out.try_clone()?,
+            };
+            return Ok((out.into(), err.into(), Pumps::default()));
+        }
     };
     let mut pumps = Pumps::default();
-    let out_w = pumps.pipe(out, cap)?;
+    let out_w = pumps.pipe(out, cap, scanner)?;
     let err_w = match err {
-        Some(e) => pumps.pipe(e, cap)?,
+        Some(e) => pumps.pipe(e, cap, scanner)?,
         None => out_w.try_clone()?,
     };
     Ok((out_w.into(), err_w.into(), pumps))
@@ -492,10 +504,16 @@ struct Pump {
 const LOG_WRITE_WAIT: Duration = Duration::from_secs(30);
 
 impl Pumps {
-    /// A new pipe whose read end is copied into `log` up to `cap` bytes; returns its write
-    /// end, for the command. The pipe is read on the runtime, and the log is written on a
-    /// thread of its own, so a slow disk holds no async worker.
-    fn pipe<W: Write + Send + 'static>(&mut self, log: W, cap: u64) -> io::Result<io::PipeWriter> {
+    /// A new pipe whose read end is copied into `log` up to `cap` bytes, redacted by
+    /// `scanner` if given; returns its write end, for the command. The pipe is read on the
+    /// runtime, and the log is written on a thread of its own, so a slow disk holds no async
+    /// worker.
+    fn pipe<W: Write + Send + 'static>(
+        &mut self,
+        log: W,
+        cap: u64,
+        scanner: Option<&fusor_secrets::Scanner>,
+    ) -> io::Result<io::PipeWriter> {
         let (r, w) = io::pipe()?;
         let r = tokio::net::unix::pipe::Receiver::from_owned_fd(OwnedFd::from(r))?;
         let (chunks_tx, chunks_rx) = std::sync::mpsc::channel();
@@ -505,7 +523,8 @@ impl Pumps {
             .spawn(move || {
                 let _ = written_tx.send(write_log(&chunks_rx, log, cap));
             })?;
-        let reader = tokio::spawn(read_pipe(r, chunks_tx, cap));
+        let redactor = scanner.map(fusor_secrets::Scanner::stream_without_hits);
+        let reader = tokio::spawn(read_pipe(r, chunks_tx, cap, redactor));
         self.0.push(Pump { reader, written });
         Ok(w)
     }
@@ -553,29 +572,45 @@ impl Drop for Pumps {
 }
 
 /// Reads `pipe` to its end, so the command never blocks on it, and sends what it reads to
-/// the log's writer. Past the first `cap` bytes it sends one chunk more, enough for the
-/// writer to see the cut, and drops the rest; it also stops sending once the writer has
-/// stopped. Never waits on the writer.
+/// the log's writer, through `redactor` first when there is one (Ruling S10), so the cap
+/// counts redacted bytes and the writer never sees a secret the scanner knows. Past the
+/// first `cap` bytes it sends one chunk more, enough for the writer to see the cut, and
+/// drops the rest; it also stops sending once the writer has stopped. Never waits on the
+/// writer.
+///
+/// The redactor holds back what a later read could still make part of a secret. At the end
+/// of the pipe it sends that too; once sending has stopped, or if this copy is stopped
+/// before the end, it is dropped, so a value the cut or the stop falls inside never reaches
+/// the log, not even its first part.
 async fn read_pipe(
     mut pipe: tokio::net::unix::pipe::Receiver,
     chunks: std::sync::mpsc::Sender<Vec<u8>>,
     cap: u64,
+    mut redactor: Option<fusor_secrets::StreamRedactor>,
 ) {
     let mut buf = vec![0u8; 64 << 10];
     let mut sent = 0u64;
     let mut sending = true;
     loop {
         let n = match pipe.read(&mut buf).await {
-            Ok(0) => return,
+            Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => return,
         };
         if sending {
-            sending = chunks.send(buf[..n].to_vec()).is_ok();
-            sent += n as u64;
-            sending &= sent <= cap;
+            // Linear in the chunk, and only up to the cap: past it nothing is redacted.
+            let chunk = match &mut redactor {
+                Some(r) => r.push(&buf[..n]),
+                None => buf[..n].to_vec(),
+            };
+            sent += chunk.len() as u64;
+            sending = chunks.send(chunk).is_ok() && sent <= cap;
         }
+    }
+    if sending && let Some(r) = redactor {
+        let (tail, _) = r.finish();
+        let _ = chunks.send(tail);
     }
 }
 
@@ -663,7 +698,7 @@ mod tests {
     async fn a_slow_log_write_holds_no_async_worker() {
         let (log, bytes) = slow_log(Duration::from_millis(500));
         let mut pumps = Pumps::default();
-        let mut w = pumps.pipe(log, 1 << 20).unwrap();
+        let mut w = pumps.pipe(log, 1 << 20, None).unwrap();
         w.write_all(b"hello").unwrap();
         drop(w);
         let start = Instant::now();
@@ -683,7 +718,7 @@ mod tests {
     async fn a_stalled_log_write_fails_the_run_within_its_bound() {
         let (log, bytes) = slow_log(Duration::from_secs(3));
         let mut pumps = Pumps::default();
-        let mut w = pumps.pipe(log, 1 << 20).unwrap();
+        let mut w = pumps.pipe(log, 1 << 20, None).unwrap();
         w.write_all(b"hello").unwrap();
         // `w` stays open, as an escaped process would hold it.
         let start = Instant::now();

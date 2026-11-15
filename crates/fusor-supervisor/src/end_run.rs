@@ -408,6 +408,8 @@ impl Supervisor {
             mode: GateMode::Baseline,
             log_bytes: self.limits.gate_log_bytes,
             cancel: Some(token.clone()),
+            scanner: self.scanner.clone(),
+            cleanup_hook: self.gate_cleanup_hook(),
         };
         let mut baseline = Baseline::new(tip.clone());
         let r = run_gates(
