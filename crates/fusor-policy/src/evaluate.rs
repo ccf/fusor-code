@@ -425,14 +425,12 @@ impl<'a> Ctx<'a> {
             } else {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                budget.work = budget
-                    .work
-                    .saturating_add(glob.cost(name.chars().count()).saturating_mul(2));
-                if budget.work > GLOB_WORK {
-                    return Err(Unchecked::Bound);
-                }
-                let exact = exact && glob.matches(&name, false);
-                if !exact && !glob.matches(&name, true) {
+                let mut matches = |broad| {
+                    glob.matches_within(&name, broad, &mut budget.work, GLOB_WORK)
+                        .ok_or(Unchecked::Bound)
+                };
+                let exact = exact && matches(false)?;
+                if !exact && !matches(true)? {
                     continue;
                 }
                 if tail.is_empty() || path.is_dir() {
@@ -579,9 +577,10 @@ enum Secrecy {
 /// check before it counts as unknown.
 const GLOB_ENTRIES: usize = 20_000;
 
-/// The most matching work, in pattern positions times name characters, one glob
+/// The most matching work, in the steps [`ComponentGlob::matches_within`] counts, one glob
 /// operand's expansion does for the `.fusorignore` check before it counts as unknown.
-const GLOB_WORK: usize = 200_000_000;
+/// The steps are real ones, so this bounds the check's time per operand.
+const GLOB_WORK: usize = 20_000_000;
 
 /// Why a glob's expansion could not settle the `.fusorignore` check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

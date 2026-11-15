@@ -421,17 +421,31 @@ impl ComponentGlob {
                 .any(|(i, c)| *c == '[' && p.iter().skip(i + 2).any(|c| *c == ']'))
     }
 
-    /// The work one match against a name of `len` characters may take.
-    pub(crate) fn cost(&self, len: usize) -> usize {
-        (self.chars.len() + 1)
-            .saturating_mul(self.chars.len() + 1)
-            .saturating_mul(len + 1)
+    /// Whether `name` matches in the exact reading, or with `broad`, in some reading.
+    #[cfg(test)]
+    pub(crate) fn matches(&self, name: &str, broad: bool) -> bool {
+        self.matches_within(name, broad, &mut 0, usize::MAX)
+            .expect("no bound")
     }
 
-    /// Whether `name` matches in the exact reading, or with `broad`, in some reading.
-    pub(crate) fn matches(&self, name: &str, broad: bool) -> bool {
+    /// [`Self::matches`], adding the steps it takes to `work`: for each character of
+    /// `name`, one per pattern position (the state set is built and closed over `*`),
+    /// one per state reached, and one per `]` a broad `[` may close on. `None` once
+    /// `work` passes `limit`.
+    pub(crate) fn matches_within(
+        &self,
+        name: &str,
+        broad: bool,
+        work: &mut usize,
+        limit: usize,
+    ) -> Option<bool> {
         let p = &self.chars;
         let n = p.len();
+        let mut charge = |steps: usize| {
+            *work = work.saturating_add(steps);
+            (*work <= limit).then_some(())
+        };
+        charge(n + 1)?;
         // The pattern positions reached so far, with each `*` also skipped.
         let close = |set: &mut Vec<bool>| {
             for i in 0..n {
@@ -445,11 +459,14 @@ impl ComponentGlob {
         close(&mut cur);
         for ch in name.chars() {
             let mut next = vec![false; n + 1];
+            let mut steps = n + 1;
             for i in (0..n).filter(|&i| cur[i]) {
+                steps += 1;
                 match p[i] {
                     '*' => next[i] = true,
                     '?' => next[i + 1] = true,
                     '[' if broad => {
+                        steps += n - i;
                         if ch == '[' {
                             next[i + 1] = true;
                         }
@@ -477,12 +494,13 @@ impl ComponentGlob {
                 }
             }
             close(&mut next);
+            charge(steps)?;
             if !next.contains(&true) {
-                return false;
+                return Some(false);
             }
             cur = next;
         }
-        cur[n]
+        Some(cur[n])
     }
 }
 
@@ -1396,5 +1414,26 @@ mod tests {
             assert_eq!(g.matches(name, false), exact, "{pattern} ~ {name} exact");
             assert_eq!(g.matches(name, true), broad, "{pattern} ~ {name} broad");
         }
+    }
+
+    /// A match is charged the steps it takes, not the worst case: a long bracketed
+    /// pattern that fails on the first character costs about two passes over the
+    /// pattern, and a match past its limit stops with `None`.
+    #[test]
+    fn component_glob_charges_the_work_it_does() {
+        let g = ComponentGlob::new(&"a[0] = b[1] + c[i]; ".repeat(50));
+        let mut work = 0;
+        assert_eq!(
+            g.matches_within("entry1.txt", true, &mut work, usize::MAX),
+            Some(false)
+        );
+        assert!(work <= 3 * 1001, "{work}");
+        let star = ComponentGlob::new(&"?*".repeat(500));
+        let mut work = 0;
+        assert_eq!(
+            star.matches_within(&"n".repeat(250), true, &mut work, 10_000),
+            None
+        );
+        assert!(work > 10_000);
     }
 }

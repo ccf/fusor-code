@@ -5894,4 +5894,61 @@ mod fusorignore {
             }
         }
     }
+
+    /// The matching work a glob's expansion is charged is the work it does: a long quoted
+    /// one-liner with brackets, in a line where Bash expands a word, is decided as with
+    /// nothing listed, in a directory of a few dozen entries.
+    #[test]
+    fn a_long_bracketed_one_liner_is_decided_as_without_patterns() {
+        let fx = Fx::new();
+        for i in 0..30 {
+            fs::write(fx.user.join(format!("entry{i}.txt")), "").unwrap();
+        }
+        let script = "a[0] = b[1] + c[i]; ".repeat(50);
+        assert!(script.len() >= 1000);
+        let cmd = format!("python3 -c '{script}' \"$f\"");
+        for (mode, unattended) in [
+            (PermissionMode::Default, false),
+            (PermissionMode::BypassPermissions, false),
+            (PermissionMode::BypassPermissions, true),
+        ] {
+            let p = fx.lead(mode, unattended);
+            let (got, base) = with_and_without(&p, &cmd, &fx.user);
+            assert_eq!(got, base, "{mode:?}, unattended {unattended}");
+        }
+    }
+
+    /// A glob whose matching takes more work than the check allows still asks, and is
+    /// denied unattended.
+    #[test]
+    fn a_glob_past_the_matching_work_bound_asks() {
+        let fx = Fx::new();
+        let huge = fx.user.join("huge");
+        fs::create_dir_all(&huge).unwrap();
+        for i in 0..200 {
+            fs::write(huge.join(format!("{i:04}{}", "n".repeat(246))), "").unwrap();
+        }
+        let cmd = format!("cat huge/{}", "?*".repeat(500));
+        let input = json!({ "command": cmd });
+        match decide(
+            &fx.lead(PermissionMode::BypassPermissions, false),
+            "Bash",
+            input.clone(),
+            &fx.user,
+        ) {
+            Decision::Ask { reason } => {
+                assert!(reason.contains("more matching than"), "{reason}")
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            decide(
+                &fx.lead(PermissionMode::BypassPermissions, true),
+                "Bash",
+                input,
+                &fx.user
+            ),
+            Decision::Deny { .. }
+        ));
+    }
 }
