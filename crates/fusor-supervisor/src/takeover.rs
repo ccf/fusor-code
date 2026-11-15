@@ -26,7 +26,9 @@ use crate::clock::StepClock;
 use crate::events;
 use crate::gates::{GateSet, GateVerdict};
 use crate::machine::Event;
-use crate::supervisor::{Extra, HeaderExtra, State, Supervisor, blocking, lock, refuses_capture};
+use crate::supervisor::{
+    Extra, HeaderExtra, ReapSite, State, Supervisor, blocking, lock, refuses_capture,
+};
 
 /// A step's takeover budget (review M1): the step's clamped original budget, in dollars of
 /// the lead's usage and in wall seconds, spent while the step is in Takeover or Takeover
@@ -268,7 +270,7 @@ impl Supervisor {
                      captured; finish again"
                 )
             })?;
-            self.journal_leftovers(task, &reaped, true);
+            self.journal_reap(Some(task), &reaped, ReapSite::FinishTakeover);
             if refuses_capture(&reaped, claimed_at) {
                 let pids: Vec<String> = reaped
                     .spared

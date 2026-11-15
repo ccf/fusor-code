@@ -121,6 +121,7 @@ impl Crashed {
             ]
             .into(),
             keep_remote: false,
+            gate_reap_for_tests: None,
         }
     }
 
@@ -745,6 +746,48 @@ async fn reconcile_never_adopts_a_marker_by_its_path() {
     assert!(
         s.spared.iter().any(|l| l.pid == p.pid() && !l.marked),
         "{s:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_journals_what_a_journal_failure_stop_left() {
+    // Ruling S28: the stop after a journal failure reaps live tasks but journals nothing
+    // (Ruling 63); a marked process that escaped it (one that came up after its reap) is
+    // killed and journalled by the next reconcile (Ruling 38).
+    let h = H::new(Opts::default()).await;
+    to_review(&h, "t1", &[("done.txt", "done\n")], false, &done_brief()).await;
+    let mark = h.task_dir(1).join("mark");
+    let mut reaped = holding(&mark, Path::new("/"));
+    h.sup.stop_for_tests("writing the journal failed: test");
+    // The stop's reap has run, and killed what carried the live task's mark.
+    assert!(!reaped.alive(), "the stop's reap left a marked process");
+    let mut escapee = holding(&mark, Path::new("/"));
+    let (killed, pid) = (reaped.pid(), escapee.pid());
+    let c = crash(h).await;
+    assert!(escapee.alive(), "the escapee died before reconcile");
+    let r = c.reconcile(false).await;
+    let s = &r.sessions[0];
+    assert!(escapee.dies().await, "reconcile left the escapee");
+    assert!(
+        s.killed
+            .iter()
+            .any(|l| l.pid == pid && l.marked && l.task == Some(TaskId(1))),
+        "{s:?}"
+    );
+    let j = c.journal();
+    assert!(
+        j.iter().any(|e| matches!(
+            e,
+            JournalEntry::ProcessLeftover { task: Some(TaskId(1)), pid: q, marked: true, .. }
+                if *q == pid
+        )),
+        "{j:?}"
+    );
+    // What the stop itself killed is never journalled.
+    assert!(
+        !j.iter()
+            .any(|e| matches!(e, JournalEntry::ProcessLeftover { pid: q, .. } if *q == killed)),
+        "{j:?}"
     );
 }
 

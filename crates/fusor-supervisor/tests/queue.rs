@@ -2341,6 +2341,7 @@ fn queue_deps(h: &H) -> QueueDeps {
         ]
         .into(),
         keep_remote: false,
+        gate_reap_for_tests: None,
     }
 }
 
@@ -2374,6 +2375,126 @@ async fn reconcile_never_merges_unapproved_exec_config() {
     assert_eq!(tip(&h), before);
     assert!(runtime_asks(&h).is_empty());
     assert!(keyed_approvals(&h.journal()).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_queue_gate_run_journals_unreadable_leftovers() {
+    // Ruling S28: reconcile's merge-queue gate runs journal the unreadable processes that may
+    // be the task's, as the supervisor's gate runs do; one shown to be another's is not.
+    use fusor_supervisor::gates::Unreaped;
+    use fusor_tools::reap::Unreadable;
+    let h = crashed_in_queue(Opts::default(), &[("done.txt", "done\n")]).await;
+    let unreadable = |pid, may_be_task| Unreadable {
+        pid: rustix::process::Pid::from_raw(pid).unwrap(),
+        start: std::time::SystemTime::now(),
+        may_be_task,
+    };
+    let mut deps = queue_deps(&h);
+    deps.gate_reap_for_tests = Some(Arc::new(move |u: &mut Unreaped| {
+        u.unreadable.push(unreadable(999_901, true));
+        u.unreadable.push(unreadable(999_902, false));
+    }));
+    let from = h.journal().len();
+    let merged = MergeQueue::finish_pending(h.lead.lock(), &deps)
+        .await
+        .unwrap();
+    assert_eq!(merged.len(), 1, "{:?}", parks(&h.journal()));
+    let j = h.journal().split_off(from);
+    let runs = j
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                JournalEntry::GateRun {
+                    task: Some(TaskId(1)),
+                    ..
+                }
+            )
+        })
+        .count();
+    let leftovers: Vec<(Option<TaskId>, i32, String, bool)> = j
+        .iter()
+        .filter_map(|e| match e {
+            JournalEntry::ProcessLeftover {
+                task,
+                pid,
+                cmd,
+                marked,
+            } => Some((*task, *pid, cmd.clone(), *marked)),
+            _ => None,
+        })
+        .collect();
+    // A baseline and a compare run, each journalling the one that may be the task's, and
+    // neither the other's.
+    assert!(runs >= 2, "{j:?}");
+    let task_one = (Some(TaskId(1)), 999_901, "(unreadable)".to_owned(), false);
+    assert_eq!(
+        leftovers.iter().filter(|l| **l == task_one).count(),
+        runs,
+        "{leftovers:?}"
+    );
+    assert!(leftovers.iter().all(|l| l.1 != 999_902), "{leftovers:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_queue_gate_run_journals_what_it_killed() {
+    // Ruling S28 (review of Task 2, m1): reconcile's merge-queue gate runs journal the marked
+    // process a gate command left behind and the run's reap killed.
+    let pids = tempfile::tempdir().unwrap();
+    let pid_file = pids.path().join("escapee.pid");
+    let p = pid_file.display();
+    // The acceptance command leaves a setsid'd sleep and waits until it is up.
+    let leave = format!(
+        "perl -MPOSIX -e 'POSIX::setsid(); open(my $f, \">\", \"{p}.tmp\"); print $f $$; \
+         close $f; rename \"{p}.tmp\", \"{p}\"; exec \"sleep\", \"300\"' \
+         >/dev/null 2>&1 </dev/null & \
+         while [ ! -s {p} ]; do sleep 0.1; done; rm -f {p}; test -f done.txt"
+    );
+    let h = H::new(Opts::default()).await;
+    h.sup.hold_queue_for_tests(true);
+    to_review_with(
+        &h,
+        "t1",
+        &[("done.txt", "done\n")],
+        &brief(&["done.txt"], &[&leave], false),
+    )
+    .await;
+    accept(&h, "t1").await;
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::MergeQueue));
+    let from = h.journal().len();
+    let merged = MergeQueue::finish_pending(h.lead.lock(), &queue_deps(&h))
+        .await
+        .unwrap();
+    assert_eq!(merged.len(), 1, "{:?}", parks(&h.journal()));
+    let j = h.journal().split_off(from);
+    // Each run's records, from its `GateRun` to the next.
+    let mut runs: Vec<Vec<&JournalEntry>> = Vec::new();
+    for e in &j {
+        match e {
+            JournalEntry::GateRun {
+                task: Some(TaskId(1)),
+                ..
+            } => runs.push(Vec::new()),
+            _ => {
+                if let Some(r) = runs.last_mut() {
+                    r.push(e);
+                }
+            }
+        }
+    }
+    // A baseline and a compare run, each killing the sleep its command left (the failing
+    // baseline runs its command again, so it leaves two).
+    assert!(runs.len() >= 2, "{j:?}");
+    for r in &runs {
+        assert!(
+            r.iter().any(|e| matches!(
+                e,
+                JournalEntry::ProcessLeftover { task: Some(TaskId(1)), cmd, marked: true, .. }
+                    if cmd.contains("sleep")
+            )),
+            "a gate run journalled no kill: {j:?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
