@@ -3,6 +3,10 @@
 //! Every path, hunk and line here is sidekick-written. This module only selects and pages
 //! it; the supervisor and the `ReadDiff` tool deliver it to the lead inside the untrusted-data
 //! envelope (Ruling 59), and the patch bytes are stored as a blob labelled `diff` (Ruling 69).
+//! Each file's part of the diff is redacted whole before anything is cut from it (Rulings S10
+//! and S11): a secret cut by a hunk or a page boundary would leave its later part with
+//! nothing for the scanner to start from, such as a private key's base64 lines without its
+//! header.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -12,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 use fusor_git::{GitError, HarnessRepo, diff};
 use fusor_protocol::task::{Flag, GitSha, Hunk, HunkReason, Omitted, ReviewPacket, TaskBrief};
+use fusor_secrets::Scanner;
 use fusor_tools::envelope::{Cursor, page};
 use ignore::gitignore::GitignoreBuilder;
 
@@ -61,12 +66,17 @@ impl From<GitError> for PacketError {
 /// The review packet for `base..head`, with `patch: None`, and the patch bytes, which the
 /// supervisor stores as a blob labelled `diff` and names in `patch` (Ruling 69).
 ///
+/// Each file's part of the patch is redacted with `scanner` as a whole, before its hunks are
+/// cut from it, and the bytes returned are the redacted patch; the patch ID is the git
+/// patch's own.
+///
 /// Hunks of flagged paths, then of paths in `brief.files`, come first, while they fit in
 /// `limits.packet_inline_chars`; a path whose hunks do not fit, and every other path, goes
 /// in `omitted`. Any flag, or `sample`, makes the packet `full`: every hunk is inlined. In
 /// either case lockfiles, binary changes and the files that the base commit's `.gitattributes`
 /// marks `linguist-generated` or `-diff` are never inlined (Ruling 23). Over the hard limit
 /// (`diff_max_lines` or `diff_max_bytes`) it is [`PacketError::TooLarge`].
+#[allow(clippy::too_many_arguments)]
 pub fn build(
     h: &HarnessRepo,
     base: &GitSha,
@@ -75,6 +85,7 @@ pub fn build(
     flags: &[Flag],
     sample: bool,
     limits: &Limits,
+    scanner: &Scanner,
 ) -> Result<(ReviewPacket, Vec<u8>), PacketError> {
     let diffstat = diff::stat(h, base, head)?;
     let lines: u64 = diffstat
@@ -98,7 +109,18 @@ pub fn build(
     }
     let patch_id = diff::patch_id_of(h, &patch)?;
     let generated = Generated::at(h, base)?;
-    let sections = sections(&patch)?;
+    let sections = sections(&patch, scanner)?;
+    let first = section_starts(&patch)
+        .first()
+        .copied()
+        .unwrap_or(patch.len());
+    let mut redacted = scanner
+        .redact(&String::from_utf8_lossy(&patch[..first]))
+        .text
+        .into_bytes();
+    for s in &sections {
+        redacted.extend_from_slice(s.text.as_bytes());
+    }
 
     let flagged: BTreeSet<&Path> = flags.iter().flat_map(paths_of).collect();
     let full = !flags.is_empty() || sample;
@@ -177,7 +199,7 @@ pub fn build(
         patch_id: Some(patch_id),
         logs: BTreeMap::new(),
     };
-    Ok((packet, patch))
+    Ok((packet, redacted))
 }
 
 /// One page of one file's diff.
@@ -190,11 +212,14 @@ pub struct DiffPage {
 
 /// The page from `from` of `path`'s part of the diff `base..head` (every `diff --git`
 /// section for it, with headers and hunks: a type change has two), holding at most `budget` characters, as [`page`] cuts it (Ruling 84).
-/// With `end_line`, the section ends after that line. A path the diff does not change gives
-/// an empty page.
+/// The section is redacted with `scanner` as a whole before it is cut or paged, so `from`
+/// and `end_line` count the redacted text's lines, as the pages the lead reads do. With
+/// `end_line`, the section ends after that line. A path the diff does not change gives an
+/// empty page.
 ///
 /// The `ReadDiff` tool wraps the text as untrusted data with `source="diff"`, sizes `budget`
 /// as `page_cap(cap_chars) - PAGE_RESERVE` and adds a trusted note naming `next`.
+#[allow(clippy::too_many_arguments)]
 pub fn read_diff(
     h: &HarnessRepo,
     base: &GitSha,
@@ -203,9 +228,13 @@ pub fn read_diff(
     from: Cursor,
     end_line: Option<u32>,
     budget: usize,
+    scanner: &Scanner,
 ) -> Result<DiffPage, GitError> {
     let patch = diff::patch(h, base, head)?;
-    let Some(section) = sections(&patch)?.into_iter().find(|s| s.path == path) else {
+    let Some(section) = sections(&patch, scanner)?
+        .into_iter()
+        .find(|s| s.path == path)
+    else {
         return Ok(DiffPage {
             text: String::new(),
             next: None,
@@ -234,7 +263,7 @@ pub fn read_diff(
 #[derive(Debug)]
 struct Section {
     path: PathBuf,
-    /// The whole section, as text.
+    /// The whole section, as text, redacted.
     text: String,
     /// Each hunk's `@@` line and its body, from the section's text halves.
     hunks: Vec<(String, String)>,
@@ -242,10 +271,10 @@ struct Section {
     binary: bool,
 }
 
-/// Splits a `diff-tree -p` patch into its files' sections, one per path. A section starts at
-/// each line beginning `diff --git `: no hunk line can, since each starts with ` `, `+`, `-`
-/// or `\`, and a binary patch's base85 lines hold no space.
-fn sections(patch: &[u8]) -> Result<Vec<Section>, GitError> {
+/// Where each section of a `diff-tree -p` patch starts: at each line beginning
+/// `diff --git `. No hunk line can, since each starts with ` `, `+`, `-` or `\`, and a binary
+/// patch's base85 lines hold no space.
+fn section_starts(patch: &[u8]) -> Vec<usize> {
     let mut starts: Vec<usize> = Vec::new();
     let mut at = 0;
     for line in patch.split_inclusive(|b| *b == b'\n') {
@@ -254,6 +283,15 @@ fn sections(patch: &[u8]) -> Result<Vec<Section>, GitError> {
         }
         at += line.len();
     }
+    starts
+}
+
+/// Splits a `diff-tree -p` patch into its files' sections, one per path, at
+/// [`section_starts`]. Each part's text is redacted with `scanner` as a whole, before its
+/// hunks are cut from it (Ruling S10): a secret without its end (a private key with no
+/// footer) runs to the end of its part and no further.
+fn sections(patch: &[u8], scanner: &Scanner) -> Result<Vec<Section>, GitError> {
+    let starts = section_starts(patch);
     let mut out: Vec<Section> = Vec::new();
     for (i, &start) in starts.iter().enumerate() {
         let end = starts.get(i + 1).copied().unwrap_or(patch.len());
@@ -263,7 +301,7 @@ fn sections(patch: &[u8]) -> Result<Vec<Section>, GitError> {
             argv: vec!["diff-tree".into(), "-p".into()],
             detail: String::from_utf8_lossy(first).into_owned(),
         })?;
-        let text = String::from_utf8_lossy(raw).into_owned();
+        let text = scanner.redact(&String::from_utf8_lossy(raw)).text;
         let mut hunks: Vec<(String, String)> = Vec::new();
         let mut binary = false;
         for line in text.split_inclusive('\n') {

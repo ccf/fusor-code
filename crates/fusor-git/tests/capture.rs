@@ -17,6 +17,7 @@ use fusor_git::{
     TasksRoot, UserRepo, capture, capture_with_hook,
 };
 use fusor_protocol::task::{Flag, GitSha};
+use fusor_secrets::{KnownSecrets, Scanner};
 
 const REF: &str = "refs/fusor/capture/s1/t1/1";
 
@@ -96,6 +97,10 @@ impl Env {
     }
 
     fn capture_caps(&self, caps: Caps) -> Result<Capture, CaptureError> {
+        self.capture_scanned(caps, &Scanner::empty())
+    }
+
+    fn capture_scanned(&self, caps: Caps, scanner: &Scanner) -> Result<Capture, CaptureError> {
         capture(
             &self.h,
             &self.dir,
@@ -105,6 +110,7 @@ impl Env {
             &BTreeMap::new(),
             caps,
             "capture\n",
+            scanner,
         )
     }
 
@@ -500,6 +506,7 @@ fn extra_patterns_outrank_the_tree_s_own_rules() {
         &BTreeMap::new(),
         Caps::default(),
         "m",
+        &Scanner::empty(),
     )
     .unwrap();
     assert!(!paths(&c, &env).iter().any(|p| p.starts_with(".fusor-")));
@@ -734,6 +741,7 @@ fn gitlink_dir_is_not_entered() {
         &BTreeMap::new(),
         Caps::default(),
         "m",
+        &Scanner::empty(),
     )
     .unwrap();
     let t = env.tree(&c.tree);
@@ -761,6 +769,7 @@ fn keep_base_paths_keep_base_and_are_never_read() {
         &keep,
         Caps::default(),
         "m",
+        &Scanner::empty(),
     )
     .unwrap();
     let base = env.tree(&env.base_tree());
@@ -840,6 +849,7 @@ fn sha256_harness_repo_captures_correctly() {
         &BTreeMap::new(),
         Caps::default(),
         "m",
+        &Scanner::empty(),
     )
     .unwrap();
     assert_eq!(env.blob(&c.tree, "a.txt"), b"b\n");
@@ -928,7 +938,8 @@ fn a_ref_outside_refs_fusor_is_refused() {
                 &env.src(),
                 &BTreeMap::new(),
                 Caps::default(),
-                "m"
+                "m",
+                &Scanner::empty(),
             )
             .is_err(),
             "{bad:?}"
@@ -1238,6 +1249,7 @@ fn capture_keep(env: &Env, keep: &BTreeMap<PathBuf, String>) -> Capture {
         keep,
         Caps::default(),
         "m",
+        &Scanner::empty(),
     )
     .unwrap()
 }
@@ -1420,4 +1432,103 @@ fn an_unreadable_root_gitignore_fails_the_capture_with_its_reason() {
         other => panic!("{other:?}"),
     }
     assert!(!env.ref_exists());
+}
+
+// ---- secret content (Ruling S11) ----
+
+/// A made-up AWS access key ID, split as fusor-secrets' fixtures are so this file holds none.
+fn fake_aws_key() -> String {
+    ["AKIA", "FAKEEXAMPLE00000"].concat()
+}
+
+/// The `SecretContent` flags of `c`, as `(path, kind)`, sorted.
+fn secret_flags(c: &Capture) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = c
+        .flags
+        .iter()
+        .filter_map(|f| match f {
+            Flag::SecretContent { path, kind } => {
+                Some((path.to_string_lossy().into_owned(), kind.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn capture_flags_a_new_file_holding_a_secret() {
+    let env = setup(&[]);
+    let key = fake_aws_key();
+    let known = "made-up-known-value-0042";
+    env.write(
+        "src/config.rs",
+        format!("pub const KEY: &str = \"{key}\";\n").as_bytes(),
+    );
+    // A changed tracked file is scanned as it streams, and so is a new link's target.
+    env.write("src/lib.rs", format!("// {known}\n").as_bytes());
+    symlink(&key, env.dir.join("link")).unwrap();
+    // A key that straddles the capture's 1 MiB read chunk is still found.
+    let mut big = vec![b'\n'; (1 << 20) - 8];
+    big.extend_from_slice(key.as_bytes());
+    big.push(b'\n');
+    env.write("big.txt", &big);
+    env.write("plain.txt", b"nothing to see here\n");
+    let env_vars = BTreeMap::from([("MY_API_TOKEN".to_owned(), known.to_owned())]);
+    let scanner = Scanner::new(KnownSecrets::from_env(&env_vars, &[]));
+    let c = env.capture_scanned(Caps::default(), &scanner).unwrap();
+    let aws = "aws_access_key_id".to_owned();
+    assert_eq!(
+        secret_flags(&c),
+        vec![
+            ("big.txt".into(), aws.clone()),
+            ("link".into(), aws.clone()),
+            ("src/config.rs".into(), aws.clone()),
+            ("src/lib.rs".into(), "MY_API_TOKEN".into()),
+        ],
+        "{:?}",
+        c.flags
+    );
+    // A flag names the kind, never the value.
+    let shown = format!("{:?}", c.flags);
+    assert!(!shown.contains(&key) && !shown.contains(known), "{shown}");
+    // The flag holds the landing; the capture itself keeps the bytes as written.
+    assert_eq!(
+        env.blob(&c.tree, "src/config.rs"),
+        format!("pub const KEY: &str = \"{key}\";\n").into_bytes()
+    );
+}
+
+#[test]
+fn capture_does_not_flag_an_unchanged_file() {
+    let key = fake_aws_key();
+    let held = format!("aws_access_key_id = {key}\n");
+    let env = setup(&[("fixtures/creds.txt", 0o644, held.as_bytes())]);
+    // The base already holds the secret: an unchanged file is never streamed, so never
+    // flagged, while another file changes around it.
+    env.write("README.md", b"edited\n");
+    let c = env.capture();
+    assert_eq!(
+        secret_flags(&c),
+        Vec::<(String, String)>::new(),
+        "{:?}",
+        c.flags
+    );
+    // A file over the per-file cap is never read, so never scanned: it is `Oversize` only.
+    env.write("huge.txt", format!("{key}\n{}", "x".repeat(200)).as_bytes());
+    let caps = Caps {
+        per_file: 100,
+        ..Caps::default()
+    };
+    let c = env.capture_scanned(caps, &Scanner::empty()).unwrap();
+    assert_eq!(
+        secret_flags(&c),
+        Vec::<(String, String)>::new(),
+        "{:?}",
+        c.flags
+    );
+    assert!(c.flags.contains(&Flag::Oversize {
+        path: "huge.txt".into()
+    }));
 }

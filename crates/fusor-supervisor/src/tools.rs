@@ -682,7 +682,7 @@ impl ReadDiffTool {
         let end = num("end_line");
         let (base, head) = self.0.diff_range(task).map_err(ToolOutput::error)?;
         let budget = page_cap(ctx.cap_chars()) - PAGE_RESERVE;
-        let h = self.0.harness().clone();
+        let (h, scanner) = (self.0.harness().clone(), self.0.scanner.clone());
         let page = tokio::task::spawn_blocking(move || {
             crate::packet::read_diff(
                 &h,
@@ -692,6 +692,7 @@ impl ReadDiffTool {
                 from,
                 end,
                 budget,
+                &scanner,
             )
         })
         .await

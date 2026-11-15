@@ -593,6 +593,7 @@ fn capture_keeps_a_dropped_link_after_the_user_removes_its_target() {
         Caps::default(),
         &ig,
         "refs/fusor/base/s1/t1",
+        &fusor_secrets::Scanner::empty(),
     )
     .unwrap();
     assert_eq!(env.paths_at(&c.commit), env.paths_at(&base));
@@ -606,6 +607,45 @@ fn capture_keeps_a_dropped_link_after_the_user_removes_its_target() {
         "{:?}",
         c.flags
     );
+}
+
+#[test]
+fn a_listed_path_is_never_scanned_for_secrets() {
+    // Ruling S11 composed with S13: a listed path the sidekick made is refused and never
+    // read, so its content is never scanned and raises no `SecretContent`; a new file
+    // elsewhere holding the same made-up key is flagged.
+    let (env, ig, base, _drop, b) = linked_into_listed();
+    let key = ["AKIA", "FAKEEXAMPLE00000"].concat();
+    fs::create_dir_all(b.dir().join("private")).unwrap();
+    fs::write(b.dir().join("private/new.txt"), format!("{key}\n")).unwrap();
+    fs::write(b.dir().join("config.txt"), format!("{key}\n")).unwrap();
+    let c = snapshot::capture_task(
+        &env.h,
+        &env.user,
+        b.dir(),
+        &base,
+        "refs/fusor/capture/s1/t1/1",
+        Caps::default(),
+        &ig,
+        "refs/fusor/base/s1/t1",
+        &fusor_secrets::Scanner::empty(),
+    )
+    .unwrap();
+    let secrets: Vec<&Flag> = c
+        .flags
+        .iter()
+        .filter(|f| matches!(f, Flag::SecretContent { .. }))
+        .collect();
+    assert_eq!(
+        secrets,
+        vec![&Flag::SecretContent {
+            path: "config.txt".into(),
+            kind: "aws_access_key_id".into()
+        }],
+        "{:?}",
+        c.flags
+    );
+    assert!(refused(&c.flags, "private"), "{:?}", c.flags);
 }
 
 // ---- links into listed paths (PR bot round 1, finding 3) ----
@@ -684,6 +724,7 @@ fn sidekick_created_link_into_a_listed_path_is_left_out_and_flagged() {
         Caps::default(),
         &ig,
         pin,
+        &fusor_secrets::Scanner::empty(),
     )
     .unwrap();
     let paths = env.paths_at(&c.commit);

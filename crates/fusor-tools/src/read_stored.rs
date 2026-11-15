@@ -3,6 +3,11 @@
 //! A blob labelled as untrusted text (Ruling 69) reads differently: its text comes back
 //! unnumbered inside a fresh untrusted-data envelope, paged under the cap by
 //! [`page`] with a trusted note saying where to continue (Ruling 84).
+//!
+//! Every blob is read through the scanner as one stream from its start, before any line or
+//! page is cut from it (Ruling S10), so offsets and columns count the redacted text: a page
+//! cut from the middle of a private key would otherwise hold its base64 lines with no
+//! header for a later redaction to start from.
 
 use std::io::{self, BufRead, BufReader};
 
@@ -94,7 +99,15 @@ fn read(ctx: &ToolCtx, input: &Input) -> Result<ToolOutput, String> {
     };
     let head = blob.fetch(0, SNIFF_BYTES).map_err(|e| e.to_string())?;
     check_text(&head)?;
-    let mut reader = BufReader::with_capacity(CHUNK as usize, blob);
+    let empty;
+    let scanner = match ctx.scanner() {
+        Some(s) => s,
+        None => {
+            empty = fusor_secrets::Scanner::empty();
+            &empty
+        }
+    };
+    let mut reader = BufReader::with_capacity(CHUNK as usize, Redacting::new(blob, scanner));
     let Some(source) = label else {
         if input.column.is_some() {
             return Err("`column` applies only to enveloped output".into());
@@ -298,6 +311,52 @@ fn window(r: &mut impl BufRead, budget: usize, limit: Option<u64>) -> io::Result
         if full {
             return Ok((out, false));
         }
+    }
+}
+
+/// Reads `inner` through a redactor that never records a hit, so what it gives is the
+/// redaction of the whole of `inner`, however it is cut afterwards, in bounded memory.
+struct Redacting<R> {
+    inner: R,
+    /// `None` once `inner` ended and the redactor finished.
+    redactor: Option<fusor_secrets::StreamRedactor>,
+    chunk: Vec<u8>,
+    /// Redacted bytes not yet given, from `pos`.
+    out: Vec<u8>,
+    pos: usize,
+}
+
+impl<R> Redacting<R> {
+    fn new(inner: R, scanner: &fusor_secrets::Scanner) -> Self {
+        Redacting {
+            inner,
+            redactor: Some(scanner.stream_without_hits()),
+            chunk: vec![0; CHUNK as usize],
+            out: Vec::new(),
+            pos: 0,
+        }
+    }
+}
+
+impl<R: io::Read> io::Read for Redacting<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while self.pos == self.out.len() {
+            let Some(redactor) = self.redactor.as_mut() else {
+                return Ok(0);
+            };
+            let n = self.inner.read(&mut self.chunk)?;
+            self.out = if n == 0 {
+                let r = self.redactor.take().expect("not finished");
+                r.finish().0
+            } else {
+                redactor.push(&self.chunk[..n])
+            };
+            self.pos = 0;
+        }
+        let n = buf.len().min(self.out.len() - self.pos);
+        buf[..n].copy_from_slice(&self.out[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
     }
 }
 

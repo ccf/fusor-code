@@ -352,9 +352,13 @@ impl Supervisor {
             base.clone(),
             self.limits.capture,
         );
-        let (ignore, pin) = (self.fusorignore.clone(), self.base_pin(id));
+        let (ignore, pin, scanner) = (
+            self.fusorignore.clone(),
+            self.base_pin(id),
+            self.scanner.clone(),
+        );
         let captured = blocking(move || {
-            snapshot::capture_task(&h, &user, &work, &b, &to_ref, caps, &ignore, &pin)
+            snapshot::capture_task(&h, &user, &work, &b, &to_ref, caps, &ignore, &pin, &scanner)
                 .map_err(|e| e.to_string())
         })
         .await

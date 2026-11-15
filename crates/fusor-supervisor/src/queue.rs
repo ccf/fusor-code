@@ -165,7 +165,7 @@ pub(crate) struct KeyedAnswer {
 
 /// The flags that hold an attended landing (Ruling 28, with `CrossDevice` from Task 4), plus
 /// `Submodule`: a gitlink is filtered before landing (Task 18), so it is never landed
-/// silently.
+/// silently; and `SecretContent` (Ruling S11), so a secret never lands without a person.
 pub fn holds(flags: &[Flag]) -> Vec<Flag> {
     flags
         .iter()
@@ -181,6 +181,7 @@ pub fn holds(flags: &[Flag]) -> Vec<Flag> {
                     | Flag::Filtered { .. }
                     | Flag::CrossDevice { .. }
                     | Flag::Submodule { .. }
+                    | Flag::SecretContent { .. }
             )
         })
         .cloned()
@@ -1318,13 +1319,14 @@ impl Supervisor {
             t.head = Some(commit.clone());
             t.checks.clone()
         };
-        let (h, b, c, br, fl, lim) = (
+        let (h, b, c, br, fl, lim, sc) = (
             self.harness.clone(),
             tip.clone(),
             commit.clone(),
             e.brief.clone(),
             flags.clone(),
             self.limits.clone(),
+            self.scanner.clone(),
         );
         let mut notes = vec![
             "the merge queue rebased this result onto the integration branch and its patch ID \
@@ -1332,7 +1334,9 @@ impl Supervisor {
              accept merges it as reviewed"
                 .to_owned(),
         ];
-        let packet = match blocking(move || packet::build(&h, &b, &c, &br, &fl, true, &lim)).await {
+        let packet = match blocking(move || packet::build(&h, &b, &c, &br, &fl, true, &lim, &sc))
+            .await
+        {
             Some(Ok((mut p, patch))) => {
                 p.patch = self.store_blob(&patch, "diff");
                 Some(p)
@@ -2538,6 +2542,10 @@ mod tests {
                 attr: "filter".into(),
             },
             Flag::CrossDevice { path: p.clone() },
+            Flag::SecretContent {
+                path: p.clone(),
+                kind: "aws_access_key_id".into(),
+            },
         ];
         let free = [
             Flag::OutsideBrief { path: p.clone() },

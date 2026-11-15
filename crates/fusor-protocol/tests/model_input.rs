@@ -188,6 +188,22 @@ fn valid_inputs_with_null_and_default_fields_are_accepted() {
 }
 
 #[test]
+fn secret_content_keeps_its_kind_apart_from_the_tag() {
+    // `kind` is the flag's tag, so the secret's kind goes on the wire as `secret_kind`.
+    let f = Flag::SecretContent {
+        path: "src/config.rs".into(),
+        kind: "aws_access_key_id".into(),
+    };
+    let v = serde_json::to_value(&f).unwrap();
+    assert_eq!(
+        v,
+        json!({"kind":"secret_content","path":"src/config.rs","secret_kind":"aws_access_key_id"})
+    );
+    assert_eq!(serde_json::from_value::<Flag>(v.clone()).unwrap(), f);
+    assert_eq!(parse_model_input::<Flag>(v).unwrap(), f);
+}
+
+#[test]
 fn ids_in_model_input_are_validated() {
     assert!(matches!(
         parse_model_input::<Flag>(json!({"kind":"built_on_superseded","step":"t3"})),

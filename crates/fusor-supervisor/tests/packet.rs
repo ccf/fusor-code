@@ -9,6 +9,7 @@ use common::{Fx, brief};
 use fusor_git::diff;
 use fusor_protocol::journal::FileChange;
 use fusor_protocol::task::{Flag, HunkReason, ProtectedClass};
+use fusor_secrets::Scanner;
 use fusor_supervisor::Limits;
 use fusor_supervisor::flags::{compute, exec_key, needs_merge_approval};
 use fusor_supervisor::packet::{self, PacketError, read_diff};
@@ -311,7 +312,17 @@ fn generated_from_base_gitattributes_is_left_out_of_hunks() {
         &["true"],
         false,
     );
-    let (p, _) = packet::build(&fx.h, &base, &head, &b, &[], true, &Limits::default()).unwrap();
+    let (p, _) = packet::build(
+        &fx.h,
+        &base,
+        &head,
+        &b,
+        &[],
+        true,
+        &Limits::default(),
+        &Scanner::empty(),
+    )
+    .unwrap();
     assert!(p.full);
     let hunk_paths: Vec<&Path> = p.hunks.iter().map(|h| h.path.as_path()).collect();
     assert!(
@@ -346,7 +357,17 @@ fn flagged_or_sampled_packet_is_full() {
     let b = brief(&["src/lib.rs"], &["true"], false);
     let limits = Limits::default();
 
-    let (plain, _) = packet::build(&fx.h, &fx.base, &head, &b, &[], false, &limits).unwrap();
+    let (plain, _) = packet::build(
+        &fx.h,
+        &fx.base,
+        &head,
+        &b,
+        &[],
+        false,
+        &limits,
+        &Scanner::empty(),
+    )
+    .unwrap();
     assert!(!plain.full && !plain.sampled);
     assert_eq!(plain.hunks.len(), 1);
     assert_eq!(plain.hunks[0].path, Path::new("src/lib.rs"));
@@ -357,7 +378,17 @@ fn flagged_or_sampled_packet_is_full() {
     let flag = Flag::OutsideBrief {
         path: "other/x.rs".into(),
     };
-    let (flagged, _) = packet::build(&fx.h, &fx.base, &head, &b, &[flag], false, &limits).unwrap();
+    let (flagged, _) = packet::build(
+        &fx.h,
+        &fx.base,
+        &head,
+        &b,
+        &[flag],
+        false,
+        &limits,
+        &Scanner::empty(),
+    )
+    .unwrap();
     assert!(flagged.full && !flagged.sampled);
     assert!(flagged.omitted.is_empty());
     // Flagged paths come first.
@@ -366,7 +397,17 @@ fn flagged_or_sampled_packet_is_full() {
     assert_eq!(flagged.hunks[1].why, HunkReason::InBrief);
     assert_eq!(flagged.hunks[2].why, HunkReason::Full);
 
-    let (sampled, _) = packet::build(&fx.h, &fx.base, &head, &b, &[], true, &limits).unwrap();
+    let (sampled, _) = packet::build(
+        &fx.h,
+        &fx.base,
+        &head,
+        &b,
+        &[],
+        true,
+        &limits,
+        &Scanner::empty(),
+    )
+    .unwrap();
     assert!(sampled.full && sampled.sampled);
     assert_eq!(sampled.hunks.len(), 3);
 }
@@ -384,7 +425,17 @@ fn inline_size_sends_the_rest_to_omitted() {
         packet_inline_chars: 100,
         ..Limits::default()
     };
-    let (p, _) = packet::build(&fx.h, &fx.base, &head, &b, &[], false, &limits).unwrap();
+    let (p, _) = packet::build(
+        &fx.h,
+        &fx.base,
+        &head,
+        &b,
+        &[],
+        false,
+        &limits,
+        &Scanner::empty(),
+    )
+    .unwrap();
     assert_eq!(p.hunks.len(), 1);
     assert_eq!(p.hunks[0].path, Path::new("src/a.rs"));
     assert_eq!(p.omitted.len(), 1);
@@ -401,7 +452,16 @@ fn over_hard_limit_is_too_large_not_summarized() {
         diff_max_lines: 49,
         ..Limits::default()
     };
-    match packet::build(&fx.h, &fx.base, &head, &b, &[], false, &by_lines) {
+    match packet::build(
+        &fx.h,
+        &fx.base,
+        &head,
+        &b,
+        &[],
+        false,
+        &by_lines,
+        &Scanner::empty(),
+    ) {
         Err(PacketError::TooLarge(t)) => assert_eq!(t.lines, 50),
         other => panic!("{other:?}"),
     }
@@ -410,14 +470,35 @@ fn over_hard_limit_is_too_large_not_summarized() {
         ..Limits::default()
     };
     assert!(matches!(
-        packet::build(&fx.h, &fx.base, &head, &b, &[], false, &by_bytes),
+        packet::build(
+            &fx.h,
+            &fx.base,
+            &head,
+            &b,
+            &[],
+            false,
+            &by_bytes,
+            &Scanner::empty()
+        ),
         Err(PacketError::TooLarge(_))
     ));
     let exact = Limits {
         diff_max_lines: 50,
         ..Limits::default()
     };
-    assert!(packet::build(&fx.h, &fx.base, &head, &b, &[], false, &exact).is_ok());
+    assert!(
+        packet::build(
+            &fx.h,
+            &fx.base,
+            &head,
+            &b,
+            &[],
+            false,
+            &exact,
+            &Scanner::empty()
+        )
+        .is_ok()
+    );
 }
 
 #[test]
@@ -425,8 +506,17 @@ fn packet_patch_id_matches_diff_patch_id() {
     let fx = Fx::new();
     let head = fx.commit(&fx.base, &[("src/a.rs", Some("a\n")), ("README.md", None)]);
     let b = brief(&["src/a.rs"], &["true"], false);
-    let (p, bytes) =
-        packet::build(&fx.h, &fx.base, &head, &b, &[], false, &Limits::default()).unwrap();
+    let (p, bytes) = packet::build(
+        &fx.h,
+        &fx.base,
+        &head,
+        &b,
+        &[],
+        false,
+        &Limits::default(),
+        &Scanner::empty(),
+    )
+    .unwrap();
     let want = diff::patch_id(&fx.h, &fx.base, &head).unwrap();
     assert!(!want.is_empty());
     assert_eq!(p.patch_id.as_deref(), Some(want.as_str()));
@@ -445,7 +535,17 @@ fn read_all(
     let mut from = Cursor { line: 1, column: 0 };
     let (mut joined, mut pages) = (String::new(), 0);
     loop {
-        let p = read_diff(&fx.h, &fx.base, head, Path::new(path), from, None, budget).unwrap();
+        let p = read_diff(
+            &fx.h,
+            &fx.base,
+            head,
+            Path::new(path),
+            from,
+            None,
+            budget,
+            &Scanner::empty(),
+        )
+        .unwrap();
         assert!(
             p.text.chars().count() <= budget,
             "page of {}",
@@ -482,6 +582,7 @@ fn read_diff_pages_a_large_file() {
         Cursor { line: 1, column: 0 },
         None,
         usize::MAX,
+        &Scanner::empty(),
     )
     .unwrap();
     assert!(whole.next.is_none());
@@ -505,6 +606,7 @@ fn read_diff_pages_a_large_file() {
         Cursor { line: 1, column: 0 },
         Some(5),
         usize::MAX,
+        &Scanner::empty(),
     )
     .unwrap();
     assert_eq!(head5.text.lines().count(), 5);
@@ -524,6 +626,7 @@ fn read_diff_pages_a_single_huge_line() {
         Cursor { line: 1, column: 0 },
         None,
         usize::MAX,
+        &Scanner::empty(),
     )
     .unwrap();
     let (joined, pages) = read_all(&fx, &head, "src/huge.txt", 10_000);
@@ -543,6 +646,7 @@ fn read_diff_of_an_unchanged_path_is_empty() {
         Cursor { line: 1, column: 0 },
         None,
         10_000,
+        &Scanner::empty(),
     )
     .unwrap();
     assert_eq!(p.text, "");
@@ -761,6 +865,7 @@ fn read_diff_joins_every_section_of_a_type_change() {
         Cursor { line: 1, column: 0 },
         None,
         usize::MAX,
+        &Scanner::empty(),
     )
     .unwrap();
     assert_eq!(
@@ -1034,8 +1139,17 @@ fn binary_half_of_a_type_change_does_not_hide_the_other() {
     let base = fx.commit(&fx.base, &[("p", Some("a\0b\n"))]);
     let head = fx.commit_modes(&base, &[("p", Some((0o120000, "target")))]);
     let b = brief(&["p"], &["true"], false);
-    let (packet, _) =
-        packet::build(&fx.h, &base, &head, &b, &[], false, &Limits::default()).unwrap();
+    let (packet, _) = packet::build(
+        &fx.h,
+        &base,
+        &head,
+        &b,
+        &[],
+        false,
+        &Limits::default(),
+        &Scanner::empty(),
+    )
+    .unwrap();
     assert!(
         packet
             .hunks
@@ -1451,7 +1565,16 @@ fn a_large_change_is_too_large_by_bytes() {
         diff_max_lines: u64::MAX,
         ..Limits::default()
     };
-    match packet::build(&fx.h, &fx.base, &head, &b, &[], false, &limits) {
+    match packet::build(
+        &fx.h,
+        &fx.base,
+        &head,
+        &b,
+        &[],
+        false,
+        &limits,
+        &Scanner::empty(),
+    ) {
         Err(PacketError::TooLarge(t)) => {
             assert!(t.bytes > limits.diff_max_bytes);
             // The read stopped soon after the cap rather than taking the whole patch.
@@ -1504,4 +1627,181 @@ fn names_that_fold_to_a_protected_name_are_protected() {
             PathBuf::from("build.r\u{17f}")
         ]
     );
+}
+
+// ---- secret content (Ruling S11) ----
+
+/// A made-up AWS access key ID, split as fusor-secrets' fixtures are so this file holds none.
+fn fake_aws_key() -> String {
+    ["AKIA", "FAKEEXAMPLE00000"].concat()
+}
+
+/// A made-up PEM private key of `lines` body lines, its header split so this file holds
+/// none, and its body lines.
+fn fake_pem(lines: usize) -> (String, Vec<String>) {
+    let body: Vec<String> = (0..lines)
+        .map(|i| format!("FAKEKEYLINE{i:04}{}", "Q".repeat(48)))
+        .collect();
+    let text = format!(
+        "{}\n{}\n{}\n",
+        ["-----BEGIN RSA ", "PRIVATE KEY-----"].concat(),
+        body.join("\n"),
+        ["-----END RSA ", "PRIVATE KEY-----"].concat()
+    );
+    (text, body)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn packet_shows_the_path_and_kind_and_a_redacted_hunk() {
+    use common::sup::{H, Opts, call, report};
+    use fusor_protocol::journal::JournalEntry;
+    use fusor_protocol::task::{TaskId, TaskState};
+    use serde_json::json;
+
+    let h = H::new(Opts::default()).await;
+    let key = fake_aws_key();
+    let content = format!("pub const KEY: &str = \"{key}\";\n");
+    h.router.sidekick(
+        "t1",
+        vec![
+            call(
+                "w0",
+                "Write",
+                json!({"file_path": "src/config.rs", "content": content}),
+            ),
+            call("rep", "Report", report("done")),
+        ],
+    );
+    let s = h.add_step("step of t1").await;
+    let out = h
+        .start(
+            &s,
+            &brief(&["src/config.rs"], &["test -f src/config.rs"], false),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    h.until_state_within(1, TaskState::Review, 90).await;
+    // The result event reaches the lead's inbox.
+    let mut ev = String::new();
+    while !ev.contains("state=\"review\"") {
+        let got = h.next_events().await.expect("the inbox ended");
+        for e in got {
+            ev.push_str(&e.text);
+            ev.push('\n');
+        }
+    }
+    let flag = Flag::SecretContent {
+        path: "src/config.rs".into(),
+        kind: "aws_access_key_id".into(),
+    };
+    // The packet names the path and the kind, and its hunk is redacted.
+    assert!(ev.contains("\"kind\":\"secret_content\""), "{ev}");
+    assert!(ev.contains("\"path\":\"src/config.rs\""), "{ev}");
+    assert!(ev.contains("\"secret_kind\":\"aws_access_key_id\""), "{ev}");
+    assert!(
+        ev.contains("+pub const KEY: &str = \"[redacted: aws_access_key_id]\";"),
+        "{ev}"
+    );
+    assert!(!ev.contains(&key), "{ev}");
+    // The result, the journal and the stored diff hold the redacted text only.
+    let j = h.journal();
+    let result = j
+        .iter()
+        .find_map(|e| match e {
+            JournalEntry::TaskResult { task, result } if *task == TaskId(1) => Some(result),
+            _ => None,
+        })
+        .expect("t1's result is journalled");
+    assert!(result.flags.contains(&flag), "{:?}", result.flags);
+    let hunks: String = result
+        .review
+        .hunks
+        .iter()
+        .map(|x| x.text.as_str())
+        .collect();
+    assert!(hunks.contains("[redacted: aws_access_key_id]"), "{hunks}");
+    assert!(!serde_json::to_string(&j).unwrap().contains(&key));
+    let patch = result.review.patch.as_ref().expect("the diff is stored");
+    let stored = h.repo.store.get_blob(h.lead.id(), patch, None).unwrap();
+    let stored = String::from_utf8(stored).unwrap();
+    assert!(stored.contains("[redacted: aws_access_key_id]"), "{stored}");
+    assert!(!stored.contains(&key), "{stored}");
+}
+
+#[test]
+fn private_key_straddling_a_page_boundary_is_redacted_on_both_pages() {
+    // A key cut by a page boundary leaks its later lines if each page is redacted alone:
+    // the page that holds them has no header to start from. ReadDiff redacts the whole
+    // section before it is paged, so no page holds any of its lines.
+    let fx = Fx::new();
+    let (pem, body) = fake_pem(30);
+    let text = format!("{}{pem}after the key\n", "filler line\n".repeat(40));
+    let head = fx.commit(&fx.base, &[("k.pem", Some(&text))]);
+    // The raw section, paged so its first page ends with the key's header.
+    let raw = String::from_utf8(diff::patch(&fx.h, &fx.base, &head).unwrap()).unwrap();
+    let header_end = raw.find("PRIVATE KEY-----\n").unwrap() + "PRIVATE KEY-----\n".len();
+    let budget = raw[..header_end].chars().count();
+    let raw_first = fusor_tools::envelope::page(&raw, Cursor { line: 1, column: 0 }, budget);
+    assert!(raw_first.text.ends_with("PRIVATE KEY-----\n"));
+    assert!(raw_first.next.is_some());
+
+    let scanner = Scanner::empty();
+    let mut from = Cursor { line: 1, column: 0 };
+    let mut pages = Vec::new();
+    loop {
+        let p = read_diff(
+            &fx.h,
+            &fx.base,
+            &head,
+            Path::new("k.pem"),
+            from,
+            None,
+            budget,
+            &scanner,
+        )
+        .unwrap();
+        assert!(p.text.chars().count() <= budget);
+        pages.push(p.text);
+        match p.next {
+            Some(n) => from = n,
+            None => break,
+        }
+        assert!(pages.len() < 1_000, "paging does not end");
+    }
+    assert!(pages.len() >= 2, "{} pages", pages.len());
+    for (i, p) in pages.iter().enumerate() {
+        assert!(!p.contains("PRIVATE KEY"), "page {i}: {p}");
+        for line in &body {
+            assert!(!p.contains(line.as_str()), "page {i} holds {line}");
+        }
+    }
+    let joined: String = pages.concat();
+    assert!(joined.contains("+[redacted: private_key]\n"), "{joined}");
+    assert!(joined.contains("+after the key\n"), "{joined}");
+    // `end_line` counts the redacted text's lines, as the pages do.
+    let whole = read_diff(
+        &fx.h,
+        &fx.base,
+        &head,
+        Path::new("k.pem"),
+        Cursor { line: 1, column: 0 },
+        None,
+        usize::MAX,
+        &scanner,
+    )
+    .unwrap();
+    assert_eq!(whole.text, joined);
+    let n = whole.text.lines().count() as u32;
+    let to_end = read_diff(
+        &fx.h,
+        &fx.base,
+        &head,
+        Path::new("k.pem"),
+        Cursor { line: 1, column: 0 },
+        Some(n),
+        usize::MAX,
+        &scanner,
+    )
+    .unwrap();
+    assert_eq!(to_end.text, whole.text);
 }

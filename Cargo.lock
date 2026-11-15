@@ -594,6 +594,7 @@ dependencies = [
  "fastrand",
  "fusor-git",
  "fusor-protocol",
+ "fusor-secrets",
  "ignore",
  "libc",
  "sha1",

@@ -32,6 +32,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use fusor_protocol::task::{Flag, GitSha};
+use fusor_secrets::Scanner;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use sha1::Digest;
 
@@ -183,6 +184,11 @@ const MODE_GITLINK: u32 = 0o160000;
 /// outrank every other rule, then `info_exclude` (later files outrank earlier), then
 /// `excludes_file`. Each path in `keep_base` keeps its base entry without being read and is
 /// flagged [`Flag::Filtered`] with the attribute given.
+///
+/// Each blob it streams, a changed or new file's or link's (so never one over
+/// [`Caps::per_file`], one kept at its base or one left out unread), is scanned with
+/// `scanner` as it streams (Ruling S11): one that holds a hit is flagged
+/// [`Flag::SecretContent`] with the first hit's kind.
 #[allow(clippy::too_many_arguments)]
 pub fn capture(
     h: &HarnessRepo,
@@ -193,6 +199,7 @@ pub fn capture(
     keep_base: &BTreeMap<PathBuf, String>,
     caps: Caps,
     msg: &str,
+    scanner: &Scanner,
 ) -> Result<Capture, CaptureError> {
     run(
         h,
@@ -208,6 +215,7 @@ pub fn capture(
         &BTreeSet::new(),
         None,
         None,
+        Some(scanner),
     )
 }
 
@@ -220,6 +228,7 @@ pub type NewFileAttrs<'a> = dyn FnMut(&Path) -> Result<Option<String>, GitError>
 /// is new or changed and may convert content fails closed for its subtree. `redefined` are the
 /// attribute names some macro in force redefines, which such a file may not set either. A file it names an attribute for is never read or streamed: it is left out
 /// of the commit and flagged [`Flag::Filtered`]. An error from `new_file` fails the capture.
+/// Each blob it streams is scanned with `scanner`, as [`capture`] says.
 #[allow(clippy::too_many_arguments)]
 pub fn capture_with_attrs(
     h: &HarnessRepo,
@@ -232,6 +241,7 @@ pub fn capture_with_attrs(
     msg: &str,
     new_file: &mut NewFileAttrs<'_>,
     redefined: &BTreeSet<String>,
+    scanner: &Scanner,
 ) -> Result<Capture, CaptureError> {
     run(
         h,
@@ -247,6 +257,7 @@ pub fn capture_with_attrs(
         redefined,
         None,
         None,
+        Some(scanner),
     )
 }
 
@@ -278,7 +289,8 @@ pub(crate) struct Listed<'a> {
 pub(crate) const LISTED_REASON: &str =
     "listed in .fusorignore or left out of the checkout; never read, and its base kept";
 
-/// [`capture_with_attrs`] with `.fusorignore`'s paths taken out as `listed` says.
+/// [`capture_with_attrs`] with `.fusorignore`'s paths taken out as `listed` says: a listed
+/// path is never read, so never scanned. With no `scanner`, nothing is scanned.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn capture_listed(
     h: &HarnessRepo,
@@ -292,6 +304,7 @@ pub(crate) fn capture_listed(
     new_file: &mut NewFileAttrs<'_>,
     redefined: &BTreeSet<String>,
     listed: &Listed<'_>,
+    scanner: Option<&Scanner>,
 ) -> Result<Capture, CaptureError> {
     run(
         h,
@@ -307,6 +320,7 @@ pub(crate) fn capture_listed(
         redefined,
         None,
         Some(listed),
+        scanner,
     )
 }
 
@@ -341,6 +355,7 @@ pub fn capture_with_hook(
         &BTreeSet::new(),
         None,
         None,
+        None,
     )
 }
 
@@ -360,6 +375,7 @@ fn run(
     // Tests only: the device the walk takes as the root's.
     root_dev: Option<u64>,
     listed: Option<&Listed<'_>>,
+    scanner: Option<&Scanner>,
 ) -> Result<Capture, CaptureError> {
     // Only a capture that checks new files' attributes guards against changed
     // `.gitattributes` too (the snapshot of the user's tree).
@@ -427,6 +443,7 @@ fn run(
         guard_attrs,
         redefined: redefined.clone(),
         attrs_taint: Vec::new(),
+        scanner,
     };
     let walked = w
         .keep_base_paths(keep_base)
@@ -936,6 +953,8 @@ struct Walker<'a, 'h> {
     /// `.gitattributes` whose rules may convert content. While any is set, no new file is read
     /// and no changed tracked file is streamed.
     attrs_taint: Vec<String>,
+    /// What each streamed blob is scanned with (Ruling S11), if anything.
+    scanner: Option<&'h Scanner>,
 }
 
 /// The path a flag names, if any.
@@ -943,6 +962,7 @@ fn flag_path(f: &Flag) -> Option<&Path> {
     match f {
         Flag::CaptureRefused { path, .. }
         | Flag::SecretName { path }
+        | Flag::SecretContent { path, .. }
         | Flag::Symlink { path }
         | Flag::Oversize { path }
         | Flag::CrossDevice { path }
@@ -1832,7 +1852,10 @@ impl Walker<'_, '_> {
             Ok(mark)
         })()
         .map_err(|e| Skip::Fatal(Fatal::Write(e)))?;
+        let mut scan = SecretScan::new(self.scanner);
+        scan.push(&target);
         self.add(MODE_LINK, DataRef::Mark(mark), path);
+        self.flag_secret(path, scan);
         Ok(Some(true))
     }
 
@@ -1928,9 +1951,11 @@ impl Walker<'_, '_> {
             .begin_blob(len)
             .map_err(|e| Skip::Fatal(Fatal::Write(e)))?;
         let mut h = Hasher::blob(format, len);
+        let mut scan = SecretScan::new(self.scanner);
         let stream = &mut self.stream;
         let read = read_exact_len(&f, len, |b| {
             h.update(b);
+            scan.push(b);
             stream.payload(b).map_err(Fatal::Write)
         });
         // Whatever happened, the payload is completed to its declared length.
@@ -1943,7 +1968,43 @@ impl Walker<'_, '_> {
             return Err(Skip::Refuse("changed during capture".into()));
         }
         self.add(mode, DataRef::Mark(mark), path);
+        self.flag_secret(path, scan);
         Ok(Some(true))
+    }
+
+    /// Flags `path` [`Flag::SecretContent`] if its blob, as streamed, held a hit.
+    fn flag_secret(&mut self, path: &[u8], scan: SecretScan) {
+        if let Some(kind) = scan.finish() {
+            self.flag(Flag::SecretContent {
+                path: path_buf(path),
+                kind,
+            });
+        }
+    }
+}
+
+/// The scan of one streamed blob (Ruling S11): its bytes go through a redactor whose output
+/// is dropped, until the first hit is known. It stops taking bytes once a hit is held, so
+/// the hits it keeps are those of one chunk at most, however many secrets the blob holds.
+struct SecretScan(Option<fusor_secrets::StreamRedactor>);
+
+impl SecretScan {
+    fn new(scanner: Option<&Scanner>) -> SecretScan {
+        SecretScan(scanner.map(Scanner::stream))
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        if let Some(r) = &mut self.0
+            && r.hits_held() == 0
+        {
+            r.push(bytes);
+        }
+    }
+
+    /// The kind of the blob's first hit, if any. A PEM block with no footer still counts.
+    fn finish(self) -> Option<String> {
+        let (_, hits) = self.0?.finish();
+        hits.into_iter().next().map(|h| h.kind)
     }
 }
 
@@ -2021,6 +2082,7 @@ mod device_tests {
             &BTreeSet::new(),
             Some(u64::MAX),
             None,
+            None,
         )
         .unwrap();
         let base_tree = h.resolve(&format!("{base}^{{tree}}")).unwrap().unwrap();
@@ -2052,6 +2114,7 @@ mod device_tests {
             &mut |_| {},
             None,
             &BTreeSet::new(),
+            None,
             None,
             None,
         )
@@ -2095,6 +2158,7 @@ mod device_tests {
             None,
             &BTreeSet::new(),
             Some(u64::MAX),
+            None,
             None,
         );
         std::fs::set_permissions(&rules, std::os::unix::fs::PermissionsExt::from_mode(0o644))

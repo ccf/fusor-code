@@ -471,6 +471,14 @@ pub enum Flag {
     SecretName {
         path: PathBuf,
     },
+    /// A changed or new blob of a capture holds a secret the scanner finds (Ruling S11):
+    /// `kind` is the first hit's rule name or variable name, never the value. On the wire it
+    /// is `secret_kind`, since `kind` is the flag's own tag.
+    SecretContent {
+        path: PathBuf,
+        #[serde(rename = "secret_kind")]
+        kind: String,
+    },
     Symlink {
         path: PathBuf,
     },

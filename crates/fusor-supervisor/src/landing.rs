@@ -731,7 +731,8 @@ fn gitlink(c: &FileChange) -> bool {
 
 /// The flags that hold a `-p` `Final` landing (Rulings 53 and 68): an executable-class
 /// `ProtectedPath` and `InTreeProgram` (unless `approve_exec_config`), `RemovedTest`,
-/// `GateOverride` and `Filtered`, and `Submodule`, which no landing can write.
+/// `GateOverride` and `Filtered`, `Submodule`, which no landing can write, and
+/// `SecretContent` (Ruling S11), whatever `approve_exec_config` says.
 pub fn final_holds(flags: &[Flag], approve_exec_config: bool) -> Vec<Flag> {
     flags
         .iter()
@@ -741,7 +742,8 @@ pub fn final_holds(flags: &[Flag], approve_exec_config: bool) -> Vec<Flag> {
             Flag::RemovedTest { .. }
             | Flag::GateOverride
             | Flag::Filtered { .. }
-            | Flag::Submodule { .. } => true,
+            | Flag::Submodule { .. }
+            | Flag::SecretContent { .. } => true,
             _ => false,
         })
         .cloned()
@@ -4469,13 +4471,23 @@ mod tests {
                 path: "tests/a.rs".into(),
             },
             Flag::Symlink { path: "l".into() },
+            Flag::SecretContent {
+                path: "src/config.rs".into(),
+                kind: "aws_access_key_id".into(),
+            },
         ];
-        assert_eq!(final_holds(&flags, false).len(), 3);
+        assert_eq!(final_holds(&flags, false).len(), 4);
         assert_eq!(
             final_holds(&flags, true),
-            vec![Flag::RemovedTest {
-                path: "tests/a.rs".into()
-            }]
+            vec![
+                Flag::RemovedTest {
+                    path: "tests/a.rs".into()
+                },
+                Flag::SecretContent {
+                    path: "src/config.rs".into(),
+                    kind: "aws_access_key_id".into(),
+                },
+            ]
         );
     }
 

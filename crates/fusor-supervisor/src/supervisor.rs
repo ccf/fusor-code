@@ -2166,9 +2166,13 @@ impl Supervisor {
                 base.clone(),
                 self.limits.capture,
             );
-            let (ignore, pin) = (self.fusorignore.clone(), self.base_pin(id));
+            let (ignore, pin, scanner) = (
+                self.fusorignore.clone(),
+                self.base_pin(id),
+                self.scanner.clone(),
+            );
             let r = blocking(move || -> Result<fusor_git::Capture, String> {
-                snapshot::capture_task(&h, &user, &work, &b, &to_ref, caps, &ignore, &pin)
+                snapshot::capture_task(&h, &user, &work, &b, &to_ref, caps, &ignore, &pin, &scanner)
                     .map_err(|e| e.to_string())
             })
             .await
@@ -2345,15 +2349,16 @@ impl Supervisor {
             let _ = self.append(&mut st, &JournalEntry::SampleDraw { task: id, drawn });
             drawn
         };
-        let (h, b, hd, br, fl, lim) = (
+        let (h, b, hd, br, fl, lim, sc) = (
             self.harness.clone(),
             base.clone(),
             head.clone(),
             brief.clone(),
             flags.to_vec(),
             self.limits.clone(),
+            self.scanner.clone(),
         );
-        let built = blocking(move || packet::build(&h, &b, &hd, &br, &fl, sample, &lim))
+        let built = blocking(move || packet::build(&h, &b, &hd, &br, &fl, sample, &lim, &sc))
             .await
             .unwrap_or_else(|| {
                 Err(PacketError::Git(GitError::Refused(
