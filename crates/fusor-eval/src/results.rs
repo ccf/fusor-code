@@ -50,6 +50,10 @@ pub struct ResultRow {
     pub approve_exec_config: bool,
     /// The result's `fusor.delegation`: `on`, `off: --no-delegate` or `off: <reason>`.
     pub delegation: Option<String>,
+    /// The result's `fusor.outcome.needs_you`: the run left something for a person, such as
+    /// failed final gates or a held landing, though its turn completed. `None` when the
+    /// result does not say (a run without delegation).
+    pub needs_you: Option<bool>,
 }
 
 impl ResultRow {
@@ -75,6 +79,7 @@ impl ResultRow {
             prior_error_class: None,
             approve_exec_config: false,
             delegation: None,
+            needs_you: None,
         }
     }
 }

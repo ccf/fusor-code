@@ -9,9 +9,10 @@
 //!    session, as one gate run at the tip with the next `<n>`, `task: None`, and its logs
 //!    stored as lead blobs labelled `gate_log`. `GateRun` is journalled first, `FinalGates`
 //!    after.
-//! 3. **On a failure** (Ruling 54), the first time, a lead-owned plan step naming the failing
-//!    commands, and an event that wakes the lead; when the lead ends its turn again, the
-//!    sequence runs once more, and a second failure ends the run with nothing landed.
+//! 3. **On a failure** (Ruling 54), for each of `Limits.final_gate_fix_rounds` fix rounds (one
+//!    by default), a lead-owned plan step naming the failing commands, and an event that wakes
+//!    the lead; when the lead ends its turn again, the sequence runs once more. A failure
+//!    after the last fix round ends the run with nothing landed.
 //! 4. **The `Final` landing** of the tip, which runs at once: Held `Requested` under
 //!    `--land hold`, and Held on the union of the merged flags (Rulings 53 and 68). The user
 //!    settles it, with `fusor land`; the lead is not woken for it. A `Final` refused because
@@ -55,7 +56,8 @@ pub struct RunReport {
     pub held: Vec<LandingId>,
     /// Landings left Tree moved.
     pub tree_moved: Vec<LandingId>,
-    /// The final gates failed twice, or once with no lead to fix them: nothing landed.
+    /// The final gates failed after the last fix round (the second failure, by default), or
+    /// with no lead to fix them: nothing landed.
     pub final_gates_failed: bool,
     /// The supervisor stopped on a journal failure (Ruling 63): `-p` exits `FAILED`.
     pub stopped: bool,
@@ -258,13 +260,13 @@ impl Supervisor {
             (passed, failing) = (p, f);
         }
         if !passed {
-            let first = {
+            // Each failure up to the limit is a fix round for the lead (final review m3).
+            let round = {
                 let mut st = lock(&self.state);
-                st.end.failures += 1;
-                st.end.failures == 1
+                fix_round(&mut st.end.failures, self.limits.final_gate_fix_rounds)
             };
-            if with_lead && first {
-                self.final_gates_failed_event(&failing);
+            if with_lead && let Some(last) = round {
+                self.final_gates_failed_event(&failing, last);
                 return EndStep::NeedsLead;
             }
             let mut st = lock(&self.state);
@@ -454,16 +456,21 @@ impl Supervisor {
     /// Ruling 54's first final-gate failure: a lead-owned step naming the failing commands
     /// and an event that wakes the lead. The commands are the lead's own acceptance
     /// commands; the logs are named only by their pointers, which read back enveloped.
-    fn final_gates_failed_event(&self, failing: &[String]) {
+    /// `last`: this is the last fix round, so another failure ends the run.
+    fn final_gates_failed_event(&self, failing: &[String], last: bool) {
         let list = failing
             .iter()
             .map(|c| format!("`{c}`"))
             .collect::<Vec<_>>()
             .join(", ");
+        let then = if last {
+            "if they fail again, the run ends with nothing landed"
+        } else {
+            "if they fail again, you get another fix round"
+        };
         let step = self.add_lead_step(&format!(
             "Fix the final gates: these acceptance commands failed at the integration tip: \
-             {list}. End your turn when done; the final gates run once more, and a second \
-             failure ends the run with nothing landed."
+             {list}. End your turn when done; the final gates run once more, and {then}."
         ));
         let logs: Vec<String> = self
             .store
@@ -486,10 +493,9 @@ impl Supervisor {
         if let Some(step) = step {
             text.push_str(&format!(" Lead-owned plan step {step} tracks the fix."));
         }
-        text.push_str(
-            " Fix it, then end your turn: the final gates run once more, and a second failure \
-             ends the run with nothing landed.",
-        );
+        text.push_str(&format!(
+            " Fix it, then end your turn: the final gates run once more, and {then}."
+        ));
         if !logs.is_empty() {
             text.push_str(&format!(
                 " The logs are stored; read them with ReadStored: {}.",
@@ -618,6 +624,16 @@ impl Supervisor {
     }
 }
 
+/// Counts one more final-gate failure in `failures` and says whether it gets a fix round
+/// for the lead under a limit of `rounds`: `Some(last)`, with `last` when it is the final
+/// one, or `None` when the rounds are used up. It decides from the count before this
+/// failure, so a limit at `u8::MAX` still ends, though the count saturates there (PR #61).
+fn fix_round(failures: &mut u8, rounds: u8) -> Option<bool> {
+    let before = *failures;
+    *failures = failures.saturating_add(1);
+    (before < rounds).then(|| before + 1 == rounds)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -636,5 +652,31 @@ mod tests {
             ..RunReport::default()
         };
         assert!(stopped.needs_you());
+    }
+
+    #[test]
+    fn fix_rounds_end_at_the_limit_for_every_limit() {
+        // PR #61 Greptile: a saturating counter at the type's maximum must still end.
+        for rounds in [0u8, 1, 2, 254, u8::MAX] {
+            let mut failures = 0u8;
+            let mut given = Vec::new();
+            for _ in 0..300 {
+                match fix_round(&mut failures, rounds) {
+                    Some(last) => given.push(last),
+                    None => break,
+                }
+            }
+            assert_eq!(given.len(), usize::from(rounds), "rounds {rounds}");
+            // Only the last round given says so.
+            for (i, last) in given.iter().enumerate() {
+                assert_eq!(
+                    *last,
+                    i + 1 == usize::from(rounds),
+                    "rounds {rounds}, round {i}"
+                );
+            }
+            // Once used up, they stay used up.
+            assert_eq!(fix_round(&mut failures, rounds), None, "rounds {rounds}");
+        }
     }
 }

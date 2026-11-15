@@ -653,6 +653,9 @@ fn record_result(row: &mut ResultRow, v: &Value) {
         .and_then(|o| o.get("error_class"))
         .and_then(Value::as_str);
     let kind = outcome.and_then(|o| o.get("kind")).and_then(Value::as_str);
+    row.needs_you = outcome
+        .and_then(|o| o.get("needs_you"))
+        .and_then(Value::as_bool);
     row.error_class = match (class, kind) {
         (Some(c), _) => Some(c.to_owned()),
         (None, Some(k)) if k != "completed" => Some(k.to_owned()),
@@ -1023,5 +1026,30 @@ fn run_swebench_task(
             failed_before_agent(&mut row, failure_class("testbed_failed"));
             row
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_result_that_needs_you_says_so_on_the_row() {
+        // Final review m4: a completed run that landed nothing has no error class, so the row
+        // keeps `needs_you` to say it.
+        let v = json!({
+            "type": "result",
+            "subtype": "success",
+            "fusor": {"outcome": {"kind": "completed", "exit_code": 7, "needs_you": true}},
+        });
+        let mut row = ResultRow::new("t", "arm");
+        record_result(&mut row, &v);
+        assert_eq!(row.error_class, None);
+        assert_eq!(row.needs_you, Some(true));
+        let lead_only = json!({"type": "result", "fusor": {"outcome": {"kind": "completed"}}});
+        let mut row = ResultRow::new("t", "arm");
+        record_result(&mut row, &lead_only);
+        assert_eq!(row.needs_you, None);
     }
 }

@@ -627,6 +627,39 @@ async fn reject_and_answer_wait_for_the_rebased_packet() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn take_over_waits_for_the_rebased_packet() {
+    // Carried since Task 17: while the fresh packet is built the task is in flight, and a
+    // take_over would leave the late result to land on a task the lead took over. It is
+    // neither offered nor accepted until the packet is delivered.
+    let h = with_lines(Opts::default()).await;
+    let release = rebased_packet_held(&h).await;
+    // An action not valid now names those that are: take_over is not among them.
+    let out = review(&h, "keep_superseded", "t2", json!({})).await;
+    assert!(
+        out.is_error && out.content.contains("valid actions:"),
+        "{}",
+        out.content
+    );
+    assert!(!out.content.contains("take_over"), "{}", out.content);
+    // Refused by the in-flight guard itself, which runs before the valid-actions check and
+    // names why (final-fixes review m2), not only as an action not valid now.
+    let out = review(&h, "take_over", "t2", json!({})).await;
+    assert!(out.is_error, "take_over during the build: {}", out.content);
+    assert!(
+        out.content.contains("is not available for t2 yet"),
+        "{}",
+        out.content
+    );
+    assert_eq!(h.sup.task_state(TaskId(2)), Some(TaskState::Review));
+    let before = t2_results(&h);
+    release.notify_one();
+    until("the fresh packet", || t2_results(&h) > before).await;
+    let out = review(&h, "take_over", "t2", json!({})).await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(h.sup.task_state(TaskId(2)), Some(TaskState::Takeover));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn cancel_and_restart_work_while_the_rebased_packet_is_built() {
     for restart in [false, true] {
         let h = with_lines(Opts::default()).await;

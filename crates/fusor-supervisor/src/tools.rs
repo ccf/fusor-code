@@ -462,8 +462,10 @@ pub(crate) fn valid_actions(sup: &Supervisor, st: &State, t: &Task) -> Vec<&'sta
                 // again over the result's own (Task 17).
                 "accept" => t.delivered,
                 // A Query is never taken over: the lead can read at the base itself, and
-                // Takeover leads to the merge queue (Task 15).
-                "take_over" => t.brief.kind != TaskKind::Query,
+                // Takeover leads to the merge queue (Task 15). Nor is a task whose driver is
+                // still in flight, such as the merge queue building a rebased packet: its
+                // late result would land on the taken-over task (carried since Task 17).
+                "take_over" => t.brief.kind != TaskKind::Query && !in_flight(t),
                 _ => true,
             };
             match machine::next(t.state, &ev, &mut c, &t.cx, &sup.limits) {

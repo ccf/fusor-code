@@ -310,6 +310,8 @@ pub struct Supervisor {
     pub(crate) end_lock: tokio::sync::Mutex<()>,
     /// Run by the end of the run once its final gates pass, before the Final, for tests.
     pub(crate) after_final_gates: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Run inside each reap of a task's marked processes, before it scans, for tests.
+    reap_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// A test hook run at a point in a task's driver.
@@ -519,6 +521,7 @@ impl Supervisor {
             landings: crate::landing::Landings::live(weak.clone(), landing_ctx),
             end_lock: tokio::sync::Mutex::new(()),
             after_final_gates: Mutex::new(None),
+            reap_hook: Mutex::new(None),
             lead: deps.lead,
         });
         sup.spawn_queue();
@@ -607,6 +610,13 @@ impl Supervisor {
         if let Some(t) = lock(&self.state).tasks.get_mut(&task) {
             t.generation += 1;
         }
+    }
+
+    /// Runs `f` inside each reap of a task's marked processes, before it scans, for tests: a
+    /// panic there stands for a reap that failed.
+    #[doc(hidden)]
+    pub fn set_reap_for_tests(&self, f: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *lock(&self.reap_hook) = f;
     }
 
     /// Runs `hook` before each task's first capture of a Report Done (Edit) or its citation
@@ -1817,9 +1827,18 @@ impl Supervisor {
             (t.dir.clone(), t.mark.clone(), t.claimed_at, t.brief.kind)
         };
         let Some(mark) = mark else { return Next::Done };
-        let reaped = self.reap_own(&dir, &mark).await;
+        // A reap that failed refuses the capture as a foreign process does (fail closed).
+        let (reaped, check_failed) = match self.reap_own(&dir, &mark).await {
+            Ok(r) => (r, None),
+            Err(e) => (reap::Reaped::default(), Some(e)),
+        };
+        // What it killed before the capture is journalled too, as a gate run journals its
+        // kills (final coverage review).
+        for e in killed_entries(id, &reaped) {
+            let _ = self.journal(&e);
+        }
         self.journal_leftovers(id, &reaped, true);
-        if refuses_capture(&reaped, claimed_at) {
+        if check_failed.is_some() || refuses_capture(&reaped, claimed_at) {
             let ev = if self.attended {
                 Event::ForeignProcess
             } else {
@@ -1834,16 +1853,20 @@ impl Supervisor {
             if state == TaskState::Parked {
                 self.parked(id, "foreign_process");
             }
-            let pids: Vec<String> = reaped
+            let mut pids: Vec<String> = reaped
                 .spared
                 .iter()
                 .map(|f| f.pid.as_raw_nonzero().get().to_string())
                 .collect();
-            let cmds: String = reaped
+            let mut cmds: String = reaped
                 .spared
                 .iter()
                 .map(|f| format!("{}: {}\n", f.pid.as_raw_nonzero().get(), f.cmd))
                 .collect();
+            if let Some(e) = check_failed {
+                pids.push("unknown".into());
+                cmds.push_str(&format!("{e}\n"));
+            }
             self.hand_back(
                 id,
                 state,
@@ -1987,8 +2010,10 @@ impl Supervisor {
             None => return,
         };
         let Some(mark) = mark else { return };
-        let reaped = self.reap_own(&dir, &mark).await;
-        self.journal_leftovers(id, &reaped, false);
+        match self.reap_own(&dir, &mark).await {
+            Ok(reaped) => self.journal_leftovers(id, &reaped, false),
+            Err(e) => tracing::warn!(task = %id, "{e}"),
+        }
     }
 
     /// Journals what a reap of task `id` left: spared processes and failed kills, and, with
@@ -2001,12 +2026,28 @@ impl Supervisor {
 
     /// Kills and reaps the processes carrying the task's mark (Ruling 73); what is left in
     /// the task directory is spared. Fusor's own forks that have not executed are never
-    /// counted (`reap`'s own-fork rule).
-    pub(crate) async fn reap_own(&self, dir: &Path, mark: &Arc<TaskMark>) -> reap::Reaped {
+    /// counted (`reap`'s own-fork rule). An error when the reap itself failed (its blocking
+    /// task panicked): what runs in the directory is then unknown, and a capture refuses it
+    /// rather than read it as nothing found (final coverage review).
+    pub(crate) async fn reap_own(
+        &self,
+        dir: &Path,
+        mark: &Arc<TaskMark>,
+    ) -> Result<reap::Reaped, String> {
         let (d, m) = (dir.to_path_buf(), mark.clone());
-        blocking(move || reap::kill_marked_in(&d, m.mark(), &[&m]))
-            .await
-            .unwrap_or_default()
+        let hook = lock(&self.reap_hook).clone();
+        blocking(move || {
+            if let Some(f) = hook {
+                f();
+            }
+            reap::kill_marked_in(&d, m.mark(), &[&m])
+        })
+        .await
+        .ok_or_else(|| {
+            "the process check failed, so whether processes still run in the task directory \
+             is unknown"
+                .to_owned()
+        })
     }
 
     /// Capture, flags, gates and the packet for task `id` in Gates.
@@ -2474,9 +2515,8 @@ impl Supervisor {
             Some(&|m: &str, id: (u64, u64), b: (i64, u32)| self.journal_mark(m, id, b)),
         )
         .await;
-        if token.is_cancelled() {
-            return None;
-        }
+        // A cancelled run's leftovers and cleanup errors are journalled all the same, as the
+        // final gates journal theirs (final review m2); only its result is dropped.
         for f in r
             .leftovers
             .iter()
@@ -2503,6 +2543,9 @@ impl Supervisor {
                 n,
                 error: e.clone(),
             });
+        }
+        if token.is_cancelled() {
+            return None;
         }
         Some(r)
     }
@@ -3281,6 +3324,21 @@ pub(crate) fn leftover_entries(
         );
     }
     out
+}
+
+/// The `ProcessLeftover` records of the processes task `id`'s reap killed, each marked as a
+/// gate run records its kills.
+pub(crate) fn killed_entries(id: TaskId, reaped: &reap::Reaped) -> Vec<JournalEntry> {
+    reaped
+        .killed
+        .iter()
+        .map(|f| JournalEntry::ProcessLeftover {
+            task: Some(id),
+            pid: f.pid.as_raw_nonzero().get(),
+            cmd: f.cmd.clone(),
+            marked: f.marked.is_some(),
+        })
+        .collect()
 }
 
 /// The unreadable processes of a reap that may be the task's.

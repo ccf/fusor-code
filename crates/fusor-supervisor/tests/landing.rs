@@ -1178,6 +1178,74 @@ async fn landing_after_user_commit_on_same_branch_lands() {
     assert_eq!(user_file(&h, "README.md").as_deref(), Some("mine\n"));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn delegating_after_a_user_commit_builds_on_the_new_head() {
+    // Review Focus 9's delegation half (final coverage review m4): the user commits in their
+    // repo mid-session, then the lead delegates. The snapshot is taken on the new HEAD, the
+    // task is based on its tree, and it runs to a merge.
+    let h = H::new(Opts::default()).await;
+    fs::write(h.repo.user.join("README.md"), "mine\n").unwrap();
+    ugit(&h, &["commit", "-q", "-am", "mine"]);
+    let head = GitSha::parse(ugit(&h, &["rev-parse", "HEAD"]).trim()).unwrap();
+    // An edit left uncommitted, so the snapshot is a commit of its own on top of HEAD.
+    fs::write(h.repo.user.join("README.md"), "mine, edited\n").unwrap();
+    let before = h.journal().len();
+    merge(&h, "t1", &[("a.txt", "a\n")]).await;
+    let j = h.journal();
+    let new = &j[before..];
+    let (snapshot, synced_tree, ungated) = new
+        .iter()
+        .find_map(|e| match e {
+            JournalEntry::Snapshot {
+                commit,
+                synced_tree,
+                ungated_commit,
+            } => Some((commit.clone(), synced_tree.clone(), ungated_commit.clone())),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no snapshot before the delegation: {new:?}"));
+    let parent = h
+        .repo
+        .harness
+        .resolve(&format!("{snapshot}^"))
+        .unwrap()
+        .expect("the snapshot has a parent");
+    assert_eq!(parent, head, "the snapshot is not on the new HEAD");
+    // The snapshot reaches the integration tip as the lead's ungated commit (Ruling 33),
+    // which the task is claimed from.
+    let ungated = ungated.unwrap_or_else(|| panic!("the new HEAD was not synced: {new:?}"));
+    let base = new
+        .iter()
+        .find_map(|e| match e {
+            JournalEntry::TaskClaimed {
+                task: TaskId(1),
+                envelope,
+                ..
+            } => Some(envelope.base_sha.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        base, ungated,
+        "the task is not based on the synced snapshot"
+    );
+    let tree_of = |c: &GitSha| {
+        h.repo
+            .harness
+            .resolve(&format!("{c}^{{tree}}"))
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(tree_of(&base), synced_tree);
+    assert_eq!(tree_of(&snapshot), synced_tree);
+    assert_eq!(
+        blob_at(&h, &base, "README.md").as_deref(),
+        Some("mine, edited\n")
+    );
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Merged));
+    assert_eq!(blob_at(&h, &tip(&h), "a.txt").as_deref(), Some("a\n"));
+}
+
 /// The tool `name` of `sup`, called with `ctx`.
 async fn tool_of(
     sup: &Arc<Supervisor>,

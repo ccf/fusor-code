@@ -31,7 +31,7 @@ use fusor_provider::models::{Choice, OverrideError, choose, opusplan_note};
 use fusor_provider::pricing::PriceTable;
 use fusor_provider::retry::{RetryPolicy, SystemClock};
 use fusor_store::{SessionId, SessionStore, StoreError};
-use fusor_supervisor::landing::LandingState;
+use fusor_supervisor::landing::{self, LandingState, PendingMerge};
 use fusor_supervisor::queue::QueueDeps;
 use fusor_supervisor::reconcile::{self, ReconcileReport};
 use fusor_supervisor::{
@@ -973,23 +973,54 @@ async fn drive(plan: Plan) -> u8 {
     drop(session);
 
     let summary = summarize(Summary::from_session(&store, &id, &prices), &meter);
+    // The merges the run left with no landing record: its final gates failed, its Final was
+    // refused or it was interrupted (final review M1).
+    let pending = match &report {
+        Some(_) => pending_merges(&store, &id),
+        None => Vec::new(),
+    };
+    let landings = match (&report, &sup) {
+        (Some(_), Some(sup)) => sup.landings().list(),
+        _ => Vec::new(),
+    };
     let run = RunInfo {
         delegation: &delegation,
         approve_exec_config,
         report: report.as_ref(),
+        landings: &landings,
+        pending: &pending,
     };
     print_result(format, &outcome, &id, duration_ms, &summary, &prices, &run);
     if let (Some(r), Some(sup)) = (&report, &sup) {
-        for line in report_notes(r, sup, &id.tag()) {
+        for line in report_notes(r, sup, &id.tag(), &pending) {
             eprintln!("fusor: {line}");
         }
     }
     output::exit_code(&outcome, report.as_ref())
 }
 
+/// The merges the session `id`'s journal records with no landing to cover them, as `fusor
+/// land list` lists them. None when the journal cannot be read: the run's own notes then
+/// still say why nothing landed.
+fn pending_merges(store: &SessionStore, id: &SessionId) -> Vec<PendingMerge> {
+    let Ok(records) = store.read_journal(id) else {
+        return Vec::new();
+    };
+    let entries: Vec<_> = records.into_iter().map(|r| r.entry).collect();
+    landing::journal_landings(&entries)
+        .map(|j| j.pending)
+        .unwrap_or_default()
+}
+
 /// What the run left for a person, one line each, for stderr.
-/// `tag` is the lead session's, which addresses its landings (Ruling 60).
-fn report_notes(r: &RunReport, sup: &Supervisor, tag: &str) -> Vec<String> {
+/// `tag` is the lead session's, which addresses its landings (Ruling 60). `pending`: the
+/// merges no landing records.
+fn report_notes(
+    r: &RunReport,
+    sup: &Supervisor,
+    tag: &str,
+    pending: &[PendingMerge],
+) -> Vec<String> {
     let mut out = Vec::new();
     if r.stopped {
         out.push(
@@ -1020,6 +1051,14 @@ fn report_notes(r: &RunReport, sup: &Supervisor, tag: &str) -> Vec<String> {
     }
     if let Some(why) = &r.final_refused {
         out.push(format!("the final landing was refused: {why}"));
+    }
+    if !pending.is_empty() {
+        let tasks: Vec<_> = pending.iter().map(|p| p.task).collect();
+        out.push(format!(
+            "merged but not landed: {}; `fusor land list` shows them, then `fusor land \
+             reconcile` records each as a held landing that `fusor land apply <address>` lands",
+            ids(&tasks)
+        ));
     }
     for l in sup.landings().list() {
         let reported = r.held.contains(&l.id) || r.tree_moved.contains(&l.id);
@@ -1229,6 +1268,8 @@ mod tests {
             delegation: "off: --no-delegate",
             approve_exec_config: false,
             report: None,
+            landings: &[],
+            pending: &[],
         };
         let v = output::result_json(&outcome, &id, 5, &s, &prices, &run);
         assert_eq!(v["total_cost_usd"], json!(0.0123), "{v:#}");

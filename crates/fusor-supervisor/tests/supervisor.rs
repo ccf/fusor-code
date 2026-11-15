@@ -1841,6 +1841,16 @@ async fn a_failed_gate_run_journal_write_runs_nothing() {
 
 /// Starts a task whose gate runs `sleep 300`, and returns once the sleep runs.
 async fn gate_sleeping(h: &H, exec: &Arc<common::hooks::HookExec>) -> std::path::PathBuf {
+    gate_running(h, exec, "sleep 300").await
+}
+
+/// Starts a task whose gate runs `command`, which must end in a long sleep, and returns once
+/// a process runs in the gate directories.
+async fn gate_running(
+    h: &H,
+    exec: &Arc<common::hooks::HookExec>,
+    command: &str,
+) -> std::path::PathBuf {
     let (tx, rx) = mpsc::channel::<()>();
     let tx = std::sync::Mutex::new(Some(tx));
     *exec.on_run.lock().unwrap() = Some(Box::new(move |_| {
@@ -1850,7 +1860,7 @@ async fn gate_sleeping(h: &H, exec: &Arc<common::hooks::HookExec>) -> std::path:
     }));
     h.router.sidekick("t1", writes_done("ok"));
     let mut b = done_brief();
-    b.acceptance[0].command = "sleep 300".into();
+    b.acceptance[0].command = command.into();
     // Long enough that only the cancel or the stop can end it within the test's wait.
     b.acceptance[0].timeout_s = 300;
     let s = h.add_step("x").await;
@@ -1895,6 +1905,63 @@ async fn cancel_kills_the_tasks_gate_processes() {
         .await;
     assert!(!out.is_error, "{}", out.content);
     gone(&gates).await;
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Cancelled));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_gate_run_still_journals_its_cleanup_failure() {
+    // Final review m2: the cancel was checked before the run's records were written.
+    let exec = Arc::new(common::hooks::HookExec::default());
+    let h = H::new(Opts {
+        exec: Some(exec.clone()),
+        ..Opts::default()
+    })
+    .await;
+    // A directory the run cannot remove: its cleanup fails. The marker is written once the
+    // directory is locked, and the cancel waits for it (PR #61): a process in the gate
+    // directory alone may still be the shell before `chmod` runs.
+    let set_up = tempfile::tempdir().unwrap();
+    let locked = set_up.path().join("locked");
+    let gates = gate_running(
+        &h,
+        &exec,
+        &format!(
+            "mkdir -p locked/x && chmod 000 locked && touch '{}' && sleep 300",
+            locked.display()
+        ),
+    )
+    .await;
+    let end = std::time::Instant::now() + Duration::from_secs(30);
+    while !locked.exists() {
+        assert!(
+            std::time::Instant::now() < end,
+            "the gate never locked its directory"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let out = h
+        .tool(
+            "Delegate",
+            json!({"action": "cancel", "task": "t1", "reason": "stop"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    gone(&gates).await;
+    let cleanup_failed = |j: &[JournalEntry]| {
+        j.iter()
+            .any(|e| matches!(e, JournalEntry::GateCleanupFailed { .. }))
+    };
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while !cleanup_failed(&h.journal()) && std::time::Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = Command::new("chmod")
+        .arg("-R")
+        .arg("u+rwx")
+        .arg(&gates)
+        .status();
+    let j = h.journal();
+    assert!(cleanup_failed(&j), "{j:?}");
     assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Cancelled));
 }
 
@@ -2077,6 +2144,149 @@ async fn a_blocked_run_reaps_a_marked_process_that_left_its_group() {
         left.is_empty(),
         "left running after the blocked report: {left:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_done_report_kills_a_marked_process_that_left_its_group_then_captures() {
+    // Review Focus 7 at the supervisor (final coverage review M1): a child that left the
+    // session's process group (setsid) but keeps the task's marker is killed before the
+    // capture, which then goes ahead without anything it would have written; its kill is
+    // journalled, as a gate run's are. The escapee writes `late.txt` once the capture is
+    // about to start (a trigger the before-capture hook makes): only a live one can.
+    let h = H::new(Opts::default()).await;
+    let trigger = tempfile::tempdir().unwrap();
+    let go = trigger.path().join("go");
+    let escapee = format!(
+        "use POSIX; POSIX::setsid();\n\
+         open(my $f, '>', 'escapee.pid.tmp'); print $f $$; close $f;\n\
+         rename 'escapee.pid.tmp', 'escapee.pid';\n\
+         until (-e '{}') {{ select(undef, undef, undef, 0.02) }}\n\
+         open(my $g, '>', 'late.txt'); print $g \"late\\n\"; close $g;\n\
+         exec 'sleep', '300';\n",
+        go.display()
+    );
+    let spawn = "perl escapee.pl >/dev/null 2>&1 </dev/null &\n\
+                 while [ ! -s escapee.pid ]; do sleep 0.1; done\n";
+    h.router.sidekick(
+        "t1",
+        vec![
+            call(
+                "w0",
+                "Write",
+                json!({"file_path": "escapee.pl", "content": escapee}),
+            ),
+            call(
+                "w1",
+                "Write",
+                json!({"file_path": "spawn.sh", "content": spawn}),
+            ),
+            call("b0", "Bash", json!({"command": "sh spawn.sh"})),
+            call(
+                "w2",
+                "Write",
+                json!({"file_path": "done.txt", "content": "done\n"}),
+            ),
+            call("r1", "Report", report("done")),
+        ],
+    );
+    let work = h.task_dir(1).join("work");
+    let (w, g) = (work.clone(), go.clone());
+    h.sup.set_before_capture(Box::new(move |_| {
+        let (w, g) = (w.clone(), g.clone());
+        Box::pin(async move {
+            let Ok(pid) = fs::read_to_string(w.join("escapee.pid")) else {
+                return;
+            };
+            let pid: i32 = pid.trim().parse().unwrap();
+            fs::write(&g, "").unwrap();
+            // A live escapee writes at once; a killed one never does. Bounded either way.
+            let end = std::time::Instant::now() + Duration::from_secs(10);
+            // SAFETY: signal 0 only checks that the process exists.
+            while !w.join("late.txt").exists()
+                && unsafe { libc::kill(pid, 0) } == 0
+                && std::time::Instant::now() < end
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    }));
+    let mut b = done_brief();
+    b.files
+        .extend(["spawn.sh".into(), "escapee.pl".into(), "escapee.pid".into()]);
+    let ev = run_one(&h, &b).await;
+    let dir = h.task_dir(1);
+    let pid: i32 = fs::read_to_string(work.join("escapee.pid"))
+        .expect("the escaping child never started")
+        .trim()
+        .parse()
+        .unwrap();
+    let left = reap::processes_in(&dir, &[]).found;
+    for f in &left {
+        // SAFETY: SIGKILL to a process this test's sidekick started.
+        unsafe { libc::kill(f.pid.as_raw_nonzero().get(), libc::SIGKILL) };
+    }
+    assert!(go.exists(), "the capture hook never ran");
+    // The capture went ahead: the result is in Review, with the task's work and nothing the
+    // escapee would have written after the report.
+    assert!(header(&ev).contains("state=\"review\""), "{ev}");
+    assert!(header(&ev).contains("1=pass"), "{ev}");
+    let j = h.journal();
+    let captured: Vec<String> = j
+        .iter()
+        .filter_map(|e| match e {
+            JournalEntry::TaskResult { result, .. } => Some(result),
+            _ => None,
+        })
+        .flat_map(|r| {
+            r.review
+                .diffstat
+                .iter()
+                .map(|d| d.path.display().to_string())
+        })
+        .collect();
+    assert!(captured.contains(&"done.txt".to_owned()), "{captured:?}");
+    assert!(
+        !captured.contains(&"late.txt".to_owned()),
+        "the escapee's late write was captured: {captured:?}"
+    );
+    assert!(
+        !work.join("late.txt").exists(),
+        "the escapee outlived the reap"
+    );
+    assert!(left.is_empty(), "left running after the report: {left:?}");
+    assert!(
+        j.iter().any(|e| matches!(
+            e,
+            JournalEntry::ProcessLeftover { task: Some(TaskId(1)), pid: p, marked: true, .. }
+                if *p == pid
+        )),
+        "the kill of {pid} was not journalled: {j:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panicked_reap_refuses_the_capture() {
+    // Final coverage review: a reap that panicked must not read as one that found nothing,
+    // so Report Done does not capture (fail closed).
+    let h = H::new(Opts::default()).await;
+    h.sup
+        .set_reap_for_tests(Some(Arc::new(|| panic!("the reap fails, for the test"))));
+    h.router.sidekick("t1", writes_done("ok"));
+    let ev = run_one(&h, &done_brief()).await;
+    h.sup.set_reap_for_tests(None);
+    assert!(header(&ev).contains("status=\"blocked\""), "{ev}");
+    assert!(ev.contains("process check failed"), "{ev}");
+    // Nothing was captured, so no gates ran and no result carries work.
+    let j = h.journal();
+    assert!(
+        !j.iter().any(|e| match e {
+            JournalEntry::GateRun { .. } => true,
+            JournalEntry::TaskResult { result, .. } => result.head_sha.is_some(),
+            _ => false,
+        }),
+        "{j:?}"
+    );
+    assert_ne!(h.sup.task_state(TaskId(1)), Some(TaskState::Review));
 }
 
 /// A sink that keeps what it stores and names it by a running number.

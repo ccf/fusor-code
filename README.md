@@ -79,7 +79,15 @@ the repo has it; otherwise Fusor refuses and lists the candidates.
   landed. It only reads the session journals: it takes no lock, runs no
   reconcile, kills nothing, and changes no journal, landing or file in your
   tree. A session that stopped mid-landing, or is still running one, shows as
-  needing reconcile.
+  needing reconcile. A merge that no landing records yet, because its run's
+  final gates failed, its final landing was refused or the run was interrupted,
+  is listed as pending, with no address and with why its run did not land it.
+  A refused final landing is listed with the reason it was refused.
+- `fusor land reconcile` cleans up after the repo's ended sessions, as `apply`
+  and `revert` do first, and prints the listing. It records each pending merge
+  as a held landing with an address, and lands, applies and reverts nothing.
+  It leaves alone a session another Fusor process is using, names it on
+  stderr and still exits 0. It exits 1 only when reconcile failed.
 - `fusor land apply <landing>` lands a held or tree-moved landing. On a
   landing held for its flags or by `--land hold`, it first prints what applying
   it approves.
@@ -91,7 +99,10 @@ the repo has it; otherwise Fusor refuses and lists the candidates.
 
 `apply` and `revert` first clean up after sessions that ended mid-flight, as
 `fusor -p` does at its start, and refuse a landing of a session that is still
-running: resolve it in the running session.
+running: resolve it in the running session. They act only on a landing that
+existed before that cleanup: one it has just recorded is printed as the listing
+shows it, nothing is done to it, and the command exits 7. Run the command again
+to act on it.
 
 Task checkouts live under the tasks root: `$FUSOR_TASKS_DIR`, else
 `$XDG_STATE_HOME/fusor/tasks`, else `~/.local/state/fusor/tasks`. Fusor refuses
@@ -101,6 +112,18 @@ naming the setting to change.
 Exit codes: 0 done, 1 failed, 2 usage, 3 untrusted project, 4 paused, 5 turn or
 spend limit reached, 6 refused, 7 the run left something for you (a parked
 task, a held or unwritten landing, or failed final gates), 130 interrupted.
+
+With delegation, the `--output-format json` result says what the run left for
+you under `fusor.outcome`: `needs_you` is true when it exits 7, and `left`
+names why. `left.parked` and `left.queued` list the tasks parked or still in
+the merge queue. `left.landings` lists the landings left held, tree-moved,
+interrupted or queued, each with its `address` for `fusor land`, its `state`
+and, when held, its `reason`. `left.pending` lists the merged tasks that no
+landing records yet, each with why its run did not land it (`not_landed`).
+`left.final_gates_failed`, `left.final_refused` (the reason, or null) and
+`left.stopped` say whether the final gates failed, the final landing was
+refused or the supervisor stopped. A run whose turn completed keeps `subtype:
+success` and `fusor.outcome.kind: completed` even when it exits 7.
 
 ## Costs
 

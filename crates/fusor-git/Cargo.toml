@@ -19,7 +19,8 @@ unicode-normalization.workspace = true
 
 [features]
 # Exposes `LandingLock::for_tests`, `capture_with_hook`, `land::apply_with_hooks` with
-# `LandHooks`, `HarnessRepo::open_or_create_with_probe` and `UserRepo::discover_with` to tests.
+# `LandHooks`, `HarnessRepo::open_or_create_with_probe`, `UserRepo::discover_with` and
+# `HarnessRepo::fail_is_ancestor_for_tests` to tests.
 test-util = []
 
 [dev-dependencies]

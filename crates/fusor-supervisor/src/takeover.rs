@@ -262,7 +262,12 @@ impl Supervisor {
             }
         }
         if let Some(mark) = mark {
-            let reaped = self.reap_own(&dir, &mark).await;
+            let reaped = self.reap_own(&dir, &mark).await.map_err(|e| {
+                format!(
+                    "TaskReview finish_takeover refused: {e}, so {task}'s work cannot be \
+                     captured; finish again"
+                )
+            })?;
             self.journal_leftovers(task, &reaped, true);
             if refuses_capture(&reaped, claimed_at) {
                 let pids: Vec<String> = reaped

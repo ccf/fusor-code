@@ -136,8 +136,9 @@ impl Supervisor {
             .tasks
             .get(&task)
             .ok_or_else(|| format!("there is no task {task}"))?;
-        // A decision that starts a new driver waits for the one in flight (review N1).
-        if starts_driver(d) && in_flight(t) {
+        // A decision that starts a new driver waits for the one in flight (review N1), and
+        // so does a take_over, whose task the in-flight driver's late result would land on.
+        if (starts_driver(d) || matches!(d, Decision::TakeOver)) && in_flight(t) {
             return Err(format!(
                 "TaskReview {} is not available for {task} yet: its gate run is still \
                  finishing; wait for its result",
@@ -728,7 +729,10 @@ impl Supervisor {
         let Some(mark) = mark else {
             return Some("the task has no marker, so its partial work was not captured".into());
         };
-        let reaped = self.reap_own(&dir, &mark).await;
+        let reaped = match self.reap_own(&dir, &mark).await {
+            Ok(r) => r,
+            Err(e) => return Some(format!("{e}, so its partial work was not captured")),
+        };
         self.journal_leftovers(id, &reaped, true);
         if crate::supervisor::refuses_capture(&reaped, claimed_at) {
             return Some(

@@ -81,6 +81,9 @@ pub struct HarnessRepo {
     git: HarnessGit,
     object_format: ObjectFormat,
     shallow: bool,
+    /// Makes [`HarnessRepo::is_ancestor`] fail as a git error would, for tests.
+    #[cfg(feature = "test-util")]
+    fail_is_ancestor: std::sync::atomic::AtomicBool,
 }
 
 /// Creates `<fusor_dir>/repos` (mode 0700) if missing.
@@ -189,7 +192,17 @@ impl HarnessRepo {
             git,
             object_format,
             shallow,
+            #[cfg(feature = "test-util")]
+            fail_is_ancestor: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Makes every later [`HarnessRepo::is_ancestor`] fail as a git error would, or stop
+    /// failing, for tests.
+    #[cfg(feature = "test-util")]
+    pub fn fail_is_ancestor_for_tests(&self, on: bool) {
+        self.fail_is_ancestor
+            .store(on, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The harness repo's canonical path.
@@ -419,6 +432,13 @@ impl HarnessRepo {
     /// --is-ancestor`). Exit 0 is `true` and exit 1 `false`; anything else, such as a missing
     /// object, is an error, never `false`.
     pub fn is_ancestor(&self, a: &GitSha, b: &GitSha) -> Result<bool, GitError> {
+        #[cfg(feature = "test-util")]
+        if self
+            .fail_is_ancestor
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(GitError::Refused("test: is_ancestor fails".into()));
+        }
         let args = ["merge-base", "--is-ancestor", a.as_str(), b.as_str()].map(OsStr::new);
         let out = self.git.output(&args, None)?;
         match out.status.code() {
@@ -1253,21 +1273,50 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let tmp = tmp.path().canonicalize().unwrap();
         let h = harness(&tmp);
+        // A blob that does not compress and is larger than git's pack write buffer, so the
+        // temp pack holds data only once fast-import is reading the blob into it.
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let blob: Vec<u8> = (0..1024 * 1024)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
         let mut fi = h.fast_import_process().unwrap();
         fi.input()
-            .write_all(b"blob\nmark :1\ndata 7\nkilled\n\n")
+            .write_all(format!("blob\nmark :1\ndata {}\n", blob.len()).as_bytes())
             .unwrap();
+        fi.input().write_all(&blob).unwrap();
+        fi.input().write_all(b"\n").unwrap();
         fi.input().flush().unwrap();
-        // Let fast-import read the blob before the kill.
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        // Waits, boundedly, for that rather than for a fixed time (final carries audit).
+        let pack = h.path().join("objects/pack");
+        let written = || {
+            std::fs::read_dir(&pack)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .any(|e| {
+                    e.file_name().to_string_lossy().starts_with("tmp_pack_")
+                        && e.metadata().is_ok_and(|m| m.len() > 0)
+                })
+        };
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !written() {
+            assert!(
+                std::time::Instant::now() < end,
+                "fast-import never wrote the blob to its temp pack"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         fi.kill();
-        let killed = h.hash_object_id(b"killed\n");
+        let killed = h.hash_object_id(&blob);
         assert!(
             h.read_blob(&killed).is_err(),
             "the killed import's blob was kept"
         );
         let orphan = h.hash_blob(b"orphan\n").unwrap();
-        let pack = h.path().join("objects/pack");
         assert!(
             !files_named(&pack, "tmp_pack_").is_empty(),
             "no temp pack to prune"

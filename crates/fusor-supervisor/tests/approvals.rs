@@ -167,14 +167,27 @@ struct Reviewer {
     script: Mutex<VecDeque<(u64, bool)>>,
     clock: Mutex<Option<Arc<FakeClock>>>,
     asked: Mutex<Vec<ApprovalRequest>>,
+    /// Who every answer is from: `Reviewer`, or `Unavailable` for a reviewer that cannot
+    /// answer.
+    source: AnswerSource,
 }
 
 impl Reviewer {
     fn new(script: &[(u64, bool)]) -> Arc<Reviewer> {
+        Self::from(script, AnswerSource::Reviewer)
+    }
+
+    /// A reviewer whose every answer is a No nobody gave (`AnswerSource::Unavailable`).
+    fn unavailable() -> Arc<Reviewer> {
+        Self::from(&[(0, false); 16], AnswerSource::Unavailable)
+    }
+
+    fn from(script: &[(u64, bool)], source: AnswerSource) -> Arc<Reviewer> {
         Arc::new(Reviewer {
             script: Mutex::new(script.iter().copied().collect()),
             clock: Mutex::new(None),
             asked: Mutex::new(Vec::new()),
+            source,
         })
     }
 
@@ -201,7 +214,7 @@ impl Approver for Reviewer {
                     comment: Some("not this one".into()),
                 }
             },
-            source: AnswerSource::Reviewer,
+            source: self.source,
         }
     }
 }
@@ -352,6 +365,45 @@ async fn deadline_lands_at_a_safe_point() {
 }
 
 // ---- denial limits ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_no_nobody_gave_counts_no_denial() {
+    // Done-when row 3 (final coverage review m5): a No from `AnswerSource::Unavailable` is
+    // the fail-closed answer of a reviewer that cannot answer. It counts toward no denial
+    // limit and is never journalled, so five of them, past the limit of three in a row,
+    // park nothing in an unattended run.
+    let script: Vec<_> = (1..=5)
+        .map(|i| bash(&format!("b{i}"), &format!("sh a{i}.sh")))
+        .chain([
+            call(
+                "w1",
+                "Write",
+                json!({"file_path": "done.txt", "content": "done\n"}),
+            ),
+            call("r1", "Report", report("did it")),
+        ])
+        .collect();
+    let reviewer = Reviewer::unavailable();
+    let h = with_reviewer(&reviewer, true).await;
+    h.router.sidekick("t1", script);
+    let s = h.add_step("write done.txt").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    let ev = events(&h).await;
+    assert!(ev.contains("task=\"t1\" state=\"review\""), "{ev}");
+    assert!(!ev.contains("kind=\"denials\""), "{ev}");
+    assert_eq!(reviewer.asked().len(), 5);
+    assert!(h.approver.asked().is_empty());
+    let j = h.journal();
+    assert!(parks(&j).is_empty(), "{j:?}");
+    assert!(
+        !moves(&j).iter().any(|(_, _, _, e)| e == "DenialLimit"),
+        "{j:?}"
+    );
+    assert!(
+        !j.iter().any(|e| matches!(e, JournalEntry::Approval { .. })),
+        "an Unavailable answer was journalled: {j:?}"
+    );
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn reviewer_denials_park_after_three_in_a_row() {

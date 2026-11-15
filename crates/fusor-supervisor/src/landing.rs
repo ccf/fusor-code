@@ -2439,8 +2439,9 @@ impl<'a> Landings<'a> {
 
     // ---- reconcile (Task 19) ----
 
-    /// Every `Final` landing refused before it was queued, in order: `fusor land list` shows
-    /// them, since no landing record exists for them.
+    /// Every `Final` landing refused before it was queued, in order: no landing record
+    /// exists for them. `fusor land list` reads the same records through
+    /// [`journal_landings`], and shows them.
     pub fn refused(&self) -> Vec<RefusedFinal> {
         lock(&self.refused).clone()
     }
@@ -3684,13 +3685,32 @@ fn lock_recs(m: &Mutex<Vec<Rec>>) -> std::sync::MutexGuard<'_, Vec<Rec>> {
 }
 
 /// A session's landings as its journal records them, read without its lock.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JournalLandings {
     pub landings: Vec<LandingInfo>,
     /// Whether reconcile has something to settle here: a landing [`reconcile_settles`], or a
     /// merged task no landing covers, which reconcile records as a Held landing. In a session
     /// still running, a queued merge may only be waiting its turn.
     pub needs_reconcile: bool,
+    /// The merged tasks no landing covers, in the order they merged: a `-p` run that ended
+    /// without its Final, or a crash between a merge and its landing record. They have no
+    /// address until reconcile records each as a Held landing (final review M1).
+    pub pending: Vec<PendingMerge>,
+    /// Every `Final` landing refused before it was queued, in order: no landing record
+    /// exists for them (final review m1).
+    pub refused: Vec<RefusedFinal>,
+}
+
+/// A merged task no landing covers yet, as [`JournalLandings::pending`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingMerge {
+    pub task: TaskId,
+    /// Why its run did not land it, when the journal says: what reconcile's Held landing
+    /// will carry.
+    pub not_landed: Option<NotLanded>,
+    /// The task's flags as the journal records them; reconcile recomputes them over the
+    /// merged diff when it records the landing.
+    pub flags: Vec<Flag>,
 }
 
 /// Whether reconcile changes this landing of an ended session: a landing or revert intent
@@ -3712,16 +3732,36 @@ pub fn reconcile_settles(l: &LandingInfo) -> bool {
 pub fn journal_landings(entries: &[JournalEntry]) -> Result<JournalLandings, LandingError> {
     let fold = Fold::read(entries)?;
     let covered: BTreeSet<TaskId> = fold.recs.iter().flat_map(Rec::tasks).collect();
-    let uncovered = fold.states.iter().any(|(t, s)| {
-        *s == fusor_protocol::task::TaskState::Merged
+    // The same merges [`Landings::open`] hands to reconcile's repair.
+    let uncovered = |t: &TaskId| {
+        fold.states.get(t) == Some(&fusor_protocol::task::TaskState::Merged)
             && !covered.contains(t)
             && fold.merges.contains_key(t)
-    });
+    };
+    let mut order: Vec<TaskId> = fold.merge_order.clone();
+    let rest: Vec<TaskId> = fold
+        .states
+        .keys()
+        .filter(|t| !order.contains(t))
+        .copied()
+        .collect();
+    order.extend(rest);
+    let pending: Vec<PendingMerge> = order
+        .iter()
+        .filter(|t| uncovered(t))
+        .map(|t| PendingMerge {
+            task: *t,
+            not_landed: fold.not_landed,
+            flags: fold.task_flags(t),
+        })
+        .collect();
     let landings: Vec<LandingInfo> = fold.recs.iter().map(Rec::info).collect();
-    let needs_reconcile = uncovered || landings.iter().any(reconcile_settles);
+    let needs_reconcile = !pending.is_empty() || landings.iter().any(reconcile_settles);
     Ok(JournalLandings {
         landings,
         needs_reconcile,
+        pending,
+        refused: fold.refused,
     })
 }
 
@@ -4317,6 +4357,24 @@ mod tests {
         let abandoned = journal_landings(&entries).unwrap();
         assert!(!abandoned.needs_reconcile);
         assert_eq!(abandoned.landings, held.landings);
+        assert!(abandoned.refused.is_empty());
+        // A refused Final has no landing record, and is carried for the listing (final
+        // review m1).
+        entries.push(JournalEntry::FinalRefused {
+            tip: sha('d'),
+            tasks: vec![TaskId(1)],
+            reason: "unexplained".into(),
+        });
+        let refused = journal_landings(&entries).unwrap();
+        assert_eq!(
+            refused.refused,
+            vec![RefusedFinal {
+                tip: sha('d'),
+                tasks: vec![TaskId(1)],
+                reason: "unexplained".into(),
+            }]
+        );
+        assert_eq!(refused.landings, held.landings);
     }
 
     #[test]
