@@ -177,7 +177,9 @@ impl Summary {
         let mut s = Self::from_log(&lead_log, prices);
         s.sidekick_usd = Some(Decimal::ZERO);
         let mut spend: Spend = BTreeMap::new();
-        match store.children(id) {
+        let listed = store.children(id);
+        let unlisted = listed.is_err();
+        match listed {
             Ok(children) => {
                 // A child is made after its lead, so only a later unreadable session may be one.
                 s.unreadable = children.unreadable.into_iter().filter(|u| u > id).collect();
@@ -211,7 +213,9 @@ impl Summary {
             s.delegation_share = delegation_share(&journal);
             s.wasted_usd = wasted(&journal, &lead_log, &spend);
         }
-        if !s.unreadable.is_empty() {
+        // Sessions that could not be listed, or that may be unread children, may hold wasted
+        // spend: unknown, never a figure from the sessions that were read.
+        if unlisted || !s.unreadable.is_empty() {
             s.wasted_usd = None;
         }
         Ok(s)
@@ -591,5 +595,73 @@ fn ttl_label(ttl: CacheTtl) -> &'static str {
     match ttl {
         CacheTtl::FiveMinutes => "5m",
         CacheTtl::OneHour => "1h",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    use fusor_protocol::journal::{BranchState, LandMode};
+    use fusor_protocol::task::GitSha;
+    use fusor_protocol::{AgentRole, Effort, ModelRef, ProviderId, SessionMeta};
+
+    use super::*;
+
+    #[test]
+    fn unlistable_sessions_make_wasted_spend_unknown() {
+        // PR #57 review: when the sidekick sessions cannot be listed, none of their spend is
+        // known, so wasted spend is unknown too, never a figure from no sessions. A
+        // `sessions/` that can be entered but not listed fails `children()` while the
+        // lead's own log still opens. (The store resets the mode on open, so the binary
+        // cannot be made to see this.)
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let meta = SessionMeta {
+            created_at: Utc::now(),
+            cwd: PathBuf::from("/tmp"),
+            project_root: PathBuf::from("/tmp"),
+            model: ModelRef {
+                provider: ProviderId::Anthropic,
+                model: "claude-opus-5-5".into(),
+            },
+            effort: Effort::Medium,
+            cache_ttl: CacheTtl::OneHour,
+            unattended: true,
+            fusor_version: "0.0.1".into(),
+            parent: None,
+            role: AgentRole::Lead,
+            approve_exec_config: false,
+        };
+        let (id, lock) = store.create_session(&meta).unwrap();
+        store
+            .append(&lock, &LogEvent::SessionStarted { meta })
+            .unwrap();
+        let init = JournalEntry::SessionInit {
+            repo: "/tmp/repo".into(),
+            harness_repo: "/tmp/h.git".into(),
+            integration_ref: format!("refs/fusor/integration/{id}"),
+            base: GitSha::parse("0123456789abcdef0123456789abcdef01234567").unwrap(),
+            branch: BranchState::Branch("refs/heads/main".into()),
+            attended: false,
+            land: LandMode::InPlace,
+            approve_exec_config: false,
+            policy_hashes: BTreeMap::new(),
+        };
+        store.journal_append(&lock, &init).unwrap();
+        drop(lock);
+        let prices = prices(std::path::Path::new("/nonexistent-fusor-home")).unwrap();
+        let listed = Summary::from_session(&store, &id, &prices).unwrap();
+        assert_eq!(listed.wasted_usd, Some(Decimal::ZERO));
+
+        let sessions = dir.path().join("sessions");
+        std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let s = Summary::from_session(&store, &id, &prices);
+        std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let s = s.unwrap();
+        assert_eq!(s.total.cost_usd, None);
+        assert_eq!(s.sidekick_usd, None);
+        assert_eq!(s.wasted_usd, None);
     }
 }
