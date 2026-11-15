@@ -518,12 +518,17 @@ fn env_scrubbed_escapee_keeps_its_descriptor_mark_and_is_killed() {
     assert!(gone(p, Duration::from_secs(2)));
 }
 
+/// The reason given to a mark made without a cgroup, for the tests that pin plan 1's rule.
+const NO_CGROUP: &str = "this test pins plan 1's rule";
+
 #[test]
 fn escapee_that_drops_both_marks_is_reported_not_killed() {
     let _s = serial();
     let (_t, root, run) = tasks_root("t1");
     let mark = format!("{}/t1", unique_session());
-    let m = Arc::new(TaskMark::create(&root, &run, &mark).unwrap());
+    // Without a cgroup, whatever this machine allows: this pins plan 1's rule, which stays
+    // where no cgroup can be made (Ruling S26; with one, `tests/cgroup.rs`).
+    let m = Arc::new(TaskMark::create_in(&root, &run, &mark, Err(NO_CGROUP)).unwrap());
     let env = sidekick_env(&process_env(), &run, &mark, false);
     let how = Escape {
         scrub: true,
@@ -729,7 +734,8 @@ fn a_non_dumpable_process_is_reported_unreadable_not_killed() {
     let _s = serial();
     let (_t, root, run) = tasks_root("t1");
     let mark = format!("{}/t1", unique_session());
-    let m = Arc::new(TaskMark::create(&root, &run, &mark).unwrap());
+    // Without a cgroup, as above: plan 1's rule.
+    let m = Arc::new(TaskMark::create_in(&root, &run, &mark, Err(NO_CGROUP)).unwrap());
     let env = sidekick_env(&process_env(), &run, &mark, false);
     let before = std::time::SystemTime::now() - Duration::from_secs(2);
     let how = Escape {

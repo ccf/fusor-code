@@ -727,6 +727,65 @@ async fn reconcile_spares_unmarked_processes_in_kept_task_dirs() {
     assert_eq!(s.orphaned, vec![TaskId(1)]);
 }
 
+/// Ruling S26, on Linux where the probe passes: a task's cgroup is journalled with its
+/// marker; after a crash, reconcile kills a member of it that carries neither mark (one plan
+/// 1's rule would leave running, outside the task directory), and removes the cgroup. Where
+/// no cgroup can be made it prints `SKIP: <reason>`, unless `FUSOR_CGROUP_REQUIRED=1`.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_kills_a_journalled_cgroups_members() {
+    if let Err(reason) = fusor_tools::cgroup::session() {
+        assert!(
+            std::env::var("FUSOR_CGROUP_REQUIRED").as_deref() != Ok("1"),
+            "FUSOR_CGROUP_REQUIRED=1 and no cgroup can be made: {reason}"
+        );
+        eprintln!("SKIP: {reason}");
+        return;
+    }
+    let h = H::new(Opts::default()).await;
+    to_review(&h, "t1", &[("done.txt", "done\n")], false, &done_brief()).await;
+    let mark = format!("{}/t1", h.lead_id());
+    let dir = h
+        .journal()
+        .iter()
+        .find_map(|e| match e {
+            JournalEntry::MarkCreated {
+                mark: m, cgroup, ..
+            } if *m == mark => Some(cgroup.clone()),
+            _ => None,
+        })
+        .expect("t1's MarkCreated")
+        .expect("t1's cgroup is journalled");
+    // A process in t1's cgroup with no mark of either kind, running outside its directory.
+    let mut p = Proc(
+        Command::new("sleep")
+            .arg("60")
+            .current_dir("/")
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    fs::write(Path::new(&dir).join("cgroup.procs"), p.pid().to_string()).unwrap();
+    let c = crash(h).await;
+    assert!(Path::new(&dir).is_dir(), "a cgroup with a member stays");
+    let r = c.reconcile(false).await;
+    let s = &r.sessions[0];
+    assert!(p.dies().await, "the cgroup's member survived");
+    assert!(
+        s.killed
+            .iter()
+            .any(|l| l.pid == p.pid() && l.marked && l.task == Some(TaskId(1))),
+        "{s:?}"
+    );
+    assert!(
+        !Path::new(&dir).exists(),
+        "the cgroup was not removed: {s:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn reconcile_never_adopts_a_marker_by_its_path() {
     // Carried item 5: a file put at the marker's path is not the marker journalled, so a
@@ -840,6 +899,7 @@ async fn reconcile_cleans_leftover_gate_runs() {
                     dev,
                     ino,
                     born: Some(mark.born()),
+                    cgroup: None,
                 },
             )
             .unwrap();

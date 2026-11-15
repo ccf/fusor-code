@@ -350,6 +350,22 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The `MarkCreated` entry for `mark`: its identity, its birth time and its cgroup's
+/// directory, where it has one (Rulings 73 and S26).
+pub(crate) fn mark_created(mark: &TaskMark) -> JournalEntry {
+    let (dev, ino) = mark.id();
+    JournalEntry::MarkCreated {
+        mark: mark.mark().to_owned(),
+        dev,
+        ino,
+        born: Some(mark.born()),
+        cgroup: mark
+            .cgroup()
+            .and_then(|c| c.dir().to_str())
+            .map(str::to_owned),
+    }
+}
+
 /// The process environment, skipping entries that are not UTF-8.
 fn process_env() -> BTreeMap<String, String> {
     std::env::vars_os()
@@ -377,6 +393,19 @@ impl Supervisor {
             .check_tasks_dir(deps.user.root())
             .map_err(SupervisorError::TasksDir)?;
         let root = TasksRoot::open(&canonical).map_err(SupervisorError::Io)?;
+        // Whether task processes can have cgroups here, probed once at start (Ruling S26).
+        // Without them every scan keeps plan 1's rule; the reason is recorded.
+        let probe = blocking(fusor_tools::cgroup::session).await;
+        match probe {
+            Some(Ok(cg)) => {
+                tracing::info!(cgroup = %cg.dir().display(), "task processes get cgroups")
+            }
+            Some(Err(reason)) => tracing::warn!(
+                %reason,
+                "task processes get no cgroup; leftover processes are found by their marks"
+            ),
+            None => tracing::warn!("the cgroup probe panicked; task processes get no cgroup"),
+        }
         let session = deps.lead.id().to_string();
         let session_dir = root.path().join(&session);
         if !session_dir.is_dir() {
@@ -1574,15 +1603,13 @@ impl Supervisor {
         .await
         .ok_or_else(|| "the setup task panicked".to_owned())?;
         if let Some(mark) = mark {
-            // Its identity is journalled before the sidekick can run (Ruling 73): reconcile
-            // after a restart matches only that.
-            let (dev, ino) = mark.id();
-            let journalled = self.journal(&JournalEntry::MarkCreated {
-                mark: mark.mark().to_owned(),
-                dev,
-                ino,
-                born: Some(mark.born()),
-            });
+            // Its identity and cgroup are journalled before the sidekick can run (Rulings 73
+            // and S26): reconcile after a restart matches only that.
+            if let (Some(why), Ok(_)) = (mark.cgroup_unavailable(), fusor_tools::cgroup::session())
+            {
+                tracing::warn!(task = %id, reason = %why, "the task gets no cgroup");
+            }
+            let journalled = self.journal(&mark_created(&mark));
             if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
                 t.mark = Some(Arc::new(mark));
             }
@@ -1993,6 +2020,9 @@ impl Supervisor {
             if let Err(e) = task_fs::remove_tree_at(&root, &dir) {
                 errors.push(format!("remove {}: {e}", dir.display()));
             }
+            if let Some(Err(e)) = mark.as_deref().map(TaskMark::remove_cgroup) {
+                errors.push(e);
+            }
             drop(mark);
             if let Err(e) = h.unpin_checkout(&pin) {
                 errors.push(format!("unpin {pin}: {e}"));
@@ -2008,20 +2038,9 @@ impl Supervisor {
         }
     }
 
-    /// Journals a gate run's marker identity as `MarkCreated` (Ruling 73).
-    pub(crate) fn journal_mark(
-        &self,
-        mark: &str,
-        (dev, ino): (u64, u64),
-        born: (i64, u32),
-    ) -> Result<(), String> {
-        self.journal(&JournalEntry::MarkCreated {
-            mark: mark.to_owned(),
-            dev,
-            ino,
-            born: Some(born),
-        })
-        .map_err(|s| s.message())
+    /// Journals a gate run's marker as `MarkCreated` (Rulings 73 and S26).
+    pub(crate) fn journal_mark(&self, mark: &TaskMark) -> Result<(), String> {
+        self.journal(&mark_created(mark)).map_err(|s| s.message())
     }
 
     /// The ref pinning task `id`'s base while its checkout exists.
@@ -2541,7 +2560,7 @@ impl Supervisor {
             self.checkouts.clone(),
             self.exec.as_ref(),
             &run,
-            Some(&|m: &str, id: (u64, u64), b: (i64, u32)| self.journal_mark(m, id, b)),
+            Some(&|m: &TaskMark| self.journal_mark(m)),
         )
         .await;
         // A cancelled run's leftovers and cleanup errors are journalled all the same, as the

@@ -30,6 +30,7 @@ use fusor_git::TasksRoot;
 use fusor_git::task_fs::{create_new, open_read};
 use rustix::process::{Pid, getpid};
 
+use crate::cgroup::{self, CgroupRoot, TaskCgroup};
 use crate::lock;
 
 /// The variable that marks a process as a task's.
@@ -93,6 +94,12 @@ pub struct TaskMark {
     /// When the file was made: its birth time where the platform gives one (`statx` on
     /// Linux, `st_birthtime` on macOS), else its ctime.
     born: (i64, u32),
+    /// The mark's cgroup, where Linux allows one (Ruling S26): every command of the mark
+    /// joins it, and a scan attributes its members to the mark.
+    cgroup: Option<TaskCgroup>,
+    /// Why the mark has no cgroup, when one was tried: the probe's reason, or the create's
+    /// error. Scans then keep plan 1's rule for it.
+    no_cgroup: Option<String>,
 }
 
 /// A file's birth time, or, where the platform gives none, its ctime, as seconds and
@@ -124,7 +131,23 @@ impl TaskMark {
     ///
     /// Task processes get it read-only: after writing, it is reopened `O_RDONLY` through
     /// `root`, and the reopened file must be the one created.
+    ///
+    /// Where this process's cgroup probe passed ([`cgroup::session`]), the mark also gets its
+    /// cgroup ([`TaskMark::create_in`]).
     pub fn create(root: &TasksRoot, run_dir: &Path, mark: &str) -> io::Result<Self> {
+        Self::create_in(root, run_dir, mark, cgroup::session())
+    }
+
+    /// [`TaskMark::create`], with the cgroup made under `cgroups` when it is a root, named
+    /// [`cgroup::name_for`] the mark (Ruling S26). When `cgroups` is the probe's reason, or
+    /// the cgroup cannot be made, the mark has none and keeps why
+    /// ([`TaskMark::cgroup_unavailable`]): its scans fall back to plan 1's rule.
+    pub fn create_in(
+        root: &TasksRoot,
+        run_dir: &Path,
+        mark: &str,
+        cgroups: Result<&CgroupRoot, &str>,
+    ) -> io::Result<Self> {
         let mut made = create_new(root, run_dir, Path::new(MARK_FILE))?;
         made.write_all(mark.as_bytes())?;
         let meta = made.metadata()?;
@@ -137,11 +160,22 @@ impl TaskMark {
                 run_dir.join(MARK_FILE).display()
             )));
         }
+        let name = cgroup::name_for(mark);
+        let (cgroup, no_cgroup) = match cgroups.map(|r| r.create(&name)) {
+            Ok(Ok(mut cg)) => {
+                cg.register(mark);
+                (Some(cg), None)
+            }
+            Ok(Err(e)) => (None, Some(format!("cannot make the cgroup {name}: {e}"))),
+            Err(reason) => (None, Some(reason.to_owned())),
+        };
         Ok(Self {
             mark: mark.to_owned(),
             file,
             id,
             born: made_at,
+            cgroup,
+            no_cgroup,
         })
     }
 
@@ -280,7 +314,46 @@ impl TaskMark {
             file,
             id: FileId::of(&meta),
             born: born_at,
+            cgroup: None,
+            no_cgroup: None,
         }))
+    }
+
+    /// The mark with `cg`, the cgroup a crashed run journalled for it
+    /// ([`TaskCgroup::adopt`]), for reconcile.
+    pub fn with_cgroup(mut self, mut cg: TaskCgroup) -> Self {
+        cg.register(&self.mark);
+        self.cgroup = Some(cg);
+        self.no_cgroup = None;
+        self
+    }
+
+    /// The mark's cgroup, if it has one.
+    pub fn cgroup(&self) -> Option<&TaskCgroup> {
+        self.cgroup.as_ref()
+    }
+
+    /// Why the mark has no cgroup, when one was tried and could not be had: the probe's
+    /// reason or the create's error, to record.
+    pub fn cgroup_unavailable(&self) -> Option<&str> {
+        self.no_cgroup.as_deref()
+    }
+
+    /// Removes the mark's cgroup, and any a command made below it, after the mark's last
+    /// reap; `Ok` for a mark without one. The error says which cgroup is left, for the
+    /// caller's cleanup errors. It may wait seconds on a member still exiting; call it from
+    /// a blocking context.
+    pub fn remove_cgroup(&self) -> Result<(), String> {
+        let Some(cg) = &self.cgroup else {
+            return Ok(());
+        };
+        cg.remove()
+            .map_err(|e| format!("removing the cgroup {}: {e}", cg.dir().display()))
+    }
+
+    /// The descriptor of its cgroup's `cgroup.procs`, joined in a command's `pre_exec`.
+    pub(crate) fn cgroup_fd(&self) -> Option<RawFd> {
+        self.cgroup.as_ref().map(TaskCgroup::procs_fd)
     }
 
     /// The marker's identity, `(device, inode)`, for the journal: reconcile after a restart
@@ -312,6 +385,7 @@ impl fmt::Debug for TaskMark {
             .field("mark", &self.mark)
             .field("dev", &self.id.dev)
             .field("ino", &self.id.ino)
+            .field("cgroup", &self.cgroup.as_ref().map(TaskCgroup::dir))
             .finish()
     }
 }
@@ -371,8 +445,8 @@ pub struct Found {
 /// so it is never killed; a capture that finds one started since the task began, and that
 /// may be the task's ([`Unreadable::may_be_task`]), is refused as for an unmarked process
 /// (Rulings 73 and 87, amended 2026-11-15). A non-dumpable child still in its task's process
-/// group is reached by the group kill; only one that has also left the group is merely
-/// reported, until plan 2's Linux cgroup contains it.
+/// group is reached by the group kill; without a cgroup, one that has also left the group is
+/// merely reported. In its task's cgroup (Ruling S26) it is the task's, and killed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unreadable {
     pub pid: Pid,
@@ -446,6 +520,13 @@ fn live_guards() -> HashSet<i32> {
 /// files cannot be read at all, so whether it is inside `dir` is unknown (Linux non-dumpable
 /// processes). Fusor's own pid and every guard it started are skipped (Ruling 88), as are
 /// zombies. It reads every process's details, so it blocks; call it from a blocking context.
+///
+/// A process in a task cgroup (Ruling S26) is that cgroup's: one in the cgroup of one of
+/// `markers` carries its mark, and is found even as an unexecuted fork of Fusor's own
+/// binary; one in another task's cgroup carries that task's mark (or none, when the cgroup is
+/// not this process's), never one of `markers` by a marker it holds. An unreadable process
+/// may be the task's exactly when it is in a cgroup of `markers`, when they all have one; one
+/// in such a cgroup is reported whatever its uid.
 pub fn processes_in(dir: &Path, markers: &[&TaskMark]) -> InDir {
     let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let skip = skipped();
@@ -460,11 +541,14 @@ pub fn processes_in(dir: &Path, markers: &[&TaskMark]) -> InDir {
         let Some(info) = os::info(pid).filter(|i| !i.zombie) else {
             continue;
         };
+        let place = place(pid, markers);
+        let member = member(&place, markers);
         // Read before the descriptors: a fork that executes between the two reads then shows
         // only its new program's descriptors.
         let fusor_fork = runs_fusor(pid, &info);
         let Some(files) = os::open_files(pid) else {
-            out.unreadable.extend(unreadable(pid, &info, uid, &chain));
+            out.unreadable
+                .extend(unreadable(pid, &info, uid, &chain, member));
             continue;
         };
         let touches = |files: &[(i32, Option<std::path::PathBuf>, FileId)]| {
@@ -481,7 +565,7 @@ pub fn processes_in(dir: &Path, markers: &[&TaskMark]) -> InDir {
         let (cmd, env_mark) = scan.cmd_and_mark(pid);
         #[cfg(test)]
         let env_mark = tests::env_mark_for(pid).or(env_mark);
-        if fusor_fork && unmarked_fork(env_mark.as_deref(), &files, markers) {
+        if skips_fork(fusor_fork, &place, env_mark.as_deref(), &files, markers) {
             continue;
         }
         // A fork that executed while it was scanned: its descriptors were read before its
@@ -498,42 +582,61 @@ pub fn processes_in(dir: &Path, markers: &[&TaskMark]) -> InDir {
                 // Unreadable now, as on a first read: unknown, so never a clean scan
                 // (Rulings 73 and 87).
                 None => {
-                    out.unreadable.extend(unreadable(pid, &info, uid, &chain));
+                    out.unreadable
+                        .extend(unreadable(pid, &info, uid, &chain, member));
                     continue;
                 }
             }
         } else {
             files
         };
-        let fd_mark = markers
-            .iter()
-            .find(|m| files.iter().any(|(_, _, id)| *id == m.id))
-            .map(|m| m.mark.clone());
+        let marked = match place {
+            Place::Scanned(m) => Some(m.mark.clone()),
+            Place::Other(m) => m,
+            Place::Outside | Place::Unknown => env_mark.or_else(|| {
+                markers
+                    .iter()
+                    .find(|m| files.iter().any(|(_, _, id)| *id == m.id))
+                    .map(|m| m.mark.clone())
+            }),
+        };
         out.found.extend(Pid::from_raw(pid).map(|p| Found {
             pid: p,
             cmd,
-            marked: env_mark.or(fd_mark),
+            marked,
             start: info.start,
         }));
     }
     out
 }
 
-/// `pid` as unreadable, if it belongs to the current user and is still the process `info`
+/// `pid` as unreadable, if it belongs to the current user (or, whatever its uid, is a member
+/// of a scanned mark's cgroup: `member` is `Some(true)`) and is still the process `info`
 /// describes (not one that exited while it was read), with whether it may be the task's
-/// ([`may_be_task`]; `chain` is this Fusor's, from [`scan_chain`]).
-fn unreadable(pid: i32, info: &Info, uid: u32, chain: &Chain) -> Option<Unreadable> {
-    if info.uid != uid || os::info(pid).is_none_or(|now| now.start != info.start || now.zombie) {
+/// ([`may_be_task`]; `chain` is this Fusor's, from [`scan_chain`], and `member` the cgroup
+/// membership answer, from [`member`]).
+fn unreadable(
+    pid: i32,
+    info: &Info,
+    uid: u32,
+    chain: &Chain,
+    member: Option<bool>,
+) -> Option<Unreadable> {
+    // A member of a scanned mark's cgroup counts whatever its uid (Ruling S26).
+    if (info.uid != uid && member != Some(true))
+        || os::info(pid).is_none_or(|now| now.start != info.start || now.zombie)
+    {
         return None;
     }
     let may_be_task = match chain {
         // macOS lists a same-user process's files, so what it cannot read stays counted.
-        Chain::Unused => true,
+        Chain::Unused => member.unwrap_or(true),
         Chain::Read(chain) => may_be_task(
             pid,
             getpid().as_raw_nonzero().get(),
             chain.as_deref(),
             &os_proc,
+            member,
         ),
     };
     Some(Unreadable {
@@ -557,6 +660,53 @@ fn scan_chain() -> Chain {
         Chain::Read(fusor_chain(getpid().as_raw_nonzero().get(), &os_proc))
     } else {
         Chain::Unused
+    }
+}
+
+/// Where a process stands with respect to the task cgroups (Ruling S26).
+enum Place<'a> {
+    /// In the cgroup of this scanned mark.
+    Scanned(&'a TaskMark),
+    /// In another task's cgroup, with its mark when this process holds that cgroup.
+    Other(Option<String>),
+    /// In no task cgroup.
+    Outside,
+    /// Not known: no cgroups here, or its cgroup could not be read.
+    Unknown,
+}
+
+/// Where `pid` stands, for a scan of `markers`.
+fn place<'a>(pid: i32, markers: &[&'a TaskMark]) -> Place<'a> {
+    if markers.iter().all(|m| m.cgroup.is_none()) && cgroup::session().is_err() {
+        return Place::Unknown;
+    }
+    let Some(text) = cgroup::of_pid(pid) else {
+        return Place::Unknown;
+    };
+    let scanned = markers.iter().find(|m| {
+        m.cgroup
+            .as_ref()
+            .is_some_and(|c| cgroup::member_of(&text, c.cgroup_path()))
+    });
+    match (scanned, cgroup::task_group_of(&text)) {
+        (Some(m), _) => Place::Scanned(m),
+        (None, Some(mark)) => Place::Other(mark),
+        (None, None) => Place::Outside,
+    }
+}
+
+/// The membership answer [`may_be_task`] takes for a process at `place` in a scan of
+/// `markers`: in one of their cgroups, yes; in another task's, no; in none, no when every
+/// one of `markers` has a cgroup (so none of their processes can be outside them), and
+/// otherwise unknown, which keeps plan 1's rule.
+fn member(place: &Place<'_>, markers: &[&TaskMark]) -> Option<bool> {
+    match place {
+        Place::Scanned(_) => Some(true),
+        Place::Other(_) => Some(false),
+        Place::Outside => {
+            (!markers.is_empty() && markers.iter().all(|m| m.cgroup.is_some())).then_some(false)
+        }
+        Place::Unknown => None,
     }
 }
 
@@ -640,8 +790,12 @@ fn fusor_chain(me: i32, procs: &dyn Fn(i32) -> Option<Proc>) -> Option<Vec<i32>>
 /// double-forked, it is unreadable and lands under init. Anything else (another Fusor of the
 /// same user, a process of an unrelated tree) is unrelated.
 ///
-/// Accepted gaps, all closed by plan 2's cgroup membership, which replaces this heuristic
-/// (`/proc/<pid>/cgroup` stays readable for a non-dumpable process):
+/// `member` is the cgroup membership answer for the scanned marks (Ruling S26): when it is
+/// given, it decides, and the tree is not read. Without one (no cgroups, or a scanned mark
+/// without one), the rule above applies, with its accepted gaps.
+///
+/// Accepted gaps, closed where cgroup membership is available (`/proc/<pid>/cgroup` stays
+/// readable for a non-dumpable process):
 /// - a deliberately non-dumpable task process that daemonises is missed when it is adopted
 ///   by Fusor's own parent when that is a subreaper other than init, or by init in Fusor's
 ///   own process group, or when
@@ -656,7 +810,11 @@ fn may_be_task(
     me: i32,
     chain: Option<&[i32]>,
     procs: &dyn Fn(i32) -> Option<Proc>,
+    member: Option<bool>,
 ) -> bool {
+    if let Some(member) = member {
+        return member;
+    }
     let Some(chain) = chain else { return true };
     for _ in 0..2 {
         let Some(p) = procs(pid) else { return true };
@@ -745,6 +903,11 @@ fn classify(p: &Proc, me: i32, chain: &[i32], procs: &dyn Fn(i32) -> Option<Proc
 /// current user whose marks cannot be read is never signalled, since it cannot be shown to be
 /// the task's: it is reported in [`Kills::unreadable`]. It blocks between passes; call it
 /// from a blocking context.
+///
+/// With cgroups (Ruling S26), every member of the cgroup of one of `markers` (those whose
+/// mark matches) is killed, readable or not and of any uid, with the whole cgroup at once
+/// ([`TaskCgroup::kill`]); a process in another task's cgroup is never killed here, whatever
+/// marker it holds.
 pub fn kill_marked(mark: &str, markers: &[&TaskMark]) -> Kills {
     let mut kills = Kills::default();
     if mark.is_empty() {
@@ -759,18 +922,19 @@ pub fn kill_marked(mark: &str, markers: &[&TaskMark]) -> Kills {
     let mut scan = os::Scanner::new();
     let end = Instant::now() + KILL_WAIT;
     loop {
-        let (found, unread) = targets(&mut scan, mark, &markers);
+        let (found, members, unread) = targets(&mut scan, mark, &markers);
         for u in unread {
             merge_unreadable(&mut kills.unreadable, u);
         }
         // A kill that failed is not tried again.
-        let found: Vec<Found> = found
-            .into_iter()
-            .filter(|f| !kills.failed.iter().any(|(k, _)| k.pid == f.pid))
-            .collect();
-        if found.is_empty() {
+        let tried = |f: &Found| !kills.failed.iter().any(|(k, _)| k.pid == f.pid);
+        let found: Vec<Found> = found.into_iter().filter(|f| tried(f)).collect();
+        let members: Vec<(Found, &TaskMark)> =
+            members.into_iter().filter(|(f, _)| tried(f)).collect();
+        if found.is_empty() && members.is_empty() {
             break;
         }
+        kill_members(&mut kills, members);
         for f in found {
             let pid = f.pid.as_raw_nonzero().get();
             let outcome = os::kill_if(pid, || {
@@ -856,28 +1020,56 @@ fn matches(value: &str, mark: &str) -> bool {
 }
 
 /// The live processes of the current user carrying `mark`, except Fusor and its guards, and
-/// those whose marks cannot be read. `markers` are those whose mark matches.
-fn targets(
+/// those whose marks cannot be read; then the members of the cgroups of `markers`, readable
+/// or not and of any uid, each with its marker. `markers` are those whose mark matches. A process in another
+/// task's cgroup is in neither.
+#[allow(clippy::type_complexity)]
+fn targets<'a>(
     scan: &mut os::Scanner,
     mark: &str,
-    markers: &[&TaskMark],
-) -> (Vec<Found>, Vec<Unreadable>) {
+    markers: &[&'a TaskMark],
+) -> (Vec<Found>, Vec<(Found, &'a TaskMark)>, Vec<Unreadable>) {
     let skip = skipped();
     let uid = rustix::process::geteuid().as_raw();
-    let (mut out, mut unread) = (Vec::new(), Vec::new());
+    let (mut out, mut members, mut unread) = (Vec::new(), Vec::new(), Vec::new());
     let chain = scan_chain();
     for pid in os::all_pids() {
         if skip.contains(&pid) {
             continue;
         }
-        let Some(info) = os::info(pid).filter(|i| !i.zombie && i.uid == uid) else {
+        let Some(info) = os::info(pid).filter(|i| !i.zombie) else {
             continue;
         };
+        // Membership comes before the uid: a member of a scanned mark's cgroup is the task's
+        // whatever its uid (a root-run task's daemon that dropped privileges, a setuid
+        // program's), and its cgroup is Fusor's to kill. Everything else stays this user's.
+        let place = place(pid, markers);
+        if let Place::Scanned(m) = place {
+            let (cmd, _) = scan.cmd_and_mark(pid);
+            members.extend(Pid::from_raw(pid).map(|p| {
+                (
+                    Found {
+                        pid: p,
+                        cmd,
+                        marked: Some(m.mark.clone()),
+                        start: info.start,
+                    },
+                    m,
+                )
+            }));
+            continue;
+        }
+        if info.uid != uid {
+            continue;
+        }
         let fusor_fork = runs_fusor(pid, &info);
         let Some(files) = os::open_files(pid) else {
-            unread.extend(unreadable(pid, &info, uid, &chain));
+            unread.extend(unreadable(pid, &info, uid, &chain, member(&place, markers)));
             continue;
         };
+        if matches!(place, Place::Other(_)) {
+            continue;
+        }
         if fusor_fork && unmarked_fork(scan.cmd_and_mark(pid).1.as_deref(), &files, markers) {
             continue;
         }
@@ -890,7 +1082,102 @@ fn targets(
             }));
         }
     }
-    (out, unread)
+    (out, members, unread)
+}
+
+/// Kills `members`, each found in its marker's cgroup: the whole cgroup at once, once per
+/// cgroup ([`TaskCgroup::kill`]), which also reaches what they fork meanwhile. Where that
+/// fails, each is sent `SIGKILL` alone, after a check that it is still the process found and
+/// still in the cgroup.
+fn kill_members(kills: &mut Kills, members: Vec<(Found, &TaskMark)>) {
+    let mut done: Vec<(*const TaskMark, Result<(), String>)> = Vec::new();
+    for (f, m) in members {
+        let Some(cg) = m.cgroup.as_ref() else {
+            continue;
+        };
+        let at = done.iter().position(|(p, _)| std::ptr::eq(*p, m));
+        let group = match at {
+            Some(i) => done[i].1.clone(),
+            None => {
+                let r = cg.kill().map_err(|e| e.to_string());
+                done.push((m, r.clone()));
+                r
+            }
+        };
+        let outcome = match group {
+            Ok(()) => KillOutcome::Signalled,
+            Err(_) => {
+                let pid = f.pid.as_raw_nonzero().get();
+                os::kill_if(pid, || still_member(pid, f.start, cg))
+            }
+        };
+        record(kills, f, outcome);
+    }
+}
+
+/// Whether `pid` is still the process started at `start` and still in `cg`.
+fn still_member(pid: i32, start: u64, cg: &TaskCgroup) -> bool {
+    os::info(pid).is_some_and(|i| i.start == start && !i.zombie)
+        && cgroup::of_pid(pid).is_some_and(|t| cgroup::member_of(&t, cg.cgroup_path()))
+}
+
+/// Kills every process in `cgroups`, cgroups a crashed run journalled whose markers could not
+/// be adopted (reconcile, Ruling S26), and re-lists them until none is left (or
+/// [`KILL_WAIT`] passes). Each killed process carries its cgroup's mark. This process is
+/// never among them ([`TaskCgroup::adopt`] refuses a cgroup that holds it). Returned with
+/// the cgroups whose members could not be listed, and why.
+pub fn kill_cgroups(cgroups: &[&TaskCgroup]) -> (Kills, Vec<String>) {
+    let mut kills = Kills::default();
+    let mut errors: Vec<String> = Vec::new();
+    let me = getpid().as_raw_nonzero().get();
+    let mut scan = os::Scanner::new();
+    let end = Instant::now() + KILL_WAIT;
+    loop {
+        let mut any = false;
+        for cg in cgroups {
+            let pids: Vec<i32> = match cg.members() {
+                Ok(p) => p,
+                Err(e) => {
+                    let why = format!("listing the members of {}: {e}", cg.dir().display());
+                    if !errors.contains(&why) {
+                        errors.push(why);
+                    }
+                    continue;
+                }
+            };
+            let found: Vec<Found> = pids
+                .into_iter()
+                .filter(|&p| p != me)
+                .filter_map(|p| {
+                    let info = os::info(p).filter(|i| !i.zombie)?;
+                    Some(Found {
+                        pid: Pid::from_raw(p)?,
+                        cmd: scan.cmd_and_mark(p).0,
+                        marked: cg.mark().map(str::to_owned),
+                        start: info.start,
+                    })
+                })
+                .filter(|f| !kills.failed.iter().any(|(k, _)| k.pid == f.pid))
+                .collect();
+            if found.is_empty() {
+                continue;
+            }
+            any = true;
+            let group = cg.kill().map_err(|e| e.to_string());
+            for f in found {
+                let outcome = match &group {
+                    Ok(()) => KillOutcome::Signalled,
+                    Err(why) => KillOutcome::Failed(why.clone()),
+                };
+                record(&mut kills, f, outcome);
+            }
+        }
+        if !any || Instant::now() >= end {
+            break;
+        }
+        std::thread::sleep(KILL_PASS);
+    }
+    (kills, errors)
 }
 
 /// `pid`'s command line and the mark it carries that `mark` matches: its environment mark,
@@ -937,7 +1224,30 @@ fn runs_fusor(pid: i32, info: &Info) -> bool {
 // binary itself is skipped as an unexecuted fork: never killed and never reported. That is
 // outside what Ruling 73 guarantees, which covers processes that keep a mark; a process that
 // drops both marks is unmarked by design, and the sandbox (plan 2) is what confines one that
-// sets out to evade the reaper.
+// sets out to evade the reaper. Where the mark has a cgroup (Ruling S26), the skip never
+// applies to a process in it: that process is the task's, whatever it holds.
+
+/// Whether a scan of `markers` skips a process at `place` as an unexecuted fork of Fusor
+/// (`fusor_fork`, from [`runs_fusor`]), per Ruling S26. Never one in a scanned mark's cgroup:
+/// that process is the task's, whatever it holds. Always one in another task's cgroup: Fusor's
+/// fork for that task's command joins its cgroup before its exec, still holding every
+/// descriptor Fusor has open, a scanned mark's marker among them, and it is neither reported
+/// for the scanned marks nor makes their scan unclean. Elsewhere, one that carries no mark of
+/// its own ([`unmarked_fork`]).
+fn skips_fork(
+    fusor_fork: bool,
+    place: &Place<'_>,
+    env_mark: Option<&str>,
+    files: &[(i32, Option<std::path::PathBuf>, FileId)],
+    markers: &[&TaskMark],
+) -> bool {
+    fusor_fork
+        && match place {
+            Place::Scanned(_) => false,
+            Place::Other(_) => true,
+            Place::Outside | Place::Unknown => unmarked_fork(env_mark, files, markers),
+        }
+}
 
 /// Whether a fork [`runs_fusor`] found carries no mark of its own: no environment mark, and no
 /// marker (of `markers`, or any, when none are given) on [`MARK_FD`]. Such a fork holds every
@@ -1520,7 +1830,7 @@ mod tests {
 
     fn judge(procs: &dyn Fn(i32) -> Option<super::Proc>, pid: i32) -> bool {
         let chain = super::fusor_chain(ME, procs);
-        super::may_be_task(pid, ME, chain.as_deref(), procs)
+        super::may_be_task(pid, ME, chain.as_deref(), procs, None)
     }
 
     fn counts(rows: &[(i32, i32, bool)], pid: i32) -> bool {
@@ -1614,7 +1924,13 @@ mod tests {
         // Fusor's own group cannot be read: undecided, so it counts.
         let rows = [row(101, 1, 77)];
         let chain = [1];
-        assert!(super::may_be_task(101, ME, Some(&chain), &lookup(&rows)));
+        assert!(super::may_be_task(
+            101,
+            ME,
+            Some(&chain),
+            &lookup(&rows),
+            None
+        ));
     }
 
     #[test]
@@ -1629,6 +1945,42 @@ mod tests {
     fn a_zombie_does_not_count() {
         assert!(!counts(&[(200, ME, true)], 200));
         assert!(!counts(&[(400, 1, true)], 400));
+    }
+
+    /// Review Focus 12: with cgroups, membership of the scanned marks' cgroups decides
+    /// (Ruling S26), whatever the process's place in the tree.
+    #[test]
+    fn may_be_task_is_cgroup_membership_when_available() {
+        let mut all = TREE.to_vec();
+        // An orphan under init, a descendant of this Fusor, and a sibling of it.
+        all.extend_from_slice(&[(200, 1, false), (300, ME, false), (400, 50, false)]);
+        let procs = table(&all);
+        let chain = super::fusor_chain(ME, &procs);
+        let with = |pid, member| super::may_be_task(pid, ME, chain.as_deref(), &procs, member);
+        // Plan 1's rule counts the orphan under init; outside the cgroups it is not the
+        // task's, and neither is a descendant of this Fusor.
+        assert!(with(200, None));
+        assert!(!with(200, Some(false)));
+        assert!(!with(300, Some(false)));
+        // In a scanned mark's cgroup it is the task's wherever it hangs: as a sibling of
+        // this Fusor, or with no readable place at all.
+        assert!(!with(400, None));
+        assert!(with(400, Some(true)));
+        assert!(with(200, Some(true)));
+        assert!(with(999, Some(true)));
+        // Even with this Fusor's own chain unread, which otherwise counts everything.
+        assert!(!super::may_be_task(200, ME, None, &procs, Some(false)));
+    }
+
+    /// Without cgroups (`None`), plan 1's rule decides, as the tests above pin through
+    /// `judge`.
+    #[test]
+    fn may_be_task_falls_back_without_cgroups() {
+        assert!(counts(&[(200, 1, false)], 200));
+        assert!(counts(&[(200, ME, false)], 200));
+        assert!(!counts(&[(400, 50, false)], 400));
+        assert!(!counts(&[(400, 1, true)], 400));
+        assert!(super::may_be_task(200, ME, None, &table(&[]), None));
     }
 
     /// Rows with each process's start time and whether its stat shows the guard fingerprint.
@@ -1789,7 +2141,7 @@ mod tests {
             None,
             "50's parent cannot be read"
         );
-        assert!(super::may_be_task(101, ME, None, &procs));
+        assert!(super::may_be_task(101, ME, None, &procs, None));
         // A loop in Fusor's own chain is undecidable too.
         let rows = [(ME, 50, false), (50, 60, false), (60, 50, false)];
         assert_eq!(super::fusor_chain(ME, &table(&rows)), None);
@@ -1863,8 +2215,8 @@ mod tests {
         let me = fusor.id() as i32;
         let chain = super::fusor_chain(me, &super::os_proc);
         let judged = (
-            super::may_be_task(descendant, me, chain.as_deref(), &super::os_proc),
-            super::may_be_task(sib, me, chain.as_deref(), &super::os_proc),
+            super::may_be_task(descendant, me, chain.as_deref(), &super::os_proc, None),
+            super::may_be_task(sib, me, chain.as_deref(), &super::os_proc, None),
             // The premise: neither's files can be read, except by root.
             super::os::open_files(descendant).is_none(),
             super::os::open_files(sib).is_none(),
@@ -1975,6 +2327,85 @@ mod tests {
         assert!(alive, "a process with another start time was killed");
     }
 
+    /// A marker without a cgroup, as where the probe failed, in a fresh tasks root, and the
+    /// root's temp dir.
+    fn marker_without_cgroup(mark: &str) -> (tempfile::TempDir, TaskMark) {
+        let t = tempfile::tempdir().unwrap();
+        let root = TasksRoot::open(t.path()).unwrap();
+        let m = TaskMark::create_in(&root, root.path(), mark, Err("no cgroup here")).unwrap();
+        (t, m)
+    }
+
+    /// Ruling S26: Fusor's fork for task B's command joins B's cgroup before its exec, while it
+    /// still holds task A's marker (on `MARK_FD` too, which plan 1's rule reads as A's). A
+    /// scan of A skips it, so it is neither reported for A nor makes A's scan unclean. A
+    /// process in A's own cgroup is never skipped, and outside every cgroup plan 1's rule
+    /// stands (task 32 review, finding 1).
+    #[test]
+    fn a_fork_in_another_tasks_cgroup_is_skipped_whatever_marker_it_holds() {
+        let (_t, a) = marker_without_cgroup("s/t1");
+        let holds_a = [(MARK_FD, None, a.id)];
+        let markers = [&a];
+        let in_b = Place::Other(Some("s/t2".to_owned()));
+        assert!(skips_fork(true, &in_b, None, &holds_a, &markers));
+        assert!(skips_fork(
+            true,
+            &Place::Other(None),
+            None,
+            &holds_a,
+            &markers
+        ));
+        // Only a fork that has not executed: a program B runs is judged as before.
+        assert!(!skips_fork(false, &in_b, None, &holds_a, &markers));
+        // In A's own cgroup, never skipped, even holding no mark at all.
+        assert!(!skips_fork(true, &Place::Scanned(&a), None, &[], &markers));
+        // Outside every cgroup, A's marker on `MARK_FD` makes it A's; without it, skipped.
+        assert!(!skips_fork(true, &Place::Outside, None, &holds_a, &markers));
+        assert!(skips_fork(true, &Place::Outside, None, &[], &markers));
+        assert!(!skips_fork(
+            true,
+            &Place::Unknown,
+            Some("s/t1"),
+            &[],
+            &markers
+        ));
+    }
+
+    /// A process in no task cgroup is not known to be outside a scanned mark that has no
+    /// cgroup, so the scan keeps plan 1's rule for it (`None`); only when every scanned mark
+    /// has a cgroup is it known not to be theirs (task 32 review, finding 2).
+    #[test]
+    fn outside_every_cgroup_keeps_plan_1s_rule_for_a_mark_without_one() {
+        let (_t, a) = marker_without_cgroup("s/t1");
+        assert!(a.cgroup().is_none());
+        assert_eq!(member(&Place::Outside, &[&a]), None);
+        assert_eq!(member(&Place::Outside, &[]), None);
+        assert_eq!(member(&Place::Unknown, &[&a]), None);
+        assert_eq!(member(&Place::Other(None), &[&a]), Some(false));
+        assert_eq!(member(&Place::Scanned(&a), &[&a]), Some(true));
+    }
+
+    /// A member of a scanned mark's cgroup is the task's whatever its uid (PR #73 bot, round
+    /// 2): a task may leave a process under another uid, such as a setuid program's daemon,
+    /// whose files Fusor cannot read. A scan reports it as unreadable and the task's, never
+    /// leaves it out; a process of another uid that is not known to be a member still is.
+    #[test]
+    fn a_member_of_another_uid_is_reported_and_a_non_member_is_not() {
+        let me = getpid().as_raw_nonzero().get();
+        let info = os::info(me).unwrap();
+        let other = info.uid.wrapping_add(1);
+        let u = unreadable(me, &info, other, &Chain::Unused, Some(true))
+            .expect("a member of another uid is reported");
+        assert!(u.may_be_task);
+        assert_eq!(
+            unreadable(me, &info, other, &Chain::Unused, Some(false)),
+            None
+        );
+        assert_eq!(unreadable(me, &info, other, &Chain::Unused, None), None);
+        // Of this uid, as before.
+        assert!(unreadable(me, &info, info.uid, &Chain::Unused, None).is_some());
+    }
+
     /// A marker in a fresh tasks root, and the root's temp dir.
     fn marker(mark: &str) -> (tempfile::TempDir, TaskMark) {
         let t = tempfile::tempdir().unwrap();
@@ -2018,7 +2449,7 @@ mod tests {
         let pid = fork_holding(&m, false);
         let found = processes_in(t.path(), &[&m]);
         let mut scan = os::Scanner::new();
-        let (targets, _) = targets(&mut scan, "s/t1", &[&m]);
+        let (targets, _, _) = targets(&mut scan, "s/t1", &[&m]);
         release(pid);
         assert!(
             !found

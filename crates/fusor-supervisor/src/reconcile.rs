@@ -3,11 +3,13 @@
 //! [`run`] covers every lead session of the user's repo whose live lock it can take, so a
 //! session still running elsewhere is never touched (Ruling 38). For each, in this order:
 //!
-//! 1. **Processes** (Ruling 73): every process carrying the session's mark, `<session>/`, is
-//!    killed wherever it runs. A marker is reopened only by the identity journalled when it
-//!    was made, with one link, never by its path alone ([`TaskMark::open`]). What is left in a
-//!    task directory or a gate run directory is reported and journalled, never killed: an
-//!    unmarked process, and one whose files cannot be read at all.
+//! 1. **Processes** (Rulings 73 and S26): every process carrying the session's mark,
+//!    `<session>/`, is killed wherever it runs. A marker is reopened only by the identity
+//!    journalled when it was made, with one link, never by its path alone
+//!    ([`TaskMark::open`]). Every member of a cgroup journalled for one of the session's marks
+//!    is killed too, readable or not, and the cgroup removed ([`TaskCgroup::adopt`]). What is
+//!    left in a task directory or a gate run directory is reported and journalled, never
+//!    killed: an unmarked process, and one whose files cannot be read at all.
 //! 2. **Landings** (Rulings 30, 31 and 38): every landing or revert intent with no terminal
 //!    record is settled through [`Landings::settle_interrupted`], which also clears the
 //!    landing's own temp files from its stage.
@@ -32,6 +34,7 @@ use fusor_git::{HarnessRepo, TasksRoot, UserRepo, task_fs};
 use fusor_protocol::journal::{JournalEntry, LandingId};
 use fusor_protocol::task::{TaskId, TaskKind, TaskState};
 use fusor_store::{LiveLock, SessionId, SessionStore};
+use fusor_tools::cgroup::TaskCgroup;
 use fusor_tools::reap::{self, TaskMark};
 
 use crate::landing::{Landings, SettledIntent};
@@ -388,12 +391,46 @@ impl Session<'_> {
             .and_then(|p| TasksRoot::open(&p).ok());
         let session_dir = tasks_root.as_ref().map(|r| r.path().join(&self.name));
         // 1. Processes, first: nothing runs while the rest is settled.
-        let markers = Arc::new(match &tasks_root {
+        let mut cgroups = self.adopt_cgroups(&entries, rep);
+        let markers = match &tasks_root {
             Some(root) => self.reopen_markers(root, &entries, rep),
             None => Vec::new(),
-        });
-        self.kill(&markers, session_dir.as_deref(), &entries, rep)
-            .await?;
+        };
+        // A reopened marker takes its cgroup; a cgroup whose marker is gone is killed alone.
+        let markers: Vec<TaskMark> = markers
+            .into_iter()
+            .map(|m| match cgroups.iter().position(|(k, _)| k == m.mark()) {
+                Some(i) => m.with_cgroup(cgroups.swap_remove(i).1),
+                None => m,
+            })
+            .collect();
+        let markers = Arc::new(markers);
+        let alone = Arc::new(cgroups.into_iter().map(|(_, c)| c).collect::<Vec<_>>());
+        let killed = self
+            .kill(&markers, &alone, session_dir.as_deref(), &entries, rep)
+            .await;
+        // Every adopted cgroup goes once its members are dead; one that cannot is reported.
+        // Off the runtime: a removal waits up to seconds on a member still exiting.
+        let (m, a) = (markers.clone(), alone.clone());
+        let removed = tokio::task::spawn_blocking(move || {
+            m.iter()
+                .filter_map(|m| m.cgroup())
+                .chain(a.iter())
+                .filter_map(|cg| {
+                    cg.remove()
+                        .err()
+                        .map(|e| format!("removing the cgroup {}: {e}", cg.dir().display()))
+                })
+                .collect::<Vec<_>>()
+        })
+        .await;
+        match removed {
+            Ok(errors) => rep.errors.extend(errors),
+            Err(e) => rep
+                .errors
+                .push(format!("the cgroup removal task failed: {e}")),
+        }
+        killed?;
         // 2. Landing and revert intents.
         let landings = Landings::open(
             self.store.clone(),
@@ -468,6 +505,38 @@ impl Session<'_> {
         Ok(())
     }
 
+    /// Every cgroup the journal names for one of the session's marks, with its mark, adopted
+    /// by its journalled directory ([`TaskCgroup::adopt`], Ruling S26). One that is gone is
+    /// left out; one that cannot be read is reported.
+    fn adopt_cgroups(
+        &self,
+        entries: &[JournalEntry],
+        rep: &mut SessionReconciled,
+    ) -> Vec<(String, TaskCgroup)> {
+        let prefix = format!("{}/", self.name);
+        entries
+            .iter()
+            .filter_map(|e| match e {
+                JournalEntry::MarkCreated {
+                    mark,
+                    cgroup: Some(dir),
+                    ..
+                } if mark.starts_with(&prefix) => Some((mark, dir)),
+                _ => None,
+            })
+            .filter_map(
+                |(mark, dir)| match TaskCgroup::adopt(Path::new(dir), mark) {
+                    Ok(cg) => cg.map(|c| (mark.clone(), c)),
+                    Err(e) => {
+                        rep.errors
+                            .push(format!("adopting the cgroup {dir} of {mark}: {e}"));
+                        None
+                    }
+                },
+            )
+            .collect()
+    }
+
     /// Every marker of the session the journal names, reopened only while the file at its
     /// path is the very one journalled, with one link (Ruling 73).
     fn reopen_markers(
@@ -486,6 +555,7 @@ impl Session<'_> {
                     dev,
                     ino,
                     born,
+                    ..
                 } => Some((mark, (*dev, *ino), *born)),
                 _ => None,
             })
@@ -513,11 +583,13 @@ impl Session<'_> {
             .collect()
     }
 
-    /// Kills every process marked for the session, then reports what is left in its task
-    /// and gate run directories, journalling each as `ProcessLeftover`.
+    /// Kills every process marked for the session, and every member of `alone` (cgroups
+    /// whose markers could not be reopened), then reports what is left in its task and gate
+    /// run directories, journalling each as `ProcessLeftover`.
     async fn kill(
         &self,
         markers: &Arc<Vec<TaskMark>>,
+        alone: &Arc<Vec<TaskCgroup>>,
         session_dir: Option<&Path>,
         entries: &[JournalEntry],
         rep: &mut SessionReconciled,
@@ -526,14 +598,22 @@ impl Session<'_> {
         let task_of = |mark: &Option<String>| -> Option<TaskId> {
             mark.as_deref()?.strip_prefix(&prefix)?.parse().ok()
         };
-        let (m, p) = (markers.clone(), prefix.clone());
+        let (m, p, a) = (markers.clone(), prefix.clone(), alone.clone());
         rep.scans += 1;
-        let kills = tokio::task::spawn_blocking(move || {
+        let (mut kills, errors) = tokio::task::spawn_blocking(move || {
             let refs: Vec<&TaskMark> = m.iter().collect();
-            reap::kill_marked(&p, &refs)
+            let mut kills = reap::kill_marked(&p, &refs);
+            let cgs: Vec<&TaskCgroup> = a.iter().collect();
+            let (alone, errors) = reap::kill_cgroups(&cgs);
+            kills.killed.extend(alone.killed);
+            kills.failed.extend(alone.failed);
+            (kills, errors)
         })
         .await
         .map_err(|e| format!("the kill task failed: {e}"))?;
+        rep.errors.extend(errors);
+        let mut seen = std::collections::HashSet::new();
+        kills.killed.retain(|f| seen.insert(f.pid));
         for f in &kills.killed {
             rep.killed.push(Leftover {
                 task: task_of(&f.marked),

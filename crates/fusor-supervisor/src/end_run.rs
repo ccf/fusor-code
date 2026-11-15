@@ -418,7 +418,7 @@ impl Supervisor {
             self.checkouts.clone(),
             self.exec.as_ref(),
             &run,
-            Some(&|m: &str, id: (u64, u64), b: (i64, u32)| self.journal_mark(m, id, b)),
+            Some(&|m: &fusor_tools::reap::TaskMark| self.journal_mark(m)),
         )
         .await;
         for f in r
