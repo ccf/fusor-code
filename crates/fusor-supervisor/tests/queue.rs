@@ -641,8 +641,15 @@ async fn take_over_waits_for_the_rebased_packet() {
         out.content
     );
     assert!(!out.content.contains("take_over"), "{}", out.content);
+    // Refused by the in-flight guard itself, which runs before the valid-actions check and
+    // names why (final-fixes review m2), not only as an action not valid now.
     let out = review(&h, "take_over", "t2", json!({})).await;
     assert!(out.is_error, "take_over during the build: {}", out.content);
+    assert!(
+        out.content.contains("is not available for t2 yet"),
+        "{}",
+        out.content
+    );
     assert_eq!(h.sup.task_state(TaskId(2)), Some(TaskState::Review));
     let before = t2_results(&h);
     release.notify_one();
