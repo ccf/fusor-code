@@ -211,7 +211,7 @@ impl Summary {
         }
         if let Ok(journal) = store.read_journal(id) {
             s.delegation_share = delegation_share(&journal);
-            s.wasted_usd = wasted(&journal, &lead_log, &spend);
+            s.wasted_usd = wasted(&journal, &lead_log, &spend, prices);
         }
         // Sessions that could not be listed, or that may be unread children, may hold wasted
         // spend: unknown, never a figure from the sessions that were read.
@@ -310,12 +310,26 @@ fn delegation_share(journal: &[JournalRecord]) -> Option<f64> {
     (steps > 0).then(|| claimed.len() as f64 / steps as f64)
 }
 
-/// Spend that bought nothing kept: each sidekick attempt that a later attempt of its task
-/// replaced (a reject, a gate failure, a crash) or whose task ended Cancelled or Abandoned,
-/// and the lead's spend while a task was in a takeover it abandoned, counted from the lead
-/// turns that ended inside it. `None` for a session that never delegated, or once an
-/// attempt's spend is unknown.
-fn wasted(journal: &[JournalRecord], lead_log: &[LogRecord], spend: &Spend) -> Option<Decimal> {
+/// Spend that bought nothing kept:
+///
+/// - each sidekick attempt whose task used it up: a gate failure or a rejection moved the
+///   task on with its `attempt` count (the attempts used) at or past the attempt's number,
+///   whether a new attempt or a takeover followed (PR #57 G4);
+/// - each attempt a later session of the same task and attempt replaced (a restart);
+/// - each attempt whose task ended Cancelled or Abandoned;
+/// - the lead's billed requests, completed or failed, that ended inside a takeover the lead
+///   abandoned, a failed one priced at the lead's model as [`Summary::from_log`] prices it
+///   (PR #57 G5).
+///
+/// `None` for a session that never delegated, and whenever a part of it is unknown: an
+/// attempt's task or spend, or a failed request's price. It is never a known figure below
+/// the truth.
+fn wasted(
+    journal: &[JournalRecord],
+    lead_log: &[LogRecord],
+    spend: &Spend,
+    prices: &PriceTable,
+) -> Option<Decimal> {
     if !delegated(journal) {
         return None;
     }
@@ -324,9 +338,9 @@ fn wasted(journal: &[JournalRecord], lead_log: &[LogRecord], spend: &Spend) -> O
     if spend.values().any(|(a, c)| a.is_none() || c.is_none()) {
         return None;
     }
-    // Each task's last state and highest attempt.
+    // Each task's last state and the attempts it used.
     let mut last: BTreeMap<TaskId, TaskState> = BTreeMap::new();
-    let mut attempts: BTreeMap<TaskId, u8> = BTreeMap::new();
+    let mut used: BTreeMap<TaskId, u8> = BTreeMap::new();
     // Each abandoned takeover, as the times it started and ended.
     let mut takeover_from: BTreeMap<TaskId, DateTime<Utc>> = BTreeMap::new();
     let mut abandoned: Vec<(DateTime<Utc>, DateTime<Utc>)> = Vec::new();
@@ -340,7 +354,7 @@ fn wasted(journal: &[JournalRecord], lead_log: &[LogRecord], spend: &Spend) -> O
         } = &r.entry
         {
             last.insert(*task, *to);
-            let a = attempts.entry(*task).or_default();
+            let a = used.entry(*task).or_default();
             *a = (*a).max(*attempt);
             if *to == TaskState::Takeover && *from != TaskState::TakeoverGates {
                 takeover_from.insert(*task, r.ts);
@@ -353,32 +367,42 @@ fn wasted(journal: &[JournalRecord], lead_log: &[LogRecord], spend: &Spend) -> O
             }
         }
     }
-    for (task, attempt) in spend.values().filter_map(|(a, _)| *a) {
-        let a = attempts.entry(task).or_default();
-        *a = (*a).max(attempt);
-    }
     let mut total = Some(Decimal::ZERO);
-    for (attempt, cost) in spend.values() {
+    for (id, (attempt, cost)) in spend {
         let Some((task, n)) = attempt else {
             continue;
         };
-        let replaced = attempts.get(task).is_some_and(|max| n < max);
+        // The session's attempt number is one more than the attempts used before it.
+        let used_up = used.get(task).is_some_and(|u| u >= n);
+        let restarted = spend
+            .iter()
+            .any(|(other, (a, _))| other > id && a.as_ref() == Some(&(*task, *n)));
         let ended = matches!(
             last.get(task),
             Some(TaskState::Cancelled | TaskState::Abandoned)
         );
-        if replaced || ended {
+        if used_up || restarted || ended {
             total = total.zip(*cost).and_then(|(a, b)| a.checked_add(b));
         }
     }
+    let in_takeover = |ts: &DateTime<Utc>| abandoned.iter().any(|(s, e)| ts > s && ts <= e);
+    let mut model = None;
     for record in lead_log {
-        if let LogEvent::ModelTurn { cost_usd, .. } = &record.event
-            && abandoned
-                .iter()
-                .any(|(start, end)| record.ts > *start && record.ts <= *end)
-        {
-            total = total.and_then(|t| t.checked_add(*cost_usd));
-        }
+        let cost = match &record.event {
+            LogEvent::SessionStarted { meta } => {
+                model = Some(meta.model.model.clone());
+                continue;
+            }
+            LogEvent::ModelTurn { cost_usd, .. } if in_takeover(&record.ts) => Some(*cost_usd),
+            LogEvent::ProviderError {
+                usage: Some(usage), ..
+            } if in_takeover(&record.ts) => model
+                .as_deref()
+                .and_then(|m| prices.lookup(m))
+                .map(|p| turn_cost(p, usage)),
+            _ => continue,
+        };
+        total = total.zip(cost).and_then(|(a, b)| a.checked_add(b));
     }
     total
 }

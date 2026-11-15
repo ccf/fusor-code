@@ -496,7 +496,8 @@ fn delegated_fixture(env: &Env) -> String {
             (at(25), moved(1, "review", "queued", "Reject", 1)),
             (
                 at(45),
-                moved(1, "merge_queue", "merged", "MergedGatesPass", 2),
+                // `attempt` counts the attempts used: one reject, so the merge is at 1.
+                moved(1, "merge_queue", "merged", "MergedGatesPass", 1),
             ),
             (at(50), claimed(2, 2)),
             (at(65), moved(2, "running", "cancelled", "Cancel", 1)),
@@ -546,6 +547,142 @@ fn stats_sum_sidekick_sessions_and_report_wasted_spend() {
     assert!(text.contains("claude-haiku-5-5"), "{text}");
     assert!(text.contains("Wasted spend: 0.031"), "{text}");
     assert!(text.contains("Sidekick spend: 0.014"), "{text}");
+}
+
+/// A delegated lead on `lead_model` with one plan step and task t1, whose journal is
+/// `moves` after its claim and whose log adds `lead` to `SessionStarted`; one child session
+/// per `(attempt, cost)` in `children`, each ending at `at(20 * attempt)`.
+fn one_task_fixture(
+    env: &Env,
+    lead_model: &str,
+    children: &[(u8, &str)],
+    moves: Vec<(i64, Value)>,
+    lead: impl FnOnce(&dyn Fn(i64) -> DateTime<Utc>) -> Vec<(DateTime<Utc>, LogEvent)>,
+) -> String {
+    let store = Arc::new(SessionStore::open(&env.fusor_dir()).unwrap());
+    let t0: DateTime<Utc> = "2026-11-01T10:00:00Z".parse().unwrap();
+    let at = move |s: i64| t0 + Duration::seconds(s);
+    let lead_meta = meta_for(lead_model, None, t0);
+    let (id, lock) = store.create_session(&lead_meta).unwrap();
+    let id = id.to_string();
+    for &(attempt, cost) in children {
+        let ended = 20 * i64::from(attempt);
+        let m = meta_for("claude-haiku-5-5", Some((&id, 1, attempt)), at(ended - 5));
+        let (c, l) = store.create_child_session(&lock, &m).unwrap();
+        drop(l);
+        write_records(
+            env,
+            &c.to_string(),
+            &m,
+            vec![priced(at(ended), "claude-haiku-5-5", cost)],
+        );
+    }
+    drop(lock);
+    write_records(env, &id, &lead_meta, lead(&at));
+    let mut journal = vec![
+        (
+            at(0),
+            json!({"type": "session_init", "repo": "/tmp/repo", "harness_repo": "/tmp/h.git",
+                "integration_ref": format!("refs/fusor/integration/{id}"), "base": SHA,
+                "branch": {"branch": "refs/heads/main"}, "attended": false, "land": "in_place",
+                "approve_exec_config": false, "policy_hashes": {}}),
+        ),
+        (at(1), add_step(1)),
+        (at(2), claimed(1, 1)),
+    ];
+    journal.extend(moves.into_iter().map(|(t, e)| (at(t), e)));
+    write_journal(env, &id, journal);
+    id
+}
+
+fn stats_of(env: &Env, id: &str) -> Value {
+    let out = env.fusor().args(["stats", id, "--json"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    json_out(&out.stdout)
+}
+
+#[test]
+fn stats_last_failed_attempt_before_a_takeover_is_wasted() {
+    // PR #57 G4: both attempts fail their gates, the second into Takeover, and the lead's
+    // takeover merges: neither sidekick attempt's spend was kept.
+    let env = Env::new();
+    let id = one_task_fixture(
+        &env,
+        "claude-opus-5-5",
+        &[(1, "0.002"), (2, "0.003")],
+        vec![
+            (25, moved(1, "gates", "running", "GatesFailed", 1)),
+            (45, moved(1, "gates", "takeover", "GatesFailed", 2)),
+            (
+                60,
+                moved(1, "takeover", "takeover_gates", "TakeoverDone", 2),
+            ),
+            (
+                70,
+                moved(1, "takeover_gates", "merge_queue", "GatesPassed", 2),
+            ),
+            (80, moved(1, "merge_queue", "merged", "MergedGatesPass", 2)),
+        ],
+        |_| vec![],
+    );
+    let v = stats_of(&env, &id);
+    assert_eq!(v["wasted_spend_usd"], "0.005", "{v:#}");
+}
+
+#[test]
+fn stats_a_restarted_attempt_is_wasted() {
+    // Two sessions of t1's first attempt (a crash restarted it), then a merge with no
+    // attempt used: only the replaced session's spend was not kept.
+    let env = Env::new();
+    let id = one_task_fixture(
+        &env,
+        "claude-opus-5-5",
+        &[(1, "0.002"), (1, "0.003")],
+        vec![(80, moved(1, "merge_queue", "merged", "MergedGatesPass", 0))],
+        |_| vec![],
+    );
+    let v = stats_of(&env, &id);
+    assert_eq!(v["wasted_spend_usd"], "0.002", "{v:#}");
+}
+
+#[test]
+fn stats_billed_failed_requests_in_an_abandoned_takeover_are_wasted() {
+    // PR #57 G5: a failed lead request billed during a takeover the lead abandons is wasted
+    // spend, priced at the lead's model as the totals price it; at a model with no price the
+    // figure is unknown, never smaller.
+    let failed = |ts: DateTime<Utc>| {
+        (
+            ts,
+            LogEvent::ProviderError {
+                class: fusor_protocol::ErrorClass::Overloaded,
+                attempt: 1,
+                usage: Some(Usage {
+                    input: 1_000,
+                    ..Usage::default()
+                }),
+            },
+        )
+    };
+    let moves = || {
+        vec![
+            (25, moved(1, "gates", "takeover", "GatesFailed", 1)),
+            (90, moved(1, "takeover", "abandoned", "GiveUp", 1)),
+        ]
+    };
+    let env = Env::new();
+    let id = one_task_fixture(&env, "claude-opus-5-5", &[(1, "0.002")], moves(), |at| {
+        vec![failed(at(50))]
+    });
+    let v = stats_of(&env, &id);
+    // The attempt's 0.002 and 1,000 opus input tokens at $4 per million.
+    assert_eq!(v["wasted_spend_usd"], "0.006", "{v:#}");
+
+    let env = Env::new();
+    let id = one_task_fixture(&env, "claude-unpriced-9", &[(1, "0.002")], moves(), |at| {
+        vec![failed(at(50))]
+    });
+    let v = stats_of(&env, &id);
+    assert_eq!(v["wasted_spend_usd"], Value::Null, "{v:#}");
 }
 
 #[test]
