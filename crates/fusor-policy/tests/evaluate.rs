@@ -5236,6 +5236,7 @@ fn expect_with_a_script_file_in_work_is_allowed_by_rule() {
 
 mod fusorignore {
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -5486,6 +5487,59 @@ mod fusorignore {
                 assert_listed_deny(p, "Bash", json!({ "command": cmd }), cwd);
             }
         }
+    }
+
+    #[test]
+    fn a_dynamic_word_is_checked_by_its_static_tails() {
+        let fx = Fx::new();
+        let lead = fx.lead(PermissionMode::BypassPermissions, true);
+        let worker = fx.worker_of(&lead);
+        for (p, cwd) in [(&lead, &fx.user), (&worker, &fx.work)] {
+            for cmd in [
+                "cat $PWD/secret.yaml",
+                "cat $(pwd)/private/key",
+                "cat \"$(pwd)\"/secret.yaml",
+                "cat ${PWD}/sub/../secret.yaml",
+            ] {
+                assert_listed_deny(p, "Bash", json!({ "command": cmd }), cwd);
+            }
+        }
+    }
+
+    /// A glob whose expansion cannot be finished, past the entry bound or at a directory
+    /// that cannot be listed, may name a listed path: a person decides, in bypass too, and
+    /// the reason says why.
+    #[test]
+    fn a_glob_too_large_or_unlistable_to_expand_is_a_sticky_ask() {
+        let fx = Fx::new();
+        let big = fx.user.join("big");
+        fs::create_dir_all(&big).unwrap();
+        for i in 0..20_001 {
+            fs::write(big.join(format!("f{i}")), "").unwrap();
+        }
+        let locked = fx.user.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let attended = fx.lead(PermissionMode::BypassPermissions, false);
+        let unattended = fx.lead(PermissionMode::BypassPermissions, true);
+        for cmd in ["cat big/*", "cat locked/*"] {
+            let input = json!({ "command": cmd });
+            match decide(&attended, "Bash", input.clone(), &fx.user) {
+                Decision::Ask { reason } => assert!(
+                    reason.contains("could not be expanded") && !reason.contains("symlink"),
+                    "{cmd}: {reason}"
+                ),
+                other => panic!("{cmd}: {other:?}"),
+            }
+            assert!(
+                matches!(
+                    decide(&unattended, "Bash", input, &fx.user),
+                    Decision::Deny { .. }
+                ),
+                "{cmd}"
+            );
+        }
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[test]

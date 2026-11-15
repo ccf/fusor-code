@@ -71,6 +71,12 @@ pub trait IgnoredPaths: Send + Sync + Debug {
     /// Whether the absolute path `abs` is listed. The policy asks about each path both as
     /// written and with its links resolved; an implementation errs toward true.
     fn is_ignored(&self, abs: &Path) -> bool;
+
+    /// Whether no path at all is listed, so a glob need not be expanded to check it. An
+    /// implementation that cannot tell answers false.
+    fn lists_nothing(&self) -> bool {
+        false
+    }
 }
 
 /// Rules, mode and the paths the policy needs. Rules that do not parse are left out of the
@@ -326,9 +332,9 @@ impl<'a> Ctx<'a> {
     /// expand it, and each match checked. Broad: components match ignoring case, `*` matches
     /// a leading dot, and `**` matches any depth. A `..` after a glob, a pattern globset
     /// cannot read, a directory that cannot be listed or more than [`GLOB_ENTRIES`] entries
-    /// leave it unknown.
+    /// leave it unexpanded. With nothing listed the file system is not read.
     fn glob_ignored(&self, pattern: &Path) -> Secrecy {
-        if self.p.ignored.is_none() {
+        if self.p.ignored.as_ref().is_none_or(|m| m.lists_nothing()) {
             return Secrecy::Not;
         }
         let comps: Vec<Component> = pattern.components().collect();
@@ -337,7 +343,7 @@ impl<'a> Ctx<'a> {
             .position(|c| has_glob(&c.as_os_str().to_string_lossy()))
             .unwrap_or(comps.len());
         if comps[first_glob..].contains(&Component::ParentDir) {
-            return Secrecy::Unknown;
+            return Secrecy::Unexpanded;
         }
         let prefix: PathBuf = comps[..first_glob].iter().collect();
         let rest: Vec<String> = comps[first_glob..]
@@ -349,7 +355,7 @@ impl<'a> Ctx<'a> {
         match self.expand_ignored(&prefix, &rest, &mut seen) {
             Ok(true) => Secrecy::Ignored,
             Ok(false) => Secrecy::Not,
-            Err(()) => Secrecy::Unknown,
+            Err(()) => Secrecy::Unexpanded,
         }
     }
 
@@ -541,6 +547,10 @@ impl<'a> Ctx<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Secrecy {
     Not,
+    /// A literal glob's expansion could not be finished for the `.fusorignore` check: a
+    /// directory could not be listed, it read more than [`GLOB_ENTRIES`] entries, globset
+    /// could not read a pattern, or a `..` follows a glob. It may name a listed path.
+    Unexpanded,
     /// It passes through a link loop or an unreadable link, or a glob climbs out of a
     /// match with `..`: it may name a secret.
     Unknown,
@@ -681,6 +691,14 @@ fn tasks_dir_write(what: &str, path: &Path) -> String {
     format!(
         "{what} writes {}, under the tasks root and outside the task you took over",
         path.display()
+    )
+}
+
+/// The ask for a word whose glob could not be expanded to check it against `.fusorignore`.
+fn unexpanded(c: &SimpleCommand, w: &str) -> String {
+    format!(
+        "`{}` names {w}, a glob that could not be expanded to check it against .fusorignore (a directory cannot be listed, or it reaches more than {GLOB_ENTRIES} entries), so it may name a listed path",
+        show(c)
     )
 }
 
@@ -1028,6 +1046,7 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                         show(c)
                     ),
                 )),
+                Secrecy::Unexpanded => asks.push((AskKind::Sticky, unexpanded(c, w))),
                 Secrecy::Not => {}
             }
         }
@@ -1106,6 +1125,7 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                         show(c)
                     ),
                 )),
+                Secrecy::Unexpanded => asks.push((AskKind::Sticky, unexpanded(c, &path))),
                 Secrecy::Not => {}
             }
             for base in &rev_bases {
@@ -3220,6 +3240,13 @@ fn secret_outcome(cx: &Ctx, paths: &[PathBuf]) -> Option<Outcome> {
             AskKind::Sticky,
             format!(
                 "{} passes through a symlink that cannot be resolved and may reach a secret",
+                path.display()
+            ),
+        )),
+        (Secrecy::Unexpanded, path) => Some(Outcome::Ask(
+            AskKind::Sticky,
+            format!(
+                "{} could not be expanded to check it against .fusorignore",
                 path.display()
             ),
         )),
