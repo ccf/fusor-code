@@ -5910,6 +5910,96 @@ mod fusorignore {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// Bash reads a file for `$(< file)` and runs a backtick command in an unquoted heredoc
+    /// body; neither is a word of a command, yet each reaches the checks: a listed path is
+    /// denied as listed and `.env` as a secret, for lead and worker, in default mode and in
+    /// bypass, attended or not. A heredoc body the parse cannot split with certainty is
+    /// never allowed; a quoted heredoc's body, and an escaped backtick, are data.
+    #[test]
+    fn a_file_read_by_a_substitution_or_a_heredoc_backtick_is_checked() {
+        let fx = Fx::new();
+        for root in [&fx.user, &fx.work] {
+            fs::write(root.join(".env"), "TOKEN=x\n").unwrap();
+        }
+        let shapes = [
+            "echo $(<{f})",
+            "echo $(< {f})",
+            "echo \"$(< {f})\"",
+            "cat $(< {f})",
+            "x=$(<{f})",
+            "echo `<{f}`",
+            "echo $(0<{f})",
+            "cat <<EOF\n$(<{f})\nEOF",
+            "cat <<EOF\n`cat {f}`\nEOF",
+            "cat <<EOF\na `cat {f}` b $HOME\nEOF",
+            "cat <<-EOF\n\t`cat {f}`\n\tEOF",
+            ": <<EOF\n`cp {f} /tmp/x`\nEOF",
+            "cat <<EOF\n`echo ok` and `cat {f}`\nEOF",
+            "cat <<EOF\n`cat \\`echo {f}\\``\nEOF",
+            "sh -c 'cat <<EOF\n`cat {f}`\nEOF'",
+            "echo \"$(cat <<EOF\n`cat {f}`\nEOF\n)\"",
+        ];
+        let files = [
+            ("secret.yaml", "listed in .fusorignore"),
+            ("secr*", "listed in .fusorignore"),
+            ("p*/k?y", "listed in .fusorignore"),
+            (".env", "secret"),
+        ];
+        let held = [
+            "cat <<EOF\n$(echo `cat ok.txt`)\nEOF",
+            "cat <<EOF\n`cat ok.txt\nEOF",
+        ];
+        let data = [
+            "cat <<'EOF'\n`cat secret.yaml`\nEOF",
+            "cat <<\"EOF\"\n`cat .env`\nEOF",
+            "cat <<\\EOF\n`cat .env`\nEOF",
+            "cat <<EOF\n\\`cat secret.yaml\\`\nEOF",
+            "cat <<EOF\nno command here\nEOF",
+        ];
+        let mut wrong = Vec::new();
+        for (mode, unattended) in [
+            (PermissionMode::Default, false),
+            (PermissionMode::BypassPermissions, false),
+            (PermissionMode::BypassPermissions, true),
+        ] {
+            let lead = fx.lead(mode, unattended);
+            let worker = fx.worker_of(&lead);
+            for (who, p, cwd) in [("lead", &lead, &fx.user), ("worker", &worker, &fx.work)] {
+                let at = format!("{who} in {mode:?}, unattended {unattended}");
+                for shape in shapes {
+                    for (file, why) in files {
+                        let cmd = shape.replace("{f}", file);
+                        match decide(p, "Bash", json!({ "command": cmd }), cwd) {
+                            Decision::Deny { reason } if reason.contains(why) => {}
+                            got => wrong.push(format!("{cmd:?} {at}: {got:?}")),
+                        }
+                    }
+                }
+                for cmd in held {
+                    let got = decide(p, "Bash", json!({ "command": cmd }), cwd);
+                    let ok = if unattended {
+                        matches!(got, Decision::Deny { .. })
+                    } else {
+                        matches!(got, Decision::Ask { .. })
+                    };
+                    if !ok {
+                        wrong.push(format!("{cmd:?} {at}: {got:?}"));
+                    }
+                }
+                for cmd in data {
+                    let (got, base) = with_and_without(p, cmd, cwd);
+                    if got != base {
+                        wrong.push(format!("{cmd:?} {at}: {got:?}, without {base:?}"));
+                    }
+                    if matches!(&got, Decision::Deny { reason } if reason.contains("secret")) {
+                        wrong.push(format!("{cmd:?} {at}: {got:?}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// A redirect target that is not a pattern, and a here-string's word, which Bash never
     /// globs and which is data, are decided as with nothing listed.
     #[test]
