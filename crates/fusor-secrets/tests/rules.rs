@@ -490,3 +490,53 @@ fn token_after_a_terminal_colour_or_quoted_printable_escape_is_still_a_token() {
         assert_eq!(scanner.scan(&text), vec![], "{text:?}");
     }
 }
+
+#[test]
+fn a_known_value_loaded_with_surrounding_whitespace_is_matched_trimmed_too() {
+    // A value read from a file with its newline, and one pasted with spaces and a tab.
+    let scanner = Scanner::new(KnownSecrets::from_env(
+        &env(&[
+            ("MY_TOKEN", "secretvalue\n"),
+            ("OTHER_SECRET", " \tpadded-secret "),
+        ]),
+        &[],
+    ));
+    for (text, kind, span) in [
+        ("echo secretvalue", "MY_TOKEN", (5, 16)),
+        ("echo padded-secret;", "OTHER_SECRET", (5, 18)),
+    ] {
+        for hits in [scanner.scan(text), scanner.known_hits(text)] {
+            assert_eq!(hits.len(), 1, "{text}: {hits:?}");
+            assert_eq!(
+                (hits[0].kind.as_str(), hits[0].start, hits[0].end),
+                (kind, span.0, span.1),
+                "{text}"
+            );
+        }
+    }
+    assert_eq!(
+        scanner.redact("echo secretvalue").text,
+        "echo [redacted: MY_TOKEN]"
+    );
+    // The form as written is still matched, and it is the longer match.
+    let hits = scanner.scan("cat secretvalue\nnext");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!((hits[0].start, hits[0].end), (4, 16));
+
+    // The trimmed form obeys MIN_KNOWN_LEN; the form as written still counts on its own.
+    let scanner = Scanner::new(KnownSecrets::from_env(
+        &env(&[("MY_TOKEN", " abcdefg ")]),
+        &[],
+    ));
+    assert!(scanner.scan("x=abcdefg;").is_empty());
+    assert_eq!(scanner.scan("x abcdefg y").len(), 1);
+
+    // A trimmed form equal to another variable's value is reported under the first name.
+    let scanner = Scanner::new(KnownSecrets::from_env(
+        &env(&[("A_TOKEN", "secretvalue\n"), ("B_TOKEN", "secretvalue")]),
+        &[],
+    ));
+    let hits = scanner.scan("echo secretvalue");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].kind, "A_TOKEN");
+}

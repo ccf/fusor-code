@@ -3,7 +3,9 @@
 //!
 //! - **Known values** are the values of secret-named variables in Fusor's own environment
 //!   ([`fusor_config::is_secret_name`]) and named extras such as the provider key, each at
-//!   least [`MIN_KNOWN_LEN`] characters. They are matched exactly, anywhere in the text.
+//!   least [`MIN_KNOWN_LEN`] characters. They are matched exactly, anywhere in the text, as
+//!   written and, when that differs, trimmed of leading and trailing ASCII whitespace (a value
+//!   read from a file keeps its newline).
 //! - **Formats** are the token shapes in `rules.rs`, each citing the public page its shape
 //!   comes from, and PEM private-key blocks.
 //!
@@ -43,9 +45,10 @@ pub struct KnownSecrets {
 
 impl KnownSecrets {
     /// The values of the variables in `env` that [`fusor_config::is_secret_name`] matches,
-    /// then the named `extra` values (such as the provider key), keeping those at least
-    /// [`MIN_KNOWN_LEN`] characters long. A value seen under two names is reported under the
-    /// first: `env` in name order, then `extra` in order.
+    /// then the named `extra` values (such as the provider key). Each value is kept as written
+    /// and trimmed of leading and trailing ASCII whitespace, each form when it is at least
+    /// [`MIN_KNOWN_LEN`] characters long, both under the variable's name. A value seen under
+    /// two names is reported under the first: `env` in name order, then `extra` in order.
     pub fn from_env(env: &BTreeMap<String, String>, extra: &[(&str, &str)]) -> KnownSecrets {
         let named = env
             .iter()
@@ -53,13 +56,15 @@ impl KnownSecrets {
             .map(|(name, value)| (name.as_str(), value.as_str()))
             .chain(extra.iter().copied());
         let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-        for (name, value) in named {
-            if value.chars().count() < MIN_KNOWN_LEN
-                || entries.iter().any(|(_, v)| v == value.as_bytes())
-            {
-                continue;
+        for (name, written) in named {
+            for value in [written, written.trim_ascii()] {
+                if value.chars().count() < MIN_KNOWN_LEN
+                    || entries.iter().any(|(_, v)| v == value.as_bytes())
+                {
+                    continue;
+                }
+                entries.push((name.to_owned(), value.as_bytes().to_vec()));
             }
-            entries.push((name.to_owned(), value.as_bytes().to_vec()));
         }
         // Stable, so equal lengths keep their first-seen order.
         entries.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));

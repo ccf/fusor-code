@@ -299,3 +299,28 @@ fn a_match_that_starts_inside_a_known_value_s_extension_holds_across_chunks() {
         1,
     );
 }
+
+#[test]
+fn the_look_back_covers_a_known_value_s_untrimmed_form() {
+    // The form as written, one byte longer than the trimmed form, is the longest value.
+    let value: String = (0..2048).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+    let scanner = scanner_with(&[("BIG_SECRET", &format!("{value}\n"))]);
+    for (text, expect) in [
+        (
+            format!("head {value}\ntail"),
+            "head [redacted: BIG_SECRET]tail",
+        ),
+        (
+            format!("head {value} tail"),
+            "head [redacted: BIG_SECRET] tail",
+        ),
+    ] {
+        let bytes = text.as_bytes();
+        for i in 0..=bytes.len() {
+            let (out, hits) = stream(&scanner, bytes, &[i]);
+            assert_eq!(String::from_utf8(out).unwrap(), expect, "split at {i}");
+            assert_eq!(hits, scanner.redact(&text).hits, "split at {i}");
+            assert_eq!(hits.len(), 1, "split at {i}");
+        }
+    }
+}
