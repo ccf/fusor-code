@@ -1270,18 +1270,18 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     let outside_top = toplevels_found
         .iter()
         .find(|t| !cx.inside_root(t) && cx.holds_secret(t));
+    let line_vars = line_vars(&cmds);
     for c in &cmds {
-        let argv = strip_wrappers(&c.argv, Strip::All);
+        let vars = git_vars(c, &line_vars);
+        let git_paths = git_rev_paths(c, &vars);
+        let content = reads_git_content(c, &vars);
         // A git command that prints file contents reads the whole repository and the
         // directories it runs in, whatever pathspecs follow `--` (magic, global options,
         // the environment, `log.follow`, a tree operand or a blob revision can widen
         // them), and every path it names; a glob reads below its literal directories.
-        // Any listed path there makes it a person ask (Ruling S13).
-        if let Some((name, args)) = argv.split_first()
-            && basename(name) == "git"
-            && let Some(sub) = git_args(args).sub
-            && reads_git_content(&args[sub..])
-        {
+        // Any listed path there makes it a person ask (Ruling S13). Every git command but
+        // a quiet form is one (Task 13b).
+        if content {
             // As a recursive reader's operand: a word known only at run time may name
             // anything below its literal directories, or anything at all.
             let literal = |w: &str| -> PathBuf {
@@ -1304,18 +1304,15 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                     .collect()
             };
             let mut read = rev_bases.clone();
-            for path in git_rev_paths(&c.argv) {
-                read.extend(rev_bases.iter().map(|b| b.join(literal(&path))));
+            for gp in &git_paths {
+                read.extend(rev_bases.iter().map(|b| b.join(literal(&gp.path))));
             }
             if let Some(why) = cx.listed_ask(c, &read, "through git") {
                 asks.push((AskKind::Sticky, why));
             }
         }
         if let Some(top) = outside_top
-            && let Some((name, args)) = argv.split_first()
-            && basename(name) == "git"
-            && let Some(sub) = git_args(args).sub
-            && reads_git_content(&args[sub..])
+            && content
         {
             asks.push((
                 AskKind::Sticky,
@@ -1326,7 +1323,18 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                 ),
             ));
         }
-        for path in git_rev_paths(&c.argv) {
+        // Pathspec magic git does not know stops git, and what the rest names is unknown.
+        for gp in git_paths.iter().filter(|gp| gp.magic.unknown) {
+            asks.push((
+                AskKind::Sticky,
+                format!(
+                    "`{}` names {}, a pathspec whose magic the policy cannot read",
+                    show(c),
+                    gp.word
+                ),
+            ));
+        }
+        for path in git_paths.iter().flat_map(git_path_variants) {
             // A directory pathspec reads everything below it.
             if let Some(dir) = rev_bases
                 .iter()
@@ -2578,110 +2586,252 @@ fn names_relative_path(c: &SimpleCommand) -> bool {
             .any(|t| relative(t) && t != "/dev/null")
 }
 
+/// A path git reads, from one operand, and how git matches it.
+struct GitPath {
+    /// The operand as written.
+    word: String,
+    /// The path, magic removed as the policy has always read it.
+    path: String,
+    /// The path after the magic git reads (`:/!:x` is `x`).
+    rest: String,
+    magic: crate::git::Magic,
+    /// Matched without regard to case: `icase` magic, `--icase-pathspecs` or
+    /// `GIT_ICASE_PATHSPECS`.
+    icase: bool,
+}
+
 /// The paths git reads from its objects, index or work tree: `REV:PATH`, `:PATH` and
 /// `:N:PATH` operands, `:/PATH` and `:(magic)PATH` pathspecs, every word after `--`, and,
 /// for a subcommand that prints file contents, every operand (a revision such as `HEAD`
 /// read as a path names nothing). An empty path is the top of the repository.
-fn git_rev_paths(argv: &[String]) -> Vec<String> {
-    let argv = strip_wrappers(argv, Strip::All);
+fn git_rev_paths(c: &SimpleCommand, vars: &[(String, Option<String>)]) -> Vec<GitPath> {
+    let argv = strip_wrappers(&c.argv, Strip::All);
     let Some((name, args)) = argv.split_first() else {
         return Vec::new();
     };
     if basename(name) != "git" {
         return Vec::new();
     }
-    let Some(sub) = git_args(args).sub else {
+    let g = git_args(args);
+    let Some(sub) = g.sub else {
         return Vec::new();
     };
+    let icase = g.globals.iter().any(|(f, _)| f == "--icase-pathspecs")
+        || vars.iter().any(|(n, _)| n == "GIT_ICASE_PATHSPECS");
+    let plain = |a: &str, path: String| GitPath {
+        word: a.to_owned(),
+        rest: path.clone(),
+        path,
+        magic: crate::git::Magic::default(),
+        icase,
+    };
     // A pathspec `:/PATH` or `:(magic)PATH` is from the top of the repository.
-    let pathspec = |a: &str| -> String {
-        let a = a.strip_prefix(':').unwrap_or(a);
-        let a = match a.strip_prefix('(') {
+    let pathspec = |a: &str| -> GitPath {
+        let (magic, rest) = crate::git::pathspec_magic_of(a);
+        let b = a.strip_prefix(':').unwrap_or(a);
+        let b = match b.strip_prefix('(') {
             Some(magic) => magic.split_once(')').map_or("", |(_, p)| p),
-            None => a,
+            None => b,
         };
-        a.trim_start_matches(['/', '!', '^']).to_owned()
+        GitPath {
+            word: a.to_owned(),
+            path: b.trim_start_matches(['/', '!', '^']).to_owned(),
+            rest: rest.trim_start_matches('/').to_owned(),
+            icase: icase || magic.icase,
+            magic,
+        }
     };
     let mut out = Vec::new();
     let mut after_dashes = false;
-    let content = reads_git_content(&args[sub..]);
+    let content = crate::git::reads_content(args, vars);
+    // Whether a word before `--` is certainly an operand of a subcommand that reads its
+    // operands only as pathspecs: the word before it is no option, or an option known to
+    // leave the next word alone. Otherwise it may be an option's value (`commit -m ':-)'`).
+    let pathspec_only = crate::git::pathspec_operands(&args[sub]);
+    let mut prev: Option<&str> = None;
     for a in &args[sub + 1..] {
+        let operand = pathspec_only
+            && prev
+                .is_none_or(|w| !w.starts_with('-') || crate::git::takes_no_value(&args[sub], w));
+        prev = Some(a);
         if a == "--" && !after_dashes {
             after_dashes = true;
         } else if after_dashes || (content && !a.starts_with('-') && !a.contains(':')) {
             out.push(if a.starts_with(':') {
                 pathspec(a)
             } else {
-                a.clone()
+                plain(a, a.clone())
             });
         } else if a.starts_with('-') || a.contains("://") {
             continue;
         } else if let Some(rest) = a.strip_prefix(':') {
-            let path = match rest.split_once(':') {
-                Some(("0" | "1" | "2" | "3", path)) => path.to_owned(),
-                _ => pathspec(a),
-            };
-            out.push(path);
+            out.push(match rest.split_once(':') {
+                Some(("0" | "1" | "2" | "3", path)) => plain(a, path.to_owned()),
+                // Read as a revision first: with magic git refuses, the index entry is
+                // the only reading that reads anything, and it is the old strip. So is
+                // a word that may be an option's value.
+                _ => match pathspec(a) {
+                    gp if gp.magic.unknown && !operand => plain(a, gp.path),
+                    gp => gp,
+                },
+            });
         } else if let Some((_, path)) = a.split_once(':') {
-            out.push(path.trim_start_matches('/').to_owned());
+            out.push(plain(a, path.trim_start_matches('/').to_owned()));
         }
     }
     out
 }
 
-/// Whether `ARGS` of a `log`-like command print patches: `-p`, `-u`, `-L`, `-U<n>`,
-/// `--patch`, `--cc`, `--unified`, `--word-diff`, `--line-prefix`, `--diff-merges`,
-/// `-c`, `-m` and the like.
-fn prints_patches(args: &[String]) -> bool {
-    args.iter().any(|a| {
-        (is_short_cluster(a) && a.contains(['p', 'u', 'L']))
-            || a.starts_with("-U")
-            || [
-                "--patch",
-                "--cc",
-                "--unified",
-                "--word-diff",
-                "--line-prefix",
-                "--diff-merges",
-            ]
-            .iter()
-            .any(|o| a.starts_with(o))
-            || a == "-c"
-            || a == "-m"
-            || a.starts_with("--pat")
-    })
+/// The words the secret check reads for one git path: the path as written and after its
+/// magic; under `icase`, its lower and upper case and a pattern matching any case; and
+/// for a magic pattern, the readings git's own matching adds to a glob's: a leading `*`
+/// or `?` that matches a leading `.`, and a `*` that reaches across `/` (except under
+/// `glob` magic), so `:(icase)*.ENV` is read as `.env` at any depth.
+fn git_path_variants(gp: &GitPath) -> Vec<String> {
+    let mut out = vec![gp.path.clone()];
+    let mut push = |s: String| {
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    push(gp.rest.clone());
+    let rest = gp.rest.as_str();
+    if gp.icase {
+        if !has_glob(rest) && rest.bytes().any(|b| b.is_ascii_alphabetic()) {
+            let any_case: String = rest
+                .chars()
+                .map(|ch| {
+                    if ch.is_ascii_alphabetic() {
+                        format!("[{}{}]", ch.to_ascii_lowercase(), ch.to_ascii_uppercase())
+                    } else {
+                        ch.to_string()
+                    }
+                })
+                .collect();
+            push(any_case);
+        }
+        push(rest.to_lowercase());
+        push(rest.to_uppercase());
+    }
+    if gp.magic.any && !gp.magic.literal && has_glob(rest) {
+        let (dir, last) = match rest.rsplit_once('/') {
+            Some((d, l)) => (Some(d), l),
+            None => (None, rest),
+        };
+        // The last component a match ends in: the pattern's own, or, where a `*` may
+        // reach across `/`, the rest of it from that `*`.
+        let mut finals = vec![last.to_owned()];
+        if !gp.magic.glob {
+            finals.extend(
+                last.match_indices('*')
+                    .map(|(j, _)| format!("*{}", &last[j + 1..])),
+            );
+        }
+        let wild_only = |s: &str| s.chars().all(|ch| matches!(ch, '*' | '?'));
+        // A leading wildcard that matches a leading `.`; one made only of wildcards is
+        // left to the glob as written, so `:(glob)docs/**` stays as it was.
+        let dotted = |f: &str| -> Vec<String> {
+            if let Some(after) = f.strip_prefix('*').map(|a| a.trim_start_matches('*'))
+                && !wild_only(after)
+            {
+                vec![after.to_owned(), format!(".{f}")]
+            } else if let Some(after) = f.strip_prefix('?')
+                && !wild_only(after)
+            {
+                vec![format!(".{after}")]
+            } else if f.starts_with('[')
+                && let Some(k) = f.get(2..).and_then(|t| t.find(']'))
+                && !wild_only(&f[k + 3..])
+            {
+                vec![format!(".{}", &f[k + 3..])]
+            } else {
+                Vec::new()
+            }
+        };
+        let literal_dir: Vec<&str> = rest.split('/').take_while(|comp| !has_glob(comp)).collect();
+        let deeper = |leaf: &str| match literal_dir.join("/") {
+            d if d.is_empty() => format!("**/{leaf}"),
+            d => format!("{d}/**/{leaf}"),
+        };
+        for (i, f) in finals.iter().enumerate() {
+            for leaf in dotted(f) {
+                if i == 0 {
+                    push(match dir {
+                        Some(d) => format!("{d}/{leaf}"),
+                        None => leaf.clone(),
+                    });
+                }
+                if !gp.magic.glob && rest.contains('*') {
+                    push(deeper(&leaf));
+                }
+            }
+        }
+    }
+    out
 }
 
-/// Whether `git SUB ARGS` prints file contents from the repository: `show`, `grep`,
-/// `diff`, `archive`, `blame`, `cat-file`, `format-patch`, `difftool`, `range-diff`,
-/// `fast-export`, `bundle create` (a pack of them), `notes show`, `stash show` (a patch
-/// with `-p` or `stash.showPatch`), and `log`/`whatchanged`/`stash list`/`reflog` with a
-/// patch. The list is known to be incomplete (`log --dd`, `diff-tree -p`, `merge-tree`
-/// and more are missing); the gap is recorded in the M1 safety plan's follow-ups.
-fn reads_git_content(sub_and_args: &[String]) -> bool {
-    let Some((sub, rest)) = sub_and_args.split_first() else {
-        return false;
-    };
-    let names = |word: &str| rest.iter().any(|a| a == word);
-    match sub.as_str() {
-        "show" | "grep" | "diff" | "archive" | "blame" | "annotate" | "cat-file"
-        | "format-patch" | "difftool" | "range-diff" | "fast-export" => true,
-        "log" | "whatchanged" | "shortlog" => prints_patches(rest),
-        "bundle" => names("create"),
-        "notes" => names("show"),
-        "stash" => match rest.first().map(String::as_str) {
-            Some("show") => true,
-            Some("list") => prints_patches(rest),
-            _ => false,
-        },
-        "reflog" => {
-            !matches!(
-                rest.first().map(String::as_str),
-                Some("expire" | "delete" | "exists" | "drop" | "list")
-            ) && prints_patches(rest)
-        }
+/// Whether `c` may print file contents from a repository: any git command but a quiet
+/// form under quiet global options and variables (Task 13b).
+fn reads_git_content(c: &SimpleCommand, vars: &[(String, Option<String>)]) -> bool {
+    let argv = strip_wrappers(&c.argv, Strip::All);
+    match argv.split_first() {
+        Some((name, args)) if basename(name) == "git" => crate::git::reads_content(args, vars),
         _ => false,
     }
+}
+
+/// The variables a bare or declared assignment sets anywhere in the line (`export
+/// GIT_PAGER=x; git log`), with their values where given.
+fn line_vars(cmds: &[SimpleCommand]) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    for d in cmds {
+        let declares = match d.argv.first() {
+            None => true,
+            Some(name) => matches!(
+                basename(name).as_str(),
+                "export" | "declare" | "typeset" | "local" | "readonly"
+            ),
+        };
+        if !declares {
+            continue;
+        }
+        out.extend(
+            d.assignments
+                .iter()
+                .map(|(n, v)| (n.clone(), Some(v.clone()))),
+        );
+        for w in d.argv.iter().skip(1).filter(|w| !w.starts_with('-')) {
+            out.push(match w.split_once('=') {
+                Some((n, v)) => (n.to_owned(), Some(v.to_owned())),
+                None => (w.clone(), None),
+            });
+        }
+    }
+    out
+}
+
+/// The variables set for `c`: its prefix assignments, `NAME=value` words of the wrappers
+/// before it (`env GIT_PAGER=x git log`), and `line`'s.
+fn git_vars(c: &SimpleCommand, line: &[(String, Option<String>)]) -> Vec<(String, Option<String>)> {
+    let stripped = strip_wrappers(&c.argv, Strip::All);
+    let wrappers = &c.argv[..c.argv.len() - stripped.len()];
+    let is_name = |n: &str| {
+        !n.is_empty()
+            && !n.starts_with(|ch: char| ch.is_ascii_digit())
+            && n.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    };
+    c.assignments
+        .iter()
+        .map(|(n, v)| (n.clone(), Some(v.clone())))
+        .chain(
+            wrappers
+                .iter()
+                .filter_map(|w| w.split_once('='))
+                .filter(|(n, _)| is_name(n))
+                .map(|(n, v)| (n.to_owned(), Some(v.to_owned()))),
+        )
+        .chain(line.iter().cloned())
+        .collect()
 }
 
 /// The directories a git command works in, normalized and as written, and why it needs a
