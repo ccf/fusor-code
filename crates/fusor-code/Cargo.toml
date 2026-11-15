@@ -15,10 +15,12 @@ chrono.workspace = true
 clap.workspace = true
 fusor-agent.workspace = true
 fusor-config.workspace = true
+fusor-git.workspace = true
 fusor-policy.workspace = true
 fusor-protocol.workspace = true
 fusor-provider.workspace = true
 fusor-store.workspace = true
+fusor-supervisor.workspace = true
 fusor-tools.workspace = true
 rust_decimal.workspace = true
 secrecy.workspace = true
@@ -31,7 +33,15 @@ url.workspace = true
 # PR_SET_DUMPABLE.
 rustix.workspace = true
 
+[features]
+# Reads `FUSOR_TEST_MIN_FREE_BYTES` for the delegation tests' free-space floor; never in a
+# shipped build.
+test-util = []
+
 [dev-dependencies]
+# Self-dependency so this crate's integration tests run a binary built with `test-util`.
+fusor-code = { path = ".", features = ["test-util"] }
+fusor-git = { workspace = true, features = ["test-util"] }
 assert_cmd.workspace = true
 chrono.workspace = true
 fusor-protocol.workspace = true

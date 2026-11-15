@@ -25,6 +25,9 @@ pub(crate) mod exit {
     pub const PAUSED: u8 = 4;
     pub const LIMIT: u8 = 5;
     pub const REFUSED: u8 = 6;
+    /// The run left something for a person: a held, tree-moved or parked outcome, or a
+    /// final-gate failure (Ruling 34).
+    pub const NEEDS_YOU: u8 = 7;
     pub const INTERRUPTED: u8 = 130;
 }
 
@@ -46,7 +49,7 @@ enum Command {
     Trust { dir: Option<PathBuf> },
     /// Token usage, cost and cache behaviour of a session.
     Stats {
-        /// A session id, or `last` for the most recent session.
+        /// A session id, or `last` for the most recent lead session.
         session: String,
         #[arg(long)]
         json: bool,
@@ -77,10 +80,15 @@ fn main() -> ExitCode {
             command: ConfigCommand::Report { json },
         }) => config_cmd::run(json),
         None if cli.run.print.is_some() => headless::run(cli.run),
+        // Ruling 68: the up-front approval is for unattended runs only.
+        None if cli.run.approve_exec_config => {
+            eprintln!("fusor: --approve-exec-config needs -p");
+            exit::USAGE
+        }
         None => {
             eprintln!(
                 "fusor: the interactive TUI arrives in M1. In M0, run one prompt headlessly \
-                 with `fusor -p PROMPT --land in-place`."
+                 with `fusor -p PROMPT --land in-place` (or `--land hold`)."
             );
             exit::USAGE
         }

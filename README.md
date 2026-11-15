@@ -39,6 +39,43 @@ cargo deny check licenses
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow.
 
+## Usage
+
+`fusor -p PROMPT --land in-place` runs one prompt unattended. The lead model
+plans the work and hands tasks to a sidekick model. Each task runs in its own
+checkout outside your repo. Its acceptance commands must pass and the lead must
+accept its diff before it merges into a private integration branch. Your
+working tree is not touched until the end of the run.
+
+- `--land in-place` runs the final gates on the merged work, then writes it
+  into your working tree. `--land hold` runs the same gates and records the
+  result as a held landing for you to apply later. `-p` needs one of the two.
+- `--no-delegate` runs the lead alone, with no delegation tools or prompt. The
+  lead also runs alone when delegation cannot be used: outside a git repo, in a
+  repo Fusor does not support yet (a partial clone, a sparse checkout or
+  `core.autocrlf=true`), or when the first snapshot of your tree fails. Fusor
+  prints one line saying why, and the JSON result records it in
+  `fusor.delegation`.
+- `--sidekick-model ID` picks the sidekick model. The default is
+  `claude-haiku-5-5`, or the `sidekick.model` setting in a Fusor settings file.
+  Like the lead model, it needs a price.
+- `--approve-exec-config` approves changes to executable config, such as build
+  scripts, git hooks and CI files, before the run starts. Without it, an
+  unattended run parks a task that changes them, and the run exits 7. The flag
+  changes nothing else: deny rules, the protected paths of tool calls and the
+  acceptance-command checks still apply, and a removed test or an overridden
+  gate still holds the final landing. It is for eval and CI runs only, needs
+  `-p`, and is recorded in the session and in the JSON result.
+
+Task checkouts live under the tasks root: `$FUSOR_TASKS_DIR`, else
+`$XDG_STATE_HOME/fusor/tasks`, else `~/.local/state/fusor/tasks`. Fusor refuses
+a tasks root inside or around your repo or its own directories, and exits 2
+naming the setting to change.
+
+Exit codes: 0 done, 1 failed, 2 usage, 3 untrusted project, 4 paused, 5 turn or
+spend limit reached, 6 refused, 7 the run left something for you (a parked
+task, a held or unwritten landing, or failed final gates), 130 interrupted.
+
 ## Costs
 
 Each completed model turn is logged with its cost at the prices in effect when
