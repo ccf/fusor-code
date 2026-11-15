@@ -315,6 +315,11 @@ fn wasted(journal: &[JournalRecord], lead_log: &[LogRecord], spend: &Spend) -> O
     if !delegated(journal) {
         return None;
     }
+    // A sidekick session whose task, attempt or spend is unknown may be wasted spend: the
+    // figure is unknown, never smaller (PR #57 G2).
+    if spend.values().any(|(a, c)| a.is_none() || c.is_none()) {
+        return None;
+    }
     // Each task's last state and highest attempt.
     let mut last: BTreeMap<TaskId, TaskState> = BTreeMap::new();
     let mut attempts: BTreeMap<TaskId, u8> = BTreeMap::new();

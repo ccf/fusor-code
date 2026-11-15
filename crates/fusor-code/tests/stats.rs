@@ -549,6 +549,30 @@ fn stats_sum_sidekick_sessions_and_report_wasted_spend() {
 }
 
 #[test]
+fn stats_unreadable_attempt_makes_wasted_spend_unknown() {
+    // PR #57 G2: a sidekick session whose log cannot be read may be wasted spend (here t2's
+    // cancelled attempt), so the wasted figure is unknown, as the total is, never smaller.
+    let env = Env::new();
+    let lead = delegated_fixture(&env);
+    let t2 = env
+        .metas()
+        .into_iter()
+        .find(|(_, m)| m["parent"]["task"] == "t2")
+        .map(|(d, _)| d)
+        .expect("t2's session");
+    fs::write(t2.join("log.jsonl"), "not json\nnot json either\n").unwrap();
+    let out = env
+        .fusor()
+        .args(["stats", &lead, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let v = json_out(&out.stdout);
+    assert_eq!(v["total"]["cost_usd"], Value::Null, "{v:#}");
+    assert_eq!(v["wasted_spend_usd"], Value::Null, "{v:#}");
+}
+
+#[test]
 fn stats_unreadable_possible_child_makes_spend_unknown() {
     // Carried item 4: an unreadable session made before the lead cannot be its child and
     // changes nothing; one made after it may be, so the sum is unknown rather than short.
