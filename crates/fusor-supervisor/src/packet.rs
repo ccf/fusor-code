@@ -75,8 +75,8 @@ impl From<GitError> for PacketError {
 /// in `omitted`. Any flag, or `sample`, makes the packet `full`: every hunk is inlined. In
 /// either case lockfiles, binary changes and the files that the base commit's `.gitattributes`
 /// marks `linguist-generated` or `-diff` are never inlined (Ruling 23). A path whose part's
-/// redaction swallowed a hunk is listed in `omitted` as well, so it never drops out of the
-/// packet. Over the hard limit
+/// redaction changed its `diff --git` line or swallowed a hunk or a binary marker is listed
+/// in `omitted` as well, so it never drops out of the packet. Over the hard limit
 /// (`diff_max_lines` or `diff_max_bytes`) it is [`PacketError::TooLarge`].
 #[allow(clippy::too_many_arguments)]
 pub fn build(
@@ -271,8 +271,9 @@ struct Section {
     hunks: Vec<(String, String)>,
     /// Whether a half of it (both, for a type change) is a binary patch.
     binary: bool,
-    /// Whether its redaction swallowed a hunk's `@@` line (a path holding a PEM header does),
-    /// so its hunks do not show all of the change: it is listed in `omitted` too.
+    /// Whether its redaction changed its `diff --git` line or swallowed a hunk's `@@` line or
+    /// a binary marker (a path holding a PEM header does), so its hunks do not show all of the
+    /// change: it is listed in `omitted` too.
     hidden: bool,
 }
 
@@ -308,12 +309,12 @@ fn sections(patch: &[u8], scanner: &Scanner) -> Result<Vec<Section>, GitError> {
         })?;
         let raw_text = String::from_utf8_lossy(raw);
         let text = scanner.redact(&raw_text).text;
-        let hunk_lines = |t: &str| {
-            t.split_inclusive('\n')
-                .filter(|l| l.starts_with("@@ "))
-                .count()
-        };
-        let hidden = hunk_lines(&text) < hunk_lines(&raw_text);
+        let count = |t: &str, f: fn(&str) -> bool| t.split_inclusive('\n').filter(|l| f(l)).count();
+        // The path itself redacted, a hunk's `@@` line swallowed, or a binary marker (a binary
+        // section has no hunks) swallowed: the section's hunks do not show the whole change.
+        let hidden = text.lines().next() != raw_text.lines().next()
+            || count(&text, is_hunk_line) < count(&raw_text, is_hunk_line)
+            || count(&text, is_binary_line) < count(&raw_text, is_binary_line);
         let mut hunks: Vec<(String, String)> = Vec::new();
         let mut binary = false;
         for line in text.split_inclusive('\n') {
@@ -321,7 +322,7 @@ fn sections(patch: &[u8], scanner: &Scanner) -> Result<Vec<Section>, GitError> {
                 hunks.push((line.trim_end_matches('\n').to_owned(), String::new()));
             } else if let Some((_, body)) = hunks.last_mut() {
                 body.push_str(line);
-            } else if line.starts_with("GIT binary patch") || line.starts_with("Binary files ") {
+            } else if is_binary_line(line) {
                 binary = true;
             }
         }
@@ -344,6 +345,16 @@ fn sections(patch: &[u8], scanner: &Scanner) -> Result<Vec<Section>, GitError> {
         }
     }
     Ok(out)
+}
+
+/// Whether `line` opens a hunk.
+fn is_hunk_line(line: &str) -> bool {
+    line.starts_with("@@ ")
+}
+
+/// Whether `line` marks a binary half of a section.
+fn is_binary_line(line: &str) -> bool {
+    line.starts_with("GIT binary patch") || line.starts_with("Binary files ")
 }
 
 /// The path of a `diff --git` header's rest, `a/P b/P` or C-quoted `"a/P" "b/P"`. Renames

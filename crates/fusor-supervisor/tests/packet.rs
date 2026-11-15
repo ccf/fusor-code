@@ -1810,13 +1810,16 @@ fn private_key_straddling_a_page_boundary_is_redacted_on_both_pages() {
 fn a_path_named_like_a_secret_is_omitted_not_dropped() {
     // A path holding a PEM header makes its section's redaction swallow the rest of the
     // section, its hunks included. The path is still listed, in `omitted`, so the change is
-    // never hidden from the packet, even in a full one.
+    // never hidden from the packet, even in a full one. A binary file has no hunks, and the
+    // redaction swallows its binary marker too: it is listed all the same.
     let fx = Fx::new();
     let name = format!("keys/{}", ["-----BEGIN RSA ", "PRIVATE KEY-----"].concat());
+    let bin = format!("bin/{}", ["-----BEGIN RSA ", "PRIVATE KEY-----"].concat());
     let head = fx.commit(
         &fx.base,
         &[
             (name.as_str(), Some("let x = run_anything();\n")),
+            (bin.as_str(), Some("bin\0ary run_anything\n")),
             ("src/a.rs", Some("a\n")),
         ],
     );
@@ -1833,11 +1836,13 @@ fn a_path_named_like_a_secret_is_omitted_not_dropped() {
             &Scanner::empty(),
         )
         .unwrap();
-        assert!(
-            p.omitted.iter().any(|o| o.path == Path::new(&name)),
-            "sample={sample}: {:?}",
-            p.omitted
-        );
+        for n in [&name, &bin] {
+            assert!(
+                p.omitted.iter().any(|o| o.path == Path::new(n)),
+                "sample={sample}: {n} not in {:?}",
+                p.omitted
+            );
+        }
         assert!(p.hunks.iter().all(|h| h.path == Path::new("src/a.rs")));
         assert!(p.hunks.iter().any(|h| h.path == Path::new("src/a.rs")));
         let stored = String::from_utf8(bytes).unwrap();
