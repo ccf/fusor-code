@@ -2133,35 +2133,74 @@ async fn a_blocked_run_reaps_a_marked_process_that_left_its_group() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_done_report_kills_a_marked_process_that_left_its_group_then_captures() {
-    // Review Focus 7 at the supervisor (final coverage review): a child that left the
+    // Review Focus 7 at the supervisor (final coverage review M1): a child that left the
     // session's process group (setsid) but keeps the task's marker is killed before the
-    // capture, which then goes ahead; its kill is journalled, as a gate run's are.
+    // capture, which then goes ahead without anything it would have written; its kill is
+    // journalled, as a gate run's are. The escapee writes `late.txt` once the capture is
+    // about to start (a trigger the before-capture hook makes): only a live one can.
     let h = H::new(Opts::default()).await;
-    let script = "perl -MPOSIX -e 'POSIX::setsid(); open(my $f, \">\", \"escapee.pid\"); \
-                  print $f $$; close $f; exec \"sleep\", \"300\"' >/dev/null 2>&1 </dev/null &\n\
-                  while [ ! -s escapee.pid ]; do sleep 0.1; done\n";
+    let trigger = tempfile::tempdir().unwrap();
+    let go = trigger.path().join("go");
+    let escapee = format!(
+        "use POSIX; POSIX::setsid();\n\
+         open(my $f, '>', 'escapee.pid.tmp'); print $f $$; close $f;\n\
+         rename 'escapee.pid.tmp', 'escapee.pid';\n\
+         until (-e '{}') {{ select(undef, undef, undef, 0.02) }}\n\
+         open(my $g, '>', 'late.txt'); print $g \"late\\n\"; close $g;\n\
+         exec 'sleep', '300';\n",
+        go.display()
+    );
+    let spawn = "perl escapee.pl >/dev/null 2>&1 </dev/null &\n\
+                 while [ ! -s escapee.pid ]; do sleep 0.1; done\n";
     h.router.sidekick(
         "t1",
         vec![
             call(
                 "w0",
                 "Write",
-                json!({"file_path": "spawn.sh", "content": script}),
+                json!({"file_path": "escapee.pl", "content": escapee}),
+            ),
+            call(
+                "w1",
+                "Write",
+                json!({"file_path": "spawn.sh", "content": spawn}),
             ),
             call("b0", "Bash", json!({"command": "sh spawn.sh"})),
             call(
-                "w1",
+                "w2",
                 "Write",
                 json!({"file_path": "done.txt", "content": "done\n"}),
             ),
             call("r1", "Report", report("done")),
         ],
     );
+    let work = h.task_dir(1).join("work");
+    let (w, g) = (work.clone(), go.clone());
+    h.sup.set_before_capture(Box::new(move |_| {
+        let (w, g) = (w.clone(), g.clone());
+        Box::pin(async move {
+            let Ok(pid) = fs::read_to_string(w.join("escapee.pid")) else {
+                return;
+            };
+            let pid: i32 = pid.trim().parse().unwrap();
+            fs::write(&g, "").unwrap();
+            // A live escapee writes at once; a killed one never does. Bounded either way.
+            let end = std::time::Instant::now() + Duration::from_secs(10);
+            // SAFETY: signal 0 only checks that the process exists.
+            while !w.join("late.txt").exists()
+                && unsafe { libc::kill(pid, 0) } == 0
+                && std::time::Instant::now() < end
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    }));
     let mut b = done_brief();
-    b.files.extend(["spawn.sh".into(), "escapee.pid".into()]);
+    b.files
+        .extend(["spawn.sh".into(), "escapee.pl".into(), "escapee.pid".into()]);
     let ev = run_one(&h, &b).await;
     let dir = h.task_dir(1);
-    let pid: i32 = fs::read_to_string(dir.join("work/escapee.pid"))
+    let pid: i32 = fs::read_to_string(work.join("escapee.pid"))
         .expect("the escaping child never started")
         .trim()
         .parse()
@@ -2171,11 +2210,35 @@ async fn a_done_report_kills_a_marked_process_that_left_its_group_then_captures(
         // SAFETY: SIGKILL to a process this test's sidekick started.
         unsafe { libc::kill(f.pid.as_raw_nonzero().get(), libc::SIGKILL) };
     }
-    assert!(left.is_empty(), "left running after the report: {left:?}");
-    // The capture went ahead: the result is in Review, with the task's work.
+    assert!(go.exists(), "the capture hook never ran");
+    // The capture went ahead: the result is in Review, with the task's work and nothing the
+    // escapee would have written after the report.
     assert!(header(&ev).contains("state=\"review\""), "{ev}");
     assert!(header(&ev).contains("1=pass"), "{ev}");
     let j = h.journal();
+    let captured: Vec<String> = j
+        .iter()
+        .filter_map(|e| match e {
+            JournalEntry::TaskResult { result, .. } => Some(result),
+            _ => None,
+        })
+        .flat_map(|r| {
+            r.review
+                .diffstat
+                .iter()
+                .map(|d| d.path.display().to_string())
+        })
+        .collect();
+    assert!(captured.contains(&"done.txt".to_owned()), "{captured:?}");
+    assert!(
+        !captured.contains(&"late.txt".to_owned()),
+        "the escapee's late write was captured: {captured:?}"
+    );
+    assert!(
+        !work.join("late.txt").exists(),
+        "the escapee outlived the reap"
+    );
+    assert!(left.is_empty(), "left running after the report: {left:?}");
     assert!(
         j.iter().any(|e| matches!(
             e,
