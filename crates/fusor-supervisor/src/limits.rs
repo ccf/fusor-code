@@ -43,8 +43,8 @@ pub struct Limits {
     pub full_packet_sample_pct: u8,
     /// Characters of hunks inline in a review packet; the rest is read by `ReadDiff`.
     pub packet_inline_chars: usize,
-    /// The most bytes of one gate log kept: past it, the head and the tail are kept and the
-    /// log is marked truncated (Task 11 review).
+    /// The most bytes of one gate log kept: past it, only the first `gate_log_bytes` bytes
+    /// are kept and the log is marked cut (Task 11 review, Ruling S30).
     pub gate_log_bytes: u64,
     /// The largest manifest side parsed for embedded runner config; a bigger one counts as
     /// changed (Task 11 review).

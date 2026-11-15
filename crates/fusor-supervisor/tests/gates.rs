@@ -631,7 +631,7 @@ async fn timeout_is_timeout() {
 }
 
 #[tokio::test]
-async fn a_huge_log_is_capped_head_and_tail() {
+async fn a_huge_log_keeps_its_head_up_to_the_cap() {
     let fx = Fx::new();
     let notes = notes(&fx);
     let mut baseline = Baseline::new(fx.base.clone());
@@ -641,16 +641,17 @@ async fn a_huge_log_is_capped_head_and_tail() {
     let gr = gate_run(&fx, 1, LogSink::TaskNotes(notes.clone()));
     let r = run_vs_failing_base(&fx, &acceptance(&[&command]), &head, &mut baseline, &gr).await;
     assert_eq!(r.verdict, GateVerdict::Pass, "{r:?}");
-    // The staged log stops at `log_bytes` and ends with the cut note (Ruling S30), so the
-    // copy keeps the head and tail of that, and the whole length it reports is the staged
-    // log's, not the command's.
+    // The staged log stops at `log_bytes` and ends with the cut note (Ruling S30). The copy
+    // is that log whole: the command's first `log_bytes` bytes, then the note. It is marked
+    // cut at `log_bytes`, since the command's own length is not known.
     let note = fusor_tools::log_cut_note(gr.log_bytes);
     let log = &r.logs[0];
-    assert_eq!(log.truncated, Some(gr.log_bytes + note.len() as u64));
+    assert_eq!(log.truncated, Some(gr.log_bytes));
     let LogAt::File(p) = &log.at else { panic!() };
     let bytes = fs::read(p).unwrap();
-    assert_eq!(bytes.len() as u64, gr.log_bytes);
-    assert!(bytes.starts_with(b"y\ny\n") && bytes.ends_with(note.as_bytes()));
+    let mut want = b"y\n".repeat(usize::try_from(gr.log_bytes).unwrap() / 2);
+    want.extend_from_slice(note.as_bytes());
+    assert!(bytes == want, "{} bytes, want {}", bytes.len(), want.len());
 
     // A short log is whole and not marked.
     let gr = gate_run(&fx, 2, LogSink::TaskNotes(notes));

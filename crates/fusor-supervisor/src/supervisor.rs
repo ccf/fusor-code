@@ -2257,8 +2257,8 @@ impl Supervisor {
                     LogAt::Blob(r) => r.to_string(),
                 };
                 notes.push(format!(
-                    "the log of command {i}, try {} was {n} bytes and is truncated to its head \
-                     and tail ({at})",
+                    "the log of command {i}, try {} was cut at {n} bytes; only its first {n} \
+                     bytes are kept ({at})",
                     log.try_no
                 ));
             }
