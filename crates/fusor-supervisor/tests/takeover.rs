@@ -1576,8 +1576,10 @@ async fn taken_over_with_plant() -> (H, PathBuf) {
 async fn takeover_read_of_work_is_enveloped() {
     let (h, a) = taken_over_with_plant().await;
     // A token-shaped string and a private-key header with no footer under the planted
-    // text: the session redacts the envelope's body as a piece of its own, so the key's
-    // redaction stops at the closing tag, and the tag and the note survive (Ruling S10).
+    // text: the Read redacts the file as one stream before it pages it, so the key's
+    // redaction runs to the end of the file and the note counts the redacted lines; the
+    // session redacts the envelope's body as a piece of its own too, so the closing tag
+    // and the note survive (Ruling S10).
     let token = ["ghp_", "FAKE00000000000000000000000000000000"].concat();
     let pem = ["-----BEGIN RSA ", "PRIVATE KEY-----"].concat();
     let planted = format!("{PLANTED}// {token}\n{pem}\nMIIE\n");
@@ -1606,7 +1608,8 @@ async fn takeover_read_of_work_is_enveloped() {
         "{c}"
     );
     assert!(body.contains("// "), "{body}");
-    assert_eq!(after, "\n[Read: lines 1-5 of the file; end of the file]");
+    assert!(body.ends_with("[redacted: private_key]"), "{body}");
+    assert_eq!(after, "\n[Read: lines 1-4 of the file; end of the file]");
     // The nonce is the lead session's own, so a brief quoting it is refused (Ruling 78).
     assert_eq!(h.nonces.find_issued(&c), Some(nonce));
     // The read counts as a read: the lead's Edit applied.
