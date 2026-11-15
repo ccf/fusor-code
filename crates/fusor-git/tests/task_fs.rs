@@ -523,6 +523,11 @@ fn remove_tree_that_cannot_finish_is_an_error() {
     // A file that cannot be unlinked (its directory is mode 0500), and a directory that
     // cannot be opened (mode 000), met below the name or as the name itself: the removal
     // reports it, never `Ok`.
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: root removes through any mode");
+        return;
+    }
     let (_tmp, _base, root, rp) = root();
     for (sub, m) in [("ro", 0o500), ("shut", 0o000)] {
         let t = rp.join(sub);
