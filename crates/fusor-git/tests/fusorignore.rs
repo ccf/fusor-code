@@ -202,6 +202,40 @@ fn user_fusorignore_may_be_a_link_to_a_regular_file() {
 }
 
 #[test]
+fn user_fusorignore_broken_link_is_refused() {
+    // PR bot round 1, finding 1: a dangling link (or a link loop) at `~/.fusor/fusorignore`
+    // was taken as a missing file, so every user-level pattern silently fell away. An absent
+    // entry is still no patterns; a link whose target cannot be read stops the run.
+    let fx = Fixture::new();
+    let root = fx.root.join("u");
+    fs::create_dir_all(&root).unwrap();
+    let user = fx.fusor.join("fusorignore");
+    symlink(fx.root.join("dotfiles/gone"), &user).unwrap();
+    let e = SessionIgnore::load(&root, &fx.fusor, None, None).unwrap_err();
+    assert_eq!(e.path, user);
+    assert!(e.reason.contains("link"), "{e}");
+    // A link loop.
+    fs::remove_file(&user).unwrap();
+    symlink(fx.fusor.join("loop"), &user).unwrap();
+    symlink(&user, fx.fusor.join("loop")).unwrap();
+    let e = SessionIgnore::load(&root, &fx.fusor, None, None).unwrap_err();
+    assert_eq!(e.path, user);
+    // A refresh that finds the link broken fails and keeps the patterns it had.
+    fs::remove_file(&user).unwrap();
+    fs::remove_file(fx.fusor.join("loop")).unwrap();
+    let target = fx.root.join("dotfiles-fusorignore");
+    fs::write(&target, "private/\n").unwrap();
+    symlink(&target, &user).unwrap();
+    let ig = SessionIgnore::load(&root, &fx.fusor, None, None).unwrap();
+    assert!(m(&ig, "private/x"));
+    fs::remove_file(&target).unwrap();
+    let e = ig.refresh().unwrap_err();
+    assert_eq!(e.path, user);
+    assert!(m(&ig, "private/x"), "the old patterns are kept");
+    assert_eq!(ig.generation_count(), 1);
+}
+
+#[test]
 fn fusorignore_fifo_or_oversize_is_refused_without_blocking() {
     let fx = Fixture::new();
     let root = fx.root.join("u");

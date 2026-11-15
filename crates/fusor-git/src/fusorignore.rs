@@ -257,7 +257,8 @@ fn read_sources(user_root: &Path, fusor_dir: &Path) -> Result<Sources, FusorIgno
     })
 }
 
-/// Reads one file as Ruling S12 says. `None` if there is none.
+/// Reads one file as Ruling S12 says. `None` if there is no entry at `path`; a link whose
+/// target is missing, or a link loop, is refused.
 fn read_file(path: &Path, no_follow: bool) -> Result<Option<Vec<u8>>, FusorIgnoreError> {
     let refuse = |reason: String| FusorIgnoreError {
         path: path.to_path_buf(),
@@ -273,7 +274,18 @@ fn read_file(path: &Path, no_follow: bool) -> Result<Option<Vec<u8>>, FusorIgnor
         .open(path)
     {
         Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        // Only an absent entry is no patterns: a link whose target is missing is refused, so a
+        // broken dotfile link cannot silently drop the user's patterns.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return match fs::symlink_metadata(path) {
+                Err(l) if l.kind() == io::ErrorKind::NotFound => Ok(None),
+                Ok(m) if m.file_type().is_symlink() => Err(refuse(format!(
+                    "is a symbolic link whose target cannot be read: {e}"
+                ))),
+                Ok(_) => Err(refuse(format!("cannot be opened: {e}"))),
+                Err(l) => Err(refuse(format!("cannot be opened: {l}"))),
+            };
+        }
         Err(e) if no_follow && e.raw_os_error() == Some(libc::ELOOP) => {
             return Err(refuse(
                 "is a symbolic link, which is refused in the repository".into(),
