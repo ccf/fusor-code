@@ -274,11 +274,18 @@ pub fn diff_items(packet: &ReviewPacket, flags: &[Flag], hunk_chars: usize) -> V
         ));
     }
     for o in &packet.omitted {
-        paths.push_str(&format!(
-            "omitted from the packet ({} lines): {}\n",
-            o.lines,
-            o.path.display()
-        ));
+        match &o.reason {
+            Some(kind) => paths.push_str(&format!(
+                "withheld from the packet and ReadDiff, flagged {kind} ({} lines): {}\n",
+                o.lines,
+                o.path.display()
+            )),
+            None => paths.push_str(&format!(
+                "omitted from the packet ({} lines): {}\n",
+                o.lines,
+                o.path.display()
+            )),
+        }
     }
     for f in flags {
         if let Ok(s) = serde_json::to_string(f) {

@@ -375,6 +375,7 @@ impl Supervisor {
                 let head = cap.commit.clone();
                 if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
                     t.head = Some(head.clone());
+                    t.head_flags = cap.flags.clone();
                 }
                 // The capture's own flags stay whatever happens to the rest.
                 flags = cap.flags.clone();

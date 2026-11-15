@@ -1317,6 +1317,8 @@ impl Supervisor {
             t.busy = true;
             t.reviewed = Some((tip.clone(), commit.clone()));
             t.head = Some(commit.clone());
+            // The rebased commit holds the result's files: its flags withhold the same ones.
+            t.head_flags = flags.clone();
             t.checks.clone()
         };
         let (h, b, c, br, fl, lim, sc) = (

@@ -7,6 +7,12 @@
 //! and S11): a secret cut by a hunk or a page boundary would leave its later part with
 //! nothing for the scanner to start from, such as a private key's base64 lines without its
 //! header.
+//!
+//! That redaction sees only the diff, and git cuts a file into hunks first: an edit far
+//! from a key's header gives hunks of key lines with no header in them. So a file the
+//! capture flagged [`Flag::SecretContent`] (it scans the whole new blob) is withheld whole:
+//! no hunk, only its `diff --git` line and a note in the stored diff, and `ReadDiff`
+//! refuses it. The per-section redaction stays the second layer, for files not flagged.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -68,7 +74,9 @@ impl From<GitError> for PacketError {
 ///
 /// Each file's part of the patch is redacted with `scanner` as a whole, before its hunks are
 /// cut from it, and the bytes returned are the redacted patch; the patch ID is the git
-/// patch's own.
+/// patch's own. A file [`withheld`] by `flags` gives no hunk, is listed in `omitted` with the
+/// flag's kind as its reason, and its part of the returned bytes is only its `diff --git`
+/// line and a note.
 ///
 /// Hunks of flagged paths, then of paths in `brief.files`, come first, while they fit in
 /// `limits.packet_inline_chars`; a path whose hunks do not fit, and every other path, goes
@@ -112,6 +120,7 @@ pub fn build(
     let patch_id = diff::patch_id_of(h, &patch)?;
     let generated = Generated::at(h, base)?;
     let sections = sections(&patch, scanner)?;
+    let withheld = withheld(flags);
     let first = section_starts(&patch)
         .first()
         .copied()
@@ -121,7 +130,17 @@ pub fn build(
         .text
         .into_bytes();
     for s in &sections {
-        redacted.extend_from_slice(s.text.as_bytes());
+        match withheld.get(s.path.as_path()) {
+            Some(kind) => {
+                // The `diff --git` line, redacted as the section was, names the file.
+                let line = s.text.lines().next().unwrap_or_default();
+                redacted.extend_from_slice(
+                    format!("{line}\n[fusor: withheld: the capture flagged it {kind}]\n")
+                        .as_bytes(),
+                );
+            }
+            None => redacted.extend_from_slice(s.text.as_bytes()),
+        }
     }
 
     let flagged: BTreeSet<&Path> = flags.iter().flat_map(paths_of).collect();
@@ -151,6 +170,14 @@ pub fn build(
     let mut used = 0usize;
     for s in order {
         let lines = counted.get(s.path.as_path()).copied().unwrap_or(0);
+        if let Some(kind) = withheld.get(s.path.as_path()) {
+            omitted.push(Omitted {
+                path: s.path.clone(),
+                lines,
+                reason: Some((*kind).to_owned()),
+            });
+            continue;
+        }
         if s.hunks.is_empty() && !s.binary && !s.hidden {
             continue; // nothing to read: a mode change or an empty file
         }
@@ -173,6 +200,7 @@ pub fn build(
             omitted.push(Omitted {
                 path: s.path.clone(),
                 lines,
+                reason: None,
             });
             continue;
         }
@@ -181,6 +209,7 @@ pub fn build(
             omitted.push(Omitted {
                 path: s.path.clone(),
                 lines,
+                reason: None,
             });
         }
         let why = why.unwrap_or(HunkReason::Full);
@@ -210,6 +239,22 @@ pub struct DiffPage {
     pub text: String,
     /// Where the next page starts; `None` at the end.
     pub next: Option<Cursor>,
+    /// The kind of the flag that withholds the file (see [`withheld`]); its page is then
+    /// empty.
+    pub withheld: Option<String>,
+}
+
+/// The files whose diff is withheld whole, with the kind of the flag that withholds each:
+/// those `flags` mark [`Flag::SecretContent`] (Ruling S11). The capture scanned each one's
+/// whole blob, while the diff's redaction sees only the hunks git cut from it.
+pub fn withheld(flags: &[Flag]) -> BTreeMap<&Path, &'static str> {
+    flags
+        .iter()
+        .filter_map(|f| match f {
+            Flag::SecretContent { path, .. } => Some((path.as_path(), "secret_content")),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The page from `from` of `path`'s part of the diff `base..head` (every `diff --git`
@@ -218,6 +263,9 @@ pub struct DiffPage {
 /// and `end_line` count the redacted text's lines, as the pages the lead reads do. With
 /// `end_line`, the section ends after that line. A path the diff does not change gives an
 /// empty page.
+///
+/// A path [`withheld`] by `flags`, the flags of `head`'s capture, gives an empty page whose
+/// `withheld` names the flag's kind, and its diff is never read.
 ///
 /// The `ReadDiff` tool wraps the text as untrusted data with `source="diff"`, sizes `budget`
 /// as `page_cap(cap_chars) - PAGE_RESERVE` and adds a trusted note naming `next`.
@@ -231,7 +279,15 @@ pub fn read_diff(
     end_line: Option<u32>,
     budget: usize,
     scanner: &Scanner,
+    flags: &[Flag],
 ) -> Result<DiffPage, GitError> {
+    if let Some(kind) = withheld(flags).get(path) {
+        return Ok(DiffPage {
+            text: String::new(),
+            next: None,
+            withheld: Some((*kind).to_owned()),
+        });
+    }
     let patch = diff::patch(h, base, head)?;
     let Some(section) = sections(&patch, scanner)?
         .into_iter()
@@ -240,6 +296,7 @@ pub fn read_diff(
         return Ok(DiffPage {
             text: String::new(),
             next: None,
+            withheld: None,
         });
     };
     let text = match end_line {
@@ -258,6 +315,7 @@ pub fn read_diff(
     Ok(DiffPage {
         text: p.text.to_owned(),
         next: p.next,
+        withheld: None,
     })
 }
 

@@ -544,6 +544,7 @@ fn read_all(
             None,
             budget,
             &Scanner::empty(),
+            &[],
         )
         .unwrap();
         assert!(
@@ -583,6 +584,7 @@ fn read_diff_pages_a_large_file() {
         None,
         usize::MAX,
         &Scanner::empty(),
+        &[],
     )
     .unwrap();
     assert!(whole.next.is_none());
@@ -607,6 +609,7 @@ fn read_diff_pages_a_large_file() {
         Some(5),
         usize::MAX,
         &Scanner::empty(),
+        &[],
     )
     .unwrap();
     assert_eq!(head5.text.lines().count(), 5);
@@ -627,6 +630,7 @@ fn read_diff_pages_a_single_huge_line() {
         None,
         usize::MAX,
         &Scanner::empty(),
+        &[],
     )
     .unwrap();
     let (joined, pages) = read_all(&fx, &head, "src/huge.txt", 10_000);
@@ -647,6 +651,7 @@ fn read_diff_of_an_unchanged_path_is_empty() {
         None,
         10_000,
         &Scanner::empty(),
+        &[],
     )
     .unwrap();
     assert_eq!(p.text, "");
@@ -866,6 +871,7 @@ fn read_diff_joins_every_section_of_a_type_change() {
         None,
         usize::MAX,
         &Scanner::empty(),
+        &[],
     )
     .unwrap();
     assert_eq!(
@@ -1652,7 +1658,7 @@ fn fake_pem(lines: usize) -> (String, Vec<String>) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn packet_shows_the_path_and_kind_and_a_redacted_hunk() {
+async fn packet_shows_the_path_and_kind_and_withholds_the_flagged_file() {
     use common::sup::{H, Opts, call, report};
     use fusor_protocol::journal::JournalEntry;
     use fusor_protocol::task::{TaskId, TaskState};
@@ -1694,16 +1700,21 @@ async fn packet_shows_the_path_and_kind_and_a_redacted_hunk() {
         path: "src/config.rs".into(),
         kind: "aws_access_key_id".into(),
     };
-    // The packet names the path and the kind, and its hunk is redacted.
+    // The packet names the path and the kind, and withholds the flagged file's hunk whole
+    // (Ruling S11): its diff's redaction would not see a secret git cut from its start.
     assert!(ev.contains("\"kind\":\"secret_content\""), "{ev}");
     assert!(ev.contains("\"path\":\"src/config.rs\""), "{ev}");
     assert!(ev.contains("\"secret_kind\":\"aws_access_key_id\""), "{ev}");
     assert!(
-        ev.contains("+pub const KEY: &str = \"[redacted: aws_access_key_id]\";"),
+        ev.contains(
+            "withheld from the packet and ReadDiff, flagged secret_content (1 lines): src/config.rs"
+        ),
         "{ev}"
     );
+    assert!(ev.contains("1 files withheld"), "{ev}");
+    assert!(!ev.contains("pub const KEY"), "{ev}");
     assert!(!ev.contains(&key), "{ev}");
-    // The result, the journal and the stored diff hold the redacted text only.
+    // The result, the journal and the stored diff hold none of it.
     let j = h.journal();
     let result = j
         .iter()
@@ -1713,18 +1724,16 @@ async fn packet_shows_the_path_and_kind_and_a_redacted_hunk() {
         })
         .expect("t1's result is journalled");
     assert!(result.flags.contains(&flag), "{:?}", result.flags);
-    let hunks: String = result
-        .review
-        .hunks
-        .iter()
-        .map(|x| x.text.as_str())
-        .collect();
-    assert!(hunks.contains("[redacted: aws_access_key_id]"), "{hunks}");
+    assert!(result.review.hunks.is_empty(), "{:?}", result.review.hunks);
     assert!(!serde_json::to_string(&j).unwrap().contains(&key));
     let patch = result.review.patch.as_ref().expect("the diff is stored");
     let stored = h.repo.store.get_blob(h.lead.id(), patch, None).unwrap();
     let stored = String::from_utf8(stored).unwrap();
-    assert!(stored.contains("[redacted: aws_access_key_id]"), "{stored}");
+    assert!(
+        stored.contains("[fusor: withheld: the capture flagged it secret_content]"),
+        "{stored}"
+    );
+    assert!(!stored.contains("pub const KEY"), "{stored}");
     assert!(!stored.contains(&key), "{stored}");
 }
 
@@ -1758,6 +1767,7 @@ fn private_key_straddling_a_page_boundary_is_redacted_on_both_pages() {
             None,
             budget,
             &scanner,
+            &[],
         )
         .unwrap();
         assert!(p.text.chars().count() <= budget);
@@ -1788,6 +1798,7 @@ fn private_key_straddling_a_page_boundary_is_redacted_on_both_pages() {
         None,
         usize::MAX,
         &scanner,
+        &[],
     )
     .unwrap();
     assert_eq!(whole.text, joined);
@@ -1801,6 +1812,7 @@ fn private_key_straddling_a_page_boundary_is_redacted_on_both_pages() {
         Some(n),
         usize::MAX,
         &scanner,
+        &[],
     )
     .unwrap();
     assert_eq!(to_end.text, whole.text);
@@ -1894,4 +1906,211 @@ fn a_file_whose_first_hunk_opens_a_footerless_key_shows_that_hunk_and_is_omitted
             p.omitted
         );
     }
+}
+
+/// `fake_pem(n)`'s text as its lines, and the same text with body line `i` replaced.
+fn pem_with_edit(n: usize, i: usize) -> (String, String, Vec<String>) {
+    let (pem, body) = fake_pem(n);
+    let edited = pem.replace(&body[i], &format!("FAKEKEYEDITED{}", "R".repeat(48)));
+    (pem, edited, body)
+}
+
+#[test]
+fn a_file_flagged_secret_content_is_withheld_whole() {
+    // An edit far from an existing key's header gives a diff of key lines with no header:
+    // the diff's own redaction finds nothing in it. The capture scanned the whole blob and
+    // flagged the file, so its section is withheld: no hunk, nothing in the stored diff, and
+    // `ReadDiff` refuses it. The path is still in the diffstat, and in `omitted` with the
+    // flag's kind as the reason.
+    let fx = Fx::new();
+    let (pem, edited, body) = pem_with_edit(40, 30);
+    let parent = fx.commit(&fx.base, &[("k.pem", Some(pem.as_str()))]);
+    let head = fx.commit(
+        &parent,
+        &[("k.pem", Some(edited.as_str())), ("src/a.rs", Some("a\n"))],
+    );
+    let raw = String::from_utf8(diff::patch(&fx.h, &parent, &head).unwrap()).unwrap();
+    assert!(!raw.contains("PRIVATE KEY"), "{raw}");
+    assert!(raw.contains(&body[30]), "{raw}");
+    let flags = [Flag::SecretContent {
+        path: "k.pem".into(),
+        kind: "private_key".into(),
+    }];
+    let b = brief(&["k.pem", "src/a.rs"], &["true"], false);
+    let leaks = |t: &str| t.contains("FAKEKEY");
+    for sample in [false, true] {
+        let (p, bytes) = packet::build(
+            &fx.h,
+            &parent,
+            &head,
+            &b,
+            &flags,
+            sample,
+            &Limits::default(),
+            &Scanner::empty(),
+        )
+        .unwrap();
+        assert!(p.diffstat.iter().any(|d| d.path == Path::new("k.pem")));
+        assert!(
+            p.hunks.iter().all(|h| h.path != Path::new("k.pem")),
+            "sample={sample}: {:?}",
+            p.hunks
+        );
+        assert!(p.hunks.iter().any(|h| h.path == Path::new("src/a.rs")));
+        let o = p
+            .omitted
+            .iter()
+            .find(|o| o.path == Path::new("k.pem"))
+            .expect("k.pem is in omitted");
+        assert_eq!(o.reason.as_deref(), Some("secret_content"));
+        let a = p.omitted.iter().find(|o| o.path == Path::new("src/a.rs"));
+        assert!(a.is_none(), "{:?}", p.omitted);
+        let stored = String::from_utf8(bytes).unwrap();
+        assert!(!leaks(&stored), "sample={sample}: {stored}");
+        assert!(stored.contains("+a\n"), "{stored}");
+    }
+    let page = read_diff(
+        &fx.h,
+        &parent,
+        &head,
+        Path::new("k.pem"),
+        Cursor { line: 1, column: 0 },
+        None,
+        usize::MAX,
+        &Scanner::empty(),
+        &flags,
+    )
+    .unwrap();
+    assert_eq!(page.withheld.as_deref(), Some("secret_content"));
+    assert!(page.text.is_empty() && page.next.is_none(), "{page:?}");
+    // Another path of the same diff still reads.
+    let a = read_diff(
+        &fx.h,
+        &parent,
+        &head,
+        Path::new("src/a.rs"),
+        Cursor { line: 1, column: 0 },
+        None,
+        usize::MAX,
+        &Scanner::empty(),
+        &flags,
+    )
+    .unwrap();
+    assert!(a.withheld.is_none() && a.text.contains("+a\n"), "{a:?}");
+}
+
+#[test]
+fn removing_a_keys_header_redacts_its_later_hunks() {
+    // The base side: a change that removes a key's header leaves a blob the capture finds
+    // nothing in, so no flag. The removed header is in the diff, and the section's
+    // redaction runs from it over the later hunk of removed key lines.
+    let fx = Fx::new();
+    let (pem, body) = fake_pem(40);
+    let mut lines: Vec<&str> = pem.lines().collect();
+    lines.remove(0);
+    lines.remove(30);
+    let headless = format!("{}\n", lines.join("\n"));
+    let parent = fx.commit(&fx.base, &[("k.pem", Some(pem.as_str()))]);
+    let head = fx.commit(&parent, &[("k.pem", Some(headless.as_str()))]);
+    let raw = String::from_utf8(diff::patch(&fx.h, &parent, &head).unwrap()).unwrap();
+    assert_eq!(
+        raw.lines().filter(|l| l.starts_with("@@ ")).count(),
+        2,
+        "{raw}"
+    );
+    assert!(raw.contains(&format!("-{}", body[30])), "{raw}");
+    let b = brief(&["k.pem"], &["true"], false);
+    for sample in [false, true] {
+        let (p, bytes) = packet::build(
+            &fx.h,
+            &parent,
+            &head,
+            &b,
+            &[],
+            sample,
+            &Limits::default(),
+            &Scanner::empty(),
+        )
+        .unwrap();
+        for h in &p.hunks {
+            assert!(!h.text.contains("FAKEKEY"), "sample={sample}: {}", h.text);
+        }
+        let stored = String::from_utf8(bytes).unwrap();
+        assert!(!stored.contains("FAKEKEY"), "{stored}");
+    }
+    let page = read_diff(
+        &fx.h,
+        &parent,
+        &head,
+        Path::new("k.pem"),
+        Cursor { line: 1, column: 0 },
+        None,
+        usize::MAX,
+        &Scanner::empty(),
+        &[],
+    )
+    .unwrap();
+    assert!(!page.text.contains("FAKEKEY"), "{}", page.text);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_inside_a_key_reaches_no_event_journal_stored_diff_or_read_diff() {
+    use common::sup::{H, Opts, Repo, call, report};
+    use fusor_protocol::journal::JournalEntry;
+    use fusor_protocol::task::{TaskId, TaskState};
+    use serde_json::json;
+
+    let (pem, edited, _) = pem_with_edit(40, 30);
+    let h = H::try_new(Repo::with(&[("k.pem", pem.as_str())]), Opts::default())
+        .await
+        .unwrap();
+    h.router.sidekick(
+        "t1",
+        vec![
+            call("r0", "Read", json!({"file_path": "k.pem"})),
+            call(
+                "w0",
+                "Write",
+                json!({"file_path": "k.pem", "content": edited}),
+            ),
+            call("rep", "Report", report("done")),
+        ],
+    );
+    let s = h.add_step("step of t1").await;
+    let out = h
+        .start(&s, &brief(&["k.pem"], &["test -f k.pem"], false))
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    h.until_state_within(1, TaskState::Review, 90).await;
+    let mut ev = String::new();
+    while !ev.contains("state=\"review\"") {
+        for e in h.next_events().await.expect("the inbox ended") {
+            ev.push_str(&e.text);
+            ev.push('\n');
+        }
+    }
+    assert!(ev.contains("\"secret_kind\":\"private_key\""), "{ev}");
+    assert!(ev.contains("withheld"), "{ev}");
+    assert!(!ev.contains("FAKEKEY"), "{ev}");
+    let j = h.journal();
+    assert!(!serde_json::to_string(&j).unwrap().contains("FAKEKEY"));
+    let result = j
+        .iter()
+        .find_map(|e| match e {
+            JournalEntry::TaskResult { task, result } if *task == TaskId(1) => Some(result),
+            _ => None,
+        })
+        .expect("t1's result is journalled");
+    assert!(result.review.hunks.is_empty(), "{:?}", result.review.hunks);
+    let patch = result.review.patch.as_ref().expect("the diff is stored");
+    let stored = h.repo.store.get_blob(h.lead.id(), patch, None).unwrap();
+    let stored = String::from_utf8(stored).unwrap();
+    assert!(!stored.contains("FAKEKEY"), "{stored}");
+    let out = h
+        .tool("ReadDiff", json!({"task": "t1", "path": "k.pem"}))
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert!(out.untrusted.is_none(), "{out:?}");
+    assert!(out.content.contains("withheld"), "{}", out.content);
+    assert!(!out.content.contains("FAKEKEY"), "{}", out.content);
 }

@@ -775,6 +775,7 @@ impl Supervisor {
             Ok(c) => {
                 if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
                     t.head = Some(c.commit);
+                    t.head_flags = c.flags;
                 }
                 None
             }
