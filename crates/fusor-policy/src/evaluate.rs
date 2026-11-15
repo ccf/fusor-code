@@ -4397,7 +4397,7 @@ pub struct Operands {
     /// reading could not place: an interpreter's or runner's options in doubt (every
     /// operand of that command is then listed as [`Access::Exec`]), a module or package
     /// loaded by name (`python3 -m`, perl's `-M`/`-m`, ruby's and node's `-r`, `uvx`,
-    /// `hatch run test`), a script found on `PATH` (perl's and ruby's `-S`, `source`
+    /// `npx`, `hatch run test`), a script found on `PATH` (perl's and ruby's `-S`, `source`
     /// of a name with no `/`), a lone `-`, a program read from standard input, a program
     /// word known only at run time, or an environment the line changes (an assignment
     /// before a command, `env NAME=...`, `export`, `hash`). Files the environment loads at
@@ -4604,13 +4604,7 @@ fn sets_own_environment(c: &SimpleCommand) -> bool {
     if !c.assignments.is_empty() {
         return true;
     }
-    // Up to the latest place the command may start.
-    let start = command_candidates(&c.argv)
-        .iter()
-        .map(|argv| c.argv.len() - argv.len())
-        .max()
-        .unwrap_or(0);
-    c.argv[..start].iter().any(|w| {
+    wrapper_words(c).iter().any(|w| {
         w.split_once('=').is_some_and(|(name, _)| {
             name.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_')
                 && name
@@ -4618,6 +4612,16 @@ fn sets_own_environment(c: &SimpleCommand) -> bool {
                     .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
         })
     })
+}
+
+/// The words of `c` before the latest place its command may start: its wrappers.
+fn wrapper_words(c: &SimpleCommand) -> &[String] {
+    let start = command_candidates(&c.argv)
+        .iter()
+        .map(|argv| c.argv.len() - argv.len())
+        .max()
+        .unwrap_or(0);
+    &c.argv[..start]
 }
 
 /// Indexes into `c.argv` of program text [`non_path_words`] leaves as path words because
@@ -4668,7 +4672,13 @@ struct Executed<'a> {
 /// ([`crate::program::inline_code`]); and the file `.` or `source` reads, which is found
 /// on `PATH` when its name has no `/`.
 fn executed_words(c: &SimpleCommand) -> Executed<'_> {
-    let mut out = Executed::default();
+    let mut out = Executed {
+        // A package runner finds its command by name (`npx eslint`).
+        unresolved: wrapper_words(c)
+            .iter()
+            .any(|w| matches!(basename(w).as_str(), "npx" | "bunx" | "pnpx")),
+        ..Executed::default()
+    };
     for argv in std::iter::once(&c.argv[..]).chain(command_candidates(&c.argv)) {
         let Some((name, args)) = argv.split_first() else {
             continue;
