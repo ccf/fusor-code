@@ -313,8 +313,8 @@ async fn prepare(args: RunArgs) -> Result<Plan, u8> {
     let sandbox = settings.sandbox();
     if sandbox.invalid {
         eprintln!(
-            "fusor: sandbox.enabled in ~/.fusor/settings.json is not true or false; set it to \
-             one of them"
+            "fusor: sandbox in ~/.fusor/settings.json must be an object whose `enabled` is \
+             true or false; set sandbox.enabled to one of them"
         );
         return Err(exit::PAUSED);
     }

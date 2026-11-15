@@ -492,8 +492,9 @@ pub struct SandboxSettings {
     /// `sandbox.env`: names of variables passed into the sandbox (never secret-named ones;
     /// the sandbox's environment applies that).
     pub env: Vec<String>,
-    /// `sandbox.enabled` is set but is not a boolean. The user may have meant it on, so
-    /// whatever reads the switch treats this as on and refuses the run: fail closed.
+    /// `sandbox` is set but is not an object, or `sandbox.enabled` is set but is not a
+    /// boolean. The user may have meant it on, so whatever reads the switch treats this as
+    /// on and refuses the run: fail closed.
     pub invalid: bool,
 }
 
@@ -614,7 +615,8 @@ impl MergedSettings {
         let enabled = fusor_user("/sandbox/enabled");
         SandboxSettings {
             enabled: enabled.and_then(Value::as_bool) == Some(true),
-            invalid: enabled.is_some_and(|v| !v.is_boolean()),
+            invalid: enabled.is_some_and(|v| !v.is_boolean())
+                || fusor_user("/sandbox").is_some_and(|v| !v.is_object()),
             allowed_hosts: strings("/sandbox/network/allowedHosts"),
             read_paths: strings("/sandbox/readPaths")
                 .into_iter()
@@ -806,6 +808,7 @@ fn sanitise(value: &mut Map<String, Value>, scope: Scope, file: &Path, report: &
     // Ruling S38: only `~/.fusor/settings.json` configures Fusor's sandbox, and there only
     // Fusor's own keys. Every other `sandbox` leaf, Claude Code's included, is unsupported.
     // (Repo files have already refused the whole object.)
+    let mut mistyped_sandbox = None;
     if let Some(sandbox) = value.get_mut("sandbox") {
         let keep: &[&[&str]] = if scope == Scope::FusorUser {
             FUSOR_SANDBOX_KEYS
@@ -818,6 +821,15 @@ fn sanitise(value: &mut Map<String, Value>, scope: Scope, file: &Path, report: &
                 retain_paths(obj, &mut Vec::new(), "/sandbox", keep, &mut pointers);
                 remove_if_emptied(value, "sandbox");
             }
+            // `"sandbox": true` in ~/.fusor may have meant on: report it and set it aside, to
+            // be put back after the checks below, so `MergedSettings::sandbox` fails closed.
+            _ if !keep.is_empty() => {
+                report.file_errors.push((
+                    file.to_path_buf(),
+                    "/sandbox: expected an object; runs are refused until it is one".to_string(),
+                ));
+                mistyped_sandbox = value.remove("sandbox");
+            }
             other => {
                 leaf_pointers("/sandbox", other, &mut pointers);
                 value.remove("sandbox");
@@ -829,6 +841,9 @@ fn sanitise(value: &mut Map<String, Value>, scope: Scope, file: &Path, report: &
     check_keys(value, &mut Vec::new(), "", &known, file, report);
     check_typed_leaves(value, file, report);
     check_read_paths(value, file, report);
+    if let Some(sandbox) = mistyped_sandbox {
+        value.insert("sandbox".to_string(), sandbox);
+    }
 }
 
 /// Keeps only the paths in `keep` (relative to `obj`), and anything below them. Every other

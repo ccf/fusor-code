@@ -1389,3 +1389,64 @@ fn non_string_mistyped_fusor_sandbox_enabled_fails_closed() {
         );
     }
 }
+
+/// `sandbox` values that are present but not an object.
+fn non_object_sandboxes() -> [Value; 6] {
+    [
+        json!(true),
+        json!(false),
+        json!("on"),
+        Value::Null,
+        json!(1),
+        json!([]),
+    ]
+}
+
+#[test]
+fn non_object_fusor_sandbox_is_a_file_error_and_fails_closed() {
+    // `"sandbox": true` in ~/.fusor may have meant on, so it is reported and refuses runs.
+    for sandbox in non_object_sandboxes() {
+        let t = Tree::new();
+        write(&t.fusor_user(), json!({ "sandbox": sandbox }));
+        let (merged, report) = load(&t, None);
+        let got = merged.sandbox();
+        assert!(got.invalid && !got.enabled, "{sandbox}: {got:?}");
+        assert!(
+            report
+                .file_errors
+                .iter()
+                .any(|(f, e)| *f == t.fusor_user() && e.starts_with("/sandbox:")),
+            "{sandbox}: {report:?}"
+        );
+    }
+}
+
+#[test]
+fn non_object_sandbox_in_other_layers_is_dropped() {
+    // Only ~/.fusor sets the sandbox, so elsewhere a non-object `sandbox` is dropped as before.
+    let layers: [(&str, FileOf); 3] = [
+        ("managed", Tree::managed_file),
+        ("--settings", Tree::flag),
+        ("~/.claude", Tree::user),
+    ];
+    for (name, which) in layers {
+        for sandbox in non_object_sandboxes() {
+            let t = Tree::new();
+            write(&which(&t), json!({ "sandbox": sandbox }));
+            let (merged, report) = load_with_flag(&t);
+            assert_eq!(
+                merged.sandbox(),
+                SandboxSettings::default(),
+                "{name} {sandbox}"
+            );
+            assert!(merged.value.get("sandbox").is_none(), "{name} {sandbox}");
+            assert!(
+                !report
+                    .file_errors
+                    .iter()
+                    .any(|(_, e)| e.starts_with("/sandbox")),
+                "{name} {sandbox}: {report:?}"
+            );
+        }
+    }
+}

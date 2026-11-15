@@ -699,9 +699,29 @@ fn mistyped_sandbox_enabled_is_refused() {
     assert_eq!(out.status.code(), Some(4), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("sandbox.enabled in ~/.fusor/settings.json is not true or false"),
+        stderr.contains("set sandbox.enabled to one of them"),
         "{stderr}"
     );
     assert!(env.requests().is_empty());
     assert!(env.sessions().is_empty());
+}
+
+#[test]
+fn non_object_sandbox_is_refused() {
+    // `"sandbox": true` (or any other non-object) in ~/.fusor may have meant on, so the run
+    // is refused rather than started unsandboxed.
+    for sandbox in [json!(true), json!("on"), Value::Null, json!(1), json!([])] {
+        let env = Env::new();
+        env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+        env.write_fusor_settings(json!({ "sandbox": sandbox }));
+        let out = env.fusor().args(RUN).arg("--trust").output().unwrap();
+        assert_eq!(out.status.code(), Some(4), "{sandbox}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("sandbox in ~/.fusor/settings.json must be an object"),
+            "{sandbox}: {stderr}"
+        );
+        assert!(env.requests().is_empty(), "{sandbox}");
+        assert!(env.sessions().is_empty(), "{sandbox}");
+    }
 }
