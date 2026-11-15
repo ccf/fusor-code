@@ -1,0 +1,8 @@
+# rule: anthropic_api_key
+# source: https://docs.anthropic.com/en/api/admin-api/apikeys/get-api-key
+# source: https://docs.anthropic.com/en/api/administration-api
+# hits: 2
+# Made-up values only. `%%` splits each token so this file, as stored, holds no secret;
+# the test removes it before scanning.
+ANTHROPIC_API_KEY=sk-%%ant-api03-FAKE00000000000000000000000000000000000000000000000000000000000000000000000000000000000000-FAKEAA
+admin: sk-%%ant-admin01-FAKE00000000000000000000000000000000000000000000000000000000000000000000000000000000000000-FAKEAA

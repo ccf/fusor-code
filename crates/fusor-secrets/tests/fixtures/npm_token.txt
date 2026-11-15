@@ -1,0 +1,7 @@
+# rule: npm_token
+# source: https://docs.npmjs.com/about-access-tokens
+# source: https://github.blog/changelog/2021-09-23-npm-has-a-new-access-token-format/
+# hits: 1
+# Made-up values only. `%%` splits each token so this file, as stored, holds no secret;
+# the test removes it before scanning.
+//registry.npmjs.org/:_authToken=npm_%%FAKE00000000000000000000000000000000

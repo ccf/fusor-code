@@ -1,0 +1,6 @@
+# rule: google_api_key
+# source: https://cloud.google.com/docs/authentication/api-keys
+# hits: 1
+# Made-up values only. `%%` splits each token so this file, as stored, holds no secret;
+# the test removes it before scanning.
+key=AIza%%FAKEFAKEFAKEFAKEFAKEFAKE_FAKE-00000

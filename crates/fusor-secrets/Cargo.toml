@@ -1,0 +1,14 @@
+[package]
+name = "fusor-secrets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fusor-config.workspace = true
+
+[dev-dependencies]
+# Seeded chunkings for the stream-equals-whole test.
+fastrand.workspace = true

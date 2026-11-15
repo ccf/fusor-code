@@ -1,0 +1,8 @@
+# rule: slack_token
+# source: https://docs.slack.dev/authentication/tokens
+# hits: 3
+# Made-up values only. `%%` splits each token so this file, as stored, holds no secret;
+# the test removes it before scanning.
+xoxb-%%000000000000-0000000000000-FAKEFAKEFAKEFAKEFAKEFAKE
+xoxp-%%000000000000-000000000000-0000000000000-FAKE0000000000000000000000000000
+refresh=xoxe-%%1-FAKE0000000000000000000000000000000000000000
