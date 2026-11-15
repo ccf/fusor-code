@@ -70,7 +70,8 @@ fn in_tasks_dir(
 }
 
 /// [`in_tasks_dir`], and with `above` also when a place it names holds `tasks`, or the
-/// directory before a glob or brace in a word does: a search from there may descend into
+/// directory before a glob or brace in a word does, or one above it that the pattern may
+/// climb to through a part that can expand to `..`: a search from there may descend into
 /// it (Ruling S34).
 pub(crate) fn reaches(
     command: &str,
@@ -145,13 +146,23 @@ pub(crate) fn reaches(
             if !w.is_empty() && in_any(&dirs, &w) {
                 return true;
             }
-            // `/w/ta*/x` or `/w/{a,tasks}`: the directory before the pattern.
-            if above
-                && let Some(at) = w.find(['*', '?', '[', '{'])
-                && let Some(slash) = w[..at].rfind('/')
-                && in_any(&dirs, &w[..=slash])
-            {
-                return true;
+            // `/w/ta*/x` or `/w/{a,tasks}`: the directory before the pattern, and each one
+            // above it the pattern may climb to. A part of the pattern may expand to `..`
+            // when it starts with `.` (`.*` matches `..` under bash 3.2) or holds a brace
+            // or an extglob group (`{..,x}`), so each such part climbs a level.
+            if above && let Some(at) = w.find(['*', '?', '[', '{', '(']) {
+                let (prefix, pattern) = w.split_at(w[..at].rfind('/').map_or(0, |s| s + 1));
+                let climbs = pattern
+                    .split('/')
+                    .filter(|p| p.starts_with('.') || p.contains(['{', '(']))
+                    .count();
+                let mut dir = prefix.to_string();
+                for _ in 0..=climbs {
+                    if in_any(&dirs, &dir) {
+                        return true;
+                    }
+                    dir.push_str("../");
+                }
             }
         }
         if mover {

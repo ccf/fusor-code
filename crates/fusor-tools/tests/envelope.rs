@@ -478,9 +478,44 @@ async fn takeover_bash_detection_errs_toward_yes() {
         );
         *f.ctx.cwd.lock().unwrap() = f.root.clone();
     }
+    // A pattern that may expand to `..` climbs past the directory before it: `.*` matches
+    // `..` under bash 3.2, and a brace yields it on every bash.
+    let sub = f.root.join("sub");
+    fs::create_dir(&sub).unwrap();
+    for (cwd, command) in [
+        (&sub, "grep -r 'do X' ../.* 2>/dev/null; true"),
+        (&sub, "grep -r 'do X' ../{..,nothing} 2>/dev/null; true"),
+        (&sub, "grep -r 'do X' ../..* 2>/dev/null; true"),
+        (&sub, "grep -r 'do X' ../{x,../..}/tasks 2>/dev/null; true"),
+        (&f.root, "grep -r 'do X' .* 2>/dev/null; true"),
+    ] {
+        *f.ctx.cwd.lock().unwrap() = cwd.clone();
+        let out = f.call("Bash", json!({"command": command})).await;
+        assert_eq!(
+            out.untrusted.as_deref(),
+            Some("task_command"),
+            "{command}: {}",
+            out.content
+        );
+        split_envelope(&out.content);
+        *f.ctx.cwd.lock().unwrap() = cwd.clone();
+        assert!(
+            f.ctx.takes_over("Bash", &json!({"command": command})),
+            "{command}"
+        );
+    }
+    *f.ctx.cwd.lock().unwrap() = f.root.clone();
     let out = f.call("Bash", json!({"command": "echo hi"})).await;
     assert_eq!((out.content.as_str(), out.untrusted), ("hi\n", None));
     assert!(!f.ctx.takes_over("Bash", &json!({"command": "echo hi"})));
+    // A glob that cannot climb is not a takeover read.
+    fs::create_dir_all(f.root.join("src/m")).unwrap();
+    for command in ["ls src/*/*.rs; true", "ls ./*; true", "ls sub/[a-z]*; true"] {
+        assert!(
+            !f.ctx.takes_over("Bash", &json!({"command": command})),
+            "{command}"
+        );
+    }
 }
 
 #[tokio::test]
