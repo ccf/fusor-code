@@ -708,6 +708,51 @@ impl fusor_tools::Exec for StagedLogs {
     }
 }
 
+/// Runs each command locally, then reports that its log could not be written.
+struct LogFails;
+
+#[async_trait::async_trait]
+impl fusor_tools::Exec for LogFails {
+    async fn run(
+        &self,
+        spec: fusor_tools::ExecSpec,
+        groups: &fusor_tools::ProcessGroups,
+    ) -> fusor_tools::ExecOutcome {
+        let ran = LocalExec.run(spec, groups).await;
+        assert_eq!(ran, fusor_tools::ExecOutcome::Exited(0));
+        fusor_tools::ExecOutcome::LogFailed("log: test".into())
+    }
+}
+
+#[tokio::test]
+async fn a_command_whose_log_failed_is_infra_never_pass() {
+    // The command exits 0, but its log is short: the check fails closed (Ruling S30).
+    let fx = Fx::new();
+    let mut baseline = Baseline::new(fx.base.clone());
+    let head = fx.commit(&fx.base, &[("a", Some("a\n"))]);
+    let gr = gate_run(&fx, 1, LogSink::TaskNotes(notes(&fx)));
+    let set = acceptance(&["true"]);
+    for c in &set.acceptance {
+        baseline
+            .outcomes
+            .insert(c.command.clone(), CheckOutcome::Fail);
+    }
+    let factory = Arc::new(BorrowerFactory::new(fx.h.clone(), &fx.tasks));
+    let r = run_gates(
+        &set,
+        &head,
+        &mut baseline,
+        fx.h.clone(),
+        factory,
+        &LogFails,
+        &gr,
+        None,
+    )
+    .await;
+    assert_eq!(r.checks["true"], CheckOutcome::Infra, "{r:?}");
+    assert_eq!(r.verdict, GateVerdict::Retry);
+}
+
 #[tokio::test]
 async fn gate_log_on_disk_never_passes_the_cap() {
     let fx = Fx::new();

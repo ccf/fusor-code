@@ -594,7 +594,9 @@ async fn run_try(
         ExecOutcome::Exited(0) => CheckOutcome::Pass,
         ExecOutcome::Exited(_) => CheckOutcome::Fail,
         ExecOutcome::TimedOut => CheckOutcome::Timeout,
-        ExecOutcome::Signalled(_) | ExecOutcome::SpawnFailed(_) => CheckOutcome::Infra,
+        ExecOutcome::Signalled(_) | ExecOutcome::SpawnFailed(_) | ExecOutcome::LogFailed(_) => {
+            CheckOutcome::Infra
+        }
     };
     let r = run.clone();
     let copied = blocking(move || copy_log(&r, i, try_no)).await;

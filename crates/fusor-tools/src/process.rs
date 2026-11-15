@@ -344,6 +344,10 @@ pub enum ExecOutcome {
     /// The command never ran: an empty `argv`, a log that could not be created, a program
     /// that could not be started, or a guard that could not be started.
     SpawnFailed(String),
+    /// The command ran, but its capped log could not be written whole (Ruling S30): the log
+    /// on disk is short and says nothing of it, so the run counts for nothing. It replaces
+    /// how the command ended.
+    LogFailed(String),
 }
 
 /// Runs one command as the leader of a new process group registered in `groups`.
@@ -437,8 +441,10 @@ impl Exec for LocalExec {
             }
         };
         running.done();
-        pumps.finish().await;
-        outcome
+        match pumps.finish().await {
+            Ok(()) => outcome,
+            Err(e) => ExecOutcome::LogFailed(format!("log: {e}")),
+        }
     }
 }
 
@@ -469,7 +475,7 @@ fn open_logs(spec: &ExecSpec) -> io::Result<(Stdio, Stdio, Pumps)> {
 
 /// The copies from a command's pipes into its capped logs. Dropping it stops them.
 #[derive(Default)]
-struct Pumps(Vec<tokio::task::JoinHandle<()>>);
+struct Pumps(Vec<tokio::task::JoinHandle<io::Result<()>>>);
 
 impl Pumps {
     /// A new pipe whose read end is copied into `log` up to `cap` bytes; returns its write
@@ -484,11 +490,16 @@ impl Pumps {
     /// Waits for every copy to reach the end of its pipe, once the command's group is gone.
     /// A process that left the group may still hold a pipe open, so the wait lasts at most
     /// [`GRACE`]; a copy still running then is stopped, and its log keeps what it has.
-    async fn finish(mut self) {
+    /// Returns the first error writing a log.
+    async fn finish(mut self) -> io::Result<()> {
         let end = tokio::time::Instant::now() + GRACE;
+        let mut first = Ok(());
         for h in &mut self.0 {
-            let _ = tokio::time::timeout_at(end, h).await;
+            if let Ok(Ok(Err(e))) = tokio::time::timeout_at(end, h).await {
+                first = first.and(Err(e));
+            }
         }
+        first
     }
 }
 
@@ -503,17 +514,22 @@ impl Drop for Pumps {
 /// Copies `pipe` into `log` up to `cap` bytes and then, if more comes, appends
 /// [`log_cut_note`]. It reads the pipe to its end either way, dropping what is past the cap,
 /// so the writer never blocks on it. A failed write to the log stops the writing but not the
-/// reading.
-async fn pump(mut pipe: tokio::net::unix::pipe::Receiver, mut log: File, cap: u64) {
+/// reading, and is returned once the pipe ends.
+async fn pump(
+    mut pipe: tokio::net::unix::pipe::Receiver,
+    mut log: File,
+    cap: u64,
+) -> io::Result<()> {
     let mut buf = vec![0u8; 64 << 10];
     let mut kept = 0u64;
     let mut writing = true;
+    let mut failed = Ok(());
     loop {
         let n = match pipe.read(&mut buf).await {
-            Ok(0) => return,
+            Ok(0) => return failed,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return,
+            Err(_) => return failed,
         };
         if !writing {
             continue;
@@ -525,8 +541,9 @@ async fn pump(mut pipe: tokio::net::unix::pipe::Receiver, mut log: File, cap: u6
             writing = false;
             wrote = wrote.and_then(|()| log.write_all(log_cut_note(cap).as_bytes()));
         }
-        if wrote.is_err() {
+        if let Err(e) = wrote {
             writing = false;
+            failed = Err(e);
         }
     }
 }
