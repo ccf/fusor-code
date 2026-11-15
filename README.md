@@ -86,7 +86,8 @@ the repo has it; otherwise Fusor refuses and lists the candidates.
 - `fusor land reconcile` cleans up after the repo's ended sessions, as `apply`
   and `revert` do first, and prints the listing. It records each pending merge
   as a held landing with an address, and lands, applies and reverts nothing.
-  It refuses (exit 6) a session another Fusor process is using.
+  It leaves alone a session another Fusor process is using, names it on
+  stderr and still exits 0. It exits 1 only when reconcile failed.
 - `fusor land apply <landing>` lands a held or tree-moved landing. On a
   landing held for its flags or by `--land hold`, it first prints what applying
   it approves.

@@ -62,7 +62,8 @@ pub fn list(json_out: bool) -> u8 {
 /// `fusor land reconcile`: the reconcile `apply` and `revert` run first, and nothing else
 /// (final review M1). It settles every ended session of this repo, recording each merge its
 /// run did not land as a Held landing, acts on no landing, and prints the listing. A session
-/// another process holds is left alone and refused, as `apply` and `revert` refuse it.
+/// another process holds is left alone and named on stderr; that alone is no failure, since a
+/// running session is normal (final-fixes review m1). Exits 1 only when reconcile failed.
 pub fn reconcile() -> u8 {
     let repo = match Repo::find() {
         Ok(r) => r,
@@ -100,13 +101,7 @@ async fn reconcile_only(repo: &Repo, store: &Arc<SessionStore>) -> u8 {
         );
     }
     let failed = !report.errors.is_empty() || report.sessions.iter().any(|s| !s.errors.is_empty());
-    if failed {
-        exit::FAILED
-    } else if !report.live.is_empty() {
-        exit::REFUSED
-    } else {
-        exit::OK
-    }
+    if failed { exit::FAILED } else { exit::OK }
 }
 
 /// `fusor land apply <landing>`.

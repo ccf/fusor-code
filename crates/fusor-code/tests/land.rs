@@ -772,7 +772,9 @@ fn land_reconcile_records_what_a_run_left_and_acts_on_nothing() {
 }
 
 #[test]
-fn land_reconcile_refuses_a_live_session() {
+fn land_reconcile_leaves_a_live_session_alone_and_exits_0() {
+    // A running session is normal, not a refusal of anything asked (final-fixes review m1):
+    // the others are settled, the live one is named on stderr, and the exit is 0.
     let env = gates_failed_repo();
     gates_failed_run(&env);
     let lead = lead_dirs(&env).remove(0);
@@ -784,7 +786,7 @@ fn land_reconcile_refuses_a_live_session() {
         .unwrap();
     lock.try_lock().unwrap();
     let out = land(&env, &["reconcile"]);
-    assert_eq!(out.status.code(), Some(6), "{}", trace(&env, &out));
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
     assert!(
         stderr(&out).contains("another Fusor process is using"),
         "{}",
@@ -795,4 +797,24 @@ fn land_reconcile_refuses_a_live_session() {
         before
     );
     drop(lock);
+}
+
+#[test]
+fn land_reconcile_exits_1_when_reconcile_fails() {
+    // A session whose journal cannot be read is a reconcile error: exit 1, named.
+    let env = gates_failed_repo();
+    gates_failed_run(&env);
+    let lead = lead_dirs(&env).remove(0);
+    let path = lead.join("journal.jsonl");
+    let text = fs::read_to_string(&path).unwrap();
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let last = lines.last_mut().unwrap();
+    let mut v: Value = serde_json::from_str(last).unwrap();
+    v["schema"] = json!(99);
+    *last = v.to_string();
+    fs::write(&path, lines.join("\n") + "\n").unwrap();
+    let out = land(&env, &["reconcile"]);
+    assert_eq!(out.status.code(), Some(1), "{}", trace(&env, &out));
+    let name = lead.file_name().unwrap().to_str().unwrap().to_owned();
+    assert!(stderr(&out).contains(&name), "{}", trace(&env, &out));
 }
