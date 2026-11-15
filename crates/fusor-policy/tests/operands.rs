@@ -595,6 +595,10 @@ fn a_file_the_parse_cannot_place_is_unresolved() {
         ("bash < t.sh", "t.sh"),
         ("bash -s < t.sh", "t.sh"),
         ("python3 < t.py", "t.py"),
+        // A lone `-` with no word after it reads the script from standard input (found
+        // by the harness).
+        ("bash - < t.sh", "t.sh"),
+        ("expect - < t.exp", "t.exp"),
     ] {
         let ops = operands(&d, command);
         assert!(runs(&ops, &d.cwd.join(file)), "`{command}`: {ops:?}");
@@ -613,6 +617,8 @@ fn a_file_the_parse_cannot_place_is_unresolved() {
         ("NODE_OPTIONS=--require=./v node t.js", "v"),
         ("env BASH_ENV=./v bash t.sh", "v"),
         ("LD_PRELOAD=./v.so cat f", "v.so"),
+        // A value after `=` inside another value (found by the harness).
+        ("env NODE_OPTIONS=--require=./v node t.js", "v"),
     ] {
         let ops = operands(&d, command);
         assert!(runs(&ops, &d.cwd.join(file)), "`{command}`: {ops:?}");

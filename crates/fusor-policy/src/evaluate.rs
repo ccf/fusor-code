@@ -4544,6 +4544,14 @@ pub fn path_operands(
             if exec {
                 push(word, Access::Exec, literal, unknown);
             }
+            // In doubt, a value after the last `=` too, where it sits inside another
+            // value (`env NODE_OPTIONS=--require=./v`).
+            if doubt
+                && let Some((_, value)) = word.rsplit_once('=')
+                && !value.is_empty()
+            {
+                push(value, Access::Exec, literal, unknown);
+            }
             if write {
                 push(word, Access::Write, literal, unknown);
             }

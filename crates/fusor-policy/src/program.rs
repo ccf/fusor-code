@@ -1172,7 +1172,11 @@ fn shell_code(args: &[String]) -> InlineCode {
         // A lone `-` ends the options, and the next word is the script.
         if args[at] == "-" {
             out.unresolved = true;
-            out.runs.push(at + 1);
+            if at + 1 < args.len() {
+                out.runs.push(at + 1);
+            } else {
+                out.stdin = true;
+            }
         }
     }
     out
