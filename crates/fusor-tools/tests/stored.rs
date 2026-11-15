@@ -364,15 +364,39 @@ async fn private_key_straddling_a_page_boundary_is_redacted_on_both_pages() {
         joined,
         format!("{filler}[redacted: private_key]\nafter the key\n")
     );
-    // An unlabelled blob is read through the same redaction.
-    let r = f.store.put_blob(&f.ctx.lock, text.as_bytes()).unwrap();
+    // An unlabelled blob is read through the same redaction, numbered. Its bytes differ from
+    // the labelled blob's, so it is recorded with no label rather than taking that one.
+    let plain = format!("{text}unlabelled\n");
+    let r = f.store.put_blob(&f.ctx.lock, plain.as_bytes()).unwrap();
     blobs.remember(&r);
+    assert_eq!(blobs.get(&r.sha256), Some((r.clone(), None)));
+    // From the line after the header: raw, that line is the key's first base64 line.
+    let header_line = filler.lines().count() + 1;
+    let out = f
+        .call(
+            "ReadStored",
+            json!({"pointer": r.to_string(), "offset": header_line + 1}),
+        )
+        .await;
+    assert!(!out.is_error, "{out:?}");
+    assert!(!out.content.contains("<untrusted"), "{}", out.content);
+    assert!(!out.content.contains("PRIVATE KEY"), "{}", out.content);
+    for l in &body {
+        assert!(!out.content.contains(l.as_str()), "holds {l}");
+    }
+    assert!(
+        out.content
+            .contains(&format!("{:>6}\tafter the key\n", header_line + 1)),
+        "{}",
+        out.content
+    );
     let out = f
         .call("ReadStored", json!({"pointer": r.to_string()}))
         .await;
     assert!(!out.is_error, "{out:?}");
     assert!(
-        out.content.contains("[redacted: private_key]"),
+        out.content
+            .contains(&format!("{header_line:>6}\t[redacted: private_key]\n")),
         "{}",
         out.content
     );
