@@ -1205,7 +1205,21 @@ async fn finish_takeover_journals_what_it_killed() {
     // holding the task's marker, outside its directory, as a lead command's escapee would.
     let h = H::new(Opts::default()).await;
     blocked_task(&h, "t1").await;
+    // The take-over ends the sidekick's session, and its driver then reaps the task's mark
+    // once more (the session-ended reap) before it goes idle. A marked process started
+    // before that reap ends is that reap's to kill and journal, after `TakeoverDone` (the
+    // Linux CI flake), so the process is started only once the old driver is idle.
+    let (idle_tx, mut idle_rx) = tokio::sync::mpsc::unbounded_channel::<TaskId>();
+    h.sup.set_before_idle(Box::new(move |id| {
+        let _ = idle_tx.send(id);
+        Box::pin(async {})
+    }));
     take_over(&h, "t1").await;
+    let idle = tokio::time::timeout(Duration::from_secs(60), idle_rx.recv()).await;
+    assert!(
+        matches!(idle, Ok(Some(TaskId(1)))),
+        "the sidekick's driver did not go idle after the take-over: {idle:?}"
+    );
     fs::write(work(&h, 1).join("done.txt"), "done\n").unwrap();
     let mut child = std::process::Command::new("sleep")
         .arg("60")
