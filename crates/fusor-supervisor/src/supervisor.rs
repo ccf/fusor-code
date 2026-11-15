@@ -3453,6 +3453,82 @@ mod tests {
     }
 
     #[test]
+    fn a_reap_journals_each_process_it_found_with_its_mark() {
+        // Ruling S28 (review of Task 2, m2): killed, spared, failed and may-be-task unreadable
+        // processes are each one `ProcessLeftover`, marked as the reap found them.
+        use std::time::SystemTime;
+
+        use fusor_protocol::journal::JournalEntry;
+        use fusor_protocol::task::TaskId;
+        use fusor_tools::reap::{self, Reaped, Unreadable};
+
+        // A `Found` is only made by a scan: scan a sleep in a directory of its own, then
+        // change its public fields.
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .current_dir(dir.path())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let base = loop {
+            if let Some(f) = reap::processes_in(dir.path(), &[]).found.pop() {
+                break f;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the sleep never showed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        let found = |pid: i32, marked: bool| {
+            let mut f = base.clone();
+            f.pid = rustix::process::Pid::from_raw(pid).unwrap();
+            f.cmd = format!("cmd{pid}");
+            f.marked = marked.then(|| "m/t1".to_owned());
+            f
+        };
+        let unreadable = |pid, may_be_task| Unreadable {
+            pid: rustix::process::Pid::from_raw(pid).unwrap(),
+            start: SystemTime::now(),
+            may_be_task,
+        };
+        let reaped = Reaped {
+            killed: vec![found(101, true)],
+            spared: vec![found(102, true), found(103, false)],
+            failed: vec![(found(104, true), "EPERM".into())],
+            unreadable: vec![unreadable(105, true), unreadable(106, false)],
+            ..Reaped::default()
+        };
+        let got: Vec<(Option<TaskId>, i32, String, bool)> =
+            super::reap_entries(Some(TaskId(1)), &reaped, ReapSite::Cancel)
+                .into_iter()
+                .map(|e| match e {
+                    JournalEntry::ProcessLeftover {
+                        task,
+                        pid,
+                        cmd,
+                        marked,
+                    } => (task, pid, cmd, marked),
+                    other => panic!("not a leftover: {other:?}"),
+                })
+                .collect();
+        let t = Some(TaskId(1));
+        assert_eq!(
+            got,
+            vec![
+                (t, 101, "cmd101".to_owned(), true),
+                (t, 102, "cmd102".to_owned(), true),
+                (t, 103, "cmd103".to_owned(), false),
+                (t, 104, "cmd104".to_owned(), true),
+                (t, 105, "(unreadable)".to_owned(), false),
+            ]
+        );
+    }
+
+    #[test]
     fn notes_are_cut_to_words_and_chars() {
         assert_eq!(cut_notes("a b c", 2, 100), ("a b".into(), true));
         assert_eq!(cut_notes("abcdef", 10, 3), ("abc".into(), true));
