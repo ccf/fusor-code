@@ -288,6 +288,8 @@ fn p_delegates_merges_and_lands_in_place() {
     let j = journal(&env);
     assert_eq!(entries(&j, "merged").len(), 1, "{j:#?}");
     assert_eq!(entries(&j, "landed").len(), 1, "{j:#?}");
+    // A normal end never cancels the lead's token, which would be an interrupt (Ruling 64).
+    assert!(entries(&j, "supervisor_stopped").is_empty(), "{j:#?}");
     // The lead had the delegation tools and the delegation system block.
     let first = &env.requests_for(LEAD)[0];
     let names = tool_names(first);
@@ -544,6 +546,14 @@ fn p_in_place_holds_in_tree_hook_change() {
     assert_eq!(user_file(&env, ".githooks/pre-commit"), before);
     assert!(!marker.exists(), "the hook ran");
     let j = journal(&env);
+    // The result was flagged as an in-tree program (Review Focus 2).
+    let results = entries(&j, "task_result");
+    assert!(
+        results.iter().any(|r| r["result"]["flags"]
+            .as_array()
+            .is_some_and(|f| f.iter().any(|f| f["kind"] == "in_tree_program"))),
+        "{j:#?}"
+    );
     // Accepted into the merge queue, where the merge-time approval nobody can give parks it.
     assert_eq!(moves_to(&j, 1, "merge_queue").len(), 1, "{j:#?}");
     assert_eq!(moves_to(&j, 1, "parked").len(), 1, "{j:#?}");
@@ -699,6 +709,91 @@ fn p_budget_hit_with_task_in_review_finishes_queue_and_parks() {
     assert!(e.contains("parked") && e.contains("t2"), "{e}");
     let v = json_out(&out.stdout);
     assert_eq!(v["subtype"], "error_max_budget_usd", "{v:#}");
+}
+
+#[test]
+fn p_sigint_during_end_run_merge_gate_exits_130() {
+    // The lead spends past the budget in the turn that accepts t1, so the run ends at the
+    // limit with t1 in the merge queue, and end_run runs t1's merge gate. The signal comes
+    // while that gate runs, after the lead's session has returned: the run is still an
+    // interrupt, and nothing lands.
+    let env = fix_repo_with_check_waiting_in_the_merge_gate();
+    let started = env.markers.path().join("merge-gate-started");
+    env.permissions(&[&format!("Bash({CHECK})")], &[]);
+    env.script(vec![
+        (
+            LEAD,
+            vec![
+                plan_add("p1", "one"),
+                delegate("d1", "s1", &brief(&["a.txt"], &[CHECK], false)),
+                end("waiting"),
+                tool_call(
+                    "a1",
+                    "TaskReview",
+                    json!({"action": "accept", "task": "t1"}),
+                    usage(100_000, 0, 0, 5),
+                )
+                .into(),
+                end("done"),
+            ],
+        ),
+        (SIDEKICK, sidekick(&[("a.txt", "fixed\n")], &[])),
+    ]);
+    let child = env
+        .fusor_std()
+        .args([
+            "-p",
+            PROMPT,
+            "--land",
+            "in-place",
+            "--trust",
+            "--output-format",
+            "json",
+        ])
+        .args(["--max-budget-usd", "0.10"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !started.exists() {
+        assert!(Instant::now() < deadline, "the merge gate never started");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let sent = std::process::Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(130), "{}", trace(&env, &out));
+    let v = json_out(&out.stdout);
+    assert_eq!(v["fusor"]["outcome"]["kind"], "interrupted", "{v:#}");
+    assert_eq!(v["fusor"]["outcome"]["exit_code"], 130, "{v:#}");
+    assert_eq!(user_file(&env, "a.txt").as_deref(), Some("broken\n"));
+    let j = journal(&env);
+    assert!(entries(&j, "landed").is_empty(), "{j:#?}");
+    assert_eq!(entries(&j, "supervisor_stopped").len(), 1, "{j:#?}");
+}
+
+/// [`fix_repo`], whose check waits in its second run over the fixed file, the merge gate
+/// (the task's own gate is the first), after writing a marker the test waits on.
+fn fix_repo_with_check_waiting_in_the_merge_gate() -> Env {
+    let env = Env::git(&[("a.txt", "broken\n")]);
+    let m = env.markers.path();
+    let check = format!(
+        "if grep -q fixed a.txt; then\n\
+         \x20 n=$(( $(cat '{c}' 2>/dev/null || echo 0) + 1 )); echo $n > '{c}'\n\
+         \x20 if [ $n -ge 2 ]; then touch '{s}'; sleep 50; fi\n\
+         fi\n\
+         grep -q fixed a.txt\n",
+        c = m.join("fixed-runs").display(),
+        s = m.join("merge-gate-started").display(),
+    );
+    fs::write(env.repo_path().join("check.sh"), check).unwrap();
+    env.git_cmd(&["add", "-A"]);
+    env.git_cmd(&["commit", "-q", "-m", "check"]);
+    env
 }
 
 #[test]

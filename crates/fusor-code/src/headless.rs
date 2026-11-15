@@ -922,13 +922,26 @@ async fn drive(plan: Plan) -> u8 {
 
     // A signal cancels the run, which then kills the commands still running and logs
     // `SessionEnded`; the run is always awaited to its end, never dropped.
-    let outcome = session.run(prompt, cancel).await;
+    let mut outcome = session.run(prompt, cancel.clone()).await;
     // The supervisor ends the run: it parks or cancels what is live, finishes the merge
-    // queue and lands or holds the work (Rulings 34, 55 and 64).
+    // queue and lands or holds the work (Rulings 34, 55 and 64). A signal that came after
+    // the lead's session returned is an interrupt all the same.
     let report = match &sup {
-        Some(sup) => Some(sup.end_run(run_end(&outcome)).await),
+        Some(sup) => {
+            let why = if cancel.is_cancelled() {
+                RunEnd::Interrupted
+            } else {
+                run_end(&outcome)
+            };
+            Some(sup.end_run(why).await)
+        }
         None => None,
     };
+    // A signal during the end of the run, or after the lead finished, interrupted the run:
+    // it exits 130 and reports itself interrupted, whatever the lead's own outcome was.
+    if cancel.is_cancelled() {
+        outcome = TurnOutcome::Interrupted;
+    }
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     if let Some((task, stop)) = tail {
@@ -1390,12 +1403,19 @@ mod tests {
                 },
             )
         };
-        assert_eq!(decide(&load().unwrap()), Decision::Allow);
+        let first = load().unwrap();
+        assert_eq!(decide(&first), Decision::Allow);
         write(&["Bash(sh check.sh)"]);
+        let second = load().unwrap();
         assert!(
-            matches!(decide(&load().unwrap()), Decision::Deny { .. }),
+            matches!(decide(&second), Decision::Deny { .. }),
             "the second build reads the changed file"
         );
+        // Every build is the unattended `-p` policy in the run's mode (carry 3).
+        for p in [&first, &second] {
+            assert!(p.unattended);
+            assert_eq!(p.mode, PermissionMode::Default);
+        }
     }
 
     #[test]
