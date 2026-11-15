@@ -1,0 +1,1039 @@
+//! Scopes, the environment allowlist and widening (Rulings S15, S16, S19 and S21).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::{MetadataExt, symlink};
+use std::path::{Path, PathBuf};
+
+use fusor_config::SandboxSettings;
+use fusor_protocol::task::TaskId;
+use fusor_sandbox::env::{RealHomes, sandbox_env};
+use fusor_sandbox::widen::{Access, NotWidenedReason, Operand, Widen, widen_operands};
+use fusor_sandbox::{
+    FixedDenies, LeadScopeInputs, ProxyEndpoint, ReadOnly, ScopeKind, ScopePolicy, SharedReads,
+    UserGitDirs,
+};
+use tempfile::TempDir;
+
+/// A canonical scratch directory with a fake home inside it.
+struct Fx {
+    _tmp: TempDir,
+    base: PathBuf,
+}
+
+impl Fx {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        fs::create_dir_all(base.join("home")).unwrap();
+        Fx { _tmp: tmp, base }
+    }
+
+    fn p(&self, rel: &str) -> PathBuf {
+        self.base.join(rel)
+    }
+
+    fn home(&self) -> PathBuf {
+        self.p("home")
+    }
+
+    fn tasks(&self) -> PathBuf {
+        self.p("home/.local/state/fusor/tasks")
+    }
+
+    fn dir(&self, rel: &str) -> PathBuf {
+        let p = self.p(rel);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn file(&self, rel: &str) -> PathBuf {
+        let p = self.p(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, "x").unwrap();
+        p
+    }
+
+    fn fixed(&self) -> FixedDenies {
+        let home = self.home();
+        FixedDenies::new(
+            &home,
+            &home.join(".fusor"),
+            &home.join(".claude"),
+            &self.tasks(),
+        )
+    }
+
+    fn shared(&self, settings: &SandboxSettings) -> SharedReads {
+        SharedReads::new(&self.home(), settings)
+    }
+
+    /// A task directory `<tasks>/s1/t3` holding `work/.git`, and the harness objects.
+    fn task(&self) -> (PathBuf, PathBuf) {
+        self.dir("home/.local/state/fusor/tasks/s1/t3/work/.git/hooks");
+        self.file("home/.local/state/fusor/tasks/s1/t3/work/.git/config");
+        self.file("home/.local/state/fusor/tasks/s1/t3/work/src/a.rs");
+        self.dir("home/.local/state/fusor/tasks/s1/t4/work");
+        let objects = self.dir("home/.fusor/repos/h.git/objects/ab");
+        self.file("home/.fusor/repos/h.git/config");
+        self.file("home/.fusor/settings.json");
+        (
+            self.p("home/.local/state/fusor/tasks/s1/t3"),
+            objects.parent().unwrap().to_path_buf(),
+        )
+    }
+
+    /// A plain repository at `proj` with the usual git directory entries.
+    fn plain_repo(&self) -> PathBuf {
+        for d in [
+            "proj/.git/hooks",
+            "proj/.git/objects/ab",
+            "proj/.git/refs/heads",
+        ] {
+            self.dir(d);
+        }
+        for f in [
+            "proj/.git/config",
+            "proj/.git/HEAD",
+            "proj/.git/index",
+            "proj/src/a.rs",
+        ] {
+            self.file(f);
+        }
+        self.p("proj")
+    }
+
+    fn lead_inputs(&self, root: &Path, git_dirs: Option<UserGitDirs>) -> LeadScopeInputs {
+        LeadScopeInputs {
+            project_root: root.to_path_buf(),
+            write_roots: vec![],
+            git_dirs,
+            hooks_path: None,
+            git_targets: vec![],
+            nested_git: vec![],
+            git_config_reads: vec![],
+            home: self.home(),
+            masks: vec![],
+            missing: vec![],
+        }
+    }
+}
+
+fn plain_git(root: &Path) -> UserGitDirs {
+    UserGitDirs {
+        common: root.join(".git"),
+        worktree: None,
+        entry: root.join(".git"),
+        entry_is_file: false,
+    }
+}
+
+fn settings() -> SandboxSettings {
+    SandboxSettings::default()
+}
+
+fn all_paths(s: &ScopePolicy) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = s.read.iter().chain(&s.write).cloned().collect();
+    out.extend(s.read_only.iter().map(|r| match r {
+        ReadOnly::Subpath(p) | ReadOnly::Literal(p) | ReadOnly::GitEntry(p) => p.clone(),
+    }));
+    out.extend(
+        s.masks
+            .iter()
+            .chain(&s.ancestors)
+            .chain(&s.fixed_denies)
+            .cloned(),
+    );
+    out
+}
+
+/// Every path that exists is emitted in its canonical form; a protected link is also listed
+/// as the link itself, its directory canonical.
+fn assert_canonical(s: &ScopePolicy) {
+    for p in all_paths(s) {
+        let is_link = fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink());
+        if is_link {
+            let parent = fs::canonicalize(p.parent().unwrap()).unwrap();
+            assert_eq!(
+                parent.join(p.file_name().unwrap()),
+                p,
+                "link's directory not canonical"
+            );
+        } else if let Ok(c) = fs::canonicalize(&p) {
+            assert_eq!(c, p, "not canonical");
+        }
+    }
+}
+
+#[test]
+fn sidekick_scope_reads_task_dir_objects_and_shared_set_only() {
+    let fx = Fx::new();
+    let (task, objects) = fx.task();
+    fx.dir("home/.cargo/registry/index");
+    fx.file("home/notes.txt");
+    let outside = fx.file("elsewhere/file");
+    let s = ScopePolicy::sidekick(
+        &task,
+        &objects,
+        &fx.shared(&settings()),
+        vec![],
+        &fx.fixed(),
+    );
+
+    assert_eq!(s.kind, ScopeKind::Sidekick { task: TaskId(3) });
+    assert_eq!(s.write, vec![task.clone()]);
+    assert!(s.readable(&task.join("work/src/a.rs")));
+    assert!(s.writable(&task.join("work/src/a.rs")));
+    assert!(s.writable(&task.join("work/src/new.rs")));
+    assert!(s.readable(&objects.join("ab/cdef")));
+    assert!(!s.writable(&objects.join("ab/cdef")));
+    assert!(s.readable(&fx.p("home/.cargo/registry/index/x")));
+    assert!(!s.writable(&fx.p("home/.cargo/registry/index/x")));
+    assert!(!s.readable(&outside));
+    assert!(!s.readable(&fx.p("home/notes.txt")));
+    assert!(!s.readable(&fx.p("home/.local/state/fusor/tasks/s1/t4/work/x")));
+    assert!(!s.readable(&fx.p("home/.fusor/settings.json")));
+    assert!(!s.readable(&fx.p("home/.fusor/repos/h.git/config")));
+    assert!(s.fixed_denies.contains(&fx.tasks()));
+    assert!(s.fixed_denies.contains(&fx.p("home/.fusor")));
+    assert!(s.absent_must_stay.is_empty() && s.git_entry_id.is_empty());
+    assert_canonical(&s);
+}
+
+#[test]
+fn sidekick_scope_makes_the_whole_git_entry_read_only() {
+    let fx = Fx::new();
+    let (task, objects) = fx.task();
+    let shared = fx.shared(&settings());
+    let s = ScopePolicy::sidekick(&task, &objects, &shared, vec![], &fx.fixed());
+    let git = task.join("work/.git");
+
+    assert!(s.read_only.contains(&ReadOnly::Subpath(git.clone())));
+    for p in [
+        "",
+        "hooks/pre-commit",
+        "config",
+        "commondir",
+        "objects/info/alternates",
+        "shallow",
+        "modules/x/hooks/y",
+    ] {
+        let p = if p.is_empty() {
+            git.clone()
+        } else {
+            git.join(p)
+        };
+        assert!(!s.writable(&p), "{p:?} writable");
+    }
+    assert!(s.readable(&git.join("HEAD")));
+    // `<task>/work` cannot be renamed, but files beneath it can be written.
+    assert_eq!(s.ancestors, vec![task.join("work")]);
+    assert!(!s.writable(&task.join("work")));
+    assert!(s.writable(&task.join("work/new.rs")));
+
+    // A gate run is scoped the same way.
+    let run = fx.dir("home/.local/state/fusor/tasks/s1/.gates/2/work/.git");
+    let run = run.parent().unwrap().parent().unwrap().to_path_buf();
+    let g = ScopePolicy::gate(&run, &objects, &shared, vec![], &fx.fixed());
+    assert_eq!(g.kind, ScopeKind::Gate { n: 2 });
+    assert_eq!(g.write, vec![run.clone()]);
+    assert!(
+        g.read_only
+            .contains(&ReadOnly::Subpath(run.join("work/.git")))
+    );
+    assert!(!g.writable(&run.join("work/.git/hooks/x")));
+    assert!(g.writable(&run.join("work/x")));
+    assert_eq!(g.ancestors, vec![run.join("work")]);
+    assert!(!g.readable(&task.join("work/src/a.rs")));
+}
+
+#[test]
+fn lead_scope_writes_project_root_and_write_roots() {
+    let fx = Fx::new();
+    let root = fx.plain_repo();
+    let (task, _) = fx.task();
+    let takeover = task.join("work");
+    fx.file("elsewhere/x");
+    let mut inputs = fx.lead_inputs(&root, Some(plain_git(&root)));
+    inputs.write_roots = vec![takeover.clone()];
+    let s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
+
+    assert_eq!(s.kind, ScopeKind::Lead);
+    assert!(s.write.contains(&root) && s.write.contains(&takeover));
+    assert!(s.writable(&root.join("src/a.rs")));
+    assert!(s.writable(&root.join("new/b.rs")));
+    assert!(s.readable(&root.join("src/a.rs")));
+    assert!(s.writable(&takeover.join("src/a.rs")));
+    // The takeover's own `.git` is read-only whole, as a sidekick's is.
+    assert!(
+        s.read_only
+            .contains(&ReadOnly::Subpath(takeover.join(".git")))
+    );
+    assert!(!s.writable(&takeover.join(".git/hooks/x")));
+    assert!(!s.readable(&fx.p("home/.local/state/fusor/tasks/s1/t4/work/x")));
+    assert!(!s.readable(&fx.p("elsewhere/x")));
+    assert!(!s.writable(&fx.p("elsewhere/x")));
+    assert_canonical(&s);
+}
+
+#[test]
+fn lead_scope_makes_the_user_repos_git_hooks_and_config_read_only() {
+    let fx = Fx::new();
+    let shared = fx.shared(&settings());
+
+    // A plain repository.
+    let root = fx.plain_repo();
+    let s = ScopePolicy::lead(
+        &fx.lead_inputs(&root, Some(plain_git(&root))),
+        &shared,
+        &fx.fixed(),
+    );
+    let git = root.join(".git");
+    for p in [
+        "hooks/pre-commit",
+        "config",
+        "config.worktree",
+        "commondir",
+        "modules/x/config",
+        "worktrees/x/HEAD",
+    ] {
+        assert!(!s.writable(&git.join(p)), "{p} writable");
+    }
+    assert!(!s.writable(&git), ".git itself can be renamed");
+    assert!(s.read_only.contains(&ReadOnly::GitEntry(git.clone())));
+    for p in [
+        "objects/ab/cd",
+        "index",
+        "index.lock",
+        "COMMIT_EDITMSG",
+        "HEAD",
+        "refs/heads/main",
+        "logs/HEAD",
+    ] {
+        assert!(s.writable(&git.join(p)), "{p} not writable");
+    }
+
+    // A linked worktree: the common directory is writable with the same read-only entries;
+    // the root's own per-worktree directory is writable whole but for three files; the rest
+    // of `worktrees/` is read-only; the gitfile is read-only.
+    let common = fx.dir("main/.git");
+    fx.dir("main/.git/hooks");
+    fx.file("main/.git/config");
+    fx.dir("main/.git/objects");
+    let wt = fx.dir("main/.git/worktrees/wt1");
+    for f in ["commondir", "gitdir", "HEAD", "index"] {
+        fx.file(&format!("main/.git/worktrees/wt1/{f}"));
+    }
+    fx.file("main/.git/worktrees/other/HEAD");
+    let wroot = fx.dir("wt1");
+    let gitfile = fx.file("wt1/.git");
+    let dirs = UserGitDirs {
+        common: common.clone(),
+        worktree: Some(wt.clone()),
+        entry: gitfile.clone(),
+        entry_is_file: true,
+    };
+    let s = ScopePolicy::lead(&fx.lead_inputs(&wroot, Some(dirs)), &shared, &fx.fixed());
+    assert!(s.write.contains(&common) && s.write.contains(&wt) && s.write.contains(&wroot));
+    assert!(s.writable(&common.join("objects/ab/cd")));
+    assert!(s.writable(&common.join("refs/heads/topic")));
+    for p in [
+        "hooks/x",
+        "config",
+        "config.worktree",
+        "commondir",
+        "modules/x/config",
+        "worktrees/other/HEAD",
+        "worktrees/new/gitdir",
+    ] {
+        assert!(!s.writable(&common.join(p)), "common {p} writable");
+    }
+    for p in [
+        "COMMIT_EDITMSG",
+        "index",
+        "index.lock",
+        "HEAD",
+        "HEAD.lock",
+        "FETCH_HEAD",
+        "rebase-merge/x",
+    ] {
+        assert!(s.writable(&wt.join(p)), "own worktree {p} not writable");
+    }
+    for p in ["commondir", "gitdir", "config.worktree"] {
+        assert!(!s.writable(&wt.join(p)), "own worktree {p} writable");
+    }
+    assert!(
+        !s.writable(&wt),
+        "own per-worktree directory can be renamed"
+    );
+    assert!(s.read_only.contains(&ReadOnly::Literal(gitfile.clone())));
+    assert!(!s.writable(&gitfile));
+    assert!(s.writable(&wroot.join("src/x.rs")));
+    assert_canonical(&s);
+
+    // A submodule's git directory under `modules/`.
+    fx.dir("proj/.git/modules/x/hooks");
+    let s = ScopePolicy::lead(
+        &fx.lead_inputs(&root, Some(plain_git(&root))),
+        &shared,
+        &fx.fixed(),
+    );
+    assert!(!s.writable(&root.join(".git/modules/x/hooks/post-checkout")));
+    assert!(!s.writable(&root.join(".git/modules/x/config")));
+}
+
+#[test]
+fn lead_scope_protects_core_hooks_path_and_nested_repos() {
+    let fx = Fx::new();
+    let root = fx.plain_repo();
+    let husky = fx.dir("proj/.husky/_");
+    fx.file("proj/.husky/pre-commit");
+    fx.file("proj/vendor/x/.git/config");
+    fx.file("proj/vendor/x/file.c");
+    let shared = fx.shared(&settings());
+
+    let mut inputs = fx.lead_inputs(&root, Some(plain_git(&root)));
+    inputs.hooks_path = Some(husky.clone());
+    inputs.nested_git = vec![root.join("vendor/x/.git")];
+    let s = ScopePolicy::lead(&inputs, &shared, &fx.fixed());
+    assert!(s.read_only.contains(&ReadOnly::Subpath(husky.clone())));
+    assert!(!s.writable(&husky.join("pre-commit")));
+    assert!(!s.writable(&husky));
+    assert!(
+        !s.writable(&root.join(".husky")),
+        "the hooks path's parent can be renamed"
+    );
+    assert!(s.writable(&root.join(".husky/pre-commit")));
+    assert!(!s.writable(&root.join("vendor/x/.git")));
+    assert!(!s.writable(&root.join("vendor/x/.git/hooks/post-merge")));
+    assert!(s.writable(&root.join("vendor/x/file.c")));
+    for a in ["proj/.husky", "proj/vendor", "proj/vendor/x"] {
+        assert!(s.ancestors.contains(&fx.p(a)), "{a} not in ancestors");
+    }
+    assert!(!s.absent_must_stay.contains(&husky));
+
+    // A configured hooks path that does not exist yet is never left creatable.
+    let absent = root.join(".hooks-later/_");
+    inputs.hooks_path = Some(absent.clone());
+    let s = ScopePolicy::lead(&inputs, &shared, &fx.fixed());
+    assert!(s.absent_must_stay.contains(&absent));
+    assert!(!s.writable(&absent));
+    assert!(!s.writable(&absent.join("pre-commit")));
+}
+
+#[test]
+fn lead_scope_protects_resolved_hook_and_config_targets() {
+    let fx = Fx::new();
+    let shared = fx.shared(&settings());
+
+    // `.git/hooks` is a link to an in-tree directory.
+    let root = fx.plain_repo();
+    fs::remove_dir(root.join(".git/hooks")).unwrap();
+    fx.file("proj/githooks/pre-push");
+    symlink("../githooks", root.join(".git/hooks")).unwrap();
+    let s = ScopePolicy::lead(
+        &fx.lead_inputs(&root, Some(plain_git(&root))),
+        &shared,
+        &fx.fixed(),
+    );
+    assert!(
+        s.read_only
+            .contains(&ReadOnly::Subpath(root.join("githooks")))
+    );
+    assert!(!s.writable(&root.join("githooks/pre-push")));
+    assert!(
+        !s.writable(&root.join(".git/hooks")),
+        "the hooks link can be replaced"
+    );
+    assert!(s.writable(&root.join("src/a.rs")));
+
+    // A link inside `hooks/` to an in-tree file; a repo-included config and a command-valued
+    // setting's program, given as resolved targets (here through a link to the root).
+    let fx = Fx::new();
+    let root = fx.plain_repo();
+    let script = fx.file("proj/scripts/pre-commit.sh");
+    fx.file("proj/scripts/other.sh");
+    symlink(&script, root.join(".git/hooks/pre-commit")).unwrap();
+    fx.file("proj/.gitconfig");
+    fx.file("proj/fsmon.sh");
+    symlink(&root, fx.p("alias")).unwrap();
+    let mut inputs = fx.lead_inputs(&root, Some(plain_git(&root)));
+    inputs.git_targets = vec![fx.p("alias/.gitconfig"), fx.p("alias/fsmon.sh")];
+    let s = ScopePolicy::lead(&inputs, &shared, &fx.fixed());
+    assert!(!s.writable(&script));
+    assert!(s.writable(&root.join("scripts/other.sh")));
+    assert!(!s.writable(&root.join(".gitconfig")));
+    assert!(!s.writable(&root.join("fsmon.sh")));
+    assert!(s.readable(&root.join("fsmon.sh")));
+    assert_canonical(&s);
+}
+
+#[test]
+fn lead_scope_without_a_repo_protects_a_future_git_dir() {
+    let fx = Fx::new();
+    let root = fx.dir("plain");
+    let s = ScopePolicy::lead(
+        &fx.lead_inputs(&root, None),
+        &fx.shared(&settings()),
+        &fx.fixed(),
+    );
+    assert!(s.writable(&root.join("a.txt")));
+    assert!(!s.writable(&root.join(".git")));
+    assert!(!s.writable(&root.join(".git/hooks/pre-commit")));
+    assert!(!s.writable(&root.join(".git/config")));
+    assert!(s.read_only.contains(&ReadOnly::Subpath(root.join(".git"))));
+    assert!(s.absent_must_stay.contains(&root.join(".git")));
+}
+
+#[test]
+fn lead_scope_records_the_tamper_baseline() {
+    let fx = Fx::new();
+    let root = fx.plain_repo();
+    let mut inputs = fx.lead_inputs(&root, Some(plain_git(&root)));
+    // The caller's creation attempt left `modules/` absent.
+    inputs.missing = vec![root.join(".git/modules")];
+    let s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
+    let git = root.join(".git");
+    assert!(s.absent_must_stay.contains(&git.join("commondir")));
+    assert!(s.absent_must_stay.contains(&git.join("config.worktree")));
+    assert!(s.absent_must_stay.contains(&git.join("modules")));
+    // Existing entries are bound, not listed as absent.
+    assert!(!s.absent_must_stay.contains(&git.join("hooks")));
+    assert!(!s.absent_must_stay.contains(&git.join("config")));
+    let meta = fs::symlink_metadata(&git).unwrap();
+    assert_eq!(s.git_entry_id, vec![(git.clone(), meta.dev(), meta.ino())]);
+}
+
+#[test]
+fn widening_never_lifts_a_read_only_entry() {
+    let fx = Fx::new();
+    let (task, objects) = fx.task();
+    let out = fx.dir("out");
+    let mut s = ScopePolicy::sidekick(
+        &task,
+        &objects,
+        &fx.shared(&settings()),
+        vec![],
+        &fx.fixed(),
+    );
+    let git = task.join("work/.git");
+    let w = Widen {
+        read: vec![fx.p("home/.ssh/id_rsa")],
+        write: vec![
+            git.join("hooks"),
+            git.clone(),
+            task.join("work"),
+            out.clone(),
+        ],
+        not_widened: vec![],
+    };
+    let refused = s.widen(&w, vec![]);
+    assert!(s.writable(&out.join("x")));
+    assert!(!s.writable(&git.join("hooks/pre-commit")));
+    assert!(!s.writable(&git.join("config")));
+    assert!(!s.writable(&task.join("work")));
+    assert!(!s.readable(&fx.p("home/.ssh/id_rsa")));
+    for p in [
+        git.join("hooks"),
+        git.clone(),
+        task.join("work"),
+        fx.p("home/.ssh/id_rsa"),
+    ] {
+        assert!(refused.contains(&p), "{p:?} not reported as refused");
+    }
+    assert!(!refused.contains(&out));
+
+    // The lead's own git entries too.
+    let root = fx.plain_repo();
+    let mut s = ScopePolicy::lead(
+        &fx.lead_inputs(&root, Some(plain_git(&root))),
+        &fx.shared(&settings()),
+        &fx.fixed(),
+    );
+    let w = Widen {
+        read: vec![],
+        write: vec![
+            root.join(".git/hooks/sub"),
+            root.join(".git/config"),
+            root.join(".git"),
+        ],
+        not_widened: vec![],
+    };
+    let refused = s.widen(&w, vec![]);
+    assert_eq!(refused.len(), 3);
+    assert!(!s.writable(&root.join(".git/hooks/sub/x")));
+    assert!(!s.writable(&root.join(".git/config")));
+    assert!(!s.writable(&root.join(".git")));
+}
+
+#[test]
+fn lead_scope_reads_git_user_config_through_links_and_includes() {
+    let fx = Fx::new();
+    let root = fx.plain_repo();
+    let real = fx.p("home/dotfiles/gitconfig");
+    fx.dir("home/dotfiles");
+    fs::write(
+        &real,
+        "[user]\n\tname = U\n[include]\n\tpath = inc\n[includeIf \"gitdir:~/w/\"]\n\tpath = \"~/work.inc\"\n\
+         [include]\n\tpath = ~/.fusor/settings.json\n\tpath = ~/.ssh/config\n",
+    )
+    .unwrap();
+    let fusor_settings = fx.file("home/.fusor/settings.json");
+    let ssh = fx.file("home/.ssh/config");
+    let inc = fx.file("home/dotfiles/inc");
+    let work = fx.file("home/work.inc");
+    fx.file("home/dotfiles/other");
+    symlink(&real, fx.p("home/.gitconfig")).unwrap();
+    let xdg = fx.dir("home/.config/git");
+    fx.file("home/.config/git/ignore");
+    let mut inputs = fx.lead_inputs(&root, Some(plain_git(&root)));
+    inputs.git_config_reads = vec![fx.p("home/.gitconfig"), xdg.clone()];
+    let s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
+    assert!(s.readable(&real));
+    assert!(s.readable(&inc));
+    assert!(s.readable(&work));
+    assert!(s.readable(&xdg.join("ignore")));
+    assert!(!s.readable(&fx.p("home/dotfiles/other")));
+    // An include into a fixed deny never opens it.
+    assert!(!s.readable(&fusor_settings) && !s.readable(&ssh));
+    for p in [&real, &inc, &work] {
+        assert!(!s.writable(p));
+    }
+    assert_canonical(&s);
+}
+
+#[test]
+fn shared_reads_use_narrowed_toolchain_roots() {
+    let fx = Fx::new();
+    for d in [
+        ".cargo/registry",
+        ".cargo/git",
+        ".cargo/bin",
+        ".rustup/toolchains/stable",
+        ".npm",
+    ] {
+        fx.dir(&format!("home/{d}"));
+    }
+    fx.file("home/.cargo/config.toml");
+    fx.file("home/.cargo/credentials.toml");
+    fx.file("home/.rustup/settings.toml");
+    let planted = fx.file("home/.cargo/registry/.npmrc");
+    let extra = fx.dir("extra");
+    fx.file("home/.ssh/id_rsa");
+    let settings = SandboxSettings {
+        read_paths: vec![extra.clone(), fx.p("missing"), fx.p("home/.ssh")],
+        ..SandboxSettings::default()
+    };
+    let shared = fx.shared(&settings);
+    assert!(shared.toolchain.contains(&fx.p("home/.cargo/registry")));
+    assert!(shared.toolchain.contains(&fx.p("home/.rustup/toolchains")));
+    assert!(!shared.toolchain.contains(&fx.p("home/.cargo")));
+    assert!(!shared.toolchain.contains(&fx.p("home/.rustup")));
+    // Missing toolchain roots and read paths are left out.
+    assert!(!shared.toolchain.contains(&fx.p("home/.cache/pip")));
+    assert!(!shared.read_paths.contains(&fx.p("missing")));
+    assert!(shared.toolchain_denies.contains(&planted));
+
+    let (task, objects) = fx.task();
+    let s = ScopePolicy::sidekick(&task, &objects, &shared, vec![], &fx.fixed());
+    assert!(s.readable(&fx.p("home/.cargo/registry/x")));
+    assert!(s.readable(&fx.p("home/.rustup/toolchains/stable/bin/rustc")));
+    assert!(!s.readable(&fx.p("home/.cargo/config.toml")));
+    assert!(!s.readable(&fx.p("home/.cargo/credentials.toml")));
+    assert!(!s.readable(&fx.p("home/.rustup/settings.toml")));
+    assert!(!s.readable(&planted));
+    assert!(s.readable(&extra.join("x")));
+    // A read path inside a home secret never opens it.
+    assert!(!s.read.contains(&fx.p("home/.ssh")));
+    assert!(!s.readable(&fx.p("home/.ssh/id_rsa")));
+}
+
+#[test]
+fn lead_scope_masks_env_files_in_the_project_root() {
+    let fx = Fx::new();
+    let root = fx.plain_repo();
+    let env = fx.file("proj/.env");
+    let local = fx.file("proj/sub/.env.local");
+    let example = fx.file("proj/.env.example");
+    let pem = fx.file("proj/tls/test.pem");
+    let mut inputs = fx.lead_inputs(&root, Some(plain_git(&root)));
+    inputs.masks = vec![env.clone(), local.clone()];
+    let s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
+    assert!(s.masks.contains(&env) && s.masks.contains(&local));
+    assert!(!s.masks.contains(&example) && !s.masks.contains(&pem));
+    for p in [&env, &local] {
+        assert!(!s.readable(p) && !s.writable(p));
+    }
+    assert!(s.readable(&example) && s.readable(&pem));
+    assert!(s.ancestors.contains(&root.join("sub")));
+    assert!(!s.writable(&root.join("sub")));
+    // A `.env` file created later is covered by the root's name rule.
+    assert!(s.mask_roots.contains(&root));
+    assert!(!s.readable(&root.join("later/.env.production")));
+    assert!(s.readable(&root.join("later/.env.sample")));
+}
+
+#[test]
+fn lead_scope_under_home_masks_home_secrets() {
+    let fx = Fx::new();
+    let home = fx.home();
+    fx.file("home/.git/HEAD");
+    fx.dir("home/.git/hooks");
+    let key = fx.file("home/.ssh/id_rsa");
+    let fusor_settings = fx.file("home/.fusor/settings.json");
+    let claude = fx.file("home/.claude/settings.json");
+    let gitconfig = fx.file("home/.gitconfig");
+    fx.file("home/.config/gcloud/credentials.db");
+    let mut inputs = fx.lead_inputs(&home, Some(plain_git(&home)));
+    inputs.git_config_reads = vec![gitconfig.clone()];
+    let s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
+    assert!(s.fixed_denies.contains(&home.join(".ssh")));
+    assert!(s.fixed_denies.contains(&home.join(".fusor")));
+    assert!(!s.readable(&key) && !s.writable(&key));
+    assert!(!s.writable(&fusor_settings) && !s.readable(&fusor_settings));
+    assert!(!s.readable(&fx.p("home/.config/gcloud/credentials.db")));
+    assert!(s.readable(&claude) && !s.writable(&claude));
+    assert!(s.readable(&gitconfig) && !s.writable(&gitconfig));
+    assert!(s.ancestors.contains(&home.join(".config")));
+    assert!(s.writable(&home.join("notes.txt")));
+}
+
+#[test]
+fn masks_apply_under_every_root() {
+    let fx = Fx::new();
+    let root = fx.plain_repo();
+    let extra_env = fx.file("extra/.env");
+    let npmrc = fx.file("wide/.npmrc");
+    fx.file("wide/a");
+    let settings = SandboxSettings {
+        read_paths: vec![fx.p("extra")],
+        ..SandboxSettings::default()
+    };
+    let mut inputs = fx.lead_inputs(&root, Some(plain_git(&root)));
+    inputs.masks = vec![extra_env.clone()];
+    let mut s = ScopePolicy::lead(&inputs, &fx.shared(&settings), &fx.fixed());
+    assert!(s.masks.contains(&extra_env));
+    assert!(s.readable(&fx.p("extra/b")));
+    assert!(!s.readable(&extra_env));
+    assert!(s.mask_roots.contains(&fx.p("extra")));
+
+    let w = Widen {
+        read: vec![fx.p("wide")],
+        write: vec![],
+        not_widened: vec![],
+    };
+    let refused = s.widen(&w, vec![npmrc.clone()]);
+    assert!(refused.is_empty());
+    assert!(s.readable(&fx.p("wide/a")));
+    assert!(s.masks.contains(&npmrc));
+    assert!(!s.readable(&npmrc));
+    assert!(s.mask_roots.contains(&fx.p("wide")));
+    assert!(!s.readable(&fx.p("wide/.env.local")));
+}
+
+fn env_of(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+fn real_homes() -> RealHomes {
+    RealHomes {
+        cargo_home: Some("/real/cargo".into()),
+        rustup_home: Some("/real/rustup".into()),
+        gopath: Some("/real/go".into()),
+    }
+}
+
+#[test]
+fn sandbox_env_is_an_allowlist() {
+    let fx = Fx::new();
+    let root = fx.plain_repo();
+    let mut s = ScopePolicy::lead(
+        &fx.lead_inputs(&root, Some(plain_git(&root))),
+        &fx.shared(&settings()),
+        &fx.fixed(),
+    );
+    s.network = Some(ProxyEndpoint::Tcp {
+        addr: "127.0.0.1:4567".parse().unwrap(),
+        token: "tok".into(),
+    });
+    let env = env_of(&[
+        ("PATH", "/usr/bin"),
+        ("LANG", "C.UTF-8"),
+        ("LC_ALL", "C"),
+        ("TERM", "xterm"),
+        ("TZ", "UTC"),
+        ("USER", "u"),
+        ("LOGNAME", "u"),
+        ("HOME", "/home/u"),
+        ("TMPDIR", "/t"),
+        ("AWS_REGION", "us-east-1"),
+        ("MY_TOKEN", "abcdefgh12345"),
+        ("FOO", "bar"),
+        ("NO_PROXY", "*"),
+        ("https_proxy", "http://evil:1"),
+        ("CARGO_HOME", "/wrong"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "safe.bareRepository"),
+        ("GIT_CONFIG_VALUE_0", "explicit"),
+    ]);
+    let out = sandbox_env(&env, &s, None, &settings(), &real_homes());
+    for k in [
+        "PATH", "LANG", "LC_ALL", "TERM", "TZ", "USER", "LOGNAME", "TMPDIR",
+    ] {
+        assert_eq!(out.get(k), env.get(k), "{k}");
+    }
+    for k in ["AWS_REGION", "MY_TOKEN", "FOO", "NO_PROXY"] {
+        assert!(!out.contains_key(k), "{k} kept");
+    }
+    // The lead keeps its own HOME.
+    assert_eq!(out["HOME"], "/home/u");
+    assert_eq!(out["CARGO_HOME"], "/real/cargo");
+    assert_eq!(out["RUSTUP_HOME"], "/real/rustup");
+    assert_eq!(out["GOPATH"], "/real/go");
+    for k in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy"] {
+        assert_eq!(out[k], "http://tok@127.0.0.1:4567", "{k}");
+    }
+    // The git guard child_env adds survives.
+    assert_eq!(out["GIT_CONFIG_KEY_0"], "safe.bareRepository");
+    assert_eq!(out["GIT_CONFIG_VALUE_0"], "explicit");
+    assert_eq!(out["GIT_CONFIG_COUNT"], "1");
+    assert_eq!(out["GIT_TERMINAL_PROMPT"], "0");
+
+    let with = SandboxSettings {
+        env: vec![
+            "AWS_REGION".into(),
+            "MY_TOKEN".into(),
+            "HTTPS_PROXY".into(),
+            "ABSENT".into(),
+        ],
+        ..SandboxSettings::default()
+    };
+    let env2 = {
+        let mut e = env.clone();
+        e.insert("HTTPS_PROXY".into(), "http://evil:2".into());
+        e
+    };
+    let out = sandbox_env(&env2, &s, None, &with, &real_homes());
+    assert_eq!(out["AWS_REGION"], "us-east-1");
+    assert!(!out.contains_key("MY_TOKEN"), "secret-named kept");
+    assert!(!out.contains_key("ABSENT"));
+    assert_eq!(out["HTTPS_PROXY"], "http://tok@127.0.0.1:4567");
+
+    // No proxy: no proxy variables at all.
+    s.network = None;
+    let out = sandbox_env(&env2, &s, None, &settings(), &real_homes());
+    for k in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+    ] {
+        assert!(!out.contains_key(k), "{k} kept");
+    }
+}
+
+#[test]
+fn sandbox_env_points_home_into_the_run_dir_for_sidekicks() {
+    let fx = Fx::new();
+    let (task, objects) = fx.task();
+    let mut s = ScopePolicy::sidekick(
+        &task,
+        &objects,
+        &fx.shared(&settings()),
+        vec![],
+        &fx.fixed(),
+    );
+    s.network = Some(ProxyEndpoint::Unix(fx.p("proxy.sock")));
+    let env = env_of(&[
+        ("HOME", "/home/u"),
+        ("PATH", "/usr/bin"),
+        ("FUSOR_TASK", "s/t3"),
+    ]);
+    let out = sandbox_env(&env, &s, Some(&task), &settings(), &real_homes());
+    let t = task.to_string_lossy();
+    assert_eq!(out["HOME"], format!("{t}/home"));
+    assert_eq!(out["GOMODCACHE"], format!("{t}/cache/go-mod"));
+    assert_eq!(out["GOCACHE"], format!("{t}/cache/go-build"));
+    assert_eq!(out["FUSOR_TASK"], "s/t3");
+    assert_eq!(out["HTTPS_PROXY"], "http://127.0.0.1:3128");
+    assert_eq!(out["CARGO_HOME"], "/real/cargo");
+
+    // A sidekick without a run directory gets no HOME rather than the user's.
+    let out = sandbox_env(&env, &s, None, &settings(), &real_homes());
+    assert!(!out.contains_key("HOME"));
+
+    // The lead keeps its HOME and gets no Go caches.
+    let root = fx.plain_repo();
+    let l = ScopePolicy::lead(
+        &fx.lead_inputs(&root, Some(plain_git(&root))),
+        &fx.shared(&settings()),
+        &fx.fixed(),
+    );
+    let out = sandbox_env(&env, &l, None, &settings(), &real_homes());
+    assert_eq!(out["HOME"], "/home/u");
+    assert!(!out.contains_key("GOMODCACHE") && !out.contains_key("GOCACHE"));
+}
+
+fn op(path: &str, access: Access, literal: bool) -> Operand {
+    Operand {
+        path: PathBuf::from(path),
+        access,
+        literal,
+    }
+}
+
+#[test]
+fn widen_names_outside_paths_by_access() {
+    // `cp <tmp>/in out.txt`, with <tmp> outside the scope, as path_operands reads it.
+    let fx = Fx::new();
+    let (task, objects) = fx.task();
+    let s = ScopePolicy::sidekick(
+        &task,
+        &objects,
+        &fx.shared(&settings()),
+        vec![],
+        &fx.fixed(),
+    );
+    let input = fx.file("tmpx/in");
+    let tool = fx.file("tools/run.sh");
+    let cwd = task.join("work");
+    let ops = [
+        op(&input.to_string_lossy(), Access::Read, true),
+        op("out.txt", Access::Write, true),
+        op(&tool.to_string_lossy(), Access::Exec, true),
+        op(&fx.p("dest/new.txt").to_string_lossy(), Access::Write, true),
+    ];
+    let w = widen_operands(&ops, std::slice::from_ref(&cwd), &cwd, &s);
+    assert_eq!(w.read, vec![input, tool]);
+    assert_eq!(w.write, vec![fx.p("dest/new.txt")]);
+    assert!(w.not_widened.is_empty());
+}
+
+#[test]
+fn widen_canonicalises_the_longest_existing_ancestor() {
+    let fx = Fx::new();
+    let (task, objects) = fx.task();
+    let s = ScopePolicy::sidekick(
+        &task,
+        &objects,
+        &fx.shared(&settings()),
+        vec![],
+        &fx.fixed(),
+    );
+    let cwd = task.join("work");
+    // A link into the scope is inside it.
+    symlink(task.join("work"), fx.p("into")).unwrap();
+    let real = fx.dir("real");
+    symlink(&real, fx.p("alias")).unwrap();
+    let ops = [
+        op(
+            &fx.p("into/src/new.rs").to_string_lossy(),
+            Access::Write,
+            true,
+        ),
+        op(
+            &fx.p("alias/new/out").to_string_lossy(),
+            Access::Write,
+            true,
+        ),
+    ];
+    let w = widen_operands(&ops, std::slice::from_ref(&cwd), &cwd, &s);
+    assert_eq!(w.write, vec![real.join("new/out")]);
+    assert!(w.read.is_empty() && w.not_widened.is_empty());
+
+    if cfg!(target_os = "macos") {
+        let name = format!("/tmp/fusor-widen-{}-absent/out", std::process::id());
+        let w = widen_operands(
+            &[op(&name, Access::Write, true)],
+            std::slice::from_ref(&cwd),
+            &cwd,
+            &s,
+        );
+        assert_eq!(w.write, vec![PathBuf::from(format!("/private{name}"))]);
+    }
+}
+
+#[test]
+fn widen_refuses_control_characters() {
+    let fx = Fx::new();
+    let (task, objects) = fx.task();
+    let s = ScopePolicy::sidekick(
+        &task,
+        &objects,
+        &fx.shared(&settings()),
+        vec![],
+        &fx.fixed(),
+    );
+    let cwd = task.join("work");
+    let nul = PathBuf::from(std::ffi::OsString::from_vec(b"/x/a\0b".to_vec()));
+    let ops = [
+        op("/x/a\nb", Access::Read, true),
+        op("/x/a\x1bb", Access::Write, true),
+        Operand {
+            path: nul,
+            access: Access::Read,
+            literal: true,
+        },
+    ];
+    let w = widen_operands(&ops, std::slice::from_ref(&cwd), &cwd, &s);
+    assert!(w.read.is_empty() && w.write.is_empty());
+    assert_eq!(w.not_widened.len(), 3);
+    assert!(
+        w.not_widened
+            .iter()
+            .all(|n| n.reason == NotWidenedReason::ControlCharacter)
+    );
+}
+
+#[test]
+fn run_time_operand_and_outside_cwd_are_not_widened() {
+    let fx = Fx::new();
+    let (task, objects) = fx.task();
+    let s = ScopePolicy::sidekick(
+        &task,
+        &objects,
+        &fx.shared(&settings()),
+        vec![],
+        &fx.fixed(),
+    );
+    let cwd = task.join("work");
+    let outside = fx.file("outside/a");
+    // `cat /outside/a $X`
+    let ops = [
+        op(&outside.to_string_lossy(), Access::Read, true),
+        op("$X", Access::Read, false),
+    ];
+    let w = widen_operands(&ops, std::slice::from_ref(&cwd), &cwd, &s);
+    assert_eq!(w.read, vec![outside.clone()]);
+    assert_eq!(w.not_widened.len(), 1);
+    assert_eq!(w.not_widened[0].operand, "$X");
+    assert_eq!(w.not_widened[0].reason, NotWidenedReason::RunTime);
+
+    // `cd /x && make`: the working directory is never widened.
+    let x = fx.dir("x");
+    let w = widen_operands(&[], std::slice::from_ref(&x), &cwd, &s);
+    assert!(w.read.is_empty() && w.write.is_empty());
+    assert_eq!(w.not_widened.len(), 1);
+    assert_eq!(w.not_widened[0].operand, x.to_string_lossy());
+    assert_eq!(w.not_widened[0].reason, NotWidenedReason::OutsideCwd);
+
+    // A path the scope protects is named, not widened.
+    let w = widen_operands(
+        &[op(
+            &task.join("work/.git/hooks/x").to_string_lossy(),
+            Access::Write,
+            true,
+        )],
+        std::slice::from_ref(&cwd),
+        &cwd,
+        &s,
+    );
+    assert!(w.write.is_empty());
+    assert_eq!(w.not_widened[0].reason, NotWidenedReason::Protected);
+}
