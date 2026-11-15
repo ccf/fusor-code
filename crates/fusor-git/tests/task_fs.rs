@@ -6,7 +6,10 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 use fusor_git::TasksRoot;
-use fusor_git::task_fs::{create_new, create_private_dir, open_read, write_new};
+use fusor_git::task_fs::{
+    RemoveStep, create_new, create_private_dir, open_read, read_dir_names, remove_tree,
+    remove_tree_with_hook, write_new,
+};
 
 fn mode(p: &Path) -> u32 {
     fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777
@@ -169,4 +172,249 @@ fn open_read_opens_read_only_and_refuses_a_link() {
     fs::write(base.join("x"), "theirs").unwrap();
     symlink(base.join("x"), task.join("link")).unwrap();
     assert!(open_read(&root, &task, Path::new("link")).is_err());
+}
+
+/// A directory outside the tasks root holding `keep`, with `sub/keep` below it.
+fn outside(base: &Path, name: &str) -> PathBuf {
+    let out = base.join(name);
+    fs::create_dir_all(out.join("sub")).unwrap();
+    fs::write(out.join("keep"), "keep").unwrap();
+    fs::write(out.join("sub/keep"), "keep").unwrap();
+    out
+}
+
+fn outside_intact(out: &Path) {
+    assert_eq!(fs::read_to_string(out.join("keep")).unwrap(), "keep");
+    assert_eq!(fs::read_to_string(out.join("sub/keep")).unwrap(), "keep");
+}
+
+/// `t1/{f, .hidden, a/{g, b/{h, c/}}}` under `parent`.
+fn tree(parent: &Path) -> PathBuf {
+    let t = parent.join("t1");
+    fs::create_dir_all(t.join("a/b/c")).unwrap();
+    for f in ["f", ".hidden", "a/g", "a/b/h"] {
+        fs::write(t.join(f), f).unwrap();
+    }
+    t
+}
+
+#[test]
+fn remove_tree_removes_a_nested_tree() {
+    let (_tmp, _base, root, rp) = root();
+    let t1 = tree(&rp);
+    fs::create_dir(rp.join("t2")).unwrap();
+    fs::write(rp.join("t2/f"), "x").unwrap();
+    remove_tree(&root, &rp, "t1").unwrap();
+    assert!(fs::symlink_metadata(&t1).is_err(), "t1 left");
+    assert_eq!(fs::read_to_string(rp.join("t2/f")).unwrap(), "x");
+
+    // Below a nested parent, and a missing name is done already.
+    let s = rp.join("s/.gates");
+    fs::create_dir_all(&s).unwrap();
+    let t1 = tree(&s);
+    remove_tree(&root, &s, "t1").unwrap();
+    assert!(fs::symlink_metadata(&t1).is_err());
+    remove_tree(&root, &s, "t1").unwrap();
+    // A plain file is removed as a file.
+    fs::write(s.join("file"), "x").unwrap();
+    remove_tree(&root, &s, "file").unwrap();
+    assert!(fs::symlink_metadata(s.join("file")).is_err());
+    // A missing parent is not done already.
+    assert_eq!(
+        remove_tree(&root, &rp.join("missing"), "t1")
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+    // Names that are not one plain component are refused.
+    fs::create_dir_all(rp.join("t3/x")).unwrap();
+    for bad in ["", ".", "..", "t3/x"] {
+        assert!(remove_tree(&root, &rp, bad).is_err(), "{bad:?}");
+    }
+    assert!(rp.join("t3/x").is_dir());
+    assert!(s.is_dir());
+
+    // The listing reads the same directory.
+    let mut names = read_dir_names(&root, &rp).unwrap();
+    names.sort();
+    assert_eq!(names, ["s", "t2", "t3"]);
+}
+
+#[test]
+fn remove_tree_unlinks_a_link_without_following_it() {
+    let (_tmp, base, root, rp) = root();
+    let out = outside(&base, "out");
+    let t1 = tree(&rp);
+    // A link at every level the walk descends through, to a directory and to a file.
+    symlink(&out, t1.join("l0")).unwrap();
+    symlink(&out, t1.join("a/l1")).unwrap();
+    symlink(&out, t1.join("a/b/l2")).unwrap();
+    symlink(&out, t1.join("a/b/c/l3")).unwrap();
+    symlink(out.join("keep"), t1.join("a/fl")).unwrap();
+    // A dangling one.
+    symlink(base.join("nowhere"), t1.join("a/b/dangling")).unwrap();
+    let r = remove_tree(&root, &rp, "t1");
+    outside_intact(&out);
+    r.unwrap();
+    assert!(fs::symlink_metadata(&t1).is_err(), "t1 left");
+
+    // The name itself a link: the link goes, its target stays.
+    symlink(&out, rp.join("t2")).unwrap();
+    let r = remove_tree(&root, &rp, "t2");
+    outside_intact(&out);
+    r.unwrap();
+    assert!(fs::symlink_metadata(rp.join("t2")).is_err());
+}
+
+#[test]
+fn remove_tree_never_follows_a_link_planted_mid_walk() {
+    // Review Focus 8. At each directory the walk opens, the directory is swapped for a link
+    // to an outside directory just before it is opened, or just after it was emptied and
+    // before it is removed. Nothing outside the run directory is removed.
+    for at in ["t1", "t1/a", "t1/a/b", "t1/a/b/c"] {
+        for step in [RemoveStep::Open, RemoveStep::RemoveDir] {
+            let (_tmp, base, root, rp) = root();
+            let out = outside(&base, "out");
+            let gates = rp.join("s/.gates");
+            fs::create_dir_all(&gates).unwrap();
+            tree(&gates);
+            let target = gates.join(at);
+            let aside = base.join("aside");
+            let fired = std::cell::Cell::new(false);
+            let hook = |s: RemoveStep, p: &Path| {
+                if s == step && p == target && !fired.replace(true) {
+                    fs::rename(&target, &aside).unwrap();
+                    symlink(&out, &target).unwrap();
+                }
+            };
+            let r = remove_tree_with_hook(&root, &gates, "t1", &hook);
+            assert!(fired.get(), "{at} {step:?}: the hook never fired");
+            outside_intact(&out);
+            assert_eq!(names(&out), ["keep", "sub"], "{at} {step:?}");
+            // The link the swap left is never kept in place of the tree.
+            assert!(
+                r.is_ok() && fs::symlink_metadata(gates.join("t1")).is_err(),
+                "{at} {step:?}: {r:?}"
+            );
+            assert!(gates.is_dir());
+        }
+    }
+
+    // A parent component swapped for a link between two steps of the walk: refused, and
+    // the same-named tree under the link's target is untouched.
+    for at in ["s", "s/.gates"] {
+        let (_tmp, base, root, rp) = root();
+        let out = base.join("out");
+        fs::create_dir_all(out.join(".gates")).unwrap();
+        tree(&out.join(".gates"));
+        tree(&out);
+        let gates = rp.join("s/.gates");
+        fs::create_dir_all(&gates).unwrap();
+        tree(&gates);
+        let target = rp.join(at);
+        let fired = std::cell::Cell::new(false);
+        let hook = |s: RemoveStep, p: &Path| {
+            if s == RemoveStep::Open && p == target && !fired.replace(true) {
+                fs::rename(&target, base.join("aside")).unwrap();
+                let to = if at == "s" {
+                    out.clone()
+                } else {
+                    out.join(".gates")
+                };
+                symlink(&to, &target).unwrap();
+            }
+        };
+        let r = remove_tree_with_hook(&root, &gates, "t1", &hook);
+        assert!(fired.get(), "{at}: the hook never fired");
+        assert!(r.is_err(), "{at}: {r:?}");
+        assert!(out.join(".gates/t1/a/b/h").is_file(), "{at}");
+        assert!(out.join("t1/a/b/h").is_file(), "{at}");
+    }
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut n: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    n.sort();
+    n
+}
+
+#[test]
+fn remove_tree_refuses_a_linked_parent() {
+    let (_tmp, base, root, rp) = root();
+    let out = base.join("out");
+    fs::create_dir_all(out.join(".gates")).unwrap();
+    tree(&out.join(".gates"));
+    // `<root>/s` a link, and `<root>/s2/.gates` a link: each level of the parent.
+    symlink(&out, rp.join("s")).unwrap();
+    fs::create_dir(rp.join("s2")).unwrap();
+    symlink(out.join(".gates"), rp.join("s2/.gates")).unwrap();
+    for parent in [rp.join("s/.gates"), rp.join("s2/.gates"), rp.join("s")] {
+        let r = remove_tree(&root, &parent, "t1");
+        let e = r.expect_err(&parent.display().to_string());
+        assert!(e.to_string().contains("link"), "{e}");
+        assert!(
+            out.join(".gates/t1/a/b/h").is_file(),
+            "{}",
+            parent.display()
+        );
+    }
+    // Listing through a link is refused too.
+    assert!(read_dir_names(&root, &rp.join("s/.gates")).is_err());
+    assert!(read_dir_names(&root, &rp.join("s2/.gates")).is_err());
+
+    // A parent outside the root, or reached through `..` or a link to the root: refused.
+    let alias = base.join("alias");
+    symlink(&rp, &alias).unwrap();
+    fs::create_dir(rp.join("s3")).unwrap();
+    tree(&rp.join("s3"));
+    for parent in [out.join(".gates"), rp.join("s3/../s3"), alias.join("s3")] {
+        assert!(
+            remove_tree(&root, &parent, "t1").is_err(),
+            "{}",
+            parent.display()
+        );
+    }
+    assert!(out.join(".gates/t1/a/b/h").is_file());
+    assert!(rp.join("s3/t1/a/b/h").is_file());
+}
+
+#[test]
+fn tasks_root_open_refuses_a_swapped_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    fs::create_dir_all(base.join("p/tasks")).unwrap();
+    fs::create_dir_all(base.join("other/tasks")).unwrap();
+    let path = base.join("p/tasks");
+
+    // Nothing swapped: opens.
+    let root = TasksRoot::open_with_hook(&path, &|| {}).unwrap();
+    assert_eq!(root.path(), path);
+
+    // The root renamed away and another directory put in its place.
+    let r = TasksRoot::open_with_hook(&path, &|| {
+        fs::rename(&path, base.join("p/old")).unwrap();
+        fs::create_dir(&path).unwrap();
+    });
+    assert!(r.is_err(), "a replaced root was opened");
+    fs::remove_dir(&path).unwrap();
+    fs::rename(base.join("p/old"), &path).unwrap();
+
+    // The root replaced by a link.
+    let r = TasksRoot::open_with_hook(&path, &|| {
+        fs::rename(&path, base.join("p/old")).unwrap();
+        symlink(base.join("other/tasks"), &path).unwrap();
+    });
+    assert!(r.is_err(), "a linked root was opened");
+    fs::remove_file(&path).unwrap();
+    fs::rename(base.join("p/old"), &path).unwrap();
+
+    // A directory above it replaced by a link to a tree with the same shape.
+    let r = TasksRoot::open_with_hook(&path, &|| {
+        fs::rename(base.join("p"), base.join("p-old")).unwrap();
+        symlink(base.join("other"), base.join("p")).unwrap();
+    });
+    assert!(r.is_err(), "a root under a swapped ancestor was opened");
 }

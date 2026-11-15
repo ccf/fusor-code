@@ -1193,3 +1193,87 @@ async fn a_mark_that_cannot_be_journalled_runs_no_command() {
     assert_eq!(seen[0].0, gr.mark);
     assert!(!gr.run_dir.exists());
 }
+
+#[tokio::test]
+async fn gate_cleanup_removes_through_the_root() {
+    // Ruling S29. The gate command plants links in its own run directory, at each level the
+    // removal descends through; the run directory goes and what the links point at stays.
+    let fx = Fx::new();
+    let mut baseline = Baseline::new(fx.base.clone());
+    let head = fx.commit(&fx.base, &[("a", Some("a\n"))]);
+    let outside = fx.root.join("outside");
+    fs::create_dir_all(outside.join("sub")).unwrap();
+    fs::write(outside.join("keep"), "keep").unwrap();
+    fs::write(outside.join("sub/keep"), "keep").unwrap();
+    let out = outside.display();
+    let gr = gate_run(&fx, 1, LogSink::TaskNotes(notes(&fx)));
+    let r = run_vs_failing_base(
+        &fx,
+        &acceptance(&[&format!(
+            "ln -s {out} ../l0 && ln -s {out} l1 && mkdir -p d/e && ln -s {out} d/e/l2 \
+             && ln -s {out}/keep d/fl && ln -s {out} ../tmp/l3"
+        )]),
+        &head,
+        &mut baseline,
+        &gr,
+    )
+    .await;
+    assert_eq!(r.verdict, GateVerdict::Pass, "{r:?}");
+    assert!(r.cleanup_errors.is_empty(), "{:?}", r.cleanup_errors);
+    assert!(
+        fs::symlink_metadata(&gr.run_dir).is_err(),
+        "the run directory is left"
+    );
+    assert_eq!(fs::read_to_string(outside.join("keep")).unwrap(), "keep");
+    assert_eq!(
+        fs::read_to_string(outside.join("sub/keep")).unwrap(),
+        "keep"
+    );
+
+    // The command swaps `.gates` itself for a link to a directory holding a run directory of
+    // the same number: the removal is refused and reported, and that directory is untouched.
+    let decoy = fx.root.join("decoy");
+    fs::create_dir_all(decoy.join("2/work")).unwrap();
+    fs::create_dir_all(decoy.join("logs/2")).unwrap();
+    fs::write(decoy.join("2/work/keep"), "keep").unwrap();
+    fs::write(decoy.join("logs/2/keep"), "keep").unwrap();
+    let gates = fx.session_dir().join(".gates");
+    let aside = fx.session_dir().join("aside");
+    let gr = gate_run(&fx, 2, LogSink::TaskNotes(notes(&fx)));
+    let r = run_vs_failing_base(
+        &fx,
+        &acceptance(&[&format!(
+            "mv {} {} && ln -s {} {}",
+            gates.display(),
+            aside.display(),
+            decoy.display(),
+            gates.display()
+        )]),
+        &head,
+        &mut baseline,
+        &gr,
+    )
+    .await;
+    assert!(
+        fs::symlink_metadata(&gates)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_to_string(decoy.join("2/work/keep")).unwrap(),
+        "keep"
+    );
+    assert_eq!(
+        fs::read_to_string(decoy.join("logs/2/keep")).unwrap(),
+        "keep"
+    );
+    // Both the run directory and the staging directory sit under the link: each refusal is
+    // reported, naming the link.
+    assert_eq!(r.cleanup_errors.len(), 2, "{:?}", r.cleanup_errors);
+    assert!(
+        r.cleanup_errors.iter().all(|e| e.contains("link")),
+        "{:?}",
+        r.cleanup_errors
+    );
+}

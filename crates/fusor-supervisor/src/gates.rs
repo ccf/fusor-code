@@ -439,12 +439,12 @@ pub async fn run_gates(
                     }
                 }
             }
-            let (dir, staging) = (run.run_dir.clone(), run.staging_dir());
+            let (root, dir, staging) = (run.root.clone(), run.run_dir.clone(), run.staging_dir());
             let removed = tokio::task::spawn_blocking(move || {
                 [dir, staging]
                     .into_iter()
                     .filter_map(|d| {
-                        std::fs::remove_dir_all(&d)
+                        task_fs::remove_tree_at(&root, &d)
                             .err()
                             .map(|e| format!("remove {}: {e}", d.display()))
                     })
@@ -496,15 +496,15 @@ fn make_dirs(run: &GateRun) -> io::Result<()> {
     // nothing of this run exists to clean up but nothing planted is removed either.
     task_fs::create_private_dir(&run.root, &gates.join("logs"), &run.n.to_string())?;
     if let Err(e) = task_fs::create_private_dir(&run.root, gates, name) {
-        let _ = std::fs::remove_dir(run.staging_dir());
+        let _ = task_fs::remove_tree_at(&run.root, &run.staging_dir());
         return Err(e);
     }
     let subs = ["tmp", "cache"]
         .into_iter()
         .try_for_each(|sub| task_fs::create_private_dir(&run.root, &run.run_dir, sub).map(drop));
     if let Err(e) = subs {
-        let _ = std::fs::remove_dir_all(&run.run_dir);
-        let _ = std::fs::remove_dir(run.staging_dir());
+        let _ = task_fs::remove_tree_at(&run.root, &run.run_dir);
+        let _ = task_fs::remove_tree_at(&run.root, &run.staging_dir());
         return Err(e);
     }
     Ok(())

@@ -22,7 +22,7 @@ use fusor_config::{
 };
 use fusor_git::merge::{self, MergeOutcome};
 use fusor_git::snapshot;
-use fusor_git::task_fs::create_private_dir;
+use fusor_git::task_fs::{self, create_private_dir};
 use fusor_git::{
     BorrowerFactory, CaptureError, CheckoutFactory, GitError, HarnessRepo, LandingLock, TasksRoot,
     UserRepo, diff,
@@ -1965,10 +1965,10 @@ impl Supervisor {
         else {
             return;
         };
-        let (h, pin) = (self.harness.clone(), self.base_pin(id));
+        let (h, pin, root) = (self.harness.clone(), self.base_pin(id), self.root.clone());
         let errors = blocking(move || {
             let mut errors = Vec::new();
-            if let Err(e) = std::fs::remove_dir_all(&dir) {
+            if let Err(e) = task_fs::remove_tree_at(&root, &dir) {
                 errors.push(format!("remove {}: {e}", dir.display()));
             }
             drop(mark);
