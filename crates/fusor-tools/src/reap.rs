@@ -368,15 +368,22 @@ pub struct Found {
 
 /// A process of the current user whose open files (and so its working directory and marks)
 /// cannot be read: on Linux, a non-dumpable process. Whether it is a task's cannot be shown,
-/// so it is never killed; a capture that finds one started since the task began is refused
-/// as for an unmarked process (Rulings 73 and 87). A non-dumpable child still in its task's
-/// process group is reached by the group kill; only one that has also left the group is
-/// merely reported, until plan 2's Linux cgroup contains it.
+/// so it is never killed; a capture that finds one started since the task began, and that
+/// may be this Fusor's ([`Unreadable::descendant`]), is refused as for an unmarked process
+/// (Rulings 73 and 87, amended 2026-11-15). A non-dumpable child still in its task's process
+/// group is reached by the group kill; only one that has also left the group is merely
+/// reported, until plan 2's Linux cgroup contains it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unreadable {
     pub pid: Pid,
     /// When it started.
     pub start: SystemTime,
+    /// Whether it may be this Fusor's: a descendant by its parent chain, one whose chain
+    /// cannot be decided, or any unreadable process while this Fusor is not a child
+    /// subreaper (macOS, or before [`become_subreaper`] succeeds), since then a task's
+    /// orphan leaves the tree. `false` only for a process shown to descend from elsewhere,
+    /// such as another Fusor of the same user: it cannot be a task's.
+    pub descendant: bool,
 }
 
 /// What [`processes_in`] found.
@@ -512,15 +519,87 @@ pub fn processes_in(dir: &Path, markers: &[&TaskMark]) -> InDir {
 }
 
 /// `pid` as unreadable, if it belongs to the current user and is still the process `info`
-/// describes (not one that exited while it was read).
+/// describes (not one that exited while it was read), with whether it may be this Fusor's.
 fn unreadable(pid: i32, info: &Info, uid: u32) -> Option<Unreadable> {
     if info.uid != uid || os::info(pid).is_none_or(|now| now.start != info.start || now.zombie) {
         return None;
     }
+    let me = getpid().as_raw_nonzero().get();
+    let descendant = !subreaper()
+        || descends(info.ppid, me, &|p| os::info(p).map(|i| i.ppid), || {
+            os::info(pid)
+                .filter(|now| now.start == info.start)
+                .map(|now| now.ppid)
+        });
     Some(Unreadable {
         pid: Pid::from_raw(pid)?,
         start: os::start_wall(info.start),
+        descendant,
     })
+}
+
+/// Whether this process is a child subreaper ([`become_subreaper`]), so a task's orphaned
+/// process (`setsid`, a double fork, `nohup … &`) is reparented to it and stays in its tree.
+static SUBREAPER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn subreaper() -> bool {
+    SUBREAPER.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The longest parent chain [`ancestry`] follows before it gives up undecided.
+const ANCESTRY_BOUND: usize = 4096;
+
+/// What a parent chain says about a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ancestry {
+    /// The chain reaches this Fusor.
+    Ours,
+    /// The chain ends (init, or a parent outside the pid namespace) without reaching it.
+    Unrelated,
+    /// A parent could not be read, the chain loops, or it is longer than the bound.
+    Unknown,
+}
+
+/// Follows the parent chain from `ppid` (a process's parent), reading each parent's own
+/// parent with `parent_of`, until it reaches `me`, ends, or cannot be followed.
+fn ancestry(ppid: i32, me: i32, parent_of: impl Fn(i32) -> Option<i32>) -> Ancestry {
+    let mut seen = HashSet::new();
+    let mut at = ppid;
+    for _ in 0..ANCESTRY_BOUND {
+        if at == me {
+            return Ancestry::Ours;
+        }
+        if at <= 1 {
+            return Ancestry::Unrelated;
+        }
+        if !seen.insert(at) {
+            return Ancestry::Unknown;
+        }
+        match parent_of(at) {
+            Some(p) => at = p,
+            None => return Ancestry::Unknown,
+        }
+    }
+    Ancestry::Unknown
+}
+
+/// Whether a process whose parent is `ppid` may descend from `me`. An undecided chain is
+/// followed once more from the process's parent read again with `reread` (an ancestor that
+/// exited meanwhile reparented it), and then counts as a descendant: never fail open.
+fn descends(
+    ppid: i32,
+    me: i32,
+    parent_of: &dyn Fn(i32) -> Option<i32>,
+    reread: impl FnOnce() -> Option<i32>,
+) -> bool {
+    match ancestry(ppid, me, parent_of) {
+        Ancestry::Ours => true,
+        Ancestry::Unrelated => false,
+        Ancestry::Unknown => match reread() {
+            Some(p) => ancestry(p, me, parent_of) != Ancestry::Unrelated,
+            None => true,
+        },
+    }
 }
 
 /// Sends `SIGKILL` to every process of the current user that carries a mark equal to `mark`,
@@ -1243,6 +1322,87 @@ mod os {
 
 #[cfg(test)]
 mod tests {
+    /// `comm` is any 16 bytes the process chose, spaces and parentheses included: the fields
+    /// after it are found from the last `)`, so a name cannot forge its state or parent.
+    #[test]
+    fn stat_parses_past_a_hostile_comm() {
+        let tail = "S 17 4242 4242 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 98765 0 0";
+        for comm in ["a) Z 1 1 1 0", ") R 1 (", "))))", "x y z", "((", "1) X 0"] {
+            let line = format!("4242 ({comm}) {tail}");
+            let i = super::parse_stat(&line, 1000).unwrap_or_else(|| panic!("{comm:?}"));
+            assert_eq!((i.ppid, i.start, i.zombie), (17, 98765, false), "{comm:?}");
+        }
+        // A line cut short, or a parent that is not a number, says nothing.
+        assert!(super::parse_stat("4242 (sh) S 17", 1000).is_none());
+        assert!(super::parse_stat("4242 (sh) S x 4242", 1000).is_none());
+        assert!(super::parse_stat("4242 sh S 17 4242", 1000).is_none());
+    }
+
+    /// A process table for the ancestry walk: `pid -> ppid`.
+    fn table(pairs: &[(i32, i32)]) -> impl Fn(i32) -> Option<i32> + '_ {
+        move |p| pairs.iter().find(|(c, _)| *c == p).map(|(_, pp)| *pp)
+    }
+
+    const ME: i32 = 100;
+
+    #[test]
+    fn ancestry_finds_descendants_and_unrelated_processes() {
+        use super::Ancestry::*;
+        // 300 -> 200 -> 100 (us) -> 50 -> 1; 400 -> 50 (our sibling); 500 adopted by us.
+        let t = [
+            (300, 200),
+            (200, ME),
+            (ME, 50),
+            (50, 1),
+            (400, 50),
+            (500, ME),
+        ];
+        let walk = |ppid| super::ancestry(ppid, ME, table(&t));
+        assert_eq!(walk(200), Ours, "a grandchild");
+        assert_eq!(walk(ME), Ours, "an orphan adopted by us");
+        assert_eq!(
+            walk(50),
+            Unrelated,
+            "a sibling: its chain reaches init past us"
+        );
+        assert_eq!(walk(1), Unrelated, "a child of init");
+        assert_eq!(walk(0), Unrelated, "a parent outside our pid namespace");
+    }
+
+    #[test]
+    fn ancestry_that_cannot_be_decided_counts_as_ours() {
+        use super::Ancestry::*;
+        // A parent whose stat cannot be read, a loop, and a chain past the bound.
+        assert_eq!(super::ancestry(700, ME, table(&[])), Unknown);
+        assert_eq!(
+            super::ancestry(600, ME, table(&[(600, 601), (601, 600)])),
+            Unknown
+        );
+        let long: Vec<(i32, i32)> = (1000..1000 + super::ANCESTRY_BOUND as i32 + 10)
+            .map(|p| (p, p + 1))
+            .collect();
+        assert_eq!(super::ancestry(1000, ME, table(&long)), Unknown);
+        // Unknown is decided once more from the process's parent read again (an ancestor
+        // that exited meanwhile reparented it), then fails closed.
+        let gone = table(&[]);
+        assert!(
+            super::descends(700, ME, &gone, || Some(ME)),
+            "reparented to us"
+        );
+        assert!(
+            !super::descends(700, ME, &gone, || Some(1)),
+            "reparented to init"
+        );
+        assert!(
+            super::descends(700, ME, &gone, || Some(700)),
+            "still unknown"
+        );
+        assert!(super::descends(700, ME, &gone, || None), "unreadable now");
+        let t = [(300, 200), (200, ME), (400, 50), (50, 1)];
+        assert!(super::descends(200, ME, &table(&t), || None));
+        assert!(!super::descends(50, ME, &table(&t), || None));
+    }
+
     /// A process past `exit_mm` but not yet a zombie has no memory map, so Linux makes its
     /// `/proc/<pid>/fd` root's and it cannot be read; it is exiting, flagged `PF_EXITING`,
     /// and counts as gone like a zombie (PR #45's Ubuntu CI failure). A live process that

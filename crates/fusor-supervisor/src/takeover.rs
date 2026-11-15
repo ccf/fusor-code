@@ -279,13 +279,9 @@ impl Supervisor {
                     } else {
                         pids.join(" ")
                     },
-                    if reaped.unreadable.is_empty() {
-                        String::new()
-                    } else {
-                        format!(
-                            ", and {} that could not be inspected",
-                            reaped.unreadable.len()
-                        )
+                    match reaped.unreadable.iter().filter(|u| u.descendant).count() {
+                        0 => String::new(),
+                        n => format!(", and {n} that could not be inspected"),
                     }
                 ));
             }

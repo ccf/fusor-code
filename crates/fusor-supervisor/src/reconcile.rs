@@ -612,7 +612,9 @@ impl Session<'_> {
             }
         }
         // Unreadable processes cannot be placed in the session's directories: reported,
-        // never journalled into every session (review M2).
+        // never journalled into every session (review M2). All of them, descendant or not:
+        // a crashed session's orphans were reparented away from this Fusor, so ancestry
+        // says nothing here.
         rep.unreadable = unreadable;
         for l in rep.killed.iter().chain(rep.spared.iter()) {
             self.journal(&JournalEntry::ProcessLeftover {

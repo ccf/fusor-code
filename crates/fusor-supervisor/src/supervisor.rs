@@ -1846,7 +1846,7 @@ impl Supervisor {
                 None,
                 Extra::Foreign {
                     pids: pids.join(" "),
-                    unreadable: reaped.unreadable.len(),
+                    unreadable: reaped.unreadable.iter().filter(|u| u.descendant).count(),
                     cmds,
                 },
             );
@@ -2001,7 +2001,8 @@ impl Supervisor {
             });
         }
         if unreadable {
-            for u in &reaped.unreadable {
+            // Only those that may be this Fusor's: another Fusor's cannot be the task's.
+            for u in reaped.unreadable.iter().filter(|u| u.descendant) {
                 let _ = self.journal(&JournalEntry::ProcessLeftover {
                     task: Some(id),
                     pid: u.pid.as_raw_nonzero().get(),
@@ -2502,7 +2503,7 @@ impl Supervisor {
                 marked: f.marked.is_some(),
             });
         }
-        for u in &r.unreaped.unreadable {
+        for u in r.unreaped.unreadable.iter().filter(|u| u.descendant) {
             let _ = self.journal(&JournalEntry::ProcessLeftover {
                 task: Some(id),
                 pid: u.pid.as_raw_nonzero().get(),
@@ -3269,7 +3270,10 @@ pub(crate) fn cut_notes(notes: &str, words: usize, chars: usize) -> (String, boo
 pub(crate) fn refuses_capture(reaped: &reap::Reaped, claimed_at: SystemTime) -> bool {
     !reaped.spared.is_empty()
         || !reaped.failed.is_empty()
-        || reaped.unreadable.iter().any(|u| u.start >= claimed_at)
+        || reaped
+            .unreadable
+            .iter()
+            .any(|u| u.descendant && u.start >= claimed_at)
 }
 
 fn empty_report() -> SidekickReport {
@@ -3320,19 +3324,24 @@ mod tests {
 
         let claimed = SystemTime::now();
         let pid = rustix::process::Pid::from_raw(4242).unwrap();
-        let unread = |start| Reaped {
-            unreadable: vec![Unreadable { pid, start }],
+        let unread = |start, descendant| Reaped {
+            unreadable: vec![Unreadable {
+                pid,
+                start,
+                descendant,
+            }],
             ..Reaped::default()
         };
+        let later = claimed + Duration::from_secs(1);
         assert!(!super::refuses_capture(&Reaped::default(), claimed));
-        assert!(super::refuses_capture(
-            &unread(claimed + Duration::from_secs(1)),
-            claimed
-        ));
+        assert!(super::refuses_capture(&unread(later, true), claimed));
         assert!(!super::refuses_capture(
-            &unread(claimed - Duration::from_secs(60)),
+            &unread(claimed - Duration::from_secs(60), true),
             claimed
         ));
+        // One shown to descend from elsewhere (another Fusor of the same user) cannot be
+        // the task's: it never refuses a capture (2026-11-15, PR #57's Ubuntu CI).
+        assert!(!super::refuses_capture(&unread(later, false), claimed));
     }
 
     #[test]
