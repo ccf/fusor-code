@@ -2139,6 +2139,31 @@ async fn user_typed_message_without_a_known_value_is_never_redacted() {
 }
 
 #[tokio::test]
+async fn harness_answer_is_redacted_in_its_record_as_in_history() {
+    // The harness's own answer, not a tool's result, quotes a token: a call to a tool that
+    // does not exist, named by it.
+    let e = env();
+    let token = format_token();
+    let fake = Arc::new(FakeProvider::new(vec![
+        calls(vec![tool_use("x1", &token, json!({}))]),
+        end("done"),
+    ]));
+    let mut s = Session::new(deps(&e, &fake, bypass(&e)), cfg()).unwrap();
+    assert_eq!(s.run("go".into(), go()).await, completed("done"));
+    let r = results(last_user(&fake.requests()[1]));
+    let sent = &r[0].1;
+    assert_eq!(*sent, "there is no tool named [redacted: github_token]");
+    let content = events(&e.store, s.id())
+        .into_iter()
+        .find_map(|ev| match ev {
+            LogEvent::ToolResult { id, content, .. } if id == "x1" => Some(content),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(content, *sent);
+}
+
+#[tokio::test]
 async fn request_holding_a_known_value_is_refused() {
     let e = env();
     let value = known_value();
@@ -2216,6 +2241,11 @@ async fn request_holding_a_known_value_is_refused() {
         role: Role::Assistant,
         content: vec![tool_use("t1", "T", json!({"args": [["-k", value]]}))],
     });
+    let mut in_key = base.clone();
+    in_key.messages.push(Message {
+        role: Role::Assistant,
+        content: vec![tool_use("k1", "T", json!({ value.clone(): 1 }))],
+    });
     let mut in_result = base.clone();
     in_result.messages.push(Message {
         role: Role::User,
@@ -2250,7 +2280,14 @@ async fn request_holding_a_known_value_is_refused() {
         );
         assert!(!err.to_string().contains(value));
     };
-    for req in [&in_system, &in_tool_input, &in_nested, &in_result, &in_spec] {
+    for req in [
+        &in_system,
+        &in_tool_input,
+        &in_nested,
+        &in_key,
+        &in_result,
+        &in_spec,
+    ] {
         refused(provider.stream(req).await.map(|_| ()), SECRET_NAME, &value);
     }
     refused(
