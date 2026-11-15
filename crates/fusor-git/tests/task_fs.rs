@@ -2,6 +2,7 @@
 //! planted file or link (Rulings 71 and 76).
 
 use std::fs;
+use std::io;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
@@ -419,44 +420,102 @@ fn tasks_root_open_refuses_a_swapped_path() {
     assert!(r.is_err(), "a root under a swapped ancestor was opened");
 }
 
-/// A chain of `depth` nested directories, `name/a/a/...`, under `parent`. Built from chains of
-/// 100 moved into one another, so no path the test names is longer than a few hundred bytes.
+/// A chain of `depth` nested directories, `name/a/a/...`, under `parent`.
 fn deep_chain(parent: &Path, name: &str, depth: usize) {
-    let chain = |p: &Path| {
-        let mut leaf = p.to_path_buf();
-        for _ in 1..100 {
-            leaf.push("a");
-        }
-        fs::create_dir_all(&leaf).unwrap();
-        leaf
-    };
-    let built = parent.join(name);
-    chain(&built);
-    let next = parent.join(format!("{name}-next"));
-    for _ in 1..depth / 100 {
-        let leaf = chain(&next);
-        fs::rename(&built, leaf.join("a")).unwrap();
-        fs::rename(&next, &built).unwrap();
+    let mut leaf = parent.join(name);
+    for _ in 1..depth {
+        leaf.push("a");
     }
+    fs::create_dir_all(&leaf).unwrap();
 }
+
+/// How deep the chains below are: deep enough that a walk of one call per level overflows
+/// [`SMALL_STACK`], and shallow enough that the walk's one descriptor per level stays well
+/// inside a descriptor limit of 256, with the harness's and other tests' own open.
+const DEPTH: usize = 150;
+
+/// A thread stack the heap-stacked walk needs a fraction of (it removes [`DEPTH`] on 16 KiB),
+/// and on which the recursive walk it replaced, at about 0.9 KiB a level in a debug build,
+/// overflowed past about 80 levels.
+const SMALL_STACK: usize = 64 << 10;
 
 #[test]
 fn remove_tree_of_a_deep_chain_never_overflows_the_stack() {
     // A sidekick can nest its directories far deeper than a recursive walk can follow on a
     // tokio thread's 2 MiB stack, and an overflow aborts the process. The walk's depth must
-    // not touch the thread's stack at all: a chain of 1,000 is removed on a 256 KiB stack,
-    // which a walk of one call per level overflows. (A deeper chain only costs time: each
-    // removal on macOS takes longer the deeper it is, for `remove_dir_all` too.)
+    // not touch the thread's stack at all: a chain of `DEPTH` is removed on `SMALL_STACK`,
+    // which a walk of one call per level overflows.
     let (_tmp, _base, root, rp) = root();
-    deep_chain(&rp, "t1", 1_000);
+    deep_chain(&rp, "t1", DEPTH);
     let r = std::thread::Builder::new()
-        .stack_size(256 << 10)
+        .stack_size(SMALL_STACK)
         .spawn(move || remove_tree(&root, &rp, "t1").map(|()| rp))
         .unwrap()
         .join()
         .expect("the removal panicked");
     let rp = r.unwrap();
     assert!(fs::symlink_metadata(rp.join("t1")).is_err(), "t1 left");
+}
+
+/// Set in the child process [`remove_tree_deeper_than_the_descriptor_limit_is_an_error`]
+/// runs itself in.
+const LOW_LIMIT_CHILD: &str = "FUSOR_TASK_FS_LOW_LIMIT_CHILD";
+
+#[test]
+fn remove_tree_deeper_than_the_descriptor_limit_is_an_error() {
+    // The walk holds one descriptor per level, so a tree nested deeper than the descriptor
+    // limit cannot be removed in one pass: that is an error, never a crash, and the
+    // descriptors the walk held are closed again. The limit is lowered in a child process,
+    // the test re-run alone, so no test running alongside sees it.
+    if std::env::var_os(LOW_LIMIT_CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "remove_tree_deeper_than_the_descriptor_limit_is_an_error",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(LOW_LIMIT_CHILD, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{text}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(text.contains("1 passed"), "the child ran no test: {text}");
+        return;
+    }
+    let (_tmp, _base, root, rp) = root();
+    deep_chain(&rp, "t1", DEPTH);
+    let soft = 64;
+    let lim = libc::rlimit {
+        rlim_cur: soft,
+        rlim_max: libc::RLIM_INFINITY,
+    };
+    let mut old = lim;
+    // SAFETY: both pointers are to live `rlimit`s.
+    unsafe {
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut old), 0);
+        let lim = libc::rlimit {
+            rlim_max: old.rlim_max,
+            ..lim
+        };
+        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &lim), 0);
+    }
+    let r = remove_tree(&root, &rp, "t1");
+    // Every descriptor the walk opened was closed: most of the lowered limit opens again.
+    let held: io::Result<Vec<_>> = (0..soft - 16).map(|_| fs::File::open(&rp)).collect();
+    // SAFETY: as above.
+    unsafe { assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &old), 0) };
+    assert_eq!(r.unwrap_err().raw_os_error(), Some(libc::EMFILE));
+    held.expect("the failed walk left descriptors open");
+    assert!(
+        rp.join("t1").exists(),
+        "the chain is left for the next pass"
+    );
+    remove_tree(&root, &rp, "t1").unwrap();
 }
 
 #[test]
