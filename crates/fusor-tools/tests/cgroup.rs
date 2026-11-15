@@ -400,9 +400,8 @@ mod linux {
             found
                 .found
                 .iter()
-                .filter(|f| f.pid.as_raw_nonzero().get() == pid)
-                .all(|f| f.marked.as_deref() == Some(b.mark())),
-            "B's fork was reported as A's: {found:?}"
+                .all(|f| f.pid.as_raw_nonzero().get() != pid),
+            "B's fork was reported for A: {found:?}"
         );
         assert!(
             found
@@ -549,11 +548,13 @@ mod linux {
                     .all(|f| f.pid.as_raw_nonzero().get() != pid),
                 "{kills:?}"
             );
+            // Plan 1's rule: a non-dumpable orphan of a mark without a cgroup may be the
+            // task's, even where the probe passes (task 32 review, finding 2).
             assert!(
                 kills
                     .unreadable
                     .iter()
-                    .any(|u| u.pid.as_raw_nonzero().get() == pid),
+                    .any(|u| u.pid.as_raw_nonzero().get() == pid && u.may_be_task),
                 "{kills:?}"
             );
             assert!(!gone(pid));

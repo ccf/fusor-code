@@ -552,11 +552,7 @@ pub fn processes_in(dir: &Path, markers: &[&TaskMark]) -> InDir {
         let (cmd, env_mark) = scan.cmd_and_mark(pid);
         #[cfg(test)]
         let env_mark = tests::env_mark_for(pid).or(env_mark);
-        // The own-fork skip never skips a process in a scanned mark's cgroup (Ruling S26).
-        if fusor_fork
-            && !matches!(place, Place::Scanned(_))
-            && unmarked_fork(env_mark.as_deref(), &files, markers)
-        {
+        if skips_fork(fusor_fork, &place, env_mark.as_deref(), &files, markers) {
             continue;
         }
         // A fork that executed while it was scanned: its descriptors were read before its
@@ -1207,6 +1203,28 @@ fn runs_fusor(pid: i32, info: &Info) -> bool {
 // drops both marks is unmarked by design, and the sandbox (plan 2) is what confines one that
 // sets out to evade the reaper. Where the mark has a cgroup (Ruling S26), the skip never
 // applies to a process in it: that process is the task's, whatever it holds.
+
+/// Whether a scan of `markers` skips a process at `place` as an unexecuted fork of Fusor
+/// (`fusor_fork`, from [`runs_fusor`]), per Ruling S26. Never one in a scanned mark's cgroup:
+/// that process is the task's, whatever it holds. Always one in another task's cgroup: Fusor's
+/// fork for that task's command joins its cgroup before its exec, still holding every
+/// descriptor Fusor has open, a scanned mark's marker among them, and it is neither reported
+/// for the scanned marks nor makes their scan unclean. Elsewhere, one that carries no mark of
+/// its own ([`unmarked_fork`]).
+fn skips_fork(
+    fusor_fork: bool,
+    place: &Place<'_>,
+    env_mark: Option<&str>,
+    files: &[(i32, Option<std::path::PathBuf>, FileId)],
+    markers: &[&TaskMark],
+) -> bool {
+    fusor_fork
+        && match place {
+            Place::Scanned(_) => false,
+            Place::Other(_) => true,
+            Place::Outside | Place::Unknown => unmarked_fork(env_mark, files, markers),
+        }
+}
 
 /// Whether a fork [`runs_fusor`] found carries no mark of its own: no environment mark, and no
 /// marker (of `markers`, or any, when none are given) on [`MARK_FD`]. Such a fork holds every
@@ -2284,6 +2302,64 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         assert!(alive, "a process with another start time was killed");
+    }
+
+    /// A marker without a cgroup, as where the probe failed, in a fresh tasks root, and the
+    /// root's temp dir.
+    fn marker_without_cgroup(mark: &str) -> (tempfile::TempDir, TaskMark) {
+        let t = tempfile::tempdir().unwrap();
+        let root = TasksRoot::open(t.path()).unwrap();
+        let m = TaskMark::create_in(&root, root.path(), mark, Err("no cgroup here")).unwrap();
+        (t, m)
+    }
+
+    /// Ruling S26: Fusor's fork for task B's command joins B's cgroup before its exec, while it
+    /// still holds task A's marker (on `MARK_FD` too, which plan 1's rule reads as A's). A
+    /// scan of A skips it, so it is neither reported for A nor makes A's scan unclean. A
+    /// process in A's own cgroup is never skipped, and outside every cgroup plan 1's rule
+    /// stands (task 32 review, finding 1).
+    #[test]
+    fn a_fork_in_another_tasks_cgroup_is_skipped_whatever_marker_it_holds() {
+        let (_t, a) = marker_without_cgroup("s/t1");
+        let holds_a = [(MARK_FD, None, a.id)];
+        let markers = [&a];
+        let in_b = Place::Other(Some("s/t2".to_owned()));
+        assert!(skips_fork(true, &in_b, None, &holds_a, &markers));
+        assert!(skips_fork(
+            true,
+            &Place::Other(None),
+            None,
+            &holds_a,
+            &markers
+        ));
+        // Only a fork that has not executed: a program B runs is judged as before.
+        assert!(!skips_fork(false, &in_b, None, &holds_a, &markers));
+        // In A's own cgroup, never skipped, even holding no mark at all.
+        assert!(!skips_fork(true, &Place::Scanned(&a), None, &[], &markers));
+        // Outside every cgroup, A's marker on `MARK_FD` makes it A's; without it, skipped.
+        assert!(!skips_fork(true, &Place::Outside, None, &holds_a, &markers));
+        assert!(skips_fork(true, &Place::Outside, None, &[], &markers));
+        assert!(!skips_fork(
+            true,
+            &Place::Unknown,
+            Some("s/t1"),
+            &[],
+            &markers
+        ));
+    }
+
+    /// A process in no task cgroup is not known to be outside a scanned mark that has no
+    /// cgroup, so the scan keeps plan 1's rule for it (`None`); only when every scanned mark
+    /// has a cgroup is it known not to be theirs (task 32 review, finding 2).
+    #[test]
+    fn outside_every_cgroup_keeps_plan_1s_rule_for_a_mark_without_one() {
+        let (_t, a) = marker_without_cgroup("s/t1");
+        assert!(a.cgroup().is_none());
+        assert_eq!(member(&Place::Outside, &[&a]), None);
+        assert_eq!(member(&Place::Outside, &[]), None);
+        assert_eq!(member(&Place::Unknown, &[&a]), None);
+        assert_eq!(member(&Place::Other(None), &[&a]), Some(false));
+        assert_eq!(member(&Place::Scanned(&a), &[&a]), Some(true));
     }
 
     /// A marker in a fresh tasks root, and the root's temp dir.
