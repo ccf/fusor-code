@@ -540,7 +540,17 @@ async fn run(
         .id()
         .and_then(|id| Pid::from_raw(id as i32))
         .ok_or_else(|| io::Error::other("the shell has no process id"))?;
-    let group = Running::new(&ctx.groups, pgid)?;
+    let group = match Running::new(&ctx.groups, pgid) {
+        Ok(g) => g,
+        // The session closed while the command was being spawned: its group has been killed
+        // (Ruling S32). Reap the shell before reporting.
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+            let _ = child.wait().await;
+            notes.push("[command cancelled; its processes were killed]".into());
+            return Ok(ToolOutput::error(String::new()));
+        }
+        Err(e) => return Err(e),
+    };
     let mut rx = pipe::Receiver::from_owned_fd(OwnedFd::from(reader))?;
 
     let mut captured =

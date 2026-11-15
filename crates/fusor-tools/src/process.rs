@@ -26,9 +26,10 @@ pub(crate) const POLL: Duration = Duration::from_millis(20);
 /// Every process group the session has started and not yet seen end.
 ///
 /// A command's group is registered from its spawn until the group is gone, so `kill_all`
-/// reaches everything still running. Session end, cancel and signal handling must call
-/// `kill_all`; dropping the last reference signals the groups too, without blocking, but
-/// only as a best-effort fallback.
+/// reaches everything still running. Cancel and signal handling call `kill_all`, which leaves
+/// the set open; session end calls [`ProcessGroups::close`], after which a group registered by
+/// a command still being spawned is killed at once and refused (Ruling S32). Dropping the last
+/// reference signals the groups too, without blocking, but only as a best-effort fallback.
 ///
 /// Only the group is signalled. A process that leaves it with `setsid` or `setpgid` is not
 /// reached; the task's mark ([`crate::reap::kill_marked`]) and the OS sandbox are what reach
@@ -39,12 +40,20 @@ pub(crate) const POLL: Duration = Duration::from_millis(20);
 /// unguarded, as in M0.
 #[derive(Debug, Default)]
 pub struct ProcessGroups {
-    groups: Mutex<HashSet<Pid>>,
+    groups: Mutex<Registered>,
     guarded: bool,
     /// The guard of each registered group, when guarded.
     guards: Mutex<HashMap<Pid, Pid>>,
     /// Runs before each guard starts (tests).
     before_guard: Option<Hook>,
+}
+
+/// The registered groups, and whether the set has been closed: one lock, so a group cannot be
+/// registered after [`ProcessGroups::close`] has taken the list.
+#[derive(Debug, Default)]
+struct Registered {
+    set: HashSet<Pid>,
+    closed: bool,
 }
 
 /// A hook run while a group is registered.
@@ -82,7 +91,13 @@ impl ProcessGroups {
 
     /// Tracks group `pgid` and, in a guarded set, starts its guard. If the guard cannot be
     /// started the group is killed and not tracked, so no guarded group runs unguarded.
+    ///
+    /// On a closed set the group is sent SIGKILL at once and not tracked, and the error's kind
+    /// is [`io::ErrorKind::Interrupted`]: the command was cancelled by the session's end.
     pub fn register(&self, pgid: Pid) -> io::Result<()> {
+        if lock(&self.groups).closed {
+            return Err(refuse(pgid));
+        }
         if self.guarded {
             if let Some(Hook(hook)) = &self.before_guard {
                 hook();
@@ -97,19 +112,27 @@ impl ProcessGroups {
                 }
             }
         }
-        lock(&self.groups).insert(pgid);
-        Ok(())
+        {
+            let mut registered = lock(&self.groups);
+            if !registered.closed {
+                registered.set.insert(pgid);
+                return Ok(());
+            }
+        }
+        // Closed while the guard started. The guard exits by itself once the group is empty.
+        lock(&self.guards).remove(&pgid);
+        Err(refuse(pgid))
     }
 
     /// Stops tracking `pgid`. Its guard, if any, exits by itself once the group is empty.
     pub fn unregister(&self, pgid: Pid) {
-        lock(&self.groups).remove(&pgid);
+        lock(&self.groups).set.remove(&pgid);
         lock(&self.guards).remove(&pgid);
     }
 
     /// The groups registered now.
     pub fn registered(&self) -> Vec<Pid> {
-        lock(&self.groups).iter().copied().collect()
+        lock(&self.groups).set.iter().copied().collect()
     }
 
     /// The guards of the groups registered now.
@@ -119,7 +142,7 @@ impl ProcessGroups {
 
     /// How many groups are registered.
     pub fn len(&self) -> usize {
-        lock(&self.groups).len()
+        lock(&self.groups).set.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -127,17 +150,48 @@ impl ProcessGroups {
     }
 
     /// Stops every registered group: SIGTERM, up to 2 seconds for the groups to exit, then
-    /// SIGKILL to any left. Blocks until done. Session end and signal handling must call
-    /// this; dropping the set is only a fallback.
+    /// SIGKILL to any left. Blocks until done. The set stays open, so a mid-session cancel or
+    /// signal can go on using it; a group registered after the list is taken is not reached.
     pub fn kill_all(&self) {
-        let groups: Vec<Pid> = lock(&self.groups).drain().collect();
+        self.stop(false);
+    }
+
+    /// Closes the set and stops every registered group as [`ProcessGroups::kill_all`] does.
+    /// Every later [`ProcessGroups::register`] kills its group at once and is refused, so a
+    /// command still being spawned cannot outlive the close. Session end must call this;
+    /// dropping the set is only a fallback.
+    pub fn close(&self) {
+        self.stop(true);
+    }
+
+    /// Takes the list and sends it SIGTERM under the list's lock, closing the set first when
+    /// `close`, then waits out the grace period and sends SIGKILL to the groups left.
+    fn stop(&self, close: bool) {
+        let groups: Vec<Pid> = {
+            let mut registered = lock(&self.groups);
+            if close {
+                registered.closed = true;
+            }
+            let groups: Vec<Pid> = registered.set.drain().collect();
+            terminate(&groups);
+            groups
+        };
         lock(&self.guards).clear();
         if groups.is_empty() {
             return;
         }
-        terminate(&groups);
         wait_then_kill(groups);
     }
+}
+
+/// SIGKILL to `pgid`, refused by a closed set, and the error [`ProcessGroups::register`]
+/// returns for it.
+fn refuse(pgid: Pid) -> io::Error {
+    let _ = kill_process_group(pgid, Signal::KILL);
+    io::Error::new(
+        io::ErrorKind::Interrupted,
+        "the session has ended; the command's processes were killed",
+    )
 }
 
 impl Drop for ProcessGroups {
@@ -146,7 +200,11 @@ impl Drop for ProcessGroups {
     /// async worker. The SIGKILL is best-effort: the thread dies with the process if the
     /// process exits within the grace period, so a group that ignores SIGTERM survives.
     fn drop(&mut self) {
-        let groups: Vec<Pid> = lock(&self.groups).drain().collect();
+        let groups: Vec<Pid> = {
+            let mut registered = lock(&self.groups);
+            registered.closed = true;
+            registered.set.drain().collect()
+        };
         lock(&self.guards).clear();
         if groups.is_empty() {
             return;
@@ -197,7 +255,8 @@ pub(crate) struct Running<'a> {
 }
 
 impl<'a> Running<'a> {
-    /// Registers `pgid` with `groups` (starting its guard in a guarded set).
+    /// Registers `pgid` with `groups` (starting its guard in a guarded set). On a closed set
+    /// the group has been killed and the error's kind is [`io::ErrorKind::Interrupted`].
     pub(crate) fn new(groups: &'a ProcessGroups, pgid: Pid) -> io::Result<Self> {
         groups.register(pgid)?;
         Ok(Self {
@@ -404,5 +463,21 @@ mod tests {
         // The group exits on SIGTERM, so the wait ends long before the grace period.
         assert!(start.elapsed() < GRACE / 2, "{:?}", start.elapsed());
         assert!(!alive(g));
+    }
+
+    #[test]
+    fn register_on_a_closed_set_kills_the_group_and_refuses() {
+        let groups = ProcessGroups::new();
+        let g = orphan_group();
+        groups.close();
+        let err = groups.register(g).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(groups.is_empty());
+        // The orphan's SIGKILL lands at once; init reaps it soon after.
+        let end = Instant::now() + GRACE;
+        while alive(g) && Instant::now() < end {
+            std::thread::sleep(POLL);
+        }
+        assert!(!alive(g), "group {g:?} survived the refused register");
     }
 }
