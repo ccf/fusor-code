@@ -84,7 +84,8 @@ it ran, and `fusor stats` and `fusor -p --output-format json` add those costs
 up. A request that failed after the API started billing it logs its usage but
 no cost, so those attempts are priced from the current price table when the
 stats are read. If a price changed in between, their cost reflects the new
-price.
+price. A delegated run's cost, turn count (`num_turns`) and token usage include
+its sidekick sessions as well as the lead's.
 
 ## Security notes
 

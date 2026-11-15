@@ -290,6 +290,8 @@ fn p_delegates_merges_and_lands_in_place() {
     assert_eq!(entries(&j, "landed").len(), 1, "{j:#?}");
     // A normal end never cancels the lead's token, which would be an interrupt (Ruling 64).
     assert!(entries(&j, "supervisor_stopped").is_empty(), "{j:#?}");
+    assert!(entries(&j, "cancelled").is_empty(), "{j:#?}");
+    assert!(moves_to(&j, 1, "cancelled").is_empty(), "{j:#?}");
     // The lead had the delegation tools and the delegation system block.
     let first = &env.requests_for(LEAD)[0];
     let names = tool_names(first);
@@ -624,6 +626,13 @@ fn p_approve_exec_config_still_holds_removed_test() {
         held[0]["reason"].to_string().contains("removed_test"),
         "{j:#?}"
     );
+    // The hold is the run's Final landing, not a merge's.
+    let finals: Vec<&Value> = entries(&j, "landing_queued")
+        .into_iter()
+        .filter(|e| e["kind"].get("final").is_some())
+        .collect();
+    assert_eq!(finals.len(), 1, "{j:#?}");
+    assert_eq!(held[0]["landing"], finals[0]["landing"], "{j:#?}");
 }
 
 #[test]
