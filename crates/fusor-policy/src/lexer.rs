@@ -87,8 +87,6 @@ pub(crate) fn lex(cmd: &str) -> Result<Vec<SimpleCommand>, Unparseable> {
             redirects.push(Redirect {
                 op: (*op).to_owned(),
                 target: (*target).to_owned(),
-                // The narrow grammar has no expansion and no unquoted glob character.
-                literal: true,
             });
             i += spelling.len();
             pending_sep = None;
@@ -103,7 +101,6 @@ pub(crate) fn lex(cmd: &str) -> Result<Vec<SimpleCommand>, Unparseable> {
                 redirects.push(Redirect {
                     op: (*op).to_owned(),
                     target: "/dev/null".to_owned(),
-                    literal: true,
                 });
                 i = j + "/dev/null".len();
                 pending_sep = None;
@@ -158,7 +155,6 @@ pub(crate) fn lex(cmd: &str) -> Result<Vec<SimpleCommand>, Unparseable> {
                 redirects.push(Redirect {
                     op: "<".to_owned(),
                     target,
-                    literal: true,
                 });
                 i = next;
                 pending_sep = None;

@@ -5541,12 +5541,24 @@ mod fusorignore {
                 "{cmd}"
             );
         }
-        // Quoted, the same words are not expanded, and nothing is asked for them.
-        for cmd in ["cat 'big/*'", "cat \"locked/*\"", "git show 'HEAD:big/*'"] {
-            for p in [&attended, &unattended] {
-                let (got, base) = with_and_without(p, cmd, &fx.user);
-                assert_eq!(got, base, "{cmd}");
+        // Quoted, the same words are patterns, expanded all the same.
+        for (cmd, why) in [
+            ("cat 'big/*'", "more than 20000 entries"),
+            ("cat \"locked/*\"", "cannot be listed"),
+            ("git show 'HEAD:big/*'", "more than 20000 entries"),
+        ] {
+            let input = json!({ "command": cmd });
+            match decide(&attended, "Bash", input.clone(), &fx.user) {
+                Decision::Ask { reason } => assert!(reason.contains(why), "{cmd}: {reason}"),
+                other => panic!("{cmd}: {other:?}"),
             }
+            assert!(
+                matches!(
+                    decide(&unattended, "Bash", input, &fx.user),
+                    Decision::Deny { .. }
+                ),
+                "{cmd}"
+            );
         }
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
     }
@@ -5590,11 +5602,13 @@ mod fusorignore {
         )
     }
 
-    /// A word Bash does not glob-expand, because it is quoted or because its `[` opens no
-    /// bracket expression, is checked as the literal word it is: the command is decided
-    /// exactly as with nothing listed, attended or not, in default mode and in bypass.
+    /// A word that is not a pattern, because it has no `*` or `?` and its `[` opens no
+    /// bracket expression in any reading, is checked as the literal word it is: the
+    /// command is decided exactly as with nothing listed, attended or not, in default
+    /// mode and in bypass. A pattern-like quoted argument is expanded, and is decided as
+    /// with nothing listed when nothing listed matches it.
     #[test]
-    fn a_word_bash_does_not_expand_is_decided_as_without_patterns() {
+    fn a_word_that_is_not_a_pattern_is_decided_as_without_patterns() {
         let fx = Fx::new();
         for (mode, unattended) in [
             (PermissionMode::Default, false),
@@ -5612,11 +5626,9 @@ mod fusorignore {
                     "echo []",
                     "echo [!]",
                     "echo a[]b",
-                    "cat 'secr*'",
-                    "cat \"secr*\"",
-                    "cat secr\\*",
-                    "echo 'p*/k?y' '[[:alpha:]]ecret.yaml'",
                     "jq '.[]' ok.txt",
+                    "python3 -c 'print(a[0]*2)'",
+                    "python3 -c 'print(a[0]*2)' \"$f\"",
                 ] {
                     let (got, base) = with_and_without(p, cmd, cwd);
                     assert_eq!(got, base, "{cmd} in {mode:?}, unattended {unattended}");
@@ -5772,13 +5784,15 @@ mod fusorignore {
         assert_ne!(applied, base);
     }
 
-    /// Bash glob-expands more than the words inside a simple command: a redirect target
-    /// wherever the redirect sits (on the command, a group, a subshell, a loop, an `if`, a
-    /// function or `[[ ]]`), and the value of any unquoted expansion, which may carry a
-    /// quoted word from an assignment, a `for` list, an array or a substitution. Each of
-    /// these reads a listed file in `/bin/bash -c`; each is denied as listed, in default
-    /// mode and in bypass, attended or not. What the parse cannot read at all
-    /// (process substitution) is never allowed, and denied unattended.
+    /// Every word that is a pattern is expanded for the check, quoted or not, wherever it
+    /// sits in the line: compared with checking every glob word by expansion, no decision
+    /// is looser, except for words that are not patterns. So a redirect target wherever
+    /// the redirect sits (on the command, a group, a subshell, a loop, an `if`, a function
+    /// or `[[ ]]`), a quoted word that reaches an unquoted expansion (an assignment, a
+    /// `for` list, an array, a substitution) or an `xargs` or `parallel` template, and a
+    /// quoted pattern Bash keeps as written are each denied as listed, in default mode and
+    /// in bypass, attended or not. What the parse cannot read at all (process
+    /// substitution) is never allowed, and denied unattended.
     #[test]
     fn a_glob_bash_expands_anywhere_in_the_line_is_never_allowed() {
         let fx = Fx::new();
@@ -5825,6 +5839,37 @@ mod fusorignore {
             "x='p*/k?y'; head -n5 < $x",
             // A quoted word in a line where Bash expands some word is read broadly.
             "cat 'secret[.]yaml' < ok*",
+            // A quoted pattern piped into a template a shell runs.
+            "echo 'secr*' | xargs -I{} sh -c 'cat {}'",
+            "echo 'secr*' | xargs -I {} sh -c 'cat {}'",
+            "echo 'secr*' | xargs -i sh -c 'cat {}'",
+            "echo 'secr*' | xargs -n1 -I{} sh -c 'cat {}'",
+            "echo 'secr*' | xargs -I{} bash -c 'cat {}'",
+            "echo 'secr*' | xargs -I% sh -c 'cat %'",
+            "echo 'secr*' | xargs -J% sh -c 'cat %'",
+            "echo 'secr*' | xargs -I{} sh -c 'cat \"{}\"'",
+            "echo 'secr*' | xargs -I{} timeout 5 sh -c 'cat {}'",
+            "echo 'secr*' | xargs -I{} eval 'cat {}'",
+            "echo 'secr*' | xargs -I{} sh -c 'head -n5 < {}'",
+            "echo 'p*/k?y' | xargs -I{} sh -c 'cat {}'",
+            "echo secr\\* | xargs -I{} sh -c 'cat {}'",
+            "echo 'secr*' | parallel sh -c 'cat {}'",
+            // A quoted pattern in a line that expands nothing.
+            "cat 'secr*'",
+            "cat \"secr*\"",
+            "cat secr\\*",
+            "cat $'secr*'",
+            "diff 'secr*' ok.txt",
+            "echo 'p*/k?y' '[[:alpha:]]ecret.yaml'",
+            "cat < 'secr*'",
+            "cat < \"[s]ecret.yaml\"",
+            "find . -name 'secr*' -exec cat {} +",
+            "git log -p -- 'secret*'",
+            // git rev paths, quoted and not.
+            "git show HEAD:secr*",
+            "git show 'HEAD:secr*'",
+            "git show 'HEAD:p*/k?y'",
+            "git cat-file -p :secr*",
         ];
         let held = [
             // tree-sitter does not read `<>`.
@@ -5865,11 +5910,10 @@ mod fusorignore {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
-    /// A line in which Bash expands no word (every glob character quoted, no expansion
-    /// anywhere, a here-string's word, which Bash never globs) is decided as with nothing
-    /// listed, redirects included.
+    /// A redirect target that is not a pattern, and a here-string's word, which Bash never
+    /// globs and which is data, are decided as with nothing listed.
     #[test]
-    fn a_line_bash_expands_nothing_in_is_decided_as_without_patterns() {
+    fn a_redirect_that_is_not_a_pattern_is_decided_as_without_patterns() {
         let fx = Fx::new();
         for (mode, unattended) in [
             (PermissionMode::Default, false),
@@ -5881,8 +5925,6 @@ mod fusorignore {
             for (p, cwd) in [(&lead, &fx.user), (&worker, &fx.work)] {
                 for cmd in [
                     "cat < 'x[y'",
-                    "cat < 'secr*'",
-                    "cat < \"[s]ecret.yaml\"",
                     "cat <<< secr*",
                     "{ cat; } < 'ok.txt'",
                     "python3 -c 'x = []' < ok.txt",

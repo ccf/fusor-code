@@ -86,12 +86,6 @@ pub enum ListOp {
 pub struct Redirect {
     pub op: String,
     pub target: String,
-    /// Its target is a literal word: no expansion or substitution, no unquoted glob
-    /// character and no brace expansion, so Bash expands nothing in it. A heredoc's
-    /// delimiter is always literal. Whatever command the redirect applies
-    /// to, an enclosing compound statement's or function's included, its
-    /// [`SimpleCommand::non_literal`] does not say this.
-    pub literal: bool,
 }
 
 impl Redirect {
@@ -1846,7 +1840,6 @@ impl<'s> Walker<'s> {
                 Redirect {
                     op: op.to_owned(),
                     target,
-                    literal: true,
                 }
             }
             "herestring_redirect" => {
@@ -1857,7 +1850,6 @@ impl<'s> Walker<'s> {
                 Redirect {
                     op: "<<<".to_owned(),
                     target,
-                    literal: self.redirect_literal(node),
                 }
             }
             _ => {
@@ -1872,11 +1864,7 @@ impl<'s> Walker<'s> {
                     .child_by_field_name("destination")
                     .map(|d| self.word(d))
                     .unwrap_or_default();
-                Redirect {
-                    op,
-                    target,
-                    literal: self.redirect_literal(node),
-                }
+                Redirect { op, target }
             }
         }
     }
