@@ -427,6 +427,110 @@ mod linux {
         );
     }
 
+    /// The uid a test's other-uid process runs as (`nobody`).
+    const OTHER_UID: u32 = 65534;
+
+    /// Forks a process that joins `procs`'s cgroup, moves into `cwd`, and drops to
+    /// [`OTHER_UID`], as a root-run task's daemon that drops privileges does; then waits to be
+    /// killed. Returns its pid once it runs under that uid. Root only.
+    fn other_uid_member(procs: i32, cwd: &Path) -> i32 {
+        let cwd = std::ffi::CString::new(cwd.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: the child runs only async-signal-safe calls and never returns.
+        let pid = unsafe {
+            let pid = libc::fork();
+            if pid == 0 {
+                if libc::write(procs, b"0".as_ptr().cast(), 1) != 1
+                    || libc::chdir(cwd.as_ptr()) != 0
+                    || libc::setgroups(0, std::ptr::null()) != 0
+                    || libc::setgid(OTHER_UID) != 0
+                    || libc::setuid(OTHER_UID) != 0
+                {
+                    libc::_exit(1);
+                }
+                loop {
+                    libc::pause();
+                }
+            }
+            assert!(pid > 0);
+            pid
+        };
+        until("the process to run under the other uid", || {
+            std::fs::metadata(format!("/proc/{pid}")).is_ok_and(|m| m.uid() == OTHER_UID)
+        });
+        pid
+    }
+
+    /// Reaps `pid`, a child of this process, once it is killed.
+    fn wait_child(pid: i32) {
+        // SAFETY: reaping our own child.
+        unsafe {
+            let mut status = 0;
+            libc::waitpid(pid, &mut status, 0);
+        }
+    }
+
+    /// PR #73 bot, round 2: a member of a task's cgroup under another uid than Fusor's (a
+    /// root-run task's daemon that dropped privileges) is the task's, as the kernel says: the
+    /// scan reports it, `kill_marked` kills its cgroup, and so does reconcile's
+    /// `kill_cgroups`. Needs root, to start a process under another uid; it skips without.
+    #[test]
+    fn a_member_under_another_uid_is_the_tasks() {
+        if !is_root() {
+            eprintln!("SKIP: starting a process under another uid needs root");
+            return;
+        }
+        let Some(cg_root) = root_or_skip() else {
+            return;
+        };
+        let (_t, root, run_a) = run_dir("t1");
+        let run_b = create_private_dir(&root, root.path(), "t2").unwrap();
+        let s = session("uid");
+        let a = TaskMark::create_in(&root, &run_a, &format!("{s}/t1"), Ok(&cg_root)).unwrap();
+        let b = TaskMark::create_in(&root, &run_b, &format!("{s}/t2"), Ok(&cg_root)).unwrap();
+        let pa = other_uid_member(a.cgroup().expect("A has a cgroup").procs_fd(), &run_a);
+        let pb = other_uid_member(b.cgroup().expect("B has a cgroup").procs_fd(), &run_b);
+        let (_ra, _rb) = (Reap(pa), Reap(pb));
+        assert!(member_of(&cgroup_of(pa), a.cgroup().unwrap().cgroup_path()));
+        assert!(member_of(&cgroup_of(pb), b.cgroup().unwrap().cgroup_path()));
+
+        let found = reap::processes_in(&run_a, &[&a]);
+        let kills = reap::kill_marked(a.mark(), &[&a]);
+        let alive_after_a = !gone(pa);
+        let (alone, errors) = reap::kill_cgroups(&[b.cgroup().unwrap()]);
+        let alive_after_b = !gone(pb);
+        // SAFETY: signals to the two processes this test started.
+        unsafe {
+            libc::kill(pa, libc::SIGKILL);
+            libc::kill(pb, libc::SIGKILL);
+        }
+        wait_child(pa);
+        wait_child(pb);
+
+        assert!(
+            found.found.iter().any(
+                |f| f.pid.as_raw_nonzero().get() == pa && f.marked.as_deref() == Some(a.mark())
+            ),
+            "the scan left out the task's process under another uid: {found:?}"
+        );
+        assert!(
+            kills
+                .killed
+                .iter()
+                .any(|f| f.pid.as_raw_nonzero().get() == pa),
+            "{kills:?}"
+        );
+        assert!(!alive_after_a, "kill_marked left it alive: {kills:?}");
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(
+            alone
+                .killed
+                .iter()
+                .any(|f| f.pid.as_raw_nonzero().get() == pb),
+            "{alone:?}"
+        );
+        assert!(!alive_after_b, "kill_cgroups left it alive: {alone:?}");
+    }
+
     use std::os::unix::fs::MetadataExt;
 
     /// After a crash, reconcile has only the journal: the marker's identity and the cgroup's
