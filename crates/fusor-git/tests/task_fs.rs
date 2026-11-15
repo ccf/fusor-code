@@ -418,3 +418,43 @@ fn tasks_root_open_refuses_a_swapped_path() {
     });
     assert!(r.is_err(), "a root under a swapped ancestor was opened");
 }
+
+/// A chain of `depth` nested directories, `name/a/a/...`, under `parent`. Built from chains of
+/// 100 moved into one another, so no path the test names is longer than a few hundred bytes.
+fn deep_chain(parent: &Path, name: &str, depth: usize) {
+    let chain = |p: &Path| {
+        let mut leaf = p.to_path_buf();
+        for _ in 1..100 {
+            leaf.push("a");
+        }
+        fs::create_dir_all(&leaf).unwrap();
+        leaf
+    };
+    let built = parent.join(name);
+    chain(&built);
+    let next = parent.join(format!("{name}-next"));
+    for _ in 1..depth / 100 {
+        let leaf = chain(&next);
+        fs::rename(&built, leaf.join("a")).unwrap();
+        fs::rename(&next, &built).unwrap();
+    }
+}
+
+#[test]
+fn remove_tree_of_a_deep_chain_never_overflows_the_stack() {
+    // A sidekick can nest its directories far deeper than a recursive walk can follow on a
+    // tokio thread's 2 MiB stack, and an overflow aborts the process. The walk's depth must
+    // not touch the thread's stack at all: a chain of 1,000 is removed on a 256 KiB stack,
+    // which a walk of one call per level overflows. (A deeper chain only costs time: each
+    // removal on macOS takes longer the deeper it is, for `remove_dir_all` too.)
+    let (_tmp, _base, root, rp) = root();
+    deep_chain(&rp, "t1", 1_000);
+    let r = std::thread::Builder::new()
+        .stack_size(256 << 10)
+        .spawn(move || remove_tree(&root, &rp, "t1").map(|()| rp))
+        .unwrap()
+        .join()
+        .expect("the removal panicked");
+    let rp = r.unwrap();
+    assert!(fs::symlink_metadata(rp.join("t1")).is_err(), "t1 left");
+}

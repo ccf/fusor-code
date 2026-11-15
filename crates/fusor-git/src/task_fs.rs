@@ -323,34 +323,83 @@ fn remove(root: &TasksRoot, parent: &Path, name: &str, hook: Hook) -> io::Result
 /// FIFO swapped in for it.
 const REMOVE_FLAGS: libc::c_int = DIR_FLAGS | libc::O_NONBLOCK;
 
+/// A directory being emptied: its open descriptor, its name in its parent, and the children
+/// still to remove.
+struct Frame {
+    fd: OwnedFd,
+    name: CString,
+    children: Vec<std::ffi::OsString>,
+}
+
 /// Removes `name` under the open directory `dir` (whose entry is at `path`), and everything
-/// below it. A name that is gone already is removed.
+/// below it. A name that is gone already is removed. The walk keeps its directories on a heap
+/// stack, not the thread's: a tree nested deeper than the stack could follow is removed, or
+/// fails with an error once descriptors run out, and never overflows it.
 fn remove_entry(dir: &OwnedFd, path: &Path, name: &[u8], hook: Hook) -> io::Result<()> {
+    let mut path = path.to_path_buf();
     let c = cstr(name)?;
+    let Some(fd) = open_entry(dir, &c, &path, hook)? else {
+        return Ok(());
+    };
+    let mut stack = vec![frame(fd, c)?];
+    while let Some(top) = stack.last_mut() {
+        if let Some(child) = top.children.pop() {
+            let c = cstr(child.as_bytes())?;
+            path.push(&child);
+            match open_entry(&top.fd, &c, &path, hook)? {
+                Some(fd) => stack.push(frame(fd, c)?),
+                None => {
+                    path.pop();
+                }
+            }
+            continue;
+        }
+        let Some(Frame { fd, name, .. }) = stack.pop() else {
+            unreachable!("the stack has a top")
+        };
+        drop(fd);
+        let parent = stack.last().map_or(dir, |f| &f.fd);
+        hook(RemoveStep::RemoveDir, &path);
+        match unlink_at(parent, &name, libc::AT_REMOVEDIR) {
+            // Swapped for a link or a file since it was opened: that is unlinked as it is. The
+            // directory emptied is wherever it was moved to, and nothing in it is followed.
+            Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => unlink_at(parent, &name, 0),
+            r => r,
+        }?;
+        path.pop();
+    }
+    Ok(())
+}
+
+/// A frame for the directory just opened as `fd`, named `name` in its parent. Its children
+/// are taken from the end, so they are listed in reverse to be removed in directory order.
+fn frame(fd: OwnedFd, name: CString) -> io::Result<Frame> {
+    let mut children = read_names(&fd)?;
+    children.reverse();
+    Ok(Frame { fd, name, children })
+}
+
+/// Opens `name` under `dir` (whose entry is at `path`) to be emptied. `None` when there is
+/// nothing to descend into: the name was gone already, or it was not a directory and was
+/// unlinked as it is.
+fn open_entry(
+    dir: &OwnedFd,
+    name: &CString,
+    path: &Path,
+    hook: Hook,
+) -> io::Result<Option<OwnedFd>> {
     hook(RemoveStep::Open, path);
-    // SAFETY: `c` is NUL-terminated and `dir` is an open directory descriptor.
-    let opened = check(unsafe { libc::openat(dir.as_raw_fd(), c.as_ptr(), REMOVE_FLAGS) });
-    let fd = match opened {
+    // SAFETY: `name` is NUL-terminated and `dir` is an open directory descriptor.
+    match check(unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), REMOVE_FLAGS) }) {
         // SAFETY: `fd` was just returned by `openat` and is owned by nothing else.
-        Ok(fd) => unsafe { OwnedFd::from_raw_fd(fd) },
+        Ok(fd) => Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) })),
         // A link (`ELOOP`; `ENOTDIR` on some systems) or anything else that is not a
         // directory: unlinked as it is.
         Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
-            return unlink_at(dir, &c, 0);
+            unlink_at(dir, name, 0).map(|()| None)
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    for child in read_names(&fd)? {
-        remove_entry(&fd, &path.join(&child), child.as_bytes(), hook)?;
-    }
-    drop(fd);
-    hook(RemoveStep::RemoveDir, path);
-    match unlink_at(dir, &c, libc::AT_REMOVEDIR) {
-        // Swapped for a link or a file since it was opened: that is unlinked as it is. The
-        // directory emptied is wherever it was moved to, and nothing in it is followed.
-        Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => unlink_at(dir, &c, 0),
-        r => r,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
