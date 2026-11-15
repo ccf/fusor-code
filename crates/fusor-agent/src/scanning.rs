@@ -11,7 +11,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use fusor_protocol::{ErrorClass, ProviderId};
 use fusor_provider::{ModelRequest, Provider, ProviderError, StreamEvent};
-use fusor_secrets::Scanner;
+use fusor_secrets::{Hit, Redacted, Scanner};
+use fusor_tools::envelope::MAX_ATTR_CHARS;
 use futures::stream::BoxStream;
 use serde_json::Value;
 
@@ -110,4 +111,87 @@ pub fn check_input(scanner: &Scanner, text: &str) -> Result<(), InputRefused> {
         Some(h) => Err(InputRefused { name: h.kind }),
         None => Ok(()),
     }
+}
+
+const OPEN: &str = "<untrusted-data id=\"";
+const CLOSE: &str = "</untrusted-data id=\"";
+const EVENT_CLOSE: &str = "</fusor_event>";
+
+/// `text`, built by the harness, with every secret replaced by its marker, each piece
+/// redacted on its own: each envelope's body, and the text before, between and after the
+/// tags. The tags, `<untrusted-data id=..>`, `</untrusted-data id=..>` and
+/// `</fusor_event>`, go as they are. A PEM block with no footer runs to the end of its
+/// piece, so untrusted text cannot erase a closing tag or the trusted text after it.
+pub fn redact_framed(scanner: &Scanner, text: &str) -> Redacted {
+    let mut out = Redacted {
+        text: String::with_capacity(text.len()),
+        hits: Vec::new(),
+    };
+    let piece = |out: &mut Redacted, from: usize, to: usize| {
+        let r = scanner.redact(&text[from..to]);
+        out.text.push_str(&r.text);
+        out.hits.extend(r.hits.into_iter().map(|h| Hit {
+            start: h.start + from,
+            end: h.end + from,
+            ..h
+        }));
+    };
+    // `start` is where the text not yet redacted begins; `i` where the search for a tag goes on.
+    let (mut start, mut i) = (0, 0);
+    while let Some(off) = text[i..].find('<') {
+        let at = i + off;
+        let Some((len, nonce)) = tag_at(&text[at..]) else {
+            i = at + 1;
+            continue;
+        };
+        piece(&mut out, start, at);
+        out.text.push_str(&text[at..at + len]);
+        i = at + len;
+        // The envelope's body runs to the first closing tag with its nonce, which never
+        // occurs in the body (Ruling 59).
+        if let Some(n) = nonce {
+            let close = format!("{CLOSE}{n}\">");
+            if let Some(k) = text[i..].find(&close).map(|k| i + k) {
+                piece(&mut out, i, k);
+                out.text.push_str(&close);
+                i = k + close.len();
+            }
+        }
+        start = i;
+    }
+    piece(&mut out, start, text.len());
+    out
+}
+
+/// The length of the tag `s` starts with, if it does, and an opening tag's nonce.
+fn tag_at(s: &str) -> Option<(usize, Option<&str>)> {
+    if let Some(rest) = s.strip_prefix(OPEN) {
+        let n = nonce(rest)?;
+        // Runtime attributes, ` name="value"` each from `check_attr`'s allowlist, then `>`.
+        let attrs = &rest[n.len() + 1..];
+        let end = attrs
+            .bytes()
+            .take(MAX_ATTR_CHARS + 1)
+            .position(|b| b == b'>')?;
+        let attr_ok = |b: u8| b.is_ascii_alphanumeric() || b"._:/@+- =\"".contains(&b);
+        attrs.as_bytes()[..end]
+            .iter()
+            .all(|&b| attr_ok(b))
+            .then_some((OPEN.len() + n.len() + 1 + end + 1, Some(n)))
+    } else if let Some(rest) = s.strip_prefix(CLOSE) {
+        let n = nonce(rest)?;
+        rest[n.len()..]
+            .starts_with("\">")
+            .then_some((CLOSE.len() + n.len() + 2, None))
+    } else {
+        s.starts_with(EVENT_CLOSE)
+            .then_some((EVENT_CLOSE.len(), None))
+    }
+}
+
+/// The 32 lowercase hex digits `rest` starts with, if a `"` follows them.
+fn nonce(rest: &str) -> Option<&str> {
+    let n = rest.get(..32)?;
+    (n.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) && rest[32..].starts_with('"'))
+        .then_some(n)
 }

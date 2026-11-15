@@ -39,6 +39,7 @@ use crate::approval::{Answer, ApprovalRequest, Approver, Asker};
 use crate::inbox::{Inbox, LeadEvent, Pause};
 use crate::meter::SpendMeter;
 use crate::prompt::{env_facts, instruction_text, lead_system_prompt};
+use crate::scanning::redact_framed;
 
 /// The tools whose `file_path` or `path` input brings in on-demand instruction files.
 const FILE_TOOLS: [&str; 5] = ["Read", "Write", "Edit", "Glob", "Grep"];
@@ -794,7 +795,7 @@ impl Session {
                 let text = if ev.human {
                     ev.text
                 } else {
-                    self.redact(ev.text)?
+                    self.redact(ev.text, true)?
                 };
                 events.push(UndeliveredEvent {
                     text,
@@ -913,7 +914,7 @@ impl Session {
             // A tool's own result was redacted as it returned; this covers the harness's
             // answers too, so the record matches what history gets.
             let out = ToolOutput {
-                content: self.redact(out.content)?,
+                content: self.redact(out.content, true)?,
                 ..out
             };
             self.log(&LogEvent::ToolResult {
@@ -1065,9 +1066,11 @@ impl Session {
             out = tool.call(input.clone(), &self.ctx) => out,
         };
         // Redacted before anything below stores, logs or sends it, an envelope included: its
-        // nonce check has passed, and a marker cannot hold a nonce (Ruling S10).
+        // nonce check has passed, and a marker cannot hold a nonce (Ruling S10). An envelope
+        // is redacted piece by piece, so its body cannot erase its closing tag.
+        let framed = out.untrusted.is_some();
         let out = ToolOutput {
-            content: self.redact(out.content)?,
+            content: self.redact(out.content, framed)?,
             ..out
         };
         // An enveloped result sized itself under the cap and is never cut (Ruling 69).
@@ -1186,7 +1189,7 @@ impl Session {
             if let ContentBlock::Text { text: t, .. }
             | ContentBlock::ToolResult { content: t, .. } = block
             {
-                *t = self.redact(std::mem::take(t))?;
+                *t = self.redact(std::mem::take(t), true)?;
             }
         }
         self.log(&LogEvent::HistoryMessage {
@@ -1198,9 +1201,16 @@ impl Session {
 
     /// `text` with every secret the scanner finds replaced by its marker. A redaction is
     /// logged as `SecretRedacted`, naming the kinds and never a value; text with no hit is
-    /// returned as it was.
-    fn redact(&self, text: String) -> Result<String, StoreError> {
-        let r = self.scanner.redact(&text);
+    /// returned as it was. `framed` text is the harness's, holding envelopes and event tags:
+    /// each piece between the tags is redacted on its own ([`redact_framed`]). A tool's own
+    /// result is not framed, so a tag-shaped string in a file cannot cut a key's redaction
+    /// short. Redacting text again changes nothing, framed or not.
+    fn redact(&self, text: String, framed: bool) -> Result<String, StoreError> {
+        let r = if framed {
+            redact_framed(&self.scanner, &text)
+        } else {
+            self.scanner.redact(&text)
+        };
         if r.hits.is_empty() {
             return Ok(text);
         }

@@ -1946,6 +1946,94 @@ async fn enveloped_result_is_redacted_inside_its_envelope() {
     );
 }
 
+/// A made-up PEM private-key header, split so this file never holds it whole.
+fn pem_header() -> String {
+    ["-----BEGIN RSA ", "PRIVATE KEY-----"].concat()
+}
+
+#[tokio::test]
+async fn pem_header_without_a_footer_stops_at_its_envelope() {
+    // A ReadDiff page cut after a key's header: no footer in the page.
+    let e = env();
+    let nonces = Arc::new(Nonces::default());
+    let key = format!("{}\n+MIIEpAIBAAKCAQEA0000\n+AAAA1111", pem_header());
+    let page = format!("@@ -0,0 +1,30 @@\n+{key}\n");
+    let wrapped = untrusted(&nonces, "diff", &[("task", "t1")], &page).unwrap();
+    let note = "[fusor: more follows; call ReadDiff again with start_line 4 and start_column 1]";
+    let result = format!("{}\n{note}", wrapped.text);
+    let fake = Arc::new(FakeProvider::new(vec![
+        calls(vec![tool_use("d1", "ReadDiff", json!({}))]),
+        end("done"),
+    ]));
+    let mut d = deps(&e, &fake, bypass(&e));
+    d.tools = ToolRegistry::m0_default().with(enveloping("ReadDiff", result.clone(), "diff"));
+    d.nonces = Some(nonces);
+    let mut s = Session::new(d, cfg()).unwrap();
+    assert_eq!(s.run("go".into(), go()).await, completed("done"));
+    let r = results(last_user(&fake.requests()[1]));
+    // The key runs to its envelope's close, not to the end of the result: the closing tag
+    // and the trusted note after it survive.
+    let key_to_close = &page[page.find(&pem_header()).unwrap()..];
+    assert_eq!(
+        r[0].1,
+        result.replace(key_to_close, "[redacted: private_key]"),
+        "{}",
+        r[0].1
+    );
+    assert!(r[0].1.ends_with(&format!(
+        "</untrusted-data id=\"{}\">\n{note}",
+        wrapped.nonce
+    )));
+
+    // In a runtime event: a header in one item, or in the event's own text, never takes the
+    // closing tags, the later items or the trusted text after them.
+    let e = env();
+    let nonces = Nonces::default();
+    let gate = format!("gate log tail: {}\n+AAAA", pem_header());
+    let header = format!("<fusor_event kind=\"task_result\">\n{gate}\n</fusor_event>");
+    let report = untrusted(
+        &nonces,
+        "sidekick",
+        &[("field", "summary")],
+        &format!("added {key}"),
+    )
+    .unwrap();
+    let later = untrusted(&nonces, "sidekick", &[("field", "notes")], "a later item").unwrap();
+    let event = format!(
+        "{header}\n{}\n{}\n[fusor: trusted text]",
+        report.text, later.text
+    );
+    let fake = Arc::new(FakeProvider::new(vec![
+        calls(vec![tool_use("g1", "Glob", json!({"pattern": "*"}))]),
+        end("done"),
+    ]));
+    let inbox = Arc::new(ScriptInbox::new(
+        vec![SafePoint {
+            events: vec![LeadEvent::runtime(event.clone())],
+            deadline: false,
+        }],
+        vec![None],
+    ));
+    let mut d = deps(&e, &fake, bypass(&e));
+    d.inbox = Some(inbox);
+    let mut s = Session::new(d, cfg()).unwrap();
+    assert_eq!(s.run("go".into(), go()).await, completed("done"));
+    let want = event
+        .replacen(
+            &format!("{}\n+AAAA\n", pem_header()),
+            "[redacted: private_key]",
+            1,
+        )
+        .replace(&key, "[redacted: private_key]");
+    let reqs = fake.requests();
+    let m = last_user(&reqs[1]);
+    assert_eq!(m.content[1], text(&want), "{:?}", m.content);
+    assert_eq!(
+        redactions(&e.store, s.id()),
+        vec![(vec!["private_key".to_owned()], 2)]
+    );
+}
+
 #[tokio::test]
 async fn runtime_event_is_redacted_before_history() {
     let e = env();
