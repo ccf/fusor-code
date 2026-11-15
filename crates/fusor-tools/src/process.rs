@@ -445,13 +445,33 @@ mod tests {
 
     /// A group whose only member is an orphaned `sleep`, so init reaps it once it dies.
     fn orphan_group() -> Pid {
+        orphan_running("sleep 100 >/dev/null 2>&1 & echo $!")
+    }
+
+    /// An orphan group like [`orphan_group`] whose `sleep` ignores SIGTERM, so only a SIGKILL
+    /// ends it.
+    fn stubborn_orphan_group() -> Pid {
+        orphan_running("trap '' TERM; sleep 100 >/dev/null 2>&1 & echo $!")
+    }
+
+    /// The group of the process whose pid `script` prints, started in a new group.
+    fn orphan_running(script: &str) -> Pid {
         let sh = Command::new("/bin/sh")
-            .args(["-c", "sleep 100 >/dev/null 2>&1 & echo $!"])
+            .args(["-c", script])
             .process_group(0)
             .output()
             .unwrap();
         let sleeper: i32 = String::from_utf8_lossy(&sh.stdout).trim().parse().unwrap();
         rustix::process::getpgid(Some(Pid::from_raw(sleeper).unwrap())).unwrap()
+    }
+
+    /// Whether group `g` is gone within [`GRACE`].
+    fn gone_within_grace(g: Pid) -> bool {
+        let end = Instant::now() + GRACE;
+        while alive(g) && Instant::now() < end {
+            std::thread::sleep(POLL);
+        }
+        !alive(g)
     }
 
     #[test]
@@ -468,16 +488,48 @@ mod tests {
     #[test]
     fn register_on_a_closed_set_kills_the_group_and_refuses() {
         let groups = ProcessGroups::new();
-        let g = orphan_group();
+        // It ignores SIGTERM, so only the refusal's SIGKILL ends it within the bound.
+        let g = stubborn_orphan_group();
         groups.close();
         let err = groups.register(g).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
         assert!(groups.is_empty());
         // The orphan's SIGKILL lands at once; init reaps it soon after.
-        let end = Instant::now() + GRACE;
-        while alive(g) && Instant::now() < end {
-            std::thread::sleep(POLL);
-        }
-        assert!(!alive(g), "group {g:?} survived the refused register");
+        assert!(
+            gone_within_grace(g),
+            "group {g:?} survived the refused register"
+        );
+    }
+
+    /// A guarded set closed while a group's guard is starting, between `register`'s two
+    /// checks, still refuses the group: the insert-time check kills it and drops its guard.
+    #[test]
+    fn close_while_the_guard_starts_kills_the_group_and_refuses() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let entered_tx = Mutex::new(entered_tx);
+        let release_rx = Mutex::new(release_rx);
+        let groups = Arc::new(ProcessGroups::guarded().before_guard(Arc::new(move || {
+            let _ = lock(&entered_tx).send(());
+            let _ = lock(&release_rx).recv();
+        })));
+        let g = stubborn_orphan_group();
+        let registering = {
+            let groups = groups.clone();
+            std::thread::spawn(move || groups.register(g))
+        };
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("register never reached the guard");
+        groups.close();
+        release_tx.send(()).unwrap();
+        let err = registering.join().unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(groups.is_empty());
+        assert!(groups.guards().is_empty());
+        assert!(
+            gone_within_grace(g),
+            "group {g:?} survived the refused register"
+        );
     }
 }
