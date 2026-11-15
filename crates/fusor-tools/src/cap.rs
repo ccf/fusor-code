@@ -101,7 +101,7 @@ impl Captured {
     }
 
     /// Ends the redacted stream: keeps what the redactor still held back.
-    fn end_redaction(&mut self) -> io::Result<()> {
+    pub(crate) fn end_redaction(&mut self) -> io::Result<()> {
         match self.redactor.take() {
             Some(r) => {
                 let (tail, _) = r.finish();

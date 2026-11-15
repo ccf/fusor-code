@@ -142,6 +142,11 @@ pub(crate) fn wrap(
 pub(crate) fn command_output(ctx: &ToolCtx, mut captured: Captured, is_error: bool) -> ToolOutput {
     let failed =
         |e: std::io::Error| ToolOutput::error(format!("reading the command's output failed: {e}"));
+    // What the redactor still holds back is the output's end: keep it before measuring or
+    // storing (Ruling S10).
+    if let Err(e) = captured.end_redaction() {
+        return failed(e);
+    }
     let budget = page_cap(ctx.cap_chars()) - PAGE_RESERVE;
     let len = captured.len();
     let head = match captured.head(budget * MAX_CHAR_BYTES + MAX_CHAR_BYTES) {
