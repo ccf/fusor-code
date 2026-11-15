@@ -654,9 +654,23 @@ async fn a_huge_log_keeps_its_head_up_to_the_cap() {
     assert!(bytes == want, "{} bytes, want {}", bytes.len(), want.len());
 
     // A short log is whole and not marked.
-    let gr = gate_run(&fx, 2, LogSink::TaskNotes(notes));
+    let gr = gate_run(&fx, 2, LogSink::TaskNotes(notes.clone()));
     let r = run_vs_failing_base(&fx, &acceptance(&["echo short"]), &head, &mut baseline, &gr).await;
     assert_eq!(r.logs[0].truncated, None);
+
+    // A log of exactly `log_bytes` was never cut: it is whole, unmarked and has no note.
+    let gr = gate_run(&fx, 3, LogSink::TaskNotes(notes));
+    let command = format!("head -c {} /dev/zero", gr.log_bytes);
+    let r = run_vs_failing_base(&fx, &acceptance(&[&command]), &head, &mut baseline, &gr).await;
+    let log = &r.logs[0];
+    assert_eq!(log.truncated, None);
+    let LogAt::File(p) = &log.at else { panic!() };
+    let bytes = fs::read(p).unwrap();
+    assert!(
+        bytes == vec![0u8; usize::try_from(gr.log_bytes).unwrap()],
+        "{} bytes",
+        bytes.len()
+    );
 }
 
 /// One command's staged log, seen once the command has ended and before the run copies and
