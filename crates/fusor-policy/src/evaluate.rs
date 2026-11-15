@@ -4522,10 +4522,6 @@ pub fn path_operands(
             skip.extend(program_text(c));
         }
         let words = path_words(c, &skip);
-        // A word a certain reading runs that is not listed: its file cannot be placed.
-        if runs.iter().any(|r| !words.contains(r)) {
-            out.exec_unresolved = true;
-        }
         let argv = strip_wrappers(&c.argv, Strip::All);
         let Writes { targets, sources } = match argv.split_first() {
             Some((name, args)) if basename(name) == "git" => Writes {

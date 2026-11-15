@@ -626,6 +626,9 @@ fn a_lone_dash_runs_the_next_word() {
         ("bash -e - t.sh", "t.sh"),
         ("expect - t.exp", "t.exp"),
         ("expect -d - t.exp", "t.exp"),
+        // With standard input redirected, the script is still the next word.
+        ("expect - t.exp < f", "t.exp"),
+        ("bash - t.sh < f", "t.sh"),
     ] {
         let ops = operands(&d, command);
         assert!(runs(&ops, &d.cwd.join(script)), "`{command}`: {ops:?}");
@@ -650,6 +653,8 @@ fn a_certain_reading_is_resolved() {
         "source ./env.sh",
         "./build.sh",
         "perl -e 1 -- f",
+        "perl -l -- t.pl",
+        "python3 -- t.py",
         "cd /x && python3 t.py",
     ] {
         let ops = operands(&d, command);
