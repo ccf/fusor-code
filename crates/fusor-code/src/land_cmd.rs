@@ -958,6 +958,12 @@ fn landing_row(s: &Session, l: &LandingInfo) -> String {
         LandingState::Queued if landing::reconcile_settles(l) => {
             "queued (needs reconcile if its session has ended)".into()
         }
+        // Reconcile never runs a landing, so only the user lands a Final left Queued in an
+        // ended session (final review m5).
+        LandingState::Queued => format!(
+            "queued (if its session has ended, `fusor land apply {}` lands it)",
+            s.addr(l.id)
+        ),
         other => state_name(other).into(),
     };
     let mut out = format!("{}  {}  {state}\n", s.addr(l.id), kind_text(&l.kind));
@@ -1186,6 +1192,29 @@ mod tests {
         assert_eq!(
             v["refused"][0]["reason"], "an unexplained commit\u{1b}[2J",
             "{v:#}"
+        );
+    }
+
+    #[test]
+    fn a_queued_final_says_how_to_land_it() {
+        // Final review m5: reconcile never runs a landing, so a Final left Queued in an ended
+        // session waits for the user.
+        let (id, landings) = one_session(false, LandingState::Queued);
+        let found = Found {
+            sessions: vec![Session {
+                id,
+                tag: id.tag(),
+                landings,
+            }],
+            errors: vec![],
+        };
+        let text = list_text(&found);
+        assert!(
+            text.contains(
+                "b7b62539dd4b/L1  final  queued (if its session has ended, `fusor land apply \
+                 b7b62539dd4b/L1` lands it)"
+            ),
+            "{text}"
         );
     }
 
