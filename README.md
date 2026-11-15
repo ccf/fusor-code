@@ -76,8 +76,10 @@ the repo has it; otherwise Fusor refuses and lists the candidates.
 - `fusor land list [--json]` lists the repo's landings across its sessions and
   their state. A held landing shows why it is held and the flags that held it;
   a tree-moved or write-failed one shows its paths and the paths already
-  landed. It only reads the session journals: it changes nothing, and a session
-  that stopped mid-landing shows as needing reconcile.
+  landed. It only reads the session journals: it takes no lock, runs no
+  reconcile, kills nothing, and changes no journal, landing or file in your
+  tree. A session that stopped mid-landing, or is still running one, shows as
+  needing reconcile.
 - `fusor land apply <landing>` lands a held or tree-moved landing. On a
   landing held for its flags or by `--land hold`, it first prints what applying
   it approves.

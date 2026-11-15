@@ -389,12 +389,16 @@ fn land_apply_lands_a_held_final() {
     let out = land(&env, &["apply", &addr]);
     assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
     assert_eq!(user_file(&env, "a.txt").as_deref(), Some("fixed\n"));
-    // What it approved is printed before it lands.
-    assert!(
-        stdout(&out).contains("--land hold"),
-        "{}",
-        trace(&env, &out)
-    );
+    // What it approves is printed before it acts: the approval comes before the landing.
+    let text = stdout(&out);
+    let approval = text
+        .find("approves:")
+        .unwrap_or_else(|| panic!("{}", trace(&env, &out)));
+    let landed = text
+        .find(&format!("landed {addr}"))
+        .unwrap_or_else(|| panic!("{}", trace(&env, &out)));
+    assert!(approval < landed, "{text}");
+    assert!(text[approval..landed].contains("--land hold"), "{text}");
     let v = list_json(&env);
     assert_eq!(listed(&v, &addr)["state"], "landed", "{v:#}");
     // A second apply is refused, and changes nothing.
@@ -468,8 +472,11 @@ fn ambiguous_landing_id_lists_candidates() {
     assert_eq!(listed(&v, &format!("{b}/L1"))["state"], "held");
 }
 
+/// Two sessions made back to back, seconds apart (two scripted runs cannot share the mock
+/// at once). Tags of ids made in the same millisecond are pinned by fusor-store's
+/// `tags_of_ids_made_in_the_same_millisecond_differ`.
 #[test]
-fn sessions_made_in_the_same_second_have_distinct_tags() {
+fn sessions_made_back_to_back_have_distinct_tags_and_apply_acts_on_one() {
     let (env, a, b) = two_held_sessions();
     assert_ne!(a, b);
     // The text listing names both, each with its own address.
@@ -589,4 +596,40 @@ fn land_list_kills_nothing() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+// ---- an unreadable session (review m1) ----
+
+#[test]
+fn a_bare_address_is_refused_while_a_session_cannot_be_read() {
+    let (env, a, _) = two_held_sessions();
+    // The newer session's journal now says a newer Fusor wrote it, so it cannot be read.
+    let newer = lead_dirs(&env).remove(1);
+    let path = newer.join("journal.jsonl");
+    let text = fs::read_to_string(&path).unwrap();
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let last = lines.last_mut().unwrap();
+    let mut v: Value = serde_json::from_str(last).unwrap();
+    v["schema"] = json!(99);
+    *last = v.to_string();
+    fs::write(&path, lines.join("\n") + "\n").unwrap();
+    let name = newer.file_name().unwrap().to_str().unwrap().to_owned();
+    // A bare L1 and a bare revert would otherwise resolve to the readable session alone.
+    for args in [vec!["apply", "L1"], vec!["revert", "L1"], vec!["revert"]] {
+        let out = land(&env, &args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            trace(&env, &out)
+        );
+        let e = stderr(&out);
+        assert!(e.contains(&name), "{args:?}: {e}");
+        assert!(e.contains("<tag>/L<n>"), "{args:?}: {e}");
+    }
+    assert_eq!(user_file(&env, "a.txt").as_deref(), Some("broken\n"));
+    // A tagged address still works.
+    let out = land(&env, &["apply", &format!("{a}/L1")]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    assert_eq!(user_file(&env, "a.txt").as_deref(), Some("fixed\n"));
 }

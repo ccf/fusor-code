@@ -1,8 +1,10 @@
 //! `fusor land list`, `apply` and `revert` (Task 22): this repo's landings across its
 //! sessions, addressed as `<session-tag>/L<n>` (Rulings 60 and 75).
 //!
-//! `list` reads the journals only: it takes no lock, runs no reconcile, kills nothing and
-//! writes nothing. `apply` and `revert` first run reconcile without finishing merge queues,
+//! `list` reads the journals only: it takes no lock, runs no reconcile and kills nothing, and
+//! it changes no journal, landing or file in the tree. (Opening the store, as every command
+//! does, may still set its directory's mode, write a missing `store.json` or migrate an older
+//! store.) `apply` and `revert` first run reconcile without finishing merge queues,
 //! then take the target session's lock (a live session is refused) and act only through
 //! [`Landings`], as the user ([`Resolver::User`]).
 //!
@@ -329,14 +331,29 @@ async fn resolve(
             return n.code;
         }
     };
+    // A session that cannot be read may hold the landing a bare address means (review m1).
+    if addr.as_ref().is_none_or(|a| a.session_tag.is_none()) && !found.errors.is_empty() {
+        let names: Vec<String> = found
+            .errors
+            .iter()
+            .map(|(n, _)| format!("  {}", clean(n)))
+            .collect();
+        eprintln!(
+            "fusor: these sessions cannot be read, and one may hold the landing you mean; name \
+             it as <tag>/L<n>:\n{}",
+            names.join("\n")
+        );
+        return exit::USAGE;
+    }
     let session = &found.sessions[at];
     let shown = session.addr(id);
     let lock = match store.lock_session(&session.id) {
         Ok(Some(l)) => l,
         Ok(None) => {
             eprintln!(
-                "fusor: {shown} belongs to session {}, which is running: resolve it in the \
-                 running session",
+                "fusor: {shown} belongs to session {}, which another Fusor process is using: \
+                 if the session is still running, resolve it in the running session; \
+                 otherwise run this again once that process ends",
                 session.id
             );
             return exit::REFUSED;
@@ -346,6 +363,27 @@ async fn resolve(
             return exit::FAILED;
         }
     };
+    // Reconcile skipped the target if its lock was taken then (review m2): read it again
+    // under the lock, and act only on a session reconcile settled.
+    let reread = match store.read_journal(&session.id) {
+        Ok(r) => {
+            let entries: Vec<JournalEntry> = r.into_iter().map(|r| r.entry).collect();
+            landing::journal_landings(&entries).map_err(|e| e.to_string())
+        }
+        Err(e) => Err(e.to_string()),
+    };
+    match reread {
+        Ok(now) => {
+            if let Some(why) = unreconciled(&session.id, &report.live, &now) {
+                eprintln!("fusor: {shown}: {why}");
+                return exit::REFUSED;
+            }
+        }
+        Err(e) => {
+            eprintln!("fusor: session {}: {}", session.id, clean(&e));
+            return exit::FAILED;
+        }
+    }
     let (fusor_dir, user) = (repo.launch.paths.fusor_dir.clone(), repo.user.clone());
     let harness =
         match tokio::task::spawn_blocking(move || HarnessRepo::open_or_create(&fusor_dir, &user))
@@ -395,6 +433,16 @@ async fn resolve(
             }
         }
     }
+}
+
+/// Why the locked `target` must not be acted on yet: reconcile found it in use (`live`), or
+/// its journal, read again under the lock, still has something to settle.
+fn unreconciled(target: &SessionId, live: &[String], now: &JournalLandings) -> Option<String> {
+    let skipped = live.iter().any(|l| *l == target.to_string());
+    (skipped || now.needs_reconcile).then(|| {
+        "the session was busy while reconcile ran, so it is not settled yet; run this again"
+            .to_owned()
+    })
 }
 
 /// What applying a Held landing approves (Ruling 72): the hold's own flags, and, since the
@@ -761,8 +809,9 @@ fn list_text(found: &Found) -> String {
         if s.landings.needs_reconcile {
             any = true;
             out.push_str(&format!(
-                "session {}: needs reconcile, which `fusor land apply` and `fusor land revert` \
-                 run first\n",
+                "session {}: needs reconcile, or is still running: a running session settles \
+                 this itself; otherwise `fusor land apply` and `fusor land revert` reconcile it \
+                 first\n",
                 s.tag
             ));
         }
@@ -809,6 +858,54 @@ mod tests {
         assert_eq!(clean("x\ny\r"), "x\\u{a}y\\u{d}");
         assert_eq!(clean("evil\u{202e}txt.exe"), "evil\\u{202e}txt.exe");
         assert_eq!(clean("a\\u{1b}"), "a\\\\u{1b}");
+    }
+
+    fn one_session(needs_reconcile: bool, state: LandingState) -> (SessionId, JournalLandings) {
+        let id: SessionId = "01a1c359-100f-733b-a26c-b7b62539dd4b".parse().unwrap();
+        let landings = JournalLandings {
+            landings: vec![LandingInfo {
+                id: LandingId(1),
+                kind: LandingKind::Final {
+                    tip: fusor_protocol::task::GitSha::parse(&"a".repeat(40)).unwrap(),
+                    tasks: vec![],
+                },
+                state,
+                flags: vec![],
+                landed: vec![],
+            }],
+            needs_reconcile,
+        };
+        (id, landings)
+    }
+
+    #[test]
+    fn a_target_nobody_reconciled_is_refused_as_busy() {
+        // Review m2: reconcile found the target live, or the journal re-read under the lock
+        // still has something to settle.
+        let (id, settled) = one_session(false, LandingState::Held(HoldReason::Requested));
+        let (_, open) = one_session(true, LandingState::Interrupted);
+        assert!(unreconciled(&id, &[], &settled).is_none());
+        let busy = unreconciled(&id, &[id.to_string()], &settled).unwrap();
+        assert!(busy.contains("run this again"), "{busy}");
+        let busy = unreconciled(&id, &["other".into()], &open).unwrap();
+        assert!(busy.contains("run this again"), "{busy}");
+        assert!(unreconciled(&id, &["other".into()], &settled).is_none());
+    }
+
+    #[test]
+    fn needs_reconcile_allows_for_a_running_session() {
+        // Review m5: `list` cannot tell a running session, which apply and revert refuse.
+        let (id, landings) = one_session(true, LandingState::Interrupted);
+        let found = Found {
+            sessions: vec![Session {
+                id,
+                tag: id.tag(),
+                landings,
+            }],
+            errors: vec![],
+        };
+        let text = list_text(&found);
+        assert!(text.contains("still running"), "{text}");
     }
 
     #[test]
