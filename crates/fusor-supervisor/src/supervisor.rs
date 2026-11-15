@@ -3243,9 +3243,6 @@ pub(crate) fn cut_notes(notes: &str, words: usize, chars: usize) -> (String, boo
     (out.trim_end().to_owned(), cut)
 }
 
-/// Whether what a Report Done reap left refuses the capture (Rulings 73 and 87): a process
-/// still in the task directory, a kill that failed, or a process of the user that cannot be
-/// inspected and started since the task was claimed.
 /// The `ProcessLeftover` records of task `id`'s reap: what was spared or could not be killed,
 /// and, with `unreadable`, the unreadable processes that may be the task's. One that cannot be
 /// (another Fusor's, say) is no leftover of the task.
@@ -3284,6 +3281,9 @@ pub(crate) fn task_unreadable(reaped: &reap::Reaped) -> impl Iterator<Item = &re
     reaped.unreadable.iter().filter(|u| u.may_be_task)
 }
 
+/// Whether what a Report Done reap left refuses the capture (Rulings 73 and 87): a process
+/// still in the task directory, a kill that failed, or a process of the user that cannot be
+/// inspected, may be the task's and started since the task was claimed.
 pub(crate) fn refuses_capture(reaped: &reap::Reaped, claimed_at: SystemTime) -> bool {
     !reaped.spared.is_empty()
         || !reaped.failed.is_empty()

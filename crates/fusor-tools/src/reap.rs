@@ -581,6 +581,7 @@ struct Proc {
     zombie: bool,
     start: u64,
     guard: bool,
+    pgrp: i32,
 }
 
 fn os_proc(pid: i32) -> Option<Proc> {
@@ -589,6 +590,7 @@ fn os_proc(pid: i32) -> Option<Proc> {
         zombie: i.zombie,
         start: i.start,
         guard: i.guard,
+        pgrp: i.pgrp,
     })
 }
 
@@ -625,8 +627,10 @@ fn fusor_chain(me: i32, procs: &dyn Fn(i32) -> Option<Proc>) -> Option<Vec<i32>>
 /// 1. it descends from this Fusor (`me`);
 /// 2. it looks like an orphan a task could have left: its parent is init, or an ancestor of
 ///    this Fusor where a subreaper such as `systemd --user` adopts orphans. Fusor's own
-///    parent never counts, and wins over the init clause when it is init: the shell, script,
-///    test binary or container entry point that started this Fusor starts its siblings too;
+///    parent never counts: the shell, script or test binary that started this Fusor starts
+///    its siblings too. When that parent is init (a container's entry script, or
+///    `nohup fusor -p &` once its shell has exited), only a child of init in Fusor's own
+///    process group is a sibling; one in another group counts;
 /// 3. it cannot be decided: a stat that cannot be read, a loop, the bound, a parent younger
 ///    than its child (a reused pid), or Fusor's own chain unread (`chain` is `None`). An
 ///    undecided walk is tried once more (an ancestor may have exited meanwhile), then counts.
@@ -639,15 +643,14 @@ fn fusor_chain(me: i32, procs: &dyn Fn(i32) -> Option<Proc>) -> Option<Vec<i32>>
 /// Accepted gaps, all closed by plan 2's cgroup membership, which replaces this heuristic
 /// (`/proc/<pid>/cgroup` stays readable for a non-dumpable process):
 /// - a deliberately non-dumpable task process that daemonises is missed when it is adopted
-///   by Fusor's own parent (Fusor started directly by a subreaper or by init), or when
+///   by Fusor's own parent when that is a subreaper other than init, or by init in Fusor's
+///   own process group, or when
 ///   another daemon starts it for the task (`systemd-run`, a container runtime), or when it
 ///   takes the guard's name and leads its own session and group;
 /// - a non-dumpable child of a live orphaned intermediate (a task's double fork whose middle
 ///   process is still running under an unrelated parent) is judged unrelated until that
 ///   intermediate dies; the scans then see it under init, and [`merge_unreadable`] keeps
 ///   that later judgement;
-/// - a guard is unreadable and not yet renamed for the moment between its fork and its
-///   `prctl(PR_SET_NAME)`, so a scan in that window counts another Fusor's guard.
 fn may_be_task(
     pid: i32,
     me: i32,
@@ -686,10 +689,24 @@ fn classify(p: &Proc, me: i32, chain: &[i32], procs: &dyn Fn(i32) -> Option<Proc
     if p.ppid == me {
         return Ancestry::Ours;
     }
-    if chain.first() == Some(&p.ppid) || p.ppid <= 0 {
-        // A sibling of this Fusor; or a parent outside the pid namespace, which reparenting
-        // never reaches (a `docker exec`'d process).
+    if p.ppid <= 0 {
+        // A parent outside the pid namespace, which reparenting never reaches (a
+        // `docker exec`'d process).
         return Ancestry::Unrelated;
+    }
+    if chain.first() == Some(&p.ppid) {
+        if p.ppid != 1 {
+            // A sibling of this Fusor.
+            return Ancestry::Unrelated;
+        }
+        // Fusor's parent is init, where every orphan lands too: only a child of init in
+        // Fusor's own process group (an entry script's sibling) is unrelated, since a task's
+        // processes run in groups of their own.
+        return match procs(me) {
+            Some(m) if m.pgrp == p.pgrp => Ancestry::Unrelated,
+            Some(_) => Ancestry::Ours,
+            None => Ancestry::Unknown,
+        };
     }
     if p.ppid == 1 || chain.contains(&p.ppid) {
         return Ancestry::Ours;
@@ -944,6 +961,12 @@ pub(crate) fn cwd_of(pid: i32) -> Option<std::path::PathBuf> {
     os::cwd(pid)
 }
 
+/// `pid`'s parent and whether it shows the guard fingerprint (tests).
+#[cfg(test)]
+pub(crate) fn parent_and_guard_of(pid: Pid) -> Option<(i32, bool)> {
+    os::info(pid.as_raw_nonzero().get()).map(|i| (i.ppid, i.guard))
+}
+
 /// Fusor's own pid and its live guards.
 fn skipped() -> HashSet<i32> {
     let mut skip = live_guards();
@@ -988,6 +1011,7 @@ fn parse_stat(stat: &str, uid: u32) -> Option<Info> {
         guard: comm.as_bytes() == crate::guard::GUARD_NAME.to_bytes()
             && session == pid
             && pgrp == pid,
+        pgrp,
     })
 }
 
@@ -1003,6 +1027,8 @@ struct Info {
     /// Whether it shows a guard's fingerprint (Linux): comm `task-guard`, and the leader of
     /// its own session and group, as [`crate::guard`] makes it.
     guard: bool,
+    /// Its process group (Linux).
+    pgrp: i32,
 }
 
 #[cfg(target_os = "macos")]
@@ -1078,6 +1104,7 @@ mod os {
             ppid: i.pbi_ppid as i32,
             // macOS never judges a process by its place in the tree.
             guard: false,
+            pgrp: 0,
         })
     }
 
@@ -1475,6 +1502,7 @@ mod tests {
                     zombie,
                     start: 0,
                     guard: false,
+                    pgrp: 0,
                 })
         }
     }
@@ -1556,6 +1584,40 @@ mod tests {
     }
 
     #[test]
+    fn under_init_as_fusors_parent_only_fusors_own_group_is_unrelated() {
+        // Fusor started by init (a container's entry script, `nohup fusor -p &` once its
+        // shell exits): a child of init in Fusor's process group is an entry-script sibling;
+        // one in another group may be a task's orphan, since task processes run in their own
+        // groups (PR #58 re-check).
+        let row = |pid, ppid, pgrp| {
+            (
+                pid,
+                super::Proc {
+                    ppid,
+                    zombie: false,
+                    start: 0,
+                    guard: false,
+                    pgrp,
+                },
+            )
+        };
+        let rows = [
+            row(ME, 1, 77),
+            row(101, 1, 77),
+            row(102, 1, 88),
+            row(200, ME, 200),
+        ];
+        let procs = lookup(&rows);
+        assert!(!judge(&procs, 101), "a sibling in Fusor's group");
+        assert!(judge(&procs, 102), "an orphan in another group");
+        assert!(judge(&procs, 200), "a descendant");
+        // Fusor's own group cannot be read: undecided, so it counts.
+        let rows = [row(101, 1, 77)];
+        let chain = [1];
+        assert!(super::may_be_task(101, ME, Some(&chain), &lookup(&rows)));
+    }
+
+    #[test]
     fn a_process_of_an_unrelated_tree_does_not_count() {
         // 600 under 1, 700 under the user manager at 5: neither is a possible orphan (their
         // parents are not where an orphan lands), and neither descends from Fusor.
@@ -1581,6 +1643,7 @@ mod tests {
                         zombie: z,
                         start: 0,
                         guard: false,
+                        pgrp: 0,
                     },
                 )
             })
@@ -1593,6 +1656,7 @@ mod tests {
                     zombie: false,
                     start,
                     guard,
+                    pgrp: 0,
                 },
             )
         }));
