@@ -5089,6 +5089,36 @@ fn tmux_run_shell_reads_its_command() {
     }
 }
 
+/// PR #68 review: tmux expands formats in `run-shell` and `if-shell` commands, so a format
+/// can hold a command (a buffer, a pane title, an option) the reading never sees, and an
+/// `E:` format expands its value again, where a `#(...)` runs. Which commands expand is not
+/// modelled: any `#{` in any argument, and a short alias such as `#T` in a command tmux
+/// runs, leave the line unjudged. Checked against tmux 3.8, where `##` is a literal `#`.
+#[test]
+fn tmux_formats_are_unread() {
+    for cmd in [
+        "tmux set-buffer 'git push'; tmux run-shell '#{buffer_sample}'",
+        "tmux run-shell '#{buffer_sample}'",
+        "tmux new -d '#{pane_title}'",
+        "tmux run-shell 'echo #{session_name}'",
+        "tmux run-shell 'echo ##{session_name}'",
+        "tmux run-shell 'myscript.sh #{1}' foo",
+        "tmux run-shell '#T'",
+        "tmux run-shell 'echo #S'",
+        "tmux splitw -d 'echo #W'",
+        "tmux -c '#{pane_title}'",
+        "tmux display-message -p '#{E:pane_title}'",
+        "tmux ls -F '#{session_name}'",
+    ] {
+        assert_sticky(cmd);
+        assert_never_allowed_under(cmd, &["Bash(tmux:*)"]);
+    }
+    // A `#` tmux copies as it is: a shell comment, or one not before a letter or brace.
+    let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+    assert_bash(&p, "tmux new -d 'make # build'", "allow");
+    assert_bash(&p, "tmux new -d 'echo #1'", "allow");
+}
+
 #[test]
 fn tmux_send_keys_is_a_sticky_ask() {
     for cmd in [

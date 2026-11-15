@@ -6,9 +6,10 @@
 //! `paste-buffer` type into a pane, and screen's `-X stuff` (and the screen commands that
 //! can do the same) into a window: what is typed runs in whatever shell is there, so these
 //! are in the Denied class. Every other tmux command that runs shell or tmux commands this
-//! policy does not read (`if-shell`, `pipe-pane`, `bind-key`, hooks, options, a `#(...)`
-//! in a format, a sourced file or a config file other than `/dev/null` given by `-f`), or
-//! a word this reading does not know, leaves the command unjudged. Detection is broad: a
+//! policy does not read (`if-shell`, `pipe-pane`, `bind-key`, hooks, options, a format's
+//! `#(...)` or `#{...}` in any argument or a `#T`-style alias in a command it runs, a sourced
+//! file or a config file other than `/dev/null` given by `-f`), or a word this reading does
+//! not know, leaves the command unjudged. Detection is broad: a
 //! command name tmux would refuse as ambiguous or unknown is unjudged too, since a
 //! configured alias may name anything.
 
@@ -268,8 +269,10 @@ fn sequence(args: &[String]) -> Vec<Vec<String>> {
 /// What `tmux args` runs.
 pub(crate) fn tmux(args: &[String]) -> Tmux {
     let mut out = Tmux::default();
-    // A format's `#(...)` runs a shell command, in any argument of any command.
-    if args.iter().any(|a| a.contains("#(")) {
+    // A format's `#(...)` runs a shell command, in any argument of any command, and a
+    // `#{...}` may hold one (a buffer, a pane title, an option) that `run-shell` runs or an
+    // `E:` expands again. Which commands expand formats is not modelled.
+    if args.iter().any(|a| a.contains("#(") || a.contains("#{")) {
         out.unread = true;
     }
     let global = getopt(args, GLOBAL);
@@ -337,7 +340,18 @@ pub(crate) fn tmux(args: &[String]) -> Tmux {
             }
         }
     }
+    // A short alias such as `#T` (a pane title) expands too, in a command tmux runs.
+    out.unread |= out.scripts.iter().any(|(s, _)| has_alias(s));
     out
+}
+
+/// Whether a script holds `#` before an ASCII letter, which tmux may expand as a short
+/// format alias. Read broadly: every letter, and a `##` escape too.
+fn has_alias(script: &str) -> bool {
+    script
+        .as_bytes()
+        .windows(2)
+        .any(|w| w[0] == b'#' && w[1].is_ascii_alphabetic())
 }
 
 /// screen commands known to run nothing: no keystrokes, program or screen command, now or
