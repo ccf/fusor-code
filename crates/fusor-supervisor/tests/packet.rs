@@ -1805,3 +1805,42 @@ fn private_key_straddling_a_page_boundary_is_redacted_on_both_pages() {
     .unwrap();
     assert_eq!(to_end.text, whole.text);
 }
+
+#[test]
+fn a_path_named_like_a_secret_is_omitted_not_dropped() {
+    // A path holding a PEM header makes its section's redaction swallow the rest of the
+    // section, its hunks included. The path is still listed, in `omitted`, so the change is
+    // never hidden from the packet, even in a full one.
+    let fx = Fx::new();
+    let name = format!("keys/{}", ["-----BEGIN RSA ", "PRIVATE KEY-----"].concat());
+    let head = fx.commit(
+        &fx.base,
+        &[
+            (name.as_str(), Some("let x = run_anything();\n")),
+            ("src/a.rs", Some("a\n")),
+        ],
+    );
+    let b = brief(&["src/a.rs"], &["true"], false);
+    for sample in [false, true] {
+        let (p, bytes) = packet::build(
+            &fx.h,
+            &fx.base,
+            &head,
+            &b,
+            &[],
+            sample,
+            &Limits::default(),
+            &Scanner::empty(),
+        )
+        .unwrap();
+        assert!(
+            p.omitted.iter().any(|o| o.path == Path::new(&name)),
+            "sample={sample}: {:?}",
+            p.omitted
+        );
+        assert!(p.hunks.iter().all(|h| h.path == Path::new("src/a.rs")));
+        assert!(p.hunks.iter().any(|h| h.path == Path::new("src/a.rs")));
+        let stored = String::from_utf8(bytes).unwrap();
+        assert!(!stored.contains("run_anything"), "{stored}");
+    }
+}

@@ -1972,9 +1972,16 @@ impl Walker<'_, '_> {
         Ok(Some(true))
     }
 
-    /// Flags `path` [`Flag::SecretContent`] if its blob, as streamed, held a hit.
+    /// Flags `path` [`Flag::SecretContent`] if its blob, as streamed, held a hit, or if the
+    /// path itself does: a path holding a PEM header swallows its file's part of a redacted
+    /// diff, so the review packet cannot show what the file holds.
     fn flag_secret(&mut self, path: &[u8], scan: SecretScan) {
-        if let Some(kind) = scan.finish() {
+        let in_path = || {
+            let s = self.scanner?;
+            let hits = s.redact(&String::from_utf8_lossy(path)).hits;
+            hits.into_iter().next().map(|h| h.kind)
+        };
+        if let Some(kind) = scan.finish().or_else(in_path) {
             self.flag(Flag::SecretContent {
                 path: path_buf(path),
                 kind,

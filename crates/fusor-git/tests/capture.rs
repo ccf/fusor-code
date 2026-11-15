@@ -1501,6 +1501,25 @@ fn capture_flags_a_new_file_holding_a_secret() {
 }
 
 #[test]
+fn capture_flags_a_new_file_whose_path_scans_as_a_secret() {
+    // A path holding a PEM header swallows its file's part of a redacted diff, so the
+    // review packet cannot show what it holds: the path is flagged, and the landing held.
+    let env = setup(&[]);
+    let name = format!("keys/{}", ["-----BEGIN RSA ", "PRIVATE KEY-----"].concat());
+    env.write(&name, b"let x = run_anything();\n");
+    env.write("plain.txt", b"nothing to see here\n");
+    let c = env
+        .capture_scanned(Caps::default(), &Scanner::empty())
+        .unwrap();
+    assert_eq!(
+        secret_flags(&c),
+        vec![(name.clone(), "private_key".to_owned())],
+        "{:?}",
+        c.flags
+    );
+}
+
+#[test]
 fn capture_does_not_flag_an_unchanged_file() {
     let key = fake_aws_key();
     let held = format!("aws_access_key_id = {key}\n");

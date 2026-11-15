@@ -74,7 +74,9 @@ impl From<GitError> for PacketError {
 /// `limits.packet_inline_chars`; a path whose hunks do not fit, and every other path, goes
 /// in `omitted`. Any flag, or `sample`, makes the packet `full`: every hunk is inlined. In
 /// either case lockfiles, binary changes and the files that the base commit's `.gitattributes`
-/// marks `linguist-generated` or `-diff` are never inlined (Ruling 23). Over the hard limit
+/// marks `linguist-generated` or `-diff` are never inlined (Ruling 23). A path whose part's
+/// redaction swallowed a hunk is listed in `omitted` as well, so it never drops out of the
+/// packet. Over the hard limit
 /// (`diff_max_lines` or `diff_max_bytes`) it is [`PacketError::TooLarge`].
 #[allow(clippy::too_many_arguments)]
 pub fn build(
@@ -149,7 +151,7 @@ pub fn build(
     let mut used = 0usize;
     for s in order {
         let lines = counted.get(s.path.as_path()).copied().unwrap_or(0);
-        if s.hunks.is_empty() && !s.binary {
+        if s.hunks.is_empty() && !s.binary && !s.hidden {
             continue; // nothing to read: a mode change or an empty file
         }
         // Only text halves have hunks: a binary half (of a type change too) is never inlined,
@@ -175,7 +177,7 @@ pub fn build(
             continue;
         }
         used += size;
-        if s.binary {
+        if s.binary || s.hidden {
             omitted.push(Omitted {
                 path: s.path.clone(),
                 lines,
@@ -269,6 +271,9 @@ struct Section {
     hunks: Vec<(String, String)>,
     /// Whether a half of it (both, for a type change) is a binary patch.
     binary: bool,
+    /// Whether its redaction swallowed a hunk's `@@` line (a path holding a PEM header does),
+    /// so its hunks do not show all of the change: it is listed in `omitted` too.
+    hidden: bool,
 }
 
 /// Where each section of a `diff-tree -p` patch starts: at each line beginning
@@ -301,7 +306,14 @@ fn sections(patch: &[u8], scanner: &Scanner) -> Result<Vec<Section>, GitError> {
             argv: vec!["diff-tree".into(), "-p".into()],
             detail: String::from_utf8_lossy(first).into_owned(),
         })?;
-        let text = scanner.redact(&String::from_utf8_lossy(raw)).text;
+        let raw_text = String::from_utf8_lossy(raw);
+        let text = scanner.redact(&raw_text).text;
+        let hunk_lines = |t: &str| {
+            t.split_inclusive('\n')
+                .filter(|l| l.starts_with("@@ "))
+                .count()
+        };
+        let hidden = hunk_lines(&text) < hunk_lines(&raw_text);
         let mut hunks: Vec<(String, String)> = Vec::new();
         let mut binary = false;
         for line in text.split_inclusive('\n') {
@@ -320,12 +332,14 @@ fn sections(patch: &[u8], scanner: &Scanner) -> Result<Vec<Section>, GitError> {
                 last.text.push_str(&text);
                 last.hunks.extend(hunks);
                 last.binary |= binary;
+                last.hidden |= hidden;
             }
             _ => out.push(Section {
                 path,
                 text,
                 hunks,
                 binary,
+                hidden,
             }),
         }
     }
