@@ -1063,6 +1063,17 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     }
 
     // 3. Secret paths in any word or redirect target.
+    //
+    // Whether Bash may glob-expand a word is judged for the whole line, not per command.
+    // A redirect target may sit outside the command it applies to (`cmd < w`, `{ ...; } < w`),
+    // and a quoted word reaches pathname expansion through any unquoted expansion later in
+    // the line (`x='w'; cat $x`, `for f in 'w'`, `$(echo 'w')`, `sh -c 'cat $X'`). Each
+    // Bash call is a fresh `bash -c`, so nothing carries in from an earlier line. A line
+    // in which no word or redirect target holds an expansion or an unquoted glob
+    // character globs nothing, and its words are checked as the literals they are.
+    let may_glob = cmds
+        .iter()
+        .any(|c| c.non_literal || c.redirects.iter().any(|r| !r.literal));
     let mut brace_overflow: Option<String> = None;
     for c in &cmds {
         let words = c
@@ -1083,7 +1094,7 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                     )
                 });
             }
-            match word_secrecy(cx, w, &cwds, c.non_literal) {
+            match word_secrecy(cx, w, &cwds, may_glob) {
                 Secrecy::Secret if has_expansion(w) => {
                     return Outcome::Deny(format!(
                         "`{}` names {w}, a path known only at run time that may be a secret path; this is never allowed",
@@ -1168,7 +1179,7 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
             if path.is_empty() {
                 continue;
             }
-            match word_secrecy(cx, &path, &rev_bases, c.non_literal) {
+            match word_secrecy(cx, &path, &rev_bases, may_glob) {
                 Secrecy::Secret => {
                     return Outcome::Deny(format!(
                         "`{}` reads the secret path {path} from git; this is never allowed",
@@ -2544,9 +2555,10 @@ fn git_dirs(cx: &Ctx, c: &SimpleCommand, cwds: &[PathBuf]) -> GitDirs {
 /// Brace expansions larger than this ask rather than being checked word by word.
 const BRACE_LIMIT: usize = 1024;
 
-/// `may_glob`: some word of the command holds an unquoted glob character, so this one
-/// may be glob-expanded. Otherwise every word was quoted or escaped where it holds one,
-/// Bash expands none, and the `.fusorignore` check reads each as the literal it is.
+/// `may_glob`: some word or redirect target of the command line holds an expansion or an
+/// unquoted glob character, so this one may be glob-expanded, where it stands or through
+/// an expansion it reaches. Otherwise Bash expands nothing in the line, and the
+/// `.fusorignore` check reads each word as the literal it is.
 fn word_secrecy(cx: &Ctx, word: &str, cwds: &[PathBuf], may_glob: bool) -> Secrecy {
     // Brace expansion first: `.{e,x}nv` is `.env` and `.xnv`. A larger one asks (above).
     let Some(words) = expand_braces(word, BRACE_LIMIT) else {

@@ -86,6 +86,12 @@ pub enum ListOp {
 pub struct Redirect {
     pub op: String,
     pub target: String,
+    /// Its target is a literal word: no expansion or substitution, no unquoted glob
+    /// character and no brace expansion, so Bash expands nothing in it. A heredoc's
+    /// delimiter is always literal. Whatever command the redirect applies
+    /// to, an enclosing compound statement's or function's included, its
+    /// [`SimpleCommand::non_literal`] does not say this.
+    pub literal: bool,
 }
 
 impl Redirect {
@@ -1259,10 +1265,10 @@ impl<'s> Walker<'s> {
             "list" => return self.list(node, redirects),
             "declaration_command" | "unset_command" => return self.declaration(node, redirects),
             "variable_assignment" => {
-                let a = self.assignment(node);
+                let assignments = self.assignments(node);
                 let non_literal = !self.assignment_literal(node);
                 self.push(SimpleCommand {
-                    assignments: vec![a],
+                    assignments,
                     redirects: redirects.to_vec(),
                     non_literal,
                     ..Default::default()
@@ -1272,7 +1278,7 @@ impl<'s> Walker<'s> {
             "variable_assignments" => {
                 let assignments = named_children(node)
                     .filter(|c| c.kind() == "variable_assignment")
-                    .map(|c| self.assignment(c))
+                    .flat_map(|c| self.assignments(c))
                     .collect();
                 let non_literal = named_children(node)
                     .filter(|c| c.kind() == "variable_assignment")
@@ -1595,9 +1601,8 @@ impl<'s> Walker<'s> {
         for &child in &children {
             match child.kind() {
                 "variable_assignment" => {
-                    let a = self.assignment(child);
                     c.non_literal |= !self.assignment_literal(child);
-                    c.assignments.push(a);
+                    c.assignments.extend(self.assignments(child));
                 }
                 "file_redirect" | "heredoc_redirect" | "herestring_redirect" => {
                     c.non_literal |= !self.redirect_literal(child);
@@ -1676,7 +1681,7 @@ impl<'s> Walker<'s> {
                     c.non_literal |= !self.assignment_literal(child);
                     let (name, value) = self.assignment(child);
                     c.argv.push(format!("{name}={value}"));
-                    c.assignments.push((name, value));
+                    c.assignments.extend(self.assignments(child));
                 }
                 "file_redirect" | "heredoc_redirect" | "herestring_redirect" => {
                     c.non_literal |= !self.redirect_literal(child);
@@ -1753,6 +1758,23 @@ impl<'s> Walker<'s> {
         }
     }
 
+    /// An assignment as written, then one per element of an array value (`a=(x y)`), so
+    /// each element, which Bash expands as a word, is checked as a path, as `for` values are.
+    fn assignments(&self, node: Node) -> Vec<(String, String)> {
+        let whole = self.assignment(node);
+        let elements: Vec<(String, String)> = node
+            .child_by_field_name("value")
+            .filter(|v| v.kind() == "array")
+            .map(|v| {
+                named_children(v)
+                    .filter(|e| e.kind() != "comment")
+                    .map(|e| (whole.0.clone(), self.word(e)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        [vec![whole], elements].concat()
+    }
+
     fn assignment(&self, node: Node) -> (String, String) {
         let name = node
             .child_by_field_name("name")
@@ -1824,6 +1846,7 @@ impl<'s> Walker<'s> {
                 Redirect {
                     op: op.to_owned(),
                     target,
+                    literal: true,
                 }
             }
             "herestring_redirect" => {
@@ -1834,6 +1857,7 @@ impl<'s> Walker<'s> {
                 Redirect {
                     op: "<<<".to_owned(),
                     target,
+                    literal: self.redirect_literal(node),
                 }
             }
             _ => {
@@ -1848,7 +1872,11 @@ impl<'s> Walker<'s> {
                     .child_by_field_name("destination")
                     .map(|d| self.word(d))
                     .unwrap_or_default();
-                Redirect { op, target }
+                Redirect {
+                    op,
+                    target,
+                    literal: self.redirect_literal(node),
+                }
             }
         }
     }

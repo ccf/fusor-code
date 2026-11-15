@@ -5771,4 +5771,127 @@ mod fusorignore {
         assert_eq!(applied, overlay.apply(&base, None));
         assert_ne!(applied, base);
     }
+
+    /// Bash glob-expands more than the words inside a simple command: a redirect target
+    /// wherever the redirect sits (on the command, a group, a subshell, a loop, an `if`, a
+    /// function or `[[ ]]`), and the value of any unquoted expansion, which may carry a
+    /// quoted word from an assignment, a `for` list, an array or a substitution. Each of
+    /// these reads a listed file in `/bin/bash -c`; each is denied as listed, in default
+    /// mode and in bypass, attended or not. What the parse cannot read at all
+    /// (process substitution) is never allowed, and denied unattended.
+    #[test]
+    fn a_glob_bash_expands_anywhere_in_the_line_is_never_allowed() {
+        let fx = Fx::new();
+        let listed = [
+            // Redirect targets, on the command and on every compound statement.
+            "cat < secr*",
+            "cat <secret[.]yaml",
+            "cat < [s]ecret.yaml",
+            "cat < [[:alpha:]]ecret.yaml",
+            "head -n5 <p*/k?y",
+            "cat 0<secr*",
+            "exec 3< secr*; cat <&3",
+            "echo x > secr*",
+            "cat ok.txt 2>secr*",
+            "{ cat; } < secr*",
+            "( cat ) < secr*",
+            "while read l; do echo $l; done < secr*",
+            "for i in 1; do cat; done < secr*",
+            "if true; then cat; fi < secr*",
+            "f() { cat; } < secr*; f",
+            "f() { cat; }; f < secr*",
+            "[[ -n x ]] < secr*",
+            "case x in x) cat < secr*;; esac",
+            // Nested shells, substitutions and heredoc bodies.
+            "bash -c 'cat < secr*'",
+            "sh -c 'cat < secr*'",
+            "eval 'cat < secr*'",
+            "echo $(cat < secr*)",
+            "cat <<EOF\n$(cat < secr*)\nEOF",
+            "find . -name ok.txt -exec sh -c 'cat < secr*' \\;",
+            "echo ok.txt | xargs sh -c 'cat < secr*'",
+            // A quoted word that reaches an unquoted expansion later in the line.
+            "x='secr*'; cat $x",
+            "x=\"secr*\"; cat $x",
+            "for f in 'secr*'; do cat $f; done",
+            "cat $(echo 'secr*')",
+            "cat `echo 'secr*'`",
+            "a=('secr*'); cat $a",
+            "export X='secr*'; sh -c 'cat $X'",
+            "declare X='secr*'; cat $X",
+            "f() { local X='secr*'; cat $X; }; f",
+            "env X='secr*' sh -c 'cat $X'",
+            "X='secr*' sh -c 'cat $X'",
+            "x='p*/k?y'; head -n5 < $x",
+            // A quoted word in a line where Bash expands some word is read broadly.
+            "cat 'secret[.]yaml' < ok*",
+        ];
+        let held = [
+            // tree-sitter does not read `<>`.
+            "cat <> secr*",
+            "cat <(cat secr*)",
+            "diff <(cat < secr*) ok.txt",
+            "echo x > >(cat secr*)",
+        ];
+        let mut wrong = Vec::new();
+        for (mode, unattended) in [
+            (PermissionMode::Default, false),
+            (PermissionMode::BypassPermissions, false),
+            (PermissionMode::BypassPermissions, true),
+        ] {
+            let lead = fx.lead(mode, unattended);
+            let worker = fx.worker_of(&lead);
+            for (who, p, cwd) in [("lead", &lead, &fx.user), ("worker", &worker, &fx.work)] {
+                let at = format!("{who} in {mode:?}, unattended {unattended}");
+                for cmd in listed {
+                    match decide(p, "Bash", json!({ "command": cmd }), cwd) {
+                        Decision::Deny { reason } if reason.contains("listed in .fusorignore") => {}
+                        got => wrong.push(format!("{cmd:?} {at}: {got:?}")),
+                    }
+                }
+                for cmd in held {
+                    let got = decide(p, "Bash", json!({ "command": cmd }), cwd);
+                    let ok = if unattended {
+                        matches!(got, Decision::Deny { .. })
+                    } else {
+                        got != Decision::Allow
+                    };
+                    if !ok {
+                        wrong.push(format!("{cmd:?} {at}: {got:?}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A line in which Bash expands no word (every glob character quoted, no expansion
+    /// anywhere, a here-string's word, which Bash never globs) is decided as with nothing
+    /// listed, redirects included.
+    #[test]
+    fn a_line_bash_expands_nothing_in_is_decided_as_without_patterns() {
+        let fx = Fx::new();
+        for (mode, unattended) in [
+            (PermissionMode::Default, false),
+            (PermissionMode::BypassPermissions, false),
+            (PermissionMode::BypassPermissions, true),
+        ] {
+            let lead = fx.lead(mode, unattended);
+            let worker = fx.worker_of(&lead);
+            for (p, cwd) in [(&lead, &fx.user), (&worker, &fx.work)] {
+                for cmd in [
+                    "cat < 'x[y'",
+                    "cat < 'secr*'",
+                    "cat < \"[s]ecret.yaml\"",
+                    "cat <<< secr*",
+                    "{ cat; } < 'ok.txt'",
+                    "python3 -c 'x = []' < ok.txt",
+                    "x='[]'; echo \"$x\"",
+                ] {
+                    let (got, base) = with_and_without(p, cmd, cwd);
+                    assert_eq!(got, base, "{cmd} in {mode:?}, unattended {unattended}");
+                }
+            }
+        }
+    }
 }
