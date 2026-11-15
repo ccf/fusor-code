@@ -45,6 +45,11 @@ pub struct ResultRow {
     pub delegation_share: Option<f64>,
     /// The error class a row had before grading replaced it with `not_graded`.
     pub prior_error_class: Option<String>,
+    /// Whether the agent ran with `--approve-exec-config` (Ruling 68): its result's
+    /// `fusor.approve_exec_config`, else the runner's option.
+    pub approve_exec_config: bool,
+    /// The result's `fusor.delegation`: `on`, `off: --no-delegate` or `off: <reason>`.
+    pub delegation: Option<String>,
 }
 
 impl ResultRow {
@@ -68,6 +73,8 @@ impl ResultRow {
             takeover_rate: None,
             delegation_share: None,
             prior_error_class: None,
+            approve_exec_config: false,
+            delegation: None,
         }
     }
 }
