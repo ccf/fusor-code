@@ -2474,9 +2474,8 @@ impl Supervisor {
             Some(&|m: &str, id: (u64, u64), b: (i64, u32)| self.journal_mark(m, id, b)),
         )
         .await;
-        if token.is_cancelled() {
-            return None;
-        }
+        // A cancelled run's leftovers and cleanup errors are journalled all the same, as the
+        // final gates journal theirs (final review m2); only its result is dropped.
         for f in r
             .leftovers
             .iter()
@@ -2503,6 +2502,9 @@ impl Supervisor {
                 n,
                 error: e.clone(),
             });
+        }
+        if token.is_cancelled() {
+            return None;
         }
         Some(r)
     }

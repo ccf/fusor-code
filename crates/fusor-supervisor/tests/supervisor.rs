@@ -1841,6 +1841,16 @@ async fn a_failed_gate_run_journal_write_runs_nothing() {
 
 /// Starts a task whose gate runs `sleep 300`, and returns once the sleep runs.
 async fn gate_sleeping(h: &H, exec: &Arc<common::hooks::HookExec>) -> std::path::PathBuf {
+    gate_running(h, exec, "sleep 300").await
+}
+
+/// Starts a task whose gate runs `command`, which must end in a long sleep, and returns once
+/// a process runs in the gate directories.
+async fn gate_running(
+    h: &H,
+    exec: &Arc<common::hooks::HookExec>,
+    command: &str,
+) -> std::path::PathBuf {
     let (tx, rx) = mpsc::channel::<()>();
     let tx = std::sync::Mutex::new(Some(tx));
     *exec.on_run.lock().unwrap() = Some(Box::new(move |_| {
@@ -1850,7 +1860,7 @@ async fn gate_sleeping(h: &H, exec: &Arc<common::hooks::HookExec>) -> std::path:
     }));
     h.router.sidekick("t1", writes_done("ok"));
     let mut b = done_brief();
-    b.acceptance[0].command = "sleep 300".into();
+    b.acceptance[0].command = command.into();
     // Long enough that only the cancel or the stop can end it within the test's wait.
     b.acceptance[0].timeout_s = 300;
     let s = h.add_step("x").await;
@@ -1895,6 +1905,48 @@ async fn cancel_kills_the_tasks_gate_processes() {
         .await;
     assert!(!out.is_error, "{}", out.content);
     gone(&gates).await;
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Cancelled));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_gate_run_still_journals_its_cleanup_failure() {
+    // Final review m2: the cancel was checked before the run's records were written.
+    let exec = Arc::new(common::hooks::HookExec::default());
+    let h = H::new(Opts {
+        exec: Some(exec.clone()),
+        ..Opts::default()
+    })
+    .await;
+    // A directory the run cannot remove: its cleanup fails.
+    let gates = gate_running(
+        &h,
+        &exec,
+        "mkdir -p locked/x && chmod 000 locked && sleep 300",
+    )
+    .await;
+    let out = h
+        .tool(
+            "Delegate",
+            json!({"action": "cancel", "task": "t1", "reason": "stop"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    gone(&gates).await;
+    let cleanup_failed = |j: &[JournalEntry]| {
+        j.iter()
+            .any(|e| matches!(e, JournalEntry::GateCleanupFailed { .. }))
+    };
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while !cleanup_failed(&h.journal()) && std::time::Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = Command::new("chmod")
+        .arg("-R")
+        .arg("u+rwx")
+        .arg(&gates)
+        .status();
+    let j = h.journal();
+    assert!(cleanup_failed(&j), "{j:?}");
     assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Cancelled));
 }
 
