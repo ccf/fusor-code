@@ -937,6 +937,9 @@ fn git_config_the_builder_does_not_fully_understand_withholds_writes() {
         b"\x0c[include]\n\tpath = ~/a.inc\n",
         // A trailing form feed is part of the value, as git reads it: a control character.
         b"[include]\n\tpath = ~/ff.inc\x0c\n",
+        // An empty include value, and a newline inside a quoted subsection: git rejects both.
+        b"[include]\n\tpath =\n",
+        b"[include \"x\n\"]\n\tpath = ~/a.inc\n",
     ];
     for cfg in rejected {
         let fx = Fx::new();
