@@ -279,7 +279,7 @@ impl Supervisor {
                     } else {
                         pids.join(" ")
                     },
-                    match reaped.unreadable.iter().filter(|u| u.descendant).count() {
+                    match reaped.unreadable.iter().filter(|u| u.may_be_task).count() {
                         0 => String::new(),
                         n => format!(", and {n} that could not be inspected"),
                     }

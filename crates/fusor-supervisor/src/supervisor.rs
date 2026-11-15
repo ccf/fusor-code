@@ -1846,7 +1846,7 @@ impl Supervisor {
                 None,
                 Extra::Foreign {
                     pids: pids.join(" "),
-                    unreadable: reaped.unreadable.iter().filter(|u| u.descendant).count(),
+                    unreadable: reaped.unreadable.iter().filter(|u| u.may_be_task).count(),
                     cmds,
                 },
             );
@@ -2001,8 +2001,8 @@ impl Supervisor {
             });
         }
         if unreadable {
-            // Only those that may be this Fusor's: another Fusor's cannot be the task's.
-            for u in reaped.unreadable.iter().filter(|u| u.descendant) {
+            // Only those that may be the task's: another Fusor's, say, cannot be.
+            for u in reaped.unreadable.iter().filter(|u| u.may_be_task) {
                 let _ = self.journal(&JournalEntry::ProcessLeftover {
                     task: Some(id),
                     pid: u.pid.as_raw_nonzero().get(),
@@ -2503,7 +2503,7 @@ impl Supervisor {
                 marked: f.marked.is_some(),
             });
         }
-        for u in r.unreaped.unreadable.iter().filter(|u| u.descendant) {
+        for u in r.unreaped.unreadable.iter().filter(|u| u.may_be_task) {
             let _ = self.journal(&JournalEntry::ProcessLeftover {
                 task: Some(id),
                 pid: u.pid.as_raw_nonzero().get(),
@@ -3273,7 +3273,7 @@ pub(crate) fn refuses_capture(reaped: &reap::Reaped, claimed_at: SystemTime) -> 
         || reaped
             .unreadable
             .iter()
-            .any(|u| u.descendant && u.start >= claimed_at)
+            .any(|u| u.may_be_task && u.start >= claimed_at)
 }
 
 fn empty_report() -> SidekickReport {
@@ -3324,11 +3324,11 @@ mod tests {
 
         let claimed = SystemTime::now();
         let pid = rustix::process::Pid::from_raw(4242).unwrap();
-        let unread = |start, descendant| Reaped {
+        let unread = |start, may_be_task| Reaped {
             unreadable: vec![Unreadable {
                 pid,
                 start,
-                descendant,
+                may_be_task,
             }],
             ..Reaped::default()
         };
