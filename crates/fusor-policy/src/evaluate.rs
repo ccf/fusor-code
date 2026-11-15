@@ -1302,10 +1302,7 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                     .take_while(|c| !has_glob(&c.as_os_str().to_string_lossy()))
                     .collect()
             };
-            let pathspecs = args[sub + 1..]
-                .iter()
-                .position(|a| a == "--")
-                .is_some_and(|i| sub + 2 + i < args.len());
+            let pathspecs = narrows_to_pathspecs(&args[sub..]);
             let mut read: Vec<PathBuf> = if pathspecs {
                 Vec::new()
             } else {
@@ -2634,6 +2631,54 @@ fn git_rev_paths(argv: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+/// Whether `git SUB ARGS` reads only the pathspecs it gives after `--`: the `--` is the
+/// separator, not the value of an option before it such as `-e --` (any option word
+/// other than a few known to take no value counts as taking one), and at least one
+/// pathspec after it is not an exclude (`:!x`, `:^x`, `:(exclude)x`); with only
+/// excludes, git reads the whole repository except them.
+fn narrows_to_pathspecs(sub_and_args: &[String]) -> bool {
+    const NO_VALUE: &[&str] = &[
+        "-p",
+        "-u",
+        "--patch",
+        "--cached",
+        "--staged",
+        "--stat",
+        "--name-only",
+        "--name-status",
+        "--no-index",
+    ];
+    let Some(i) = sub_and_args.iter().skip(1).position(|a| a == "--") else {
+        return false;
+    };
+    let before = &sub_and_args[i];
+    if i > 0
+        && before.starts_with('-')
+        && !before.contains('=')
+        && !NO_VALUE.contains(&before.as_str())
+    {
+        return false;
+    }
+    sub_and_args[i + 2..].iter().any(|a| !excludes(a))
+}
+
+/// Whether pathspec `a` carries exclude magic: `:!x` or `:^x` (with any other short
+/// magic, such as `:/!x`), or `exclude` in a `:(...)` list.
+fn excludes(a: &str) -> bool {
+    let Some(rest) = a.strip_prefix(':') else {
+        return false;
+    };
+    match rest.strip_prefix('(') {
+        Some(magic) => magic
+            .split_once(')')
+            .is_some_and(|(list, _)| list.split(',').any(|m| m.trim() == "exclude")),
+        None => rest
+            .chars()
+            .take_while(|c| matches!(c, '/' | '!' | '^'))
+            .any(|c| c != '/'),
+    }
 }
 
 /// Whether `git SUB ARGS` prints file contents from the repository: `show`, `grep`,

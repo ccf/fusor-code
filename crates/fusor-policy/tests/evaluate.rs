@@ -6655,6 +6655,59 @@ mod fusorignore {
         assert_eq!(shape(&d), "ask-person", "{d:?}");
     }
 
+    /// A git content reader reads the whole repository when its pathspecs after `--` only
+    /// exclude (`:!x`, `:^x`, `:(exclude)x`), and when the `--` is an option's value
+    /// rather than the separator: both read the listed `docs/secret.yaml`. A positive
+    /// pathspec, with or without excludes, still narrows the read.
+    #[test]
+    fn git_exclude_pathspecs_and_option_dashes_read_the_whole_repository() {
+        let fx = Fx::new();
+        add_docs(&fx);
+        let whole = [
+            "git grep MARK -- ':!other'",
+            "git grep MARK -- ':(exclude)other'",
+            "git grep MARK -- ':(top,exclude)other'",
+            "git grep MARK -- ':/!other'",
+            "git diff -- ':^other'",
+            "git log -p -- ':!nothing'",
+            "git grep -e -- HEAD",
+            "git grep -e MARK -e -- HEAD",
+            "git log -p --grep -- HEAD",
+        ];
+        let narrow = [
+            "git grep MARK -- other",
+            "git grep MARK -- other ':!other/x'",
+            "git grep -e MARK -- other",
+            "git diff --cached -- other",
+            "git log -p -- other",
+        ];
+        for (mode, unattended) in [
+            (PermissionMode::Default, false),
+            (PermissionMode::Auto, true),
+            (PermissionMode::BypassPermissions, true),
+        ] {
+            let mut lead = fx.lead(mode, unattended);
+            lead.ignored = Some(fx.matcher.clone());
+            let mut worker = fx.worker_of(&lead);
+            worker.ignored = Some(fx.matcher.clone());
+            let want = if unattended {
+                "deny-unattended"
+            } else {
+                "ask-person"
+            };
+            for (p, cwd) in [(&lead, &fx.user), (&worker, &fx.work)] {
+                for cmd in whole {
+                    let d = decide(p, "Bash", json!({ "command": cmd }), cwd);
+                    assert_eq!(shape(&d), want, "{mode:?} {}: {cmd}: {d:?}", cwd.display());
+                }
+                for cmd in narrow {
+                    let d = decide(p, "Bash", json!({ "command": cmd }), cwd);
+                    assert_ne!(shape(&d), want, "{mode:?} {}: {cmd}: {d:?}", cwd.display());
+                }
+            }
+        }
+    }
+
     /// With nothing listed, every reader in the table is decided as it was before Task 13
     /// (the shapes recorded at e222f86, an Ask now carrying its class).
     #[test]
