@@ -1,0 +1,592 @@
+//! `fusor land list`, `apply` and `revert` (Task 22): landings addressed as
+//! `<session-tag>/L<n>` across this repo's sessions, made by real `fusor -p` runs against the
+//! mock endpoint, then listed, applied and reverted from outside their sessions.
+
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use common::{Env, Reply, body, end_turn, tool_call, usage};
+use serde_json::{Value, json};
+
+const LEAD: &str = "claude-opus-5-5";
+const SIDEKICK: &str = "claude-haiku-5-5";
+const CHECK: &str = "sh check.sh";
+
+fn cheap() -> common::TurnUsage {
+    usage(10, 0, 0, 5)
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Stdout, stderr and every lead journal, for a failed assertion.
+fn trace(env: &Env, out: &Output) -> String {
+    let j: Vec<String> = lead_dirs(env)
+        .iter()
+        .flat_map(|d| {
+            fs::read_to_string(d.join("journal.jsonl"))
+                .unwrap_or_default()
+                .lines()
+                .map(|l| {
+                    let mut t = serde_json::from_str::<Value>(l).unwrap()["entry"].to_string();
+                    t.truncate(400);
+                    t
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let errors: Vec<String> = env
+        .requests()
+        .iter()
+        .map(body)
+        .flat_map(|r| r["messages"].as_array().cloned().unwrap_or_default())
+        .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
+        .filter(|b| b["type"] == "tool_result" && b["is_error"] == true)
+        .map(|b| b["content"].to_string())
+        .collect();
+    format!(
+        "stdout:\n{}\nstderr:\n{}\njournal:\n{}\ntool errors:\n{}",
+        stdout(out),
+        stderr(out),
+        j.join("\n"),
+        errors.join("\n")
+    )
+}
+
+fn brief(files: &[&str], acceptance: &[&str]) -> Value {
+    json!({
+        "kind": "edit",
+        "goal": "make the change",
+        "files": files,
+        "constraints": [],
+        "acceptance": acceptance.iter().map(|c| json!({"command": c, "timeout_s": 60})).collect::<Vec<_>>(),
+        "may_edit_tests": false,
+        "capabilities": {},
+        "budget": {"usd_cents": 100, "wall_clock_s": 600},
+        "hints": [],
+    })
+}
+
+fn call(id: &str, name: &str, input: Value) -> Reply {
+    tool_call(id, name, input, cheap()).into()
+}
+
+fn end(text: &str) -> Reply {
+    end_turn(text, cheap()).into()
+}
+
+/// The lead plans one step, delegates `b` on it, waits, accepts t1, runs `then`, and ends.
+fn lead_delegates(b: &Value, then: Vec<Reply>) -> Vec<Reply> {
+    let mut s = vec![
+        call("p1", "Plan", json!({"action": "add", "text": "the change"})),
+        call(
+            "d1",
+            "Delegate",
+            json!({"action": "start", "step": "s1", "brief": b}),
+        ),
+        end("waiting"),
+        call(
+            "a1",
+            "TaskReview",
+            json!({"action": "accept", "task": "t1"}),
+        ),
+    ];
+    s.extend(then);
+    s.push(end("done"));
+    s
+}
+
+/// A sidekick that reads then writes each `(path, content)`, runs each Bash command, then
+/// reports Done.
+fn sidekick(files: &[(&str, &str)], bash: &[&str]) -> Vec<Reply> {
+    let mut s = Vec::new();
+    for (i, (p, c)) in files.iter().enumerate() {
+        s.push(call(&format!("r{i}"), "Read", json!({ "file_path": p })));
+        s.push(call(
+            &format!("w{i}"),
+            "Write",
+            json!({"file_path": p, "content": c}),
+        ));
+    }
+    for (i, b) in bash.iter().enumerate() {
+        s.push(call(&format!("b{i}"), "Bash", json!({ "command": b })));
+    }
+    s.push(call(
+        "rep",
+        "Report",
+        json!({"claimed_status": "done", "findings": [], "open_questions": [], "notes": "done"}),
+    ));
+    s
+}
+
+/// `fusor -p` with `--land <land>`, trusted, JSON output, plus `extra`.
+fn run(env: &Env, land: &str, extra: &[&str]) -> Output {
+    env.fusor()
+        .args([
+            "-p",
+            "fix a.txt please",
+            "--land",
+            land,
+            "--trust",
+            "--output-format",
+            "json",
+        ])
+        .args(extra)
+        .output()
+        .unwrap()
+}
+
+/// `fusor land <args>`.
+fn land(env: &Env, args: &[&str]) -> Output {
+    env.fusor().arg("land").args(args).output().unwrap()
+}
+
+/// `fusor land list --json`, which must succeed.
+fn list_json(env: &Env) -> Value {
+    let out = land(env, &["list", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(env, &out));
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", stdout(&out)))
+}
+
+/// The listed landing at `addr`.
+fn listed<'a>(v: &'a Value, addr: &str) -> &'a Value {
+    v["landings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["address"] == addr)
+        .unwrap_or_else(|| panic!("no {addr} in {v:#}"))
+}
+
+/// The lead sessions' directories, oldest first.
+fn lead_dirs(env: &Env) -> Vec<PathBuf> {
+    env.metas()
+        .into_iter()
+        .filter(|(_, m)| m["parent"].is_null())
+        .map(|(d, _)| d)
+        .collect()
+}
+
+/// A session directory's tag: the last 12 hex characters of its id (Ruling 75).
+fn tag_of(dir: &Path) -> String {
+    let id = dir.file_name().unwrap().to_str().unwrap().replace('-', "");
+    id[id.len() - 12..].to_owned()
+}
+
+/// A session's journal entries.
+fn journal_of(dir: &Path) -> Vec<Value> {
+    fs::read_to_string(dir.join("journal.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap()["entry"].clone())
+        .collect()
+}
+
+fn user_file(env: &Env, p: &str) -> Option<String> {
+    fs::read_to_string(env.repo_path().join(p)).ok()
+}
+
+/// A repo whose `a.txt` says "broken" and whose `check.sh` passes once it says "fixed".
+fn fix_repo() -> Env {
+    let env = Env::git(&[("a.txt", "broken\n"), ("check.sh", "grep -q fixed a.txt\n")]);
+    env.permissions(&[&format!("Bash({CHECK})")], &[]);
+    env
+}
+
+/// Scripts one `-p` run: the lead delegates the fix of `a.txt`, the sidekick makes it.
+fn script_fix(env: &Env) {
+    env.script(vec![
+        (LEAD, lead_delegates(&brief(&["a.txt"], &[CHECK]), vec![])),
+        (SIDEKICK, sidekick(&[("a.txt", "fixed\n")], &[])),
+    ]);
+}
+
+/// A `--land hold` run of the fix, which leaves its Final held as L1 and exits 7.
+fn held_run(env: &Env) -> Output {
+    script_fix(env);
+    let out = run(env, "hold", &[]);
+    assert_eq!(out.status.code(), Some(7), "{}", trace(env, &out));
+    assert_eq!(user_file(env, "a.txt").as_deref(), Some("broken\n"));
+    out
+}
+
+/// Two sessions made back to back, each with its Final held as L1. Returns their tags,
+/// oldest first.
+fn two_held_sessions() -> (Env, String, String) {
+    let env = fix_repo();
+    held_run(&env);
+    // Each run's script is mounted afresh, so the second run starts from its first reply.
+    env.rt.block_on(env.mock.reset());
+    held_run(&env);
+    let dirs = lead_dirs(&env);
+    assert_eq!(dirs.len(), 2, "{dirs:?}");
+    (env, tag_of(&dirs[0]), tag_of(&dirs[1]))
+}
+
+/// Nine numbered lines, `first` in place of line 1.
+fn lines(first: &str) -> String {
+    let mut s = format!("{first}\n");
+    for n in 2..=9 {
+        s.push_str(&format!("{n}\n"));
+    }
+    s
+}
+
+/// Runs git against the harness repo; returns trimmed stdout.
+fn harness_git(env: &Env, args: &[&str]) -> String {
+    let repos = env.fusor_dir().join("repos");
+    let harness = fs::read_dir(&repos)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|x| x == "git"))
+        .expect("a harness repo");
+    let out = Command::new("git")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", env.home.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .arg("--git-dir")
+        .arg(&harness)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+}
+
+/// No file in the user's tree, `.git` included, holds a conflict marker.
+fn no_conflict_markers(root: &Path) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if let Ok(bytes) = fs::read(&p) {
+                let t = String::from_utf8_lossy(&bytes);
+                assert!(
+                    !t.contains("<<<<<<<") && !t.contains(">>>>>>>") && !t.contains("|||||||"),
+                    "{}: {t}",
+                    p.display()
+                );
+            }
+        }
+    }
+}
+
+// ---- the Done-when path: a conflicting -p landing reverted with one command ----
+
+#[test]
+fn p_landing_conflict_exits_needs_you_and_reverts_with_one_command() {
+    let base = lines("1");
+    let env = Env::git(&[("a.txt", &base), ("check.sh", "grep -q one a.txt\n")]);
+    env.permissions(&[&format!("Bash({CHECK})")], &[]);
+    // t1 edits line 1; once it is accepted, the lead edits line 1 itself, in place.
+    env.script(vec![
+        (
+            LEAD,
+            lead_delegates(
+                &brief(&["a.txt"], &[CHECK]),
+                vec![
+                    call("lr", "Read", json!({"file_path": "a.txt"})),
+                    call(
+                        "le",
+                        "Edit",
+                        json!({"file_path": "a.txt", "old_string": "1\n2\n", "new_string": "LEAD\n2\n"}),
+                    ),
+                ],
+            ),
+        ),
+        (SIDEKICK, sidekick(&[("a.txt", &lines("one"))], &[])),
+    ]);
+    let out = run(&env, "in-place", &["--permission-mode", "acceptEdits"]);
+    assert_eq!(out.status.code(), Some(7), "{}", trace(&env, &out));
+    // The lead's line stands, and nothing anywhere holds a conflict marker.
+    assert_eq!(user_file(&env, "a.txt"), Some(lines("LEAD")));
+    no_conflict_markers(&env.repo_path());
+    let dirs = lead_dirs(&env);
+    assert_eq!(dirs.len(), 1);
+    let (lead, tag) = (&dirs[0], tag_of(&dirs[0]));
+    let session = lead.file_name().unwrap().to_str().unwrap().to_owned();
+    let j = journal_of(lead);
+    // The end-of-run sync conflicted and was skipped (Ruling 86).
+    assert!(
+        j.iter()
+            .any(|e| e["type"] == "sync_skipped" && e["paths"] == json!(["a.txt"])),
+        "{}",
+        trace(&env, &out)
+    );
+    let addr = format!("{tag}/L1");
+    let v = list_json(&env);
+    let l1 = listed(&v, &addr);
+    assert_eq!(l1["state"], "held", "{v:#}");
+    assert_eq!(l1["reason"], "tree_moved", "{v:#}");
+    assert_eq!(l1["paths"], json!(["a.txt"]), "{v:#}");
+    assert_eq!(l1["kind"], "final", "{v:#}");
+
+    // One command, with no argument (Ruling 60).
+    let out = land(&env, &["revert"]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    assert!(stdout(&out).contains(&addr), "{}", trace(&env, &out));
+    // The superseding commit's tree has a.txt at base; the user's tree keeps the lead's line.
+    let tip = format!("refs/fusor/integration/{session}");
+    assert_eq!(
+        harness_git(&env, &["show", &format!("{tip}:a.txt")]),
+        base.trim_end()
+    );
+    assert_eq!(user_file(&env, "a.txt"), Some(lines("LEAD")));
+    // Ruling 31's order: a Supersede for each step of the Final, then LandingReverted.
+    let j = journal_of(lead);
+    let supersede = j
+        .iter()
+        .position(|e| e["type"] == "plan" && e["entry"]["op"] == "supersede")
+        .unwrap_or_else(|| panic!("no supersede: {j:#?}"));
+    assert_eq!(j[supersede]["entry"]["step"], "s1", "{j:#?}");
+    let supersedes = j
+        .iter()
+        .filter(|e| e["type"] == "plan" && e["entry"]["op"] == "supersede")
+        .count();
+    assert_eq!(supersedes, 1, "{j:#?}");
+    let reverted = j
+        .iter()
+        .position(|e| e["type"] == "landing_reverted" && e["landing"] == "L1")
+        .unwrap_or_else(|| panic!("no landing_reverted: {j:#?}"));
+    assert!(supersede < reverted, "{j:#?}");
+    let v = list_json(&env);
+    assert_eq!(listed(&v, &addr)["state"], "reverted", "{v:#}");
+}
+
+// ---- apply ----
+
+#[test]
+fn land_apply_lands_a_held_final() {
+    let env = fix_repo();
+    let run_out = held_run(&env);
+    let tag = tag_of(&lead_dirs(&env)[0]);
+    let addr = format!("{tag}/L1");
+    // The run's own note names the command, with the address this command takes.
+    assert!(
+        stderr(&run_out).contains(&format!("`fusor land apply {addr}`")),
+        "{}",
+        stderr(&run_out)
+    );
+    let v = list_json(&env);
+    assert_eq!(listed(&v, &addr)["state"], "held", "{v:#}");
+    assert_eq!(listed(&v, &addr)["reason"], "requested", "{v:#}");
+    let out = land(&env, &["apply", &addr]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    assert_eq!(user_file(&env, "a.txt").as_deref(), Some("fixed\n"));
+    // What it approved is printed before it lands.
+    assert!(
+        stdout(&out).contains("--land hold"),
+        "{}",
+        trace(&env, &out)
+    );
+    let v = list_json(&env);
+    assert_eq!(listed(&v, &addr)["state"], "landed", "{v:#}");
+    // A second apply is refused, and changes nothing.
+    let out = land(&env, &["apply", &addr]);
+    assert_ne!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    assert!(
+        stderr(&out).contains("landed already"),
+        "{}",
+        trace(&env, &out)
+    );
+}
+
+// ---- a live session ----
+
+#[test]
+fn land_revert_refuses_a_live_session() {
+    let env = fix_repo();
+    held_run(&env);
+    let lead = lead_dirs(&env).remove(0);
+    let addr = format!("{}/L1", tag_of(&lead));
+    let before = fs::read_to_string(lead.join("journal.jsonl")).unwrap();
+    // The session is live while its lock is held, as its own process holds it.
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lead.join("live.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    for args in [
+        vec!["revert", addr.as_str()],
+        vec!["revert"],
+        vec!["apply", &addr],
+    ] {
+        let out = land(&env, &args);
+        assert_eq!(
+            out.status.code(),
+            Some(6),
+            "{args:?}: {}",
+            trace(&env, &out)
+        );
+        assert!(
+            stderr(&out).contains("resolve it in the running session"),
+            "{args:?}: {}",
+            trace(&env, &out)
+        );
+    }
+    assert_eq!(user_file(&env, "a.txt").as_deref(), Some("broken\n"));
+    assert_eq!(
+        fs::read_to_string(lead.join("journal.jsonl")).unwrap(),
+        before
+    );
+    // Listing reads the journal only, so a live session still lists.
+    let v = list_json(&env);
+    assert_eq!(listed(&v, &addr)["state"], "held", "{v:#}");
+    drop(lock);
+}
+
+// ---- addresses ----
+
+#[test]
+fn ambiguous_landing_id_lists_candidates() {
+    let (env, a, b) = two_held_sessions();
+    let out = land(&env, &["apply", "L1"]);
+    assert_eq!(out.status.code(), Some(2), "{}", trace(&env, &out));
+    let e = stderr(&out);
+    assert!(e.contains(&format!("{a}/L1")), "{e}");
+    assert!(e.contains(&format!("{b}/L1")), "{e}");
+    assert_eq!(user_file(&env, "a.txt").as_deref(), Some("broken\n"));
+    let v = list_json(&env);
+    assert_eq!(listed(&v, &format!("{a}/L1"))["state"], "held");
+    assert_eq!(listed(&v, &format!("{b}/L1"))["state"], "held");
+}
+
+#[test]
+fn sessions_made_in_the_same_second_have_distinct_tags() {
+    let (env, a, b) = two_held_sessions();
+    assert_ne!(a, b);
+    // The text listing names both, each with its own address.
+    let out = land(&env, &["list"]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    let text = stdout(&out);
+    assert!(text.contains(&format!("{a}/L1")), "{text}");
+    assert!(text.contains(&format!("{b}/L1")), "{text}");
+    // Applying one acts on that session only.
+    let out = land(&env, &["apply", &format!("{b}/L1")]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    assert_eq!(user_file(&env, "a.txt").as_deref(), Some("fixed\n"));
+    let v = list_json(&env);
+    assert_eq!(listed(&v, &format!("{a}/L1"))["state"], "held", "{v:#}");
+    assert_eq!(listed(&v, &format!("{b}/L1"))["state"], "landed", "{v:#}");
+    let dirs = lead_dirs(&env);
+    assert!(
+        !journal_of(&dirs[0])
+            .iter()
+            .any(|e| e["type"] == "landing_approved"),
+        "the other session was written to"
+    );
+}
+
+#[test]
+fn land_revert_without_id_refuses_when_several_sessions_have_landings() {
+    let (env, a, b) = two_held_sessions();
+    let out = land(&env, &["revert"]);
+    assert_eq!(out.status.code(), Some(2), "{}", trace(&env, &out));
+    let e = stderr(&out);
+    assert!(e.contains(&format!("{a}/L1")), "{e}");
+    assert!(e.contains(&format!("{b}/L1")), "{e}");
+    for d in lead_dirs(&env) {
+        assert!(
+            !journal_of(&d)
+                .iter()
+                .any(|e| e["type"] == "landing_reverted" || e["type"] == "landing_intent"),
+            "{}",
+            trace(&env, &out)
+        );
+    }
+}
+
+// ---- list runs no reconcile ----
+
+/// A process the test started, killed when dropped.
+struct Proc(Child);
+
+impl Proc {
+    fn alive(&mut self) -> bool {
+        matches!(self.0.try_wait(), Ok(None))
+    }
+}
+
+impl Drop for Proc {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn land_list_kills_nothing() {
+    // An unattended run parks t1 for its hook change, keeping its task directory.
+    let env = Env::git(&[
+        ("check.sh", "grep -q changed .githooks/pre-commit\n"),
+        ("edit-hook.sh", "echo '# changed' >> .githooks/pre-commit\n"),
+        (".githooks/pre-commit", "#!/bin/sh\n"),
+    ]);
+    env.git_cmd(&["config", "core.hooksPath", ".githooks"]);
+    env.permissions(&[&format!("Bash({CHECK})"), "Bash(sh edit-hook.sh)"], &[]);
+    env.script(vec![
+        (
+            LEAD,
+            lead_delegates(&brief(&[".githooks/pre-commit"], &[CHECK]), vec![]),
+        ),
+        (SIDEKICK, sidekick(&[], &["sh edit-hook.sh"])),
+    ]);
+    let out = run(&env, "in-place", &[]);
+    assert_eq!(out.status.code(), Some(7), "{}", trace(&env, &out));
+    let lead = lead_dirs(&env).remove(0);
+    let session = lead.file_name().unwrap().to_str().unwrap().to_owned();
+    let task_dir = env.tasks_dir().join(&session).join("t1");
+    assert!(task_dir.join("mark").exists(), "{}", trace(&env, &out));
+    // A process working in the kept directory, holding the task's marker: reconcile's to kill.
+    let mut p = Proc(
+        Command::new("sleep")
+            .arg("60")
+            .current_dir(task_dir.join("work"))
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap())
+            .stdin(Stdio::from(fs::File::open(task_dir.join("mark")).unwrap()))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let before = fs::read_to_string(lead.join("journal.jsonl")).unwrap();
+    let out = land(&env, &["list"]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    let out = land(&env, &["list", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    assert!(p.alive(), "fusor land list killed a process");
+    assert_eq!(
+        fs::read_to_string(lead.join("journal.jsonl")).unwrap(),
+        before,
+        "fusor land list wrote to the journal"
+    );
+    // The command that does reconcile kills it: the process was one reconcile would kill.
+    let out = land(&env, &["revert"]);
+    let end = Instant::now() + Duration::from_secs(30);
+    while p.alive() {
+        assert!(
+            Instant::now() < end,
+            "reconcile left it: {}",
+            trace(&env, &out)
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

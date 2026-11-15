@@ -1,0 +1,866 @@
+//! `fusor land list`, `apply` and `revert` (Task 22): this repo's landings across its
+//! sessions, addressed as `<session-tag>/L<n>` (Rulings 60 and 75).
+//!
+//! `list` reads the journals only: it takes no lock, runs no reconcile, kills nothing and
+//! writes nothing. `apply` and `revert` first run reconcile without finishing merge queues,
+//! then take the target session's lock (a live session is refused) and act only through
+//! [`Landings`], as the user ([`Resolver::User`]).
+//!
+//! Landing paths, flags and reasons come from journals and repos a task could have named, so
+//! text output escapes their control and bidirectional characters; `--json` carries them as
+//! JSON strings.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use fusor_git::{HarnessRepo, UserRepo};
+use fusor_protocol::journal::{HoldReason, JournalEntry, LandingAddr, LandingId, LandingKind};
+use fusor_protocol::task::Flag;
+use fusor_store::{SessionId, SessionStore};
+use fusor_supervisor::landing::{
+    self, JournalLandings, LandingInfo, LandingOutcome, LandingState, Landings, Resolution,
+    Resolver, RevertOutcome,
+};
+use fusor_supervisor::reconcile;
+use serde_json::{Value, json};
+
+use crate::{Launch, exit, headless};
+
+/// `fusor land list [--json]`.
+pub fn list(json_out: bool) -> u8 {
+    let repo = match Repo::find() {
+        Ok(r) => r,
+        Err(code) => return code,
+    };
+    // A Fusor directory with no sessions holds no landings, and is not made by a listing.
+    let found = if repo.launch.paths.fusor_dir.join("sessions").is_dir() {
+        match repo.store() {
+            Ok(store) => sessions(&store, &repo.user),
+            Err(code) => return code,
+        }
+    } else {
+        Found::default()
+    };
+    if json_out {
+        println!("{}", list_json(&found));
+    } else {
+        print!("{}", list_text(&found));
+    }
+    for (name, e) in &found.errors {
+        eprintln!("fusor: session {}: {}", clean(name), clean(e));
+    }
+    exit::OK
+}
+
+/// `fusor land apply <landing>`.
+pub fn apply(addr: &str) -> u8 {
+    let addr = match parse(addr) {
+        Ok(a) => a,
+        Err(code) => return code,
+    };
+    act(Some(addr), Resolution::Apply)
+}
+
+/// `fusor land revert [<landing>]`: with no landing, Ruling 60's default.
+pub fn revert(addr: Option<&str>) -> u8 {
+    let addr = match addr.map(parse).transpose() {
+        Ok(a) => a,
+        Err(code) => return code,
+    };
+    act(addr, Resolution::Revert)
+}
+
+fn parse(s: &str) -> Result<LandingAddr, u8> {
+    s.parse().map_err(|e| {
+        eprintln!("fusor: {}", clean(&format!("{e}")));
+        exit::USAGE
+    })
+}
+
+/// The user's repo and Fusor's paths, from the working directory.
+struct Repo {
+    launch: Launch,
+    user: UserRepo,
+}
+
+impl Repo {
+    fn find() -> Result<Repo, u8> {
+        let launch = Launch::here()?;
+        let user = UserRepo::discover(&launch.paths.project_root).map_err(|e| {
+            eprintln!(
+                "fusor: landings belong to a git repo, and this is not one Fusor can use: {e}"
+            );
+            exit::USAGE
+        })?;
+        Ok(Repo { launch, user })
+    }
+
+    fn store(&self) -> Result<Arc<SessionStore>, u8> {
+        SessionStore::open(&self.launch.paths.fusor_dir)
+            .map(Arc::new)
+            .map_err(|e| {
+                eprintln!("fusor: {e}");
+                exit::FAILED
+            })
+    }
+}
+
+/// One lead session of this repo and its landings, as its journal records them.
+struct Session {
+    id: SessionId,
+    tag: String,
+    landings: JournalLandings,
+}
+
+impl Session {
+    fn addr(&self, id: LandingId) -> String {
+        format!("{}/{id}", self.tag)
+    }
+
+    fn has(&self, id: LandingId) -> bool {
+        self.landings.landings.iter().any(|l| l.id == id)
+    }
+
+    fn unreverted(&self) -> Vec<&LandingInfo> {
+        self.landings
+            .landings
+            .iter()
+            .filter(|l| l.state != LandingState::Reverted)
+            .collect()
+    }
+}
+
+#[derive(Default)]
+struct Found {
+    /// In creation order, oldest first.
+    sessions: Vec<Session>,
+    /// Sessions that could not be read, with why.
+    errors: Vec<(String, String)>,
+}
+
+/// The lead sessions whose journal starts in this repo, read without their locks.
+fn sessions(store: &SessionStore, user: &UserRepo) -> Found {
+    let mut found = Found::default();
+    let list = match store.sessions() {
+        Ok(l) => l,
+        Err(e) => {
+            found.errors.push((String::new(), e.to_string()));
+            return found;
+        }
+    };
+    for (name, e) in list.unreadable {
+        found.errors.push((name, e.to_string()));
+    }
+    let repo = canonical(user.root());
+    for (id, meta) in list.sessions {
+        if meta.parent.is_some() {
+            continue;
+        }
+        let entries: Vec<JournalEntry> = match store.read_journal(&id) {
+            Ok(r) => r.into_iter().map(|r| r.entry).collect(),
+            Err(e) => {
+                found.errors.push((id.to_string(), e.to_string()));
+                continue;
+            }
+        };
+        let ours = entries.iter().any(
+            |e| matches!(e, JournalEntry::SessionInit { repo: r, .. } if canonical(r) == repo),
+        );
+        if !ours {
+            continue;
+        }
+        match landing::journal_landings(&entries) {
+            Ok(landings) => found.sessions.push(Session {
+                id,
+                tag: id.tag(),
+                landings,
+            }),
+            Err(e) => found
+                .errors
+                .push((id.to_string(), format!("its landings cannot be read: {e}"))),
+        }
+    }
+    found
+}
+
+fn canonical(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// Why a command names no one landing: printed, with the exit code.
+struct NoTarget {
+    text: String,
+    code: u8,
+}
+
+/// The session and landing `addr` names (Ruling 60): a bare `L<n>` only when one session has
+/// it, a tag only when it matches one session.
+fn find(found: &Found, addr: &LandingAddr) -> Result<(usize, LandingId), NoTarget> {
+    let usage = |text: String| NoTarget {
+        text,
+        code: exit::USAGE,
+    };
+    let candidates: Vec<usize> = match &addr.session_tag {
+        Some(tag) => {
+            let m: Vec<usize> = (0..found.sessions.len())
+                .filter(|i| found.sessions[*i].tag == *tag)
+                .collect();
+            if m.len() > 1 {
+                let names: Vec<String> = m
+                    .iter()
+                    .map(|i| format!("  {}", found.sessions[*i].id))
+                    .collect();
+                return Err(usage(format!(
+                    "the tag {tag} matches more than one session of this repo:\n{}",
+                    names.join("\n")
+                )));
+            }
+            if m.is_empty() {
+                return Err(usage(format!("no session of this repo has the tag {tag}")));
+            }
+            m.into_iter()
+                .filter(|i| found.sessions[*i].has(addr.id))
+                .collect()
+        }
+        None => (0..found.sessions.len())
+            .filter(|i| found.sessions[*i].has(addr.id))
+            .collect(),
+    };
+    match candidates.as_slice() {
+        [] => Err(usage(format!("there is no landing {addr} in this repo"))),
+        [one] => Ok((*one, addr.id)),
+        many => {
+            let names: Vec<String> = many
+                .iter()
+                .map(|i| format!("  {}", found.sessions[*i].addr(addr.id)))
+                .collect();
+            Err(usage(format!(
+                "more than one session of this repo has {}; name one:\n{}",
+                addr.id,
+                names.join("\n")
+            )))
+        }
+    }
+}
+
+/// Ruling 60's default for `revert`: the newest unreverted landing of the one session that
+/// has any; refused with a list when more than one has.
+fn default_revert(found: &Found) -> Result<(usize, LandingId), NoTarget> {
+    let with: Vec<usize> = (0..found.sessions.len())
+        .filter(|i| !found.sessions[*i].unreverted().is_empty())
+        .collect();
+    match with.as_slice() {
+        [] => Err(NoTarget {
+            text: "there is no unreverted landing in this repo".into(),
+            code: exit::USAGE,
+        }),
+        [one] => {
+            let s = &found.sessions[*one];
+            let newest = s.unreverted().last().map(|l| l.id).expect("one at least");
+            Ok((*one, newest))
+        }
+        many => {
+            let mut lines = Vec::new();
+            for i in many {
+                let s = &found.sessions[*i];
+                for l in s.unreverted() {
+                    lines.push(format!("  {}", s.addr(l.id)));
+                }
+            }
+            Err(NoTarget {
+                text: format!(
+                    "more than one session of this repo has unreverted landings; name one:\n{}",
+                    lines.join("\n")
+                ),
+                code: exit::USAGE,
+            })
+        }
+    }
+}
+
+fn act(addr: Option<LandingAddr>, r: Resolution) -> u8 {
+    let repo = match Repo::find() {
+        Ok(r) => r,
+        Err(code) => return code,
+    };
+    let store = match repo.store() {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("fusor: cannot start the async runtime: {e}");
+            return exit::FAILED;
+        }
+    };
+    let code = rt.block_on(resolve(&repo, &store, addr, r));
+    rt.shutdown_timeout(std::time::Duration::from_secs(5));
+    code
+}
+
+async fn resolve(
+    repo: &Repo,
+    store: &Arc<SessionStore>,
+    addr: Option<LandingAddr>,
+    r: Resolution,
+) -> u8 {
+    // Reconcile first (Ruling 38), while this command holds no session lock: it skips any
+    // session whose lock is taken. Merge queues are only reported (`None`).
+    let report = reconcile::run(store, &repo.launch.paths, &repo.user, None).await;
+    for line in headless::reconcile_notes(&report) {
+        eprintln!("fusor: {}", clean(&line));
+    }
+    let found = sessions(store, &repo.user);
+    for (name, e) in &found.errors {
+        eprintln!("fusor: session {}: {}", clean(name), clean(e));
+    }
+    let target = match &addr {
+        Some(a) => find(&found, a),
+        None => default_revert(&found),
+    };
+    let (at, id) = match target {
+        Ok(t) => t,
+        Err(n) => {
+            eprintln!("fusor: {}", clean(&n.text));
+            return n.code;
+        }
+    };
+    let session = &found.sessions[at];
+    let shown = session.addr(id);
+    let lock = match store.lock_session(&session.id) {
+        Ok(Some(l)) => l,
+        Ok(None) => {
+            eprintln!(
+                "fusor: {shown} belongs to session {}, which is running: resolve it in the \
+                 running session",
+                session.id
+            );
+            return exit::REFUSED;
+        }
+        Err(e) => {
+            eprintln!("fusor: session {}: {e}", session.id);
+            return exit::FAILED;
+        }
+    };
+    let (fusor_dir, user) = (repo.launch.paths.fusor_dir.clone(), repo.user.clone());
+    let harness =
+        match tokio::task::spawn_blocking(move || HarnessRepo::open_or_create(&fusor_dir, &user))
+            .await
+        {
+            Ok(Ok(h)) => Arc::new(h),
+            Ok(Err(e)) => {
+                eprintln!("fusor: the harness repo cannot be opened: {e}");
+                return exit::FAILED;
+            }
+            Err(e) => {
+                eprintln!("fusor: the harness repo cannot be opened: {e}");
+                return exit::FAILED;
+            }
+        };
+    let landings = match Landings::open(
+        store.clone(),
+        &lock,
+        harness,
+        repo.user.clone(),
+        &session.id,
+    ) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("fusor: {shown}: {}", clean(&e.to_string()));
+            return exit::FAILED;
+        }
+    };
+    if r == Resolution::Apply
+        && let Some(info) = landings.list().into_iter().find(|l| l.id == id)
+    {
+        for line in approval_lines(&shown, &info) {
+            println!("{line}");
+        }
+    }
+    let out = landings.resolve(id, r, Resolver::User).await;
+    drop(landings);
+    drop(lock);
+    match out {
+        Ok(o) => outcome(&session.tag, &o),
+        Err(e) => {
+            eprintln!("fusor: {shown}: {}", clean(&e.to_string()));
+            match e {
+                landing::LandingError::NoLanding(_) => exit::USAGE,
+                landing::LandingError::Refused(_) => exit::REFUSED,
+                landing::LandingError::Failed(_) => exit::FAILED,
+            }
+        }
+    }
+}
+
+/// What applying a Held landing approves (Ruling 72): the hold's own flags, and, since the
+/// user's approval skips the hold check, every other flag recorded for it. Empty for a
+/// landing not held for its flags or a request.
+fn approval_lines(shown: &str, info: &LandingInfo) -> Vec<String> {
+    let LandingState::Held(reason) = &info.state else {
+        return Vec::new();
+    };
+    let (mut what, held_by): (Vec<String>, Vec<Flag>) = match reason {
+        HoldReason::Flagged(fl) => (Vec::new(), fl.clone()),
+        HoldReason::Reconciled { flags, .. } => (Vec::new(), flags.clone()),
+        HoldReason::GateOverride => (
+            vec!["the gate failure that was overridden".into()],
+            Vec::new(),
+        ),
+        HoldReason::Requested => (vec!["the --land hold request".into()], Vec::new()),
+        _ => return Vec::new(),
+    };
+    let mut flags = held_by;
+    for f in &info.flags {
+        if !flags.contains(f) {
+            flags.push(f.clone());
+        }
+    }
+    what.extend(flags.iter().map(flag_text));
+    let mut out = vec![format!(
+        "applying {shown}, which is held ({}), approves:",
+        reason_text(reason)
+    )];
+    out.extend(what.iter().map(|w| format!("  {}", clean(w))));
+    out
+}
+
+/// What a resolve did, printed, and its exit code.
+fn outcome(tag: &str, o: &LandingOutcome) -> u8 {
+    let addr = |id: &LandingId| format!("{tag}/{id}");
+    let paths = |label: &str, ps: &[PathBuf]| -> Vec<String> {
+        ps.iter()
+            .map(|p| format!("  {label} {}", clean(&p.to_string_lossy())))
+            .collect()
+    };
+    let kept = |k: &Option<landing::KeptStage>| -> Vec<String> {
+        k.iter()
+            .map(|k| {
+                format!(
+                    "  stage kept {} ({})",
+                    clean(&k.path.to_string_lossy()),
+                    clean(&k.reason)
+                )
+            })
+            .collect()
+    };
+    let (head, body, code) = match o {
+        LandingOutcome::Landed {
+            landing,
+            paths: written,
+            fallback,
+            stage_kept,
+            not_landed,
+        } => {
+            let mut b = paths("wrote", written);
+            b.extend(paths("wrote without an atomic rename", fallback));
+            b.extend(paths("gitlink not landed", not_landed));
+            b.extend(kept(stage_kept));
+            (format!("landed {}", addr(landing)), b, exit::OK)
+        }
+        LandingOutcome::Held {
+            landing,
+            reason,
+            stage_kept,
+        } => {
+            let mut b: Vec<String> = landing::reason_lines(reason, &[])
+                .iter()
+                .map(|l| format!("  {}", clean(l)))
+                .collect();
+            b.extend(kept(stage_kept));
+            (
+                format!(
+                    "{} is held ({}); `fusor land list` shows it",
+                    addr(landing),
+                    reason_text(reason)
+                ),
+                b,
+                exit::NEEDS_YOU,
+            )
+        }
+        LandingOutcome::Reverted(r) => match r {
+            RevertOutcome::Reverted {
+                landing,
+                superseding,
+                restored,
+                stage_kept,
+            } => {
+                let mut b = paths("restored", restored);
+                b.extend(kept(stage_kept));
+                (
+                    format!(
+                        "reverted {}: superseded on the integration branch by {superseding}",
+                        addr(landing)
+                    ),
+                    b,
+                    exit::OK,
+                )
+            }
+            RevertOutcome::TreeMoved {
+                landing,
+                superseding,
+                paths: moved,
+                stage_kept,
+            } => {
+                let mut b = paths("changed since", moved);
+                b.extend(kept(stage_kept));
+                (
+                    format!(
+                        "reverted {} on the integration branch ({superseding}), but these files \
+                         changed since it landed, or the branch did, so nothing was restored in \
+                         your tree",
+                        addr(landing)
+                    ),
+                    b,
+                    exit::NEEDS_YOU,
+                )
+            }
+            RevertOutcome::RestoreFailed {
+                landing,
+                superseding,
+                error,
+                restored,
+                unrestored,
+                stage_kept,
+            } => {
+                let mut b = vec![format!("  error {}", clean(error))];
+                b.extend(paths("restored", restored));
+                b.extend(paths("still as landed", unrestored));
+                b.extend(kept(stage_kept));
+                (
+                    format!(
+                        "reverted {} on the integration branch ({superseding}), but restoring \
+                         your tree failed",
+                        addr(landing)
+                    ),
+                    b,
+                    exit::NEEDS_YOU,
+                )
+            }
+            RevertOutcome::RevertFirst {
+                landing,
+                later,
+                paths: overlap,
+            } => {
+                let later: Vec<String> = later.iter().map(addr).collect();
+                (
+                    format!(
+                        "nothing was written: revert {} first, which change the same lines as {}",
+                        later.join(", "),
+                        addr(landing)
+                    ),
+                    paths("overlapping", overlap),
+                    exit::REFUSED,
+                )
+            }
+        },
+    };
+    let stream = |s: &str| {
+        if code == exit::OK {
+            println!("{s}")
+        } else {
+            eprintln!("fusor: {s}")
+        }
+    };
+    stream(&head);
+    for l in body {
+        if code == exit::OK {
+            println!("{l}")
+        } else {
+            eprintln!("{l}")
+        }
+    }
+    code
+}
+
+// ---- listing ----
+
+fn kind_name(k: &LandingKind) -> &'static str {
+    match k {
+        LandingKind::Merge { .. } => "merge",
+        LandingKind::Final { .. } => "final",
+        LandingKind::Revert { .. } => "revert",
+    }
+}
+
+fn kind_text(k: &LandingKind) -> String {
+    match k {
+        LandingKind::Merge { task, .. } => format!("merge of {task}"),
+        LandingKind::Final { tasks, .. } if tasks.is_empty() => "final".into(),
+        LandingKind::Final { tasks, .. } => format!(
+            "final of {}",
+            tasks
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        LandingKind::Revert { of, .. } => format!("revert of {of}"),
+    }
+}
+
+fn tasks_of(k: &LandingKind) -> Vec<String> {
+    match k {
+        LandingKind::Merge { task, .. } => vec![task.to_string()],
+        LandingKind::Final { tasks, .. } => tasks.iter().map(ToString::to_string).collect(),
+        LandingKind::Revert { .. } => Vec::new(),
+    }
+}
+
+fn state_name(s: &LandingState) -> &'static str {
+    match s {
+        LandingState::Queued => "queued",
+        LandingState::Held(_) => "held",
+        LandingState::Landed => "landed",
+        LandingState::Reverted => "reverted",
+        LandingState::Interrupted => "interrupted",
+    }
+}
+
+/// A hold reason in a few words.
+fn reason_text(r: &HoldReason) -> String {
+    match r {
+        HoldReason::Flagged(_) => "flagged".into(),
+        HoldReason::GateOverride => "a gate failure was overridden".into(),
+        HoldReason::TreeMoved { .. } => "tree moved".into(),
+        HoldReason::WriteFailed { .. } => "a write failed".into(),
+        HoldReason::SnapshotFailed { .. } => "its snapshot failed".into(),
+        HoldReason::BranchChanged { .. } => "the branch changed".into(),
+        HoldReason::Requested => "--land hold".into(),
+        HoldReason::Reconciled { .. } => "finished by reconcile".into(),
+    }
+}
+
+/// The paths a hold names as moved or not written (Ruling 72).
+fn hold_paths(r: &HoldReason) -> Vec<PathBuf> {
+    match r {
+        HoldReason::TreeMoved { paths, .. } | HoldReason::WriteFailed { paths, .. } => {
+            paths.clone()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// A flag in plain words: its kind, its path or paths and anything else it carries.
+fn flag_text(f: &Flag) -> String {
+    if let Flag::Submodule { path } = f {
+        // Carry 6: what approving one does is not obvious.
+        return format!(
+            "submodule (gitlink) {}: a landing cannot write it, so it is left out; where it \
+             replaces a directory, that directory's files are deleted",
+            path.to_string_lossy()
+        );
+    }
+    let v = serde_json::to_value(f).unwrap_or_default();
+    let mut out = v["kind"].as_str().unwrap_or("flag").replace('_', " ");
+    if let Value::Object(m) = &v {
+        for (k, x) in m {
+            match (k.as_str(), x) {
+                ("kind", _) => {}
+                ("path", Value::String(p)) => out.push_str(&format!(" {p}")),
+                ("paths", Value::Array(ps)) => {
+                    let ps: Vec<&str> = ps.iter().filter_map(Value::as_str).collect();
+                    out.push_str(&format!(" {}", ps.join(", ")));
+                }
+                (k, Value::String(s)) => out.push_str(&format!(" ({k}: {s})")),
+                (k, x) => out.push_str(&format!(" ({k}: {x})")),
+            }
+        }
+    }
+    out
+}
+
+fn path_strings(ps: &[PathBuf]) -> Vec<String> {
+    ps.iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect()
+}
+
+fn list_json(found: &Found) -> Value {
+    let mut landings = Vec::new();
+    for s in &found.sessions {
+        for l in &s.landings.landings {
+            let reason = match &l.state {
+                LandingState::Held(r) => Some(r),
+                _ => None,
+            };
+            landings.push(json!({
+                "address": s.addr(l.id),
+                "session": s.id.to_string(),
+                "landing": l.id.to_string(),
+                "kind": kind_name(&l.kind),
+                "tasks": tasks_of(&l.kind),
+                "state": state_name(&l.state),
+                "reason": reason.map(landing::reason_name),
+                "hold": reason.map(|r| serde_json::to_value(r).unwrap_or_default()),
+                "flags": serde_json::to_value(&l.flags).unwrap_or_default(),
+                "paths": path_strings(&reason.map(hold_paths).unwrap_or_default()),
+                "landed_paths": path_strings(&l.landed),
+                "needs_reconcile": l.state == LandingState::Interrupted,
+            }));
+        }
+    }
+    let sessions: Vec<Value> = found
+        .sessions
+        .iter()
+        .map(|s| {
+            json!({
+                "session": s.id.to_string(),
+                "tag": s.tag,
+                "needs_reconcile": s.landings.needs_reconcile,
+            })
+        })
+        .collect();
+    let errors: Vec<Value> = found
+        .errors
+        .iter()
+        .map(|(s, e)| json!({"session": s, "error": e}))
+        .collect();
+    json!({"landings": landings, "sessions": sessions, "errors": errors})
+}
+
+fn list_text(found: &Found) -> String {
+    let mut out = String::new();
+    let mut any = false;
+    for s in &found.sessions {
+        for l in &s.landings.landings {
+            any = true;
+            let state = match &l.state {
+                LandingState::Held(r) => format!("held ({})", reason_text(r)),
+                LandingState::Interrupted => "interrupted (needs reconcile)".into(),
+                other => state_name(other).into(),
+            };
+            out.push_str(&format!(
+                "{}  {}  {state}\n",
+                s.addr(l.id),
+                kind_text(&l.kind)
+            ));
+            let mut lines = Vec::new();
+            if let LandingState::Held(r) = &l.state {
+                // The reason's own lines name what held it: its flags, its moved and landed
+                // paths, the error and, for a repaired merge, why its run did not land it.
+                lines.extend(landing::reason_lines(r, &[]));
+                if !matches!(r, HoldReason::Flagged(_) | HoldReason::Reconciled { .. }) {
+                    lines.extend(l.flags.iter().map(|f| format!("flag {}", flag_text(f))));
+                }
+            } else if l.state != LandingState::Reverted {
+                lines.extend(
+                    l.landed
+                        .iter()
+                        .map(|p| format!("landed {}", p.to_string_lossy())),
+                );
+            }
+            for line in lines {
+                out.push_str(&format!("    {}\n", clean(&line)));
+            }
+        }
+        if s.landings.needs_reconcile {
+            any = true;
+            out.push_str(&format!(
+                "session {}: needs reconcile, which `fusor land apply` and `fusor land revert` \
+                 run first\n",
+                s.tag
+            ));
+        }
+    }
+    if !any {
+        out.push_str("no landings in this repo\n");
+    }
+    out
+}
+
+/// `s` with every control character, Unicode line or paragraph separator and bidirectional
+/// or invisible format character escaped as `\u{..}`, and backslashes doubled, so text a task
+/// chose can neither move the cursor nor pass for other text in a terminal.
+pub(crate) fn clean(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let hidden = c.is_control()
+            || matches!(
+                c,
+                '\u{200b}'..='\u{200f}'
+                    | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2069}'
+                    | '\u{feff}'
+            );
+        if c == '\\' {
+            out.push_str("\\\\");
+        } else if hidden {
+            out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_escapes_what_a_terminal_would_act_on() {
+        assert_eq!(clean("a.txt"), "a.txt");
+        assert_eq!(clean("a\u{1b}[2Jb"), "a\\u{1b}[2Jb");
+        assert_eq!(clean("x\ny\r"), "x\\u{a}y\\u{d}");
+        assert_eq!(clean("evil\u{202e}txt.exe"), "evil\\u{202e}txt.exe");
+        assert_eq!(clean("a\\u{1b}"), "a\\\\u{1b}");
+    }
+
+    #[test]
+    fn a_gitlink_flag_says_what_approving_it_deletes() {
+        let t = flag_text(&Flag::Submodule {
+            path: "vendor/lib".into(),
+        });
+        assert!(t.contains("vendor/lib"), "{t}");
+        assert!(t.contains("that directory's files are deleted"), "{t}");
+    }
+
+    #[test]
+    fn a_listed_hold_escapes_its_paths() {
+        let mut found = Found::default();
+        let id: SessionId = "01a1c359-100f-733b-a26c-b7b62539dd4b".parse().unwrap();
+        found.sessions.push(Session {
+            id,
+            tag: id.tag(),
+            landings: JournalLandings {
+                landings: vec![LandingInfo {
+                    id: LandingId(1),
+                    kind: LandingKind::Final {
+                        tip: fusor_protocol::task::GitSha::parse(&"a".repeat(40)).unwrap(),
+                        tasks: vec![fusor_protocol::task::TaskId(1)],
+                    },
+                    state: LandingState::Held(HoldReason::TreeMoved {
+                        paths: vec!["a\u{1b}]0;pwned\u{7}.txt".into()],
+                        landed_paths: vec!["b.txt".into()],
+                    }),
+                    flags: vec![Flag::OutsideBrief {
+                        path: "c\n.txt".into(),
+                    }],
+                    landed: vec!["b.txt".into()],
+                }],
+                needs_reconcile: false,
+            },
+        });
+        let text = list_text(&found);
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\u{7}'),
+            "{text:?}"
+        );
+        assert!(text.contains("moved a\\u{1b}]0;pwned\\u{7}.txt"), "{text}");
+        assert!(text.contains("landed b.txt"), "{text}");
+        assert!(text.contains("outside brief c\\u{a}.txt"), "{text}");
+        assert!(
+            text.contains("b62539dd4b/L1  final of t1  held (tree moved)"),
+            "{text}"
+        );
+        // JSON carries the raw text as a string.
+        let v = list_json(&found);
+        assert_eq!(v["landings"][0]["paths"][0], "a\u{1b}]0;pwned\u{7}.txt");
+        assert_eq!(v["landings"][0]["reason"], "tree_moved");
+    }
+}
