@@ -317,3 +317,66 @@ fn the_longest_known_value_wins_and_a_known_value_wins_a_tie() {
     assert_eq!(redacted.text, "t=[redacted: GH_TOKEN];");
     assert_eq!(redacted.hits.len(), 1);
 }
+
+#[test]
+fn a_match_that_starts_inside_a_known_value_s_extension_is_covered() {
+    // B_SECRET starts inside A_SECRET and runs on into a GitHub token, so the token starts
+    // past A_SECRET's end; its own left boundary (`-`) still holds.
+    let scanner = Scanner::new(KnownSecrets::from_env(
+        &env(&[
+            ("A_SECRET", "AAAAAAAA1111"),
+            ("B_SECRET", &common::unsplit("1111BBBB-ghp_%%CCCC")),
+        ]),
+        &[],
+    ));
+    let text = common::unsplit(&format!("xAAAAAAAA1111BBBB-ghp_%%{} ", "C".repeat(36)));
+    let redacted = scanner.redact(&text);
+    assert_eq!(redacted.text, "x[redacted: A_SECRET] ");
+    assert_eq!(redacted.hits.len(), 1, "{:?}", redacted.hits);
+    assert_eq!(
+        (redacted.hits[0].start, redacted.hits[0].end),
+        (1, text.len() - 1)
+    );
+    assert_eq!(scanner.scan(&text), redacted.hits);
+
+    // A PEM header that starts in the extension opens the block from the match's start.
+    let scanner = Scanner::new(KnownSecrets::from_env(
+        &env(&[("A_SECRET", "AAAAAAAA1111"), ("B_SECRET", "1111-----BE")]),
+        &[],
+    ));
+    let text = common::unsplit(
+        "xAAAAAAAA1111-----BEGIN RSA PRIVATE %%KEY-----\nFAKEBODY\n-----END RSA PRIVATE %%KEY-----\nafter",
+    );
+    let redacted = scanner.redact(&text);
+    assert_eq!(redacted.text, "x[redacted: A_SECRET]\nafter");
+    assert_eq!(redacted.hits.len(), 1, "{:?}", redacted.hits);
+    assert_eq!(
+        (
+            redacted.hits[0].kind.as_str(),
+            redacted.hits[0].start,
+            redacted.hits[0].end
+        ),
+        ("A_SECRET", 1, text.len() - "\nafter".len())
+    );
+
+    // A known value that holds a whole PEM block and runs past its footer: the match still
+    // runs to the known value's end.
+    let pem = common::unsplit(
+        "-----BEGIN RSA PRIVATE %%KEY-----\nFAKEBODY\n-----END RSA PRIVATE %%KEY-----",
+    );
+    let scanner = Scanner::new(KnownSecrets::from_env(
+        &env(&[
+            ("A_SECRET", "AAAAAAAA1111"),
+            ("B_SECRET", &format!("1111{pem}tail-of-secret")),
+        ]),
+        &[],
+    ));
+    let text = format!("xAAAAAAAA1111{pem}tail-of-secret after");
+    let redacted = scanner.redact(&text);
+    assert_eq!(redacted.text, "x[redacted: A_SECRET] after");
+    assert_eq!(redacted.hits.len(), 1, "{:?}", redacted.hits);
+    assert_eq!(
+        (redacted.hits[0].start, redacted.hits[0].end),
+        (1, text.len() - " after".len())
+    );
+}

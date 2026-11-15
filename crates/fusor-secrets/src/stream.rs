@@ -8,11 +8,12 @@ use crate::{Found, Hit, Scanner, rules};
 /// whatever the chunking. It holds back the last [`Scanner::hold`] bytes (the larger of
 /// [`crate::MAX_SECRET_BYTES`] and the longest known value) until the next chunk or
 /// [`StreamRedactor::finish`] can decide them, so it never emits a byte a later chunk could
-/// make part of a secret. A match runs on over any known value that starts inside it and
-/// ends past it, so no tail of a known value is left; it emits the marker at the match's
-/// start and drops bytes until it ends. Inside a PEM block it emits the marker at the header
-/// and drops bytes until the footer, keeping only enough to recognise a footer split across
-/// chunks.
+/// make part of a secret. A match runs on over any match (known value or format token) that
+/// starts inside it and ends past it, so no tail of a secret is left; it emits the marker at
+/// the match's start and drops bytes until it ends. A PEM header that starts inside a match
+/// turns the match into a PEM block from its start. Inside a PEM block it emits the marker
+/// at the header and drops bytes until the footer, keeping only enough to recognise a footer
+/// split across chunks.
 pub struct StreamRedactor {
     scanner: Scanner,
     known_only: bool,
@@ -24,11 +25,11 @@ pub struct StreamRedactor {
     /// The last input bytes before `buf[0]`, up to `rules::LEFT_MAX`, for the rules' left
     /// boundary.
     before: Vec<u8>,
-    /// The match being decided, while inside one: it ends at `end` unless a known value
-    /// that starts before then runs further.
+    /// The match being decided, while inside one: it ends at `end` unless a match that
+    /// starts before then runs further.
     span: Option<Span>,
-    /// The input offset of the open PEM block's header, while inside one.
-    pem_start: Option<usize>,
+    /// The open PEM block, while inside one.
+    pem: Option<Pem>,
     hits: Vec<Hit>,
 }
 
@@ -42,7 +43,7 @@ impl StreamRedactor {
             offset: 0,
             before: Vec::new(),
             span: None,
-            pem_start: None,
+            pem: None,
             hits: Vec::new(),
         }
     }
@@ -60,10 +61,10 @@ impl StreamRedactor {
     pub fn finish(mut self) -> (Vec<u8>, Vec<Hit>) {
         let mut out = Vec::new();
         self.run(true, &mut out);
-        if let Some(start) = self.pem_start.take() {
+        if let Some(pem) = self.pem.take() {
             self.hits.push(Hit {
-                kind: rules::PEM_RULE.to_owned(),
-                start,
+                kind: pem.kind,
+                start: pem.start,
                 end: self.offset + self.buf.len(),
             });
         }
@@ -72,7 +73,7 @@ impl StreamRedactor {
 
     fn run(&mut self, eof: bool, out: &mut Vec<u8>) {
         loop {
-            if self.pem_start.is_some() && !self.close_pem(eof) {
+            if self.pem.is_some() && !self.close_pem(eof) {
                 return;
             }
             if !self.scan(eof, out) {
@@ -87,16 +88,7 @@ impl StreamRedactor {
         let mut opened = false;
         while i < self.buf.len() && (eof || self.buf.len() - i >= self.hold) {
             let at = self.offset + i;
-            if let Some(span) = &mut self.span {
-                if at < span.end {
-                    if let Some(Found::Token(len, _)) =
-                        self.scanner.found_at(&self.buf, i, &[], true)
-                    {
-                        span.end = span.end.max(at + len);
-                    }
-                    i += 1;
-                    continue;
-                }
+            if self.span.as_ref().is_some_and(|span| at >= span.end) {
                 self.close_span();
             }
             let left = if i >= rules::LEFT_MAX {
@@ -104,7 +96,31 @@ impl StreamRedactor {
             } else {
                 Cow::Owned([&self.before[..], &self.buf[..i]].concat())
             };
-            match self.scanner.found_at(&self.buf, i, &left, self.known_only) {
+            let found = self.scanner.found_at(&self.buf, i, &left, self.known_only);
+            if let Some(span) = &mut self.span {
+                // Inside a match: the same matching as outside, with the real left context,
+                // so a match that starts here and runs past the end extends it.
+                match found {
+                    Some(Found::Token(len, _)) => span.end = span.end.max(at + len),
+                    Some(Found::PemHeader(len)) => {
+                        // The marker is out already; the block runs from the match's start
+                        // to its footer, and on to the match's end if that is later.
+                        let span = self.span.take().expect("inside a match");
+                        self.pem = Some(Pem {
+                            kind: span.kind,
+                            start: span.start,
+                            floor: span.end,
+                        });
+                        i += len;
+                        opened = true;
+                        break;
+                    }
+                    None => {}
+                }
+                i += 1;
+                continue;
+            }
+            match found {
                 Some(Found::Token(len, kind)) => {
                     out.extend_from_slice(format!("[redacted: {kind}]").as_bytes());
                     self.span = Some(Span {
@@ -116,7 +132,11 @@ impl StreamRedactor {
                 }
                 Some(Found::PemHeader(len)) => {
                     out.extend_from_slice(format!("[redacted: {}]", rules::PEM_RULE).as_bytes());
-                    self.pem_start = Some(self.offset + i);
+                    self.pem = Some(Pem {
+                        kind: rules::PEM_RULE.to_owned(),
+                        start: at,
+                        floor: at,
+                    });
                     i += len;
                     opened = true;
                     break;
@@ -150,17 +170,27 @@ impl StreamRedactor {
 
     /// Inside a PEM block: drops bytes up to and through the footer. Returns whether the
     /// block closed; if not, keeps only the bytes a footer split across chunks could start
-    /// with.
+    /// with. A block that a match turned into one and whose footer comes before that match's
+    /// end goes on as a match to that end.
     fn close_pem(&mut self, eof: bool) -> bool {
         let mut j = 0;
         while j < self.buf.len() && (eof || self.buf.len() - j >= rules::PEM_LINE_MAX) {
             if let Some(len) = rules::pem_footer_at(&self.buf, j) {
-                let start = self.pem_start.take().expect("inside a PEM block");
-                self.hits.push(Hit {
-                    kind: rules::PEM_RULE.to_owned(),
-                    start,
-                    end: self.offset + j + len,
-                });
+                let pem = self.pem.take().expect("inside a PEM block");
+                let end = self.offset + j + len;
+                if end < pem.floor {
+                    self.span = Some(Span {
+                        kind: pem.kind,
+                        start: pem.start,
+                        end: pem.floor,
+                    });
+                } else {
+                    self.hits.push(Hit {
+                        kind: pem.kind,
+                        start: pem.start,
+                        end,
+                    });
+                }
                 self.consume(j + len);
                 return true;
             }
@@ -189,4 +219,12 @@ struct Span {
     kind: String,
     start: usize,
     end: usize,
+}
+
+/// An open PEM block: its marker's kind, its start, and the least end it may have (the end
+/// of the match it grew from, if any).
+struct Pem {
+    kind: String,
+    start: usize,
+    floor: usize,
 }

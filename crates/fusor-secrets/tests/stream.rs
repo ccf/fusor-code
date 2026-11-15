@@ -245,3 +245,42 @@ fn the_look_back_covers_the_longest_known_value_whatever_its_name() {
         assert_eq!(hits.len(), 2, "split at {i}");
     }
 }
+
+#[test]
+fn a_match_that_starts_inside_a_known_value_s_extension_holds_across_chunks() {
+    let f = filler();
+    let token_tail = "C".repeat(36);
+    let scanner = scanner_with(&[
+        ("A_SECRET", "AAAAAAAA1111"),
+        ("B_SECRET", &common::unsplit("1111BBBB-ghp_%%CCCC")),
+    ]);
+    every_split(
+        &scanner,
+        &common::unsplit(&format!("{f}xAAAAAAAA1111BBBB-ghp_%%{token_tail} {f}")),
+        &format!("{f}x[redacted: A_SECRET] {f}"),
+        1,
+    );
+    let scanner = scanner_with(&[("A_SECRET", "AAAAAAAA1111"), ("B_SECRET", "1111-----BE")]);
+    every_split(
+        &scanner,
+        &common::unsplit(&format!(
+            "{f}xAAAAAAAA1111-----BEGIN RSA PRIVATE %%KEY-----\nFAKEBODY\n-----END RSA PRIVATE %%KEY-----\nafter{f}"
+        )),
+        &format!("{f}x[redacted: A_SECRET]\nafter{f}"),
+        1,
+    );
+    // The known value holds the whole block and runs past its footer.
+    let pem = common::unsplit(
+        "-----BEGIN RSA PRIVATE %%KEY-----\nFAKEBODY\n-----END RSA PRIVATE %%KEY-----",
+    );
+    let scanner = scanner_with(&[
+        ("A_SECRET", "AAAAAAAA1111"),
+        ("B_SECRET", &format!("1111{pem}tail-of-secret")),
+    ]);
+    every_split(
+        &scanner,
+        &format!("{f}xAAAAAAAA1111{pem}tail-of-secret after{f}"),
+        &format!("{f}x[redacted: A_SECRET] after{f}"),
+        1,
+    );
+}
