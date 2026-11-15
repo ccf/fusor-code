@@ -4,8 +4,8 @@
 //! `list` reads the journals only: it takes no lock, runs no reconcile and kills nothing, and
 //! it changes no journal, landing or file in the tree. (Opening the store, as every command
 //! does, may still set its directory's mode, write a missing `store.json` or migrate an older
-//! store.) It also lists the merges no landing records yet, which have no address (final
-//! review M1). `reconcile` runs the reconcile `apply` and
+//! store.) It also lists the merges no landing records yet, which have no address, and the
+//! refused Finals (final review M1 and m1). `reconcile` runs the reconcile `apply` and
 //! `revert` run, and acts on no landing. `apply` and `revert` first run reconcile without
 //! finishing merge queues, then take the target session's lock (a live session is refused)
 //! and act only through [`Landings`], as the user ([`Resolver::User`]), and only on a landing
@@ -22,11 +22,11 @@ use fusor_git::{HarnessRepo, UserRepo};
 use std::collections::{BTreeMap, BTreeSet};
 
 use fusor_protocol::journal::{HoldReason, JournalEntry, LandingAddr, LandingId, LandingKind};
-use fusor_protocol::task::Flag;
+use fusor_protocol::task::{Flag, TaskId};
 use fusor_store::{SessionId, SessionStore};
 use fusor_supervisor::landing::{
     self, JournalLandings, LandingInfo, LandingOutcome, LandingState, Landings, PendingMerge,
-    Resolution, Resolver, RevertOutcome,
+    RefusedFinal, Resolution, Resolver, RevertOutcome,
 };
 use fusor_supervisor::reconcile;
 use serde_json::{Value, json};
@@ -864,9 +864,18 @@ fn pending_text(p: &PendingMerge) -> String {
     }
 }
 
+fn task_list(tasks: &[TaskId]) -> String {
+    tasks
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn list_json(found: &Found) -> Value {
     let mut landings = Vec::new();
     let mut pending = Vec::new();
+    let mut refused = Vec::new();
     for s in &found.sessions {
         for p in &s.landings.pending {
             pending.push(json!({
@@ -878,6 +887,9 @@ fn list_json(found: &Found) -> Value {
                 "not_landed": p.not_landed.map(landing::not_landed_name),
                 "flags": serde_json::to_value(&p.flags).unwrap_or_default(),
             }));
+        }
+        for f in &s.landings.refused {
+            refused.push(refused_json(s, f));
         }
 
         for l in &s.landings.landings {
@@ -920,8 +932,21 @@ fn list_json(found: &Found) -> Value {
     json!({
         "landings": landings,
         "pending": pending,
+        "refused": refused,
         "sessions": sessions,
         "errors": errors,
+    })
+}
+
+fn refused_json(s: &Session, f: &RefusedFinal) -> Value {
+    json!({
+        "session": s.id.to_string(),
+        "tag": s.tag,
+        "kind": "final",
+        "tip": f.tip.to_string(),
+        "tasks": f.tasks.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "state": "refused",
+        "reason": f.reason,
     })
 }
 
@@ -981,6 +1006,16 @@ fn list_text(found: &Found) -> String {
                 "    once its session has ended, `fusor land reconcile` records it as a held \
                  landing, with an address to apply or revert\n",
             );
+        }
+        // A Final refused before it was queued has no landing record (final review m1).
+        for f in &s.landings.refused {
+            any = true;
+            out.push_str(&format!(
+                "{}  final of {}  refused, so nothing was landed\n    reason {}\n",
+                s.tag,
+                task_list(&f.tasks),
+                clean(&f.reason)
+            ));
         }
         if s.landings.needs_reconcile {
             any = true;
@@ -1113,6 +1148,45 @@ mod tests {
         );
         let v = list_json(&found);
         assert_eq!(v["landings"][0]["needs_reconcile"], true, "{v:#}");
+    }
+
+    #[test]
+    fn a_refused_final_is_listed_with_its_reason() {
+        // Final review m1: a Final refused before it was queued has no landing record.
+        let id: SessionId = "01a1c359-100f-733b-a26c-b7b62539dd4b".parse().unwrap();
+        let tip = fusor_protocol::task::GitSha::parse(&"c".repeat(40)).unwrap();
+        let found = Found {
+            sessions: vec![Session {
+                id,
+                tag: id.tag(),
+                landings: JournalLandings {
+                    refused: vec![landing::RefusedFinal {
+                        tip: tip.clone(),
+                        tasks: vec![fusor_protocol::task::TaskId(1)],
+                        reason: "an unexplained commit\u{1b}[2J".into(),
+                    }],
+                    ..JournalLandings::default()
+                },
+            }],
+            errors: vec![],
+        };
+        let text = list_text(&found);
+        assert!(
+            text.contains("b62539dd4b  final of t1  refused, so nothing was landed"),
+            "{text}"
+        );
+        assert!(
+            text.contains("reason an unexplained commit\\u{1b}[2J"),
+            "{text}"
+        );
+        assert!(!text.contains("no landings"), "{text}");
+        let v = list_json(&found);
+        assert_eq!(v["refused"][0]["tasks"][0], "t1", "{v:#}");
+        assert_eq!(v["refused"][0]["tip"], tip.to_string(), "{v:#}");
+        assert_eq!(
+            v["refused"][0]["reason"], "an unexplained commit\u{1b}[2J",
+            "{v:#}"
+        );
     }
 
     #[test]

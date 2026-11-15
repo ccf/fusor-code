@@ -2439,8 +2439,9 @@ impl<'a> Landings<'a> {
 
     // ---- reconcile (Task 19) ----
 
-    /// Every `Final` landing refused before it was queued, in order: `fusor land list` shows
-    /// them, since no landing record exists for them.
+    /// Every `Final` landing refused before it was queued, in order: no landing record
+    /// exists for them. `fusor land list` reads the same records through
+    /// [`journal_landings`], and shows them.
     pub fn refused(&self) -> Vec<RefusedFinal> {
         lock(&self.refused).clone()
     }
@@ -4356,6 +4357,24 @@ mod tests {
         let abandoned = journal_landings(&entries).unwrap();
         assert!(!abandoned.needs_reconcile);
         assert_eq!(abandoned.landings, held.landings);
+        assert!(abandoned.refused.is_empty());
+        // A refused Final has no landing record, and is carried for the listing (final
+        // review m1).
+        entries.push(JournalEntry::FinalRefused {
+            tip: sha('d'),
+            tasks: vec![TaskId(1)],
+            reason: "unexplained".into(),
+        });
+        let refused = journal_landings(&entries).unwrap();
+        assert_eq!(
+            refused.refused,
+            vec![RefusedFinal {
+                tip: sha('d'),
+                tasks: vec![TaskId(1)],
+                reason: "unexplained".into(),
+            }]
+        );
+        assert_eq!(refused.landings, held.landings);
     }
 
     #[test]
