@@ -17,8 +17,8 @@
 //! (Sticky, Deny) holds. The argv the read-only
 //! set and allow rules judge comes from the lexer; tree-sitter's split must be approved
 //! too, and both readings go through the secret-path, deny-rule, Denied-class and other
-//! checks, which only make a verdict stricter. A script handed to `sh -c`, `eval`, `trap`
-//! or `env -S` must pass the lexer too, at every level. Plan mode runs only commands that
+//! checks, which only make a verdict stricter. A script handed to `sh -c`, `eval`, `trap`,
+//! `env -S` or tmux must pass the lexer too, at every level. Plan mode runs only commands that
 //! pass.
 //!
 //! An allow rule (`Bash(git *)` included) approves git only through an allowlist (the
@@ -157,6 +157,7 @@ mod program;
 mod readonly;
 mod rule;
 mod shell;
+mod tmux;
 mod worker;
 
 pub use denied::denied_class;

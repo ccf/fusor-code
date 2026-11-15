@@ -1019,6 +1019,17 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                 format!("`{}` runs a script read from standard input", show(c)),
             ));
         }
+        // expect's inline, standard-input or run-time script spawns programs and types
+        // into them (Ruling S33): as written, past wrappers and at each candidate.
+        if let Some(why) = std::iter::once(&c.argv[..])
+            .chain(command_candidates(&c.argv))
+            .find_map(|argv| {
+                let (name, args) = argv.split_first()?;
+                crate::program::expect_hazard(name, args)
+            })
+        {
+            asks.push((AskKind::Sticky, format!("`{}`: {why}", show(c))));
+        }
         // A declaration names the variable as a word (`export GLOBIGNORE`).
         let glob_vars = ["GLOBIGNORE", "BASHOPTS", "SHELLOPTS"];
         // `env NAME=value cmd` assigns too.
@@ -1800,7 +1811,8 @@ fn track_cwds(cx: &Ctx, cmds: &[SimpleCommand], cwd: &Path) -> CwdTrack {
         cd_overridden |= overrides_cd(c);
         physical |= sets_physical(c);
         let sh = shell_dir(&mut shells, &c.shell);
-        unknown.push(!(sh.known && chain_known));
+        // A command tmux runs is in its session's directory (Ruling S33).
+        unknown.push(c.elsewhere || !(sh.known && chain_known));
         // Once a shell's directory is unknown, its relative paths need approval whatever
         // its possible directories are, so they stop joining `cwds`; the chain's still do,
         // as at db18a23 (PR #53, Greptile round 6). Every relative path word would

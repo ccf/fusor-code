@@ -750,3 +750,63 @@ fn long_and_or_lists_are_read_quickly() {
     assert!(cmds.iter().all(|c| c.lists.len() == 1 && c.lists[0].whole));
     assert!(took < std::time::Duration::from_secs(5), "{took:?}");
 }
+
+/// Ruling S33: tmux's shell commands are split as `sh -c` text is, every command of a
+/// tmux command sequence is read, and a tmux command whose commands are not read fails
+/// the reading.
+#[test]
+fn tmux_shell_commands_are_split_as_nested() {
+    let s = |v: &[&str]| v.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+    let got = argvs(r"tmux new -d 'make test' \; run-shell -b 'cd x && ls'");
+    for want in [s(&["make", "test"]), s(&["cd", "x"]), s(&["ls"])] {
+        assert!(got.contains(&want), "{want:?} not in {got:?}");
+    }
+    // Several words: an argv (tmux 3) and a string for a shell (older tmux).
+    let got = argvs("tmux new-window 'a b' c");
+    assert!(got.contains(&s(&["a b", "c"])), "{got:?}");
+    assert!(got.contains(&s(&["a", "b", "c"])), "{got:?}");
+    // A command tmux hands a shell runs in the session's directory, not the caller's.
+    assert!(
+        split("tmux new -d ls")
+            .iter()
+            .any(|c| c.argv == ["ls"] && c.elsewhere)
+    );
+    assert!(!split("tmux -c ls").iter().any(|c| c.elsewhere));
+    assert!(!split("sh -c ls").iter().any(|c| c.elsewhere));
+    for cmd in [
+        "tmux if-shell true ls",
+        "tmux display-message '#(ls)'",
+        "tmux run-shell -C ls",
+        "tmux new -e A=1 ls",
+        "tmux $X ls",
+        "tmux nonesuch",
+        "tmux -C",
+    ] {
+        assert!(split_commands(cmd).is_err(), "{cmd:?} should be unjudged");
+    }
+    assert!(split_commands("tmux ls").is_ok());
+    assert!(split_commands("tmux attach -t s").is_ok());
+}
+
+/// Ruling S33: keystrokes typed into a terminal are in the Denied class.
+#[test]
+fn keystrokes_are_in_the_denied_class() {
+    for cmd in [
+        "tmux send-keys ls Enter",
+        "tmux send ls",
+        "tmux pasteb",
+        r"tmux ls \; send-keys ls",
+        "screen -X stuff ls",
+        "screen -S s -p 0 -X stuff ls",
+        "nohup screen -X paste .",
+    ] {
+        let cmds = split(cmd);
+        assert!(
+            cmds.iter().any(|c| denied_class(c).is_some()),
+            "{cmd:?} should be in the Denied class"
+        );
+    }
+    for cmd in ["tmux ls", "tmux attach", "screen -ls", "screen -X quit"] {
+        assert_eq!(denied_class(&one(cmd)), None, "{cmd:?}");
+    }
+}

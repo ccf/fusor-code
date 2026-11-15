@@ -4974,3 +4974,189 @@ fn option_values_are_not_wrappers() {
     assert_bash(&p, "env script -c 'rm a'", "deny");
     assert_bash(&p, "nohup script -c 'rm a'", "deny");
 }
+
+// Ruling S33: the command strings tmux, screen and expect run.
+
+/// An Ask in the Denied class under bypass, and never allowed under the given rules.
+#[track_caller]
+fn assert_denied_class_inside(command: &str, rules: &[&'static str]) {
+    let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+    let got = bash(&p, command);
+    assert!(
+        matches!(&got, Decision::Ask { reason } if reason.contains("Denied class")),
+        "{command:?} under bypass gave {got:?}"
+    );
+    assert_never_allowed_under(command, rules);
+}
+
+#[test]
+fn tmux_new_session_command_is_judged_as_nested() {
+    for cmd in [
+        "tmux new-session 'git push'",
+        "tmux new-session -d 'git push'",
+        "tmux new -d -s s 'git push'",
+        "tmux new-s -d 'git push'",
+        "tmux neww 'git push'",
+        "tmux new-window -dn w 'git push'",
+        "tmux split-window -h 'git push origin main'",
+        "tmux splitw -t s:0 'git push'",
+        "tmux respawn-pane -k 'git push'",
+        "tmux respawnw -k -t s 'git push'",
+        // Several words: tmux 3 runs them as an argv, older tmux joins them for a shell.
+        "tmux new-session -d git push",
+        "tmux -L sock -f /dev/null new -d 'make && git push'",
+        // A command sequence: every command in it is read.
+        r"tmux new -d make \; neww 'git push'",
+        r"tmux new -d make\; neww 'git push'",
+        "nohup tmux new -d 'git push'",
+        "env FOO=1 tmux new -d 'git push'",
+    ] {
+        assert_denied_class_inside(cmd, &["Bash(tmux:*)"]);
+    }
+    // What runs inside is judged as `sh -c` text is: bypass still approves a harmless
+    // command, and a prefix rule for tmux approves nothing inside.
+    let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+    assert_bash(&p, "tmux new -d make", "allow");
+    assert_bash(&p, "tmux ls", "allow");
+    let p = policy(allow(&["Bash(tmux:*)"]), PermissionMode::Default, false);
+    assert_bash(&p, "tmux new -d make", "ask");
+    assert_bash(&p, "tmux ls", "allow");
+    let p = policy(
+        allow(&["Bash(tmux:*)", "Bash(make:*)"]),
+        PermissionMode::Default,
+        false,
+    );
+    assert_bash(&p, "tmux new -d make", "allow");
+    assert_bash(&p, "tmux new -d 'make; rm -rf ~'", "ask");
+}
+
+/// tmux runs a command in its session's directory, not the caller's: a relative path
+/// there cannot be resolved.
+#[test]
+fn tmux_command_runs_where_its_session_is() {
+    let p = policy(Rules::default(), PermissionMode::Default, false);
+    assert_bash(&p, "cat src/main.rs", "allow");
+    for cmd in [
+        "tmux new -d 'cat src/main.rs'",
+        "tmux run-shell 'cat src/main.rs'",
+        "tmux new -d -c /work/repo 'cat src/main.rs'",
+    ] {
+        assert_sticky(cmd);
+        assert_bash(&p, cmd, "ask");
+    }
+}
+
+#[test]
+fn tmux_run_shell_reads_its_command() {
+    for cmd in [
+        "tmux run-shell 'git push'",
+        "tmux run 'git push'",
+        "tmux run -b 'git push'",
+        "tmux run-shell -t s:0 -d 1 'git push'",
+        "tmux -c 'git push'",
+    ] {
+        assert_denied_class_inside(cmd, &["Bash(tmux:*)"]);
+    }
+    // Commands that run shell or tmux commands this policy does not read, or that a
+    // format runs, are Sticky.
+    for cmd in [
+        "tmux run-shell -C 'run-shell \"git push\"'",
+        "tmux if-shell true 'run-shell \"git push\"'",
+        "tmux if true 'run \"git push\"'",
+        "tmux pipe-pane 'git push'",
+        "tmux display-popup 'git push'",
+        "tmux display-message '#(git push)'",
+        "tmux list-sessions -F '#(git push)'",
+        "tmux bind-key x run-shell 'git push'",
+        "tmux set-hook -g after-new-window 'run-shell \"git push\"'",
+        "tmux set -g default-command 'git push'",
+        "tmux source-file ./t.conf",
+        "tmux confirm-before 'run-shell \"git push\"'",
+        "tmux new -d -e GIT_SSH_COMMAND=x 'git fetch'",
+        "tmux -C",
+        "tmux $SUB 'git push'",
+        "tmux no-such-command 'git push'",
+        "tmux s 'git push'",
+    ] {
+        assert_sticky(cmd);
+        assert_never_allowed_under(cmd, &["Bash(tmux:*)"]);
+    }
+}
+
+#[test]
+fn tmux_send_keys_is_a_sticky_ask() {
+    for cmd in [
+        "tmux send-keys 'echo hi' Enter",
+        "tmux send -t s:0 ls Enter",
+        "tmux send-k ls",
+        "tmux send-keys -X cancel",
+        "tmux paste-buffer -t s",
+        "tmux pasteb",
+        r"tmux new -d make \; send-keys ls Enter",
+        "nohup tmux send-keys ls Enter",
+    ] {
+        assert_denied_class_inside(cmd, &["Bash(tmux:*)"]);
+    }
+}
+
+#[test]
+fn screen_stuff_is_a_sticky_ask() {
+    for cmd in [
+        "screen -X stuff 'git push\n'",
+        "screen -S s -p 0 -X stuff ls",
+        "screen -x s -X stuff ls",
+        "screen -dr s -X paste .",
+        "screen -X eval 'stuff ls'",
+        "screen -X source ./s.rc",
+        "screen -X $CMD x",
+        "nohup screen -X stuff ls",
+    ] {
+        assert_denied_class_inside(cmd, &["Bash(screen:*)"]);
+    }
+    // Running a command, as before, is that command's verdict.
+    let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+    assert_bash(&p, "screen -dmS s make", "allow");
+    assert_bash(&p, "screen -X quit", "allow");
+}
+
+#[test]
+fn expect_inline_script_is_a_sticky_ask() {
+    for cmd in [
+        "expect -c 'spawn git push'",
+        "echo 'spawn git push' | expect",
+        "expect - < t.exp",
+        "expect -f - < t.exp",
+        "expect $F",
+        "expect -d t.exp",
+        "env expect -c 'spawn ls'",
+        "/usr/bin/expect -c 'spawn ls'",
+        "expectk -c 'spawn ls'",
+    ] {
+        assert_sticky(cmd);
+        assert_never_allowed_under(cmd, &["Bash(expect:*)"]);
+    }
+}
+
+#[test]
+fn expect_prefix_rule_does_not_approve_inline_code() {
+    let p = policy(allow(&["Bash(expect:*)"]), PermissionMode::Default, false);
+    for cmd in [
+        "expect -c 'spawn git push'",
+        "expect -c 'spawn ls'",
+        "expect -i",
+        "expect",
+        "expect -b t.exp",
+    ] {
+        assert_bash(&p, cmd, "ask");
+    }
+}
+
+#[test]
+fn expect_with_a_script_file_in_work_is_allowed_by_rule() {
+    let p = policy(allow(&["Bash(expect:*)"]), PermissionMode::Default, false);
+    assert_bash(&p, "expect ./t.exp", "allow");
+    assert_bash(&p, "expect t.exp arg", "allow");
+    assert_bash(&p, "expect -- t.exp", "allow");
+    let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
+    assert_bash(&p, "expect ./t.exp", "allow");
+}

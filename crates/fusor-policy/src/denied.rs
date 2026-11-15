@@ -11,10 +11,35 @@ const DEPLOY: &str = "deploy tool";
 
 /// The Denied class `c` belongs to, if any: `git push`, a force operation (`git reset
 /// --hard`, `git clean -f`, `git checkout -f`, `git branch -D`), a deploy tool, a git
-/// option or config that runs a command, `sudo`/`doas`, or a variable that makes a program
-/// run. Wrappers such as `sudo`, `env` and `npx` are seen past.
+/// option or config that runs a command, `sudo`/`doas`, a variable that makes a program
+/// run, or keystrokes typed into a terminal (`tmux send-keys`, `screen -X stuff`; Ruling
+/// S33). Wrappers such as `sudo`, `env` and `npx` are seen past.
 pub fn denied_class(c: &SimpleCommand) -> Option<&'static str> {
-    tool_class(c).or_else(|| program_env(c))
+    keystrokes(c)
+        .or_else(|| tool_class(c))
+        .or_else(|| program_env(c))
+}
+
+/// Keystrokes typed into a terminal, whose shell runs them (Ruling S33): tmux's
+/// `send-keys` and `paste-buffer`, and screen's `-X stuff` and the screen commands that
+/// may type. As written, at each wrapper on the way (screen is one) and at every
+/// candidate command.
+fn keystrokes(c: &SimpleCommand) -> Option<&'static str> {
+    let argv = &c.argv[..];
+    std::iter::once(argv)
+        .chain(wrapper_heads(argv).into_iter().map(|k| &argv[k..]))
+        .chain(command_candidates(argv))
+        .find_map(keystrokes_of)
+}
+
+fn keystrokes_of(argv: &[String]) -> Option<&'static str> {
+    let (name, args) = argv.split_first()?;
+    let types = match basename(name).as_str() {
+        "tmux" => crate::tmux::tmux(args).keystrokes,
+        "screen" => crate::tmux::screen_keystrokes(args),
+        _ => false,
+    };
+    types.then_some(KEYSTROKES)
 }
 
 fn tool_class(c: &SimpleCommand) -> Option<&'static str> {
@@ -49,7 +74,9 @@ fn tool_class(c: &SimpleCommand) -> Option<&'static str> {
         if hits > MAX_TAIL_TOOLS {
             return Some(TOO_MANY_TOOLS);
         }
-        if let Some(class) = tool_class_of(&c.argv[at + k..]) {
+        if let Some(class) =
+            tool_class_of(&c.argv[at + k..]).or_else(|| keystrokes_of(&c.argv[at + k..]))
+        {
             return Some(class);
         }
     }
@@ -294,6 +321,7 @@ const GIT_CONFIG: &str =
 const GIT_RUNS: &str = "a git option that runs a command";
 const PROGRAM_ENV: &str = "a variable that makes a program run an editor, pager or other program";
 const AS_ROOT: &str = "a command run as another user";
+const KEYSTROKES: &str = "keystrokes typed into a terminal, whose shell runs them";
 
 /// Tools the Denied class covers, so a run-time word in one may name a denied subcommand.
 pub(crate) fn is_denied_tool(name: &str) -> bool {
@@ -315,6 +343,8 @@ pub(crate) fn is_denied_tool(name: &str) -> bool {
             | "vercel"
             | "netlify"
             | "wrangler"
+            | "tmux"
+            | "screen"
     ) || name.starts_with("git-")
 }
 
