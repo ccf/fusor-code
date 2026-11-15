@@ -418,11 +418,12 @@ fn bash_bracket(p: &[char], start: usize) -> Option<(usize, Bracket)> {
 
 /// In the broad reading, where the earliest bracket expression the `[` at `open` may open
 /// can first hold `ch` as a member: the index its member ends at, or `None` when no
-/// reading of the text after the `[` holds it. A later `[` may only start later, so the
-/// expressions every later `[` opens match `ch` only when this one's do. A negation, or
-/// a POSIX, equivalence or collating class, may hold any character; otherwise a member
-/// is a character in either case or a range around it. Charges one step per character
-/// read, and `Err` once `work` passes `limit`.
+/// reading of the text after the `[` holds it. Any member a later `[` reads is also text
+/// after this one, so this one's scan finds it, except a negation: the expression a later
+/// `[!` or `[^` opens holds characters it does not name. So a `[` followed by `!` or `^`,
+/// at `open` or later, or a POSIX, equivalence or collating class, may hold any
+/// character; otherwise a member is a character in either case or a range around it.
+/// Charges one step per character read, and `None` once `work` passes `limit`.
 fn broad_member(
     p: &[char],
     open: usize,
@@ -447,7 +448,7 @@ fn broad_member(
         if same_letter(c, ch) {
             return Some(Some(k));
         }
-        if c == '[' && matches!(p.get(k + 1), Some(':' | '=' | '.')) {
+        if c == '[' && matches!(p.get(k + 1), Some(':' | '=' | '.' | '!' | '^')) {
             return Some(Some(k + 1));
         }
         if c == '-'
@@ -1571,11 +1572,69 @@ mod tests {
             ("a[b", "ab", false, false),
             ("?", "", false, false),
             ("*", "", true, true),
+            // A later negated expression matches where the earliest `[` holds nothing.
+            ("*[a]*[!b]", "ac", true, true),
+            ("*[a][^b]", "ac", true, true),
+            ("*[o]*[!x]", "tok.dat", true, true),
         ] {
             let mut g = ComponentGlob::new(pattern);
             assert_eq!(g.matches(name, false), exact, "{pattern} ~ {name} exact");
             assert_eq!(g.matches(name, true), broad, "{pattern} ~ {name} broad");
         }
+    }
+
+    /// The broad reading holds the exact one: over generated patterns and names, every
+    /// name the exact reading matches, the broad reading matches too.
+    #[test]
+    fn component_glob_broad_reading_holds_the_exact_one() {
+        const TOKENS: [&str; 16] = [
+            "*",
+            "?",
+            "[",
+            "]",
+            "!",
+            "^",
+            "-",
+            "a",
+            "b",
+            "c",
+            "A",
+            "x",
+            "[:alpha:]",
+            "[!",
+            "[^",
+            "[a-c]",
+        ];
+        const NAME: [char; 9] = ['a', 'b', 'c', 'A', 'x', '[', ']', '-', '!'];
+        // xorshift64, seeded, so a failure is reproducible.
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        let mut wrong = Vec::new();
+        for _ in 0..50_000 {
+            let pattern: String = (0..1 + next(10))
+                .map(|_| TOKENS[next(TOKENS.len())])
+                .collect();
+            let mut g = ComponentGlob::new(&pattern);
+            for _ in 0..16 {
+                let name: String = (0..next(5)).map(|_| NAME[next(NAME.len())]).collect();
+                if g.matches(&name, false) && !g.matches(&name, true) {
+                    wrong.push(format!("{pattern:?} ~ {name:?}"));
+                }
+            }
+        }
+        wrong.sort();
+        wrong.dedup();
+        assert!(
+            wrong.is_empty(),
+            "{} pairs: {:?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(20)]
+        );
     }
 
     /// A match is charged the steps it takes, not the worst case: a long bracketed

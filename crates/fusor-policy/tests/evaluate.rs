@@ -5660,6 +5660,27 @@ mod fusorignore {
                 assert_eq!(got, base, "{cmd}");
             }
         }
+        // A negated expression after another: a quoted bracketed directory (a Next.js
+        // route) puts a `[` before the pattern, and the broad reading still reaches it.
+        let fx = Fx::listing("*.dat\n");
+        fs::create_dir_all(fx.user.join("app/[slug]")).unwrap();
+        fs::write(fx.user.join("app/[slug]/tok.dat"), "").unwrap();
+        let attended = fx.lead(PermissionMode::BypassPermissions, false);
+        let unattended = fx.lead(PermissionMode::BypassPermissions, true);
+        for cmd in ["cat 'app/[slug]/'*[o]*[!x]", "cat 'app/[slug]'/*[o]*[^x]"] {
+            let input = json!({ "command": cmd });
+            match decide(&attended, "Bash", input.clone(), &fx.user) {
+                Decision::Ask { reason } => assert!(reason.contains("was quoted"), "{reason}"),
+                other => panic!("{cmd}: {other:?}"),
+            }
+            assert!(
+                matches!(
+                    decide(&unattended, "Bash", input, &fx.user),
+                    Decision::Deny { .. }
+                ),
+                "{cmd}"
+            );
+        }
     }
 
     /// `cmd` from `cwd` as `p` decides it, and as the same policy with no `.fusorignore`.
