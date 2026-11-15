@@ -745,9 +745,15 @@ fn a_non_dumpable_process_is_reported_unreadable_not_killed() {
         .find(|u| raw(u.pid) == p)
         .unwrap_or_else(|| panic!("{p} not reported: {scan:?}"));
     assert!(u.start >= before, "{u:?}");
+    // An escapee lands under init or a subreaper among this process's ancestors: it may be
+    // the task's, so it counts (PR #58 review m5).
+    assert!(u.may_be_task, "{u:?}");
     assert!(!scan.found.iter().any(|f| raw(f.pid) == p), "{scan:?}");
     assert!(
-        kills.unreadable.iter().any(|u| raw(u.pid) == p),
+        kills
+            .unreadable
+            .iter()
+            .any(|u| raw(u.pid) == p && u.may_be_task),
         "{kills:?}"
     );
     assert!(!kills.killed.iter().any(|f| raw(f.pid) == p), "{kills:?}");

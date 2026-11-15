@@ -23,6 +23,11 @@ use rustix::process::Pid;
 /// How often, in milliseconds, the guard checks whether its group is empty.
 const TICK_MS: i32 = 100;
 
+/// The name the guard gives itself on Linux (`/proc/<pid>/comm`, within its 15 bytes), after
+/// its `setsid()`; [`crate::reap`] knows another Fusor's guard by it.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const GUARD_NAME: &std::ffi::CStr = c"task-guard";
+
 /// The guard's exit status when something in it panicked.
 const PANICKED: i32 = 101;
 
@@ -263,7 +268,7 @@ unsafe fn guard_body(fusor: i32, pgid: i32, w: libc::c_int, fds: &mut FdList) ->
         // A name without "fusor", so `killall fusor` and `pkill fusor` spare the guard. macOS
         // cannot rename a process without an exec, so there the guard keeps Fusor's name.
         #[cfg(target_os = "linux")]
-        libc::prctl(libc::PR_SET_NAME, c"task-guard".as_ptr());
+        libc::prctl(libc::PR_SET_NAME, GUARD_NAME.as_ptr());
         for sig in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM, libc::SIGPIPE] {
             libc::signal(sig, libc::SIG_IGN);
         }

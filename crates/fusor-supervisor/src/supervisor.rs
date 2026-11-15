@@ -1846,7 +1846,7 @@ impl Supervisor {
                 None,
                 Extra::Foreign {
                     pids: pids.join(" "),
-                    unreadable: reaped.unreadable.iter().filter(|u| u.may_be_task).count(),
+                    unreadable: task_unreadable(&reaped).count(),
                     cmds,
                 },
             );
@@ -1987,29 +1987,8 @@ impl Supervisor {
     /// Journals what a reap of task `id` left: spared processes and failed kills, and, with
     /// `unreadable`, the processes it could not inspect.
     pub(crate) fn journal_leftovers(&self, id: TaskId, reaped: &reap::Reaped, unreadable: bool) {
-        for (f, marked) in reaped
-            .spared
-            .iter()
-            .map(|f| (f, f.marked.is_some()))
-            .chain(reaped.failed.iter().map(|(f, _)| (f, true)))
-        {
-            let _ = self.journal(&JournalEntry::ProcessLeftover {
-                task: Some(id),
-                pid: f.pid.as_raw_nonzero().get(),
-                cmd: f.cmd.clone(),
-                marked,
-            });
-        }
-        if unreadable {
-            // Only those that may be the task's: another Fusor's, say, cannot be.
-            for u in reaped.unreadable.iter().filter(|u| u.may_be_task) {
-                let _ = self.journal(&JournalEntry::ProcessLeftover {
-                    task: Some(id),
-                    pid: u.pid.as_raw_nonzero().get(),
-                    cmd: "(unreadable)".into(),
-                    marked: false,
-                });
-            }
+        for e in leftover_entries(id, reaped, unreadable) {
+            let _ = self.journal(&e);
         }
     }
 
@@ -3267,13 +3246,48 @@ pub(crate) fn cut_notes(notes: &str, words: usize, chars: usize) -> (String, boo
 /// Whether what a Report Done reap left refuses the capture (Rulings 73 and 87): a process
 /// still in the task directory, a kill that failed, or a process of the user that cannot be
 /// inspected and started since the task was claimed.
+/// The `ProcessLeftover` records of task `id`'s reap: what was spared or could not be killed,
+/// and, with `unreadable`, the unreadable processes that may be the task's. One that cannot be
+/// (another Fusor's, say) is no leftover of the task.
+pub(crate) fn leftover_entries(
+    id: TaskId,
+    reaped: &reap::Reaped,
+    unreadable: bool,
+) -> Vec<JournalEntry> {
+    let mut out: Vec<JournalEntry> = reaped
+        .spared
+        .iter()
+        .map(|f| (f, f.marked.is_some()))
+        .chain(reaped.failed.iter().map(|(f, _)| (f, true)))
+        .map(|(f, marked)| JournalEntry::ProcessLeftover {
+            task: Some(id),
+            pid: f.pid.as_raw_nonzero().get(),
+            cmd: f.cmd.clone(),
+            marked,
+        })
+        .collect();
+    if unreadable {
+        out.extend(
+            task_unreadable(reaped).map(|u| JournalEntry::ProcessLeftover {
+                task: Some(id),
+                pid: u.pid.as_raw_nonzero().get(),
+                cmd: "(unreadable)".into(),
+                marked: false,
+            }),
+        );
+    }
+    out
+}
+
+/// The unreadable processes of a reap that may be the task's.
+pub(crate) fn task_unreadable(reaped: &reap::Reaped) -> impl Iterator<Item = &reap::Unreadable> {
+    reaped.unreadable.iter().filter(|u| u.may_be_task)
+}
+
 pub(crate) fn refuses_capture(reaped: &reap::Reaped, claimed_at: SystemTime) -> bool {
     !reaped.spared.is_empty()
         || !reaped.failed.is_empty()
-        || reaped
-            .unreadable
-            .iter()
-            .any(|u| u.may_be_task && u.start >= claimed_at)
+        || task_unreadable(reaped).any(|u| u.start >= claimed_at)
 }
 
 fn empty_report() -> SidekickReport {
@@ -3342,6 +3356,39 @@ mod tests {
         // One shown to descend from elsewhere (another Fusor of the same user) cannot be
         // the task's: it never refuses a capture (2026-11-15, PR #57's Ubuntu CI).
         assert!(!super::refuses_capture(&unread(later, false), claimed));
+    }
+
+    #[test]
+    fn only_unreadable_processes_that_may_be_the_tasks_are_its_leftovers() {
+        // PR #58 review m5: the readers of `may_be_task` behind `journal_leftovers` and the
+        // Foreign event's count.
+        use std::time::SystemTime;
+
+        use fusor_protocol::journal::JournalEntry;
+        use fusor_protocol::task::TaskId;
+        use fusor_tools::reap::{Reaped, Unreadable};
+
+        let u = |pid, may_be_task| Unreadable {
+            pid: rustix::process::Pid::from_raw(pid).unwrap(),
+            start: SystemTime::now(),
+            may_be_task,
+        };
+        let reaped = Reaped {
+            unreadable: vec![u(4242, true), u(4343, false)],
+            ..Reaped::default()
+        };
+        let pids = |unreadable| -> Vec<i32> {
+            super::leftover_entries(TaskId(1), &reaped, unreadable)
+                .into_iter()
+                .filter_map(|e| match e {
+                    JournalEntry::ProcessLeftover { pid, .. } => Some(pid),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(pids(true), vec![4242]);
+        assert!(pids(false).is_empty());
+        assert_eq!(super::task_unreadable(&reaped).count(), 1);
     }
 
     #[test]
