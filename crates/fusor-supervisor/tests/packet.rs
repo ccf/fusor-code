@@ -1849,3 +1849,49 @@ fn a_path_named_like_a_secret_is_omitted_not_dropped() {
         assert!(!stored.contains("run_anything"), "{stored}");
     }
 }
+
+#[test]
+fn a_file_whose_first_hunk_opens_a_footerless_key_shows_that_hunk_and_is_omitted() {
+    // A PEM header with no footer in a file's first hunk swallows the rest of its section,
+    // its second hunk's `@@` line included. The first hunk still shows, redacted, and the
+    // path is listed in `omitted` too, so the reviewer is told hunks are missing.
+    let fx = Fx::new();
+    let lines: Vec<String> = (0..40).map(|i| format!("line {i}\n")).collect();
+    let old = lines.concat();
+    let parent = fx.commit(&fx.base, &[("src/k.rs", Some(old.as_str()))]);
+    let mut new = lines.clone();
+    new[2] = format!("{}\n", ["-----BEGIN RSA ", "PRIVATE KEY-----"].concat());
+    new[35] = "run_anything();\n".into();
+    let new = new.concat();
+    let head = fx.commit(&parent, &[("src/k.rs", Some(new.as_str()))]);
+    let raw = String::from_utf8(diff::patch(&fx.h, &parent, &head).unwrap()).unwrap();
+    assert_eq!(
+        raw.lines().filter(|l| l.starts_with("@@ ")).count(),
+        2,
+        "{raw}"
+    );
+    let b = brief(&["src/k.rs"], &["true"], false);
+    for sample in [false, true] {
+        let (p, _) = packet::build(
+            &fx.h,
+            &parent,
+            &head,
+            &b,
+            &[],
+            sample,
+            &Limits::default(),
+            &Scanner::empty(),
+        )
+        .unwrap();
+        let k = Path::new("src/k.rs");
+        let shown: Vec<_> = p.hunks.iter().filter(|h| h.path == k).collect();
+        assert_eq!(shown.len(), 1, "sample={sample}: {:?}", p.hunks);
+        assert!(!shown[0].text.contains("PRIVATE KEY"), "{}", shown[0].text);
+        assert!(!shown[0].text.contains("run_anything"), "{}", shown[0].text);
+        assert!(
+            p.omitted.iter().any(|o| o.path == k),
+            "sample={sample}: {:?}",
+            p.omitted
+        );
+    }
+}
