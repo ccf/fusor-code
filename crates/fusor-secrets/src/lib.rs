@@ -165,7 +165,7 @@ impl Scanner {
     /// Known values only: for the request backstop and the input refusal, which refuse on a
     /// known value and never on a format.
     pub fn known_hits(&self, text: &str) -> Vec<Hit> {
-        let mut redactor = StreamRedactor::new(self, true);
+        let mut redactor = StreamRedactor::new(self, true, true);
         redactor.push(text.as_bytes());
         redactor.finish().1
     }
@@ -183,14 +183,48 @@ impl Scanner {
         Redacted { text, hits }
     }
 
-    /// A redactor for bytes that arrive in chunks.
+    /// A redactor for bytes that arrive in chunks. It keeps every hit until it finishes, so
+    /// its memory grows with the hits: for output of no set size, use
+    /// [`Scanner::stream_without_hits`].
     pub fn stream(&self) -> StreamRedactor {
-        StreamRedactor::new(self, false)
+        StreamRedactor::new(self, false, true)
+    }
+
+    /// A redactor for bytes that arrive in chunks that gives the same bytes as
+    /// [`Scanner::stream`] and records no hit, so its memory stays bounded however many
+    /// secrets the stream holds: for command output and logs, whose hits nobody reads.
+    pub fn stream_without_hits(&self) -> StreamRedactor {
+        StreamRedactor::new(self, false, false)
     }
 
     /// The look-back a stream keeps: enough to decide any match at a position.
     pub(crate) fn hold(&self) -> usize {
         MAX_SECRET_BYTES.max(self.known.longest())
+    }
+
+    /// Whether a match could begin at `data[i..]` and run past its end, were more input to
+    /// follow: `data[i..]` is a proper prefix of a known value, or could be the start of a
+    /// format token or a PEM header. It errs towards yes.
+    pub(crate) fn may_continue(
+        &self,
+        data: &[u8],
+        i: usize,
+        left: &[u8],
+        known_only: bool,
+    ) -> bool {
+        if !self.starts[usize::from(data[i])] {
+            return false;
+        }
+        let rest = &data[i..];
+        if self
+            .known
+            .entries
+            .iter()
+            .any(|(_, v)| rest.len() < v.len() && v.starts_with(rest))
+        {
+            return true;
+        }
+        !known_only && rules::may_continue(rest, left)
     }
 
     /// The match at `data[i..]`, if any. `left` is the input before `i` (its last

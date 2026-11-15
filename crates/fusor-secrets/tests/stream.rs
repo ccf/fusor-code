@@ -324,3 +324,92 @@ fn the_look_back_covers_a_known_value_s_untrimmed_form() {
         }
     }
 }
+
+/// A stream that keeps no hits gives the same bytes as one that does, whatever the
+/// chunking, and holds no hit however many it redacts, so a command that prints secrets
+/// without end costs no more memory for it.
+#[test]
+fn a_stream_without_hits_redacts_the_same_and_holds_none() {
+    let scanner = scanner_with(&[("MY_SECRET", "known-value-0123")]);
+    let token = common::unsplit(&format!("ghp_%%{}", "a".repeat(36)));
+    let one = format!("x known-value-0123 {token} y\n");
+    let text = one.repeat(2_000);
+    let whole = scanner.redact(&text);
+    assert_eq!(whole.hits.len(), 4_000);
+    let bytes = text.as_bytes();
+    for size in [1, 7, 512, 4096, bytes.len()] {
+        let mut kept = scanner.stream();
+        let mut lean = scanner.stream_without_hits();
+        let mut out = Vec::new();
+        for chunk in bytes.chunks(size) {
+            kept.push(chunk);
+            out.extend(lean.push(chunk));
+        }
+        assert!(kept.hits_held() > 3_000, "{}", kept.hits_held());
+        assert_eq!(lean.hits_held(), 0, "chunks of {size}");
+        let (tail, hits) = lean.finish();
+        out.extend(tail);
+        assert!(hits.is_empty());
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            whole.text,
+            "chunks of {size}"
+        );
+    }
+}
+
+/// Streams `text[..cut]` in two chunks split at `at`, then ends it as cut short.
+fn stream_cut(scanner: &Scanner, text: &[u8], at: usize) -> Vec<u8> {
+    let mut redactor = scanner.stream_without_hits();
+    let mut out = redactor.push(&text[..at]);
+    out.extend(redactor.push(&text[at..]));
+    out.extend(redactor.finish_cut());
+    out
+}
+
+/// A stream ended at a cut, where more input would have followed, emits only what no
+/// continuation could change: at every cut, what it gives is a prefix of the redaction of
+/// the whole, so no first part of a secret the cut falls inside is left. Bytes nothing
+/// could make part of a secret all come out.
+#[test]
+fn a_cut_stream_leaves_no_first_part_of_a_secret() {
+    let scanner = scanner_with(&[("MY_SECRET", "known-value-0123")]);
+    let token = common::unsplit(&format!("ghp_%%{}", "a".repeat(36)));
+    let pem = common::unsplit(
+        "-----BEGIN RSA PRIVATE %%KEY-----\nFAKEBODY\n-----END RSA PRIVATE %%KEY-----",
+    );
+    let f = filler();
+    let text = format!(
+        "{f}a known-value-0123 b {token} c {pem} d AKIA{} e{f}",
+        "Q".repeat(16)
+    );
+    let whole = scanner.redact(&text).text;
+    assert_eq!(scanner.redact(&text).hits.len(), 4);
+    let bytes = text.as_bytes();
+    for cut in 0..=bytes.len() {
+        for at in [0, cut / 2, cut] {
+            let out = String::from_utf8(stream_cut(&scanner, &bytes[..cut], at)).unwrap();
+            assert!(
+                whole.starts_with(&out),
+                "cut at {cut}, split at {at}: {out:?}"
+            );
+            for part in ["known-", "ghp_", "-----BEGIN", "AKIA"] {
+                assert!(!out.contains(part), "cut at {cut}: {part} in {out:?}");
+            }
+        }
+    }
+    // Bytes that cannot begin a secret are all emitted at the cut.
+    let plain = "y\n".repeat(1_000);
+    for cut in [0, 1, 2, 511, 1_999, 2_000] {
+        let out = stream_cut(&scanner, &plain.as_bytes()[..cut], cut / 2);
+        assert_eq!(out, &plain.as_bytes()[..cut]);
+    }
+    // A cut right after a whole value still redacts it; one inside a value withholds it.
+    let out = stream_cut(&scanner, format!("{f}a known-value-0123").as_bytes(), 0);
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        format!("{f}a [redacted: MY_SECRET]")
+    );
+    let out = stream_cut(&scanner, format!("{f}a known-val").as_bytes(), 0);
+    assert_eq!(String::from_utf8(out).unwrap(), format!("{f}a "));
+}

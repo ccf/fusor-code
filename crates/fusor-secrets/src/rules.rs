@@ -291,6 +291,34 @@ fn csi_end(left: &[u8]) -> bool {
     }
 }
 
+/// Whether `rest`, the input from some position to its end, could be the start of a format
+/// token or a PEM header that more input would complete or lengthen: a prefix of one of
+/// their prefixes, or a whole prefix followed by body bytes up to the end. It errs towards
+/// yes. `left` is the input before `rest`, as for [`token_at`].
+pub(crate) fn may_continue(rest: &[u8], left: &[u8]) -> bool {
+    let pem = if rest.len() <= PEM_BEGIN.len() {
+        PEM_BEGIN.starts_with(rest)
+    } else {
+        rest.starts_with(PEM_BEGIN) && rest.len() < PEM_LINE_MAX
+    };
+    if pem {
+        return true;
+    }
+    if !left_boundary(left) {
+        return false;
+    }
+    RULES.iter().any(|rule| {
+        rule.prefixes.iter().any(|prefix| {
+            let prefix = prefix.as_bytes();
+            if rest.len() <= prefix.len() {
+                prefix.starts_with(rest)
+            } else {
+                rest.starts_with(prefix) && rest[prefix.len()..].iter().all(|&b| rule.body.has(b))
+            }
+        })
+    })
+}
+
 /// The length of the longest token any rule matches at `data[i..]`, with its rule name.
 /// `left` is the input before `i` (its last [`LEFT_MAX`] bytes are enough); the end of
 /// `data` is the end of the text.
