@@ -845,21 +845,212 @@ fn lead_scope_keeps_every_missing_entry_in_the_baseline_in_whatever_form_it_exis
     let mut inputs = fx.lead_inputs(&root, Some(plain_git(&root)));
     inputs.missing = vec![root.join(".git/hooks")];
     let s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
-    assert!(s.absent_must_stay.contains(&root.join(".git/hooks")));
+    assert!(
+        s.links_must_stay
+            .contains(&link_text(&root.join(".git/hooks")))
+    );
     assert!(s.absent_must_stay.contains(&root.join("githooks")));
     assert!(!s.writable(&root.join("githooks/pre-commit")));
     assert!(!s.writes_withheld());
 
-    // A regular file where `modules/` belongs, given relative to the root.
+    // A regular file where `modules/` belongs, given relative to the root: read-only.
     let fx = Fx::new();
     let root = fx.plain_repo();
     fx.file("proj/.git/modules");
     let mut inputs = fx.lead_inputs(&root, Some(plain_git(&root)));
     inputs.missing = vec![PathBuf::from(".git/modules")];
     let s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
-    assert!(s.absent_must_stay.contains(&root.join(".git/modules")));
+    assert!(
+        s.read_only
+            .contains(&ReadOnly::Subpath(root.join(".git/modules")))
+    );
     assert!(!s.writable(&root.join(".git/modules")));
     assert!(!s.writes_withheld());
+}
+
+/// `link`'s current text, as the tamper check reads it.
+fn link_text(link: &Path) -> (PathBuf, PathBuf) {
+    (link.to_path_buf(), fs::read_link(link).unwrap())
+}
+
+/// The round-4 ruling's three states, over every list: each `absent_must_stay` path fails
+/// `lstat`, each `links_must_stay` entry is a link holding exactly its text and is also a
+/// `ReadOnly::Literal`, and no other read-only entry is a link (a link is never bound).
+fn assert_three_states(s: &ScopePolicy) {
+    for a in &s.absent_must_stay {
+        assert!(
+            fs::symlink_metadata(a).is_err(),
+            "{a:?} exists but is listed as absent"
+        );
+    }
+    for (l, text) in &s.links_must_stay {
+        assert_eq!(&fs::read_link(l).unwrap(), text, "{l:?} text");
+        assert!(
+            s.read_only.contains(&ReadOnly::Literal(l.clone())),
+            "{l:?} not literal"
+        );
+    }
+    for r in &s.read_only {
+        if fs::symlink_metadata(r.path()).is_ok_and(|m| m.file_type().is_symlink()) {
+            assert!(
+                matches!(r, ReadOnly::Literal(_)),
+                "{r:?}: a link would be bound"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_link_to_a_protected_entry_is_pinned_with_its_text() {
+    // A resolving `.git/hooks -> ../.githooks`, which Ruling S46 does not report missing.
+    let fx = Fx::new();
+    let root = fx.plain_repo();
+    fs::remove_dir(root.join(".git/hooks")).unwrap();
+    fx.dir("proj/.githooks");
+    symlink("../.githooks", root.join(".git/hooks")).unwrap();
+    // A `core.hooksPath` chain `.husky -> hooks-mid -> hooks-real`.
+    fx.dir("proj/hooks-real");
+    symlink("hooks-mid", root.join(".husky")).unwrap();
+    symlink("hooks-real", root.join("hooks-mid")).unwrap();
+    // A dangling program target.
+    fx.dir("proj/tools");
+    symlink("../build/fsmon", root.join("tools/fsmon")).unwrap();
+    let mut inputs = fx.lead_inputs(&root, Some(plain_git(&root)));
+    inputs.hooks_path = Some(root.join(".husky"));
+    inputs.git_targets = vec![root.join("tools/fsmon")];
+    let s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
+    assert!(!s.writes_withheld());
+    for l in [".git/hooks", ".husky", "hooks-mid", "tools/fsmon"] {
+        let l = root.join(l);
+        assert!(
+            s.links_must_stay.contains(&link_text(&l)),
+            "{l:?} not pinned"
+        );
+        assert!(!s.writable(&l));
+    }
+    assert!(s.absent_must_stay.contains(&root.join("build/fsmon")));
+    assert!(!s.absent_must_stay.contains(&root.join("tools/fsmon")));
+    assert_three_states(&s);
+
+    // A dangling `~/.gitconfig` with the root at home: the link is pinned, its target absent.
+    let fx = Fx::new();
+    let home = fx.home();
+    fx.file("home/.git/HEAD");
+    fx.dir("home/.git/hooks");
+    fx.dir("home/dotfiles");
+    symlink("dotfiles/gitconfig", home.join(".gitconfig")).unwrap();
+    let mut inputs = fx.lead_inputs(&home, Some(plain_git(&home)));
+    inputs.git_config_reads = vec![home.join(".gitconfig")];
+    let s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
+    assert!(
+        s.links_must_stay
+            .contains(&link_text(&home.join(".gitconfig")))
+    );
+    assert!(
+        s.absent_must_stay
+            .contains(&home.join("dotfiles/gitconfig"))
+    );
+    assert_three_states(&s);
+
+    // A mask and a fixed deny through a loop: every link of the loop is pinned, and since
+    // each exists, none is listed as absent.
+    symlink("aws-b", home.join(".aws")).unwrap();
+    symlink(".aws", home.join("aws-b")).unwrap();
+    let s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
+    for l in [".aws", "aws-b"] {
+        assert!(s.links_must_stay.contains(&link_text(&home.join(l))), "{l}");
+    }
+    assert_three_states(&s);
+}
+
+#[test]
+fn a_missing_entry_is_listed_by_what_lstat_finds() {
+    // A regular file where `modules/` belongs is simply read-only, not absent.
+    let fx = Fx::new();
+    let root = fx.plain_repo();
+    fx.file("proj/.git/modules");
+    let mut inputs = fx.lead_inputs(&root, Some(plain_git(&root)));
+    inputs.missing = vec![root.join(".git/modules")];
+    let s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
+    assert!(!s.absent_must_stay.contains(&root.join(".git/modules")));
+    assert!(
+        s.read_only
+            .contains(&ReadOnly::Subpath(root.join(".git/modules")))
+    );
+    assert_three_states(&s);
+
+    // A link there, dangling or not, is pinned; where it leads is protected by the same rule.
+    for (target, exists) in [("../githooks", false), ("../githooks", true)] {
+        let fx = Fx::new();
+        let root = fx.plain_repo();
+        fs::remove_dir(root.join(".git/hooks")).unwrap();
+        if exists {
+            fx.dir("proj/githooks");
+        }
+        symlink(target, root.join(".git/hooks")).unwrap();
+        let mut inputs = fx.lead_inputs(&root, Some(plain_git(&root)));
+        inputs.missing = vec![root.join(".git/hooks")];
+        let s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
+        assert!(
+            s.links_must_stay
+                .contains(&link_text(&root.join(".git/hooks")))
+        );
+        assert!(!s.absent_must_stay.contains(&root.join(".git/hooks")));
+        assert_eq!(s.absent_must_stay.contains(&root.join("githooks")), !exists);
+        assert!(!s.writable(&root.join("githooks/pre-commit")));
+        assert_three_states(&s);
+    }
+}
+
+#[test]
+fn pinned_links_survive_widening_and_withheld_writes() {
+    // Outside the root, `~/.gitconfig`'s link is not listed until a widening reaches it.
+    let fx = Fx::new();
+    let root = fx.plain_repo();
+    let home = fx.home();
+    symlink("dotfiles/gitconfig", home.join(".gitconfig")).unwrap();
+    let mut inputs = fx.lead_inputs(&root, Some(plain_git(&root)));
+    inputs.git_config_reads = vec![home.join(".gitconfig")];
+    let mut s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
+    let pin = link_text(&home.join(".gitconfig"));
+    assert!(!s.links_must_stay.contains(&pin));
+    let w = Widen {
+        read: vec![],
+        write: vec![home.clone()],
+        not_widened: vec![],
+    };
+    assert!(s.widen(&w, vec![]).is_empty());
+    assert!(s.links_must_stay.contains(&pin));
+    assert_three_states(&s);
+    // The widening's own masks: a masked link is pinned too.
+    symlink("later", home.join("masked")).unwrap();
+    s.widen(
+        &Widen {
+            read: vec![],
+            write: vec![],
+            not_widened: vec![],
+        },
+        vec![home.join("masked")],
+    );
+    assert!(s.links_must_stay.contains(&link_text(&home.join("masked"))));
+
+    // With writes withheld (an unreadable hooks path), the root's links are still listed.
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fx::new();
+    let root = fx.plain_repo();
+    fs::remove_dir(root.join(".git/hooks")).unwrap();
+    symlink("../.githooks", root.join(".git/hooks")).unwrap();
+    let locked = fx.dir("proj/locked");
+    let mut inputs = fx.lead_inputs(&root, Some(plain_git(&root)));
+    inputs.hooks_path = Some(locked.clone());
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(s.writes_withheld());
+    assert!(
+        s.links_must_stay
+            .contains(&link_text(&root.join(".git/hooks")))
+    );
 }
 
 /// A lead scope rooted at home whose `~/.gitconfig` holds `cfg`.
@@ -1083,11 +1274,15 @@ fn absent_fixed_denies_and_masks_under_a_write_root_must_stay_absent() {
     let mut inputs = fx.lead_inputs(&home, Some(plain_git(&home)));
     inputs.masks = vec![home.join("masked-link")];
     let s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
-    for p in [".ssh", ".claude", "secret.txt", ".aws"] {
+    for p in [".ssh", ".claude", "secret.txt"] {
         assert!(
             s.absent_must_stay.contains(&home.join(p)),
             "{p} not in absent_must_stay"
         );
+    }
+    // The loop exists: its links are pinned instead.
+    for l in [".aws", "aws-b", "masked-link"] {
+        assert!(s.links_must_stay.contains(&link_text(&home.join(l))), "{l}");
     }
     assert!(!s.writes_withheld());
 
@@ -1358,9 +1553,12 @@ fn make_entry(fx: &Fx, p: &Path, state: State, dir: bool) -> (Option<PathBuf>, V
     }
 }
 
-/// Every protected entry that a write root reaches is bound read-only (or denied) when it
-/// exists and can be bound, listed in `absent_must_stay` when it does not exist or cannot be
-/// bound, or the scope's writes are withheld.
+/// Every protected entry that a write root reaches, and every link on the way to it, is in
+/// one of three states, by `lstat` (the round-4 ruling): absent and in `absent_must_stay`
+/// (or held inside an existing bound directory); a link, in `links_must_stay` with its
+/// current text and never counted as bound; or anything else that exists, bound read-only
+/// (or denied) by an entry that is not itself a link. Otherwise the scope's writes are
+/// withheld.
 fn assert_invariant(
     s: &ScopePolicy,
     kind: Kind,
@@ -1375,30 +1573,24 @@ fn assert_invariant(
         assert!(s.write.is_empty(), "{cell}");
         return;
     }
+    assert_three_states(s);
+    let is_link = |x: &Path| fs::symlink_metadata(x).is_ok_and(|m| m.file_type().is_symlink());
+    // A real bind: the bound path exists and is not a link.
+    let real = |r: &Path| fs::symlink_metadata(r).is_ok() && !is_link(r);
     let reached = |x: &Path| s.write.iter().any(|w| x.starts_with(w));
     let bound = |x: &Path| {
         s.read_only.iter().any(|r| match r {
-            ReadOnly::Subpath(r) => x.starts_with(r),
-            ReadOnly::Literal(r) | ReadOnly::GitEntry(r) => r == x,
+            ReadOnly::Subpath(r) => x.starts_with(r) && real(r),
+            ReadOnly::Literal(r) | ReadOnly::GitEntry(r) => r == x && real(r),
         }) || s
             .masks
             .iter()
             .chain(&s.fixed_denies)
-            .any(|d| x.starts_with(d))
+            .any(|d| x.starts_with(d) && real(d))
     };
-    if state == State::Loop {
-        assert!(
-            s.absent_must_stay.contains(&p.to_path_buf()),
-            "{cell}: loop not listed"
-        );
-        return;
-    }
-    if kind == Kind::Missing {
-        assert!(
-            s.absent_must_stay.contains(&p.to_path_buf()),
-            "{cell}: missing not listed"
-        );
-    }
+    let pinned = |x: &Path| {
+        fs::read_link(x).is_ok_and(|t| s.links_must_stay.contains(&(x.to_path_buf(), t)))
+    };
     for x in std::iter::once(p.to_path_buf())
         .chain(target.clone())
         .chain(hops.iter().cloned())
@@ -1406,18 +1598,18 @@ fn assert_invariant(
         if !reached(&x) {
             continue;
         }
-        let is_link = fs::symlink_metadata(&x).is_ok_and(|m| m.file_type().is_symlink());
-        if !is_link {
-            assert!(!s.writable(&x), "{cell}: {x:?} writable");
+        if is_link(&x) {
+            assert!(pinned(&x), "{cell}: link {x:?} not pinned with its text");
+            assert!(!s.writable(&x), "{cell}: link {x:?} writable");
+            continue;
         }
+        assert!(!s.writable(&x), "{cell}: {x:?} writable");
         if fs::symlink_metadata(&x).is_ok() {
             assert!(bound(&x), "{cell}: {x:?} exists but is not bound");
         } else {
             // An absent path inside an existing read-only directory is held by that bind.
             let held = s.read_only.iter().any(|r| match r {
-                ReadOnly::Subpath(r) => {
-                    r != &x && x.starts_with(r) && fs::symlink_metadata(r).is_ok()
-                }
+                ReadOnly::Subpath(r) => r != &x && x.starts_with(r) && real(r),
                 _ => false,
             });
             assert!(
@@ -1425,17 +1617,11 @@ fn assert_invariant(
                 "{cell}: {x:?} absent but not listed"
             );
         }
-        if kind.is_dir() && !is_link {
+        if kind.is_dir() {
             assert!(
                 !s.writable(&x.join("pre-commit")),
                 "{cell}: {x:?}/pre-commit writable"
             );
-        }
-    }
-    // A link on the way (the entry itself included) cannot be repointed.
-    for hop in hops {
-        if reached(hop) {
-            assert!(bound(hop), "{cell}: link {hop:?} can be repointed");
         }
     }
 }

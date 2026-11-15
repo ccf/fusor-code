@@ -17,6 +17,12 @@
 //!
 //! The builders never let a root reach into a home secret: a shared read root inside a fixed
 //! deny is dropped, and a scope whose own directory is inside a home secret gets no roots at all.
+//!
+//! Known gaps: links inside a fixed-deny or read-only directory (the Claude directory,
+//! Fusor's directory, a home secret directory such as `~/.ssh`) are not followed, as those
+//! inside a hook directory are, so their targets keep whatever access their own location
+//! gives; and hard links are not detected at all, so a hook or git config file hard-linked to
+//! a path under a write root can be rewritten through that path.
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -200,7 +206,7 @@ pub struct FixedDenies {
     pub fusor_dir: PathBuf,
     pub tasks_dir: PathBuf,
     pub read_only: Vec<PathBuf>,
-    /// Every entry above as given, before it was resolved: the scopes keep the links on the
+    /// Every entry above as given, before it was resolved: the scopes pin the links on the
     /// way to each, and list each one that does not exist ([`Guard::deny`]).
     given: Vec<PathBuf>,
 }
@@ -264,20 +270,33 @@ pub struct LeadScopeInputs {
     /// The mask walk's masks under the lead's roots.
     pub masks: Vec<PathBuf>,
     /// Protected entries still absent, or not directories, after Ruling S46's creation
-    /// attempt. Each is in `absent_must_stay` in the form it has (a dangling link as the link
-    /// itself, a file where a directory belongs as that file), and protected as any other
-    /// entry is, so where a link leads is listed too.
+    /// attempt. Each is protected as any other entry is, by what `lstat` finds there: absent,
+    /// it is in `absent_must_stay`; a link (dangling or not), in `links_must_stay`, with where
+    /// it leads protected by the same rule; a file where a directory belongs, read-only.
     pub missing: Vec<PathBuf>,
 }
 
 /// What one sandboxed command may reach. Every list is sorted and holds canonical paths
 /// (a path that does not exist yet: its longest existing ancestor canonicalised, the rest
-/// appended). A protected or masked entry that is a link is listed twice: as the link
-/// itself, its directory canonical, so it cannot be replaced, and as its target (for a link
-/// that does not resolve yet, where it would lead). Every other link met on the way to a
-/// protected entry, a fixed deny or a mask (a link in the middle of a chain, or a linked
-/// directory above the entry) is a [`ReadOnly::Literal`], so it cannot be repointed. See the
-/// module documentation for how the lists combine.
+/// appended). See the module documentation for how the lists combine.
+///
+/// Every protected path, and every link on the way to a protected entry, a fixed deny or a
+/// mask (the entry itself, a link in the middle of a chain, a linked directory above it), is
+/// in one of three states, decided by `lstat` when the scope is built:
+///
+/// 1. `lstat` fails: it is in `absent_must_stay` (and in `read_only`, for macOS).
+/// 2. It is a link: it is in `links_must_stay` with its text, and a [`ReadOnly::Literal`],
+///    never a [`ReadOnly::Subpath`] or [`ReadOnly::GitEntry`]. Where it leads is protected by
+///    the same rule.
+/// 3. Anything else: it is in `read_only`, to be bound.
+///
+/// What "cannot be replaced or repointed" rests on differs by platform. On macOS every
+/// `read_only` entry, a link's literal and an absent path included, is denied writes by the
+/// profile. On Linux the layer binds only state-3 entries (a bind on a link path would follow
+/// the link, so it never binds one, and it cannot bind a path that does not exist); a state-1
+/// or state-2 path under a write root is ordinary in its writable parent, and is caught after
+/// the fact by the lead's tamper check, which verifies both `absent_must_stay` and
+/// `links_must_stay` after every command. Sidekick and gate scopes have no tamper check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopePolicy {
     pub kind: ScopeKind,
@@ -291,24 +310,27 @@ pub struct ScopePolicy {
     /// The roots below which every `.env`-family name is masked, existing or not.
     pub mask_roots: Vec<PathBuf>,
     pub fixed_denies: Vec<PathBuf>,
-    /// The lead's tamper-check baseline: protected paths that must stay as they were after
-    /// each command, and each `.git` entry's device and inode. The paths are the protected
-    /// entries, fixed denies and masks under a write root that do not exist or cannot be
-    /// bound (a link loop, an entry the builder cannot look at), and every `missing` entry.
-    /// Each listed path is checked
-    /// with `stat`, which follows links: one that did not resolve when the baseline was taken
-    /// (absent, a dangling link, a link loop) must still not resolve, so replacing a dangling
-    /// link with a directory, or creating where it leads, is caught; one that did resolve (a
-    /// `missing` entry that is a file where a directory belongs) must still resolve to the
-    /// same device and inode.
+    /// Part of the lead's tamper-check baseline: the protected paths, fixed denies and masks
+    /// under a write root (or where it leads, for a link) for which `lstat` failed when the
+    /// scope was built. Its single meaning: `lstat` must still fail on each after every
+    /// command. `lstat` follows the links in a path's directories, so creating where a
+    /// pinned dangling link leads is caught.
     pub absent_must_stay: Vec<PathBuf>,
+    /// The rest of the lead's tamper-check baseline: every link under a write root on the
+    /// way to a protected entry, a fixed deny or a mask, with its `readlink` text. Each must
+    /// still be a link with exactly this text after every command. A loop's links are listed
+    /// here too.
+    pub links_must_stay: Vec<(PathBuf, PathBuf)>,
+    /// The other part: each `.git` entry's device and inode.
     pub git_entry_id: Vec<(PathBuf, u64, u64)>,
     pub network: Option<ProxyEndpoint>,
-    /// Every protected entry wherever it lies, and every one of them that does not exist:
-    /// `read_only` and `absent_must_stay` are the ones under a write root, recomputed when
-    /// widening adds a root, so a widened root above a protected entry never lifts it.
+    /// Every protected entry wherever it lies, every one of them that does not exist, and
+    /// every pinned link: `read_only`, `absent_must_stay` and `links_must_stay` are the ones
+    /// under a write root (withheld roots included), recomputed when widening adds a root,
+    /// so a widened root above a protected entry never lifts it.
     protected: Vec<ReadOnly>,
     protected_absent: Vec<PathBuf>,
+    protected_links: Vec<(PathBuf, PathBuf)>,
     /// `Some(roots)` when the builder could not tell what to protect (a link chain it cannot
     /// follow, an entry on the way it cannot look at, an unreadable hook directory or git
     /// config file, a config line it does not fully understand, a path it cannot expand):
@@ -337,10 +359,12 @@ impl ScopePolicy {
             mask_roots: vec![],
             fixed_denies: vec![],
             absent_must_stay: vec![],
+            links_must_stay: vec![],
             git_entry_id: vec![],
             network: None,
             protected: vec![],
             protected_absent: vec![],
+            protected_links: vec![],
             withheld: None,
         }
     }
@@ -412,8 +436,7 @@ impl ScopePolicy {
         // A directory that cannot be resolved, or lies in a home secret, gets no roots.
         let Some(dir) = canonical(dir).filter(|d| !fixed.in_secret(d)) else {
             s.withheld = Some(vec![]);
-            s.protected = g.ro;
-            s.protected_absent = g.absent;
+            s.take(g);
             s.add_fixed_read_only(fixed);
             s.finish();
             return s;
@@ -424,9 +447,9 @@ impl ScopePolicy {
             .extend(canonical(harness_objects).filter(|o| !fixed.in_secret(o)));
         s.add_shared(shared);
         g.protect(&dir.join("work/.git"), ReadOnly::Subpath);
-        s.protected = g.ro;
-        s.protected_absent = g.absent;
-        if g.unresolved {
+        let unresolved = g.unresolved;
+        s.take(g);
+        if unresolved {
             s.withheld = Some(std::mem::take(&mut s.write));
         }
         s.mask_roots = vec![dir];
@@ -450,8 +473,7 @@ impl ScopePolicy {
         g.deny_all(&inputs.masks, shared, fixed);
         let Some(root) = canonical(&inputs.project_root).filter(|r| !fixed.in_secret(r)) else {
             s.withheld = Some(vec![]);
-            s.protected = g.ro;
-            s.protected_absent = g.absent;
+            s.take(g);
             s.add_fixed_read_only(fixed);
             s.finish();
             return s;
@@ -539,14 +561,11 @@ impl ScopePolicy {
                 None => g.unresolved = true,
             }
         }
-        // A `missing` entry is in the baseline in whatever form it exists, and protected.
+        // A `missing` entry is protected as any other: listed by what `lstat` finds there.
         for p in &inputs.missing {
             match input(p) {
-                Some(p) if p.is_absolute() => {
-                    g.absent.push(own_form(&p));
-                    g.protect(&p, ReadOnly::Subpath);
-                }
-                _ => g.unresolved = true,
+                Some(p) => g.protect(&p, ReadOnly::Subpath),
+                None => g.unresolved = true,
             }
         }
 
@@ -565,8 +584,7 @@ impl ScopePolicy {
             .collect();
         s.read.extend(config_reads.iter().cloned());
 
-        s.protected = g.ro;
-        s.protected_absent = g.absent;
+        s.take(g);
         let roots = s.write.clone();
         if unresolved {
             s.withheld = Some(std::mem::take(&mut s.write));
@@ -599,18 +617,35 @@ impl ScopePolicy {
         self.read.extend(roots);
     }
 
+    /// The Claude directory, read-only; a link among its forms is a literal, never bound
+    /// (`deny_all` has pinned it).
     fn add_fixed_read_only(&mut self, fixed: &FixedDenies) {
         self.protected
-            .extend(fixed.read_only.iter().cloned().map(ReadOnly::Subpath));
+            .extend(fixed.read_only.iter().cloned().map(|p| {
+                if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
+                    ReadOnly::Literal(p)
+                } else {
+                    ReadOnly::Subpath(p)
+                }
+            }));
     }
 
-    /// Sorts every list and recomputes `read_only`, `absent_must_stay` and `ancestors` from
+    /// Adds what a [`Guard`] collected to the protected entries.
+    fn take(&mut self, g: Guard) {
+        self.protected.extend(g.ro);
+        self.protected_absent.extend(g.absent);
+        self.protected_links.extend(g.links);
+    }
+
+    /// Sorts every list and recomputes `read_only`, `absent_must_stay`, `links_must_stay` and
+    /// `ancestors` from
     /// the protected entries and the write roots (the withheld ones included).
     fn finish(&mut self) {
         self.read = sorted(std::mem::take(&mut self.read));
         self.write = sorted(std::mem::take(&mut self.write));
         self.protected = sorted(std::mem::take(&mut self.protected));
         self.protected_absent = sorted(std::mem::take(&mut self.protected_absent));
+        self.protected_links = sorted(std::mem::take(&mut self.protected_links));
         self.masks = sorted(std::mem::take(&mut self.masks));
         self.mask_roots = sorted(std::mem::take(&mut self.mask_roots));
         self.fixed_denies = sorted(std::mem::take(&mut self.fixed_denies));
@@ -632,6 +667,12 @@ impl ScopePolicy {
             .protected_absent
             .iter()
             .filter(|a| under(a))
+            .cloned()
+            .collect();
+        self.links_must_stay = self
+            .protected_links
+            .iter()
+            .filter(|(l, _)| under(l))
             .cloned()
             .collect();
         let guarded = self
@@ -748,8 +789,7 @@ impl ScopePolicy {
         for m in &masks {
             g.deny(m);
         }
-        self.protected.extend(g.ro);
-        self.protected_absent.extend(g.absent);
+        self.take(g);
         self.finish();
         refused
     }
@@ -760,6 +800,7 @@ impl ScopePolicy {
 struct Guard {
     ro: Vec<ReadOnly>,
     absent: Vec<PathBuf>,
+    links: Vec<(PathBuf, PathBuf)>,
     /// Set when the builder cannot tell what to protect: a protected path's links cannot be
     /// followed, a hook directory cannot be listed, or an input cannot be expanded. The
     /// scope then gets no write roots, and widening grants none.
@@ -767,50 +808,76 @@ struct Guard {
 }
 
 impl Guard {
-    /// A protected path: read-only in its as-found and resolved forms, and listed as
-    /// must-stay-absent when it does not exist. A link that does not resolve (yet) is
-    /// followed to where it would lead, which the platform checks once it exists.
+    /// A protected path, in its as-found and resolved forms, and every link on the way to it
+    /// ([`Guard::list`]). A link that does not resolve (yet) is followed to where it would
+    /// lead, which is protected by the same rule.
     fn protect(&mut self, p: &Path, make: fn(PathBuf) -> ReadOnly) {
         if !p.is_absolute() {
             self.unresolved = true;
             return;
         }
         for f in deny_forms(p) {
-            self.ro.push(make(f));
+            self.list(f, make);
         }
-        if std::fs::symlink_metadata(p).is_err() {
-            self.absent.push(deny_form(p));
-        }
-        match (resolve_through(p), walk(p)) {
-            (Some(r), Some((_, hops))) => {
-                if std::fs::symlink_metadata(&r).is_err() {
-                    self.absent.push(r.clone());
-                }
-                self.ro.push(make(r));
-                self.ro.extend(hops.into_iter().map(ReadOnly::Literal));
-            }
+        let (end, hops) = walk(p);
+        self.pin_all(hops);
+        match (resolve_through(p), end) {
+            (Some(r), Some(_)) => self.list(r, make),
             _ => self.unresolved = true,
         }
     }
 
-    /// A fixed deny or a mask, which the deny lists already cover: the links on the way to
-    /// it stay as they are, and where it does not exist, or cannot be followed (a loop, no
-    /// permission) and so cannot be bound, it must stay as it is.
+    /// One form of a protected path, by `lstat`: absent, it is must-stay-absent; a link, it
+    /// is pinned ([`Guard::pin`]), never bound; anything else is bound read-only. An absent
+    /// form is read-only too, which macOS enforces on a path that does not exist.
+    fn list(&mut self, f: PathBuf, make: fn(PathBuf) -> ReadOnly) {
+        match std::fs::symlink_metadata(&f) {
+            Err(_) => {
+                self.absent.push(f.clone());
+                self.ro.push(make(f));
+            }
+            Ok(m) if m.file_type().is_symlink() => self.pin(f),
+            Ok(_) => self.ro.push(make(f)),
+        }
+    }
+
+    /// A link that must stay a link with exactly its current text, and a
+    /// [`ReadOnly::Literal`] so macOS denies writes to it. A link whose text cannot be read
+    /// cannot be pinned, so the scope withholds writes.
+    fn pin(&mut self, link: PathBuf) {
+        match std::fs::read_link(&link) {
+            Ok(text) => {
+                self.links.push((link.clone(), text));
+                self.ro.push(ReadOnly::Literal(link));
+            }
+            Err(_) => self.unresolved = true,
+        }
+    }
+
+    fn pin_all(&mut self, links: Vec<PathBuf>) {
+        for l in links {
+            self.pin(l);
+        }
+    }
+
+    /// A fixed deny or a mask, which the deny lists already cover: every link on the way to
+    /// it, a loop's included, is pinned, and where it, or where it leads, does not exist it
+    /// must stay absent.
     fn deny(&mut self, p: &Path) {
         if !p.is_absolute() {
             return;
         }
-        match walk(p) {
-            Some((r, hops)) => {
-                if std::fs::symlink_metadata(p).is_err() {
-                    self.absent.push(own_form(p));
-                }
-                if std::fs::symlink_metadata(&r).is_err() {
-                    self.absent.push(r);
-                }
-                self.ro.extend(hops.into_iter().map(ReadOnly::Literal));
-            }
-            None => self.absent.push(own_form(p)),
+        let (end, hops) = walk(p);
+        self.pin_all(hops);
+        let own = own_form(p);
+        // A link here is the walk's first hop, already pinned.
+        if std::fs::symlink_metadata(&own).is_err() {
+            self.absent.push(own);
+        }
+        if let Some(r) = end
+            && std::fs::symlink_metadata(&r).is_err()
+        {
+            self.absent.push(r);
         }
     }
 
@@ -953,16 +1020,23 @@ const MAX_LINK_HOPS: usize = 40;
 /// (relative to the link's directory) to where it would lead. `None` when [`walk`] cannot
 /// follow it.
 fn resolve_through(p: &Path) -> Option<PathBuf> {
-    canonical(p).or_else(|| walk(p).map(|(r, _)| r))
+    canonical(p).or_else(|| walk(p).0)
 }
 
 /// `p` resolved one entry at a time, as the kernel resolves it: where it leads, and every
 /// link met on the way (`p` itself, a linked directory above it, each link of a chain), each
 /// as itself, its directory resolved. Past the first entry that does not exist the rest is
-/// appended as written. `None` when that cannot be done: `p` relative or holding a control
-/// character, a loop or more than [`MAX_LINK_HOPS`] links, `..` past a missing entry, or an
-/// entry that cannot be looked at (no permission).
-fn walk(p: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
+/// appended as written. Where it leads is `None` when that cannot be done: `p` relative or
+/// holding a control character, a loop or more than [`MAX_LINK_HOPS`] links, `..` past a
+/// missing entry, or an entry that cannot be looked at (no permission); the links met before
+/// that are still returned, so a loop's links can be pinned.
+fn walk(p: &Path) -> (Option<PathBuf>, Vec<PathBuf>) {
+    let mut hops = Vec::new();
+    let end = walk_into(p, &mut hops);
+    (end, hops)
+}
+
+fn walk_into(p: &Path, hops: &mut Vec<PathBuf>) -> Option<PathBuf> {
     let control = |p: &Path| p.to_string_lossy().chars().any(char::is_control);
     if !p.is_absolute() || control(p) {
         return None;
@@ -980,7 +1054,6 @@ fn walk(p: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
     };
     push(&mut todo, p);
     let mut done = PathBuf::from("/");
-    let mut hops = Vec::new();
     let mut missing = false;
     while let Some(c) = todo.pop() {
         if c == ".." {
@@ -1023,7 +1096,7 @@ fn walk(p: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
             Err(_) => return None,
         }
     }
-    Some((done, hops))
+    Some(done)
 }
 
 /// The links inside the directory `hooks` (itself perhaps a link). `None` when it exists
