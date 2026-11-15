@@ -75,7 +75,7 @@ pub(crate) fn expect_hazard(name: &str, args: &[String]) -> Option<String> {
     let names = [name.to_owned(), basename_narrow(name), basename(name)];
     names
         .iter()
-        .find(|n| matches!(n.as_str(), "expect" | "expectk"))
+        .find(|n| is_expect(n))
         .and_then(|n| interpreter(n, args))
         .and_then(|p| p.hazard)
 }
@@ -183,13 +183,19 @@ enum Family {
     Bare,
 }
 
+/// Whether `name` is `program` or `program` with a version (`python3.12`, `expect5.45`).
+fn is_versioned(name: &str, program: &str) -> bool {
+    name.strip_prefix(program)
+        .is_some_and(|r| r.chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
+
+/// Whether `name` is expect or expectk, versioned or not.
+fn is_expect(name: &str) -> bool {
+    is_versioned(name, "expect") || is_versioned(name, "expectk")
+}
+
 fn family(name: &str) -> Option<Family> {
-    let versioned = |p: &str| {
-        name == p
-            || name
-                .strip_prefix(p)
-                .is_some_and(|r| r.chars().all(|c| c.is_ascii_digit() || c == '.'))
-    };
+    let versioned = |p: &str| is_versioned(name, p);
     if versioned("python") {
         Some(Family::Python)
     } else if matches!(name, "node" | "nodejs") {
@@ -203,10 +209,8 @@ fn family(name: &str) -> Option<Family> {
         || name == "ipython"
         || name.starts_with("lua")
         || versioned("tclsh")
-        || matches!(
-            name,
-            "Rscript" | "osascript" | "fish" | "expect" | "expectk"
-        )
+        || is_expect(name)
+        || matches!(name, "Rscript" | "osascript" | "fish")
         || SHELLS.contains(&name)
     {
         Some(Family::Bare)

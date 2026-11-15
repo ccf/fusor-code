@@ -4995,6 +4995,7 @@ fn tmux_new_session_command_is_judged_as_nested() {
         "tmux new-session 'git push'",
         "tmux new-session -d 'git push'",
         "tmux new -d -s s 'git push'",
+        "tmux new -d -- 'git push'",
         "tmux new-s -d 'git push'",
         "tmux neww 'git push'",
         "tmux new-window -dn w 'git push'",
@@ -5072,7 +5073,12 @@ fn tmux_run_shell_reads_its_command() {
         "tmux set -g default-command 'git push'",
         "tmux source-file ./t.conf",
         "tmux confirm-before 'run-shell \"git push\"'",
-        "tmux new -d -e GIT_SSH_COMMAND=x 'git fetch'",
+        // An absolute path, so the row asks for `-e` and not for the session's cwd.
+        "tmux new -d -e GIT_SSH_COMMAND=x /usr/bin/true",
+        // A config file is a list of tmux commands, as a sourced file is.
+        "tmux -f ./evil.conf new -d",
+        "tmux -f./evil.conf new -d",
+        "tmux -2f ./evil.conf ls",
         "tmux -C",
         "tmux $SUB 'git push'",
         "tmux no-such-command 'git push'",
@@ -5110,13 +5116,29 @@ fn screen_stuff_is_a_sticky_ask() {
         "screen -X source ./s.rc",
         "screen -X $CMD x",
         "nohup screen -X stuff ls",
+        "timeout 5 nice screen -X stuff ls",
+        // A screen command that runs a screen command or a program later, and any screen
+        // command not known to run nothing.
+        "screen -X idle 1 stuff ls",
+        "screen -X backtick 1 0 0 git push",
+        "screen -X blankerprg git push",
+        "screen -X no-such-command ls",
     ] {
         assert_denied_class_inside(cmd, &["Bash(screen:*)"]);
     }
-    // Running a command, as before, is that command's verdict.
+    // Running a command, as before, is that command's verdict, and a screen command known
+    // to run nothing runs nothing.
     let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
     assert_bash(&p, "screen -dmS s make", "allow");
-    assert_bash(&p, "screen -X quit", "allow");
+    for cmd in [
+        "screen -X quit",
+        "screen -S s -X detach",
+        "screen -S s -p 0 -X title build",
+        "screen -X select 1",
+        "screen -X kill",
+    ] {
+        assert_bash(&p, cmd, "allow");
+    }
 }
 
 #[test]
@@ -5131,6 +5153,8 @@ fn expect_inline_script_is_a_sticky_ask() {
         "env expect -c 'spawn ls'",
         "/usr/bin/expect -c 'spawn ls'",
         "expectk -c 'spawn ls'",
+        "expect5.45 -c 'spawn ls'",
+        "/usr/local/bin/expectk8.6 -c 'spawn ls'",
     ] {
         assert_sticky(cmd);
         assert_never_allowed_under(cmd, &["Bash(expect:*)"]);

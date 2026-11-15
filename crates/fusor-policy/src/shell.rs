@@ -3221,4 +3221,26 @@ mod tests {
         }
         eprintln!("checked {checked} names around {} commands", names.len());
     }
+
+    /// Every wrapper head is the whole command (the first) or a candidate already, so a
+    /// reader that walks the command as written and its candidates sees each wrapper.
+    #[test]
+    fn every_wrapper_head_is_the_command_or_a_candidate() {
+        for line in [
+            "screen -X stuff ls",
+            "nohup screen -X stuff ls",
+            "timeout 5 nice screen -X stuff ls",
+            "env -i FOO=1 sudo -u u nohup tmux send-keys ls",
+            "env --weird nohup screen -X stuff ls",
+            "make test",
+        ] {
+            let argv: Vec<String> = line.split(' ').map(str::to_owned).collect();
+            let heads = super::wrapper_heads(&argv);
+            assert!(heads.first().is_none_or(|&k| k == 0), "{line}: {heads:?}");
+            let candidates = super::command_candidates(&argv);
+            for &k in heads.iter().skip(1) {
+                assert!(candidates.contains(&&argv[k..]), "{line}: head {k}");
+            }
+        }
+    }
 }

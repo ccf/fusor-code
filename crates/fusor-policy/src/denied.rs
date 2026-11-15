@@ -22,12 +22,11 @@ pub fn denied_class(c: &SimpleCommand) -> Option<&'static str> {
 
 /// Keystrokes typed into a terminal, whose shell runs them (Ruling S33): tmux's
 /// `send-keys` and `paste-buffer`, and screen's `-X stuff` and the screen commands that
-/// may type. As written, at each wrapper on the way (screen is one) and at every
-/// candidate command.
+/// may type. As written and at every candidate command, which hold each wrapper on the
+/// way (screen is one).
 fn keystrokes(c: &SimpleCommand) -> Option<&'static str> {
     let argv = &c.argv[..];
     std::iter::once(argv)
-        .chain(wrapper_heads(argv).into_iter().map(|k| &argv[k..]))
         .chain(command_candidates(argv))
         .find_map(keystrokes_of)
 }

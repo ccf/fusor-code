@@ -7,8 +7,8 @@
 //! can do the same) into a window: what is typed runs in whatever shell is there, so these
 //! are in the Denied class. Every other tmux command that runs shell or tmux commands this
 //! policy does not read (`if-shell`, `pipe-pane`, `bind-key`, hooks, options, a `#(...)`
-//! in a format, a sourced file), or a word this reading does not know, leaves the command
-//! unjudged. Detection is broad: a command name tmux would refuse as ambiguous or unknown
+//! in a format, a sourced file or a config file other than `/dev/null` given by `-f`), or
+//! a word this reading does not know, leaves the command unjudged. Detection is broad: a command name tmux would refuse as ambiguous or unknown
 //! is unjudged too, since a configured alias may name anything.
 
 use crate::shell::is_short_cluster;
@@ -146,7 +146,8 @@ const COMMANDS: &[(&str, &str, Kind)] = &[
 ];
 
 /// tmux's own options. `-C` (control mode) reads tmux commands from standard input and
-/// is unread; `-c` is a shell command.
+/// `-f FILE` from a config file when a server starts, so both are unread (but `-f
+/// /dev/null`, which holds none); `-c` is a shell command.
 const GLOBAL: &str = "2c:CDdf:hL:lNqS:T:uUvV";
 
 /// A tmux command name as tmux finds it: an alias or full name, else a unique prefix of a
@@ -275,6 +276,7 @@ pub(crate) fn tmux(args: &[String]) -> Tmux {
     for (ch, value) in &global.letters {
         match (ch, value) {
             ('C', _) => out.unread = true,
+            ('f', value) if value.as_deref() != Some("/dev/null") => out.unread = true,
             // tmux's own `-c` runs its shell command where tmux was started.
             ('c', Some(script)) => out.scripts.push((script.clone(), false)),
             ('c', None) => out.unread = true,
@@ -337,10 +339,22 @@ pub(crate) fn tmux(args: &[String]) -> Tmux {
     out
 }
 
-/// screen commands that type into a window (`stuff`, `paste`, `process`) or run screen
-/// commands that may (`eval`, `source`, `at`, a binding).
-const SCREEN_KEYS: &[&str] = &[
-    "stuff", "paste", "process", "eval", "source", "at", "bind", "bindkey",
+/// screen commands known to run nothing: no keystrokes, program or screen command, now or
+/// later. Every other one (`stuff`, `paste`, `eval`, `idle`, `backtick`, an unknown name)
+/// may, so the reading fails closed.
+const SCREEN_INERT: &[&str] = &[
+    "quit",
+    "detach",
+    "select",
+    "title",
+    "sessionname",
+    "kill",
+    "windows",
+    "info",
+    "echo",
+    "number",
+    "lastmsg",
+    "time",
 ];
 
 /// screen's options that take the next word as their value.
@@ -348,7 +362,8 @@ const SCREEN_VALUE: &[&str] = &["-S", "-c", "-e", "-h", "-p", "-T", "-t", "-Logf
 
 /// Whether `screen args` sends a running session a command that types into a window:
 /// `-X` (read broadly: any single-dash word holding an `X`) with, as the first operand
-/// after it, one of [`SCREEN_KEYS`] or a word known only at run time. Operands before
+/// after it, any screen command but one of [`SCREEN_INERT`] (a word known only at run
+/// time included). Operands before
 /// the `-X` are passed over, since `-r` and `-x` may take a session name.
 pub(crate) fn screen_keystrokes(args: &[String]) -> bool {
     let mut x = false;
@@ -362,7 +377,7 @@ pub(crate) fn screen_keystrokes(args: &[String]) -> bool {
                 x = true;
             }
         } else if x {
-            return crate::shell::is_dynamic(a) || SCREEN_KEYS.contains(&a.as_str());
+            return crate::shell::is_dynamic(a) || !SCREEN_INERT.contains(&a.as_str());
         }
     }
     false
@@ -410,10 +425,19 @@ mod tests {
         let t = tmux(&args(&["new", "-dc", "dir", "-s", "x", "make"]));
         assert_eq!(t.scripts, vec![("make".to_owned(), true)]);
         let t = tmux(&args(&[
-            "-Lsock", "-f", "conf", "new", "-n", "git push", "ls",
+            "-Lsock",
+            "-f",
+            "/dev/null",
+            "new",
+            "-n",
+            "git push",
+            "ls",
         ]));
         assert_eq!(t.scripts, vec![("ls".to_owned(), true)]);
         assert!(!t.unread);
+        // A config file other than /dev/null holds tmux commands this reading does not read.
+        assert!(tmux(&args(&["-f", "conf", "new", "ls"])).unread);
+        assert!(!tmux(&args(&["-uf/dev/null", "ls"])).unread);
     }
 
     #[test]
@@ -433,5 +457,15 @@ mod tests {
         assert!(!screen_keystrokes(&args(&["stuff"])));
         assert!(screen_keystrokes(&args(&["-x", "s", "-X", "stuff"])));
         assert!(!screen_keystrokes(&args(&["-dm", "stuff"])));
+        // Fails closed: only a screen command known to run nothing passes.
+        assert!(screen_keystrokes(&args(&[
+            "-X", "idle", "1", "stuff", "ls"
+        ])));
+        assert!(screen_keystrokes(&args(&[
+            "-X", "backtick", "1", "0", "0", "ls"
+        ])));
+        assert!(screen_keystrokes(&args(&["-X", "nonesuch"])));
+        assert!(!screen_keystrokes(&args(&["-X"])));
+        assert!(!screen_keystrokes(&args(&["-S", "s", "-X", "detach"])));
     }
 }
