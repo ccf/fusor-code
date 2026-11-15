@@ -4353,6 +4353,221 @@ fn other(p: &Policy, call: &ToolCall) -> Outcome {
     )
 }
 
+/// How a command uses a path it names (Ruling S42).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Access {
+    Read,
+    /// A write target: a redirect's output, a `cp`/`mv`/`install`/`ln`/`rsync` operand or
+    /// target directory, `tee`'s files, `dd of=`, an in-place `sed`/`perl` file, a path git
+    /// writes, or any operand of `rm`, `touch`, `chmod` and the other operand writers and
+    /// of a recursive writer.
+    Write,
+    /// A program or script the command runs: a command name with a `/`, past wrappers too
+    /// (`./build.sh`, `nohup ./x`), an interpreter's program file (`bash x.sh`,
+    /// `python3 t.py`, `uv run python t.py`), and the file `.` or `source` reads.
+    Exec,
+}
+
+/// One path a command names, resolved against one directory it may run in.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PathOperand {
+    /// Joined to the working directory as written, with a leading `~` or `$HOME` also
+    /// expanded, and not normalized, so `link/..` still goes through the link.
+    pub path: PathBuf,
+    pub access: Access,
+    /// `false` when its value is known only at run time: a word holding a variable, a
+    /// substitution, a glob, braces, `~+` or `~-`, a redirect target of that kind, or a
+    /// relative path where the shell's directory cannot be known.
+    pub literal: bool,
+}
+
+/// A command's path operands and the working directories it may run in.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Operands {
+    /// In command order, each path once per access.
+    pub paths: Vec<PathOperand>,
+    /// The starting directory, every directory a `cd`, `pushd` or `popd` may move a shell
+    /// to, and every directory `git -C`, `--work-tree` and `--git-dir` make git work in.
+    pub cwds: Vec<PathBuf>,
+}
+
+/// The paths `command` names and the directories it may run in, as [`evaluate`] reads
+/// them (Ruling S42): both parses of the command, the same cwd tracking, `git -C`
+/// directories, path words and program text, write targets and `paths::resolve`. Each
+/// word is resolved against every directory the command line may run in, as `evaluate`
+/// judges it, so `cd /x && cat y` lists `/x/y` and the starting directory's `y`.
+///
+/// Program text (a sed script, an awk program, an interpreter's inline code, a script
+/// handed to a shell), a search pattern and `echo`'s and `printf`'s arguments are never
+/// paths. A command whose nested script cannot be parsed or judged, or that may run in
+/// more directories than `evaluate` judges, is `Unparseable`: its paths are not all
+/// known.
+pub fn path_operands(
+    command: &str,
+    cwd: &Path,
+    home: &Path,
+) -> Result<Operands, crate::shell::Unparseable> {
+    let ts_cmds = crate::shell::split_commands(command)?;
+    let lexed = lex(command);
+    let gate_cmds: &[SimpleCommand] = lexed.as_deref().unwrap_or(&[]);
+    let policy = Policy::new(
+        PermissionMode::Default,
+        false,
+        cwd,
+        home,
+        &home.join(".fusor"),
+    );
+    let mut cx = Ctx::new(&policy);
+    // No project root is known here, so nothing counts as inside one: a `cd` in a loop
+    // then adds every directory above, as `evaluate` does for one that leaves the project,
+    // and the directories are never fewer than `evaluate`'s.
+    cx.roots.clear();
+    let ts_track = track_cwds(&cx, &ts_cmds, cwd);
+    let gate_track = track_cwds(&cx, gate_cmds, cwd);
+    let mut cwds = ts_track.cwds.clone();
+    cwds.extend(gate_track.cwds.iter().cloned());
+    let mut seen = std::collections::HashSet::new();
+    if cwds.iter().filter(|d| seen.insert(*d)).count() > MAX_JUDGED_CWDS {
+        return Err(crate::shell::Unparseable {
+            reason: format!(
+                "the command line may run in more than {MAX_JUDGED_CWDS} directories, too many to follow"
+            ),
+        });
+    }
+    let cmds: Vec<&SimpleCommand> = ts_cmds.iter().chain(gate_cmds).collect();
+    let mut git_runs_in = Vec::new();
+    for c in &cmds {
+        git_runs_in.extend(git_dirs(&cx, c, &cwds).dirs);
+    }
+    cwds.extend(git_runs_in);
+    let mut seen = std::collections::HashSet::new();
+    cwds.retain(|d| seen.insert(d.clone()));
+    let unknown = ts_track.unknown.iter().chain(&gate_track.unknown);
+
+    let mut out = Operands {
+        paths: Vec::new(),
+        cwds: cwds.clone(),
+    };
+    let mut listed = std::collections::HashSet::new();
+    let mut push = |word: &str, access: Access, literal: bool, unknown: bool| {
+        let relative = !Path::new(word).is_absolute();
+        for dir in &cwds {
+            for path in resolve(word, dir, home) {
+                // A relative word joined to a directory the shell may not be in.
+                let joined = relative && path == dir.join(word);
+                let operand = PathOperand {
+                    path,
+                    access,
+                    literal: literal && !(unknown && joined),
+                };
+                if listed.insert(operand.clone()) {
+                    out.paths.push(operand);
+                }
+            }
+        }
+    };
+    for (c, &unknown) in cmds.iter().zip(unknown) {
+        let (mut skip, _) = non_path_words(c);
+        skip.extend(program_text(c));
+        let words = path_words(c, &skip);
+        let runs = executed_words(c);
+        let argv = strip_wrappers(&c.argv, Strip::All);
+        let Writes { targets, sources } = match argv.split_first() {
+            Some((name, args)) if basename(name) == "git" => Writes {
+                targets: crate::git::output_paths(args, &|name| is_git_revision(name, cwd, &cwds)),
+                ..Writes::default()
+            },
+            _ => write_targets(argv),
+        };
+        let moves = strip_wrappers(&c.argv, Strip::Exact)
+            .first()
+            .is_some_and(|n| matches!(n.as_str(), "cd" | "pushd" | "popd"));
+        let operands_written = argv
+            .first()
+            .is_some_and(|n| OPERAND_WRITERS.contains(&basename(n).as_str()));
+        let writes_all = !moves && !is_read_only(c) && (operands_written || recursive_writer(c));
+        for word in words {
+            let literal = !run_time_word(c, word);
+            let exec = runs.contains(&word);
+            let write = writes_all || targets.iter().chain(&sources).any(|t| t == word);
+            if exec {
+                push(word, Access::Exec, literal, unknown);
+            }
+            if write {
+                push(word, Access::Write, literal, unknown);
+            }
+            if !exec && !write {
+                push(word, Access::Read, literal, unknown);
+            }
+        }
+        for r in c.redirects.iter().filter(|r| !r.is_data()) {
+            if let Some(target) = r.output_file() {
+                push(target, Access::Write, !r.is_risky(), unknown);
+            }
+            if let Some(source) = r.input_file() {
+                push(source, Access::Read, !r.is_risky(), unknown);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Indexes into `c.argv` of program text [`non_path_words`] leaves as path words because
+/// the policy reads it as a hazard: an interpreter's inline code, wherever the command
+/// may start ([`command_candidates`]), and a script handed to a shell, whose commands are
+/// read as their own.
+fn program_text(c: &SimpleCommand) -> Vec<usize> {
+    let mut out = Vec::new();
+    for argv in std::iter::once(&c.argv[..]).chain(command_candidates(&c.argv)) {
+        let at = c.argv.len() - argv.len();
+        if c.argv[at..] != *argv {
+            continue;
+        }
+        if let Some((name, args)) = argv.split_first() {
+            out.extend(
+                crate::program::inline_code(name, args)
+                    .into_iter()
+                    .map(|i| at + 1 + i),
+            );
+        }
+    }
+    let (scripts, _) = nested_scripts(&c.argv);
+    for (i, w) in c.argv.iter().enumerate().skip(1) {
+        if scripts.iter().any(|(s, _)| s == w) {
+            out.push(i);
+        }
+    }
+    out
+}
+
+/// The words of `c` it runs as a program: the command name with a `/`, as written and
+/// wherever the command may start past wrappers; an interpreter's program file, under
+/// any name it may be; and the file `.` or `source` reads.
+fn executed_words(c: &SimpleCommand) -> Vec<&str> {
+    let mut out = Vec::new();
+    for argv in std::iter::once(&c.argv[..]).chain(command_candidates(&c.argv)) {
+        let Some((name, args)) = argv.split_first() else {
+            continue;
+        };
+        if name.contains('/') {
+            out.push(name.as_str());
+        }
+        if matches!(basename(name).as_str(), "." | "source")
+            && let Some(file) = args.first()
+        {
+            out.push(file.as_str());
+        }
+        for prog in crate::program::programs(name, args) {
+            if let Some(script) = prog.script
+                && let Some(word) = args.iter().find(|a| **a == script)
+            {
+                out.push(word.as_str());
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Ctx, MAX_CWDS, may_set, track_cwds};

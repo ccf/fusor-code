@@ -695,6 +695,112 @@ pub(crate) fn awk_program_safe(program: &str) -> bool {
     }
 }
 
+/// Indexes into `args` of the inline program text `name args` runs, under every name
+/// `name` may be and past the runners: the value of `-c` for python, pypy, ipython and
+/// expect, of `-e`/`-E` for perl and ruby, of `-e`/`-p`/`--eval`/`--print` for node and
+/// bun, of `-r`/`-R`/`-B`/`-E` for php, of `-e` for lua, osascript and Rscript, of
+/// `-c`/`-C`/`--command`/`--init-command` for fish, `deno eval`'s code, and a shell's `-c`
+/// script. Program text is never a path (Ruling 15). [`program`] keeps these out of its
+/// words, since the policy reads them as a hazard; a reading of path operands skips them.
+pub(crate) fn inline_code(name: &str, args: &[String]) -> Vec<usize> {
+    let mut out = Vec::new();
+    inline_code_at(name, args, 0, &mut out);
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn inline_code_at(name: &str, args: &[String], depth: usize, out: &mut Vec<usize>) {
+    let mut names = vec![name.to_owned(), basename_narrow(name), basename(name)];
+    names.sort();
+    names.dedup();
+    for n in names {
+        // A runner's command is read as its own, at its place in the runner's arguments.
+        let (cmd_at, rest_at) = match (n.as_str(), args.first().map(String::as_str)) {
+            ("uv", Some("tool")) if args.get(1).is_some_and(|a| a == "run") => (2, 3),
+            ("uv" | "poetry" | "pipx" | "hatch", Some("run" | "exec")) => (1, 2),
+            ("uvx", _) => (0, 1),
+            _ => {
+                out.extend(interpreter_code(&n, args));
+                continue;
+            }
+        };
+        if depth < MAX_RUNNER_DEPTH
+            && let Some(cmd) = args.get(cmd_at)
+        {
+            let mut inner = Vec::new();
+            inline_code_at(cmd, &args[rest_at..], depth + 1, &mut inner);
+            out.extend(inner.into_iter().map(|i| i + rest_at));
+        }
+    }
+}
+
+/// [`inline_code`] for one interpreter name, with no runner in front.
+fn interpreter_code(name: &str, args: &[String]) -> Vec<usize> {
+    if SHELLS.contains(&name) {
+        let sh = crate::shell::shell_args(args);
+        return if sh.command {
+            sh.operand.into_iter().collect()
+        } else {
+            Vec::new()
+        };
+    }
+    if name == "deno" {
+        return match args.first().map(String::as_str) {
+            Some("eval") => args.get(1).map(|_| 1).into_iter().collect(),
+            _ => Vec::new(),
+        };
+    }
+    let versioned = |p: &str| is_versioned(name, p);
+    let (letters, longs): (&str, &[&str]) = if versioned("python")
+        || name.starts_with("pypy")
+        || name == "ipython"
+        || is_expect(name)
+    {
+        ("c", &[])
+    } else if versioned("perl") || versioned("ruby") {
+        ("eE", &[])
+    } else if matches!(name, "node" | "nodejs" | "bun") {
+        ("ep", &["--eval", "--print"])
+    } else if versioned("php") {
+        ("rRBE", &[])
+    } else if name.starts_with("lua") || matches!(name, "osascript" | "Rscript") {
+        ("e", &[])
+    } else if name == "fish" {
+        ("cC", &["--command", "--init-command"])
+    } else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        if a == "--" || a == "-" || !a.starts_with('-') {
+            break;
+        }
+        if a.starts_with("--") {
+            match a.split_once('=') {
+                Some((flag, _)) if longs.contains(&flag) => out.push(i),
+                None if longs.contains(&a.as_str()) => {
+                    out.push(i + 1);
+                    i += 1;
+                }
+                _ => {}
+            }
+        } else if let Some(k) = a[1..].find(|c| letters.contains(c)) {
+            // The code is the rest of the cluster, or the next word.
+            if a.len() > 1 + k + 1 {
+                out.push(i);
+            } else {
+                out.push(i + 1);
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    out.retain(|&i| i < args.len());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
