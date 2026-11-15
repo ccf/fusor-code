@@ -536,6 +536,89 @@ async fn restart_never_applies_a_merge_twice() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_git_error_reading_ancestry_never_reruns_an_advanced_merge() {
+    // Final coverage review m3: a crash after `update-ref` but before `Merged`, then a git
+    // error asking whether the tip holds the merge. Reading it as "not advanced" would run
+    // the merge again on a tip that holds it. The entry is left, with the error, and the
+    // next reconcile finishes it once.
+    let h = H::new(Opts::default()).await;
+    let (hr, iref, store, lead) = (
+        h.repo.harness.clone(),
+        h.sup.integration_ref().to_owned(),
+        h.repo.store.clone(),
+        h.lead_id(),
+    );
+    let died = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let d = died.clone();
+    h.sup.set_before_advance(Box::new(move |_| {
+        let (hr, iref, store, lead, d) = (
+            hr.clone(),
+            iref.clone(),
+            store.clone(),
+            lead.clone(),
+            d.clone(),
+        );
+        Box::pin(async move {
+            let j: Vec<JournalEntry> = store
+                .read_journal(&lead.parse().unwrap())
+                .unwrap()
+                .into_iter()
+                .map(|r| r.entry)
+                .collect();
+            let (before, commit) = j
+                .iter()
+                .rev()
+                .find_map(|e| match e {
+                    JournalEntry::MergeIntent {
+                        tip_before, commit, ..
+                    } => Some((tip_before.clone(), commit.clone())),
+                    _ => None,
+                })
+                .unwrap();
+            hr.update_ref(&iref, &commit, Some(&before)).unwrap();
+            d.store(true, std::sync::atomic::Ordering::SeqCst);
+            panic!("test: the process dies after its update-ref");
+        })
+    }));
+    to_review(&h, "t1", &[("done.txt", "done\n")], false, &done_brief()).await;
+    accept(&h, "t1").await;
+    until("the merge to die", || {
+        died.load(std::sync::atomic::Ordering::SeqCst)
+    })
+    .await;
+    let c = crash(h).await;
+    let tip = c.tip();
+    let before = c.journal().len();
+    c.repo.harness.fail_is_ancestor_for_tests(true);
+    let r = c.reconcile(true).await;
+    c.repo.harness.fail_is_ancestor_for_tests(false);
+    let j = c.journal();
+    let s = &r.sessions[0];
+    assert!(s.merged.is_empty(), "{s:?}");
+    assert!(
+        s.errors.iter().any(|e| e.contains("is_ancestor fails")),
+        "{s:?}\n{:?}",
+        &j[before..]
+    );
+    assert_eq!(merges(&j), (1, 0), "{:?}", &j[before..]);
+    assert!(
+        !j[before..].iter().any(|e| matches!(
+            e,
+            JournalEntry::Parked { .. } | JournalEntry::GateRun { .. }
+        )),
+        "{:?}",
+        &j[before..]
+    );
+    assert_eq!(c.tip(), tip);
+    // Once git answers, it is finished once.
+    let r = c.reconcile(true).await;
+    assert_eq!(r.sessions[0].merged, vec![(TaskId(1), LandingId(1))]);
+    let j = c.journal();
+    assert_eq!(merges(&j), (1, 1), "merged twice");
+    assert_eq!(c.tip(), tip, "a second commit");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn reconcile_finishes_merge_queue_entries() {
     // Without `finish_queue` (`fusor land apply` and `revert`): reported, state kept.
     let c = crashed_in_queue(&[("done.txt", "done\n")]).await;

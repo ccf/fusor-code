@@ -81,6 +81,9 @@ pub struct HarnessRepo {
     git: HarnessGit,
     object_format: ObjectFormat,
     shallow: bool,
+    /// Makes [`HarnessRepo::is_ancestor`] fail as a git error would, for tests.
+    #[cfg(feature = "test-util")]
+    fail_is_ancestor: std::sync::atomic::AtomicBool,
 }
 
 /// Creates `<fusor_dir>/repos` (mode 0700) if missing.
@@ -189,7 +192,17 @@ impl HarnessRepo {
             git,
             object_format,
             shallow,
+            #[cfg(feature = "test-util")]
+            fail_is_ancestor: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Makes every later [`HarnessRepo::is_ancestor`] fail as a git error would, or stop
+    /// failing, for tests.
+    #[cfg(feature = "test-util")]
+    pub fn fail_is_ancestor_for_tests(&self, on: bool) {
+        self.fail_is_ancestor
+            .store(on, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The harness repo's canonical path.
@@ -419,6 +432,13 @@ impl HarnessRepo {
     /// --is-ancestor`). Exit 0 is `true` and exit 1 `false`; anything else, such as a missing
     /// object, is an error, never `false`.
     pub fn is_ancestor(&self, a: &GitSha, b: &GitSha) -> Result<bool, GitError> {
+        #[cfg(feature = "test-util")]
+        if self
+            .fail_is_ancestor
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(GitError::Refused("test: is_ancestor fails".into()));
+        }
         let args = ["merge-base", "--is-ancestor", a.as_str(), b.as_str()].map(OsStr::new);
         let out = self.git.output(&args, None)?;
         match out.status.code() {

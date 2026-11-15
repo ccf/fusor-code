@@ -2122,11 +2122,20 @@ impl Pending<'_> {
         let h = self.deps.harness.clone();
         let tip = self.tip()?;
         // A merge whose advance the tip already holds is finished, not run again; one whose
-        // `Merged` is journalled already is not journalled again.
-        if let Some((_, before, commit, pid)) =
-            self.fold.intents.iter().rev().find(|i| i.0 == id).cloned()
-            && h.is_ancestor(&commit, &tip).unwrap_or(false)
-        {
+        // `Merged` is journalled already is not journalled again. A git error asking is no
+        // answer: the entry is left, with the error, for the next reconcile, never run again
+        // on a tip that may hold it (final coverage review m3).
+        let intent = self.fold.intents.iter().rev().find(|i| i.0 == id).cloned();
+        let advanced = match &intent {
+            Some((_, _, commit, _)) => h.is_ancestor(commit, &tip).map_err(|e| {
+                format!(
+                    "{id} merge queue: whether the integration branch holds its merge {commit} \
+                     cannot be read ({e}), so it is left in the merge queue"
+                )
+            })?,
+            None => false,
+        };
+        if let Some((_, before, commit, pid)) = intent.filter(|_| advanced) {
             let t = &self.fold.tasks[&id];
             let overridden = match &t.overridden {
                 Some((a, c)) if *a == t.attempt => c.clone(),
