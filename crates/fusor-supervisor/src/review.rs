@@ -729,7 +729,10 @@ impl Supervisor {
         let Some(mark) = mark else {
             return Some("the task has no marker, so its partial work was not captured".into());
         };
-        let reaped = self.reap_own(&dir, &mark).await;
+        let reaped = match self.reap_own(&dir, &mark).await {
+            Ok(r) => r,
+            Err(e) => return Some(format!("{e}, so its partial work was not captured")),
+        };
         self.journal_leftovers(id, &reaped, true);
         if crate::supervisor::refuses_capture(&reaped, claimed_at) {
             return Some(

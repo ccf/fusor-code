@@ -2186,6 +2186,31 @@ async fn a_done_report_kills_a_marked_process_that_left_its_group_then_captures(
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panicked_reap_refuses_the_capture() {
+    // Final coverage review: a reap that panicked must not read as one that found nothing,
+    // so Report Done does not capture (fail closed).
+    let h = H::new(Opts::default()).await;
+    h.sup
+        .set_reap_for_tests(Some(Arc::new(|| panic!("the reap fails, for the test"))));
+    h.router.sidekick("t1", writes_done("ok"));
+    let ev = run_one(&h, &done_brief()).await;
+    h.sup.set_reap_for_tests(None);
+    assert!(header(&ev).contains("status=\"blocked\""), "{ev}");
+    assert!(ev.contains("process check failed"), "{ev}");
+    // Nothing was captured, so no gates ran and no result carries work.
+    let j = h.journal();
+    assert!(
+        !j.iter().any(|e| match e {
+            JournalEntry::GateRun { .. } => true,
+            JournalEntry::TaskResult { result, .. } => result.head_sha.is_some(),
+            _ => false,
+        }),
+        "{j:?}"
+    );
+    assert_ne!(h.sup.task_state(TaskId(1)), Some(TaskState::Review));
+}
+
 /// A sink that keeps what it stores and names it by a running number.
 #[derive(Default)]
 struct Sink(std::sync::Mutex<Vec<(String, Option<String>)>>);
