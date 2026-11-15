@@ -23,6 +23,11 @@ use rustix::process::Pid;
 /// How often, in milliseconds, the guard checks whether its group is empty.
 const TICK_MS: i32 = 100;
 
+/// The name the guard gives itself on Linux (`/proc/<pid>/comm`, within its 15 bytes), after
+/// its `setsid()`; [`crate::reap`] knows another Fusor's guard by it.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const GUARD_NAME: &std::ffi::CStr = c"task-guard";
+
 /// The guard's exit status when something in it panicked.
 const PANICKED: i32 = 101;
 
@@ -47,6 +52,7 @@ pub fn spawn_guard(fusor_pid: Pid, pgid: Pid) -> io::Result<Pid> {
         None,
         START_WAIT,
         crate::reap::remember_guard,
+        |_, _| {},
     )
 }
 
@@ -59,19 +65,25 @@ pub(crate) fn fork_guard(
     hook: Option<fn()>,
     wait: Duration,
 ) -> io::Result<Pid> {
-    fork_guard_with(fusor_pid, pgid, hook, wait, |_| {})
+    fork_guard_with(fusor_pid, pgid, hook, wait, |_| {}, |_, _| {})
 }
 
 /// Forks the guard. The intermediate child sends the guard's pid as soon as its `fork`
 /// returns, and `forked` is called with it at once, before the guard has closed the
 /// descriptors it inherited: a scan in that window must already know it as a guard, or it
 /// would take the guard, holding a task's marker, for a task process (Task 12 review B1).
+/// The intermediate is acknowledged, and exits, only after the guard's own report, sent once
+/// the guard has renamed itself and leads its session: until then the guard is the
+/// intermediate's child, never under init without its fingerprint, so another Fusor's scan
+/// judges it unrelated (PR #58 re-check). `before_ack` runs just before the acknowledgement,
+/// with the guard's pid and the intermediate's (tests).
 fn fork_guard_with(
     fusor_pid: Pid,
     pgid: Pid,
     hook: Option<fn()>,
     wait: Duration,
     forked: impl FnOnce(Pid),
+    before_ack: impl FnOnce(Pid, i32),
 ) -> io::Result<Pid> {
     let fusor = fusor_pid.as_raw_nonzero().get();
     let pgid = pgid.as_raw_nonzero().get();
@@ -79,7 +91,8 @@ fn fork_guard_with(
     let (mut reader, writer) = io::pipe()?;
     let w = writer.as_raw_fd();
     // The parent's acknowledgement: the intermediate child exits only once the guard is
-    // registered, so until then the guard's parent is a fork of Fusor's (Task 12 review B1).
+    // registered and has reported in, so until then the guard's parent is a fork of Fusor's
+    // (Task 12 review B1, PR #58 re-check).
     let (ack_reader, ack_writer) = io::pipe()?;
     let ack = ack_reader.as_raw_fd();
 
@@ -101,6 +114,9 @@ fn fork_guard_with(
             if g != -1 {
                 let pid = g.to_ne_bytes();
                 libc::write(w, pid.as_ptr().cast(), pid.len());
+                // Only the guard holds the report pipe now: if it dies before reporting in,
+                // Fusor's read ends at once rather than at its timeout.
+                libc::close(w);
                 let mut b = 0u8;
                 libc::read(ack, (&raw mut b).cast(), 1);
             }
@@ -122,14 +138,26 @@ fn fork_guard_with(
             .map_err(|e| io::Error::other(format!("the guard did not start: {e}")))
     };
     // The intermediate child's report: the guard's pid, right after its fork. It waits for
-    // the acknowledgement, sent once the guard is registered, before it exits.
+    // the acknowledgement before it exits.
     let first = read(&mut reader, &mut buf);
     let guard = first.and_then(|()| {
         Pid::from_raw(i32::from_ne_bytes(buf))
             .ok_or_else(|| io::Error::other("the guard sent pid 0"))
     });
-    if let Ok(g) = guard {
+    // The guard's own report: it writes its pid only after closing every other descriptor,
+    // so on return it holds no lock of Fusor's, and after its `setsid` and rename. Read
+    // before the acknowledgement, and the acknowledgement is sent whatever happened, so the
+    // intermediate never waits forever.
+    let reported = guard.and_then(|g| {
         forked(g);
+        read(&mut reader, &mut buf)?;
+        if i32::from_ne_bytes(buf) != g.as_raw_nonzero().get() {
+            return Err(io::Error::other("the guard reported another pid"));
+        }
+        Ok(g)
+    });
+    if let Ok(g) = &reported {
+        before_ack(*g, mid);
     }
     {
         use std::io::Write;
@@ -137,14 +165,7 @@ fn fork_guard_with(
         let _ = ack_writer.write_all(&[1]);
     }
     wait_for(mid);
-    let guard = guard?;
-    // The guard writes its pid only after closing every other descriptor, so on return it
-    // holds no lock of Fusor's.
-    read(&mut reader, &mut buf)?;
-    if i32::from_ne_bytes(buf) != guard.as_raw_nonzero().get() {
-        return Err(io::Error::other("the guard reported another pid"));
-    }
-    Ok(guard)
+    reported
 }
 
 /// Fills `buf` from `reader` within `wait`, or fails: a guard that never reports in counts
@@ -263,7 +284,7 @@ unsafe fn guard_body(fusor: i32, pgid: i32, w: libc::c_int, fds: &mut FdList) ->
         // A name without "fusor", so `killall fusor` and `pkill fusor` spare the guard. macOS
         // cannot rename a process without an exec, so there the guard keeps Fusor's name.
         #[cfg(target_os = "linux")]
-        libc::prctl(libc::PR_SET_NAME, c"task-guard".as_ptr());
+        libc::prctl(libc::PR_SET_NAME, GUARD_NAME.as_ptr());
         for sig in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM, libc::SIGPIPE] {
             libc::signal(sig, libc::SIG_IGN);
         }
@@ -557,6 +578,35 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()
             .unwrap()
+    }
+
+    #[test]
+    fn the_guard_reports_in_while_still_the_intermediates_child() {
+        // Fusor acknowledges the intermediate only after the guard's own report, sent once
+        // it has renamed itself and leads its session: until then the guard stays a child of
+        // the intermediate, so another Fusor's scan never sees it under init without its
+        // fingerprint (PR #58 re-check).
+        let mut task = sleeper();
+        let pgid = Pid::from_raw(task.id() as i32).unwrap();
+        let seen = std::cell::Cell::new(None);
+        let guard = fork_guard_with(
+            rustix::process::getpid(),
+            pgid,
+            None,
+            START_WAIT,
+            |_| {},
+            |g, mid| seen.set(Some((crate::reap::parent_and_guard_of(g), mid))),
+        );
+        let _ = task.kill();
+        let _ = task.wait();
+        let guard = guard.unwrap();
+        let (now, mid) = seen.get().expect("the hook ran before the acknowledgement");
+        let (ppid, fingerprint) = now.expect("the guard's stat was readable");
+        assert_eq!(ppid, mid, "the guard is still the intermediate's child");
+        #[cfg(target_os = "linux")]
+        assert!(fingerprint, "renamed and leading its session: {guard:?}");
+        #[cfg(not(target_os = "linux"))]
+        let _ = (fingerprint, guard);
     }
 
     #[test]

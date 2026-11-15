@@ -431,7 +431,7 @@ impl Supervisor {
                 marked: f.marked.is_some(),
             });
         }
-        for u in &r.unreaped.unreadable {
+        for u in r.unreaped.unreadable.iter().filter(|u| u.may_be_task) {
             let _ = self.journal(&JournalEntry::ProcessLeftover {
                 task: None,
                 pid: u.pid.as_raw_nonzero().get(),

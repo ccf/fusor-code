@@ -368,15 +368,22 @@ pub struct Found {
 
 /// A process of the current user whose open files (and so its working directory and marks)
 /// cannot be read: on Linux, a non-dumpable process. Whether it is a task's cannot be shown,
-/// so it is never killed; a capture that finds one started since the task began is refused
-/// as for an unmarked process (Rulings 73 and 87). A non-dumpable child still in its task's
-/// process group is reached by the group kill; only one that has also left the group is
-/// merely reported, until plan 2's Linux cgroup contains it.
+/// so it is never killed; a capture that finds one started since the task began, and that
+/// may be the task's ([`Unreadable::may_be_task`]), is refused as for an unmarked process
+/// (Rulings 73 and 87, amended 2026-11-15). A non-dumpable child still in its task's process
+/// group is reached by the group kill; only one that has also left the group is merely
+/// reported, until plan 2's Linux cgroup contains it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unreadable {
     pub pid: Pid,
     /// When it started.
     pub start: SystemTime,
+    /// Whether it counts against the task ([`may_be_task`]): a descendant of this Fusor, a
+    /// possible orphan of a task, or a process whose place cannot be decided; always on
+    /// macOS. `false` for an unrelated process, such as another Fusor of the same user: it
+    /// may be reported, but it never parks a task, refuses a capture or counts as a task's
+    /// leftover.
+    pub may_be_task: bool,
 }
 
 /// What [`processes_in`] found.
@@ -445,6 +452,7 @@ pub fn processes_in(dir: &Path, markers: &[&TaskMark]) -> InDir {
     let uid = rustix::process::geteuid().as_raw();
     let mut scan = os::Scanner::new();
     let mut out = InDir::default();
+    let chain = scan_chain();
     for pid in os::all_pids() {
         if skip.contains(&pid) {
             continue;
@@ -456,7 +464,7 @@ pub fn processes_in(dir: &Path, markers: &[&TaskMark]) -> InDir {
         // only its new program's descriptors.
         let fusor_fork = runs_fusor(pid, &info);
         let Some(files) = os::open_files(pid) else {
-            out.unreadable.extend(unreadable(pid, &info, uid));
+            out.unreadable.extend(unreadable(pid, &info, uid, &chain));
             continue;
         };
         let touches = |files: &[(i32, Option<std::path::PathBuf>, FileId)]| {
@@ -490,7 +498,7 @@ pub fn processes_in(dir: &Path, markers: &[&TaskMark]) -> InDir {
                 // Unreadable now, as on a first read: unknown, so never a clean scan
                 // (Rulings 73 and 87).
                 None => {
-                    out.unreadable.extend(unreadable(pid, &info, uid));
+                    out.unreadable.extend(unreadable(pid, &info, uid, &chain));
                     continue;
                 }
             }
@@ -512,15 +520,217 @@ pub fn processes_in(dir: &Path, markers: &[&TaskMark]) -> InDir {
 }
 
 /// `pid` as unreadable, if it belongs to the current user and is still the process `info`
-/// describes (not one that exited while it was read).
-fn unreadable(pid: i32, info: &Info, uid: u32) -> Option<Unreadable> {
+/// describes (not one that exited while it was read), with whether it may be the task's
+/// ([`may_be_task`]; `chain` is this Fusor's, from [`scan_chain`]).
+fn unreadable(pid: i32, info: &Info, uid: u32, chain: &Chain) -> Option<Unreadable> {
     if info.uid != uid || os::info(pid).is_none_or(|now| now.start != info.start || now.zombie) {
         return None;
     }
+    let may_be_task = match chain {
+        // macOS lists a same-user process's files, so what it cannot read stays counted.
+        Chain::Unused => true,
+        Chain::Read(chain) => may_be_task(
+            pid,
+            getpid().as_raw_nonzero().get(),
+            chain.as_deref(),
+            &os_proc,
+        ),
+    };
     Some(Unreadable {
         pid: Pid::from_raw(pid)?,
         start: os::start_wall(info.start),
+        may_be_task,
     })
+}
+
+/// This Fusor's ancestor chain for one scan, read once.
+enum Chain {
+    /// Not used: every unreadable process counts (macOS).
+    Unused,
+    /// Linux: the chain, `None` when it cannot be read (every unreadable process counts).
+    Read(Option<Vec<i32>>),
+}
+
+/// The chain [`unreadable`] judges against during one scan.
+fn scan_chain() -> Chain {
+    if cfg!(target_os = "linux") {
+        Chain::Read(fusor_chain(getpid().as_raw_nonzero().get(), &os_proc))
+    } else {
+        Chain::Unused
+    }
+}
+
+/// Adds `u` to `list`, once per process (pid and start time). A later judgement that it may
+/// be the task's wins over an earlier one that it may not: a kill between two scans can
+/// reparent it to init, and only the later scan sees that (PR #58 review M2).
+fn merge_unreadable(list: &mut Vec<Unreadable>, u: Unreadable) {
+    match list
+        .iter_mut()
+        .find(|k| k.pid == u.pid && k.start == u.start)
+    {
+        Some(k) => k.may_be_task |= u.may_be_task,
+        None => list.push(u),
+    }
+}
+
+/// What [`may_be_task`] reads of a process: its parent, whether it has exited, when it
+/// started, and whether it shows a guard's fingerprint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Proc {
+    ppid: i32,
+    zombie: bool,
+    start: u64,
+    guard: bool,
+    pgrp: i32,
+}
+
+fn os_proc(pid: i32) -> Option<Proc> {
+    os::info(pid).map(|i| Proc {
+        ppid: i.ppid,
+        zombie: i.zombie,
+        start: i.start,
+        guard: i.guard,
+        pgrp: i.pgrp,
+    })
+}
+
+/// The longest parent chain followed before it counts as undecided.
+const ANCESTRY_BOUND: usize = 4096;
+
+/// `me`'s ancestors, its parent first and init last; `None` when a link cannot be read, the
+/// chain loops or passes [`ANCESTRY_BOUND`].
+fn fusor_chain(me: i32, procs: &dyn Fn(i32) -> Option<Proc>) -> Option<Vec<i32>> {
+    let mut chain = Vec::new();
+    let mut at = me;
+    for _ in 0..ANCESTRY_BOUND {
+        let parent = procs(at)?.ppid;
+        if parent <= 0 {
+            return Some(chain);
+        }
+        if parent == me || chain.contains(&parent) {
+            return None;
+        }
+        chain.push(parent);
+        if parent == 1 {
+            return Some(chain);
+        }
+        at = parent;
+    }
+    None
+}
+
+/// Whether an unreadable process `pid` may be a task's (Rulings 73 and 87, amended
+/// 2026-11-15 after PR #57's Ubuntu CI and PR #58's review): a non-dumpable process hides its
+/// files and marks, so only its place in the process tree, from `/proc/<pid>/stat`, can be
+/// read. It may be the task's when:
+///
+/// 1. it descends from this Fusor (`me`);
+/// 2. it looks like an orphan a task could have left: its parent is init, or an ancestor of
+///    this Fusor where a subreaper such as `systemd --user` adopts orphans. Fusor's own
+///    parent never counts: the shell, script or test binary that started this Fusor starts
+///    its siblings too. When that parent is init (a container's entry script, or
+///    `nohup fusor -p &` once its shell has exited), only a child of init in Fusor's own
+///    process group is a sibling; one in another group counts;
+/// 3. it cannot be decided: a stat that cannot be read, a loop, the bound, a parent younger
+///    than its child (a reused pid), or Fusor's own chain unread (`chain` is `None`). An
+///    undecided walk is tried once more (an ancestor may have exited meanwhile), then counts.
+///
+/// A zombie holds nothing and never counts, and neither does another Fusor's guard, known by
+/// its fingerprint ([`Info::guard`]): forked without an exec from a non-dumpable Fusor and
+/// double-forked, it is unreadable and lands under init. Anything else (another Fusor of the
+/// same user, a process of an unrelated tree) is unrelated.
+///
+/// Accepted gaps, all closed by plan 2's cgroup membership, which replaces this heuristic
+/// (`/proc/<pid>/cgroup` stays readable for a non-dumpable process):
+/// - a deliberately non-dumpable task process that daemonises is missed when it is adopted
+///   by Fusor's own parent when that is a subreaper other than init, or by init in Fusor's
+///   own process group, or when
+///   another daemon starts it for the task (`systemd-run`, a container runtime), or when it
+///   takes the guard's name and leads its own session and group;
+/// - a non-dumpable child of a live orphaned intermediate (a task's double fork whose middle
+///   process is still running under an unrelated parent) is judged unrelated until that
+///   intermediate dies; the scans then see it under init, and [`merge_unreadable`] keeps
+///   that later judgement;
+fn may_be_task(
+    pid: i32,
+    me: i32,
+    chain: Option<&[i32]>,
+    procs: &dyn Fn(i32) -> Option<Proc>,
+) -> bool {
+    let Some(chain) = chain else { return true };
+    for _ in 0..2 {
+        let Some(p) = procs(pid) else { return true };
+        if p.zombie || p.guard {
+            return false;
+        }
+        match classify(&p, me, chain, procs) {
+            Ancestry::Ours => return true,
+            Ancestry::Unrelated => return false,
+            Ancestry::Unknown => {}
+        }
+    }
+    true
+}
+
+/// What a parent says about a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ancestry {
+    /// It may be the task's: a descendant of this Fusor, or a possible orphan of a task.
+    Ours,
+    /// It is not.
+    Unrelated,
+    /// A parent could not be read, was younger than its child, the chain loops, or it passes
+    /// the bound.
+    Unknown,
+}
+
+/// Classifies process `p` by rules 1 and 2 of [`may_be_task`].
+fn classify(p: &Proc, me: i32, chain: &[i32], procs: &dyn Fn(i32) -> Option<Proc>) -> Ancestry {
+    if p.ppid == me {
+        return Ancestry::Ours;
+    }
+    if p.ppid <= 0 {
+        // A parent outside the pid namespace, which reparenting never reaches (a
+        // `docker exec`'d process).
+        return Ancestry::Unrelated;
+    }
+    if chain.first() == Some(&p.ppid) {
+        if p.ppid != 1 {
+            // A sibling of this Fusor.
+            return Ancestry::Unrelated;
+        }
+        // Fusor's parent is init, where every orphan lands too: only a child of init in
+        // Fusor's own process group (an entry script's sibling) is unrelated, since a task's
+        // processes run in groups of their own.
+        return match procs(me) {
+            Some(m) if m.pgrp == p.pgrp => Ancestry::Unrelated,
+            Some(_) => Ancestry::Ours,
+            None => Ancestry::Unknown,
+        };
+    }
+    if p.ppid == 1 || chain.contains(&p.ppid) {
+        return Ancestry::Ours;
+    }
+    let mut seen = HashSet::new();
+    let (mut at, mut child_start) = (p.ppid, p.start);
+    for _ in 0..ANCESTRY_BOUND {
+        if at == me {
+            return Ancestry::Ours;
+        }
+        if at <= 1 || chain.contains(&at) {
+            // Its line reaches init, or joins Fusor's own above Fusor, without passing it.
+            return Ancestry::Unrelated;
+        }
+        if !seen.insert(at) {
+            return Ancestry::Unknown;
+        }
+        match procs(at) {
+            Some(q) if q.start <= child_start => (at, child_start) = (q.ppid, q.start),
+            // Gone or unreadable, or a pid reused by a process younger than the child.
+            _ => return Ancestry::Unknown,
+        }
+    }
+    Ancestry::Unknown
 }
 
 /// Sends `SIGKILL` to every process of the current user that carries a mark equal to `mark`,
@@ -551,9 +761,7 @@ pub fn kill_marked(mark: &str, markers: &[&TaskMark]) -> Kills {
     loop {
         let (found, unread) = targets(&mut scan, mark, &markers);
         for u in unread {
-            if !kills.unreadable.iter().any(|k| k.pid == u.pid) {
-                kills.unreadable.push(u);
-            }
+            merge_unreadable(&mut kills.unreadable, u);
         }
         // A kill that failed is not tried again.
         let found: Vec<Found> = found
@@ -627,9 +835,7 @@ pub fn kill_marked_in(dir: &Path, mark: &str, markers: &[&TaskMark]) -> Reaped {
     let left = processes_in(dir, markers);
     let mut unreadable = kills.unreadable;
     for u in left.unreadable {
-        if !unreadable.iter().any(|k| k.pid == u.pid) {
-            unreadable.push(u);
-        }
+        merge_unreadable(&mut unreadable, u);
     }
     Reaped {
         killed: kills.killed,
@@ -659,6 +865,7 @@ fn targets(
     let skip = skipped();
     let uid = rustix::process::geteuid().as_raw();
     let (mut out, mut unread) = (Vec::new(), Vec::new());
+    let chain = scan_chain();
     for pid in os::all_pids() {
         if skip.contains(&pid) {
             continue;
@@ -668,7 +875,7 @@ fn targets(
         };
         let fusor_fork = runs_fusor(pid, &info);
         let Some(files) = os::open_files(pid) else {
-            unread.extend(unreadable(pid, &info, uid));
+            unread.extend(unreadable(pid, &info, uid, &chain));
             continue;
         };
         if fusor_fork && unmarked_fork(scan.cmd_and_mark(pid).1.as_deref(), &files, markers) {
@@ -754,6 +961,12 @@ pub(crate) fn cwd_of(pid: i32) -> Option<std::path::PathBuf> {
     os::cwd(pid)
 }
 
+/// `pid`'s parent and whether it shows the guard fingerprint (tests).
+#[cfg(test)]
+pub(crate) fn parent_and_guard_of(pid: Pid) -> Option<(i32, bool)> {
+    os::info(pid.as_raw_nonzero().get()).map(|i| (i.ppid, i.guard))
+}
+
 /// Fusor's own pid and its live guards.
 fn skipped() -> HashSet<i32> {
     let mut skip = live_guards();
@@ -780,14 +993,25 @@ const PF_EXITING: u64 = 0x4;
 /// cannot be read still counts as unreadable (Rulings 73 and 87).
 #[cfg(any(target_os = "linux", test))]
 fn parse_stat(stat: &str, uid: u32) -> Option<Info> {
-    let fields: Vec<&str> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
+    // `pid (comm) state ppid pgrp session ...`: comm is any name the process chose, spaces
+    // and parentheses included, so it ends at the last `)`.
+    let (head, rest) = stat.split_at(stat.rfind(')')?);
+    let (pid, comm) = head.split_once(" (")?;
+    let pid: i32 = pid.trim().parse().ok()?;
+    let fields: Vec<&str> = rest[1..].split_whitespace().collect();
     let state = *fields.first()?;
     let flags: u64 = fields.get(6)?.parse().ok()?;
+    let pgrp: i32 = fields.get(2)?.parse().ok()?;
+    let session: i32 = fields.get(3)?.parse().ok()?;
     Some(Info {
         start: fields.get(19)?.parse().ok()?,
         uid,
         zombie: state == "Z" || state == "X" || flags & PF_EXITING != 0,
         ppid: fields.get(1)?.parse().ok()?,
+        guard: comm.as_bytes() == crate::guard::GUARD_NAME.to_bytes()
+            && session == pid
+            && pgrp == pid,
+        pgrp,
     })
 }
 
@@ -800,6 +1024,11 @@ struct Info {
     zombie: bool,
     /// Its parent's pid.
     ppid: i32,
+    /// Whether it shows a guard's fingerprint (Linux): comm `task-guard`, and the leader of
+    /// its own session and group, as [`crate::guard`] makes it.
+    guard: bool,
+    /// Its process group (Linux).
+    pgrp: i32,
 }
 
 #[cfg(target_os = "macos")]
@@ -873,6 +1102,9 @@ mod os {
             uid: i.pbi_uid,
             zombie: i.pbi_status == SZOMB,
             ppid: i.pbi_ppid as i32,
+            // macOS never judges a process by its place in the tree.
+            guard: false,
+            pgrp: 0,
         })
     }
 
@@ -1243,6 +1475,415 @@ mod os {
 
 #[cfg(test)]
 mod tests {
+    /// `comm` is any 16 bytes the process chose, spaces and parentheses included: the fields
+    /// after it are found from the last `)`, so a name cannot forge its state or parent.
+    #[test]
+    fn stat_parses_past_a_hostile_comm() {
+        let tail = "S 17 4242 4242 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 98765 0 0";
+        for comm in ["a) Z 1 1 1 0", ") R 1 (", "))))", "x y z", "((", "1) X 0"] {
+            let line = format!("4242 ({comm}) {tail}");
+            let i = super::parse_stat(&line, 1000).unwrap_or_else(|| panic!("{comm:?}"));
+            assert_eq!((i.ppid, i.start, i.zombie), (17, 98765, false), "{comm:?}");
+        }
+        // A line cut short, or a parent that is not a number, says nothing.
+        assert!(super::parse_stat("4242 (sh) S 17", 1000).is_none());
+        assert!(super::parse_stat("4242 (sh) S x 4242", 1000).is_none());
+        assert!(super::parse_stat("4242 sh S 17 4242", 1000).is_none());
+    }
+
+    /// A process table: `(pid, ppid, zombie)`, every process started at the same time and
+    /// none a guard; a pid not listed cannot be read.
+    fn table(rows: &[(i32, i32, bool)]) -> impl Fn(i32) -> Option<super::Proc> + '_ {
+        move |p| {
+            rows.iter()
+                .find(|(c, _, _)| *c == p)
+                .map(|&(_, ppid, zombie)| super::Proc {
+                    ppid,
+                    zombie,
+                    start: 0,
+                    guard: false,
+                    pgrp: 0,
+                })
+        }
+    }
+
+    const ME: i32 = 100;
+
+    /// init (1) -> 10 (a login shell, under `systemd --user` at 5) -> 50 (a script or test
+    /// binary) -> 100 (this Fusor). Other trees hang off 1 and 5.
+    const TREE: [(i32, i32, bool); 4] = [
+        (5, 1, false),
+        (10, 5, false),
+        (50, 10, false),
+        (ME, 50, false),
+    ];
+
+    fn judge(procs: &dyn Fn(i32) -> Option<super::Proc>, pid: i32) -> bool {
+        let chain = super::fusor_chain(ME, procs);
+        super::may_be_task(pid, ME, chain.as_deref(), procs)
+    }
+
+    fn counts(rows: &[(i32, i32, bool)], pid: i32) -> bool {
+        let mut all = TREE.to_vec();
+        all.extend_from_slice(rows);
+        judge(&table(&all), pid)
+    }
+
+    #[test]
+    fn a_descendant_of_this_fusor_counts() {
+        assert!(counts(&[(200, ME, false), (300, 200, false)], 300));
+        assert!(counts(&[(200, ME, false)], 200));
+    }
+
+    #[test]
+    fn a_sibling_fusor_under_the_same_parent_does_not_count() {
+        // Another `fusor -p` started by the same script or test binary (PR #57's CI).
+        assert!(!counts(&[(101, 50, false)], 101));
+        assert!(!counts(&[(101, 50, false), (102, 101, false)], 102));
+    }
+
+    #[test]
+    fn a_possible_orphan_of_a_task_counts() {
+        // Reparented to init, or to a subreaper among Fusor's ancestors.
+        assert!(counts(&[(400, 1, false)], 400));
+        assert!(counts(&[(401, 5, false)], 401));
+        assert!(counts(&[(402, 10, false)], 402));
+    }
+
+    #[test]
+    fn a_parent_outside_the_pid_namespace_does_not_count() {
+        // Reparenting stays inside the namespace, so ppid 0 (a `docker exec`'d process) is
+        // never a task's orphan (PR #58 review m2).
+        assert!(!counts(&[(403, 0, false)], 403));
+    }
+
+    #[test]
+    fn the_pid_1_clause_counts_an_orphan_on_its_own() {
+        // A Fusor whose parent is outside the pid namespace (`docker exec fusor`) has no
+        // ancestor chain: only the pid-1 clause counts an orphan under init (review m5).
+        let rows = [
+            (ME, 0, false),
+            (400, 1, false),
+            (600, 1, false),
+            (601, 600, false),
+        ];
+        let procs = table(&rows);
+        assert_eq!(super::fusor_chain(ME, &procs), Some(vec![]));
+        assert!(judge(&procs, 400));
+        assert!(!judge(&procs, 601));
+    }
+
+    #[test]
+    fn fusors_own_parent_wins_over_the_pid_1_clause() {
+        // Fusor started by init (a container's entry point): its siblings under init are
+        // unrelated, the gap the ruling accepts (review m3).
+        let rows = [(ME, 1, false), (101, 1, false), (200, ME, false)];
+        let procs = table(&rows);
+        assert!(!judge(&procs, 101));
+        assert!(judge(&procs, 200));
+    }
+
+    #[test]
+    fn under_init_as_fusors_parent_only_fusors_own_group_is_unrelated() {
+        // Fusor started by init (a container's entry script, `nohup fusor -p &` once its
+        // shell exits): a child of init in Fusor's process group is an entry-script sibling;
+        // one in another group may be a task's orphan, since task processes run in their own
+        // groups (PR #58 re-check).
+        let row = |pid, ppid, pgrp| {
+            (
+                pid,
+                super::Proc {
+                    ppid,
+                    zombie: false,
+                    start: 0,
+                    guard: false,
+                    pgrp,
+                },
+            )
+        };
+        let rows = [
+            row(ME, 1, 77),
+            row(101, 1, 77),
+            row(102, 1, 88),
+            row(200, ME, 200),
+        ];
+        let procs = lookup(&rows);
+        assert!(!judge(&procs, 101), "a sibling in Fusor's group");
+        assert!(judge(&procs, 102), "an orphan in another group");
+        assert!(judge(&procs, 200), "a descendant");
+        // Fusor's own group cannot be read: undecided, so it counts.
+        let rows = [row(101, 1, 77)];
+        let chain = [1];
+        assert!(super::may_be_task(101, ME, Some(&chain), &lookup(&rows)));
+    }
+
+    #[test]
+    fn a_process_of_an_unrelated_tree_does_not_count() {
+        // 600 under 1, 700 under the user manager at 5: neither is a possible orphan (their
+        // parents are not where an orphan lands), and neither descends from Fusor.
+        assert!(!counts(&[(600, 1, false), (601, 600, false)], 601));
+        assert!(!counts(&[(700, 5, false), (701, 700, false)], 701));
+    }
+
+    #[test]
+    fn a_zombie_does_not_count() {
+        assert!(!counts(&[(200, ME, true)], 200));
+        assert!(!counts(&[(400, 1, true)], 400));
+    }
+
+    /// Rows with each process's start time and whether its stat shows the guard fingerprint.
+    fn full(rows: &[(i32, i32, u64, bool)]) -> Vec<(i32, super::Proc)> {
+        let mut all: Vec<(i32, super::Proc)> = TREE
+            .iter()
+            .map(|&(p, pp, z)| {
+                (
+                    p,
+                    super::Proc {
+                        ppid: pp,
+                        zombie: z,
+                        start: 0,
+                        guard: false,
+                        pgrp: 0,
+                    },
+                )
+            })
+            .collect();
+        all.extend(rows.iter().map(|&(p, ppid, start, guard)| {
+            (
+                p,
+                super::Proc {
+                    ppid,
+                    zombie: false,
+                    start,
+                    guard,
+                    pgrp: 0,
+                },
+            )
+        }));
+        all
+    }
+
+    fn lookup(rows: &[(i32, super::Proc)]) -> impl Fn(i32) -> Option<super::Proc> + '_ {
+        move |p| rows.iter().find(|(c, _)| *c == p).map(|(_, x)| *x)
+    }
+
+    #[test]
+    fn another_fusors_guard_does_not_count() {
+        // A guard is forked from a non-dumpable Fusor and double-forked, so it is unreadable
+        // and lands under init: only its fingerprint (comm `task-guard`, session and group
+        // leader) tells it from a task's orphan (PR #58 review M1).
+        let rows = full(&[(400, 1, 0, true), (401, 1, 0, false)]);
+        assert!(!judge(&lookup(&rows), 400));
+        assert!(
+            judge(&lookup(&rows), 401),
+            "a non-guard orphan still counts"
+        );
+    }
+
+    #[test]
+    fn stat_shows_the_guard_fingerprint_only_for_a_session_and_group_leader() {
+        let line = |pid: i32, comm: &str, pgrp: i32, sid: i32| {
+            format!(
+                "{pid} ({comm}) S 1 {pgrp} {sid} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 98765 0 0"
+            )
+        };
+        let guard = |l: String| super::parse_stat(&l, 1000).unwrap().guard;
+        assert!(guard(line(4242, "task-guard", 4242, 4242)));
+        assert!(
+            !guard(line(4242, "task-guard", 4242, 77)),
+            "not a session leader"
+        );
+        assert!(
+            !guard(line(4242, "task-guard", 77, 4242)),
+            "not a group leader"
+        );
+        assert!(!guard(line(4242, "task-guardx", 4242, 4242)));
+        assert!(!guard(line(4242, "sh", 4242, 4242)));
+        // A comm that holds the name and a parenthesis is not the name.
+        assert!(!guard(line(4242, "task-guard) S", 4242, 4242)));
+    }
+
+    #[test]
+    fn a_parent_younger_than_its_child_is_a_reused_pid() {
+        // 900's parent pid 901 was reused by a process started after 900 (the real parent
+        // exited): its line says nothing, so 900 counts (review m4).
+        let rows = full(&[
+            (900, 901, 100, false),
+            (901, 600, 200, false),
+            (600, 1, 0, false),
+        ]);
+        assert!(judge(&lookup(&rows), 900));
+        // An older parent of the same shape is followed: an unrelated tree.
+        let rows = full(&[
+            (900, 901, 300, false),
+            (901, 600, 200, false),
+            (600, 1, 0, false),
+        ]);
+        assert!(!judge(&lookup(&rows), 900));
+    }
+
+    #[test]
+    fn an_ancestor_that_vanishes_mid_walk_is_read_again() {
+        // 902's stat is unreadable on the first look only (it was exiting, or reparenting
+        // moved its child): the second look follows it to Fusor's own parent (review m4).
+        use std::cell::Cell;
+        let first = Cell::new(true);
+        let rows = full(&[(903, 902, 0, false), (902, 50, 0, false)]);
+        let procs = |p: i32| {
+            if p == 902 && first.replace(false) {
+                return None;
+            }
+            lookup(&rows)(p)
+        };
+        assert!(!judge(&procs, 903));
+    }
+
+    #[test]
+    fn a_later_judgement_that_counts_wins_a_merge() {
+        // Pass 1 judges U under an unrelated parent; killing that parent reparents U to init,
+        // and pass 2 counts it: the merged record counts (PR #58 review M2).
+        let unrelated = counts(&[(600, 1, false), (601, 600, false)], 601);
+        let orphaned = counts(&[(601, 1, false)], 601);
+        assert!(!unrelated && orphaned);
+        let pid = rustix::process::Pid::from_raw(601).unwrap();
+        let at = std::time::SystemTime::UNIX_EPOCH;
+        let u = |may_be_task| super::Unreadable {
+            pid,
+            start: at,
+            may_be_task,
+        };
+        let mut list = Vec::new();
+        super::merge_unreadable(&mut list, u(unrelated));
+        super::merge_unreadable(&mut list, u(orphaned));
+        assert_eq!(list, vec![u(true)]);
+        super::merge_unreadable(&mut list, u(false));
+        assert_eq!(list, vec![u(true)], "a later negative never clears it");
+        // Another process given the same pid later is its own record.
+        let later = super::Unreadable {
+            pid,
+            start: at + std::time::Duration::from_secs(1),
+            may_be_task: false,
+        };
+        super::merge_unreadable(&mut list, later.clone());
+        assert_eq!(list, vec![u(true), later]);
+    }
+
+    #[test]
+    fn what_cannot_be_decided_counts() {
+        // The process's own stat cannot be read, a parent's cannot, a loop, the bound.
+        assert!(counts(&[], 800));
+        assert!(counts(&[(801, 802, false)], 801));
+        assert!(counts(&[(803, 804, false), (804, 803, false)], 803));
+        let long: Vec<(i32, i32, bool)> = (1000..1000 + super::ANCESTRY_BOUND as i32 + 10)
+            .map(|p| (p, p + 1, false))
+            .collect();
+        assert!(counts(&long, 1000));
+    }
+
+    #[test]
+    fn an_unreadable_fusor_chain_counts_everything() {
+        let rows = [(ME, 50, false), (101, 50, false)];
+        let procs = table(&rows);
+        assert_eq!(
+            super::fusor_chain(ME, &procs),
+            None,
+            "50's parent cannot be read"
+        );
+        assert!(super::may_be_task(101, ME, None, &procs));
+        // A loop in Fusor's own chain is undecidable too.
+        let rows = [(ME, 50, false), (50, 60, false), (60, 50, false)];
+        assert_eq!(super::fusor_chain(ME, &table(&rows)), None);
+    }
+
+    /// Where [`nondumpable_helper`] writes its pid; set only in the helper's own process.
+    #[cfg(target_os = "linux")]
+    const HELPER_PIDFILE: &str = "FUSOR_REAP_TEST_NONDUMPABLE_PIDFILE";
+
+    /// Run as its own process by the test below: makes itself non-dumpable, as Fusor does,
+    /// writes its pid and waits to be killed. Without the variable it does nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nondumpable_helper() {
+        let Some(file) = std::env::var_os(HELPER_PIDFILE) else {
+            return;
+        };
+        rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+            .unwrap();
+        let file = std::path::PathBuf::from(file);
+        let tmp = file.with_extension("tmp");
+        std::fs::write(&tmp, std::process::id().to_string()).unwrap();
+        std::fs::rename(&tmp, &file).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(120));
+    }
+
+    /// Over the real `/proc`: with a shell standing in for Fusor, a non-dumpable process that
+    /// shell started counts, and a non-dumpable sibling of it (started by the same parent,
+    /// as PR #57's parallel tests start their `fusor` processes) does not.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_non_dumpable_process_is_judged_by_its_place_in_the_tree() {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let args = ["--exact", "reap::tests::nondumpable_helper", "--nocapture"];
+        // The stand-in Fusor: a shell whose own child is a non-dumpable helper.
+        let mut fusor = Command::new("sh")
+            .arg("-c")
+            .arg("\"$0\" \"$@\" & wait")
+            .arg(&exe)
+            .args(args)
+            .env(HELPER_PIDFILE, dir.path().join("descendant"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        // Its sibling: a non-dumpable helper this test starts directly.
+        let mut sibling = Command::new(&exe)
+            .args(args)
+            .env(HELPER_PIDFILE, dir.path().join("sibling"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid_in = |name: &str| -> i32 {
+            let end = Instant::now() + Duration::from_secs(30);
+            loop {
+                if let Ok(t) = std::fs::read_to_string(dir.path().join(name)) {
+                    return t.trim().parse().unwrap();
+                }
+                assert!(Instant::now() < end, "the {name} helper never started");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let (descendant, sib) = (pid_in("descendant"), pid_in("sibling"));
+        let me = fusor.id() as i32;
+        let chain = super::fusor_chain(me, &super::os_proc);
+        let judged = (
+            super::may_be_task(descendant, me, chain.as_deref(), &super::os_proc),
+            super::may_be_task(sib, me, chain.as_deref(), &super::os_proc),
+            // The premise: neither's files can be read, except by root.
+            super::os::open_files(descendant).is_none(),
+            super::os::open_files(sib).is_none(),
+        );
+        let _ = rustix::process::kill_process_group(
+            rustix::process::Pid::from_raw(me).unwrap(),
+            rustix::process::Signal::KILL,
+        );
+        let _ = sibling.kill();
+        let _ = fusor.wait();
+        let _ = sibling.wait();
+        assert!(chain.is_some(), "the stand-in's own chain is readable");
+        assert!(judged.0, "the stand-in's non-dumpable child counts");
+        assert!(!judged.1, "its non-dumpable sibling does not");
+        if !rustix::process::geteuid().is_root() {
+            assert!(judged.2 && judged.3, "both are unreadable: {judged:?}");
+        }
+    }
+
     /// A process past `exit_mm` but not yet a zombie has no memory map, so Linux makes its
     /// `/proc/<pid>/fd` root's and it cannot be read; it is exiting, flagged `PF_EXITING`,
     /// and counts as gone like a zombie (PR #45's Ubuntu CI failure). A live process that
