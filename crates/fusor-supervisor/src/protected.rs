@@ -22,10 +22,19 @@ fn without_ignorables(name: &str) -> String {
 
 /// The forms the protected-path tables compare `name` in (Ruling S31), each once: with the
 /// code points HFS+ ignores dropped, the narrow full case fold first and the wide fold
-/// ([`fold_name`]) last, as the policy's [`fusor_policy::fold_forms`] gives them. An ASCII
-/// name has one form, its ASCII lowercase. A name that matches in any form is protected.
+/// ([`fold_name`]) next, as the policy's [`fusor_policy::fold_forms`] gives them; then the
+/// raw name's own forms, so dropping the ignorables never loses a match the raw name made
+/// (`a.test.\u{200c}` still has a character after `.test.`, and an ignorable that kept a
+/// letter from composing with a following mark still keeps the prefix). An ASCII name has one
+/// form, its ASCII lowercase. A name that matches in any form is protected.
 pub fn fold_forms(name: &str) -> Vec<String> {
-    fusor_policy::fold_forms(&without_ignorables(name))
+    let mut forms = fusor_policy::fold_forms(&without_ignorables(name));
+    for form in fusor_policy::fold_forms(name) {
+        if !forms.contains(&form) {
+            forms.push(form);
+        }
+    }
+    forms
 }
 
 /// The wide form of `name` alone, for a site that needs one key: the code points HFS+
@@ -342,7 +351,7 @@ mod tests {
             );
             assert!(same_name(&format!("CLAUDE{c}.md"), "claude.md"), "{c:?}");
             assert_eq!(fold_name(&format!(".Git{c}Hub")), ".github");
-            assert_eq!(fold_forms(&format!(".git{c}hub")), vec![".github"]);
+            assert_eq!(fold_forms(&format!(".git{c}hub"))[0], ".github");
         }
         // Not every zero-width code point: HFS+ keeps the zero-width space.
         assert!(classify(Path::new(".git\u{200b}hub/workflows/ci.yml")).is_empty());
@@ -374,14 +383,49 @@ mod tests {
         // narrow fold that is ASCII and a wide fold that is not the same: so no name equals
         // an exact entry in the narrow fold alone, and only the prefix patterns above can
         // match narrowly.
+        // The policy's forms: this module's also carry the raw form, so a bare ignorable
+        // has two (`""` and itself).
         for c in (0..=0x10FFFF).filter_map(char::from_u32) {
-            let forms = fold_forms(&c.to_string());
+            let forms = fusor_policy::fold_forms(&c.to_string());
             assert!(
                 !(forms.len() > 1 && forms[0].is_ascii()),
                 "U+{:04X}: {forms:?}",
                 c as u32
             );
         }
+    }
+
+    /// Dropping the ignorables must not lose a match the raw name made in its own wide form
+    /// (as main compared it): a pattern that needs a character after the match, and a prefix
+    /// whose last letter composes with a following mark once the ignorable between them goes.
+    #[test]
+    fn a_name_protected_in_its_raw_form_stays_protected() {
+        for (name, class) in [
+            ("a.test.\u{200c}", ProtectedClass::Tests),
+            ("a_test.\u{feff}", ProtectedClass::Tests),
+            ("x.spec.\u{200f}", ProtectedClass::Tests),
+            (
+                "rust-toolchai\u{FF4E}\u{200c}\u{301}",
+                ProtectedClass::ToolConfig,
+            ),
+            (
+                ".eslintr\u{FF43}\u{200c}\u{301}",
+                ProtectedClass::LintConfig,
+            ),
+        ] {
+            assert_eq!(classify(Path::new(name)), vec![class], "{name:?}");
+        }
+        assert!(crate::manifest::is_manifest(Path::new(
+            "build.gradl\u{ff45}\u{200c}\u{301}"
+        )));
+    }
+
+    /// `same_name` compares every form of one name with every form of the other, so a name
+    /// equal to its target only in the wide form (a fullwidth full stop) matches either way.
+    #[test]
+    fn same_name_matches_across_forms() {
+        assert!(same_name("CLAUDE.md", "CLAUDE\u{ff0e}md"));
+        assert!(same_name("CLAUDE\u{ff0e}md", "CLAUDE.md"));
     }
 
     fn change(path: &str) -> FileChange {
@@ -406,6 +450,8 @@ mod tests {
             change("sub/AGENTS\u{feff}.md"),
             change(".fusor\u{206a}ignore"),
             change("a/.git\u{202e}attributes"),
+            // Equal to `CLAUDE.md` in the wide form alone (a fullwidth full stop).
+            change("x/CLAUDE\u{ff0e}md"),
         ];
         let flags = crate::landing::landing_flags(&[], &changes);
         let flagged: Vec<String> = flags
