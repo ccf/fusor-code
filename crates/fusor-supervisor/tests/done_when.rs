@@ -534,6 +534,10 @@ impl Crashed {
         .await
         .expect("reconcile did not finish within 120 s");
         assert!(r.errors.is_empty(), "{:?}", r.errors);
+        // Recovery failures are reported per session.
+        for s in &r.sessions {
+            assert!(s.errors.is_empty(), "{}: {:?}", s.session, s.errors);
+        }
         r
     }
 }
