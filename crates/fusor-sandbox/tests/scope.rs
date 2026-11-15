@@ -470,6 +470,92 @@ fn lead_scope_protects_resolved_hook_and_config_targets() {
 }
 
 #[test]
+fn lead_scope_protects_the_targets_of_dangling_hook_links() {
+    let shared = |fx: &Fx| fx.shared(&settings());
+
+    // `.git/hooks` links to a directory the checked-out branch lacks.
+    let fx = Fx::new();
+    let root = fx.plain_repo();
+    fs::remove_dir(root.join(".git/hooks")).unwrap();
+    symlink("../githooks", root.join(".git/hooks")).unwrap();
+    let s = ScopePolicy::lead(
+        &fx.lead_inputs(&root, Some(plain_git(&root))),
+        &shared(&fx),
+        &fx.fixed(),
+    );
+    assert!(!s.writable(&root.join("githooks")));
+    assert!(!s.writable(&root.join("githooks/pre-commit")));
+    assert!(s.absent_must_stay.contains(&root.join("githooks")));
+    assert!(s.writable(&root.join("src/a.rs")));
+
+    // A link inside `hooks/` to a script that was renamed away.
+    let fx = Fx::new();
+    let root = fx.plain_repo();
+    fx.file("proj/scripts/other.sh");
+    symlink(
+        "../../scripts/pre-commit",
+        root.join(".git/hooks/pre-commit"),
+    )
+    .unwrap();
+    let s = ScopePolicy::lead(
+        &fx.lead_inputs(&root, Some(plain_git(&root))),
+        &shared(&fx),
+        &fx.fixed(),
+    );
+    assert!(!s.writable(&root.join("scripts/pre-commit")));
+    assert!(
+        s.absent_must_stay
+            .contains(&root.join("scripts/pre-commit"))
+    );
+    assert!(s.writable(&root.join("scripts/other.sh")));
+
+    // `core.hooksPath` is a link to a directory that does not exist, through two hops.
+    let fx = Fx::new();
+    let root = fx.plain_repo();
+    symlink("husky-mid", root.join(".husky")).unwrap();
+    symlink("husky-real", root.join("husky-mid")).unwrap();
+    let mut inputs = fx.lead_inputs(&root, Some(plain_git(&root)));
+    inputs.hooks_path = Some(root.join(".husky"));
+    let s = ScopePolicy::lead(&inputs, &shared(&fx), &fx.fixed());
+    assert!(!s.writable(&root.join("husky-real/pre-commit")));
+    assert!(!s.writable(&root.join("husky-real")));
+    assert!(s.absent_must_stay.contains(&root.join("husky-real")));
+    assert!(s.writable(&root.join("src/a.rs")));
+
+    // A link chain that cannot be followed fails closed: no write roots.
+    let fx = Fx::new();
+    let root = fx.plain_repo();
+    symlink("loop-b", root.join("loop-a")).unwrap();
+    symlink("loop-a", root.join("loop-b")).unwrap();
+    let mut inputs = fx.lead_inputs(&root, Some(plain_git(&root)));
+    inputs.hooks_path = Some(root.join("loop-a"));
+    let s = ScopePolicy::lead(&inputs, &shared(&fx), &fx.fixed());
+    assert!(s.write.is_empty());
+    assert!(!s.writable(&root.join("src/a.rs")));
+    assert!(s.readable(&root.join("src/a.rs")));
+    assert!(s.mask_roots.contains(&root));
+}
+
+#[test]
+fn lead_scope_resolves_relative_protected_inputs_against_the_root() {
+    let fx = Fx::new();
+    let root = fx.plain_repo();
+    fx.dir("proj/.husky/_");
+    fx.file("proj/fsmon.sh");
+    let mut inputs = fx.lead_inputs(&root, Some(plain_git(&root)));
+    inputs.hooks_path = Some(PathBuf::from(".husky/_"));
+    inputs.git_targets = vec![PathBuf::from("fsmon.sh")];
+    inputs.nested_git = vec![PathBuf::from("vendor/x/.git")];
+    inputs.missing = vec![PathBuf::from("later-hooks")];
+    let s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
+    assert!(!s.writable(&root.join(".husky/_/pre-commit")));
+    assert!(!s.writable(&root.join("fsmon.sh")));
+    assert!(!s.writable(&root.join("vendor/x/.git/config")));
+    assert!(s.absent_must_stay.contains(&root.join("later-hooks")));
+    assert!(s.writable(&root.join("src/a.rs")));
+}
+
+#[test]
 fn lead_scope_without_a_repo_protects_a_future_git_dir() {
     let fx = Fx::new();
     let root = fx.dir("plain");
@@ -604,6 +690,47 @@ fn lead_scope_reads_git_user_config_through_links_and_includes() {
 }
 
 #[test]
+fn git_config_include_values_are_read_as_git_reads_them() {
+    let fx = Fx::new();
+    let home = fx.home();
+    fx.file("home/.git/HEAD");
+    fx.dir("home/.git/hooks");
+    let gitconfig = fx.p("home/.gitconfig");
+    fs::write(
+        &gitconfig,
+        "# path = ~/commented.inc\n\
+         [user]\n\tpath = ~/user.inc\n\
+         [include]\n\tpath = ~/.gitconfig.work  # work identity\n\
+         \tpath = \"~/semi;colon.inc\" ; quoted\n\
+         \tpath = ~/cont\\\n.inc\n\
+         [include] path = ~/same-line.inc\n\
+         [includeIf \"gitdir:~/a/\"]\n\tPath = ~/esc\\\\aped.inc\t\n",
+    )
+    .unwrap();
+    let targets = [
+        ".gitconfig.work",
+        "semi;colon.inc",
+        "cont.inc",
+        "same-line.inc",
+        "esc\\aped.inc",
+    ]
+    .map(|n| fx.file(&format!("home/{n}")));
+    let commented = fx.file("home/commented.inc");
+    let user = fx.file("home/user.inc");
+    let mut inputs = fx.lead_inputs(&home, Some(plain_git(&home)));
+    inputs.git_config_reads = vec![gitconfig.clone()];
+    let s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
+    assert!(!s.writable(&gitconfig));
+    for t in &targets {
+        assert!(!s.writable(t), "{t:?} writable");
+        assert!(s.readable(t));
+    }
+    for p in [&commented, &user] {
+        assert!(s.writable(p), "{p:?} read as an include");
+    }
+}
+
+#[test]
 fn shared_reads_use_narrowed_toolchain_roots() {
     let fx = Fx::new();
     for d in [
@@ -647,6 +774,27 @@ fn shared_reads_use_narrowed_toolchain_roots() {
     // A read path inside a home secret never opens it.
     assert!(!s.read.contains(&fx.p("home/.ssh")));
     assert!(!s.readable(&fx.p("home/.ssh/id_rsa")));
+}
+
+#[test]
+fn a_toolchain_root_resolving_into_a_home_secret_is_not_read() {
+    let fx = Fx::new();
+    let key = fx.file("home/.gnupg/private-keys-v1.d/k.key");
+    symlink(fx.p("home/.gnupg/private-keys-v1.d"), fx.p("home/.npm")).unwrap();
+    fx.dir("home/.cargo/registry");
+    let shared = fx.shared(&settings());
+    let root = fx.plain_repo();
+    let s = ScopePolicy::lead(
+        &fx.lead_inputs(&root, Some(plain_git(&root))),
+        &shared,
+        &fx.fixed(),
+    );
+    assert!(!s.readable(&key));
+    assert!(s.readable(&fx.p("home/.cargo/registry/x")));
+    let (task, objects) = fx.task();
+    let s = ScopePolicy::sidekick(&task, &objects, &shared, vec![], &fx.fixed());
+    assert!(!s.readable(&key));
+    assert!(s.readable(&fx.p("home/.cargo/registry/x")));
 }
 
 #[test]
