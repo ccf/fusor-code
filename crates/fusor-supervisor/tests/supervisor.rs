@@ -1917,13 +1917,28 @@ async fn a_cancelled_gate_run_still_journals_its_cleanup_failure() {
         ..Opts::default()
     })
     .await;
-    // A directory the run cannot remove: its cleanup fails.
+    // A directory the run cannot remove: its cleanup fails. The marker is written once the
+    // directory is locked, and the cancel waits for it (PR #61): a process in the gate
+    // directory alone may still be the shell before `chmod` runs.
+    let set_up = tempfile::tempdir().unwrap();
+    let locked = set_up.path().join("locked");
     let gates = gate_running(
         &h,
         &exec,
-        "mkdir -p locked/x && chmod 000 locked && sleep 300",
+        &format!(
+            "mkdir -p locked/x && chmod 000 locked && touch '{}' && sleep 300",
+            locked.display()
+        ),
     )
     .await;
+    let end = std::time::Instant::now() + Duration::from_secs(30);
+    while !locked.exists() {
+        assert!(
+            std::time::Instant::now() < end,
+            "the gate never locked its directory"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let out = h
         .tool(
             "Delegate",
