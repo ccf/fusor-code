@@ -1250,13 +1250,13 @@ fn quiet_opts(sub: &str) -> Option<(Opts, bool)> {
             ..NONE
         }),
         // Not `-i`, `-x`/`--exec`, `--edit-todo`, `--show-current-patch` (the patch),
-        // `--apply` (whose failures quote the lines they looked for) or `--continue` (the
-        // editor, as for `merge --continue`).
+        // `--apply` (whose failures quote the lines they looked for), `--continue` (the
+        // editor, as for `merge --continue`) or `--skip`, which goes on with the todo
+        // list and opens the editor for a `reword` or `squash` left in it.
         "rebase" => prefix(Opts {
             flags: "qvfn",
             long: &[
                 "abort",
-                "skip",
                 "quit",
                 "root",
                 "autostash",
@@ -1281,13 +1281,14 @@ fn quiet_opts(sub: &str) -> Option<(Opts, bool)> {
             long_valued: &["onto"],
             ..NONE
         }),
+        // Not `-e`, `--continue` or `--skip`: the sequencer remembers an `-e` given when a
+        // range began, and goes on to open the editor without a terminal, on a template
+        // that holds the diff under `commit.verbose`.
         "cherry-pick" => prefix(Opts {
             flags: "xns",
             valued: "m",
             long: &[
-                "continue",
                 "abort",
-                "skip",
                 "quit",
                 "no-commit",
                 "signoff",
@@ -1299,13 +1300,12 @@ fn quiet_opts(sub: &str) -> Option<(Opts, bool)> {
             long_valued: &["mainline"],
             ..NONE
         }),
+        // Not `-e`, `--continue` or `--skip`, as for `cherry-pick`.
         "revert" => prefix(Opts {
             flags: "ns",
             valued: "m",
             long: &[
-                "continue",
                 "abort",
-                "skip",
                 "quit",
                 "no-edit",
                 "no-commit",
@@ -2179,8 +2179,15 @@ mod tests {
                 ],
             ),
             (
-                &["rebase main", "rebase --skip", "rebase --onto a b"],
                 &[
+                    "rebase main",
+                    "rebase --abort",
+                    "rebase --quit",
+                    "rebase --onto a b",
+                ],
+                &[
+                    "rebase --skip",
+                    "rebase --sk",
                     "rebase --continue",
                     "rebase --cont",
                     "rebase -i main",
@@ -2196,11 +2203,31 @@ mod tests {
                 &[
                     "cherry-pick abc",
                     "cherry-pick -x abc",
-                    "cherry-pick --continue",
+                    "cherry-pick --abort",
+                    "cherry-pick --quit",
                 ],
-                &["cherry-pick -e abc"],
+                &[
+                    "cherry-pick -e abc",
+                    "cherry-pick --continue",
+                    "cherry-pick --cont",
+                    "cherry-pick --skip",
+                    "cherry-pick --sk",
+                ],
             ),
-            (&["revert abc", "revert --no-edit abc"], &["revert -e abc"]),
+            (
+                &[
+                    "revert abc",
+                    "revert --no-edit abc",
+                    "revert --abort",
+                    "revert --quit",
+                ],
+                &[
+                    "revert -e abc",
+                    "revert --continue",
+                    "revert --cont",
+                    "revert --skip",
+                ],
+            ),
             (
                 &["tag", "tag -l", "tag -a v1 -m x", "tag -d v1"],
                 &[
