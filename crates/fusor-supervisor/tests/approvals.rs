@@ -602,6 +602,37 @@ async fn policy_file_change_applies_live() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn settings_flag_file_is_hashed_and_reloaded_with_the_rest() {
+    // Task 21's carry: the `--settings` file is one of the policy files, so `SessionInit`
+    // hashes it and a change to it rebuilds the policy like any other.
+    let repo = Repo::new();
+    let flag = repo.root.join("flag-settings.json");
+    write_settings(&flag, &[]);
+    let mut o = live_opts(true);
+    o.settings_flag = Some(flag.clone());
+    o.reload_policy = Some(reload_from(
+        repo.policy(o.attended, &o.allow),
+        repo.fusor.clone(),
+        repo.user.clone(),
+    ));
+    let h = H::try_new(repo, o).await.unwrap();
+    let init = h
+        .journal()
+        .into_iter()
+        .find_map(|e| match e {
+            JournalEntry::SessionInit { policy_hashes, .. } => Some(policy_hashes),
+            _ => None,
+        })
+        .unwrap();
+    assert!(init.contains_key(&flag), "{init:?}");
+    write_settings(&flag, &[&format!("Bash({SECRET})")]);
+    h.inbox.at_safe_point().await;
+    let r = rebuilds(&h);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_ne!(r[0].get(&flag), init.get(&flag));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn policy_hash_is_checked_at_each_safe_point() {
     let h = reloading(true, Limits::default()).await;
     h.router.sidekick(

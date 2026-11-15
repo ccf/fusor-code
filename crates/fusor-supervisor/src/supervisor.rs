@@ -135,6 +135,9 @@ pub struct SupervisorDeps {
     /// The environment sidekick and gate environments are built from; `None` for the
     /// process environment.
     pub parent_env: Option<BTreeMap<String, String>>,
+    /// The `--settings` file, relative to `paths.cwd` as the loader reads it: hashed and
+    /// reloaded with the other policy files (Ruling 87).
+    pub settings_flag: Option<PathBuf>,
 }
 
 /// Why the supervisor could not start.
@@ -245,6 +248,8 @@ pub struct Supervisor {
     /// The lead's base policy, rebuilt when a policy file changes (Ruling 87).
     pub(crate) base_policy: Mutex<Policy>,
     pub(crate) reload_policy: ReloadPolicy,
+    /// The `--settings` file, hashed with the other policy files.
+    pub(crate) settings_flag: Option<PathBuf>,
     pub(crate) lead_overlay: Arc<PolicyOverlay>,
     pub(crate) approver: Arc<dyn Approver>,
     pub(crate) reviewer: Option<Arc<dyn Approver>>,
@@ -390,6 +395,7 @@ impl Supervisor {
         let (base_policy, policy_hashes) = crate::approvals::stable_policy(
             &deps.paths,
             deps.user.root(),
+            deps.settings_flag.as_deref(),
             &deps.reload_policy,
             &deps.base_policy,
         )
@@ -453,6 +459,7 @@ impl Supervisor {
             prices: deps.prices,
             base_policy: Mutex::new(base_policy),
             reload_policy: deps.reload_policy,
+            settings_flag: deps.settings_flag,
             lead_overlay: deps.lead_overlay,
             approver: deps.approver,
             reviewer: deps.reviewer,
