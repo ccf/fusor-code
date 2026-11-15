@@ -654,3 +654,74 @@ fn non_utf8_environment_variable_does_not_panic() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "hello\n");
 }
+
+/// Ruling S45's stand-in: until the binary reads the switch (Task 29), a run whose
+/// `~/.fusor` settings turn the sandbox on is refused before anything starts. Task 29
+/// deletes this test with the stand-in.
+#[test]
+fn sandbox_enabled_before_the_switch_is_read_is_refused() {
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    env.write_fusor_settings(json!({"sandbox": {"enabled": true}}));
+    let out = env.fusor().args(RUN).arg("--trust").output().unwrap();
+    assert_eq!(out.status.code(), Some(4), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("the sandbox is not available in this build"),
+        "{stderr}"
+    );
+    assert!(env.requests().is_empty());
+    assert!(env.sessions().is_empty());
+
+    // Claude Code's own `sandbox.enabled` does not turn Fusor's on (Ruling S38), so it
+    // does not trip the refusal either.
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    fs::create_dir_all(env.home.path().join(".claude")).unwrap();
+    fs::write(
+        env.home.path().join(".claude/settings.json"),
+        json!({"sandbox": {"enabled": true}}).to_string(),
+    )
+    .unwrap();
+    let out = env.fusor().args(RUN).arg("--trust").output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(env.requests().len(), 1);
+}
+
+#[test]
+fn mistyped_sandbox_enabled_is_refused() {
+    // A `sandbox.enabled` in ~/.fusor that is not a boolean fails closed: the user may have
+    // meant it on, so the run is refused rather than started unsandboxed.
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    env.write_fusor_settings(json!({"sandbox": {"enabled": "true"}}));
+    let out = env.fusor().args(RUN).arg("--trust").output().unwrap();
+    assert_eq!(out.status.code(), Some(4), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("set sandbox.enabled to one of them"),
+        "{stderr}"
+    );
+    assert!(env.requests().is_empty());
+    assert!(env.sessions().is_empty());
+}
+
+#[test]
+fn non_object_sandbox_is_refused() {
+    // `"sandbox": true` (or any other non-object) in ~/.fusor may have meant on, so the run
+    // is refused rather than started unsandboxed.
+    for sandbox in [json!(true), json!("on"), Value::Null, json!(1), json!([])] {
+        let env = Env::new();
+        env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+        env.write_fusor_settings(json!({ "sandbox": sandbox }));
+        let out = env.fusor().args(RUN).arg("--trust").output().unwrap();
+        assert_eq!(out.status.code(), Some(4), "{sandbox}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("sandbox in ~/.fusor/settings.json must be an object"),
+            "{sandbox}: {stderr}"
+        );
+        assert!(env.requests().is_empty(), "{sandbox}");
+        assert!(env.sessions().is_empty(), "{sandbox}");
+    }
+}

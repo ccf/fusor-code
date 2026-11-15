@@ -493,3 +493,38 @@ fn report_schema_is_closed_at_every_level() {
         json!(false)
     );
 }
+
+#[test]
+fn capabilities_network_hosts_defaults_empty() {
+    // A brief written before the field existed, and one with only `deny`.
+    for caps in [json!({}), json!({"deny": []})] {
+        let mut brief = valid_brief();
+        brief["capabilities"] = caps.clone();
+        let parsed = parse_model_input::<TaskBrief>(brief).unwrap();
+        assert!(parsed.capabilities.network_hosts.is_empty(), "{caps}");
+        let parsed: Capabilities = serde_json::from_value(caps.clone()).unwrap();
+        assert!(parsed.network_hosts.is_empty(), "{caps}");
+    }
+    assert!(Capabilities::default().network_hosts.is_empty());
+
+    // The lead may narrow the hosts: the field is in the schema and optional.
+    let mut brief = valid_brief();
+    brief["capabilities"] = json!({"deny": [], "network_hosts": ["crates.io"]});
+    let parsed = parse_model_input::<TaskBrief>(brief).unwrap();
+    assert_eq!(parsed.capabilities.network_hosts, ["crates.io"]);
+    let caps = &brief_schema()["properties"]["capabilities"];
+    assert!(caps["properties"]["network_hosts"].is_object(), "{caps:#}");
+    let required = caps["required"].as_array().cloned().unwrap_or_default();
+    assert!(!required.contains(&json!("network_hosts")), "{caps:#}");
+}
+
+#[test]
+fn capabilities_schema_descriptions_carry_no_storage_notes() {
+    // The schema is the lead's tool input; how a brief is journalled is not for the model.
+    let caps = &brief_schema()["properties"]["capabilities"];
+    let description = caps["properties"]["network_hosts"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(description.contains("never widens"), "{description}");
+    assert!(!caps.to_string().contains("journal"), "{caps:#}");
+}

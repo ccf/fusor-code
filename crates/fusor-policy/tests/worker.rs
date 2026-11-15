@@ -448,6 +448,7 @@ fn capability_deny_narrows() {
     let lead = e.lead(&["Bash(curl:*)"], PermissionMode::Default, false);
     let caps = Capabilities {
         deny: vec!["Bash(curl:*)".into()],
+        ..Capabilities::default()
     };
     let p = e.worker_from(&lead, &caps);
     assert_deny(&bash(&p, "curl https://example.com", &e.work));
@@ -1180,6 +1181,7 @@ fn malformed_capability_rule_is_refused() {
     let lead = e.lead(&["Bash(curl:*)"], PermissionMode::Default, false);
     let caps = Capabilities {
         deny: vec!["Bash(git push:*)".into(), "Bash(curl:*".into()],
+        ..Capabilities::default()
     };
     let err = Policy::for_worker(&lead, &e.task, &e.work, &e.paths(), &e.repo, &caps)
         .expect_err("a malformed deny must not be dropped");

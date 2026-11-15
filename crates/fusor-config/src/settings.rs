@@ -62,6 +62,19 @@ pub const FUSOR_KEYS: &[&str] = &[
     "providers.*",
     "sidekick.model",
     "sidekick.keepRemoteCredentials",
+    // Fusor's sandbox, honoured only from `~/.fusor/settings.json` (Ruling S38).
+    "sandbox.enabled",
+    "sandbox.network.allowedHosts",
+    "sandbox.readPaths",
+    "sandbox.env",
+];
+
+/// Fusor's own sandbox keys, the only `sandbox` keys any layer keeps (Ruling S38).
+const FUSOR_SANDBOX_KEYS: &[&[&str]] = &[
+    &["enabled"],
+    &["network", "allowedHosts"],
+    &["readPaths"],
+    &["env"],
 ];
 
 /// Known keys reported as unsupported in M0, then dropped.
@@ -174,6 +187,9 @@ const RULE_LISTS: &[&str] = &[
     "permissions.ask",
     "permissions.deny",
     "permissions.additionalDirectories",
+    "sandbox.network.allowedHosts",
+    "sandbox.readPaths",
+    "sandbox.env",
 ];
 
 /// Known keys whose children are free-form names, each holding a string.
@@ -464,6 +480,24 @@ pub struct PermissionSettings {
     pub default_mode: Option<String>,
 }
 
+/// Fusor's sandbox settings, read from `~/.fusor/settings.json` only (Ruling S38).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SandboxSettings {
+    /// `sandbox.enabled`: the switch `fusor sandbox on` sets.
+    pub enabled: bool,
+    /// `sandbox.network.allowedHosts`: the hosts the proxy lets sandboxed commands reach.
+    pub allowed_hosts: Vec<String>,
+    /// `sandbox.readPaths`: extra absolute roots sandboxed commands may read.
+    pub read_paths: Vec<PathBuf>,
+    /// `sandbox.env`: names of variables passed into the sandbox (never secret-named ones;
+    /// the sandbox's environment applies that).
+    pub env: Vec<String>,
+    /// `sandbox` is set but is not an object, or `sandbox.enabled` is set but is not a
+    /// boolean. The user may have meant it on, so whatever reads the switch treats this as
+    /// on and refuses the run: fail closed.
+    pub invalid: bool,
+}
+
 /// The merged settings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MergedSettings {
@@ -555,6 +589,42 @@ impl MergedSettings {
             .get(POINTER)
             .is_some_and(|(scope, _)| *scope == Scope::FusorUser)
             && self.value.pointer(POINTER).and_then(Value::as_bool) == Some(true)
+    }
+
+    /// Fusor's sandbox settings, from pointers whose recorded source is
+    /// `~/.fusor/settings.json` only (Ruling S38). Loading already drops `sandbox` from
+    /// every other layer; this checks again, so no other layer can turn it on, widen a
+    /// list or turn the user's switch off.
+    pub fn sandbox(&self) -> SandboxSettings {
+        let fusor_user = |pointer: &str| {
+            self.sources
+                .get(pointer)
+                .is_some_and(|(scope, _)| *scope == Scope::FusorUser)
+                .then(|| self.value.pointer(pointer))
+                .flatten()
+        };
+        let strings = |pointer: &str| -> Vec<String> {
+            fusor_user(pointer)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        };
+        let enabled = fusor_user("/sandbox/enabled");
+        SandboxSettings {
+            enabled: enabled.and_then(Value::as_bool) == Some(true),
+            invalid: enabled.is_some_and(|v| !v.is_boolean())
+                || fusor_user("/sandbox").is_some_and(|v| !v.is_object()),
+            allowed_hosts: strings("/sandbox/network/allowedHosts"),
+            read_paths: strings("/sandbox/readPaths")
+                .into_iter()
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .collect(),
+            env: strings("/sandbox/env"),
+        }
     }
 }
 
@@ -735,9 +805,98 @@ fn sanitise(value: &mut Map<String, Value>, scope: Scope, file: &Path, report: &
             report.unsupported.push(key_ref(format!("/{name}")));
         }
     }
+    // Ruling S38: only `~/.fusor/settings.json` configures Fusor's sandbox, and there only
+    // Fusor's own keys. Every other `sandbox` leaf, Claude Code's included, is unsupported.
+    // (Repo files have already refused the whole object.)
+    let mut mistyped_sandbox = None;
+    if let Some(sandbox) = value.get_mut("sandbox") {
+        let keep: &[&[&str]] = if scope == Scope::FusorUser {
+            FUSOR_SANDBOX_KEYS
+        } else {
+            &[]
+        };
+        let mut pointers = Vec::new();
+        match sandbox {
+            Value::Object(obj) if !keep.is_empty() => {
+                retain_paths(obj, &mut Vec::new(), "/sandbox", keep, &mut pointers);
+                remove_if_emptied(value, "sandbox");
+            }
+            // `"sandbox": true` in ~/.fusor may have meant on: report it and set it aside, to
+            // be put back after the checks below, so `MergedSettings::sandbox` fails closed.
+            _ if !keep.is_empty() => {
+                report.file_errors.push((
+                    file.to_path_buf(),
+                    "/sandbox: expected an object; runs are refused until it is one".to_string(),
+                ));
+                mistyped_sandbox = value.remove("sandbox");
+            }
+            other => {
+                leaf_pointers("/sandbox", other, &mut pointers);
+                value.remove("sandbox");
+            }
+        }
+        report.unsupported.extend(pointers.into_iter().map(key_ref));
+    }
     let known = Known::new(scope.is_fusor_layer());
     check_keys(value, &mut Vec::new(), "", &known, file, report);
     check_typed_leaves(value, file, report);
+    check_read_paths(value, file, report);
+    if let Some(sandbox) = mistyped_sandbox {
+        value.insert("sandbox".to_string(), sandbox);
+    }
+}
+
+/// Keeps only the paths in `keep` (relative to `obj`), and anything below them. Every other
+/// leaf is removed and its pointer collected; an object emptied that way goes too.
+fn retain_paths(
+    obj: &mut Map<String, Value>,
+    path: &mut Vec<String>,
+    pointer: &str,
+    keep: &[&[&str]],
+    pointers: &mut Vec<String>,
+) {
+    let keys: Vec<String> = obj.keys().cloned().collect();
+    for k in keys {
+        path.push(k.clone());
+        let child_pointer = format!("{pointer}/{}", escape(&k));
+        let kept = keep.iter().any(|p| has_prefix(path, p));
+        let above = keep
+            .iter()
+            .any(|p| p.len() > path.len() && has_prefix(p, path));
+        match obj.get_mut(&k) {
+            _ if kept => {}
+            Some(Value::Object(child)) if above => {
+                retain_paths(child, path, &child_pointer, keep, pointers);
+                remove_if_emptied(obj, &k);
+            }
+            _ => {
+                let v = obj.remove(&k).unwrap_or(Value::Null);
+                leaf_pointers(&child_pointer, &v, pointers);
+            }
+        }
+        path.pop();
+    }
+}
+
+/// `sandbox.readPaths` widens what sandboxed commands may read, so each entry must be an
+/// absolute path; any other is reported and dropped.
+fn check_read_paths(value: &mut Map<String, Value>, file: &Path, report: &mut ParseReport) {
+    let Some(Value::Array(items)) = value
+        .get_mut("sandbox")
+        .and_then(|s| s.get_mut("readPaths"))
+    else {
+        return;
+    };
+    items.retain(|item| {
+        let absolute = item.as_str().is_some_and(|p| Path::new(p).is_absolute());
+        if !absolute {
+            report.file_errors.push((
+                file.to_path_buf(),
+                format!("/sandbox/readPaths: {item} is not an absolute path; entry skipped"),
+            ));
+        }
+        absolute
+    });
 }
 
 /// Removes `key` when refusal has left it an empty object, so the empty parent neither
@@ -995,6 +1154,18 @@ fn check_typed_leaves(value: &mut Map<String, Value>, file: &Path, report: &mut 
             ));
         }
     }
+    // A mistyped sandbox switch is reported but kept, so `MergedSettings::sandbox` sees it
+    // and fails closed. Only ~/.fusor reaches here with a `sandbox` object (Ruling S38), so
+    // the kept value masks nothing.
+    if let Some(v) = value.get("sandbox").and_then(|s| s.get("enabled"))
+        && !v.is_boolean()
+    {
+        report.file_errors.push((
+            file.to_path_buf(),
+            "/sandbox/enabled: expected a boolean; runs are refused until it is true or false"
+                .to_string(),
+        ));
+    }
 }
 
 fn cap_chars_of(v: &Value) -> Option<usize> {
@@ -1211,6 +1382,63 @@ mod tests {
                 .provider_base_url()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn sandbox_getter_checks_the_source_scope() {
+        // Loading already drops `sandbox` everywhere but ~/.fusor; the getter checks again.
+        let from = |scope: Scope| {
+            let pointers = [
+                "/sandbox/enabled",
+                "/sandbox/network/allowedHosts",
+                "/sandbox/readPaths",
+                "/sandbox/env",
+            ];
+            MergedSettings {
+                value: serde_json::json!({ "sandbox": {
+                    "enabled": true,
+                    "network": { "allowedHosts": ["h.example"] },
+                    "readPaths": ["/r"],
+                    "env": ["LANG"],
+                } }),
+                sources: pointers
+                    .iter()
+                    .map(|p| (p.to_string(), (scope, PathBuf::from("/f"))))
+                    .collect(),
+                permissions: PermissionSettings::default(),
+                user_env: BTreeMap::new(),
+            }
+        };
+        for scope in [
+            Scope::Managed,
+            Scope::Flag,
+            Scope::Local,
+            Scope::FusorProject,
+            Scope::Project,
+            Scope::User,
+        ] {
+            assert_eq!(
+                from(scope).sandbox(),
+                SandboxSettings::default(),
+                "{scope:?}"
+            );
+        }
+        let sandbox = from(Scope::FusorUser).sandbox();
+        assert!(sandbox.enabled);
+        assert_eq!(sandbox.allowed_hosts, ["h.example"]);
+        assert_eq!(sandbox.read_paths, [PathBuf::from("/r")]);
+        assert_eq!(sandbox.env, ["LANG"]);
+        assert!(!sandbox.invalid);
+
+        // A mistyped switch counts only from ~/.fusor too.
+        let mistyped = |scope: Scope| {
+            let mut settings = from(scope);
+            settings.value["sandbox"]["enabled"] = serde_json::json!("true");
+            settings.sandbox()
+        };
+        assert!(!mistyped(Scope::Managed).invalid);
+        let sandbox = mistyped(Scope::FusorUser);
+        assert!(sandbox.invalid && !sandbox.enabled);
     }
 
     #[test]

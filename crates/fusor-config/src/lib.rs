@@ -21,6 +21,6 @@ pub use paths::{ConfigPaths, TasksDirError};
 pub use report::{KeyRef, ParseReport};
 pub use settings::{
     DEFAULT_CAP_CHARS, FUSOR_KEYS, MergedSettings, PROJECT_SETTINGS_FILES, PermissionSettings,
-    RuleOrigin, Scope, TrustState, is_secret_name, load_settings,
+    RuleOrigin, SandboxSettings, Scope, TrustState, is_secret_name, load_settings,
 };
 pub use trust::{ContentKind, TrustError, TrustStore, TrustView, too_broad};
