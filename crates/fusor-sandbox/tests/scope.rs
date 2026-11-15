@@ -370,6 +370,14 @@ fn lead_scope_makes_the_user_repos_git_hooks_and_config_read_only() {
     assert!(s.read_only.contains(&ReadOnly::Literal(gitfile.clone())));
     assert!(!s.writable(&gitfile));
     assert!(s.writable(&wroot.join("src/x.rs")));
+    // The tamper baseline holds the gitfile and the common directory.
+    for id in [&gitfile, &common] {
+        let m = fs::symlink_metadata(id).unwrap();
+        assert!(
+            s.git_entry_id.contains(&(id.clone(), m.dev(), m.ino())),
+            "{id:?} not in the baseline"
+        );
+    }
     assert_canonical(&s);
 
     // A submodule's git directory under `modules/`.
@@ -651,6 +659,20 @@ fn widening_never_lifts_a_read_only_entry() {
     assert!(!s.writable(&root.join(".git/hooks/sub/x")));
     assert!(!s.writable(&root.join(".git/config")));
     assert!(!s.writable(&root.join(".git")));
+
+    // A path approved as a link's own form that now resolves elsewhere (repointed in
+    // between) is not widened.
+    let real = fx.dir("repointed");
+    let link = fx.p("approved");
+    symlink(&real, &link).unwrap();
+    let w = Widen {
+        read: vec![link.clone()],
+        write: vec![link.clone()],
+        not_widened: vec![],
+    };
+    let refused = s.widen(&w, vec![]);
+    assert_eq!(refused, vec![link.clone(), link]);
+    assert!(!s.readable(&real.join("x")) && !s.writable(&real.join("x")));
 }
 
 #[test]
@@ -819,6 +841,7 @@ fn lead_scope_masks_env_files_in_the_project_root() {
     // A `.env` file created later is covered by the root's name rule.
     assert!(s.mask_roots.contains(&root));
     assert!(!s.readable(&root.join("later/.env.production")));
+    assert!(!s.readable(&root.join("later/.env/x")));
     assert!(s.readable(&root.join("later/.env.sample")));
 }
 
@@ -972,17 +995,19 @@ fn sandbox_env_is_an_allowlist() {
     assert!(!out.contains_key("ABSENT"));
     assert_eq!(out["HTTPS_PROXY"], "http://tok@127.0.0.1:4567");
 
-    // No proxy: no proxy variables at all.
+    // No proxy: no proxy variables at all, even one `sandbox.env` names.
     s.network = None;
-    let out = sandbox_env(&env2, &s, None, &settings(), &real_homes());
-    for k in [
-        "HTTPS_PROXY",
-        "https_proxy",
-        "HTTP_PROXY",
-        "ALL_PROXY",
-        "NO_PROXY",
-    ] {
-        assert!(!out.contains_key(k), "{k} kept");
+    for st in [settings(), with] {
+        let out = sandbox_env(&env2, &s, None, &st, &real_homes());
+        for k in [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+        ] {
+            assert!(!out.contains_key(k), "{k} kept");
+        }
     }
 }
 
