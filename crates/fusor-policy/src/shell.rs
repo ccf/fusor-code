@@ -1270,33 +1270,47 @@ impl<'s> Walker<'s> {
                 let redirect_nodes: Vec<Node> = node
                     .children_by_field_name("redirect", &mut cursor)
                     .collect();
+                // A doubt about its words marks the command rather than failing the
+                // reading, so the rest of the line is still checked.
                 if !redirect_nodes.is_empty() {
                     let mut collected = Vec::new();
                     let mut extras = Vec::new();
+                    let mut unparsed = None;
                     for r in &redirect_nodes {
-                        self.collect_redirect(*r, &mut collected, &mut extras)?;
+                        if let Err(e) = self.collect_redirect(*r, &mut collected, &mut extras) {
+                            unparsed.get_or_insert(e.reason);
+                        }
                     }
                     if !extras.is_empty() {
-                        return Err(unparseable(
-                            "words after the redirect of a `$(< file)` substitution",
-                        ));
+                        unparsed.get_or_insert(
+                            "words after the redirect of a `$(< file)` substitution".to_owned(),
+                        );
                     }
-                    let non_literal = redirect_nodes.iter().any(|r| !self.redirect_literal(*r));
+                    let non_literal = unparsed.is_some()
+                        || redirect_nodes.iter().any(|r| !self.redirect_literal(*r));
                     self.push(SimpleCommand {
                         redirects: collected,
                         non_literal,
+                        unparsed_script: unparsed,
                         ..Default::default()
                     });
                 }
             }
             // Bash runs a backtick command in an unquoted heredoc body; tree-sitter leaves
-            // it as text, so an empty command carries each as a nested script.
+            // it as text, so an empty command carries each as a nested script. A body that
+            // cannot be split with certainty marks that command instead, as a nested
+            // script that does not parse does, and the walk goes on, so the rest of the
+            // line is still checked.
             "heredoc_body" => {
-                let substitutions = self.heredoc_backticks(node)?;
-                if !substitutions.is_empty() {
+                let (substitutions, unparsed_script) = match self.heredoc_backticks(node) {
+                    Ok(s) => (s, None),
+                    Err(e) => (Vec::new(), Some(e.reason)),
+                };
+                if !substitutions.is_empty() || unparsed_script.is_some() {
                     self.push(SimpleCommand {
                         non_literal: true,
                         substitutions,
+                        unparsed_script,
                         ..Default::default()
                     });
                 }
@@ -1768,7 +1782,8 @@ impl<'s> Walker<'s> {
     /// quoted delimiter, whose body is data. Within the body a backslash escapes `\\`, `$`,
     /// a backtick and a newline, and inside a backtick command it is removed before
     /// `\\`, `$` and a backtick. A backtick left unclosed, or one in a body where
-    /// tree-sitter also found a `$(...)`, which may hold or cross it, is `Unparseable`.
+    /// tree-sitter also found a `$(...)`, which may hold or cross it, is an error, which
+    /// the caller records on the command rather than failing the reading.
     fn heredoc_backticks(&self, body: Node) -> Result<Vec<String>, Unparseable> {
         let quoted = body
             .parent()

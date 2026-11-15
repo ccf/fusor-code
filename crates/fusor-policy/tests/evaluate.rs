@@ -6009,6 +6009,10 @@ mod fusorignore {
             "cat <<EOF\n`cat \\`echo {f}\\``\nEOF",
             "sh -c 'cat <<EOF\n`cat {f}`\nEOF'",
             "echo \"$(cat <<EOF\n`cat {f}`\nEOF\n)\"",
+            // A body the parse cannot split hides nothing else on the line.
+            "cat <<EOF\n$(cat {f})\n`date`\nEOF",
+            "cat {f} <<EOF\nit`s\nEOF",
+            "echo $(< {f} x)",
         ];
         let files = [
             ("secret.yaml", "listed in .fusorignore"),
@@ -6019,6 +6023,8 @@ mod fusorignore {
         let held = [
             "cat <<EOF\n$(echo `cat ok.txt`)\nEOF",
             "cat <<EOF\n`cat ok.txt\nEOF",
+            "cat <<EOF\nuse `x` and $(date)\nEOF",
+            "cat <<EOF\na ` b\nEOF",
         ];
         let data = [
             "cat <<'EOF'\n`cat secret.yaml`\nEOF",
@@ -6056,6 +6062,16 @@ mod fusorignore {
                     if !ok {
                         wrong.push(format!("{cmd:?} {at}: {got:?}"));
                     }
+                    for (before, why) in [
+                        ("cat .env; ", "secret"),
+                        ("cat secret.yaml; ", "listed in .fusorignore"),
+                    ] {
+                        let cmd = format!("{before}{cmd}");
+                        match decide(p, "Bash", json!({ "command": cmd }), cwd) {
+                            Decision::Deny { reason } if reason.contains(why) => {}
+                            got => wrong.push(format!("{cmd:?} {at}: {got:?}")),
+                        }
+                    }
                 }
                 for cmd in data {
                     let (got, base) = with_and_without(p, cmd, cwd);
@@ -6067,6 +6083,34 @@ mod fusorignore {
                     }
                 }
             }
+        }
+        // A run-time word in a substitution of a body the parse cannot split is still
+        // read by its static text.
+        for (mode, unattended) in [
+            (PermissionMode::Default, false),
+            (PermissionMode::BypassPermissions, false),
+            (PermissionMode::BypassPermissions, true),
+        ] {
+            let cmd = "cat <<EOF\n$(cat `pwd`/secret.yaml)\nEOF";
+            match decide(
+                &fx.lead(mode, unattended),
+                "Bash",
+                json!({ "command": cmd }),
+                &fx.user,
+            ) {
+                Decision::Deny { reason } if reason.contains("listed in .fusorignore") => {}
+                got => wrong.push(format!("{cmd:?} lead in {mode:?}, {unattended}: {got:?}")),
+            }
+        }
+        // A held body is asked about by what it holds.
+        match decide(
+            &fx.lead(PermissionMode::BypassPermissions, false),
+            "Bash",
+            json!({ "command": "cat <<EOF\na ` b\nEOF" }),
+            &fx.user,
+        ) {
+            Decision::Ask { reason } => assert!(reason.contains("unclosed backtick"), "{reason}"),
+            other => panic!("{other:?}"),
         }
         // The reason names what reads the file.
         match decide(
