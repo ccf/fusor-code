@@ -592,6 +592,32 @@ fn old_journal_lines_without_defaulted_fields_still_read() {
     ));
 }
 
+/// `MarkCreated.cgroup` (Ruling S26): absent in a journal written before, or for a mark
+/// without a cgroup, and left out when it is `None`; a journalled one round-trips.
+#[test]
+fn mark_created_cgroup_is_optional_and_round_trips() {
+    use fusor_protocol::journal::JournalEntry;
+    let old: JournalEntry = serde_json::from_value(json!({
+        "type":"mark_created","mark":"s/t1","dev":1,"ino":2,"born":[3,4]
+    }))
+    .unwrap();
+    assert!(matches!(
+        old,
+        JournalEntry::MarkCreated { cgroup: None, .. }
+    ));
+    assert!(serde_json::to_value(&old).unwrap().get("cgroup").is_none());
+    let with = JournalEntry::MarkCreated {
+        mark: "s/t1".into(),
+        dev: 1,
+        ino: 2,
+        born: Some((3, 4)),
+        cgroup: Some("/sys/fs/cgroup/a/fusor-s-t1".into()),
+    };
+    let v = serde_json::to_value(&with).unwrap();
+    assert_eq!(v["cgroup"], json!("/sys/fs/cgroup/a/fusor-s-t1"));
+    assert_eq!(serde_json::from_value::<JournalEntry>(v).unwrap(), with);
+}
+
 #[test]
 fn newer_journal_lines_with_unknown_contract_fields_still_read() {
     use fusor_protocol::journal::JournalEntry;

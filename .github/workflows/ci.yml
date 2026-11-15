@@ -38,5 +38,23 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked --workspace
+      # Task 32 (Ruling S26): the cgroup tests on the real path. Where the Test step's runner
+      # cannot make a cgroup they skip there; this step makes one, hands it to the runner user
+      # and moves its own shell into it. If the runner cannot, the step fails: under
+      # FUSOR_CGROUP_REQUIRED=1 a test with no cgroup fails instead of skipping.
+      - name: Cgroup tests (delegated cgroup)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          G=/sys/fs/cgroup/fusor-ci
+          sudo mkdir $G
+          sudo chown -R $USER $G
+          sudo chown $USER $G/cgroup.procs $G/cgroup.subtree_control
+          echo $$ | sudo tee $G/cgroup.procs
+          FUSOR_CGROUP_REQUIRED=1 cargo test --locked -p fusor-tools --test cgroup
+          FUSOR_CGROUP_REQUIRED=1 cargo test --locked -p fusor-supervisor --test reconcile \
+            -- --exact reconcile_kills_a_journalled_cgroups_members 2>&1 | tee "$RUNNER_TEMP/reconcile.log"
+          grep -q "test result: ok. 1 passed" "$RUNNER_TEMP/reconcile.log"
       - name: Licenses
         run: cargo deny check licenses

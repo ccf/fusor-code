@@ -428,12 +428,17 @@ pub enum JournalEntry {
     /// `born`: the marker's birth time (or ctime) as seconds and nanoseconds, which tells it
     /// from a file made later at its path with the freed inode (PR #54). Absent in journals
     /// written before; reconcile then adopts no marker for it.
+    /// `cgroup`: the directory of the mark's cgroup under `/sys/fs/cgroup`, where it has one
+    /// (Ruling S26): reconcile kills its members and removes it. Absent without one, and in
+    /// journals written before.
     MarkCreated {
         mark: String,
         dev: u64,
         ino: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         born: Option<(i64, u32)>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cgroup: Option<String>,
     },
     /// Gate run `n` could not clean up after itself (its pin, its run or staging directory);
     /// reconcile removes what is left (Ruling 83). Kept apart from `Reconciled`, which only

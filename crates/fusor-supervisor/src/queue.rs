@@ -2071,19 +2071,9 @@ impl Pending<'_> {
             .map_err(|e| format!("writing the journal failed: {e}"))
     }
 
-    /// Journals a gate run's marker identity into the session as `MarkCreated` (Ruling 73).
-    fn journal_mark(
-        &self,
-        mark: &str,
-        (dev, ino): (u64, u64),
-        born: (i64, u32),
-    ) -> Result<(), String> {
-        self.journal(&JournalEntry::MarkCreated {
-            mark: mark.to_owned(),
-            dev,
-            ino,
-            born: Some(born),
-        })
+    /// Journals a gate run's marker into the session as `MarkCreated` (Rulings 73 and S26).
+    fn journal_mark(&self, mark: &fusor_tools::reap::TaskMark) -> Result<(), String> {
+        self.journal(&crate::supervisor::mark_created(mark))
     }
 
     /// Journals task `id`'s move from Merge queue to `to`.
@@ -2381,7 +2371,7 @@ impl Pending<'_> {
             self.deps.checkouts.clone(),
             self.deps.exec.as_ref(),
             &run,
-            Some(&|m: &str, id: (u64, u64), b: (i64, u32)| self.journal_mark(m, id, b)),
+            Some(&|m: &fusor_tools::reap::TaskMark| self.journal_mark(m)),
         )
         .await;
         if let Some(f) = &self.deps.gate_reap_for_tests {

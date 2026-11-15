@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 mod bash;
 mod cap;
+pub mod cgroup;
 mod edit;
 mod env;
 pub mod envelope;
@@ -209,6 +210,11 @@ impl ToolCtx {
     /// The descriptor of the task's marker, if any.
     pub(crate) fn task_mark_fd(&self) -> Option<std::os::fd::RawFd> {
         self.task_mark.as_ref().map(|m| m.raw_fd())
+    }
+
+    /// The descriptor of the task's cgroup's `cgroup.procs`, if it has one (Ruling S26).
+    pub(crate) fn task_cgroup_fd(&self) -> Option<std::os::fd::RawFd> {
+        self.task_mark.as_ref().and_then(|m| m.cgroup_fd())
     }
 
     /// The cap on this Bash call's timeout, if any.

@@ -1167,8 +1167,8 @@ async fn a_mark_that_cannot_be_journalled_runs_no_command() {
     let set = acceptance(&[&format!("touch {}", ran.display())]);
     let factory = Arc::new(BorrowerFactory::new(fx.h.clone(), &fx.tasks));
     let seen = Mutex::new(Vec::new());
-    let on_mark = |m: &str, id: (u64, u64), _born: (i64, u32)| -> Result<(), String> {
-        seen.lock().unwrap().push((m.to_owned(), id));
+    let on_mark = |m: &fusor_tools::reap::TaskMark| -> Result<(), String> {
+        seen.lock().unwrap().push((m.mark().to_owned(), m.id()));
         Err("writing the journal failed: test".into())
     };
     let r = run_gates(

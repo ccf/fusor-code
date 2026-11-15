@@ -125,10 +125,10 @@ impl std::fmt::Debug for LogSink {
     }
 }
 
-/// Journals a gate run's marker identity, `(device, inode)`, as `MarkCreated` once it is
-/// made and before anything can hold it (Ruling 73): reconcile after a restart matches only
-/// that. An `Err` (the journal failed) runs no command.
-pub type MarkJournal<'a> = &'a (dyn Fn(&str, (u64, u64), (i64, u32)) -> Result<(), String> + Sync);
+/// Journals a gate run's marker, its identity and its cgroup, as `MarkCreated` once it is
+/// made and before anything can hold it (Rulings 73 and S26): reconcile after a restart
+/// matches only that. An `Err` (the journal failed) runs no command.
+pub type MarkJournal<'a> = &'a (dyn Fn(&TaskMark) -> Result<(), String> + Sync);
 
 /// One gate run, built by the supervisor from the next `<n>` after journalling `GateRun`
 /// (Ruling 83).
@@ -385,7 +385,7 @@ pub async fn run_gates(
                     let mark = Arc::new(mark);
                     // Journalled before any command can hold it; a failure runs none.
                     let journalled = match on_mark {
-                        Some(j) => j(mark.mark(), mark.id(), mark.born()),
+                        Some(j) => j(&mark),
                         None => Ok(()),
                     };
                     let work = run.run_dir.join("work");

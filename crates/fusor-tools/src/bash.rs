@@ -518,13 +518,19 @@ async fn run(
     // A new session: its process group id is the shell's pid, as with `process_group(0)`, and
     // it has no controlling terminal, so a read from /dev/tty fails at once instead of
     // stopping the command.
-    // A sidekick's command also gets its task's marker (Ruling 73).
+    // A sidekick's command also gets its task's marker (Ruling 73), and joins its task's
+    // cgroup where it has one (Ruling S26): a command that cannot join does not run.
     let mark_fd = ctx.task_mark_fd();
-    // SAFETY: setsid, dup2 and fcntl are async-signal-safe and touch no memory of the parent.
+    let cgroup_fd = ctx.task_cgroup_fd();
+    // SAFETY: setsid, write, dup2 and fcntl are async-signal-safe and touch no memory of the
+    // parent.
     unsafe {
         cmd.pre_exec(move || {
             if libc::setsid() == -1 {
                 return Err(io::Error::last_os_error());
+            }
+            if let Some(fd) = cgroup_fd {
+                crate::cgroup::join(fd)?;
             }
             if let Some(fd) = mark_fd {
                 crate::reap::install_mark(fd)?;
