@@ -1075,7 +1075,8 @@ pub(crate) enum ListedScan {
 /// `is_listed` answers for one absolute path (Ruling S13). Every entry is checked as
 /// written below `dir` and with `dir`'s links resolved, hidden ones included whatever the
 /// reader skips, and a link's target is checked too, whether or not the reader follows
-/// links. A link to a directory outside the tree is not walked: it makes the scan
+/// links. A link to a directory inside the tree is walked under its own name as well; one
+/// to a directory outside the tree is not walked: it makes the scan
 /// [`ListedScan::Unfinished`], as do the bounds of [`scan_for_secrets`] and a directory
 /// that cannot be listed. `Clear` when `dir` does not exist or is not a directory; the
 /// caller checks `dir` itself.
@@ -1124,7 +1125,16 @@ pub(crate) fn scan_for_listed(dir: &Path, is_listed: &dyn Fn(&Path) -> bool) -> 
                     Ok(target) if target.is_dir() && !target.starts_with(&root) => {
                         return ListedScan::Unfinished;
                     }
-                    // A link to a file not listed, or into the tree, which the walk covers.
+                    // A directory inside the tree is walked again under the link's name,
+                    // which a rule may name where the target's own path does not; a link
+                    // back to an ancestor runs on into the bounds.
+                    Ok(target) if target.is_dir() => {
+                        if depth + 1 > SCAN_DEPTH {
+                            return ListedScan::Unfinished;
+                        }
+                        stack.push((w, target, depth + 1));
+                    }
+                    // A link to a file not listed.
                     Ok(_) => {}
                     // A dangling link reads nothing.
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

@@ -6972,6 +6972,70 @@ mod fusorignore {
             assert_eq!(d, Decision::Allow, "{cmd}");
         }
     }
+
+    /// A link to a directory inside the scanned tree is read under its own name too: a
+    /// rule that names a path only under the link's name (or a pattern only that name
+    /// matches) is found, at any depth and through a chain of links, and a link back to
+    /// an ancestor runs into the bounds, which ask. Readers that follow links and ones
+    /// that do not are judged alike, as for every listed scan.
+    #[test]
+    fn a_link_into_the_scanned_tree_is_read_under_its_own_name() {
+        // (`.fusorignore` line, the link to add below `lnk/`, its target)
+        let listed = [
+            ("lnk/alias/notes.txt", "alias", "real"),
+            ("**/alias/*.txt", "alias", "real"),
+            ("alias/", "alias", "real"),
+            ("lnk/alias", "alias", "real"),
+            ("lnk/a/b/alias/notes.txt", "a/b/alias", "../../real"),
+            ("lnk/hop/notes.txt", "hop", "alias"),
+            ("**/hop/**", "hop", "alias"),
+        ];
+        let readers = ["rg -L MARK lnk", "grep -R MARK lnk", "rg MARK lnk"];
+        for (rule, link, target) in listed {
+            let fx = Fx::listing(&format!("{rule}\n"));
+            let lnk = fx.user.join("lnk");
+            fs::create_dir_all(lnk.join("real")).unwrap();
+            fs::create_dir_all(lnk.join("a/b")).unwrap();
+            fs::write(lnk.join("real/notes.txt"), "MARK\n").unwrap();
+            symlink("real", lnk.join("alias")).unwrap();
+            if link != "alias" {
+                symlink(target, lnk.join(link)).unwrap();
+            }
+            for (mode, unattended, want) in [
+                (PermissionMode::Default, false, "ask-person"),
+                (PermissionMode::BypassPermissions, false, "ask-person"),
+                (PermissionMode::BypassPermissions, true, "deny-unattended"),
+            ] {
+                let lead = fx.lead(mode, unattended);
+                for cmd in readers {
+                    let d = decide(&lead, "Bash", json!({ "command": cmd }), &fx.user);
+                    assert_eq!(shape(&d), want, "{rule}: {cmd} {mode:?}: {d:?}");
+                }
+            }
+        }
+        // The same tree with nothing listed under it reads without a prompt, links and all.
+        let fx = Fx::new();
+        let lnk = fx.user.join("lnk");
+        fs::create_dir_all(lnk.join("real")).unwrap();
+        fs::write(lnk.join("real/notes.txt"), "MARK\n").unwrap();
+        symlink("real", lnk.join("alias")).unwrap();
+        symlink("alias", lnk.join("hop")).unwrap();
+        let lead = fx.lead(PermissionMode::BypassPermissions, false);
+        for cmd in ["rg -L MARK lnk", "grep -R MARK lnk", "rg MARK lnk"] {
+            let d = decide(&lead, "Bash", json!({ "command": cmd }), &fx.user);
+            assert_eq!(d, Decision::Allow, "{cmd}");
+        }
+        // A link back to an ancestor never finishes: the bounds ask for it.
+        symlink("..", lnk.join("real/up")).unwrap();
+        for cmd in ["rg -L MARK lnk", "rg MARK lnk"] {
+            let d = decide(&lead, "Bash", json!({ "command": cmd }), &fx.user);
+            assert_eq!(shape(&d), "ask-person", "{cmd}: {d:?}");
+            assert!(
+                matches!(&d, Decision::Ask { reason, .. } if reason.contains(".fusorignore")),
+                "{d:?}"
+            );
+        }
+    }
 }
 
 // ---- Ask classes and `auto` in unattended runs (Rulings S1 and S2) ----
