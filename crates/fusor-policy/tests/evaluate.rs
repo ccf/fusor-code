@@ -5522,13 +5522,15 @@ mod fusorignore {
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
         let attended = fx.lead(PermissionMode::BypassPermissions, false);
         let unattended = fx.lead(PermissionMode::BypassPermissions, true);
-        for cmd in ["cat big/*", "cat locked/*"] {
+        for (cmd, why) in [
+            ("cat big/*", "more than 20000 entries"),
+            ("cat locked/*", "cannot be listed"),
+            // git's own ask for a run-time word comes first; it is Sticky too.
+            ("git show HEAD:big/*", "known only at run time"),
+        ] {
             let input = json!({ "command": cmd });
             match decide(&attended, "Bash", input.clone(), &fx.user) {
-                Decision::Ask { reason } => assert!(
-                    reason.contains("could not be expanded") && !reason.contains("symlink"),
-                    "{cmd}: {reason}"
-                ),
+                Decision::Ask { reason } => assert!(reason.contains(why), "{cmd}: {reason}"),
                 other => panic!("{cmd}: {other:?}"),
             }
             assert!(
@@ -5539,7 +5541,129 @@ mod fusorignore {
                 "{cmd}"
             );
         }
+        // Quoted, the same words are not expanded, and nothing is asked for them.
+        for cmd in ["cat 'big/*'", "cat \"locked/*\"", "git show 'HEAD:big/*'"] {
+            for p in [&attended, &unattended] {
+                let (got, base) = with_and_without(p, cmd, &fx.user);
+                assert_eq!(got, base, "{cmd}");
+            }
+        }
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A word that reaches a listed path only if a `[` in it was quoted, in a command
+    /// with an unquoted glob elsewhere, is asked about: the parse does not keep which
+    /// characters of a word were quoted.
+    #[test]
+    fn a_bracket_that_may_be_quoted_is_a_sticky_ask() {
+        let fx = Fx::new();
+        let cmd = "cat \"[a]\"ecret.yaml ok*";
+        let input = json!({ "command": cmd });
+        match decide(
+            &fx.lead(PermissionMode::BypassPermissions, false),
+            "Bash",
+            input.clone(),
+            &fx.user,
+        ) {
+            Decision::Ask { reason } => assert!(reason.contains("was quoted"), "{reason}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            decide(
+                &fx.lead(PermissionMode::BypassPermissions, true),
+                "Bash",
+                input,
+                &fx.user
+            ),
+            Decision::Deny { .. }
+        ));
+    }
+
+    /// `cmd` from `cwd` as `p` decides it, and as the same policy with no `.fusorignore`.
+    fn with_and_without(p: &Policy, cmd: &str, cwd: &Path) -> (Decision, Decision) {
+        let mut plain = p.clone();
+        plain.ignored = None;
+        let input = json!({ "command": cmd });
+        (
+            decide(p, "Bash", input.clone(), cwd),
+            decide(&plain, "Bash", input, cwd),
+        )
+    }
+
+    /// A word Bash does not glob-expand, because it is quoted or because its `[` opens no
+    /// bracket expression, is checked as the literal word it is: the command is decided
+    /// exactly as with nothing listed, attended or not, in default mode and in bypass.
+    #[test]
+    fn a_word_bash_does_not_expand_is_decided_as_without_patterns() {
+        let fx = Fx::new();
+        for (mode, unattended) in [
+            (PermissionMode::Default, false),
+            (PermissionMode::Default, true),
+            (PermissionMode::BypassPermissions, false),
+            (PermissionMode::BypassPermissions, true),
+        ] {
+            let lead = fx.lead(mode, unattended);
+            let worker = fx.worker_of(&lead);
+            for (p, cwd) in [(&lead, &fx.user), (&worker, &fx.work)] {
+                for cmd in [
+                    "python3 -c 'x = []'",
+                    "echo [",
+                    "cat a[b",
+                    "echo []",
+                    "echo [!]",
+                    "echo a[]b",
+                    "cat 'secr*'",
+                    "cat \"secr*\"",
+                    "cat secr\\*",
+                    "echo 'p*/k?y' '[[:alpha:]]ecret.yaml'",
+                    "jq '.[]' ok.txt",
+                ] {
+                    let (got, base) = with_and_without(p, cmd, cwd);
+                    assert_eq!(got, base, "{cmd} in {mode:?}, unattended {unattended}");
+                }
+            }
+        }
+    }
+
+    /// Every bracket expression Bash would expand to a listed path is expanded the way
+    /// Bash reads it: a POSIX class or an equivalence class matches any one character, a
+    /// `]` first in the expression is a member, a negation is judged in either case, and
+    /// braces and backslashes left in a word are literal text. With no match Bash keeps
+    /// the word as written, so that is checked too.
+    #[test]
+    fn a_bracket_expression_bash_expands_to_a_listed_path_is_denied() {
+        let fx = Fx::new();
+        for root in [&fx.user, &fx.work] {
+            fs::write(root.join("private/{a}x"), "").unwrap();
+            fs::write(root.join("private/\\x"), "").unwrap();
+            fs::write(root.join("private/[q]"), "").unwrap();
+        }
+        let lead = fx.lead(PermissionMode::BypassPermissions, true);
+        let worker = fx.worker_of(&lead);
+        for (p, cwd) in [(&lead, &fx.user), (&worker, &fx.work)] {
+            for cmd in [
+                "cat secret[.]yaml",
+                "cat [[:alpha:]]ecret.yaml",
+                "cat [[:alpha:][:digit:]]ecret.yaml",
+                "cat secret.[[=y=]]aml",
+                "cat secret.[[.y.]]aml",
+                "cat priv[[:lower:]]te/key",
+                "cat []s]ecret.yaml",
+                "cat secret.[!Y]aml",
+                "cat secret.[^Y]aml",
+                "cat secret.[x-z]aml",
+                "cat private/{a}*",
+                "cat private/\\\\*",
+                "cat private/[q]",
+                "cat 'ok.txt' secr*",
+                "cat \"sec\"r*",
+                "sh -c 'cat secr*'",
+                "cat $PWD/secr*",
+                "cat \"$(pwd)\"/p*/key",
+            ] {
+                assert_listed_deny(p, "Bash", json!({ "command": cmd }), cwd);
+            }
+        }
     }
 
     #[test]

@@ -310,6 +310,182 @@ pub(crate) fn has_glob(s: &str) -> bool {
     s.contains(['*', '?', '['])
 }
 
+/// One path component of a word Bash may glob-expand, read for the `.fusorignore` check.
+///
+/// The parse knows only whether some word of a command holds an unquoted glob character,
+/// not which characters of a word were quoted, so a component is read two ways. The
+/// exact reading is Bash's own when every character is unquoted. The broad reading also
+/// lets any `[` be quoted text (a literal `[`) or open a bracket expression closed by any
+/// `]` at least two characters later, so it holds every reading quoting could give. Both
+/// ignore case, a negated expression matches when any case of the character is outside
+/// it, and an expression in the broad reading, or one holding a POSIX, equivalence or
+/// collating class (`[[:alpha:]]`) in the exact one, matches any one character. A
+/// backslash is literal text: Bash already removed every unquoted one.
+pub(crate) struct ComponentGlob {
+    chars: Vec<char>,
+    /// For each `[`, the bracket expression it opens in the exact reading.
+    brackets: Vec<Option<(usize, Bracket)>>,
+}
+
+/// A bracket expression's members, inclusive ranges, in the exact reading.
+#[derive(Clone)]
+struct Bracket {
+    negated: bool,
+    /// It holds a class the policy does not read: it matches any one character.
+    any: bool,
+    members: Vec<(char, char)>,
+}
+
+impl Bracket {
+    fn matches(&self, ch: char) -> bool {
+        if self.any {
+            return true;
+        }
+        let cases = [
+            ch,
+            ch.to_lowercase().next().unwrap_or(ch),
+            ch.to_uppercase().next().unwrap_or(ch),
+        ];
+        cases.iter().any(|f| {
+            self.members
+                .iter()
+                .any(|&(a, b)| a.min(b) <= *f && *f <= a.max(b))
+                != self.negated
+        })
+    }
+}
+
+/// The bracket expression the `[` at `start` opens as Bash reads it unquoted, with the
+/// index of its closing `]`, or `None` when it is not closed and the `[` is literal.
+fn bash_bracket(p: &[char], start: usize) -> Option<(usize, Bracket)> {
+    let mut i = start + 1;
+    let negated = matches!(p.get(i), Some('!' | '^'));
+    if negated {
+        i += 1;
+    }
+    let mut b = Bracket {
+        negated,
+        any: false,
+        members: Vec::new(),
+    };
+    let mut first = true;
+    loop {
+        let c = *p.get(i)?;
+        if c == ']' && !first {
+            return Some((i, b));
+        }
+        first = false;
+        if c == '['
+            && let Some(&kind @ (':' | '=' | '.')) = p.get(i + 1)
+            && let Some(end) =
+                (i + 2..p.len().saturating_sub(1)).find(|&e| p[e] == kind && p[e + 1] == ']')
+        {
+            b.any = true;
+            i = end + 2;
+            continue;
+        }
+        if p.get(i + 1) == Some(&'-')
+            && let Some(&hi) = p.get(i + 2)
+            && hi != ']'
+        {
+            b.members.push((c, hi));
+            i += 3;
+        } else {
+            b.members.push((c, c));
+            i += 1;
+        }
+    }
+}
+
+fn same_letter(a: char, b: char) -> bool {
+    a == b || a.to_lowercase().eq(b.to_lowercase())
+}
+
+impl ComponentGlob {
+    pub(crate) fn new(s: &str) -> ComponentGlob {
+        let chars: Vec<char> = s.chars().collect();
+        let brackets = (0..chars.len())
+            .map(|i| (chars[i] == '[').then(|| bash_bracket(&chars, i)).flatten())
+            .collect();
+        ComponentGlob { chars, brackets }
+    }
+
+    /// Whether some reading has a wildcard: a `*`, a `?`, or a `[` with a `]` at least two
+    /// characters later. Otherwise the component names only itself: `[`, `a[b` and `[]`
+    /// are literal in every reading.
+    pub(crate) fn is_pattern(&self) -> bool {
+        let p = &self.chars;
+        p.iter().any(|c| matches!(c, '*' | '?'))
+            || p.iter()
+                .enumerate()
+                .any(|(i, c)| *c == '[' && p.iter().skip(i + 2).any(|c| *c == ']'))
+    }
+
+    /// The work one match against a name of `len` characters may take.
+    pub(crate) fn cost(&self, len: usize) -> usize {
+        (self.chars.len() + 1)
+            .saturating_mul(self.chars.len() + 1)
+            .saturating_mul(len + 1)
+    }
+
+    /// Whether `name` matches in the exact reading, or with `broad`, in some reading.
+    pub(crate) fn matches(&self, name: &str, broad: bool) -> bool {
+        let p = &self.chars;
+        let n = p.len();
+        // The pattern positions reached so far, with each `*` also skipped.
+        let close = |set: &mut Vec<bool>| {
+            for i in 0..n {
+                if set[i] && p[i] == '*' {
+                    set[i + 1] = true;
+                }
+            }
+        };
+        let mut cur = vec![false; n + 1];
+        cur[0] = true;
+        close(&mut cur);
+        for ch in name.chars() {
+            let mut next = vec![false; n + 1];
+            for i in (0..n).filter(|&i| cur[i]) {
+                match p[i] {
+                    '*' => next[i] = true,
+                    '?' => next[i + 1] = true,
+                    '[' if broad => {
+                        if ch == '[' {
+                            next[i + 1] = true;
+                        }
+                        for j in (i + 2..n).filter(|&j| p[j] == ']') {
+                            next[j + 1] = true;
+                        }
+                    }
+                    '[' => match &self.brackets[i] {
+                        Some((end, b)) => {
+                            if b.matches(ch) {
+                                next[end + 1] = true;
+                            }
+                        }
+                        None => {
+                            if ch == '[' {
+                                next[i + 1] = true;
+                            }
+                        }
+                    },
+                    c => {
+                        if same_letter(c, ch) {
+                            next[i + 1] = true;
+                        }
+                    }
+                }
+            }
+            close(&mut next);
+            if !next.contains(&true) {
+                return false;
+            }
+            cur = next;
+        }
+        cur[n]
+    }
+}
+
 fn component_matches(pattern: &str, name: &str) -> bool {
     if !has_glob(pattern) {
         let names = fold_forms(name);
@@ -936,7 +1112,7 @@ mod tests {
         }
     }
 
-    use super::{fold, is_protected_path, secret_file_name};
+    use super::{ComponentGlob, fold, is_protected_path, secret_file_name};
     use std::path::Path;
     use unicode_normalization::UnicodeNormalization;
 
@@ -1174,5 +1350,51 @@ mod tests {
         // are the same.
         assert!(fast < std::time::Duration::from_secs(2), "{fast:?}");
         assert!(fast * 3 < slow, "fast {fast:?}, slow {slow:?}");
+    }
+
+    /// A component is read as Bash reads it unquoted, and broadly as any quoting could
+    /// make it: a `[` that opens nothing is literal, and a class the policy does not read
+    /// matches any one character.
+    #[test]
+    fn component_glob_reads_bash_bracket_expressions() {
+        for literal in ["[", "a[b", "[]", "x = []", "a]b", "{a}"] {
+            assert!(!ComponentGlob::new(literal).is_pattern(), "{literal}");
+            assert!(
+                ComponentGlob::new(literal).matches(literal, false),
+                "{literal}"
+            );
+        }
+        for pattern in ["*", "a?", "[ab]", "[!]", "[[:alpha:]]"] {
+            assert!(ComponentGlob::new(pattern).is_pattern(), "{pattern}");
+        }
+        // (pattern, name, exact, broad)
+        for (pattern, name, exact, broad) in [
+            ("secret[.]yaml", "secret.yaml", true, true),
+            ("[[:alpha:]]ecret.yaml", "secret.yaml", true, true),
+            ("[![:alpha:]]x", "ax", true, true),
+            ("secret.[[=y=]]aml", "secret.yaml", true, true),
+            ("[]s]ecret", "secret", true, true),
+            ("[]s]ecret", "]ecret", true, true),
+            ("secret.[!Y]aml", "secret.yaml", true, true),
+            ("secret.[!y]aml", "secret.yaml", true, true),
+            ("[!1]", "1", false, true),
+            ("[a-]x", "-x", true, true),
+            ("[x-z]", "Y", true, true),
+            ("[ab]", "c", false, true),
+            ("{a}*", "{a}x", true, true),
+            ("{a}*", "ax", false, false),
+            ("\\*", "\\x", true, true),
+            ("*.RS", "main.rs", true, true),
+            ("[a]*", "[a]x", false, true),
+            ("[a]*", "ax", true, true),
+            ("a[b", "a[b", true, true),
+            ("a[b", "ab", false, false),
+            ("?", "", false, false),
+            ("*", "", true, true),
+        ] {
+            let g = ComponentGlob::new(pattern);
+            assert_eq!(g.matches(name, false), exact, "{pattern} ~ {name} exact");
+            assert_eq!(g.matches(name, true), broad, "{pattern} ~ {name} broad");
+        }
     }
 }
