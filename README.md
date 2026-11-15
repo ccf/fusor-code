@@ -79,7 +79,14 @@ the repo has it; otherwise Fusor refuses and lists the candidates.
   landed. It only reads the session journals: it takes no lock, runs no
   reconcile, kills nothing, and changes no journal, landing or file in your
   tree. A session that stopped mid-landing, or is still running one, shows as
-  needing reconcile.
+  needing reconcile. A merge that no landing records yet, because its run's
+  final gates failed, its final landing was refused or the run was interrupted,
+  is listed as pending, with no address and with why its run did not land it.
+  A refused final landing is listed with the reason it was refused.
+- `fusor land reconcile` cleans up after the repo's ended sessions, as `apply`
+  and `revert` do first, and prints the listing. It records each pending merge
+  as a held landing with an address, and lands, applies and reverts nothing.
+  It refuses (exit 6) a session another Fusor process is using.
 - `fusor land apply <landing>` lands a held or tree-moved landing. On a
   landing held for its flags or by `--land hold`, it first prints what applying
   it approves.
@@ -91,7 +98,10 @@ the repo has it; otherwise Fusor refuses and lists the candidates.
 
 `apply` and `revert` first clean up after sessions that ended mid-flight, as
 `fusor -p` does at its start, and refuse a landing of a session that is still
-running: resolve it in the running session.
+running: resolve it in the running session. They act only on a landing that
+existed before that cleanup: one it has just recorded is printed as the listing
+shows it, nothing is done to it, and the command exits 7. Run the command again
+to act on it.
 
 Task checkouts live under the tasks root: `$FUSOR_TASKS_DIR`, else
 `$XDG_STATE_HOME/fusor/tasks`, else `~/.local/state/fusor/tasks`. Fusor refuses

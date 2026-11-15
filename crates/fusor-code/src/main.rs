@@ -74,7 +74,12 @@ enum LandCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Land a held or tree-moved landing, approving the flags that held it.
+    /// Reconcile this repo's ended sessions, as `apply` and `revert` do first, and list the
+    /// landings. It records each merge a run did not land as a held landing, and applies,
+    /// reverts and lands nothing.
+    Reconcile,
+    /// Land a held or tree-moved landing, approving the flags that held it. A landing that
+    /// this command's own reconcile records is listed, not applied: run it again to apply.
     Apply {
         /// `<session-tag>/L<n>`, or `L<n>` when only one session has it.
         landing: String,
@@ -107,6 +112,7 @@ fn main() -> ExitCode {
         }) => config_cmd::run(json),
         Some(Command::Land { command }) => match command {
             LandCommand::List { json } => land_cmd::list(json),
+            LandCommand::Reconcile => land_cmd::reconcile(),
             LandCommand::Apply { landing } => land_cmd::apply(&landing),
             LandCommand::Revert { landing } => land_cmd::revert(landing.as_deref()),
         },

@@ -1,12 +1,15 @@
-//! `fusor land list`, `apply` and `revert` (Task 22): this repo's landings across its
-//! sessions, addressed as `<session-tag>/L<n>` (Rulings 60 and 75).
+//! `fusor land list`, `reconcile`, `apply` and `revert` (Task 22): this repo's landings
+//! across its sessions, addressed as `<session-tag>/L<n>` (Rulings 60 and 75).
 //!
 //! `list` reads the journals only: it takes no lock, runs no reconcile and kills nothing, and
 //! it changes no journal, landing or file in the tree. (Opening the store, as every command
 //! does, may still set its directory's mode, write a missing `store.json` or migrate an older
-//! store.) `apply` and `revert` first run reconcile without finishing merge queues,
-//! then take the target session's lock (a live session is refused) and act only through
-//! [`Landings`], as the user ([`Resolver::User`]).
+//! store.) It also lists the merges no landing records yet, which have no address (final
+//! review M1). `reconcile` runs the reconcile `apply` and
+//! `revert` run, and acts on no landing. `apply` and `revert` first run reconcile without
+//! finishing merge queues, then take the target session's lock (a live session is refused)
+//! and act only through [`Landings`], as the user ([`Resolver::User`]), and only on a landing
+//! that existed before their own reconcile ran: one it just recorded is shown, not acted on.
 //!
 //! Landing paths, flags and reasons come from journals and repos a task could have named, so
 //! text output escapes their control and bidirectional characters; `--json` carries them as
@@ -16,12 +19,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fusor_git::{HarnessRepo, UserRepo};
+use std::collections::{BTreeMap, BTreeSet};
+
 use fusor_protocol::journal::{HoldReason, JournalEntry, LandingAddr, LandingId, LandingKind};
 use fusor_protocol::task::Flag;
 use fusor_store::{SessionId, SessionStore};
 use fusor_supervisor::landing::{
-    self, JournalLandings, LandingInfo, LandingOutcome, LandingState, Landings, Resolution,
-    Resolver, RevertOutcome,
+    self, JournalLandings, LandingInfo, LandingOutcome, LandingState, Landings, PendingMerge,
+    Resolution, Resolver, RevertOutcome,
 };
 use fusor_supervisor::reconcile;
 use serde_json::{Value, json};
@@ -52,6 +57,56 @@ pub fn list(json_out: bool) -> u8 {
         eprintln!("fusor: session {}: {}", clean(name), clean(e));
     }
     exit::OK
+}
+
+/// `fusor land reconcile`: the reconcile `apply` and `revert` run first, and nothing else
+/// (final review M1). It settles every ended session of this repo, recording each merge its
+/// run did not land as a Held landing, acts on no landing, and prints the listing. A session
+/// another process holds is left alone and refused, as `apply` and `revert` refuse it.
+pub fn reconcile() -> u8 {
+    let repo = match Repo::find() {
+        Ok(r) => r,
+        Err(code) => return code,
+    };
+    let store = match repo.store() {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let rt = match runtime() {
+        Ok(rt) => rt,
+        Err(code) => return code,
+    };
+    let code = rt.block_on(reconcile_only(&repo, &store));
+    rt.shutdown_timeout(std::time::Duration::from_secs(5));
+    code
+}
+
+async fn reconcile_only(repo: &Repo, store: &Arc<SessionStore>) -> u8 {
+    let report = reconcile::run(store, &repo.launch.paths, &repo.user, None).await;
+    for line in headless::reconcile_notes(&report) {
+        eprintln!("fusor: {}", clean(&line));
+    }
+    let found = sessions(store, &repo.user);
+    print!("{}", list_text(&found));
+    for (name, e) in &found.errors {
+        eprintln!("fusor: session {}: {}", clean(name), clean(e));
+    }
+    for s in &report.live {
+        eprintln!(
+            "fusor: session {}: another Fusor process is using it, so it was not reconciled: \
+             if the session is still running, it settles this itself; otherwise run this \
+             again once that process ends",
+            clean(s)
+        );
+    }
+    let failed = !report.errors.is_empty() || report.sessions.iter().any(|s| !s.errors.is_empty());
+    if failed {
+        exit::FAILED
+    } else if !report.live.is_empty() {
+        exit::REFUSED
+    } else {
+        exit::OK
+    }
 }
 
 /// `fusor land apply <landing>`.
@@ -189,6 +244,36 @@ fn canonical(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
+/// Each readable session's landing ids.
+fn known(found: &Found) -> BTreeMap<SessionId, BTreeSet<LandingId>> {
+    found
+        .sessions
+        .iter()
+        .map(|s| (s.id, s.landings.landings.iter().map(|l| l.id).collect()))
+        .collect()
+}
+
+/// The landings in `found` that `before` did not have: what this command's own reconcile (or
+/// a running session) recorded since `before` was read. A session `before` could not read
+/// counts as new throughout.
+fn fresh<'a>(
+    before: &BTreeMap<SessionId, BTreeSet<LandingId>>,
+    found: &'a Found,
+) -> Vec<(&'a Session, &'a LandingInfo)> {
+    found
+        .sessions
+        .iter()
+        .flat_map(|s| {
+            let had = before.get(&s.id);
+            s.landings
+                .landings
+                .iter()
+                .filter(move |l| had.is_none_or(|h| !h.contains(&l.id)))
+                .map(move |l| (s, l))
+        })
+        .collect()
+}
+
 /// Why a command names no one landing: printed, with the exit code.
 struct NoTarget {
     text: String,
@@ -289,19 +374,23 @@ fn act(addr: Option<LandingAddr>, r: Resolution) -> u8 {
         Ok(s) => s,
         Err(code) => return code,
     };
-    let rt = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    let rt = match runtime() {
         Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("fusor: cannot start the async runtime: {e}");
-            return exit::FAILED;
-        }
+        Err(code) => return code,
     };
     let code = rt.block_on(resolve(&repo, &store, addr, r));
     rt.shutdown_timeout(std::time::Duration::from_secs(5));
     code
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime, u8> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| {
+            eprintln!("fusor: cannot start the async runtime: {e}");
+            exit::FAILED
+        })
 }
 
 async fn resolve(
@@ -310,6 +399,8 @@ async fn resolve(
     addr: Option<LandingAddr>,
     r: Resolution,
 ) -> u8 {
+    // What the user could have seen listed before this command changed anything.
+    let before = known(&sessions(store, &repo.user));
     // Reconcile first (Ruling 38), while this command holds no session lock: it skips any
     // session whose lock is taken. Merge queues are only reported (`None`).
     let report = reconcile::run(store, &repo.launch.paths, &repo.user, None).await;
@@ -347,6 +438,24 @@ async fn resolve(
     }
     let session = &found.sessions[at];
     let shown = session.addr(id);
+    // A landing this command's own reconcile just recorded was never shown to the user, so
+    // it is shown now and acted on only by a second run (final review M1).
+    let new = fresh(&before, &found);
+    if new.iter().any(|(s, l)| s.id == session.id && l.id == id) {
+        for (s, l) in &new {
+            eprint!("{}", landing_row(s, l));
+        }
+        let verb = match r {
+            Resolution::Apply => "apply",
+            Resolution::Revert => "revert",
+        };
+        eprintln!(
+            "fusor: {shown} did not exist when this command started: it was just recorded, as \
+             listed above, and nothing was done to it. Check what it holds, then run this \
+             command again to {verb} it"
+        );
+        return exit::NEEDS_YOU;
+    }
     let lock = match store.lock_session(&session.id) {
         Ok(Some(l)) => l,
         Ok(None) => {
@@ -460,7 +569,17 @@ fn approval_lines(shown: &str, info: &LandingInfo) -> Vec<String> {
     };
     let (mut what, held_by): (Vec<String>, Vec<Flag>) = match reason {
         HoldReason::Flagged(fl) => (Vec::new(), fl.clone()),
-        HoldReason::Reconciled { flags, .. } => (Vec::new(), flags.clone()),
+        // Its run did not land it, and the user is landing it anyway (final review M1).
+        HoldReason::Reconciled { flags, not_landed } => (
+            vec![match not_landed {
+                Some(n) => format!(
+                    "landing a merge its run did not land: {}",
+                    landing::not_landed_text(*n)
+                ),
+                None => "landing a merge its run ended without landing".into(),
+            }],
+            flags.clone(),
+        ),
         HoldReason::GateOverride => (
             vec!["the gate failure that was overridden".into()],
             Vec::new(),
@@ -734,9 +853,33 @@ fn path_strings(ps: &[PathBuf]) -> Vec<String> {
         .collect()
 }
 
+/// A pending merge's state, in a few words.
+fn pending_text(p: &PendingMerge) -> String {
+    match p.not_landed {
+        Some(n) => format!(
+            "pending: not landed by its run, because {}",
+            landing::not_landed_text(n)
+        ),
+        None => "pending: merged, and no landing records it yet".into(),
+    }
+}
+
 fn list_json(found: &Found) -> Value {
     let mut landings = Vec::new();
+    let mut pending = Vec::new();
     for s in &found.sessions {
+        for p in &s.landings.pending {
+            pending.push(json!({
+                "session": s.id.to_string(),
+                "tag": s.tag,
+                "kind": "merge",
+                "task": p.task.to_string(),
+                "state": "pending",
+                "not_landed": p.not_landed.map(landing::not_landed_name),
+                "flags": serde_json::to_value(&p.flags).unwrap_or_default(),
+            }));
+        }
+
         for l in &s.landings.landings {
             let reason = match &l.state {
                 LandingState::Held(r) => Some(r),
@@ -774,7 +917,44 @@ fn list_json(found: &Found) -> Value {
         .iter()
         .map(|(s, e)| json!({"session": s, "error": e}))
         .collect();
-    json!({"landings": landings, "sessions": sessions, "errors": errors})
+    json!({
+        "landings": landings,
+        "pending": pending,
+        "sessions": sessions,
+        "errors": errors,
+    })
+}
+
+/// One landing as the listing shows it: its address, kind and state, then its lines.
+fn landing_row(s: &Session, l: &LandingInfo) -> String {
+    let state = match &l.state {
+        LandingState::Held(r) => format!("held ({})", reason_text(r)),
+        LandingState::Interrupted => "interrupted (needs reconcile)".into(),
+        LandingState::Queued if landing::reconcile_settles(l) => {
+            "queued (needs reconcile if its session has ended)".into()
+        }
+        other => state_name(other).into(),
+    };
+    let mut out = format!("{}  {}  {state}\n", s.addr(l.id), kind_text(&l.kind));
+    let mut lines = Vec::new();
+    if let LandingState::Held(r) = &l.state {
+        // The reason's own lines name what held it: its flags, its moved and landed
+        // paths, the error and, for a repaired merge, why its run did not land it.
+        lines.extend(landing::reason_lines(r, &[]));
+        if !matches!(r, HoldReason::Flagged(_) | HoldReason::Reconciled { .. }) {
+            lines.extend(l.flags.iter().map(|f| format!("flag {}", flag_text(f))));
+        }
+    } else if l.state != LandingState::Reverted {
+        lines.extend(
+            l.landed
+                .iter()
+                .map(|p| format!("landed {}", p.to_string_lossy())),
+        );
+    }
+    for line in lines {
+        out.push_str(&format!("    {}\n", clean(&line)));
+    }
+    out
 }
 
 fn list_text(found: &Found) -> String {
@@ -783,44 +963,31 @@ fn list_text(found: &Found) -> String {
     for s in &found.sessions {
         for l in &s.landings.landings {
             any = true;
-            let state = match &l.state {
-                LandingState::Held(r) => format!("held ({})", reason_text(r)),
-                LandingState::Interrupted => "interrupted (needs reconcile)".into(),
-                LandingState::Queued if landing::reconcile_settles(l) => {
-                    "queued (needs reconcile if its session has ended)".into()
-                }
-                other => state_name(other).into(),
-            };
+            out.push_str(&landing_row(s, l));
+        }
+        // Merges with no landing yet have no address (final review M1).
+        for p in &s.landings.pending {
+            any = true;
             out.push_str(&format!(
-                "{}  {}  {state}\n",
-                s.addr(l.id),
-                kind_text(&l.kind)
+                "{}  merge of {}  {}\n",
+                s.tag,
+                p.task,
+                pending_text(p)
             ));
-            let mut lines = Vec::new();
-            if let LandingState::Held(r) = &l.state {
-                // The reason's own lines name what held it: its flags, its moved and landed
-                // paths, the error and, for a repaired merge, why its run did not land it.
-                lines.extend(landing::reason_lines(r, &[]));
-                if !matches!(r, HoldReason::Flagged(_) | HoldReason::Reconciled { .. }) {
-                    lines.extend(l.flags.iter().map(|f| format!("flag {}", flag_text(f))));
-                }
-            } else if l.state != LandingState::Reverted {
-                lines.extend(
-                    l.landed
-                        .iter()
-                        .map(|p| format!("landed {}", p.to_string_lossy())),
-                );
+            for f in &p.flags {
+                out.push_str(&format!("    flag {}\n", clean(&flag_text(f))));
             }
-            for line in lines {
-                out.push_str(&format!("    {}\n", clean(&line)));
-            }
+            out.push_str(
+                "    once its session has ended, `fusor land reconcile` records it as a held \
+                 landing, with an address to apply or revert\n",
+            );
         }
         if s.landings.needs_reconcile {
             any = true;
             out.push_str(&format!(
                 "session {}: needs reconcile, or is still running: a running session settles \
-                 this itself; otherwise `fusor land apply` and `fusor land revert` reconcile it \
-                 first\n",
+                 this itself; otherwise `fusor land reconcile` settles it, as `fusor land \
+                 apply` and `fusor land revert` do first\n",
                 s.tag
             ));
         }
@@ -883,6 +1050,7 @@ mod tests {
                 landed: vec![],
             }],
             needs_reconcile,
+            ..JournalLandings::default()
         };
         (id, landings)
     }
@@ -980,6 +1148,7 @@ mod tests {
                     landed: vec!["b.txt".into()],
                 }],
                 needs_reconcile: false,
+                ..JournalLandings::default()
             },
         });
         let text = list_text(&found);

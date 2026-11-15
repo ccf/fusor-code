@@ -633,3 +633,166 @@ fn a_bare_address_is_refused_while_a_session_cannot_be_read() {
     assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
     assert_eq!(user_file(&env, "a.txt").as_deref(), Some("fixed\n"));
 }
+
+// ---- a run that ended without its Final (final review M1) ----
+
+/// A `-p` run whose final gates fail: `check.sh` passes for t1's change alone, and fails once
+/// the lead's own edit reaches the tip. It ends with t1 merged and no landing recording it.
+/// Returns the session's tag and the run's output.
+fn gates_failed_run(env: &Env) -> (String, Output) {
+    env.permissions(&[&format!("Bash({CHECK})"), "Edit(broken.txt)"], &[]);
+    env.script(vec![
+        (
+            LEAD,
+            lead_delegates(
+                &brief(&["a.txt"], &[CHECK]),
+                vec![call(
+                    "w1",
+                    "Write",
+                    json!({"file_path": "broken.txt", "content": "x\n"}),
+                )],
+            ),
+        ),
+        (SIDEKICK, sidekick(&[("a.txt", "fixed\n")], &[])),
+    ]);
+    let out = run(env, "in-place", &[]);
+    assert_eq!(out.status.code(), Some(7), "{}", trace(env, &out));
+    assert_eq!(user_file(env, "a.txt").as_deref(), Some("broken\n"));
+    (tag_of(&lead_dirs(env)[0]), out)
+}
+
+fn gates_failed_repo() -> Env {
+    Env::git(&[
+        ("a.txt", "broken\n"),
+        ("check.sh", "grep -q fixed a.txt && test ! -e broken.txt\n"),
+    ])
+}
+
+#[test]
+fn a_merge_its_run_did_not_land_is_listed_and_applied_only_once_listed() {
+    let env = gates_failed_repo();
+    let (tag, run_out) = gates_failed_run(&env);
+    let addr = format!("{tag}/L1");
+    // The run names the next step.
+    let e = stderr(&run_out);
+    assert!(e.contains("`fusor land list`"), "{e}");
+    assert!(e.contains("`fusor land reconcile`"), "{e}");
+    // The listing shows the merge, without an address, with why its run did not land it.
+    let out = land(&env, &["list"]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    let text = stdout(&out);
+    assert!(text.contains("merge of t1"), "{text}");
+    assert!(text.contains("pending"), "{text}");
+    assert!(text.contains("final gates failed"), "{text}");
+    assert!(text.contains("`fusor land reconcile`"), "{text}");
+    assert!(!text.contains(&addr), "{text}");
+    let v = list_json(&env);
+    assert_eq!(v["landings"], json!([]), "{v:#}");
+    assert_eq!(v["pending"][0]["task"], "t1", "{v:#}");
+    assert_eq!(v["pending"][0]["tag"], tag.as_str(), "{v:#}");
+    assert_eq!(v["pending"][0]["not_landed"], "final_gates_failed", "{v:#}");
+    // An address never listed: its reconcile records it, and it is shown, not applied.
+    let out = land(&env, &["apply", &addr]);
+    assert_eq!(out.status.code(), Some(7), "{}", trace(&env, &out));
+    let e = stderr(&out);
+    assert!(e.contains(&format!("{addr}  merge of t1  held")), "{e}");
+    assert!(e.contains("run this command again"), "{e}");
+    assert_eq!(user_file(&env, "a.txt").as_deref(), Some("broken\n"));
+    let v = list_json(&env);
+    assert_eq!(listed(&v, &addr)["state"], "held", "{v:#}");
+    assert_eq!(listed(&v, &addr)["reason"], "reconciled", "{v:#}");
+    assert_eq!(v["pending"], json!([]), "{v:#}");
+    // Now listed, it applies, and what it approves names the final-gate failure.
+    let out = land(&env, &["apply", &addr]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    let text = stdout(&out);
+    let approval = text.find("approves:").unwrap_or_else(|| panic!("{text}"));
+    assert!(text[approval..].contains("final gates failed"), "{text}");
+    assert_eq!(user_file(&env, "a.txt").as_deref(), Some("fixed\n"));
+}
+
+#[test]
+fn a_bare_revert_refuses_a_landing_its_own_reconcile_made() {
+    let env = gates_failed_repo();
+    let (tag, _) = gates_failed_run(&env);
+    let addr = format!("{tag}/L1");
+    let out = land(&env, &["revert"]);
+    assert_eq!(out.status.code(), Some(7), "{}", trace(&env, &out));
+    let e = stderr(&out);
+    assert!(e.contains(&addr), "{e}");
+    assert!(e.contains("run this command again"), "{e}");
+    let lead = lead_dirs(&env).remove(0);
+    assert!(
+        !journal_of(&lead)
+            .iter()
+            .any(|e| e["type"] == "landing_reverted" || e["type"] == "landing_intent"),
+        "{}",
+        trace(&env, &out)
+    );
+    let v = list_json(&env);
+    assert_eq!(listed(&v, &addr)["state"], "held", "{v:#}");
+    // A second run acts on it.
+    let out = land(&env, &["revert"]);
+    assert_ne!(out.status.code(), Some(7), "{}", trace(&env, &out));
+    let v = list_json(&env);
+    assert_eq!(listed(&v, &addr)["state"], "reverted", "{v:#}");
+}
+
+#[test]
+fn land_reconcile_records_what_a_run_left_and_acts_on_nothing() {
+    let env = gates_failed_repo();
+    let (tag, _) = gates_failed_run(&env);
+    let addr = format!("{tag}/L1");
+    let out = land(&env, &["reconcile"]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    // It prints the listing, with the landing it recorded.
+    let text = stdout(&out);
+    assert!(
+        text.contains(&format!(
+            "{addr}  merge of t1  held (finished by reconcile)"
+        )),
+        "{text}"
+    );
+    assert!(text.contains("final gates failed"), "{text}");
+    assert_eq!(user_file(&env, "a.txt").as_deref(), Some("broken\n"));
+    let lead = lead_dirs(&env).remove(0);
+    assert!(
+        !journal_of(&lead)
+            .iter()
+            .any(|e| e["type"] == "landed" || e["type"] == "landing_intent"),
+        "{}",
+        trace(&env, &out)
+    );
+    // A second reconcile has nothing to do, and the landing, listed now, applies at once.
+    let out = land(&env, &["reconcile"]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    let out = land(&env, &["apply", &addr]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    assert_eq!(user_file(&env, "a.txt").as_deref(), Some("fixed\n"));
+}
+
+#[test]
+fn land_reconcile_refuses_a_live_session() {
+    let env = gates_failed_repo();
+    gates_failed_run(&env);
+    let lead = lead_dirs(&env).remove(0);
+    let before = fs::read_to_string(lead.join("journal.jsonl")).unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lead.join("live.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    let out = land(&env, &["reconcile"]);
+    assert_eq!(out.status.code(), Some(6), "{}", trace(&env, &out));
+    assert!(
+        stderr(&out).contains("another Fusor process is using"),
+        "{}",
+        trace(&env, &out)
+    );
+    assert_eq!(
+        fs::read_to_string(lead.join("journal.jsonl")).unwrap(),
+        before
+    );
+    drop(lock);
+}
