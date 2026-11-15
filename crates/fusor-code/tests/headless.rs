@@ -654,3 +654,36 @@ fn non_utf8_environment_variable_does_not_panic() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "hello\n");
 }
+
+/// Ruling S45's stand-in: until the binary reads the switch (Task 29), a run whose
+/// `~/.fusor` settings turn the sandbox on is refused before anything starts. Task 29
+/// deletes this test with the stand-in.
+#[test]
+fn sandbox_enabled_before_the_switch_is_read_is_refused() {
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    env.write_fusor_settings(json!({"sandbox": {"enabled": true}}));
+    let out = env.fusor().args(RUN).arg("--trust").output().unwrap();
+    assert_eq!(out.status.code(), Some(4), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("the sandbox is not available in this build"),
+        "{stderr}"
+    );
+    assert!(env.requests().is_empty());
+    assert!(env.sessions().is_empty());
+
+    // Claude Code's own `sandbox.enabled` does not turn Fusor's on (Ruling S38), so it
+    // does not trip the refusal either.
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    fs::create_dir_all(env.home.path().join(".claude")).unwrap();
+    fs::write(
+        env.home.path().join(".claude/settings.json"),
+        json!({"sandbox": {"enabled": true}}).to_string(),
+    )
+    .unwrap();
+    let out = env.fusor().args(RUN).arg("--trust").output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(env.requests().len(), 1);
+}

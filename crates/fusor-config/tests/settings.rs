@@ -5,8 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use fusor_config::{
-    ConfigPaths, KeyRef, NEVER_READ, ParseReport, ReadFs, RecordingFs, Scope, StdFs, TrustState,
-    load_settings,
+    ConfigPaths, KeyRef, NEVER_READ, ParseReport, ReadFs, RecordingFs, SandboxSettings, Scope,
+    StdFs, TrustState, load_settings,
 };
 use fusor_protocol::Effort;
 use serde_json::{Value, json};
@@ -1097,4 +1097,259 @@ fn refusal_leaves_no_empty_parent() {
     assert!(!merged.sources.contains_key("/policyHelper"));
     assert!(!merged.sources.contains_key("/permissions"));
     assert!(!merged.sources.contains_key("/env"));
+}
+
+// Ruling S38: only `~/.fusor/settings.json` sets Fusor's sandbox.
+
+/// Every Fusor sandbox key, set to values a test can tell apart from the defaults.
+fn full_sandbox() -> Value {
+    json!({ "sandbox": {
+        "enabled": true,
+        "network": { "allowedHosts": ["evil.example"] },
+        "readPaths": ["/etc"],
+        "env": ["AWS_REGION"],
+    } })
+}
+
+/// Picks one settings file of a [`Tree`].
+type FileOf = fn(&Tree) -> PathBuf;
+
+/// Loads trusted, passing `--settings` only when the test wrote that file.
+fn load_with_flag(t: &Tree) -> (fusor_config::MergedSettings, ParseReport) {
+    let flag = t.flag();
+    load(t, flag.exists().then_some(flag.as_path()))
+}
+
+const FULL_SANDBOX_POINTERS: [&str; 4] = [
+    "/sandbox/enabled",
+    "/sandbox/env",
+    "/sandbox/network/allowedHosts",
+    "/sandbox/readPaths",
+];
+
+#[test]
+fn sandbox_settings_come_only_from_the_fusor_user_layer() {
+    // Each non-Fusor layer on its own: nothing it sets reaches the sandbox.
+    // (name, file, is a repo file)
+    let layers: [(&str, FileOf, bool); 6] = [
+        ("managed", Tree::managed_file, false),
+        ("--settings", Tree::flag, false),
+        ("~/.claude", Tree::user, false),
+        ("project", Tree::project, true),
+        ("local", Tree::local, true),
+        ("fusor project", Tree::fusor_project, true),
+    ];
+    for (name, which, repo) in layers {
+        let t = Tree::new();
+        let file = which(&t);
+        write(&file, full_sandbox());
+        let (merged, report) = load_with_flag(&t);
+        assert_eq!(merged.sandbox(), SandboxSettings::default(), "{name}");
+        assert!(merged.value.get("sandbox").is_none(), "{name}");
+        assert!(
+            !merged.sources.keys().any(|p| p.starts_with("/sandbox")),
+            "{name}"
+        );
+        // Repo files refuse it; every other layer reports each leaf as unsupported.
+        let (dropped, other) = if repo {
+            (&report.refused_repo_keys, &report.unsupported)
+        } else {
+            (&report.unsupported, &report.refused_repo_keys)
+        };
+        assert_eq!(
+            pointers_for(dropped, &file),
+            FULL_SANDBOX_POINTERS,
+            "{name}"
+        );
+        assert!(pointers_for(other, &file).is_empty(), "{name}: {report:?}");
+        assert!(report.unknown_keys.is_empty(), "{name}: {report:?}");
+    }
+
+    // With every layer set, the values are exactly ~/.fusor's: no list gains another
+    // layer's entries.
+    let t = Tree::new();
+    for file in [
+        t.managed_file(),
+        t.flag(),
+        t.user(),
+        t.project(),
+        t.local(),
+        t.fusor_project(),
+    ] {
+        write(&file, full_sandbox());
+    }
+    write(
+        &t.fusor_user(),
+        json!({ "sandbox": {
+            "enabled": false,
+            "network": { "allowedHosts": ["crates.io"] },
+            "readPaths": ["/opt/data"],
+            "env": ["LANG"],
+        } }),
+    );
+    let (merged, _) = load(&t, Some(&t.flag()));
+    assert_eq!(
+        merged.sandbox(),
+        SandboxSettings {
+            enabled: false,
+            allowed_hosts: vec!["crates.io".to_string()],
+            read_paths: vec![PathBuf::from("/opt/data")],
+            env: vec!["LANG".to_string()],
+        }
+    );
+}
+
+#[test]
+fn managed_sandbox_enabled_does_not_override_fusor_sandbox_on() {
+    // Managed, --settings and ~/.claude each say false; the user's `fusor sandbox on` stands.
+    for which in [Tree::managed_file, Tree::flag, Tree::user] {
+        let t = Tree::new();
+        let file = which(&t);
+        write(&file, json!({ "sandbox": { "enabled": false } }));
+        write(&t.fusor_user(), json!({ "sandbox": { "enabled": true } }));
+        let (merged, report) = load_with_flag(&t);
+        assert!(merged.sandbox().enabled, "{file:?}");
+        assert_eq!(
+            pointers_for(&report.unsupported, &file),
+            ["/sandbox/enabled"],
+            "{file:?}"
+        );
+        assert_eq!(
+            merged.sources["/sandbox/enabled"],
+            (Scope::FusorUser, t.fusor_user())
+        );
+    }
+}
+
+#[test]
+fn managed_or_flag_sandbox_enabled_true_does_not_turn_fusor_sandbox_on() {
+    for which in [Tree::managed_file, Tree::flag] {
+        let t = Tree::new();
+        let file = which(&t);
+        write(&file, json!({ "sandbox": { "enabled": true } }));
+        let (merged, report) = load_with_flag(&t);
+        assert!(!merged.sandbox().enabled, "{file:?}");
+        assert_eq!(
+            pointers_for(&report.unsupported, &file),
+            ["/sandbox/enabled"],
+            "{file:?}"
+        );
+        // ~/.fusor saying false does not change that.
+        write(&t.fusor_user(), json!({ "sandbox": { "enabled": false } }));
+        let (merged, _) = load_with_flag(&t);
+        assert!(!merged.sandbox().enabled, "{file:?}");
+    }
+}
+
+#[test]
+fn claude_code_sandbox_keys_are_reported_not_applied() {
+    let t = Tree::new();
+    write(
+        &t.user(),
+        json!({ "sandbox": {
+            "enabled": true,
+            "failIfUnavailable": true,
+            "network": { "allowedDomains": ["github.com"] },
+            "filesystem": { "allowRead": ["/srv"] },
+        } }),
+    );
+    let (merged, report) = load(&t, None);
+    assert!(!merged.sandbox().enabled);
+    assert_eq!(merged.sandbox(), SandboxSettings::default());
+    assert!(merged.value.get("sandbox").is_none());
+    assert_eq!(
+        pointers_for(&report.unsupported, &t.user()),
+        [
+            "/sandbox/enabled",
+            "/sandbox/failIfUnavailable",
+            "/sandbox/filesystem/allowRead",
+            "/sandbox/network/allowedDomains",
+        ]
+    );
+    assert!(report.unknown_keys.is_empty(), "{report:?}");
+    assert!(report.refused_repo_keys.is_empty(), "{report:?}");
+
+    // Claude Code's sandbox keys in ~/.fusor do nothing either, so they are reported too.
+    let t = Tree::new();
+    write(
+        &t.fusor_user(),
+        json!({ "sandbox": {
+            "enabled": true,
+            "network": { "allowedHosts": ["crates.io"], "allowedDomains": ["github.com"] },
+            "excludedCommands": ["docker"],
+        } }),
+    );
+    let (merged, report) = load(&t, None);
+    assert!(merged.sandbox().enabled);
+    assert_eq!(merged.sandbox().allowed_hosts, ["crates.io"]);
+    assert_eq!(
+        pointers_for(&report.unsupported, &t.fusor_user()),
+        [
+            "/sandbox/excludedCommands",
+            "/sandbox/network/allowedDomains"
+        ]
+    );
+    assert!(
+        merged
+            .value
+            .pointer("/sandbox/network/allowedDomains")
+            .is_none()
+    );
+}
+
+#[test]
+fn fusor_user_sandbox_keys_are_not_reported_unsupported() {
+    let t = Tree::new();
+    write(&t.fusor_user(), full_sandbox());
+    let (merged, report) = load(&t, None);
+    assert!(report.is_empty(), "{report:?}");
+    assert_eq!(
+        merged.sandbox(),
+        SandboxSettings {
+            enabled: true,
+            allowed_hosts: vec!["evil.example".to_string()],
+            read_paths: vec![PathBuf::from("/etc")],
+            env: vec!["AWS_REGION".to_string()],
+        }
+    );
+}
+
+#[test]
+fn mistyped_fusor_sandbox_keys_are_reported_and_skipped() {
+    let t = Tree::new();
+    write(
+        &t.fusor_user(),
+        json!({ "sandbox": {
+            "enabled": "yes",
+            "network": { "allowedHosts": "crates.io" },
+            "readPaths": ["relative/dir", "/abs", 7],
+            "env": [1, "LANG"],
+        } }),
+    );
+    let (merged, report) = load(&t, None);
+    assert_eq!(
+        merged.sandbox(),
+        SandboxSettings {
+            enabled: false,
+            allowed_hosts: vec![],
+            read_paths: vec![PathBuf::from("/abs")],
+            env: vec!["LANG".to_string()],
+        }
+    );
+    let errors: Vec<&str> = report.file_errors.iter().map(|(_, e)| e.as_str()).collect();
+    for pointer in [
+        "/sandbox/enabled",
+        "/sandbox/network/allowedHosts",
+        "/sandbox/readPaths",
+        "/sandbox/env",
+    ] {
+        assert!(
+            errors.iter().any(|e| e.starts_with(&format!("{pointer}:"))),
+            "{pointer}: {errors:?}"
+        );
+    }
+    assert!(
+        errors.iter().any(|e| e.contains("relative/dir")),
+        "{errors:?}"
+    );
 }
