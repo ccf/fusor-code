@@ -1818,6 +1818,11 @@ impl Supervisor {
         };
         let Some(mark) = mark else { return Next::Done };
         let reaped = self.reap_own(&dir, &mark).await;
+        // What it killed before the capture is journalled too, as a gate run journals its
+        // kills (final coverage review).
+        for e in killed_entries(id, &reaped) {
+            let _ = self.journal(&e);
+        }
         self.journal_leftovers(id, &reaped, true);
         if refuses_capture(&reaped, claimed_at) {
             let ev = if self.attended {
@@ -3283,6 +3288,21 @@ pub(crate) fn leftover_entries(
         );
     }
     out
+}
+
+/// The `ProcessLeftover` records of the processes task `id`'s reap killed, each marked as a
+/// gate run records its kills.
+pub(crate) fn killed_entries(id: TaskId, reaped: &reap::Reaped) -> Vec<JournalEntry> {
+    reaped
+        .killed
+        .iter()
+        .map(|f| JournalEntry::ProcessLeftover {
+            task: Some(id),
+            pid: f.pid.as_raw_nonzero().get(),
+            cmd: f.cmd.clone(),
+            marked: f.marked.is_some(),
+        })
+        .collect()
 }
 
 /// The unreadable processes of a reap that may be the task's.

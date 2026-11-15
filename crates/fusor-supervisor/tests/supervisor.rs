@@ -2131,6 +2131,61 @@ async fn a_blocked_run_reaps_a_marked_process_that_left_its_group() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_done_report_kills_a_marked_process_that_left_its_group_then_captures() {
+    // Review Focus 7 at the supervisor (final coverage review): a child that left the
+    // session's process group (setsid) but keeps the task's marker is killed before the
+    // capture, which then goes ahead; its kill is journalled, as a gate run's are.
+    let h = H::new(Opts::default()).await;
+    let script = "perl -MPOSIX -e 'POSIX::setsid(); open(my $f, \">\", \"escapee.pid\"); \
+                  print $f $$; close $f; exec \"sleep\", \"300\"' >/dev/null 2>&1 </dev/null &\n\
+                  while [ ! -s escapee.pid ]; do sleep 0.1; done\n";
+    h.router.sidekick(
+        "t1",
+        vec![
+            call(
+                "w0",
+                "Write",
+                json!({"file_path": "spawn.sh", "content": script}),
+            ),
+            call("b0", "Bash", json!({"command": "sh spawn.sh"})),
+            call(
+                "w1",
+                "Write",
+                json!({"file_path": "done.txt", "content": "done\n"}),
+            ),
+            call("r1", "Report", report("done")),
+        ],
+    );
+    let mut b = done_brief();
+    b.files.extend(["spawn.sh".into(), "escapee.pid".into()]);
+    let ev = run_one(&h, &b).await;
+    let dir = h.task_dir(1);
+    let pid: i32 = fs::read_to_string(dir.join("work/escapee.pid"))
+        .expect("the escaping child never started")
+        .trim()
+        .parse()
+        .unwrap();
+    let left = reap::processes_in(&dir, &[]).found;
+    for f in &left {
+        // SAFETY: SIGKILL to a process this test's sidekick started.
+        unsafe { libc::kill(f.pid.as_raw_nonzero().get(), libc::SIGKILL) };
+    }
+    assert!(left.is_empty(), "left running after the report: {left:?}");
+    // The capture went ahead: the result is in Review, with the task's work.
+    assert!(header(&ev).contains("state=\"review\""), "{ev}");
+    assert!(header(&ev).contains("1=pass"), "{ev}");
+    let j = h.journal();
+    assert!(
+        j.iter().any(|e| matches!(
+            e,
+            JournalEntry::ProcessLeftover { task: Some(TaskId(1)), pid: p, marked: true, .. }
+                if *p == pid
+        )),
+        "the kill of {pid} was not journalled: {j:?}"
+    );
+}
+
 /// A sink that keeps what it stores and names it by a running number.
 #[derive(Default)]
 struct Sink(std::sync::Mutex<Vec<(String, Option<String>)>>);
