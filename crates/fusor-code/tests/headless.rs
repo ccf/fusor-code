@@ -912,3 +912,77 @@ fn p_unreadable_fusorignore_runs_nothing() {
     assert!(env.requests().is_empty());
     assert!(env.sessions().is_empty());
 }
+
+// ---- .fusorignore in the lead's tool reads, delegation off (Task 12) ----
+
+const LISTED_BYTES: &str = "LISTED-BYTES-91c4";
+
+/// Runs `-p` in `env` with `args`, its lead reading the listed `secret.yaml` and `private/key`
+/// with Read, `cat` and Grep, and checks every read was denied or skipped and no request,
+/// log or blob holds the listed bytes. Returns the run's stderr.
+fn lead_reads_are_denied(env: &Env, args: &[&str]) -> String {
+    let u = || usage(10, 0, 0, 5);
+    env.script(vec![(
+        "claude-opus-5-5",
+        vec![
+            tool_call("r1", "Read", json!({"file_path": "secret.yaml"}), u()).into(),
+            tool_call("b1", "Bash", json!({"command": "cat secret.yaml"}), u()).into(),
+            tool_call("b2", "Bash", json!({"command": "cat private/key"}), u()).into(),
+            tool_call(
+                "g1",
+                "Grep",
+                json!({"pattern": "LISTED-BYTES|KEPT", "output_mode": "content"}),
+                u(),
+            )
+            .into(),
+            end_turn("done", u()).into(),
+        ],
+    )]);
+    let out = env.fusor().args(RUN).args(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let reqs = env.requests();
+    assert_eq!(reqs.len(), 5, "{out:?}");
+    for (n, want) in [(1, 1), (2, 2), (3, 3)] {
+        let sent = body(&reqs[n])["messages"].to_string();
+        assert_eq!(
+            sent.matches("listed in .fusorignore").count(),
+            want,
+            "request {n}: {sent}"
+        );
+    }
+    // The search ran and found the file that is not listed, and nothing listed.
+    let last = body(&reqs[4])["messages"].to_string();
+    assert!(last.contains("KEPT"), "{last}");
+    for r in &reqs {
+        assert!(!String::from_utf8_lossy(&r.body).contains(LISTED_BYTES));
+    }
+    assert!(files_holding(&env.fusor_dir(), LISTED_BYTES).is_empty());
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// The listed files and `.fusorignore` in `root`, with one file that is not listed.
+fn write_listed(root: &std::path::Path) {
+    fs::write(root.join(".fusorignore"), "secret.yaml\nprivate/\n").unwrap();
+    fs::write(root.join("secret.yaml"), format!("{LISTED_BYTES} a\n")).unwrap();
+    fs::create_dir_all(root.join("private")).unwrap();
+    fs::write(root.join("private/key"), format!("{LISTED_BYTES} b\n")).unwrap();
+    fs::write(root.join("kept.txt"), "KEPT\n").unwrap();
+}
+
+#[test]
+fn no_delegate_lead_is_denied_fusorignored_reads() {
+    let env = Env::git(&[]);
+    write_listed(&env.repo_path());
+    let stderr = lead_reads_are_denied(&env, &["--trust", "--no-delegate"]);
+    assert!(!stderr.contains("delegation off"), "{stderr}");
+}
+
+#[test]
+fn fallback_lead_is_denied_fusorignored_reads() {
+    // M0's fixture: an empty `.git`, so no repo is found and delegation falls back
+    // (Ruling 77); the project root's `.fusorignore` is read all the same.
+    let env = Env::new();
+    write_listed(&env.repo_path());
+    let stderr = lead_reads_are_denied(&env, &["--trust"]);
+    assert!(stderr.contains("delegation off"), "{stderr}");
+}

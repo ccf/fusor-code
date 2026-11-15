@@ -1,7 +1,9 @@
 //! The decision for one tool call.
 
 use std::collections::HashMap;
+use std::fmt::Debug;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use fusor_config::PermissionSettings;
 use fusor_protocol::Decision;
@@ -10,10 +12,10 @@ use serde_json::Value;
 use crate::denied::{denied_class, git_args, is_denied_tool};
 use crate::lexer::lex;
 use crate::paths::{
-    FOLDS, configured_remotes, embedded_git_dir, expand_braces, expand_home, file_negates_secret,
-    fold_path, forms, glob_may_hit_secret, global_excludes, has_broken_link, has_glob,
-    has_unresolved_link, holds_secret, hooks_paths, in_git_dir, is_protected_path, is_secret_path,
-    looks_like_git_dir, negates_ignore, normalize, resolve, scan_for_secrets,
+    ComponentGlob, FOLDS, configured_remotes, embedded_git_dir, expand_braces, expand_home,
+    file_negates_secret, fold_path, forms, glob_may_hit_secret, global_excludes, has_broken_link,
+    has_glob, has_unresolved_link, holds_secret, hooks_paths, in_git_dir, is_protected_path,
+    is_secret_path, looks_like_git_dir, negates_ignore, normalize, resolve, scan_for_secrets,
 };
 use crate::readonly::{grep_recurses, harmless_prefix, is_read_only};
 use crate::rule::{Rule, RuleError, RuleKind, parse_rule};
@@ -62,9 +64,24 @@ impl PermissionMode {
     }
 }
 
+/// The paths a session's `.fusorignore` lists (Rulings S12 and S13), as the policy asks about
+/// them. Every reader the policy judges (`Read`, `Grep`, `Glob`, `Edit`, `Write` and Bash's
+/// path operands) is denied a path for which this is true, in every mode.
+pub trait IgnoredPaths: Send + Sync + Debug {
+    /// Whether the absolute path `abs` is listed. The policy asks about each path both as
+    /// written and with its links resolved; an implementation errs toward true.
+    fn is_ignored(&self, abs: &Path) -> bool;
+
+    /// Whether no path at all is listed, so a glob need not be expanded to check it. An
+    /// implementation that cannot tell answers false.
+    fn lists_nothing(&self) -> bool {
+        false
+    }
+}
+
 /// Rules, mode and the paths the policy needs. Rules that do not parse are left out of the
 /// lists and recorded in `invalid_rules`, so the caller can report them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Policy {
     pub deny: Vec<Rule>,
     pub ask: Vec<Rule>,
@@ -85,7 +102,39 @@ pub struct Policy {
     /// The tasks root. For a lead, a git command that runs in it needs a person, whatever
     /// `extra_write_roots` holds (Ruling 79).
     pub tasks_dir: Option<PathBuf>,
+    /// The session's `.fusorignore` matcher, which [`crate::PolicyOverlay::apply`] copies
+    /// in: a path it lists is denied to every reader, whatever the rules and the mode.
+    pub ignored: Option<Arc<dyn IgnoredPaths>>,
 }
+
+/// Hand-written because the derive cannot compare a trait object: two policies are equal
+/// when every other field is, and they hold the same matcher (the same `Arc`) or none. A
+/// matcher is the session's one shared object, so pointer identity is what "the same"
+/// means for it.
+impl PartialEq for Policy {
+    fn eq(&self, other: &Self) -> bool {
+        let same_ignored = match (&self.ignored, &other.ignored) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        same_ignored
+            && self.deny == other.deny
+            && self.ask == other.ask
+            && self.allow == other.allow
+            && self.mode == other.mode
+            && self.unattended == other.unattended
+            && self.project_root == other.project_root
+            && self.home == other.home
+            && self.fusor_dir == other.fusor_dir
+            && self.invalid_rules == other.invalid_rules
+            && self.worker == other.worker
+            && self.extra_write_roots == other.extra_write_roots
+            && self.tasks_dir == other.tasks_dir
+    }
+}
+
+impl Eq for Policy {}
 
 impl Policy {
     pub fn from_settings(
@@ -121,6 +170,7 @@ impl Policy {
             worker: None,
             extra_write_roots: Vec::new(),
             tasks_dir: None,
+            ignored: None,
         }
     }
 
@@ -167,6 +217,9 @@ struct Ctx<'a> {
     tasks: Vec<PathBuf>,
     /// The extra write roots alone (a takeover's `work/`), in all their forms.
     extra: Vec<PathBuf>,
+    /// The entries and matching work the call's glob expansions for the `.fusorignore`
+    /// check have done so far.
+    glob_spent: std::cell::Cell<GlobBudget>,
 }
 
 impl<'a> Ctx<'a> {
@@ -189,6 +242,7 @@ impl<'a> Ctx<'a> {
                 _ => Vec::new(),
             },
             extra: p.extra_write_roots.iter().flat_map(|r| forms(r)).collect(),
+            glob_spent: std::cell::Cell::default(),
         }
     }
 
@@ -213,15 +267,19 @@ impl<'a> Ctx<'a> {
     }
 
     /// Whether `path` (joined but not normalized) is a secret, read lexically and with its
-    /// links resolved, `..` targets included. A link loop or unreadable link may hide one.
+    /// links resolved, `..` targets included, or a path `.fusorignore` lists. A link loop or
+    /// unreadable link may hide one.
     fn secrecy(&self, path: &Path) -> Secrecy {
-        let secret = forms(path).iter().any(|f| {
+        let path_forms = forms(path);
+        let secret = path_forms.iter().any(|f| {
             self.homes
                 .iter()
                 .any(|h| self.fusor_dirs.iter().any(|d| is_secret_path(f, h, d)))
         });
         if secret {
             Secrecy::Secret
+        } else if self.forms_ignored(&path_forms) {
+            Secrecy::Ignored
         } else if has_broken_link(path) {
             Secrecy::Unknown
         } else {
@@ -257,6 +315,163 @@ impl<'a> Ctx<'a> {
         } else {
             Secrecy::Not
         }
+    }
+
+    /// Whether `.fusorignore` lists `path` (joined but not normalized), as written or with
+    /// its links resolved (Ruling S13).
+    fn ignored(&self, path: &Path) -> bool {
+        self.p.ignored.is_some() && self.forms_ignored(&forms(path))
+    }
+
+    /// Whether `.fusorignore` lists any of a path's `forms`.
+    fn forms_ignored(&self, path_forms: &[PathBuf]) -> bool {
+        self.p
+            .ignored
+            .as_ref()
+            .is_some_and(|m| path_forms.iter().any(|f| m.is_ignored(f)))
+    }
+
+    /// Whether a glob operand (joined but not normalized) may name a path `.fusorignore`
+    /// lists. Bash keeps a word that matches nothing as written, so the word itself is
+    /// checked; then it is expanded against the file system as Bash would expand it, and
+    /// each match checked. Broad: a component is read every way quoting could make it
+    /// ([`ComponentGlob`]), components match ignoring case, `*` matches a leading dot, and
+    /// a whole-component `**` matches one component as `*` does and also any depth of
+    /// real directories, a superset of Bash with `globstar` off or on. A component with no wildcard in any reading names only
+    /// itself (`[`, `a[b`). With nothing listed the file system is not read.
+    fn glob_ignored(&self, pattern: &Path) -> Secrecy {
+        if self.p.ignored.as_ref().is_none_or(|m| m.lists_nothing()) {
+            return Secrecy::Not;
+        }
+        if self.ignored(pattern) {
+            return Secrecy::Ignored;
+        }
+        let is_glob =
+            |c: &Component| ComponentGlob::new(&c.as_os_str().to_string_lossy()).is_pattern();
+        let comps: Vec<Component> = pattern.components().collect();
+        let first_glob = comps.iter().position(is_glob).unwrap_or(comps.len());
+        if first_glob == comps.len() {
+            return Secrecy::Not;
+        }
+        if comps[first_glob..].contains(&Component::ParentDir) {
+            return Secrecy::Unexpanded(Unchecked::Climbs);
+        }
+        let prefix: PathBuf = comps[..first_glob].iter().collect();
+        let rest: Vec<String> = comps[first_glob..]
+            .iter()
+            .filter(|c| **c != Component::CurDir)
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        // Each operand has its own bound, and every operand of the call shares one more.
+        let spent = self.glob_spent.get();
+        let mut budget = GlobBudget {
+            entry_limit: GLOB_ENTRIES.min(GLOB_CALL_ENTRIES.saturating_sub(spent.entries)),
+            work_limit: GLOB_WORK.min(GLOB_CALL_WORK.saturating_sub(spent.work)),
+            ..GlobBudget::default()
+        };
+        let found = self.expand_ignored(&prefix, &rest, true, &mut budget);
+        self.glob_spent.set(GlobBudget {
+            entries: spent.entries + budget.entries,
+            work: spent.work.saturating_add(budget.work),
+            ..spent
+        });
+        match found {
+            Ok(Hit::Exact) => Secrecy::Ignored,
+            Ok(Hit::Quoted) => Secrecy::Unexpanded(Unchecked::Quoting),
+            Ok(Hit::None) => Secrecy::Not,
+            Err(why) => Secrecy::Unexpanded(why),
+        }
+    }
+
+    /// Whether any path `rest` matches below `dir` is listed, in the exact reading of
+    /// every component so far (`exact`) or only in a broad one; `Err` when that cannot be
+    /// known within the bound.
+    fn expand_ignored(
+        &self,
+        dir: &Path,
+        rest: &[String],
+        exact: bool,
+        budget: &mut GlobBudget,
+    ) -> Result<Hit, Unchecked> {
+        let Some((head, tail)) = rest.split_first() else {
+            return Ok(match (self.ignored(dir), exact) {
+                (false, _) => Hit::None,
+                (true, true) => Hit::Exact,
+                (true, false) => Hit::Quoted,
+            });
+        };
+        let mut glob = ComponentGlob::new(head);
+        let one_reading = !glob.has_bracket();
+        if !glob.is_pattern() {
+            return self.expand_ignored(&dir.join(head), tail, exact, budget);
+        }
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            // A directory that is not there matches nothing; one that cannot be listed may.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(Hit::None);
+            }
+            Err(_) => return Err(Unchecked::Unlistable),
+        };
+        let any_depth = head == "**";
+        let mut found = Hit::None;
+        // `**` also matches no directory at all.
+        if any_depth {
+            found = self.expand_ignored(dir, tail, exact, budget)?;
+            if found == Hit::Exact {
+                return Ok(found);
+            }
+        }
+        for entry in entries {
+            let entry = entry.map_err(|_| Unchecked::Unlistable)?;
+            budget.entries += 1;
+            if budget.entries > budget.entry_limit {
+                return Err(Unchecked::Bound);
+            }
+            let path = entry.path();
+            let hit = if any_depth {
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    // Any depth of real directories (globstar on). The `**` also matching
+                    // no directory below covers this one as a single component.
+                    self.expand_ignored(&path, rest, exact, budget)?
+                } else if tail.is_empty() || path.is_dir() {
+                    // One component, as `*` (globstar off): a file, or a link entered as
+                    // `*/` enters it. Never deeper through a link, so a loop cannot run on.
+                    self.expand_ignored(&path, tail, exact, budget)?
+                } else {
+                    Hit::None
+                }
+            } else {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                let limit = budget.work_limit;
+                let mut matches = |broad| {
+                    glob.matches_within(&name, broad, &mut budget.work, limit)
+                        .ok_or(Unchecked::Bound)
+                };
+                let exact_here = exact && matches(false)?;
+                // With no `[`, every reading is the exact one.
+                if !exact_here && ((exact && one_reading) || !matches(true)?) {
+                    continue;
+                }
+                let exact = exact_here;
+                if tail.is_empty() || path.is_dir() {
+                    self.expand_ignored(&path, tail, exact, budget)?
+                } else {
+                    Hit::None
+                }
+            };
+            if hit == Hit::Exact {
+                return Ok(hit);
+            }
+            found = found.max(hit);
+        }
+        Ok(found)
     }
 
     /// Whether a bounded scan of `dir` finds a secret-looking file, a link out of the
@@ -374,10 +589,63 @@ impl<'a> Ctx<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Secrecy {
     Not,
+    /// A glob's expansion could not settle the `.fusorignore` check, for the reason
+    /// given. It may name a listed path.
+    Unexpanded(Unchecked),
     /// It passes through a link loop or an unreadable link, or a glob climbs out of a
     /// match with `..`: it may name a secret.
     Unknown,
+    /// `.fusorignore` lists it (Ruling S13): denied in every mode, as a secret is.
+    Ignored,
     Secret,
+}
+
+/// The most directory entries one glob operand's expansion reads for the `.fusorignore`
+/// check before it counts as unknown.
+const GLOB_ENTRIES: usize = 20_000;
+
+/// The most matching work, in the steps [`ComponentGlob::matches_within`] counts, one glob
+/// operand's expansion does for the `.fusorignore` check before it counts as unknown.
+/// The steps are real ones, so this bounds the check's time per operand.
+const GLOB_WORK: usize = 20_000_000;
+
+/// The most entries and matching work all of one call's glob expansions do together for
+/// the `.fusorignore` check; past it, each later operand counts as unknown.
+const GLOB_CALL_ENTRIES: usize = 2 * GLOB_ENTRIES;
+const GLOB_CALL_WORK: usize = 2 * GLOB_WORK;
+
+/// Why a glob's expansion could not settle the `.fusorignore` check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Unchecked {
+    /// A `..` follows a glob: it climbs out of whatever the glob matched.
+    Climbs,
+    /// A directory it reads cannot be listed.
+    Unlistable,
+    /// It reaches more than [`GLOB_ENTRIES`] entries or [`GLOB_WORK`] matching work.
+    Bound,
+    /// It matches a listed path only if a `[` in it was quoted, or opens a bracket
+    /// expression another way than unquoted Bash reads it, and the parse does not keep
+    /// which characters of a word were quoted.
+    Quoting,
+}
+
+/// What a glob's expansion found: no listed path, one only some quoting of the word
+/// would reach, or one Bash reaches with the word unquoted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Hit {
+    None,
+    Quoted,
+    Exact,
+}
+
+/// The work one glob operand's expansion has done, and the most it may do; or, in
+/// [`Ctx`], the work every expansion of the call has done.
+#[derive(Debug, Default, Clone, Copy)]
+struct GlobBudget {
+    entries: usize,
+    work: usize,
+    entry_limit: usize,
+    work_limit: usize,
 }
 
 /// A tool call to decide on. `cwd` is the session's working directory at the call.
@@ -511,6 +779,26 @@ fn tasks_dir_write(what: &str, path: &Path) -> String {
     )
 }
 
+/// The ask for a word whose glob could not be expanded to check it against `.fusorignore`.
+fn unexpanded(c: &SimpleCommand, w: &str, why: Unchecked) -> String {
+    format!(
+        "`{}` names {w}, a glob that could not be expanded to check it against .fusorignore ({}), so it may name a listed path",
+        show(c),
+        unchecked_reason(why)
+    )
+}
+
+fn unchecked_reason(why: Unchecked) -> String {
+    match why {
+        Unchecked::Climbs => "a `..` follows a glob in it".to_owned(),
+        Unchecked::Unlistable => "a directory it reads cannot be listed".to_owned(),
+        Unchecked::Bound => format!(
+            "it reaches more than {GLOB_ENTRIES} entries, or more matching than the check allows, alone or with the call's other globs"
+        ),
+        Unchecked::Quoting => "it reaches a listed path if a `[` in it was quoted text, and which of its characters were quoted is not known".to_owned(),
+    }
+}
+
 fn show(c: &SimpleCommand) -> String {
     let mut s = c.argv.join(" ");
     if s.is_empty() {
@@ -520,6 +808,19 @@ fn show(c: &SimpleCommand) -> String {
             .map(|(n, v)| format!("{n}={v}"))
             .collect::<Vec<_>>()
             .join(" ");
+    }
+    // A command of redirects alone (`$(< file)`, `[[ ]] < file`).
+    if s.is_empty() && c.heredoc.is_none() {
+        s = c
+            .redirects
+            .iter()
+            .map(|r| format!("{}{}", r.op, r.target))
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    // The backtick commands of a heredoc body: the heredoc they are in.
+    if let (true, Some(h)) = (s.is_empty(), &c.heredoc) {
+        s = h.clone();
     }
     if s.chars().count() > 80 {
         s = s.chars().take(77).collect::<String>() + "...";
@@ -593,10 +894,17 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                 .then(|| (c, crate::shell::unjudged_reason(c).to_owned()))
         })
     }) {
-        let why = format!(
-            "`{}` hands a shell a script that cannot be parsed safely: {why}",
-            show(c)
-        );
+        let why = if c.heredoc.is_some() {
+            format!(
+                "the heredoc body of `{}` runs backtick commands that cannot be parsed safely: {why}",
+                show(c)
+            )
+        } else {
+            format!(
+                "`{}` hands a shell a script that cannot be parsed safely: {why}",
+                show(c)
+            )
+        };
         if plan {
             return Outcome::Deny(format!("plan mode runs only read-only commands, and {why}"));
         }
@@ -809,6 +1117,11 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     }
 
     // 3. Secret paths in any word or redirect target.
+    //
+    // Every word that is a pattern is expanded for the `.fusorignore` check, quoted or
+    // not: a quoted word still reaches pathname expansion through an unquoted expansion
+    // anywhere in the line (`x='w'; cat $x`, `for f in 'w'`, `$(echo 'w')`, an `xargs`
+    // template a shell runs), and the parse does not keep which characters were quoted.
     let mut brace_overflow: Option<String> = None;
     for c in &cmds {
         let words = c
@@ -842,6 +1155,18 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                         show(c)
                     ));
                 }
+                Secrecy::Ignored if has_expansion(w) => {
+                    return Outcome::Deny(format!(
+                        "`{}` names {w}, a path known only at run time that may be listed in .fusorignore; this is never allowed",
+                        show(c)
+                    ));
+                }
+                Secrecy::Ignored => {
+                    return Outcome::Deny(format!(
+                        "`{}` names {w}, a path listed in .fusorignore; this is never allowed",
+                        show(c)
+                    ));
+                }
                 Secrecy::Unknown => asks.push((
                     AskKind::Sticky,
                     format!(
@@ -849,6 +1174,7 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                         show(c)
                     ),
                 )),
+                Secrecy::Unexpanded(why) => asks.push((AskKind::Sticky, unexpanded(c, w, why))),
                 Secrecy::Not => {}
             }
         }
@@ -914,6 +1240,12 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                         show(c)
                     ));
                 }
+                Secrecy::Ignored => {
+                    return Outcome::Deny(format!(
+                        "`{}` reads {path} from git, a path listed in .fusorignore; this is never allowed",
+                        show(c)
+                    ));
+                }
                 Secrecy::Unknown => asks.push((
                     AskKind::Sticky,
                     format!(
@@ -921,6 +1253,7 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                         show(c)
                     ),
                 )),
+                Secrecy::Unexpanded(why) => asks.push((AskKind::Sticky, unexpanded(c, &path, why))),
                 Secrecy::Not => {}
             }
             for base in &rev_bases {
@@ -2325,8 +2658,31 @@ fn expanded_word_secrecy(cx: &Ctx, word: &str, cwds: &[PathBuf]) -> Secrecy {
         .collect();
     candidates.extend(file_refs);
     // A word that substitutes its directory (`$(cmd)/.ssh/id_rsa`) could start at home or
-    // at the Fusor directory, so each static tail after a `/` is tried from both.
-    if word.contains(['$', '`']) {
+    // at the Fusor directory, so each static tail after a `/` is tried from both; and from
+    // each directory the command may run in and the project root, for `.fusorignore`
+    // (`$(pwd)/secret.yaml`).
+    let dynamic = word.contains(['$', '`']);
+    if dynamic {
+        for (i, _) in word.match_indices('/') {
+            let tail = &word[i + 1..];
+            if tail.is_empty() {
+                continue;
+            }
+            for b in cwds.iter().chain([&cx.p.project_root]) {
+                let found = if tail.contains(['$', '`']) {
+                    dynamic_ignored(cx, tail, b)
+                } else if has_glob(tail) {
+                    cx.glob_ignored(&b.join(tail))
+                } else if cx.ignored(&b.join(tail)) {
+                    Secrecy::Ignored
+                } else {
+                    Secrecy::Not
+                };
+                worst = worst.max(found);
+            }
+        }
+    }
+    if dynamic {
         for (i, _) in word.match_indices('/') {
             let tail = &word[i + 1..];
             if tail.contains(['$', '`']) {
@@ -2357,7 +2713,8 @@ fn expanded_word_secrecy(cx: &Ctx, word: &str, cwds: &[PathBuf]) -> Secrecy {
             None => expand_home(&candidate, &cx.p.home).unwrap_or(candidate),
         };
         // Each expansion or substitution stands for any text.
-        let candidate = dynamic_as_glob(&candidate);
+        let raw = candidate;
+        let candidate = dynamic_as_glob(&raw);
         if candidate.is_empty() {
             continue;
         }
@@ -2367,7 +2724,15 @@ fn expanded_word_secrecy(cx: &Ctx, word: &str, cwds: &[PathBuf]) -> Secrecy {
             // normalization before the link walk.
             let path = cwd.join(&candidate);
             let found = if globbed {
-                cx.glob_secrecy(&path)
+                // A pattern is expanded for `.fusorignore`, quoted or not, after the word
+                // as written is checked; a word known only at run time is read by its
+                // static text, here and in its tails (above).
+                let ignored = if dynamic {
+                    dynamic_ignored(cx, &raw, cwd)
+                } else {
+                    cx.glob_ignored(&path)
+                };
+                cx.glob_secrecy(&path).max(ignored)
             } else {
                 cx.secrecy(&path)
             };
@@ -2895,8 +3260,48 @@ fn sets_shell_variable(c: &SimpleCommand) -> bool {
     bare && c.assignments.iter().any(|(n, _)| !harmless_prefix(n))
 }
 
+/// Whether a word known only at run time may name a path `.fusorignore` lists, from
+/// `base`, by its static text: read with each expansion empty, as Bash reads an unset
+/// variable, and with each expansion as `*` when every path component it is in also
+/// has static text; that second reading counts only for what it finds, not for an
+/// expansion it cannot finish. A component that is only expansions could be anything, so
+/// a word with one is read only the first way, and a word that empties to an absolute
+/// path it did not start with (`$d/x`) not at all: its tails are checked instead.
+fn dynamic_ignored(cx: &Ctx, word: &str, base: &Path) -> Secrecy {
+    let empty = dynamic_as(word, None);
+    let mut worst = Secrecy::Not;
+    if !empty.is_empty() && (word.starts_with('/') || !empty.starts_with('/')) {
+        worst = worst.max(cx.glob_ignored(&base.join(&empty)));
+    }
+    let marked = dynamic_as(word, Some(DYNAMIC));
+    let only_dynamic = marked
+        .split('/')
+        .any(|c| c.contains(DYNAMIC) && c.chars().all(|ch| matches!(ch, DYNAMIC | '*' | '?')));
+    if !only_dynamic {
+        let glob = marked.replace(DYNAMIC, "*");
+        // This reading stands for every value the word may take, so one that cannot be
+        // finished is no hit: an ordinary word (`"Processing $f"`) in a directory too
+        // large or not listable is not asked about.
+        let found = match cx.glob_ignored(&base.join(glob)) {
+            Secrecy::Unexpanded(Unchecked::Bound | Unchecked::Unlistable) => Secrecy::Not,
+            found => found,
+        };
+        worst = worst.max(found);
+    }
+    worst
+}
+
+/// Marks where an expansion stood, for [`dynamic_ignored`].
+const DYNAMIC: char = '\u{0}';
+
 /// `word` with each `$name`, `${...}`, `$(...)` and backtick span replaced by `*`.
 fn dynamic_as_glob(word: &str) -> String {
+    dynamic_as(word, Some('*'))
+}
+
+/// `word` with each `$name`, `${...}`, `$(...)` and backtick span replaced by `fill`, once
+/// for a run of them, or removed.
+fn dynamic_as(word: &str, fill: Option<char>) -> String {
     let chars: Vec<char> = word.chars().collect();
     let mut out = String::new();
     let mut i = 0;
@@ -2937,8 +3342,10 @@ fn dynamic_as_glob(word: &str) -> String {
                 continue;
             }
         }
-        if !out.ends_with('*') {
-            out.push('*');
+        if let Some(fill) = fill
+            && !out.ends_with(fill)
+        {
+            out.push(fill);
         }
     }
     out
@@ -3002,11 +3409,23 @@ fn secret_outcome(cx: &Ctx, paths: &[PathBuf]) -> Option<Outcome> {
             "{} is a secret path; this is never allowed",
             path.display()
         ))),
+        (Secrecy::Ignored, path) => Some(Outcome::Deny(format!(
+            "{} is listed in .fusorignore; this is never allowed",
+            path.display()
+        ))),
         (Secrecy::Unknown, path) => Some(Outcome::Ask(
             AskKind::Sticky,
             format!(
                 "{} passes through a symlink that cannot be resolved and may reach a secret",
                 path.display()
+            ),
+        )),
+        (Secrecy::Unexpanded(why), path) => Some(Outcome::Ask(
+            AskKind::Sticky,
+            format!(
+                "{} could not be expanded to check it against .fusorignore ({})",
+                path.display(),
+                unchecked_reason(why)
             ),
         )),
         (Secrecy::Not, _) => None,

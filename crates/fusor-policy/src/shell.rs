@@ -55,6 +55,13 @@ pub struct SimpleCommand {
     /// It runs in a script tmux hands a shell in one of its sessions (Ruling S33), whose
     /// directory is the session's, not known here: its relative paths cannot be resolved.
     pub elsewhere: bool,
+    /// Scripts Bash runs in command substitutions tree-sitter leaves as text: the
+    /// backtick commands of an unquoted heredoc body. Each is parsed as a nested script
+    /// in a shell of its own, and the list is empty once the command is split.
+    pub substitutions: Vec<String>,
+    /// It stands for the backtick commands of an unquoted heredoc body: the heredoc as it
+    /// is written on its command's line (`cat <<EOF`), so a message can name it.
+    pub heredoc: Option<String>,
 }
 
 /// Where a command sits in one and-or list (`a && b || c`): which list, which element
@@ -310,7 +317,12 @@ fn push_with_children(
         return Err(unparseable("commands are nested too deeply"));
     }
     let mut c = c;
-    let (nested, unread) = nested_scripts(&c.argv);
+    let (mut nested, unread) = nested_scripts(&c.argv);
+    nested.extend(
+        std::mem::take(&mut c.substitutions)
+            .into_iter()
+            .map(|s| (s, Runs::Child)),
+    );
     let (tail, overflow) = tail_scripts(&c.argv);
     c.unjudged |= overflow || unread;
     if names_subscript_code(&c.argv) {
@@ -322,7 +334,6 @@ fn push_with_children(
     // ones are still judged and the rest leave the command unjudged: deny rules match it
     // and it is in the Denied class, rather than failing the whole reading, which would
     // skip the deny rules on the command as written.
-    let mut nested = nested;
     if nested.len() > MAX_SCRIPTS {
         nested.truncate(MAX_SCRIPTS);
         c.unjudged = true;
@@ -1255,14 +1266,71 @@ impl<'s> Walker<'s> {
             "process_substitution" => {
                 return Err(unparseable("process substitution is not supported"));
             }
+            // `$(< file)` reads the file: tree-sitter gives the substitution the redirect and
+            // no command, so an empty command carries it to the checks.
+            "command_substitution" => {
+                let mut cursor = node.walk();
+                let redirect_nodes: Vec<Node> = node
+                    .children_by_field_name("redirect", &mut cursor)
+                    .collect();
+                // A doubt about its words marks the command rather than failing the
+                // reading, so the rest of the line is still checked.
+                if !redirect_nodes.is_empty() {
+                    let mut collected = Vec::new();
+                    let mut extras = Vec::new();
+                    let mut unparsed = None;
+                    for r in &redirect_nodes {
+                        if let Err(e) = self.collect_redirect(*r, &mut collected, &mut extras) {
+                            unparsed.get_or_insert(e.reason);
+                        }
+                    }
+                    if !extras.is_empty() {
+                        unparsed.get_or_insert(
+                            "words after the redirect of a `$(< file)` substitution".to_owned(),
+                        );
+                    }
+                    let non_literal = unparsed.is_some()
+                        || redirect_nodes.iter().any(|r| !self.redirect_literal(*r));
+                    self.push(SimpleCommand {
+                        redirects: collected,
+                        non_literal,
+                        unparsed_script: unparsed,
+                        ..Default::default()
+                    });
+                }
+            }
+            // Bash runs a backtick command in an unquoted heredoc body; tree-sitter leaves
+            // it as text, so an empty command carries each as a nested script. A body that
+            // cannot be split with certainty marks that command instead, as a nested
+            // script that does not parse does, and the walk goes on, so the rest of the
+            // line is still checked.
+            "heredoc_body" => {
+                let (substitutions, unparsed_script) = match self.heredoc_backticks(node) {
+                    Ok(s) => (s, None),
+                    Err(e) => (Vec::new(), Some(e.reason)),
+                };
+                if !substitutions.is_empty() || unparsed_script.is_some() {
+                    self.push(SimpleCommand {
+                        non_literal: true,
+                        substitutions,
+                        unparsed_script,
+                        heredoc: Some(self.heredoc_label(node)),
+                        ..Default::default()
+                    });
+                }
+                if node.named_child_count() == 0 {
+                    let t = self.text(node);
+                    self.code_text |= t.contains("$(") || t.contains("${") || t.contains('`');
+                }
+            }
             "command" => return self.command(node, redirects),
             "list" => return self.list(node, redirects),
             "declaration_command" | "unset_command" => return self.declaration(node, redirects),
             "variable_assignment" => {
-                let a = self.assignment(node);
+                let assignments = self.assignments(node);
                 let non_literal = !self.assignment_literal(node);
                 self.push(SimpleCommand {
-                    assignments: vec![a],
+                    assignments,
                     redirects: redirects.to_vec(),
                     non_literal,
                     ..Default::default()
@@ -1272,7 +1340,7 @@ impl<'s> Walker<'s> {
             "variable_assignments" => {
                 let assignments = named_children(node)
                     .filter(|c| c.kind() == "variable_assignment")
-                    .map(|c| self.assignment(c))
+                    .flat_map(|c| self.assignments(c))
                     .collect();
                 let non_literal = named_children(node)
                     .filter(|c| c.kind() == "variable_assignment")
@@ -1297,6 +1365,21 @@ impl<'s> Walker<'s> {
                     self.walk_children(*r, redirects)?;
                 }
                 let Some(body) = node.child_by_field_name("body") else {
+                    // `` `< file` `` and `$(< a > b)`: a substitution of redirects alone opens
+                    // each, and the first reads its file.
+                    if extras.is_empty()
+                        && node
+                            .parent()
+                            .is_some_and(|p| p.kind() == "command_substitution")
+                    {
+                        let non_literal = redirect_nodes.iter().any(|r| !self.redirect_literal(*r));
+                        self.push(SimpleCommand {
+                            redirects: inherited,
+                            non_literal,
+                            ..Default::default()
+                        });
+                        return Ok(());
+                    }
                     return Err(unparseable("a redirect without a command"));
                 };
                 if extras.is_empty() {
@@ -1381,7 +1464,7 @@ impl<'s> Walker<'s> {
                 self.code_text |=
                     value.contains("$(") || value.contains("${") || value.contains('`');
             }
-            "raw_string" | "word" | "string_content" | "heredoc_body" | "heredoc_content" => {
+            "raw_string" | "word" | "string_content" | "heredoc_content" => {
                 if node.named_child_count() == 0 {
                     let t = self.text(node);
                     self.code_text |= t.contains("$(") || t.contains("${") || t.contains('`');
@@ -1595,9 +1678,8 @@ impl<'s> Walker<'s> {
         for &child in &children {
             match child.kind() {
                 "variable_assignment" => {
-                    let a = self.assignment(child);
                     c.non_literal |= !self.assignment_literal(child);
-                    c.assignments.push(a);
+                    c.assignments.extend(self.assignments(child));
                 }
                 "file_redirect" | "heredoc_redirect" | "herestring_redirect" => {
                     c.non_literal |= !self.redirect_literal(child);
@@ -1676,7 +1758,7 @@ impl<'s> Walker<'s> {
                     c.non_literal |= !self.assignment_literal(child);
                     let (name, value) = self.assignment(child);
                     c.argv.push(format!("{name}={value}"));
-                    c.assignments.push((name, value));
+                    c.assignments.extend(self.assignments(child));
                 }
                 "file_redirect" | "heredoc_redirect" | "herestring_redirect" => {
                     c.non_literal |= !self.redirect_literal(child);
@@ -1698,6 +1780,78 @@ impl<'s> Walker<'s> {
         touching_words(&children)?;
         self.push(c);
         self.walk_parts(&children, redirects)
+    }
+
+    /// The backtick commands of a heredoc body, as the scripts Bash runs: none for a
+    /// quoted delimiter, whose body is data. Within the body a backslash escapes `\\`, `$`,
+    /// a backtick and a newline, and inside a backtick command it is removed before
+    /// `\\`, `$` and a backtick. A backtick left unclosed, or one in a body where
+    /// tree-sitter also found a `$(...)`, which may hold or cross it, is an error, which
+    /// the caller records on the command rather than failing the reading.
+    /// The heredoc whose body is `body` as written on its command's line: the command, if
+    /// the heredoc redirects one, then the operator and delimiter (`cat <<EOF`).
+    fn heredoc_label(&self, body: Node) -> String {
+        let Some(redirect) = body.parent() else {
+            return "a heredoc".to_owned();
+        };
+        let start = named_children(redirect).find(|c| c.kind() == "heredoc_start");
+        let end = start.map_or(redirect.start_byte(), |s| s.end_byte());
+        let op = self.src[redirect.start_byte()..end].trim();
+        let command = redirect
+            .parent()
+            .filter(|p| p.kind() == "redirected_statement")
+            .and_then(|p| p.child_by_field_name("body"))
+            .map(|c| self.text(c).lines().next().unwrap_or("").trim());
+        match command {
+            Some(c) if !c.is_empty() => format!("{c} {op}"),
+            _ => op.to_owned(),
+        }
+    }
+
+    fn heredoc_backticks(&self, body: Node) -> Result<Vec<String>, Unparseable> {
+        let quoted = body
+            .parent()
+            .and_then(|r| named_children(r).find(|c| c.kind() == "heredoc_start"))
+            .is_some_and(|start| self.text(start).contains(['\'', '"', '\\']));
+        let text = self.text(body);
+        if quoted || !text.contains('`') {
+            return Ok(Vec::new());
+        }
+        let mut stack = vec![body];
+        while let Some(n) = stack.pop() {
+            if n.kind() == "command_substitution" {
+                return Err(unparseable(
+                    "a heredoc body holds both a backtick and a `$(...)` substitution",
+                ));
+            }
+            stack.extend(named_children(n));
+        }
+        let mut scripts = Vec::new();
+        let mut open: Option<String> = None;
+        let mut chars = text.chars();
+        while let Some(ch) = chars.next() {
+            match (ch, open.as_mut()) {
+                ('\\', None) => {
+                    chars.next();
+                }
+                ('\\', Some(script)) => match chars.next() {
+                    Some(c @ ('\\' | '$' | '`')) => script.push(c),
+                    Some(c) => {
+                        script.push('\\');
+                        script.push(c);
+                    }
+                    None => script.push('\\'),
+                },
+                ('`', None) => open = Some(String::new()),
+                ('`', Some(_)) => scripts.extend(open.take()),
+                (c, Some(script)) => script.push(c),
+                (_, None) => {}
+            }
+        }
+        if open.is_some() {
+            return Err(unparseable("a heredoc body holds an unclosed backtick"));
+        }
+        Ok(scripts)
     }
 
     /// Walks a redirected body. If it yields no simple command (`[[ ]]`, `(( ))`), an
@@ -1751,6 +1905,23 @@ impl<'s> Walker<'s> {
                 .is_none_or(|d| self.literal(d)),
             _ => true,
         }
+    }
+
+    /// An assignment as written, then one per element of an array value (`a=(x y)`), so
+    /// each element, which Bash expands as a word, is checked as a path, as `for` values are.
+    fn assignments(&self, node: Node) -> Vec<(String, String)> {
+        let whole = self.assignment(node);
+        let elements: Vec<(String, String)> = node
+            .child_by_field_name("value")
+            .filter(|v| v.kind() == "array")
+            .map(|v| {
+                named_children(v)
+                    .filter(|e| e.kind() != "comment")
+                    .map(|e| (whole.0.clone(), self.word(e)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        [vec![whole], elements].concat()
     }
 
     fn assignment(&self, node: Node) -> (String, String) {

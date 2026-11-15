@@ -5,13 +5,13 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use fusor_config::{ConfigPaths, PROJECT_SETTINGS_FILES, RuleOrigin, Scope};
 use fusor_protocol::task::TaskId;
 use sha2::{Digest, Sha256};
 
-use crate::evaluate::Policy;
+use crate::evaluate::{IgnoredPaths, Policy};
 use crate::lexer::lex;
 use crate::readonly::harmless_prefix;
 use crate::rule::{Rule, parse_rule};
@@ -56,6 +56,9 @@ pub struct PolicyOverlay {
     /// A policy rebuilt from changed policy files, which takes the place of the session's
     /// own from the next call (Ruling 87, amended 2026-11-13).
     base: RwLock<Option<Policy>>,
+    /// The session's `.fusorignore` matcher, kept apart from `base` so a rebuilt base keeps
+    /// it (Ruling 87: what plan 2 adds to the policy goes through the overlay).
+    ignored: RwLock<Option<Arc<dyn IgnoredPaths>>>,
 }
 
 impl PolicyOverlay {
@@ -65,7 +68,8 @@ impl PolicyOverlay {
 
     /// `base`, or the rebuilt policy set with [`PolicyOverlay::set_base`] in its place, with
     /// the grants for `task` (and the session's) appended to `allow`, the write roots added
-    /// to `extra_write_roots`, and the supervisor's tasks root, when set, as `tasks_dir`.
+    /// to `extra_write_roots`, the supervisor's tasks root, when set, as `tasks_dir`, and the
+    /// session's `.fusorignore` matcher, when set, as `ignored`.
     pub fn apply(&self, base: &Policy, task: Option<TaskId>) -> Policy {
         let mut p = self
             .base
@@ -73,6 +77,10 @@ impl PolicyOverlay {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .unwrap_or_else(|| base.clone());
+        // Copied over whatever the base holds: a rebuilt base never drops it.
+        if let Some(m) = self.ignored() {
+            p.ignored = Some(m);
+        }
         let grants = self.grants.lock().unwrap_or_else(|e| e.into_inner());
         p.allow.extend(
             grants
@@ -169,6 +177,23 @@ impl PolicyOverlay {
     /// session's own.
     pub fn set_base(&self, base: Option<Policy>) {
         *self.base.write().unwrap_or_else(|e| e.into_inner()) = base;
+    }
+
+    /// Sets the session's `.fusorignore` matcher, which [`PolicyOverlay::apply`] puts in every
+    /// policy it gives, a rebuilt base's included. The session's ignore set only grows
+    /// (Ruling S12), so `None` leaves a matcher already set in place.
+    pub fn set_ignored(&self, matcher: Option<Arc<dyn IgnoredPaths>>) {
+        if let Some(m) = matcher {
+            *self.ignored.write().unwrap_or_else(|e| e.into_inner()) = Some(m);
+        }
+    }
+
+    /// The session's `.fusorignore` matcher, if one is set.
+    pub fn ignored(&self) -> Option<Arc<dyn IgnoredPaths>> {
+        self.ignored
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// The current extra write roots.

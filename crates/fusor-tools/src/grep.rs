@@ -111,6 +111,7 @@ impl Tool for Grep {
             root,
             home: ctx.home.clone(),
             fusor_dir: ctx.fusor_dir.clone(),
+            ignored: ctx.ignored().cloned(),
             cancel: ctx.cancel.clone(),
             cap,
         };
@@ -131,6 +132,8 @@ struct Job {
     root: PathBuf,
     home: PathBuf,
     fusor_dir: PathBuf,
+    /// The session's `.fusorignore` matcher: listed files are never opened.
+    ignored: Option<std::sync::Arc<dyn fusor_policy::IgnoredPaths>>,
     cancel: CancellationToken,
     /// The most characters the output holds, notes included.
     cap: usize,
@@ -231,6 +234,7 @@ fn grep(job: &Job, heap_limit: usize) -> Result<Found, String> {
         Ignores::Honour,
         &job.home,
         &job.fusor_dir,
+        job.ignored.as_ref(),
         &job.cancel,
     );
     files.sort();
@@ -382,6 +386,7 @@ mod tests {
             input: serde_json::from_value(input).unwrap(),
             home: root.join("home"),
             fusor_dir: root.join("fusor"),
+            ignored: None,
             root,
             cancel: CancellationToken::new(),
             cap: CAP_CHARS,

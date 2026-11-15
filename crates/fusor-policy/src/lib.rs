@@ -80,6 +80,13 @@
 //! simple `coproc` is stripped as a wrapper. Deny and ask path rules match at their anchor
 //! as written and at its link-resolved form; allow rules keep the anchor as written.
 //!
+//! A path the session's `.fusorignore` lists (`Policy.ignored`, Ruling S13) is denied in
+//! every mode, as a secret path is: as a `Read`, `Grep`, `Glob`, `Edit` or `Write` path, and
+//! as any Bash word or redirect target, checked as written and with its links resolved. A
+//! literal glob operand is expanded against the file system for that check, and a word
+//! known only at run time has its static tails checked; a path a command builds at run time
+//! is not seen, which `README.md`'s security notes state.
+//!
 //! An Ask has one of four strengths, which decide what the mode can do with it:
 //!
 //! - Plain (nothing approved the command): `bypassPermissions` allows it.
@@ -161,7 +168,7 @@ mod tmux;
 mod worker;
 
 pub use denied::denied_class;
-pub use evaluate::{PermissionMode, Policy, ToolCall, UNATTENDED_PREFIX, evaluate};
+pub use evaluate::{IgnoredPaths, PermissionMode, Policy, ToolCall, UNATTENDED_PREFIX, evaluate};
 pub use overlay::{GrantError, GrantScope, PolicyOverlay, hash_policy_files};
 pub use paths::{
     expand_braces, fold, fold_forms, home_secret_paths, is_env_name, is_secret_path, resolve_links,

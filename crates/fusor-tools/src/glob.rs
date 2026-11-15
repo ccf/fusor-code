@@ -68,24 +68,30 @@ impl Tool for Glob {
             Err(e) => return ToolOutput::error(format!("Glob: {e}")),
         };
         let absolute = Path::new(&input.pattern).is_absolute();
-        let mut hits: Vec<(SystemTime, String)> =
-            walk::files(&root, Ignores::None, &ctx.home, &ctx.fusor_dir, &ctx.cancel)
-                .into_iter()
-                .filter(|p| {
-                    let candidate = if absolute {
-                        p.as_path()
-                    } else {
-                        p.strip_prefix(&root).unwrap_or(p)
-                    };
-                    matcher.is_match(candidate)
-                })
-                .map(|p| {
-                    let mtime = std::fs::symlink_metadata(&p)
-                        .and_then(|m| m.modified())
-                        .unwrap_or(SystemTime::UNIX_EPOCH);
-                    (mtime, p.to_string_lossy().into_owned())
-                })
-                .collect();
+        let mut hits: Vec<(SystemTime, String)> = walk::files(
+            &root,
+            Ignores::None,
+            &ctx.home,
+            &ctx.fusor_dir,
+            ctx.ignored(),
+            &ctx.cancel,
+        )
+        .into_iter()
+        .filter(|p| {
+            let candidate = if absolute {
+                p.as_path()
+            } else {
+                p.strip_prefix(&root).unwrap_or(p)
+            };
+            matcher.is_match(candidate)
+        })
+        .map(|p| {
+            let mtime = std::fs::symlink_metadata(&p)
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            (mtime, p.to_string_lossy().into_owned())
+        })
+        .collect();
         hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         // A takeover listing of the tasks root (Ruling S34).
         if ctx.searches_taken_over(&root) {

@@ -5231,3 +5231,1276 @@ fn expect_with_a_script_file_in_work_is_allowed_by_rule() {
     let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
     assert_bash(&p, "expect ./t.exp", "allow");
 }
+
+// ---- .fusorignore (Rulings S12 and S13) ----
+
+mod fusorignore {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use fusor_config::{ConfigPaths, PermissionSettings, RuleOrigin, Scope};
+    use fusor_git::fusorignore::SessionIgnore;
+    use fusor_policy::{IgnoredPaths, PermissionMode, Policy, PolicyOverlay, ToolCall, evaluate};
+    use fusor_protocol::Decision;
+    use fusor_protocol::task::Capabilities;
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+
+    fn origin_at(scope: Scope, base_dir: &Path) -> RuleOrigin {
+        RuleOrigin {
+            scope,
+            base_dir: base_dir.to_path_buf(),
+        }
+    }
+
+    /// The session's matcher as the tools build it, over the user root and one task's
+    /// `work/`: a path under either is checked relative to it, as written and resolved.
+    #[derive(Debug)]
+    struct Listed {
+        ig: SessionIgnore,
+        work: PathBuf,
+    }
+
+    impl IgnoredPaths for Listed {
+        fn is_ignored(&self, abs: &Path) -> bool {
+            if self.ig.matches(abs, false) || self.ig.matches(abs, true) {
+                return true;
+            }
+            abs.strip_prefix(&self.work).is_ok_and(|r| {
+                self.ig.matches_as_written(r, false) || self.ig.matches_as_written(r, true)
+            })
+        }
+    }
+
+    /// A user repo listing `secret.yaml` and `private/`, with a link `cur -> secret.yaml`, a
+    /// link `pv -> private`, and a task whose `work/` has the same layout.
+    struct Fx {
+        _tmp: TempDir,
+        home: PathBuf,
+        fusor: PathBuf,
+        user: PathBuf,
+        tasks: PathBuf,
+        task: PathBuf,
+        work: PathBuf,
+        matcher: Arc<dyn IgnoredPaths>,
+    }
+
+    impl Fx {
+        fn new() -> Fx {
+            Fx::listing("")
+        }
+
+        /// [`Fx::new`], with `more` lines in `.fusorignore`.
+        fn listing(more: &str) -> Fx {
+            let tmp = TempDir::new().unwrap();
+            let base = tmp.path().canonicalize().unwrap();
+            let home = base.join("home");
+            let fusor = home.join(".fusor");
+            let user = base.join("user");
+            let tasks = base.join("tasks");
+            let task = tasks.join("s1").join("t1");
+            let work = task.join("work");
+            for d in [&fusor, &user, &work] {
+                fs::create_dir_all(d).unwrap();
+            }
+            for root in [&user, &work] {
+                fs::create_dir_all(root.join("private")).unwrap();
+                fs::write(root.join("secret.yaml"), "listed: value\n").unwrap();
+                fs::write(root.join("private/key"), "key text\n").unwrap();
+                fs::write(root.join("ok.txt"), "fine\n").unwrap();
+                symlink("secret.yaml", root.join("cur")).unwrap();
+                symlink("private", root.join("pv")).unwrap();
+            }
+            fs::write(
+                user.join(".fusorignore"),
+                format!("secret.yaml\nprivate/\n{more}"),
+            )
+            .unwrap();
+            let ig = SessionIgnore::load(&user, &fusor, Some(&tasks), Some("s1")).unwrap();
+            let matcher: Arc<dyn IgnoredPaths> = Arc::new(Listed {
+                ig,
+                work: work.clone(),
+            });
+            Fx {
+                _tmp: tmp,
+                home,
+                fusor,
+                user,
+                tasks,
+                task,
+                work,
+                matcher,
+            }
+        }
+
+        fn lead_with(&self, mode: PermissionMode, unattended: bool, allow: &[&str]) -> Policy {
+            let settings = PermissionSettings {
+                allow: allow
+                    .iter()
+                    .map(|r| (r.to_string(), origin_at(Scope::User, &self.user)))
+                    .collect(),
+                ..PermissionSettings::default()
+            };
+            let mut p = Policy::from_settings(
+                &settings,
+                mode,
+                unattended,
+                &self.user,
+                &self.home,
+                &self.fusor,
+            );
+            p.tasks_dir = Some(self.tasks.clone());
+            p.ignored = Some(self.matcher.clone());
+            p
+        }
+
+        fn lead(&self, mode: PermissionMode, unattended: bool) -> Policy {
+            self.lead_with(mode, unattended, &[])
+        }
+
+        fn worker_of(&self, lead: &Policy) -> Policy {
+            let paths = ConfigPaths {
+                home: self.home.clone(),
+                claude_dir: self.home.join(".claude"),
+                fusor_dir: self.fusor.clone(),
+                managed_dir: None,
+                cwd: self.user.clone(),
+                project_root: self.user.clone(),
+                tasks_dir: self.tasks.clone(),
+            };
+            Policy::for_worker(
+                lead,
+                &self.task,
+                &self.work,
+                &paths,
+                &self.user,
+                &Capabilities::default(),
+            )
+            .unwrap()
+        }
+    }
+
+    fn decide(p: &Policy, tool: &str, input: Value, cwd: &Path) -> Decision {
+        evaluate(
+            p,
+            &ToolCall {
+                tool,
+                input: &input,
+                cwd,
+            },
+        )
+    }
+
+    /// Every way the tests read or write `rel` from `cwd`.
+    fn readers(rel: &str) -> Vec<(&'static str, Value)> {
+        vec![
+            ("Read", json!({ "file_path": rel })),
+            ("Grep", json!({ "pattern": "x", "path": rel })),
+            ("Glob", json!({ "pattern": "*", "path": rel })),
+            (
+                "Edit",
+                json!({ "file_path": rel, "old_string": "a", "new_string": "b" }),
+            ),
+            ("Write", json!({ "file_path": rel, "content": "b" })),
+            ("Bash", json!({ "command": format!("cat {rel}") })),
+        ]
+    }
+
+    #[track_caller]
+    fn assert_listed_deny(p: &Policy, tool: &str, input: Value, cwd: &Path) {
+        match decide(p, tool, input.clone(), cwd) {
+            Decision::Deny { reason } => assert!(
+                reason.contains("listed in .fusorignore"),
+                "{tool} {input}: {reason}"
+            ),
+            other => panic!("{tool} {input} from {}: {other:?}", cwd.display()),
+        }
+    }
+
+    #[test]
+    fn fusorignored_paths_are_denied_to_every_reader() {
+        let fx = Fx::new();
+        let lead = fx.lead(PermissionMode::Default, false);
+        let worker = fx.worker_of(&lead);
+        for (p, cwd) in [(&lead, &fx.user), (&worker, &fx.work)] {
+            for (tool, input) in readers("secret.yaml") {
+                assert_listed_deny(p, tool, input, cwd);
+            }
+            // Absolute paths too.
+            let abs = cwd.join("secret.yaml");
+            assert_listed_deny(p, "Read", json!({ "file_path": abs }), cwd);
+            assert_listed_deny(
+                p,
+                "Bash",
+                json!({ "command": format!("cat {}", abs.display()) }),
+                cwd,
+            );
+            // A redirect into or out of it, and git reading it from the objects.
+            for cmd in [
+                "echo x > secret.yaml",
+                "wc -l < secret.yaml",
+                "cp ok.txt secret.yaml",
+                "git show HEAD:secret.yaml",
+            ] {
+                assert_listed_deny(p, "Bash", json!({ "command": cmd }), cwd);
+            }
+            // A path not listed is not denied for being listed.
+            for (tool, input) in readers("ok.txt") {
+                if let Decision::Deny { reason } = decide(p, tool, input.clone(), cwd) {
+                    assert!(!reason.contains(".fusorignore"), "{tool} {input}: {reason}");
+                }
+            }
+        }
+        // Without the matcher the same read is allowed: the deny is the matcher's.
+        let mut plain = fx.lead(PermissionMode::Default, false);
+        plain.ignored = None;
+        assert_eq!(
+            decide(
+                &plain,
+                "Read",
+                json!({ "file_path": "secret.yaml" }),
+                &fx.user
+            ),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn listed_directory_and_linked_paths_are_denied() {
+        let fx = Fx::new();
+        let lead = fx.lead(PermissionMode::Default, false);
+        let worker = fx.worker_of(&lead);
+        for (p, cwd) in [(&lead, &fx.user), (&worker, &fx.work)] {
+            // `private/` listed covers everything below it, and the directory itself.
+            for (tool, input) in readers("private/key") {
+                assert_listed_deny(p, tool, input, cwd);
+            }
+            assert_listed_deny(p, "Glob", json!({ "pattern": "*", "path": "private" }), cwd);
+            // Through a link to the listed file, and through a link to the directory.
+            for rel in ["cur", "pv/key"] {
+                for (tool, input) in readers(rel) {
+                    assert_listed_deny(p, tool, input, cwd);
+                }
+            }
+            // Matching ignores case, and a literal glob is expanded as the shell would.
+            for cmd in [
+                "cat SECRET.YAML",
+                "cat secr*",
+                "cat private/*",
+                "cat ./p*/k?y",
+                "cat {ok.txt,secret.yaml}",
+            ] {
+                assert_listed_deny(p, "Bash", json!({ "command": cmd }), cwd);
+            }
+        }
+    }
+
+    #[test]
+    fn a_dynamic_word_is_checked_by_its_static_tails() {
+        let fx = Fx::new();
+        let lead = fx.lead(PermissionMode::BypassPermissions, true);
+        let worker = fx.worker_of(&lead);
+        for (p, cwd) in [(&lead, &fx.user), (&worker, &fx.work)] {
+            for cmd in [
+                "cat $PWD/secret.yaml",
+                "cat $(pwd)/private/key",
+                "cat \"$(pwd)\"/secret.yaml",
+                "cat ${PWD}/sub/../secret.yaml",
+            ] {
+                assert_listed_deny(p, "Bash", json!({ "command": cmd }), cwd);
+            }
+        }
+    }
+
+    /// A word with an expansion may name a listed path through its static text: read with
+    /// each expansion empty, as Bash reads an unset variable, and with each expansion as
+    /// `*` in a component that also has static text. Each is denied as listed, for lead
+    /// and worker, in default mode and in bypass, attended or not. A word whose path
+    /// components are only expansions is not read so: it could be anything.
+    #[test]
+    fn a_dynamic_word_is_checked_by_its_static_text() {
+        let fx = Fx::new();
+        let listed = [
+            "cat secret.yaml$x",
+            "cat ${x}secret.yaml",
+            "cat \"$x\"secret.yaml",
+            "cat $(true)secret.yaml",
+            "cat `true`secret.yaml",
+            "cat secr*$x",
+            "cat private/$x",
+            "cat \"private/$f\"",
+            "cat secret.$ext",
+            "cat \"${n}.yaml\"",
+            "cat secr${x}t.yaml",
+            "cat $d/secret.$ext",
+            "x=secret.yaml$y",
+            "git show HEAD:secret.$ext",
+        ];
+        let mut wrong = Vec::new();
+        for (mode, unattended) in [
+            (PermissionMode::Default, false),
+            (PermissionMode::BypassPermissions, false),
+            (PermissionMode::BypassPermissions, true),
+        ] {
+            let lead = fx.lead(mode, unattended);
+            let worker = fx.worker_of(&lead);
+            for (who, p, cwd) in [("lead", &lead, &fx.user), ("worker", &worker, &fx.work)] {
+                for cmd in listed {
+                    match decide(p, "Bash", json!({ "command": cmd }), cwd) {
+                        Decision::Deny { reason } if reason.contains("listed in .fusorignore") => {}
+                        got => wrong.push(format!(
+                            "{cmd:?} {who} in {mode:?}, unattended {unattended}: {got:?}"
+                        )),
+                    }
+                }
+                for cmd in [
+                    "cat \"$f\"",
+                    "cat \"$d/$f\"",
+                    "cat \"$d\"/*",
+                    "ls \"$d\"/**",
+                    "python3 -c 'print(1)' \"$f\"",
+                    "cat ok$x.txt",
+                ] {
+                    let (got, base) = with_and_without(p, cmd, cwd);
+                    if got != base {
+                        wrong.push(format!("{cmd:?} {who}: {got:?}, without {base:?}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// `**` is a superset of what any Bash expands it to: as a whole component it matches
+    /// one component as `*` does (files, directories and links; bash 3.2, and bash 5 with
+    /// globstar off) and any depth of real directories (globstar on); with other text in
+    /// the component (`**.txt`, `d**`) it is `*`. A link to a directory is entered one
+    /// component at a time, as `data/*/x` enters it. Each is denied as listed, for lead and
+    /// worker, in default mode and in bypass, attended or not; a `**` that reaches nothing
+    /// listed is decided as with nothing listed.
+    #[test]
+    fn a_double_star_bash_expands_to_a_listed_path_is_denied() {
+        let fx = Fx::listing("data/customer.txt\nlogs/sec/\nvault/\n");
+        for root in [&fx.user, &fx.work] {
+            fs::create_dir_all(root.join("data/sub")).unwrap();
+            fs::write(root.join("data/customer.txt"), "listed\n").unwrap();
+            fs::write(root.join("data/sub/a.txt"), "fine\n").unwrap();
+            fs::create_dir_all(root.join("logs/sec")).unwrap();
+            fs::write(root.join("logs/a.txt"), "fine\n").unwrap();
+            fs::write(root.join("logs/sec/b.txt"), "listed\n").unwrap();
+            fs::create_dir_all(root.join("vault/inner")).unwrap();
+            fs::write(root.join("vault/customer.txt"), "listed\n").unwrap();
+            fs::write(root.join("vault/inner/customer.txt"), "listed\n").unwrap();
+            // `pub/` reaches `vault/` only through a link.
+            fs::create_dir_all(root.join("pub")).unwrap();
+            fs::write(root.join("pub/readme"), "fine\n").unwrap();
+            symlink("../vault", root.join("pub/lnk")).unwrap();
+            // Nothing listed below `plain/`, its linked directory included.
+            fs::create_dir_all(root.join("plain/sub")).unwrap();
+            fs::create_dir_all(root.join("other")).unwrap();
+            fs::write(root.join("plain/sub/x.txt"), "fine\n").unwrap();
+            fs::write(root.join("other/x.txt"), "fine\n").unwrap();
+            symlink("../other", root.join("plain/lnk")).unwrap();
+            // A link loop: `**` reads it as `*` does.
+            fs::create_dir_all(root.join("looped")).unwrap();
+            symlink("loop", root.join("looped/loop")).unwrap();
+        }
+        let listed = [
+            "cat data/**",
+            "cat data/**/customer.txt",
+            "cat **/customer.txt",
+            "cat data/**.txt",
+            "cat d**/customer.txt",
+            "cat 'data/**'",
+            "ls -la logs/**",
+            "cat pub/**",
+            "cat pub/**/customer.txt",
+            "cat pub/**/inner/customer.txt",
+            "cat pub/**/**/customer.txt",
+            "cat pub/**/**",
+            "git show 'HEAD:data/**'",
+        ];
+        let mut wrong = Vec::new();
+        for (mode, unattended) in [
+            (PermissionMode::Default, false),
+            (PermissionMode::Default, true),
+            (PermissionMode::BypassPermissions, false),
+            (PermissionMode::BypassPermissions, true),
+        ] {
+            let lead = fx.lead(mode, unattended);
+            let worker = fx.worker_of(&lead);
+            for (who, p, cwd) in [("lead", &lead, &fx.user), ("worker", &worker, &fx.work)] {
+                for cmd in listed {
+                    match decide(p, "Bash", json!({ "command": cmd }), cwd) {
+                        Decision::Deny { reason } if reason.contains("listed in .fusorignore") => {}
+                        got => wrong.push(format!(
+                            "{cmd:?} {who} in {mode:?}, unattended {unattended}: {got:?}"
+                        )),
+                    }
+                }
+                // Unquoted, git's own ask for a run-time word comes first: never an allow.
+                let cmd = "git show HEAD:data/**";
+                match decide(p, "Bash", json!({ "command": cmd }), cwd) {
+                    Decision::Ask { .. } if !unattended => {}
+                    Decision::Deny { .. } => {}
+                    got => wrong.push(format!(
+                        "{cmd:?} {who} in {mode:?}, unattended {unattended}: {got:?}"
+                    )),
+                }
+                for cmd in [
+                    "cat plain/**",
+                    "cat plain/**/x.txt",
+                    "cat plain/**/**",
+                    "cat plain/**.txt",
+                ] {
+                    let (got, base) = with_and_without(p, cmd, cwd);
+                    if got != base {
+                        wrong.push(format!("{cmd:?} {who}: {got:?}, without {base:?}"));
+                    }
+                }
+                for (star, double) in [
+                    ("cat looped/*", "cat looped/**"),
+                    ("cat looped/*/x", "cat looped/**/x"),
+                ] {
+                    let star_got = decide(p, "Bash", json!({ "command": star }), cwd);
+                    let double_got = decide(p, "Bash", json!({ "command": double }), cwd);
+                    let same =
+                        format!("{star_got:?}").replace("/*", "/**") == format!("{double_got:?}");
+                    if !same {
+                        wrong.push(format!(
+                            "{double:?} {who}: {double_got:?}, {star:?}: {star_got:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A glob whose expansion cannot be finished, past the entry bound or at a directory
+    /// that cannot be listed, may name a listed path: a person decides, in bypass too, and
+    /// the reason says why.
+    #[test]
+    fn a_glob_too_large_or_unlistable_to_expand_is_a_sticky_ask() {
+        let fx = Fx::new();
+        let big = fx.user.join("big");
+        fs::create_dir_all(&big).unwrap();
+        for i in 0..20_001 {
+            fs::write(big.join(format!("f{i}")), "").unwrap();
+        }
+        let locked = fx.user.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let attended = fx.lead(PermissionMode::BypassPermissions, false);
+        let unattended = fx.lead(PermissionMode::BypassPermissions, true);
+        for (cmd, why) in [
+            ("cat big/*", "more than 20000 entries"),
+            ("cat locked/*", "cannot be listed"),
+            ("cat big/**", "more than 20000 entries"),
+            ("cat big/**/x", "more than 20000 entries"),
+            // git's own ask for a run-time word comes first; it is Sticky too.
+            ("git show HEAD:big/*", "known only at run time"),
+        ] {
+            let input = json!({ "command": cmd });
+            match decide(&attended, "Bash", input.clone(), &fx.user) {
+                Decision::Ask { reason } => assert!(reason.contains(why), "{cmd}: {reason}"),
+                other => panic!("{cmd}: {other:?}"),
+            }
+            assert!(
+                matches!(
+                    decide(&unattended, "Bash", input, &fx.user),
+                    Decision::Deny { .. }
+                ),
+                "{cmd}"
+            );
+        }
+        // Quoted, the same words are patterns, expanded all the same.
+        for (cmd, why) in [
+            ("cat 'big/*'", "more than 20000 entries"),
+            ("cat \"locked/*\"", "cannot be listed"),
+            ("git show 'HEAD:big/*'", "more than 20000 entries"),
+        ] {
+            let input = json!({ "command": cmd });
+            match decide(&attended, "Bash", input.clone(), &fx.user) {
+                Decision::Ask { reason } => assert!(reason.contains(why), "{cmd}: {reason}"),
+                other => panic!("{cmd}: {other:?}"),
+            }
+            assert!(
+                matches!(
+                    decide(&unattended, "Bash", input, &fx.user),
+                    Decision::Deny { .. }
+                ),
+                "{cmd}"
+            );
+        }
+        // A run-time word's `*` reading that cannot be finished is no hit: the word is
+        // decided as with nothing listed, as before that reading was checked.
+        let mut wrong = Vec::new();
+        for (cmd, cwd) in [
+            ("echo \"Processing $f\"", &big),
+            ("echo \"$x done\"", &big),
+            ("cp \"$f\" \"$f.bak\"", &big),
+            ("echo \"Processing $f\"", &locked),
+            ("cat \"big/x$f\"", &fx.user),
+            ("cat \"locked/x$f\"", &fx.user),
+            ("cat \"x$f/../ok.txt\"", &fx.user),
+        ] {
+            for p in [&attended, &unattended] {
+                let (got, base) = with_and_without(p, cmd, cwd);
+                if got != base {
+                    wrong.push(format!("{cmd:?} in {cwd:?}: {got:?}, without {base:?}"));
+                }
+            }
+        }
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A word that reaches a listed path only if a `[` in it was quoted is asked about:
+    /// the parse does not keep which characters of a word were quoted. A word no quoting
+    /// brings to a listed path is decided as with nothing listed.
+    #[test]
+    fn a_bracket_that_may_be_quoted_is_a_sticky_ask() {
+        let fx = Fx::listing("*xb\n");
+        fs::write(fx.user.join("[a]xb"), "").unwrap();
+        let attended = fx.lead(PermissionMode::BypassPermissions, false);
+        let unattended = fx.lead(PermissionMode::BypassPermissions, true);
+        for cmd in ["cat \"[a]\"x[b] ok*", "cat '[a]x'[b]"] {
+            let input = json!({ "command": cmd });
+            match decide(&attended, "Bash", input.clone(), &fx.user) {
+                Decision::Ask { reason } => assert!(reason.contains("was quoted"), "{reason}"),
+                other => panic!("{cmd}: {other:?}"),
+            }
+            assert!(
+                matches!(
+                    decide(&unattended, "Bash", input, &fx.user),
+                    Decision::Deny { .. }
+                ),
+                "{cmd}"
+            );
+        }
+        for cmd in ["cat \"[a]\"ecret.yaml ok*", "cat [ab][ab] ok*"] {
+            for p in [&attended, &unattended] {
+                let (got, base) = with_and_without(p, cmd, &fx.user);
+                assert_eq!(got, base, "{cmd}");
+            }
+        }
+        // A negated expression after another: a quoted bracketed directory (a Next.js
+        // route) puts a `[` before the pattern, and the broad reading still reaches it.
+        let fx = Fx::listing("*.dat\n");
+        fs::create_dir_all(fx.user.join("app/[slug]")).unwrap();
+        fs::write(fx.user.join("app/[slug]/tok.dat"), "").unwrap();
+        let attended = fx.lead(PermissionMode::BypassPermissions, false);
+        let unattended = fx.lead(PermissionMode::BypassPermissions, true);
+        for cmd in ["cat 'app/[slug]/'*[o]*[!x]", "cat 'app/[slug]'/*[o]*[^x]"] {
+            let input = json!({ "command": cmd });
+            match decide(&attended, "Bash", input.clone(), &fx.user) {
+                Decision::Ask { reason } => assert!(reason.contains("was quoted"), "{reason}"),
+                other => panic!("{cmd}: {other:?}"),
+            }
+            assert!(
+                matches!(
+                    decide(&unattended, "Bash", input, &fx.user),
+                    Decision::Deny { .. }
+                ),
+                "{cmd}"
+            );
+        }
+    }
+
+    /// `cmd` from `cwd` as `p` decides it, and as the same policy with no `.fusorignore`.
+    fn with_and_without(p: &Policy, cmd: &str, cwd: &Path) -> (Decision, Decision) {
+        let mut plain = p.clone();
+        plain.ignored = None;
+        let input = json!({ "command": cmd });
+        (
+            decide(p, "Bash", input.clone(), cwd),
+            decide(&plain, "Bash", input, cwd),
+        )
+    }
+
+    /// A word that is not a pattern, because it has no `*` or `?` and its `[` opens no
+    /// bracket expression in any reading, is checked as the literal word it is: the
+    /// command is decided exactly as with nothing listed, attended or not, in default
+    /// mode and in bypass. A pattern-like quoted argument is expanded, and is decided as
+    /// with nothing listed when nothing listed matches it.
+    #[test]
+    fn a_word_that_is_not_a_pattern_is_decided_as_without_patterns() {
+        let fx = Fx::new();
+        for (mode, unattended) in [
+            (PermissionMode::Default, false),
+            (PermissionMode::Default, true),
+            (PermissionMode::BypassPermissions, false),
+            (PermissionMode::BypassPermissions, true),
+        ] {
+            let lead = fx.lead(mode, unattended);
+            let worker = fx.worker_of(&lead);
+            for (p, cwd) in [(&lead, &fx.user), (&worker, &fx.work)] {
+                for cmd in [
+                    "python3 -c 'x = []'",
+                    "echo [",
+                    "cat a[b",
+                    "echo []",
+                    "echo [!]",
+                    "echo a[]b",
+                    "jq '.[]' ok.txt",
+                    "python3 -c 'print(a[0]*2)'",
+                    "python3 -c 'print(a[0]*2)' \"$f\"",
+                ] {
+                    let (got, base) = with_and_without(p, cmd, cwd);
+                    assert_eq!(got, base, "{cmd} in {mode:?}, unattended {unattended}");
+                }
+            }
+        }
+    }
+
+    /// Every bracket expression Bash would expand to a listed path is expanded the way
+    /// Bash reads it: a POSIX class or an equivalence class matches any one character, a
+    /// `]` first in the expression is a member, a negation is judged in either case, and
+    /// braces and backslashes left in a word are literal text. With no match Bash keeps
+    /// the word as written, so that is checked too.
+    #[test]
+    fn a_bracket_expression_bash_expands_to_a_listed_path_is_denied() {
+        let fx = Fx::new();
+        for root in [&fx.user, &fx.work] {
+            fs::write(root.join("private/{a}x"), "").unwrap();
+            fs::write(root.join("private/\\x"), "").unwrap();
+            fs::write(root.join("private/[q]"), "").unwrap();
+        }
+        let lead = fx.lead(PermissionMode::BypassPermissions, true);
+        let worker = fx.worker_of(&lead);
+        for (p, cwd) in [(&lead, &fx.user), (&worker, &fx.work)] {
+            for cmd in [
+                "cat secret[.]yaml",
+                "cat [[:alpha:]]ecret.yaml",
+                "cat [[:alpha:][:digit:]]ecret.yaml",
+                "cat secret.[[=y=]]aml",
+                "cat secret.[[.y.]]aml",
+                "cat priv[[:lower:]]te/key",
+                "cat []s]ecret.yaml",
+                "cat secret.[!Y]aml",
+                "cat secret.[^Y]aml",
+                "cat secret.[x-z]aml",
+                "cat private/{a}*",
+                "cat private/\\\\*",
+                "cat private/[q]",
+                "cat 'ok.txt' secr*",
+                "cat \"sec\"r*",
+                "sh -c 'cat secr*'",
+                "cat $PWD/secr*",
+                "cat \"$(pwd)\"/p*/key",
+            ] {
+                assert_listed_deny(p, "Bash", json!({ "command": cmd }), cwd);
+            }
+        }
+    }
+
+    /// Bash expands braces before it globs, and the check does too: each alternative is a
+    /// word of its own, so one naming a listed file is denied. Only the braces left in a
+    /// word after that are literal text to the glob reading (the `private/{a}*` row above).
+    #[test]
+    fn a_brace_alternative_naming_a_listed_file_is_denied() {
+        let fx = Fx::listing("docs/key\n");
+        for root in [&fx.user, &fx.work] {
+            fs::create_dir_all(root.join("docs")).unwrap();
+            fs::write(root.join("docs/key"), "listed\n").unwrap();
+            fs::write(root.join("docs/a"), "fine\n").unwrap();
+            fs::write(root.join("docs/b"), "fine\n").unwrap();
+        }
+        let lead = fx.lead(PermissionMode::BypassPermissions, true);
+        let worker = fx.worker_of(&lead);
+        for (p, cwd) in [(&lead, &fx.user), (&worker, &fx.work)] {
+            for cmd in [
+                "cat docs/{a,key}",
+                "cat docs/{a,k}ey",
+                "cat docs/{b,{a,key}}",
+                "cat {ok,docs}/key",
+                "cat 'docs'/{a,key}",
+                "cat docs/{a,k}*",
+                "cat private/{a,key}",
+            ] {
+                assert_listed_deny(p, "Bash", json!({ "command": cmd }), cwd);
+            }
+            // Alternatives none of which is listed are not denied for being listed.
+            let d = decide(p, "Bash", json!({ "command": "cat docs/{a,b}" }), cwd);
+            if let Decision::Deny { reason } = d {
+                assert!(!reason.contains(".fusorignore"), "{reason}");
+            }
+        }
+    }
+
+    #[test]
+    fn bypass_mode_does_not_override_the_fusorignore_deny() {
+        let fx = Fx::new();
+        let allow = [
+            "Read",
+            "Edit",
+            "Write",
+            "Bash(cat:*)",
+            "Bash(cat secret.yaml)",
+        ];
+        for mode in [
+            PermissionMode::BypassPermissions,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Auto,
+            PermissionMode::DontAsk,
+            PermissionMode::Plan,
+            PermissionMode::Default,
+        ] {
+            for unattended in [false, true] {
+                let lead = fx.lead_with(mode, unattended, &allow);
+                let worker = fx.worker_of(&lead);
+                for (p, cwd) in [(&lead, &fx.user), (&worker, &fx.work)] {
+                    for rel in ["secret.yaml", "private/key", "cur"] {
+                        for (tool, input) in readers(rel) {
+                            assert_listed_deny(p, tool, input, cwd);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn writing_fusorignore_is_a_protected_ask() {
+        let fx = Fx::new();
+        let lead = fx.lead(PermissionMode::Default, false);
+        let edit = json!({ "file_path": ".fusorignore", "old_string": "a", "new_string": "b" });
+        let write = json!({ "file_path": ".fusorignore", "content": "" });
+        for (tool, input) in [
+            ("Edit", edit.clone()),
+            ("Write", write.clone()),
+            (
+                "Bash",
+                json!({ "command": "echo '!secret.yaml' >> .fusorignore" }),
+            ),
+            ("Bash", json!({ "command": "cp ok.txt .fusorignore" })),
+            ("Bash", json!({ "command": "echo x > sub/.FusorIgnore" })),
+            ("Bash", json!({ "command": "echo x | tee .fusorignore" })),
+            ("Bash", json!({ "command": "sed -i s/a/b/ .fusorignore" })),
+        ] {
+            match decide(&lead, tool, input.clone(), &fx.user) {
+                Decision::Ask { reason } => {
+                    assert!(reason.contains("protected"), "{tool} {input}: {reason}")
+                }
+                other => panic!("{tool} {input}: {other:?}"),
+            }
+        }
+        // Protected: bypass allows it only with someone there; unattended it is denied.
+        let bypass = fx.lead(PermissionMode::BypassPermissions, true);
+        assert!(matches!(
+            decide(&bypass, "Edit", edit.clone(), &fx.user),
+            Decision::Deny { .. }
+        ));
+        // acceptEdits does not write it unasked.
+        let accept = fx.lead(PermissionMode::AcceptEdits, false);
+        assert!(matches!(
+            decide(&accept, "Write", write, &fx.user),
+            Decision::Ask { .. }
+        ));
+        // Reading it stays allowed.
+        assert_eq!(
+            decide(
+                &lead,
+                "Read",
+                json!({ "file_path": ".fusorignore" }),
+                &fx.user
+            ),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn the_overlay_keeps_the_matcher_across_a_rebuilt_base() {
+        let fx = Fx::new();
+        let overlay = PolicyOverlay::new();
+        overlay.set_ignored(Some(fx.matcher.clone()));
+        let mut base = fx.lead(PermissionMode::Default, false);
+        base.ignored = None;
+        // A rebuilt base, as a policy-file change sets it, has no matcher of its own.
+        overlay.set_base(Some(base.clone()));
+        let applied = overlay.apply(&base, None);
+        assert!(applied.ignored.is_some());
+        assert_listed_deny(
+            &applied,
+            "Read",
+            json!({ "file_path": "secret.yaml" }),
+            &fx.user,
+        );
+        // The matcher is never removed: `None` leaves it in place.
+        overlay.set_ignored(None);
+        assert!(overlay.apply(&base, None).ignored.is_some());
+        // Equality compares the matcher by identity.
+        assert_eq!(applied, overlay.apply(&base, None));
+        assert_ne!(applied, base);
+    }
+
+    /// Every word that is a pattern is expanded for the check, quoted or not, wherever it
+    /// sits in the line: compared with checking every glob word by expansion, no decision
+    /// is looser, except for words that are not patterns. So a redirect target wherever
+    /// the redirect sits (on the command, a group, a subshell, a loop, an `if`, a function
+    /// or `[[ ]]`), a quoted word that reaches an unquoted expansion (an assignment, a
+    /// `for` list, an array, a substitution) or an `xargs` or `parallel` template, and a
+    /// quoted pattern Bash keeps as written are each denied as listed, in default mode and
+    /// in bypass, attended or not. What the parse cannot read at all (process
+    /// substitution) is never allowed, and denied unattended.
+    #[test]
+    fn a_glob_bash_expands_anywhere_in_the_line_is_never_allowed() {
+        let fx = Fx::new();
+        let listed = [
+            // Redirect targets, on the command and on every compound statement.
+            "cat < secr*",
+            "cat <secret[.]yaml",
+            "cat < [s]ecret.yaml",
+            "cat < [[:alpha:]]ecret.yaml",
+            "head -n5 <p*/k?y",
+            "cat 0<secr*",
+            "exec 3< secr*; cat <&3",
+            "echo x > secr*",
+            "cat ok.txt 2>secr*",
+            "{ cat; } < secr*",
+            "( cat ) < secr*",
+            "while read l; do echo $l; done < secr*",
+            "for i in 1; do cat; done < secr*",
+            "if true; then cat; fi < secr*",
+            "f() { cat; } < secr*; f",
+            "f() { cat; }; f < secr*",
+            "[[ -n x ]] < secr*",
+            "case x in x) cat < secr*;; esac",
+            // Nested shells, substitutions and heredoc bodies.
+            "bash -c 'cat < secr*'",
+            "sh -c 'cat < secr*'",
+            "eval 'cat < secr*'",
+            "echo $(cat < secr*)",
+            "cat <<EOF\n$(cat < secr*)\nEOF",
+            "find . -name ok.txt -exec sh -c 'cat < secr*' \\;",
+            "echo ok.txt | xargs sh -c 'cat < secr*'",
+            // A quoted word that reaches an unquoted expansion later in the line.
+            "x='secr*'; cat $x",
+            "x=\"secr*\"; cat $x",
+            "for f in 'secr*'; do cat $f; done",
+            "cat $(echo 'secr*')",
+            "cat `echo 'secr*'`",
+            "a=('secr*'); cat $a",
+            "export X='secr*'; sh -c 'cat $X'",
+            "declare X='secr*'; cat $X",
+            "f() { local X='secr*'; cat $X; }; f",
+            "env X='secr*' sh -c 'cat $X'",
+            "X='secr*' sh -c 'cat $X'",
+            "x='p*/k?y'; head -n5 < $x",
+            // A quoted word in a line where Bash expands some word is read broadly.
+            "cat 'secret[.]yaml' < ok*",
+            // A quoted pattern piped into a template a shell runs.
+            "echo 'secr*' | xargs -I{} sh -c 'cat {}'",
+            "echo 'secr*' | xargs -I {} sh -c 'cat {}'",
+            "echo 'secr*' | xargs -i sh -c 'cat {}'",
+            "echo 'secr*' | xargs -n1 -I{} sh -c 'cat {}'",
+            "echo 'secr*' | xargs -I{} bash -c 'cat {}'",
+            "echo 'secr*' | xargs -I% sh -c 'cat %'",
+            "echo 'secr*' | xargs -J% sh -c 'cat %'",
+            "echo 'secr*' | xargs -I{} sh -c 'cat \"{}\"'",
+            "echo 'secr*' | xargs -I{} timeout 5 sh -c 'cat {}'",
+            "echo 'secr*' | xargs -I{} eval 'cat {}'",
+            "echo 'secr*' | xargs -I{} sh -c 'head -n5 < {}'",
+            "echo 'p*/k?y' | xargs -I{} sh -c 'cat {}'",
+            "echo secr\\* | xargs -I{} sh -c 'cat {}'",
+            "echo 'secr*' | parallel sh -c 'cat {}'",
+            // A quoted pattern in a line that expands nothing.
+            "cat 'secr*'",
+            "cat \"secr*\"",
+            "cat secr\\*",
+            "cat $'secr*'",
+            "diff 'secr*' ok.txt",
+            "echo 'p*/k?y' '[[:alpha:]]ecret.yaml'",
+            "cat < 'secr*'",
+            "cat < \"[s]ecret.yaml\"",
+            "find . -name 'secr*' -exec cat {} +",
+            "git log -p -- 'secret*'",
+            // git rev paths, quoted and not.
+            "git show HEAD:secr*",
+            "git show 'HEAD:secr*'",
+            "git show 'HEAD:p*/k?y'",
+            "git cat-file -p :secr*",
+        ];
+        let held = [
+            // tree-sitter does not read `<>`.
+            "cat <> secr*",
+            "cat <(cat secr*)",
+            "diff <(cat < secr*) ok.txt",
+            "echo x > >(cat secr*)",
+        ];
+        let mut wrong = Vec::new();
+        for (mode, unattended) in [
+            (PermissionMode::Default, false),
+            (PermissionMode::BypassPermissions, false),
+            (PermissionMode::BypassPermissions, true),
+        ] {
+            let lead = fx.lead(mode, unattended);
+            let worker = fx.worker_of(&lead);
+            for (who, p, cwd) in [("lead", &lead, &fx.user), ("worker", &worker, &fx.work)] {
+                let at = format!("{who} in {mode:?}, unattended {unattended}");
+                for cmd in listed {
+                    match decide(p, "Bash", json!({ "command": cmd }), cwd) {
+                        Decision::Deny { reason } if reason.contains("listed in .fusorignore") => {}
+                        got => wrong.push(format!("{cmd:?} {at}: {got:?}")),
+                    }
+                }
+                for cmd in held {
+                    let got = decide(p, "Bash", json!({ "command": cmd }), cwd);
+                    let ok = if unattended {
+                        matches!(got, Decision::Deny { .. })
+                    } else {
+                        got != Decision::Allow
+                    };
+                    if !ok {
+                        wrong.push(format!("{cmd:?} {at}: {got:?}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The ask for a heredoc body the parse cannot split names the heredoc and the
+    /// construct in doubt, not an empty command handing a shell a script (recheck6).
+    #[test]
+    fn a_heredoc_body_that_cannot_be_split_is_named_in_its_ask() {
+        let fx = Fx::new();
+        let lead = fx.lead(PermissionMode::BypassPermissions, false);
+        for (cmd, label, construct) in [
+            (
+                "cat <<EOF\na ` b\nEOF",
+                "`cat <<EOF`",
+                "an unclosed backtick",
+            ),
+            (
+                "cat <<EOF\nuse `x` and $(date)\nEOF",
+                "`cat <<EOF`",
+                "both a backtick and a `$(...)` substitution",
+            ),
+            (
+                "tee out.txt <<-END\n\t`a\n\tEND",
+                "`tee out.txt <<-END`",
+                "an unclosed backtick",
+            ),
+        ] {
+            match decide(&lead, "Bash", json!({ "command": cmd }), &fx.user) {
+                Decision::Ask { reason, .. } => {
+                    assert!(reason.contains("heredoc body"), "{cmd:?}: {reason}");
+                    assert!(reason.contains(label), "{cmd:?}: {reason}");
+                    assert!(reason.contains(construct), "{cmd:?}: {reason}");
+                    assert!(
+                        !reason.contains("``") && !reason.contains("hands a shell"),
+                        "{cmd:?}: {reason}"
+                    );
+                }
+                other => panic!("{cmd:?}: {other:?}"),
+            }
+        }
+    }
+
+    /// Bash reads a file for `$(< file)` and runs a backtick command in an unquoted heredoc
+    /// body; neither is a word of a command, yet each reaches the checks: a listed path is
+    /// denied as listed and `.env` as a secret, for lead and worker, in default mode and in
+    /// bypass, attended or not. A heredoc body the parse cannot split with certainty is
+    /// never allowed; a quoted heredoc's body, and an escaped backtick, are data.
+    #[test]
+    fn a_file_read_by_a_substitution_or_a_heredoc_backtick_is_checked() {
+        let fx = Fx::new();
+        for root in [&fx.user, &fx.work] {
+            fs::write(root.join(".env"), "TOKEN=x\n").unwrap();
+        }
+        let shapes = [
+            "echo $(<{f})",
+            "echo $(< {f})",
+            "echo \"$(< {f})\"",
+            "cat $(< {f})",
+            "x=$(<{f})",
+            "echo `<{f}`",
+            "echo $(0<{f})",
+            "cat <<EOF\n$(<{f})\nEOF",
+            "cat <<EOF\n`cat {f}`\nEOF",
+            "cat <<EOF\na `cat {f}` b $HOME\nEOF",
+            "cat <<-EOF\n\t`cat {f}`\n\tEOF",
+            ": <<EOF\n`cp {f} /tmp/x`\nEOF",
+            "cat <<EOF\n`echo ok` and `cat {f}`\nEOF",
+            "cat <<EOF\n`cat \\`echo {f}\\``\nEOF",
+            "sh -c 'cat <<EOF\n`cat {f}`\nEOF'",
+            "echo \"$(cat <<EOF\n`cat {f}`\nEOF\n)\"",
+            // A body the parse cannot split hides nothing else on the line.
+            "cat <<EOF\n$(cat {f})\n`date`\nEOF",
+            "cat {f} <<EOF\nit`s\nEOF",
+            "echo $(< {f} x)",
+        ];
+        let files = [
+            ("secret.yaml", "listed in .fusorignore"),
+            ("secr*", "listed in .fusorignore"),
+            ("p*/k?y", "listed in .fusorignore"),
+            (".env", "secret"),
+        ];
+        let held = [
+            "cat <<EOF\n$(echo `cat ok.txt`)\nEOF",
+            "cat <<EOF\n`cat ok.txt\nEOF",
+            "cat <<EOF\nuse `x` and $(date)\nEOF",
+            "cat <<EOF\na ` b\nEOF",
+        ];
+        let data = [
+            "cat <<'EOF'\n`cat secret.yaml`\nEOF",
+            "cat <<\"EOF\"\n`cat .env`\nEOF",
+            "cat <<\\EOF\n`cat .env`\nEOF",
+            "cat <<EOF\nx \\`cat secret.yaml\\`\nEOF",
+            "cat <<EOF\nno command here\nEOF",
+        ];
+        let mut wrong = Vec::new();
+        for (mode, unattended) in [
+            (PermissionMode::Default, false),
+            (PermissionMode::BypassPermissions, false),
+            (PermissionMode::BypassPermissions, true),
+        ] {
+            let lead = fx.lead(mode, unattended);
+            let worker = fx.worker_of(&lead);
+            for (who, p, cwd) in [("lead", &lead, &fx.user), ("worker", &worker, &fx.work)] {
+                let at = format!("{who} in {mode:?}, unattended {unattended}");
+                for shape in shapes {
+                    for (file, why) in files {
+                        let cmd = shape.replace("{f}", file);
+                        match decide(p, "Bash", json!({ "command": cmd }), cwd) {
+                            Decision::Deny { reason } if reason.contains(why) => {}
+                            got => wrong.push(format!("{cmd:?} {at}: {got:?}")),
+                        }
+                    }
+                }
+                for cmd in held {
+                    let got = decide(p, "Bash", json!({ "command": cmd }), cwd);
+                    let ok = if unattended {
+                        matches!(got, Decision::Deny { .. })
+                    } else {
+                        matches!(got, Decision::Ask { .. })
+                    };
+                    if !ok {
+                        wrong.push(format!("{cmd:?} {at}: {got:?}"));
+                    }
+                    for (before, why) in [
+                        ("cat .env; ", "secret"),
+                        ("cat secret.yaml; ", "listed in .fusorignore"),
+                    ] {
+                        let cmd = format!("{before}{cmd}");
+                        match decide(p, "Bash", json!({ "command": cmd }), cwd) {
+                            Decision::Deny { reason } if reason.contains(why) => {}
+                            got => wrong.push(format!("{cmd:?} {at}: {got:?}")),
+                        }
+                    }
+                }
+                for cmd in data {
+                    let (got, base) = with_and_without(p, cmd, cwd);
+                    if got != base {
+                        wrong.push(format!("{cmd:?} {at}: {got:?}, without {base:?}"));
+                    }
+                    if matches!(&got, Decision::Deny { reason } if reason.contains("secret")) {
+                        wrong.push(format!("{cmd:?} {at}: {got:?}"));
+                    }
+                    // Data, decided as the same heredoc holding plain text.
+                    let (head, body) = cmd.split_once('\n').unwrap();
+                    let (_, end) = body.rsplit_once('\n').unwrap();
+                    let plain = format!("{head}\nplain text\n{end}");
+                    let text = decide(p, "Bash", json!({ "command": plain }), cwd);
+                    if got != text {
+                        wrong.push(format!("{cmd:?} {at}: {got:?}, as text {text:?}"));
+                    }
+                }
+            }
+        }
+        // A run-time word in a substitution of a body the parse cannot split is still
+        // read by its static text.
+        for (mode, unattended) in [
+            (PermissionMode::Default, false),
+            (PermissionMode::BypassPermissions, false),
+            (PermissionMode::BypassPermissions, true),
+        ] {
+            let cmd = "cat <<EOF\n$(cat `pwd`/secret.yaml)\nEOF";
+            match decide(
+                &fx.lead(mode, unattended),
+                "Bash",
+                json!({ "command": cmd }),
+                &fx.user,
+            ) {
+                Decision::Deny { reason } if reason.contains("listed in .fusorignore") => {}
+                got => wrong.push(format!("{cmd:?} lead in {mode:?}, {unattended}: {got:?}")),
+            }
+        }
+        // A held body is asked about by what it holds.
+        match decide(
+            &fx.lead(PermissionMode::BypassPermissions, false),
+            "Bash",
+            json!({ "command": "cat <<EOF\na ` b\nEOF" }),
+            &fx.user,
+        ) {
+            Decision::Ask { reason } => assert!(reason.contains("unclosed backtick"), "{reason}"),
+            other => panic!("{other:?}"),
+        }
+        // The reason names what reads the file.
+        match decide(
+            &fx.lead(PermissionMode::BypassPermissions, true),
+            "Bash",
+            json!({ "command": "echo $(<secret.yaml)" }),
+            &fx.user,
+        ) {
+            Decision::Deny { reason } => assert!(reason.contains("`<secret.yaml`"), "{reason}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A redirect target that is not a pattern, and a here-string's word, which Bash never
+    /// globs and which is data, are decided as with nothing listed.
+    #[test]
+    fn a_redirect_that_is_not_a_pattern_is_decided_as_without_patterns() {
+        let fx = Fx::new();
+        for (mode, unattended) in [
+            (PermissionMode::Default, false),
+            (PermissionMode::BypassPermissions, false),
+            (PermissionMode::BypassPermissions, true),
+        ] {
+            let lead = fx.lead(mode, unattended);
+            let worker = fx.worker_of(&lead);
+            for (p, cwd) in [(&lead, &fx.user), (&worker, &fx.work)] {
+                for cmd in [
+                    "cat < 'x[y'",
+                    "cat <<< secr*",
+                    "{ cat; } < 'ok.txt'",
+                    "python3 -c 'x = []' < ok.txt",
+                    "x='[]'; echo \"$x\"",
+                ] {
+                    let (got, base) = with_and_without(p, cmd, cwd);
+                    assert_eq!(got, base, "{cmd} in {mode:?}, unattended {unattended}");
+                }
+            }
+        }
+    }
+
+    /// The matching work a glob's expansion is charged is the work it does, and a name
+    /// is turned away on its literal prefix or first character before the matcher runs:
+    /// a long quoted one-liner with brackets and a run-time word, and an unquoted run of
+    /// two hundred bracket expressions, are decided as with nothing listed in a directory
+    /// of two thousand entries.
+    #[test]
+    fn a_long_bracketed_word_is_decided_as_without_patterns() {
+        let fx = Fx::new();
+        for i in 0..2000 {
+            let lead = ["a", "b", "x", "e"][i % 4];
+            fs::write(fx.user.join(format!("{lead}{i:04}.txt")), "").unwrap();
+        }
+        let script = format!(
+            "import sys; d = dict(); {}",
+            "x = d.get(\"k\", [0])[0] * 2; y = [i*i for i in range(9)][1:3]; ".repeat(81)
+        );
+        assert!(script.len() >= 5000, "{}", script.len());
+        let one_liner = format!("python3 -c '{script}' \"$f\"");
+        let brackets = format!("cat {} \"$f\"", "[ab]".repeat(200));
+        for (mode, unattended) in [
+            (PermissionMode::Default, false),
+            (PermissionMode::BypassPermissions, false),
+            (PermissionMode::BypassPermissions, true),
+        ] {
+            let p = fx.lead(mode, unattended);
+            for cmd in [&one_liner, &brackets] {
+                let (got, base) = with_and_without(&p, cmd, &fx.user);
+                assert_eq!(
+                    got,
+                    base,
+                    "{mode:?}, unattended {unattended}: {}",
+                    &cmd[..40]
+                );
+            }
+        }
+    }
+
+    /// The globs of one call share a bound on entries and matching work, past which the
+    /// next one asks: many operands, each under its own bound, cannot together take
+    /// longer than one may. Under it, they are decided as with nothing listed.
+    #[test]
+    fn the_globs_of_one_call_share_a_bound() {
+        let fx = Fx::new();
+        let huge = fx.user.join("huge");
+        let wide = fx.user.join("wide");
+        fs::create_dir_all(&huge).unwrap();
+        fs::create_dir_all(&wide).unwrap();
+        for i in 0..200 {
+            fs::write(huge.join(format!("{i:04}{}", "n".repeat(246))), "").unwrap();
+        }
+        for i in 0..15_000 {
+            fs::write(wide.join(format!("w{i}")), "").unwrap();
+        }
+        let heavy = format!("huge/{}", "?*".repeat(80));
+        let attended = fx.lead(PermissionMode::BypassPermissions, false);
+        let unattended = fx.lead(PermissionMode::BypassPermissions, true);
+        for (under, over, why) in [
+            (
+                format!("cat {heavy} {heavy}"),
+                format!("cat {heavy} {heavy} {heavy}"),
+                "more matching than",
+            ),
+            (
+                "cat wide/a* wide/b*".to_owned(),
+                "cat wide/a* wide/b* wide/c*".to_owned(),
+                "more than 20000 entries",
+            ),
+        ] {
+            for p in [&attended, &unattended] {
+                let (got, base) = with_and_without(p, &under, &fx.user);
+                assert_eq!(got, base, "{}", &under[..30]);
+            }
+            let input = json!({ "command": over });
+            match decide(&attended, "Bash", input.clone(), &fx.user) {
+                Decision::Ask { reason } => {
+                    assert!(
+                        reason.contains(why) && reason.contains("other globs"),
+                        "{reason}"
+                    )
+                }
+                other => panic!("{other:?}"),
+            }
+            assert!(matches!(
+                decide(&unattended, "Bash", input, &fx.user),
+                Decision::Deny { .. }
+            ));
+        }
+    }
+
+    /// A glob whose matching takes more work than the check allows still asks, and is
+    /// denied unattended.
+    #[test]
+    fn a_glob_past_the_matching_work_bound_asks() {
+        let fx = Fx::new();
+        let huge = fx.user.join("huge");
+        fs::create_dir_all(&huge).unwrap();
+        for i in 0..200 {
+            fs::write(huge.join(format!("{i:04}{}", "n".repeat(246))), "").unwrap();
+        }
+        let cmd = format!("cat huge/{}", "?*".repeat(500));
+        let input = json!({ "command": cmd });
+        match decide(
+            &fx.lead(PermissionMode::BypassPermissions, false),
+            "Bash",
+            input.clone(),
+            &fx.user,
+        ) {
+            Decision::Ask { reason } => {
+                assert!(reason.contains("more matching than"), "{reason}")
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            decide(
+                &fx.lead(PermissionMode::BypassPermissions, true),
+                "Bash",
+                input,
+                &fx.user
+            ),
+            Decision::Deny { .. }
+        ));
+    }
+}

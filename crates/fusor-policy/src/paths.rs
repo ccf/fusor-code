@@ -45,6 +45,9 @@ const PROTECTED_DIRS: &[&str] = &[
 ];
 /// Files Edit and Write never change without asking, at any depth.
 const PROTECTED_FILES: &[&str] = &[
+    // The session's ignore list (Ruling S12): a write could un-list a path for later
+    // sessions or list one to hide it.
+    ".fusorignore",
     ".gitconfig",
     ".gitmodules",
     ".bashrc",
@@ -305,6 +308,347 @@ pub(crate) fn glob_may_hit_secret(pattern: &Path, home: &Path, fusor_dir: &Path)
 
 pub(crate) fn has_glob(s: &str) -> bool {
     s.contains(['*', '?', '['])
+}
+
+/// One path component of a word Bash may glob-expand, read for the `.fusorignore` check.
+///
+/// The parse does not keep which characters of a word were quoted, so a component is
+/// read two ways. The exact reading is Bash's own when every character is unquoted. The
+/// broad reading also lets any `[` be quoted text (a literal `[`) or open a bracket
+/// expression closed by any `]` at least two characters later, whose members may be any
+/// of the characters between, any range between, or anything after a negation or with a
+/// class, so it holds every reading quoting could give. Both ignore case, a negated
+/// expression matches when any case of the character is outside it, and an expression
+/// holding a POSIX, equivalence or collating class (`[[:alpha:]]`) matches any one
+/// character. A backslash is literal text: Bash already removed every unquoted one.
+pub(crate) struct ComponentGlob {
+    chars: Vec<char>,
+    /// For each `[`, the bracket expression it opens in the exact reading.
+    brackets: Vec<Option<(usize, Bracket)>>,
+    /// Every `]`, in order: in the broad reading a `[` may close on any of them.
+    closers: Vec<usize>,
+    /// How many characters lead the pattern before its first `*`, `?` or `[`, and end it
+    /// after its last `*`, `?`, `[` or `]`: literal text in every reading, which a name
+    /// must start and end with.
+    prefix: usize,
+    suffix: usize,
+    /// Buffers kept from one name to the next.
+    scratch: Scratch,
+}
+
+#[derive(Default)]
+struct Scratch {
+    name: Vec<char>,
+    cur: Vec<usize>,
+    next: Vec<usize>,
+    /// The generation in which each pattern position was last put in `next`.
+    mark: Vec<u32>,
+    generation: u32,
+}
+
+/// A bracket expression's members, inclusive ranges, in the exact reading.
+#[derive(Clone)]
+struct Bracket {
+    negated: bool,
+    /// It holds a class the policy does not read: it matches any one character.
+    any: bool,
+    members: Vec<(char, char)>,
+}
+
+impl Bracket {
+    fn matches(&self, ch: char) -> bool {
+        if self.any {
+            return true;
+        }
+        let cases = [
+            ch,
+            ch.to_lowercase().next().unwrap_or(ch),
+            ch.to_uppercase().next().unwrap_or(ch),
+        ];
+        cases.iter().any(|f| {
+            self.members
+                .iter()
+                .any(|&(a, b)| a.min(b) <= *f && *f <= a.max(b))
+                != self.negated
+        })
+    }
+}
+
+/// The bracket expression the `[` at `start` opens as Bash reads it unquoted, with the
+/// index of its closing `]`, or `None` when it is not closed and the `[` is literal.
+fn bash_bracket(p: &[char], start: usize) -> Option<(usize, Bracket)> {
+    let mut i = start + 1;
+    let negated = matches!(p.get(i), Some('!' | '^'));
+    if negated {
+        i += 1;
+    }
+    let mut b = Bracket {
+        negated,
+        any: false,
+        members: Vec::new(),
+    };
+    let mut first = true;
+    loop {
+        let c = *p.get(i)?;
+        if c == ']' && !first {
+            return Some((i, b));
+        }
+        first = false;
+        if c == '['
+            && let Some(&kind @ (':' | '=' | '.')) = p.get(i + 1)
+            && let Some(end) =
+                (i + 2..p.len().saturating_sub(1)).find(|&e| p[e] == kind && p[e + 1] == ']')
+        {
+            b.any = true;
+            i = end + 2;
+            continue;
+        }
+        if p.get(i + 1) == Some(&'-')
+            && let Some(&hi) = p.get(i + 2)
+            && hi != ']'
+        {
+            b.members.push((c, hi));
+            i += 3;
+        } else {
+            b.members.push((c, c));
+            i += 1;
+        }
+    }
+}
+
+/// In the broad reading, where the earliest bracket expression the `[` at `open` may open
+/// can first hold `ch` as a member: the index its member ends at, or `None` when no
+/// reading of the text after the `[` holds it. Any member a later `[` reads is also text
+/// after this one, so this one's scan finds it, except a negation: the expression a later
+/// `[!` or `[^` opens holds characters it does not name. So a `[` followed by `!` or `^`,
+/// at `open` or later, or a POSIX, equivalence or collating class, may hold any
+/// character; otherwise a member is a character in either case or a range around it.
+/// Charges one step per character read, and `None` once `work` passes `limit`.
+fn broad_member(
+    p: &[char],
+    open: usize,
+    ch: char,
+    work: &mut usize,
+    limit: usize,
+) -> Option<Option<usize>> {
+    if matches!(p.get(open + 1), Some('!' | '^')) {
+        return Some(Some(open + 1));
+    }
+    let cases = [
+        ch,
+        ch.to_lowercase().next().unwrap_or(ch),
+        ch.to_uppercase().next().unwrap_or(ch),
+    ];
+    for k in open + 1..p.len() {
+        *work = work.saturating_add(1);
+        if *work > limit {
+            return None;
+        }
+        let c = p[k];
+        if same_letter(c, ch) {
+            return Some(Some(k));
+        }
+        if c == '[' && matches!(p.get(k + 1), Some(':' | '=' | '.' | '!' | '^')) {
+            return Some(Some(k + 1));
+        }
+        if c == '-'
+            && k > open + 1
+            && let Some(&hi) = p.get(k + 1)
+        {
+            let lo = p[k - 1];
+            if cases.iter().any(|f| lo.min(hi) <= *f && *f <= lo.max(hi)) {
+                return Some(Some(k + 1));
+            }
+        }
+    }
+    Some(None)
+}
+
+fn same_letter(a: char, b: char) -> bool {
+    a == b || a.to_lowercase().eq(b.to_lowercase())
+}
+
+impl ComponentGlob {
+    pub(crate) fn new(s: &str) -> ComponentGlob {
+        let chars: Vec<char> = s.chars().collect();
+        let brackets = (0..chars.len())
+            .map(|i| (chars[i] == '[').then(|| bash_bracket(&chars, i)).flatten())
+            .collect();
+        let closers = (0..chars.len()).filter(|&i| chars[i] == ']').collect();
+        let prefix = chars
+            .iter()
+            .position(|c| matches!(c, '*' | '?' | '['))
+            .unwrap_or(chars.len());
+        // With no wildcard the whole component is the prefix.
+        let suffix = if prefix == chars.len() {
+            0
+        } else {
+            chars
+                .iter()
+                .rev()
+                .position(|c| matches!(c, '*' | '?' | '[' | ']'))
+                .unwrap_or(0)
+        };
+        ComponentGlob {
+            chars,
+            brackets,
+            closers,
+            prefix,
+            suffix,
+            scratch: Scratch::default(),
+        }
+    }
+
+    /// Whether some reading has a wildcard: a `*`, a `?`, or a `[` with a `]` at least two
+    /// characters later. Otherwise the component names only itself: `[`, `a[b` and `[]`
+    /// are literal in every reading.
+    pub(crate) fn is_pattern(&self) -> bool {
+        let p = &self.chars;
+        p.iter().any(|c| matches!(c, '*' | '?'))
+            || p.iter()
+                .enumerate()
+                .any(|(i, c)| *c == '[' && p.iter().skip(i + 2).any(|c| *c == ']'))
+    }
+
+    /// Whether it has a `[`: otherwise every reading is the exact one.
+    pub(crate) fn has_bracket(&self) -> bool {
+        self.chars.contains(&'[')
+    }
+
+    /// Whether `name` matches in the exact reading, or with `broad`, in some reading.
+    #[cfg(test)]
+    pub(crate) fn matches(&mut self, name: &str, broad: bool) -> bool {
+        self.matches_within(name, broad, &mut 0, usize::MAX)
+            .expect("no bound")
+    }
+
+    /// [`Self::matches`], adding the steps it takes to `work`: one per character of the
+    /// literal prefix and suffix compared, and then, for each character of `name`, one,
+    /// plus one per state reached, per state put in the next set and per `]` a broad `[`
+    /// may close on. A name that does not start and end with the literal text is turned
+    /// away before the states run. `None` once `work` passes `limit`.
+    pub(crate) fn matches_within(
+        &mut self,
+        name: &str,
+        broad: bool,
+        work: &mut usize,
+        limit: usize,
+    ) -> Option<bool> {
+        let charge = |work: &mut usize, steps: usize| {
+            *work = work.saturating_add(steps);
+            (*work <= limit).then_some(())
+        };
+        let p = &self.chars;
+        let n = p.len();
+        let sc = &mut self.scratch;
+        sc.name.clear();
+        sc.name.extend(name.chars());
+        let name = &sc.name;
+        charge(work, 1)?;
+        if name.len() < self.prefix + self.suffix {
+            return Some(false);
+        }
+        // Literal text in every reading, compared before any state is built.
+        for k in 0..self.prefix {
+            charge(work, 1)?;
+            if !same_letter(p[k], name[k]) {
+                return Some(false);
+            }
+        }
+        for k in 1..=self.suffix {
+            charge(work, 1)?;
+            if !same_letter(p[n - k], name[name.len() - k]) {
+                return Some(false);
+            }
+        }
+        if sc.mark.len() != n + 1 {
+            sc.mark = vec![0; n + 1];
+            sc.generation = 0;
+        }
+        // Puts `pos` in the next set once per character, with each `*` there also skipped.
+        let add = |sc_next: &mut Vec<usize>,
+                   mark: &mut [u32],
+                   generation: u32,
+                   work: &mut usize,
+                   mut pos: usize|
+         -> Option<()> {
+            loop {
+                charge(work, 1)?;
+                if mark[pos] == generation {
+                    return Some(());
+                }
+                mark[pos] = generation;
+                sc_next.push(pos);
+                if pos < n && p[pos] == '*' {
+                    pos += 1;
+                } else {
+                    return Some(());
+                }
+            }
+        };
+        let next_generation = |sc: &mut Scratch| {
+            sc.generation = sc.generation.wrapping_add(1);
+            if sc.generation == 0 {
+                sc.mark.fill(0);
+                sc.generation = 1;
+            }
+            sc.generation
+        };
+        // The prefix is literal, so the states after it are its end alone.
+        let generation = next_generation(sc);
+        sc.cur.clear();
+        add(&mut sc.cur, &mut sc.mark, generation, work, self.prefix)?;
+        for k in self.prefix..sc.name.len() {
+            let ch = sc.name[k];
+            charge(work, 1)?;
+            let generation = next_generation(sc);
+            sc.next.clear();
+            // The first `[` a broad state is at: it may close on any later `]`, and so may
+            // every later one, so the closers are added once, from the first.
+            let mut broad_open: Option<usize> = None;
+            for c in 0..sc.cur.len() {
+                let i = sc.cur[c];
+                charge(work, 1)?;
+                if i == n {
+                    continue;
+                }
+                let to = match p[i] {
+                    '*' => Some(i),
+                    '?' => Some(i + 1),
+                    '[' if broad => {
+                        broad_open = Some(broad_open.map_or(i, |o| o.min(i)));
+                        (ch == '[').then_some(i + 1)
+                    }
+                    '[' => match &self.brackets[i] {
+                        Some((end, b)) => {
+                            charge(work, b.members.len())?;
+                            b.matches(ch).then_some(end + 1)
+                        }
+                        None => (ch == '[').then_some(i + 1),
+                    },
+                    c => same_letter(c, ch).then_some(i + 1),
+                };
+                if let Some(to) = to {
+                    add(&mut sc.next, &mut sc.mark, generation, work, to)?;
+                }
+            }
+            if let Some(open) = broad_open
+                && let Some(member) = broad_member(p, open, ch, work, limit)?
+            {
+                // Every `]` after the member may close the expression.
+                let from = self.closers.partition_point(|&j| j <= member);
+                for &j in &self.closers[from..] {
+                    add(&mut sc.next, &mut sc.mark, generation, work, j + 1)?;
+                }
+            }
+            if sc.next.is_empty() {
+                return Some(false);
+            }
+            std::mem::swap(&mut sc.cur, &mut sc.next);
+        }
+        charge(work, sc.cur.len())?;
+        Some(sc.cur.contains(&n))
+    }
 }
 
 fn component_matches(pattern: &str, name: &str) -> bool {
@@ -933,7 +1277,7 @@ mod tests {
         }
     }
 
-    use super::{fold, is_protected_path, secret_file_name};
+    use super::{ComponentGlob, fold, is_protected_path, secret_file_name};
     use std::path::Path;
     use unicode_normalization::UnicodeNormalization;
 
@@ -1171,5 +1515,184 @@ mod tests {
         // are the same.
         assert!(fast < std::time::Duration::from_secs(2), "{fast:?}");
         assert!(fast * 3 < slow, "fast {fast:?}, slow {slow:?}");
+    }
+
+    /// A component is read as Bash reads it unquoted, and broadly as any quoting could
+    /// make it: a `[` that opens nothing is literal, and a class the policy does not read
+    /// matches any one character.
+    #[test]
+    fn component_glob_reads_bash_bracket_expressions() {
+        for literal in ["[", "a[b", "[]", "x = []", "a]b", "{a}"] {
+            assert!(!ComponentGlob::new(literal).is_pattern(), "{literal}");
+            assert!(
+                ComponentGlob::new(literal).matches(literal, false),
+                "{literal}"
+            );
+        }
+        for pattern in ["*", "a?", "[ab]", "[!]", "[[:alpha:]]"] {
+            assert!(ComponentGlob::new(pattern).is_pattern(), "{pattern}");
+        }
+        // (pattern, name, exact, broad)
+        for (pattern, name, exact, broad) in [
+            ("secret[.]yaml", "secret.yaml", true, true),
+            ("[[:alpha:]]ecret.yaml", "secret.yaml", true, true),
+            ("[![:alpha:]]x", "ax", true, true),
+            ("secret.[[=y=]]aml", "secret.yaml", true, true),
+            ("[]s]ecret", "secret", true, true),
+            ("[]s]ecret", "]ecret", true, true),
+            ("secret.[!Y]aml", "secret.yaml", true, true),
+            ("secret.[!y]aml", "secret.yaml", true, true),
+            ("[!1]", "1", false, true),
+            ("[a-]x", "-x", true, true),
+            ("[x-z]", "Y", true, true),
+            ("secret*", "SECRET.yaml", true, true),
+            ("secret*", "public.yaml", false, false),
+            ("secret*", "secre", false, false),
+            ("*.yaml", "x.yml", false, false),
+            ("s*[.]yaml", "secret.YAML", true, true),
+            ("[ab]", "c", false, false),
+            ("[ab]", "B", true, true),
+            ("[a]x[b]", "[a]xb", false, true),
+            ("[a]x[b]", "[a]x[b]", false, true),
+            ("[ab][ab]", "a", false, true),
+            ("[ab][ab]", "]", false, true),
+            ("[ab][ab]", "s", false, false),
+            ("[ab][ab]", "ss", false, false),
+            ("[a-c]x", "Bx", true, true),
+            ("[x a-c]y", "by", true, true),
+            ("[!a]", "a", true, true),
+            ("[x[:alpha:]]", "q", true, true),
+            ("{a}*", "{a}x", true, true),
+            ("{a}*", "ax", false, false),
+            ("\\*", "\\x", true, true),
+            ("*.RS", "main.rs", true, true),
+            ("[a]*", "[a]x", false, true),
+            ("[a]*", "ax", true, true),
+            ("a[b", "a[b", true, true),
+            ("a[b", "ab", false, false),
+            ("?", "", false, false),
+            ("*", "", true, true),
+            // A later negated expression matches where the earliest `[` holds nothing.
+            ("*[a]*[!b]", "ac", true, true),
+            ("*[a][^b]", "ac", true, true),
+            ("*[o]*[!x]", "tok.dat", true, true),
+        ] {
+            let mut g = ComponentGlob::new(pattern);
+            assert_eq!(g.matches(name, false), exact, "{pattern} ~ {name} exact");
+            assert_eq!(g.matches(name, true), broad, "{pattern} ~ {name} broad");
+        }
+    }
+
+    /// The broad reading holds the exact one: over generated patterns and names, every
+    /// name the exact reading matches, the broad reading matches too.
+    #[test]
+    fn component_glob_broad_reading_holds_the_exact_one() {
+        const TOKENS: [&str; 16] = [
+            "*",
+            "?",
+            "[",
+            "]",
+            "!",
+            "^",
+            "-",
+            "a",
+            "b",
+            "c",
+            "A",
+            "x",
+            "[:alpha:]",
+            "[!",
+            "[^",
+            "[a-c]",
+        ];
+        const NAME: [char; 9] = ['a', 'b', 'c', 'A', 'x', '[', ']', '-', '!'];
+        // xorshift64, seeded, so a failure is reproducible.
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        let mut wrong = Vec::new();
+        for _ in 0..50_000 {
+            let pattern: String = (0..1 + next(10))
+                .map(|_| TOKENS[next(TOKENS.len())])
+                .collect();
+            let mut g = ComponentGlob::new(&pattern);
+            for _ in 0..16 {
+                let name: String = (0..next(5)).map(|_| NAME[next(NAME.len())]).collect();
+                if g.matches(&name, false) && !g.matches(&name, true) {
+                    wrong.push(format!("{pattern:?} ~ {name:?}"));
+                }
+            }
+        }
+        wrong.sort();
+        wrong.dedup();
+        assert!(
+            wrong.is_empty(),
+            "{} pairs: {:?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(20)]
+        );
+    }
+
+    /// A match is charged the steps it takes, not the worst case: a long bracketed
+    /// pattern is turned away on its literal prefix or suffix in a few steps, the broad
+    /// reading pays for each character it reads to find a member and for each state and
+    /// `]` it reaches, and a match past its limit stops with `None`.
+    #[test]
+    fn component_glob_charges_the_work_it_does() {
+        let mut g = ComponentGlob::new(&"a[0] = b[1] + c[i]; ".repeat(50));
+        for name in ["entry1.txt", "a[0] = b[1] + c[i]; x"] {
+            let mut work = 0;
+            assert_eq!(
+                g.matches_within(name, true, &mut work, usize::MAX),
+                Some(false)
+            );
+            assert!(work <= 4, "{name}: {work}");
+        }
+        // A name too short for the literal text, or one that leaves it, costs no more
+        // than reading that text.
+        for (pattern, name, most) in [
+            ("abc*xyz", "ab", 1),
+            ("abcdefghij*[ab]", "abcdefghiX", 11),
+            ("[ab]*klmnopqrst", "a0123456789", 2),
+        ] {
+            let mut work = 0;
+            assert_eq!(
+                ComponentGlob::new(pattern).matches_within(name, true, &mut work, usize::MAX),
+                Some(false)
+            );
+            assert!(work <= most, "{pattern} ~ {name}: {work}");
+        }
+        let mut brackets = ComponentGlob::new(&"[ab]".repeat(50));
+        // No member of any reading holds `s`: the whole pattern is read to learn it.
+        let mut work = 0;
+        assert_eq!(
+            brackets.matches_within("s", true, &mut work, usize::MAX),
+            Some(false)
+        );
+        assert!(work >= 200, "{work}");
+        let mut work = 0;
+        assert_eq!(
+            brackets.matches_within("s", false, &mut work, usize::MAX),
+            Some(false)
+        );
+        assert!(work <= 8, "{work}");
+        // Every `]` is a state after each `a`, and each is paid for.
+        let mut work = 0;
+        assert_eq!(
+            brackets.matches_within(&"a".repeat(20), true, &mut work, usize::MAX),
+            Some(true)
+        );
+        assert!(work >= 20 * 50, "{work}");
+        let mut star = ComponentGlob::new(&"?*".repeat(500));
+        let mut work = 0;
+        assert_eq!(
+            star.matches_within(&"n".repeat(250), true, &mut work, 10_000),
+            None
+        );
+        assert!(work > 10_000);
     }
 }

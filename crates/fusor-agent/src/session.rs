@@ -386,6 +386,10 @@ impl Session {
         // Bash's spill is redacted as it is written, before the session sees the result
         // (Ruling S10).
         ctx = ctx.with_scanner(scanner.clone());
+        // Glob and Grep skip what the policy's `.fusorignore` matcher lists (Ruling S13).
+        if let Some(m) = deps.overlay.ignored() {
+            ctx = ctx.with_ignored(m);
+        }
         *guard(&ctx.cwd) = deps.cwd.clone();
         deps.store
             .append(&lock, &LogEvent::SessionStarted { meta })?;
