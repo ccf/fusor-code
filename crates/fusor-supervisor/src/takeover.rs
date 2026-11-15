@@ -341,8 +341,10 @@ impl Supervisor {
             base.clone(),
             self.limits.capture,
         );
+        let ignore = self.fusorignore.clone();
         let captured = blocking(move || {
-            snapshot::capture_task(&h, &user, &work, &b, &to_ref, caps).map_err(|e| e.to_string())
+            snapshot::capture_task(&h, &user, &work, &b, &to_ref, caps, &ignore)
+                .map_err(|e| e.to_string())
         })
         .await
         .unwrap_or_else(|| Err("the capture task panicked".into()));

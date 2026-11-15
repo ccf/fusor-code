@@ -72,11 +72,35 @@ pub fn is_secret_name(path: &Path) -> bool {
         })
 }
 
+/// The `.env` names that hold no secret, compared case-folded, as the policy's
+/// `ENV_EXCEPTIONS` are.
+const ENV_EXCEPTIONS: [&str; 3] = [".env.example", ".env.sample", ".env.template"];
+
+/// Whether some component of `path` is a `.env`-family name, as `fusor_policy::is_secret_path`
+/// reads one (Ruling S16): `.env` or `.env.*` case-folded or in the wide fold
+/// ([`crate::fold::fold_name`]), other than the example, sample and template names in the
+/// case-folded form only, so a look-alike such as a fullwidth `.env.\u{ff45}xample` stays in
+/// the family. A task or gate checkout leaves these out when they are tracked.
+pub fn is_env_family(path: &Path) -> bool {
+    path.components().any(|c| match c {
+        Component::Normal(n) => {
+            let name = String::from_utf8_lossy(n.as_bytes());
+            let folded = caseless::default_case_fold_str(&name);
+            let wide = crate::fold::fold_name(&name);
+            let env = [&folded, &wide]
+                .iter()
+                .any(|f| f.as_str() == ".env" || f.starts_with(".env."));
+            env && !ENV_EXCEPTIONS.contains(&folded.as_str())
+        }
+        _ => false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
-    use super::is_secret_name;
+    use super::{is_env_family, is_secret_name};
 
     #[test]
     fn spike_17_list() {
@@ -143,6 +167,32 @@ mod tests {
             "monkey",
         ] {
             assert!(!is_secret_name(Path::new(p)), "{p}");
+        }
+    }
+
+    #[test]
+    fn env_family_matches_the_policys_names() {
+        for p in [
+            ".env",
+            "a/b/.env",
+            ".ENV.local",
+            ".env.production",
+            ".env/keys",
+            ".env.\u{ff45}xample",
+            ".\u{ff45}nv",
+        ] {
+            assert!(is_env_family(Path::new(p)), "{p}");
+        }
+        for p in [
+            ".env.example",
+            "a/.ENV.Sample",
+            ".env.template",
+            ".envrc",
+            "env",
+            "src/env.rs",
+            "x.env",
+        ] {
+            assert!(!is_env_family(Path::new(p)), "{p}");
         }
     }
 }

@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use common::Fixture;
+use fusor_git::fusorignore::SessionIgnore;
 use fusor_git::land::{
     self, LandError, LandHooks, LandPlan, Landed, Settle, Settled, Stage, StageStatus,
 };
@@ -80,6 +81,11 @@ fn put(root: &Path, path: &str, mode: u32, data: &[u8]) {
 }
 
 impl Env {
+    /// The session's `.fusorignore` matcher, read afresh.
+    fn ignore(&self) -> SessionIgnore {
+        SessionIgnore::load(&self.dir, &self.fx.fusor, None, None).unwrap()
+    }
+
     fn snapshot(&self) -> Snapshot {
         self.try_snapshot().unwrap()
     }
@@ -93,6 +99,7 @@ impl Env {
             &self.lock,
             &format!("refs/fusor/snapshot/s1/{n}"),
             Caps::default(),
+            &self.ignore(),
         )
     }
 
@@ -1201,6 +1208,7 @@ fn landing_and_snapshots_need_the_lock_of_their_own_repo() {
         &wrong,
         "refs/fusor/snapshot/s1/9",
         Caps::default(),
+        &env.ignore(),
     );
     assert!(snap.is_err());
     assert_eq!(env.h.resolve("refs/fusor/snapshot/s1/9").unwrap(), None);
@@ -2608,6 +2616,7 @@ fn an_unreadable_alias_gitignore_leaves_out_everything_untracked_under_it() {
         &env.lock,
         "refs/fusor/snapshot/s1/78",
         caps,
+        &env.ignore(),
     )
     .unwrap();
     for p in ["local.cfg", "sub/new.txt"] {
@@ -2735,6 +2744,7 @@ fn a_root_directory_named_as_a_rules_alias_never_fails_a_snapshot() {
             &env.lock,
             "refs/fusor/snapshot/s1/79",
             Caps::default(),
+            &env.ignore(),
         )
         .unwrap_or_else(|e| panic!("{alias}: {e}"));
         for p in ["new.txt".to_owned(), format!("{alias}/inner.txt")] {
@@ -2766,6 +2776,7 @@ fn a_task_root_directory_named_as_an_attributes_alias_never_fails_its_capture() 
         &snap.commit,
         "refs/fusor/task/t1/1",
         Caps::default(),
+        &env.ignore(),
     )
     .unwrap();
     let tree = env.tree(&c.tree);
@@ -2820,6 +2831,7 @@ fn many_alias_rules_files_in_one_directory_share_one_byte_budget() {
         &env.lock,
         "refs/fusor/snapshot/s1/80",
         caps,
+        &env.ignore(),
     )
     .unwrap();
     assert!(in_tree(&env, &snap, "v/new.txt").is_none());
@@ -2870,6 +2882,7 @@ fn an_over_cap_changed_gitattributes_fails_closed() {
         &env.lock,
         "refs/fusor/snapshot/s1/77",
         caps,
+        &env.ignore(),
     )
     .unwrap();
     assert!(in_tree(&env, &snap, "d/new.txt").is_none());

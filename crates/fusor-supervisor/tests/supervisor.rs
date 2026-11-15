@@ -2600,3 +2600,301 @@ async fn human_message_holding_a_known_value_is_refused_at_input() {
     assert_eq!(events.len(), 1);
     assert!(events[0].human);
 }
+
+// ---- .fusorignore (Rulings S13 and S16) ----
+
+/// `git` run by the fixture user in `dir`, with its output.
+fn git_in(h: &H, dir: &std::path::Path, args: &[&str]) -> String {
+    common::git(&h.repo.home, dir, args)
+}
+
+/// Task `t`'s `TaskResult` from the journal.
+fn task_result(h: &H, t: u32) -> fusor_protocol::task::TaskResult {
+    h.journal()
+        .into_iter()
+        .find_map(|e| match e {
+            JournalEntry::TaskResult { task, result } if task == TaskId(t) => Some(result),
+            _ => None,
+        })
+        .expect("a TaskResult")
+}
+
+/// The blob of `path` at `commit` in the harness repo, as text.
+fn text_at(h: &H, commit: &fusor_protocol::task::GitSha, path: &str) -> Option<String> {
+    h.repo
+        .harness
+        .ls_tree(commit)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.path == std::path::Path::new(path))
+        .map(|e| String::from_utf8(h.repo.harness.read_blob(&e.sha).unwrap()).unwrap())
+}
+
+const LISTED: &str = "top: secret listed value\n";
+
+/// A harness over a repo whose `.fusorignore` lists `secret.yaml` and `private/`, both
+/// tracked, with a tracked `.env` and `.env.example`.
+async fn listed_harness(o: Opts) -> H {
+    let repo = Repo::with(&[
+        (".fusorignore", "secret.yaml\nprivate/\n"),
+        ("secret.yaml", LISTED),
+        ("private/keys/a.txt", "private key text\n"),
+        (".env", "TOKEN=from-the-env-file\n"),
+        (".env.example", "TOKEN=\n"),
+    ]);
+    H::try_new(repo, o).await.unwrap()
+}
+
+async fn accept_and_merge(h: &H, t: u32) {
+    let out = h
+        .tool(
+            "TaskReview",
+            json!({"action": "accept", "task": format!("t{t}")}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    h.until_state_within(t, TaskState::Merged, 90).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fusorignored_tracked_file_is_absent_from_the_checkout_and_kept_by_the_merge() {
+    let h = listed_harness(Opts::default()).await;
+    h.router.sidekick("t1", writes_done("ok"));
+    run_one(&h, &done_brief()).await;
+    let work = h.task_dir(1).join("work");
+    assert!(work.join("README.md").is_file());
+    for p in ["secret.yaml", "private", ".env"] {
+        assert!(
+            fs::symlink_metadata(work.join(p)).is_err(),
+            "{p} is in work/"
+        );
+    }
+    assert!(work.join(".env.example").is_file());
+    // `git status` shows nothing missing: only the sidekick's new file.
+    let status = git_in(
+        &h,
+        &work,
+        &["status", "--porcelain", "--untracked-files=all"],
+    );
+    assert_eq!(status.trim(), "?? done.txt", "{status}");
+    // The capture keeps every dropped path at its base entry: its diff deletes nothing.
+    let r = task_result(&h, 1);
+    let head = r.head_sha.clone().unwrap();
+    let changes = h.repo.harness.diff_tree(&r.base_sha, &head).unwrap();
+    assert_eq!(
+        changes
+            .iter()
+            .map(|c| (c.status, c.path.clone()))
+            .collect::<Vec<_>>(),
+        vec![('A', std::path::PathBuf::from("done.txt"))],
+        "{changes:?}"
+    );
+    assert_eq!(text_at(&h, &head, "secret.yaml").as_deref(), Some(LISTED));
+    // Nothing flags a path the sidekick never touched.
+    assert!(
+        !r.flags
+            .iter()
+            .any(|f| matches!(f, fusor_protocol::task::Flag::CaptureRefused { .. })),
+        "{:?}",
+        r.flags
+    );
+    accept_and_merge(&h, 1).await;
+    let tip = h
+        .repo
+        .harness
+        .resolve(h.sup.integration_ref())
+        .unwrap()
+        .unwrap();
+    assert_eq!(text_at(&h, &tip, "secret.yaml").as_deref(), Some(LISTED));
+    assert_eq!(
+        text_at(&h, &tip, "private/keys/a.txt").as_deref(),
+        Some("private key text\n")
+    );
+    assert_eq!(
+        text_at(&h, &tip, ".env").as_deref(),
+        Some("TOKEN=from-the-env-file\n")
+    );
+    assert_eq!(text_at(&h, &tip, "done.txt").as_deref(), Some("done\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn filtered_checkout_history_does_not_show_listed_content() {
+    let h = listed_harness(Opts::default()).await;
+    h.router.sidekick("t1", writes_done("ok"));
+    run_one(&h, &done_brief()).await;
+    let work = h.task_dir(1).join("work");
+    for args in [
+        &["show", "HEAD"][..],
+        &["log", "--all", "-p"],
+        &["reflog"],
+        &["log", "--all", "--stat", "--format=%H %P %s"],
+    ] {
+        let out = git_in(&h, &work, args);
+        assert!(!out.trim().is_empty(), "git {args:?} printed nothing");
+        // `.fusorignore` itself names the patterns, so the paths are looked for as git
+        // prints a file: a diff header or a stat line.
+        for needle in [
+            "a/secret.yaml",
+            "secret.yaml |",
+            "a/.env b/.env",
+            " .env |",
+            "top: secret",
+            "private/keys",
+            "private key text",
+            "from-the-env-file",
+        ] {
+            assert!(!out.contains(needle), "git {args:?} shows {needle}:\n{out}");
+        }
+    }
+    // It ran over the real content: the README is in the history shown.
+    assert!(git_in(&h, &work, &["log", "--all", "-p"]).contains("README.md"));
+    // One commit, with no parent.
+    let parents = git_in(&h, &work, &["rev-list", "--parents", "--all"]);
+    assert_eq!(parents.lines().count(), 1, "{parents}");
+    assert_eq!(parents.split_whitespace().count(), 1, "{parents}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tracked_env_file_is_absent_from_the_checkout() {
+    // No `.fusorignore`: the `.env` family is left out all the same.
+    let repo = Repo::with(&[
+        (".env", "TOKEN=from-the-env-file\n"),
+        ("config/.env.local", "TOKEN=local\n"),
+        (".env.example", "TOKEN=\n"),
+    ]);
+    let h = H::try_new(repo, Opts::default()).await.unwrap();
+    h.router.sidekick("t1", writes_done("ok"));
+    run_one(&h, &done_brief()).await;
+    let work = h.task_dir(1).join("work");
+    assert!(fs::symlink_metadata(work.join(".env")).is_err());
+    assert!(fs::symlink_metadata(work.join("config/.env.local")).is_err());
+    assert_eq!(
+        fs::read_to_string(work.join(".env.example")).unwrap(),
+        "TOKEN=\n"
+    );
+    let status = git_in(&h, &work, &["status", "--porcelain"]);
+    assert_eq!(status.trim(), "?? done.txt", "{status}");
+    let r = task_result(&h, 1);
+    let head = r.head_sha.unwrap();
+    assert_eq!(
+        text_at(&h, &head, ".env").as_deref(),
+        Some("TOKEN=from-the-env-file\n")
+    );
+    assert_eq!(
+        text_at(&h, &head, "config/.env.local").as_deref(),
+        Some("TOKEN=local\n")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn filtered_pin_is_dropped_with_the_task() {
+    let h = listed_harness(Opts::default()).await;
+    h.router.sidekick("t1", writes_done("ok"));
+    run_one(&h, &done_brief()).await;
+    let pin = format!("refs/fusor/filtered/{}/t1", h.lead_id());
+    let filtered = h.repo.harness.resolve(&pin).unwrap().expect("the pin");
+    // The task's checkout is the filtered commit.
+    let work = h.task_dir(1).join("work");
+    assert_eq!(
+        git_in(&h, &work, &["rev-parse", "HEAD"]).trim(),
+        filtered.as_str()
+    );
+    // The gate runs' filtered pins went with their runs: only the task's is left.
+    let left: Vec<String> = h
+        .repo
+        .harness
+        .for_each_ref("refs/fusor/filtered/")
+        .unwrap()
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(left, vec![pin.clone()]);
+    accept_and_merge(&h, 1).await;
+    let end = std::time::Instant::now() + Duration::from_secs(90);
+    while h.repo.harness.resolve(&pin).unwrap().is_some() {
+        assert!(std::time::Instant::now() < end, "{pin} was never dropped");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        h.repo
+            .harness
+            .for_each_ref("refs/fusor/filtered/")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sidekick_created_fusorignored_path_is_left_out_and_flagged() {
+    let h = listed_harness(Opts::default()).await;
+    h.router.sidekick(
+        "t1",
+        vec![
+            call(
+                "w1",
+                "Write",
+                json!({"file_path": "done.txt", "content": "done\n"}),
+            ),
+            call(
+                "w2",
+                "Write",
+                json!({"file_path": "secret.yaml", "content": "made by the sidekick\n"}),
+            ),
+            call(
+                "w3",
+                "Write",
+                json!({"file_path": "private/new.txt", "content": "new private\n"}),
+            ),
+            call("r1", "Report", report("ok")),
+        ],
+    );
+    run_one(&h, &done_brief()).await;
+    let r = task_result(&h, 1);
+    for p in ["secret.yaml", "private"] {
+        assert!(
+            r.flags.iter().any(|f| matches!(
+                f,
+                fusor_protocol::task::Flag::CaptureRefused { path, .. }
+                    if path == std::path::Path::new(p)
+            )),
+            "{p}: {:?}",
+            r.flags
+        );
+    }
+    let head = r.head_sha.unwrap();
+    assert_eq!(text_at(&h, &head, "secret.yaml").as_deref(), Some(LISTED));
+    assert_eq!(text_at(&h, &head, "private/new.txt"), None);
+    assert_eq!(text_at(&h, &head, "done.txt").as_deref(), Some("done\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gate_checkout_lacks_fusorignored_paths() {
+    let exec = Arc::new(common::hooks::HookExec::default());
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let s2 = seen.clone();
+    *exec.on_run.lock().unwrap() = Some(Box::new(move |spec| {
+        let present: Vec<&str> = ["README.md", "secret.yaml", "private", ".env"]
+            .into_iter()
+            .filter(|p| fs::symlink_metadata(spec.cwd.join(p)).is_ok())
+            .collect();
+        s2.lock()
+            .unwrap()
+            .push((spec.cwd.clone(), present.join(",")));
+    }));
+    let h = listed_harness(Opts {
+        exec: Some(exec.clone()),
+        ..Opts::default()
+    })
+    .await;
+    h.router.sidekick("t1", writes_done("ok"));
+    run_one(&h, &done_brief()).await;
+    let seen = seen.lock().unwrap().clone();
+    let gates: Vec<_> = seen
+        .iter()
+        .filter(|(cwd, _)| cwd.to_string_lossy().contains("/.gates/"))
+        .collect();
+    assert!(gates.len() >= 2, "{seen:?}");
+    for (cwd, present) in gates {
+        assert_eq!(present, "README.md", "{}", cwd.display());
+    }
+}

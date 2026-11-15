@@ -431,7 +431,7 @@ pub async fn run_gates(
                     if matches!(checked_out, Ok(Ok(_))) {
                         let (h, pin) = (h.clone(), run.pin.clone());
                         let pin2 = pin.clone();
-                        match tokio::task::spawn_blocking(move || h.unpin(&pin2)).await {
+                        match tokio::task::spawn_blocking(move || h.unpin_checkout(&pin2)).await {
                             Ok(Ok(())) => {}
                             Ok(Err(e)) => cleanup_errors.push(format!("unpin {pin}: {e}")),
                             Err(e) => cleanup_errors.push(format!("unpin {pin}: {e}")),

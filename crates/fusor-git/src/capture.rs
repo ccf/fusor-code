@@ -207,6 +207,7 @@ pub fn capture(
         None,
         &BTreeSet::new(),
         None,
+        None,
     )
 }
 
@@ -245,6 +246,60 @@ pub fn capture_with_attrs(
         Some(new_file),
         redefined,
         None,
+        None,
+    )
+}
+
+/// Whether a path (relative to the tree's root, as written; whether it is a directory) is
+/// listed in `.fusorignore`.
+pub(crate) type ListedFn<'a> = dyn Fn(&Path, bool) -> bool + 'a;
+
+/// What `.fusorignore` (Ruling S13) takes out of a capture.
+pub(crate) struct Listed<'a> {
+    /// Whether a path is listed. A listed path the walk finds is left out, with every base
+    /// entry under it kept, and never read.
+    pub matches: &'a ListedFn<'a>,
+    /// Base paths kept at their base entry without being read and without a flag: the paths
+    /// a filtered checkout left out of the tree.
+    pub keep: &'a [PathBuf],
+    /// Whether a listed or kept path found in the tree is flagged `CaptureRefused`: a task's
+    /// tree never holds one unless its sidekick made it.
+    pub refuse: bool,
+}
+
+/// The reason a listed path found in a task's tree is refused.
+pub(crate) const LISTED_REASON: &str =
+    "listed in .fusorignore or left out of the checkout; never read, and its base kept";
+
+/// [`capture_with_attrs`] with `.fusorignore`'s paths taken out as `listed` says.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn capture_listed(
+    h: &HarnessRepo,
+    tree_root: &Path,
+    base: &GitSha,
+    to_ref: &str,
+    src: &IgnoreSources,
+    keep_base: &BTreeMap<PathBuf, String>,
+    caps: Caps,
+    msg: &str,
+    new_file: &mut NewFileAttrs<'_>,
+    redefined: &BTreeSet<String>,
+    listed: &Listed<'_>,
+) -> Result<Capture, CaptureError> {
+    run(
+        h,
+        tree_root,
+        base,
+        to_ref,
+        src,
+        keep_base,
+        caps,
+        msg,
+        &mut |_| {},
+        Some(new_file),
+        redefined,
+        None,
+        Some(listed),
     )
 }
 
@@ -278,6 +333,7 @@ pub fn capture_with_hook(
         None,
         &BTreeSet::new(),
         None,
+        None,
     )
 }
 
@@ -296,6 +352,7 @@ fn run(
     redefined: &BTreeSet<String>,
     // Tests only: the device the walk takes as the root's.
     root_dev: Option<u64>,
+    listed: Option<&Listed<'_>>,
 ) -> Result<Capture, CaptureError> {
     // Only a capture that checks new files' attributes guards against changed
     // `.gitattributes` too (the snapshot of the user's tree).
@@ -328,13 +385,23 @@ fn run(
     };
     let ignore = Ignore::new(tree_root, src)?;
 
+    let listed_keep: BTreeSet<Vec<u8>> = listed
+        .map(|l| l.keep.iter())
+        .into_iter()
+        .flatten()
+        .map(|p| p.as_os_str().as_bytes().to_vec())
+        .collect();
     let mut proc = h.fast_import_process()?;
     let mut w = Walker {
         base: Base::new(entries),
         keep: keep_base
             .keys()
             .map(|p| p.as_os_str().as_bytes().to_vec())
+            .chain(listed_keep.iter().cloned())
             .collect(),
+        listed: listed.map(|l| l.matches),
+        listed_keep,
+        listed_refuse: listed.is_some_and(|l| l.refuse),
         ignore,
         format: h.hash_object_format(),
         caps,
@@ -355,6 +422,7 @@ fn run(
     };
     let walked = w
         .keep_base_paths(keep_base)
+        .map(|()| w.keep_listed())
         .and_then(|()| w.walk(&root, b"", false, 0));
     let walked = walked.and_then(|()| {
         let deletes: Vec<Vec<u8>> = w
@@ -492,7 +560,7 @@ struct Ignore {
 /// match such a byte, and globset's classes match ASCII only. A raw byte and a real U+F780 to
 /// U+F7FF character in a name map alike, so such a pair can collide; that only adds matches
 /// (more left out), and tracked paths are captured whatever the rules say.
-fn rule_text(bytes: &[u8]) -> String {
+pub(crate) fn rule_text(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
     for chunk in bytes.utf8_chunks() {
         out.push_str(chunk.valid());
@@ -509,7 +577,7 @@ fn add_lines(b: &mut GitignoreBuilder, data: &[u8]) {
 
 /// [`add_lines`], with `!` lines (negations) dropped unless `negations`: rules that may only
 /// leave more out.
-fn add_rules(b: &mut GitignoreBuilder, data: &[u8], negations: bool) {
+pub(crate) fn add_rules(b: &mut GitignoreBuilder, data: &[u8], negations: bool) {
     let data = data.strip_prefix("\u{feff}".as_bytes()).unwrap_or(data);
     for line in data.split(|c| *c == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -826,6 +894,12 @@ fn read_exact_len(
 struct Walker<'a, 'h> {
     base: Base,
     keep: BTreeSet<Vec<u8>>,
+    /// `.fusorignore`'s matcher, as written ([`Listed::matches`]).
+    listed: Option<&'h ListedFn<'h>>,
+    /// [`Listed::keep`]: also in `keep`, and kept without a flag.
+    listed_keep: BTreeSet<Vec<u8>>,
+    /// [`Listed::refuse`].
+    listed_refuse: bool,
     ignore: Ignore,
     format: ObjectFormat,
     caps: Caps,
@@ -897,7 +971,7 @@ pub(crate) fn rules_cap(caps: Caps) -> u64 {
 }
 
 /// Reads all `len` bytes of `f`, or fails if it holds a different number (it changed).
-fn read_whole(f: &File, len: u64) -> io::Result<Vec<u8>> {
+pub(crate) fn read_whole(f: &File, len: u64) -> io::Result<Vec<u8>> {
     let mut data = vec![0u8; usize::try_from(len).map_err(io::Error::other)?];
     let mut off = 0;
     while off < data.len() {
@@ -1212,6 +1286,24 @@ impl Walker<'_, '_> {
         Ok(())
     }
 
+    /// Keeps each [`Listed::keep`] path at its base entry, unflagged.
+    fn keep_listed(&mut self) {
+        let kept: Vec<(Vec<u8>, u32, GitSha)> = self
+            .listed_keep
+            .iter()
+            .filter(|p| !self.accounted.contains(*p))
+            .filter_map(|p| {
+                self.base
+                    .entries
+                    .get(p)
+                    .map(|e| (p.clone(), e.mode, e.sha.clone()))
+            })
+            .collect();
+        for (p, mode, sha) in kept {
+            self.add(mode, DataRef::Object(sha), &p);
+        }
+    }
+
     /// Walks the directory open at `dir`, whose path is `prefix` (empty, or ending in `/`).
     /// Inside an ignored directory only tracked paths are captured.
     fn walk(
@@ -1335,6 +1427,9 @@ impl Walker<'_, '_> {
                 GitName::Gitmodules | GitName::No => {}
             }
             if self.keep.contains(&path) {
+                if self.listed_refuse && self.listed_keep.contains(&path) {
+                    self.refuse(&path, LISTED_REASON);
+                }
                 continue;
             }
             let done = self
@@ -1546,6 +1641,17 @@ impl Walker<'_, '_> {
         let tracked = self.base.tracked(path);
         let ignored = in_ignored || self.ignore.ignored(path, is_dir);
         if ignored && !tracked {
+            return Ok(());
+        }
+        // A `.fusorignore` path is never read (Ruling S13): what the base holds under it is
+        // kept, and one a sidekick made is flagged.
+        if let Some(listed) = self.listed
+            && listed(&path_buf(path), is_dir)
+        {
+            if self.listed_refuse {
+                self.refuse(path, LISTED_REASON);
+            }
+            self.keep_base_under(path);
             return Ok(());
         }
         // A mount point inside the tree (a FUSE or bind mount) is never entered or read: its
@@ -1893,6 +1999,7 @@ mod device_tests {
             None,
             &BTreeSet::new(),
             Some(u64::MAX),
+            None,
         )
         .unwrap();
         let base_tree = h.resolve(&format!("{base}^{{tree}}")).unwrap().unwrap();
@@ -1924,6 +2031,7 @@ mod device_tests {
             &mut |_| {},
             None,
             &BTreeSet::new(),
+            None,
             None,
         )
         .unwrap();
@@ -1966,6 +2074,7 @@ mod device_tests {
             None,
             &BTreeSet::new(),
             Some(u64::MAX),
+            None,
         );
         std::fs::set_permissions(&rules, std::os::unix::fs::PermissionsExt::from_mode(0o644))
             .unwrap();

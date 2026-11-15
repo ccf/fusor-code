@@ -555,7 +555,7 @@ impl Supervisor {
                 return errors;
             }
             drop(mark);
-            if let Err(e) = h.unpin(&pin) {
+            if let Err(e) = h.unpin_checkout(&pin) {
                 errors.push(format!("unpin {pin}: {e}"));
             }
             let under = format!("{captures}/");
@@ -752,8 +752,9 @@ impl Supervisor {
             dir.join("work"),
             self.limits.capture,
         );
+        let ignore = self.fusorignore.clone();
         let r = blocking(move || {
-            snapshot::capture_task(&h, &user, &work, &base, &to_ref, caps)
+            snapshot::capture_task(&h, &user, &work, &base, &to_ref, caps, &ignore)
                 .map_err(|e| e.to_string())
         })
         .await

@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use fusor_protocol::task::GitSha;
 
+use crate::fusorignore::SessionIgnore;
 use crate::harness::{HarnessRepo, ObjectFormat};
 use crate::runner::{self, GitError, git_dir_arg};
 use crate::task_fs::{self, TasksRoot};
@@ -91,6 +92,25 @@ impl FreshBorrower {
         pin: &str,
         at: &GitSha,
     ) -> Result<FreshBorrower, GitError> {
+        FreshBorrower::build_filtered(harness, root, dir, pin, at, &[])
+    }
+
+    /// [`FreshBorrower::build`], with each of `drop` left out of the checkout (Ruling S13).
+    /// With `drop` empty it is `build`. Otherwise, after `at` is pinned as `pin`, a root
+    /// commit of `at`'s tree without `drop` is written and pinned as
+    /// [`crate::fusorignore::filtered_pin`] of `pin` ([`HarnessRepo::filtered_commit`]), and
+    /// `refs/heads/task` and the checkout are that commit, so neither `work/` nor its history
+    /// holds a dropped path. The borrower's [`Borrower::base`] stays `at`, which captures are
+    /// parented on. A failure removes both pins; a cleanup drops both with
+    /// [`HarnessRepo::unpin_checkout`].
+    pub fn build_filtered(
+        harness: &HarnessRepo,
+        root: &TasksRoot,
+        dir: &Path,
+        pin: &str,
+        at: &GitSha,
+        drop: &[PathBuf],
+    ) -> Result<FreshBorrower, GitError> {
         let (Some(parent), Some(name)) = (dir.parent(), dir.file_name().and_then(OsStr::to_str))
         else {
             return Err(GitError::Refused(format!(
@@ -114,10 +134,19 @@ impl FreshBorrower {
             empty_home: harness.git().empty_home().to_path_buf(),
         };
         let mut pinned = false;
+        let mut filtered_pin = None;
         let built = (|| {
             harness.pin(pin, at)?;
             pinned = true;
-            let collisions = case_collisions(harness, at)?;
+            let head = if drop.is_empty() {
+                at.clone()
+            } else {
+                let fpin = crate::fusorignore::filtered_pin(pin);
+                let c = harness.filtered_commit(at, drop, &fpin)?;
+                filtered_pin = Some(fpin);
+                c
+            };
+            let collisions = case_collisions(harness, &head)?;
             git.init(harness.hash_object_format())?;
             let alternates = format!("{}\n", harness.path().join("objects").display());
             task_fs::write_new(
@@ -130,7 +159,7 @@ impl FreshBorrower {
                 let shallow = fs::read(harness.path().join("shallow"))?;
                 task_fs::write_new(root, &dir, Path::new(".git/shallow"), &shallow)?;
             }
-            git.run(&["update-ref", "refs/heads/task", at.as_str()])?;
+            git.run(&["update-ref", "refs/heads/task", head.as_str()])?;
             git.run(&["symbolic-ref", "HEAD", "refs/heads/task"])?;
             git.run(&["checkout", "--quiet", "-f", "task"])?;
             Ok(collisions)
@@ -143,6 +172,9 @@ impl FreshBorrower {
                 _git: git,
             }),
             Err(e) => {
+                if let Some(fpin) = &filtered_pin {
+                    let _ = harness.unpin(fpin);
+                }
                 if pinned {
                     let _ = harness.unpin(pin);
                 }
@@ -217,11 +249,15 @@ pub trait CheckoutFactory: Send + Sync {
     fn checkout(&self, at: &GitSha, dir: &Path, pin: &str) -> Result<Borrower, GitError>;
 }
 
-/// The plan 1 factory: a fresh hand-built borrower per checkout.
+/// The plan 1 factory: a fresh hand-built borrower per checkout. Each checkout leaves out
+/// the tracked paths [`crate::fusorignore::checkout_drops`] names: the `.env` family always,
+/// and what the session's `.fusorignore` lists once [`BorrowerFactory::with_ignore`] gave it
+/// the matcher (Ruling S13).
 #[derive(Debug, Clone)]
 pub struct BorrowerFactory {
     harness: Arc<HarnessRepo>,
     tasks_root: TasksRoot,
+    ignore: Option<Arc<SessionIgnore>>,
 }
 
 impl BorrowerFactory {
@@ -230,13 +266,24 @@ impl BorrowerFactory {
         BorrowerFactory {
             harness,
             tasks_root: tasks_root.clone(),
+            ignore: None,
         }
+    }
+
+    /// The factory, leaving out what `ignore` lists too.
+    pub fn with_ignore(mut self, ignore: Arc<SessionIgnore>) -> BorrowerFactory {
+        self.ignore = Some(ignore);
+        self
     }
 }
 
 impl CheckoutFactory for BorrowerFactory {
     fn checkout(&self, at: &GitSha, dir: &Path, pin: &str) -> Result<Borrower, GitError> {
-        Ok(FreshBorrower::build(&self.harness, &self.tasks_root, dir, pin, at)?.hand_over())
+        let drop = crate::fusorignore::checkout_drops(&self.harness, at, self.ignore.as_deref())?;
+        Ok(
+            FreshBorrower::build_filtered(&self.harness, &self.tasks_root, dir, pin, at, &drop)?
+                .hand_over(),
+        )
     }
 }
 

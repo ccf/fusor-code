@@ -20,6 +20,7 @@ use fusor_agent::{
 use fusor_config::{
     ConfigPaths, DEFAULT_CAP_CHARS, OnDemand, TasksDirError, TrustState, load_launch_instructions,
 };
+use fusor_git::fusorignore::SessionIgnore;
 use fusor_git::merge::{self, MergeOutcome};
 use fusor_git::snapshot;
 use fusor_git::task_fs::{self, create_private_dir};
@@ -141,6 +142,9 @@ pub struct SupervisorDeps {
     pub settings_flag: Option<PathBuf>,
     /// The secret scanner, built once from the launch environment (Ruling S10).
     pub scanner: Arc<Scanner>,
+    /// The session's `.fusorignore` matcher (Rulings S12 and S13), loaded before the
+    /// supervisor starts; refreshed at each snapshot, and given to the checkouts and captures.
+    pub fusorignore: Arc<SessionIgnore>,
 }
 
 /// Why the supervisor could not start.
@@ -272,6 +276,8 @@ pub struct Supervisor {
     pub(crate) cancel: CancellationToken,
     pub(crate) parent_env: BTreeMap<String, String>,
     pub(crate) scanner: Arc<Scanner>,
+    /// The session's `.fusorignore` matcher.
+    pub(crate) fusorignore: Arc<SessionIgnore>,
     integration_ref: String,
     cache_ttl: CacheTtl,
     pub(crate) state: Mutex<State>,
@@ -382,8 +388,9 @@ impl Supervisor {
         let (h, user) = (deps.harness.clone(), deps.user.clone());
         let caps = deps.limits.capture;
         let to_ref = format!("refs/fusor/snapshot/{session}/1");
+        let ignore = deps.fusorignore.clone();
         let snap = blocking(move || {
-            let s = snapshot::take(&h, &user, &lock_held, &to_ref, caps);
+            let s = snapshot::take(&h, &user, &lock_held, &to_ref, caps, &ignore);
             drop(lock_held);
             s
         })
@@ -435,7 +442,10 @@ impl Supervisor {
         deps.lead_overlay
             .set_keep_remote_credentials(deps.sidekick.keep_remote);
         let checkouts = deps.checkouts.clone().unwrap_or_else(|| {
-            Arc::new(BorrowerFactory::new(deps.harness.clone(), &root)) as Arc<dyn CheckoutFactory>
+            Arc::new(
+                BorrowerFactory::new(deps.harness.clone(), &root)
+                    .with_ignore(deps.fusorignore.clone()),
+            ) as Arc<dyn CheckoutFactory>
         });
         let cache_ttl = deps.lead.meta().cache_ttl;
         let landing_ctx = crate::landing::Ctx {
@@ -452,6 +462,7 @@ impl Supervisor {
             nonces: deps.nonces.clone(),
             base: snap.commit.clone(),
             cap: result_cap(),
+            fusorignore: deps.fusorignore.clone(),
         };
         let sup = Arc::new_cyclic(|weak| Supervisor {
             store: deps.store,
@@ -483,6 +494,7 @@ impl Supervisor {
             cancel: deps.cancel.clone(),
             parent_env: deps.parent_env.unwrap_or_else(process_env),
             scanner: deps.scanner,
+            fusorignore: deps.fusorignore,
             integration_ref,
             cache_ttl,
             state: Mutex::new(State {
@@ -1297,8 +1309,9 @@ impl Supervisor {
         };
         let to_ref = format!("refs/fusor/snapshot/{}/{n}", self.session);
         let (h, user, caps) = (self.harness.clone(), self.user.clone(), self.limits.capture);
+        let ignore = self.fusorignore.clone();
         let (snap, held) = blocking(move || {
-            let s = snapshot::take(&h, &user, &held, &to_ref, caps);
+            let s = snapshot::take(&h, &user, &held, &to_ref, caps, &ignore);
             (s, held)
         })
         .await
@@ -1981,7 +1994,7 @@ impl Supervisor {
                 errors.push(format!("remove {}: {e}", dir.display()));
             }
             drop(mark);
-            if let Err(e) = h.unpin(&pin) {
+            if let Err(e) = h.unpin_checkout(&pin) {
                 errors.push(format!("unpin {pin}: {e}"));
             }
             errors
@@ -2100,8 +2113,9 @@ impl Supervisor {
                 base.clone(),
                 self.limits.capture,
             );
+            let ignore = self.fusorignore.clone();
             let r = blocking(move || -> Result<fusor_git::Capture, String> {
-                snapshot::capture_task(&h, &user, &work, &b, &to_ref, caps)
+                snapshot::capture_task(&h, &user, &work, &b, &to_ref, caps, &ignore)
                     .map_err(|e| e.to_string())
             })
             .await

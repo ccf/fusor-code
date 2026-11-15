@@ -810,6 +810,8 @@ async fn reconcile_cleans_leftover_gate_runs() {
     let session_dir = c.tasks.join(&c.session);
     let gates = session_dir.join(".gates");
     let pin = format!("refs/fusor/gate/{}/3", c.session);
+    let filtered = format!("refs/fusor/filtered/{}/g3", c.session);
+    let task_filtered = format!("refs/fusor/filtered/{}/t7", c.session);
     let mut p = {
         let lock = c.repo.store.lock_session(&c.id()).unwrap().unwrap();
         let store: &SessionStore = &c.repo.store;
@@ -842,6 +844,9 @@ async fn reconcile_cleans_leftover_gate_runs() {
             )
             .unwrap();
         c.repo.harness.pin(&pin, &tip).unwrap();
+        // Its filtered checkout's pin (Ruling S13), and a task's, which is not a gate run's.
+        c.repo.harness.pin(&filtered, &tip).unwrap();
+        c.repo.harness.pin(&task_filtered, &tip).unwrap();
         let f = fs::File::open(run.join("mark")).unwrap();
         let p = Proc(
             Command::new("perl")
@@ -878,6 +883,9 @@ async fn reconcile_cleans_leftover_gate_runs() {
     assert!(!gates.join("3").exists());
     assert!(!gates.join("logs").join("3").exists());
     assert!(c.repo.harness.resolve(&pin).unwrap().is_none());
+    assert!(c.repo.harness.resolve(&filtered).unwrap().is_none());
+    assert!(s.refs.contains(&filtered), "{s:?}");
+    assert!(c.repo.harness.resolve(&task_filtered).unwrap().is_some());
     assert_eq!(s.gate_runs, vec![3]);
     // The queue entry then finished, its gate runs numbered on from the journal: no EEXIST.
     assert_eq!(s.merged, vec![(TaskId(1), LandingId(1))]);
