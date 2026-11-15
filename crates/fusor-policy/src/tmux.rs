@@ -8,8 +8,9 @@
 //! are in the Denied class. Every other tmux command that runs shell or tmux commands this
 //! policy does not read (`if-shell`, `pipe-pane`, `bind-key`, hooks, options, a `#(...)`
 //! in a format, a sourced file or a config file other than `/dev/null` given by `-f`), or
-//! a word this reading does not know, leaves the command unjudged. Detection is broad: a command name tmux would refuse as ambiguous or unknown
-//! is unjudged too, since a configured alias may name anything.
+//! a word this reading does not know, leaves the command unjudged. Detection is broad: a
+//! command name tmux would refuse as ambiguous or unknown is unjudged too, since a
+//! configured alias may name anything.
 
 use crate::shell::is_short_cluster;
 
@@ -357,30 +358,55 @@ const SCREEN_INERT: &[&str] = &[
     "time",
 ];
 
-/// screen's options that take the next word as their value.
-const SCREEN_VALUE: &[&str] = &["-S", "-c", "-e", "-h", "-p", "-T", "-t", "-Logfile"];
-
-/// Whether `screen args` sends a running session a command that types into a window:
-/// `-X` (read broadly: any single-dash word holding an `X`) with, as the first operand
-/// after it, any screen command but one of [`SCREEN_INERT`] (a word known only at run
-/// time included). Operands before
-/// the `-X` are passed over, since `-r` and `-x` may take a session name.
+/// Whether `screen args` may send a running session a command that types into a window.
+/// A line with `-X` (read broadly: any single-dash word holding an `X`) is keystrokes
+/// unless it has the one exact shape [`screen_inert`] reads. screen's option grammar
+/// (clusters, attached values, `-r` and `-x` with an optional session name) is not
+/// modelled, so an option's value can never pass for the command.
 pub(crate) fn screen_keystrokes(args: &[String]) -> bool {
-    let mut x = false;
+    let has_x = |a: &String| a.starts_with('-') && !a.starts_with("--") && a.contains('X');
+    match args.iter().position(has_x) {
+        Some(at) => !screen_inert(args, at),
+        None => false,
+    }
+}
+
+/// Whether a screen line whose first `X` word is at `at` runs nothing: that word is `-X`
+/// itself, the word after it is one of [`SCREEN_INERT`], every other dash word on the line
+/// is `-S` or `-p` with its value as the next word (not a dash word), only such pairs come
+/// before the `-X`, and no word is known only at run time.
+fn screen_inert(args: &[String], at: usize) -> bool {
+    let pair = |i: usize| {
+        matches!(args[i].as_str(), "-S" | "-p")
+            && args.get(i + 1).is_some_and(|v| !v.starts_with('-'))
+    };
+    if args[at] != "-X" || args.iter().any(|a| crate::shell::is_dynamic(a)) {
+        return false;
+    }
     let mut i = 0;
+    while i < at {
+        if i + 1 >= at || !pair(i) {
+            return false;
+        }
+        i += 2;
+    }
+    if !args
+        .get(at + 1)
+        .is_some_and(|c| SCREEN_INERT.contains(&c.as_str()))
+    {
+        return false;
+    }
+    let mut i = at + 2;
     while let Some(a) = args.get(i) {
-        i += 1;
-        if a.starts_with('-') && a.len() > 1 {
-            if SCREEN_VALUE.contains(&a.as_str()) {
-                i += 1;
-            } else if !a.starts_with("--") && a.contains('X') {
-                x = true;
-            }
-        } else if x {
-            return crate::shell::is_dynamic(a) || !SCREEN_INERT.contains(&a.as_str());
+        if !a.starts_with('-') {
+            i += 1;
+        } else if pair(i) {
+            i += 2;
+        } else {
+            return false;
         }
     }
-    false
+    true
 }
 
 #[cfg(test)]
@@ -465,7 +491,39 @@ mod tests {
             "-X", "backtick", "1", "0", "0", "ls"
         ])));
         assert!(screen_keystrokes(&args(&["-X", "nonesuch"])));
-        assert!(!screen_keystrokes(&args(&["-X"])));
+        assert!(screen_keystrokes(&args(&["-X"])));
         assert!(!screen_keystrokes(&args(&["-S", "s", "-X", "detach"])));
+    }
+
+    #[test]
+    fn screen_inert_is_one_exact_shape() {
+        for line in [
+            &["-X", "quit"][..],
+            &["-S", "s", "-p", "0", "-X", "title", "foo"],
+            &["-X", "title", "a", "-p", "0"],
+        ] {
+            assert!(!screen_keystrokes(&args(line)), "{line:?}");
+        }
+        for line in [
+            // An option's value read as the command, or a cluster holding `X`.
+            &["-X", "-r", "quit", "stuff", "ls"][..],
+            &["-X", "-s", "title", "stuff", "ls"],
+            &["-XS", "quit", "-p", "0", "stuff", "ls"],
+            &["-p", "0", "-Xr", "quit", "stuff", "ls"],
+            &["-Xquit"],
+            // Any other option, an attached value or a value that is a dash word.
+            &["-dmS", "x", "-X", "quit"],
+            &["-p0", "-X", "quit"],
+            &["-S", "-X", "quit"],
+            &["-X", "quit", "-r", "title", "stuff", "ls"],
+            &["-X", "quit", "--"],
+            // Nothing between `-X` and its command, nothing stray before it.
+            &["-X", "-S", "x", "quit"],
+            &["x", "-X", "quit"],
+            // A word known only at run time anywhere on the line.
+            &["-S", "$S", "-X", "quit"],
+        ] {
+            assert!(screen_keystrokes(&args(line)), "{line:?}");
+        }
     }
 }

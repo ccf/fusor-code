@@ -5123,6 +5123,21 @@ fn screen_stuff_is_a_sticky_ask() {
         "screen -X backtick 1 0 0 git push",
         "screen -X blankerprg git push",
         "screen -X no-such-command ls",
+        // An inert word read as the command when it is an option's value, or any option
+        // but `-S` and `-p` with a separate value: the inert reading is one exact shape.
+        "screen -X -r quit stuff ls",
+        "screen -X -p 0 -r quit stuff 'git push'",
+        "screen -X -x quit stuff ls",
+        "screen -X -s title stuff ls",
+        "screen -X -qS quit stuff ls",
+        "screen -X -p0 -R detach stuff ls",
+        "screen -XS quit -p 0 stuff ls",
+        "screen -p 0 -Xr quit stuff ls",
+        "screen -Xp quit stuff ls",
+        "screen -dmS x -X quit",
+        "screen -X -S x quit",
+        "screen -Xquit",
+        "screen -S x -X quit -r title stuff ls",
     ] {
         assert_denied_class_inside(cmd, &["Bash(screen:*)"]);
     }
@@ -5136,6 +5151,8 @@ fn screen_stuff_is_a_sticky_ask() {
         "screen -S s -p 0 -X title build",
         "screen -X select 1",
         "screen -X kill",
+        "screen -S x -X quit",
+        "screen -p 0 -S x -X title foo",
     ] {
         assert_bash(&p, cmd, "allow");
     }
