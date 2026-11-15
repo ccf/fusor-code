@@ -222,6 +222,7 @@ mod linux {
             stderr: run.join("out.log"),
             mark: Some(mark.clone()),
             log_cap: None,
+            scanner: None,
         };
         let outcome = LocalExec.run(spec, &ProcessGroups::new()).await;
         assert_eq!(outcome, ExecOutcome::Exited(0));
@@ -695,6 +696,7 @@ mod linux {
             stderr: log.clone(),
             mark: Some(mark.clone()),
             log_cap: None,
+            scanner: None,
         };
         assert_eq!(
             LocalExec.run(spec, &ProcessGroups::new()).await,
