@@ -67,6 +67,10 @@ struct RunArgs {
     #[arg(long, default_value = "medium",
           value_parser = ["low", "medium", "high", "xhigh", "max"])]
     effort: String,
+    /// Pass `--approve-exec-config` to every agent run, so an unattended run merges and lands
+    /// executable-config changes; each result row records it.
+    #[arg(long)]
+    approve_exec_config: bool,
 }
 
 /// The lead model when `--model` names none.
@@ -111,7 +115,7 @@ enum Arm {
 impl Arm {
     fn name(self) -> &'static str {
         match self {
-            Self::LeadOnly => "lead-only",
+            Self::LeadOnly => fusor_eval::runner::LEAD_ONLY,
         }
     }
 }
@@ -167,6 +171,7 @@ fn main() -> ExitCode {
         python: python.to_string_lossy().into_owned(),
         model,
         effort: a.effort,
+        approve_exec_config: a.approve_exec_config,
     };
     match run(&cfg) {
         Ok(outcome) => {

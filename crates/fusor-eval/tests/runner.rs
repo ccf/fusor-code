@@ -243,10 +243,22 @@ fn resolved_when_all_acceptance_commands_pass() {
             "medium",
             "--max-budget-usd",
             "10.00",
+            // The lead-only arm runs the lead alone.
+            "--no-delegate",
         ]
     );
     // Of the provider keys, only the Anthropic key reaches the agent.
     let env = h.recorded("env");
+    // The tasks root sits beside the agent's Fusor home, outside the task repo.
+    let var = |name: &str| {
+        env.lines()
+            .find_map(|l| l.strip_prefix(&format!("{name}=")))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| panic!("{name} is not set: {env}"))
+    };
+    assert_eq!(var("FUSOR_TASKS_DIR").parent(), var("FUSOR_HOME").parent());
+    assert_eq!(a["approve_exec_config"], false);
+    assert_eq!(a["delegation"], Value::Null);
     assert!(
         env.lines()
             .any(|l| l == format!("ANTHROPIC_API_KEY={TEST_KEY}"))
@@ -679,6 +691,8 @@ fn swebench_case(base: &str) -> (fusor_eval::manifest::Task, Value, AgentSpec) {
         profile: profile().into_bytes(),
         timeout: Duration::from_secs(60),
         budget_usd: Decimal::new(1000, 2),
+        no_delegate: true,
+        approve_exec_config: false,
     };
     (task, row, spec)
 }
@@ -1892,4 +1906,153 @@ fn python_defaults_to_python3_and_can_be_overridden() {
         ["custom-python", "custom-python", "custom-python"]
     );
     assert_eq!(s.h.rows()[0]["resolved"], true);
+}
+
+/// The meta of a session on `model`, a sidekick attempt of `parent` when given.
+fn meta_of(model: &str, parent: Option<(&str, u32)>) -> SessionMeta {
+    SessionMeta {
+        created_at: "2026-11-09T10:00:00Z".parse().unwrap(),
+        cwd: PathBuf::from("/tmp"),
+        project_root: PathBuf::from("/tmp"),
+        model: ModelRef {
+            provider: ProviderId::Anthropic,
+            model: model.into(),
+        },
+        effort: Effort::Medium,
+        cache_ttl: CacheTtl::OneHour,
+        unattended: true,
+        fusor_version: "0.0.1".into(),
+        parent: parent.map(|(s, t)| fusor_protocol::ParentRef {
+            session: s.into(),
+            task: fusor_protocol::task::TaskId(t),
+            attempt: 1,
+        }),
+        role: if parent.is_some() {
+            fusor_protocol::AgentRole::Sidekick
+        } else {
+            fusor_protocol::AgentRole::Lead
+        },
+        approve_exec_config: false,
+    }
+}
+
+/// Writes `SessionStarted` and the events into the session's log.
+fn write_events(dir: &Path, id: &str, meta: &SessionMeta, events: Vec<LogEvent>) {
+    let t0: DateTime<Utc> = "2026-11-09T10:00:00Z".parse().unwrap();
+    let mut lines = String::new();
+    let all = std::iter::once(LogEvent::SessionStarted { meta: meta.clone() }).chain(events);
+    for (seq, event) in all.enumerate() {
+        let record = LogRecord {
+            seq: seq as u64,
+            ts: t0,
+            schema: SCHEMA_VERSION,
+            event,
+        };
+        lines.push_str(&serde_json::to_string(&record).unwrap());
+        lines.push('\n');
+    }
+    fs::write(dir.join("sessions").join(id).join("log.jsonl"), lines).unwrap();
+}
+
+fn model_turn(model: &str, cost: Decimal) -> LogEvent {
+    LogEvent::ModelTurn {
+        model: model.into(),
+        request: RequestMeta {
+            effort: Effort::Medium,
+            cache_ttl: CacheTtl::OneHour,
+            max_tokens: 64_000,
+            prefix: BlobRef {
+                sha256: "a".repeat(64),
+                len: 100,
+            },
+            message_count: 1,
+        },
+        message: Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text {
+                text: "working".into(),
+                extra: Default::default(),
+            }],
+        },
+        usage: Usage {
+            input: 1000,
+            output: 200,
+            ..Usage::default()
+        },
+        cost_usd: cost,
+        stop: StopReason::ToolUse,
+        duration_ms: 1_000,
+    }
+}
+
+#[test]
+fn logged_spend_sums_lead_and_child_sessions() {
+    let dir = TempDir::new().unwrap();
+    let store = SessionStore::open(dir.path()).unwrap();
+    let d = |s: &str| s.parse::<Decimal>().unwrap();
+    // An older lead session, which the latest lead's spend leaves out.
+    let old = meta_of("claude-opus-5-5", None);
+    let (old_id, l) = store.create_session(&old).unwrap();
+    drop(l);
+    write_events(
+        dir.path(),
+        &old_id.to_string(),
+        &old,
+        vec![model_turn("claude-opus-5-5", d("9"))],
+    );
+    let lead = meta_of("claude-opus-5-5", None);
+    let (lead_id, lock) = store.create_session(&lead).unwrap();
+    let lead_name = lead_id.to_string();
+    let mut children = Vec::new();
+    for (t, cost) in [(1, "0.002"), (2, "0.003")] {
+        let m = meta_of("claude-haiku-5-5", Some((&lead_name, t)));
+        let (id, l) = store.create_child_session(&lock, &m).unwrap();
+        drop(l);
+        // A billed failed attempt, priced at the sidekick's own model.
+        let failed = LogEvent::ProviderError {
+            class: fusor_protocol::ErrorClass::Overloaded,
+            attempt: 1,
+            usage: Some(Usage {
+                input: 50_000,
+                ..Usage::default()
+            }),
+        };
+        write_events(
+            dir.path(),
+            &id.to_string(),
+            &m,
+            vec![model_turn("claude-haiku-5-5", d(cost)), failed],
+        );
+        children.push(id);
+    }
+    drop(lock);
+    write_events(
+        dir.path(),
+        &lead_name,
+        &lead,
+        vec![model_turn("claude-opus-5-5", d("0.010"))],
+    );
+    // 0.010 + 0.002 + 0.003, and two failed attempts of 50,000 haiku input tokens at
+    // $0.10 per million: the children are newer, but the lead is the latest lead.
+    assert_eq!(logged_spend(dir.path()), Some(d("0.025")));
+}
+
+#[test]
+fn results_record_approve_exec_config() {
+    let (repo, sha) = fixture_repo();
+    let h = Harness::new(&[local_task("t", repo.path(), &sha, &["true"])]);
+    h.run(&["--approve-exec-config"], &[]);
+    let args = h.recorded("args");
+    assert!(args.lines().any(|a| a == "--approve-exec-config"), "{args}");
+    let rows = h.rows();
+    assert!(
+        rows.iter().all(|r| r["approve_exec_config"] == true),
+        "{rows:?}"
+    );
+
+    let h = Harness::new(&[local_task("t", repo.path(), &sha, &["true"])]);
+    h.run(&[], &[]);
+    let args = h.recorded("args");
+    assert!(!args.contains("--approve-exec-config"), "{args}");
+    assert!(h.rows().iter().all(|r| r["approve_exec_config"] == false));
 }

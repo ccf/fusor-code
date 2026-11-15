@@ -328,3 +328,508 @@ fn write_log(
     fs::write(dir.join("log.jsonl"), lines).unwrap();
     id.to_string()
 }
+
+// ---- delegated sessions (Task 21) ----
+
+/// The meta of a session on `model`: a lead with no `parent`, else the sidekick attempt.
+fn meta_for(
+    model: &str,
+    parent: Option<(&str, u32, u8)>,
+    created_at: DateTime<Utc>,
+) -> SessionMeta {
+    SessionMeta {
+        created_at,
+        cwd: PathBuf::from("/tmp"),
+        project_root: PathBuf::from("/tmp"),
+        model: ModelRef {
+            provider: ProviderId::Anthropic,
+            model: model.into(),
+        },
+        effort: Effort::Medium,
+        cache_ttl: CacheTtl::OneHour,
+        unattended: true,
+        fusor_version: "0.0.1".into(),
+        parent: parent.map(|(s, t, a)| fusor_protocol::ParentRef {
+            session: s.into(),
+            task: fusor_protocol::task::TaskId(t),
+            attempt: a,
+        }),
+        role: if parent.is_some() {
+            fusor_protocol::AgentRole::Sidekick
+        } else {
+            fusor_protocol::AgentRole::Lead
+        },
+        approve_exec_config: false,
+    }
+}
+
+/// A completed model turn on `model` that cost `cost`, ended at `ended`.
+fn priced(ended: DateTime<Utc>, model: &str, cost: &str) -> (DateTime<Utc>, LogEvent) {
+    let (ts, mut e) = turn(
+        ended,
+        1_000,
+        prefix("a"),
+        Usage {
+            input: 100,
+            output: 10,
+            ..Usage::default()
+        },
+    );
+    if let LogEvent::ModelTurn {
+        cost_usd, model: m, ..
+    } = &mut e
+    {
+        *cost_usd = Decimal::from_str(cost).unwrap();
+        *m = model.into();
+    }
+    (ts, e)
+}
+
+/// Replaces the session's log with `SessionStarted` and `records`.
+fn write_records(env: &Env, id: &str, meta: &SessionMeta, records: Vec<(DateTime<Utc>, LogEvent)>) {
+    let mut all = vec![(
+        meta.created_at,
+        LogEvent::SessionStarted { meta: meta.clone() },
+    )];
+    all.extend(records);
+    let mut lines = String::new();
+    for (seq, (ts, event)) in all.into_iter().enumerate() {
+        let r = LogRecord {
+            seq: seq as u64,
+            ts,
+            schema: SCHEMA_VERSION,
+            event,
+        };
+        lines.push_str(&serde_json::to_string(&r).unwrap());
+        lines.push('\n');
+    }
+    let dir = env.fusor_dir().join("sessions").join(id);
+    fs::write(dir.join("log.jsonl"), lines).unwrap();
+}
+
+/// Replaces the session's journal with `entries`, timestamped as given.
+fn write_journal(env: &Env, id: &str, entries: Vec<(DateTime<Utc>, Value)>) {
+    let mut lines = String::new();
+    for (seq, (ts, entry)) in entries.into_iter().enumerate() {
+        let r = json!({"seq": seq, "ts": ts, "schema": SCHEMA_VERSION, "entry": entry});
+        lines.push_str(&r.to_string());
+        lines.push('\n');
+    }
+    let dir = env.fusor_dir().join("sessions").join(id);
+    fs::write(dir.join("journal.jsonl"), lines).unwrap();
+}
+
+const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+fn add_step(n: u32) -> Value {
+    json!({"type": "plan", "entry": {"op": "add", "step": format!("s{n}"), "text": format!("step {n}"), "security_sensitive": false}})
+}
+
+fn claimed(task: u32, step: u32) -> Value {
+    json!({"type": "task_claimed", "task": format!("t{task}"),
+        "envelope": {"task_id": format!("t{task}"), "base_sha": SHA, "plan_ref": {"step": format!("s{step}"), "version": 1}},
+        "brief": {"kind": "edit", "goal": "g", "files": [], "constraints": [],
+            "acceptance": [{"command": "true", "timeout_s": 30}], "may_edit_tests": false,
+            "capabilities": {}, "budget": {"usd_cents": 100, "wall_clock_s": 600}}})
+}
+
+fn moved(task: u32, from: &str, to: &str, event: &str, attempt: u8) -> Value {
+    json!({"type": "task_moved", "task": format!("t{task}"), "from": from, "to": to, "event": event, "attempt": attempt})
+}
+
+/// A lead with four plan steps, three delegated: t1 rejected once then merged, t2
+/// cancelled, t3 failed into a takeover the lead abandoned. Each attempt is its own child
+/// session, priced at the sidekick model.
+fn delegated_fixture(env: &Env) -> String {
+    let store = Arc::new(SessionStore::open(&env.fusor_dir()).unwrap());
+    let t0: DateTime<Utc> = "2026-11-01T10:00:00Z".parse().unwrap();
+    let at = |s: i64| t0 + Duration::seconds(s);
+    let lead_meta = meta_for("claude-opus-5-5", None, t0);
+    let (lead, lock) = store.create_session(&lead_meta).unwrap();
+    let lead = lead.to_string();
+    let child = |task: u32, attempt: u8, cost: &str, ended: i64| {
+        let m = meta_for(
+            "claude-haiku-5-5",
+            Some((&lead, task, attempt)),
+            at(ended - 5),
+        );
+        let (id, l) = store.create_child_session(&lock, &m).unwrap();
+        drop(l);
+        write_records(
+            env,
+            &id.to_string(),
+            &m,
+            vec![priced(at(ended), "claude-haiku-5-5", cost)],
+        );
+    };
+    child(1, 1, "0.002", 20);
+    child(1, 2, "0.003", 40);
+    child(2, 1, "0.004", 60);
+    child(3, 1, "0.005", 80);
+    drop(lock);
+    // The lead's second turn falls inside t3's takeover, which was abandoned.
+    write_records(
+        env,
+        &lead,
+        &lead_meta,
+        vec![
+            priced(at(10), "claude-opus-5-5", "0.010"),
+            priced(at(95), "claude-opus-5-5", "0.020"),
+        ],
+    );
+    write_journal(
+        env,
+        &lead,
+        vec![
+            (
+                at(0),
+                json!({"type": "session_init", "repo": "/tmp/repo", "harness_repo": "/tmp/h.git",
+                    "integration_ref": format!("refs/fusor/integration/{lead}"), "base": SHA,
+                    "branch": {"branch": "refs/heads/main"}, "attended": false, "land": "in_place",
+                    "approve_exec_config": false, "policy_hashes": {}}),
+            ),
+            (at(1), add_step(1)),
+            (at(1), add_step(2)),
+            (at(1), add_step(3)),
+            (at(1), add_step(4)),
+            (at(2), claimed(1, 1)),
+            (at(25), moved(1, "review", "queued", "Reject", 1)),
+            (
+                at(45),
+                // `attempt` counts the attempts used: one reject, so the merge is at 1.
+                moved(1, "merge_queue", "merged", "MergedGatesPass", 1),
+            ),
+            (at(50), claimed(2, 2)),
+            (at(65), moved(2, "running", "cancelled", "Cancel", 1)),
+            (at(70), claimed(3, 3)),
+            (at(90), moved(3, "lead_decision", "takeover", "TakeOver", 1)),
+            (
+                at(100),
+                moved(3, "takeover", "abandoned", "TakeoverCyclesExhausted", 1),
+            ),
+        ],
+    );
+    lead
+}
+
+#[test]
+fn stats_sum_sidekick_sessions_and_report_wasted_spend() {
+    let env = Env::new();
+    let lead = delegated_fixture(&env);
+    let out = env
+        .fusor()
+        .args(["stats", &lead, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let v = json_out(&out.stdout);
+    let d = |s: &str| Decimal::from_str(s).unwrap();
+    assert_eq!(v["session_id"], lead, "{v:#}");
+    assert_eq!(v["total"]["cost_usd"], "0.044", "{v:#}");
+    assert_eq!(
+        decimal(&v["models"]["claude-opus-5-5"]["cost_usd"]),
+        d("0.030")
+    );
+    assert_eq!(
+        decimal(&v["models"]["claude-haiku-5-5"]["cost_usd"]),
+        d("0.014")
+    );
+    assert_eq!(decimal(&v["sidekick_usd"]), d("0.014"), "{v:#}");
+    // t1's rejected first attempt, t2's cancelled one, t3's abandoned one and the lead's
+    // spend during t3's abandoned takeover.
+    assert_eq!(decimal(&v["wasted_spend_usd"]), d("0.031"), "{v:#}");
+    assert_eq!(v["delegation_share"], 0.75, "{v:#}");
+    assert_eq!(v["lead_only_range_usd"], Value::Null);
+    assert_eq!(v["turns"], 6, "{v:#}");
+
+    let text = env.fusor().args(["stats", &lead]).output().unwrap();
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("claude-haiku-5-5"), "{text}");
+    assert!(text.contains("Wasted spend: 0.031"), "{text}");
+    assert!(text.contains("Sidekick spend: 0.014"), "{text}");
+}
+
+/// A delegated lead on `lead_model` with one plan step and task t1, whose journal is
+/// `moves` after its claim and whose log adds `lead` to `SessionStarted`; one child session
+/// per `(attempt, cost)` in `children`, each ending at `at(20 * attempt)`.
+fn one_task_fixture(
+    env: &Env,
+    lead_model: &str,
+    children: &[(u8, &str)],
+    moves: Vec<(i64, Value)>,
+    lead: impl FnOnce(&dyn Fn(i64) -> DateTime<Utc>) -> Vec<(DateTime<Utc>, LogEvent)>,
+) -> String {
+    let store = Arc::new(SessionStore::open(&env.fusor_dir()).unwrap());
+    let t0: DateTime<Utc> = "2026-11-01T10:00:00Z".parse().unwrap();
+    let at = move |s: i64| t0 + Duration::seconds(s);
+    let lead_meta = meta_for(lead_model, None, t0);
+    let (id, lock) = store.create_session(&lead_meta).unwrap();
+    let id = id.to_string();
+    for &(attempt, cost) in children {
+        let ended = 20 * i64::from(attempt);
+        let m = meta_for("claude-haiku-5-5", Some((&id, 1, attempt)), at(ended - 5));
+        let (c, l) = store.create_child_session(&lock, &m).unwrap();
+        drop(l);
+        write_records(
+            env,
+            &c.to_string(),
+            &m,
+            vec![priced(at(ended), "claude-haiku-5-5", cost)],
+        );
+    }
+    drop(lock);
+    write_records(env, &id, &lead_meta, lead(&at));
+    let mut journal = vec![
+        (
+            at(0),
+            json!({"type": "session_init", "repo": "/tmp/repo", "harness_repo": "/tmp/h.git",
+                "integration_ref": format!("refs/fusor/integration/{id}"), "base": SHA,
+                "branch": {"branch": "refs/heads/main"}, "attended": false, "land": "in_place",
+                "approve_exec_config": false, "policy_hashes": {}}),
+        ),
+        (at(1), add_step(1)),
+        (at(2), claimed(1, 1)),
+    ];
+    journal.extend(moves.into_iter().map(|(t, e)| (at(t), e)));
+    write_journal(env, &id, journal);
+    id
+}
+
+fn stats_of(env: &Env, id: &str) -> Value {
+    let out = env.fusor().args(["stats", id, "--json"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    json_out(&out.stdout)
+}
+
+#[test]
+fn stats_last_failed_attempt_before_a_takeover_is_wasted() {
+    // PR #57 G4: both attempts fail their gates, the second into Takeover, and the lead's
+    // takeover merges: neither sidekick attempt's spend was kept.
+    let env = Env::new();
+    let id = one_task_fixture(
+        &env,
+        "claude-opus-5-5",
+        &[(1, "0.002"), (2, "0.003")],
+        vec![
+            (25, moved(1, "gates", "running", "GatesFailed", 1)),
+            (45, moved(1, "gates", "takeover", "GatesFailed", 2)),
+            (
+                60,
+                moved(1, "takeover", "takeover_gates", "TakeoverDone", 2),
+            ),
+            (
+                70,
+                moved(1, "takeover_gates", "merge_queue", "GatesPassed", 2),
+            ),
+            (80, moved(1, "merge_queue", "merged", "MergedGatesPass", 2)),
+        ],
+        |_| vec![],
+    );
+    let v = stats_of(&env, &id);
+    assert_eq!(v["wasted_spend_usd"], "0.005", "{v:#}");
+}
+
+#[test]
+fn stats_a_restarted_attempt_is_wasted() {
+    // Two sessions of t1's first attempt (a crash restarted it), then a merge with no
+    // attempt used: only the replaced session's spend was not kept.
+    let env = Env::new();
+    let id = one_task_fixture(
+        &env,
+        "claude-opus-5-5",
+        &[(1, "0.002"), (1, "0.003")],
+        vec![(80, moved(1, "merge_queue", "merged", "MergedGatesPass", 0))],
+        |_| vec![],
+    );
+    let v = stats_of(&env, &id);
+    assert_eq!(v["wasted_spend_usd"], "0.002", "{v:#}");
+}
+
+#[test]
+fn stats_billed_failed_requests_in_an_abandoned_takeover_are_wasted() {
+    // PR #57 G5: a failed lead request billed during a takeover the lead abandons is wasted
+    // spend, priced at the lead's model as the totals price it; at a model with no price the
+    // figure is unknown, never smaller.
+    let failed = |ts: DateTime<Utc>| {
+        (
+            ts,
+            LogEvent::ProviderError {
+                class: fusor_protocol::ErrorClass::Overloaded,
+                attempt: 1,
+                usage: Some(Usage {
+                    input: 1_000,
+                    ..Usage::default()
+                }),
+            },
+        )
+    };
+    let moves = || {
+        vec![
+            (25, moved(1, "gates", "takeover", "GatesFailed", 1)),
+            (90, moved(1, "takeover", "abandoned", "GiveUp", 1)),
+        ]
+    };
+    let env = Env::new();
+    let id = one_task_fixture(&env, "claude-opus-5-5", &[(1, "0.002")], moves(), |at| {
+        vec![failed(at(50))]
+    });
+    let v = stats_of(&env, &id);
+    // The attempt's 0.002 and 1,000 opus input tokens at $4 per million.
+    assert_eq!(v["wasted_spend_usd"], "0.006", "{v:#}");
+
+    let env = Env::new();
+    let id = one_task_fixture(&env, "claude-unpriced-9", &[(1, "0.002")], moves(), |at| {
+        vec![failed(at(50))]
+    });
+    let v = stats_of(&env, &id);
+    assert_eq!(v["wasted_spend_usd"], Value::Null, "{v:#}");
+}
+
+#[test]
+fn stats_unreadable_attempt_makes_wasted_spend_unknown() {
+    // PR #57 G2: a sidekick session whose log cannot be read may be wasted spend (here t2's
+    // cancelled attempt), so the wasted figure is unknown, as the total is, never smaller.
+    let env = Env::new();
+    let lead = delegated_fixture(&env);
+    let t2 = env
+        .metas()
+        .into_iter()
+        .find(|(_, m)| m["parent"]["task"] == "t2")
+        .map(|(d, _)| d)
+        .expect("t2's session");
+    fs::write(t2.join("log.jsonl"), "not json\nnot json either\n").unwrap();
+    let out = env
+        .fusor()
+        .args(["stats", &lead, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let v = json_out(&out.stdout);
+    assert_eq!(v["total"]["cost_usd"], Value::Null, "{v:#}");
+    assert_eq!(v["wasted_spend_usd"], Value::Null, "{v:#}");
+}
+
+#[test]
+fn stats_unreadable_possible_child_makes_spend_unknown() {
+    // Carried item 4: an unreadable session made before the lead cannot be its child and
+    // changes nothing; one made after it may be, so the sum is unknown rather than short.
+    let env = Env::new();
+    let store = SessionStore::open(&env.fusor_dir()).unwrap();
+    let t0: DateTime<Utc> = "2026-11-01T09:00:00Z".parse().unwrap();
+    let (older, l) = store
+        .create_session(&meta_for("claude-opus-5-5", None, t0))
+        .unwrap();
+    drop(l);
+    let lead = delegated_fixture(&env);
+    let meta = |id: &str| env.fusor_dir().join("sessions").join(id).join("meta.json");
+    fs::write(meta(&older.to_string()), "not json").unwrap();
+    let out = env
+        .fusor()
+        .args(["stats", &lead, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let v = json_out(&out.stdout);
+    assert_eq!(
+        decimal(&v["total"]["cost_usd"]),
+        Decimal::from_str("0.044").unwrap()
+    );
+    assert_eq!(v["unreadable_sessions"], json!([]), "{v:#}");
+
+    let (newer, l) = store
+        .create_session(&meta_for("claude-opus-5-5", None, t0))
+        .unwrap();
+    drop(l);
+    fs::write(meta(&newer.to_string()), "not json").unwrap();
+    let out = env
+        .fusor()
+        .args(["stats", &lead, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let v = json_out(&out.stdout);
+    assert_eq!(v["total"]["cost_usd"], Value::Null, "{v:#}");
+    assert_eq!(v["sidekick_usd"], Value::Null, "{v:#}");
+    assert_eq!(
+        v["unreadable_sessions"],
+        json!([newer.to_string()]),
+        "{v:#}"
+    );
+}
+
+#[test]
+fn stats_default_session_is_the_lead() {
+    let env = Env::git(&[("a.txt", "broken\n"), ("check.sh", "grep -q fixed a.txt\n")]);
+    env.permissions(&["Bash(sh check.sh)"], &[]);
+    let u = usage(10, 0, 0, 5);
+    let brief = json!({
+        "kind": "edit", "goal": "fix a.txt", "files": ["a.txt"], "constraints": [],
+        "acceptance": [{"command": "sh check.sh", "timeout_s": 60}], "may_edit_tests": false,
+        "capabilities": {}, "budget": {"usd_cents": 100, "wall_clock_s": 600},
+    });
+    env.script(vec![
+        (
+            "claude-opus-5-5",
+            vec![
+                tool_call("p1", "Plan", json!({"action": "add", "text": "fix"}), u).into(),
+                tool_call(
+                    "d1",
+                    "Delegate",
+                    json!({"action": "start", "step": "s1", "brief": brief}),
+                    u,
+                )
+                .into(),
+                end_turn("waiting", u).into(),
+                tool_call(
+                    "a1",
+                    "TaskReview",
+                    json!({"action": "accept", "task": "t1"}),
+                    u,
+                )
+                .into(),
+                end_turn("done", u).into(),
+            ],
+        ),
+        (
+            "claude-haiku-5-5",
+            vec![
+                tool_call("r0", "Read", json!({"file_path": "a.txt"}), u).into(),
+                tool_call(
+                    "w1",
+                    "Write",
+                    json!({"file_path": "a.txt", "content": "fixed\n"}),
+                    u,
+                )
+                .into(),
+                tool_call(
+                    "r1",
+                    "Report",
+                    json!({"claimed_status": "done", "findings": [], "open_questions": [], "notes": "ok"}),
+                    u,
+                )
+                .into(),
+            ],
+        ),
+    ]);
+    let run = env
+        .fusor()
+        .args(["-p", "fix a.txt", "--land", "in-place", "--trust"])
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    assert!(!env.child_dirs().is_empty(), "the run delegated");
+    let lead = env.lead_dir();
+    let out = env
+        .fusor()
+        .args(["stats", "last", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let v = json_out(&out.stdout);
+    assert_eq!(
+        v["session_id"],
+        lead.file_name().unwrap().to_str().unwrap(),
+        "{v:#}"
+    );
+    assert!(v["sidekick_usd"].is_string(), "{v:#}");
+}

@@ -536,6 +536,8 @@ pub mod sup {
         pub policy_unattended: Option<bool>,
         /// `--land`.
         pub land: LandMode,
+        /// `--settings`: a policy file hashed and reloaded with the others.
+        pub settings_flag: Option<PathBuf>,
     }
 
     impl Default for Opts {
@@ -557,6 +559,7 @@ pub mod sup {
                 reload_policy: None,
                 policy_unattended: None,
                 land: LandMode::Attended,
+                settings_flag: None,
             }
         }
     }
@@ -789,6 +792,7 @@ pub mod sup {
             rng_seed: 7,
             cancel: cancel.clone(),
             parent_env: Some(env),
+            settings_flag: o.settings_flag.clone(),
         };
         (d, nonces, stored, meter, overlay, policy, cancel, clock)
     }

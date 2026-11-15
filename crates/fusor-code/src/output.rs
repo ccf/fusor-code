@@ -4,14 +4,28 @@ use fusor_agent::TurnOutcome;
 use fusor_protocol::ErrorClass;
 use fusor_provider::pricing::PriceTable;
 use fusor_store::SessionId;
+use fusor_supervisor::RunReport;
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::{Value, json};
 
 use crate::exit;
 use crate::stats::{Summary, prices_json};
 
-/// The exit code for how the session ended.
-pub fn exit_code(o: &TurnOutcome) -> u8 {
+/// The exit code for how the run ended. With delegation, `r` is what the run left: a
+/// stopped supervisor fails the run, and anything left for a person exits 7 (Ruling 34).
+/// An interrupt exits 130 whatever it left, as a signal's exit should. `None` (no
+/// delegation) is M0's mapping.
+pub fn exit_code(o: &TurnOutcome, r: Option<&RunReport>) -> u8 {
+    match r {
+        _ if matches!(o, TurnOutcome::Interrupted) => exit::INTERRUPTED,
+        Some(r) if r.stopped => exit::FAILED,
+        Some(r) if r.needs_you() => exit::NEEDS_YOU,
+        _ => session_exit_code(o),
+    }
+}
+
+/// M0's exit code for how the lead's session ended.
+fn session_exit_code(o: &TurnOutcome) -> u8 {
     match o {
         TurnOutcome::Completed { .. } | TurnOutcome::Reported { .. } => exit::OK,
         TurnOutcome::Failed { .. } | TurnOutcome::Truncated => exit::FAILED,
@@ -72,14 +86,27 @@ pub fn describe(o: &TurnOutcome) -> String {
     }
 }
 
-/// The `fusor.outcome` object: the outcome, its exit code and, for Paused and Failed, its
-/// error class.
-fn outcome_json(o: &TurnOutcome) -> Value {
-    let mut v = json!({"kind": kind(o), "exit_code": exit_code(o)});
+/// The `fusor.outcome` object: the outcome, the run's exit code and, for Paused and Failed,
+/// its error class; with delegation, whether the run left something for a person.
+fn outcome_json(o: &TurnOutcome, r: Option<&RunReport>) -> Value {
+    let mut v = json!({"kind": kind(o), "exit_code": exit_code(o, r)});
     if let Some(c) = class(o) {
         v["error_class"] = json!(class_name(c));
     }
+    if let Some(r) = r {
+        v["needs_you"] = json!(r.needs_you());
+    }
     v
+}
+
+/// How the run delegated, for the result.
+pub struct RunInfo<'a> {
+    /// `on`, `off: --no-delegate` or `off: <reason>` (Ruling 77).
+    pub delegation: &'a str,
+    /// `--approve-exec-config` (Ruling 68).
+    pub approve_exec_config: bool,
+    /// What the run left, when it delegated.
+    pub report: Option<&'a RunReport>,
 }
 
 /// The `-p --output-format json` result. Top-level fields use the documented `-p` result
@@ -90,6 +117,7 @@ pub fn result_json(
     duration_ms: u64,
     s: &Summary,
     prices: &PriceTable,
+    run: &RunInfo<'_>,
 ) -> Value {
     let subtype = match o {
         TurnOutcome::Completed { .. } => "success",
@@ -129,7 +157,11 @@ pub fn result_json(
             "total_cost_usd": cost.map(|c| c.to_string()),
             "model_usage": known(s.models_json()),
             "prices": prices_json(prices),
-            "outcome": outcome_json(o),
+            "outcome": outcome_json(o, run.report),
+            // Lead plus sidekicks is `total_cost_usd`; this is the sidekicks' part.
+            "sidekick_usd": s.sidekick_usd.map(|c| c.to_string()),
+            "delegation": run.delegation,
+            "approve_exec_config": run.approve_exec_config,
         },
     })
 }

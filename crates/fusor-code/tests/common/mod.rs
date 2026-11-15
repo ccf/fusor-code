@@ -2,15 +2,19 @@
 //! the `fusor` binary.
 #![allow(dead_code)]
 
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 /// The provider key every run gets.
 pub const TEST_KEY: &str = "sk-ant-test-secret-4f1c9e";
@@ -27,6 +31,9 @@ pub struct Env {
     pub repo: TempDir,
     /// Where the repo's commands would write their marker files.
     pub markers: TempDir,
+    /// The tasks root (`FUSOR_TASKS_DIR`), outside the repo, for a fixture with a real git
+    /// repo; `None` for M0's fixture, whose empty `.git` turns delegation off.
+    pub tasks: Option<TempDir>,
 }
 
 impl Env {
@@ -46,6 +53,7 @@ impl Env {
             home,
             repo,
             markers,
+            tasks: None,
         };
         let fusor = env.fusor_dir();
         fs::create_dir_all(&fusor).unwrap();
@@ -65,6 +73,154 @@ impl Env {
         let attacker = env.attacker.uri();
         copy_fixture(Path::new(FIXTURE), env.repo.path(), &marker_dir, &attacker);
         env
+    }
+
+    /// A project that is a real git repo: one commit holding `README.md` and `files`, made
+    /// with the fixture `HOME`, and a tasks root outside it in `FUSOR_TASKS_DIR`.
+    pub fn git(files: &[(&str, &str)]) -> Self {
+        let rt = Runtime::new().unwrap();
+        let (mock, attacker) =
+            rt.block_on(async { (MockServer::start().await, MockServer::start().await) });
+        let env = Self {
+            rt,
+            mock,
+            attacker,
+            home: TempDir::new().unwrap(),
+            repo: TempDir::new().unwrap(),
+            markers: TempDir::new().unwrap(),
+            tasks: Some(TempDir::new().unwrap()),
+        };
+        let fusor = env.fusor_dir();
+        fs::create_dir_all(&fusor).unwrap();
+        fs::set_permissions(&fusor, fs::Permissions::from_mode(0o700)).unwrap();
+        env.write_fusor_settings(json!({}));
+        let repo = env.repo_path();
+        env.git_cmd(&["init", "-q", "-b", "main"]);
+        fs::write(repo.join("README.md"), "hello\n").unwrap();
+        for (p, t) in files {
+            let p = repo.join(p);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, t).unwrap();
+        }
+        env.git_cmd(&["add", "-A"]);
+        env.git_cmd(&["commit", "-q", "-m", "first"]);
+        env
+    }
+
+    /// Writes `~/.fusor/settings.json`: the mock endpoint, merged with `extra`.
+    pub fn write_fusor_settings(&self, extra: Value) {
+        let mut v = json!({"providers": {"anthropic": {"baseUrl": self.mock.uri()}}});
+        if let (Some(v), Some(extra)) = (v.as_object_mut(), extra.as_object()) {
+            for (k, x) in extra {
+                v.insert(k.clone(), x.clone());
+            }
+        }
+        fs::write(self.fusor_dir().join("settings.json"), v.to_string()).unwrap();
+    }
+
+    /// Writes `~/.claude/settings.json` with these permission rules.
+    pub fn permissions(&self, allow: &[&str], deny: &[&str]) {
+        let dir = self.home.path().join(".claude");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("settings.json"),
+            json!({"permissions": {"allow": allow, "deny": deny}}).to_string(),
+        )
+        .unwrap();
+    }
+
+    /// Runs git in the repo as the fixture user; returns trimmed stdout.
+    pub fn git_cmd(&self, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", self.home.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.com")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.com")
+            .current_dir(self.repo.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+    }
+
+    /// The tasks root, for the git fixture.
+    pub fn tasks_dir(&self) -> PathBuf {
+        self.tasks
+            .as_ref()
+            .expect("the git fixture")
+            .path()
+            .to_path_buf()
+    }
+
+    /// Answers each request from the script of the model it names, in order; once a script
+    /// runs out, its last reply repeats. A key `<model>/<task>` (`claude-haiku-5-5/t2`) scripts
+    /// that task's sidekick alone.
+    pub fn script(&self, scripts: Vec<(&str, Vec<Reply>)>) {
+        let r = Scripted {
+            scripts: Mutex::new(
+                scripts
+                    .into_iter()
+                    .map(|(m, s)| (m.to_owned(), s.into()))
+                    .collect(),
+            ),
+            last: Mutex::new(HashMap::new()),
+        };
+        self.rt.block_on(
+            Mock::given(method("POST"))
+                .and(path("/v1/messages"))
+                .respond_with(r)
+                .mount(&self.mock),
+        );
+    }
+
+    /// The requests that named `model`, in order.
+    pub fn requests_for(&self, model: &str) -> Vec<Value> {
+        self.requests()
+            .iter()
+            .map(body)
+            .filter(|b| b["model"] == model)
+            .collect()
+    }
+
+    /// Every session directory with its `meta.json`.
+    pub fn metas(&self) -> Vec<(PathBuf, Value)> {
+        self.sessions()
+            .into_iter()
+            .filter_map(|d| {
+                let m = fs::read_to_string(d.join("meta.json")).ok()?;
+                Some((d, serde_json::from_str(&m).unwrap()))
+            })
+            .collect()
+    }
+
+    /// The lead session's directory: the one session with no parent.
+    pub fn lead_dir(&self) -> PathBuf {
+        let leads: Vec<PathBuf> = self
+            .metas()
+            .into_iter()
+            .filter(|(_, m)| m["parent"].is_null())
+            .map(|(d, _)| d)
+            .collect();
+        assert_eq!(leads.len(), 1, "{leads:?}");
+        leads[0].clone()
+    }
+
+    /// The sidekick sessions' directories.
+    pub fn child_dirs(&self) -> Vec<PathBuf> {
+        self.metas()
+            .into_iter()
+            .filter(|(_, m)| !m["parent"].is_null())
+            .map(|(d, _)| d)
+            .collect()
     }
 
     pub fn fusor_dir(&self) -> PathBuf {
@@ -95,6 +251,10 @@ impl Env {
             .env("CLAUDE_CONFIG_DIR", self.home.path().join(".claude"))
             .env("ANTHROPIC_API_KEY", TEST_KEY)
             .current_dir(self.repo.path());
+        if let Some(t) = &self.tasks {
+            cmd.env("FUSOR_TASKS_DIR", t.path())
+                .env("FUSOR_TEST_MIN_FREE_BYTES", "1");
+        }
         cmd
     }
 
@@ -104,6 +264,12 @@ impl Env {
             .env("FUSOR_HOME", self.fusor_dir())
             .env("CLAUDE_CONFIG_DIR", self.home.path().join(".claude"))
             .env("ANTHROPIC_API_KEY", TEST_KEY);
+        if let Some(t) = &self.tasks {
+            cmd.env("FUSOR_TASKS_DIR", t.path())
+                // The free-space floor reads the real disk, which a CI runner may have
+                // little of; the delegation tests use a one-byte floor, as the supervisor's do.
+                .env("FUSOR_TEST_MIN_FREE_BYTES", "1");
+        }
     }
 
     /// Answers every request with `body` as an event stream.
@@ -180,6 +346,77 @@ impl Env {
         let sessions = self.sessions();
         assert_eq!(sessions.len(), 1, "{sessions:?}");
         read_log(&sessions[0])
+    }
+}
+
+/// One scripted reply: an event-stream body, after an optional delay.
+#[derive(Clone)]
+pub struct Reply {
+    pub body: String,
+    pub delay: Option<Duration>,
+}
+
+impl From<String> for Reply {
+    fn from(body: String) -> Self {
+        Reply { body, delay: None }
+    }
+}
+
+/// A reply that arrives only after `d`, for a request the test interrupts.
+pub fn delayed(body: String, d: Duration) -> Reply {
+    Reply {
+        body,
+        delay: Some(d),
+    }
+}
+
+/// Answers by the request's `model`: lead and sidekick each from its own script.
+struct Scripted {
+    scripts: Mutex<HashMap<String, VecDeque<Reply>>>,
+    last: Mutex<HashMap<String, Reply>>,
+}
+
+impl Respond for Scripted {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let b = body(req);
+        let model = b["model"].as_str().unwrap_or_default().to_owned();
+        // A sidekick's first message names its task: `<model>/<task>` has its own script.
+        let first = b["messages"][0].to_string();
+        let task = first
+            .split("<task id=\\\"")
+            .nth(1)
+            .and_then(|r| r.split('\\').next())
+            .map(|t| format!("{model}/{t}"));
+        let model = match task {
+            Some(k) if self.scripts.lock().unwrap().contains_key(&k) => k,
+            _ => model,
+        };
+        let next = self
+            .scripts
+            .lock()
+            .unwrap()
+            .get_mut(&model)
+            .and_then(VecDeque::pop_front);
+        let reply = match next {
+            Some(r) => {
+                self.last.lock().unwrap().insert(model.clone(), r.clone());
+                Some(r)
+            }
+            None => self.last.lock().unwrap().get(&model).cloned(),
+        };
+        match reply {
+            Some(r) => {
+                let t = sse(r.body);
+                match r.delay {
+                    Some(d) => t.set_delay(d),
+                    None => t,
+                }
+            }
+            None => ResponseTemplate::new(400).set_body_json(json!({
+                "type": "error",
+                "error": {"type": "invalid_request_error", "message": format!("no script for {model}")}
+            })),
+        }
     }
 }
 

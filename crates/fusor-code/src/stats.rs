@@ -1,14 +1,18 @@
 //! `fusor stats`: a session's usage and cost per model, cold resumes and unexpected cache
-//! misses, all read from its log.
+//! misses, all read from its log, with its sidekick sessions' spend summed in (Ruling 35),
+//! and, for a session that delegated, wasted spend and the delegation share from its journal.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
+use fusor_protocol::journal::JournalEntry;
+use fusor_protocol::plan::PlanEntry;
+use fusor_protocol::task::{StepId, TaskId, TaskState};
 use fusor_protocol::{CacheTtl, LogEvent, Usage};
 use fusor_provider::pricing::{BUILTIN_PRICES, PriceTable, load_price_table, turn_cost};
-use fusor_store::{LogRecord, SessionId, SessionStore};
+use fusor_store::{JournalRecord, LogRecord, SessionId, SessionStore, StoreError};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
@@ -60,6 +64,8 @@ pub struct Miss {
     pub gap_ms: i64,
     pub ttl: CacheTtl,
     pub prefix_changed: bool,
+    /// The sidekick session whose log it is in; `None` for the session itself.
+    pub session: Option<SessionId>,
 }
 
 /// What a session's log says about its usage and cost.
@@ -77,6 +83,19 @@ pub struct Summary {
     /// Whether this was read from the log. If not, only `total.cost_usd` is known, and
     /// the counts and per-model figures are not.
     pub logged: bool,
+    /// The sidekick sessions' spend: `None` when one of them, or a session that may be one,
+    /// cannot be read.
+    pub sidekick_usd: Option<Decimal>,
+    /// The sidekick sessions summed in.
+    pub children: usize,
+    /// Sessions made after this one whose meta cannot be read: each may be one of its
+    /// sidekick sessions, so the spend is unknown while any is listed.
+    pub unreadable: Vec<SessionId>,
+    /// Spend on attempts that ended rejected, failed, cancelled or abandoned, and on
+    /// abandoned takeovers; `None` for a session that never delegated, or when unknown.
+    pub wasted_usd: Option<Decimal>,
+    /// Delegated plan steps over plan steps; `None` without a plan.
+    pub delegation_share: Option<f64>,
 }
 
 impl Summary {
@@ -114,6 +133,7 @@ impl Summary {
                         && usage.cache_read == 0
                     {
                         let miss = Miss {
+                            session: None,
                             turn: s.turns,
                             gap_ms: started
                                 .signed_duration_since(*ended)
@@ -143,6 +163,83 @@ impl Summary {
         s
     }
 
+    /// The lead session `id` with its sidekick sessions (Ruling 35): each log is summed as
+    /// [`Summary::from_log`] sums it, so a failed attempt is priced at its own session's
+    /// model and cache misses are found within each log. A sidekick log that cannot be read,
+    /// or a session made after the lead whose meta cannot be read, leaves the costs unknown.
+    /// Wasted spend and the delegation share come from the lead's journal.
+    pub fn from_session(
+        store: &SessionStore,
+        id: &SessionId,
+        prices: &PriceTable,
+    ) -> Result<Self, StoreError> {
+        let lead_log = store.read_log(id)?;
+        let mut s = Self::from_log(&lead_log, prices);
+        s.sidekick_usd = Some(Decimal::ZERO);
+        let mut spend: Spend = BTreeMap::new();
+        let listed = store.children(id);
+        let unlisted = listed.is_err();
+        match listed {
+            Ok(children) => {
+                // A child is made after its lead, so only a later unreadable session may be one.
+                s.unreadable = children.unreadable.into_iter().filter(|u| u > id).collect();
+                for child in children.ids {
+                    s.children += 1;
+                    let (attempt, cost) = match store.read_log(&child) {
+                        Ok(records) => {
+                            let c = Self::from_log(&records, prices);
+                            s.absorb(&child, &c);
+                            (attempt_of(&records), c.total.cost_usd)
+                        }
+                        Err(_) => (None, None),
+                    };
+                    s.sidekick_usd = s.sidekick_usd.zip(cost).and_then(|(a, b)| a.checked_add(b));
+                    if cost.is_none() {
+                        s.total.cost_usd = None;
+                    }
+                    spend.insert(child, (attempt, cost));
+                }
+            }
+            Err(_) => {
+                s.sidekick_usd = None;
+                s.total.cost_usd = None;
+            }
+        }
+        if !s.unreadable.is_empty() {
+            s.sidekick_usd = None;
+            s.total.cost_usd = None;
+        }
+        if let Ok(journal) = store.read_journal(id) {
+            s.delegation_share = delegation_share(&journal);
+            s.wasted_usd = wasted(&journal, &lead_log, &spend, prices);
+        }
+        // Sessions that could not be listed, or that may be unread children, may hold wasted
+        // spend: unknown, never a figure from the sessions that were read.
+        if unlisted || !s.unreadable.is_empty() {
+            s.wasted_usd = None;
+        }
+        Ok(s)
+    }
+
+    /// Adds a sidekick session's summary: its spend per model, its turns and its misses.
+    fn absorb(&mut self, child: &SessionId, c: &Summary) {
+        for (model, t) in &c.models {
+            self.models
+                .entry(model.clone())
+                .or_default()
+                .add(&t.usage, t.cost_usd);
+        }
+        self.total.add(&c.total.usage, c.total.cost_usd);
+        self.turns += c.turns;
+        let mark = |m: &Miss| Miss {
+            session: Some(*child),
+            ..m.clone()
+        };
+        self.cold_resumes.extend(c.cold_resumes.iter().map(mark));
+        self.unexpected_misses
+            .extend(c.unexpected_misses.iter().map(mark));
+    }
+
     /// What is known when the log could not be read: the spend the session counted.
     pub fn unread(spend_usd: Decimal) -> Self {
         Self {
@@ -169,6 +266,145 @@ impl Summary {
             .collect::<serde_json::Map<_, _>>()
             .into()
     }
+}
+
+/// Each sidekick session's task and attempt, when its log says, and its spend, when known.
+type Spend = BTreeMap<SessionId, (Option<(TaskId, u8)>, Option<Decimal>)>;
+
+/// The task and attempt a sidekick session's log belongs to.
+fn attempt_of(records: &[LogRecord]) -> Option<(TaskId, u8)> {
+    records.iter().find_map(|r| match &r.event {
+        LogEvent::SessionStarted { meta } => meta.parent.as_ref().map(|p| (p.task, p.attempt)),
+        _ => None,
+    })
+}
+
+/// Whether the journal belongs to a session that delegated: it starts with `SessionInit`.
+fn delegated(journal: &[JournalRecord]) -> bool {
+    journal
+        .iter()
+        .any(|r| matches!(r.entry, JournalEntry::SessionInit { .. }))
+}
+
+/// Delegated plan steps over plan steps; `None` for a session that never delegated or has
+/// no plan.
+fn delegation_share(journal: &[JournalRecord]) -> Option<f64> {
+    if !delegated(journal) {
+        return None;
+    }
+    let mut steps = 0usize;
+    let mut claimed: Vec<StepId> = Vec::new();
+    for r in journal {
+        match &r.entry {
+            JournalEntry::Plan {
+                entry: PlanEntry::Add { .. },
+            } => steps += 1,
+            JournalEntry::TaskClaimed { envelope, .. }
+                if !claimed.contains(&envelope.plan_ref.step) =>
+            {
+                claimed.push(envelope.plan_ref.step);
+            }
+            _ => {}
+        }
+    }
+    (steps > 0).then(|| claimed.len() as f64 / steps as f64)
+}
+
+/// Spend that bought nothing kept:
+///
+/// - each sidekick attempt whose task used it up: a gate failure or a rejection moved the
+///   task on with its `attempt` count (the attempts used) at or past the attempt's number,
+///   whether a new attempt or a takeover followed (PR #57 G4);
+/// - each attempt a later session of the same task and attempt replaced (a restart);
+/// - each attempt whose task ended Cancelled or Abandoned;
+/// - the lead's billed requests, completed or failed, that ended inside a takeover the lead
+///   abandoned, a failed one priced at the lead's model as [`Summary::from_log`] prices it
+///   (PR #57 G5).
+///
+/// `None` for a session that never delegated, and whenever a part of it is unknown: an
+/// attempt's task or spend, or a failed request's price. It is never a known figure below
+/// the truth.
+fn wasted(
+    journal: &[JournalRecord],
+    lead_log: &[LogRecord],
+    spend: &Spend,
+    prices: &PriceTable,
+) -> Option<Decimal> {
+    if !delegated(journal) {
+        return None;
+    }
+    // A sidekick session whose task, attempt or spend is unknown may be wasted spend: the
+    // figure is unknown, never smaller (PR #57 G2).
+    if spend.values().any(|(a, c)| a.is_none() || c.is_none()) {
+        return None;
+    }
+    // Each task's last state and the attempts it used.
+    let mut last: BTreeMap<TaskId, TaskState> = BTreeMap::new();
+    let mut used: BTreeMap<TaskId, u8> = BTreeMap::new();
+    // Each abandoned takeover, as the times it started and ended.
+    let mut takeover_from: BTreeMap<TaskId, DateTime<Utc>> = BTreeMap::new();
+    let mut abandoned: Vec<(DateTime<Utc>, DateTime<Utc>)> = Vec::new();
+    for r in journal {
+        if let JournalEntry::TaskMoved {
+            task,
+            from,
+            to,
+            attempt,
+            ..
+        } = &r.entry
+        {
+            last.insert(*task, *to);
+            let a = used.entry(*task).or_default();
+            *a = (*a).max(*attempt);
+            if *to == TaskState::Takeover && *from != TaskState::TakeoverGates {
+                takeover_from.insert(*task, r.ts);
+            }
+            if *to == TaskState::Abandoned
+                && matches!(from, TaskState::Takeover | TaskState::TakeoverGates)
+                && let Some(start) = takeover_from.remove(task)
+            {
+                abandoned.push((start, r.ts));
+            }
+        }
+    }
+    let mut total = Some(Decimal::ZERO);
+    for (id, (attempt, cost)) in spend {
+        let Some((task, n)) = attempt else {
+            continue;
+        };
+        // The session's attempt number is one more than the attempts used before it.
+        let used_up = used.get(task).is_some_and(|u| u >= n);
+        let restarted = spend
+            .iter()
+            .any(|(other, (a, _))| other > id && a.as_ref() == Some(&(*task, *n)));
+        let ended = matches!(
+            last.get(task),
+            Some(TaskState::Cancelled | TaskState::Abandoned)
+        );
+        if used_up || restarted || ended {
+            total = total.zip(*cost).and_then(|(a, b)| a.checked_add(b));
+        }
+    }
+    let in_takeover = |ts: &DateTime<Utc>| abandoned.iter().any(|(s, e)| ts > s && ts <= e);
+    let mut model = None;
+    for record in lead_log {
+        let cost = match &record.event {
+            LogEvent::SessionStarted { meta } => {
+                model = Some(meta.model.model.clone());
+                continue;
+            }
+            LogEvent::ModelTurn { cost_usd, .. } if in_takeover(&record.ts) => Some(*cost_usd),
+            LogEvent::ProviderError {
+                usage: Some(usage), ..
+            } if in_takeover(&record.ts) => model
+                .as_deref()
+                .and_then(|m| prices.lookup(m))
+                .map(|p| turn_cost(p, usage)),
+            _ => continue,
+        };
+        total = total.zip(cost).and_then(|(a, b)| a.checked_add(b));
+    }
+    total
 }
 
 fn ttl_ms(ttl: CacheTtl) -> i64 {
@@ -200,9 +436,13 @@ pub fn run(session: &str, as_json: bool) -> u8 {
     let fusor_dir = &launch.paths.fusor_dir;
     let id = if session == "last" {
         match last_session(fusor_dir) {
-            Some(id) => id,
-            None => {
+            Ok(Some(id)) => id,
+            Ok(None) => {
                 eprintln!("fusor: no sessions in {}", fusor_dir.display());
+                return exit::FAILED;
+            }
+            Err(e) => {
+                eprintln!("fusor: finding the last session: {e}");
                 return exit::FAILED;
             }
         }
@@ -222,14 +462,14 @@ pub fn run(session: &str, as_json: bool) -> u8 {
             return exit::FAILED;
         }
     };
-    let records = match SessionStore::open(fusor_dir).and_then(|s| s.read_log(&id)) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("fusor: session {id}: {e}");
-            return exit::FAILED;
-        }
-    };
-    let summary = Summary::from_log(&records, &prices);
+    let summary =
+        match SessionStore::open(fusor_dir).and_then(|s| Summary::from_session(&s, &id, &prices)) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("fusor: session {id}: {e}");
+                return exit::FAILED;
+            }
+        };
     if as_json {
         println!("{:#}", stats_json(&id, &summary, &prices));
     } else {
@@ -238,12 +478,12 @@ pub fn run(session: &str, as_json: bool) -> u8 {
     exit::OK
 }
 
-/// The most recent session: ids are v7 UUIDs, which sort by creation time.
-fn last_session(fusor_dir: &std::path::Path) -> Option<SessionId> {
-    std::fs::read_dir(fusor_dir.join("sessions"))
-        .ok()?
-        .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<SessionId>().ok())
-        .max()
+/// The most recent lead session (Ruling 35): never a sidekick session.
+fn last_session(fusor_dir: &std::path::Path) -> Result<Option<SessionId>, StoreError> {
+    if !fusor_dir.join("sessions").is_dir() {
+        return Ok(None);
+    }
+    SessionStore::open(fusor_dir)?.latest_lead()
 }
 
 fn miss_json(m: &Miss, with_prefix: bool) -> Value {
@@ -255,7 +495,14 @@ fn miss_json(m: &Miss, with_prefix: bool) -> Value {
     if with_prefix {
         v["prefix_changed"] = json!(m.prefix_changed);
     }
+    if let Some(s) = &m.session {
+        v["session"] = json!(s.to_string());
+    }
     v
+}
+
+fn decimal_json(d: Option<Decimal>) -> Value {
+    d.map_or(Value::Null, |d| json!(d.to_string()))
 }
 
 fn stats_json(id: &SessionId, s: &Summary, prices: &PriceTable) -> Value {
@@ -269,8 +516,12 @@ fn stats_json(id: &SessionId, s: &Summary, prices: &PriceTable) -> Value {
             "turns": s.cold_resumes.iter().map(|m| miss_json(m, true)).collect::<Value>(),
         },
         "unexpected_misses": s.unexpected_misses.iter().map(|m| miss_json(m, false)).collect::<Value>(),
-        // Both need the sidekick model, which arrives in M1.
-        "wasted_spend_usd": null,
+        "child_sessions": s.children,
+        "unreadable_sessions": s.unreadable.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "sidekick_usd": decimal_json(s.sidekick_usd),
+        "wasted_spend_usd": decimal_json(s.wasted_usd),
+        "delegation_share": s.delegation_share,
+        // Needs plan 3's calibration.
         "lead_only_range_usd": null,
         "prices": prices_json(prices),
     })
@@ -278,7 +529,11 @@ fn stats_json(id: &SessionId, s: &Summary, prices: &PriceTable) -> Value {
 
 fn stats_text(id: &SessionId, s: &Summary) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "Session {id}: {} model turns", s.turns);
+    let _ = writeln!(
+        out,
+        "Session {id}: {} model turns, {} sidekick sessions",
+        s.turns, s.children
+    );
     let _ = writeln!(
         out,
         "{:<24} {:>12} {:>12} {:>12} {:>12} {:>12} {:>14}",
@@ -308,7 +563,8 @@ fn stats_text(id: &SessionId, s: &Summary) -> String {
         };
         let _ = writeln!(
             out,
-            "  turn {}: gap {} s, TTL {}{why}",
+            "  {}turn {}: gap {} s, TTL {}{why}",
+            in_session(m),
             m.turn,
             m.gap_ms / 1000,
             ttl_label(m.ttl)
@@ -322,19 +578,114 @@ fn stats_text(id: &SessionId, s: &Summary) -> String {
     for m in &s.unexpected_misses {
         let _ = writeln!(
             out,
-            "  turn {}: unexpected cache miss, same prefix {} s after the last turn, inside the {} TTL",
+            "  {}turn {}: unexpected cache miss, same prefix {} s after the last turn, inside the {} TTL",
+            in_session(m),
             m.turn,
             m.gap_ms / 1000,
             ttl_label(m.ttl)
         );
     }
-    out.push_str("Wasted spend: n/a until M1\nLead-only range: n/a until M1\n");
+    let usd = |d: Option<Decimal>| d.map_or_else(|| "unknown".to_owned(), |d| d.to_string());
+    let _ = writeln!(out, "Sidekick spend: {}", usd(s.sidekick_usd));
+    if !s.unreadable.is_empty() {
+        let ids: Vec<String> = s.unreadable.iter().map(ToString::to_string).collect();
+        let _ = writeln!(
+            out,
+            "Unreadable sessions that may be sidekick sessions: {}",
+            ids.join(", ")
+        );
+    }
+    match (s.wasted_usd, s.delegation_share) {
+        (None, None) => out.push_str("Wasted spend: n/a (no delegation)\n"),
+        (w, share) => {
+            let _ = writeln!(out, "Wasted spend: {}", usd(w));
+            if let Some(share) = share {
+                let _ = writeln!(out, "Delegation share: {:.0}%", share * 100.0);
+            }
+        }
+    }
+    out.push_str("Lead-only range: n/a until plan 3\n");
     out
+}
+
+/// `session <id> ` for a miss in a sidekick session's log.
+fn in_session(m: &Miss) -> String {
+    m.session
+        .map(|s| format!("session {s} "))
+        .unwrap_or_default()
 }
 
 fn ttl_label(ttl: CacheTtl) -> &'static str {
     match ttl {
         CacheTtl::FiveMinutes => "5m",
         CacheTtl::OneHour => "1h",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    use fusor_protocol::journal::{BranchState, LandMode};
+    use fusor_protocol::task::GitSha;
+    use fusor_protocol::{AgentRole, Effort, ModelRef, ProviderId, SessionMeta};
+
+    use super::*;
+
+    #[test]
+    fn unlistable_sessions_make_wasted_spend_unknown() {
+        // PR #57 review: when the sidekick sessions cannot be listed, none of their spend is
+        // known, so wasted spend is unknown too, never a figure from no sessions. A
+        // `sessions/` that can be entered but not listed fails `children()` while the
+        // lead's own log still opens. (The store resets the mode on open, so the binary
+        // cannot be made to see this.)
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let meta = SessionMeta {
+            created_at: Utc::now(),
+            cwd: PathBuf::from("/tmp"),
+            project_root: PathBuf::from("/tmp"),
+            model: ModelRef {
+                provider: ProviderId::Anthropic,
+                model: "claude-opus-5-5".into(),
+            },
+            effort: Effort::Medium,
+            cache_ttl: CacheTtl::OneHour,
+            unattended: true,
+            fusor_version: "0.0.1".into(),
+            parent: None,
+            role: AgentRole::Lead,
+            approve_exec_config: false,
+        };
+        let (id, lock) = store.create_session(&meta).unwrap();
+        store
+            .append(&lock, &LogEvent::SessionStarted { meta })
+            .unwrap();
+        let init = JournalEntry::SessionInit {
+            repo: "/tmp/repo".into(),
+            harness_repo: "/tmp/h.git".into(),
+            integration_ref: format!("refs/fusor/integration/{id}"),
+            base: GitSha::parse("0123456789abcdef0123456789abcdef01234567").unwrap(),
+            branch: BranchState::Branch("refs/heads/main".into()),
+            attended: false,
+            land: LandMode::InPlace,
+            approve_exec_config: false,
+            policy_hashes: BTreeMap::new(),
+        };
+        store.journal_append(&lock, &init).unwrap();
+        drop(lock);
+        let prices = prices(std::path::Path::new("/nonexistent-fusor-home")).unwrap();
+        let listed = Summary::from_session(&store, &id, &prices).unwrap();
+        assert_eq!(listed.wasted_usd, Some(Decimal::ZERO));
+
+        let sessions = dir.path().join("sessions");
+        std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let s = Summary::from_session(&store, &id, &prices);
+        std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let s = s.unwrap();
+        assert_eq!(s.total.cost_usd, None);
+        assert_eq!(s.sidekick_usd, None);
+        assert_eq!(s.wasted_usd, None);
     }
 }

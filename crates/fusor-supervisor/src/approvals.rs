@@ -169,7 +169,8 @@ impl Supervisor {
     /// The policy files' hashes now, as `SessionInit` records them.
     async fn policy_hashes_now(&self) -> Result<PolicyHashes, String> {
         let (paths, root) = (self.paths.clone(), self.user.root().to_path_buf());
-        blocking(move || hash_policy_files(&paths, &root, None))
+        let flag = self.settings_flag.clone();
+        blocking(move || hash_policy_files(&paths, &root, flag.as_deref()))
             .await
             .ok_or_else(|| "the policy files could not be read".to_owned())
     }
@@ -409,13 +410,14 @@ impl Supervisor {
 pub(crate) fn stable_policy(
     paths: &fusor_config::ConfigPaths,
     root: &std::path::Path,
+    flag: Option<&std::path::Path>,
     reload: &crate::ReloadPolicy,
     session: &Policy,
 ) -> Result<(Policy, PolicyHashes), String> {
-    let mut before = hash_policy_files(paths, root, None);
+    let mut before = hash_policy_files(paths, root, flag);
     for _ in 0..REBUILD_TRIES {
         let rebuilt = reload();
-        let after = hash_policy_files(paths, root, None);
+        let after = hash_policy_files(paths, root, flag);
         if after != before {
             before = after;
             continue;

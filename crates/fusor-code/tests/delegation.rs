@@ -1,0 +1,897 @@
+//! `fusor -p` with delegation: the lead's tools, the merge queue and the end-of-run landing,
+//! the fallbacks to M0's path, `--approve-exec-config`, limits and signals. The mock answers
+//! the lead and the sidekick each from its own script, matched on the request's `model`.
+
+mod common;
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Output;
+use std::str::FromStr;
+use std::time::{Duration, Instant};
+
+use common::{Env, Reply, body, delayed, end_turn, events, read_log, tool_call, usage};
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+
+const LEAD: &str = "claude-opus-5-5";
+const SIDEKICK: &str = "claude-haiku-5-5";
+const PROMPT: &str = "fix a.txt please (prompt-marker-7f3a)";
+const CHECK: &str = "sh check.sh";
+
+fn json_out(out: &[u8]) -> Value {
+    serde_json::from_slice(out).unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(out)))
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// Stderr and the lead journal's moves, results and reports, for a failed assertion.
+fn trace(env: &Env, out: &Output) -> String {
+    let j: Vec<String> = env
+        .metas()
+        .into_iter()
+        .filter(|(_, m)| m["parent"].is_null())
+        .flat_map(|(d, _)| {
+            fs::read_to_string(d.join("journal.jsonl"))
+                .unwrap_or_default()
+                .lines()
+                .map(|l| {
+                    let e = &serde_json::from_str::<Value>(l).unwrap()["entry"];
+                    let mut t = e.to_string();
+                    t.truncate(400);
+                    t
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    // The tool errors, which explain most gate failures.
+    let errors: Vec<String> = env
+        .requests()
+        .iter()
+        .map(body)
+        .flat_map(|r| r["messages"].as_array().cloned().unwrap_or_default())
+        .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
+        .filter(|b| b["type"] == "tool_result" && b["is_error"] == true)
+        .map(|b| b["content"].to_string())
+        .collect();
+    format!(
+        "{}\njournal:\n{}\ntool errors:\n{}",
+        stderr(out),
+        j.join("\n"),
+        errors.join("\n")
+    )
+}
+
+fn cheap() -> common::TurnUsage {
+    usage(10, 0, 0, 5)
+}
+
+/// An Edit brief over `files`, accepted by `acceptance`.
+fn brief(files: &[&str], acceptance: &[&str], may_edit_tests: bool) -> Value {
+    json!({
+        "kind": "edit",
+        "goal": "make the change",
+        "files": files,
+        "constraints": [],
+        "acceptance": acceptance.iter().map(|c| json!({"command": c, "timeout_s": 60})).collect::<Vec<_>>(),
+        "may_edit_tests": may_edit_tests,
+        "capabilities": {},
+        "budget": {"usd_cents": 100, "wall_clock_s": 600},
+        "hints": [],
+    })
+}
+
+fn plan_add(id: &str, text: &str) -> Reply {
+    tool_call(id, "Plan", json!({"action": "add", "text": text}), cheap()).into()
+}
+
+fn delegate(id: &str, step: &str, b: &Value) -> Reply {
+    tool_call(
+        id,
+        "Delegate",
+        json!({"action": "start", "step": step, "brief": b}),
+        cheap(),
+    )
+    .into()
+}
+
+fn accept(id: &str, task: &str) -> Reply {
+    tool_call(
+        id,
+        "TaskReview",
+        json!({"action": "accept", "task": task}),
+        cheap(),
+    )
+    .into()
+}
+
+fn end(text: &str) -> Reply {
+    end_turn(text, cheap()).into()
+}
+
+/// The lead plans one step, delegates `b` on it, waits, accepts t1 and ends.
+fn lead_delegates(b: &Value) -> Vec<Reply> {
+    vec![
+        plan_add("p1", "the change"),
+        delegate("d1", "s1", b),
+        end("waiting"),
+        accept("a1", "t1"),
+        end("done"),
+    ]
+}
+
+/// A sidekick that reads and then writes each `(path, content)` (a file the repo has must be
+/// read before it is written; reading a new one is a harmless tool error), runs each Bash
+/// command, then reports Done.
+fn sidekick(files: &[(&str, &str)], bash: &[&str]) -> Vec<Reply> {
+    let mut s: Vec<Reply> = Vec::new();
+    for (i, (p, c)) in files.iter().enumerate() {
+        s.push(tool_call(&format!("r{i}"), "Read", json!({ "file_path": p }), cheap()).into());
+        s.push(
+            tool_call(
+                &format!("w{i}"),
+                "Write",
+                json!({"file_path": p, "content": c}),
+                cheap(),
+            )
+            .into(),
+        );
+    }
+    for (i, b) in bash.iter().enumerate() {
+        s.push(tool_call(&format!("b{i}"), "Bash", json!({ "command": b }), cheap()).into());
+    }
+    s.push(
+        tool_call(
+            "rep",
+            "Report",
+            json!({"claimed_status": "done", "findings": [], "open_questions": [], "notes": "done"}),
+            cheap(),
+        )
+        .into(),
+    );
+    s
+}
+
+/// A repo whose `a.txt` says "broken" and whose `check.sh` passes once it says "fixed".
+fn fix_repo() -> Env {
+    Env::git(&[("a.txt", "broken\n"), ("check.sh", "grep -q fixed a.txt\n")])
+}
+
+/// `fusor -p PROMPT --land <land> --trust --output-format json` plus `extra`.
+fn run(env: &Env, land: &str, extra: &[&str]) -> Output {
+    env.fusor()
+        .args([
+            "-p",
+            PROMPT,
+            "--land",
+            land,
+            "--trust",
+            "--output-format",
+            "json",
+        ])
+        .args(extra)
+        .output()
+        .unwrap()
+}
+
+/// The lead's journal entries.
+fn journal(env: &Env) -> Vec<Value> {
+    let path = env.lead_dir().join("journal.jsonl");
+    fs::read_to_string(&path)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap()["entry"].clone())
+        .collect()
+}
+
+fn entries<'a>(j: &'a [Value], kind: &str) -> Vec<&'a Value> {
+    j.iter().filter(|e| e["type"] == kind).collect()
+}
+
+fn user_file(env: &Env, p: &str) -> Option<String> {
+    fs::read_to_string(env.repo_path().join(p)).ok()
+}
+
+fn decimal(v: &Value) -> Decimal {
+    Decimal::from_str(v.as_str().unwrap_or_else(|| panic!("{v}"))).unwrap()
+}
+
+/// The sum of every `model_turn`'s cost in the session at `dir`.
+fn logged_cost(dir: &Path) -> Decimal {
+    events(&read_log(dir), "model_turn")
+        .iter()
+        .map(|t| decimal(&t["cost_usd"]))
+        .sum()
+}
+
+fn tool_names(req: &Value) -> Vec<String> {
+    req["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn m0_tool_names() -> Vec<String> {
+    fusor_tools::ToolRegistry::m0_default()
+        .specs()
+        .into_iter()
+        .map(|s| s.name)
+        .collect()
+}
+
+fn system_texts(req: &Value) -> Vec<String> {
+    req["system"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["text"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn m0_system() -> Vec<String> {
+    fusor_agent::system_prompt(&[])
+        .into_iter()
+        .map(|b| b.text)
+        .collect()
+}
+
+/// Every tool result the lead got back, as `(tool_use_id, is_error, text)`.
+fn tool_results(env: &Env) -> Vec<(String, bool, String)> {
+    let mut out = Vec::new();
+    for r in env.requests_for(LEAD) {
+        for m in r["messages"].as_array().unwrap() {
+            for b in m["content"].as_array().into_iter().flatten() {
+                if b["type"] == "tool_result" {
+                    let item = (
+                        b["tool_use_id"].as_str().unwrap().to_owned(),
+                        b["is_error"].as_bool().unwrap_or(false),
+                        b["content"].to_string(),
+                    );
+                    if !out.contains(&item) {
+                        out.push(item);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn moves_to<'a>(j: &'a [Value], task: u32, to: &str) -> Vec<&'a Value> {
+    entries(j, "task_moved")
+        .into_iter()
+        .filter(|e| e["task"] == format!("t{task}") && e["to"] == to)
+        .collect()
+}
+
+// ---- the happy path and --land ----
+
+#[test]
+fn p_delegates_merges_and_lands_in_place() {
+    let env = fix_repo();
+    env.permissions(&[&format!("Bash({CHECK})")], &[]);
+    env.script(vec![
+        (LEAD, lead_delegates(&brief(&["a.txt"], &[CHECK], false))),
+        (SIDEKICK, sidekick(&[("a.txt", "fixed\n")], &[])),
+    ]);
+    let out = run(&env, "in-place", &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    assert_eq!(user_file(&env, "a.txt").as_deref(), Some("fixed\n"));
+    let v = json_out(&out.stdout);
+    assert_eq!(v["fusor"]["delegation"], "on", "{v:#}");
+    assert_eq!(v["fusor"]["approve_exec_config"], false);
+    let j = journal(&env);
+    assert_eq!(entries(&j, "merged").len(), 1, "{j:#?}");
+    assert_eq!(entries(&j, "landed").len(), 1, "{j:#?}");
+    // A normal end never cancels the lead's token, which would be an interrupt (Ruling 64).
+    assert!(entries(&j, "supervisor_stopped").is_empty(), "{j:#?}");
+    assert!(entries(&j, "cancelled").is_empty(), "{j:#?}");
+    assert!(moves_to(&j, 1, "cancelled").is_empty(), "{j:#?}");
+    // The lead had the delegation tools and the delegation system block.
+    let first = &env.requests_for(LEAD)[0];
+    let names = tool_names(first);
+    for t in ["Plan", "Delegate", "TaskReview", "ReadDiff", "Landing"] {
+        assert!(names.iter().any(|n| n == t), "{names:?}");
+    }
+    assert_eq!(system_texts(first).len(), m0_system().len() + 1);
+    // The sidekick worked in its own session, a child of the lead.
+    assert_eq!(env.child_dirs().len(), 1);
+}
+
+#[test]
+fn p_land_bogus_lists_both_modes() {
+    let env = fix_repo();
+    let out = run(&env, "bogus", &[]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let e = stderr(&out);
+    assert!(e.contains("in-place") && e.contains("hold"), "{e}");
+    assert!(env.requests().is_empty());
+}
+
+#[test]
+fn p_land_hold_lands_nothing_and_exits_needs_you() {
+    let env = fix_repo();
+    env.permissions(&[&format!("Bash({CHECK})")], &[]);
+    env.script(vec![
+        (LEAD, lead_delegates(&brief(&["a.txt"], &[CHECK], false))),
+        (SIDEKICK, sidekick(&[("a.txt", "fixed\n")], &[])),
+    ]);
+    let out = run(&env, "hold", &[]);
+    assert_eq!(out.status.code(), Some(7), "{}", trace(&env, &out));
+    assert_eq!(user_file(&env, "a.txt").as_deref(), Some("broken\n"));
+    let j = journal(&env);
+    let finals: Vec<&Value> = entries(&j, "landing_queued")
+        .into_iter()
+        .filter(|e| e["kind"].get("final").is_some())
+        .collect();
+    assert_eq!(finals.len(), 1, "{j:#?}");
+    let held = entries(&j, "landing_held");
+    assert_eq!(held.len(), 1, "{j:#?}");
+    assert_eq!(held[0]["landing"], finals[0]["landing"]);
+    assert_eq!(held[0]["reason"], "requested", "{j:#?}");
+    assert!(entries(&j, "landed").is_empty());
+    assert!(stderr(&out).contains("fusor land"), "{}", trace(&env, &out));
+}
+
+// ---- delegation off ----
+
+#[test]
+fn p_no_delegate_sends_m0_tools_only() {
+    let env = fix_repo();
+    env.script(vec![(LEAD, vec![end("hello")])]);
+    let out = run(&env, "in-place", &["--no-delegate"]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    let reqs = env.requests_for(LEAD);
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(tool_names(&reqs[0]), m0_tool_names());
+    assert_eq!(system_texts(&reqs[0]), m0_system());
+    let v = json_out(&out.stdout);
+    assert_eq!(v["fusor"]["delegation"], "off: --no-delegate", "{v:#}");
+    assert!(
+        !stderr(&out).contains("delegation off"),
+        "{}",
+        trace(&env, &out)
+    );
+    // No supervisor ran: the lead's journal is empty.
+    assert!(journal(&env).is_empty());
+}
+
+#[test]
+fn p_no_delegate_ignores_an_unpriced_sidekick_model() {
+    // PR #57 G1: a lead-only run never uses the sidekick model, so it is neither resolved
+    // nor priced; a run that may delegate still refuses it before anything starts.
+    let env = fix_repo();
+    env.write_fusor_settings(json!({"sidekick": {"model": "claude-unpriced-9"}}));
+    env.script(vec![(LEAD, vec![end("hello")])]);
+    let out = run(&env, "in-place", &["--no-delegate"]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    let out = run(&env, "in-place", &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", trace(&env, &out));
+    assert!(stderr(&out).contains("sidekick model"), "{}", stderr(&out));
+    assert_eq!(
+        env.requests_for(LEAD).len(),
+        1,
+        "only the lead-only run asked"
+    );
+}
+
+#[test]
+fn p_in_non_git_dir_runs_without_delegation() {
+    let env = Env::new();
+    env.script(vec![(LEAD, vec![end("hello")])]);
+    let out = run(&env, "in-place", &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    let reqs = env.requests_for(LEAD);
+    assert_eq!(tool_names(&reqs[0]), m0_tool_names());
+    assert_eq!(system_texts(&reqs[0]), m0_system());
+    let e = stderr(&out);
+    assert_eq!(e.matches("fusor: delegation off: ").count(), 1, "{e}");
+    let v = json_out(&out.stdout);
+    let d = v["fusor"]["delegation"].as_str().unwrap();
+    assert!(d.starts_with("off: "), "{d}");
+    assert_ne!(d, "off: --no-delegate");
+}
+
+#[test]
+fn p_in_autocrlf_repo_runs_without_delegation() {
+    let env = fix_repo();
+    env.git_cmd(&["config", "core.autocrlf", "true"]);
+    env.script(vec![(LEAD, vec![end("hello")])]);
+    let out = run(&env, "in-place", &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    let reqs = env.requests_for(LEAD);
+    assert_eq!(tool_names(&reqs[0]), m0_tool_names());
+    assert_eq!(system_texts(&reqs[0]), m0_system());
+    let e = stderr(&out);
+    assert_eq!(e.matches("fusor: delegation off: ").count(), 1, "{e}");
+    assert!(e.contains("autocrlf"), "{e}");
+    let v = json_out(&out.stdout);
+    let d = v["fusor"]["delegation"].as_str().unwrap();
+    assert!(d.starts_with("off: ") && d.contains("autocrlf"), "{d}");
+}
+
+#[test]
+fn p_with_tasks_dir_in_repo_exits_2() {
+    let env = fix_repo();
+    env.script(vec![(LEAD, vec![end("hello")])]);
+    let out = env
+        .fusor()
+        .env("FUSOR_TASKS_DIR", env.repo_path().join("tasks"))
+        .args(["-p", PROMPT, "--land", "in-place", "--trust"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        stderr(&out).contains("FUSOR_TASKS_DIR"),
+        "{}",
+        trace(&env, &out)
+    );
+    assert!(env.requests().is_empty());
+    assert!(env.sessions().is_empty(), "no session is created");
+}
+
+// ---- the prompt and admission ----
+
+#[test]
+fn p_prompt_reaches_the_lead_once() {
+    let env = fix_repo();
+    env.script(vec![(LEAD, vec![plan_add("p1", "look"), end("done")])]);
+    let out = run(&env, "in-place", &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    let reqs = env.requests_for(LEAD);
+    assert!(reqs.len() >= 2, "{}", reqs.len());
+    for r in &reqs[..2] {
+        let text = r["messages"].to_string();
+        assert_eq!(text.matches("prompt-marker-7f3a").count(), 1, "{text}");
+    }
+    let j = journal(&env);
+    let human = entries(&j, "human_message");
+    assert_eq!(human.len(), 1, "{j:#?}");
+    assert_eq!(human[0]["text"], PROMPT);
+}
+
+#[test]
+fn p_acceptance_without_allow_rule_is_denied() {
+    let env = fix_repo();
+    env.script(vec![(
+        LEAD,
+        vec![
+            plan_add("p1", "the change"),
+            delegate("d1", "s1", &brief(&["a.txt"], &[CHECK], false)),
+            end("refused"),
+        ],
+    )]);
+    let out = run(&env, "in-place", &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    let results = tool_results(&env);
+    let d1 = results
+        .iter()
+        .find(|(id, _, _)| id == "d1")
+        .expect("Delegate's result");
+    assert!(d1.1, "{d1:?}");
+    assert!(d1.2.contains(CHECK), "{d1:?}");
+    assert!(env.requests_for(SIDEKICK).is_empty());
+    let lead = env.lead_dir();
+    let session = lead.file_name().unwrap();
+    assert!(!env.tasks_dir().join(session).join("t1").exists());
+}
+
+// ---- final gates ----
+
+#[test]
+fn p_final_gate_failure_does_not_land() {
+    // check.sh passes for the task's change alone; the lead's own edit, synced to the tip at
+    // the end, makes it fail there.
+    let env = Env::git(&[
+        ("a.txt", "broken\n"),
+        ("check.sh", "grep -q fixed a.txt && test ! -e broken.txt\n"),
+    ]);
+    env.permissions(&[&format!("Bash({CHECK})"), "Edit(broken.txt)"], &[]);
+    env.script(vec![
+        (
+            LEAD,
+            vec![
+                plan_add("p1", "the change"),
+                delegate("d1", "s1", &brief(&["a.txt"], &[CHECK], false)),
+                end("waiting"),
+                accept("a1", "t1"),
+                tool_call(
+                    "w1",
+                    "Write",
+                    json!({"file_path": "broken.txt", "content": "x\n"}),
+                    cheap(),
+                )
+                .into(),
+                end("done; cannot fix it"),
+            ],
+        ),
+        (SIDEKICK, sidekick(&[("a.txt", "fixed\n")], &[])),
+    ]);
+    let out = run(&env, "in-place", &[]);
+    assert_eq!(out.status.code(), Some(7), "{}", trace(&env, &out));
+    assert_eq!(user_file(&env, "a.txt").as_deref(), Some("broken\n"));
+    let j = journal(&env);
+    let finals = entries(&j, "final_gates");
+    assert!(finals.len() >= 2, "{j:#?}");
+    assert!(finals.iter().all(|f| f["passed"] == false), "{j:#?}");
+    assert!(entries(&j, "landed").is_empty(), "{j:#?}");
+}
+
+// ---- executable config (Review Focus 2, Ruling 68) ----
+
+/// A repo whose hooks live in `.githooks` (core.hooksPath), with an executable pre-commit
+/// hook that would write a marker if it ever ran, and a check that the hook was changed.
+/// M0's protected paths keep a tool call off `.githooks/` in an unattended run, so the
+/// sidekick changes it through a script of the repo's own, as a build step might.
+fn hook_repo() -> (Env, PathBuf) {
+    let env = Env::git(&[
+        ("check.sh", "grep -q changed .githooks/pre-commit\n"),
+        ("edit-hook.sh", "echo '# changed' >> .githooks/pre-commit\n"),
+    ]);
+    let marker = env.markers.path().join("hook-ran");
+    let hook = format!("#!/bin/sh\ntouch '{}'\n", marker.display());
+    let path = env.repo_path().join(".githooks/pre-commit");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, &hook).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    env.git_cmd(&["add", "-A"]);
+    env.git_cmd(&["commit", "-q", "-m", "hook"]);
+    // Set only now, so the fixture's own commit ran no hook.
+    env.git_cmd(&["config", "core.hooksPath", ".githooks"]);
+    env.permissions(&[&format!("Bash({CHECK})"), "Bash(sh edit-hook.sh)"], &[]);
+    env.script(vec![
+        (
+            LEAD,
+            lead_delegates(&brief(&[".githooks/pre-commit"], &[CHECK], false)),
+        ),
+        (SIDEKICK, sidekick(&[], &["sh edit-hook.sh"])),
+    ]);
+    (env, marker)
+}
+
+fn lead_meta(env: &Env) -> Value {
+    serde_json::from_str(&fs::read_to_string(env.lead_dir().join("meta.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn p_in_place_holds_in_tree_hook_change() {
+    let (env, marker) = hook_repo();
+    let before = user_file(&env, ".githooks/pre-commit");
+    let out = run(&env, "in-place", &[]);
+    assert_eq!(out.status.code(), Some(7), "{}", trace(&env, &out));
+    assert_eq!(user_file(&env, ".githooks/pre-commit"), before);
+    assert!(!marker.exists(), "the hook ran");
+    let j = journal(&env);
+    // The result was flagged as an in-tree program (Review Focus 2).
+    let results = entries(&j, "task_result");
+    assert!(
+        results.iter().any(|r| r["result"]["flags"]
+            .as_array()
+            .is_some_and(|f| f.iter().any(|f| f["kind"] == "in_tree_program"))),
+        "{j:#?}"
+    );
+    // Accepted into the merge queue, where the merge-time approval nobody can give parks it.
+    assert_eq!(moves_to(&j, 1, "merge_queue").len(), 1, "{j:#?}");
+    assert_eq!(moves_to(&j, 1, "parked").len(), 1, "{j:#?}");
+    let parked = entries(&j, "parked");
+    assert_eq!(parked[0]["reason"], "exec_config", "{j:#?}");
+    assert!(entries(&j, "merged").is_empty(), "{j:#?}");
+    assert_eq!(lead_meta(&env)["approve_exec_config"], false);
+    let v = json_out(&out.stdout);
+    assert_eq!(v["fusor"]["approve_exec_config"], false, "{v:#}");
+    assert!(stderr(&out).contains("t1"), "{}", trace(&env, &out));
+}
+
+#[test]
+fn p_approve_exec_config_merges_and_lands_hook_change() {
+    let (env, marker) = hook_repo();
+    let out = run(&env, "in-place", &["--approve-exec-config"]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    let hook = user_file(&env, ".githooks/pre-commit").unwrap();
+    assert!(hook.contains("# changed"), "{hook}");
+    assert!(!marker.exists(), "the hook ran");
+    let j = journal(&env);
+    assert!(moves_to(&j, 1, "parked").is_empty(), "{j:#?}");
+    assert_eq!(entries(&j, "merged").len(), 1, "{j:#?}");
+    let init = entries(&j, "session_init");
+    assert_eq!(init[0]["approve_exec_config"], true);
+    // The merge-time approval was answered up front, never asked (Ruling 68).
+    let approvals = entries(&j, "approval");
+    assert!(
+        approvals
+            .iter()
+            .any(|a| a["answer"]["source"] == "up_front"),
+        "{j:#?}"
+    );
+    assert_eq!(lead_meta(&env)["approve_exec_config"], true);
+    let v = json_out(&out.stdout);
+    assert_eq!(v["fusor"]["approve_exec_config"], true, "{v:#}");
+}
+
+#[test]
+fn p_approve_exec_config_still_holds_removed_test() {
+    let env = Env::git(&[("tests/a_test.sh", "true\n")]);
+    env.permissions(&["Bash(test -f done.txt)", "Bash(rm tests/a_test.sh)"], &[]);
+    env.script(vec![
+        (
+            LEAD,
+            lead_delegates(&brief(
+                &["done.txt", "tests/a_test.sh"],
+                &["test -f done.txt"],
+                true,
+            )),
+        ),
+        (
+            SIDEKICK,
+            sidekick(&[("done.txt", "done\n")], &["rm tests/a_test.sh"]),
+        ),
+    ]);
+    let out = run(&env, "in-place", &["--approve-exec-config"]);
+    assert_eq!(out.status.code(), Some(7), "{}", trace(&env, &out));
+    assert_eq!(
+        user_file(&env, "tests/a_test.sh").as_deref(),
+        Some("true\n")
+    );
+    assert_eq!(user_file(&env, "done.txt"), None);
+    let j = journal(&env);
+    let held = entries(&j, "landing_held");
+    assert_eq!(held.len(), 1, "{j:#?}");
+    assert!(
+        held[0]["reason"].to_string().contains("removed_test"),
+        "{j:#?}"
+    );
+    // The hold is the run's Final landing, not a merge's.
+    let finals: Vec<&Value> = entries(&j, "landing_queued")
+        .into_iter()
+        .filter(|e| e["kind"].get("final").is_some())
+        .collect();
+    assert_eq!(finals.len(), 1, "{j:#?}");
+    assert_eq!(held[0]["landing"], finals[0]["landing"], "{j:#?}");
+}
+
+#[test]
+fn p_approve_exec_config_keeps_deny_rules() {
+    let env = fix_repo();
+    env.permissions(&[&format!("Bash({CHECK})")], &[&format!("Bash({CHECK})")]);
+    env.script(vec![(
+        LEAD,
+        vec![
+            plan_add("p1", "the change"),
+            delegate("d1", "s1", &brief(&["a.txt"], &[CHECK], false)),
+            end("refused"),
+        ],
+    )]);
+    let out = run(&env, "in-place", &["--approve-exec-config"]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    let d1 = tool_results(&env)
+        .into_iter()
+        .find(|(id, _, _)| id == "d1")
+        .expect("Delegate's result");
+    assert!(d1.1 && d1.2.contains(CHECK), "{d1:?}");
+    assert!(env.requests_for(SIDEKICK).is_empty());
+}
+
+#[test]
+fn approve_exec_config_without_p_is_usage_error() {
+    let env = fix_repo();
+    let out = env.fusor().arg("--approve-exec-config").output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        stderr(&out).contains("--approve-exec-config needs -p"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+// ---- limits and signals ----
+
+#[test]
+fn p_budget_hit_with_task_in_review_finishes_queue_and_parks() {
+    // Two tasks: the lead accepts t1 in a turn that spends past the budget, so the run ends
+    // at the limit with t1 in the merge queue and t2 not done. The queue is finished and t1
+    // lands; t2 is parked and reported.
+    let env = Env::git(&[("a.txt", "broken\n"), ("check.sh", "grep -q fixed a.txt\n")]);
+    env.permissions(&[&format!("Bash({CHECK})"), "Bash(test -f two.txt)"], &[]);
+    let expensive = usage(100_000, 0, 0, 5);
+    env.script(vec![
+        (
+            LEAD,
+            vec![
+                plan_add("p1", "one"),
+                plan_add("p2", "two"),
+                delegate("d1", "s1", &brief(&["a.txt"], &[CHECK], false)),
+                delegate(
+                    "d2",
+                    "s2",
+                    &brief(&["two.txt"], &["test -f two.txt"], false),
+                ),
+                end("waiting"),
+                tool_call(
+                    "a1",
+                    "TaskReview",
+                    json!({"action": "accept", "task": "t1"}),
+                    expensive,
+                )
+                .into(),
+                end("done"),
+            ],
+        ),
+        (
+            "claude-haiku-5-5/t1",
+            sidekick(&[("a.txt", "fixed\n")], &[]),
+        ),
+        ("claude-haiku-5-5/t2", sidekick(&[("two.txt", "2\n")], &[])),
+    ]);
+    let out = run(&env, "in-place", &["--max-budget-usd", "0.10"]);
+    assert_eq!(out.status.code(), Some(7), "{}", trace(&env, &out));
+    assert_eq!(user_file(&env, "a.txt").as_deref(), Some("fixed\n"));
+    let j = journal(&env);
+    assert_eq!(moves_to(&j, 1, "merged").len(), 1, "{j:#?}");
+    assert_eq!(moves_to(&j, 2, "parked").len(), 1, "{j:#?}");
+    let e = stderr(&out);
+    assert!(e.contains("parked") && e.contains("t2"), "{e}");
+    let v = json_out(&out.stdout);
+    assert_eq!(v["subtype"], "error_max_budget_usd", "{v:#}");
+}
+
+#[test]
+fn p_sigint_during_end_run_merge_gate_exits_130() {
+    // The lead spends past the budget in the turn that accepts t1, so the run ends at the
+    // limit with t1 in the merge queue, and end_run runs t1's merge gate. The signal comes
+    // while that gate runs, after the lead's session has returned: the run is still an
+    // interrupt, and nothing lands.
+    let env = fix_repo_with_check_waiting_in_the_merge_gate();
+    let started = env.markers.path().join("merge-gate-started");
+    env.permissions(&[&format!("Bash({CHECK})")], &[]);
+    env.script(vec![
+        (
+            LEAD,
+            vec![
+                plan_add("p1", "one"),
+                delegate("d1", "s1", &brief(&["a.txt"], &[CHECK], false)),
+                end("waiting"),
+                tool_call(
+                    "a1",
+                    "TaskReview",
+                    json!({"action": "accept", "task": "t1"}),
+                    usage(100_000, 0, 0, 5),
+                )
+                .into(),
+                end("done"),
+            ],
+        ),
+        (SIDEKICK, sidekick(&[("a.txt", "fixed\n")], &[])),
+    ]);
+    let child = env
+        .fusor_std()
+        .args([
+            "-p",
+            PROMPT,
+            "--land",
+            "in-place",
+            "--trust",
+            "--output-format",
+            "json",
+        ])
+        .args(["--max-budget-usd", "0.10"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !started.exists() {
+        assert!(Instant::now() < deadline, "the merge gate never started");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let sent = std::process::Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(130), "{}", trace(&env, &out));
+    let v = json_out(&out.stdout);
+    assert_eq!(v["fusor"]["outcome"]["kind"], "interrupted", "{v:#}");
+    assert_eq!(v["fusor"]["outcome"]["exit_code"], 130, "{v:#}");
+    assert_eq!(user_file(&env, "a.txt").as_deref(), Some("broken\n"));
+    let j = journal(&env);
+    assert!(entries(&j, "landed").is_empty(), "{j:#?}");
+    assert_eq!(entries(&j, "supervisor_stopped").len(), 1, "{j:#?}");
+}
+
+/// [`fix_repo`], whose check waits in its second run over the fixed file, the merge gate
+/// (the task's own gate is the first), after writing a marker the test waits on.
+fn fix_repo_with_check_waiting_in_the_merge_gate() -> Env {
+    let env = Env::git(&[("a.txt", "broken\n")]);
+    let m = env.markers.path();
+    let check = format!(
+        "if grep -q fixed a.txt; then\n\
+         \x20 n=$(( $(cat '{c}' 2>/dev/null || echo 0) + 1 )); echo $n > '{c}'\n\
+         \x20 if [ $n -ge 2 ]; then touch '{s}'; sleep 50; fi\n\
+         fi\n\
+         grep -q fixed a.txt\n",
+        c = m.join("fixed-runs").display(),
+        s = m.join("merge-gate-started").display(),
+    );
+    fs::write(env.repo_path().join("check.sh"), check).unwrap();
+    env.git_cmd(&["add", "-A"]);
+    env.git_cmd(&["commit", "-q", "-m", "check"]);
+    env
+}
+
+#[test]
+fn p_sigint_cancels_running_sidekick_and_journals_it() {
+    let env = fix_repo();
+    env.permissions(&[&format!("Bash({CHECK})")], &[]);
+    env.script(vec![
+        (LEAD, lead_delegates(&brief(&["a.txt"], &[CHECK], false))),
+        (
+            SIDEKICK,
+            vec![delayed(end_turn("late", cheap()), Duration::from_secs(120))],
+        ),
+    ]);
+    let child = env
+        .fusor_std()
+        .args(["-p", PROMPT, "--land", "in-place", "--trust"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The sidekick's request is in flight: its reply is held for two minutes.
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while env.requests_for(SIDEKICK).is_empty() {
+        assert!(Instant::now() < deadline, "the sidekick never asked");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let sent = std::process::Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(130), "{}", trace(&env, &out));
+    let j = journal(&env);
+    assert_eq!(moves_to(&j, 1, "cancelled").len(), 1, "{j:#?}");
+    let cancelled = entries(&j, "cancelled");
+    assert_eq!(cancelled.len(), 1, "{j:#?}");
+    assert_eq!(cancelled[0]["reason"], "interrupted");
+    let children = env.child_dirs();
+    assert_eq!(children.len(), 1);
+    let log = read_log(&children[0]);
+    assert_eq!(events(&log, "session_ended").len(), 1, "{log:#?}");
+    assert_eq!(user_file(&env, "a.txt").as_deref(), Some("broken\n"));
+}
+
+// ---- spend ----
+
+#[test]
+fn p_result_cost_includes_sidekick_spend() {
+    let env = fix_repo();
+    env.permissions(&[&format!("Bash({CHECK})")], &[]);
+    env.script(vec![
+        (LEAD, lead_delegates(&brief(&["a.txt"], &[CHECK], false))),
+        (SIDEKICK, sidekick(&[("a.txt", "fixed\n")], &[])),
+    ]);
+    let out = run(&env, "in-place", &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    let v = json_out(&out.stdout);
+    let lead = logged_cost(&env.lead_dir());
+    let sidekicks: Decimal = env.child_dirs().iter().map(|d| logged_cost(d)).sum();
+    assert!(sidekicks > Decimal::ZERO);
+    assert_eq!(
+        decimal(&v["fusor"]["total_cost_usd"]),
+        lead + sidekicks,
+        "{v:#}"
+    );
+    assert_eq!(decimal(&v["fusor"]["sidekick_usd"]), sidekicks, "{v:#}");
+    let f = v["total_cost_usd"].as_f64().unwrap();
+    let want: f64 = (lead + sidekicks).to_string().parse().unwrap();
+    assert!((f - want).abs() < 1e-12, "{f} vs {want}");
+    // Both models appear in the per-model usage.
+    assert!(v["fusor"]["model_usage"].get(SIDEKICK).is_some(), "{v:#}");
+}

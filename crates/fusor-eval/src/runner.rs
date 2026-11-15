@@ -2,9 +2,10 @@
 //! a whole.
 //!
 //! Every task runs its agent the same way: `fusor --print=<prompt> --land in-place --trust
-//! --output-format json --model <m> --effort <e>`, with a fresh Fusor home whose
-//! `settings.json` is the permission profile, the environment `child_env` leaves, and, of
-//! the provider keys, only `ANTHROPIC_API_KEY`. Setup and acceptance commands get
+//! --output-format json --model <m> --effort <e>`, plus `--no-delegate` in the lead-only arm
+//! and `--approve-exec-config` when the run asks for it, with a fresh Fusor home whose
+//! `settings.json` is the permission profile, a tasks root beside it (`FUSOR_TASKS_DIR`), the
+//! environment `child_env` leaves, and, of the provider keys, only `ANTHROPIC_API_KEY`. Setup and acceptance commands get
 //! `child_env` alone, as the agent's own tools do.
 //!
 //! SIGINT, SIGTERM and SIGHUP stop the run cleanly: the running agent's process group gets
@@ -28,7 +29,7 @@ use chrono::Utc;
 use fusor_config::PROJECT_SETTINGS_FILES;
 use fusor_protocol::LogEvent;
 use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table, turn_cost};
-use fusor_store::{SessionId, SessionStore};
+use fusor_store::SessionStore;
 use fusor_tools::child_env;
 use rust_decimal::Decimal;
 use rustix::process::{Pid, Signal, kill_process_group};
@@ -40,6 +41,8 @@ use crate::manifest::{LocalTask, Task, TaskKind, load_manifest};
 use crate::results::{ResultRow, summarize, write_atomic, write_results};
 use crate::swebench;
 
+/// The arm that runs the lead alone, with `--no-delegate`.
+pub const LEAD_ONLY: &str = "lead-only";
 /// The only provider key the agent receives.
 const AGENT_KEY: &str = "ANTHROPIC_API_KEY";
 /// How long a timed-out process group has after SIGTERM before SIGKILL.
@@ -169,11 +172,20 @@ impl Testbed for LocalTestbed {
 }
 
 /// The agent's home variables. `CLAUDE_CONFIG_DIR` points at an empty directory, so the
-/// host's own `~/.claude` settings do not change the arm's permissions.
+/// host's own `~/.claude` settings do not change the arm's permissions. The tasks root is
+/// `tasks` beside the Fusor home, so it is outside the task repo and goes with the home.
 pub(crate) fn home_vars(fusor_home: &str, claude_dir: &str) -> Vec<(String, String)> {
+    let tasks = Path::new(fusor_home)
+        .parent()
+        .unwrap_or_else(|| Path::new("/"))
+        .join("tasks");
     vec![
         ("FUSOR_HOME".into(), fusor_home.into()),
         ("CLAUDE_CONFIG_DIR".into(), claude_dir.into()),
+        (
+            "FUSOR_TASKS_DIR".into(),
+            tasks.to_string_lossy().into_owned(),
+        ),
     ]
 }
 
@@ -352,6 +364,10 @@ pub struct AgentSpec {
     pub timeout: Duration,
     /// Passed as `--max-budget-usd`.
     pub budget_usd: Decimal,
+    /// `--no-delegate`: the lead-only arm.
+    pub no_delegate: bool,
+    /// `--approve-exec-config`, for every agent run of the arm (Ruling 68).
+    pub approve_exec_config: bool,
 }
 
 /// A project settings file as the agent would find it in the task repo.
@@ -419,6 +435,8 @@ impl AgentSpec {
         let mut r = ResultRow::new(id, arm);
         r.model = self.model.clone();
         r.effort = self.effort.clone();
+        // What the agent was asked to run with, until its result says.
+        r.approve_exec_config = self.approve_exec_config;
         r.permissions_sha256 = permissions_sha256(
             &self.profile,
             &vec![RepoFile::Absent; PROJECT_SETTINGS_FILES.len()],
@@ -443,8 +461,11 @@ impl AgentSpec {
             &self.budget_usd.to_string(),
         ]
         .iter()
+        .copied()
+        .chain(self.no_delegate.then_some("--no-delegate"))
+        .chain(self.approve_exec_config.then_some("--approve-exec-config"))
         .fold(vec![self.bin.clone()], |mut v, a| {
-            v.push((*a).to_owned());
+            v.push(a.to_owned());
             v
         })
     }
@@ -538,21 +559,36 @@ pub fn run_agent(
     }
 }
 
-/// What the session in `fusor_home` spent, summed from its log as `fusor stats` sums it:
-/// each completed turn at the `cost_usd` it logged, and each billed failed attempt priced
-/// at the session's model from the price table. `None` when there is no readable session,
-/// an attempt has no price, or the sum overflows.
+/// What the run in `fusor_home` spent, summed as `fusor stats` sums it (Ruling 35): the
+/// latest lead session and each of its sidekick sessions, each log on its own, with every
+/// completed turn at the `cost_usd` it logged and each billed failed attempt priced at that
+/// log's session model from the price table. `None` when there is no readable lead, a log
+/// cannot be read, a session made after the lead cannot be read (it may be one of its
+/// sidekicks), an attempt has no price, or the sum overflows.
 pub fn logged_spend(fusor_home: &Path) -> Option<Decimal> {
-    let sessions = fusor_home.join("sessions");
-    let id = fs::read_dir(&sessions)
-        .ok()?
-        .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<SessionId>().ok())
-        .max()?;
-    let records = SessionStore::open(fusor_home).ok()?.read_log(&id).ok()?;
+    let store = SessionStore::open(fusor_home).ok()?;
+    let lead = store.latest_lead().ok()??;
+    let children = store.children(&lead).ok()?;
+    if children.unreadable.iter().any(|u| *u > lead) {
+        return None;
+    }
     let prices = load_price_table(BUILTIN_PRICES, Some(&fusor_home.join("prices.json"))).ok()?;
+    std::iter::once(lead)
+        .chain(children.ids)
+        .try_fold(Decimal::ZERO, |total, id| {
+            let records = store.read_log(&id).ok()?;
+            total.checked_add(log_spend(&records, &prices)?)
+        })
+}
+
+/// One session log's spend, as [`logged_spend`] counts it.
+fn log_spend(
+    records: &[fusor_store::LogRecord],
+    prices: &fusor_provider::pricing::PriceTable,
+) -> Option<Decimal> {
     let mut model = None;
     let mut total = Decimal::ZERO;
-    for r in &records {
+    for r in records {
         match &r.event {
             LogEvent::SessionStarted { meta } => model = Some(meta.model.model.clone()),
             LogEvent::ModelTurn { cost_usd, .. } => total = total.checked_add(*cost_usd)?,
@@ -598,6 +634,16 @@ fn record_result(row: &mut ResultRow, v: &Value) {
             .and_then(|f| Decimal::from_str(&f.to_string()).ok()),
     };
     row.num_turns = v.get("num_turns").and_then(Value::as_u64);
+    if let Some(a) = fusor
+        .and_then(|f| f.get("approve_exec_config"))
+        .and_then(Value::as_bool)
+    {
+        row.approve_exec_config = a;
+    }
+    row.delegation = fusor
+        .and_then(|f| f.get("delegation"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     row.usage_by_model = fusor
         .and_then(|f| f.get("model_usage"))
         .cloned()
@@ -758,6 +804,8 @@ pub struct RunConfig {
     pub python: String,
     pub model: String,
     pub effort: String,
+    /// `--approve-exec-config` for every agent run (Ruling 68); off by default.
+    pub approve_exec_config: bool,
 }
 
 /// How a run ended.
@@ -843,6 +891,8 @@ pub fn run(cfg: &RunConfig) -> Result<RunOutcome, String> {
         profile,
         timeout: cfg.task_timeout,
         budget_usd: cfg.task_budget_usd,
+        no_delegate: cfg.arm == LEAD_ONLY,
+        approve_exec_config: cfg.approve_exec_config,
     };
     let container_spec = AgentSpec {
         bin: swebench::CONTAINER_FUSOR.into(),
@@ -851,6 +901,8 @@ pub fn run(cfg: &RunConfig) -> Result<RunOutcome, String> {
         effort: cfg.effort.clone(),
         timeout: cfg.task_timeout,
         budget_usd: cfg.task_budget_usd,
+        no_delegate: local_spec.no_delegate,
+        approve_exec_config: cfg.approve_exec_config,
     };
     let predictions = cfg.out.join("predictions.jsonl");
     let mut rows: Vec<ResultRow> = Vec::new();
