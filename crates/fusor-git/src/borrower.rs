@@ -146,7 +146,7 @@ impl FreshBorrower {
                 if pinned {
                     let _ = harness.unpin(pin);
                 }
-                let _ = fs::remove_dir_all(&dir);
+                let _ = task_fs::remove_tree(root, parent, name);
                 Err(e)
             }
         }

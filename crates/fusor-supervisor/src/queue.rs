@@ -33,7 +33,7 @@ use std::time::Duration;
 
 use fusor_agent::{Answer, ApprovalRequest, Asker, LeadEvent};
 use fusor_git::merge::{self, MergeOutcome};
-use fusor_git::task_fs::create_private_dir;
+use fusor_git::task_fs::{self, create_private_dir};
 use fusor_git::{CheckoutFactory, GitError, HarnessRepo, TasksRoot, UserRepo, diff};
 use fusor_protocol::journal::{AnswerSource, ApprovalRecord, JournalEntry, RecordedAnswer};
 use fusor_protocol::plan::PlanEntry;
@@ -2446,8 +2446,9 @@ impl Pending<'_> {
             .join(id.to_string());
         let pin = format!("refs/fusor/base/{}/{id}", self.session);
         let mut errors = Vec::new();
-        if dir.exists()
-            && let Err(e) = std::fs::remove_dir_all(&dir)
+        // A directory already gone, or a session directory never made, is nothing to remove.
+        if let Err(e) = task_fs::remove_tree_at(&self.deps.tasks, &dir)
+            && e.kind() != std::io::ErrorKind::NotFound
         {
             errors.push(format!("remove {}: {e}", dir.display()));
         }

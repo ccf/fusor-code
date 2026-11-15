@@ -546,11 +546,11 @@ impl Supervisor {
         else {
             return;
         };
-        let (h, pin) = (self.harness.clone(), self.base_pin(id));
+        let (h, pin, root) = (self.harness.clone(), self.base_pin(id), self.root.clone());
         let captures = format!("refs/fusor/capture/{}/{id}", self.session);
         let errors = blocking(move || {
             let mut errors = Vec::new();
-            if let Err(e) = std::fs::remove_dir_all(&dir) {
+            if let Err(e) = task_fs::remove_tree_at(&root, &dir) {
                 errors.push(format!("remove {}: {e}", dir.display()));
                 return errors;
             }

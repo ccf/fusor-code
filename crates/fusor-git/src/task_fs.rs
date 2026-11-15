@@ -7,6 +7,9 @@
 //! the harness creates is made with `mkdirat` and fails if the name exists, and every file it
 //! writes is opened with `O_CREAT | O_EXCL | O_NOFOLLOW`. A planted file or link refuses the
 //! write. Directories are mode 0700 and files 0600.
+//!
+//! Removal walks the same way (Ruling S29): [`remove_tree`] opens the parent from the root's
+//! descriptor and removes depth-first by descriptor, unlinking every link it meets as a link.
 
 use std::ffi::CString;
 use std::fs::File;
@@ -79,13 +82,37 @@ pub struct TasksRoot {
 }
 
 impl TasksRoot {
-    /// Canonicalises `path`, which must name an existing directory, and opens it.
+    /// Canonicalises `path`, which must name an existing directory, and opens it. The
+    /// directory opened must have the device and inode the canonical path had when it was
+    /// checked, so nothing swapped in between is taken for the root.
     pub fn open(path: &Path) -> io::Result<TasksRoot> {
+        Self::open_checked(path, &|| {})
+    }
+
+    /// [`TasksRoot::open`], calling `hook` between the check and the open.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn open_with_hook(path: &Path, hook: &dyn Fn()) -> io::Result<TasksRoot> {
+        Self::open_checked(path, hook)
+    }
+
+    fn open_checked(path: &Path, hook: &dyn Fn()) -> io::Result<TasksRoot> {
+        use std::os::unix::fs::MetadataExt;
         let canonical = path.canonicalize()?;
-        let fd = open_dir(&canonical)?;
+        let checked = std::fs::metadata(&canonical)?;
+        hook();
+        // The descriptor must be the directory just checked (Ruling S29): a directory renamed
+        // into its place, or a link put in place of a directory above it, is refused.
+        let opened = File::from(open_dir(&canonical)?);
+        let held = opened.metadata()?;
+        if (held.dev(), held.ino()) != (checked.dev(), checked.ino()) {
+            return Err(io::Error::other(format!(
+                "the tasks root {} changed while it was opened",
+                canonical.display()
+            )));
+        }
         Ok(TasksRoot {
             path: canonical,
-            fd: Arc::new(fd),
+            fd: Arc::new(OwnedFd::from(opened)),
         })
     }
 
@@ -99,6 +126,12 @@ impl TasksRoot {
 /// canonical path, and each component below it is opened with `O_NOFOLLOW`. A link at any
 /// component refuses the walk.
 fn open_under(root: &TasksRoot, dir: &Path) -> io::Result<OwnedFd> {
+    open_under_with(root, dir, &|_, _| {})
+}
+
+/// [`open_under`], calling `hook` with each directory's path before it is opened. A link met
+/// is named as one in the error.
+fn open_under_with(root: &TasksRoot, dir: &Path, hook: Hook) -> io::Result<OwnedFd> {
     let rel = dir.strip_prefix(&root.path).map_err(|_| {
         invalid(format!(
             "{} is not under the tasks root {}",
@@ -107,6 +140,7 @@ fn open_under(root: &TasksRoot, dir: &Path) -> io::Result<OwnedFd> {
         ))
     })?;
     let mut at = root.fd.try_clone()?;
+    let mut at_path = root.path.clone();
     for c in rel.components() {
         let Component::Normal(name) = c else {
             return Err(invalid(format!(
@@ -115,9 +149,44 @@ fn open_under(root: &TasksRoot, dir: &Path) -> io::Result<OwnedFd> {
                 root.path.display()
             )));
         };
-        at = open_dir_at(&at, name.as_bytes())?;
+        let path = at_path.join(name);
+        hook(RemoveStep::Open, &path);
+        at = open_dir_at(&at, name.as_bytes())
+            .map_err(|e| name_link(&at, name.as_bytes(), &path, e))?;
+        at_path = path;
     }
     Ok(at)
+}
+
+/// `e`, from opening `parent/name` as a directory, reworded when `name` is a link.
+fn name_link(parent: &OwnedFd, name: &[u8], path: &Path, e: io::Error) -> io::Error {
+    if !matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) || !is_link(parent, name) {
+        return e;
+    }
+    io::Error::new(
+        e.kind(),
+        format!("{} is a link, which is never followed", path.display()),
+    )
+}
+
+/// Whether `parent/name` is a symbolic link itself.
+fn is_link(parent: &OwnedFd, name: &[u8]) -> bool {
+    let Ok(c) = cstr(name) else {
+        return false;
+    };
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `c` is NUL-terminated, `parent` is an open descriptor and `st` has room for a
+    // `stat`, which `fstatat` fills on success.
+    let ret = unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            c.as_ptr(),
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    // SAFETY: `fstatat` returned 0, so it filled `st`.
+    ret == 0 && (unsafe { st.assume_init() }.st_mode & libc::S_IFMT) == libc::S_IFLNK
 }
 
 /// Creates `parent/name` with `mkdirat`, mode 0700. `parent` is opened by walking from `root`
@@ -195,4 +264,211 @@ fn open_at(root: &TasksRoot, dir: &Path, rel: &Path, flags: libc::c_int) -> io::
         check(unsafe { libc::openat(at.as_raw_fd(), c.as_ptr(), flags, 0o600 as libc::c_uint) })?;
     // SAFETY: `fd` was just returned by `openat` and is owned by nothing else.
     Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// A point [`remove_tree_with_hook`] calls its hook at, with the path of the directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveStep {
+    /// Before the entry at the path is opened as a directory: each component of the parent
+    /// on the way down from the root, then each entry of the tree.
+    Open,
+    /// After the directory at the path was emptied, before it is removed.
+    RemoveDir,
+}
+
+type Hook<'a> = &'a dyn Fn(RemoveStep, &Path);
+
+/// Removes `parent/name` and everything below it (Ruling S29). `parent` is opened by walking
+/// from the root's descriptor with `O_NOFOLLOW` at every component, as every write under the
+/// root is, so a link anywhere from the root down to `parent` refuses the removal. Then `name`
+/// is removed depth-first through `openat(O_DIRECTORY | O_NOFOLLOW)`, `unlinkat` and
+/// `unlinkat(AT_REMOVEDIR)`: a link met anywhere, `name` included, is unlinked as a link and
+/// never followed, even one swapped in for a directory while the walk runs. A missing `name`
+/// is removed already.
+pub fn remove_tree(root: &TasksRoot, parent: &Path, name: &str) -> io::Result<()> {
+    remove(root, parent, name, &|_, _| {})
+}
+
+/// [`remove_tree`] of `path`'s last component under its parent. `path` must end in a plain
+/// name.
+pub fn remove_tree_at(root: &TasksRoot, path: &Path) -> io::Result<()> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return Err(invalid(format!(
+            "{} names no directory to remove",
+            path.display()
+        )));
+    };
+    remove_tree(root, parent, name)
+}
+
+/// [`remove_tree`] with a test hook, called at each [`RemoveStep`].
+#[cfg(any(test, feature = "test-util"))]
+pub fn remove_tree_with_hook(
+    root: &TasksRoot,
+    parent: &Path,
+    name: &str,
+    hook: &dyn Fn(RemoveStep, &Path),
+) -> io::Result<()> {
+    remove(root, parent, name, hook)
+}
+
+fn remove(root: &TasksRoot, parent: &Path, name: &str, hook: Hook) -> io::Result<()> {
+    single_name(name.as_bytes())?;
+    let dir = open_under_with(root, parent, hook)?;
+    remove_entry(&dir, &parent.join(name), name.as_bytes(), hook)
+}
+
+/// Opening flags for a directory being removed: as [`DIR_FLAGS`], and never blocking on a
+/// FIFO swapped in for it.
+const REMOVE_FLAGS: libc::c_int = DIR_FLAGS | libc::O_NONBLOCK;
+
+/// A directory being emptied: its open descriptor, its name in its parent, and the children
+/// still to remove.
+struct Frame {
+    fd: OwnedFd,
+    name: CString,
+    children: Vec<std::ffi::OsString>,
+}
+
+/// Removes `name` under the open directory `dir` (whose entry is at `path`), and everything
+/// below it. A name that is gone already is removed. The walk keeps its directories on a heap
+/// stack, not the thread's: a tree nested deeper than the stack could follow is removed, or
+/// fails with an error once descriptors run out, and never overflows it.
+fn remove_entry(dir: &OwnedFd, path: &Path, name: &[u8], hook: Hook) -> io::Result<()> {
+    let mut path = path.to_path_buf();
+    let c = cstr(name)?;
+    let Some(fd) = open_entry(dir, &c, &path, hook)? else {
+        return Ok(());
+    };
+    let mut stack = vec![frame(fd, c)?];
+    while let Some(top) = stack.last_mut() {
+        if let Some(child) = top.children.pop() {
+            let c = cstr(child.as_bytes())?;
+            path.push(&child);
+            match open_entry(&top.fd, &c, &path, hook)? {
+                Some(fd) => stack.push(frame(fd, c)?),
+                None => {
+                    path.pop();
+                }
+            }
+            continue;
+        }
+        let Some(Frame { fd, name, .. }) = stack.pop() else {
+            unreachable!("the stack has a top")
+        };
+        drop(fd);
+        let parent = stack.last().map_or(dir, |f| &f.fd);
+        hook(RemoveStep::RemoveDir, &path);
+        match unlink_at(parent, &name, libc::AT_REMOVEDIR) {
+            // Swapped for a link or a file since it was opened: that is unlinked as it is. The
+            // directory emptied is wherever it was moved to, and nothing in it is followed.
+            Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => unlink_at(parent, &name, 0),
+            r => r,
+        }?;
+        path.pop();
+    }
+    Ok(())
+}
+
+/// A frame for the directory just opened as `fd`, named `name` in its parent. Its children
+/// are taken from the end, so they are listed in reverse to be removed in directory order.
+fn frame(fd: OwnedFd, name: CString) -> io::Result<Frame> {
+    let mut children = read_names(&fd)?;
+    children.reverse();
+    Ok(Frame { fd, name, children })
+}
+
+/// Opens `name` under `dir` (whose entry is at `path`) to be emptied. `None` when there is
+/// nothing to descend into: the name was gone already, or it was not a directory and was
+/// unlinked as it is.
+fn open_entry(
+    dir: &OwnedFd,
+    name: &CString,
+    path: &Path,
+    hook: Hook,
+) -> io::Result<Option<OwnedFd>> {
+    hook(RemoveStep::Open, path);
+    // SAFETY: `name` is NUL-terminated and `dir` is an open directory descriptor.
+    match check(unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), REMOVE_FLAGS) }) {
+        // SAFETY: `fd` was just returned by `openat` and is owned by nothing else.
+        Ok(fd) => Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) })),
+        // A link (`ELOOP`; `ENOTDIR` on some systems) or anything else that is not a
+        // directory: unlinked as it is.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+            unlink_at(dir, name, 0).map(|()| None)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// `unlinkat(dir, name, flags)`; a name that is gone already is removed.
+fn unlink_at(dir: &OwnedFd, name: &CString, flags: libc::c_int) -> io::Result<()> {
+    // SAFETY: `name` is NUL-terminated and `dir` is an open directory descriptor.
+    match check(unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flags) }) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        r => r.map(drop),
+    }
+}
+
+/// The names in the open directory `dir`, without `.` and `..`.
+fn read_names(dir: &OwnedFd) -> io::Result<Vec<std::ffi::OsString>> {
+    use std::os::unix::ffi::OsStringExt;
+    // `fdopendir` takes the descriptor over, and `closedir` closes it: hand it a duplicate.
+    let dup = dir.try_clone()?;
+    // SAFETY: `dup` is an open directory descriptor; on success the stream owns it.
+    let stream = unsafe { libc::fdopendir(dup.as_raw_fd()) };
+    if stream.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    std::mem::forget(dup);
+    // SAFETY: `fdopendir` succeeded; the stream is reset to the start of the directory, as
+    // the duplicate shares its offset with `dir`, which may have been read before.
+    unsafe { libc::rewinddir(stream) };
+    let mut names = Vec::new();
+    let result = loop {
+        // SAFETY: `errno` is thread-local; it is cleared so the end of the stream can be told
+        // from an error.
+        unsafe { *errno() = 0 };
+        // SAFETY: `stream` is a valid open stream.
+        let ent = unsafe { libc::readdir(stream) };
+        if ent.is_null() {
+            // SAFETY: as above.
+            let err = unsafe { *errno() };
+            break if err == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::from_raw_os_error(err))
+            };
+        }
+        // SAFETY: `ent` points at a valid entry whose `d_name` is NUL-terminated, until the
+        // next `readdir` on this stream.
+        let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
+        if name != b"." && name != b".." {
+            names.push(std::ffi::OsString::from_vec(name.to_vec()));
+        }
+    };
+    // SAFETY: `stream` is open and closed only here; it closes the duplicate.
+    unsafe { libc::closedir(stream) };
+    result.map(|()| names)
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn errno() -> *mut libc::c_int {
+    // SAFETY: returns the calling thread's `errno`.
+    unsafe { libc::__error() }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+fn errno() -> *mut libc::c_int {
+    // SAFETY: returns the calling thread's `errno`.
+    unsafe { libc::__errno_location() }
+}
+
+/// The names in `dir`, without `.` and `..`. `dir` is opened by walking from the root's
+/// descriptor with `O_NOFOLLOW` at every component, so a link anywhere from the root down to
+/// `dir` refuses the listing.
+pub fn read_dir_names(root: &TasksRoot, dir: &Path) -> io::Result<Vec<std::ffi::OsString>> {
+    read_names(&open_under(root, dir)?)
 }

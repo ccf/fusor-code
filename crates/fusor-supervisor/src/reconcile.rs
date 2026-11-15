@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fusor_config::ConfigPaths;
-use fusor_git::{HarnessRepo, TasksRoot, UserRepo};
+use fusor_git::{HarnessRepo, TasksRoot, UserRepo, task_fs};
 use fusor_protocol::journal::{JournalEntry, LandingId};
 use fusor_protocol::task::{TaskId, TaskKind, TaskState};
 use fusor_store::{LiveLock, SessionId, SessionStore};
@@ -419,8 +419,8 @@ impl Session<'_> {
             .collect();
         drop(landings);
         // 3. Gate runs, before any queue entry is finished (Ruling 83).
-        if let Some(dir) = &session_dir {
-            self.remove_gate_runs(dir, rep);
+        if let (Some(root), Some(dir)) = (&tasks_root, &session_dir) {
+            self.remove_gate_runs(root, dir, rep);
         }
         drop(markers);
         self.drop_refs(&interrupted, rep);
@@ -645,48 +645,40 @@ impl Session<'_> {
     }
 
     /// Removes every leftover gate run directory and staging directory under `.gates/`
-    /// (Ruling 83). Only numbered entries, which only gate runs make.
-    fn remove_gate_runs(&self, session_dir: &Path, rep: &mut SessionReconciled) {
+    /// (Ruling 83). Only numbered entries, which only gate runs make. Each directory is listed
+    /// and removed by walking from the tasks root's descriptor (Ruling S29): a link from the
+    /// root down to `.gates/logs` refuses the listing, and is reported with what is under it
+    /// left; a link below is unlinked, never followed.
+    fn remove_gate_runs(&self, root: &TasksRoot, session_dir: &Path, rep: &mut SessionReconciled) {
         let gates = session_dir.join(".gates");
-        // Every directory on the way, from the tasks root down, must be a real directory,
-        // never a link: one would send the clean-up into another directory (PR #54 G1).
-        // What is reached through a link is reported and left.
-        let real = |d: &Path, rep: &mut SessionReconciled| -> bool {
-            match std::fs::symlink_metadata(d) {
-                Ok(m) if m.file_type().is_symlink() => {
+        for d in [gates.clone(), gates.join("logs")] {
+            let names = match task_fs::read_dir_names(root, &d) {
+                Ok(names) => names,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
                     rep.errors.push(format!(
-                        "{} is a link, so the gate runs under it are not cleaned up",
+                        "listing {}: {e}, so the gate runs under it are not cleaned up",
                         d.display()
                     ));
-                    false
+                    continue;
                 }
-                Ok(m) => m.is_dir(),
-                Err(_) => false,
-            }
-        };
-        if !real(session_dir, rep) || !real(&gates, rep) {
-            return;
-        }
-        for d in [gates.clone(), gates.join("logs")] {
-            if !real(&d, rep) {
-                continue;
-            }
-            let Ok(rd) = std::fs::read_dir(&d) else {
-                continue;
             };
-            for e in rd.flatten() {
-                let Some(n) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            for name in names {
+                let Some((name, n)) = name
+                    .to_str()
+                    .and_then(|s| s.parse::<u32>().ok().map(|n| (s, n)))
+                else {
                     continue;
                 };
-                let p = e.path();
-                // `remove_dir_all` never follows a link it meets.
-                match std::fs::remove_dir_all(&p) {
+                match task_fs::remove_tree(root, &d, name) {
                     Ok(()) => {
                         if !rep.gate_runs.contains(&n) {
                             rep.gate_runs.push(n);
                         }
                     }
-                    Err(e) => rep.errors.push(format!("remove {}: {e}", p.display())),
+                    Err(e) => rep
+                        .errors
+                        .push(format!("remove {}: {e}", d.join(name).display())),
                 }
             }
         }

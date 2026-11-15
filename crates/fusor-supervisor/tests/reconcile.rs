@@ -1758,6 +1758,53 @@ async fn gate_cleanup_never_follows_a_link() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn reconcile_gate_cleanup_never_follows_links() {
+    // Ruling S29: a crashed session's leftover gate runs are removed by walking from the
+    // tasks root. A link at each level the removal descends through is unlinked, never
+    // followed. (A link above the runs, which refuses their removal and is reported, is
+    // `gate_cleanup_never_follows_a_link`'s case.)
+    let h = H::new(Opts::default()).await;
+    to_review(&h, "t1", &[("done.txt", "done\n")], false, &done_brief()).await;
+    let c = crash(h).await;
+    let outside = c.repo.root.join("outside-runs");
+    fs::create_dir_all(outside.join("sub")).unwrap();
+    fs::write(outside.join("keep"), "keep").unwrap();
+    fs::write(outside.join("sub/keep"), "keep").unwrap();
+    let gates = c.tasks.join(&c.session).join(".gates");
+    // `.gates/3`, a leftover run holding links at two depths; `.gates/4`, itself a link;
+    // `.gates/logs/3`, a staging directory holding one.
+    fs::create_dir_all(gates.join("3/work/d")).unwrap();
+    fs::create_dir_all(gates.join("logs/3")).unwrap();
+    for l in ["3/l", "3/work/d/l", "logs/3/l"] {
+        std::os::unix::fs::symlink(&outside, gates.join(l)).unwrap();
+    }
+    std::os::unix::fs::symlink(outside.join("keep"), gates.join("3/work/fl")).unwrap();
+    std::os::unix::fs::symlink(&outside, gates.join("4")).unwrap();
+    let deps = c.deps();
+    let r = reconcile::run(
+        &c.repo.store,
+        &c.repo.paths(None),
+        &c.repo.repo,
+        Some(&deps),
+    )
+    .await;
+    let s = r.session(&c.session).expect("the session");
+    assert_eq!(fs::read_to_string(outside.join("keep")).unwrap(), "keep");
+    assert_eq!(
+        fs::read_to_string(outside.join("sub/keep")).unwrap(),
+        "keep"
+    );
+    for gone in ["3", "4", "logs/3"] {
+        assert!(
+            fs::symlink_metadata(gates.join(gone)).is_err(),
+            "{gone} left: {s:?}"
+        );
+    }
+    assert_eq!(s.gate_runs, [3, 4], "{s:?}");
+    assert!(s.errors.is_empty(), "{s:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_second_crash_mid_roll_forward_keeps_what_the_first_landed() {
     // PR #54 G2: the landing writes `a.txt` and dies before `b.txt`; reconcile journals the
     // roll-forward's intent for `b.txt` alone and dies too; the user edits `b.txt`. The next
