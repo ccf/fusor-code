@@ -99,15 +99,7 @@ fn read(ctx: &ToolCtx, input: &Input) -> Result<ToolOutput, String> {
     };
     let head = blob.fetch(0, SNIFF_BYTES).map_err(|e| e.to_string())?;
     check_text(&head)?;
-    let empty;
-    let scanner = match ctx.scanner() {
-        Some(s) => s,
-        None => {
-            empty = fusor_secrets::Scanner::empty();
-            &empty
-        }
-    };
-    let mut reader = BufReader::with_capacity(CHUNK as usize, Redacting::new(blob, scanner));
+    let mut reader = redacted(ctx, blob);
     let Some(source) = label else {
         if input.column.is_some() {
             return Err("`column` applies only to enveloped output".into());
@@ -314,9 +306,19 @@ fn window(r: &mut impl BufRead, budget: usize, limit: Option<u64>) -> io::Result
     }
 }
 
+/// `inner` read through `ctx`'s scanner, or the built-in rules when it has none, as one
+/// stream from its start: every page or line cut from it is cut from the redacted text.
+pub(crate) fn redacted<R: io::Read>(ctx: &ToolCtx, inner: R) -> BufReader<Redacting<R>> {
+    let redacting = match ctx.scanner() {
+        Some(s) => Redacting::new(inner, s),
+        None => Redacting::new(inner, &fusor_secrets::Scanner::empty()),
+    };
+    BufReader::with_capacity(CHUNK as usize, redacting)
+}
+
 /// Reads `inner` through a redactor that never records a hit, so what it gives is the
 /// redaction of the whole of `inner`, however it is cut afterwards, in bounded memory.
-struct Redacting<R> {
+pub(crate) struct Redacting<R> {
     inner: R,
     /// `None` once `inner` ended and the redactor finished.
     redactor: Option<fusor_secrets::StreamRedactor>,

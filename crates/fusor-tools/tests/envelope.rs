@@ -883,3 +883,85 @@ async fn takeover_body_cannot_close_its_own_envelope() {
     assert_eq!(body, planted);
     assert_eq!(source.draws(), 2);
 }
+
+#[tokio::test]
+async fn takeover_read_redacts_a_private_key_straddling_a_page_boundary() {
+    // A task file's key cut by a page boundary leaks its later lines if each page is redacted
+    // alone: page 2 holds only base64 lines, with no header to start from. A takeover Read
+    // redacts the file as one stream, after replacing bytes that are not UTF-8, before it is
+    // paged, so no page holds any of the key's lines and the cursor counts the text read.
+    let common::Fixture {
+        _tmp,
+        base,
+        ctx,
+        reg,
+        ..
+    } = common::fixture();
+    let ctx = ctx.with_cap_chars(5_000);
+    let work = base.join("tasks/t1/work");
+    fs::create_dir_all(&work).unwrap();
+    ctx.set_tasks_dir(Some(base.join("tasks")));
+    ctx.set_takeover_roots(vec![work.clone()]);
+    let budget = page_cap(ctx.cap_chars()) - PAGE_RESERVE;
+    let header = ["-----BEGIN RSA ", "PRIVATE KEY-----"].concat();
+    let footer = ["-----END RSA ", "PRIVATE KEY-----"].concat();
+    let body: Vec<String> = (0..60)
+        .map(|i| format!("FAKEKEYLINE{i:04}{}", "Q".repeat(48)))
+        .collect();
+    // Filler that ends exactly where the header's line ends page 1.
+    let room = budget - header.len() - 1;
+    let line = "f".repeat(49) + "\n";
+    let mut filler = line.repeat(room / line.len());
+    filler.push_str(&"g".repeat(room - filler.len() - 1));
+    filler.push('\n');
+    let text = format!(
+        "{filler}{header}\n{}\n{footer}\nafter the key \u{fffd}\n",
+        body.join("\n")
+    );
+    let raw_first = page(&text, Cursor { line: 1, column: 0 }, budget);
+    assert!(raw_first.text.ends_with(&format!("{header}\n")));
+    assert!(raw_first.next.is_some());
+    // On disk the last line holds a byte that is not UTF-8, replaced as it is read.
+    let mut bytes = text.replace('\u{fffd}', "").into_bytes();
+    bytes.insert(bytes.len() - 1, 0xff);
+    fs::write(work.join("key.log"), &bytes).unwrap();
+
+    let read = reg.get("Read").unwrap();
+    let cap = page_cap(ctx.cap_chars());
+    let (mut pages, mut at) = (Vec::new(), Some((1, 0)));
+    while let Some((offset, column)) = at {
+        let out = read
+            .call(
+                json!({"file_path": work.join("key.log"), "offset": offset, "column": column}),
+                &ctx,
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.chars().count() <= cap, "{}", out.content);
+        let (_, _, body, after) = split_envelope(&out.content);
+        at = after.split("continue with offset ").nth(1).map(cursor);
+        pages.push(body);
+        assert!(pages.len() < 100, "paging does not end");
+    }
+    for (i, p) in pages.iter().enumerate() {
+        assert!(!p.contains("PRIVATE KEY"), "page {i}: {p}");
+        for l in &body {
+            assert!(!p.contains(l.as_str()), "page {i} holds {l}");
+        }
+    }
+    assert_eq!(
+        pages.concat(),
+        format!("{filler}[redacted: private_key]\nafter the key \u{fffd}\n")
+    );
+    // From the line after the header: raw, that line is the key's first base64 line.
+    let header_line = filler.lines().count() + 1;
+    let out = read
+        .call(
+            json!({"file_path": work.join("key.log"), "offset": header_line + 1}),
+            &ctx,
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    let (_, _, page2, _) = split_envelope(&out.content);
+    assert_eq!(page2, "after the key \u{fffd}\n");
+}

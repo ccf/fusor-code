@@ -108,6 +108,9 @@ impl Tool for Read {
 /// metadata of the file it was read from. No line is cut and no whole-read limit applies:
 /// only the page is held in memory. Bytes that are not UTF-8 are replaced as a plain Read
 /// replaces them, and the page and its column count the replaced text (PR #78 bot round 1).
+/// The replaced text is then redacted as one stream before any page is cut (Ruling S10), so
+/// a page that starts inside a private key holds none of it, and columns count the redacted
+/// text the lead reads.
 fn read_enveloped(
     ctx: &ToolCtx,
     path: &Path,
@@ -124,7 +127,7 @@ fn read_enveloped(
     };
     let out = read_stored::read_enveloped(
         ctx,
-        &mut Lossy::new(BufReader::new(&file)),
+        &mut read_stored::redacted(ctx, Lossy::new(BufReader::new(&file))),
         takeover::FILE,
         (input.offset, input.column, input.limit),
         &paging,
