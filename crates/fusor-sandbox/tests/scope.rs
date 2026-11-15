@@ -1009,6 +1009,506 @@ fn lead_scope_protects_the_xdg_config_file_through_a_dangling_link() {
 }
 
 #[test]
+fn lead_scope_protects_the_targets_of_links_inside_core_hooks_path() {
+    let fx = Fx::new();
+    let root = fx.plain_repo();
+    let husky = fx.dir("proj/.husky");
+    fx.file("proj/scripts/pre-commit");
+    fx.file("proj/scripts/other.sh");
+    symlink("../scripts/pre-commit", husky.join("pre-commit")).unwrap();
+    symlink("../scripts/pre-push", husky.join("pre-push")).unwrap();
+    let mut inputs = fx.lead_inputs(&root, Some(plain_git(&root)));
+    inputs.hooks_path = Some(husky.clone());
+    let s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
+    assert!(!s.writable(&root.join("scripts/pre-commit")));
+    assert!(!s.writable(&root.join("scripts/pre-push")));
+    assert!(s.absent_must_stay.contains(&root.join("scripts/pre-push")));
+    assert!(s.writable(&root.join("scripts/other.sh")));
+    assert!(!s.writes_withheld());
+
+    // A hooks path that cannot be listed hides its links.
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&husky, fs::Permissions::from_mode(0o000)).unwrap();
+    let s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
+    fs::set_permissions(&husky, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(s.writes_withheld());
+}
+
+#[test]
+fn lead_scope_keeps_every_link_on_the_way_to_a_protected_entry() {
+    // `core.hooksPath` through a link in the middle of a chain, and through a linked parent.
+    let fx = Fx::new();
+    let root = fx.plain_repo();
+    fx.dir("proj/hooks-real");
+    symlink("hooks-mid", root.join(".husky")).unwrap();
+    symlink("hooks-real", root.join("hooks-mid")).unwrap();
+    fx.dir("proj/tools/hooks");
+    symlink("tools", root.join("alias")).unwrap();
+    // A hook linked through a link, and `~/.gitconfig` through one.
+    fx.file("proj/scripts/real.sh");
+    symlink("real.sh", root.join("scripts/current")).unwrap();
+    symlink("../../scripts/current", root.join(".git/hooks/pre-commit")).unwrap();
+    let mut inputs = fx.lead_inputs(&root, Some(plain_git(&root)));
+    inputs.hooks_path = Some(root.join(".husky"));
+    inputs.git_targets = vec![root.join("alias/hooks")];
+    let s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
+    for hop in ["hooks-mid", ".husky", "alias", "scripts/current"] {
+        let hop = root.join(hop);
+        assert!(!s.writable(&hop), "{hop:?} can be repointed");
+        assert!(
+            s.read_only.contains(&ReadOnly::Literal(hop.clone())),
+            "{hop:?}"
+        );
+    }
+    assert!(!s.writable(&root.join("hooks-real/pre-commit")));
+    assert!(!s.writable(&root.join("tools/hooks/pre-commit")));
+    assert!(!s.writable(&root.join("scripts/real.sh")));
+    assert!(s.writable(&root.join("src/a.rs")));
+    assert_canonical(&s);
+}
+
+#[test]
+fn absent_fixed_denies_and_masks_under_a_write_root_must_stay_absent() {
+    let fx = Fx::new();
+    let home = fx.home();
+    fx.file("home/.git/HEAD");
+    fx.dir("home/.git/hooks");
+    // A mask whose target is not there yet, and `~/.aws` through a link loop.
+    symlink("secret.txt", home.join("masked-link")).unwrap();
+    symlink("aws-b", home.join(".aws")).unwrap();
+    symlink(".aws", home.join("aws-b")).unwrap();
+    let mut inputs = fx.lead_inputs(&home, Some(plain_git(&home)));
+    inputs.masks = vec![home.join("masked-link")];
+    let s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
+    for p in [".ssh", ".claude", "secret.txt", ".aws"] {
+        assert!(
+            s.absent_must_stay.contains(&home.join(p)),
+            "{p} not in absent_must_stay"
+        );
+    }
+    assert!(!s.writes_withheld());
+
+    // Outside the root they are not listed, until a widening puts a root above them.
+    let fx = Fx::new();
+    let root = fx.plain_repo();
+    let mut s = ScopePolicy::lead(
+        &fx.lead_inputs(&root, Some(plain_git(&root))),
+        &fx.shared(&settings()),
+        &fx.fixed(),
+    );
+    assert!(!s.absent_must_stay.contains(&fx.p("home/.ssh")));
+    let w = Widen {
+        read: vec![],
+        write: vec![fx.home()],
+        not_widened: vec![],
+    };
+    // The widening's own masks too: here one whose target is not there yet.
+    symlink("masked-later", fx.p("home/masked-link")).unwrap();
+    assert!(s.widen(&w, vec![fx.p("home/masked-link")]).is_empty());
+    assert!(s.absent_must_stay.contains(&fx.p("home/.ssh")));
+    assert!(s.absent_must_stay.contains(&fx.p("home/.claude")));
+    assert!(s.absent_must_stay.contains(&fx.p("home/masked-later")));
+}
+
+#[test]
+fn lead_scope_withholds_writes_when_a_protected_path_cannot_be_looked_at() {
+    use std::os::unix::fs::PermissionsExt;
+    // The hooks path lies in a directory the builder cannot search: a link there is unknown.
+    let fx = Fx::new();
+    let root = fx.plain_repo();
+    let locked = fx.dir("proj/locked/hooks");
+    let locked = locked.parent().unwrap().to_path_buf();
+    fx.file("proj/locked/fsmon.sh");
+    let hooks = {
+        let mut i = fx.lead_inputs(&root, Some(plain_git(&root)));
+        i.hooks_path = Some(locked.join("hooks"));
+        i
+    };
+    // A program target there: the builder cannot tell whether it is a link.
+    let target = {
+        let mut i = fx.lead_inputs(&root, Some(plain_git(&root)));
+        i.git_targets = vec![locked.join("fsmon.sh")];
+        i
+    };
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let built =
+        [hooks, target].map(|i| ScopePolicy::lead(&i, &fx.shared(&settings()), &fx.fixed()));
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    for s in built {
+        assert!(s.writes_withheld());
+        assert!(s.write.is_empty());
+    }
+}
+
+#[test]
+fn lead_scope_expands_a_non_utf8_tilde_input_against_home() {
+    use std::ffi::OsString;
+    let fx = Fx::new();
+    let home = fx.home();
+    fx.file("home/.git/HEAD");
+    fx.dir("home/.git/hooks");
+    let name = OsString::from_vec(b"h\xff".to_vec());
+    let hooks = home.join(&name);
+    // APFS refuses a name that is not UTF-8; the entry is then absent, and cannot be looked
+    // at, so the scope withholds writes.
+    let made = fs::create_dir(&hooks).is_ok();
+    let mut inputs = fx.lead_inputs(&home, Some(plain_git(&home)));
+    let mut text = b"~/".to_vec();
+    text.extend_from_slice(b"h\xff");
+    inputs.hooks_path = Some(PathBuf::from(OsString::from_vec(text)));
+    let s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
+    // Read as relative, it would have protected `<home>/~/h\xff` instead.
+    assert!(s.writes_withheld() || !s.writable(&hooks.join("pre-commit")));
+    if made {
+        assert!(!s.writes_withheld());
+        assert!(s.writable(&home.join("notes.txt")));
+    }
+}
+
+#[test]
+fn run_dir_scope_protects_its_git_entry_through_links_and_never_widens_unresolved() {
+    let fx = Fx::new();
+    let (task, objects) = fx.task();
+    let shared = fx.shared(&settings());
+    // `work/.git` is a dangling link into the task directory.
+    let git = task.join("work/.git");
+    fs::remove_dir_all(&git).unwrap();
+    symlink("../git-real", &git).unwrap();
+    let s = ScopePolicy::sidekick(&task, &objects, &shared, vec![], &fx.fixed());
+    assert!(!s.writable(&task.join("git-real/hooks/pre-commit")));
+    assert!(s.absent_must_stay.contains(&task.join("git-real")));
+    assert!(!s.writes_withheld());
+
+    // A loop: writes withheld.
+    fs::remove_file(&git).unwrap();
+    symlink("loop-b", &git).unwrap();
+    symlink(".git", task.join("work/loop-b")).unwrap();
+    let s = ScopePolicy::sidekick(&task, &objects, &shared, vec![], &fx.fixed());
+    assert!(s.writes_withheld());
+    assert!(s.write.is_empty());
+
+    // A task directory that cannot be resolved: no write roots, and widening grants none.
+    let fx = Fx::new();
+    let (_, objects) = fx.task();
+    let tasks = fx.tasks();
+    symlink("t9b", tasks.join("s1/t9")).unwrap();
+    symlink("t9", tasks.join("s1/t9b")).unwrap();
+    let out = fx.dir("out");
+    let mut s = ScopePolicy::sidekick(
+        &tasks.join("s1/t9"),
+        &objects,
+        &fx.shared(&settings()),
+        vec![],
+        &fx.fixed(),
+    );
+    assert!(s.writes_withheld());
+    let w = Widen {
+        read: vec![],
+        write: vec![out.clone()],
+        not_widened: vec![],
+    };
+    assert_eq!(s.widen(&w, vec![]), vec![out.clone()]);
+    assert!(!s.writable(&out.join("x")));
+}
+
+/// One protected entry, for the invariant table below.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    GitHooks,
+    HookLink,
+    GitConfig,
+    HooksPath,
+    HooksPathLink,
+    NestedGit,
+    GitTarget,
+    ConfigRead,
+    Include,
+    XdgConfig,
+    Missing,
+    Mask,
+    FixedDeny,
+    ClaudeDir,
+    Takeover,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum State {
+    Absent,
+    File,
+    Dir,
+    DanglingIn,
+    DanglingOut,
+    LinkIn,
+    LinkOut,
+    Loop,
+    Chain,
+}
+
+impl Kind {
+    const ALL: [Kind; 15] = [
+        Kind::GitHooks,
+        Kind::HookLink,
+        Kind::GitConfig,
+        Kind::HooksPath,
+        Kind::HooksPathLink,
+        Kind::NestedGit,
+        Kind::GitTarget,
+        Kind::ConfigRead,
+        Kind::Include,
+        Kind::XdgConfig,
+        Kind::Missing,
+        Kind::Mask,
+        Kind::FixedDeny,
+        Kind::ClaudeDir,
+        Kind::Takeover,
+    ];
+
+    /// Where the entry lies, under the lead's root (home) or the takeover root.
+    fn path(self, fx: &Fx) -> PathBuf {
+        fx.p(match self {
+            Kind::GitHooks => "home/.git/hooks",
+            Kind::HookLink => "home/.git/hooks/pre-commit",
+            Kind::GitConfig => "home/.git/config",
+            Kind::HooksPath => "home/.husky",
+            Kind::HooksPathLink => "home/.husky/pre-commit",
+            Kind::NestedGit => "home/vendor/x/.git",
+            Kind::GitTarget => "home/fsmon.sh",
+            Kind::ConfigRead => "home/.gitconfig",
+            Kind::Include => "home/inc.cfg",
+            Kind::XdgConfig => "home/.config/git/config",
+            Kind::Missing => "home/.git/modules",
+            Kind::Mask => "home/secret.key",
+            Kind::FixedDeny => "home/.ssh",
+            Kind::ClaudeDir => "home/.claude",
+            Kind::Takeover => "tk/.git",
+        })
+    }
+
+    fn is_dir(self) -> bool {
+        matches!(
+            self,
+            Kind::GitHooks
+                | Kind::HooksPath
+                | Kind::NestedGit
+                | Kind::Missing
+                | Kind::FixedDeny
+                | Kind::ClaudeDir
+                | Kind::Takeover
+        )
+    }
+}
+
+/// Puts the entry at `p` in `state`. Returns where it finally leads (when a link) and the
+/// links on the way.
+fn make_entry(fx: &Fx, p: &Path, state: State, dir: bool) -> (Option<PathBuf>, Vec<PathBuf>) {
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    let real = |rel: &str| {
+        let t = fx.p(rel);
+        if dir {
+            fs::create_dir_all(&t).unwrap();
+        } else {
+            fs::create_dir_all(t.parent().unwrap()).unwrap();
+            fs::write(&t, "").unwrap();
+        }
+        t
+    };
+    match state {
+        State::Absent => (None, vec![]),
+        State::File => {
+            fs::write(p, "").unwrap();
+            (None, vec![])
+        }
+        State::Dir => {
+            fs::create_dir_all(p).unwrap();
+            (None, vec![])
+        }
+        State::DanglingIn | State::DanglingOut => {
+            let t = fx.p(if state == State::DanglingIn {
+                "home/tgt"
+            } else {
+                "out/tgt"
+            });
+            symlink(&t, p).unwrap();
+            (Some(t), vec![p.to_path_buf()])
+        }
+        State::LinkIn | State::LinkOut => {
+            let t = real(if state == State::LinkIn {
+                "home/real"
+            } else {
+                "out/real"
+            });
+            symlink(&t, p).unwrap();
+            (Some(t), vec![p.to_path_buf()])
+        }
+        State::Loop => {
+            symlink(fx.p("home/loop-b"), p).unwrap();
+            symlink(p, fx.p("home/loop-b")).unwrap();
+            (None, vec![p.to_path_buf()])
+        }
+        State::Chain => {
+            let t = real("home/real");
+            let mid = fx.p("home/mid");
+            symlink(&t, &mid).unwrap();
+            symlink(&mid, p).unwrap();
+            (Some(t), vec![p.to_path_buf(), mid])
+        }
+    }
+}
+
+/// Every protected entry that a write root reaches is bound read-only (or denied) when it
+/// exists and can be bound, listed in `absent_must_stay` when it does not exist or cannot be
+/// bound, or the scope's writes are withheld.
+fn assert_invariant(
+    s: &ScopePolicy,
+    kind: Kind,
+    state: State,
+    p: &Path,
+    target: &Option<PathBuf>,
+    hops: &[PathBuf],
+    when: &str,
+) {
+    let cell = format!("{kind:?} x {state:?} ({when})");
+    if s.writes_withheld() {
+        assert!(s.write.is_empty(), "{cell}");
+        return;
+    }
+    let reached = |x: &Path| s.write.iter().any(|w| x.starts_with(w));
+    let bound = |x: &Path| {
+        s.read_only.iter().any(|r| match r {
+            ReadOnly::Subpath(r) => x.starts_with(r),
+            ReadOnly::Literal(r) | ReadOnly::GitEntry(r) => r == x,
+        }) || s
+            .masks
+            .iter()
+            .chain(&s.fixed_denies)
+            .any(|d| x.starts_with(d))
+    };
+    if state == State::Loop {
+        assert!(
+            s.absent_must_stay.contains(&p.to_path_buf()),
+            "{cell}: loop not listed"
+        );
+        return;
+    }
+    if kind == Kind::Missing {
+        assert!(
+            s.absent_must_stay.contains(&p.to_path_buf()),
+            "{cell}: missing not listed"
+        );
+    }
+    for x in std::iter::once(p.to_path_buf())
+        .chain(target.clone())
+        .chain(hops.iter().cloned())
+    {
+        if !reached(&x) {
+            continue;
+        }
+        let is_link = fs::symlink_metadata(&x).is_ok_and(|m| m.file_type().is_symlink());
+        if !is_link {
+            assert!(!s.writable(&x), "{cell}: {x:?} writable");
+        }
+        if fs::symlink_metadata(&x).is_ok() {
+            assert!(bound(&x), "{cell}: {x:?} exists but is not bound");
+        } else {
+            // An absent path inside an existing read-only directory is held by that bind.
+            let held = s.read_only.iter().any(|r| match r {
+                ReadOnly::Subpath(r) => {
+                    r != &x && x.starts_with(r) && fs::symlink_metadata(r).is_ok()
+                }
+                _ => false,
+            });
+            assert!(
+                held || s.absent_must_stay.contains(&x),
+                "{cell}: {x:?} absent but not listed"
+            );
+        }
+        if kind.is_dir() && !is_link {
+            assert!(
+                !s.writable(&x.join("pre-commit")),
+                "{cell}: {x:?}/pre-commit writable"
+            );
+        }
+    }
+    // A link on the way (the entry itself included) cannot be repointed.
+    for hop in hops {
+        if reached(hop) {
+            assert!(bound(hop), "{cell}: link {hop:?} can be repointed");
+        }
+    }
+}
+
+#[test]
+fn every_protected_entry_is_bound_listed_or_withholds_writes() {
+    let states = [
+        State::Absent,
+        State::File,
+        State::Dir,
+        State::DanglingIn,
+        State::DanglingOut,
+        State::LinkIn,
+        State::LinkOut,
+        State::Loop,
+        State::Chain,
+    ];
+    for kind in Kind::ALL {
+        for state in states {
+            let fx = Fx::new();
+            let home = fx.home();
+            fx.dir("out");
+            fx.dir("tk");
+            fx.file("home/.git/HEAD");
+            if !matches!(kind, Kind::GitHooks | Kind::HookLink) {
+                fx.dir("home/.git/hooks");
+            }
+            if kind == Kind::HookLink {
+                fx.dir("home/.git/hooks");
+            }
+            if kind == Kind::HooksPathLink {
+                fx.dir("home/.husky");
+            }
+            if kind == Kind::XdgConfig {
+                fx.dir("home/.config/git");
+            }
+            let p = kind.path(&fx);
+            let (target, hops) = make_entry(&fx, &p, state, kind.is_dir());
+            let mut inputs = fx.lead_inputs(&home, Some(plain_git(&home)));
+            match kind {
+                Kind::HooksPath => inputs.hooks_path = Some(p.clone()),
+                Kind::HooksPathLink => inputs.hooks_path = Some(home.join(".husky")),
+                Kind::NestedGit => inputs.nested_git = vec![p.clone()],
+                Kind::GitTarget => inputs.git_targets = vec![p.clone()],
+                Kind::ConfigRead => inputs.git_config_reads = vec![p.clone()],
+                Kind::Include => {
+                    fs::write(fx.p("home/.gitconfig"), "[include]\n\tpath = ~/inc.cfg\n").unwrap();
+                    inputs.git_config_reads = vec![fx.p("home/.gitconfig")];
+                }
+                Kind::XdgConfig => inputs.git_config_reads = vec![fx.p("home/.config/git")],
+                Kind::Missing => inputs.missing = vec![p.clone()],
+                Kind::Mask => inputs.masks = vec![p.clone()],
+                Kind::Takeover => inputs.write_roots = vec![fx.p("tk")],
+                _ => {}
+            }
+            let s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
+            assert_invariant(&s, kind, state, &p, &target, &hops, "built");
+            // A widening above every entry never lifts one.
+            let mut wide = s.clone();
+            let w = Widen {
+                read: vec![],
+                write: vec![fx.base.clone()],
+                not_widened: vec![],
+            };
+            let refused = wide.widen(&w, vec![]);
+            assert_eq!(
+                refused.is_empty(),
+                !s.writes_withheld(),
+                "{kind:?} x {state:?}"
+            );
+            assert_invariant(&wide, kind, state, &p, &target, &hops, "widened");
+        }
+    }
+}
+
+#[test]
 fn widening_never_lifts_a_read_only_entry() {
     let fx = Fx::new();
     let (task, objects) = fx.task();

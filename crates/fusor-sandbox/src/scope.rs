@@ -19,6 +19,8 @@
 //! deny is dropped, and a scope whose own directory is inside a home secret gets no roots at all.
 
 use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -198,21 +200,23 @@ pub struct FixedDenies {
     pub fusor_dir: PathBuf,
     pub tasks_dir: PathBuf,
     pub read_only: Vec<PathBuf>,
+    /// Every entry above as given, before it was resolved: the scopes keep the links on the
+    /// way to each, and list each one that does not exist ([`Guard::deny`]).
+    given: Vec<PathBuf>,
 }
 
 impl FixedDenies {
     pub fn new(home: &Path, fusor_dir: &Path, claude_dir: &Path, tasks_dir: &Path) -> Self {
-        let secrets = sorted(
-            home_secret_paths(home)
-                .iter()
-                .chain([&claude_dir.join(".credentials.json")])
-                .flat_map(|p| deny_forms(p)),
-        );
+        let mut given = home_secret_paths(home);
+        given.push(claude_dir.join(".credentials.json"));
+        let secrets = sorted(given.iter().flat_map(|p| deny_forms(p)));
+        given.extend([fusor_dir, tasks_dir, claude_dir].map(Path::to_path_buf));
         FixedDenies {
             secrets,
             fusor_dir: deny_form(fusor_dir),
             tasks_dir: deny_form(tasks_dir),
             read_only: deny_forms(claude_dir),
+            given,
         }
     }
 
@@ -270,8 +274,10 @@ pub struct LeadScopeInputs {
 /// (a path that does not exist yet: its longest existing ancestor canonicalised, the rest
 /// appended). A protected or masked entry that is a link is listed twice: as the link
 /// itself, its directory canonical, so it cannot be replaced, and as its target (for a link
-/// that does not resolve yet, where it would lead). See the module documentation for how the
-/// lists combine.
+/// that does not resolve yet, where it would lead). Every other link met on the way to a
+/// protected entry, a fixed deny or a mask (a link in the middle of a chain, or a linked
+/// directory above the entry) is a [`ReadOnly::Literal`], so it cannot be repointed. See the
+/// module documentation for how the lists combine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopePolicy {
     pub kind: ScopeKind,
@@ -286,7 +292,10 @@ pub struct ScopePolicy {
     pub mask_roots: Vec<PathBuf>,
     pub fixed_denies: Vec<PathBuf>,
     /// The lead's tamper-check baseline: protected paths that must stay as they were after
-    /// each command, and each `.git` entry's device and inode. Each listed path is checked
+    /// each command, and each `.git` entry's device and inode. The paths are the protected
+    /// entries, fixed denies and masks under a write root that do not exist or cannot be
+    /// bound (a link loop, an entry the builder cannot look at), and every `missing` entry.
+    /// Each listed path is checked
     /// with `stat`, which follows links: one that did not resolve when the baseline was taken
     /// (absent, a dangling link, a link loop) must still not resolve, so replacing a dangling
     /// link with a directory, or creating where it leads, is caught; one that did resolve (a
@@ -301,8 +310,9 @@ pub struct ScopePolicy {
     protected: Vec<ReadOnly>,
     protected_absent: Vec<PathBuf>,
     /// `Some(roots)` when the builder could not tell what to protect (a link chain it cannot
-    /// follow, an unreadable hook directory, a path it cannot expand): the scope gets no write
-    /// roots and widening grants none. `roots` are the write roots it would have had, which
+    /// follow, an entry on the way it cannot look at, an unreadable hook directory or git
+    /// config file, a config line it does not fully understand, a path it cannot expand):
+    /// the scope gets no write roots and widening grants none. `roots` are the write roots it would have had, which
     /// its protected entries are still listed under.
     withheld: Option<Vec<PathBuf>>,
 }
@@ -397,9 +407,14 @@ impl ScopePolicy {
         s.fixed_denies = fixed.all();
         s.masks = sorted(masks.iter().flat_map(|m| deny_forms(m)));
         s.masks.extend(shared.toolchain_denies.iter().cloned());
+        let mut g = Guard::default();
+        g.deny_all(&masks, shared, fixed);
         // A directory that cannot be resolved, or lies in a home secret, gets no roots.
         let Some(dir) = canonical(dir).filter(|d| !fixed.in_secret(d)) else {
             s.withheld = Some(vec![]);
+            s.protected = g.ro;
+            s.protected_absent = g.absent;
+            s.add_fixed_read_only(fixed);
             s.finish();
             return s;
         };
@@ -408,10 +423,12 @@ impl ScopePolicy {
         s.read
             .extend(canonical(harness_objects).filter(|o| !fixed.in_secret(o)));
         s.add_shared(shared);
-        s.protected = deny_forms(&dir.join("work/.git"))
-            .into_iter()
-            .map(ReadOnly::Subpath)
-            .collect();
+        g.protect(&dir.join("work/.git"), ReadOnly::Subpath);
+        s.protected = g.ro;
+        s.protected_absent = g.absent;
+        if g.unresolved {
+            s.withheld = Some(std::mem::take(&mut s.write));
+        }
         s.mask_roots = vec![dir];
         s.mask_roots.extend(s.allowed_read_paths(shared));
         s.add_fixed_read_only(fixed);
@@ -429,8 +446,13 @@ impl ScopePolicy {
         s.masks = sorted(inputs.masks.iter().flat_map(|m| deny_forms(m)));
         s.masks.extend(shared.toolchain_denies.iter().cloned());
 
+        let mut g = Guard::default();
+        g.deny_all(&inputs.masks, shared, fixed);
         let Some(root) = canonical(&inputs.project_root).filter(|r| !fixed.in_secret(r)) else {
             s.withheld = Some(vec![]);
+            s.protected = g.ro;
+            s.protected_absent = g.absent;
+            s.add_fixed_read_only(fixed);
             s.finish();
             return s;
         };
@@ -454,11 +476,9 @@ impl ScopePolicy {
 
         // A relative input is the work tree's, as git reads a relative `core.hooksPath`; a
         // leading `~` is home's. `None` for a form git expands that the builder cannot.
-        let input = |p: &Path| match p.to_str() {
-            Some(t) => expand_git_path(t, &inputs.home).map(|e| inputs.project_root.join(e)),
-            None => Some(inputs.project_root.join(p)),
+        let input = |p: &Path| {
+            expand_git_path(p.as_os_str(), &inputs.home).map(|e| inputs.project_root.join(e))
         };
-        let mut g = Guard::default();
         for t in &takeovers {
             g.protect(&t.join(".git"), ReadOnly::Subpath);
         }
@@ -503,12 +523,17 @@ impl ScopePolicy {
             }
             None => g.protect(&root.join(".git"), ReadOnly::Subpath),
         }
-        let protected_inputs = inputs
-            .hooks_path
-            .iter()
-            .chain(&inputs.git_targets)
-            .chain(&inputs.nested_git);
-        for p in protected_inputs {
+        // The effective `core.hooksPath`, and every link inside it, as for `<gitdir>/hooks`.
+        if let Some(h) = &inputs.hooks_path {
+            match input(h) {
+                Some(h) => {
+                    g.protect(&h, ReadOnly::Subpath);
+                    g.protect_links_in(&h);
+                }
+                None => g.unresolved = true,
+            }
+        }
+        for p in inputs.git_targets.iter().chain(&inputs.nested_git) {
             match input(p) {
                 Some(p) => g.protect(&p, ReadOnly::Subpath),
                 None => g.unresolved = true,
@@ -719,6 +744,12 @@ impl ScopePolicy {
             }
         }
         self.masks.extend(masks.iter().flat_map(|m| deny_forms(m)));
+        let mut g = Guard::default();
+        for m in &masks {
+            g.deny(m);
+        }
+        self.protected.extend(g.ro);
+        self.protected_absent.extend(g.absent);
         self.finish();
         refused
     }
@@ -750,14 +781,47 @@ impl Guard {
         if std::fs::symlink_metadata(p).is_err() {
             self.absent.push(deny_form(p));
         }
-        match resolve_through(p) {
-            Some(r) => {
+        match (resolve_through(p), walk(p)) {
+            (Some(r), Some((_, hops))) => {
                 if std::fs::symlink_metadata(&r).is_err() {
                     self.absent.push(r.clone());
                 }
                 self.ro.push(make(r));
+                self.ro.extend(hops.into_iter().map(ReadOnly::Literal));
             }
-            None => self.unresolved = true,
+            _ => self.unresolved = true,
+        }
+    }
+
+    /// A fixed deny or a mask, which the deny lists already cover: the links on the way to
+    /// it stay as they are, and where it does not exist, or cannot be followed (a loop, no
+    /// permission) and so cannot be bound, it must stay as it is.
+    fn deny(&mut self, p: &Path) {
+        if !p.is_absolute() {
+            return;
+        }
+        match walk(p) {
+            Some((r, hops)) => {
+                if std::fs::symlink_metadata(p).is_err() {
+                    self.absent.push(own_form(p));
+                }
+                if std::fs::symlink_metadata(&r).is_err() {
+                    self.absent.push(r);
+                }
+                self.ro.extend(hops.into_iter().map(ReadOnly::Literal));
+            }
+            None => self.absent.push(own_form(p)),
+        }
+    }
+
+    /// The scope's masks, the toolchain credential denies and the fixed denies.
+    fn deny_all(&mut self, masks: &[PathBuf], shared: &SharedReads, fixed: &FixedDenies) {
+        for p in masks
+            .iter()
+            .chain(&shared.toolchain_denies)
+            .chain(&fixed.given)
+        {
+            self.deny(p);
         }
     }
 
@@ -852,14 +916,16 @@ fn own_form(p: &Path) -> PathBuf {
 /// A path-valued git setting as git expands it (`interpolate_path`): a leading `~` or
 /// `~/` is home. `None` for the forms the builder cannot expand: `~user/` and
 /// `%(prefix)/`.
-fn expand_git_path(text: &str, home: &Path) -> Option<PathBuf> {
-    if let Some(rest) = text.strip_prefix('~') {
-        if !(rest.is_empty() || rest.starts_with('/')) {
+fn expand_git_path(text: &OsStr, home: &Path) -> Option<PathBuf> {
+    let bytes = text.as_bytes();
+    if let Some(rest) = bytes.strip_prefix(b"~") {
+        if !(rest.is_empty() || rest.starts_with(b"/")) {
             return None;
         }
-        return Some(home.join(rest.trim_start_matches('/')));
+        let start = rest.iter().position(|b| *b != b'/').unwrap_or(rest.len());
+        return Some(home.join(OsStr::from_bytes(&rest[start..])));
     }
-    if text.starts_with("%(prefix)/") {
+    if bytes.starts_with(b"%(prefix)/") {
         return None;
     }
     Some(PathBuf::from(text))
@@ -884,34 +950,80 @@ const MAX_LINK_HOPS: usize = 40;
 
 /// `p` resolved as the platform will resolve it once every entry on the way exists:
 /// [`canonical`], except that a link that does not resolve is followed through its text
-/// (relative to the link's directory) to where it would lead. `None` when that cannot be
-/// done: `p` relative or holding a control character, a loop or more than
-/// [`MAX_LINK_HOPS`] links, `.` or `..` past a missing entry, or an entry that exists but
-/// is neither resolvable nor a link (no permission).
+/// (relative to the link's directory) to where it would lead. `None` when [`walk`] cannot
+/// follow it.
 fn resolve_through(p: &Path) -> Option<PathBuf> {
-    let mut cur = p.to_path_buf();
-    for _ in 0..=MAX_LINK_HOPS {
-        if let Some(c) = canonical(&cur) {
-            return Some(c);
-        }
-        if !cur.is_absolute() || cur.to_string_lossy().chars().any(char::is_control) {
-            return None;
-        }
-        // The deepest entry on the way that exists: a link that does not resolve.
-        let mut rest = Vec::new();
-        let mut at = cur.as_path();
-        while std::fs::symlink_metadata(at).is_err() {
-            rest.push(at.file_name()?.to_owned());
-            at = at.parent()?;
-        }
-        if !std::fs::symlink_metadata(at).is_ok_and(|m| m.file_type().is_symlink()) {
-            return None;
-        }
-        let text = std::fs::read_link(at).ok()?;
-        let next = at.parent()?.join(text);
-        cur = rest.iter().rev().fold(next, |acc, n| acc.join(n));
+    canonical(p).or_else(|| walk(p).map(|(r, _)| r))
+}
+
+/// `p` resolved one entry at a time, as the kernel resolves it: where it leads, and every
+/// link met on the way (`p` itself, a linked directory above it, each link of a chain), each
+/// as itself, its directory resolved. Past the first entry that does not exist the rest is
+/// appended as written. `None` when that cannot be done: `p` relative or holding a control
+/// character, a loop or more than [`MAX_LINK_HOPS`] links, `..` past a missing entry, or an
+/// entry that cannot be looked at (no permission).
+fn walk(p: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
+    let control = |p: &Path| p.to_string_lossy().chars().any(char::is_control);
+    if !p.is_absolute() || control(p) {
+        return None;
     }
-    None
+    // The components still to resolve, the next one last.
+    let mut todo: Vec<OsString> = Vec::new();
+    let push = |todo: &mut Vec<OsString>, p: &Path| {
+        for c in p.components().rev() {
+            match c {
+                Component::Normal(n) => todo.push(n.to_owned()),
+                Component::ParentDir => todo.push("..".into()),
+                Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+            }
+        }
+    };
+    push(&mut todo, p);
+    let mut done = PathBuf::from("/");
+    let mut hops = Vec::new();
+    let mut missing = false;
+    while let Some(c) = todo.pop() {
+        if c == ".." {
+            if missing {
+                return None;
+            }
+            done.pop();
+            continue;
+        }
+        let next = done.join(&c);
+        if missing {
+            done = next;
+            continue;
+        }
+        match std::fs::symlink_metadata(&next) {
+            Ok(m) if m.file_type().is_symlink() => {
+                if hops.len() >= MAX_LINK_HOPS {
+                    return None;
+                }
+                let text = std::fs::read_link(&next).ok()?;
+                if control(&text) {
+                    return None;
+                }
+                hops.push(next);
+                if text.is_absolute() {
+                    done = PathBuf::from("/");
+                }
+                push(&mut todo, &text);
+            }
+            Ok(_) => done = next,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                missing = true;
+                done = next;
+            }
+            Err(_) => return None,
+        }
+    }
+    Some((done, hops))
 }
 
 /// The links inside the directory `hooks` (itself perhaps a link). `None` when it exists
@@ -994,7 +1106,7 @@ fn git_config_reads(reads: &[PathBuf], home: &Path) -> (Vec<PathBuf>, bool) {
             .chain(file.parent().map(Path::to_path_buf))
             .collect();
         for inc in includes {
-            let Some(target) = expand_git_path(&inc, home) else {
+            let Some(target) = expand_git_path(OsStr::new(&inc), home) else {
                 unresolved = true;
                 continue;
             };
