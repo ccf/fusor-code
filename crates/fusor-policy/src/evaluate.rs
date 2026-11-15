@@ -4398,10 +4398,12 @@ pub struct Operands {
     /// operand of that command is then listed as [`Access::Exec`]), a module or package
     /// loaded by name (`python3 -m`, perl's `-M`/`-m`, ruby's and node's `-r`, `uvx`,
     /// `npx`, `hatch run test`), a script found on `PATH` (perl's and ruby's `-S`, `source`
-    /// of a name with no `/`), a lone `-`, a program read from standard input, a program
-    /// word known only at run time, or an environment the line changes (an assignment
-    /// before a command, `env NAME=...`, `export`, `hash`). Files the environment loads at
-    /// every start (shell startup files, python's site customizations) are not counted.
+    /// of a name with no `/`), a lone `-`, a program read from standard input (its
+    /// redirect's file is listed as run; from a pipe, every operand on the line is), a
+    /// program word known only at run time, or an environment the line changes (an
+    /// assignment before a command, `env NAME=...`, `export`, `hash`; every operand of
+    /// each command it may reach is listed as run). Files the environment loads at every
+    /// start (shell startup files, python's site customizations) are not counted.
     pub exec_unresolved: bool,
 }
 
@@ -4499,10 +4501,20 @@ pub fn path_operands(
             }
         }
     };
-    for ((c, &unknown), &env_changed) in cmds.iter().zip(unknown).zip(&env_changed) {
-        let reading = executed_words(c);
+    let readings: Vec<_> = cmds.iter().map(|c| executed_words(c)).collect();
+    // A program read from a pipe (`cat t.sh | bash`) may be any file the line names.
+    let piped = cmds.iter().zip(&readings).any(|(c, reading)| {
+        reading.stdin
+            && !c
+                .redirects
+                .iter()
+                .any(|r| r.is_data() || r.input_file().is_some())
+    });
+    for (((c, &unknown), &env_changed), reading) in
+        cmds.iter().zip(unknown).zip(&env_changed).zip(readings)
+    {
         // In doubt, no attempt is made to tell which words run: every operand is.
-        let doubt = reading.doubt || env_changed;
+        let doubt = reading.doubt || env_changed || piped;
         out.exec_unresolved |= doubt || reading.unresolved || reading.stdin;
         let runs = reading.words;
         let (mut skip, _) = non_path_words(c);

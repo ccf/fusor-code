@@ -592,6 +592,15 @@ fn a_file_the_parse_cannot_place_is_unresolved() {
         let ops = operands(&d, command);
         assert!(runs(&ops, &d.cwd.join(file)), "`{command}`: {ops:?}");
     }
+    // A program read from a pipe may be any file the line names (found by the harness).
+    for (command, file) in [
+        ("cat t.sh | bash", "t.sh"),
+        ("cat t.py | python3 -", "t.py"),
+        ("cat t.exp | expect", "t.exp"),
+    ] {
+        let ops = operands(&d, command);
+        assert!(runs(&ops, &d.cwd.join(file)), "`{command}`: {ops:?}");
+    }
     // A file named in a changed environment is run.
     for (command, file) in [
         ("NODE_OPTIONS=--require=./v node t.js", "v"),
