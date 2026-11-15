@@ -475,29 +475,65 @@ fn open_logs(spec: &ExecSpec) -> io::Result<(Stdio, Stdio, Pumps)> {
 
 /// The copies from a command's pipes into its capped logs. Dropping it stops them.
 #[derive(Default)]
-struct Pumps(Vec<tokio::task::JoinHandle<io::Result<()>>>);
+struct Pumps(Vec<Pump>);
+
+/// One pipe's copy: a task that reads the pipe to its end, and a thread that writes the log.
+struct Pump {
+    reader: tokio::task::JoinHandle<()>,
+    written: tokio::sync::oneshot::Receiver<io::Result<()>>,
+}
+
+/// How long a run waits, once its pipes are done, for their logs' pending writes to finish.
+const LOG_WRITE_WAIT: Duration = Duration::from_secs(30);
 
 impl Pumps {
     /// A new pipe whose read end is copied into `log` up to `cap` bytes; returns its write
-    /// end, for the command.
-    fn pipe(&mut self, log: File, cap: u64) -> io::Result<io::PipeWriter> {
+    /// end, for the command. The pipe is read on the runtime, and the log is written on a
+    /// thread of its own, so a slow disk holds no async worker.
+    fn pipe<W: Write + Send + 'static>(&mut self, log: W, cap: u64) -> io::Result<io::PipeWriter> {
         let (r, w) = io::pipe()?;
         let r = tokio::net::unix::pipe::Receiver::from_owned_fd(OwnedFd::from(r))?;
-        self.0.push(tokio::spawn(pump(r, log, cap)));
+        let (chunks_tx, chunks_rx) = std::sync::mpsc::channel();
+        let (written_tx, written) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("fusor-log".into())
+            .spawn(move || {
+                let _ = written_tx.send(write_log(&chunks_rx, log, cap));
+            })?;
+        let reader = tokio::spawn(read_pipe(r, chunks_tx, cap));
+        self.0.push(Pump { reader, written });
         Ok(w)
     }
 
-    /// Waits for every copy to reach the end of its pipe, once the command's group is gone.
-    /// A process that left the group may still hold a pipe open, so the wait lasts at most
-    /// [`GRACE`]; a copy still running then is stopped, and its log keeps what it has.
-    /// Returns the first error writing a log.
-    async fn finish(mut self) -> io::Result<()> {
-        let end = tokio::time::Instant::now() + GRACE;
+    /// Waits for every copy to reach the end of its pipe, once the command's group is gone,
+    /// and then for its log's pending writes. A process that left the group may still hold
+    /// a pipe open, so the wait for the pipes lasts at most [`GRACE`]; a copy still reading
+    /// then is stopped, and its log keeps what was read. The wait for the writes lasts at
+    /// most [`LOG_WRITE_WAIT`]. Returns the first error writing a log; a write still running
+    /// at the end of its wait is an error too.
+    async fn finish(self) -> io::Result<()> {
+        self.finish_within(GRACE, LOG_WRITE_WAIT).await
+    }
+
+    async fn finish_within(mut self, read: Duration, write: Duration) -> io::Result<()> {
+        let end = tokio::time::Instant::now() + read;
+        for p in &mut self.0 {
+            let _ = tokio::time::timeout_at(end, &mut p.reader).await;
+            // Stopping the copy drops its sender, which ends the log's writer.
+            p.reader.abort();
+        }
+        let end = tokio::time::Instant::now() + write;
         let mut first = Ok(());
-        for h in &mut self.0 {
-            if let Ok(Ok(Err(e))) = tokio::time::timeout_at(end, h).await {
-                first = first.and(Err(e));
-            }
+        for p in &mut self.0 {
+            let r = match tokio::time::timeout_at(end, &mut p.written).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(_)) => Err(io::Error::other("the log's writer stopped")),
+                Err(_) => Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("the log was not written within {write:?}"),
+                )),
+            };
+            first = first.and(r);
         }
         first
     }
@@ -505,47 +541,58 @@ impl Pumps {
 
 impl Drop for Pumps {
     fn drop(&mut self) {
-        for h in &self.0 {
-            h.abort();
+        for p in &self.0 {
+            p.reader.abort();
         }
     }
 }
 
-/// Copies `pipe` into `log` up to `cap` bytes and then, if more comes, appends
-/// [`log_cut_note`]. It reads the pipe to its end either way, dropping what is past the cap,
-/// so the writer never blocks on it. A failed write to the log stops the writing but not the
-/// reading, and is returned once the pipe ends.
-async fn pump(
+/// Reads `pipe` to its end, so the command never blocks on it, and sends what it reads to
+/// the log's writer. Past the first `cap` bytes it sends one chunk more, enough for the
+/// writer to see the cut, and drops the rest; it also stops sending once the writer has
+/// stopped. Never waits on the writer.
+async fn read_pipe(
     mut pipe: tokio::net::unix::pipe::Receiver,
-    mut log: File,
+    chunks: std::sync::mpsc::Sender<Vec<u8>>,
     cap: u64,
-) -> io::Result<()> {
+) {
     let mut buf = vec![0u8; 64 << 10];
-    let mut kept = 0u64;
-    let mut writing = true;
-    let mut failed = Ok(());
+    let mut sent = 0u64;
+    let mut sending = true;
     loop {
         let n = match pipe.read(&mut buf).await {
-            Ok(0) => return failed,
+            Ok(0) => return,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return failed,
+            Err(_) => return,
         };
-        if !writing {
-            continue;
-        }
-        let take = usize::try_from(cap - kept).map_or(n, |room| room.min(n));
-        kept += take as u64;
-        let mut wrote = log.write_all(&buf[..take]);
-        if take < n {
-            writing = false;
-            wrote = wrote.and_then(|()| log.write_all(log_cut_note(cap).as_bytes()));
-        }
-        if let Err(e) = wrote {
-            writing = false;
-            failed = Err(e);
+        if sending {
+            sending = chunks.send(buf[..n].to_vec()).is_ok();
+            sent += n as u64;
+            sending &= sent <= cap;
         }
     }
+}
+
+/// Writes the `chunks` a pipe's reader sends into `log`, up to `cap` bytes, and then, if
+/// more came, [`log_cut_note`]. Every write to a capped log is here. Returns the first error
+/// writing, and then writes no more; dropping `chunks` tells the reader to stop sending.
+fn write_log<W: Write>(
+    chunks: &std::sync::mpsc::Receiver<Vec<u8>>,
+    mut log: W,
+    cap: u64,
+) -> io::Result<()> {
+    let mut kept = 0u64;
+    for chunk in chunks {
+        let take = usize::try_from(cap - kept).map_or(chunk.len(), |room| room.min(chunk.len()));
+        log.write_all(&chunk[..take])?;
+        kept += take as u64;
+        if take < chunk.len() {
+            log.write_all(log_cut_note(cap).as_bytes())?;
+            return Ok(());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -575,6 +622,75 @@ mod tests {
             .unwrap();
         let sleeper: i32 = String::from_utf8_lossy(&sh.stdout).trim().parse().unwrap();
         rustix::process::getpgid(Some(Pid::from_raw(sleeper).unwrap())).unwrap()
+    }
+
+    /// A log whose every write takes `delay`, then appends to `bytes`.
+    struct SlowLog {
+        bytes: Arc<Mutex<Vec<u8>>>,
+        delay: Duration,
+    }
+
+    impl Write for SlowLog {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            std::thread::sleep(self.delay);
+            lock(&self.bytes).extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn slow_log(delay: Duration) -> (SlowLog, Arc<Mutex<Vec<u8>>>) {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let log = SlowLog {
+            bytes: bytes.clone(),
+            delay,
+        };
+        (log, bytes)
+    }
+
+    /// A slow log write holds no async worker: on this current-thread runtime, a timer still
+    /// fires on time while the write runs. The run still waits for the write before it
+    /// returns, so the log is whole.
+    #[tokio::test]
+    async fn a_slow_log_write_holds_no_async_worker() {
+        let (log, bytes) = slow_log(Duration::from_millis(500));
+        let mut pumps = Pumps::default();
+        let mut w = pumps.pipe(log, 1 << 20).unwrap();
+        w.write_all(b"hello").unwrap();
+        drop(w);
+        let start = Instant::now();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let slept = start.elapsed();
+        pumps
+            .finish_within(Duration::from_secs(5), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(slept < Duration::from_millis(250), "{slept:?}");
+        assert_eq!(*lock(&bytes), b"hello");
+    }
+
+    /// A write that stalls past the write bound fails the run, and the run still returns
+    /// within its bounds while a process holds the pipe open.
+    #[tokio::test]
+    async fn a_stalled_log_write_fails_the_run_within_its_bound() {
+        let (log, bytes) = slow_log(Duration::from_secs(3));
+        let mut pumps = Pumps::default();
+        let mut w = pumps.pipe(log, 1 << 20).unwrap();
+        w.write_all(b"hello").unwrap();
+        // `w` stays open, as an escaped process would hold it.
+        let start = Instant::now();
+        let r = pumps
+            .finish_within(Duration::from_millis(200), Duration::from_millis(300))
+            .await;
+        let took = start.elapsed();
+        drop(w);
+        let e = r.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
+        assert!(took < Duration::from_millis(1500), "{took:?}");
+        assert!(lock(&bytes).is_empty());
     }
 
     /// Whether group `g` is gone within [`GRACE`].
