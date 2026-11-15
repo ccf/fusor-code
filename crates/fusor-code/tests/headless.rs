@@ -687,3 +687,21 @@ fn sandbox_enabled_before_the_switch_is_read_is_refused() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(env.requests().len(), 1);
 }
+
+#[test]
+fn mistyped_sandbox_enabled_is_refused() {
+    // A `sandbox.enabled` in ~/.fusor that is not a boolean fails closed: the user may have
+    // meant it on, so the run is refused rather than started unsandboxed.
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    env.write_fusor_settings(json!({"sandbox": {"enabled": "true"}}));
+    let out = env.fusor().args(RUN).arg("--trust").output().unwrap();
+    assert_eq!(out.status.code(), Some(4), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("sandbox.enabled in ~/.fusor/settings.json is not true or false"),
+        "{stderr}"
+    );
+    assert!(env.requests().is_empty());
+    assert!(env.sessions().is_empty());
+}

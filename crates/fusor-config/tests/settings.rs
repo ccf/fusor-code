@@ -1195,6 +1195,7 @@ fn sandbox_settings_come_only_from_the_fusor_user_layer() {
             allowed_hosts: vec!["crates.io".to_string()],
             read_paths: vec![PathBuf::from("/opt/data")],
             env: vec!["LANG".to_string()],
+            invalid: false,
         }
     );
 }
@@ -1310,6 +1311,7 @@ fn fusor_user_sandbox_keys_are_not_reported_unsupported() {
             allowed_hosts: vec!["evil.example".to_string()],
             read_paths: vec![PathBuf::from("/etc")],
             env: vec!["AWS_REGION".to_string()],
+            invalid: false,
         }
     );
 }
@@ -1334,6 +1336,8 @@ fn mistyped_fusor_sandbox_keys_are_reported_and_skipped() {
             allowed_hosts: vec![],
             read_paths: vec![PathBuf::from("/abs")],
             env: vec!["LANG".to_string()],
+            // A mistyped switch fails closed: the run is refused, not started unsandboxed.
+            invalid: true,
         }
     );
     let errors: Vec<&str> = report.file_errors.iter().map(|(_, e)| e.as_str()).collect();

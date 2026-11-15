@@ -310,7 +310,15 @@ async fn prepare(args: RunArgs) -> Result<Plan, u8> {
     // Ruling S45's stand-in, removed by Task 29: nothing reads the switch yet, so a run the
     // user asked to sandbox must not start unsandboxed. Exit 4, as when the sandbox is
     // unavailable.
-    if settings.sandbox().enabled {
+    let sandbox = settings.sandbox();
+    if sandbox.invalid {
+        eprintln!(
+            "fusor: sandbox.enabled in ~/.fusor/settings.json is not true or false; set it to \
+             one of them"
+        );
+        return Err(exit::PAUSED);
+    }
+    if sandbox.enabled {
         eprintln!(
             "fusor: the sandbox is not available in this build; turn it off with \
              `sandbox.enabled: false` in ~/.fusor/settings.json to run without it"

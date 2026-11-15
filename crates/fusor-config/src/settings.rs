@@ -492,6 +492,9 @@ pub struct SandboxSettings {
     /// `sandbox.env`: names of variables passed into the sandbox (never secret-named ones;
     /// the sandbox's environment applies that).
     pub env: Vec<String>,
+    /// `sandbox.enabled` is set but is not a boolean. The user may have meant it on, so
+    /// whatever reads the switch treats this as on and refuses the run: fail closed.
+    pub invalid: bool,
 }
 
 /// The merged settings.
@@ -608,8 +611,10 @@ impl MergedSettings {
                 .map(str::to_owned)
                 .collect()
         };
+        let enabled = fusor_user("/sandbox/enabled");
         SandboxSettings {
-            enabled: fusor_user("/sandbox/enabled").and_then(Value::as_bool) == Some(true),
+            enabled: enabled.and_then(Value::as_bool) == Some(true),
+            invalid: enabled.is_some_and(|v| !v.is_boolean()),
             allowed_hosts: strings("/sandbox/network/allowedHosts"),
             read_paths: strings("/sandbox/readPaths")
                 .into_iter()
@@ -1091,7 +1096,7 @@ fn check_keys(
 /// mask a valid value from a lower scope.
 fn check_typed_leaves(value: &mut Map<String, Value>, file: &Path, report: &mut ParseReport) {
     type Check = fn(&Value) -> bool;
-    let checks: [(&[&str], &str, Check); 8] = [
+    let checks: [(&[&str], &str, Check); 7] = [
         (&["model"], "a string", Value::is_string),
         (&["effortLevel"], "an effort level", |v| {
             serde_json::from_value::<Effort>(v.clone()).is_ok()
@@ -1115,7 +1120,6 @@ fn check_typed_leaves(value: &mut Map<String, Value>, file: &Path, report: &mut 
             "a boolean",
             Value::is_boolean,
         ),
-        (&["sandbox", "enabled"], "a boolean", Value::is_boolean),
     ];
     for (path, expected, ok) in checks {
         let (last, parents) = path.split_last().expect("non-empty path");
@@ -1134,6 +1138,18 @@ fn check_typed_leaves(value: &mut Map<String, Value>, file: &Path, report: &mut 
                 format!("{pointer}: expected {expected}; entry skipped"),
             ));
         }
+    }
+    // A mistyped sandbox switch is reported but kept, so `MergedSettings::sandbox` sees it
+    // and fails closed. Only ~/.fusor reaches here with a `sandbox` object (Ruling S38), so
+    // the kept value masks nothing.
+    if let Some(v) = value.get("sandbox").and_then(|s| s.get("enabled"))
+        && !v.is_boolean()
+    {
+        report.file_errors.push((
+            file.to_path_buf(),
+            "/sandbox/enabled: expected a boolean; runs are refused until it is true or false"
+                .to_string(),
+        ));
     }
 }
 
@@ -1397,6 +1413,17 @@ mod tests {
         assert_eq!(sandbox.allowed_hosts, ["h.example"]);
         assert_eq!(sandbox.read_paths, [PathBuf::from("/r")]);
         assert_eq!(sandbox.env, ["LANG"]);
+        assert!(!sandbox.invalid);
+
+        // A mistyped switch counts only from ~/.fusor too.
+        let mistyped = |scope: Scope| {
+            let mut settings = from(scope);
+            settings.value["sandbox"]["enabled"] = serde_json::json!("true");
+            settings.sandbox()
+        };
+        assert!(!mistyped(Scope::Managed).invalid);
+        let sandbox = mistyped(Scope::FusorUser);
+        assert!(sandbox.invalid && !sandbox.enabled);
     }
 
     #[test]
