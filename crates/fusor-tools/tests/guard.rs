@@ -408,6 +408,7 @@ fn spawn_escapee(
         stdout: out.clone(),
         stderr: out.clone(),
         mark: mark.cloned(),
+        log_cap: None,
     });
     let text = fs::read_to_string(&out).unwrap();
     assert_eq!(outcome, ExecOutcome::Exited(0), "{text}");
@@ -459,6 +460,7 @@ fn platform_binary_escapee_is_killed_by_its_descriptor_mark() {
         stdout: out.clone(),
         stderr: out.clone(),
         mark: Some(m.clone()),
+        log_cap: None,
     });
     let text = fs::read_to_string(&out).unwrap();
     assert_eq!(outcome, ExecOutcome::Exited(0), "{text}");
@@ -658,6 +660,7 @@ fn the_mark_moves_when_fusor_holds_descriptor_250() {
         stdout: out.clone(),
         stderr: run.parent().unwrap().join("fd250.err"),
         mark: Some(m),
+        log_cap: None,
     });
     let seen = fs::read_to_string(&out).unwrap();
     let r = std::panic::catch_unwind(descriptor_mark_alone_finds_the_escapee);
@@ -704,6 +707,7 @@ fn a_spawn_error_is_reported_when_the_spawn_pipe_lands_on_250() {
             stdout: log.clone(),
             stderr: log,
             mark: Some(m.clone()),
+            log_cap: None,
         });
         for fd in fillers {
             // SAFETY: closing the fillers opened above.
@@ -813,6 +817,7 @@ async fn local_exec_times_out_and_kills_group() {
         stdout: dir.join("out.log"),
         stderr: dir.join("err.log"),
         mark: None,
+        log_cap: None,
     };
     let start = Instant::now();
     let outcome = LocalExec.run(spec, &groups).await;
@@ -849,6 +854,7 @@ async fn local_exec_reports_exit_code_and_signal() {
         stdout: dir.join(format!("{n}.log")),
         stderr: dir.join(format!("{n}.log")),
         mark: None,
+        log_cap: None,
     };
     assert_eq!(
         LocalExec.run(spec("echo hi; exit 3", 1), &groups).await,
@@ -872,5 +878,208 @@ async fn local_exec_reports_exit_code_and_signal() {
         LocalExec.run(spec("true", 1), &groups).await,
         ExecOutcome::SpawnFailed(_)
     ));
+    assert!(groups.is_empty());
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // one test at a time, on a current-thread runtime
+async fn local_exec_caps_the_log_and_keeps_draining() {
+    let _s = serial();
+    let (_t, dir) = tempdir();
+    let groups = ProcessGroups::new();
+    let cap: u64 = 1 << 20;
+    let log = dir.join("out.log");
+    let spec = ExecSpec {
+        // stderr shares the pipe and the file; `head` is the pipeline's last command, so a
+        // pipe closed at the cap would end the run with SIGPIPE's status, not 0.
+        argv: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "echo err >&2; yes | head -c 50000000".into(),
+        ],
+        cwd: dir.clone(),
+        env: process_env(),
+        timeout: Duration::from_secs(120),
+        stdout: log.clone(),
+        stderr: log.clone(),
+        mark: None,
+        log_cap: Some(cap),
+    };
+    assert_eq!(LocalExec.run(spec, &groups).await, ExecOutcome::Exited(0));
+    let bytes = fs::read(&log).unwrap();
+    let note = fusor_tools::log_cut_note(cap);
+    assert_eq!(bytes.len() as u64, cap + note.len() as u64);
+    assert!(bytes.ends_with(note.as_bytes()));
+    let kept = &bytes[..cap as usize];
+    assert!(kept.starts_with(b"err\ny\ny\n"), "{:?}", &kept[..16]);
+    assert!(kept[4..].chunks(2).all(|c| c == b"y\n" || c == b"y"));
+    assert!(groups.is_empty());
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // one test at a time, on a current-thread runtime
+async fn local_exec_cap_does_not_block_the_command() {
+    let _s = serial();
+    let (_t, dir) = tempdir();
+    let groups = ProcessGroups::new();
+    let cap: u64 = 64 << 10;
+    let (out, err, done) = (dir.join("out.log"), dir.join("err.log"), dir.join("done"));
+    // Ten times the cap on each stream, each to its own file. A pipe left unread past the
+    // cap blocks the writer until the timeout; one closed at the cap kills it with SIGPIPE,
+    // and `set -e` then stops the script before `done`.
+    let script = format!(
+        "set -e; head -c {n} /dev/zero; head -c {n} /dev/zero >&2; touch '{}'",
+        done.display(),
+        n = cap * 10
+    );
+    let spec = ExecSpec {
+        argv: vec!["/bin/sh".into(), "-c".into(), script],
+        cwd: dir.clone(),
+        env: process_env(),
+        timeout: Duration::from_secs(60),
+        stdout: out.clone(),
+        stderr: err.clone(),
+        mark: None,
+        log_cap: Some(cap),
+    };
+    assert_eq!(LocalExec.run(spec, &groups).await, ExecOutcome::Exited(0));
+    assert!(done.exists());
+    let note = fusor_tools::log_cut_note(cap);
+    for log in [&out, &err] {
+        let bytes = fs::read(log).unwrap();
+        assert_eq!(
+            bytes.len() as u64,
+            cap + note.len() as u64,
+            "{}",
+            log.display()
+        );
+        assert!(bytes[..cap as usize].iter().all(|&b| b == 0));
+        assert!(bytes.ends_with(note.as_bytes()));
+    }
+
+    // Output that fits is kept whole, with no note.
+    let small = dir.join("small.log");
+    let spec = ExecSpec {
+        argv: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "echo hi; echo there >&2".into(),
+        ],
+        cwd: dir.clone(),
+        env: process_env(),
+        timeout: Duration::from_secs(30),
+        stdout: small.clone(),
+        stderr: small.clone(),
+        mark: None,
+        log_cap: Some(cap),
+    };
+    assert_eq!(LocalExec.run(spec, &groups).await, ExecOutcome::Exited(0));
+    assert_eq!(fs::read_to_string(&small).unwrap(), "hi\nthere\n");
+
+    // Output of exactly the cap was not cut: it is kept whole, with no note.
+    let full = dir.join("full.log");
+    let spec = ExecSpec {
+        argv: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!("head -c {cap} /dev/zero"),
+        ],
+        cwd: dir.clone(),
+        env: process_env(),
+        timeout: Duration::from_secs(30),
+        stdout: full.clone(),
+        stderr: full.clone(),
+        mark: None,
+        log_cap: Some(cap),
+    };
+    assert_eq!(LocalExec.run(spec, &groups).await, ExecOutcome::Exited(0));
+    let bytes = fs::read(&full).unwrap();
+    assert_eq!(
+        bytes.len() as u64,
+        cap,
+        "{:?}",
+        &bytes[bytes.len().saturating_sub(40)..]
+    );
+    assert!(bytes.iter().all(|&b| b == 0));
+    assert!(groups.is_empty());
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // one test at a time, on a current-thread runtime
+async fn local_exec_cap_keeps_the_end_of_output_written_just_before_exit() {
+    let _s = serial();
+    let (_t, dir) = tempdir();
+    let groups = Arc::new(ProcessGroups::new());
+    // Each command writes below the cap and exits at once, so its last bytes may still be in
+    // the pipe when its wait returns. The run waits for the copy to reach the pipe's end; a
+    // run that stopped the copy there would lose them. Twenty run at once, so the copies
+    // and the waits interleave: with the wait for the copies taken out, about two rounds in
+    // three had a short log, and none did in a thousand runs with it (Task 5 review). Ten
+    // rounds miss that change with odds near 3e-5.
+    let n: u64 = 60_000;
+    for round in 0..10 {
+        let mut runs = tokio::task::JoinSet::new();
+        for i in 0..20 {
+            let log = dir.join(format!("out-{round}-{i}.log"));
+            let spec = ExecSpec {
+                argv: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    format!("head -c {n} /dev/zero"),
+                ],
+                cwd: dir.clone(),
+                env: process_env(),
+                timeout: Duration::from_secs(30),
+                stdout: log.clone(),
+                stderr: log.clone(),
+                mark: None,
+                log_cap: Some(1 << 20),
+            };
+            let groups = groups.clone();
+            runs.spawn(async move { (log, LocalExec.run(spec, &groups).await) });
+        }
+        while let Some(r) = runs.join_next().await {
+            let (log, outcome) = r.unwrap();
+            assert_eq!(outcome, ExecOutcome::Exited(0), "{}", log.display());
+            let bytes = fs::read(&log).unwrap();
+            assert_eq!(bytes.len() as u64, n, "{}", log.display());
+            assert!(bytes.iter().all(|&b| b == 0), "{}", log.display());
+        }
+    }
+    assert!(groups.is_empty());
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // one test at a time, on a current-thread runtime
+async fn local_exec_cap_does_not_wait_on_an_escapee_holding_the_pipe() {
+    let _s = serial();
+    let (_t, dir) = tempdir();
+    let groups = ProcessGroups::new();
+    let log = dir.join("out.log");
+    // A process in a session of its own keeps the pipe's write end after the command ends,
+    // so the pipe never reaches its end while it lives.
+    let script = "perl -MPOSIX -e 'POSIX::setsid(); sleep 300' </dev/null & echo $!; \
+                  p=$!; while [ \"$(ps -o pgid= -p $p | tr -d ' ')\" = \"$$\" ]; do sleep 0.01; done";
+    let spec = ExecSpec {
+        argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+        cwd: dir.clone(),
+        env: process_env(),
+        timeout: Duration::from_secs(60),
+        stdout: log.clone(),
+        stderr: log.clone(),
+        mark: None,
+        log_cap: Some(1 << 20),
+    };
+    let start = Instant::now();
+    let outcome = LocalExec.run(spec, &groups).await;
+    let elapsed = start.elapsed();
+    let text = fs::read_to_string(&log).unwrap();
+    let escapee: Option<i32> = text.trim().parse().ok();
+    if let Some(p) = escapee {
+        let _ = kill_process(pid(p), Signal::KILL);
+    }
+    assert_eq!(outcome, ExecOutcome::Exited(0), "{text}");
+    assert!(escapee.is_some(), "{text:?}");
+    assert!(elapsed < Duration::from_secs(30), "{elapsed:?}");
     assert!(groups.is_empty());
 }

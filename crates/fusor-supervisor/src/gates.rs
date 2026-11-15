@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -195,9 +195,10 @@ pub struct GateLog {
     pub command: String,
     pub try_no: u8,
     pub at: LogAt,
-    /// The log's whole length when it was over `log_bytes`. Then only its first
-    /// `log_bytes / 2` bytes and its last `log_bytes - log_bytes / 2` bytes are kept,
-    /// joined; the lead is told so in a trusted note.
+    /// The cap the log was cut at (`log_bytes`) when the command wrote more than that. Then
+    /// only its first `log_bytes` bytes are kept, followed by
+    /// [`fusor_tools::log_cut_note`]; the lead is told so in a trusted note. The command's
+    /// own length is not known: past the cap its output is read and dropped (Ruling S30).
     pub truncated: Option<u64>,
 }
 
@@ -565,6 +566,7 @@ async fn run_try(
         stdout: staged.clone(),
         stderr: staged,
         mark: Some(mark.clone()),
+        log_cap: Some(run.log_bytes),
     };
     // Nothing is started once the run is cancelled.
     if run.cancelled() {
@@ -592,7 +594,9 @@ async fn run_try(
         ExecOutcome::Exited(0) => CheckOutcome::Pass,
         ExecOutcome::Exited(_) => CheckOutcome::Fail,
         ExecOutcome::TimedOut => CheckOutcome::Timeout,
-        ExecOutcome::Signalled(_) | ExecOutcome::SpawnFailed(_) => CheckOutcome::Infra,
+        ExecOutcome::Signalled(_) | ExecOutcome::SpawnFailed(_) | ExecOutcome::LogFailed(_) => {
+            CheckOutcome::Infra
+        }
     };
     let r = run.clone();
     let copied = blocking(move || copy_log(&r, i, try_no)).await;
@@ -610,47 +614,37 @@ async fn run_try(
     }
 }
 
-/// Copies one staged log (opened without following a link) to the run's sink, capped at
-/// `log_bytes` as [`GateLog::truncated`] says. Returns where it went and, when cut, its
-/// whole length.
+/// Copies one staged log (opened without following a link) to the run's sink, cut at
+/// `log_bytes` as [`GateLog::truncated`] says. Returns where it went and, when cut, the cap.
+///
+/// `LocalExec` already cut the staged log (Ruling S30): it is at most `log_bytes` bytes, or
+/// exactly the first `log_bytes` bytes and the cut note, so the copy is that log whole. A
+/// staged log over `log_bytes` by any other route is cut the same way here.
 fn copy_log(run: &GateRun, i: usize, try_no: u8) -> io::Result<(LogAt, Option<u64>)> {
     let staged = format!("{i}-{try_no}.log");
     let mut src = task_fs::open_read(&run.root, &run.staging_dir(), Path::new(&staged))?;
-    let total = src.metadata()?.len();
-    let cut = total > run.log_bytes;
-    let (head, tail) = if cut {
-        (run.log_bytes / 2, run.log_bytes - run.log_bytes / 2)
-    } else {
-        (total, 0)
-    };
-    let truncated = cut.then_some(total);
+    let cut = src.metadata()?.len() > run.log_bytes;
+    let truncated = cut.then_some(run.log_bytes);
     match &run.logs {
         LogSink::TaskNotes(notes) => {
             let name = format!("gate-{}-{i}-{try_no}.log", run.n);
             let mut out = task_fs::create_new(&run.root, notes, Path::new(&name))?;
-            copy_parts(&mut src, total, head, tail, &mut out)?;
+            copy_head(&mut src, run.log_bytes, cut, &mut out)?;
             Ok((LogAt::File(notes.join(name)), truncated))
         }
         LogSink::LeadBlobs(blobs) => {
             let mut bytes = Vec::new();
-            copy_parts(&mut src, total, head, tail, &mut bytes)?;
+            copy_head(&mut src, run.log_bytes, cut, &mut bytes)?;
             Ok((LogAt::Blob(blobs.store(&bytes, "gate_log")?), truncated))
         }
     }
 }
 
-/// Copies the first `head` bytes of `src`, then its last `tail` bytes, to `out`.
-fn copy_parts(
-    src: &mut File,
-    total: u64,
-    head: u64,
-    tail: u64,
-    out: &mut dyn Write,
-) -> io::Result<()> {
-    io::copy(&mut Read::by_ref(src).take(head), out)?;
-    if tail > 0 {
-        src.seek(SeekFrom::Start(total - tail))?;
-        io::copy(&mut src.take(tail), out)?;
+/// Copies the first `cap` bytes of `src` to `out`, then, when `cut`, the cut note.
+fn copy_head(src: &mut File, cap: u64, cut: bool, out: &mut dyn Write) -> io::Result<()> {
+    io::copy(&mut Read::by_ref(src).take(cap), out)?;
+    if cut {
+        out.write_all(fusor_tools::log_cut_note(cap).as_bytes())?;
     }
     Ok(())
 }
