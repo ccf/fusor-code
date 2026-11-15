@@ -1,5 +1,7 @@
 //! Redaction over bytes that arrive in chunks.
 
+use std::borrow::Cow;
+
 use crate::{Found, Hit, Scanner, rules};
 
 /// Redacts a byte stream: the same output and hits as [`Scanner::redact`] over the whole,
@@ -16,8 +18,9 @@ pub struct StreamRedactor {
     buf: Vec<u8>,
     /// The input offset of `buf[0]`.
     offset: usize,
-    /// The input byte before `buf[0]`, for the rules' left boundary.
-    prev: Option<u8>,
+    /// The last input bytes before `buf[0]`, up to `rules::LEFT_MAX`, for the rules' left
+    /// boundary.
+    before: Vec<u8>,
     /// The input offset of the open PEM block's header, while inside one.
     pem_start: Option<usize>,
     hits: Vec<Hit>,
@@ -31,7 +34,7 @@ impl StreamRedactor {
             hold: scanner.hold(),
             buf: Vec::new(),
             offset: 0,
-            prev: None,
+            before: Vec::new(),
             pem_start: None,
             hits: Vec::new(),
         }
@@ -76,12 +79,12 @@ impl StreamRedactor {
         let mut i = 0;
         let mut opened = false;
         while i < self.buf.len() && (eof || self.buf.len() - i >= self.hold) {
-            let prev = if i == 0 {
-                self.prev
+            let left = if i >= rules::LEFT_MAX {
+                Cow::Borrowed(&self.buf[i - rules::LEFT_MAX..i])
             } else {
-                Some(self.buf[i - 1])
+                Cow::Owned([&self.before[..], &self.buf[..i]].concat())
             };
-            match self.scanner.found_at(&self.buf, i, prev, self.known_only) {
+            match self.scanner.found_at(&self.buf, i, &left, self.known_only) {
                 Some(Found::Token(len, kind)) => {
                     out.extend_from_slice(format!("[redacted: {kind}]").as_bytes());
                     self.hits.push(Hit {
@@ -135,7 +138,10 @@ impl StreamRedactor {
         if n == 0 {
             return;
         }
-        self.prev = Some(self.buf[n - 1]);
+        self.before
+            .extend_from_slice(&self.buf[n.saturating_sub(rules::LEFT_MAX)..n]);
+        let excess = self.before.len().saturating_sub(rules::LEFT_MAX);
+        self.before.drain(..excess);
         self.offset += n;
         self.buf.drain(..n);
     }

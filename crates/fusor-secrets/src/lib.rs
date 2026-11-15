@@ -184,13 +184,14 @@ impl Scanner {
         MAX_SECRET_BYTES.max(self.known.longest())
     }
 
-    /// The match at `data[i..]`, if any. `prev` is the input byte before `i`; the end of
-    /// `data` is the end of the input. Decides from at most [`Scanner::hold`] bytes.
+    /// The match at `data[i..]`, if any. `left` is the input before `i` (its last
+    /// `rules::LEFT_MAX` bytes are enough); the end of `data` is the end of the input.
+    /// Decides from at most [`Scanner::hold`] bytes.
     pub(crate) fn found_at(
         &self,
         data: &[u8],
         i: usize,
-        prev: Option<u8>,
+        left: &[u8],
         known_only: bool,
     ) -> Option<Found<'_>> {
         if !self.starts[usize::from(data[i])] {
@@ -209,7 +210,7 @@ impl Scanner {
         if let Some(n) = rules::pem_header_at(data, i) {
             return Some(Found::PemHeader(n));
         }
-        match (known, rules::token_at(data, i, prev)) {
+        match (known, rules::token_at(data, i, left)) {
             (Some(k), Some(t)) if t.0 > k.0 => Some(Found::Token(t.0, t.1)),
             (Some(k), _) => Some(Found::Token(k.0, k.1)),
             (None, Some(t)) => Some(Found::Token(t.0, t.1)),

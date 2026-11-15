@@ -7,8 +7,12 @@
 //!
 //! Every rule needs a byte that is not ASCII alphanumeric (or the start of the text) just
 //! before its prefix, so a prefix in the middle of a longer word or a base64 run is not a
-//! token. A rule whose length is fixed also needs the byte after the body to be outside its
-//! class; a rule whose length varies takes the longest body up to its maximum.
+//! token. The last byte of an escape counts as not alphanumeric (`\n`, `\t`, `%3D`, `\x3d`,
+//! `\u003d`): JSON and URL-encoded tool output put such a letter or digit right before a
+//! token whose own bytes are intact.
+//!
+//! A rule whose length is fixed also needs the byte after the body to be outside its class;
+//! a rule whose length varies takes the longest body up to its maximum.
 
 use crate::MAX_SECRET_BYTES;
 
@@ -233,10 +237,31 @@ pub(crate) fn may_start(b: u8) -> bool {
             .any(|r| r.prefixes.iter().any(|p| p.as_bytes()[0] == b))
 }
 
+/// The most input bytes before a token that [`left_boundary`] reads: a `\u003d` escape.
+pub(crate) const LEFT_MAX: usize = 6;
+
+/// Whether a token may start after `left`, the input bytes before it (its last
+/// [`LEFT_MAX`], or all there are): at the start of the text, after a byte that is not ASCII
+/// alphanumeric, or after the last byte of a backslash escape of one letter or digit
+/// (`\n`), a URL escape (`%3D`), or a hex or Unicode escape (`\x3d`, `\u003d`).
+fn left_boundary(left: &[u8]) -> bool {
+    let n = left.len();
+    let Some(&last) = left.last() else {
+        return true;
+    };
+    let hex = |s: &[u8]| s.iter().all(u8::is_ascii_hexdigit);
+    !last.is_ascii_alphanumeric()
+        || (n >= 2 && left[n - 2] == b'\\')
+        || (n >= 3 && left[n - 3] == b'%' && hex(&left[n - 2..]))
+        || (n >= 4 && left[n - 4..n - 2] == *b"\\x" && hex(&left[n - 2..]))
+        || (n >= 6 && left[n - 6..n - 4] == *b"\\u" && hex(&left[n - 4..]))
+}
+
 /// The length of the longest token any rule matches at `data[i..]`, with its rule name.
-/// `prev` is the byte before `i`, if any; the end of `data` is the end of the text.
-pub(crate) fn token_at(data: &[u8], i: usize, prev: Option<u8>) -> Option<(usize, &'static str)> {
-    if prev.is_some_and(|b| b.is_ascii_alphanumeric()) {
+/// `left` is the input before `i` (its last [`LEFT_MAX`] bytes are enough); the end of
+/// `data` is the end of the text.
+pub(crate) fn token_at(data: &[u8], i: usize, left: &[u8]) -> Option<(usize, &'static str)> {
+    if !left_boundary(left) {
         return None;
     }
     let rest = &data[i..];

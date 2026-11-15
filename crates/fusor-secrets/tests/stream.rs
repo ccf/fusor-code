@@ -111,6 +111,15 @@ fn redaction_holds_across_chunk_boundaries() {
         1,
     );
 
+    // A token after an escape, the escape split anywhere: the left boundary reads bytes the
+    // stream has already decided.
+    every_split(
+        &scanner,
+        &format!("{f}t\\u003d{token};{f}"),
+        &format!("{f}t\\u003d[redacted: github_token];{f}"),
+        1,
+    );
+
     // A PEM block the size of a 2048-bit RSA key, longer than the look-back, so its footer
     // arrives after its header was decided; header and footer split anywhere.
     let body = vec!["FAKE".repeat(16); 26].join("\n");

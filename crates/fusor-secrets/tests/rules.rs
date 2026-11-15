@@ -217,3 +217,35 @@ fn this_crate_holds_no_secret_as_stored() {
     }
     assert!(files > 12, "{files}");
 }
+
+#[test]
+fn token_after_an_escape_is_still_a_token() {
+    let gh = common::unsplit(&format!("ghp_%%{}", "A".repeat(36)));
+    let aws = common::unsplit("AKIA%%FAKEEXAMPLE00000");
+    let scanner = Scanner::empty();
+    let redact = |text: &str| scanner.redact(text).text;
+
+    // A JSON or C escape, a URL escape: the letter before the token belongs to the escape,
+    // and the token's bytes are intact.
+    assert_eq!(
+        redact(&format!(r#"{{"lines":"first\n{gh}\n{aws}"}}"#)),
+        r#"{"lines":"first\n[redacted: github_token]\n[redacted: aws_access_key_id]"}"#
+    );
+    assert_eq!(
+        redact(&format!("token%3D{gh}")),
+        "token%3D[redacted: github_token]"
+    );
+    for escape in [r"\t", r"\r", r"\x3d", r"\u003d", r"\u003D", "%3d"] {
+        assert_eq!(
+            redact(&format!("a{escape}{aws}")),
+            format!("a{escape}[redacted: aws_access_key_id]"),
+            "{escape}"
+        );
+    }
+
+    // A letter or digit that is not the end of an escape still joins the token to a word.
+    for glued in ["x", "%zz", "%3", r"\x3", r"\u03d", "u003d", "n"] {
+        let text = format!("a{glued}{aws}");
+        assert_eq!(scanner.scan(&text), vec![], "{text}");
+    }
+}
