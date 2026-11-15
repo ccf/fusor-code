@@ -66,15 +66,30 @@ fn in_tasks_dir(
     tasks: &Path,
     env: &std::collections::BTreeMap<String, String>,
 ) -> bool {
+    reaches(command, cwd, tasks, env, false)
+}
+
+/// [`in_tasks_dir`], and with `above` also when a place it names holds `tasks`, or the
+/// directory before a glob or brace in a word does: a search from there may descend into
+/// it (Ruling S34).
+pub(crate) fn reaches(
+    command: &str,
+    cwd: &Path,
+    tasks: &Path,
+    env: &std::collections::BTreeMap<String, String>,
+    above: bool,
+) -> bool {
     let roots: Vec<PathBuf> = std::iter::once(tasks.to_path_buf())
         .chain(std::fs::canonicalize(tasks).ok())
         .collect();
     let under = |p: &Path| {
         let lexical = normalize(p);
         let real = std::fs::canonicalize(&lexical).ok();
-        std::iter::once(lexical)
-            .chain(real)
-            .any(|f| roots.iter().any(|r| f.starts_with(r)))
+        std::iter::once(lexical).chain(real).any(|f| {
+            roots
+                .iter()
+                .any(|r| f.starts_with(r) || (above && r.starts_with(&f)))
+        })
     };
     if under(cwd) {
         return true;
@@ -128,6 +143,14 @@ fn in_tasks_dir(
                 continue;
             }
             if !w.is_empty() && in_any(&dirs, &w) {
+                return true;
+            }
+            // `/w/ta*/x` or `/w/{a,tasks}`: the directory before the pattern.
+            if above
+                && let Some(at) = w.find(['*', '?', '[', '{'])
+                && let Some(slash) = w[..at].rfind('/')
+                && in_any(&dirs, &w[..=slash])
+            {
                 return true;
             }
         }
@@ -503,6 +526,8 @@ async fn run(
     }
     let (_, cwd_file) = ctx.store.spill_file(&ctx.lock).map_err(io::Error::other)?;
     let cwd_file = TempPath(cwd_file);
+    // A lead's command that may run in the tasks root during a takeover (Ruling S34).
+    let enveloped = ctx.command_taken_over(command, &cwd);
 
     let (reader, writer) = io::pipe()?;
     let mut cmd = Command::new("/bin/bash");
@@ -610,7 +635,7 @@ async fn run(
         None => child.try_wait()?,
     };
     group.done();
-    carry_cwd(ctx, &root, &cwd_file.0, notes);
+    carry_cwd(ctx, &root, &cwd_file.0, notes, enveloped);
 
     let mut is_error = true;
     match end {
@@ -635,7 +660,11 @@ async fn run(
         }
     }
 
-    let mut out = cap_output(captured, is_error, ctx.cap_chars, &ctx.store, &ctx.lock);
+    let mut out = if enveloped {
+        crate::takeover::command_output(ctx, captured, is_error)
+    } else {
+        cap_output(captured, is_error, ctx.cap_chars, &ctx.store, &ctx.lock)
+    };
     if out.content.is_empty() && notes.is_empty() {
         out.content = "(no output)".into();
     }
@@ -650,8 +679,15 @@ fn script(command: &str, cwd_file: &Path) -> String {
 }
 
 /// Carries the command's final working directory over to the next call if it is inside the
-/// project root, and resets to the root otherwise.
-fn carry_cwd(ctx: &ToolCtx, root: &Path, cwd_file: &Path, notes: &mut Vec<String>) {
+/// project root, and resets to the root otherwise. The reset of an `enveloped` command does
+/// not name where it ended, a name a sidekick may have chosen.
+fn carry_cwd(
+    ctx: &ToolCtx,
+    root: &Path,
+    cwd_file: &Path,
+    notes: &mut Vec<String>,
+    enveloped: bool,
+) {
     let Ok(text) = std::fs::read_to_string(cwd_file) else {
         return;
     };
@@ -661,6 +697,12 @@ fn carry_cwd(ctx: &ToolCtx, root: &Path, cwd_file: &Path, notes: &mut Vec<String
     let new = PathBuf::from(line);
     if new.starts_with(root) {
         *lock(&ctx.cwd) = new;
+    } else if enveloped {
+        notes.push(format!(
+            "[working directory reset to {}: the command ended outside the project]",
+            root.display()
+        ));
+        *lock(&ctx.cwd) = root.to_path_buf();
     } else {
         notes.push(format!(
             "[working directory reset to {}: {} is outside the project]",

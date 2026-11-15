@@ -102,34 +102,59 @@ fn read(ctx: &ToolCtx, input: &Input) -> Result<ToolOutput, String> {
         check_whole_read(WholeRead::StoredOutput, r.len, input.offset, input.limit)?;
         return numbered_lines(&mut reader, input.offset, input.limit).map(ToolOutput::ok);
     };
-    read_labelled(ctx, &mut reader, &r, &source, input)
+    let of = r.to_string();
+    let paging = Paging {
+        tool: "ReadStored",
+        of: &of,
+        whole: "the stored output",
+    };
+    read_enveloped(
+        ctx,
+        &mut reader,
+        &source,
+        (input.offset, input.column, input.limit),
+        &paging,
+    )
 }
 
-/// One page of a labelled blob from `offset` and `column`, wrapped with a fresh nonce and
-/// followed by a trusted note, at most `page_cap(cap_chars)` characters in all. Only the page
-/// and one character past it are held in memory.
-fn read_labelled(
+/// What a paged read names in its trusted note.
+pub(crate) struct Paging<'a> {
+    /// The tool, which starts the note.
+    pub tool: &'a str,
+    /// What was read: a pointer, or "the file".
+    pub of: &'a str,
+    /// What the end is the end of.
+    pub whole: &'a str,
+}
+
+/// One page of `reader`'s text from `offset` and `column`, up to `limit` lines, wrapped with
+/// a fresh nonce as untrusted data from `source` and followed by a trusted note, at most
+/// `page_cap(cap_chars)` characters in all. Only the page and one character past it are held
+/// in memory.
+pub(crate) fn read_enveloped(
     ctx: &ToolCtx,
     reader: &mut impl BufRead,
-    r: &BlobRef,
     source: &str,
-    input: &Input,
+    (offset, column, limit): (Option<u64>, Option<u64>, Option<u64>),
+    paging: &Paging<'_>,
 ) -> Result<ToolOutput, String> {
-    let start = input.offset.unwrap_or(1).max(1);
+    let start = offset.unwrap_or(1).max(1);
     let line0 = u32::try_from(start).map_err(|_| "`offset` is too large")?;
-    let col0 = u32::try_from(input.column.unwrap_or(0)).map_err(|_| "`column` is too large")?;
+    let col0 = u32::try_from(column.unwrap_or(0)).map_err(|_| "`column` is too large")?;
     let budget = page_cap(ctx.cap_chars()) - PAGE_RESERVE;
 
     let io = |e: io::Error| e.to_string();
     let skipped = skip_lines(reader, start - 1).map_err(io)?;
     if skipped < start - 1 || (start > 1 && reader.fill_buf().map_err(io)?.is_empty()) {
         return Err(format!(
-            "offset {start} is past the end of the stored output"
+            "offset {start} is past the end of {}",
+            paging.whole
         ));
     }
     skip_chars(reader, col0.into())?;
-    let (bytes, eof) = window(reader, budget, input.limit).map_err(io)?;
-    let window = String::from_utf8(bytes).map_err(|_| "the stored output is not UTF-8 text")?;
+    let (bytes, eof) = window(reader, budget, limit).map_err(io)?;
+    let window =
+        String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8 text", paging.whole))?;
 
     // The window holds one character more than a page, or runs to the end or the limit, so
     // its first page is the blob's page at the cursor.
@@ -145,7 +170,7 @@ fn read_labelled(
         }),
         None if eof => None,
         None => {
-            debug_assert!(input.limit.is_some(), "a page consumed its whole window");
+            debug_assert!(limit.is_some(), "a page consumed its whole window");
             let lines = window.matches('\n').count() as u32;
             Some(Cursor {
                 line: line0.saturating_add(lines),
@@ -171,9 +196,12 @@ fn read_labelled(
             "more remains: continue with offset {} and column {}",
             c.line, c.column
         ),
-        None => "end of the stored output".into(),
+        None => format!("end of {}", paging.whole),
     };
-    let note = format!("\n[ReadStored: lines {line0}-{last}{from} of {r}; {rest}]");
+    let note = format!(
+        "\n[{}: lines {line0}-{last}{from} of {}; {rest}]",
+        paging.tool, paging.of
+    );
     debug_assert!(note.chars().count() <= MAX_NOTE_CHARS);
     let content = wrapped.text + &note;
     debug_assert!(content.chars().count() <= page_cap(ctx.cap_chars()));

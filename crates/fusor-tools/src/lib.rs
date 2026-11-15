@@ -29,6 +29,7 @@ pub mod reap;
 mod registry;
 mod replace;
 pub mod stored;
+mod takeover;
 pub mod task_env;
 mod walk;
 mod write;
@@ -92,6 +93,9 @@ pub struct ToolCtx {
     keep_remote: Arc<std::sync::atomic::AtomicBool>,
     /// Redacts Bash's output as it streams in, before its first write (Ruling S10).
     scanner: Option<Arc<fusor_secrets::Scanner>>,
+    /// For a lead in a takeover, the task's `work/`: while one is set, reads from the tasks
+    /// root arrive enveloped (Ruling S34). Its session sets it at each call.
+    takeover_roots: Arc<Mutex<Vec<PathBuf>>>,
 }
 
 /// Reads the step's remaining time at each Bash call; `None` for no cap.
@@ -139,6 +143,7 @@ impl ToolCtx {
             tasks_dir: Arc::new(Mutex::new(None)),
             keep_remote: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             scanner: None,
+            takeover_roots: Arc::new(Mutex::new(Vec::new())),
         }
     }
 

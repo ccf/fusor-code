@@ -9,7 +9,8 @@ use fusor_protocol::ToolSpec;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{CAP_CHARS, Tool, ToolCtx, ToolOutput, parse, regular_file, truncate_chars};
+use crate::read_stored::{self, Paging};
+use crate::{CAP_CHARS, Tool, ToolCtx, ToolOutput, parse, regular_file, takeover, truncate_chars};
 
 /// Lines returned when no `limit` is given.
 const DEFAULT_LIMIT: u64 = 2_000;
@@ -30,6 +31,7 @@ struct Input {
     file_path: String,
     offset: Option<u64>,
     limit: Option<u64>,
+    column: Option<u64>,
 }
 
 #[async_trait]
@@ -45,14 +47,17 @@ impl Tool for Read {
                 Returns at most 2000 lines from `offset` (a 1-based line number) unless `limit` \
                 says otherwise. Files over 256 KiB need `offset` or `limit`. Binary files are \
                 refused. Lines over 2000 characters are cut. A relative path resolves against \
-                the working directory."
+                the working directory. During a takeover, a file under the tasks root returns \
+                unnumbered inside an `<untrusted-data>` envelope, one page at a time; the note \
+                after it gives the `offset` and `column` to continue from."
                 .into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "file_path": {"type": "string", "description": "The file to read."},
                     "offset": {"type": "integer", "minimum": 1, "description": "The line number to start from."},
-                    "limit": {"type": "integer", "minimum": 1, "description": "How many lines to return."}
+                    "limit": {"type": "integer", "minimum": 1, "description": "How many lines to return."},
+                    "column": {"type": "integer", "minimum": 0, "description": "For an enveloped read: the characters of the `offset` line to skip, as the continuation note gives."}
                 },
                 "required": ["file_path"],
                 "additionalProperties": false
@@ -70,6 +75,24 @@ impl Tool for Read {
             Ok(p) => p,
             Err(e) => return ToolOutput::error(format!("Read: {}: {e}", path.display())),
         };
+        // A takeover read of a task's file (Ruling S34).
+        if ctx.reads_taken_over(&path) {
+            return match read_enveloped(ctx, &canonical, &input) {
+                Ok((out, meta)) => {
+                    if !out.is_error {
+                        ctx.mark_read(canonical, &meta);
+                    }
+                    out
+                }
+                Err(msg) => ToolOutput::error(format!("Read: {}: {msg}", path.display())),
+            };
+        }
+        if input.column.is_some() {
+            return ToolOutput::error(format!(
+                "Read: {}: `column` applies only to an enveloped read",
+                path.display()
+            ));
+        }
         match read(&canonical, input.offset, input.limit) {
             Ok((text, meta)) => {
                 ctx.mark_read(canonical, &meta);
@@ -78,6 +101,34 @@ impl Tool for Read {
             Err(msg) => ToolOutput::error(format!("Read: {}: {msg}", path.display())),
         }
     }
+}
+
+/// One page of the file at `path` from the input's `offset` and `column`, unnumbered inside
+/// an untrusted-data envelope with a trusted note after it (Rulings S34 and 84), and the
+/// metadata of the file it was read from. No line is cut and no whole-read limit applies:
+/// only the page is held in memory.
+fn read_enveloped(
+    ctx: &ToolCtx,
+    path: &Path,
+    input: &Input,
+) -> Result<(ToolOutput, Metadata), String> {
+    if input.limit == Some(0) {
+        return Err("`limit` must be at least 1".into());
+    }
+    let (file, meta) = open_text(path)?;
+    let paging = Paging {
+        tool: "Read",
+        of: "the file",
+        whole: "the file",
+    };
+    let out = read_stored::read_enveloped(
+        ctx,
+        &mut BufReader::new(&file),
+        takeover::FILE,
+        (input.offset, input.column, input.limit),
+        &paging,
+    )?;
+    Ok((out, meta))
 }
 
 /// The numbered lines, and the metadata of the file they were read from.
@@ -89,6 +140,15 @@ fn read(
     if limit == Some(0) {
         return Err("`limit` must be at least 1".into());
     }
+    let (file, meta) = open_text(path)?;
+    check_whole_read(WholeRead::File, meta.len(), offset, limit)?;
+    let text = numbered_lines(&mut BufReader::new(&file), offset, limit)?;
+    Ok((text, meta))
+}
+
+/// The regular file at `path`, opened, and its metadata, rewound after checking that its
+/// first 8 KiB hold no NUL byte.
+fn open_text(path: &Path) -> Result<(File, Metadata), String> {
     if std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
         return Err("is a directory; use Glob to list it".into());
     }
@@ -104,12 +164,10 @@ fn read(
         .read_to_end(&mut head)
         .map_err(|e| e.to_string())?;
     check_text(&head)?;
-    check_whole_read(WholeRead::File, meta.len(), offset, limit)?;
     (&file)
         .seek(SeekFrom::Start(0))
         .map_err(|e| e.to_string())?;
-    let text = numbered_lines(&mut BufReader::new(&file), offset, limit)?;
-    Ok((text, meta))
+    Ok((file, meta))
 }
 
 /// Up to `limit` lines (default 2,000) from line `offset` (default 1) of `reader`, numbered

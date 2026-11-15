@@ -1077,6 +1077,10 @@ impl Session {
         );
         self.ctx
             .set_keep_remote(self.overlay.keep_remote_credentials());
+        // During a takeover, the lead's reads from the tasks root arrive enveloped (Ruling
+        // S34). Checked before the call, from the working directory it runs in.
+        self.ctx.set_takeover_roots(takeover_roots(&policy));
+        let envelopes = cfg!(debug_assertions) && self.envelopes(name, input);
         let out = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(None),
@@ -1095,7 +1099,7 @@ impl Session {
             return Ok(Some(self.backstop(out, &source)));
         }
         debug_assert!(
-            !(self.envelopes(name, input) && out.content.contains("<untrusted-data id=")),
+            !(envelopes && out.content.contains("<untrusted-data id=")),
             "{name}'s result carries an untrusted-data envelope but does not set `untrusted` \
              (Ruling 69)"
         );
@@ -1151,8 +1155,9 @@ impl Session {
     }
 
     /// Whether `name` called with `input` is a tool whose result carries an untrusted-data
-    /// envelope (Ruling 69): `ReadDiff`, `Landing`, and `ReadStored` over a labelled blob.
-    /// Other tools return raw text, which may quote the tag.
+    /// envelope (Ruling 69): `ReadDiff`, `Landing`, `ReadStored` over a labelled blob, and a
+    /// takeover read with `Read`, `Grep`, `Glob` or `Bash` (Ruling S34). Other calls return
+    /// raw text, which may quote the tag.
     fn envelopes(&self, name: &str, input: &Value) -> bool {
         match name {
             "ReadDiff" | "Landing" => true,
@@ -1162,7 +1167,7 @@ impl Session {
                 .and_then(|p| p.strip_prefix("fusor://blob/"))
                 .and_then(|sha| self.stored.get(sha))
                 .is_some_and(|(_, label)| label.is_some()),
-            _ => false,
+            _ => self.ctx.takes_over(name, input),
         }
     }
 
@@ -1247,6 +1252,31 @@ impl Session {
     fn log(&self, ev: &LogEvent) -> Result<(), StoreError> {
         self.store.append(&self.lock, ev).map(|_| ())
     }
+}
+
+/// A lead's takeover write roots (Ruling S34): the overlay's write roots under the tasks
+/// root, compared as given and canonical, or every write root when no tasks root is set. A
+/// sidekick has none.
+fn takeover_roots(policy: &Policy) -> Vec<PathBuf> {
+    if policy.worker.is_some() {
+        return Vec::new();
+    }
+    let forms = |p: &Path| -> Vec<PathBuf> {
+        std::iter::once(p.to_path_buf())
+            .chain(std::fs::canonicalize(p).ok())
+            .collect()
+    };
+    let tasks = policy.tasks_dir.as_deref().map(forms);
+    policy
+        .extra_write_roots
+        .iter()
+        .filter(|r| {
+            tasks
+                .as_ref()
+                .is_none_or(|t| forms(r).iter().any(|r| t.iter().any(|t| r.starts_with(t))))
+        })
+        .cloned()
+        .collect()
 }
 
 /// What the model gets for a `No` from `source`. "Do not retry" is said once.
