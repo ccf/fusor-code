@@ -1,0 +1,193 @@
+//! The stream redactor: a secret split across chunks is still caught, and any chunking
+//! gives what whole-text redaction gives (Ruling S9).
+
+mod common;
+
+use std::collections::BTreeMap;
+
+use fusor_secrets::{Hit, KnownSecrets, MAX_SECRET_BYTES, Scanner};
+
+fn scanner_with(pairs: &[(&str, &str)]) -> Scanner {
+    let env: BTreeMap<String, String> = pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    Scanner::new(KnownSecrets::from_env(&env, &[]))
+}
+
+/// Streams `text` through the cuts given, in order.
+fn stream(scanner: &Scanner, text: &[u8], cuts: &[usize]) -> (Vec<u8>, Vec<Hit>) {
+    let mut redactor = scanner.stream();
+    let mut out = Vec::new();
+    let mut at = 0;
+    for &cut in cuts {
+        out.extend(redactor.push(&text[at..cut]));
+        at = cut;
+    }
+    out.extend(redactor.push(&text[at..]));
+    let (tail, hits) = redactor.finish();
+    out.extend(tail);
+    (out, hits)
+}
+
+/// The bytes at each end of a secret where three-chunk cuts fall: more than a PEM header
+/// or footer, and more than the short secrets these tests use.
+const WINDOW: usize = 80;
+
+/// Filler that holds no secret, longer than the look-back, so a stream decides positions
+/// before its end and a cut can fall at the edge of what it has decided.
+fn filler() -> String {
+    "lorem ipsum dolor sit amet ".repeat(24)
+}
+
+/// Splits `text` at every offset into two chunks, and into three at every pair of offsets
+/// in and around each secret's first and last [`WINDOW`] bytes (all of a short secret),
+/// and the same shifted by the look-back (where a cut decides how much of the secret the
+/// stream can see), and checks each gives `expect` with `n` hits, the same as whole-text
+/// redaction.
+fn every_split(scanner: &Scanner, text: &str, expect: &str, n: usize) {
+    let bytes = text.as_bytes();
+    let whole = scanner.redact(text);
+    assert_eq!(whole.text, expect);
+    assert_eq!(whole.hits.len(), n);
+    assert!(
+        bytes.len() > 2 * MAX_SECRET_BYTES,
+        "the stream must decide before the end"
+    );
+    for i in 0..=bytes.len() {
+        let (out, hits) = stream(scanner, bytes, &[i]);
+        assert_eq!(String::from_utf8(out).unwrap(), expect, "two chunks at {i}");
+        assert_eq!(hits, whole.hits, "two chunks at {i}");
+    }
+    let mut cuts = std::collections::BTreeSet::new();
+    for hit in &whole.hits {
+        for edge in [0, MAX_SECRET_BYTES] {
+            let (start, end) = (hit.start + edge, hit.end + edge);
+            let head = start.saturating_sub(1)..=(start + WINDOW).min(end);
+            let tail = end.saturating_sub(WINDOW).max(start)..=end + 1;
+            cuts.extend(head.chain(tail).filter(|&c| c <= bytes.len()));
+        }
+    }
+    let cuts: Vec<usize> = cuts.into_iter().collect();
+    for (a, &i) in cuts.iter().enumerate() {
+        for &j in &cuts[a..] {
+            let (out, hits) = stream(scanner, bytes, &[i, j]);
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                expect,
+                "three chunks at {i}, {j}"
+            );
+            assert_eq!(hits, whole.hits, "three chunks at {i}, {j}");
+        }
+    }
+}
+
+#[test]
+fn redaction_holds_across_chunk_boundaries() {
+    let fixtures = common::fixtures();
+    let scanner = scanner_with(&[("MY_TOKEN", "abcd1234efgh5678")]);
+
+    let f = filler();
+
+    // A known value.
+    every_split(
+        &scanner,
+        &format!("{f}before abcd1234efgh5678 after{f}"),
+        &format!("{f}before [redacted: MY_TOKEN] after{f}"),
+        1,
+    );
+
+    // A format token, longest-match: a split never ends the token early.
+    let token = fixtures["github_token"]
+        .text
+        .lines()
+        .next()
+        .unwrap()
+        .to_owned();
+    every_split(
+        &scanner,
+        &format!("{f}t={token};{f}"),
+        &format!("{f}t=[redacted: github_token];{f}"),
+        1,
+    );
+
+    // A PEM block the size of a 2048-bit RSA key, longer than the look-back, so its footer
+    // arrives after its header was decided; header and footer split anywhere.
+    let body = vec!["FAKE".repeat(16); 26].join("\n");
+    let pem = common::unsplit(&format!(
+        "-----BEGIN RSA PRIVATE %%KEY-----\n{body}\n-----END RSA PRIVATE %%KEY-----"
+    ));
+    assert!(pem.len() > 2 * MAX_SECRET_BYTES);
+    every_split(
+        &scanner,
+        &format!("{f}a\n{pem}\nb{f}"),
+        &format!("{f}a\n[redacted: private_key]\nb{f}"),
+        1,
+    );
+}
+
+#[test]
+fn known_value_longer_than_the_look_back_split_across_chunks_is_redacted() {
+    let value: String = (0..2048).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+    assert!(value.len() > MAX_SECRET_BYTES);
+    let scanner = scanner_with(&[("BIG_SECRET", &value)]);
+    let text = format!("head {value} tail");
+    let expect = "head [redacted: BIG_SECRET] tail";
+    let bytes = text.as_bytes();
+    for i in 0..=bytes.len() {
+        let (out, hits) = stream(&scanner, bytes, &[i]);
+        assert_eq!(String::from_utf8(out).unwrap(), expect, "split at {i}");
+        assert_eq!(hits.len(), 1, "split at {i}");
+        assert_eq!((hits[0].start, hits[0].end), (5, 5 + value.len()));
+    }
+    // Pushed one byte at a time, nothing is emitted that could still be part of the value.
+    let mut redactor = scanner.stream();
+    let mut out = Vec::new();
+    for (k, b) in bytes.iter().enumerate() {
+        out.extend(redactor.push(std::slice::from_ref(b)));
+        assert!(expect.as_bytes().starts_with(&out), "after byte {k}");
+    }
+    out.extend(redactor.finish().0);
+    assert_eq!(String::from_utf8(out).unwrap(), expect);
+}
+
+#[test]
+fn stream_output_equals_whole_redaction() {
+    let fixtures = common::fixtures();
+    let mut corpus = String::new();
+    for fixture in fixtures.values() {
+        corpus.push_str(&fixture.text);
+        corpus.push_str("between abcd1234efgh5678 and é\n");
+    }
+    corpus.push_str(&common::not_secrets());
+    // A block whose label is as long as a header or footer allows, so a split footer of
+    // the widest form must still be found.
+    let label = "LONG LABEL ".repeat(4)[..40].to_owned();
+    let body = vec!["FAKE".repeat(16); 26].join("\n");
+    corpus.push_str(&common::unsplit(&format!(
+        "-----BEGIN {label}PRIVATE %%KEY-----\n{body}\n-----END {label}PRIVATE %%KEY-----\n"
+    )));
+    let scanner = scanner_with(&[
+        ("MY_TOKEN", "abcd1234efgh5678"),
+        ("OTHER_SECRET", "é-and-more"),
+    ]);
+    let whole = scanner.redact(&corpus);
+    let expected_hits: usize =
+        fixtures.values().map(|f| f.hits).sum::<usize>() + fixtures.len() + 1;
+    assert_eq!(whole.hits.len(), expected_hits);
+
+    let bytes = corpus.as_bytes();
+    for seed in 0..200 {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let max = [1, 7, 64, 600, 4096][(seed % 5) as usize];
+        let mut cuts = Vec::new();
+        let mut at = 0;
+        while at < bytes.len() {
+            at = (at + rng.usize(1..=max)).min(bytes.len());
+            cuts.push(at);
+        }
+        let (out, hits) = stream(&scanner, bytes, &cuts);
+        assert_eq!(out, whole.text.as_bytes(), "seed {seed}");
+        assert_eq!(hits, whole.hits, "seed {seed}");
+    }
+}

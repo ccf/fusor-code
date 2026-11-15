@@ -1,0 +1,7 @@
+# rule: stripe_live_key
+# source: https://docs.stripe.com/keys
+# hits: 2
+# Made-up values only. `%%` splits each token so this file, as stored, holds no secret;
+# the test removes it before scanning.
+STRIPE_KEY=sk_live_%%FAKEFAKEFAKEFAKEFAKEFAKE0000000000000000000000000000000000000000000000000000000000000000000000
+rk_live_%%FAKEFAKEFAKEFAKEFAKEFAKE

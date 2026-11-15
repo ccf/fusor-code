@@ -1,0 +1,12 @@
+# rule: github_token
+# source: https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/about-authentication-to-github#githubs-token-formats
+# source: https://github.blog/engineering/platform-security/behind-githubs-new-authentication-token-formats/
+# hits: 6
+# Made-up values only. `%%` splits each token so this file, as stored, holds no secret;
+# the test removes it before scanning.
+ghp_%%FAKE00000000000000000000000000000000
+gho_%%FAKE00000000000000000000000000000000
+ghu_%%FAKE00000000000000000000000000000000
+ghs_%%FAKE00000000000000000000000000000000
+ghr_%%FAKE00000000000000000000000000000000
+token: github_pat_%%FAKE000000000000000000_FAKE0000000000000000000000000000000000000000000000000000000

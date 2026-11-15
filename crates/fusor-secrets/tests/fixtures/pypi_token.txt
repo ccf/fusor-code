@@ -1,0 +1,7 @@
+# rule: pypi_token
+# source: https://pypi.org/help/#apitoken
+# hits: 2
+# Made-up values only. `%%` splits each token so this file, as stored, holds no secret;
+# the test removes it before scanning.
+password = pypi-%%AgEIcHlwaS5vcmcFAKEFAKEFAKEFAKE000000000000000000000000000000000000000000000000000000000000
+password = pypi-%%AgENdGVzdC5weXBpLm9yZwFAKEFAKEFAKEFAKE000000000000000000000000000000000000000000000000000000000000

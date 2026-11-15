@@ -1,0 +1,219 @@
+//! The scanner's rules and known values, over whole text (Ruling S9).
+
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use fusor_secrets::{KnownSecrets, MIN_KNOWN_LEN, Scanner, rule_names};
+
+fn env(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect()
+}
+
+#[test]
+fn each_rule_matches_its_fixture_and_nothing_else() {
+    let fixtures = common::fixtures();
+    let names: BTreeSet<String> = rule_names().iter().map(|n| (*n).to_owned()).collect();
+    let have: BTreeSet<String> = fixtures.keys().cloned().collect();
+    assert_eq!(names, have, "every rule has exactly one fixture");
+
+    let scanner = Scanner::empty();
+    for (name, fixture) in &fixtures {
+        assert!(
+            fixture.sources.iter().any(|s| s.starts_with("https://")),
+            "{name}: the header cites a public source"
+        );
+        let hits = scanner.scan(&fixture.text);
+        assert_eq!(hits.len(), fixture.hits, "{name}: {hits:?}");
+        for hit in &hits {
+            assert_eq!(hit.kind, *name, "{name}: only its own rule matches");
+        }
+        // Every token in the fixture is caught: nothing left after redaction looks like
+        // what the fixture split.
+        let redacted = scanner.redact(&fixture.text);
+        assert_eq!(redacted.hits, hits);
+        assert_eq!(
+            redacted
+                .text
+                .matches(&format!("[redacted: {name}]"))
+                .count(),
+            fixture.hits
+        );
+        // As stored, the fixture holds no secret, so this repository never trips its own
+        // scanner.
+        assert!(scanner.scan(&fixture.stored).is_empty(), "{name} as stored");
+    }
+
+    let corpus = common::not_secrets();
+    assert_eq!(scanner.scan(&corpus), vec![], "the near-miss corpus");
+}
+
+#[test]
+fn known_value_is_matched_exactly() {
+    let known = KnownSecrets::from_env(
+        &env(&[
+            ("MY_TOKEN", "abcd1234efgh"),
+            ("PATH", "/usr/local/bin:/usr/bin"),
+        ]),
+        &[],
+    );
+    let scanner = Scanner::new(known);
+
+    let text = "token is abcd1234efgh, path /usr/local/bin:/usr/bin";
+    let hits = scanner.scan(text);
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].kind, "MY_TOKEN");
+    assert_eq!(&text[hits[0].start..hits[0].end], "abcd1234efgh");
+    assert_eq!(scanner.known_hits(text), hits);
+
+    // Inside a longer word it is still the value.
+    let hits = scanner.scan("xxabcd1234efghyy");
+    assert_eq!(hits.len(), 1);
+    assert_eq!((hits[0].start, hits[0].end), (2, 14));
+
+    // A prefix, or a transformed copy, is not.
+    assert!(scanner.scan("abcd1234efg").is_empty());
+    assert!(scanner.scan("ABCD1234EFGH").is_empty());
+    assert!(scanner.known_hits("abcd1234efg").is_empty());
+
+    // A named extra, such as the provider key, is known under its name.
+    let scanner = Scanner::new(KnownSecrets::from_env(
+        &env(&[]),
+        &[("ANTHROPIC_API_KEY", "provider-key-value-1")],
+    ));
+    let hits = scanner.known_hits("x provider-key-value-1 y");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].kind, "ANTHROPIC_API_KEY");
+
+    // known_hits sees known values only, not format rules.
+    let fixtures = common::fixtures();
+    assert!(
+        scanner
+            .known_hits(&fixtures["github_token"].text)
+            .is_empty()
+    );
+    assert!(!scanner.scan(&fixtures["github_token"].text).is_empty());
+}
+
+#[test]
+fn short_known_values_are_ignored() {
+    assert_eq!(MIN_KNOWN_LEN, 8);
+    let known = KnownSecrets::from_env(
+        &env(&[("MY_TOKEN", "1234567"), ("API_KEY", "12345678")]),
+        &[("PROVIDER_KEY", "abc")],
+    );
+    let scanner = Scanner::new(known);
+    assert!(scanner.scan("x 1234567 abc y").is_empty());
+    // Eight characters is enough.
+    let hits = scanner.scan("x 12345678 y");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].kind, "API_KEY");
+    // Characters, not bytes: seven non-ASCII characters is still too short.
+    let scanner = Scanner::new(KnownSecrets::from_env(
+        &env(&[("MY_SECRET", "ééééééé")]),
+        &[],
+    ));
+    assert!(scanner.scan("ééééééé").is_empty());
+}
+
+#[test]
+fn redaction_names_the_kind_never_the_value() {
+    let value = "s3cr3t-value-for-test";
+    let fixtures = common::fixtures();
+    let token = fixtures["stripe_live_key"].text.clone();
+    let scanner = Scanner::new(KnownSecrets::from_env(&env(&[("DB_PASSWORD", value)]), &[]));
+    let text = format!("pw={value}\n{token}");
+    let redacted = scanner.redact(&text);
+    assert!(!redacted.text.contains(value), "{}", redacted.text);
+    assert!(!redacted.text.contains("sk_live_"), "{}", redacted.text);
+    assert!(redacted.text.starts_with("pw=[redacted: DB_PASSWORD]\n"));
+    assert!(redacted.text.contains("[redacted: stripe_live_key]"));
+    let kinds: Vec<&str> = redacted.hits.iter().map(|h| h.kind.as_str()).collect();
+    assert_eq!(kinds, ["DB_PASSWORD", "stripe_live_key", "stripe_live_key"]);
+    // Offsets are into the original text.
+    assert_eq!(&text[redacted.hits[0].start..redacted.hits[0].end], value);
+    // Nothing that names the scanner's values leaks through Debug either.
+    let debug = format!("{scanner:?}");
+    assert!(!debug.contains(value), "{debug}");
+    assert!(debug.contains("DB_PASSWORD"), "{debug}");
+}
+
+#[test]
+fn pem_block_is_redacted_whole() {
+    let fixtures = common::fixtures();
+    let text = &fixtures["private_key"].text;
+    let redacted = Scanner::empty().redact(text);
+    assert_eq!(
+        redacted.text,
+        "before\n[redacted: private_key]\nbetween\n[redacted: private_key]\n\
+         [redacted: private_key]\nafter\n"
+    );
+    // Each hit runs from the header's first dash to the footer's last.
+    for hit in &redacted.hits {
+        let span = &text[hit.start..hit.end];
+        assert!(span.starts_with("-----BEGIN "), "{span}");
+        assert!(span.ends_with("-----"), "{span}");
+        assert_eq!(span.matches("-----END ").count(), 1);
+    }
+
+    // A block with no footer is redacted to the end, never left half shown.
+    let open = common::unsplit("a\n-----BEGIN EC PRIVATE %%KEY-----\nFAKEFAKE\nFAKEFAKE\n");
+    assert_eq!(
+        Scanner::empty().redact(&open).text,
+        "a\n[redacted: private_key]"
+    );
+
+    // A public key or a certificate is not a secret.
+    assert!(Scanner::empty().scan(&common::not_secrets()).is_empty());
+}
+
+#[test]
+fn git_shas_and_nonces_are_not_secrets() {
+    let scanner = Scanner::empty();
+    let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut hex = |n: usize| -> String {
+        (0..n)
+            .map(|_| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                char::from_digit((rng % 16) as u32, 16).unwrap()
+            })
+            .collect()
+    };
+    for _ in 0..200 {
+        for n in [32, 40, 64] {
+            let s = hex(n);
+            assert!(scanner.scan(&s).is_empty(), "{s}");
+            let upper = s.to_ascii_uppercase();
+            assert!(scanner.scan(&upper).is_empty(), "{upper}");
+            let line = format!("commit {s}\nnonce=\"{s}\"");
+            assert!(scanner.scan(&line).is_empty(), "{line}");
+        }
+    }
+}
+
+#[test]
+fn this_crate_holds_no_secret_as_stored() {
+    // Fusor scans its own repository like any other, so its sources and fixtures must not
+    // trip the scanner: every token in them is split with `%%`.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut stack = vec![root.join("src"), root.join("tests")];
+    let mut files = 0;
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(Scanner::empty().scan(&text), vec![], "{}", path.display());
+            files += 1;
+        }
+    }
+    assert!(files > 12, "{files}");
+}

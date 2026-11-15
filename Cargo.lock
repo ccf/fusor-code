@@ -652,6 +652,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fusor-secrets"
+version = "0.0.1"
+dependencies = [
+ "fastrand",
+ "fusor-config",
+]
+
+[[package]]
 name = "fusor-store"
 version = "0.0.1"
 dependencies = [

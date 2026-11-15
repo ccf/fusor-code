@@ -1,0 +1,142 @@
+//! Redaction over bytes that arrive in chunks.
+
+use crate::{Found, Hit, Scanner, rules};
+
+/// Redacts a byte stream: the same output and hits as [`Scanner::redact`] over the whole,
+/// whatever the chunking. It holds back the last [`Scanner::hold`] bytes (the larger of
+/// [`crate::MAX_SECRET_BYTES`] and the longest known value) until the next chunk or
+/// [`StreamRedactor::finish`] can decide them, so it never emits a byte a later chunk could
+/// make part of a secret. Inside a PEM block it emits the marker at the header and drops
+/// bytes until the footer, keeping only enough to recognise a footer split across chunks.
+pub struct StreamRedactor {
+    scanner: Scanner,
+    known_only: bool,
+    hold: usize,
+    /// Input not yet decided.
+    buf: Vec<u8>,
+    /// The input offset of `buf[0]`.
+    offset: usize,
+    /// The input byte before `buf[0]`, for the rules' left boundary.
+    prev: Option<u8>,
+    /// The input offset of the open PEM block's header, while inside one.
+    pem_start: Option<usize>,
+    hits: Vec<Hit>,
+}
+
+impl StreamRedactor {
+    pub(crate) fn new(scanner: &Scanner, known_only: bool) -> StreamRedactor {
+        StreamRedactor {
+            scanner: scanner.clone(),
+            known_only,
+            hold: scanner.hold(),
+            buf: Vec::new(),
+            offset: 0,
+            prev: None,
+            pem_start: None,
+            hits: Vec::new(),
+        }
+    }
+
+    /// Takes the next chunk; returns the redacted bytes that are now decided.
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        self.buf.extend_from_slice(chunk);
+        let mut out = Vec::new();
+        self.run(false, &mut out);
+        out
+    }
+
+    /// Ends the input; returns the rest of the redacted bytes and every hit, in order. A PEM
+    /// block with no footer runs to the end.
+    pub fn finish(mut self) -> (Vec<u8>, Vec<Hit>) {
+        let mut out = Vec::new();
+        self.run(true, &mut out);
+        if let Some(start) = self.pem_start.take() {
+            self.hits.push(Hit {
+                kind: rules::PEM_RULE.to_owned(),
+                start,
+                end: self.offset + self.buf.len(),
+            });
+        }
+        (out, self.hits)
+    }
+
+    fn run(&mut self, eof: bool, out: &mut Vec<u8>) {
+        loop {
+            if self.pem_start.is_some() && !self.close_pem(eof) {
+                return;
+            }
+            if !self.scan(eof, out) {
+                return;
+            }
+        }
+    }
+
+    /// Decides every position it can; returns whether it stopped at a PEM header.
+    fn scan(&mut self, eof: bool, out: &mut Vec<u8>) -> bool {
+        let mut i = 0;
+        let mut opened = false;
+        while i < self.buf.len() && (eof || self.buf.len() - i >= self.hold) {
+            let prev = if i == 0 {
+                self.prev
+            } else {
+                Some(self.buf[i - 1])
+            };
+            match self.scanner.found_at(&self.buf, i, prev, self.known_only) {
+                Some(Found::Token(len, kind)) => {
+                    out.extend_from_slice(format!("[redacted: {kind}]").as_bytes());
+                    self.hits.push(Hit {
+                        kind: kind.to_owned(),
+                        start: self.offset + i,
+                        end: self.offset + i + len,
+                    });
+                    i += len;
+                }
+                Some(Found::PemHeader(len)) => {
+                    out.extend_from_slice(format!("[redacted: {}]", rules::PEM_RULE).as_bytes());
+                    self.pem_start = Some(self.offset + i);
+                    i += len;
+                    opened = true;
+                    break;
+                }
+                None => {
+                    out.push(self.buf[i]);
+                    i += 1;
+                }
+            }
+        }
+        self.consume(i);
+        opened
+    }
+
+    /// Inside a PEM block: drops bytes up to and through the footer. Returns whether the
+    /// block closed; if not, keeps only the bytes a footer split across chunks could start
+    /// with.
+    fn close_pem(&mut self, eof: bool) -> bool {
+        let mut j = 0;
+        while j < self.buf.len() && (eof || self.buf.len() - j >= rules::PEM_LINE_MAX) {
+            if let Some(len) = rules::pem_footer_at(&self.buf, j) {
+                let start = self.pem_start.take().expect("inside a PEM block");
+                self.hits.push(Hit {
+                    kind: rules::PEM_RULE.to_owned(),
+                    start,
+                    end: self.offset + j + len,
+                });
+                self.consume(j + len);
+                return true;
+            }
+            j += 1;
+        }
+        self.consume(j);
+        false
+    }
+
+    /// Drops the first `n` bytes of `buf`, which are decided.
+    fn consume(&mut self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        self.prev = Some(self.buf[n - 1]);
+        self.offset += n;
+        self.buf.drain(..n);
+    }
+}

@@ -1,0 +1,9 @@
+# rule: openai_api_key
+# source: https://platform.openai.com/docs/api-reference/authentication
+# source: https://platform.openai.com/docs/api-reference/admin-api-keys
+# hits: 3
+# Made-up values only. `%%` splits each token so this file, as stored, holds no secret;
+# the test removes it before scanning.
+OPENAI_API_KEY=sk-proj-%%FAKE000000000000000000000000000000000000000000000000000000000000_FAKE0000000000000000000000000000000000000000
+sk-svcacct-%%FAKE000000000000000000000000000000000000000000000000000000000000
+"sk-admin-%%FAKE000000000000000000000000000000000000000000000000000000000000"
