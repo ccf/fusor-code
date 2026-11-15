@@ -232,6 +232,9 @@ fn an_uncertain_option_lists_every_later_word_as_run() {
         // A runner whose options come first.
         ("uvx --with x python t.py", "t.py"),
         ("uv --quiet run python t.py", "t.py"),
+        // A runner's command may be a file it runs (`uv run t.py`, `pipx run t.py`).
+        ("uv run t.py", "t.py"),
+        ("pipx run t.py", "t.py"),
         ("bun run t.ts", "t.ts"),
         ("deno run -A t.ts", "t.ts"),
         // A shell option that may take a value (ksh `-R FILE`, mksh `-T TTY`).

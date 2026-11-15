@@ -760,6 +760,8 @@ fn inline_code_at(name: &str, args: &[String], depth: usize, out: &mut InlineCod
         };
         match args.get(cmd_at) {
             Some(cmd) if depth < MAX_RUNNER_DEPTH && !cmd.starts_with('-') => {
+                // The command may be a file the runner runs (`uv run t.py`).
+                out.runs.push(cmd_at);
                 let mut inner = InlineCode::default();
                 inline_code_at(cmd, &args[rest_at..], depth + 1, &mut inner);
                 out.code.extend(inner.code.into_iter().map(|i| i + rest_at));
