@@ -5628,7 +5628,27 @@ mod fusorignore {
                 "{cmd}"
             );
         }
+        // A run-time word's `*` reading that cannot be finished is no hit: the word is
+        // decided as with nothing listed, as before that reading was checked.
+        let mut wrong = Vec::new();
+        for (cmd, cwd) in [
+            ("echo \"Processing $f\"", &big),
+            ("echo \"$x done\"", &big),
+            ("cp \"$f\" \"$f.bak\"", &big),
+            ("echo \"Processing $f\"", &locked),
+            ("cat \"big/x$f\"", &fx.user),
+            ("cat \"locked/x$f\"", &fx.user),
+            ("cat \"x$f/../ok.txt\"", &fx.user),
+        ] {
+            for p in [&attended, &unattended] {
+                let (got, base) = with_and_without(p, cmd, cwd);
+                if got != base {
+                    wrong.push(format!("{cmd:?} in {cwd:?}: {got:?}, without {base:?}"));
+                }
+            }
+        }
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// A word that reaches a listed path only if a `[` in it was quoted is asked about:

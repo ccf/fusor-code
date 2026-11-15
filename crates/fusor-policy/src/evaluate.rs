@@ -3245,9 +3245,10 @@ fn sets_shell_variable(c: &SimpleCommand) -> bool {
 /// Whether a word known only at run time may name a path `.fusorignore` lists, from
 /// `base`, by its static text: read with each expansion empty, as Bash reads an unset
 /// variable, and with each expansion as `*` when every path component it is in also
-/// has static text. A component that is only expansions could be anything, so a word
-/// with one is read only the first way, and a word that empties to an absolute path it
-/// did not start with (`$d/x`) not at all: its tails are checked instead.
+/// has static text; that second reading counts only for what it finds, not for an
+/// expansion it cannot finish. A component that is only expansions could be anything, so
+/// a word with one is read only the first way, and a word that empties to an absolute
+/// path it did not start with (`$d/x`) not at all: its tails are checked instead.
 fn dynamic_ignored(cx: &Ctx, word: &str, base: &Path) -> Secrecy {
     let empty = dynamic_as(word, None);
     let mut worst = Secrecy::Not;
@@ -3260,7 +3261,14 @@ fn dynamic_ignored(cx: &Ctx, word: &str, base: &Path) -> Secrecy {
         .any(|c| c.contains(DYNAMIC) && c.chars().all(|ch| matches!(ch, DYNAMIC | '*' | '?')));
     if !only_dynamic {
         let glob = marked.replace(DYNAMIC, "*");
-        worst = worst.max(cx.glob_ignored(&base.join(glob)));
+        // This reading stands for every value the word may take, so one that cannot be
+        // finished is no hit: an ordinary word (`"Processing $f"`) in a directory too
+        // large or not listable is not asked about.
+        let found = match cx.glob_ignored(&base.join(glob)) {
+            Secrecy::Unexpanded(Unchecked::Bound | Unchecked::Unlistable) => Secrecy::Not,
+            found => found,
+        };
+        worst = worst.max(found);
     }
     worst
 }
