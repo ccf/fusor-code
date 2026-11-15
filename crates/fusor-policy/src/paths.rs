@@ -123,9 +123,10 @@ pub(crate) fn case_fold(s: &str) -> String {
     caseless::default_case_fold_str(s)
 }
 
-/// The forms of `s` a check that denies compares in ([`FOLDS`]), each once: an ASCII
-/// string has one, its ASCII lowercase, since every fold gives that.
-pub(crate) fn fold_forms(s: &str) -> Vec<String> {
+/// The forms of `s` a check that denies compares in (`FOLDS`), each once, the narrow case
+/// fold first and the wide [`fold`] last: an ASCII string has one, its ASCII lowercase, since
+/// every fold gives that. A name that matches in any form is caught.
+pub fn fold_forms(s: &str) -> Vec<String> {
     if s.is_ascii() {
         return vec![s.to_ascii_lowercase()];
     }

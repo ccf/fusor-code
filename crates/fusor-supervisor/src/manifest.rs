@@ -49,12 +49,19 @@ const MANIFESTS: [&str; 11] = [
 
 const NODE_KEYS: [&str; 7] = ["scripts", "jest", "mocha", "ava", "vitest", "c8", "nyc"];
 
-/// Whether `path` names a manifest, at any depth and in any case.
+/// Whether `path` names a manifest, at any depth, in any case and in any form
+/// ([`crate::protected::fold_forms`]): the narrow form can keep the `build.gradle` prefix
+/// where the wide one does not.
 pub fn is_manifest(path: &Path) -> bool {
-    lower_name(path)
-        .is_some_and(|n| MANIFESTS.contains(&n.as_str()) || n.starts_with("build.gradle"))
+    path.file_name().is_some_and(|n| {
+        crate::protected::fold_forms(&n.to_string_lossy())
+            .iter()
+            .any(|n| MANIFESTS.contains(&n.as_str()) || n.starts_with("build.gradle"))
+    })
 }
 
+/// The wide form of `path`'s name, the one key [`kind`] matches: every name it matches is
+/// ASCII, and no name equals an ASCII name in the narrow form alone.
 fn lower_name(path: &Path) -> Option<String> {
     path.file_name()
         .map(|n| crate::protected::fold_name(&n.to_string_lossy()))

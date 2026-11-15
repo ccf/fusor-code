@@ -56,7 +56,8 @@ use crate::supervisor::{Supervisor, lock};
 
 /// The names a sidekick may edit in `work/` with no prompt (Task 7: M0 does not protect
 /// them), each with its class: a change to any of them holds the landing as `ProtectedPath`.
-/// Compared as [`crate::protected::fold_name`] folds names, so an APFS look-alike counts.
+/// Compared in every form [`crate::protected::same_name`] folds names to, so an APFS or HFS+
+/// look-alike counts.
 pub const INSTRUCTION_NAMES: [(&str, ProtectedClass); 4] = [
     ("CLAUDE.md", ProtectedClass::Instructions),
     ("AGENTS.md", ProtectedClass::Instructions),
@@ -697,13 +698,10 @@ pub fn landing_flags(flags: &[Flag], changes: &[FileChange]) -> Vec<Flag> {
         }
     };
     for c in changes {
-        let name = c
-            .path
-            .file_name()
-            .map(|n| crate::protected::fold_name(&n.to_string_lossy()));
+        let name = c.path.file_name().map(|n| n.to_string_lossy());
         if let Some(name) = name {
             for (n, class) in INSTRUCTION_NAMES {
-                if crate::protected::fold_name(n) == name {
+                if crate::protected::same_name(n, &name) {
                     raise(Flag::ProtectedPath {
                         path: c.path.clone(),
                         class,

@@ -4322,6 +4322,134 @@ fn path_checks_match_in_either_fold() {
     }
 }
 
+/// A name only the narrow fold (the case fold alone) equates with `\u{345}\u{301}\u{DF}`:
+/// NFKC composes the iota and the accent into one letter in this one and not in that one.
+const NARROW_ONLY_RULE_NAME: &str = "\u{345}\u{301}\u{DF}";
+const NARROW_ONLY_PATH_NAME: &str = "\u{3B9}\u{301}ss";
+
+fn deny_settings(rules: &[String], allow: &[&str], home: &Path) -> PermissionSettings {
+    let origin = || RuleOrigin {
+        scope: Scope::User,
+        base_dir: home.join(".claude"),
+    };
+    PermissionSettings {
+        deny: rules.iter().map(|r| (r.clone(), origin())).collect(),
+        allow: allow.iter().map(|r| (r.to_string(), origin())).collect(),
+        ..PermissionSettings::default()
+    }
+}
+
+/// Ruling S31: the link-resolved branch of `Rule::matches_path` compares in either fold. The
+/// rule is written through a link and the path is read at its real place, so only that
+/// branch sees the two meet, and only the case fold equates the names.
+#[test]
+fn link_resolved_matches_path_compares_in_either_fold() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let home = base.join("home");
+    let root = home.join("git/repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(base.join("real/k")).unwrap();
+    let hit = base
+        .join("real/k")
+        .join(format!("{NARROW_ONLY_PATH_NAME}x"));
+    let miss = base.join("real/k/other");
+    std::fs::write(&hit, "x").unwrap();
+    std::fs::write(&miss, "x").unwrap();
+    std::os::unix::fs::symlink(base.join("real"), base.join("l")).unwrap();
+    let rule = format!(
+        "Read(/{}/**/{NARROW_ONLY_RULE_NAME}*)",
+        base.join("l").display()
+    );
+    let settings = deny_settings(&[rule], &["Read(//**)"], &home);
+    for (mode, unattended) in ATTENDED_UNATTENDED_BYPASS {
+        let p = Policy::from_settings(
+            &settings,
+            mode,
+            unattended,
+            &root,
+            &home,
+            &home.join(".fusor"),
+        );
+        let got = tree_call(&p, &root, "Read", json!({ "file_path": hit }));
+        assert_eq!(
+            kind(&got),
+            "deny",
+            "{mode:?} unattended={unattended}: {got:?}"
+        );
+        let got = tree_call(&p, &root, "Read", json!({ "file_path": miss }));
+        assert_ne!(kind(&got), "deny", "control, {mode:?}: {got:?}");
+    }
+}
+
+/// Ruling S31: `Rule::covers_below` compares in either fold, so a recursive reader given a
+/// directory above what a deny rule covers is not approved when only the case fold equates
+/// the directory's name with the rule's.
+#[test]
+fn covers_below_compares_in_either_fold() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let home = base.join("home");
+    let root = home.join("git/repo");
+    std::fs::create_dir_all(root.join(NARROW_ONLY_PATH_NAME).join("inner")).unwrap();
+    std::fs::write(root.join(NARROW_ONLY_PATH_NAME).join("inner/a"), "x").unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/a"), "x").unwrap();
+    let rule = format!(
+        "Read(/{}/inner/**)",
+        root.join(NARROW_ONLY_RULE_NAME).display()
+    );
+    let settings = deny_settings(&[rule], &[], &home);
+    // Under bypass, unattended, so the non-ASCII command is not refused for its bytes alone
+    // and the deny rule's reach decides.
+    let p = Policy::from_settings(
+        &settings,
+        PermissionMode::BypassPermissions,
+        true,
+        &root,
+        &home,
+        &home.join(".fusor"),
+    );
+    let cmd = format!("rg x {NARROW_ONLY_PATH_NAME}");
+    let got = tree_call(&p, &root, "Bash", json!({ "command": cmd }));
+    assert_eq!(kind(&got), "deny", "{cmd:?}: {got:?}");
+    let cmd = format!("rg x {NARROW_ONLY_PATH_NAME}/../src");
+    let got = tree_call(&p, &root, "Bash", json!({ "command": cmd }));
+    assert_eq!(kind(&got), "allow", "control {cmd:?}: {got:?}");
+}
+
+/// Ruling S31: `dir_holds_protected` compares a `core.hooksPath` below the written directory
+/// in either fold, so copying over a directory that only the case fold equates with the
+/// hooks directory's parent is a protected write.
+#[test]
+fn dir_holds_protected_compares_in_either_fold() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let home = base.join("home");
+    let root = home.join("git/repo");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::write(
+        root.join(".git/config"),
+        format!("[core]\n\thooksPath = {NARROW_ONLY_RULE_NAME}/hooks\n"),
+    )
+    .unwrap();
+    // Neither directory holds a protected entry of its own, so only the hooks check counts.
+    let below_other = format!("other/{NARROW_ONLY_PATH_NAME}");
+    for d in [NARROW_ONLY_PATH_NAME, &below_other, "src"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+        std::fs::write(root.join(d).join("a.txt"), "x").unwrap();
+    }
+    // Under bypass, unattended, so the non-ASCII command is not refused for its bytes alone
+    // and only the protected write is.
+    let p = tree_policy(&home, &root, &[], PermissionMode::BypassPermissions, true);
+    let cmd = format!("cp -r src/. {NARROW_ONLY_PATH_NAME}");
+    let got = tree_call(&p, &root, "Bash", json!({ "command": cmd }));
+    assert_eq!(kind(&got), "deny", "{cmd:?}: {got:?}");
+    let cmd = format!("cp -r src/. other/{NARROW_ONLY_PATH_NAME}");
+    let got = tree_call(&p, &root, "Bash", json!({ "command": cmd }));
+    assert_eq!(kind(&got), "allow", "control {cmd:?}: {got:?}");
+}
+
 /// Review M1: `env -P` and `-a` take a value, short clusters end in an option taking the
 /// next word, and options a wrapper's parser does not know make every later word a
 /// possible command name for deny rules and the Denied class (failing closed).

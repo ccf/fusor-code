@@ -29,7 +29,7 @@ pub enum GitName {
 }
 
 /// The code points HFS+ ignores when it compares names (TN1150).
-pub(crate) fn hfs_ignorable(c: char) -> bool {
+pub fn hfs_ignorable(c: char) -> bool {
     matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}')
 }
 
