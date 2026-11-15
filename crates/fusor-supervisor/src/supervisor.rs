@@ -655,11 +655,15 @@ impl Supervisor {
         }
     }
 
-    /// Stops the supervisor as a journal failure does (Ruling 63), for tests.
+    /// Stops the supervisor as a journal failure does (Ruling 63), for tests, and waits for
+    /// the stop's reap of live tasks' processes to finish.
     #[doc(hidden)]
     pub fn stop_for_tests(&self, reason: &str) {
-        let mut st = lock(&self.state);
-        self.stop_locked(&mut st, reason);
+        let reap = {
+            let mut st = lock(&self.state);
+            self.stop_locked(&mut st, reason)
+        };
+        let _ = reap.join();
     }
 
     /// Makes flag computation fail with `error` until cleared, for tests of the fail-closed
@@ -789,7 +793,10 @@ impl Supervisor {
         }
     }
 
-    fn stop_locked(&self, st: &mut State, reason: &str) {
+    /// The stop itself (Ruling 63). Its reap of live tasks' processes runs on a thread of its
+    /// own, returned, and journals nothing: the journal has failed (Ruling S28). What it
+    /// leaves carries its marks, so the next reconcile kills and journals it (Ruling 38).
+    fn stop_locked(&self, st: &mut State, reason: &str) -> std::thread::JoinHandle<()> {
         st.stopped = Some(reason.to_owned());
         let mut reap = Vec::new();
         for t in st.tasks.values_mut().filter(|t| t.live()) {
@@ -817,7 +824,7 @@ impl Supervisor {
             for (dir, mark) in reap {
                 reap::kill_marked_in(&dir, mark.mark(), &[&mark]);
             }
-        });
+        })
     }
 
     /// Queues `ev`, an event of `task`'s landing, right after `task`'s merged event if that
@@ -1834,10 +1841,7 @@ impl Supervisor {
         };
         // What it killed before the capture is journalled too, as a gate run journals its
         // kills (final coverage review).
-        for e in killed_entries(id, &reaped) {
-            let _ = self.journal(&e);
-        }
-        self.journal_leftovers(id, &reaped, true);
+        self.journal_reap(Some(id), &reaped, ReapSite::ReportDone);
         if check_failed.is_some() || refuses_capture(&reaped, claimed_at) {
             let ev = if self.attended {
                 Event::ForeignProcess
@@ -2003,7 +2007,8 @@ impl Supervisor {
         format!("refs/fusor/base/{}/{id}", self.session)
     }
 
-    /// Reaps task `id`'s mark once a session has ended, journalling what is left.
+    /// Reaps task `id`'s mark once a session has ended, journalling what it killed and what
+    /// is left (Ruling S28).
     pub(crate) async fn reap_after_session(&self, id: TaskId) {
         let (dir, mark) = match lock(&self.state).tasks.get(&id) {
             Some(t) => (t.dir.clone(), t.mark.clone()),
@@ -2011,15 +2016,16 @@ impl Supervisor {
         };
         let Some(mark) = mark else { return };
         match self.reap_own(&dir, &mark).await {
-            Ok(reaped) => self.journal_leftovers(id, &reaped, false),
+            Ok(reaped) => self.journal_reap(Some(id), &reaped, ReapSite::SessionEnded),
             Err(e) => tracing::warn!(task = %id, "{e}"),
         }
     }
 
-    /// Journals what a reap of task `id` left: spared processes and failed kills, and, with
-    /// `unreadable`, the processes it could not inspect.
-    pub(crate) fn journal_leftovers(&self, id: TaskId, reaped: &reap::Reaped, unreadable: bool) {
-        for e in leftover_entries(id, reaped, unreadable) {
+    /// Journals what a reap of task `id` found, as `ProcessLeftover` (Ruling S28): what it
+    /// killed, what it could not kill, what it spared, and the unreadable processes that may
+    /// be the task's. Every task reap goes through it except the stop's (Ruling 63).
+    pub(crate) fn journal_reap(&self, id: Option<TaskId>, reaped: &reap::Reaped, site: ReapSite) {
+        for e in reap_entries(id, reaped, site) {
             let _ = self.journal(&e);
         }
     }
@@ -3293,52 +3299,51 @@ pub(crate) fn cut_notes(notes: &str, words: usize, chars: usize) -> (String, boo
     (out.trim_end().to_owned(), cut)
 }
 
-/// The `ProcessLeftover` records of task `id`'s reap: what was spared or could not be killed,
-/// and, with `unreadable`, the unreadable processes that may be the task's. One that cannot be
-/// (another Fusor's, say) is no leftover of the task.
-pub(crate) fn leftover_entries(
-    id: TaskId,
+/// Where a reap ran, named in the trace of what it journalled (Ruling S28).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReapSite {
+    ReportDone,
+    SessionEnded,
+    Partial,
+    FinishTakeover,
+    MergeGateRun,
+}
+
+/// The `ProcessLeftover` records of a reap (Ruling S28): each process it killed (marked as
+/// its mark says, as a gate run records its kills), each kill that failed (marked), each
+/// process it spared (marked when it carries a mark), and each unreadable process that may
+/// be the task's (unmarked). One that cannot be (another Fusor's, say) is no leftover of the
+/// task.
+pub(crate) fn reap_entries(
+    id: Option<TaskId>,
     reaped: &reap::Reaped,
-    unreadable: bool,
+    site: ReapSite,
 ) -> Vec<JournalEntry> {
-    let mut out: Vec<JournalEntry> = reaped
-        .spared
+    let found = |f: &reap::Found, marked: bool| JournalEntry::ProcessLeftover {
+        task: id,
+        pid: f.pid.as_raw_nonzero().get(),
+        cmd: f.cmd.clone(),
+        marked,
+    };
+    let out: Vec<JournalEntry> = reaped
+        .killed
         .iter()
-        .map(|f| (f, f.marked.is_some()))
-        .chain(reaped.failed.iter().map(|(f, _)| (f, true)))
-        .map(|(f, marked)| JournalEntry::ProcessLeftover {
-            task: Some(id),
-            pid: f.pid.as_raw_nonzero().get(),
-            cmd: f.cmd.clone(),
-            marked,
-        })
-        .collect();
-    if unreadable {
-        out.extend(
+        .map(|f| found(f, f.marked.is_some()))
+        .chain(reaped.spared.iter().map(|f| found(f, f.marked.is_some())))
+        .chain(reaped.failed.iter().map(|(f, _)| found(f, true)))
+        .chain(
             task_unreadable(reaped).map(|u| JournalEntry::ProcessLeftover {
-                task: Some(id),
+                task: id,
                 pid: u.pid.as_raw_nonzero().get(),
                 cmd: "(unreadable)".into(),
                 marked: false,
             }),
-        );
+        )
+        .collect();
+    if !out.is_empty() {
+        tracing::debug!(?site, task = ?id, leftovers = out.len(), "journalling a reap");
     }
     out
-}
-
-/// The `ProcessLeftover` records of the processes task `id`'s reap killed, each marked as a
-/// gate run records its kills.
-pub(crate) fn killed_entries(id: TaskId, reaped: &reap::Reaped) -> Vec<JournalEntry> {
-    reaped
-        .killed
-        .iter()
-        .map(|f| JournalEntry::ProcessLeftover {
-            task: Some(id),
-            pid: f.pid.as_raw_nonzero().get(),
-            cmd: f.cmd.clone(),
-            marked: f.marked.is_some(),
-        })
-        .collect()
 }
 
 /// The unreadable processes of a reap that may be the task's.
@@ -3393,7 +3398,7 @@ fn free_bytes(p: &Path) -> io::Result<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::cut_notes;
+    use super::{ReapSite, cut_notes};
 
     #[test]
     fn an_unreadable_process_started_since_the_claim_refuses_the_capture() {
@@ -3425,7 +3430,7 @@ mod tests {
 
     #[test]
     fn only_unreadable_processes_that_may_be_the_tasks_are_its_leftovers() {
-        // PR #58 review m5: the readers of `may_be_task` behind `journal_leftovers` and the
+        // PR #58 review m5: the readers of `may_be_task` behind `journal_reap` and the
         // Foreign event's count.
         use std::time::SystemTime;
 
@@ -3442,17 +3447,14 @@ mod tests {
             unreadable: vec![u(4242, true), u(4343, false)],
             ..Reaped::default()
         };
-        let pids = |unreadable| -> Vec<i32> {
-            super::leftover_entries(TaskId(1), &reaped, unreadable)
-                .into_iter()
-                .filter_map(|e| match e {
-                    JournalEntry::ProcessLeftover { pid, .. } => Some(pid),
-                    _ => None,
-                })
-                .collect()
-        };
-        assert_eq!(pids(true), vec![4242]);
-        assert!(pids(false).is_empty());
+        let pids: Vec<i32> = super::reap_entries(Some(TaskId(1)), &reaped, ReapSite::SessionEnded)
+            .into_iter()
+            .filter_map(|e| match e {
+                JournalEntry::ProcessLeftover { pid, .. } => Some(pid),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pids, vec![4242]);
         assert_eq!(super::task_unreadable(&reaped).count(), 1);
     }
 

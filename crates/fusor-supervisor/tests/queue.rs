@@ -2341,6 +2341,7 @@ fn queue_deps(h: &H) -> QueueDeps {
         ]
         .into(),
         keep_remote: false,
+        gate_reap_for_tests: None,
     }
 }
 
@@ -2374,6 +2375,65 @@ async fn reconcile_never_merges_unapproved_exec_config() {
     assert_eq!(tip(&h), before);
     assert!(runtime_asks(&h).is_empty());
     assert!(keyed_approvals(&h.journal()).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_queue_gate_run_journals_unreadable_leftovers() {
+    // Ruling S28: reconcile's merge-queue gate runs journal the unreadable processes that may
+    // be the task's, as the supervisor's gate runs do; one shown to be another's is not.
+    use fusor_supervisor::gates::Unreaped;
+    use fusor_tools::reap::Unreadable;
+    let h = crashed_in_queue(Opts::default(), &[("done.txt", "done\n")]).await;
+    let unreadable = |pid, may_be_task| Unreadable {
+        pid: rustix::process::Pid::from_raw(pid).unwrap(),
+        start: std::time::SystemTime::now(),
+        may_be_task,
+    };
+    let mut deps = queue_deps(&h);
+    deps.gate_reap_for_tests = Some(Arc::new(move |u: &mut Unreaped| {
+        u.unreadable.push(unreadable(999_901, true));
+        u.unreadable.push(unreadable(999_902, false));
+    }));
+    let from = h.journal().len();
+    let merged = MergeQueue::finish_pending(h.lead.lock(), &deps)
+        .await
+        .unwrap();
+    assert_eq!(merged.len(), 1, "{:?}", parks(&h.journal()));
+    let j = h.journal().split_off(from);
+    let runs = j
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                JournalEntry::GateRun {
+                    task: Some(TaskId(1)),
+                    ..
+                }
+            )
+        })
+        .count();
+    let leftovers: Vec<(Option<TaskId>, i32, String, bool)> = j
+        .iter()
+        .filter_map(|e| match e {
+            JournalEntry::ProcessLeftover {
+                task,
+                pid,
+                cmd,
+                marked,
+            } => Some((*task, *pid, cmd.clone(), *marked)),
+            _ => None,
+        })
+        .collect();
+    // A baseline and a compare run, each journalling the one that may be the task's, and
+    // neither the other's.
+    assert!(runs >= 2, "{j:?}");
+    let task_one = (Some(TaskId(1)), 999_901, "(unreadable)".to_owned(), false);
+    assert_eq!(
+        leftovers.iter().filter(|l| **l == task_one).count(),
+        runs,
+        "{leftovers:?}"
+    );
+    assert!(leftovers.iter().all(|l| l.1 != 999_902), "{leftovers:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

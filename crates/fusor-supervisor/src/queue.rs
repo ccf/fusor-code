@@ -43,17 +43,21 @@ use fusor_protocol::task::{
 };
 use fusor_store::{LiveLock, SessionStore};
 use fusor_tools::Exec;
+use fusor_tools::reap::Reaped;
 use tokio_util::sync::CancellationToken;
 
 use crate::events::{self, Item};
 use crate::flags::{self, exec_key, needs_merge_approval};
 use crate::gates::{
-    Baseline, GateMode, GateReport, GateRun, GateSet, GateVerdict, LogSink, gate_commit, run_gates,
+    Baseline, GateMode, GateReport, GateRun, GateSet, GateVerdict, LogSink, Unreaped, gate_commit,
+    run_gates,
 };
 use crate::limits::Limits;
 use crate::machine::Event;
 use crate::packet;
-use crate::supervisor::{Extra, HeaderExtra, State, StoredLog, Supervisor, blocking, lock};
+use crate::supervisor::{
+    Extra, HeaderExtra, ReapSite, State, StoredLog, Supervisor, blocking, lock, reap_entries,
+};
 
 /// Tries of steps 1 to 6 when the integration ref keeps moving under the merge.
 const ADVANCE_TRIES: usize = 5;
@@ -94,7 +98,14 @@ pub struct QueueDeps {
     pub parent_env: BTreeMap<String, String>,
     /// `sidekick.keepRemoteCredentials` (Ruling 16).
     pub keep_remote: bool,
+    /// Runs on each gate run's reap result before it is journalled, for tests: it can add
+    /// an unreadable process no test can make for real. `None` outside tests.
+    #[doc(hidden)]
+    pub gate_reap_for_tests: Option<GateReapHook>,
 }
+
+/// A test hook over a gate run's reap result ([`QueueDeps::gate_reap_for_tests`]).
+pub type GateReapHook = Arc<dyn Fn(&mut Unreaped) + Send + Sync>;
 
 /// The merge queue's reconcile entry point; the live queue is the supervisor's.
 pub struct MergeQueue;
@@ -2362,7 +2373,7 @@ impl Pending<'_> {
             log_bytes: self.deps.limits.gate_log_bytes,
             cancel: None,
         };
-        let r = run_gates(
+        let mut r = run_gates(
             set,
             at,
             baseline,
@@ -2373,17 +2384,19 @@ impl Pending<'_> {
             Some(&|m: &str, id: (u64, u64), b: (i64, u32)| self.journal_mark(m, id, b)),
         )
         .await;
-        for f in r
-            .leftovers
-            .iter()
-            .chain(r.unreaped.failed.iter().map(|(f, _)| f))
-        {
-            let _ = self.journal(&JournalEntry::ProcessLeftover {
-                task: Some(id),
-                pid: f.pid.as_raw_nonzero().get(),
-                cmd: f.cmd.clone(),
-                marked: f.marked.is_some(),
-            });
+        if let Some(f) = &self.deps.gate_reap_for_tests {
+            f(&mut r.unreaped);
+        }
+        // What the run's reap killed, could not kill, and could not inspect but may be the
+        // task's, as the supervisor's gate runs journal theirs (Ruling S28).
+        let reaped = Reaped {
+            killed: r.leftovers.clone(),
+            failed: r.unreaped.failed.clone(),
+            unreadable: r.unreaped.unreadable.clone(),
+            ..Reaped::default()
+        };
+        for e in reap_entries(Some(id), &reaped, ReapSite::MergeGateRun) {
+            let _ = self.journal(&e);
         }
         // Its own record, apart from `Reconciled`, which only reconcile writes (Task 19).
         for e in &r.cleanup_errors {

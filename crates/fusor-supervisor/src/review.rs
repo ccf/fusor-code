@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 use crate::events;
 use crate::gates::{GateReport, LogAt};
 use crate::machine::Event;
-use crate::supervisor::{Extra, MoveError, State, Stopped, Supervisor, blocking, lock};
+use crate::supervisor::{Extra, MoveError, ReapSite, State, Stopped, Supervisor, blocking, lock};
 use crate::tools::valid_actions;
 
 /// The most characters of a failing command's log tail a retry note quotes.
@@ -733,7 +733,7 @@ impl Supervisor {
             Ok(r) => r,
             Err(e) => return Some(format!("{e}, so its partial work was not captured")),
         };
-        self.journal_leftovers(id, &reaped, true);
+        self.journal_reap(Some(id), &reaped, ReapSite::Partial);
         if crate::supervisor::refuses_capture(&reaped, claimed_at) {
             return Some(
                 "processes still run in the task directory, so its partial work was not \

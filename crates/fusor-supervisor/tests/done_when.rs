@@ -517,6 +517,7 @@ impl Crashed {
             ]
             .into(),
             keep_remote: false,
+            gate_reap_for_tests: None,
         }
     }
 

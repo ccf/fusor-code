@@ -1199,6 +1199,52 @@ async fn finish_takeover_refuses_while_processes_run_in_the_task_directory() {
     assert!(header(&ev).contains("state=\"merge_queue\""), "{ev}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn finish_takeover_journals_what_it_killed() {
+    // Ruling S28: `finish_takeover`'s reap journals the marked process it killed. A process
+    // holding the task's marker, outside its directory, as a lead command's escapee would.
+    let h = H::new(Opts::default()).await;
+    blocked_task(&h, "t1").await;
+    take_over(&h, "t1").await;
+    fs::write(work(&h, 1).join("done.txt"), "done\n").unwrap();
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .current_dir("/")
+        .stdin(fs::File::open(h.task_dir(1).join("mark")).unwrap())
+        .spawn()
+        .unwrap();
+    let pid = child.id() as i32;
+    let out = review(&h, "finish_takeover", "t1", json!({})).await;
+    // The reap killed it: it has exited (bounded, so a survivor fails rather than hangs).
+    let end = std::time::Instant::now() + Duration::from_secs(30);
+    while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let survived = matches!(child.try_wait(), Ok(None));
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(!survived, "the marked process survived finish_takeover");
+    assert!(!out.is_error, "{}", out.content);
+    let j = h.journal();
+    // Journalled by finish_takeover's own reap: before the move it makes.
+    let killed = j.iter().position(|e| {
+        matches!(
+            e,
+            JournalEntry::ProcessLeftover { task: Some(TaskId(1)), pid: p, marked: true, .. }
+                if *p == pid
+        )
+    });
+    let finished = j.iter().position(|e| {
+        matches!(e, JournalEntry::TaskMoved { task: TaskId(1), event, .. } if event == "TakeoverDone")
+    });
+    assert!(
+        killed.is_some() && killed < finished,
+        "the kill of {pid} was not journalled by finish_takeover: {j:?}"
+    );
+    let ev = one_event(&h).await;
+    assert!(header(&ev).contains("state=\"merge_queue\""), "{ev}");
+}
+
 /// The Takeover gates driver runs under its generation (review m6): once a newer driver
 /// replaces it, it moves nothing and delivers nothing.
 #[tokio::test(flavor = "multi_thread")]

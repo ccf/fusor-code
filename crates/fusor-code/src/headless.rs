@@ -742,6 +742,7 @@ async fn start_delegation(
         user: user.clone(),
         parent_env: d.env.clone(),
         keep_remote: d.sidekick.keep_remote,
+        gate_reap_for_tests: None,
     };
     let reconciled = reconcile::run(&d.store, &d.paths, &user, Some(&queue)).await;
     for line in reconcile_notes(&reconciled) {

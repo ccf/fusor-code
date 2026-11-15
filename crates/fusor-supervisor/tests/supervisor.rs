@@ -2289,6 +2289,121 @@ async fn a_panicked_reap_refuses_the_capture() {
     assert_ne!(h.sup.task_state(TaskId(1)), Some(TaskState::Review));
 }
 
+/// A sidekick's `spawn.sh`: a child that leaves the session's process group (setsid) but
+/// keeps the task's marker, writing its pid to `escapee.pid` once it is up.
+const ESCAPEE: &str = "perl -MPOSIX -e 'POSIX::setsid(); \
+                       open(my $f, \">\", \"escapee.pid.tmp\"); print $f $$; close $f; \
+                       rename \"escapee.pid.tmp\", \"escapee.pid\"; exec \"sleep\", \"300\"' \
+                       >/dev/null 2>&1 </dev/null &\n\
+                       while [ ! -s escapee.pid ]; do sleep 0.1; done\n";
+
+/// The pid `ESCAPEE` wrote in task 1's `work/`, after killing whatever is left in its
+/// directory (so a failed assertion leaves nothing running).
+fn escapee_pid(h: &H) -> i32 {
+    let dir = h.task_dir(1);
+    let left = reap::processes_in(&dir, &[]).found;
+    for f in &left {
+        // SAFETY: SIGKILL to a process this test's sidekick started.
+        unsafe { libc::kill(f.pid.as_raw_nonzero().get(), libc::SIGKILL) };
+    }
+    fs::read_to_string(dir.join("work/escapee.pid"))
+        .expect("the escaping child never started")
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// Whether the journal records task 1's kill of `pid` as a marked leftover (Ruling S28).
+fn kill_journalled(j: &[JournalEntry], pid: i32) -> bool {
+    j.iter().any(|e| {
+        matches!(
+            e,
+            JournalEntry::ProcessLeftover { task: Some(TaskId(1)), pid: p, marked: true, .. }
+                if *p == pid
+        )
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reap_after_session_journals_what_it_killed() {
+    // Ruling S28: the reap after a session that ended without Report Done (here Blocked)
+    // journals the marked escapee it killed, as Report Done's reap does.
+    let h = H::new(Opts::default()).await;
+    h.router.sidekick(
+        "t1",
+        vec![
+            call("w0", "Write", json!({"file_path": "spawn.sh", "content": ESCAPEE})),
+            call("b0", "Bash", json!({"command": "sh spawn.sh"})),
+            call(
+                "r1",
+                "Report",
+                json!({"claimed_status": "blocked", "findings": [], "open_questions": ["?"], "notes": "stuck"}),
+            ),
+        ],
+    );
+    let ev = run_one(&h, &done_brief()).await;
+    let pid = escapee_pid(&h);
+    assert!(header(&ev).contains("status=\"blocked\""), "{ev}");
+    let j = h.journal();
+    assert!(
+        kill_journalled(&j, pid),
+        "the kill of {pid} was not journalled: {j:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn partial_capture_journals_what_it_killed() {
+    // Ruling S28: the reap before a partial capture (the step's wall clock ran out) journals
+    // the marked escapee it killed.
+    let h = H::new(Opts::default()).await;
+    h.router.sidekick(
+        "t1",
+        vec![
+            call(
+                "w0",
+                "Write",
+                json!({"file_path": "spawn.sh", "content": ESCAPEE}),
+            ),
+            call("b0", "Bash", json!({"command": "sh spawn.sh"})),
+            call(
+                "w1",
+                "Write",
+                json!({"file_path": "done.txt", "content": "done\n"}),
+            ),
+            call("r1", "Report", report("did it")),
+        ],
+    );
+    // The brief's wall clock is 600 s: the third request takes 700, so the run ends over
+    // budget once the escapee is up.
+    let clock = h.clock.clone();
+    h.router.before("t1", 3, move || {
+        use futures::FutureExt;
+        // The fake clock's sleep only records the time.
+        fusor_provider::retry::Clock::sleep(clock.as_ref(), Duration::from_secs(700))
+            .now_or_never()
+            .expect("the fake clock does not wait");
+    });
+    let ev = run_one(&h, &done_brief()).await;
+    let pid = escapee_pid(&h);
+    assert!(
+        header(&ev).contains("state=\"lead_decision\" status=\"over_budget\""),
+        "{ev}"
+    );
+    let j = h.journal();
+    // The partial work was captured: the reap left nothing that refuses it.
+    assert!(
+        j.iter().any(|e| matches!(
+            e,
+            JournalEntry::TaskResult { task: TaskId(1), result } if result.head_sha.is_some()
+        )),
+        "{j:?}"
+    );
+    assert!(
+        kill_journalled(&j, pid),
+        "the kill of {pid} was not journalled: {j:?}"
+    );
+}
+
 /// A sink that keeps what it stores and names it by a running number.
 #[derive(Default)]
 struct Sink(std::sync::Mutex<Vec<(String, Option<String>)>>);
