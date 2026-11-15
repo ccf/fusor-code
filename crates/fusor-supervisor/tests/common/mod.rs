@@ -209,6 +209,7 @@ pub mod sup {
     use fusor_provider::pricing::{ModelPrice, PriceTable, Rates};
     use fusor_provider::retry::{Clock, FakeClock, RetryPolicy};
     use fusor_provider::{ModelRequest, Provider, ProviderError, StreamEvent};
+    use fusor_secrets::Scanner;
     use fusor_store::SessionStore;
     use fusor_supervisor::{
         Limits, ReloadPolicy, SidekickConfig, Supervisor, SupervisorDeps, SupervisorError,
@@ -538,6 +539,8 @@ pub mod sup {
         pub land: LandMode,
         /// `--settings`: a policy file hashed and reloaded with the others.
         pub settings_flag: Option<PathBuf>,
+        /// The secret scanner; `Scanner::empty()` by default.
+        pub scanner: Option<Arc<Scanner>>,
     }
 
     impl Default for Opts {
@@ -560,6 +563,7 @@ pub mod sup {
                 policy_unattended: None,
                 land: LandMode::Attended,
                 settings_flag: None,
+                scanner: None,
             }
         }
     }
@@ -793,6 +797,10 @@ pub mod sup {
             cancel: cancel.clone(),
             parent_env: Some(env),
             settings_flag: o.settings_flag.clone(),
+            scanner: o
+                .scanner
+                .clone()
+                .unwrap_or_else(|| Arc::new(Scanner::empty())),
         };
         (d, nonces, stored, meter, overlay, policy, cancel, clock)
     }
@@ -968,6 +976,7 @@ pub mod sup {
                 nonces: Some(self.nonces.clone()),
                 on_demand_fs: None,
                 task_mark: None,
+                scanner: None,
             };
             Session::new(deps, lead_cfg()).unwrap()
         }

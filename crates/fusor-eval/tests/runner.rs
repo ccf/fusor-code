@@ -2016,6 +2016,7 @@ fn logged_spend_sums_lead_and_child_sessions() {
                 input: 50_000,
                 ..Usage::default()
             }),
+            message: None,
         };
         write_events(
             dir.path(),

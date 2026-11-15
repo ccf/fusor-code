@@ -5,5 +5,6 @@
 {"type":"tool_result","id":"toolu_1","content":"a\nb","pointer":{"sha256":"00ff","len":42},"is_error":false,"duration_ms":12}
 {"type":"provider_error","class":{"rate_limited":{"retry_after":{"secs":30,"nanos":0}}},"attempt":2}
 {"type":"provider_error","class":"dropped","attempt":1,"usage":{"input":12,"cache_write_5m":0,"cache_write_1h":1800,"cache_read":40000,"output":7,"thinking":null}}
+{"type":"provider_error","class":"invalid","attempt":1,"message":"the request was not sent: it held the value of MY_TOKEN"}
 {"type":"session_ended","outcome":{"paused":{"class":"spend_cap"}}}
 {"type":"session_ended","outcome":{"failed":{"class":"auth"}}}

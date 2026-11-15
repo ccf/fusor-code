@@ -16,6 +16,7 @@ use fusor_agent::{Asker, Pause, TurnOutcome, rebuild_requests};
 use fusor_protocol::journal::JournalEntry;
 use fusor_protocol::task::{Capabilities, TaskId, TaskKind, TaskState};
 use fusor_protocol::{ContentBlock, LogEvent};
+use fusor_secrets::{KnownSecrets, Scanner};
 use fusor_supervisor::{Limits, QUOTES_A_NONCE, SupervisorError, result_cap};
 use fusor_tools::ToolRegistry;
 use fusor_tools::envelope::{Nonces, withheld_notice};
@@ -396,7 +397,7 @@ async fn security_sensitive_and_lead_owned_steps_are_refused() {
 #[tokio::test(flavor = "multi_thread")]
 async fn denied_class_acceptance_refused_even_if_user_typed_it() {
     let h = H::new(Opts::default()).await;
-    h.sup.human_message("run git push origin main");
+    h.sup.human_message("run git push origin main").unwrap();
     let mut b = done_brief();
     b.acceptance[0].command = "git push origin main".into();
     refused(&h, &b, "denied class").await;
@@ -2536,4 +2537,66 @@ fn the_harness_floors_free_space_low_unless_a_test_sets_it() {
     };
     let (d, ..) = deps(&repo, &mut o, &router, &approver, &lead);
     assert_eq!(d.limits.min_free_bytes, u64::MAX);
+}
+
+/// A made-up known value, kept split so this file never holds it whole.
+fn known_value() -> String {
+    ["fake-known-", "value-7d41e2c9"].concat()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn human_message_holding_a_known_value_is_refused_at_input() {
+    let value = known_value();
+    let env = BTreeMap::from([("MY_SECRET_TOKEN".to_owned(), value.clone())]);
+    let h = H::new(Opts {
+        scanner: Some(Arc::new(Scanner::new(KnownSecrets::from_env(&env, &[])))),
+        ..Opts::default()
+    })
+    .await;
+    let before = h.journal().len();
+
+    let err = h
+        .sup
+        .human_message(&format!("deploy with {value} please"))
+        .unwrap_err();
+    assert_eq!(err.name, "MY_SECRET_TOKEN");
+    // The refusal names the variable and never echoes the value.
+    let shown = err.to_string();
+    assert!(shown.contains("MY_SECRET_TOKEN"), "{shown}");
+    assert!(!shown.contains(&value), "{shown}");
+    assert!(!format!("{err:?}").contains(&value));
+    // Nothing journalled, nothing queued for the lead.
+    assert_eq!(h.journal().len(), before);
+    assert!(
+        !h.journal()
+            .iter()
+            .any(|e| matches!(e, JournalEntry::HumanMessage { .. }))
+    );
+    assert!(h.inbox.at_safe_point().await.events.is_empty());
+    let on_disk = Command::new("grep")
+        .args(["-rlF", &value])
+        .arg(&h.repo.fusor)
+        .output()
+        .unwrap();
+    // grep exits 1 when it found nothing, and 2 when it failed.
+    assert_eq!(on_disk.status.code(), Some(1), "{on_disk:?}");
+    assert!(on_disk.stdout.is_empty(), "{on_disk:?}");
+
+    // A message without it is taken as before, a format hit included: a format can match a
+    // fixture the user asks about, so it is never refused at input (Ruling S10).
+    let token = ["ghp_", "FAKE00000000000000000000000000000000"].concat();
+    let clean = format!("deploy with the usual key, not {token}");
+    h.sup.human_message(&clean).unwrap();
+    let typed: Vec<String> = h
+        .journal()
+        .into_iter()
+        .filter_map(|e| match e {
+            JournalEntry::HumanMessage { text } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(typed, vec![clean]);
+    let events = h.inbox.at_safe_point().await.events;
+    assert_eq!(events.len(), 1);
+    assert!(events[0].human);
 }

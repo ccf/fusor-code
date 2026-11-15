@@ -725,3 +725,130 @@ fn non_object_sandbox_is_refused() {
         assert!(env.sessions().is_empty(), "{sandbox}");
     }
 }
+
+/// A made-up known value, kept split so this file never holds it whole.
+fn known_value() -> String {
+    ["fake-known-", "value-7d41e2c9"].concat()
+}
+
+/// The files under `dir` whose bytes hold `needle`.
+fn files_holding(dir: &std::path::Path, needle: &str) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return found;
+    };
+    for entry in entries {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files_holding(&path, needle));
+        } else if fs::read(&path)
+            .unwrap()
+            .windows(needle.len())
+            .any(|w| w == needle.as_bytes())
+        {
+            found.push(path);
+        }
+    }
+    found
+}
+
+#[test]
+fn p_prompt_holding_a_known_value_is_refused_at_input() {
+    let value = known_value();
+    // A secret-named variable's value, given after -p and on stdin, and the provider key.
+    let cases = [
+        (
+            "MY_SECRET_TOKEN",
+            Some(format!("deploy with {value}")),
+            None,
+        ),
+        (
+            "MY_SECRET_TOKEN",
+            None,
+            Some(format!("deploy with {value}\n")),
+        ),
+        (
+            "ANTHROPIC_API_KEY",
+            Some(format!("the key is {TEST_KEY}")),
+            None,
+        ),
+    ];
+    for (name, arg, stdin) in cases {
+        let env = Env::new();
+        env.respond(end_turn("never", usage(10, 0, 0, 5)));
+        let mut cmd = env.fusor();
+        cmd.env("MY_SECRET_TOKEN", &value).arg("-p");
+        if let Some(p) = &arg {
+            cmd.arg(p);
+        }
+        cmd.args(["--land", "in-place", "--trust"]);
+        if let Some(input) = &stdin {
+            cmd.write_stdin(input.clone());
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{name}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(name), "{stderr}");
+        for secret in [value.as_str(), TEST_KEY] {
+            assert!(!stderr.contains(secret), "{stderr}");
+            assert!(!String::from_utf8_lossy(&out.stdout).contains(secret));
+            assert!(files_holding(&env.fusor_dir(), secret).is_empty());
+        }
+        // Refused before anything was logged or sent.
+        assert!(env.sessions().is_empty(), "{name}");
+        assert!(env.requests().is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn p_prompt_with_only_a_format_hit_is_accepted() {
+    // A format can match a fixture the user asks about: never refused at input, and sent
+    // as typed (Ruling S10).
+    let env = Env::new();
+    env.respond(end_turn("done", usage(10, 0, 0, 5)));
+    let token = ["ghp_", "FAKE00000000000000000000000000000000"].concat();
+    let prompt = format!("why does {token} fail the format check?");
+    let out = env
+        .fusor()
+        .env("MY_SECRET_TOKEN", known_value())
+        .args(["-p", &prompt, "--land", "in-place", "--trust"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let reqs = env.requests();
+    assert_eq!(reqs.len(), 1);
+    assert!(body(&reqs[0])["messages"].to_string().contains(&prompt));
+}
+
+#[test]
+fn p_lead_tool_result_with_a_known_value_is_redacted() {
+    let env = Env::new();
+    let value = known_value();
+    fs::write(env.repo.path().join("cfg.txt"), format!("key = {value}\n")).unwrap();
+    env.respond_then(
+        tool_call(
+            "r1",
+            "Read",
+            json!({"file_path": "cfg.txt"}),
+            usage(10, 0, 0, 5),
+        ),
+        end_turn("done", usage(10, 0, 0, 5)),
+    );
+    let out = env
+        .fusor()
+        .env("MY_SECRET_TOKEN", &value)
+        .args(RUN)
+        .arg("--trust")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let reqs = env.requests();
+    assert_eq!(reqs.len(), 2);
+    let sent = body(&reqs[1])["messages"].to_string();
+    assert!(sent.contains("[redacted: MY_SECRET_TOKEN]"), "{sent}");
+    for r in &reqs {
+        assert!(!String::from_utf8_lossy(&r.body).contains(&value));
+    }
+    assert!(files_holding(&env.fusor_dir(), &value).is_empty());
+    assert_eq!(events(&env.log(), "secret_redacted").len(), 1);
+}

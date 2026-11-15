@@ -156,6 +156,7 @@ fn deps_with(
         nonces: None,
         on_demand_fs: None,
         task_mark: None,
+        scanner: None,
     };
     (deps, fake, groups)
 }
@@ -1157,6 +1158,7 @@ async fn failed_attempt_usage_counts_toward_spend() {
         class: ErrorClass::Dropped,
         attempt: 1,
         usage: Some(usage(2_400)),
+        message: Some("scripted failure".into()),
     }));
 
     // Every attempt fails: each attempt's usage is charged once, and the final error is not

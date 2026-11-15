@@ -321,6 +321,7 @@ fn log_events_match_golden_lines() {
             },
             attempt: 2,
             usage: None,
+            message: None,
         },
         LogEvent::ProviderError {
             class: ErrorClass::Dropped,
@@ -333,6 +334,13 @@ fn log_events_match_golden_lines() {
                 output: 7,
                 thinking: None,
             }),
+            message: None,
+        },
+        LogEvent::ProviderError {
+            class: ErrorClass::Invalid,
+            attempt: 1,
+            usage: None,
+            message: Some("the request was not sent: it held the value of MY_TOKEN".into()),
         },
         LogEvent::SessionEnded {
             outcome: SessionOutcome::Paused {
