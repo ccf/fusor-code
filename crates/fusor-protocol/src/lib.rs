@@ -12,7 +12,7 @@ pub mod task;
 mod usage;
 
 pub use event::{
-    AgentRole, BlobRef, CacheTtl, Decision, ErrorClass, LogEvent, ParentRef, RequestMeta,
+    AgentRole, AskClass, BlobRef, CacheTtl, Decision, ErrorClass, LogEvent, ParentRef, RequestMeta,
     SessionMeta, SessionOutcome, UndeliveredEvent,
 };
 pub use message::{ContentBlock, Message, Role, ToolSpec};

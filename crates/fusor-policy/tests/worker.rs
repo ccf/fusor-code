@@ -2282,7 +2282,7 @@ fn long_cd_chains_stay_cheap() {
         let d = bash(&lead, &cmd, &e.repo);
         let got = match &d {
             Decision::Allow => "allow",
-            Decision::Ask { reason } if !reason.contains("too many times") => "ask",
+            Decision::Ask { reason, .. } if !reason.contains("too many times") => "ask",
             _ => "other",
         };
         assert_eq!(got, want, "{cmd}: {d:?}");
@@ -2767,7 +2767,7 @@ fn builtins_that_evaluate_strings_are_judged() {
     let bypass = e.lead(&[], PermissionMode::BypassPermissions, false);
     let d = bash(&bypass, "unset \"a[$i]\"", &e.repo);
     assert!(
-        matches!(&d, Decision::Deny { reason } | Decision::Ask { reason }
+        matches!(&d, Decision::Deny { reason } | Decision::Ask { reason, .. }
             if reason.contains("Denied class (a variable name with a subscript Bash evaluates as code)")),
         "{d:?}"
     );

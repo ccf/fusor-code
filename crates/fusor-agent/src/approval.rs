@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 use fusor_policy::GrantScope;
+use fusor_protocol::AskClass;
 use fusor_protocol::journal::{AnswerSource, ApprovalRecord, RecordedAnswer, RecordedScope};
 use fusor_protocol::task::TaskId;
 use serde_json::Value;
@@ -24,6 +25,8 @@ pub struct ApprovalRequest {
     /// The policy's reason for asking.
     pub reason: String,
     pub asker: Asker,
+    /// Who may answer: the reviewer only for a reviewable ask (Ruling S1).
+    pub class: AskClass,
 }
 
 /// Who is asking.

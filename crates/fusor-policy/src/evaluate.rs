@@ -6,16 +6,17 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use fusor_config::PermissionSettings;
-use fusor_protocol::Decision;
+use fusor_protocol::{AskClass, Decision};
 use serde_json::Value;
 
 use crate::denied::{denied_class, git_args, is_denied_tool};
 use crate::lexer::lex;
 use crate::paths::{
-    ComponentGlob, FOLDS, configured_remotes, embedded_git_dir, expand_braces, expand_home,
-    file_negates_secret, fold_path, forms, glob_may_hit_secret, global_excludes, has_broken_link,
-    has_glob, has_unresolved_link, holds_secret, hooks_paths, in_git_dir, is_protected_path,
-    is_secret_path, looks_like_git_dir, negates_ignore, normalize, resolve, scan_for_secrets,
+    ComponentGlob, FOLDS, ListedScan, configured_remotes, embedded_git_dir, expand_braces,
+    expand_home, file_negates_secret, fold_path, forms, glob_may_hit_secret, global_excludes,
+    has_broken_link, has_glob, has_unresolved_link, holds_secret, hooks_paths, in_git_dir,
+    is_protected_path, is_secret_path, looks_like_git_dir, negates_ignore, normalize, resolve,
+    scan_for_listed, scan_for_secrets,
 };
 use crate::readonly::{grep_recurses, harmless_prefix, is_read_only};
 use crate::rule::{Rule, RuleError, RuleKind, parse_rule};
@@ -34,7 +35,8 @@ pub enum PermissionMode {
     Default,
     AcceptEdits,
     Plan,
-    /// Behaves as `Default` in M0.
+    /// As `Default`, except that an unattended run keeps a reviewable ask as an Ask, for
+    /// the reviewer to answer, and still denies a person ask (Rulings S1 and S2).
     Auto,
     DontAsk,
     BypassPermissions,
@@ -484,6 +486,41 @@ impl<'a> Ctx<'a> {
         })
     }
 
+    /// Whether a recursive read of `dir` may reach a path `.fusorignore` lists: `dir` is
+    /// listed, or a bounded scan below it finds a listed path or cannot finish (Rulings S1
+    /// and S13). With nothing listed the file system is not read.
+    fn listed_below(&self, dir: &Path) -> ListedScan {
+        let Some(m) = self.p.ignored.as_ref().filter(|m| !m.lists_nothing()) else {
+            return ListedScan::Clear;
+        };
+        if self.ignored(dir) {
+            return ListedScan::Found;
+        }
+        scan_for_listed(dir, &|f| m.is_ignored(f))
+    }
+
+    /// The first of `dirs` a recursive read of which may reach a listed path, and the
+    /// reason that makes it a person ask, for the command `c`.
+    fn listed_ask(&self, c: &SimpleCommand, dirs: &[PathBuf], how: &str) -> Option<String> {
+        let mut seen = std::collections::HashSet::new();
+        dirs.iter()
+            .filter(|d| seen.insert(normalize(d)))
+            .find_map(|d| match self.listed_below(d) {
+                ListedScan::Clear => None,
+                ListedScan::Found => Some(format!(
+                    "`{}` reads {} {how}, which holds a path listed in .fusorignore",
+                    show(c),
+                    d.display()
+                )),
+                ListedScan::Unfinished => Some(format!(
+                    "`{}` reads {} {how}, and whether it holds a path listed in .fusorignore \
+                     could not be checked (too deep, too large, unreadable, or a link out of it)",
+                    show(c),
+                    d.display()
+                )),
+            })
+    }
+
     /// Whether an ignore file with a `!` line that may re-include a secret applies to
     /// `dir`: in `dir` or any directory above it, in `.git/info/exclude` of a repository
     /// above it, or in the user's global excludes file. `rg` and `ag` may then read hidden
@@ -666,19 +703,46 @@ enum AskKind {
     NonLiteral,
     /// A protected path: bypass turns it into Allow only when someone is there.
     Protected,
+    /// A sidekick's Bash naming, or running in, a literal path outside its task directory
+    /// (Ruling S1). Every mode treats it as `Sticky`; it is kept apart so that a person's
+    /// approval of it may widen the sandbox (Ruling S21).
+    StickyOutside,
     /// The Denied class, an explicit ask rule, or a command the policy cannot read: no
     /// mode turns it into Allow.
     Sticky,
 }
 
+impl AskKind {
+    /// Whether an ask of this kind, alone, is one the reviewer may answer: one bypass
+    /// mode would allow (Ruling S1).
+    fn reviewable(self) -> bool {
+        matches!(self, AskKind::Plain | AskKind::NonLiteral)
+    }
+}
+
 enum Outcome {
     Allow,
     Ask(AskKind, String),
+    /// Every ask a Bash command raised, not yet combined: its class is decided over all
+    /// of them (Ruling S1). Never empty.
+    Asks(Vec<(AskKind, String)>),
     Deny(String),
 }
 
-/// Decides a tool call: Allow, Ask or Deny. When the policy is unattended, every Ask
-/// becomes a Deny whose reason starts with [`UNATTENDED_PREFIX`].
+/// Who may answer a tool call's asks: the reviewer only if the call is Bash and every ask
+/// is one bypass mode would allow; a person for anything else (Ruling S1).
+fn ask_class(tool: &str, asks: &[(AskKind, String)]) -> AskClass {
+    if tool == "Bash" && !asks.is_empty() && asks.iter().all(|(kind, _)| kind.reviewable()) {
+        AskClass::Reviewable
+    } else {
+        AskClass::Person
+    }
+}
+
+/// Decides a tool call: Allow, Ask or Deny. An Ask carries its class (Ruling S1). When the
+/// policy is unattended, every Ask becomes a Deny whose reason starts with
+/// [`UNATTENDED_PREFIX`], except a reviewable ask in `auto` mode, which stays an Ask for the
+/// reviewer (Ruling S2).
 pub fn evaluate(p: &Policy, call: &ToolCall) -> Decision {
     let cx = Ctx::new(p);
     let outcome = match call.tool {
@@ -700,11 +764,19 @@ pub fn evaluate(p: &Policy, call: &ToolCall) -> Decision {
         t if WORKER_TOOLS.contains(&t) && p.worker.is_some() => harness_tool(p, call),
         _ => other(p, call),
     };
-    let (kind, reason) = match outcome {
+    let asks = match outcome {
         Outcome::Allow => return Decision::Allow,
         Outcome::Deny(reason) => return Decision::Deny { reason },
-        Outcome::Ask(kind, reason) => (kind, reason),
+        Outcome::Ask(kind, reason) => vec![(kind, reason)],
+        Outcome::Asks(asks) => asks,
     };
+    // The class over every ask, before they are combined into one kind.
+    let class = ask_class(call.tool, &asks);
+    // The strongest kind decides the mode behaviour; among equals the last reason wins.
+    let (kind, reason) = asks
+        .into_iter()
+        .max_by_key(|(kind, _)| *kind)
+        .unwrap_or((AskKind::Sticky, "the policy raised an empty ask".into()));
     match p.mode {
         PermissionMode::DontAsk => {
             return Decision::Deny {
@@ -719,12 +791,13 @@ pub fn evaluate(p: &Policy, call: &ToolCall) -> Decision {
         }
         _ => {}
     }
-    if p.unattended {
+    let for_reviewer = p.mode == PermissionMode::Auto && class == AskClass::Reviewable;
+    if p.unattended && !for_reviewer {
         Decision::Deny {
             reason: format!("{UNATTENDED_PREFIX}{reason}"),
         }
     } else {
-        Decision::Ask { reason }
+        Decision::Ask { reason, class }
     }
 }
 
@@ -1199,6 +1272,52 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
         .find(|t| !cx.inside_root(t) && cx.holds_secret(t));
     for c in &cmds {
         let argv = strip_wrappers(&c.argv, Strip::All);
+        // A git command that prints file contents reads every path below what it names:
+        // its pathspecs when it gives them after `--`, otherwise the whole repository
+        // and the directories it runs in. A glob pathspec reads below its literal
+        // directories. Any listed path there makes it a person ask (Ruling S13).
+        if let Some((name, args)) = argv.split_first()
+            && basename(name) == "git"
+            && let Some(sub) = git_args(args).sub
+            && reads_git_content(&args[sub..])
+        {
+            // As a recursive reader's operand: a word known only at run time may name
+            // anything below its literal directories, or anything at all.
+            let literal = |w: &str| -> PathBuf {
+                let w = expand_home(w, &p.home).unwrap_or_else(|| w.to_owned());
+                if Path::new(&w)
+                    .components()
+                    .next()
+                    .is_some_and(|c| has_expansion(&c.as_os_str().to_string_lossy()))
+                {
+                    return PathBuf::from("/");
+                }
+                let w = if c.non_literal {
+                    dynamic_as_glob(&w)
+                } else {
+                    w
+                };
+                Path::new(&w)
+                    .components()
+                    .take_while(|c| !has_glob(&c.as_os_str().to_string_lossy()))
+                    .collect()
+            };
+            let pathspecs = args[sub + 1..]
+                .iter()
+                .position(|a| a == "--")
+                .is_some_and(|i| sub + 2 + i < args.len());
+            let mut read: Vec<PathBuf> = if pathspecs {
+                Vec::new()
+            } else {
+                rev_bases.clone()
+            };
+            for path in git_rev_paths(&c.argv) {
+                read.extend(rev_bases.iter().map(|b| b.join(literal(&path))));
+            }
+            if let Some(why) = cx.listed_ask(c, &read, "through git") {
+                asks.push((AskKind::Sticky, why));
+            }
+        }
         if let Some(top) = outside_top
             && let Some((name, args)) = argv.split_first()
             && basename(name) == "git"
@@ -1495,6 +1614,11 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                     ),
                 ));
             }
+            // A path `.fusorignore` lists, whatever pattern the reader filters its files
+            // by: only the directory read decides (Ruling S13).
+            if let Some(why) = cx.listed_ask(c, &dirs, "recursively") {
+                asks.push((AskKind::Sticky, why));
+            }
         }
         if c.non_literal || args_from_stdin(&c.argv) {
             // A run-time word in a Denied-class tool may be its denied subcommand, and a
@@ -1752,9 +1876,10 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     if let Some(reason) = brace_overflow {
         asks.push((AskKind::NonLiteral, reason));
     }
-    match asks.into_iter().max_by_key(|(kind, _)| *kind) {
-        Some((kind, reason)) => Outcome::Ask(kind, reason),
-        None => Outcome::Allow,
+    if asks.is_empty() {
+        Outcome::Allow
+    } else {
+        Outcome::Asks(asks)
     }
 }
 
@@ -3998,7 +4123,7 @@ fn worker_bash(
         }
         if let Some(cwd) = cwds.iter().find(|cwd| !w.inside_task(cwd)) {
             asks.push((
-                AskKind::Sticky,
+                AskKind::StickyOutside,
                 format!(
                     "`{}` runs in {}, outside the task directory",
                     show(c),
@@ -4020,7 +4145,7 @@ fn worker_bash(
                 });
             if let Some(path) = outside {
                 asks.push((
-                    AskKind::Sticky,
+                    AskKind::StickyOutside,
                     format!(
                         "`{}` names {}, outside the task directory",
                         show(c),

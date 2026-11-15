@@ -3,9 +3,9 @@ use std::time::Duration;
 use chrono::{TimeZone, Utc};
 use fusor_protocol::task::TaskId;
 use fusor_protocol::{
-    AgentRole, BlobRef, CacheTtl, ContentBlock, Decision, Effort, ErrorClass, LogEvent, Message,
-    ModelRef, ParentRef, ProviderId, RequestMeta, Role, SessionMeta, SessionOutcome, StopReason,
-    Usage,
+    AgentRole, AskClass, BlobRef, CacheTtl, ContentBlock, Decision, Effort, ErrorClass, LogEvent,
+    Message, ModelRef, ParentRef, ProviderId, RequestMeta, Role, SessionMeta, SessionOutcome,
+    StopReason, Usage,
 };
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
@@ -306,6 +306,7 @@ fn log_events_match_golden_lines() {
             input: json!({"command":"ls"}),
             decision: Decision::Ask {
                 reason: "shell".into(),
+                class: AskClass::Reviewable,
             },
         },
         LogEvent::ToolResult {
@@ -360,6 +361,49 @@ fn log_events_match_golden_lines() {
         assert_eq!(got, want, "{line}");
         assert_eq!(serde_json::to_string(&got).unwrap(), line);
     }
+}
+
+#[test]
+fn ask_without_class_parses_as_person() {
+    // A tool call as M0 and plan 1 logged it, before asks had a class.
+    let line = r#"{"type":"tool_call","id":"toolu_1","name":"Bash","input":{"command":"ls"},"decision":{"ask":{"reason":"shell"}}}"#;
+    let got: LogEvent = serde_json::from_str(line).unwrap();
+    let LogEvent::ToolCall { decision, .. } = got else {
+        panic!("{got:?}");
+    };
+    assert_eq!(
+        decision,
+        Decision::Ask {
+            reason: "shell".into(),
+            class: AskClass::Person,
+        }
+    );
+    // The bare decision too, and the class written now reads back.
+    let bare: Decision = serde_json::from_str(r#"{"ask":{"reason":"r"}}"#).unwrap();
+    assert!(matches!(
+        bare,
+        Decision::Ask {
+            class: AskClass::Person,
+            ..
+        }
+    ));
+    assert_eq!(AskClass::default(), AskClass::Person);
+    for class in [AskClass::Reviewable, AskClass::Person] {
+        let d = Decision::Ask {
+            reason: "r".into(),
+            class,
+        };
+        let text = serde_json::to_string(&d).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Decision>(&text).unwrap(),
+            d,
+            "{text}"
+        );
+    }
+    assert_eq!(
+        serde_json::to_value(AskClass::Reviewable).unwrap(),
+        json!("reviewable")
+    );
 }
 
 #[test]

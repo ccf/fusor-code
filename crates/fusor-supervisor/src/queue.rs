@@ -35,6 +35,7 @@ use fusor_agent::{Answer, ApprovalRequest, Asker, LeadEvent};
 use fusor_git::merge::{self, MergeOutcome};
 use fusor_git::task_fs::{self, create_private_dir};
 use fusor_git::{CheckoutFactory, GitError, HarnessRepo, TasksRoot, UserRepo, diff};
+use fusor_protocol::AskClass;
 use fusor_protocol::journal::{AnswerSource, ApprovalRecord, JournalEntry, RecordedAnswer};
 use fusor_protocol::plan::PlanEntry;
 use fusor_protocol::task::{
@@ -1062,6 +1063,8 @@ impl Supervisor {
                 paths.len()
             ),
             asker: Asker::Runtime { task: id },
+            // The merge-time approval of executable config is a person's (Ruling S3).
+            class: AskClass::Person,
         };
         let answered = tokio::select! {
             a = self.approver.ask(req) => a,
