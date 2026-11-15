@@ -2019,6 +2019,37 @@ pub(crate) fn pathspec_operands(sub: &str) -> bool {
     )
 }
 
+/// Whether `word`, an option of `sub`, certainly leaves the next word alone: an option on
+/// `sub`'s quiet list that takes no value, written in full; a cluster of such short
+/// flags, or one that ends in a flag whose value is attached; or `--name=value`. An
+/// option off the list, or an abbreviation, may take the next word as its value.
+pub(crate) fn takes_no_value(sub: &str, word: &str) -> bool {
+    let Some((o, _)) = quiet_opts(sub) else {
+        return false;
+    };
+    if let Some(long) = word.strip_prefix("--") {
+        return match long.split_once('=') {
+            Some((name, _)) => !name.is_empty(),
+            None => o.long.contains(&long),
+        };
+    }
+    let Some(body) = word.strip_prefix('-').filter(|b| !b.is_empty()) else {
+        return false;
+    };
+    for (k, flag) in body.char_indices() {
+        if o.attached.contains(flag) {
+            return true;
+        }
+        if o.valued.contains(flag) {
+            return k + flag.len_utf8() < body.len();
+        }
+        if !o.flags.contains(flag) {
+            return false;
+        }
+    }
+    true
+}
+
 /// A pathspec's magic, as git reads it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Magic {

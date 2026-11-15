@@ -7607,6 +7607,72 @@ mod fusorignore {
         }
     }
 
+    /// An option's value is not a pathspec: `git commit -m ':-)'` is decided as `git commit
+    /// -m x`. Only a word git certainly reads as a pathspec raises the unknown-magic ask;
+    /// where the parse cannot tell (an option the policy does not know may take the next
+    /// word), the path check the policy always made stands. Nothing is listed.
+    #[test]
+    fn an_option_value_is_not_a_pathspec() {
+        let fx = Fx::new();
+        add_docs(&fx);
+        for (p, cwd) in git_pair(&fx, PermissionMode::BypassPermissions, false, None) {
+            for cmd in [
+                "git commit -m ':-)'",
+                "git commit -am ':-)'",
+                "git commit -qm ':-)'",
+                "git commit --message ':-)'",
+                "git commit --mess ':-)'",
+                "git commit -m x --author ':_x'",
+                "git commit -m x --date ':-1'",
+                "git commit -F ':-)'",
+                "git commit -C ':-)'",
+                "git commit -c ':-)'",
+                "git commit --fixup ':-)'",
+                "git commit --squash ':-)'",
+                "git commit --cleanup ':-)' -m x",
+                "git commit --pathspec-from-file ':-)' -m x",
+                "git add --chmod ':-x' f",
+                "git clean -n -e ':_x'",
+                "git clean -n --exclude ':_x'",
+                "git ls-files -x ':_x'",
+                "git ls-files -X ':_x'",
+                "git ls-files --exclude ':_x'",
+                "git restore -s ':-x' f",
+                "git restore --source ':-x' f",
+                "git rm --pathspec-from-file ':-x'",
+            ] {
+                let d = decide(&p, "Bash", json!({ "command": cmd }), &cwd);
+                assert_eq!(d, Decision::Allow, "{}: {cmd}", cwd.display());
+            }
+            // Certainly pathspecs: after `--`, after an operand or a value, or after an
+            // option known to take no value.
+            for cmd in [
+                "git commit -m x ':-)'",
+                "git commit -m ':-)' ':-)'",
+                "git commit -mx ':-)'",
+                "git commit -m x -- ':-)'",
+                "git commit --amend --no-edit ':-)'",
+                "git commit -m x --allow-empty ':-)'",
+                "git add -A ':-x'",
+                "git add --all ':-x'",
+                "git add --chmod=+x ':-x'",
+                "git status -sb ':-x'",
+                "git status -uno ':-x'",
+                "git ls-files -s ':_x'",
+                "git rm -r ':-x'",
+                "git clean -n ':_x'",
+                "git restore --staged ':-x'",
+            ] {
+                let d = decide(&p, "Bash", json!({ "command": cmd }), &cwd);
+                assert_eq!(shape(&d), "ask-person", "{}: {cmd}: {d:?}", cwd.display());
+                assert!(
+                    matches!(&d, Decision::Ask { reason, .. } if reason.contains("magic")),
+                    "{cmd}: {d:?}"
+                );
+            }
+        }
+    }
+
     /// Git commands of every kind: quiet forms with their options and abbreviations,
     /// readers, unknown subcommands, global options, config keys and pathspecs that name
     /// nothing secret.
@@ -7749,6 +7815,18 @@ mod fusorignore {
         "git show :_config.yml",
         "git show :__init__.py",
         "git cat-file -p :_config.yml",
+        "git commit -m ':-)'",
+        "git commit --message ':-)'",
+        "git commit -m x --author ':_x'",
+        "git commit -F ':-)'",
+        "git commit -C ':-)'",
+        "git clean -n -e ':_x'",
+        "git ls-files -x ':_x'",
+        "git restore -s ':-x' f",
+        "git cherry-pick --continue",
+        "git rebase --skip",
+        "git config --no-includes --list",
+        "git remote get-url origin",
     ];
 
     /// Each shape for the lead and a sidekick, in default mode, attended bypass, unattended

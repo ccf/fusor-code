@@ -2644,7 +2644,16 @@ fn git_rev_paths(c: &SimpleCommand, vars: &[(String, Option<String>)]) -> Vec<Gi
     let mut out = Vec::new();
     let mut after_dashes = false;
     let content = crate::git::reads_content(args, vars);
+    // Whether a word before `--` is certainly an operand of a subcommand that reads its
+    // operands only as pathspecs: the word before it is no option, or an option known to
+    // leave the next word alone. Otherwise it may be an option's value (`commit -m ':-)'`).
+    let pathspec_only = crate::git::pathspec_operands(&args[sub]);
+    let mut prev: Option<&str> = None;
     for a in &args[sub + 1..] {
+        let operand = pathspec_only
+            && prev
+                .is_none_or(|w| !w.starts_with('-') || crate::git::takes_no_value(&args[sub], w));
+        prev = Some(a);
         if a == "--" && !after_dashes {
             after_dashes = true;
         } else if after_dashes || (content && !a.starts_with('-') && !a.contains(':')) {
@@ -2659,11 +2668,10 @@ fn git_rev_paths(c: &SimpleCommand, vars: &[(String, Option<String>)]) -> Vec<Gi
             out.push(match rest.split_once(':') {
                 Some(("0" | "1" | "2" | "3", path)) => plain(a, path.to_owned()),
                 // Read as a revision first: with magic git refuses, the index entry is
-                // the only reading that reads anything, and it is the old strip.
+                // the only reading that reads anything, and it is the old strip. So is
+                // a word that may be an option's value.
                 _ => match pathspec(a) {
-                    gp if gp.magic.unknown && !crate::git::pathspec_operands(&args[sub]) => {
-                        plain(a, gp.path)
-                    }
+                    gp if gp.magic.unknown && !operand => plain(a, gp.path),
                     gp => gp,
                 },
             });
