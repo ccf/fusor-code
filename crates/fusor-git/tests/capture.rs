@@ -1519,6 +1519,57 @@ fn capture_flags_a_new_file_whose_path_scans_as_a_secret() {
     );
 }
 
+/// A made-up PEM private key of `lines` body lines, split so this file holds no header, as
+/// its lines.
+fn fake_pem_lines(lines: usize) -> Vec<String> {
+    let mut out = vec![["-----BEGIN RSA ", "PRIVATE KEY-----"].concat()];
+    out.extend((0..lines).map(|i| format!("FAKEKEYLINE{i:04}{}", "Q".repeat(48))));
+    out.push(["-----END RSA ", "PRIVATE KEY-----"].concat());
+    out
+}
+
+#[test]
+fn capture_flags_an_edit_inside_a_key_the_base_holds() {
+    // An edit far from an existing key's header leaves a diff of its body lines with no
+    // header in it, so the diff's own redaction cannot find them: the capture scans the
+    // whole new blob, which still holds the header, and flags the file (Ruling S11), and
+    // the review packet withholds a flagged file's diff. Removing lines from the middle of
+    // the key does the same. Removing the header itself leaves a blob with no hit, so no
+    // flag: the removed header is then in the diff, and its redaction runs from there.
+    let key = fake_pem_lines(40);
+    let held = format!("{}\n", key.join("\n"));
+    let edit = |f: &dyn Fn(&mut Vec<String>)| {
+        let mut k = key.clone();
+        f(&mut k);
+        format!("{}\n", k.join("\n"))
+    };
+    let edited = edit(&|k| k[30] = format!("FAKEKEYEDITED{}", "R".repeat(48)));
+    let cut = edit(&|k| {
+        k.drain(20..26);
+    });
+    let headless = edit(&|k| {
+        k.remove(0);
+        k.remove(30);
+    });
+    for (name, text, flagged) in [
+        ("edited", &edited, true),
+        ("cut", &cut, true),
+        ("headless", &headless, false),
+    ] {
+        let env = setup(&[("keys/k.pem", 0o644, held.as_bytes())]);
+        env.write("keys/k.pem", text.as_bytes());
+        let c = env
+            .capture_scanned(Caps::default(), &Scanner::empty())
+            .unwrap();
+        let want = if flagged {
+            vec![("keys/k.pem".to_owned(), "private_key".to_owned())]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(secret_flags(&c), want, "{name}: {:?}", c.flags);
+    }
+}
+
 #[test]
 fn capture_does_not_flag_an_unchanged_file() {
     let key = fake_aws_key();
