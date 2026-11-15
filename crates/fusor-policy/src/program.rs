@@ -941,7 +941,8 @@ fn family_code(name: &str, args: &[String]) -> Option<InlineCode> {
             // it node runs the file after the `-e` code too.
             plain: "cvh",
             code_words: &["-pe", "--eval", "--print"],
-            code_longs: &["--eval", "--print"],
+            // `--print=CODE` still runs the file (found by the harness): doubt.
+            code_longs: &["--eval"],
             plain_words: &["--enable-source-maps", "--no-warnings"],
             ..exact(&[], false)
         }
@@ -991,7 +992,8 @@ fn bun_code(args: &[String]) -> InlineCode {
         &Options {
             code: "ep",
             code_words: &["--eval", "--print"],
-            code_longs: &["--eval", "--print"],
+            // Read as node reads it: `--print=CODE` is doubt.
+            code_longs: &["--eval"],
             ..exact(&[], false)
         },
         &args[from..],
@@ -1033,7 +1035,14 @@ fn read_options(o: &Options, args: &[String]) -> InlineCode {
             }
             break;
         }
+        // A code option before an option word takes no code from it: node's `-p --`
+        // runs the file (found by the harness).
+        let takes_code = |at: usize| args.get(at).is_some_and(|w| !w.starts_with('-'));
         if o.code_words.contains(&a.as_str()) {
+            if !takes_code(i + 1) {
+                doubt(&mut out, i + 1);
+                break;
+            }
             out.code.push(i + 1);
             i += 2;
             if o.code_ends_options {
@@ -1085,9 +1094,11 @@ fn read_options(o: &Options, args: &[String]) -> InlineCode {
                     } else {
                         sure = false;
                     }
-                } else {
+                } else if takes_code(i + 1) {
                     out.code.push(i + 1);
                     i += 1;
+                } else {
+                    sure = false;
                 }
                 took_code = true;
                 break;

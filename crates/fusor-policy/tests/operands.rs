@@ -248,6 +248,13 @@ fn an_uncertain_option_lists_every_later_word_as_run() {
         ("node --require=./v t.js", "v"),
         ("node --import=./v t.js", "v"),
         ("ruby -r./v.rb t.rb", "v.rb"),
+        // node's `-p`/`--print` before an option word takes no code, and node then runs
+        // the file; `--print=CODE` runs it too (found by the round-3 harness).
+        ("node -p -- t.js", "t.js"),
+        ("node -p --no-warnings t.js", "t.js"),
+        ("node --print --enable-source-maps t.js", "t.js"),
+        ("node --print -i t.js", "t.js"),
+        ("node --print=1 -- t.js", "t.js"),
     ] {
         let ops = operands(&d, command);
         assert!(runs(&ops, &d.cwd.join(script)), "`{command}`: {ops:?}");
