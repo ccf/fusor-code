@@ -57,7 +57,8 @@ pub struct Snapshot {
 /// 4. `.fusorignore` (Rulings S12 and S13): `ignore` is refreshed first, and a refresh that
 ///    fails fails the snapshot. A tracked path it lists keeps the base's entry, is never read
 ///    and is flagged `Filtered { attr: ".fusorignore" }`; an untracked one is left out, as an
-///    ignored file is.
+///    ignored file is. An untracked link whose target resolves, lexically in the tree, into a
+///    listed path is left out too ([`SessionIgnore::link_listed`]).
 ///
 /// A [`CaptureError`] is returned to the caller (Ruling 85).
 pub fn take(
@@ -127,6 +128,7 @@ pub fn take(
     // untracked file in a git-crypt directory) is left out and flagged, never streamed.
     let mut attrs = user.conversion_checker(&base)?;
     let listed = |p: &Path, is_dir: bool| ignore.matches_as_written(p, is_dir);
+    let links = |p: &Path, target: &Path| ignore.link_listed(user.root(), p, target);
     let c = capture_listed(
         h,
         user.root(),
@@ -140,6 +142,7 @@ pub fn take(
         &redefined,
         &Listed {
             matches: &listed,
+            links: &links,
             keep: &[],
             refuse: false,
         },
@@ -167,7 +170,8 @@ pub fn take(
 /// enough: the patterns only grow, but a link is resolved against the user's current tree, so
 /// a link dropped at checkout may no longer resolve into a listed path. A listed path, or a
 /// dropped one, found in `work` was made by the sidekick: it is left out and flagged
-/// `CaptureRefused`.
+/// `CaptureRefused`, as is a link whose target resolves, lexically in `work`, into a listed
+/// path ([`SessionIgnore::link_listed`]).
 #[allow(clippy::too_many_arguments)]
 pub fn capture_task(
     h: &HarnessRepo,
@@ -223,6 +227,7 @@ pub fn capture_task(
         dropped.extend(paths.iter().filter(|p| !checked_out.contains(*p)).cloned());
     }
     let listed = |p: &Path, is_dir: bool| ignore.matches_as_written(p, is_dir);
+    let links = |p: &Path, target: &Path| ignore.link_listed(work, p, target);
     capture_listed(
         h,
         work,
@@ -236,6 +241,7 @@ pub fn capture_task(
         &redefined,
         &Listed {
             matches: &listed,
+            links: &links,
             keep: &dropped,
             refuse: true,
         },

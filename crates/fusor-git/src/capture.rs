@@ -254,11 +254,18 @@ pub fn capture_with_attrs(
 /// listed in `.fusorignore`.
 pub(crate) type ListedFn<'a> = dyn Fn(&Path, bool) -> bool + 'a;
 
+/// Whether a link (its path relative to the tree's root, and its text) points into a path
+/// listed in `.fusorignore`.
+pub(crate) type LinkListedFn<'a> = dyn Fn(&Path, &Path) -> bool + 'a;
+
 /// What `.fusorignore` (Ruling S13) takes out of a capture.
 pub(crate) struct Listed<'a> {
     /// Whether a path is listed. A listed path the walk finds is left out, with every base
     /// entry under it kept, and never read.
     pub matches: &'a ListedFn<'a>,
+    /// Whether a link found in the tree points into a listed path: it is taken out as a
+    /// listed path is, so a new link never carries a listed path into a checkout or a landing.
+    pub links: &'a LinkListedFn<'a>,
     /// Base paths kept at their base entry without being read and without a flag: the paths
     /// a filtered checkout left out of the tree.
     pub keep: &'a [PathBuf],
@@ -400,6 +407,7 @@ fn run(
             .chain(listed_keep.iter().cloned())
             .collect(),
         listed: listed.map(|l| l.matches),
+        listed_link: listed.map(|l| l.links),
         listed_keep,
         listed_refuse: listed.is_some_and(|l| l.refuse),
         ignore,
@@ -896,6 +904,8 @@ struct Walker<'a, 'h> {
     keep: BTreeSet<Vec<u8>>,
     /// `.fusorignore`'s matcher, as written ([`Listed::matches`]).
     listed: Option<&'h ListedFn<'h>>,
+    /// [`Listed::links`].
+    listed_link: Option<&'h LinkListedFn<'h>>,
     /// [`Listed::keep`]: also in `keep`, and kept without a flag.
     listed_keep: BTreeSet<Vec<u8>>,
     /// [`Listed::refuse`].
@@ -1644,10 +1654,21 @@ impl Walker<'_, '_> {
             return Ok(());
         }
         // A `.fusorignore` path is never read (Ruling S13): what the base holds under it is
-        // kept, and one a sidekick made is flagged.
-        if let Some(listed) = self.listed
-            && listed(&path_buf(path), is_dir)
-        {
+        // kept, and one a sidekick made is flagged. A link is checked by its target too; only
+        // its text is read. A rule file (`.gitignore`, `.gitattributes`) that is listed was
+        // still read for its rules by `walk`: its content is never stored, only applied.
+        let listed_here = self
+            .listed
+            .is_some_and(|listed| listed(&path_buf(path), is_dir))
+            || (st.kind == Kind::Symlink
+                && match self.listed_link {
+                    Some(link) => {
+                        let target = dir.readlink(name)?;
+                        link(&path_buf(path), Path::new(OsStr::from_bytes(&target)))
+                    }
+                    None => false,
+                });
+        if listed_here {
             if self.listed_refuse {
                 self.refuse(path, LISTED_REASON);
             }

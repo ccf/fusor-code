@@ -14,6 +14,8 @@
 //! `matched_path_or_any_parents`). [`SessionIgnore::matches`] checks a path as written and
 //! again with its links resolved under the user root.
 
+use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -38,6 +40,9 @@ pub const USER_FILE: &str = "fusorignore";
 pub const MAX_FILE_BYTES: u64 = 1 << 20;
 /// The attribute a snapshot's `Filtered` flag names for a tracked listed path (Ruling S13).
 pub const ATTR: &str = ".fusorignore";
+/// The most links [`SessionIgnore::link_listed`] resolves for one link; past it the link is
+/// taken as listed.
+const MAX_LINK_HOPS: u32 = 40;
 
 /// A `.fusorignore` file that exists and could not be read safely: the run stops (`-p` exits
 /// 2), or the snapshot that refreshed fails.
@@ -167,6 +172,69 @@ impl SessionIgnore {
         })
     }
 
+    /// Whether the link at `link` (relative to `tree_root`, a tree laid out as the user's: the
+    /// user root or a task's `work/`), whose text is `target`, points into a listed path
+    /// (Ruling S13: a path is checked with its links resolved). The target is resolved
+    /// lexically in the tree: each component inside the tree is checked with `lstat` and, when
+    /// it is a link, replaced by its text, so no link is ever followed and no file is opened.
+    /// A path that leaves the tree is checked as [`SessionIgnore::matches`] checks an absolute
+    /// path. Broad: a link that resolves through more than [`MAX_LINK_HOPS`] links, or whose
+    /// text cannot be read, is taken as listed.
+    pub fn link_listed(&self, tree_root: &Path, link: &Path, target: &Path) -> bool {
+        if !self.has_patterns() {
+            return false;
+        }
+        let roots: Vec<PathBuf> = [
+            Some(tree_root.to_path_buf()),
+            fs::canonicalize(tree_root).ok(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let in_tree = |p: &Path| {
+            roots
+                .iter()
+                .find_map(|r| p.strip_prefix(r).ok().map(Path::to_path_buf))
+        };
+        let mut cur = tree_root.join(link.parent().unwrap_or(Path::new("")));
+        let mut pending: VecDeque<Step> = steps(target).into();
+        let mut hops = 0;
+        while let Some(step) = pending.pop_front() {
+            match step {
+                Step::Root => cur = PathBuf::from("/"),
+                Step::Up => {
+                    cur.pop();
+                }
+                Step::Name(n) => {
+                    let next = cur.join(&n);
+                    let inside = in_tree(&next).is_some_and(|r| !r.as_os_str().is_empty());
+                    if inside
+                        && fs::symlink_metadata(&next).is_ok_and(|m| m.file_type().is_symlink())
+                    {
+                        hops += 1;
+                        let Ok(text) = fs::read_link(&next) else {
+                            return true;
+                        };
+                        if hops > MAX_LINK_HOPS {
+                            return true;
+                        }
+                        for s in steps(&text).into_iter().rev() {
+                            pending.push_front(s);
+                        }
+                        continue;
+                    }
+                    cur = next;
+                }
+            }
+        }
+        match in_tree(&cur) {
+            Some(rel) => {
+                self.matches_as_written(&rel, false) || self.matches_as_written(&rel, true)
+            }
+            None => self.matches(&cur, false) || self.matches(&cur, true),
+        }
+    }
+
     /// The user root the files were first read from.
     pub fn user_root(&self) -> &Path {
         &self.user_root
@@ -248,6 +316,24 @@ impl SessionIgnore {
         let under = real.strip_prefix(&self.canonical_root).ok()?.to_path_buf();
         Some((under, is_dir))
     }
+}
+
+/// One step of a path being resolved by [`SessionIgnore::link_listed`].
+enum Step {
+    Root,
+    Up,
+    Name(OsString),
+}
+
+fn steps(p: &Path) -> Vec<Step> {
+    p.components()
+        .filter_map(|c| match c {
+            Component::RootDir | Component::Prefix(_) => Some(Step::Root),
+            Component::ParentDir => Some(Step::Up),
+            Component::Normal(n) => Some(Step::Name(n.to_owned())),
+            Component::CurDir => None,
+        })
+        .collect()
 }
 
 fn read_sources(user_root: &Path, fusor_dir: &Path) -> Result<Sources, FusorIgnoreError> {

@@ -607,3 +607,95 @@ fn capture_keeps_a_dropped_link_after_the_user_removes_its_target() {
         c.flags
     );
 }
+
+// ---- links into listed paths (PR bot round 1, finding 3) ----
+
+/// Whether `flags` hold a `CaptureRefused` for `path`.
+fn refused(flags: &[Flag], path: &str) -> bool {
+    flags
+        .iter()
+        .any(|f| matches!(f, Flag::CaptureRefused { path: p, .. } if p == Path::new(path)))
+}
+
+#[test]
+fn snapshot_leaves_out_an_untracked_link_into_a_listed_path() {
+    // A path is checked with its links resolved (Ruling S13), so a new link whose own name is
+    // not listed but whose target is stays out of the snapshot, as the listed path does. The
+    // target is resolved lexically in the tree: relative, absolute, through another link, and
+    // through a linked directory.
+    let env = setup(&[(".fusorignore", "private/\n"), ("private/key", "KEY\n")]);
+    let ig = env.load().unwrap();
+    fs::create_dir_all(env.dir.join("deep")).unwrap();
+    symlink("private", env.dir.join("alias")).unwrap();
+    symlink("../private/key", env.dir.join("deep/k")).unwrap();
+    symlink(env.dir.join("private/key"), env.dir.join("abs")).unwrap();
+    symlink("alias", env.dir.join("hop")).unwrap();
+    symlink("alias/key", env.dir.join("via")).unwrap();
+    symlink("loop-b", env.dir.join("loop-a")).unwrap();
+    symlink("loop-a", env.dir.join("loop-b")).unwrap();
+    symlink("README.md", env.dir.join("ok")).unwrap();
+    symlink("../src/lib.rs", env.dir.join("deep/ok")).unwrap();
+    let snap = env.snapshot(&ig).unwrap();
+    let paths = env.paths_at(&snap.commit);
+    for p in ["alias", "deep/k", "abs", "hop", "via", "loop-a", "loop-b"] {
+        assert!(!paths.contains(&PathBuf::from(p)), "{p}: {paths:?}");
+    }
+    for p in ["ok", "deep/ok"] {
+        assert!(paths.contains(&PathBuf::from(p)), "{p}: {paths:?}");
+    }
+    assert!(
+        !snap
+            .flags
+            .iter()
+            .any(|f| matches!(f, Flag::CaptureRefused { .. })),
+        "{:?}",
+        snap.flags
+    );
+}
+
+#[test]
+fn sidekick_created_link_into_a_listed_path_is_left_out_and_flagged() {
+    // In a task's `work/` the listed directory is absent, so the link is resolved lexically
+    // against `work/`; an absolute one may name the user's real file.
+    let env = setup(&[(".fusorignore", "private/\n"), ("private/key", "KEY\n")]);
+    let ig = env.load().unwrap();
+    let base = env.snapshot(&ig).unwrap().commit;
+    let drop = fusorignore::checkout_drops(&env.h, &base, Some(&ig)).unwrap();
+    let root = env.fx.root.join("tasks");
+    fs::create_dir_all(&root).unwrap();
+    let root = TasksRoot::open(&root).unwrap();
+    let pin = "refs/fusor/base/s1/t1";
+    let b =
+        FreshBorrower::build_filtered(&env.h, &root, &root.path().join("t1"), pin, &base, &drop)
+            .unwrap()
+            .hand_over();
+    let work = b.dir();
+    symlink("private", work.join("alias")).unwrap();
+    symlink(env.dir.join("private/key"), work.join("abs-user")).unwrap();
+    symlink(work.join("private/key"), work.join("abs-work")).unwrap();
+    symlink("src/../private/key", work.join("dots")).unwrap();
+    symlink("README.md", work.join("ok")).unwrap();
+    let c = snapshot::capture_task(
+        &env.h,
+        &env.user,
+        work,
+        &base,
+        "refs/fusor/capture/s1/t1/1",
+        Caps::default(),
+        &ig,
+        pin,
+    )
+    .unwrap();
+    let paths = env.paths_at(&c.commit);
+    for p in ["alias", "abs-user", "abs-work", "dots"] {
+        assert!(!paths.contains(&PathBuf::from(p)), "{p}: {paths:?}");
+        assert!(refused(&c.flags, p), "{p}: {:?}", c.flags);
+    }
+    assert!(paths.contains(&PathBuf::from("ok")), "{paths:?}");
+    assert!(!refused(&c.flags, "ok"), "{:?}", c.flags);
+    // The listed file itself is kept at its base entry.
+    assert_eq!(
+        env.blob_at(&c.commit, "private/key"),
+        env.blob_at(&base, "private/key")
+    );
+}
