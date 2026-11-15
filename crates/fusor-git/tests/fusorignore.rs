@@ -699,3 +699,28 @@ fn sidekick_created_link_into_a_listed_path_is_left_out_and_flagged() {
         env.blob_at(&base, "private/key")
     );
 }
+
+#[test]
+fn listed_gitignore_is_applied_but_never_stored() {
+    // PR bot round 1, finding 2: a listed rule file is read by the walk only to apply its
+    // rules. Its content never reaches the snapshot (the tracked file keeps `HEAD`'s blob),
+    // and its rules still keep the files it ignores out.
+    let env = setup(&[(".fusorignore", ".gitignore\n"), (".gitignore", "*.log\n")]);
+    let head_blob = env.blob_at(&env.head(), ".gitignore").unwrap();
+    let ig = env.load().unwrap();
+    fs::write(env.dir.join(".gitignore"), "*.log\n*.tmp\n# private note\n").unwrap();
+    for p in ["a.log", "b.tmp", "c.txt"] {
+        fs::write(env.dir.join(p), "x\n").unwrap();
+    }
+    let snap = env.snapshot(&ig).unwrap();
+    assert_eq!(env.blob_at(&snap.commit, ".gitignore"), Some(head_blob));
+    assert!(snap.flags.contains(&Flag::Filtered {
+        path: PathBuf::from(".gitignore"),
+        attr: ".fusorignore".into(),
+    }));
+    let paths = env.paths_at(&snap.commit);
+    assert!(paths.contains(&PathBuf::from("c.txt")), "{paths:?}");
+    for p in ["a.log", "b.tmp"] {
+        assert!(!paths.contains(&PathBuf::from(p)), "{p}: {paths:?}");
+    }
+}
