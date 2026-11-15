@@ -131,7 +131,7 @@ pub fn compute(
 }
 
 /// Whether `path` starts with `prefix`, component by component, comparing names folded as
-/// the protected paths fold them ([`crate::protected::fold_name`]).
+/// the protected paths fold them, in every form ([`crate::protected::same_name`]).
 fn starts_with_folded(path: &Path, prefix: &Path) -> bool {
     let mut p = path.components();
     prefix.components().all(|want| {
