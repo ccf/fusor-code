@@ -352,9 +352,13 @@ impl Supervisor {
             base.clone(),
             self.limits.capture,
         );
-        let (ignore, pin) = (self.fusorignore.clone(), self.base_pin(id));
+        let (ignore, pin, scanner) = (
+            self.fusorignore.clone(),
+            self.base_pin(id),
+            self.scanner.clone(),
+        );
         let captured = blocking(move || {
-            snapshot::capture_task(&h, &user, &work, &b, &to_ref, caps, &ignore, &pin)
+            snapshot::capture_task(&h, &user, &work, &b, &to_ref, caps, &ignore, &pin, &scanner)
                 .map_err(|e| e.to_string())
         })
         .await
@@ -371,6 +375,7 @@ impl Supervisor {
                 let head = cap.commit.clone();
                 if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
                     t.head = Some(head.clone());
+                    t.head_flags = cap.flags.clone();
                 }
                 // The capture's own flags stay whatever happens to the rest.
                 flags = cap.flags.clone();

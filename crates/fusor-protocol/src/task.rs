@@ -413,6 +413,11 @@ pub enum HunkReason {
 pub struct Omitted {
     pub path: PathBuf,
     pub lines: u32,
+    /// Why its diff is withheld everywhere, from `ReadDiff` and the stored diff too: the kind
+    /// of the flag that withholds it (`secret_content`, Ruling S11), never what it holds.
+    /// `None` for a file left out only for size or kind, which `ReadDiff` still reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// The kinds of protected path.
@@ -470,6 +475,14 @@ pub enum Flag {
     },
     SecretName {
         path: PathBuf,
+    },
+    /// A changed or new blob of a capture holds a secret the scanner finds (Ruling S11):
+    /// `kind` is the first hit's rule name or variable name, never the value. On the wire it
+    /// is `secret_kind`, since `kind` is the flag's own tag.
+    SecretContent {
+        path: PathBuf,
+        #[serde(rename = "secret_kind")]
+        kind: String,
     },
     Symlink {
         path: PathBuf,

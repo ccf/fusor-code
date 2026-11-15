@@ -146,6 +146,8 @@ pub fn take(
             keep: &[],
             refuse: false,
         },
+        // The user's own tree: nothing in it lands through a snapshot, so it is not scanned.
+        None,
     )?;
     Ok(Snapshot {
         commit: c.commit,
@@ -172,6 +174,10 @@ pub fn take(
 /// dropped one, found in `work` was made by the sidekick: it is left out and flagged
 /// `CaptureRefused`, as is a link whose target resolves, lexically in `work`, into a listed
 /// path ([`SessionIgnore::link_listed`]).
+///
+/// Every blob the capture streams is scanned with `scanner`, and one holding a secret is
+/// flagged [`Flag::SecretContent`] (Ruling S11). A listed or dropped path is never read, so
+/// never scanned.
 #[allow(clippy::too_many_arguments)]
 pub fn capture_task(
     h: &HarnessRepo,
@@ -182,6 +188,7 @@ pub fn capture_task(
     caps: Caps,
     ignore: &SessionIgnore,
     pin: &str,
+    scanner: &fusor_secrets::Scanner,
 ) -> Result<crate::capture::Capture, CaptureError> {
     let entries = h.ls_tree(base)?;
     let mut redefined = BTreeSet::new();
@@ -245,5 +252,6 @@ pub fn capture_task(
             keep: &dropped,
             refuse: true,
         },
+        Some(scanner),
     )
 }

@@ -38,6 +38,10 @@ pub(crate) struct Task {
     pub cancel: CancellationToken,
     /// The last capture commit.
     pub head: Option<GitSha>,
+    /// The flags of `head`'s capture, set with it, so `ReadDiff` withholds the files they
+    /// flag `SecretContent` from the moment `head` is readable (Ruling S11): `flags` holds
+    /// the last result's, which a later capture's result replaces only when it is delivered.
+    pub head_flags: Vec<fusor_protocol::task::Flag>,
     /// The task's share of the step's budget (Ruling 57).
     pub share: Arc<SpendMeter>,
     /// The task's marker, held open until its last reap (Ruling 73).

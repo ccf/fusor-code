@@ -1223,6 +1223,18 @@ mod tests {
     }
 
     #[test]
+    fn a_secret_content_flag_names_its_kind_and_path() {
+        let t = flag_text(&Flag::SecretContent {
+            path: "src/config.rs".into(),
+            kind: "aws_access_key_id".into(),
+        });
+        assert_eq!(
+            t,
+            "secret content src/config.rs (secret_kind: aws_access_key_id)"
+        );
+    }
+
+    #[test]
     fn a_listed_hold_escapes_its_paths() {
         let mut found = Found::default();
         let id: SessionId = "01a1c359-100f-733b-a26c-b7b62539dd4b".parse().unwrap();

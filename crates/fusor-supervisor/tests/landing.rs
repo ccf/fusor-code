@@ -452,6 +452,40 @@ async fn symlink_and_mode_change_hold_attended() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn secret_content_holds_an_attended_landing() {
+    // Ruling S11: a new file holding a made-up AWS key (split, so this file holds none) is
+    // flagged by the capture, and the flag holds its landing until a person settles it.
+    let h = H::new(Opts::default()).await;
+    let key = ["AKIA", "FAKEEXAMPLE00000"].concat();
+    let content = format!("pub const KEY: &str = \"{key}\";\n");
+    merge(&h, "t1", &[("src/config.rs", &content)]).await;
+    let ev = safe_point(&h).await;
+    let flag = Flag::SecretContent {
+        path: "src/config.rs".into(),
+        kind: "aws_access_key_id".into(),
+    };
+    let HoldReason::Flagged(flags) = held(&h, 1) else {
+        panic!()
+    };
+    assert_eq!(flags, vec![flag]);
+    assert_eq!(user_file(&h, "src/config.rs"), None);
+    // The lead's landing event names the path and the kind, inside the envelope, and never
+    // the value.
+    assert!(
+        ev.contains("landing=\"L1\" state=\"held\" reason=\"flagged\""),
+        "{ev}"
+    );
+    let (inside, _) = split_envelopes(&ev);
+    assert!(inside.contains("\"kind\":\"secret_content\""), "{ev}");
+    assert!(inside.contains("\"path\":\"src/config.rs\""), "{ev}");
+    assert!(
+        inside.contains("\"secret_kind\":\"aws_access_key_id\""),
+        "{ev}"
+    );
+    assert!(!ev.contains(&key), "{ev}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn held_and_tree_moved_landings_notify_the_lead() {
     // Held: the event names the landing and the reason; the flagged path is enveloped.
     let h = H::new(Opts::default()).await;

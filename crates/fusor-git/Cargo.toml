@@ -11,6 +11,7 @@ caseless.workspace = true
 fastrand.workspace = true
 ignore.workspace = true
 fusor-protocol.workspace = true
+fusor-secrets.workspace = true
 libc.workspace = true
 sha1.workspace = true
 sha2.workspace = true

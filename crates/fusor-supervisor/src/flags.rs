@@ -169,6 +169,7 @@ pub fn paths_of(flag: &Flag) -> Vec<&Path> {
         | Flag::OutsideBrief { path }
         | Flag::InTreeProgram { path, .. }
         | Flag::SecretName { path }
+        | Flag::SecretContent { path, .. }
         | Flag::Symlink { path }
         | Flag::ModeChange { path }
         | Flag::LockfileChanged { path }

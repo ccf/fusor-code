@@ -758,10 +758,16 @@ impl Supervisor {
             dir.join("work"),
             self.limits.capture,
         );
-        let (ignore, pin) = (self.fusorignore.clone(), self.base_pin(id));
+        let (ignore, pin, scanner) = (
+            self.fusorignore.clone(),
+            self.base_pin(id),
+            self.scanner.clone(),
+        );
         let r = blocking(move || {
-            snapshot::capture_task(&h, &user, &work, &base, &to_ref, caps, &ignore, &pin)
-                .map_err(|e| e.to_string())
+            snapshot::capture_task(
+                &h, &user, &work, &base, &to_ref, caps, &ignore, &pin, &scanner,
+            )
+            .map_err(|e| e.to_string())
         })
         .await
         .unwrap_or_else(|| Err("the capture task panicked".into()));
@@ -769,6 +775,7 @@ impl Supervisor {
             Ok(c) => {
                 if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
                     t.head = Some(c.commit);
+                    t.head_flags = c.flags;
                 }
                 None
             }

@@ -521,6 +521,38 @@ async fn approve_exec_config_lands_exec_config_but_still_holds_removed_test() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn secret_content_holds_the_final_landing_even_with_approve_exec_config() {
+    // Ruling S11: `--approve-exec-config` approves the build script, never a secret, so the
+    // Final is held for the secret alone and nothing it covers lands.
+    let h = p_run(Repo::new(), LandMode::InPlace, true, &[]).await;
+    let key = ["AKIA", "FAKEEXAMPLE00000"].concat();
+    let content = format!("pub const KEY: &str = \"{key}\";\n");
+    merge(
+        &h,
+        "t1",
+        &[("build.rs", "fn main() {}\n"), ("src/config.rs", &content)],
+        &[],
+        &[],
+        &brief_for(&["src/config.rs", "build.rs"]),
+    )
+    .await;
+    assert!(end_turn(&h).await.is_none());
+    match state(&h, 1) {
+        LandingState::Held(HoldReason::Flagged(f)) => assert_eq!(
+            f,
+            vec![Flag::SecretContent {
+                path: "src/config.rs".into(),
+                kind: "aws_access_key_id".into()
+            }]
+        ),
+        other => panic!("the Final is {other:?}"),
+    }
+    assert_eq!(user_file(&h, "src/config.rs"), None);
+    assert_eq!(user_file(&h, "build.rs"), None);
+    assert!(end(&h, RunEnd::Done).await.needs_you());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_refused_final_needs_you_and_is_journalled() {
     // Carried item 3: a commit on the integration branch that no recorded merge, sync or
     // revert explains refuses the Final, with nothing queued; the run needs a person, and

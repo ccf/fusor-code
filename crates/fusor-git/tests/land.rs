@@ -2778,6 +2778,7 @@ fn a_task_root_directory_named_as_an_attributes_alias_never_fails_its_capture() 
         Caps::default(),
         &env.ignore(),
         "refs/fusor/base/s1/t1",
+        &fusor_secrets::Scanner::empty(),
     )
     .unwrap();
     let tree = env.tree(&c.tree);

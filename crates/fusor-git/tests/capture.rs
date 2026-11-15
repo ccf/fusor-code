@@ -17,6 +17,7 @@ use fusor_git::{
     TasksRoot, UserRepo, capture, capture_with_hook,
 };
 use fusor_protocol::task::{Flag, GitSha};
+use fusor_secrets::{KnownSecrets, Scanner};
 
 const REF: &str = "refs/fusor/capture/s1/t1/1";
 
@@ -96,6 +97,10 @@ impl Env {
     }
 
     fn capture_caps(&self, caps: Caps) -> Result<Capture, CaptureError> {
+        self.capture_scanned(caps, &Scanner::empty())
+    }
+
+    fn capture_scanned(&self, caps: Caps, scanner: &Scanner) -> Result<Capture, CaptureError> {
         capture(
             &self.h,
             &self.dir,
@@ -105,6 +110,7 @@ impl Env {
             &BTreeMap::new(),
             caps,
             "capture\n",
+            scanner,
         )
     }
 
@@ -500,6 +506,7 @@ fn extra_patterns_outrank_the_tree_s_own_rules() {
         &BTreeMap::new(),
         Caps::default(),
         "m",
+        &Scanner::empty(),
     )
     .unwrap();
     assert!(!paths(&c, &env).iter().any(|p| p.starts_with(".fusor-")));
@@ -734,6 +741,7 @@ fn gitlink_dir_is_not_entered() {
         &BTreeMap::new(),
         Caps::default(),
         "m",
+        &Scanner::empty(),
     )
     .unwrap();
     let t = env.tree(&c.tree);
@@ -761,6 +769,7 @@ fn keep_base_paths_keep_base_and_are_never_read() {
         &keep,
         Caps::default(),
         "m",
+        &Scanner::empty(),
     )
     .unwrap();
     let base = env.tree(&env.base_tree());
@@ -840,6 +849,7 @@ fn sha256_harness_repo_captures_correctly() {
         &BTreeMap::new(),
         Caps::default(),
         "m",
+        &Scanner::empty(),
     )
     .unwrap();
     assert_eq!(env.blob(&c.tree, "a.txt"), b"b\n");
@@ -928,7 +938,8 @@ fn a_ref_outside_refs_fusor_is_refused() {
                 &env.src(),
                 &BTreeMap::new(),
                 Caps::default(),
-                "m"
+                "m",
+                &Scanner::empty(),
             )
             .is_err(),
             "{bad:?}"
@@ -1238,6 +1249,7 @@ fn capture_keep(env: &Env, keep: &BTreeMap<PathBuf, String>) -> Capture {
         keep,
         Caps::default(),
         "m",
+        &Scanner::empty(),
     )
     .unwrap()
 }
@@ -1420,4 +1432,176 @@ fn an_unreadable_root_gitignore_fails_the_capture_with_its_reason() {
         other => panic!("{other:?}"),
     }
     assert!(!env.ref_exists());
+}
+
+// ---- secret content (Ruling S11) ----
+
+/// A made-up AWS access key ID, split as fusor-secrets' fixtures are so this file holds none.
+fn fake_aws_key() -> String {
+    ["AKIA", "FAKEEXAMPLE00000"].concat()
+}
+
+/// The `SecretContent` flags of `c`, as `(path, kind)`, sorted.
+fn secret_flags(c: &Capture) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = c
+        .flags
+        .iter()
+        .filter_map(|f| match f {
+            Flag::SecretContent { path, kind } => {
+                Some((path.to_string_lossy().into_owned(), kind.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn capture_flags_a_new_file_holding_a_secret() {
+    let env = setup(&[]);
+    let key = fake_aws_key();
+    let known = "made-up-known-value-0042";
+    env.write(
+        "src/config.rs",
+        format!("pub const KEY: &str = \"{key}\";\n").as_bytes(),
+    );
+    // A changed tracked file is scanned as it streams, and so is a new link's target.
+    env.write("src/lib.rs", format!("// {known}\n").as_bytes());
+    symlink(&key, env.dir.join("link")).unwrap();
+    // A key that straddles the capture's 1 MiB read chunk is still found.
+    let mut big = vec![b'\n'; (1 << 20) - 8];
+    big.extend_from_slice(key.as_bytes());
+    big.push(b'\n');
+    env.write("big.txt", &big);
+    env.write("plain.txt", b"nothing to see here\n");
+    let env_vars = BTreeMap::from([("MY_API_TOKEN".to_owned(), known.to_owned())]);
+    let scanner = Scanner::new(KnownSecrets::from_env(&env_vars, &[]));
+    let c = env.capture_scanned(Caps::default(), &scanner).unwrap();
+    let aws = "aws_access_key_id".to_owned();
+    assert_eq!(
+        secret_flags(&c),
+        vec![
+            ("big.txt".into(), aws.clone()),
+            ("link".into(), aws.clone()),
+            ("src/config.rs".into(), aws.clone()),
+            ("src/lib.rs".into(), "MY_API_TOKEN".into()),
+        ],
+        "{:?}",
+        c.flags
+    );
+    // A flag names the kind, never the value.
+    let shown = format!("{:?}", c.flags);
+    assert!(!shown.contains(&key) && !shown.contains(known), "{shown}");
+    // The flag holds the landing; the capture itself keeps the bytes as written.
+    assert_eq!(
+        env.blob(&c.tree, "src/config.rs"),
+        format!("pub const KEY: &str = \"{key}\";\n").into_bytes()
+    );
+}
+
+#[test]
+fn capture_flags_a_new_file_whose_path_scans_as_a_secret() {
+    // A path holding a PEM header swallows its file's part of a redacted diff, so the
+    // review packet cannot show what it holds: the path is flagged, and the landing held.
+    let env = setup(&[]);
+    let name = format!("keys/{}", ["-----BEGIN RSA ", "PRIVATE KEY-----"].concat());
+    env.write(&name, b"let x = run_anything();\n");
+    env.write("plain.txt", b"nothing to see here\n");
+    let c = env
+        .capture_scanned(Caps::default(), &Scanner::empty())
+        .unwrap();
+    assert_eq!(
+        secret_flags(&c),
+        vec![(name.clone(), "private_key".to_owned())],
+        "{:?}",
+        c.flags
+    );
+}
+
+/// A made-up PEM private key of `lines` body lines, split so this file holds no header, as
+/// its lines.
+fn fake_pem_lines(lines: usize) -> Vec<String> {
+    let mut out = vec![["-----BEGIN RSA ", "PRIVATE KEY-----"].concat()];
+    out.extend((0..lines).map(|i| format!("FAKEKEYLINE{i:04}{}", "Q".repeat(48))));
+    out.push(["-----END RSA ", "PRIVATE KEY-----"].concat());
+    out
+}
+
+#[test]
+fn capture_flags_an_edit_inside_a_key_the_base_holds() {
+    // An edit far from an existing key's header leaves a diff of its body lines with no
+    // header in it, so the diff's own redaction cannot find them: the capture scans the
+    // whole new blob, which still holds the header, and flags the file (Ruling S11), and
+    // the review packet withholds a flagged file's diff. Removing lines from the middle of
+    // the key does the same. Removing the header itself leaves a blob with no hit, so no
+    // flag: the removed header is then in the diff, and its redaction runs from there.
+    let key = fake_pem_lines(40);
+    let held = format!("{}\n", key.join("\n"));
+    let edit = |f: &dyn Fn(&mut Vec<String>)| {
+        let mut k = key.clone();
+        f(&mut k);
+        format!("{}\n", k.join("\n"))
+    };
+    let edited = edit(&|k| k[30] = format!("FAKEKEYEDITED{}", "R".repeat(48)));
+    let cut = edit(&|k| {
+        k.drain(20..26);
+    });
+    let headless = edit(&|k| {
+        k.remove(0);
+        k.remove(30);
+    });
+    for (name, text, flagged) in [
+        ("edited", &edited, true),
+        ("cut", &cut, true),
+        ("headless", &headless, false),
+    ] {
+        let env = setup(&[("keys/k.pem", 0o644, held.as_bytes())]);
+        env.write("keys/k.pem", text.as_bytes());
+        let c = env
+            .capture_scanned(Caps::default(), &Scanner::empty())
+            .unwrap();
+        let want = if flagged {
+            vec![("keys/k.pem".to_owned(), "private_key".to_owned())]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(secret_flags(&c), want, "{name}: {:?}", c.flags);
+    }
+}
+
+#[test]
+fn capture_does_not_flag_an_unchanged_file() {
+    let key = fake_aws_key();
+    let held = format!("aws_access_key_id = {key}\n");
+    let env = setup(&[("fixtures/creds.txt", 0o644, held.as_bytes())]);
+    // The base already holds the secret: an unchanged file is never streamed, so never
+    // flagged, while another file changes around it.
+    env.write("README.md", b"edited\n");
+    let c = env.capture();
+    assert_eq!(
+        secret_flags(&c),
+        Vec::<(String, String)>::new(),
+        "{:?}",
+        c.flags
+    );
+    // A file over the per-file cap is never read, so never scanned: it is `Oversize` only.
+    // A fresh repository: a second capture to the same ref, a second later, is not a
+    // fast-forward of the first, and fast-import refuses it.
+    let env = setup(&[("fixtures/creds.txt", 0o644, held.as_bytes())]);
+    env.write("huge.txt", format!("{key}\n{}", "x".repeat(200)).as_bytes());
+    let caps = Caps {
+        per_file: 100,
+        ..Caps::default()
+    };
+    let c = env.capture_scanned(caps, &Scanner::empty()).unwrap();
+    assert_eq!(
+        secret_flags(&c),
+        Vec::<(String, String)>::new(),
+        "{:?}",
+        c.flags
+    );
+    assert!(c.flags.contains(&Flag::Oversize {
+        path: "huge.txt".into()
+    }));
 }

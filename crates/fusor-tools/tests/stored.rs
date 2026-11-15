@@ -321,3 +321,86 @@ fn stored_get_misses_unknown_blobs() {
     let blobs = StoredBlobs::default();
     assert_eq!(blobs.get("0".repeat(64).as_str()), None);
 }
+
+#[tokio::test]
+async fn private_key_straddling_a_page_boundary_is_redacted_on_both_pages() {
+    // A key cut by a page boundary leaks its later lines if each page is redacted alone: the
+    // second page holds only base64 lines, with no header to start from. ReadStored redacts
+    // the blob as one stream before it is paged, so no page holds any of the key's lines.
+    use fusor_tools::envelope::{Cursor, PAGE_RESERVE, page};
+    let cap = 5_000;
+    let budget = page_cap(cap) - PAGE_RESERVE;
+    let header = ["-----BEGIN RSA ", "PRIVATE KEY-----"].concat();
+    let footer = ["-----END RSA ", "PRIVATE KEY-----"].concat();
+    let body: Vec<String> = (0..60)
+        .map(|i| format!("FAKEKEYLINE{i:04}{}", "Q".repeat(48)))
+        .collect();
+    // Filler that ends exactly where the header's line ends page 1.
+    let room = budget - header.len() - 1;
+    let line = "f".repeat(49) + "\n";
+    let mut filler = line.repeat(room / line.len());
+    filler.push_str(&"g".repeat(room - filler.len() - 1));
+    filler.push('\n');
+    let text = format!(
+        "{filler}{header}\n{}\n{footer}\nafter the key\n",
+        body.join("\n")
+    );
+    let raw_first = page(&text, Cursor { line: 1, column: 0 }, budget);
+    assert!(raw_first.text.ends_with(&format!("{header}\n")));
+    assert!(raw_first.next.is_some());
+
+    let (f, blobs) = labelled_fixture(cap);
+    let r = labelled(&f, &blobs, text.as_bytes(), "transcript");
+    let pages = follow(&f, &r, "transcript", page_cap(cap)).await;
+    assert!(pages.len() >= 2, "{} pages", pages.len());
+    for (i, p) in pages.iter().enumerate() {
+        assert!(!p.body.contains("PRIVATE KEY"), "page {i}: {}", p.body);
+        for l in &body {
+            assert!(!p.body.contains(l.as_str()), "page {i} holds {l}");
+        }
+    }
+    let joined: String = pages.iter().map(|p| p.body.as_str()).collect();
+    assert_eq!(
+        joined,
+        format!("{filler}[redacted: private_key]\nafter the key\n")
+    );
+    // An unlabelled blob is read through the same redaction, numbered. Its bytes differ from
+    // the labelled blob's, so it is recorded with no label rather than taking that one.
+    let plain = format!("{text}unlabelled\n");
+    let r = f.store.put_blob(&f.ctx.lock, plain.as_bytes()).unwrap();
+    blobs.remember(&r);
+    assert_eq!(blobs.get(&r.sha256), Some((r.clone(), None)));
+    // From the line after the header: raw, that line is the key's first base64 line.
+    let header_line = filler.lines().count() + 1;
+    let out = f
+        .call(
+            "ReadStored",
+            json!({"pointer": r.to_string(), "offset": header_line + 1}),
+        )
+        .await;
+    assert!(!out.is_error, "{out:?}");
+    assert!(!out.content.contains("<untrusted"), "{}", out.content);
+    assert!(!out.content.contains("PRIVATE KEY"), "{}", out.content);
+    for l in &body {
+        assert!(!out.content.contains(l.as_str()), "holds {l}");
+    }
+    assert!(
+        out.content
+            .contains(&format!("{:>6}\tafter the key\n", header_line + 1)),
+        "{}",
+        out.content
+    );
+    let out = f
+        .call("ReadStored", json!({"pointer": r.to_string()}))
+        .await;
+    assert!(!out.is_error, "{out:?}");
+    assert!(
+        out.content
+            .contains(&format!("{header_line:>6}\t[redacted: private_key]\n")),
+        "{}",
+        out.content
+    );
+    for l in &body {
+        assert!(!out.content.contains(l.as_str()), "holds {l}");
+    }
+}

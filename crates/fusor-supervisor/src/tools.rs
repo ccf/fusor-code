@@ -680,9 +680,9 @@ impl ReadDiffTool {
             column: num("start_column").unwrap_or(0),
         };
         let end = num("end_line");
-        let (base, head) = self.0.diff_range(task).map_err(ToolOutput::error)?;
+        let (base, head, flags) = self.0.diff_range(task).map_err(ToolOutput::error)?;
         let budget = page_cap(ctx.cap_chars()) - PAGE_RESERVE;
-        let h = self.0.harness().clone();
+        let (h, scanner) = (self.0.harness().clone(), self.0.scanner.clone());
         let page = tokio::task::spawn_blocking(move || {
             crate::packet::read_diff(
                 &h,
@@ -692,6 +692,8 @@ impl ReadDiffTool {
                 from,
                 end,
                 budget,
+                &scanner,
+                &flags,
             )
         })
         .await
@@ -713,6 +715,13 @@ impl ReadDiffTool {
                 Err(_) => ToolOutput::error(withheld_notice("diff")),
             }
         })?;
+        // The note names neither the path nor the content: both are the sidekick's.
+        if let Some(kind) = &page.withheld {
+            return Ok(ToolOutput::ok(format!(
+                "[fusor: {task}'s diff of that path is withheld: the capture flagged it \
+                 {kind}, so no part of it is shown (Ruling S11); the landing waits for a person]"
+            )));
+        }
         if page.text.is_empty() {
             return Ok(ToolOutput::ok(format!(
                 "[fusor: {task}'s diff has nothing for that path from that position]"

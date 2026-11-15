@@ -1004,6 +1004,7 @@ impl Supervisor {
             // can be kept for it (Greptile PRRT_kwDOVnmkic63ELNE).
             t.delivered = false;
             t.head = None;
+            t.head_flags = Vec::new();
             t.checked = None;
         }
         // A rebased range a lead reviewed (Task 17) describes no new work or capture.
@@ -1244,6 +1245,7 @@ impl Supervisor {
                 dir: self.task_dir(id),
                 cancel: self.cancel.child_token(),
                 head: None,
+                head_flags: Vec::new(),
                 share: Arc::new(SpendMeter::new(share, Some(step_meter))),
                 mark: None,
                 claimed_at: SystemTime::now(),
@@ -2166,9 +2168,13 @@ impl Supervisor {
                 base.clone(),
                 self.limits.capture,
             );
-            let (ignore, pin) = (self.fusorignore.clone(), self.base_pin(id));
+            let (ignore, pin, scanner) = (
+                self.fusorignore.clone(),
+                self.base_pin(id),
+                self.scanner.clone(),
+            );
             let r = blocking(move || -> Result<fusor_git::Capture, String> {
-                snapshot::capture_task(&h, &user, &work, &b, &to_ref, caps, &ignore, &pin)
+                snapshot::capture_task(&h, &user, &work, &b, &to_ref, caps, &ignore, &pin, &scanner)
                     .map_err(|e| e.to_string())
             })
             .await
@@ -2204,6 +2210,7 @@ impl Supervisor {
         let head = cap.commit.clone();
         if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
             t.head = Some(head.clone());
+            t.head_flags = cap.flags.clone();
         }
         let computed = self
             .compute_flags(&base, &head, &brief, cap.flags.clone())
@@ -2345,15 +2352,16 @@ impl Supervisor {
             let _ = self.append(&mut st, &JournalEntry::SampleDraw { task: id, drawn });
             drawn
         };
-        let (h, b, hd, br, fl, lim) = (
+        let (h, b, hd, br, fl, lim, sc) = (
             self.harness.clone(),
             base.clone(),
             head.clone(),
             brief.clone(),
             flags.to_vec(),
             self.limits.clone(),
+            self.scanner.clone(),
         );
-        let built = blocking(move || packet::build(&h, &b, &hd, &br, &fl, sample, &lim))
+        let built = blocking(move || packet::build(&h, &b, &hd, &br, &fl, sample, &lim, &sc))
             .await
             .unwrap_or_else(|| {
                 Err(PacketError::Git(GitError::Refused(
@@ -2810,17 +2818,21 @@ impl Supervisor {
             let (added, removed) = p.diffstat.iter().fold((0u64, 0u64), |(a, r), d| {
                 (a + u64::from(d.added), r + u64::from(d.removed))
             });
+            let withheld = p.omitted.iter().filter(|o| o.reason.is_some()).count();
+            let readable = p.omitted.len() - withheld;
             header.push_str(&format!(
-                "changed files: {} (+{added} -{removed}); packet: {}{}\n",
+                "changed files: {} (+{added} -{removed}); packet: {}{}{}\n",
                 p.diffstat.len(),
                 if p.full { "full" } else { "partial" },
-                if p.omitted.is_empty() {
+                if readable == 0 {
                     String::new()
                 } else {
-                    format!(
-                        ", {} files omitted (read them with ReadDiff)",
-                        p.omitted.len()
-                    )
+                    format!(", {readable} files omitted (read them with ReadDiff)")
+                },
+                if withheld == 0 {
+                    String::new()
+                } else {
+                    format!(", {withheld} files withheld (flagged; not even ReadDiff shows them)")
                 }
             ));
         }
@@ -3230,21 +3242,22 @@ impl Supervisor {
         })
     }
 
-    /// A task's base and head, for `ReadDiff`.
-    pub(crate) fn diff_range(&self, task: TaskId) -> Result<(GitSha, GitSha), String> {
+    /// A task's base and head, for `ReadDiff`, with the flags of the head's capture, whose
+    /// `SecretContent` files it withholds.
+    pub(crate) fn diff_range(&self, task: TaskId) -> Result<(GitSha, GitSha, Vec<Flag>), String> {
         let st = lock(&self.state);
         let t = st
             .tasks
             .get(&task)
             .ok_or_else(|| format!("there is no task {task}"))?;
         if let Some((from, head)) = &t.reviewed {
-            return Ok((from.clone(), head.clone()));
+            return Ok((from.clone(), head.clone(), t.head_flags.clone()));
         }
         let head = t
             .head
             .clone()
             .ok_or_else(|| format!("{task} has no captured work yet"))?;
-        Ok((t.envelope.base_sha.clone(), head))
+        Ok((t.envelope.base_sha.clone(), head, t.head_flags.clone()))
     }
 
     pub(crate) fn harness(&self) -> &Arc<HarnessRepo> {
