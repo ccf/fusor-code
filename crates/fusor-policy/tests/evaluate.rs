@@ -7454,6 +7454,7 @@ mod fusorignore {
                 "env GIT_PAGER=cat git status",
                 "export GIT_CONFIG_COUNT=1; git status",
                 "HOME=/tmp/h git status",
+                "export HOME=h; git status",
             ],
         );
         // A safe key off the quiet list is not a person ask for another reason.
@@ -7462,6 +7463,7 @@ mod fusorignore {
             &[
                 "git -c log.decorate=full status",
                 "git --config-env log.decorate=X status",
+                "export HOME=h; git status",
             ],
         );
     }
@@ -7523,6 +7525,7 @@ mod fusorignore {
                 "git log --oneline -- ':(icase)*.ENV'",
                 "git log --oneline -- ':(icase)?env'",
                 "git log --oneline -- ':/*env'",
+                "git show HEAD -- ':(top)a*.env'",
             ] {
                 secret_deny(plain, cwd, cmd);
             }
