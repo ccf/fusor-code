@@ -78,9 +78,11 @@ impl Captured {
     }
 
     /// Redacts everything written from now on with `scanner` before it is kept: the store
-    /// limit, the spill and the result's cut then count redacted bytes (Ruling S10).
+    /// limit, the spill and the result's cut then count redacted bytes (Ruling S10). The
+    /// redactor records no hits, so a command that prints secrets without end costs no
+    /// memory for them.
     pub fn with_scanner(mut self, scanner: &Scanner) -> Self {
-        self.redactor = Some(scanner.stream());
+        self.redactor = Some(scanner.stream_without_hits());
         self
     }
 
@@ -361,5 +363,31 @@ fn last_chars(s: &str, n: usize) -> &str {
     match s.char_indices().rev().nth(n - 1) {
         Some((i, _)) => &s[i..],
         None => s,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use fusor_secrets::{KnownSecrets, Scanner};
+
+    use super::*;
+
+    /// A command that prints secrets without end costs Fusor no memory for them: the
+    /// output's redactor holds no hit, however many it redacts, and still redacts each.
+    #[test]
+    fn bash_output_redaction_holds_no_hits() {
+        let env = BTreeMap::from([("MY_SECRET".to_owned(), "known-value-0123".to_owned())]);
+        let scanner = Scanner::new(KnownSecrets::from_env(&env, &[]));
+        let mut captured = Captured::in_memory(Vec::new()).with_scanner(&scanner);
+        for _ in 0..10_000 {
+            captured.write(b"known-value-0123\n").unwrap();
+        }
+        let held = captured.redactor.as_ref().map(StreamRedactor::hits_held);
+        assert_eq!(held, Some(0));
+        captured.end_redaction().unwrap();
+        let kept = captured.head(usize::MAX).unwrap();
+        assert_eq!(kept, b"[redacted: MY_SECRET]\n".repeat(10_000));
     }
 }

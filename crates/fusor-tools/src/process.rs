@@ -523,7 +523,7 @@ impl Pumps {
             .spawn(move || {
                 let _ = written_tx.send(write_log(&chunks_rx, log, cap));
             })?;
-        let redactor = scanner.map(fusor_secrets::Scanner::stream);
+        let redactor = scanner.map(fusor_secrets::Scanner::stream_without_hits);
         let reader = tokio::spawn(read_pipe(r, chunks_tx, cap, redactor));
         self.0.push(Pump { reader, written });
         Ok(w)
