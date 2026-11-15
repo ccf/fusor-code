@@ -668,6 +668,47 @@ fn provider_base_url_comes_from_fusor_user_only() {
 }
 
 #[test]
+fn keep_remote_credentials_is_ignored_from_a_project() {
+    // Ruling 16: only `~/.fusor/settings.json` may hand remote credentials to sidekicks.
+    let t = Tree::new();
+    let keep = json!({ "sidekick": { "keepRemoteCredentials": true } });
+    write(&t.fusor_project(), keep.clone());
+    write(&t.managed_file(), keep.clone());
+    write(&t.flag(), keep.clone());
+    let (merged, _) = load(&t, Some(&t.flag()));
+    assert!(!merged.keep_remote_credentials());
+
+    write(&t.fusor_user(), keep);
+    let (merged, report) = load(&t, None);
+    assert!(merged.keep_remote_credentials());
+    // A Fusor key, known in the Fusor-layer file.
+    assert!(
+        report.unknown_keys.iter().all(|k| k.file != t.fusor_user()),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn sidekick_model_comes_from_a_fusor_layer() {
+    // Ruling 10: the Fusor-layer setting `sidekick.model`.
+    let t = Tree::new();
+    write(&t.user(), json!({ "sidekick": { "model": "claude-x" } }));
+    let (merged, report) = load(&t, None);
+    assert_eq!(merged.sidekick_model(), None);
+    assert_eq!(report.unknown_keys.len(), 1, "{report:?}");
+    write(
+        &t.fusor_user(),
+        json!({ "sidekick": { "model": "claude-haiku-5-5" } }),
+    );
+    let (merged, _) = load(&t, None);
+    assert_eq!(merged.sidekick_model().as_deref(), Some("claude-haiku-5-5"));
+    write(&t.fusor_project(), json!({ "sidekick": { "model": 7 } }));
+    let (merged, report) = load(&t, None);
+    assert_eq!(merged.sidekick_model().as_deref(), Some("claude-haiku-5-5"));
+    assert!(!report.file_errors.is_empty(), "{report:?}");
+}
+
+#[test]
 fn parse_report_merge_and_is_empty() {
     let mut a = ParseReport::default();
     assert!(a.is_empty());

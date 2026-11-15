@@ -57,7 +57,12 @@ pub const DEFAULT_CAP_CHARS: usize = 30_000;
 
 /// Fusor's own keys, accepted only in Fusor-layer files. A trailing `.*` accepts anything
 /// below the key.
-pub const FUSOR_KEYS: &[&str] = &["output.capChars", "providers.*"];
+pub const FUSOR_KEYS: &[&str] = &[
+    "output.capChars",
+    "providers.*",
+    "sidekick.model",
+    "sidekick.keepRemoteCredentials",
+];
 
 /// Known keys reported as unsupported in M0, then dropped.
 const UNSUPPORTED: &[&str] = &[
@@ -83,6 +88,8 @@ const REPO_REFUSED_KEYS: &[&str] = &[
     "sandbox",
     "providers",
     "output.capChars",
+    // Hands remote credentials to sidekicks (Ruling 16).
+    "sidekick.keepRemoteCredentials",
     "skipDangerousModePermissionPrompt",
     "disableAutoMode",
     "permissions.disableAutoMode",
@@ -529,6 +536,26 @@ impl MergedSettings {
         }
         parse_base_url(self.value.pointer(POINTER)?.as_str()?)
     }
+
+    /// From `sidekick.model`, set in a Fusor-layer file (Ruling 10).
+    pub fn sidekick_model(&self) -> Option<String> {
+        self.value
+            .pointer("/sidekick/model")?
+            .as_str()
+            .map(str::to_owned)
+    }
+
+    /// From `sidekick.keepRemoteCredentials`, honoured only from `~/.fusor/settings.json`
+    /// (Ruling 16), so no repo, managed or `--settings` file can hand remote credentials to
+    /// sidekicks. Only the names the secret-name rule lets through are kept, never the secret
+    /// values: `fusor-tools`' sidekick environment applies that.
+    pub fn keep_remote_credentials(&self) -> bool {
+        const POINTER: &str = "/sidekick/keepRemoteCredentials";
+        self.sources
+            .get(POINTER)
+            .is_some_and(|(scope, _)| *scope == Scope::FusorUser)
+            && self.value.pointer(POINTER).and_then(Value::as_bool) == Some(true)
+    }
 }
 
 /// One settings file, sanitised, ready to merge.
@@ -925,7 +952,7 @@ fn check_keys(
 /// mask a valid value from a lower scope.
 fn check_typed_leaves(value: &mut Map<String, Value>, file: &Path, report: &mut ParseReport) {
     type Check = fn(&Value) -> bool;
-    let checks: [(&[&str], &str, Check); 5] = [
+    let checks: [(&[&str], &str, Check); 7] = [
         (&["model"], "a string", Value::is_string),
         (&["effortLevel"], "an effort level", |v| {
             serde_json::from_value::<Effort>(v.clone()).is_ok()
@@ -942,6 +969,12 @@ fn check_typed_leaves(value: &mut Map<String, Value>, file: &Path, report: &mut 
             &["providers", "anthropic", "baseUrl"],
             "an http or https URL",
             |v| v.as_str().and_then(parse_base_url).is_some(),
+        ),
+        (&["sidekick", "model"], "a string", Value::is_string),
+        (
+            &["sidekick", "keepRemoteCredentials"],
+            "a boolean",
+            Value::is_boolean,
         ),
     ];
     for (path, expected, ok) in checks {
