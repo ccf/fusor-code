@@ -618,4 +618,54 @@ mod linux {
         until("the helper to die", || gone(pid));
         assert_eq!(cg.members().unwrap(), Vec::<i32>::new());
     }
+
+    /// Finding 2: a task's command may make a cgroup inside its task cgroup. Once its
+    /// processes are gone, dropping the task cgroup removes both.
+    #[test]
+    fn dropping_a_task_cgroup_removes_an_empty_child() {
+        let Some(cg_root) = root_or_skip() else {
+            return;
+        };
+        let cg = cg_root.create(&cgroup::name_for(&session("drop"))).unwrap();
+        let dir = cg.dir().to_path_buf();
+        std::fs::create_dir(dir.join("child")).unwrap();
+        std::fs::create_dir(dir.join("child").join("grandchild")).unwrap();
+        drop(cg);
+        assert!(!dir.exists(), "{} was left behind", dir.display());
+    }
+
+    /// Finding 2: the cleanup after a mark's last reap removes its cgroup and an empty child
+    /// a command made, and says when it cannot: here, while the child holds a process.
+    #[tokio::test]
+    async fn a_marks_cgroup_cleanup_removes_children_and_reports_failure() {
+        let Some(cg_root) = root_or_skip() else {
+            return;
+        };
+        let (_t, root, run) = run_dir("t1");
+        let mark = format!("{}/t1", session("clean"));
+        let mark = Arc::new(TaskMark::create_in(&root, &run, &mark, Ok(&cg_root)).unwrap());
+        let cg = mark.cgroup().expect("the mark has a cgroup");
+        let dir = cg.dir().to_path_buf();
+        let child = dir.join("child");
+        std::fs::create_dir(&child).unwrap();
+        // A process in the child: the cleanup cannot remove it, and says so.
+        let pid = leave_a_helper(&mark, &run, "setsid").await;
+        let _reap = Reap(pid);
+        std::fs::write(child.join("cgroup.procs"), pid.to_string()).unwrap();
+        let err = mark
+            .remove_cgroup()
+            .expect_err("a populated cgroup cannot be removed");
+        assert!(err.contains(&dir.display().to_string()), "{err}");
+        assert!(child.exists());
+        // Once it is gone, both go.
+        reap::kill_marked(mark.mark(), &[&mark]);
+        until("the helper to die", || gone(pid));
+        mark.remove_cgroup().unwrap();
+        assert!(!dir.exists(), "{} was left behind", dir.display());
+        // A mark without a cgroup has nothing to remove.
+        let other = format!("{}/t2", session("clean"));
+        let run2 = create_private_dir(&root, root.path(), "t2").unwrap();
+        let none = TaskMark::create_in(&root, &run2, &other, Err("no cgroup here")).unwrap();
+        none.remove_cgroup().unwrap();
+    }
 }

@@ -418,12 +418,19 @@ pub async fn run_gates(
                         }
                         _ => all_infra(&mut checks),
                     }
+                    // The run's last reap, then its cgroup (and any a command made below
+                    // it) goes; one that cannot is a cleanup error.
                     let (m, held) = (run.mark.clone(), mark.clone());
-                    match tokio::task::spawn_blocking(move || kill_marked(&m, &[&held])).await {
-                        Ok(kills) => {
+                    let reaped = tokio::task::spawn_blocking(move || {
+                        (kill_marked(&m, &[&held]), held.remove_cgroup())
+                    })
+                    .await;
+                    match reaped {
+                        Ok((kills, removed)) => {
                             leftovers = kills.killed;
                             unreaped.failed = kills.failed;
                             unreaped.unreadable = kills.unreadable;
+                            cleanup_errors.extend(removed.err());
                         }
                         Err(_) => all_infra(&mut checks),
                     }

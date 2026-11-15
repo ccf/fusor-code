@@ -339,6 +339,18 @@ impl TaskMark {
         self.no_cgroup.as_deref()
     }
 
+    /// Removes the mark's cgroup, and any a command made below it, after the mark's last
+    /// reap; `Ok` for a mark without one. The error says which cgroup is left, for the
+    /// caller's cleanup errors. It may wait seconds on a member still exiting; call it from
+    /// a blocking context.
+    pub fn remove_cgroup(&self) -> Result<(), String> {
+        let Some(cg) = &self.cgroup else {
+            return Ok(());
+        };
+        cg.remove()
+            .map_err(|e| format!("removing the cgroup {}: {e}", cg.dir().display()))
+    }
+
     /// The descriptor of its cgroup's `cgroup.procs`, joined in a command's `pre_exec`.
     pub(crate) fn cgroup_fd(&self) -> Option<RawFd> {
         self.cgroup.as_ref().map(TaskCgroup::procs_fd)

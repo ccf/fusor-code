@@ -105,8 +105,9 @@ impl CgroupRoot {
     }
 }
 
-/// A task mark's cgroup. Dropping it removes the cgroup when it is empty; one whose
-/// processes are still running stays, for a later kill or reconcile.
+/// A task mark's cgroup. Dropping it removes the cgroup and any below it when they are empty,
+/// without waiting; one whose processes are still running stays, for a later kill or
+/// reconcile.
 #[derive(Debug)]
 pub struct TaskCgroup {
     dir: PathBuf,
@@ -268,37 +269,43 @@ impl TaskCgroup {
     /// only just exited can be busy for a moment; that is retried for a few seconds. One
     /// already gone is not an error.
     pub fn remove(&self) -> io::Result<()> {
-        let mut dirs = Vec::new();
-        let mut stack = vec![self.dir.clone()];
-        while let Some(d) = stack.pop() {
-            match std::fs::read_dir(&d) {
-                Ok(entries) => {
-                    for e in entries.flatten() {
-                        if e.file_type().is_ok_and(|t| t.is_dir()) {
-                            stack.push(e.path());
-                        }
+        remove_tree(&self.dir, SETTLE)
+    }
+}
+
+/// Removes `dir` and every directory below it, deepest first, retrying one that is busy
+/// until `settle` passes. One already gone is not an error.
+fn remove_tree(dir: &Path, settle: Duration) -> io::Result<()> {
+    let mut dirs = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        match std::fs::read_dir(&d) {
+            Ok(entries) => {
+                for e in entries.flatten() {
+                    if e.file_type().is_ok_and(|t| t.is_dir()) {
+                        stack.push(e.path());
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        }
+        dirs.push(d);
+    }
+    let end = Instant::now() + settle;
+    for d in dirs.iter().rev() {
+        loop {
+            match std::fs::remove_dir(d) {
+                Ok(()) => break,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(e) if e.raw_os_error() == Some(libc::EBUSY) && Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
                 Err(e) => return Err(e),
             }
-            dirs.push(d);
         }
-        let end = Instant::now() + SETTLE;
-        for d in dirs.iter().rev() {
-            loop {
-                match std::fs::remove_dir(d) {
-                    Ok(()) => break,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => break,
-                    Err(e) if e.raw_os_error() == Some(libc::EBUSY) && Instant::now() < end => {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-        Ok(())
     }
+    Ok(())
 }
 
 /// Sends `signal` to every pid `members` lists, again and again, until it lists none (`Ok`).
@@ -342,7 +349,8 @@ impl Drop for TaskCgroup {
     fn drop(&mut self) {
         lock(&LIVE).retain(|(p, _)| *p != self.path);
         // Only an empty cgroup can go; one still holding processes stays for a later kill.
-        let _ = std::fs::remove_dir(&self.dir);
+        // Those below it too: a command may have made one (task 32 PR bot round 1).
+        let _ = remove_tree(&self.dir, Duration::ZERO);
     }
 }
 
@@ -573,6 +581,20 @@ mod tests {
         let e = r.expect_err("a cgroup that did not empty is not a kill");
         assert!(e.to_string().contains("/cg"), "{e}");
         assert!(e.to_string().contains("[7, 8]"), "{e}");
+    }
+
+    /// Finding 2: the removal reaches every directory below, deepest first, even when it
+    /// does not wait (as on drop).
+    #[test]
+    fn remove_tree_removes_every_empty_directory_below() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("fusor-s-t1");
+        std::fs::create_dir_all(dir.join("a").join("b")).unwrap();
+        std::fs::create_dir_all(dir.join("c")).unwrap();
+        remove_tree(&dir, Duration::ZERO).unwrap();
+        assert!(!dir.exists());
+        // Already gone is not an error.
+        remove_tree(&dir, Duration::ZERO).unwrap();
     }
 
     /// A cgroup that empties is a kill; a member already gone (`ESRCH`) is not an error.

@@ -2020,6 +2020,9 @@ impl Supervisor {
             if let Err(e) = task_fs::remove_tree_at(&root, &dir) {
                 errors.push(format!("remove {}: {e}", dir.display()));
             }
+            if let Some(Err(e)) = mark.as_deref().map(TaskMark::remove_cgroup) {
+                errors.push(e);
+            }
             drop(mark);
             if let Err(e) = h.unpin_checkout(&pin) {
                 errors.push(format!("unpin {pin}: {e}"));

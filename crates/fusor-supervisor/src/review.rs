@@ -554,6 +554,12 @@ impl Supervisor {
                 errors.push(format!("remove {}: {e}", dir.display()));
                 return errors;
             }
+            if let Some(Err(e)) = mark
+                .as_deref()
+                .map(fusor_tools::reap::TaskMark::remove_cgroup)
+            {
+                errors.push(e);
+            }
             drop(mark);
             if let Err(e) = h.unpin_checkout(&pin) {
                 errors.push(format!("unpin {pin}: {e}"));
