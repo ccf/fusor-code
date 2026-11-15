@@ -5790,6 +5790,40 @@ mod fusorignore {
         }
     }
 
+    /// Bash expands braces before it globs, and the check does too: each alternative is a
+    /// word of its own, so one naming a listed file is denied. Only the braces left in a
+    /// word after that are literal text to the glob reading (the `private/{a}*` row above).
+    #[test]
+    fn a_brace_alternative_naming_a_listed_file_is_denied() {
+        let fx = Fx::listing("docs/key\n");
+        for root in [&fx.user, &fx.work] {
+            fs::create_dir_all(root.join("docs")).unwrap();
+            fs::write(root.join("docs/key"), "listed\n").unwrap();
+            fs::write(root.join("docs/a"), "fine\n").unwrap();
+            fs::write(root.join("docs/b"), "fine\n").unwrap();
+        }
+        let lead = fx.lead(PermissionMode::BypassPermissions, true);
+        let worker = fx.worker_of(&lead);
+        for (p, cwd) in [(&lead, &fx.user), (&worker, &fx.work)] {
+            for cmd in [
+                "cat docs/{a,key}",
+                "cat docs/{a,k}ey",
+                "cat docs/{b,{a,key}}",
+                "cat {ok,docs}/key",
+                "cat 'docs'/{a,key}",
+                "cat docs/{a,k}*",
+                "cat private/{a,key}",
+            ] {
+                assert_listed_deny(p, "Bash", json!({ "command": cmd }), cwd);
+            }
+            // Alternatives none of which is listed are not denied for being listed.
+            let d = decide(p, "Bash", json!({ "command": "cat docs/{a,b}" }), cwd);
+            if let Decision::Deny { reason } = d {
+                assert!(!reason.contains(".fusorignore"), "{reason}");
+            }
+        }
+    }
+
     #[test]
     fn bypass_mode_does_not_override_the_fusorignore_deny() {
         let fx = Fx::new();
