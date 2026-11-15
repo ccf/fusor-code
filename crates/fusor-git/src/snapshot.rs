@@ -69,7 +69,7 @@ pub fn take(
     ignore: &SessionIgnore,
 ) -> Result<Snapshot, CaptureError> {
     lock.check(h, Some(user)).map_err(CaptureError::Io)?;
-    ignore.refresh(user.root()).map_err(|e| {
+    ignore.refresh().map_err(|e| {
         CaptureError::Io(std::io::Error::other(format!(
             "{e}; .fusorignore could not be read again, so nothing was captured"
         )))

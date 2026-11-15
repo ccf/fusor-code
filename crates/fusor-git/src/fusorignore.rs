@@ -114,15 +114,16 @@ impl SessionIgnore {
         })
     }
 
-    /// Reads the files again and appends a generation compiled from their current text, unless
-    /// a generation already holds that same text. On an error every generation is kept and
-    /// the error is returned.
-    pub fn refresh(&self, user_root: &Path) -> Result<(), FusorIgnoreError> {
-        let sources = read_sources(user_root, &self.fusor_dir)?;
+    /// Reads the files again, at the user root given at load, and appends a generation
+    /// compiled from their current text, unless a generation already holds that same text. On
+    /// an error every generation is kept and the error is returned. Every generation is rooted
+    /// at that same spelling of the root, which [`SessionIgnore::matches_as_written`] joins to.
+    pub fn refresh(&self) -> Result<(), FusorIgnoreError> {
+        let sources = read_sources(&self.user_root, &self.fusor_dir)?;
         if self.generations().iter().any(|g| g.sources == sources) {
             return Ok(());
         }
-        let generation = compile(user_root, sources);
+        let generation = compile(&self.user_root, sources);
         let mut gens = self.generations.write().unwrap_or_else(|e| e.into_inner());
         if !gens.iter().any(|g| g.sources == generation.sources) {
             gens.push(generation);

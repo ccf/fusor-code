@@ -263,7 +263,7 @@ fn negation_added_mid_session_never_unignores() {
     let (fx, root, ig) = matcher("secret.yaml\n");
     assert!(m(&ig, "secret.yaml"));
     fs::write(root.join(".fusorignore"), "secret.yaml\n!secret.yaml\n").unwrap();
-    ig.refresh(&root).unwrap();
+    ig.refresh().unwrap();
     assert_eq!(ig.generation_count(), 2);
     assert!(
         m(&ig, "secret.yaml"),
@@ -271,7 +271,7 @@ fn negation_added_mid_session_never_unignores() {
     );
     // Through the user's file too.
     fs::write(fx.fusor.join("fusorignore"), "!secret.yaml\n").unwrap();
-    ig.refresh(&root).unwrap();
+    ig.refresh().unwrap();
     assert!(m(&ig, "secret.yaml"));
     // A new session reads only the current text.
     let fresh = SessionIgnore::load(&root, &fx.fusor, None, None).unwrap();
@@ -279,19 +279,33 @@ fn negation_added_mid_session_never_unignores() {
 }
 
 #[test]
+fn refresh_reads_the_root_given_at_load() {
+    // Review of Task 11, minor 2: a refresh took the root as an argument, and one compiled at
+    // another spelling of it (a link to it, say) made every match panic in the `ignore` crate.
+    // It now always reads, and roots its generation at, the root given at load.
+    let (_fx, root, ig) = matcher("a.txt\n");
+    fs::write(root.join(".fusorignore"), "b.txt\n").unwrap();
+    ig.refresh().unwrap();
+    assert_eq!(ig.generation_count(), 2);
+    assert!(m(&ig, "a.txt"));
+    assert!(m(&ig, "b.txt"));
+    assert!(!m(&ig, "c.txt"));
+}
+
+#[test]
 fn removed_line_stays_in_force_for_the_session() {
     let (fx, root, ig) = matcher("a.txt\nb.txt\n");
     fs::write(root.join(".fusorignore"), "b.txt\n").unwrap();
-    ig.refresh(&root).unwrap();
+    ig.refresh().unwrap();
     assert!(m(&ig, "a.txt"));
     assert!(m(&ig, "b.txt"));
     // The file deleted: still in force.
     fs::remove_file(root.join(".fusorignore")).unwrap();
-    ig.refresh(&root).unwrap();
+    ig.refresh().unwrap();
     assert!(m(&ig, "a.txt"));
     // An unchanged text adds no generation.
     let n = ig.generation_count();
-    ig.refresh(&root).unwrap();
+    ig.refresh().unwrap();
     assert_eq!(ig.generation_count(), n);
     let fresh = SessionIgnore::load(&root, &fx.fusor, None, None).unwrap();
     assert!(!m(&fresh, "a.txt"));
@@ -307,7 +321,7 @@ fn failed_refresh_keeps_patterns_and_fails_the_snapshot() {
     fs::write(env.fx.root.join("other"), "!secret.yaml\n").unwrap();
     fs::remove_file(env.dir.join(".fusorignore")).unwrap();
     symlink(env.fx.root.join("other"), env.dir.join(".fusorignore")).unwrap();
-    let e = ig.refresh(&env.dir).unwrap_err();
+    let e = ig.refresh().unwrap_err();
     assert!(e.reason.contains("symbolic link"), "{e}");
     let e = env.snapshot(&ig).unwrap_err();
     assert!(e.to_string().contains(".fusorignore"), "{e}");
