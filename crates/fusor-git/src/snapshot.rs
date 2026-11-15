@@ -159,11 +159,16 @@ pub fn take(
 /// plus the harness repo's `info/exclude`. The `info/attributes` used is the copy the last
 /// feed made; every snapshot feeds, and a task's base comes from one.
 ///
-/// `.fusorignore` (Ruling S13): the paths a filtered checkout of `base` leaves out
-/// ([`crate::fusorignore::checkout_drops`] with `ignore`, which only grows, so they cover what
-/// the checkout dropped) keep their base entries without being read or flagged, so a merge
-/// never deletes them. A listed path, or a dropped one, found in `work` was made by the
-/// sidekick: it is left out and flagged `CaptureRefused`.
+/// `.fusorignore` (Ruling S13): the paths the task's checkout left out keep their base entries
+/// without being read or flagged, so a merge never deletes them. Those are the paths of `base`
+/// missing from the filtered commit the checkout was built from (pinned as
+/// [`crate::fusorignore::filtered_pin`] of `pin`, the checkout's pin), together with
+/// [`crate::fusorignore::checkout_drops`] of `base` now. The recomputed drops alone are not
+/// enough: the patterns only grow, but a link is resolved against the user's current tree, so
+/// a link dropped at checkout may no longer resolve into a listed path. A listed path, or a
+/// dropped one, found in `work` was made by the sidekick: it is left out and flagged
+/// `CaptureRefused`.
+#[allow(clippy::too_many_arguments)]
 pub fn capture_task(
     h: &HarnessRepo,
     user: &UserRepo,
@@ -172,6 +177,7 @@ pub fn capture_task(
     to_ref: &str,
     caps: Caps,
     ignore: &SessionIgnore,
+    pin: &str,
 ) -> Result<crate::capture::Capture, CaptureError> {
     let entries = h.ls_tree(base)?;
     let mut redefined = BTreeSet::new();
@@ -210,7 +216,12 @@ pub fn capture_task(
     let mut src = user.ignore_sources()?;
     src.info_exclude.push(h.path().join("info").join("exclude"));
     let mut attrs = h.conversion_checker(user, base)?;
-    let dropped = crate::fusorignore::checkout_drops(h, base, Some(ignore))?;
+    let mut dropped = crate::fusorignore::checkout_drops(h, base, Some(ignore))?;
+    if let Some(filtered) = h.resolve(&crate::fusorignore::filtered_pin(pin))? {
+        let checked_out: BTreeSet<PathBuf> =
+            h.ls_tree(&filtered)?.into_iter().map(|e| e.path).collect();
+        dropped.extend(paths.iter().filter(|p| !checked_out.contains(*p)).cloned());
+    }
     let listed = |p: &Path, is_dir: bool| ignore.matches_as_written(p, is_dir);
     capture_listed(
         h,

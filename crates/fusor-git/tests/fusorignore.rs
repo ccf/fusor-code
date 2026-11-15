@@ -14,7 +14,9 @@ use std::time::Duration;
 use common::Fixture;
 use fusor_git::fusorignore::{self, FusorIgnoreError, SessionIgnore};
 use fusor_git::snapshot::{self, Snapshot};
-use fusor_git::{Caps, CaptureError, HarnessRepo, LandingLock, UserRepo};
+use fusor_git::{
+    Borrower, Caps, CaptureError, FreshBorrower, HarnessRepo, LandingLock, TasksRoot, UserRepo,
+};
 use fusor_protocol::task::{Flag, GitSha};
 
 /// A user repo holding `README.md`, `src/lib.rs` and `files`, committed, its harness repo and
@@ -466,4 +468,94 @@ fn tracked_files_under_a_listed_directory_are_dropped() {
     // A pin already in use is refused, not moved.
     assert!(env.h.filtered_commit(&base, &drop[..1], pin).is_err());
     assert_eq!(env.h.resolve(pin).unwrap(), Some(filtered));
+}
+
+// ---- task checkouts and their captures ----
+
+/// A repo listing `private/`, tracking `private/key` and a link `cfg -> private`, snapshotted;
+/// with the snapshot's commit, the checkout's drops and a task checkout of it pinned as
+/// `refs/fusor/base/s1/t1`.
+fn linked_into_listed() -> (Env, SessionIgnore, GitSha, Vec<PathBuf>, Borrower) {
+    let env = setup(&[(".fusorignore", "private/\n"), ("private/key", "KEY\n")]);
+    symlink("private", env.dir.join("cfg")).unwrap();
+    env.fx.git(&env.dir, &["add", "-A", "-f"]);
+    env.fx.git(&env.dir, &["commit", "-q", "-m", "link"]);
+    let ig = env.load().unwrap();
+    let base = env.snapshot(&ig).unwrap().commit;
+    let drop = fusorignore::checkout_drops(&env.h, &base, Some(&ig)).unwrap();
+    let root = env.fx.root.join("tasks");
+    fs::create_dir_all(&root).unwrap();
+    let root = TasksRoot::open(&root).unwrap();
+    let b = FreshBorrower::build_filtered(
+        &env.h,
+        &root,
+        &root.path().join("t1"),
+        "refs/fusor/base/s1/t1",
+        &base,
+        &drop,
+    )
+    .unwrap()
+    .hand_over();
+    (env, ig, base, drop, b)
+}
+
+#[test]
+fn tracked_link_into_a_listed_directory_is_absent_from_work() {
+    // Review of Task 11, minor 1: the link is dropped by its resolved path, so `work/cfg`
+    // never reads the user's listed files.
+    let (env, _ig, base, drop, b) = linked_into_listed();
+    assert_eq!(
+        drop,
+        vec![PathBuf::from("cfg"), PathBuf::from("private/key")]
+    );
+    for p in ["cfg", "private"] {
+        assert!(
+            fs::symlink_metadata(b.dir().join(p)).is_err(),
+            "{p} is in work/"
+        );
+    }
+    assert!(b.dir().join("README.md").exists());
+    let filtered = env
+        .h
+        .resolve(&fusorignore::filtered_pin("refs/fusor/base/s1/t1"))
+        .unwrap()
+        .unwrap();
+    assert!(!env.paths_at(&filtered).contains(&PathBuf::from("cfg")));
+    assert!(env.blob_at(&base, "cfg").is_some());
+}
+
+#[test]
+fn capture_keeps_a_dropped_link_after_the_user_removes_its_target() {
+    // Review of Task 11, major 1: link resolution looks at the user's current tree, so with
+    // `private/` gone the drops recomputed at capture no longer name `cfg`. The capture keeps
+    // every path the checkout dropped at its base entry, so no deletion the sidekick never
+    // made reaches the packet.
+    let (env, ig, base, _drop, b) = linked_into_listed();
+    fs::remove_dir_all(env.dir.join("private")).unwrap();
+    assert_eq!(
+        fusorignore::checkout_drops(&env.h, &base, Some(&ig)).unwrap(),
+        vec![PathBuf::from("private/key")]
+    );
+    let c = snapshot::capture_task(
+        &env.h,
+        &env.user,
+        b.dir(),
+        &base,
+        "refs/fusor/capture/s1/t1/1",
+        Caps::default(),
+        &ig,
+        "refs/fusor/base/s1/t1",
+    )
+    .unwrap();
+    assert_eq!(env.paths_at(&c.commit), env.paths_at(&base));
+    for p in ["cfg", "private/key"] {
+        assert_eq!(env.blob_at(&c.commit, p), env.blob_at(&base, p), "{p}");
+    }
+    assert!(
+        !c.flags
+            .iter()
+            .any(|f| matches!(f, Flag::CaptureRefused { .. })),
+        "{:?}",
+        c.flags
+    );
 }
