@@ -1314,8 +1314,9 @@ fn quiet_opts(sub: &str) -> Option<(Opts, bool)> {
             long_valued: &["mainline"],
             ..NONE
         }),
-        // Not `-n` (annotation lines, which may be a blob's), `--format`, `-v`, `-F`,
-        // `-e`, `-s` or `-u`.
+        // Not `--format` (`%(contents)`, `%(raw)`), `-v` (the tag object), `-F` (a
+        // file's text), `-e`, `-s` or `-u`; `-n` is left off, as a session lists tags
+        // without it.
         "tag" => prefix(Opts {
             flags: "ldafi",
             valued: "m",
