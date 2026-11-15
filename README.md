@@ -112,6 +112,18 @@ Exit codes: 0 done, 1 failed, 2 usage, 3 untrusted project, 4 paused, 5 turn or
 spend limit reached, 6 refused, 7 the run left something for you (a parked
 task, a held or unwritten landing, or failed final gates), 130 interrupted.
 
+With delegation, the `--output-format json` result says what the run left for
+you under `fusor.outcome`: `needs_you` is true when it exits 7, and `left`
+names why. `left.parked` and `left.queued` list the tasks parked or still in
+the merge queue. `left.landings` lists the landings left held, tree-moved,
+interrupted or queued, each with its `address` for `fusor land`, its `state`
+and, when held, its `reason`. `left.pending` lists the merged tasks that no
+landing records yet, each with why its run did not land it (`not_landed`).
+`left.final_gates_failed`, `left.final_refused` (the reason, or null) and
+`left.stopped` say whether the final gates failed, the final landing was
+refused or the supervisor stopped. A run whose turn completed keeps `subtype:
+success` and `fusor.outcome.kind: completed` even when it exits 7.
+
 ## Costs
 
 Each completed model turn is logged with its cost at the prices in effect when

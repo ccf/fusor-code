@@ -973,18 +973,24 @@ async fn drive(plan: Plan) -> u8 {
     drop(session);
 
     let summary = summarize(Summary::from_session(&store, &id, &prices), &meter);
-    let run = RunInfo {
-        delegation: &delegation,
-        approve_exec_config,
-        report: report.as_ref(),
-    };
-    print_result(format, &outcome, &id, duration_ms, &summary, &prices, &run);
     // The merges the run left with no landing record: its final gates failed, its Final was
     // refused or it was interrupted (final review M1).
     let pending = match &report {
         Some(_) => pending_merges(&store, &id),
         None => Vec::new(),
     };
+    let landings = match (&report, &sup) {
+        (Some(_), Some(sup)) => sup.landings().list(),
+        _ => Vec::new(),
+    };
+    let run = RunInfo {
+        delegation: &delegation,
+        approve_exec_config,
+        report: report.as_ref(),
+        landings: &landings,
+        pending: &pending,
+    };
+    print_result(format, &outcome, &id, duration_ms, &summary, &prices, &run);
     if let (Some(r), Some(sup)) = (&report, &sup) {
         for line in report_notes(r, sup, &id.tag(), &pending) {
             eprintln!("fusor: {line}");
@@ -1262,6 +1268,8 @@ mod tests {
             delegation: "off: --no-delegate",
             approve_exec_config: false,
             report: None,
+            landings: &[],
+            pending: &[],
         };
         let v = output::result_json(&outcome, &id, 5, &s, &prices, &run);
         assert_eq!(v["total_cost_usd"], json!(0.0123), "{v:#}");

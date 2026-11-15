@@ -2,9 +2,11 @@
 
 use fusor_agent::TurnOutcome;
 use fusor_protocol::ErrorClass;
+use fusor_protocol::journal::LandingKind;
 use fusor_provider::pricing::PriceTable;
 use fusor_store::SessionId;
 use fusor_supervisor::RunReport;
+use fusor_supervisor::landing::{self, LandingInfo, LandingState, PendingMerge};
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::{Value, json};
 
@@ -87,16 +89,75 @@ pub fn describe(o: &TurnOutcome) -> String {
 }
 
 /// The `fusor.outcome` object: the outcome, the run's exit code and, for Paused and Failed,
-/// its error class; with delegation, whether the run left something for a person.
-fn outcome_json(o: &TurnOutcome, r: Option<&RunReport>) -> Value {
+/// its error class; with delegation, whether the run left something for a person, and what.
+fn outcome_json(o: &TurnOutcome, id: &SessionId, run: &RunInfo<'_>) -> Value {
+    let r = run.report;
     let mut v = json!({"kind": kind(o), "exit_code": exit_code(o, r)});
     if let Some(c) = class(o) {
         v["error_class"] = json!(class_name(c));
     }
     if let Some(r) = r {
         v["needs_you"] = json!(r.needs_you());
+        v["left"] = left_json(r, &id.tag(), run);
     }
     v
+}
+
+/// What the run left for a person (final review m4): the tasks parked or left in the merge
+/// queue, the landings left held, tree-moved, interrupted or queued with their addresses
+/// (`<tag>/L<n>`, Ruling 60), the merges no landing records, and whether the final gates
+/// failed, the Final was refused or the supervisor stopped.
+fn left_json(r: &RunReport, tag: &str, run: &RunInfo<'_>) -> Value {
+    let ids = |v: &[fusor_protocol::task::TaskId]| -> Vec<String> {
+        v.iter().map(ToString::to_string).collect()
+    };
+    let landings: Vec<Value> = run
+        .landings
+        .iter()
+        .filter(|l| r.held.contains(&l.id) || r.tree_moved.contains(&l.id))
+        .map(|l| {
+            let reason = match &l.state {
+                LandingState::Held(h) => Some(landing::reason_name(h)),
+                _ => None,
+            };
+            json!({
+                "address": format!("{tag}/{}", l.id),
+                "landing": l.id.to_string(),
+                "kind": match l.kind {
+                    LandingKind::Merge { .. } => "merge",
+                    LandingKind::Final { .. } => "final",
+                    LandingKind::Revert { .. } => "revert",
+                },
+                "state": match l.state {
+                    LandingState::Queued => "queued",
+                    LandingState::Held(_) => "held",
+                    LandingState::Landed => "landed",
+                    LandingState::Reverted => "reverted",
+                    LandingState::Interrupted => "interrupted",
+                },
+                "reason": reason,
+            })
+        })
+        .collect();
+    let pending: Vec<Value> = run
+        .pending
+        .iter()
+        .map(|p| {
+            json!({
+                "task": p.task.to_string(),
+                "not_landed": p.not_landed.map(landing::not_landed_name),
+            })
+        })
+        .collect();
+    json!({
+        "parked": ids(&r.parked),
+        "queued": ids(&r.queued),
+        "landings": landings,
+        "pending": pending,
+        "final_gates_failed": r.final_gates_failed,
+        "final_refused": r.final_refused,
+        "stopped": r.stopped,
+    })
 }
 
 /// How the run delegated, for the result.
@@ -107,6 +168,10 @@ pub struct RunInfo<'a> {
     pub approve_exec_config: bool,
     /// What the run left, when it delegated.
     pub report: Option<&'a RunReport>,
+    /// The session's landings as the run ended, for the ones `report` names.
+    pub landings: &'a [LandingInfo],
+    /// The merges the run left with no landing record.
+    pub pending: &'a [PendingMerge],
 }
 
 /// The `-p --output-format json` result. Top-level fields use the documented `-p` result
@@ -157,7 +222,7 @@ pub fn result_json(
             "total_cost_usd": cost.map(|c| c.to_string()),
             "model_usage": known(s.models_json()),
             "prices": prices_json(prices),
-            "outcome": outcome_json(o, run.report),
+            "outcome": outcome_json(o, id, run),
             // Lead plus sidekicks is `total_cost_usd`; this is the sidekicks' part.
             "sidekick_usd": s.sidekick_usd.map(|c| c.to_string()),
             "delegation": run.delegation,

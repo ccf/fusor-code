@@ -336,6 +336,27 @@ fn p_land_hold_lands_nothing_and_exits_needs_you() {
     assert_eq!(held[0]["reason"], "requested", "{j:#?}");
     assert!(entries(&j, "landed").is_empty());
     assert!(stderr(&out).contains("fusor land"), "{}", trace(&env, &out));
+    // The result says what needs you: the held Final, with its address (final review m4).
+    let v = json_out(&out.stdout);
+    let o = &v["fusor"]["outcome"];
+    assert_eq!(o["needs_you"], true, "{v:#}");
+    let tag = env
+        .lead_dir()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .replace('-', "");
+    let tag = &tag[tag.len() - 12..];
+    let l = &o["left"]["landings"][0];
+    assert_eq!(
+        l["address"],
+        format!("{tag}/{}", finals[0]["landing"].as_str().unwrap())
+    );
+    assert_eq!(l["kind"], "final", "{v:#}");
+    assert_eq!(l["state"], "held", "{v:#}");
+    assert_eq!(l["reason"], "requested", "{v:#}");
+    assert_eq!(o["left"]["final_gates_failed"], false, "{v:#}");
 }
 
 // ---- delegation off ----
@@ -520,6 +541,21 @@ fn p_final_gate_failure_does_not_land() {
     assert!(finals.len() >= 2, "{j:#?}");
     assert!(finals.iter().all(|f| f["passed"] == false), "{j:#?}");
     assert!(entries(&j, "landed").is_empty(), "{j:#?}");
+    // The result says why it needs you, and keeps M0's contract for a completed turn
+    // (final review m4).
+    let v = json_out(&out.stdout);
+    assert_eq!(v["subtype"], "success", "{v:#}");
+    let o = &v["fusor"]["outcome"];
+    assert_eq!(o["kind"], "completed", "{v:#}");
+    assert_eq!(o["needs_you"], true, "{v:#}");
+    assert_eq!(o["left"]["final_gates_failed"], true, "{v:#}");
+    assert_eq!(o["left"]["final_refused"], Value::Null, "{v:#}");
+    assert_eq!(o["left"]["landings"], json!([]), "{v:#}");
+    assert_eq!(o["left"]["pending"][0]["task"], "t1", "{v:#}");
+    assert_eq!(
+        o["left"]["pending"][0]["not_landed"], "final_gates_failed",
+        "{v:#}"
+    );
 }
 
 // ---- executable config (Review Focus 2, Ruling 68) ----
@@ -737,6 +773,11 @@ fn p_budget_hit_with_task_in_review_finishes_queue_and_parks() {
     assert!(e.contains("parked") && e.contains("t2"), "{e}");
     let v = json_out(&out.stdout);
     assert_eq!(v["subtype"], "error_max_budget_usd", "{v:#}");
+    assert_eq!(
+        v["fusor"]["outcome"]["left"]["parked"],
+        json!(["t2"]),
+        "{v:#}"
+    );
 }
 
 #[test]
