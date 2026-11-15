@@ -752,22 +752,27 @@ fn interpreter_code(name: &str, args: &[String]) -> Vec<usize> {
         };
     }
     let versioned = |p: &str| is_versioned(name, p);
-    let (letters, longs): (&str, &[&str]) = if versioned("python")
+    // `letters` are the short options that take inline code; `values` those that take the
+    // rest of their word, or the next, as some other value. A cluster's code letter counts
+    // only before its first value letter: `-Iinclude` names a directory, not `-e`.
+    let (letters, values, longs): (&str, &str, &[&str]) = if versioned("python")
         || name.starts_with("pypy")
         || name == "ipython"
         || is_expect(name)
     {
-        ("c", &[])
-    } else if versioned("perl") || versioned("ruby") {
-        ("eE", &[])
+        ("c", "WXmfDQ", &[])
+    } else if versioned("perl") {
+        ("eE", "IMmixdDCFil0", &[])
+    } else if versioned("ruby") {
+        ("eE", "IrCFiKTWx0", &[])
     } else if matches!(name, "node" | "nodejs" | "bun") {
-        ("ep", &["--eval", "--print"])
+        ("ep", "rCi", &["--eval", "--print"])
     } else if versioned("php") {
-        ("rRBE", &[])
+        ("rRBE", "cdzfFt", &[])
     } else if name.starts_with("lua") || matches!(name, "osascript" | "Rscript") {
-        ("e", &[])
+        ("e", "ls", &[])
     } else if name == "fish" {
-        ("cC", &["--command", "--init-command"])
+        ("cC", "dDop", &["--command", "--init-command"])
     } else {
         return Vec::new();
     };
@@ -786,7 +791,10 @@ fn interpreter_code(name: &str, args: &[String]) -> Vec<usize> {
                 }
                 _ => {}
             }
-        } else if let Some(k) = a[1..].find(|c| letters.contains(c)) {
+        } else if let Some(k) = a[1..]
+            .find(|c| letters.contains(c) || values.contains(c))
+            .filter(|&k| letters.contains(&a[1 + k..2 + k]))
+        {
             // The code is the rest of the cluster, or the next word.
             if a.len() > 1 + k + 1 {
                 out.push(i);

@@ -139,6 +139,39 @@ fn operands_mark_executed_programs() {
 }
 
 #[test]
+fn an_option_value_ending_in_a_code_letter_is_not_code() {
+    let d = dirs();
+    // `-I` takes the rest of its word: the `e` in `include` and the `c` in `-Xc` are its
+    // value, not an inline-code option, so the next word is still the script.
+    for (command, script) in [
+        ("perl -Iinclude t.pl", "t.pl"),
+        ("perl -Ilib t.pl", "t.pl"),
+        ("ruby -Icore t.rb", "t.rb"),
+        ("python3 -Xc t.py", "t.py"),
+        ("python3 -Wdefault:ignore:c t.py", "t.py"),
+    ] {
+        let ops = operands(&d, command);
+        // `evaluate` may read more into the cluster (perl's `-i` in `-Iinclude` makes the
+        // script a write too); the script must at least be run.
+        assert!(
+            uses(&ops, &d.cwd.join(script)).contains(&(Access::Exec, true)),
+            "`{command}`: {ops:?}"
+        );
+    }
+    // `evaluate` finds no program past lua's options, but the file is still listed.
+    let ops = operands(&d, "lua -lmodule t.lua");
+    assert!(!uses(&ops, &d.cwd.join("t.lua")).is_empty(), "{ops:?}");
+    // A code letter before the value-taking letter is still code.
+    let ops = operands(&d, "perl -eIprint f");
+    assert!(
+        !ops.paths
+            .iter()
+            .any(|o| o.path.to_string_lossy().contains("Iprint")),
+        "{ops:?}"
+    );
+}
+
+#[test]
 fn operands_mark_run_time_words() {
     let d = dirs();
     let ops = operands(&d, "cat $X/y a");
@@ -280,6 +313,7 @@ fn operands_match_what_evaluate_checked() {
         format!("./run.sh {e}/arg"),
         format!("bash {e}/x.sh"),
         format!("python3 -u {e}/t.py"),
+        format!("perl -Iinclude {e}/t.pl"),
         format!("make -C{e}/build"),
         format!("diff --from-file={e}/a f"),
         format!("X={e}/v true"),
