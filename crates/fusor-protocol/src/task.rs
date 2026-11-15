@@ -242,7 +242,8 @@ pub struct Capabilities {
     pub deny: Vec<String>,
     /// Narrows the sidekick's network allowlist to these hosts (intersection with the
     /// user's `sandbox.network.allowedHosts`). Empty narrows nothing; it never widens.
-    /// Left out when empty, so a brief journalled before the field reads back unchanged.
+    // Left out when empty, so a brief journalled before the field reads back unchanged.
+    // (A `//` comment: doc comments become the lead's tool-schema descriptions.)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub network_hosts: Vec<String>,
 }

@@ -517,3 +517,14 @@ fn capabilities_network_hosts_defaults_empty() {
     let required = caps["required"].as_array().cloned().unwrap_or_default();
     assert!(!required.contains(&json!("network_hosts")), "{caps:#}");
 }
+
+#[test]
+fn capabilities_schema_descriptions_carry_no_storage_notes() {
+    // The schema is the lead's tool input; how a brief is journalled is not for the model.
+    let caps = &brief_schema()["properties"]["capabilities"];
+    let description = caps["properties"]["network_hosts"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(description.contains("never widens"), "{description}");
+    assert!(!caps.to_string().contains("journal"), "{caps:#}");
+}
