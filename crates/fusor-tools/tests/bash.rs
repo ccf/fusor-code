@@ -1247,6 +1247,85 @@ async fn spilled_bash_output_is_redacted() {
     }
 }
 
+/// Rulings S10 and S34 together: a takeover command's large output is stored as its
+/// `task_command` blob from the redacted stream, as `cap_output` stores its blob. Values sit
+/// deep in the output, across the 64 KiB read size and within the redactor's look-back of
+/// the end; the blob is the whole redacted output, and no file under the store ever held a
+/// value.
+#[tokio::test]
+async fn takeover_bash_output_is_stored_redacted() {
+    let mut f = fixture();
+    f.ctx = f.ctx.with_scanner(known_scanner());
+    let work = f.base.join("tasks/t1/work");
+    std::fs::create_dir_all(&work).unwrap();
+    f.ctx.set_tasks_dir(Some(f.base.join("tasks")));
+    f.ctx.set_takeover_roots(vec![work.clone()]);
+    let value = known_value();
+    for total in [100_000usize, 2 << 20] {
+        let at = [40_000usize, 65_530, total - value.len() - 10];
+        let mut body = Vec::new();
+        let mut want = Vec::new();
+        for &a in &at {
+            let fill = vec![b'x'; a - body.len()];
+            body.extend_from_slice(&fill);
+            want.extend_from_slice(&fill);
+            body.extend_from_slice(value.as_bytes());
+            want.extend_from_slice(MARKER.as_bytes());
+        }
+        let fill = vec![b'y'; total - body.len()];
+        body.extend_from_slice(&fill);
+        want.extend_from_slice(&fill);
+        std::fs::write(work.join("out.bin"), &body).unwrap();
+        let out = f
+            .call(
+                "Bash",
+                json!({"command": format!("cd '{}' && cat out.bin", work.display())}),
+            )
+            .await;
+        assert!(!out.is_error, "{}", &out.content[..200]);
+        assert_eq!(out.untrusted.as_deref(), Some("task_command"));
+        assert!(!out.content.contains(&value));
+        let r = out
+            .pointer
+            .expect("the output is over a page, so it is stored");
+        let blob = f.store.get_blob(&f.id, &r, None).unwrap();
+        assert!(!holds(&blob, &value));
+        assert_eq!(blob.len(), want.len());
+        assert!(blob == want, "the stored output is not the redacted output");
+        std::fs::remove_file(work.join("out.bin")).unwrap();
+        assert_eq!(
+            files_holding(&f.base.join("fusor"), &value),
+            Vec::<std::path::PathBuf>::new()
+        );
+    }
+}
+
+/// A takeover command's output that fits a page comes back whole and redacted: the end the
+/// redactor holds back is kept, not lost (Rulings S10 and S34).
+#[tokio::test]
+async fn takeover_bash_short_output_is_whole_and_redacted() {
+    let mut f = fixture();
+    f.ctx = f.ctx.with_scanner(known_scanner());
+    let work = f.base.join("tasks/t1/work");
+    std::fs::create_dir_all(&work).unwrap();
+    f.ctx.set_tasks_dir(Some(f.base.join("tasks")));
+    f.ctx.set_takeover_roots(vec![work.clone()]);
+    let value = known_value();
+    std::fs::write(work.join("cfg.txt"), format!("key = {value}\nend\n")).unwrap();
+    let out = f
+        .call(
+            "Bash",
+            json!({"command": format!("cd '{}' && cat cfg.txt", work.display())}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(out.untrusted.as_deref(), Some("task_command"));
+    assert_eq!(out.pointer, None);
+    let want = format!("key = {MARKER}\nend\n");
+    assert!(out.content.contains(&want), "{}", out.content);
+    assert!(!out.content.contains(&value));
+}
+
 fn exec_spec(dir: &std::path::Path, script: &str, log_cap: Option<u64>) -> fusor_tools::ExecSpec {
     let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
     let log = dir.join("out.log");

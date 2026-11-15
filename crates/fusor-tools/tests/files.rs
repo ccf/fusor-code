@@ -119,7 +119,11 @@ fn tool_specs_use_documented_names_and_fields() {
             "ReadStored"
         ]
     );
-    assert_eq!(props(&specs[0]), sorted(&["file_path", "offset", "limit"]));
+    // `column` continues an enveloped takeover read mid-line (Ruling S34).
+    assert_eq!(
+        props(&specs[0]),
+        sorted(&["file_path", "offset", "limit", "column"])
+    );
     assert_eq!(props(&specs[1]), sorted(&["file_path", "content"]));
     assert_eq!(
         props(&specs[2]),

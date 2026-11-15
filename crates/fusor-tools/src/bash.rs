@@ -52,29 +52,53 @@ fn command_env(
 /// Whether `command`, run from `cwd`, may run in the tasks root, erring toward yes:
 /// - its working directory is there;
 /// - a word of it (an argument, the command name, a redirect target or an assignment
-///   value, taken after an `=`), with a leading `~` and each `$NAME` or `${NAME}` the
-///   parent environment sets expanded, resolves there from `cwd`, lexically or with its
-///   links resolved (a bare-name link included);
+///   value, taken after an `=`), each brace alternative taken as a word, with a leading
+///   `~` and each `$NAME` or `${NAME}` the parent environment sets expanded, resolves there
+///   from `cwd`, lexically or with its links resolved as the kernel does (a bare-name link
+///   included, and a `..` after a link going to the target's parent), or passes through a
+///   link that cannot be resolved;
 /// - a `cd`, `pushd` or `-C` argument, or a word with a `/`, still holds a `$` or a
 ///   backtick after that, and the literal text before it is empty or itself resolves
 ///   there (review m-D2 and n2: `cd "$X"` does, `refs/heads/$BR` does not);
 /// - a `$(...)` or backtick substitution does, read as a command of its own;
-/// - it does not parse.
+/// - it does not parse, or a word has more brace alternatives than are checked.
 fn in_tasks_dir(
     command: &str,
     cwd: &Path,
     tasks: &Path,
     env: &std::collections::BTreeMap<String, String>,
 ) -> bool {
+    reaches(command, cwd, tasks, env, false)
+}
+
+/// [`in_tasks_dir`], and with `above` also when a place it names holds `tasks`, or the
+/// directory before a glob, brace or run-time part (`$`, a backtick) in a word does, or one
+/// above it that the word may climb to through a part that can expand to `..`: a search
+/// from there may descend into it (Ruling S34).
+pub(crate) fn reaches(
+    command: &str,
+    cwd: &Path,
+    tasks: &Path,
+    env: &std::collections::BTreeMap<String, String>,
+    above: bool,
+) -> bool {
     let roots: Vec<PathBuf> = std::iter::once(tasks.to_path_buf())
         .chain(std::fs::canonicalize(tasks).ok())
         .collect();
+    // `p` lexically, with the lexical form's links resolved, and as the kernel resolves it,
+    // where `link/..` is the link target's parent (PR #78 bot round 1). A link that cannot
+    // be resolved leaves where `p` leads unknown, so it counts.
     let under = |p: &Path| {
+        let Some(walked) = fusor_policy::resolve_links(p) else {
+            return true;
+        };
         let lexical = normalize(p);
         let real = std::fs::canonicalize(&lexical).ok();
-        std::iter::once(lexical)
-            .chain(real)
-            .any(|f| roots.iter().any(|r| f.starts_with(r)))
+        [lexical, walked].into_iter().chain(real).any(|f| {
+            roots
+                .iter()
+                .any(|r| f.starts_with(r) || (above && r.starts_with(&f)))
+        })
     };
     if under(cwd) {
         return true;
@@ -117,18 +141,18 @@ fn in_tasks_dir(
         for (word, cd_arg) in words {
             let dir_arg = cd_arg || after_c;
             after_c = word == "-C";
+            // Bash expands braces first, and each alternative is a word of its own
+            // (`{x,/w/tasks/a}`); too many to check fails closed. The word as written is
+            // checked too, so a brace still counts as a part that may climb.
             let word = substitutions(word);
-            let value = word.rsplit_once('=').map_or(word.as_str(), |(_, v)| v);
-            let w = expand(value, env);
-            if let Some(at) = w.find(['$', '`']) {
-                let prefix = &w[..at];
-                if (dir_arg || w.contains('/')) && (prefix.is_empty() || in_any(&dirs, prefix)) {
+            let Some(alternatives) = fusor_policy::expand_braces(&word, BRACES) else {
+                return true;
+            };
+            for word in std::iter::once(word).chain(alternatives) {
+                let value = word.rsplit_once('=').map_or(word.as_str(), |(_, v)| v);
+                if word_reaches(&expand(value, env), dir_arg, above, |p| in_any(&dirs, p)) {
                     return true;
                 }
-                continue;
-            }
-            if !w.is_empty() && in_any(&dirs, &w) {
-                return true;
             }
         }
         if mover {
@@ -167,6 +191,47 @@ fn in_tasks_dir(
 
 /// The most directories [`in_tasks_dir`] tracks a command in; past it, it strips.
 const MAX_TRACKED_DIRS: usize = 64;
+
+/// The most brace alternatives [`in_tasks_dir`] checks in one word; past it, it strips.
+const BRACES: usize = 1024;
+
+/// Whether the expanded word `w` of a command reaches the tasks root, as [`reaches`] says,
+/// where `reached` tells whether a path, taken from each place the command may be, does.
+fn word_reaches(w: &str, dir_arg: bool, above: bool, reached: impl Fn(&str) -> bool) -> bool {
+    match w.find(['$', '`']) {
+        Some(at) => {
+            let prefix = &w[..at];
+            if (dir_arg || w.contains('/')) && (prefix.is_empty() || reached(prefix)) {
+                return true;
+            }
+        }
+        None => {
+            if !w.is_empty() && reached(w) {
+                return true;
+            }
+        }
+    }
+    // `/w/ta*/x`, `/w/{a,tasks}` or `..$X`: the directory before the pattern, and each one
+    // above it the word may climb to. A part may expand to `..` when it starts with `.`
+    // (`.*` matches `..` under bash 3.2), holds a brace or an extglob group (`{..,x}`), or
+    // holds a run-time part, which may be empty beside a `.` or be `..` itself, so each such
+    // part climbs a level (PR #78 bot round 1).
+    if above && let Some(at) = w.find(['*', '?', '[', '{', '(', '$', '`']) {
+        let (prefix, pattern) = w.split_at(w[..at].rfind('/').map_or(0, |s| s + 1));
+        let climbs = pattern
+            .split('/')
+            .filter(|p| p.starts_with('.') || p.contains(['{', '(', '$', '`']))
+            .count();
+        let mut dir = prefix.to_string();
+        for _ in 0..=climbs {
+            if reached(&dir) {
+                return true;
+            }
+            dir.push_str("../");
+        }
+    }
+    false
+}
 
 /// The names `command` could assign anywhere, read from its text and failing closed
 /// (review n2 follow-up): `NAME=` as a word or word prefix (after `export`, `declare` and
@@ -503,6 +568,8 @@ async fn run(
     }
     let (_, cwd_file) = ctx.store.spill_file(&ctx.lock).map_err(io::Error::other)?;
     let cwd_file = TempPath(cwd_file);
+    // A lead's command that may run in the tasks root during a takeover (Ruling S34).
+    let enveloped = ctx.command_taken_over(command, &cwd);
 
     let (reader, writer) = io::pipe()?;
     let mut cmd = Command::new("/bin/bash");
@@ -610,7 +677,7 @@ async fn run(
         None => child.try_wait()?,
     };
     group.done();
-    carry_cwd(ctx, &root, &cwd_file.0, notes);
+    carry_cwd(ctx, &root, &cwd_file.0, notes, enveloped);
 
     let mut is_error = true;
     match end {
@@ -635,7 +702,11 @@ async fn run(
         }
     }
 
-    let mut out = cap_output(captured, is_error, ctx.cap_chars, &ctx.store, &ctx.lock);
+    let mut out = if enveloped {
+        crate::takeover::command_output(ctx, captured, is_error)
+    } else {
+        cap_output(captured, is_error, ctx.cap_chars, &ctx.store, &ctx.lock)
+    };
     if out.content.is_empty() && notes.is_empty() {
         out.content = "(no output)".into();
     }
@@ -650,8 +721,15 @@ fn script(command: &str, cwd_file: &Path) -> String {
 }
 
 /// Carries the command's final working directory over to the next call if it is inside the
-/// project root, and resets to the root otherwise.
-fn carry_cwd(ctx: &ToolCtx, root: &Path, cwd_file: &Path, notes: &mut Vec<String>) {
+/// project root, and resets to the root otherwise. The reset of an `enveloped` command does
+/// not name where it ended, a name a sidekick may have chosen.
+fn carry_cwd(
+    ctx: &ToolCtx,
+    root: &Path,
+    cwd_file: &Path,
+    notes: &mut Vec<String>,
+    enveloped: bool,
+) {
     let Ok(text) = std::fs::read_to_string(cwd_file) else {
         return;
     };
@@ -661,6 +739,12 @@ fn carry_cwd(ctx: &ToolCtx, root: &Path, cwd_file: &Path, notes: &mut Vec<String
     let new = PathBuf::from(line);
     if new.starts_with(root) {
         *lock(&ctx.cwd) = new;
+    } else if enveloped {
+        notes.push(format!(
+            "[working directory reset to {}: the command ended outside the project]",
+            root.display()
+        ));
+        *lock(&ctx.cwd) = root.to_path_buf();
     } else {
         notes.push(format!(
             "[working directory reset to {}: {} is outside the project]",
@@ -711,6 +795,31 @@ mod tests {
             "bash -c 'cd /w/tasks/t2/work; ./run <(true)'",
         ] {
             assert!(in_tasks_dir(command, cwd, tasks, &env), "{command}");
+        }
+    }
+
+    /// The env check resolves a word's links before its `..` as the kernel does, counts a
+    /// link it cannot resolve, and checks each brace alternative (PR #78 bot round 1).
+    #[test]
+    fn links_before_dotdot_loops_and_brace_alternatives_may_run_in_the_tasks_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let (cwd, tasks) = (base.join("repo"), base.join("tasks"));
+        let work = tasks.join("t1/work");
+        std::fs::create_dir_all(work.join("sub")).unwrap();
+        std::fs::create_dir(&cwd).unwrap();
+        std::fs::write(cwd.join("s.sh"), "").unwrap();
+        std::os::unix::fs::symlink(work.join("sub"), cwd.join("link")).unwrap();
+        std::os::unix::fs::symlink(cwd.join("loop"), cwd.join("loop")).unwrap();
+        let env = Default::default();
+        assert!(!in_tasks_dir("bash s.sh", &cwd, &tasks, &env));
+        assert!(!in_tasks_dir("bash {a,b}.sh", &cwd, &tasks, &env));
+        for command in [
+            "bash link/../s.sh".to_string(),
+            "bash loop/s.sh".to_string(),
+            format!("bash {{nothing,{}/s.sh}}", work.display()),
+        ] {
+            assert!(in_tasks_dir(&command, &cwd, &tasks, &env), "{command}");
         }
     }
 }

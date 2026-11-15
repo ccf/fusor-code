@@ -9,8 +9,9 @@ use globset::GlobBuilder;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::envelope::{PAGE_RESERVE, page_cap};
 use crate::walk::{self, Ignores};
-use crate::{Tool, ToolCtx, ToolOutput, parse};
+use crate::{Tool, ToolCtx, ToolOutput, parse, takeover};
 
 /// The most paths one result lists.
 const MAX_RESULTS: usize = 100;
@@ -85,10 +86,14 @@ impl Tool for Glob {
                     (mtime, p.to_string_lossy().into_owned())
                 })
                 .collect();
+        hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        // A takeover listing of the tasks root (Ruling S34).
+        if ctx.searches_taken_over(&root) {
+            return enveloped(ctx, &hits);
+        }
         if hits.is_empty() {
             return ToolOutput::ok("No files found");
         }
-        hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         let total = hits.len();
         let mut out: String = hits
             .iter()
@@ -102,4 +107,31 @@ impl Tool for Glob {
         }
         ToolOutput::ok(out)
     }
+}
+
+/// The paths, newest first, inside an envelope sized to a page, at most 100 of them, and the
+/// notes about them after it (Ruling S34).
+fn enveloped(ctx: &ToolCtx, hits: &[(SystemTime, String)]) -> ToolOutput {
+    let budget = page_cap(ctx.cap_chars()) - PAGE_RESERVE;
+    let (mut body, mut chars, mut shown) = (String::new(), 0, 0);
+    for (_, p) in hits.iter().take(MAX_RESULTS) {
+        let n = p.chars().count() + 1;
+        if chars + n > budget {
+            break;
+        }
+        body.push_str(p);
+        body.push('\n');
+        chars += n;
+        shown += 1;
+    }
+    let mut notes = Vec::new();
+    if hits.is_empty() {
+        notes.push("[Glob: no files found]".to_string());
+    } else if shown < hits.len() {
+        notes.push(format!(
+            "[Glob: results truncated: {shown} of {} shown; narrow the pattern or path]",
+            hits.len()
+        ));
+    }
+    takeover::wrap(ctx, takeover::FILE, &body, &notes, false)
 }

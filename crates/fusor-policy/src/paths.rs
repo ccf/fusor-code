@@ -450,6 +450,13 @@ pub(crate) fn has_broken_link(p: &Path) -> bool {
     walk_links(p).real.is_none()
 }
 
+/// The absolute path `p` with its links resolved one component at a time as the kernel
+/// would, so a `..` after a link goes to the link target's parent; components that do not
+/// exist are kept as written. `None` for a link loop or a link that cannot be read.
+pub fn resolve_links(p: &Path) -> Option<PathBuf> {
+    walk_links(p).real
+}
+
 /// What resolving a path's links found.
 struct Walk {
     /// The path with every link resolved, or `None` for a loop or an unreadable link.
@@ -514,7 +521,7 @@ fn walk_links(p: &Path) -> Walk {
 
 /// Bash brace expansion of `word`: `a{b,c}d` and `{1..3}`, `{a..e}` sequences. `None`
 /// when it would give more than `limit` words.
-pub(crate) fn expand_braces(word: &str, limit: usize) -> Option<Vec<String>> {
+pub fn expand_braces(word: &str, limit: usize) -> Option<Vec<String>> {
     let b = word.as_bytes();
     for i in 0..b.len() {
         if b[i] != b'{' || (i > 0 && b[i - 1] == b'$') {

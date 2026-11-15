@@ -101,7 +101,7 @@ impl Captured {
     }
 
     /// Ends the redacted stream: keeps what the redactor still held back.
-    fn end_redaction(&mut self) -> io::Result<()> {
+    pub(crate) fn end_redaction(&mut self) -> io::Result<()> {
         match self.redactor.take() {
             Some(r) => {
                 let (tail, _) = r.finish();
@@ -127,7 +127,7 @@ impl Captured {
     }
 
     /// Bytes kept for the store.
-    fn stored(&self) -> u64 {
+    pub(crate) fn stored(&self) -> u64 {
         self.len - self.dropped
     }
 
@@ -183,7 +183,7 @@ impl Captured {
     }
 
     /// The first `n` stored bytes, or all if fewer.
-    fn head(&self, n: usize) -> io::Result<Vec<u8>> {
+    pub(crate) fn head(&self, n: usize) -> io::Result<Vec<u8>> {
         match &self.sink {
             Sink::Memory(buf) => Ok(buf[..n.min(buf.len())].to_vec()),
             Sink::Spill(_, path) => read_at(path, 0, n),
@@ -225,7 +225,11 @@ impl Captured {
     }
 
     /// Stores everything captured as a blob of the locked session.
-    fn store(&mut self, store: &SessionStore, lock: &LiveLock) -> Result<BlobRef, String> {
+    pub(crate) fn store(
+        &mut self,
+        store: &SessionStore,
+        lock: &LiveLock,
+    ) -> Result<BlobRef, String> {
         match &mut self.sink {
             Sink::Memory(buf) => store.put_blob(lock, buf),
             Sink::Spill(file, path) => {

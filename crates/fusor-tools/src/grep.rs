@@ -12,8 +12,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use crate::envelope::{PAGE_RESERVE, page_cap};
 use crate::walk::{self, Ignores};
-use crate::{CAP_CHARS, Tool, ToolCtx, ToolOutput, parse, truncate_chars};
+use crate::{CAP_CHARS, Tool, ToolCtx, ToolOutput, parse, takeover, truncate_chars};
 
 /// Room left under the cap for the closing notes.
 const NOTE_ROOM: usize = 4_000;
@@ -98,16 +99,25 @@ impl Tool for Grep {
             Ok(r) => r,
             Err(e) => return ToolOutput::error(format!("Grep: {e}")),
         };
+        // A takeover search of the tasks root is sized to a page and enveloped (Ruling S34).
+        let enveloped = ctx.searches_taken_over(&root);
+        let cap = if enveloped {
+            page_cap(ctx.cap_chars()) - PAGE_RESERVE
+        } else {
+            CAP_CHARS
+        };
         let job = Job {
             input,
             root,
             home: ctx.home.clone(),
             fusor_dir: ctx.fusor_dir.clone(),
             cancel: ctx.cancel.clone(),
+            cap,
         };
         // The walk and search block, so they run off the async workers.
         match tokio::task::spawn_blocking(move || grep(&job, HEAP_LIMIT)).await {
-            Ok(Ok(out)) => ToolOutput::ok(out),
+            Ok(Ok(found)) if enveloped => found.enveloped(ctx, cap),
+            Ok(Ok(found)) => ToolOutput::ok(found.plain()),
             Ok(Err(e)) => ToolOutput::error(format!("Grep: {e}")),
             Err(e) => ToolOutput::error(format!("Grep: the search failed: {e}")),
         }
@@ -122,10 +132,67 @@ struct Job {
     home: PathBuf,
     fusor_dir: PathBuf,
     cancel: CancellationToken,
+    /// The most characters the output holds, notes included.
+    cap: usize,
+}
+
+/// What a search found: the matching entries, whether they were cut at the cap, and the
+/// files that could not be read.
+struct Found {
+    matches: String,
+    cut: bool,
+    errors: Vec<String>,
+    /// The characters the error lines may take.
+    note_room: usize,
+}
+
+impl Found {
+    /// The output as one text: the entries, then the notes (M0's form).
+    fn plain(self) -> String {
+        let mut out = self.matches;
+        if out.is_empty() && !self.cut {
+            out.push_str("No files found\n");
+        }
+        if self.cut {
+            out.push_str(&format!(
+                "(output cut at {CAP_CHARS} characters; narrow the pattern, path or glob)\n"
+            ));
+        }
+        out.push_str(&error_note(&self.errors, self.note_room));
+        out
+    }
+
+    /// The entries and the unreadable files' lines inside an envelope, and the notes about
+    /// them after it (Ruling S34).
+    fn enveloped(self, ctx: &ToolCtx, cap: usize) -> ToolOutput {
+        let (lines, shown) = error_lines(&self.errors, self.note_room);
+        let mut notes = Vec::new();
+        if self.matches.is_empty() && !self.cut && self.errors.is_empty() {
+            notes.push("[Grep: no files found]".to_string());
+        }
+        if self.cut {
+            notes.push(format!(
+                "[Grep: output cut at {cap} characters; narrow the pattern, path or glob]"
+            ));
+        }
+        if !self.errors.is_empty() {
+            notes.push(format!(
+                "[Grep: {} files could not be read; the last {shown} lines of the data name \
+                 {}]",
+                self.errors.len(),
+                if shown == self.errors.len() {
+                    "them"
+                } else {
+                    "some of them"
+                }
+            ));
+        }
+        takeover::wrap(ctx, takeover::FILE, &(self.matches + &lines), &notes, false)
+    }
 }
 
 /// Runs `job`, letting the searcher buffer at most `heap_limit` bytes of one file.
-fn grep(job: &Job, heap_limit: usize) -> Result<String, String> {
+fn grep(job: &Job, heap_limit: usize) -> Result<Found, String> {
     let input = &job.input;
     let matcher = RegexMatcherBuilder::new()
         .case_insensitive(input.case_insensitive)
@@ -167,6 +234,7 @@ fn grep(job: &Job, heap_limit: usize) -> Result<String, String> {
         &job.cancel,
     );
     files.sort();
+    let note_room = NOTE_ROOM.min(job.cap / 4);
     let mut out = String::new();
     let mut chars = 0;
     let mut errors = Vec::new();
@@ -180,7 +248,7 @@ fn grep(job: &Job, heap_limit: usize) -> Result<String, String> {
         {
             continue;
         }
-        let budget = CAP_CHARS - NOTE_ROOM - chars;
+        let budget = job.cap - note_room - chars;
         let (entry, full) = match search(&mut searcher, &matcher, &file, input.output_mode, budget)
         {
             Ok(Some(e)) => e,
@@ -197,21 +265,33 @@ fn grep(job: &Job, heap_limit: usize) -> Result<String, String> {
             break;
         }
     }
-    if out.is_empty() && !cut {
-        out.push_str("No files found\n");
+    Ok(Found {
+        matches: out,
+        cut,
+        errors,
+        note_room,
+    })
+}
+
+/// The files that could not be read, one line each: whole entries only, at most 20 of them
+/// and at most `room - 100` characters; and how many it shows.
+fn error_lines(errors: &[String], room: usize) -> (String, usize) {
+    let mut lines = String::new();
+    let mut shown = 0;
+    for e in errors.iter().take(MAX_ERRORS) {
+        let line = format!("  {e}\n");
+        if lines.chars().count() + line.chars().count() > room.saturating_sub(100) {
+            break;
+        }
+        lines.push_str(&line);
+        shown += 1;
     }
-    if cut {
-        out.push_str(&format!(
-            "(output cut at {CAP_CHARS} characters; narrow the pattern, path or glob)\n"
-        ));
-    }
-    out.push_str(&error_note(&errors));
-    Ok(out)
+    (lines, shown)
 }
 
 /// The files that could not be read: whole entries only, at most 20 of them and at most
-/// `NOTE_ROOM` characters, then a count of the rest. Empty when there are none.
-fn error_note(errors: &[String]) -> String {
+/// `room` characters, then a count of the rest. Empty when there are none.
+fn error_note(errors: &[String], room: usize) -> String {
     if errors.is_empty() {
         return String::new();
     }
@@ -219,7 +299,7 @@ fn error_note(errors: &[String]) -> String {
     let mut shown = 0;
     for e in errors.iter().take(MAX_ERRORS) {
         let line = format!("  {e}\n");
-        if note.chars().count() + line.chars().count() > NOTE_ROOM - 100 {
+        if note.chars().count() + line.chars().count() > room - 100 {
             break;
         }
         note.push_str(&line);
@@ -304,6 +384,7 @@ mod tests {
             fusor_dir: root.join("fusor"),
             root,
             cancel: CancellationToken::new(),
+            cap: CAP_CHARS,
         }
     }
 
@@ -324,14 +405,17 @@ mod tests {
                 ),
                 1 << 20,
             )
-            .unwrap();
+            .unwrap()
+            .plain();
             assert!(out.contains("short.txt"), "{mode}: {out}");
             assert!(out.contains("1 files could not be read"), "{mode}: {out}");
             assert!(out.contains("long.txt: "), "{mode}: {out}");
             assert!(out.len() < 1000, "{mode}: {}", out.len());
         }
         // With the default limit the same file is searched.
-        let out = grep(&job(root.clone(), json!({"pattern": "needle"})), HEAP_LIMIT).unwrap();
+        let out = grep(&job(root.clone(), json!({"pattern": "needle"})), HEAP_LIMIT)
+            .unwrap()
+            .plain();
         assert!(out.contains("long.txt\n"), "{out}");
         assert!(!out.contains("could not be read"), "{out}");
     }

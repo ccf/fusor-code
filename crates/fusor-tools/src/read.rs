@@ -9,7 +9,8 @@ use fusor_protocol::ToolSpec;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{CAP_CHARS, Tool, ToolCtx, ToolOutput, parse, regular_file, truncate_chars};
+use crate::read_stored::{self, Paging};
+use crate::{CAP_CHARS, Tool, ToolCtx, ToolOutput, parse, regular_file, takeover, truncate_chars};
 
 /// Lines returned when no `limit` is given.
 const DEFAULT_LIMIT: u64 = 2_000;
@@ -30,6 +31,7 @@ struct Input {
     file_path: String,
     offset: Option<u64>,
     limit: Option<u64>,
+    column: Option<u64>,
 }
 
 #[async_trait]
@@ -45,14 +47,17 @@ impl Tool for Read {
                 Returns at most 2000 lines from `offset` (a 1-based line number) unless `limit` \
                 says otherwise. Files over 256 KiB need `offset` or `limit`. Binary files are \
                 refused. Lines over 2000 characters are cut. A relative path resolves against \
-                the working directory."
+                the working directory. During a takeover, a file under the tasks root returns \
+                unnumbered inside an `<untrusted-data>` envelope, one page at a time; the note \
+                after it gives the `offset` and `column` to continue from."
                 .into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "file_path": {"type": "string", "description": "The file to read."},
                     "offset": {"type": "integer", "minimum": 1, "description": "The line number to start from."},
-                    "limit": {"type": "integer", "minimum": 1, "description": "How many lines to return."}
+                    "limit": {"type": "integer", "minimum": 1, "description": "How many lines to return."},
+                    "column": {"type": "integer", "minimum": 0, "description": "For an enveloped read: the characters of the `offset` line to skip, as the continuation note gives."}
                 },
                 "required": ["file_path"],
                 "additionalProperties": false
@@ -70,6 +75,24 @@ impl Tool for Read {
             Ok(p) => p,
             Err(e) => return ToolOutput::error(format!("Read: {}: {e}", path.display())),
         };
+        // A takeover read of a task's file (Ruling S34).
+        if ctx.reads_taken_over(&path) {
+            return match read_enveloped(ctx, &canonical, &input) {
+                Ok((out, meta)) => {
+                    if !out.is_error {
+                        ctx.mark_read(canonical, &meta);
+                    }
+                    out
+                }
+                Err(msg) => ToolOutput::error(format!("Read: {}: {msg}", path.display())),
+            };
+        }
+        if input.column.is_some() {
+            return ToolOutput::error(format!(
+                "Read: {}: `column` applies only to an enveloped read",
+                path.display()
+            ));
+        }
         match read(&canonical, input.offset, input.limit) {
             Ok((text, meta)) => {
                 ctx.mark_read(canonical, &meta);
@@ -77,6 +100,118 @@ impl Tool for Read {
             }
             Err(msg) => ToolOutput::error(format!("Read: {}: {msg}", path.display())),
         }
+    }
+}
+
+/// One page of the file at `path` from the input's `offset` and `column`, unnumbered inside
+/// an untrusted-data envelope with a trusted note after it (Rulings S34 and 84), and the
+/// metadata of the file it was read from. No line is cut and no whole-read limit applies:
+/// only the page is held in memory. Bytes that are not UTF-8 are replaced as a plain Read
+/// replaces them, and the page and its column count the replaced text (PR #78 bot round 1).
+fn read_enveloped(
+    ctx: &ToolCtx,
+    path: &Path,
+    input: &Input,
+) -> Result<(ToolOutput, Metadata), String> {
+    if input.limit == Some(0) {
+        return Err("`limit` must be at least 1".into());
+    }
+    let (file, meta) = open_text(path)?;
+    let paging = Paging {
+        tool: "Read",
+        of: "the file",
+        whole: "the file",
+    };
+    let out = read_stored::read_enveloped(
+        ctx,
+        &mut Lossy::new(BufReader::new(&file)),
+        takeover::FILE,
+        (input.offset, input.column, input.limit),
+        &paging,
+    )?;
+    Ok((out, meta))
+}
+
+/// `inner`'s bytes as UTF-8, each invalid sequence replaced by U+FFFD as
+/// [`String::from_utf8_lossy`] replaces it, decoded a chunk at a time.
+struct Lossy<R> {
+    inner: R,
+    /// Decoded bytes, read from `pos`.
+    out: Vec<u8>,
+    pos: usize,
+    /// The start of a sequence cut by the end of a chunk, at most 3 bytes.
+    carry: Vec<u8>,
+}
+
+impl<R: BufRead> Lossy<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            out: Vec::new(),
+            pos: 0,
+            carry: Vec::new(),
+        }
+    }
+}
+
+impl<R: BufRead> io::Read for Lossy<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = {
+            let have = self.fill_buf()?;
+            let n = have.len().min(buf.len());
+            buf[..n].copy_from_slice(&have[..n]);
+            n
+        };
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl<R: BufRead> BufRead for Lossy<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        while self.pos >= self.out.len() {
+            self.out.clear();
+            self.pos = 0;
+            let chunk = self.inner.fill_buf()?;
+            let eof = chunk.is_empty();
+            if eof && self.carry.is_empty() {
+                break;
+            }
+            let n = chunk.len();
+            self.carry.extend_from_slice(chunk);
+            self.inner.consume(n);
+            let mut at = 0;
+            while at < self.carry.len() {
+                match std::str::from_utf8(&self.carry[at..]) {
+                    Ok(_) => {
+                        self.out.extend_from_slice(&self.carry[at..]);
+                        at = self.carry.len();
+                    }
+                    Err(e) => {
+                        let good = at + e.valid_up_to();
+                        self.out.extend_from_slice(&self.carry[at..good]);
+                        match e.error_len() {
+                            Some(bad) => at = good + bad,
+                            // Cut by the chunk's end: wait for the rest.
+                            None if !eof => {
+                                at = good;
+                                break;
+                            }
+                            None => at = self.carry.len(),
+                        }
+                        if at > good {
+                            self.out.extend_from_slice("\u{fffd}".as_bytes());
+                        }
+                    }
+                }
+            }
+            self.carry.drain(..at);
+        }
+        Ok(&self.out[self.pos..])
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.pos += n;
     }
 }
 
@@ -89,6 +224,15 @@ fn read(
     if limit == Some(0) {
         return Err("`limit` must be at least 1".into());
     }
+    let (file, meta) = open_text(path)?;
+    check_whole_read(WholeRead::File, meta.len(), offset, limit)?;
+    let text = numbered_lines(&mut BufReader::new(&file), offset, limit)?;
+    Ok((text, meta))
+}
+
+/// The regular file at `path`, opened, and its metadata, rewound after checking that its
+/// first 8 KiB hold no NUL byte.
+fn open_text(path: &Path) -> Result<(File, Metadata), String> {
     if std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
         return Err("is a directory; use Glob to list it".into());
     }
@@ -104,12 +248,10 @@ fn read(
         .read_to_end(&mut head)
         .map_err(|e| e.to_string())?;
     check_text(&head)?;
-    check_whole_read(WholeRead::File, meta.len(), offset, limit)?;
     (&file)
         .seek(SeekFrom::Start(0))
         .map_err(|e| e.to_string())?;
-    let text = numbered_lines(&mut BufReader::new(&file), offset, limit)?;
-    Ok((text, meta))
+    Ok((file, meta))
 }
 
 /// Up to `limit` lines (default 2,000) from line `offset` (default 1) of `reader`, numbered
@@ -227,6 +369,35 @@ fn next_line(reader: &mut impl BufRead, buf: &mut Vec<u8>) -> io::Result<bool> {
         reader.consume(if done { take + 1 } else { take });
         if done {
             return Ok(true);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufReader, Read as _};
+
+    use super::Lossy;
+
+    /// The decoded text is `String::from_utf8_lossy`'s, however the chunks cut it.
+    #[test]
+    fn lossy_matches_from_utf8_lossy_at_any_chunk_size() {
+        let cases: [&[u8]; 6] = [
+            b"ok\n\xff\n",
+            b"a\x80b\xc0\x80c\xe2\x82d\xc3\xa9\xf0\x9f\x98\x80e",
+            b"\xe2\x82",
+            b"\xf0\x9f\x98",
+            b"\xed\xa0\x80\xf4\x90\x80\x80",
+            b"",
+        ];
+        for bytes in cases {
+            for cap in 1..=5 {
+                let mut text = String::new();
+                Lossy::new(BufReader::with_capacity(cap, bytes))
+                    .read_to_string(&mut text)
+                    .unwrap();
+                assert_eq!(text, String::from_utf8_lossy(bytes), "{bytes:?} at {cap}");
+            }
         }
     }
 }
