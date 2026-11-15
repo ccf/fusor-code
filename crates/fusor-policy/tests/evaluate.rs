@@ -6740,7 +6740,20 @@ mod fusorignore {
         let locked = fx.user.join("locked");
         fs::create_dir_all(locked.join("inner")).unwrap();
         fs::set_permissions(locked.join("inner"), fs::Permissions::from_mode(0o000)).unwrap();
+        // Restores the mode however the test ends, so the temporary directory can go.
+        struct Unlock(PathBuf);
+        impl Drop for Unlock {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _unlock = Unlock(locked.join("inner"));
         let unreadable = fs::read_dir(locked.join("inner")).is_err();
+        // A link to a directory outside the tree: the walk does not follow it.
+        let outside = TempDir::new().unwrap();
+        fs::write(outside.path().join("f"), "MARK\n").unwrap();
+        fs::create_dir_all(fx.user.join("linked")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), fx.user.join("linked/out")).unwrap();
         let lead = fx.lead(PermissionMode::BypassPermissions, false);
         let mut plain = lead.clone();
         plain.ignored = Some(Arc::new(Nothing { says_so: true }));
@@ -6760,11 +6773,16 @@ mod fusorignore {
             "{d:?}"
         );
         // A directory it cannot list: the secret scan passes it, this scan does not.
-        let cases = if unreadable {
-            vec!["rg MARK locked", "grep -r MARK locked"]
+        let mut cases = vec!["rg MARK linked"];
+        if unreadable {
+            cases.extend(["rg MARK locked", "grep -r MARK locked"]);
         } else {
-            vec![]
-        };
+            // As root every directory stays listable.
+            println!(
+                "SKIP: the unreadable-directory cases; {} stays readable",
+                locked.display()
+            );
+        }
         for cmd in cases {
             let d = decide(&lead, "Bash", json!({ "command": cmd }), &fx.user);
             assert_eq!(shape(&d), "ask-person", "{cmd}: {d:?}");
@@ -6775,7 +6793,6 @@ mod fusorignore {
             let d = decide(&plain, "Bash", json!({ "command": cmd }), &fx.user);
             assert_eq!(d, Decision::Allow, "{cmd}");
         }
-        fs::set_permissions(locked.join("inner"), fs::Permissions::from_mode(0o755)).unwrap();
     }
 }
 

@@ -574,7 +574,8 @@ async fn prepare(args: RunArgs) -> Result<Plan, u8> {
         cwd: paths.cwd.clone(),
         project_root: root.clone(),
         session: Some(lead_session),
-        // Unattended: the policy turns every Ask into a Deny, so this is never consulted.
+        // Unattended: the policy turns every Ask into a Deny, except a reviewable ask in
+        // `auto`, which reaches this and is refused.
         approver: Arc::new(DenyAll),
         overlay,
         inbox: None,

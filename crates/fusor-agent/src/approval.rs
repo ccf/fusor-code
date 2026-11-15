@@ -136,8 +136,8 @@ pub fn nobody_can_answer() -> Answered {
 }
 
 /// An approver that answers every request with [`nobody_can_answer`]: for a session with
-/// nobody to ask, such as `-p`, whose unattended policy already turns every Ask into a Deny,
-/// so it is never consulted there.
+/// nobody to ask, such as `-p`. Its unattended policy turns every Ask into a Deny except a
+/// reviewable ask in `auto`, which reaches this approver and is refused here.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DenyAll;
 
