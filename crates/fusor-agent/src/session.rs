@@ -1032,13 +1032,14 @@ impl Session {
                     "permission denied: {reason}"
                 ))));
             }
-            Decision::Ask { reason } => {
+            Decision::Ask { reason, class } => {
                 let req = ApprovalRequest {
                     tool: name.to_owned(),
                     input: input.clone(),
                     cwd,
                     reason,
                     asker: self.asker(),
+                    class,
                 };
                 let approver = self.approver.clone();
                 let answered = tokio::select! {

@@ -41,13 +41,32 @@ pub enum ErrorClass {
     Invalid,
 }
 
+/// Who may answer an Ask (Ruling S1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AskClass {
+    /// A Bash command whose every ask is one bypass mode would allow: the `auto` reviewer
+    /// may answer it.
+    Reviewable,
+    /// Only a person may answer it. A record written before asks had a class reads as
+    /// this.
+    #[default]
+    Person,
+}
+
 /// The policy decision for a tool call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Decision {
     Allow,
-    Ask { reason: String },
-    Deny { reason: String },
+    Ask {
+        reason: String,
+        #[serde(default)]
+        class: AskClass,
+    },
+    Deny {
+        reason: String,
+    },
 }
 
 /// Prompt-cache lifetime, serialized as the API's `ttl` values.

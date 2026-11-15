@@ -996,11 +996,13 @@ fn secret_name_in(name: &str) -> bool {
 
 /// Whether a recursive read of `dir` may reach a secret: some entry has a secret name or
 /// `is_secret` says so, a link leads out of the tree, or the tree is deeper than 8 levels
-/// or holds more than 20,000 entries. Links are not followed. Without `hidden`, the reader
-/// skips dot-files and dot-directories (`rg`, `ag`), so the scan does too; it ignores
-/// links unless `follow` says the reader follows them; and an ignore file with a `!` line
-/// (which can re-include a hidden file) counts as a hit. `false` when `dir` is not an
-/// existing directory.
+/// or holds more than 20,000 entries. Without `hidden`, the reader skips dot-files and
+/// dot-directories (`rg`, `ag`), so the scan does too; it ignores links unless `follow`
+/// says the reader follows them; and an ignore file with a `!` line (which can re-include
+/// a hidden file) counts as a hit. A link's target is checked like an entry, since the
+/// reader may reach a hidden one through it, and with `follow` a link to a directory
+/// inside the tree is walked under the link's name, within the same bounds. `false` when
+/// `dir` is not an existing directory.
 pub(crate) fn scan_for_secrets(
     dir: &Path,
     hidden: bool,
@@ -1013,9 +1015,10 @@ pub(crate) fn scan_for_secrets(
     if !root.is_dir() {
         return false;
     }
-    let mut stack = vec![(root.clone(), 0)];
+    // Each directory as the reader names it, and where it is.
+    let mut stack = vec![(root.clone(), root.clone(), 0)];
     let mut seen = 0;
-    while let Some((d, depth)) = stack.pop() {
+    while let Some((as_named, d, depth)) = stack.pop() {
         if !hidden && negates_ignore(&d) {
             return true;
         }
@@ -1027,12 +1030,13 @@ pub(crate) fn scan_for_secrets(
             if seen > SCAN_ENTRIES {
                 return true;
             }
-            let path = entry.path();
+            let path = as_named.join(entry.file_name());
+            let real = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
             if !hidden && name.starts_with('.') {
                 continue;
             }
-            if secret_file_name(&name) || is_secret(&path) {
+            if secret_file_name(&name) || is_secret(&path) || (real != path && is_secret(&real)) {
                 return true;
             }
             let Ok(kind) = entry.file_type() else {
@@ -1042,9 +1046,24 @@ pub(crate) fn scan_for_secrets(
                 if !hidden && !follow {
                     continue;
                 }
-                match std::fs::canonicalize(&path) {
-                    Ok(target) if target.starts_with(&root) => {}
-                    Ok(_) => return true,
+                match std::fs::canonicalize(&real) {
+                    Ok(target) if !target.starts_with(&root) => return true,
+                    Ok(target) => {
+                        // The target may be a hidden entry the walk skips.
+                        if target
+                            .file_name()
+                            .is_some_and(|n| secret_file_name(&n.to_string_lossy()))
+                            || is_secret(&target)
+                        {
+                            return true;
+                        }
+                        if follow && target.is_dir() {
+                            if depth + 1 > SCAN_DEPTH {
+                                return true;
+                            }
+                            stack.push((path, target, depth + 1));
+                        }
+                    }
                     // A dangling link reads nothing.
                     Err(_) => {}
                 }
@@ -1052,11 +1071,103 @@ pub(crate) fn scan_for_secrets(
                 if depth + 1 > SCAN_DEPTH {
                     return true;
                 }
-                stack.push((path, depth + 1));
+                stack.push((path, real, depth + 1));
             }
         }
     }
     false
+}
+
+/// What [`scan_for_listed`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListedScan {
+    /// Nothing below the directory is listed.
+    Clear,
+    /// Something below it is listed, or a link below it leads to a listed path.
+    Found,
+    /// The scan could not finish: the tree is deeper or wider than the bounds, a
+    /// directory or entry could not be read, or a link leads to a directory outside it.
+    Unfinished,
+}
+
+/// Whether a recursive read of `dir` may reach a path `.fusorignore` lists, where
+/// `is_listed` answers for one absolute path (Ruling S13). Every entry is checked as
+/// written below `dir` and with `dir`'s links resolved, hidden ones included whatever the
+/// reader skips, and a link's target is checked too, whether or not the reader follows
+/// links. A link to a directory inside the tree is walked under its own name as well; one
+/// to a directory outside the tree is not walked: it makes the scan
+/// [`ListedScan::Unfinished`], as do the bounds of [`scan_for_secrets`] and a directory
+/// that cannot be listed. `Clear` when `dir` does not exist or is not a directory; the
+/// caller checks `dir` itself.
+pub(crate) fn scan_for_listed(dir: &Path, is_listed: &dyn Fn(&Path) -> bool) -> ListedScan {
+    let root = match std::fs::canonicalize(dir) {
+        Ok(root) => root,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return ListedScan::Clear;
+        }
+        Err(_) => return ListedScan::Unfinished,
+    };
+    if !root.is_dir() {
+        return ListedScan::Clear;
+    }
+    let written = normalize(dir);
+    let mut stack = vec![(written, root.clone(), 0)];
+    let mut seen = 0;
+    while let Some((as_written, real, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&real) else {
+            return ListedScan::Unfinished;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return ListedScan::Unfinished;
+            };
+            seen += 1;
+            if seen > SCAN_ENTRIES {
+                return ListedScan::Unfinished;
+            }
+            let name = entry.file_name();
+            let (w, r) = (as_written.join(&name), real.join(&name));
+            if is_listed(&w) || is_listed(&r) {
+                return ListedScan::Found;
+            }
+            let Ok(kind) = entry.file_type() else {
+                return ListedScan::Unfinished;
+            };
+            if kind.is_symlink() {
+                match std::fs::canonicalize(&r) {
+                    Ok(target) if is_listed(&target) => return ListedScan::Found,
+                    Ok(target) if target.is_dir() && !target.starts_with(&root) => {
+                        return ListedScan::Unfinished;
+                    }
+                    // A directory inside the tree is walked again under the link's name,
+                    // which a rule may name where the target's own path does not; a link
+                    // back to an ancestor runs on into the bounds.
+                    Ok(target) if target.is_dir() => {
+                        if depth + 1 > SCAN_DEPTH {
+                            return ListedScan::Unfinished;
+                        }
+                        stack.push((w, target, depth + 1));
+                    }
+                    // A link to a file not listed.
+                    Ok(_) => {}
+                    // A dangling link reads nothing.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return ListedScan::Unfinished,
+                }
+            } else if kind.is_dir() {
+                if depth + 1 > SCAN_DEPTH {
+                    return ListedScan::Unfinished;
+                }
+                stack.push((w, r, depth + 1));
+            }
+        }
+    }
+    ListedScan::Clear
 }
 
 /// Names a `!` line in an ignore file is tested against: if its pattern matches one, the

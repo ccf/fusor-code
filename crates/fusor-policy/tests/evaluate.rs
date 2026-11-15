@@ -1052,7 +1052,7 @@ fn r2_non_ascii_short_options_do_not_panic() {
 fn r2_brace_expansion_over_the_cap_is_a_plain_ask() {
     let p = policy(Rules::default(), PermissionMode::Default, false);
     match bash(&p, "echo {1..100000}") {
-        Decision::Ask { reason } => assert!(reason.contains("brace"), "{reason}"),
+        Decision::Ask { reason, .. } => assert!(reason.contains("brace"), "{reason}"),
         other => panic!("expected Ask, got {other:?}"),
     }
 }
@@ -2719,6 +2719,61 @@ fn r9_scan_gaps_links_tar_directory_and_rg_config() {
     assert_eq!(kind(&got), "allow", "rg TOKEN src: {got:?}");
 }
 
+/// A reader that follows links but skips hidden entries (`rg -L`, `ag -f`) still reads a
+/// hidden secret through a link inside the tree that points at it, under the link's own
+/// name: the secret scan checks the link's target and walks a linked directory under
+/// the link's name. A reader that does not follow links is not asked about them.
+/// A link back to an ancestor never finishes for a following reader, so it is asked.
+#[test]
+fn r9_a_followed_link_to_a_hidden_entry_inside_the_tree_is_scanned() {
+    use std::os::unix::fs::symlink;
+    let (_dir, home, root) = link_scan_tree();
+    // A link to a hidden secret file.
+    std::fs::create_dir_all(root.join("d1")).unwrap();
+    std::fs::write(root.join("d1/.env"), "TOKEN=x").unwrap();
+    symlink(".env", root.join("d1/view")).unwrap();
+    // A link to a hidden directory that holds a file with a secret name.
+    std::fs::create_dir_all(root.join("d2/.hid")).unwrap();
+    std::fs::write(root.join("d2/.hid/id_rsa"), "KEY").unwrap();
+    symlink(".hid", root.join("d2/cfg")).unwrap();
+    // The same, one link further on and a level down.
+    std::fs::create_dir_all(root.join("d3/sub/.hid")).unwrap();
+    std::fs::write(root.join("d3/sub/.hid/id_rsa"), "KEY").unwrap();
+    symlink(".hid", root.join("d3/sub/cfg")).unwrap();
+    symlink("sub", root.join("d3/hop")).unwrap();
+    // A link to a hidden directory that is itself a secret path.
+    std::fs::create_dir_all(root.join("d4/.env")).unwrap();
+    std::fs::write(root.join("d4/.env/prod"), "TOKEN=x").unwrap();
+    symlink(".env", root.join("d4/cfg")).unwrap();
+    // A link back to an ancestor: a following reader's walk runs into the bounds.
+    std::fs::create_dir_all(root.join("d5/sub")).unwrap();
+    symlink("..", root.join("d5/sub/up")).unwrap();
+    // A link to a hidden file that is secret only by its name.
+    std::fs::create_dir_all(root.join("d6")).unwrap();
+    std::fs::write(root.join("d6/.npmrc"), "KEY").unwrap();
+    symlink(".npmrc", root.join("d6/view")).unwrap();
+    // A link to a file that is secret only by the path it sits under.
+    std::fs::create_dir_all(root.join("d7/.env.d")).unwrap();
+    std::fs::write(root.join("d7/.env.d/notes"), "KEY").unwrap();
+    symlink(".env.d/notes", root.join("d7/view")).unwrap();
+    // A loop made only of links, so only the bound on followed links stops it.
+    std::fs::create_dir_all(root.join("d8")).unwrap();
+    symlink(".", root.join("d8/self")).unwrap();
+    for d in ["d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8"] {
+        for cmd in [
+            format!("rg -L KEY {d}"),
+            format!("rg --follow KEY {d}"),
+            format!("ag -f KEY {d}"),
+        ] {
+            let got = tree_bash(&home, &root, &[], PermissionMode::BypassPermissions, &cmd);
+            assert_eq!(kind(&got), "deny", "{cmd:?}: {got:?}");
+        }
+        let cmd = format!("rg KEY {d}");
+        let got = tree_bash(&home, &root, &[], PermissionMode::BypassPermissions, &cmd);
+        assert_eq!(kind(&got), "allow", "{cmd:?}: {got:?}");
+    }
+}
+
 #[test]
 fn r9_curl_file_references_strip_quotes_and_split_lists() {
     for cmd in [
@@ -2955,6 +3010,48 @@ fn r10_pathspec_operands_and_outside_toplevels() {
         json!({ "command": "git log --oneline" }),
     );
     assert_eq!(kind(&got), "allow", "git log --oneline: {got:?}");
+}
+
+/// The content-printing forms read the repository git finds, so one above the project
+/// that holds `.env` makes each a person ask (denied in an unattended `auto` run); forms
+/// that print no contents are not.
+#[test]
+fn r10_content_printing_forms_under_a_secret_holding_toplevel() {
+    let (_dir, home, root) = embedded_tree();
+    std::fs::remove_dir_all(root.join(".git")).unwrap();
+    std::fs::remove_dir_all(home.join(".ssh")).unwrap();
+    std::fs::write(home.join(".env"), "TOKEN=x\n").unwrap();
+    let p = tree_policy(&home, &root, &[], PermissionMode::Auto, true);
+    for cmd in [
+        "git stash show",
+        "git stash show -p",
+        "git stash list -p",
+        "git reflog -p",
+        "git reflog show -p",
+        "git whatchanged -p",
+        "git range-diff A...B",
+        "git format-patch --stdout -1",
+        "git bundle create out.bundle HEAD",
+        "git bundle create /dev/stdout --all",
+        "git fast-export HEAD",
+        "git notes show HEAD",
+    ] {
+        let got = tree_call(&p, &root.join("src"), "Bash", json!({ "command": cmd }));
+        assert_eq!(
+            kind(&got),
+            "deny",
+            "{cmd:?} under a toplevel holding .env: {got:?}"
+        );
+    }
+    for cmd in [
+        "git stash list",
+        "git reflog",
+        "git cherry -v",
+        "git notes list",
+    ] {
+        let got = tree_call(&p, &root.join("src"), "Bash", json!({ "command": cmd }));
+        assert_ne!(kind(&got), "deny", "{cmd:?} prints no contents: {got:?}");
+    }
 }
 
 #[test]
@@ -3206,7 +3303,7 @@ fn r11_run_time_cd_target_has_an_accurate_reason() {
     let p = policy(Rules::default(), PermissionMode::Default, false);
     let got = bash(&p, "D=evil; cd $D && git status");
     let reason = match &got {
-        Decision::Ask { reason } | Decision::Deny { reason } => reason.clone(),
+        Decision::Ask { reason, .. } | Decision::Deny { reason } => reason.clone(),
         Decision::Allow => panic!("allowed"),
     };
     assert!(reason.contains("run time"), "{reason}");
@@ -4057,7 +4154,7 @@ fn r16_restore_operands_are_always_paths() {
 fn reason(d: &Decision) -> &str {
     match d {
         Decision::Allow => "",
-        Decision::Ask { reason } | Decision::Deny { reason } => reason,
+        Decision::Ask { reason, .. } | Decision::Deny { reason } => reason,
     }
 }
 
@@ -4983,7 +5080,7 @@ fn assert_denied_class_inside(command: &str, rules: &[&'static str]) {
     let p = policy(Rules::default(), PermissionMode::BypassPermissions, false);
     let got = bash(&p, command);
     assert!(
-        matches!(&got, Decision::Ask { reason } if reason.contains("Denied class")),
+        matches!(&got, Decision::Ask { reason, .. } if reason.contains("Denied class")),
         "{command:?} under bypass gave {got:?}"
     );
     assert_never_allowed_under(command, rules);
@@ -5706,7 +5803,7 @@ mod fusorignore {
         ] {
             let input = json!({ "command": cmd });
             match decide(&attended, "Bash", input.clone(), &fx.user) {
-                Decision::Ask { reason } => assert!(reason.contains(why), "{cmd}: {reason}"),
+                Decision::Ask { reason, .. } => assert!(reason.contains(why), "{cmd}: {reason}"),
                 other => panic!("{cmd}: {other:?}"),
             }
             assert!(
@@ -5725,7 +5822,7 @@ mod fusorignore {
         ] {
             let input = json!({ "command": cmd });
             match decide(&attended, "Bash", input.clone(), &fx.user) {
-                Decision::Ask { reason } => assert!(reason.contains(why), "{cmd}: {reason}"),
+                Decision::Ask { reason, .. } => assert!(reason.contains(why), "{cmd}: {reason}"),
                 other => panic!("{cmd}: {other:?}"),
             }
             assert!(
@@ -5771,7 +5868,7 @@ mod fusorignore {
         for cmd in ["cat \"[a]\"x[b] ok*", "cat '[a]x'[b]"] {
             let input = json!({ "command": cmd });
             match decide(&attended, "Bash", input.clone(), &fx.user) {
-                Decision::Ask { reason } => assert!(reason.contains("was quoted"), "{reason}"),
+                Decision::Ask { reason, .. } => assert!(reason.contains("was quoted"), "{reason}"),
                 other => panic!("{cmd}: {other:?}"),
             }
             assert!(
@@ -5798,7 +5895,7 @@ mod fusorignore {
         for cmd in ["cat 'app/[slug]/'*[o]*[!x]", "cat 'app/[slug]'/*[o]*[^x]"] {
             let input = json!({ "command": cmd });
             match decide(&attended, "Bash", input.clone(), &fx.user) {
-                Decision::Ask { reason } => assert!(reason.contains("was quoted"), "{reason}"),
+                Decision::Ask { reason, .. } => assert!(reason.contains("was quoted"), "{reason}"),
                 other => panic!("{cmd}: {other:?}"),
             }
             assert!(
@@ -5983,7 +6080,7 @@ mod fusorignore {
             ("Bash", json!({ "command": "sed -i s/a/b/ .fusorignore" })),
         ] {
             match decide(&lead, tool, input.clone(), &fx.user) {
-                Decision::Ask { reason } => {
+                Decision::Ask { reason, .. } => {
                     assert!(reason.contains("protected"), "{tool} {input}: {reason}")
                 }
                 other => panic!("{tool} {input}: {other:?}"),
@@ -6338,7 +6435,9 @@ mod fusorignore {
             json!({ "command": "cat <<EOF\na ` b\nEOF" }),
             &fx.user,
         ) {
-            Decision::Ask { reason } => assert!(reason.contains("unclosed backtick"), "{reason}"),
+            Decision::Ask { reason, .. } => {
+                assert!(reason.contains("unclosed backtick"), "{reason}")
+            }
             other => panic!("{other:?}"),
         }
         // The reason names what reads the file.
@@ -6455,7 +6554,7 @@ mod fusorignore {
             }
             let input = json!({ "command": over });
             match decide(&attended, "Bash", input.clone(), &fx.user) {
-                Decision::Ask { reason } => {
+                Decision::Ask { reason, .. } => {
                     assert!(
                         reason.contains(why) && reason.contains("other globs"),
                         "{reason}"
@@ -6488,7 +6587,7 @@ mod fusorignore {
             input.clone(),
             &fx.user,
         ) {
-            Decision::Ask { reason } => {
+            Decision::Ask { reason, .. } => {
                 assert!(reason.contains("more matching than"), "{reason}")
             }
             other => panic!("{other:?}"),
@@ -6502,5 +6601,979 @@ mod fusorignore {
             ),
             Decision::Deny { .. }
         ));
+    }
+
+    // ---- recursive reads (Task 13) ----
+
+    /// A matcher that lists nothing, saying so or not.
+    #[derive(Debug)]
+    struct Nothing {
+        says_so: bool,
+    }
+
+    impl IgnoredPaths for Nothing {
+        fn is_ignored(&self, _: &Path) -> bool {
+            false
+        }
+
+        fn lists_nothing(&self) -> bool {
+            self.says_so
+        }
+    }
+
+    /// Recursive readers whose operand directory, `docs/`, holds the listed
+    /// `docs/secret.yaml` and nothing else listed; the pattern in a program's own quoted
+    /// argument does not matter, only the directory does.
+    const RECURSIVE_READERS: &[&str] = &[
+        "rg MARK docs",
+        "rg MARK",
+        "rg -g 'secr*' MARK docs",
+        "ag MARK docs",
+        "grep -r MARK docs",
+        "grep -rl MARK .",
+        "grep -r --include='secr*' MARK docs",
+        "find docs -exec cat {} +",
+        "find . -name 'secr*' -exec cat {} +",
+        "git grep MARK",
+        "git grep MARK -- docs",
+        "git grep MARK -- 'docs/secr*'",
+        "git grep MARK -- ':(glob)docs/**'",
+        "git log -p",
+        "git diff",
+        "tar c docs",
+        "tar cf - docs",
+        "zip -r o.zip docs -i 'secr*'",
+        "cp -r docs copy",
+        "diff -r docs other",
+    ];
+
+    /// `docs/` with a listed file and a plain one, and `other/`, under both roots.
+    fn add_docs(fx: &Fx) {
+        for root in [&fx.user, &fx.work] {
+            fs::create_dir_all(root.join("docs")).unwrap();
+            fs::create_dir_all(root.join("other")).unwrap();
+            fs::write(root.join("docs/readme.md"), "MARK\n").unwrap();
+            fs::write(root.join("docs/secret.yaml"), "MARK listed\n").unwrap();
+            fs::write(root.join("other/readme.md"), "MARK\n").unwrap();
+        }
+    }
+
+    /// The decision's kind and class: `allow`, `deny`, `deny-unattended`, `ask-person` or
+    /// `ask-reviewable`.
+    fn shape(d: &Decision) -> &'static str {
+        use fusor_protocol::AskClass;
+        match d {
+            Decision::Allow => "allow",
+            Decision::Deny { reason } if reason.starts_with(super::UNATTENDED_PREFIX) => {
+                "deny-unattended"
+            }
+            Decision::Deny { .. } => "deny",
+            Decision::Ask {
+                class: AskClass::Person,
+                ..
+            } => "ask-person",
+            Decision::Ask {
+                class: AskClass::Reviewable,
+                ..
+            } => "ask-reviewable",
+        }
+    }
+
+    /// Each reader, for the lead and a sidekick, in default mode, attended bypass and
+    /// unattended bypass, in the order the tables below list them.
+    fn recursive_table(fx: &Fx, matcher: Option<Arc<dyn IgnoredPaths>>) -> Vec<String> {
+        let mut out = Vec::new();
+        for (mode, unattended) in [
+            (PermissionMode::Default, false),
+            (PermissionMode::BypassPermissions, false),
+            (PermissionMode::BypassPermissions, true),
+        ] {
+            let mut lead = fx.lead(mode, unattended);
+            lead.ignored = matcher.clone();
+            let mut worker = fx.worker_of(&lead);
+            worker.ignored = matcher.clone();
+            for (who, p, cwd) in [("lead", &lead, &fx.user), ("worker", &worker, &fx.work)] {
+                for cmd in RECURSIVE_READERS {
+                    let d = decide(p, "Bash", json!({ "command": cmd }), cwd);
+                    out.push(format!(
+                        "{who} {mode:?} unattended={unattended} {cmd}: {}",
+                        shape(&d)
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn recursive_read_over_a_fusorignored_path_is_a_person_ask() {
+        let fx = Fx::new();
+        add_docs(&fx);
+        let lines = recursive_table(&fx, Some(fx.matcher.clone()));
+        assert_eq!(lines.len(), 3 * 2 * RECURSIVE_READERS.len());
+        for line in &lines {
+            let want = if line.contains("unattended=true") {
+                "deny-unattended"
+            } else {
+                "ask-person"
+            };
+            // A glob word the reader filters by may itself expand to the listed file,
+            // which Task 12 denies outright: stricter still.
+            let denied = line.contains('*') && line.ends_with(": deny");
+            assert!(line.ends_with(&format!(": {want}")) || denied, "{line}");
+        }
+        // The reason names .fusorignore.
+        let lead = fx.lead(PermissionMode::Default, false);
+        match decide(
+            &lead,
+            "Bash",
+            json!({ "command": "rg MARK docs" }),
+            &fx.user,
+        ) {
+            Decision::Ask { reason, .. } => {
+                assert!(reason.contains(".fusorignore"), "{reason}")
+            }
+            other => panic!("{other:?}"),
+        }
+        // A directory holding nothing listed is not asked about for .fusorignore.
+        for (p, cwd) in [(&lead, &fx.user), (&fx.worker_of(&lead), &fx.work)] {
+            let d = decide(p, "Bash", json!({ "command": "rg MARK other" }), cwd);
+            assert_eq!(d, Decision::Allow, "{}", cwd.display());
+        }
+        // A link under the operand that resolves to a listed path counts as one.
+        fs::create_dir_all(fx.user.join("linked")).unwrap();
+        std::os::unix::fs::symlink(fx.user.join("secret.yaml"), fx.user.join("linked/s")).unwrap();
+        let d = decide(
+            &lead,
+            "Bash",
+            json!({ "command": "rg MARK linked" }),
+            &fx.user,
+        );
+        assert_eq!(shape(&d), "ask-person", "{d:?}");
+    }
+
+    /// A git content reader is judged as reading the whole repository and the directories
+    /// it runs in, whatever pathspecs follow `--`: git can widen them (magic, global
+    /// options, the environment, `log.follow`, a tree operand, a blob revision), so the
+    /// listed `docs/secret.yaml` makes every one of these a person ask.
+    #[test]
+    fn git_content_reads_read_the_whole_repository_whatever_the_pathspecs() {
+        let fx = Fx::new();
+        add_docs(&fx);
+        let whole = [
+            // Exclude magic, or an option's `--`.
+            "git grep MARK -- ':!other'",
+            "git grep MARK -- ':(exclude)other'",
+            "git grep MARK -- ':(top,exclude)other'",
+            "git grep MARK -- ':/!other'",
+            "git diff -- ':^other'",
+            "git log -p -- ':!nothing'",
+            "git grep -e -- HEAD",
+            "git grep -e MARK -e -- HEAD",
+            "git log -p --grep -- HEAD",
+            "git log -p -S -- other",
+            // Any magic at all, an exclude beside a plain pathspec included.
+            "git grep MARK -- other ':!other/x'",
+            "git grep MARK -- ':(icase)other'",
+            "git log -p -- ':(icase)other'",
+            "git diff -- ':(literal)other'",
+            "git diff -- ':(glob)other'",
+            "git diff -- ':(top)other'",
+            "git diff -- ':/other'",
+            "git diff -- ':(attr:x)other'",
+            // A global option or environment that changes what a pathspec means.
+            "git --icase-pathspecs grep MARK -- other",
+            "git --glob-pathspecs diff -- other",
+            "git --noglob-pathspecs diff -- other",
+            "git --literal-pathspecs grep MARK -- other",
+            "GIT_ICASE_PATHSPECS=1 git grep MARK -- other",
+            "GIT_GLOB_PATHSPECS=1 git diff -- other",
+            "GIT_NOGLOB_PATHSPECS=1 git diff -- other",
+            "GIT_LITERAL_PATHSPECS=1 git log -p -- other other/readme.md",
+            "env GIT_ICASE_PATHSPECS=1 git grep MARK -- other",
+            "export GIT_ICASE_PATHSPECS=1; git grep MARK -- other",
+            // grep: a `--` before any pattern ends the options; the pattern follows.
+            "git grep -- MARK",
+            "git grep --cached -- MARK",
+            "git grep -- MARK HEAD",
+            "git grep -p -- MARK",
+            "git grep -n -A 1 -- MARK",
+            "git grep -nA 1 -- MARK",
+            "git grep --max-count 3 -- MARK",
+            "git grep --max-c 3 MARK -- other",
+            "git grep -- MARK --",
+            // grep: a revision before the separator may name a blob, printed whole.
+            "git grep MARK HEAD -- other",
+            "git grep -e MARK HEAD -- other",
+            "git grep -- MARK HEAD -- other",
+            // A glob pathspec reads every directory it can reach.
+            "git diff -- 'oth*'",
+            "git diff -- '*.md'",
+            // A backslash makes a pathspec a glob: `do\cs` matches `docs`.
+            "git grep MARK -- 'do\\cs/*'",
+            "git log -p -- 'docs/secret.yam\\l' other",
+            // Subcommands whose words after `--` do not bound what they print.
+            "git show HEAD -- other",
+            "git blame -- other/readme.md",
+            "git archive HEAD -- other",
+            "git format-patch -1 --stdout -- other",
+            "git range-diff A...B -- other",
+            "git cat-file -p HEAD -- other",
+            "git difftool -- other",
+            // log: following, the full diff, or pathspecs read from stdin.
+            "git log -p --follow -- other/readme.md",
+            "git log -p --full-diff -- other other/readme.md",
+            "git log -p --stdin -- other other/readme.md",
+            "git log -p -- other",
+            "git whatchanged -p -- other",
+            // Plain pathspecs after the separator, which earlier rounds narrowed to.
+            "git grep MARK -- other",
+            "git grep -e MARK -- other",
+            "git grep -n -A 1 MARK -- other",
+            "git grep -i -C2 --cached -e MARK -- other",
+            "git grep -- MARK -- other",
+            "git grep MARK -- 'other/*.md'",
+            "git diff --cached -- other",
+            "git diff HEAD~1 -- other",
+            "git diff -- other other/readme.md",
+            "git log -p -- other other/readme.md",
+            "git log -p --no-follow -- other",
+            "git whatchanged -p --no-follow -- other",
+            // A tree operand: git reads the pathspecs relative to it.
+            "git diff fde4874 -- readme.md",
+            "git diff --cached fde4874 -- readme.md",
+            "git diff 4b825dc..fde4874 -- readme.md",
+        ];
+        for (mode, unattended) in [
+            (PermissionMode::Default, false),
+            (PermissionMode::Auto, true),
+            (PermissionMode::BypassPermissions, true),
+        ] {
+            let mut lead = fx.lead(mode, unattended);
+            lead.ignored = Some(fx.matcher.clone());
+            let mut worker = fx.worker_of(&lead);
+            worker.ignored = Some(fx.matcher.clone());
+            let want = if unattended {
+                "deny-unattended"
+            } else {
+                "ask-person"
+            };
+            for (p, cwd) in [(&lead, &fx.user), (&worker, &fx.work)] {
+                for cmd in whole {
+                    let d = decide(p, "Bash", json!({ "command": cmd }), cwd);
+                    assert_eq!(shape(&d), want, "{mode:?} {}: {cmd}: {d:?}", cwd.display());
+                }
+                // An option's file read whatever follows `--`: named, so denied.
+                for cmd in [
+                    "git blame --contents docs/secret.yaml -- other/readme.md",
+                    "git archive --add-file=docs/secret.yaml HEAD -- other",
+                ] {
+                    let d = decide(p, "Bash", json!({ "command": cmd }), cwd);
+                    assert_eq!(
+                        shape(&d),
+                        "deny",
+                        "{mode:?} {}: {cmd}: {d:?}",
+                        cwd.display()
+                    );
+                }
+            }
+        }
+    }
+
+    /// The forms that print file contents beyond `show`/`diff`/`log -p`: each reads the
+    /// whole repository, so the listed `docs/secret.yaml` makes it a person ask. Forms that
+    /// print no contents stay as they were.
+    #[test]
+    fn git_content_printing_forms_read_the_whole_repository() {
+        let fx = Fx::new();
+        add_docs(&fx);
+        let content = [
+            "git stash show",
+            "git stash show stash@{1}",
+            "git stash show -p",
+            "git stash list -p",
+            "git stash list --patch",
+            "git reflog -p",
+            "git reflog show -p",
+            "git reflog show --patch HEAD",
+            "git reflog -U3",
+            "git whatchanged -p",
+            "git range-diff A...B",
+            "git format-patch --stdout -1",
+            "git bundle create out.bundle HEAD",
+            "git bundle create /dev/stdout --all",
+            "git fast-export HEAD",
+            "git fast-export --all -- other",
+            "git notes show HEAD",
+            "git notes --ref x show HEAD",
+        ];
+        let not_content = [
+            "git stash list",
+            "git reflog",
+            "git reflog expire --all",
+            "git notes list",
+            "git cherry -v",
+            "git whatchanged",
+        ];
+        for (mode, unattended) in [
+            (PermissionMode::Default, false),
+            (PermissionMode::Auto, true),
+        ] {
+            let mut lead = fx.lead(mode, unattended);
+            lead.ignored = Some(fx.matcher.clone());
+            let mut worker = fx.worker_of(&lead);
+            worker.ignored = Some(fx.matcher.clone());
+            let want = if unattended {
+                "deny-unattended"
+            } else {
+                "ask-person"
+            };
+            for (p, cwd) in [(&lead, &fx.user), (&worker, &fx.work)] {
+                for cmd in content {
+                    let d = decide(p, "Bash", json!({ "command": cmd }), cwd);
+                    assert_eq!(shape(&d), want, "{mode:?} {}: {cmd}: {d:?}", cwd.display());
+                }
+                for cmd in not_content {
+                    let d = decide(p, "Bash", json!({ "command": cmd }), cwd);
+                    assert_ne!(shape(&d), want, "{mode:?} {}: {cmd}: {d:?}", cwd.display());
+                }
+            }
+        }
+    }
+
+    /// With nothing listed, every reader in the table is decided as it was before Task 13
+    /// (the shapes recorded at e222f86, an Ask now carrying its class).
+    #[test]
+    fn recursive_reads_with_nothing_listed_are_decided_as_before() {
+        let fx = Fx::new();
+        add_docs(&fx);
+        let none = recursive_table(&fx, None);
+        for m in [
+            Arc::new(Nothing { says_so: true }) as Arc<dyn IgnoredPaths>,
+            Arc::new(Nothing { says_so: false }),
+        ] {
+            assert_eq!(recursive_table(&fx, Some(m)), none);
+        }
+        let want = include_str!("fixtures/recursive_readers_nothing_listed.txt");
+        let want: Vec<&str> = want.lines().collect();
+        assert_eq!(none.len(), want.len());
+        for (got, want) in none.iter().zip(want) {
+            assert_eq!(got, want);
+        }
+    }
+
+    /// A scan that cannot finish, past the depth bound or at a directory it cannot list,
+    /// is the same person ask; with nothing listed it changes nothing.
+    #[test]
+    fn unfinished_scan_for_listed_paths_is_a_person_ask() {
+        let fx = Fx::new();
+        let deep = (0..10).fold(fx.user.join("deep"), |d, i| d.join(format!("d{i}")));
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("f"), "MARK\n").unwrap();
+        let locked = fx.user.join("locked");
+        fs::create_dir_all(locked.join("inner")).unwrap();
+        fs::set_permissions(locked.join("inner"), fs::Permissions::from_mode(0o000)).unwrap();
+        // Restores the mode however the test ends, so the temporary directory can go.
+        struct Unlock(PathBuf);
+        impl Drop for Unlock {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _unlock = Unlock(locked.join("inner"));
+        let unreadable = fs::read_dir(locked.join("inner")).is_err();
+        // A link to a directory outside the tree: the walk does not follow it.
+        let outside = TempDir::new().unwrap();
+        fs::write(outside.path().join("f"), "MARK\n").unwrap();
+        fs::create_dir_all(fx.user.join("linked")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), fx.user.join("linked/out")).unwrap();
+        let lead = fx.lead(PermissionMode::BypassPermissions, false);
+        let mut plain = lead.clone();
+        plain.ignored = Some(Arc::new(Nothing { says_so: true }));
+        // Past the depth bound: the secret scan already asked here, and still does.
+        for p in [&lead, &plain] {
+            let d = decide(p, "Bash", json!({ "command": "rg MARK deep" }), &fx.user);
+            assert_eq!(shape(&d), "ask-person", "{d:?}");
+        }
+        let d = decide(
+            &lead,
+            "Bash",
+            json!({ "command": "rg MARK deep" }),
+            &fx.user,
+        );
+        assert!(
+            matches!(&d, Decision::Ask { reason, .. } if reason.contains(".fusorignore")),
+            "{d:?}"
+        );
+        // A directory it cannot list: the secret scan passes it, this scan does not.
+        let mut cases = vec!["rg MARK linked"];
+        if unreadable {
+            cases.extend(["rg MARK locked", "grep -r MARK locked"]);
+        } else {
+            // As root every directory stays listable.
+            println!(
+                "SKIP: the unreadable-directory cases; {} stays readable",
+                locked.display()
+            );
+        }
+        for cmd in cases {
+            let d = decide(&lead, "Bash", json!({ "command": cmd }), &fx.user);
+            assert_eq!(shape(&d), "ask-person", "{cmd}: {d:?}");
+            assert!(
+                matches!(&d, Decision::Ask { reason, .. } if reason.contains(".fusorignore")),
+                "{d:?}"
+            );
+            let d = decide(&plain, "Bash", json!({ "command": cmd }), &fx.user);
+            assert_eq!(d, Decision::Allow, "{cmd}");
+        }
+    }
+
+    /// A link to a directory inside the scanned tree is read under its own name too: a
+    /// rule that names a path only under the link's name (or a pattern only that name
+    /// matches) is found, at any depth and through a chain of links, and a link back to
+    /// an ancestor runs into the bounds, which ask. Readers that follow links and ones
+    /// that do not are judged alike, as for every listed scan.
+    #[test]
+    fn a_link_into_the_scanned_tree_is_read_under_its_own_name() {
+        // (`.fusorignore` line, the link to add below `lnk/`, its target)
+        let listed = [
+            ("lnk/alias/notes.txt", "alias", "real"),
+            ("**/alias/*.txt", "alias", "real"),
+            ("alias/", "alias", "real"),
+            ("lnk/alias", "alias", "real"),
+            ("lnk/a/b/alias/notes.txt", "a/b/alias", "../../real"),
+            ("lnk/hop/notes.txt", "hop", "alias"),
+            ("**/hop/**", "hop", "alias"),
+        ];
+        let readers = ["rg -L MARK lnk", "grep -R MARK lnk", "rg MARK lnk"];
+        for (rule, link, target) in listed {
+            let fx = Fx::listing(&format!("{rule}\n"));
+            let lnk = fx.user.join("lnk");
+            fs::create_dir_all(lnk.join("real")).unwrap();
+            fs::create_dir_all(lnk.join("a/b")).unwrap();
+            fs::write(lnk.join("real/notes.txt"), "MARK\n").unwrap();
+            symlink("real", lnk.join("alias")).unwrap();
+            if link != "alias" {
+                symlink(target, lnk.join(link)).unwrap();
+            }
+            for (mode, unattended, want) in [
+                (PermissionMode::Default, false, "ask-person"),
+                (PermissionMode::BypassPermissions, false, "ask-person"),
+                (PermissionMode::BypassPermissions, true, "deny-unattended"),
+            ] {
+                let lead = fx.lead(mode, unattended);
+                for cmd in readers {
+                    let d = decide(&lead, "Bash", json!({ "command": cmd }), &fx.user);
+                    assert_eq!(shape(&d), want, "{rule}: {cmd} {mode:?}: {d:?}");
+                }
+            }
+        }
+        // The same tree with nothing listed under it reads without a prompt, links and all.
+        let fx = Fx::new();
+        let lnk = fx.user.join("lnk");
+        fs::create_dir_all(lnk.join("real")).unwrap();
+        fs::write(lnk.join("real/notes.txt"), "MARK\n").unwrap();
+        symlink("real", lnk.join("alias")).unwrap();
+        symlink("alias", lnk.join("hop")).unwrap();
+        let lead = fx.lead(PermissionMode::BypassPermissions, false);
+        for cmd in ["rg -L MARK lnk", "grep -R MARK lnk", "rg MARK lnk"] {
+            let d = decide(&lead, "Bash", json!({ "command": cmd }), &fx.user);
+            assert_eq!(d, Decision::Allow, "{cmd}");
+        }
+        // A link back to an ancestor never finishes: the bounds ask for it.
+        symlink("..", lnk.join("real/up")).unwrap();
+        for cmd in ["rg -L MARK lnk", "rg MARK lnk"] {
+            let d = decide(&lead, "Bash", json!({ "command": cmd }), &fx.user);
+            assert_eq!(shape(&d), "ask-person", "{cmd}: {d:?}");
+            assert!(
+                matches!(&d, Decision::Ask { reason, .. } if reason.contains(".fusorignore")),
+                "{d:?}"
+            );
+        }
+    }
+}
+
+// ---- Ask classes and `auto` in unattended runs (Rulings S1 and S2) ----
+
+mod ask_classes {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use fusor_config::{ConfigPaths, PermissionSettings, RuleOrigin, Scope};
+    use fusor_policy::{PermissionMode, Policy, ToolCall, UNATTENDED_PREFIX, evaluate};
+    use fusor_protocol::task::Capabilities;
+    use fusor_protocol::{AskClass, Decision};
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+
+    use PermissionMode::{Auto, BypassPermissions, Default};
+
+    /// A home with `~/.fusor`, a user repo and one task `s1/t1` whose `work/` holds a file
+    /// `f`, a `secret/` directory and a `.github/workflows/` directory.
+    struct Fx {
+        _tmp: TempDir,
+        home: PathBuf,
+        fusor: PathBuf,
+        user: PathBuf,
+        tasks: PathBuf,
+        task: PathBuf,
+        work: PathBuf,
+    }
+
+    impl Fx {
+        fn new() -> Fx {
+            let tmp = TempDir::new().unwrap();
+            let base = tmp.path().canonicalize().unwrap();
+            let home = base.join("home");
+            let fusor = home.join(".fusor");
+            let user = base.join("user");
+            let tasks = base.join("tasks");
+            let task = tasks.join("s1").join("t1");
+            let work = task.join("work");
+            for d in [
+                fusor.clone(),
+                home.join(".claude"),
+                user.join(".git"),
+                work.join("secret"),
+                work.join(".github/workflows"),
+                work.join("src"),
+            ] {
+                fs::create_dir_all(d).unwrap();
+            }
+            fs::write(work.join("f"), "x").unwrap();
+            fs::write(work.join("secret/k"), "k").unwrap();
+            fs::write(work.join("src/a.rs"), "fn a() {}").unwrap();
+            Fx {
+                _tmp: tmp,
+                home,
+                fusor,
+                user,
+                tasks,
+                task,
+                work,
+            }
+        }
+
+        fn lead_with(&self, mode: PermissionMode, unattended: bool, ask: &[&str]) -> Policy {
+            let origin = RuleOrigin {
+                scope: Scope::User,
+                base_dir: self.home.join(".claude"),
+            };
+            let settings = PermissionSettings {
+                ask: ask
+                    .iter()
+                    .map(|r| (r.to_string(), origin.clone()))
+                    .collect(),
+                ..PermissionSettings::default()
+            };
+            let mut p = Policy::from_settings(
+                &settings,
+                mode,
+                unattended,
+                &self.user,
+                &self.home,
+                &self.fusor,
+            );
+            p.tasks_dir = Some(self.tasks.clone());
+            p
+        }
+
+        fn lead(&self, mode: PermissionMode, unattended: bool) -> Policy {
+            self.lead_with(mode, unattended, &[])
+        }
+
+        fn worker_with(&self, mode: PermissionMode, unattended: bool, deny: &[&str]) -> Policy {
+            let paths = ConfigPaths {
+                home: self.home.clone(),
+                claude_dir: self.home.join(".claude"),
+                fusor_dir: self.fusor.clone(),
+                managed_dir: None,
+                cwd: self.user.clone(),
+                project_root: self.user.clone(),
+                tasks_dir: self.tasks.clone(),
+            };
+            let caps = Capabilities {
+                deny: deny.iter().map(|r| r.to_string()).collect(),
+                ..Capabilities::default()
+            };
+            Policy::for_worker(
+                &self.lead(mode, unattended),
+                &self.task,
+                &self.work,
+                &paths,
+                &self.user,
+                &caps,
+            )
+            .unwrap()
+        }
+
+        fn worker(&self, mode: PermissionMode, unattended: bool) -> Policy {
+            self.worker_with(mode, unattended, &[])
+        }
+
+        /// The policy's own cwd: the user root for a lead, `work/` for a sidekick.
+        fn cwd(&self, p: &Policy) -> PathBuf {
+            if p.worker.is_some() {
+                self.work.clone()
+            } else {
+                self.user.clone()
+            }
+        }
+    }
+
+    fn decide(p: &Policy, tool: &str, input: Value, cwd: &Path) -> Decision {
+        evaluate(
+            p,
+            &ToolCall {
+                tool,
+                input: &input,
+                cwd,
+            },
+        )
+    }
+
+    fn run(fx: &Fx, p: &Policy, command: &str) -> Decision {
+        decide(p, "Bash", json!({ "command": command }), &fx.cwd(p))
+    }
+
+    /// The class of an Ask, or a panic naming what came instead.
+    #[track_caller]
+    fn ask_class(d: &Decision, what: &str) -> AskClass {
+        match d {
+            Decision::Ask { class, .. } => *class,
+            other => panic!("{what}: expected an Ask, got {other:?}"),
+        }
+    }
+
+    #[track_caller]
+    fn assert_person(fx: &Fx, p: &Policy, command: &str) {
+        let d = run(fx, p, command);
+        assert_eq!(ask_class(&d, command), AskClass::Person, "{command}: {d:?}");
+    }
+
+    #[track_caller]
+    fn assert_reviewable(fx: &Fx, p: &Policy, command: &str) {
+        let d = run(fx, p, command);
+        assert_eq!(
+            ask_class(&d, command),
+            AskClass::Reviewable,
+            "{command}: {d:?}"
+        );
+    }
+
+    #[track_caller]
+    fn assert_unattended_deny(d: &Decision, what: &str) {
+        match d {
+            Decision::Deny { reason } => {
+                assert!(reason.starts_with(UNATTENDED_PREFIX), "{what}: {reason}");
+                assert!(reason.len() > UNATTENDED_PREFIX.len(), "{what}: {reason}");
+            }
+            other => panic!("{what}: expected the unattended Deny, got {other:?}"),
+        }
+    }
+
+    #[track_caller]
+    fn reason(d: &Decision) -> &str {
+        match d {
+            Decision::Ask { reason, .. } | Decision::Deny { reason } => reason,
+            Decision::Allow => panic!("no reason on Allow"),
+        }
+    }
+
+    #[test]
+    fn plain_and_non_literal_asks_are_reviewable() {
+        let fx = Fx::new();
+        for p in [fx.lead(Default, false), fx.worker(Default, false)] {
+            // Plain: not read-only and no allow rule.
+            assert_reviewable(&fx, &p, "make");
+            assert_reviewable(&fx, &p, "cargo build");
+            assert_reviewable(&fx, &p, "cat f > g");
+        }
+        // NonLiteral: a word known only at run time. (A sidekick's run-time path word may
+        // be outside its task directory, which is Sticky.)
+        let p = fx.lead(Default, false);
+        assert_reviewable(&fx, &p, "ls $DIR");
+        // Both together.
+        assert_reviewable(&fx, &p, "make $TARGET && touch g");
+        // Bypass allows them, as before.
+        let p = fx.lead(BypassPermissions, false);
+        assert_eq!(run(&fx, &p, "make $TARGET"), Decision::Allow);
+    }
+
+    #[test]
+    fn outside_path_ask_is_a_person_ask() {
+        let fx = Fx::new();
+        for mode in [Default, Auto, BypassPermissions] {
+            let p = fx.worker(mode, false);
+            for cmd in ["cat /x/y", "cd /x && make"] {
+                let d = run(&fx, &p, cmd);
+                assert_eq!(
+                    ask_class(&d, cmd),
+                    AskClass::Person,
+                    "{mode:?} {cmd}: {d:?}"
+                );
+                assert!(
+                    reason(&d).contains("outside the task directory"),
+                    "{mode:?} {cmd}: {d:?}"
+                );
+            }
+        }
+        // The lead has no task directory: the same read is not an outside-path ask.
+        let lead = fx.lead(Default, false);
+        assert_eq!(run(&fx, &lead, "cat /x/y"), Decision::Allow);
+    }
+
+    #[test]
+    fn protected_and_outside_path_together_is_a_person_ask_and_sticky() {
+        let fx = Fx::new();
+        let cmd = "cp /x/y .github/workflows/ci.yml";
+        // `.github/` is not a protected name in the policy (captures flag it), so a
+        // protected directory is pinned beside it: the two asks combine to a kind no
+        // mode allows.
+        let both = "cp /x/y .vscode/settings.json";
+        for mode in [Default, Auto, BypassPermissions] {
+            for c in [cmd, both] {
+                let d = run(&fx, &fx.worker(mode, false), c);
+                assert_eq!(ask_class(&d, c), AskClass::Person, "{mode:?} {c}: {d:?}");
+            }
+        }
+        // A protected write alone: attended bypass allows it, so the outside path is what
+        // keeps such a command at Ask.
+        let protected_only = "cp f .vscode/settings.json";
+        let bypass = fx.worker(BypassPermissions, false);
+        assert_eq!(run(&fx, &bypass, protected_only), Decision::Allow);
+        let d = run(&fx, &fx.worker(Default, false), protected_only);
+        assert_eq!(ask_class(&d, protected_only), AskClass::Person, "{d:?}");
+        // Unattended, every mode denies it.
+        for mode in [Default, Auto, BypassPermissions] {
+            for c in [cmd, both] {
+                assert_unattended_deny(&run(&fx, &fx.worker(mode, true), c), c);
+            }
+        }
+    }
+
+    #[test]
+    fn protected_write_with_an_outside_path_is_a_person_ask() {
+        let fx = Fx::new();
+        let cmd = "cp /x/y .envrc";
+        for mode in [Default, Auto, BypassPermissions] {
+            let d = run(&fx, &fx.worker(mode, false), cmd);
+            assert_eq!(ask_class(&d, cmd), AskClass::Person, "{mode:?}: {d:?}");
+        }
+    }
+
+    #[test]
+    fn sticky_sources_are_person_asks() {
+        let fx = Fx::new();
+        let cases = [
+            "GLOBIGNORE=x ls",
+            "tar -C src -cf o.tar a.rs",
+            "echo x > /dev/tcp/h/1",
+            "tmux send-keys 'ls' Enter",
+            "make all",
+            "git push",
+            "npm test &&",
+        ];
+        for mode in [Default, Auto, BypassPermissions] {
+            let p = fx.lead_with(mode, false, &["Bash(make all)"]);
+            for cmd in cases {
+                assert_person(&fx, &p, cmd);
+            }
+        }
+    }
+
+    #[test]
+    fn interpreter_inline_code_is_a_person_ask() {
+        let fx = Fx::new();
+        for mode in [Default, Auto, BypassPermissions] {
+            assert_person(&fx, &fx.worker(mode, false), "python3 -c 'import os'");
+        }
+    }
+
+    #[test]
+    fn recursive_read_over_deny_rule_paths_is_a_person_ask() {
+        let fx = Fx::new();
+        for mode in [Default, Auto, BypassPermissions] {
+            let p = fx.worker_with(mode, false, &["Read(secret/**)"]);
+            for cmd in ["grep -r x .", "rg x", "grep -r x"] {
+                let d = run(&fx, &p, cmd);
+                assert_eq!(
+                    ask_class(&d, cmd),
+                    AskClass::Person,
+                    "{mode:?} {cmd}: {d:?}"
+                );
+            }
+            assert_unattended_deny(
+                &run(
+                    &fx,
+                    &fx.worker_with(mode, true, &["Read(secret/**)"]),
+                    "grep -r x .",
+                ),
+                "grep -r x .",
+            );
+        }
+    }
+
+    #[test]
+    fn recursive_read_over_a_secret_path_is_a_person_ask() {
+        let fx = Fx::new();
+        fs::write(fx.work.join("src/.env"), "K=v").unwrap();
+        fs::create_dir_all(fx.user.join("src")).unwrap();
+        fs::write(fx.user.join("src/.env"), "K=v").unwrap();
+        for mode in [Default, Auto, BypassPermissions] {
+            for p in [fx.lead(mode, false), fx.worker(mode, false)] {
+                for cmd in ["grep -r x src", "rg --hidden x src"] {
+                    let d = run(&fx, &p, cmd);
+                    assert_eq!(
+                        ask_class(&d, cmd),
+                        AskClass::Person,
+                        "{mode:?} {cmd}: {d:?}"
+                    );
+                    assert!(reason(&d).contains("secret"), "{d:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn protected_asks_are_person_asks() {
+        let fx = Fx::new();
+        let p = fx.lead(Default, false);
+        assert_person(&fx, &p, "echo x >> .bashrc");
+        assert_person(&fx, &p, "echo x > .git/hooks/pre-commit");
+        let d = decide(
+            &p,
+            "Edit",
+            json!({ "file_path": fx.user.join(".git/config"), "old_string": "a", "new_string": "b" }),
+            &fx.user,
+        );
+        assert_eq!(ask_class(&d, "Edit .git/config"), AskClass::Person);
+        // In auto unattended, a protected write is a person ask, so it is denied.
+        assert_unattended_deny(
+            &run(&fx, &fx.lead(Auto, true), "echo x >> .bashrc"),
+            ".bashrc",
+        );
+    }
+
+    #[test]
+    fn one_person_ask_makes_the_command_a_person_ask() {
+        let fx = Fx::new();
+        let p = fx.lead(Default, false);
+        assert_reviewable(&fx, &p, "make");
+        assert_person(&fx, &p, "make && git push");
+        assert_person(&fx, &p, "git push && make");
+        assert_person(&fx, &p, "make $T; echo x >> .bashrc");
+        // A sidekick: a plain write and an outside read together.
+        let w = fx.worker(Default, false);
+        assert_reviewable(&fx, &w, "touch g");
+        assert_person(&fx, &w, "touch g && cat /x/y");
+    }
+
+    #[test]
+    fn non_bash_asks_are_person_asks() {
+        let fx = Fx::new();
+        for mode in [Default, Auto] {
+            let p = fx.lead(mode, false);
+            let edit = decide(
+                &p,
+                "Edit",
+                json!({ "file_path": fx.user.join("src/a.rs"), "old_string": "a", "new_string": "b" }),
+                &fx.user,
+            );
+            assert_eq!(ask_class(&edit, "Edit"), AskClass::Person, "{edit:?}");
+            let write = decide(
+                &p,
+                "Write",
+                json!({ "file_path": "/x/y", "content": "c" }),
+                &fx.user,
+            );
+            assert_eq!(ask_class(&write, "Write"), AskClass::Person, "{write:?}");
+            let other = decide(&p, "SomeTool", json!({}), &fx.user);
+            assert_eq!(ask_class(&other, "SomeTool"), AskClass::Person, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn unattended_auto_keeps_reviewable_asks() {
+        let fx = Fx::new();
+        for (p, more) in [
+            (fx.lead(Auto, true), Some("make $TARGET")),
+            (fx.worker(Auto, true), None),
+        ] {
+            for cmd in ["cargo build", "cat f > g"].into_iter().chain(more) {
+                let d = run(&fx, &p, cmd);
+                assert_eq!(ask_class(&d, cmd), AskClass::Reviewable, "{cmd}: {d:?}");
+                assert!(!reason(&d).starts_with(UNATTENDED_PREFIX), "{d:?}");
+            }
+            // An Allow stays an Allow.
+            assert_eq!(run(&fx, &p, "ls"), Decision::Allow);
+        }
+    }
+
+    #[test]
+    fn unattended_auto_denies_person_asks() {
+        let fx = Fx::new();
+        let lead = fx.lead(Auto, true);
+        let worker = fx.worker(Auto, true);
+        assert_unattended_deny(&run(&fx, &lead, "git push"), "git push");
+        assert_unattended_deny(&run(&fx, &worker, "git push"), "git push");
+        assert_unattended_deny(&run(&fx, &worker, "cat /x/y"), "cat /x/y");
+        assert_unattended_deny(&run(&fx, &worker, "make && cat /x/y"), "make && cat /x/y");
+        assert_unattended_deny(
+            &decide(
+                &lead,
+                "Edit",
+                json!({ "file_path": fx.user.join("src/a.rs"), "old_string": "a", "new_string": "b" }),
+                &fx.user,
+            ),
+            "Edit",
+        );
+        // A deny stays the deny it was, without the unattended prefix.
+        let d = run(&fx, &lead, "cat ~/.ssh/id_rsa");
+        assert!(
+            matches!(&d, Decision::Deny { reason } if !reason.starts_with(UNATTENDED_PREFIX)),
+            "{d:?}"
+        );
+    }
+
+    #[test]
+    fn unattended_default_is_unchanged() {
+        let fx = Fx::new();
+        // Every mode but auto turns every ask into a Deny unattended, reviewable or not;
+        // bypass still allows what it allowed.
+        let reviewable = ["cargo build", "make $TARGET", "cat f > g"];
+        let person = ["git push", "npm test &&", "echo x >> .bashrc"];
+        for mode in [
+            Default,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Plan,
+            PermissionMode::DontAsk,
+        ] {
+            for p in [fx.lead(mode, true), fx.worker(mode, true)] {
+                for cmd in reviewable.iter().chain(&person) {
+                    let d = run(&fx, &p, cmd);
+                    assert!(matches!(d, Decision::Deny { .. }), "{mode:?} {cmd}: {d:?}");
+                    if matches!(mode, Default | PermissionMode::AcceptEdits) {
+                        assert_unattended_deny(&d, cmd);
+                    }
+                }
+            }
+        }
+        for p in [
+            fx.lead(BypassPermissions, true),
+            fx.worker(BypassPermissions, true),
+        ] {
+            for cmd in reviewable {
+                // A sidekick's run-time path word is Sticky, so not allowed.
+                if p.worker.is_some() && cmd.contains('$') {
+                    assert_unattended_deny(&run(&fx, &p, cmd), cmd);
+                    continue;
+                }
+                assert_eq!(run(&fx, &p, cmd), Decision::Allow, "{cmd}");
+            }
+            for cmd in person {
+                assert_unattended_deny(&run(&fx, &p, cmd), cmd);
+            }
+        }
     }
 }

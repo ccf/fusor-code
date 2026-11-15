@@ -21,8 +21,8 @@ use fusor_policy::{GrantScope, PermissionMode, Policy, PolicyOverlay};
 use fusor_protocol::journal::{AnswerSource, RecordedAnswer, RecordedScope};
 use fusor_protocol::task::TaskId;
 use fusor_protocol::{
-    AgentRole, CacheTtl, ContentBlock, Decision, Effort, LogEvent, Message, ModelRef, ParentRef,
-    ProviderId, Role, SessionMeta, SessionOutcome, StopReason, ToolSpec, Usage,
+    AgentRole, AskClass, CacheTtl, ContentBlock, Decision, Effort, LogEvent, Message, ModelRef,
+    ParentRef, ProviderId, Role, SessionMeta, SessionOutcome, StopReason, ToolSpec, Usage,
 };
 use fusor_provider::anthropic::build_body;
 use fusor_provider::pricing::{ModelPrice, PriceTable, Rates, turn_cost};
@@ -542,6 +542,91 @@ async fn no_returns_comment_and_do_not_retry() {
             true
         )
     );
+    assert!(!target.exists());
+}
+
+#[tokio::test]
+async fn request_carries_the_ask_class() {
+    let e = env();
+    let target = e.base.join("outside/w.txt");
+    let fake = Arc::new(FakeProvider::new(vec![
+        calls(vec![
+            tool_use("b1", "Bash", json!({"command": "touch made.txt"})),
+            tool_use("b2", "Bash", json!({"command": "git push"})),
+            tool_use("w1", "Write", json!({"file_path": target, "content": "x"})),
+        ]),
+        end("done"),
+    ]));
+    let no = || Answer::No { comment: None };
+    let approver = Arc::new(Scripted::new(vec![no(), no(), no()]));
+    let mut d = deps(&e, &fake, attended(&e));
+    d.approver = approver.clone();
+    let mut s = Session::new(d, cfg()).unwrap();
+    assert_eq!(s.run("go".into(), go()).await, completed("done"));
+    let classes: Vec<AskClass> = approver.asked().iter().map(|r| r.class).collect();
+    assert_eq!(
+        classes,
+        vec![AskClass::Reviewable, AskClass::Person, AskClass::Person]
+    );
+    // The logged decision carries the same class.
+    let ds = decisions(&e.store, s.id());
+    assert!(
+        matches!(
+            &ds[0],
+            Decision::Ask {
+                class: AskClass::Reviewable,
+                ..
+            }
+        ),
+        "{ds:?}"
+    );
+    assert!(
+        matches!(
+            &ds[2],
+            Decision::Ask {
+                class: AskClass::Person,
+                ..
+            }
+        ),
+        "{ds:?}"
+    );
+}
+
+#[tokio::test]
+async fn unattended_auto_asks_only_reviewable_and_a_no_says_do_not_retry() {
+    let e = env();
+    let target = e.base.join("outside/w.txt");
+    let fake = Arc::new(FakeProvider::new(vec![
+        calls(vec![
+            tool_use("b1", "Bash", json!({"command": "touch made.txt"})),
+            tool_use("b2", "Bash", json!({"command": "git push"})),
+            tool_use("w1", "Write", json!({"file_path": target, "content": "x"})),
+        ]),
+        end("done"),
+    ]));
+    let approver = Arc::new(Scripted::new(vec![Answer::No { comment: None }]));
+    let mut d = deps(&e, &fake, policy(&e, PermissionMode::Auto, true));
+    d.approver = approver.clone();
+    let mut s = Session::new(d, cfg()).unwrap();
+    assert_eq!(s.run("go".into(), go()).await, completed("done"));
+    // Only the reviewable command reached the approver.
+    let asked = approver.asked();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0].class, AskClass::Reviewable);
+    assert_eq!(asked[0].input, json!({"command": "touch made.txt"}));
+    let r = results(last_user(&fake.requests()[1]));
+    assert_eq!(r[0].1, "denied by the user; do not retry this command");
+    assert!(!e.root.join("made.txt").exists());
+    // The person asks were denied unattended, never asked, and say not to retry.
+    for (id, msg, is_error) in &r[1..] {
+        assert!(is_error, "{id}");
+        assert!(
+            msg.starts_with(
+                "permission denied: no one can approve this in an unattended run; do not retry: "
+            ),
+            "{id}: {msg}"
+        );
+    }
     assert!(!target.exists());
 }
 
@@ -1412,6 +1497,7 @@ async fn nobody_can_answer_is_unavailable_not_the_user() {
         cwd: PathBuf::from("/p"),
         reason: "r".into(),
         asker: Asker::Lead,
+        class: AskClass::Reviewable,
     };
     let (channel, rx) = ChannelApprover::new();
     drop(rx);

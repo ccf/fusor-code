@@ -156,14 +156,14 @@ impl Supervisor {
                     cwd: &cwd,
                 },
             );
-            let reason = match decision {
+            let (reason, class) = match decision {
                 Decision::Allow => continue,
                 Decision::Deny { reason } => {
                     return Err(Refusal(format!(
                         "acceptance command `{c}` is denied: {reason}"
                     )));
                 }
-                Decision::Ask { reason } => reason,
+                Decision::Ask { reason, class } => (reason, class),
             };
             let typed = self
                 .state
@@ -189,6 +189,7 @@ impl Supervisor {
                     cwd: cwd.clone(),
                     reason: format!("acceptance command for a delegated task: {reason}"),
                     asker: Asker::Lead,
+                    class,
                 })
                 .await;
             let _ = self.journal_approval(c, &answered);
