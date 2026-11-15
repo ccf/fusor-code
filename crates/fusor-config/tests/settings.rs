@@ -1357,3 +1357,35 @@ fn mistyped_fusor_sandbox_keys_are_reported_and_skipped() {
         "{errors:?}"
     );
 }
+
+#[test]
+fn non_string_mistyped_fusor_sandbox_enabled_fails_closed() {
+    // Not only a string: any non-boolean switch in ~/.fusor may have meant on, so each one
+    // is reported and fails closed.
+    for enabled in [
+        json!(1),
+        json!(0),
+        Value::Null,
+        json!({ "on": true }),
+        json!([true]),
+    ] {
+        let t = Tree::new();
+        write(
+            &t.fusor_user(),
+            json!({ "sandbox": { "enabled": enabled } }),
+        );
+        let (merged, report) = load(&t, None);
+        let sandbox = merged.sandbox();
+        assert!(
+            sandbox.invalid && !sandbox.enabled,
+            "{enabled}: {sandbox:?}"
+        );
+        assert!(
+            report
+                .file_errors
+                .iter()
+                .any(|(f, e)| *f == t.fusor_user() && e.starts_with("/sandbox/enabled:")),
+            "{enabled}: {report:?}"
+        );
+    }
+}
