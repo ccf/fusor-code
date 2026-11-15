@@ -496,7 +496,12 @@ async fn kill_all_reaches_a_group_registered_during_it() {
             tokio::spawn(async move {
                 f.call(
                     "Bash",
-                    json!({"command": "echo $$ > pid; exec sleep 100", "timeout": 600000}),
+                    // Written whole by the rename, so a kill can never leave `pid` empty, and
+                    // `sleep` never starts without it.
+                    json!({
+                        "command": "echo $$ > pid.tmp && mv pid.tmp pid; exec sleep 100",
+                        "timeout": 600000
+                    }),
                 )
                 .await
             })
