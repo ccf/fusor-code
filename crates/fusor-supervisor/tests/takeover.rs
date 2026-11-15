@@ -1678,6 +1678,92 @@ async fn takeover_grep_and_bash_in_work_are_enveloped() {
     assert!(!after.contains(&w.display().to_string()), "{after}");
 }
 
+/// Task 12 meets Ruling S34: during a takeover, a Read, Grep or Glob of a path the
+/// `.fusorignore` lists under the task's `work/` is denied as listed (never returned in an
+/// envelope), and a takeover search of `work/` skips listed entries while its other hits
+/// still arrive enveloped.
+#[tokio::test(flavor = "multi_thread")]
+async fn takeover_reads_of_listed_work_paths_are_denied() {
+    let repo = Repo::with(&[(".fusorignore", "secret.yaml\nprivate/\n")]);
+    let h = H::try_new(repo, Opts::default()).await.unwrap();
+    blocked_task(&h, "t1").await;
+    take_over(&h, "t1").await;
+    let w = work(&h, 1);
+    // A sidekick may have made these in `work/`; the checkout itself lacks them.
+    fs::write(w.join("secret.yaml"), "top: listed-secret\n").unwrap();
+    fs::create_dir_all(w.join("private")).unwrap();
+    fs::write(w.join("private/key"), "listed-secret key\n").unwrap();
+    fs::write(w.join("a.rs"), "fn a() {} // listed-secret not\n").unwrap();
+    let calls = vec![
+        tool_use("r1", "Read", json!({"file_path": w.join("secret.yaml")})),
+        tool_use("r2", "Read", json!({"file_path": w.join("private/key")})),
+        tool_use(
+            "g1",
+            "Grep",
+            json!({"pattern": "listed-secret", "path": w.join("private")}),
+        ),
+        tool_use(
+            "g2",
+            "Glob",
+            json!({"pattern": "*", "path": w.join("private")}),
+        ),
+        tool_use(
+            "g3",
+            "Grep",
+            json!({"pattern": "listed-secret", "path": w, "output_mode": "content"}),
+        ),
+        tool_use("g4", "Glob", json!({"pattern": "**/*", "path": w})),
+    ];
+    let lead = h.router.lead_script(vec![
+        turn(calls, fusor_protocol::StopReason::ToolUse),
+        end("one"),
+        end("two"),
+        end("three"),
+    ]);
+    h.run_lead("check the task").await;
+    let reqs = lead.requests();
+    for id in ["r1", "r2", "g1", "g2"] {
+        let (c, is_error) = result_of(&reqs, id);
+        assert!(is_error, "{id}: {c}");
+        assert!(c.contains("listed in .fusorignore"), "{id}: {c}");
+        assert!(!c.contains("<untrusted-data"), "{id}: {c}");
+        assert!(
+            !c.contains("top: listed-secret") && !c.contains("secret key"),
+            "{id}: {c}"
+        );
+    }
+    // The searches of `work/` itself run, enveloped, and skip the listed entries.
+    let (c, is_error) = result_of(&reqs, "g3");
+    assert!(!is_error, "{c}");
+    let (source, _, body, _) = split_envelope(&c);
+    assert_eq!(source, "task_file");
+    assert_eq!(
+        body,
+        format!(
+            "{}:1:fn a() {{}} // listed-secret not\n",
+            w.join("a.rs").display()
+        )
+    );
+    let (c, is_error) = result_of(&reqs, "g4");
+    assert!(!is_error, "{c}");
+    let (source, _, body, _) = split_envelope(&c);
+    assert_eq!(source, "task_file");
+    assert!(
+        body.lines().any(|l| Path::new(l) == w.join("a.rs")),
+        "{body}"
+    );
+    let listed = [
+        w.join("secret.yaml"),
+        w.join("private"),
+        w.join("private/key"),
+    ];
+    assert!(
+        body.lines()
+            .all(|l| !listed.iter().any(|p| Path::new(l) == p)),
+        "{body}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn reads_outside_takeover_roots_are_unchanged() {
     let (h, _) = taken_over_with_plant().await;
