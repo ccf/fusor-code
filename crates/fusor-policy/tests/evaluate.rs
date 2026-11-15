@@ -6056,6 +6056,44 @@ mod fusorignore {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// The ask for a heredoc body the parse cannot split names the heredoc and the
+    /// construct in doubt, not an empty command handing a shell a script (recheck6).
+    #[test]
+    fn a_heredoc_body_that_cannot_be_split_is_named_in_its_ask() {
+        let fx = Fx::new();
+        let lead = fx.lead(PermissionMode::BypassPermissions, false);
+        for (cmd, label, construct) in [
+            (
+                "cat <<EOF\na ` b\nEOF",
+                "`cat <<EOF`",
+                "an unclosed backtick",
+            ),
+            (
+                "cat <<EOF\nuse `x` and $(date)\nEOF",
+                "`cat <<EOF`",
+                "both a backtick and a `$(...)` substitution",
+            ),
+            (
+                "tee out.txt <<-END\n\t`a\n\tEND",
+                "`tee out.txt <<-END`",
+                "an unclosed backtick",
+            ),
+        ] {
+            match decide(&lead, "Bash", json!({ "command": cmd }), &fx.user) {
+                Decision::Ask { reason, .. } => {
+                    assert!(reason.contains("heredoc body"), "{cmd:?}: {reason}");
+                    assert!(reason.contains(label), "{cmd:?}: {reason}");
+                    assert!(reason.contains(construct), "{cmd:?}: {reason}");
+                    assert!(
+                        !reason.contains("``") && !reason.contains("hands a shell"),
+                        "{cmd:?}: {reason}"
+                    );
+                }
+                other => panic!("{cmd:?}: {other:?}"),
+            }
+        }
+    }
+
     /// Bash reads a file for `$(< file)` and runs a backtick command in an unquoted heredoc
     /// body; neither is a word of a command, yet each reaches the checks: a listed path is
     /// denied as listed and `.env` as a secret, for lead and worker, in default mode and in

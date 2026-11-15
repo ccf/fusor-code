@@ -803,13 +803,17 @@ fn show(c: &SimpleCommand) -> String {
             .join(" ");
     }
     // A command of redirects alone (`$(< file)`, `[[ ]] < file`).
-    if s.is_empty() {
+    if s.is_empty() && c.heredoc.is_none() {
         s = c
             .redirects
             .iter()
             .map(|r| format!("{}{}", r.op, r.target))
             .collect::<Vec<_>>()
             .join(" ");
+    }
+    // The backtick commands of a heredoc body: the heredoc they are in.
+    if let (true, Some(h)) = (s.is_empty(), &c.heredoc) {
+        s = h.clone();
     }
     if s.chars().count() > 80 {
         s = s.chars().take(77).collect::<String>() + "...";
@@ -883,10 +887,17 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                 .then(|| (c, crate::shell::unjudged_reason(c).to_owned()))
         })
     }) {
-        let why = format!(
-            "`{}` hands a shell a script that cannot be parsed safely: {why}",
-            show(c)
-        );
+        let why = if c.heredoc.is_some() {
+            format!(
+                "the heredoc body of `{}` runs backtick commands that cannot be parsed safely: {why}",
+                show(c)
+            )
+        } else {
+            format!(
+                "`{}` hands a shell a script that cannot be parsed safely: {why}",
+                show(c)
+            )
+        };
         if plan {
             return Outcome::Deny(format!("plan mode runs only read-only commands, and {why}"));
         }

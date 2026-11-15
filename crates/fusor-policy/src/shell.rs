@@ -59,6 +59,9 @@ pub struct SimpleCommand {
     /// backtick commands of an unquoted heredoc body. Each is parsed as a nested script
     /// in a shell of its own, and the list is empty once the command is split.
     pub substitutions: Vec<String>,
+    /// It stands for the backtick commands of an unquoted heredoc body: the heredoc as it
+    /// is written on its command's line (`cat <<EOF`), so a message can name it.
+    pub heredoc: Option<String>,
 }
 
 /// Where a command sits in one and-or list (`a && b || c`): which list, which element
@@ -1311,6 +1314,7 @@ impl<'s> Walker<'s> {
                         non_literal: true,
                         substitutions,
                         unparsed_script,
+                        heredoc: Some(self.heredoc_label(node)),
                         ..Default::default()
                     });
                 }
@@ -1784,6 +1788,26 @@ impl<'s> Walker<'s> {
     /// `\\`, `$` and a backtick. A backtick left unclosed, or one in a body where
     /// tree-sitter also found a `$(...)`, which may hold or cross it, is an error, which
     /// the caller records on the command rather than failing the reading.
+    /// The heredoc whose body is `body` as written on its command's line: the command, if
+    /// the heredoc redirects one, then the operator and delimiter (`cat <<EOF`).
+    fn heredoc_label(&self, body: Node) -> String {
+        let Some(redirect) = body.parent() else {
+            return "a heredoc".to_owned();
+        };
+        let start = named_children(redirect).find(|c| c.kind() == "heredoc_start");
+        let end = start.map_or(redirect.start_byte(), |s| s.end_byte());
+        let op = self.src[redirect.start_byte()..end].trim();
+        let command = redirect
+            .parent()
+            .filter(|p| p.kind() == "redirected_statement")
+            .and_then(|p| p.child_by_field_name("body"))
+            .map(|c| self.text(c).lines().next().unwrap_or("").trim());
+        match command {
+            Some(c) if !c.is_empty() => format!("{c} {op}"),
+            _ => op.to_owned(),
+        }
+    }
+
     fn heredoc_backticks(&self, body: Node) -> Result<Vec<String>, Unparseable> {
         let quoted = body
             .parent()
