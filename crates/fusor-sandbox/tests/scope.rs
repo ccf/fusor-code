@@ -835,6 +835,180 @@ fn lead_scope_records_the_tamper_baseline() {
 }
 
 #[test]
+fn lead_scope_keeps_every_missing_entry_in_the_baseline_in_whatever_form_it_exists() {
+    // Ruling S46: a dangling link at `.git/hooks` survives the creation attempt. The link
+    // itself and where it leads are both in the baseline.
+    let fx = Fx::new();
+    let root = fx.plain_repo();
+    fs::remove_dir(root.join(".git/hooks")).unwrap();
+    symlink("../githooks", root.join(".git/hooks")).unwrap();
+    let mut inputs = fx.lead_inputs(&root, Some(plain_git(&root)));
+    inputs.missing = vec![root.join(".git/hooks")];
+    let s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
+    assert!(s.absent_must_stay.contains(&root.join(".git/hooks")));
+    assert!(s.absent_must_stay.contains(&root.join("githooks")));
+    assert!(!s.writable(&root.join("githooks/pre-commit")));
+    assert!(!s.writes_withheld());
+
+    // A regular file where `modules/` belongs, given relative to the root.
+    let fx = Fx::new();
+    let root = fx.plain_repo();
+    fx.file("proj/.git/modules");
+    let mut inputs = fx.lead_inputs(&root, Some(plain_git(&root)));
+    inputs.missing = vec![PathBuf::from(".git/modules")];
+    let s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
+    assert!(s.absent_must_stay.contains(&root.join(".git/modules")));
+    assert!(!s.writable(&root.join(".git/modules")));
+    assert!(!s.writes_withheld());
+}
+
+/// A lead scope rooted at home whose `~/.gitconfig` holds `cfg`.
+fn lead_with_gitconfig(fx: &Fx, cfg: &[u8]) -> ScopePolicy {
+    let home = fx.home();
+    fx.file("home/.git/HEAD");
+    fx.dir("home/.git/hooks");
+    let gitconfig = fx.p("home/.gitconfig");
+    fs::write(&gitconfig, cfg).unwrap();
+    let mut inputs = fx.lead_inputs(&home, Some(plain_git(&home)));
+    inputs.git_config_reads = vec![gitconfig];
+    ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed())
+}
+
+#[test]
+fn lead_scope_reads_git_config_as_bytes_and_withholds_writes_when_it_cannot_read_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fx::new();
+    let home = fx.home();
+
+    // A Latin-1 `user.name` before the include: git reads the file, and so does the builder.
+    let s = lead_with_gitconfig(
+        &fx,
+        b"[user]\n\tname = Jos\xe9\n[include]\n\tpath = ~/.gitconfig.local\n",
+    );
+    assert!(!s.writes_withheld());
+    assert!(!s.writable(&home.join(".gitconfig.local")));
+    assert!(s.absent_must_stay.contains(&home.join(".gitconfig.local")));
+    assert!(s.writable(&home.join("notes.txt")));
+
+    // An include value that is not UTF-8 cannot be followed with certainty.
+    let s = lead_with_gitconfig(&fx, b"[include]\n\tpath = ~/x\xe9.inc\n");
+    assert!(s.writes_withheld());
+    assert!(s.write.is_empty());
+
+    // A config file, or an include, that exists but cannot be read.
+    let s = lead_with_gitconfig(&fx, b"[include]\n\tpath = ~/locked.inc\n");
+    assert!(!s.writes_withheld());
+    let locked = fx.file("home/locked.inc");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let s = lead_with_gitconfig(&fx, b"[include]\n\tpath = ~/locked.inc\n");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(s.writes_withheld(), "an unreadable include was skipped");
+    let gitconfig = fx.p("home/.gitconfig");
+    fs::set_permissions(&gitconfig, fs::Permissions::from_mode(0o000)).unwrap();
+    let mut inputs = fx.lead_inputs(&home, Some(plain_git(&home)));
+    inputs.git_config_reads = vec![gitconfig.clone()];
+    let s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
+    fs::set_permissions(&gitconfig, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        s.writes_withheld(),
+        "an unreadable ~/.gitconfig was skipped"
+    );
+}
+
+#[test]
+fn git_config_the_builder_does_not_fully_understand_withholds_writes() {
+    // Each of these is a file git rejects, or a value git would follow that the builder
+    // cannot name with certainty. The builder never skips past one.
+    let rejected: &[&[u8]] = &[
+        b"[include\n\tpath = ~/a.inc\n",
+        b"[include \"x]\n\tpath = ~/a.inc\n",
+        b"[include x]\n\tpath = ~/a.inc\n",
+        b"[include \"x\" ]\n\tpath = ~/a.inc\n",
+        b"[inc;lude]\n\tpath = ~/a.inc\n",
+        b"[]\n\tpath = ~/a.inc\n",
+        b"[us\xe9r]\n\tname = a\n",
+        b"[include]\n\tpath = \"~/a.inc\n",
+        b"[user]\n\tname = a\\qb\n[include]\n\tpath = ~/a.inc\n",
+        b"[include]\n\tpath\n",
+        b"[include]\n\tpath.x = ~/a.inc\n",
+        b"[include]\n\t9path = ~/a.inc\n",
+        b"[core]\n\tbare # a comment git rejects\n",
+        b"?junk\n[include]\n\tpath = ~/a.inc\n",
+        b"\x0c[include]\n\tpath = ~/a.inc\n",
+        // A trailing form feed is part of the value, as git reads it: a control character.
+        b"[include]\n\tpath = ~/ff.inc\x0c\n",
+    ];
+    for cfg in rejected {
+        let fx = Fx::new();
+        let s = lead_with_gitconfig(&fx, cfg);
+        assert!(
+            s.writes_withheld(),
+            "{:?} was read past",
+            String::from_utf8_lossy(cfg)
+        );
+        assert!(!s.writable(&fx.p("home/ff.inc")));
+    }
+    // Files git reads as written: the scope keeps its write roots.
+    let accepted: &[&[u8]] = &[
+        b"[core]\n\tbare\n\tbare = true ; c\n",
+        b"; c\n# c\n\r\n[core] bare = true\n",
+        b"[remote \"o\\\"x\"]\n\turl = u\n",
+        b"[section.sub]\n\tk = v\n",
+        b"[user]\n\tname = a\x0cb\n",
+        b"[user]\n\tname = \"a\\tb\\n\"\n",
+    ];
+    for cfg in accepted {
+        let fx = Fx::new();
+        let s = lead_with_gitconfig(&fx, cfg);
+        assert!(
+            !s.writes_withheld(),
+            "{:?} withheld writes",
+            String::from_utf8_lossy(cfg)
+        );
+    }
+}
+
+#[test]
+fn git_config_includes_past_gits_depth_limit_withhold_writes() {
+    // Git reads ten levels of include and dies on an eleventh; the builder reads as far.
+    let chain = |fx: &Fx, levels: usize| {
+        for i in 1..=levels {
+            let next = if i < levels {
+                format!("[include]\n\tpath = ~/inc{}\n", i + 1)
+            } else {
+                "[user]\n\tname = u\n".to_string()
+            };
+            fs::write(fx.p(&format!("home/inc{i}")), next).unwrap();
+        }
+        lead_with_gitconfig(fx, b"[include]\n\tpath = ~/inc1\n")
+    };
+    let fx = Fx::new();
+    let s = chain(&fx, 10);
+    assert!(!s.writes_withheld());
+    assert!(!s.writable(&fx.p("home/inc10")));
+    let fx = Fx::new();
+    let s = chain(&fx, 11);
+    assert!(s.writes_withheld());
+}
+
+#[test]
+fn lead_scope_protects_the_xdg_config_file_through_a_dangling_link() {
+    // `$XDG_CONFIG_HOME/git/` exists; its `config` is a dangling link into the project root.
+    let fx = Fx::new();
+    let root = fx.dir("home/dotfiles");
+    fx.dir("home/dotfiles/.git/hooks");
+    fx.file("home/dotfiles/.git/HEAD");
+    let xdg = fx.dir("home/.config/git");
+    symlink("../../dotfiles/xdg-config", xdg.join("config")).unwrap();
+    let mut inputs = fx.lead_inputs(&root, Some(plain_git(&root)));
+    inputs.git_config_reads = vec![xdg];
+    let s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
+    assert!(!s.writable(&root.join("xdg-config")));
+    assert!(s.absent_must_stay.contains(&root.join("xdg-config")));
+    assert!(s.writable(&root.join("other")));
+}
+
+#[test]
 fn widening_never_lifts_a_read_only_entry() {
     let fx = Fx::new();
     let (task, objects) = fx.task();

@@ -259,7 +259,10 @@ pub struct LeadScopeInputs {
     pub home: PathBuf,
     /// The mask walk's masks under the lead's roots.
     pub masks: Vec<PathBuf>,
-    /// Protected entries still absent after Ruling S46's creation attempt.
+    /// Protected entries still absent, or not directories, after Ruling S46's creation
+    /// attempt. Each is in `absent_must_stay` in the form it has (a dangling link as the link
+    /// itself, a file where a directory belongs as that file), and protected as any other
+    /// entry is, so where a link leads is listed too.
     pub missing: Vec<PathBuf>,
 }
 
@@ -282,8 +285,13 @@ pub struct ScopePolicy {
     /// The roots below which every `.env`-family name is masked, existing or not.
     pub mask_roots: Vec<PathBuf>,
     pub fixed_denies: Vec<PathBuf>,
-    /// The lead's tamper-check baseline: protected paths that must still be absent after
-    /// each command, and each `.git` entry's device and inode.
+    /// The lead's tamper-check baseline: protected paths that must stay as they were after
+    /// each command, and each `.git` entry's device and inode. Each listed path is checked
+    /// with `stat`, which follows links: one that did not resolve when the baseline was taken
+    /// (absent, a dangling link, a link loop) must still not resolve, so replacing a dangling
+    /// link with a directory, or creating where it leads, is caught; one that did resolve (a
+    /// `missing` entry that is a file where a directory belongs) must still resolve to the
+    /// same device and inode.
     pub absent_must_stay: Vec<PathBuf>,
     pub git_entry_id: Vec<(PathBuf, u64, u64)>,
     pub network: Option<ProxyEndpoint>,
@@ -450,77 +458,42 @@ impl ScopePolicy {
             Some(t) => expand_git_path(t, &inputs.home).map(|e| inputs.project_root.join(e)),
             None => Some(inputs.project_root.join(p)),
         };
-        let mut ro: Vec<ReadOnly> = Vec::new();
-        let mut absent: Vec<PathBuf> = Vec::new();
-        // Set when the builder cannot tell what to protect: a protected path's links cannot
-        // be followed, a hook directory cannot be listed, or an input cannot be expanded.
-        // The scope then gets no write roots, and widening grants none.
-        let mut unresolved = false;
-        let mut cannot_tell = false;
-        // A protected path: read-only in its as-found and resolved forms, and listed as
-        // must-stay-absent when it does not exist. A link that does not resolve (yet) is
-        // followed to where it would lead, which the platform checks once it exists.
-        let mut protect = |p: &Path, make: fn(PathBuf) -> ReadOnly, ro: &mut Vec<ReadOnly>| {
-            if !p.is_absolute() {
-                unresolved = true;
-                return;
-            }
-            for f in deny_forms(p) {
-                ro.push(make(f));
-            }
-            if std::fs::symlink_metadata(p).is_err() {
-                absent.push(deny_form(p));
-            }
-            match resolve_through(p) {
-                Some(r) => {
-                    if std::fs::symlink_metadata(&r).is_err() {
-                        absent.push(r.clone());
-                    }
-                    ro.push(make(r));
-                }
-                None => unresolved = true,
-            }
-        };
-
+        let mut g = Guard::default();
         for t in &takeovers {
-            protect(&t.join(".git"), ReadOnly::Subpath, &mut ro);
+            g.protect(&t.join(".git"), ReadOnly::Subpath);
         }
         match &inputs.git_dirs {
-            Some(g) => {
-                for dir in [Some(&g.common), g.worktree.as_ref()].into_iter().flatten() {
+            Some(gd) => {
+                for dir in [Some(&gd.common), gd.worktree.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
                     let dir = deny_form(dir);
-                    let own_worktree = g.worktree.as_ref().is_some_and(|w| deny_form(w) == dir);
+                    let own_worktree = gd.worktree.as_ref().is_some_and(|w| deny_form(w) == dir);
                     if own_worktree {
                         for name in WORKTREE_LITERALS {
-                            protect(&dir.join(name), ReadOnly::Literal, &mut ro);
+                            g.protect(&dir.join(name), ReadOnly::Literal);
                         }
                         continue;
                     }
                     for name in GIT_DIR_SUBPATHS {
-                        protect(&dir.join(name), ReadOnly::Subpath, &mut ro);
+                        g.protect(&dir.join(name), ReadOnly::Subpath);
                     }
                     for name in GIT_DIR_LITERALS {
-                        protect(&dir.join(name), ReadOnly::Literal, &mut ro);
+                        g.protect(&dir.join(name), ReadOnly::Literal);
                     }
                     // Every link inside `hooks/` (itself perhaps a link), and its target.
-                    match links_in(&dir.join("hooks")) {
-                        Some(links) => {
-                            for link in links {
-                                protect(&link, ReadOnly::Subpath, &mut ro);
-                            }
-                        }
-                        None => cannot_tell = true,
-                    }
+                    g.protect_links_in(&dir.join("hooks"));
                 }
-                let entry_kind = if g.entry_is_file {
+                let entry_kind = if gd.entry_is_file {
                     ReadOnly::Literal
                 } else {
                     ReadOnly::GitEntry
                 };
-                protect(&g.entry, entry_kind, &mut ro);
-                let mut ids = vec![deny_form(&g.entry)];
-                if g.worktree.is_some() {
-                    ids.push(deny_form(&g.common));
+                g.protect(&gd.entry, entry_kind);
+                let mut ids = vec![deny_form(&gd.entry)];
+                if gd.worktree.is_some() {
+                    ids.push(deny_form(&gd.common));
                 }
                 for id in ids {
                     if let Ok(m) = std::fs::symlink_metadata(&id) {
@@ -528,18 +501,27 @@ impl ScopePolicy {
                     }
                 }
             }
-            None => protect(&root.join(".git"), ReadOnly::Subpath, &mut ro),
+            None => g.protect(&root.join(".git"), ReadOnly::Subpath),
         }
         let protected_inputs = inputs
             .hooks_path
             .iter()
             .chain(&inputs.git_targets)
-            .chain(&inputs.nested_git)
-            .chain(&inputs.missing);
+            .chain(&inputs.nested_git);
         for p in protected_inputs {
             match input(p) {
-                Some(p) => protect(&p, ReadOnly::Subpath, &mut ro),
-                None => cannot_tell = true,
+                Some(p) => g.protect(&p, ReadOnly::Subpath),
+                None => g.unresolved = true,
+            }
+        }
+        // A `missing` entry is in the baseline in whatever form it exists, and protected.
+        for p in &inputs.missing {
+            match input(p) {
+                Some(p) if p.is_absolute() => {
+                    g.absent.push(own_form(&p));
+                    g.protect(&p, ReadOnly::Subpath);
+                }
+                _ => g.unresolved = true,
             }
         }
 
@@ -548,9 +530,9 @@ impl ScopePolicy {
         let (config_paths, config_unresolved) =
             git_config_reads(&inputs.git_config_reads, &inputs.home);
         for c in &config_paths {
-            protect(c, ReadOnly::Subpath, &mut ro);
+            g.protect(c, ReadOnly::Subpath);
         }
-        unresolved |= config_unresolved || cannot_tell;
+        let unresolved = g.unresolved || config_unresolved;
         // An include that points into a fixed deny never opens it.
         let config_reads: Vec<PathBuf> = sorted(config_paths.iter().flat_map(|c| deny_forms(c)))
             .into_iter()
@@ -558,8 +540,8 @@ impl ScopePolicy {
             .collect();
         s.read.extend(config_reads.iter().cloned());
 
-        s.protected = ro;
-        s.protected_absent = absent;
+        s.protected = g.ro;
+        s.protected_absent = g.absent;
         let roots = s.write.clone();
         if unresolved {
             s.withheld = Some(std::mem::take(&mut s.write));
@@ -742,6 +724,56 @@ impl ScopePolicy {
     }
 }
 
+/// The protected entries a builder collects, wherever they lie.
+#[derive(Default)]
+struct Guard {
+    ro: Vec<ReadOnly>,
+    absent: Vec<PathBuf>,
+    /// Set when the builder cannot tell what to protect: a protected path's links cannot be
+    /// followed, a hook directory cannot be listed, or an input cannot be expanded. The
+    /// scope then gets no write roots, and widening grants none.
+    unresolved: bool,
+}
+
+impl Guard {
+    /// A protected path: read-only in its as-found and resolved forms, and listed as
+    /// must-stay-absent when it does not exist. A link that does not resolve (yet) is
+    /// followed to where it would lead, which the platform checks once it exists.
+    fn protect(&mut self, p: &Path, make: fn(PathBuf) -> ReadOnly) {
+        if !p.is_absolute() {
+            self.unresolved = true;
+            return;
+        }
+        for f in deny_forms(p) {
+            self.ro.push(make(f));
+        }
+        if std::fs::symlink_metadata(p).is_err() {
+            self.absent.push(deny_form(p));
+        }
+        match resolve_through(p) {
+            Some(r) => {
+                if std::fs::symlink_metadata(&r).is_err() {
+                    self.absent.push(r.clone());
+                }
+                self.ro.push(make(r));
+            }
+            None => self.unresolved = true,
+        }
+    }
+
+    /// Every link inside the hook directory `hooks` (itself perhaps a link), and its target.
+    fn protect_links_in(&mut self, hooks: &Path) {
+        match links_in(hooks) {
+            Some(links) => {
+                for link in links {
+                    self.protect(&link, ReadOnly::Subpath);
+                }
+            }
+            None => self.unresolved = true,
+        }
+    }
+}
+
 /// The length of the longest entry of `roots` holding `path`.
 fn longest<'a>(roots: impl Iterator<Item = &'a PathBuf>, path: &Path) -> Option<usize> {
     roots
@@ -797,11 +829,7 @@ fn deny_form(p: &Path) -> PathBuf {
 /// protected as a link) and, when they differ, what it resolves to and, for a link that does
 /// not resolve (yet), where it would lead ([`resolve_through`]).
 fn deny_forms(p: &Path) -> Vec<PathBuf> {
-    let own = match (p.parent(), p.file_name()) {
-        (Some(parent), Some(name)) => deny_form(parent).join(name),
-        _ => deny_form(p),
-    };
-    let mut forms = vec![own];
+    let mut forms = vec![own_form(p)];
     for f in [Some(deny_form(p)), resolve_through(p)]
         .into_iter()
         .flatten()
@@ -811,6 +839,14 @@ fn deny_forms(p: &Path) -> Vec<PathBuf> {
         }
     }
     forms
+}
+
+/// `p` as itself: its directory in [`deny_form`], its name as written, so a link is the link.
+fn own_form(p: &Path) -> PathBuf {
+    match (p.parent(), p.file_name()) {
+        (Some(parent), Some(name)) => deny_form(parent).join(name),
+        _ => deny_form(p),
+    }
 }
 
 /// A path-valued git setting as git expands it (`interpolate_path`): a leading `~` or
@@ -900,8 +936,11 @@ fn links_in(hooks: &Path) -> Option<Vec<PathBuf>> {
 
 /// The git user config reads and the targets of their `include.path` and `includeIf`
 /// paths, followed to git's depth limit, each as found (a directory read,
-/// `$XDG_CONFIG_HOME/git/`, also yields its `config` file). The flag is set when an include
-/// names a path the builder cannot expand (`~user/`, `%(prefix)/`).
+/// `$XDG_CONFIG_HOME/git/`, also yields its `config` file). Files are read as bytes, as git
+/// reads them. The flag is set when the builder cannot tell what they include: a file that
+/// exists but cannot be read, one [`include_paths`] does not fully understand, an include
+/// past git's depth limit, or one that names a path the builder cannot expand (`~user/`,
+/// `%(prefix)/`).
 fn git_config_reads(reads: &[PathBuf], home: &Path) -> (Vec<PathBuf>, bool) {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
@@ -914,9 +953,6 @@ fn git_config_reads(reads: &[PathBuf], home: &Path) -> (Vec<PathBuf>, bool) {
         }
         seen.extend(forms);
         out.push(p.clone());
-        if depth >= MAX_INCLUDE_DEPTH {
-            continue;
-        }
         let file = if std::fs::metadata(&p).is_ok_and(|m| m.is_dir()) {
             p.join("config")
         } else {
@@ -925,9 +961,31 @@ fn git_config_reads(reads: &[PathBuf], home: &Path) -> (Vec<PathBuf>, bool) {
         if file != p {
             out.push(file.clone());
         }
-        let Ok(text) = std::fs::read_to_string(&file) else {
+        let bytes = match std::fs::read(&file) {
+            Ok(bytes) => bytes,
+            // Absent: git reads nothing, and the entry is must-stay-absent.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => {
+                unresolved = true;
+                continue;
+            }
+        };
+        let Some(includes) = include_paths(&String::from_utf8_lossy(&bytes)) else {
+            unresolved = true;
             continue;
         };
+        // Git dies on an include past its depth limit; the builder does not follow one.
+        if depth >= MAX_INCLUDE_DEPTH && !includes.is_empty() {
+            unresolved = true;
+            continue;
+        }
         // A relative include is relative to the file as git found it; resolve it against
         // both the as-found and the resolved directory, so neither reading is missed.
         let dirs: Vec<PathBuf> = deny_forms(&file)
@@ -935,7 +993,7 @@ fn git_config_reads(reads: &[PathBuf], home: &Path) -> (Vec<PathBuf>, bool) {
             .filter_map(|f| f.parent().map(Path::to_path_buf))
             .chain(file.parent().map(Path::to_path_buf))
             .collect();
-        for inc in include_paths(&text) {
+        for inc in includes {
             let Some(target) = expand_git_path(&inc, home) else {
                 unresolved = true;
                 continue;
@@ -956,74 +1014,94 @@ fn git_config_reads(reads: &[PathBuf], home: &Path) -> (Vec<PathBuf>, bool) {
 /// start a comment outside quotes, `"` toggles quoting, `\\`, `\"`, `\t`, `\n` and `\b`
 /// are escapes, a backslash before a newline continues the value, and unquoted whitespace
 /// (space, tab, carriage return) is dropped at the ends and kept as itself inside, as git
-/// 2.54 does. A leading UTF-8 byte order mark is skipped. A line git would reject yields
-/// no value.
-fn include_paths(text: &str) -> Vec<String> {
+/// 2.54 does. A leading UTF-8 byte order mark is skipped.
+///
+/// `None` whenever the builder does not fully understand the file, so the caller withholds
+/// writes rather than skip an include: a line git rejects (which makes git reject the whole
+/// file), an include without a value or with an empty one, and an include value that was not
+/// UTF-8 (`text` is decoded lossily, so it holds U+FFFD). A `[include "…"]` with a
+/// subsection is read as an include too, which git does not: following more never protects
+/// less.
+fn include_paths(text: &str) -> Option<Vec<String>> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let text = text.replace("\r\n", "\n");
     let mut chars = text.chars().peekable();
     let mut in_include = false;
     let mut out = Vec::new();
-    let skip_line = |chars: &mut std::iter::Peekable<std::str::Chars<'_>>| {
-        for c in chars.by_ref() {
-            if c == '\n' {
-                break;
-            }
-        }
-    };
-    while let Some(&c) = chars.peek() {
-        if c.is_ascii_whitespace() {
-            chars.next();
-        } else if c == '#' || c == ';' {
-            skip_line(&mut chars);
-        } else if c == '[' {
-            chars.next();
-            let mut name = String::new();
-            while let Some(c) = chars.next_if(|c| *c != ']' && !c.is_ascii_whitespace()) {
-                name.push(c);
-            }
-            in_include =
-                name.eq_ignore_ascii_case("include") || name.eq_ignore_ascii_case("includeif");
-            // A subsection: `"…"` with `\` escapes, then `]`.
-            let mut quoted = false;
-            while let Some(c) = chars.next() {
-                match c {
-                    '\\' if quoted => {
-                        chars.next();
+    while let Some(c) = chars.next() {
+        match c {
+            // Git's `isspace`: a form feed or a vertical tab is not.
+            ' ' | '\t' | '\r' | '\n' => {}
+            '#' | ';' => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        break;
                     }
-                    '"' => quoted = !quoted,
-                    ']' if !quoted => break,
-                    '\n' => break,
-                    _ => {}
                 }
             }
-        } else if c.is_ascii_alphabetic() {
-            let mut key = String::new();
-            while let Some(&c) = chars.peek() {
-                if !(c.is_ascii_alphanumeric() || c == '-') {
-                    break;
+            '[' => in_include = section_header(&mut chars)?,
+            c if c.is_ascii_alphabetic() => {
+                let mut key = String::from(c);
+                while let Some(c) = chars.next_if(|c| c.is_ascii_alphanumeric() || *c == '-') {
+                    key.push(c);
                 }
-                key.push(c);
-                chars.next();
+                while chars.next_if(|c| *c == ' ' || *c == '\t').is_some() {}
+                let value = match chars.next() {
+                    // A bare boolean key.
+                    None | Some('\n') => None,
+                    Some('=') => Some(config_value(&mut chars)?),
+                    Some(_) => return None,
+                };
+                if in_include && key.eq_ignore_ascii_case("path") {
+                    let v = value.filter(|v| !v.is_empty() && !v.contains('\u{fffd}'))?;
+                    out.push(v);
+                }
             }
-            while chars.next_if(|c| *c == ' ' || *c == '\t').is_some() {}
-            if chars.next_if_eq(&'=').is_none() {
-                // A bare boolean key, or a line git rejects.
-                skip_line(&mut chars);
-                continue;
-            }
-            let value = config_value(&mut chars);
-            if in_include
-                && key.eq_ignore_ascii_case("path")
-                && let Some(v) = value.filter(|v| !v.is_empty())
-            {
-                out.push(v);
-            }
-        } else {
-            skip_line(&mut chars);
+            _ => return None,
         }
     }
-    out
+    Some(out)
+}
+
+/// A section header after its `[`, as git's `get_base_var` reads it: a name of letters,
+/// digits, `-` and `.`, then `]`, or whitespace, a quoted subsection with `\` escapes and
+/// `]` straight after. `Some(whether it is an include section)`; `None` for a header git
+/// rejects.
+fn section_header(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<bool> {
+    let mut name = String::new();
+    loop {
+        match chars.next()? {
+            ']' => break,
+            ' ' | '\t' | '\r' => {
+                loop {
+                    match chars.next()? {
+                        ' ' | '\t' | '\r' => {}
+                        '"' => break,
+                        _ => return None,
+                    }
+                }
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '\n' => return None,
+                        // The guard consumes the escaped character.
+                        '\\' if chars.next()? == '\n' => return None,
+                        _ => {}
+                    }
+                }
+                if chars.next()? != ']' {
+                    return None;
+                }
+                break;
+            }
+            c if c.is_ascii_alphanumeric() || c == '-' || c == '.' => name.push(c),
+            _ => return None,
+        }
+    }
+    if name.is_empty() {
+        return None;
+    }
+    Some(name.eq_ignore_ascii_case("include") || name.eq_ignore_ascii_case("includeif"))
 }
 
 /// One config value, from after its `=` through the end of its (perhaps continued) line, as
