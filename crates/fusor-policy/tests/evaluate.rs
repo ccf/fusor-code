@@ -6122,6 +6122,14 @@ mod fusorignore {
                     if matches!(&got, Decision::Deny { reason } if reason.contains("secret")) {
                         wrong.push(format!("{cmd:?} {at}: {got:?}"));
                     }
+                    // Data, decided as the same heredoc holding plain text.
+                    let (head, body) = cmd.split_once('\n').unwrap();
+                    let (_, end) = body.rsplit_once('\n').unwrap();
+                    let plain = format!("{head}\nplain text\n{end}");
+                    let text = decide(p, "Bash", json!({ "command": plain }), cwd);
+                    if got != text {
+                        wrong.push(format!("{cmd:?} {at}: {got:?}, as text {text:?}"));
+                    }
                 }
             }
         }
