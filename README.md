@@ -68,6 +68,31 @@ sidekicks' merged work reaches it only at the end of the run.
   gate still holds the final landing. It is for eval and CI runs only, needs
   `-p`, and is recorded in the session and in the JSON result.
 
+`fusor land` settles what a run left in its landings, from outside the run.
+A landing is addressed as `<session-tag>/L<n>`, where the tag is the last 12
+hex characters of the session ID. A bare `L<n>` works when only one session of
+the repo has it; otherwise Fusor refuses and lists the candidates.
+
+- `fusor land list [--json]` lists the repo's landings across its sessions and
+  their state. A held landing shows why it is held and the flags that held it;
+  a tree-moved or write-failed one shows its paths and the paths already
+  landed. It only reads the session journals: it takes no lock, runs no
+  reconcile, kills nothing, and changes no journal, landing or file in your
+  tree. A session that stopped mid-landing, or is still running one, shows as
+  needing reconcile.
+- `fusor land apply <landing>` lands a held or tree-moved landing. On a
+  landing held for its flags or by `--land hold`, it first prints what applying
+  it approves.
+- `fusor land revert [<landing>]` reverts a landing: a superseding commit on
+  the integration branch, and the landed files restored in your tree where
+  they still hold what was landed. On a held or tree-moved landing it rejects
+  it. With no landing named, it takes the newest unreverted landing, and
+  refuses with a list when more than one session has one.
+
+`apply` and `revert` first clean up after sessions that ended mid-flight, as
+`fusor -p` does at its start, and refuse a landing of a session that is still
+running: resolve it in the running session.
+
 Task checkouts live under the tasks root: `$FUSOR_TASKS_DIR`, else
 `$XDG_STATE_HOME/fusor/tasks`, else `~/.local/state/fusor/tasks`. Fusor refuses
 a tasks root inside or around your repo or its own directories, and exits 2

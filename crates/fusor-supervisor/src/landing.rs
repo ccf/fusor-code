@@ -1053,7 +1053,7 @@ pub fn reason_name(r: &HoldReason) -> String {
 }
 
 /// The paths and text a hold reason carries, one per line, for an envelope.
-pub(crate) fn reason_lines(r: &HoldReason, flags: &[Flag]) -> Vec<String> {
+pub fn reason_lines(r: &HoldReason, flags: &[Flag]) -> Vec<String> {
     let mut out = Vec::new();
     let flag_lines = |fl: &[Flag], out: &mut Vec<String>| {
         for f in fl {
@@ -3683,6 +3683,48 @@ fn lock_recs(m: &Mutex<Vec<Rec>>) -> std::sync::MutexGuard<'_, Vec<Rec>> {
     lock(m)
 }
 
+/// A session's landings as its journal records them, read without its lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalLandings {
+    pub landings: Vec<LandingInfo>,
+    /// Whether reconcile has something to settle here: a landing [`reconcile_settles`], or a
+    /// merged task no landing covers, which reconcile records as a Held landing. In a session
+    /// still running, a queued merge may only be waiting its turn.
+    pub needs_reconcile: bool,
+}
+
+/// Whether reconcile changes this landing of an ended session: a landing or revert intent
+/// with no terminal record (a revert intent followed by `RevertAbandoned` is settled), which
+/// it settles, or a `Merge` left Queued, which its repair holds `Reconciled`.
+pub fn reconcile_settles(l: &LandingInfo) -> bool {
+    match l.state {
+        LandingState::Interrupted => true,
+        LandingState::Queued => matches!(l.kind, LandingKind::Merge { .. }),
+        _ => false,
+    }
+}
+
+/// Folds a session's journal into its landings, for `fusor land list` (Task 22): it takes no
+/// lock and reads no repo, so it runs no reconcile and writes nothing, and a live session
+/// lists too. Each landing's flags are the journal's (its tasks' result flags, gate
+/// overrides and a hold's own), not recomputed over the merged diffs as [`Landings::open`]
+/// recomputes them.
+pub fn journal_landings(entries: &[JournalEntry]) -> Result<JournalLandings, LandingError> {
+    let fold = Fold::read(entries)?;
+    let covered: BTreeSet<TaskId> = fold.recs.iter().flat_map(Rec::tasks).collect();
+    let uncovered = fold.states.iter().any(|(t, s)| {
+        *s == fusor_protocol::task::TaskState::Merged
+            && !covered.contains(t)
+            && fold.merges.contains_key(t)
+    });
+    let landings: Vec<LandingInfo> = fold.recs.iter().map(Rec::info).collect();
+    let needs_reconcile = uncovered || landings.iter().any(reconcile_settles);
+    Ok(JournalLandings {
+        landings,
+        needs_reconcile,
+    })
+}
+
 /// An ended session's journal, as [`Landings::open`] needs it.
 struct Fold {
     integration_ref: String,
@@ -4215,6 +4257,97 @@ mod tests {
             crate::queue::holds(&fold.recs[0].flags),
             vec![Flag::GateOverride]
         );
+    }
+
+    #[test]
+    fn journal_landings_needs_reconcile_only_for_an_open_intent() {
+        let sha = |c: char| GitSha::parse(&c.to_string().repeat(40)).unwrap();
+        let mut entries = vec![
+            JournalEntry::SessionInit {
+                repo: "/r".into(),
+                harness_repo: "/h".into(),
+                integration_ref: "refs/fusor/integration/s".into(),
+                base: sha('a'),
+                branch: BranchState::Branch("refs/heads/main".into()),
+                attended: false,
+                land: LandMode::Hold,
+                approve_exec_config: false,
+                policy_hashes: Default::default(),
+            },
+            JournalEntry::LandingQueued {
+                landing: LandingId(1),
+                kind: LandingKind::Final {
+                    tip: sha('b'),
+                    tasks: vec![],
+                },
+            },
+            JournalEntry::LandingHeld {
+                landing: LandingId(1),
+                reason: HoldReason::Requested,
+                stage_kept: None,
+            },
+        ];
+        let held = journal_landings(&entries).unwrap();
+        assert!(!held.needs_reconcile);
+        assert_eq!(
+            held.landings[0].state,
+            LandingState::Held(HoldReason::Requested)
+        );
+        // A revert's intent with no record after it is open...
+        entries.push(JournalEntry::LandingIntent {
+            landing: LandingId(1),
+            kind: LandingKind::Revert {
+                of: LandingId(1),
+                tip_before: sha('b'),
+                superseding: sha('c'),
+            },
+            files: vec![],
+            stage: "/r/.stage".into(),
+            stage_nonce: "n".into(),
+            branch: BranchState::Branch("refs/heads/main".into()),
+        });
+        let open = journal_landings(&entries).unwrap();
+        assert!(open.needs_reconcile);
+        assert_eq!(open.landings[0].state, LandingState::Interrupted);
+        // ...and settled by its `RevertAbandoned`, which leaves the landing as it was.
+        entries.push(JournalEntry::RevertAbandoned {
+            landing: LandingId(1),
+            reason: "stopped".into(),
+        });
+        let abandoned = journal_landings(&entries).unwrap();
+        assert!(!abandoned.needs_reconcile);
+        assert_eq!(abandoned.landings, held.landings);
+    }
+
+    #[test]
+    fn reconcile_settles_a_queued_merge_and_an_open_intent_but_not_a_queued_final() {
+        // PR #59: repair holds only a Queued `Merge`; a Queued `Final` is left for `fusor
+        // land apply`, so flagging it would refuse that apply forever.
+        let sha = GitSha::parse(&"b".repeat(40)).unwrap();
+        let info = |kind: LandingKind, state: LandingState| LandingInfo {
+            id: LandingId(1),
+            kind,
+            state,
+            flags: vec![],
+            landed: vec![],
+        };
+        let merge = || LandingKind::Merge {
+            task: TaskId(1),
+            commit: sha.clone(),
+        };
+        let fin = || LandingKind::Final {
+            tip: sha.clone(),
+            tasks: vec![TaskId(1)],
+        };
+        assert!(reconcile_settles(&info(merge(), LandingState::Queued)));
+        assert!(!reconcile_settles(&info(fin(), LandingState::Queued)));
+        assert!(reconcile_settles(&info(fin(), LandingState::Interrupted)));
+        assert!(reconcile_settles(&info(merge(), LandingState::Interrupted)));
+        assert!(!reconcile_settles(&info(merge(), LandingState::Landed)));
+        assert!(!reconcile_settles(&info(
+            fin(),
+            LandingState::Held(HoldReason::Requested)
+        )));
     }
 
     #[test]

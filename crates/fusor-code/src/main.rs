@@ -2,6 +2,7 @@
 
 mod config_cmd;
 mod headless;
+mod land_cmd;
 mod output;
 mod stats;
 mod trust_cmd;
@@ -59,6 +60,31 @@ enum Command {
         #[command(subcommand)]
         command: ConfigCommand,
     },
+    /// This repo's landings across its sessions, addressed as `<session-tag>/L<n>`.
+    Land {
+        #[command(subcommand)]
+        command: LandCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum LandCommand {
+    /// List the landings and their state. Reads the journals only: it changes nothing.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Land a held or tree-moved landing, approving the flags that held it.
+    Apply {
+        /// `<session-tag>/L<n>`, or `L<n>` when only one session has it.
+        landing: String,
+    },
+    /// Revert a landing. With none named, the newest unreverted landing, when only one
+    /// session has any.
+    Revert {
+        /// `<session-tag>/L<n>`, or `L<n>` when only one session has it.
+        landing: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -79,6 +105,11 @@ fn main() -> ExitCode {
         Some(Command::Config {
             command: ConfigCommand::Report { json },
         }) => config_cmd::run(json),
+        Some(Command::Land { command }) => match command {
+            LandCommand::List { json } => land_cmd::list(json),
+            LandCommand::Apply { landing } => land_cmd::apply(&landing),
+            LandCommand::Revert { landing } => land_cmd::revert(landing.as_deref()),
+        },
         None if cli.run.print.is_some() => headless::run(cli.run),
         // Ruling 68: the up-front approval is for unattended runs only.
         None if cli.run.approve_exec_config => {

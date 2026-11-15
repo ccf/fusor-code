@@ -820,7 +820,7 @@ async fn start_delegation(
 
 /// What reconcile did, one line per session, for stderr. Process command lines are left
 /// out: they are whatever a leftover process was started with (Task 19's carry).
-fn reconcile_notes(r: &ReconcileReport) -> Vec<String> {
+pub(crate) fn reconcile_notes(r: &ReconcileReport) -> Vec<String> {
     fn list<T: Display>(items: impl IntoIterator<Item = T>) -> String {
         items
             .into_iter()
@@ -866,10 +866,15 @@ fn reconcile_notes(r: &ReconcileReport) -> Vec<String> {
                 did.join("; ")
             ));
         }
+        // Addressed as `fusor land` takes it (Ruling 60).
+        let tag = s
+            .session
+            .parse::<SessionId>()
+            .map_or_else(|_| s.session.clone(), |id| id.tag());
         for (task, landing, why) in &s.repaired {
             out.push(format!(
-                "session {}: {landing} ({task}) is held for you because {}; `fusor land list` \
-                 shows it",
+                "session {}: {tag}/{landing} ({task}) is held for you because {}; `fusor land \
+                 list` shows it and `fusor land apply {tag}/{landing}` lands it",
                 s.session,
                 not_landed(*why)
             ));
@@ -975,7 +980,7 @@ async fn drive(plan: Plan) -> u8 {
     };
     print_result(format, &outcome, &id, duration_ms, &summary, &prices, &run);
     if let (Some(r), Some(sup)) = (&report, &sup) {
-        for line in report_notes(r, sup) {
+        for line in report_notes(r, sup, &id.tag()) {
             eprintln!("fusor: {line}");
         }
     }
@@ -983,7 +988,8 @@ async fn drive(plan: Plan) -> u8 {
 }
 
 /// What the run left for a person, one line each, for stderr.
-fn report_notes(r: &RunReport, sup: &Supervisor) -> Vec<String> {
+/// `tag` is the lead session's, which addresses its landings (Ruling 60).
+fn report_notes(r: &RunReport, sup: &Supervisor, tag: &str) -> Vec<String> {
     let mut out = Vec::new();
     if r.stopped {
         out.push(
@@ -1024,10 +1030,10 @@ fn report_notes(r: &RunReport, sup: &Supervisor) -> Vec<String> {
             LandingState::Queued => "it did not run".into(),
             LandingState::Landed | LandingState::Reverted => continue,
         };
+        let addr = format!("{tag}/{}", l.id);
         out.push(format!(
-            "landing {} is held for you ({why}): `fusor land list` shows it and `fusor land \
-             apply` lands it",
-            l.id
+            "landing {addr} is held for you ({why}): `fusor land list` shows it, `fusor land \
+             apply {addr}` lands it and `fusor land revert {addr}` reverts it"
         ));
     }
     out
