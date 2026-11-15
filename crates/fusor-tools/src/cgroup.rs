@@ -31,7 +31,7 @@ pub const MOUNT: &str = "/sys/fs/cgroup";
 pub const PREFIX: &str = "fusor-";
 
 /// How long [`TaskCgroup::remove`] retries a cgroup whose last process has only just exited,
-/// and [`TaskCgroup::kill`]'s `SIGKILL` fallback keeps killing.
+/// and [`TaskCgroup::kill_each`] keeps killing.
 const SETTLE: Duration = Duration::from_secs(5);
 
 /// The cgroup v2 path in `/proc/<pid>/cgroup` text: its one line, `0::<path>`. `None` for
@@ -224,16 +224,10 @@ impl TaskCgroup {
     }
 
     /// Sends `SIGKILL` to every process in it, those below included: by writing `1` to
-    /// `cgroup.kill` (Linux 5.14 and later), else to each member until none is left (or a
-    /// few seconds pass). It never kills this process: a cgroup holding it is refused.
+    /// `cgroup.kill` (Linux 5.14 and later), else to each member ([`TaskCgroup::kill_each`]).
+    /// It never kills this process: a cgroup holding it is refused.
     pub fn kill(&self) -> io::Result<()> {
-        let me = std::process::id() as i32;
-        if self.members()?.contains(&me) {
-            return Err(io::Error::other(format!(
-                "{} holds this process",
-                self.dir.display()
-            )));
-        }
+        self.refuse_own()?;
         match std::fs::OpenOptions::new()
             .write(true)
             .open(self.dir.join("cgroup.kill"))
@@ -242,20 +236,32 @@ impl TaskCgroup {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        let end = Instant::now() + SETTLE;
-        loop {
-            let pids = self.members()?;
-            if pids.is_empty() {
-                return Ok(());
-            }
-            for pid in pids {
-                os::kill_member(pid, &self.path);
-            }
-            if Instant::now() >= end {
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(10));
+        self.kill_each()
+    }
+
+    /// [`TaskCgroup::kill`] where `cgroup.kill` is missing: `SIGKILL` to each member, through
+    /// a pidfd where there is one, until none is left. An error when a signal is refused, or
+    /// when members are left after a few seconds: the cgroup was not emptied (task 32 PR bot
+    /// round 1). It never kills this process.
+    pub fn kill_each(&self) -> io::Result<()> {
+        self.refuse_own()?;
+        signal_until_empty(
+            &self.dir,
+            || self.members(),
+            |pid| os::kill_member(pid, &self.path),
+            SETTLE,
+        )
+    }
+
+    /// An error when this process is in it.
+    fn refuse_own(&self) -> io::Result<()> {
+        if self.members()?.contains(&(std::process::id() as i32)) {
+            return Err(io::Error::other(format!(
+                "{} holds this process",
+                self.dir.display()
+            )));
         }
+        Ok(())
     }
 
     /// Removes it, and any cgroup below it, deepest first. A cgroup whose last process has
@@ -292,6 +298,43 @@ impl TaskCgroup {
             }
         }
         Ok(())
+    }
+}
+
+/// Sends `signal` to every pid `members` lists, again and again, until it lists none (`Ok`).
+/// A refused signal is an error at once (one already gone, `ESRCH`, is not); pids still
+/// listed once `settle` has passed are an error. `dir` names the cgroup in either.
+fn signal_until_empty(
+    dir: &Path,
+    mut members: impl FnMut() -> io::Result<Vec<i32>>,
+    mut signal: impl FnMut(i32) -> io::Result<()>,
+    settle: Duration,
+) -> io::Result<()> {
+    let end = Instant::now() + settle;
+    loop {
+        let pids = members()?;
+        if pids.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() >= end {
+            return Err(io::Error::other(format!(
+                "{} still holds {pids:?} after {settle:?} of SIGKILL",
+                dir.display()
+            )));
+        }
+        for pid in pids {
+            match signal(pid) {
+                Ok(()) => {}
+                Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
+                Err(e) => {
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!("SIGKILL to pid {pid} in {}: {e}", dir.display()),
+                    ));
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -426,6 +469,7 @@ pub fn session() -> Result<&'static CgroupRoot, &'static str> {
 
 #[cfg(target_os = "linux")]
 mod os {
+    use std::io;
     use std::path::Path;
 
     /// `CGROUP2_SUPER_MAGIC`.
@@ -444,22 +488,30 @@ mod os {
     }
 
     /// Sends `SIGKILL` to `pid` if it is still in `group`. Through a pidfd where there is
-    /// one, so a pid reused since the check is never signalled.
-    pub(super) fn kill_member(pid: i32, group: &Path) {
+    /// one, so a pid reused since the check is never signalled. The signal's error, if it
+    /// was refused; one to a pid no longer in `group` is not sent, and is `Ok`.
+    pub(super) fn kill_member(pid: i32, group: &Path) -> io::Result<()> {
         let member = || super::of_pid(pid).is_some_and(|t| super::member_of(&t, group));
+        let sent = |r: libc::c_long| {
+            if r == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        };
         // SAFETY: pidfd_open takes a pid and flags and returns a descriptor we own.
         let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0 as libc::c_uint) };
         if pidfd < 0 {
-            if member() {
-                // SAFETY: a signal to a process just shown to be in the task's cgroup.
-                unsafe { libc::kill(pid, libc::SIGKILL) };
+            if !member() {
+                return Ok(());
             }
-            return;
+            // SAFETY: a signal to a process just shown to be in the task's cgroup.
+            return sent(unsafe { libc::kill(pid, libc::SIGKILL) }.into());
         }
         let pidfd = pidfd as libc::c_int;
-        if member() {
+        let r = if member() {
             // SAFETY: a signal through the pidfd we hold, with no siginfo.
-            unsafe {
+            sent(unsafe {
                 libc::syscall(
                     libc::SYS_pidfd_send_signal,
                     pidfd,
@@ -467,20 +519,81 @@ mod os {
                     std::ptr::null::<libc::siginfo_t>(),
                     0 as libc::c_uint,
                 )
-            };
-        }
+            })
+        } else {
+            Ok(())
+        };
         // SAFETY: closing the pidfd we opened.
         unsafe { libc::close(pidfd) };
+        r
     }
 }
 
 #[cfg(not(target_os = "linux"))]
 mod os {
+    use std::io;
     use std::path::Path;
 
     pub(super) fn is_cgroup2(_mount: &Path) -> bool {
         false
     }
 
-    pub(super) fn kill_member(_pid: i32, _group: &Path) {}
+    pub(super) fn kill_member(_pid: i32, _group: &Path) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Task 32 PR bot round 1, finding 1: a member whose `SIGKILL` is refused is an error,
+    /// never a kill that went through.
+    #[test]
+    fn a_refused_signal_is_an_error() {
+        let r = signal_until_empty(
+            Path::new("/cg"),
+            || Ok(vec![42]),
+            |_| Err(io::Error::from_raw_os_error(libc::EPERM)),
+            Duration::from_millis(50),
+        );
+        let e = r.expect_err("a refused signal is not a kill");
+        assert!(e.to_string().contains("pid 42"), "{e}");
+    }
+
+    /// Finding 1: members still there when the time is up are an error.
+    #[test]
+    fn members_left_at_the_deadline_are_an_error() {
+        let r = signal_until_empty(
+            Path::new("/cg"),
+            || Ok(vec![7, 8]),
+            |_| Ok(()),
+            Duration::from_millis(50),
+        );
+        let e = r.expect_err("a cgroup that did not empty is not a kill");
+        assert!(e.to_string().contains("/cg"), "{e}");
+        assert!(e.to_string().contains("[7, 8]"), "{e}");
+    }
+
+    /// A cgroup that empties is a kill; a member already gone (`ESRCH`) is not an error.
+    #[test]
+    fn a_cgroup_that_empties_is_killed() {
+        let mut left = vec![7, 8];
+        let mut sent = Vec::new();
+        let r = signal_until_empty(
+            Path::new("/cg"),
+            || Ok(std::mem::take(&mut left)),
+            |pid| {
+                sent.push(pid);
+                if pid == 8 {
+                    Err(io::Error::from_raw_os_error(libc::ESRCH))
+                } else {
+                    Ok(())
+                }
+            },
+            Duration::from_secs(5),
+        );
+        r.unwrap();
+        assert_eq!(sent, [7, 8]);
+    }
 }

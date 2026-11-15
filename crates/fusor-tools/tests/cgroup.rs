@@ -598,4 +598,24 @@ mod linux {
         );
         assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), want);
     }
+
+    /// Task 32 PR bot round 1, finding 1: where `cgroup.kill` is missing, `kill_each` kills
+    /// every member by signal, and reports success only once the cgroup is empty. Forced
+    /// here: the runner's kernel has `cgroup.kill`, so `kill` never takes this path.
+    #[tokio::test]
+    async fn the_signal_fallback_empties_the_cgroup() {
+        let Some(cg_root) = root_or_skip() else {
+            return;
+        };
+        let (_t, root, run) = run_dir("t1");
+        let mark = format!("{}/t1", session("each"));
+        let mark = Arc::new(TaskMark::create_in(&root, &run, &mark, Ok(&cg_root)).unwrap());
+        let cg = mark.cgroup().expect("the mark has a cgroup");
+        let pid = leave_a_helper(&mark, &run, "setsid").await;
+        let _reap = Reap(pid);
+        assert_eq!(cg.members().unwrap(), [pid]);
+        cg.kill_each().unwrap();
+        until("the helper to die", || gone(pid));
+        assert_eq!(cg.members().unwrap(), Vec::<i32>::new());
+    }
 }
