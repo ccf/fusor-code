@@ -362,6 +362,25 @@ fn p_no_delegate_sends_m0_tools_only() {
 }
 
 #[test]
+fn p_no_delegate_ignores_an_unpriced_sidekick_model() {
+    // PR #57 G1: a lead-only run never uses the sidekick model, so it is neither resolved
+    // nor priced; a run that may delegate still refuses it before anything starts.
+    let env = fix_repo();
+    env.write_fusor_settings(json!({"sidekick": {"model": "claude-unpriced-9"}}));
+    env.script(vec![(LEAD, vec![end("hello")])]);
+    let out = run(&env, "in-place", &["--no-delegate"]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    let out = run(&env, "in-place", &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", trace(&env, &out));
+    assert!(stderr(&out).contains("sidekick model"), "{}", stderr(&out));
+    assert_eq!(
+        env.requests_for(LEAD).len(),
+        1,
+        "only the lead-only run asked"
+    );
+}
+
+#[test]
 fn p_in_non_git_dir_runs_without_delegation() {
     let env = Env::new();
     env.script(vec![(LEAD, vec![end("hello")])]);

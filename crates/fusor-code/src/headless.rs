@@ -230,6 +230,9 @@ struct Plan {
     /// `on`, `off: --no-delegate` or `off: <reason>`.
     delegation: String,
     approve_exec_config: bool,
+    /// The session ceiling's meter: the lead's spend and, through every sidekick's meter
+    /// chain, the sidekicks' (Ruling 17).
+    meter: Arc<SpendMeter>,
 }
 
 pub fn run(args: RunArgs) -> u8 {
@@ -369,15 +372,23 @@ async fn prepare(args: RunArgs) -> Result<Plan, u8> {
         eprintln!("fusor: {e}");
         return Err(exit::USAGE);
     }
-    let sidekick =
-        sidekick_model(args.sidekick_model.as_deref(), &settings, &launch.env).map_err(|e| {
-            eprintln!("fusor: {e}");
-            exit::USAGE
-        })?;
-    if let Err(e) = prices.require(&sidekick) {
-        eprintln!("fusor: the sidekick model: {e}");
-        return Err(exit::USAGE);
-    }
+    // A lead-only run never uses the sidekick model, so it is not resolved or priced; a run
+    // that may delegate checks it here, before any fallback is known.
+    let sidekick = if args.no_delegate {
+        None
+    } else {
+        let m = sidekick_model(args.sidekick_model.as_deref(), &settings, &launch.env).map_err(
+            |e| {
+                eprintln!("fusor: {e}");
+                exit::USAGE
+            },
+        )?;
+        if let Err(e) = prices.require(&m) {
+            eprintln!("fusor: the sidekick model: {e}");
+            return Err(exit::USAGE);
+        }
+        Some(m)
+    };
     let Some(key) = launch
         .env
         .get("ANTHROPIC_API_KEY")
@@ -452,9 +463,7 @@ async fn prepare(args: RunArgs) -> Result<Plan, u8> {
     let meter = Arc::new(SpendMeter::new(args.max_budget_usd, None));
     let overlay = Arc::new(PolicyOverlay::new());
 
-    let mut delegation = if args.no_delegate {
-        Delegation::off("--no-delegate", None)
-    } else {
+    let mut delegation = if let Some(sidekick) = sidekick {
         let input = DelegationIn {
             store: store.clone(),
             paths: paths.clone(),
@@ -485,6 +494,8 @@ async fn prepare(args: RunArgs) -> Result<Plan, u8> {
             eprintln!("fusor: delegation {}", d.status);
         }
         d
+    } else {
+        Delegation::off("--no-delegate", None)
     };
     let lead_session = match delegation.lead.take() {
         Some(l) => l,
@@ -516,7 +527,7 @@ async fn prepare(args: RunArgs) -> Result<Plan, u8> {
         overlay,
         inbox: None,
         // The lead's meter is the only budget the session reads.
-        meter,
+        meter: meter.clone(),
         task: None,
         parent_env: None,
         timeout_cap: None,
@@ -550,6 +561,7 @@ async fn prepare(args: RunArgs) -> Result<Plan, u8> {
         sup,
         delegation: delegation.status,
         approve_exec_config: args.approve_exec_config,
+        meter,
     })
 }
 
@@ -901,6 +913,7 @@ async fn drive(plan: Plan) -> u8 {
         sup,
         delegation,
         approve_exec_config,
+        meter,
     } = plan;
     let started = Instant::now();
     let mut session = match Session::new(deps, cfg) {
@@ -952,10 +965,9 @@ async fn drive(plan: Plan) -> u8 {
     if !skipped.is_empty() {
         eprint!("fusor: instruction files skipped during the session:\n{skipped}");
     }
-    let spend = session.spend_usd();
     drop(session);
 
-    let summary = summarize(Summary::from_session(&store, &id, &prices), spend);
+    let summary = summarize(Summary::from_session(&store, &id, &prices), &meter);
     let run = RunInfo {
         delegation: &delegation,
         approve_exec_config,
@@ -1051,14 +1063,15 @@ fn flag_text(f: &Flag) -> String {
 }
 
 /// The run's summary from its logs, the lead's and its sidekicks'. If the lead's log cannot
-/// be read, only the spend the session counted is known, so counts and per-model figures
-/// are reported as unknown, never zero.
-fn summarize(summary: Result<Summary, StoreError>, spend_usd: Decimal) -> Summary {
+/// be read, only the spend the run's meter counted is known: the session ceiling's meter,
+/// which every billed attempt of the lead and of each sidekick charges (Ruling 17). Counts
+/// and per-model figures are then reported as unknown, never zero.
+fn summarize(summary: Result<Summary, StoreError>, run: &SpendMeter) -> Summary {
     match summary {
         Ok(s) => s,
         Err(e) => {
             eprintln!("fusor: reading the session log: {e}");
-            Summary::unread(spend_usd)
+            Summary::unread(run.spent())
         }
     }
 }
@@ -1201,10 +1214,9 @@ mod tests {
     #[test]
     fn unreadable_log_reports_the_session_spend_and_null_counts() {
         let prices = stats::prices(Path::new("/nonexistent-fusor-home")).unwrap();
-        let s = summarize(
-            Err(StoreError::Corrupt("bad line".into())),
-            Decimal::new(123, 4),
-        );
+        let meter = SpendMeter::new(None, None);
+        meter.charge(Decimal::new(123, 4));
+        let s = summarize(Err(StoreError::Corrupt("bad line".into())), &meter);
         let id: SessionId = "01a1c359-100f-733b-a26c-b7b62539dd4b".parse().unwrap();
         let outcome = TurnOutcome::Completed { text: "hi".into() };
         let run = RunInfo {
@@ -1218,6 +1230,19 @@ mod tests {
         assert_eq!(v["num_turns"], Value::Null);
         assert_eq!(v["usage"], Value::Null);
         assert_eq!(v["fusor"]["model_usage"], Value::Null);
+    }
+
+    #[test]
+    fn unreadable_log_after_a_delegated_run_reports_the_run_wide_spend() {
+        // PR #57 G3: the session meter is the end of every sidekick's meter chain, so it,
+        // not the lead's own spend, is the run's spend when the lead's log cannot be read.
+        let run = Arc::new(SpendMeter::new(None, None));
+        let step = Arc::new(SpendMeter::new(None, Some(run.clone())));
+        let sidekick = SpendMeter::new(None, Some(step));
+        run.charge(Decimal::new(23, 4));
+        sidekick.charge(Decimal::new(100, 4));
+        let s = summarize(Err(StoreError::Corrupt("bad line".into())), &run);
+        assert_eq!(s.total.cost_usd, Some(Decimal::new(123, 4)));
     }
 
     // ---- delegation: the fallback and the policy loader (Task 21) ----
