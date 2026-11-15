@@ -243,6 +243,11 @@ fn an_uncertain_option_lists_every_later_word_as_run() {
         // Every interpreter `evaluate` knows, not only those with inline code.
         ("tclsh -encoding utf-8 t.tcl", "t.tcl"),
         ("tclsh8.6 t.tcl", "t.tcl"),
+        // A file named inside the doubted option's own word, after `=` or glued on, runs
+        // too (found against real node and ruby).
+        ("node --require=./v t.js", "v"),
+        ("node --import=./v t.js", "v"),
+        ("ruby -r./v.rb t.rb", "v.rb"),
     ] {
         let ops = operands(&d, command);
         assert!(runs(&ops, &d.cwd.join(script)), "`{command}`: {ops:?}");
@@ -261,6 +266,8 @@ fn a_certain_option_finds_the_program_file() {
         ("python3 -v t.py", "t.py"),
         ("bash -e x.sh", "x.sh"),
         ("python3 -- t.py", "t.py"),
+        // `--` ends the options, and the next word is the program file (real perl runs it).
+        ("perl -l -- t.pl", "t.pl"),
         // lua and expect run their file after the inline code.
         ("lua -e x=1 t.lua", "t.lua"),
         ("expect -c x t.exp", "t.exp"),
@@ -271,6 +278,9 @@ fn a_certain_option_finds_the_program_file() {
     // The program's arguments are not run.
     let ops = operands(&d, "perl -l t.pl data");
     assert_eq!(uses(&ops, &d.cwd.join("data")), vec![(Access::Read, true)]);
+    // After inline code, `--` ends the options but the next word is an argument.
+    let ops = operands(&d, "perl -e 1 -- f");
+    assert_eq!(uses(&ops, &d.cwd.join("f")), vec![(Access::Read, true)]);
 }
 
 #[test]
@@ -494,5 +504,143 @@ fn operands_match_what_evaluate_checked() {
                 path.display()
             ),
         }
+    }
+}
+
+#[test]
+fn in_doubt_every_operand_is_run() {
+    let d = dirs();
+    // Where an interpreter's or runner's options are in doubt, no attempt is made to tell
+    // which words run: every operand of that command is listed as run, a value glued
+    // inside an option word or after `=` included, and the line's files are unresolved.
+    for (command, listed) in [
+        ("node --require=./v t.js data", &["v", "t.js", "data"][..]),
+        ("node --import=./v t.js", &["v", "t.js"]),
+        ("ruby -r./v.rb t.rb", &["v.rb", "t.rb"]),
+        ("node -r ./v t.js data < in", &["v", "t.js", "data", "in"]),
+        ("bash -o pipefail t.sh data", &["t.sh", "data"]),
+        ("perl -0ne 'print' f", &["print", "f"]),
+        ("uv --quiet run python t.py data", &["t.py", "data"]),
+        ("deno run -A t.ts data", &["t.ts", "data"]),
+    ] {
+        let ops = operands(&d, command);
+        for word in listed {
+            assert!(
+                runs(&ops, &d.cwd.join(word)),
+                "`{command}`: {word}: {ops:?}"
+            );
+        }
+        assert!(ops.exec_unresolved, "`{command}`: {ops:?}");
+    }
+    // A write target stays a write.
+    let ops = operands(&d, "node -r ./v t.js > out");
+    assert!(uses(&ops, &d.cwd.join("out")).contains(&(Access::Write, true)));
+}
+
+#[test]
+fn a_file_the_parse_cannot_place_is_unresolved() {
+    let d = dirs();
+    // Each may run code from a file no operand names: a module or package found by name,
+    // a script found on PATH, a program read from standard input, a lone `-`, an
+    // environment the line changes, or a program word known only at run time.
+    for command in [
+        "python3 -m t",
+        "python3 -I -m t",
+        "perl -I. -Mv t.pl",
+        "perl -mv t.pl",
+        "ruby -rv t.rb",
+        "node -r v t.js",
+        "node --import=v t.js",
+        "perl -S t.pl",
+        "ruby -S t.rb",
+        "source env.sh",
+        ". env.sh",
+        "uvx ruff",
+        "uv tool run ruff",
+        "pipx run black",
+        "hatch run test",
+        "uv run pytest",
+        "bun run dev",
+        "bash",
+        "bash < t.sh",
+        "bash -s < t.sh",
+        "cat t.sh | bash",
+        "python3 < t.py",
+        "python3 - < t.py",
+        "xargs bash",
+        "NODE_OPTIONS=--require=./v node t.js",
+        "env BASH_ENV=./v bash t.sh",
+        "export NODE_OPTIONS=--require=./v; node t.js",
+        "LD_PRELOAD=./v.so cat f",
+        "hash -p ./v cat; cat f",
+        "python3 $X",
+        "bash *.sh",
+        "find . -exec bash {} +",
+    ] {
+        let ops = operands(&d, command);
+        assert!(ops.exec_unresolved, "`{command}`: {ops:?}");
+    }
+    // A program read from a redirect is run.
+    for (command, file) in [
+        ("bash < t.sh", "t.sh"),
+        ("bash -s < t.sh", "t.sh"),
+        ("python3 < t.py", "t.py"),
+    ] {
+        let ops = operands(&d, command);
+        assert!(runs(&ops, &d.cwd.join(file)), "`{command}`: {ops:?}");
+    }
+    // A file named in a changed environment is run.
+    for (command, file) in [
+        ("NODE_OPTIONS=--require=./v node t.js", "v"),
+        ("env BASH_ENV=./v bash t.sh", "v"),
+        ("LD_PRELOAD=./v.so cat f", "v.so"),
+    ] {
+        let ops = operands(&d, command);
+        assert!(runs(&ops, &d.cwd.join(file)), "`{command}`: {ops:?}");
+    }
+}
+
+#[test]
+fn a_lone_dash_runs_the_next_word() {
+    let d = dirs();
+    // A lone `-` ends a shell's or expect's options, and the next word is the script
+    // (each checked against the real shell and expect).
+    for (command, script) in [
+        ("bash - t.sh", "t.sh"),
+        ("sh - t.sh", "t.sh"),
+        ("zsh - t.sh", "t.sh"),
+        ("dash - t.sh", "t.sh"),
+        ("ksh - t.sh", "t.sh"),
+        ("bash -e - t.sh", "t.sh"),
+        ("expect - t.exp", "t.exp"),
+        ("expect -d - t.exp", "t.exp"),
+    ] {
+        let ops = operands(&d, command);
+        assert!(runs(&ops, &d.cwd.join(script)), "`{command}`: {ops:?}");
+        assert!(ops.exec_unresolved, "`{command}`: {ops:?}");
+    }
+}
+
+#[test]
+fn a_certain_reading_is_resolved() {
+    let d = dirs();
+    for command in [
+        "python3 t.py",
+        "python3 t.py data",
+        "perl -lne 'print' f",
+        "bash x.sh",
+        "cat f",
+        "node t.js",
+        "ruby -e 'puts 1' f",
+        "python3 -c 'print(1)'",
+        "bash -c 'cat f'",
+        "uv run python t.py",
+        "source ./env.sh",
+        "./build.sh",
+        "perl -e 1 -- f",
+        "cd /x && python3 t.py",
+    ] {
+        let ops = operands(&d, command);
+        assert!(!ops.exec_unresolved, "`{command}`: {ops:?}");
     }
 }
