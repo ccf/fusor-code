@@ -695,22 +695,47 @@ pub(crate) fn awk_program_safe(program: &str) -> bool {
     }
 }
 
-/// Indexes into `args` of the inline program text `name args` runs, under every name
-/// `name` may be and past the runners: the value of `-c` for python, pypy, ipython and
-/// expect, of `-e`/`-E` for perl and ruby, of `-e`/`-p`/`--eval`/`--print` for node and
-/// bun, of `-r`/`-R`/`-B`/`-E` for php, of `-e` for lua, osascript and Rscript, of
-/// `-c`/`-C`/`--command`/`--init-command` for fish, `deno eval`'s code, and a shell's `-c`
-/// script. Program text is never a path (Ruling 15). [`program`] keeps these out of its
-/// words, since the policy reads them as a hazard; a reading of path operands skips them.
-pub(crate) fn inline_code(name: &str, args: &[String]) -> Vec<usize> {
-    let mut out = Vec::new();
+/// What a reading of path operands takes from an interpreter's command line: the words
+/// that are surely program text, and every word the interpreter may run as its program
+/// file.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct InlineCode {
+    /// Indexes into the arguments of words that are inline program text, never paths.
+    pub code: Vec<usize>,
+    /// Indexes into the arguments of words that may be the program file it runs.
+    pub runs: Vec<usize>,
+}
+
+/// The inline program text and the possible program files of `name args`, under every
+/// name `name` may be and past the runners.
+///
+/// A word is program text only when the reading is certain: the code option stands as
+/// its own word (`-c` for python, pypy, ipython and expect, `-e`/`-E` for perl, `-e` for
+/// ruby, `-e`/`-p`/`-pe`/`--eval`/`--print` for node and bun, `-r`/`-R`/`-B`/`-E` and
+/// their long forms for php, `-e` for lua, osascript and Rscript, `-c`/`-C`/`--command`/
+/// `--init-command` for fish, `deno eval`'s code, a shell's `-c` script), or it ends a
+/// short cluster whose other letters are all on the family's list of letters that take no
+/// value (`perl -lne`, `ruby -ne`, `python3 -Bc`), with the code glued after it or in the
+/// next word. Program text is never a path (Ruling 15) for these forms only.
+///
+/// Any doubt lists: at a letter or long option the table does not know, a letter that
+/// takes or may take a value, or a digit, nothing after it is program text and every
+/// later word may be the program file. A missed program file is the unsafe direction (a
+/// cached approval keyed on it, Ruling S7, would outlive a change to it); a listed word
+/// that is not a path is only noise. With no doubt and no code, the first operand is the
+/// program file.
+pub(crate) fn inline_code(name: &str, args: &[String]) -> InlineCode {
+    let mut out = InlineCode::default();
     inline_code_at(name, args, 0, &mut out);
-    out.sort_unstable();
-    out.dedup();
+    for v in [&mut out.code, &mut out.runs] {
+        v.retain(|&i| i < args.len());
+        v.sort_unstable();
+        v.dedup();
+    }
     out
 }
 
-fn inline_code_at(name: &str, args: &[String], depth: usize, out: &mut Vec<usize>) {
+fn inline_code_at(name: &str, args: &[String], depth: usize, out: &mut InlineCode) {
     let mut names = vec![name.to_owned(), basename_narrow(name), basename(name)];
     names.sort();
     names.dedup();
@@ -720,92 +745,327 @@ fn inline_code_at(name: &str, args: &[String], depth: usize, out: &mut Vec<usize
             ("uv", Some("tool")) if args.get(1).is_some_and(|a| a == "run") => (2, 3),
             ("uv" | "poetry" | "pipx" | "hatch", Some("run" | "exec")) => (1, 2),
             ("uvx", _) => (0, 1),
+            // An option before the subcommand may take a value: any word may be the
+            // command, so every word may be the program file.
+            ("uv" | "poetry" | "pipx" | "hatch", Some(a)) if a.starts_with('-') => {
+                out.runs.extend(0..args.len());
+                continue;
+            }
             _ => {
-                out.extend(interpreter_code(&n, args));
+                let found = interpreter_code(&n, args);
+                out.code.extend(found.code);
+                out.runs.extend(found.runs);
                 continue;
             }
         };
-        if depth < MAX_RUNNER_DEPTH
-            && let Some(cmd) = args.get(cmd_at)
-        {
-            let mut inner = Vec::new();
-            inline_code_at(cmd, &args[rest_at..], depth + 1, &mut inner);
-            out.extend(inner.into_iter().map(|i| i + rest_at));
+        match args.get(cmd_at) {
+            Some(cmd) if depth < MAX_RUNNER_DEPTH && !cmd.starts_with('-') => {
+                let mut inner = InlineCode::default();
+                inline_code_at(cmd, &args[rest_at..], depth + 1, &mut inner);
+                out.code.extend(inner.code.into_iter().map(|i| i + rest_at));
+                out.runs.extend(inner.runs.into_iter().map(|i| i + rest_at));
+            }
+            // An option before the command, or runners nested too deep.
+            _ => out.runs.extend(cmd_at..args.len()),
         }
     }
 }
 
+/// How one interpreter family's options are read for [`inline_code`].
+struct Options {
+    /// Short letters whose option takes inline code, glued on or as the next word.
+    code: &'static str,
+    /// Short letters known to take no value at all.
+    plain: &'static str,
+    /// Whether short options cluster (`-lne`); if not, a short option is its own word.
+    clusters: bool,
+    /// Whether code may be glued on after its letter (`-e'print'`).
+    glued: bool,
+    /// Whole words whose next word is inline code (node's `-pe`, `--eval`).
+    code_words: &'static [&'static str],
+    /// Long options that take inline code after an `=` (`--eval=CODE`).
+    code_longs: &'static [&'static str],
+    /// Whole words known to take no value.
+    plain_words: &'static [&'static str],
+    /// Whether the program file still runs after inline code (lua, expect).
+    file_after_code: bool,
+    /// Whether the first piece of inline code ends the options (python's `-c`).
+    code_ends_options: bool,
+}
+
+const PYTHON: Options = Options {
+    code: "c",
+    // python3 --help: -b -B -d -E -h -i -I -O -P -q -s -S -u -v -V -x -?.
+    plain: "bBdEhiIOPqsSuvVx?",
+    clusters: true,
+    glued: true,
+    code_words: &[],
+    code_longs: &[],
+    plain_words: &[],
+    file_after_code: false,
+    code_ends_options: true,
+};
+
+/// An interpreter whose own clusters are not checked here: its code option counts only
+/// as a whole word.
+const fn exact(code_words: &'static [&'static str], file_after_code: bool) -> Options {
+    Options {
+        code: "",
+        plain: "",
+        clusters: false,
+        glued: false,
+        code_words,
+        code_longs: &[],
+        plain_words: &[],
+        file_after_code,
+        code_ends_options: false,
+    }
+}
+
 /// [`inline_code`] for one interpreter name, with no runner in front.
-fn interpreter_code(name: &str, args: &[String]) -> Vec<usize> {
+fn interpreter_code(name: &str, args: &[String]) -> InlineCode {
     if SHELLS.contains(&name) {
-        let sh = crate::shell::shell_args(args);
-        return if sh.command {
-            sh.operand.into_iter().collect()
-        } else {
-            Vec::new()
-        };
+        return shell_code(args);
     }
     if name == "deno" {
-        return match args.first().map(String::as_str) {
-            Some("eval") => args.get(1).map(|_| 1).into_iter().collect(),
-            _ => Vec::new(),
+        return match (args.first().map(String::as_str), args.get(1)) {
+            (Some("eval"), Some(code)) if !code.starts_with('-') => InlineCode {
+                code: vec![1],
+                runs: Vec::new(),
+            },
+            // `deno run`, `deno FILE` and any option: every word may be the file.
+            _ => InlineCode {
+                code: Vec::new(),
+                runs: (0..args.len()).collect(),
+            },
         };
     }
     let versioned = |p: &str| is_versioned(name, p);
-    // `letters` are the short options that take inline code; `values` those that take the
-    // rest of their word, or the next, as some other value. A cluster's code letter counts
-    // only before its first value letter: `-Iinclude` names a directory, not `-e`.
-    let (letters, values, longs): (&str, &str, &[&str]) = if versioned("python")
-        || name.starts_with("pypy")
-        || name == "ipython"
-        || is_expect(name)
-    {
-        ("c", "WXmfDQ", &[])
+    let options = if versioned("python") {
+        PYTHON
+    } else if name.starts_with("pypy") || name == "ipython" {
+        exact(&["-c"], false)
+    } else if is_expect(name) {
+        // expect runs its script after the `-c` commands.
+        exact(&["-c"], true)
     } else if versioned("perl") {
-        ("eE", "IMmixdDCFil0", &[])
+        Options {
+            code: "eE",
+            // perlrun: -a -c -f -h -n -p -s -S -t -T -u -U -v -w -W -X take no value; -l
+            // takes only digits, and a digit is doubt.
+            plain: "acfhlnpsStTuUvwWX",
+            clusters: true,
+            glued: true,
+            ..exact(&[], false)
+        }
     } else if versioned("ruby") {
-        ("eE", "IrCFiKTWx0", &[])
-    } else if matches!(name, "node" | "nodejs" | "bun") {
-        ("ep", "rCi", &["--eval", "--print"])
+        Options {
+            code: "e",
+            // ruby --help: -a -c -d -h -l -n -p -s -S -U -v -w -y take no value; -W takes
+            // only digits or `:`, both doubt. -E names an encoding.
+            plain: "acdhlnpsSUvwWy",
+            clusters: true,
+            glued: true,
+            ..exact(&[], false)
+        }
+    } else if matches!(name, "node" | "nodejs") {
+        Options {
+            code: "ep",
+            // node takes no clusters: `-c`, `-i`, `-v` and `-h` stand alone.
+            plain: "civh",
+            code_words: &["-pe", "--eval", "--print"],
+            code_longs: &["--eval", "--print"],
+            plain_words: &["--enable-source-maps", "--no-warnings"],
+            ..exact(&[], false)
+        }
+    } else if name == "bun" {
+        return bun_code(args);
     } else if versioned("php") {
-        ("rRBE", "cdzfFt", &[])
-    } else if name.starts_with("lua") || matches!(name, "osascript" | "Rscript") {
-        ("e", "ls", &[])
+        exact(
+            &[
+                "-r",
+                "-R",
+                "-B",
+                "-E",
+                "--run",
+                "--process-code",
+                "--process-begin",
+                "--process-end",
+            ],
+            false,
+        )
+    } else if name.starts_with("lua") {
+        // lua.c: `-e` takes its code glued on or as the next word, and the script runs
+        // after it; `-i`, `-v`, `-E` and `-W` stand alone.
+        Options {
+            code: "e",
+            plain: "ivEW",
+            glued: true,
+            ..exact(&[], true)
+        }
+    } else if matches!(name, "osascript" | "Rscript") {
+        exact(&["-e"], false)
     } else if name == "fish" {
-        ("cC", "dDop", &["--command", "--init-command"])
+        exact(&["-c", "-C", "--command", "--init-command"], false)
     } else {
-        return Vec::new();
+        return InlineCode::default();
     };
-    let mut out = Vec::new();
+    read_options(&options, args)
+}
+
+/// `bun run FILE` runs a file after `run`'s options; otherwise bun reads like node with
+/// no plain options.
+fn bun_code(args: &[String]) -> InlineCode {
+    let from = usize::from(args.first().is_some_and(|a| a == "run"));
+    let found = read_options(
+        &Options {
+            code: "ep",
+            code_words: &["--eval", "--print"],
+            code_longs: &["--eval", "--print"],
+            ..exact(&[], false)
+        },
+        &args[from..],
+    );
+    InlineCode {
+        code: found.code.into_iter().map(|i| i + from).collect(),
+        runs: found.runs.into_iter().map(|i| i + from).collect(),
+    }
+}
+
+fn read_options(o: &Options, args: &[String]) -> InlineCode {
+    let mut out = InlineCode::default();
+    let doubt = |out: &mut InlineCode, from: usize| {
+        out.runs.extend(from..args.len());
+    };
     let mut i = 0;
     while let Some(a) = args.get(i) {
-        if a == "--" || a == "-" || !a.starts_with('-') {
+        if a == "--" {
+            if out.code.is_empty() || o.file_after_code {
+                out.runs.push(i + 1);
+            }
             break;
+        }
+        if a == "-" {
+            break;
+        }
+        if !a.starts_with('-') {
+            if out.code.is_empty() || o.file_after_code {
+                out.runs.push(i);
+            }
+            break;
+        }
+        if o.code_words.contains(&a.as_str()) {
+            out.code.push(i + 1);
+            i += 2;
+            if o.code_ends_options {
+                break;
+            }
+            continue;
+        }
+        if o.plain_words.contains(&a.as_str()) {
+            i += 1;
+            continue;
         }
         if a.starts_with("--") {
             match a.split_once('=') {
-                Some((flag, _)) if longs.contains(&flag) => out.push(i),
-                None if longs.contains(&a.as_str()) => {
-                    out.push(i + 1);
+                Some((flag, _)) if o.code_longs.contains(&flag) => {
+                    out.code.push(i);
                     i += 1;
+                    continue;
                 }
-                _ => {}
-            }
-        } else if let Some(k) = a[1..]
-            .find(|c| letters.contains(c) || values.contains(c))
-            .filter(|&k| letters.contains(&a[1 + k..2 + k]))
-        {
-            // The code is the rest of the cluster, or the next word.
-            if a.len() > 1 + k + 1 {
-                out.push(i);
-            } else {
-                out.push(i + 1);
-                i += 1;
+                _ => {
+                    doubt(&mut out, i + 1);
+                    break;
+                }
             }
         }
+        // A short option, or a cluster of them.
+        let letters = &a[1..];
+        if !o.clusters && letters.chars().count() > 1 {
+            // Only a code letter with its code glued on.
+            let mut chars = letters.chars();
+            if o.glued && chars.next().is_some_and(|c| o.code.contains(c)) {
+                out.code.push(i);
+                i += 1;
+                if o.code_ends_options {
+                    break;
+                }
+                continue;
+            }
+            doubt(&mut out, i + 1);
+            break;
+        }
+        let mut sure = true;
+        let mut took_code = false;
+        for (k, c) in letters.char_indices() {
+            if o.code.contains(c) {
+                if k + c.len_utf8() < letters.len() {
+                    // Code glued on after its letter.
+                    if o.glued {
+                        out.code.push(i);
+                    } else {
+                        sure = false;
+                    }
+                } else {
+                    out.code.push(i + 1);
+                    i += 1;
+                }
+                took_code = true;
+                break;
+            }
+            if !o.plain.contains(c) {
+                sure = false;
+                break;
+            }
+        }
+        if !sure {
+            doubt(&mut out, i + 1);
+            break;
+        }
         i += 1;
+        if took_code && o.code_ends_options {
+            break;
+        }
     }
-    out.retain(|&i| i < args.len());
+    out
+}
+
+/// Shell letters known to take no value, as bash, dash and zsh read them at startup.
+/// `-o`/`-O` take a name, mksh's `-T` a terminal and ksh93's `-R` a file: doubt.
+const SHELL_PLAIN: &str = "abBCeEfhHiklmnprsuvx";
+
+/// A shell's `-c` script, or its script file. Doubt (a letter or long option not known
+/// to take no value) leaves the script to [`crate::shell::nested_scripts`] and lists
+/// every later word as a possible program file.
+fn shell_code(args: &[String]) -> InlineCode {
+    let mut out = InlineCode::default();
+    for (i, a) in args.iter().enumerate() {
+        if a == "--" {
+            break;
+        }
+        let option = a.len() > 1 && (a.starts_with('-') || a.starts_with('+'));
+        if !option {
+            break;
+        }
+        let sure = if a.starts_with("--") {
+            matches!(
+                a.as_str(),
+                "--norc" | "--noprofile" | "--login" | "--posix" | "--noediting"
+            )
+        } else {
+            a[1..].chars().all(|c| SHELL_PLAIN.contains(c) || c == 'c')
+        };
+        if !sure {
+            out.runs.extend(i + 1..args.len());
+            return out;
+        }
+    }
+    let sh = crate::shell::shell_args(args);
+    if sh.command {
+        out.code.extend(sh.operand);
+    } else if !sh.stdin {
+        out.runs.extend(sh.operand);
+    }
     out
 }
 

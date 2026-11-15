@@ -194,6 +194,89 @@ fn an_option_value_ending_in_a_code_letter_is_not_code() {
     );
 }
 
+/// `path` is listed, as a path the command runs.
+fn runs(ops: &Operands, path: &Path) -> bool {
+    uses(ops, path).iter().any(|(a, _)| *a == Access::Exec)
+}
+
+#[test]
+fn an_uncertain_option_lists_every_later_word_as_run() {
+    let d = dirs();
+    // Where an option may take a value, the program file cannot be told, so nothing after
+    // it is read as program text and every word that may be the file is listed as run.
+    // Each row is checked against the real interpreter where one is installed.
+    for (command, script) in [
+        // A value letter that ends its word takes the next word (`-c`, `-e`) as its value.
+        ("python3 -X -c t.py", "t.py"),
+        ("python3 -W -c t.py", "t.py"),
+        ("lua -l -e t.lua", "t.lua"),
+        // `-I` takes the rest of its word or the next: `e` is its value, not `-e`.
+        ("perl -Iinclude t.pl", "t.pl"),
+        ("perl -I include t.pl", "t.pl"),
+        ("perl -wIe t.pl", "t.pl"),
+        ("ruby -wIe t.rb", "t.rb"),
+        ("perl -i t.pl f", "t.pl"),
+        // A digit may be a value (perl `-0`, `-l0`).
+        ("perl -0e t.pl", "t.pl"),
+        // ruby's `-E` names an encoding.
+        ("ruby -E utf-8 t.rb", "t.rb"),
+        // node takes no clusters, and an option it does not know may take a value.
+        ("node -ie t.js", "t.js"),
+        ("node --inspect t.js", "t.js"),
+        // A runner whose options come first.
+        ("uvx --with x python t.py", "t.py"),
+        ("uv --quiet run python t.py", "t.py"),
+        ("bun run t.ts", "t.ts"),
+        ("deno run -A t.ts", "t.ts"),
+        // A shell option that may take a value (ksh `-R FILE`, mksh `-T TTY`).
+        ("ksh -R db t.sh", "t.sh"),
+        ("bash -o errexit t.sh", "t.sh"),
+    ] {
+        let ops = operands(&d, command);
+        assert!(runs(&ops, &d.cwd.join(script)), "`{command}`: {ops:?}");
+    }
+}
+
+#[test]
+fn a_certain_option_finds_the_program_file() {
+    let d = dirs();
+    // Options known to take no value: the first other word is the program file, even
+    // where `evaluate` stops reading at an option it does not allow.
+    for (command, script) in [
+        ("perl -l t.pl", "t.pl"),
+        ("perl -wnl t.pl", "t.pl"),
+        ("ruby -d t.rb", "t.rb"),
+        ("python3 -v t.py", "t.py"),
+        ("bash -e x.sh", "x.sh"),
+        ("python3 -- t.py", "t.py"),
+        // lua and expect run their file after the inline code.
+        ("lua -e x=1 t.lua", "t.lua"),
+        ("expect -c x t.exp", "t.exp"),
+    ] {
+        let ops = operands(&d, command);
+        assert!(runs(&ops, &d.cwd.join(script)), "`{command}`: {ops:?}");
+    }
+    // The program's arguments are not run.
+    let ops = operands(&d, "perl -l t.pl data");
+    assert_eq!(uses(&ops, &d.cwd.join("data")), vec![(Access::Read, true)]);
+}
+
+#[test]
+fn uncertain_inline_code_is_listed() {
+    let d = dirs();
+    // The text after a doubtful option is listed, as a word that may be run: a missed
+    // program file would let a cached approval outlive a change to it (Ruling S7).
+    for (command, text) in [
+        ("perl -0ne 'print' f", "print"),
+        ("perl -de 0", "0"),
+        ("node -ie 'x' f", "x"),
+        ("python3 -X -c 'y'", "y"),
+    ] {
+        let ops = operands(&d, command);
+        assert!(runs(&ops, &d.cwd.join(text)), "`{command}`: {ops:?}");
+    }
+}
+
 #[test]
 fn operands_mark_run_time_words() {
     let d = dirs();
@@ -239,6 +322,19 @@ fn operands_never_read_program_text() {
         ("python3 -c'print(5)' f", "print"),
         ("perl -e'print' f", "print"),
         ("perl -ne 'print' f", "print"),
+        ("perl -lne 'print' f", "print"),
+        ("perl -lane 'print $F[0]' f", "print $F[0]"),
+        ("perl -le 'print 1'", "print 1"),
+        ("perl -lpe 's/a/b/' f", "s/a/b"),
+        ("perl -wle'print 2' f", "print 2"),
+        ("perl -E 'say 3' f", "say 3"),
+        ("ruby -We 'puts 1' f", "puts 1"),
+        ("ruby -lne 'puts 2' f", "puts 2"),
+        ("python3 -Ec 'print(6)' f", "print(6)"),
+        ("node -p 'x.y' f", "x.y"),
+        ("node --eval='z.w' f", "z.w"),
+        ("expect -c 'send hi' f", "send hi"),
+        ("osascript -e 'beep 1'", "beep 1"),
         ("ruby -e 'puts 1' f", "puts"),
         ("node -e 'console.log(1)' f", "console"),
         ("php -r 'echo 1;' f", "echo 1"),
@@ -339,6 +435,8 @@ fn operands_match_what_evaluate_checked() {
         format!("bash {e}/x.sh"),
         format!("python3 -u {e}/t.py"),
         format!("perl -Iinclude {e}/t.pl"),
+        format!("python3 -X -c {e}/t.py"),
+        format!("python3 -W -c {e}/t.py"),
         format!("make -C{e}/build"),
         format!("diff --from-file={e}/a f"),
         format!("X={e}/v true"),

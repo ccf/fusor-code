@@ -4469,8 +4469,11 @@ pub fn path_operands(
     for (c, &unknown) in cmds.iter().zip(unknown) {
         let (mut skip, _) = non_path_words(c);
         skip.extend(program_text(c));
-        let words = path_words(c, &skip);
+        // A word one reading runs as a program file is listed, though another reads it
+        // as program text.
         let runs = executed_words(c);
+        skip.retain(|&i| !runs.contains(&c.argv[i].as_str()));
+        let words = path_words(c, &skip);
         let argv = strip_wrappers(&c.argv, Strip::All);
         let Writes { targets, sources } = match argv.split_first() {
             Some((name, args)) if basename(name) == "git" => Writes {
@@ -4526,6 +4529,7 @@ fn program_text(c: &SimpleCommand) -> Vec<usize> {
         if let Some((name, args)) = argv.split_first() {
             out.extend(
                 crate::program::inline_code(name, args)
+                    .code
                     .into_iter()
                     .map(|i| at + 1 + i),
             );
@@ -4542,7 +4546,8 @@ fn program_text(c: &SimpleCommand) -> Vec<usize> {
 
 /// The words of `c` it runs as a program: the command name with a `/`, as written and
 /// wherever the command may start past wrappers; an interpreter's program file, under
-/// any name it may be; and the file `.` or `source` reads.
+/// any name it may be, and every word that may be it where the options leave it in doubt
+/// ([`crate::program::inline_code`]); and the file `.` or `source` reads.
 fn executed_words(c: &SimpleCommand) -> Vec<&str> {
     let mut out = Vec::new();
     for argv in std::iter::once(&c.argv[..]).chain(command_candidates(&c.argv)) {
@@ -4564,6 +4569,13 @@ fn executed_words(c: &SimpleCommand) -> Vec<&str> {
                 out.push(word.as_str());
             }
         }
+        // Every word that may be the program file, where the options leave it in doubt.
+        out.extend(
+            crate::program::inline_code(name, args)
+                .runs
+                .into_iter()
+                .map(|i| args[i].as_str()),
+        );
     }
     out
 }
