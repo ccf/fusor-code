@@ -130,7 +130,10 @@ mod tests {
     use fusor_protocol::journal::{
         AnswerSource, ApprovalRecord, HoldReason, JournalEntry, LandingId, RecordedAnswer,
     };
-    use fusor_protocol::task::{GitSha, TaskId};
+    use fusor_protocol::task::{
+        ClaimedStatus, Finding, GitSha, Hunk, HunkReason, PlanRef, ReviewPacket, SidekickReport,
+        Status, StepId, TaskId, TaskResult,
+    };
     use fusor_secrets::Scanner;
 
     /// A made-up GitHub-token-shaped string, split so this file never holds it whole.
@@ -223,7 +226,72 @@ mod tests {
             assert!(!text.contains(&t), "{text}");
             assert!(text.contains("[redacted: github_token]"), "{text}");
         }
+        // A `TaskResult` with the token in one free-text field at a time, so each field's
+        // redaction is pinned on its own.
+        let fields: [fn(&mut TaskResult, String); 5] = [
+            |r, t| r.report.notes = t,
+            |r, t| r.report.open_questions[0] = t,
+            |r, t| r.report.findings[0].quote = t,
+            |r, t| r.review.hunks[0].header = t,
+            |r, t| r.review.hunks[0].text = t,
+        ];
+        for (i, set) in fields.iter().enumerate() {
+            let mut result = task_result();
+            set(&mut result, with());
+            let e = JournalEntry::TaskResult {
+                task: TaskId(1),
+                result,
+            };
+            let text = serde_json::to_string(&super::journal_entry(&s, &e)).unwrap();
+            assert!(!text.contains(&t), "field {i}: {text}");
+            assert!(
+                text.contains("[redacted: github_token]"),
+                "field {i}: {text}"
+            );
+        }
         let typed = JournalEntry::HumanMessage { text: with() };
         assert_eq!(super::journal_entry(&s, &typed), typed);
+    }
+
+    /// A result with one of each free-text field, none holding anything to redact.
+    fn task_result() -> TaskResult {
+        TaskResult {
+            task_id: TaskId(1),
+            base_sha: GitSha::parse(&"a".repeat(40)).unwrap(),
+            head_sha: None,
+            plan_ref: PlanRef {
+                step: StepId(1),
+                version: 1,
+            },
+            status: Status::Blocked,
+            review: ReviewPacket {
+                diffstat: vec![],
+                hunks: vec![Hunk {
+                    path: "a.txt".into(),
+                    header: "@@ -1 +1 @@".into(),
+                    text: "+x".into(),
+                    why: HunkReason::Full,
+                }],
+                omitted: vec![],
+                full: true,
+                sampled: false,
+                patch: None,
+                patch_id: None,
+                logs: Default::default(),
+            },
+            checks: Default::default(),
+            flags: vec![],
+            report: SidekickReport {
+                claimed_status: ClaimedStatus::Blocked,
+                findings: vec![Finding {
+                    path: "a.txt".into(),
+                    start_line: 1,
+                    end_line: 1,
+                    quote: "x".into(),
+                }],
+                open_questions: vec!["how?".into()],
+                notes: "stuck".into(),
+            },
+        }
     }
 }
