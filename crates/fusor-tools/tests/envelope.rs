@@ -606,6 +606,66 @@ async fn takeover_read_and_search_resolve_links_before_dotdot() {
 }
 
 #[tokio::test]
+async fn takeover_read_replaces_invalid_utf8_and_pages_by_its_characters() {
+    let common::Fixture {
+        _tmp,
+        base,
+        ctx,
+        reg,
+        ..
+    } = common::fixture();
+    let ctx = ctx.with_cap_chars(50);
+    let work = base.join("tasks/t1/work");
+    fs::create_dir_all(&work).unwrap();
+    ctx.set_tasks_dir(Some(base.join("tasks")));
+    ctx.set_takeover_roots(vec![work.clone()]);
+    let read = reg.get("Read").unwrap();
+    // A task log with a byte that is not UTF-8, read as a plain Read reads it.
+    fs::write(work.join("log"), b"ok\n\xff\n").unwrap();
+    let out = read
+        .call(json!({"file_path": work.join("log")}), &ctx)
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    let (_, _, body, after) = split_envelope(&out.content);
+    assert_eq!(body, "ok\n\u{fffd}\n");
+    assert_eq!(after, "\n[Read: lines 1-2 of the file; end of the file]");
+
+    // Paged under a small cap, the continuation columns count the replaced text's
+    // characters: a lone continuation byte, an overlong pair and a cut-off sequence each
+    // differ from a count of UTF-8 lead bytes.
+    let mut bytes = Vec::new();
+    // Lines longer than a page (1,000 characters of body), so pages split them.
+    for i in 0..400 {
+        bytes.extend_from_slice(format!("{i}:a").as_bytes());
+        bytes.extend_from_slice(b"\x80b\xc0\x80c\xe2\x82d\xc3\xa9");
+        bytes.extend_from_slice(if i % 150 == 149 { b"\n" } else { b"\xf0\x9f" });
+    }
+    bytes.extend_from_slice(b"\xe2\x82");
+    fs::write(work.join("mixed"), &bytes).unwrap();
+    let cap = page_cap(ctx.cap_chars());
+    let (mut joined, mut at, mut columns) = (String::new(), Some((1, 0)), 0);
+    while let Some((offset, column)) = at {
+        columns += usize::from(column > 0);
+        let out = read
+            .call(
+                json!({"file_path": work.join("mixed"), "offset": offset, "column": column}),
+                &ctx,
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.chars().count() <= cap, "{}", out.content);
+        let (_, _, body, after) = split_envelope(&out.content);
+        joined.push_str(&body);
+        at = after.split("continue with offset ").nth(1).map(cursor);
+    }
+    assert!(columns > 2, "pages continued mid-line {columns} times");
+    assert!(
+        joined == String::from_utf8_lossy(&bytes),
+        "the pages joined differ from the text with its bad bytes replaced"
+    );
+}
+
+#[tokio::test]
 async fn takeover_results_keep_trusted_notes_outside_the_envelope() {
     let (f, work) = takeover();
     fs::write(work.join("a.rs"), "do X\n").unwrap();

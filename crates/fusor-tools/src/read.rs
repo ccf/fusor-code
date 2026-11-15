@@ -106,7 +106,8 @@ impl Tool for Read {
 /// One page of the file at `path` from the input's `offset` and `column`, unnumbered inside
 /// an untrusted-data envelope with a trusted note after it (Rulings S34 and 84), and the
 /// metadata of the file it was read from. No line is cut and no whole-read limit applies:
-/// only the page is held in memory.
+/// only the page is held in memory. Bytes that are not UTF-8 are replaced as a plain Read
+/// replaces them, and the page and its column count the replaced text (PR #78 bot round 1).
 fn read_enveloped(
     ctx: &ToolCtx,
     path: &Path,
@@ -123,12 +124,95 @@ fn read_enveloped(
     };
     let out = read_stored::read_enveloped(
         ctx,
-        &mut BufReader::new(&file),
+        &mut Lossy::new(BufReader::new(&file)),
         takeover::FILE,
         (input.offset, input.column, input.limit),
         &paging,
     )?;
     Ok((out, meta))
+}
+
+/// `inner`'s bytes as UTF-8, each invalid sequence replaced by U+FFFD as
+/// [`String::from_utf8_lossy`] replaces it, decoded a chunk at a time.
+struct Lossy<R> {
+    inner: R,
+    /// Decoded bytes, read from `pos`.
+    out: Vec<u8>,
+    pos: usize,
+    /// The start of a sequence cut by the end of a chunk, at most 3 bytes.
+    carry: Vec<u8>,
+}
+
+impl<R: BufRead> Lossy<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            out: Vec::new(),
+            pos: 0,
+            carry: Vec::new(),
+        }
+    }
+}
+
+impl<R: BufRead> io::Read for Lossy<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = {
+            let have = self.fill_buf()?;
+            let n = have.len().min(buf.len());
+            buf[..n].copy_from_slice(&have[..n]);
+            n
+        };
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl<R: BufRead> BufRead for Lossy<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        while self.pos >= self.out.len() {
+            self.out.clear();
+            self.pos = 0;
+            let chunk = self.inner.fill_buf()?;
+            let eof = chunk.is_empty();
+            if eof && self.carry.is_empty() {
+                break;
+            }
+            let n = chunk.len();
+            self.carry.extend_from_slice(chunk);
+            self.inner.consume(n);
+            let mut at = 0;
+            while at < self.carry.len() {
+                match std::str::from_utf8(&self.carry[at..]) {
+                    Ok(_) => {
+                        self.out.extend_from_slice(&self.carry[at..]);
+                        at = self.carry.len();
+                    }
+                    Err(e) => {
+                        let good = at + e.valid_up_to();
+                        self.out.extend_from_slice(&self.carry[at..good]);
+                        match e.error_len() {
+                            Some(bad) => at = good + bad,
+                            // Cut by the chunk's end: wait for the rest.
+                            None if !eof => {
+                                at = good;
+                                break;
+                            }
+                            None => at = self.carry.len(),
+                        }
+                        if at > good {
+                            self.out.extend_from_slice("\u{fffd}".as_bytes());
+                        }
+                    }
+                }
+            }
+            self.carry.drain(..at);
+        }
+        Ok(&self.out[self.pos..])
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.pos += n;
+    }
 }
 
 /// The numbered lines, and the metadata of the file they were read from.
@@ -285,6 +369,35 @@ fn next_line(reader: &mut impl BufRead, buf: &mut Vec<u8>) -> io::Result<bool> {
         reader.consume(if done { take + 1 } else { take });
         if done {
             return Ok(true);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufReader, Read as _};
+
+    use super::Lossy;
+
+    /// The decoded text is `String::from_utf8_lossy`'s, however the chunks cut it.
+    #[test]
+    fn lossy_matches_from_utf8_lossy_at_any_chunk_size() {
+        let cases: [&[u8]; 6] = [
+            b"ok\n\xff\n",
+            b"a\x80b\xc0\x80c\xe2\x82d\xc3\xa9\xf0\x9f\x98\x80e",
+            b"\xe2\x82",
+            b"\xf0\x9f\x98",
+            b"\xed\xa0\x80\xf4\x90\x80\x80",
+            b"",
+        ];
+        for bytes in cases {
+            for cap in 1..=5 {
+                let mut text = String::new();
+                Lossy::new(BufReader::with_capacity(cap, bytes))
+                    .read_to_string(&mut text)
+                    .unwrap();
+                assert_eq!(text, String::from_utf8_lossy(bytes), "{bytes:?} at {cap}");
+            }
         }
     }
 }
