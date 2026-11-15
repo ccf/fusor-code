@@ -2748,7 +2748,18 @@ fn r9_a_followed_link_to_a_hidden_entry_inside_the_tree_is_scanned() {
     // A link back to an ancestor: a following reader's walk runs into the bounds.
     std::fs::create_dir_all(root.join("d5/sub")).unwrap();
     symlink("..", root.join("d5/sub/up")).unwrap();
-    for d in ["d1", "d2", "d3", "d4", "d5"] {
+    // A link to a hidden file that is secret only by its name.
+    std::fs::create_dir_all(root.join("d6")).unwrap();
+    std::fs::write(root.join("d6/.npmrc"), "KEY").unwrap();
+    symlink(".npmrc", root.join("d6/view")).unwrap();
+    // A link to a file that is secret only by the path it sits under.
+    std::fs::create_dir_all(root.join("d7/.env.d")).unwrap();
+    std::fs::write(root.join("d7/.env.d/notes"), "KEY").unwrap();
+    symlink(".env.d/notes", root.join("d7/view")).unwrap();
+    // A loop made only of links, so only the bound on followed links stops it.
+    std::fs::create_dir_all(root.join("d8")).unwrap();
+    symlink(".", root.join("d8/self")).unwrap();
+    for d in ["d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8"] {
         for cmd in [
             format!("rg -L KEY {d}"),
             format!("rg --follow KEY {d}"),
