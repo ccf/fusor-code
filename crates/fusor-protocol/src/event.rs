@@ -169,12 +169,16 @@ pub enum LogEvent {
         duration_ms: u64,
     },
     /// A failed provider attempt. `usage` is what the attempt was billed for, present
-    /// when the response started before it failed.
+    /// when the response started before it failed. `message` is the error's text, redacted,
+    /// such as the request backstop's reason naming a variable (Ruling S10); logs written
+    /// before it was recorded have none.
     ProviderError {
         class: ErrorClass,
         attempt: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<Usage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
     },
     SessionEnded {
         outcome: SessionOutcome,

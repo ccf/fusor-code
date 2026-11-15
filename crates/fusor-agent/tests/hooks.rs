@@ -2160,16 +2160,29 @@ async fn request_holding_a_known_value_is_refused() {
             class: fusor_protocol::ErrorClass::Invalid
         }
     );
-    // Nothing was sent, and the failure is logged, not retried.
+    // Nothing was sent, and the failure is logged, not retried, with the reason: the
+    // variable's name, never its value.
     assert!(fake.requests().is_empty());
     let errors: Vec<_> = events(&e.store, s.id())
         .into_iter()
         .filter_map(|ev| match ev {
-            LogEvent::ProviderError { class, .. } => Some(class),
+            LogEvent::ProviderError { class, message, .. } => Some((class, message)),
             _ => None,
         })
         .collect();
-    assert_eq!(errors, vec![fusor_protocol::ErrorClass::Invalid]);
+    assert_eq!(
+        errors,
+        vec![(
+            fusor_protocol::ErrorClass::Invalid,
+            Some(format!(
+                "the request was not sent: it held the value of {SECRET_NAME}"
+            ))
+        )]
+    );
+    assert_eq!(
+        files_holding(&e.base.join("fusor"), &value),
+        Vec::<PathBuf>::new()
+    );
 
     // The error names the variable, never the value, wherever in the request it is.
     let base = ModelRequest {

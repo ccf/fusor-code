@@ -660,6 +660,7 @@ fn stats_billed_failed_requests_in_an_abandoned_takeover_are_wasted() {
                     input: 1_000,
                     ..Usage::default()
                 }),
+                message: None,
             },
         )
     };

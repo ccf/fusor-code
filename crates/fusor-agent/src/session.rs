@@ -580,12 +580,13 @@ impl Session {
             let mut halted = None;
             let gated = AtomicBool::new(false);
             let sent = {
-                let (store, lock, price, spend, meter) = (
+                let (store, lock, price, spend, meter, scanner) = (
                     &self.store,
                     &self.lock,
                     &self.price,
                     &mut self.spend,
                     &self.meter,
+                    &self.scanner,
                 );
                 let on_attempt = |e: &ProviderError, attempt: u32| {
                     // Not a provider error: the gate below refused to send.
@@ -602,6 +603,7 @@ impl Session {
                         class: e.class.clone(),
                         attempt,
                         usage: e.usage,
+                        message: Some(scanner.redact(&e.message).text),
                     };
                     if let Err(err) = store.append(lock, &ev) {
                         halted = Some(Halt::Log(err));
