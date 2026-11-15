@@ -80,6 +80,29 @@ fn operands_follow_cd() {
 }
 
 #[test]
+fn a_cd_in_a_loop_adds_every_directory_above() {
+    let d = dirs();
+    // A `cd` in a loop may run any number of times, so every directory above is a possible
+    // working directory. No project root is known here, so even a `cd` to a fixed
+    // directory under the starting one counts: the directories are never fewer than
+    // `evaluate`'s for a project rooted anywhere.
+    for command in [
+        "while true; do cd ..; done".to_owned(),
+        format!("while true; do cd {}/sub; done", d.cwd.display()),
+    ] {
+        let ops = operands(&d, &command);
+        for dir in d.cwd.ancestors() {
+            assert!(
+                ops.cwds.iter().any(|c| c == dir),
+                "`{command}`: cwds lacks {}: {:?}",
+                dir.display(),
+                ops.cwds
+            );
+        }
+    }
+}
+
+#[test]
 fn operands_classify_writes_by_position() {
     let d = dirs();
     let ops = operands(&d, "cp a b");
@@ -213,6 +236,8 @@ fn operands_never_read_program_text() {
         ("awk '{print $1}' f", "print"),
         ("python3 -c 'print(1)'", "print"),
         ("python3 -Bc 'print(2)' f", "print"),
+        ("python3 -c'print(5)' f", "print"),
+        ("perl -e'print' f", "print"),
         ("perl -ne 'print' f", "print"),
         ("ruby -e 'puts 1' f", "puts"),
         ("node -e 'console.log(1)' f", "console"),
