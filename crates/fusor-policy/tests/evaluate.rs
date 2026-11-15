@@ -3035,6 +3035,9 @@ fn r10_content_printing_forms_under_a_secret_holding_toplevel() {
         "git bundle create /dev/stdout --all",
         "git fast-export HEAD",
         "git notes show HEAD",
+        // Off the quiet forms' list (Task 13b): readers too.
+        "git cherry -v",
+        "git notes list",
     ] {
         let got = tree_call(&p, &root.join("src"), "Bash", json!({ "command": cmd }));
         assert_eq!(
@@ -3046,8 +3049,8 @@ fn r10_content_printing_forms_under_a_secret_holding_toplevel() {
     for cmd in [
         "git stash list",
         "git reflog",
-        "git cherry -v",
-        "git notes list",
+        "git log --oneline",
+        "git status",
     ] {
         let got = tree_call(&p, &root.join("src"), "Bash", json!({ "command": cmd }));
         assert_ne!(kind(&got), "deny", "{cmd:?} prints no contents: {got:?}");
@@ -6906,14 +6909,16 @@ mod fusorignore {
             "git fast-export --all -- other",
             "git notes show HEAD",
             "git notes --ref x show HEAD",
+            // Off the quiet forms' list (Task 13b): readers too.
+            "git notes list",
+            "git cherry -v",
+            "git whatchanged",
         ];
         let not_content = [
             "git stash list",
             "git reflog",
             "git reflog expire --all",
-            "git notes list",
-            "git cherry -v",
-            "git whatchanged",
+            "git log --oneline",
         ];
         for (mode, unattended) in [
             (PermissionMode::Default, false),
@@ -7089,6 +7094,660 @@ mod fusorignore {
                 matches!(&d, Decision::Ask { reason, .. } if reason.contains(".fusorignore")),
                 "{d:?}"
             );
+        }
+    }
+
+    // ---- git commands read the repository unless their form is quiet (Task 13b) ----
+
+    /// The modes the git tables run in: attended default, unattended `auto` and attended
+    /// bypass, with the shape a person ask takes in each.
+    const GIT_MODES: [(PermissionMode, bool, &str); 3] = [
+        (PermissionMode::Default, false, "ask-person"),
+        (PermissionMode::Auto, true, "deny-unattended"),
+        (PermissionMode::BypassPermissions, false, "ask-person"),
+    ];
+
+    /// The lead in the user root and a sidekick in its `work/`, both with `matcher`.
+    fn git_pair(
+        fx: &Fx,
+        mode: PermissionMode,
+        unattended: bool,
+        matcher: Option<Arc<dyn IgnoredPaths>>,
+    ) -> [(Policy, PathBuf); 2] {
+        let mut lead = fx.lead(mode, unattended);
+        lead.ignored = matcher.clone();
+        let mut worker = fx.worker_of(&lead);
+        worker.ignored = matcher;
+        [(lead, fx.user.clone()), (worker, fx.work.clone())]
+    }
+
+    /// With the listed `docs/secret.yaml` under both roots, each command is a person ask
+    /// (an unattended deny) for the lead and a sidekick in every mode.
+    #[track_caller]
+    fn assert_git_readers(fx: &Fx, cmds: &[&str]) {
+        for (mode, unattended, want) in GIT_MODES {
+            for (p, cwd) in git_pair(fx, mode, unattended, Some(fx.matcher.clone())) {
+                for cmd in cmds {
+                    let d = decide(&p, "Bash", json!({ "command": cmd }), &cwd);
+                    assert_eq!(shape(&d), want, "{mode:?} {}: {cmd}: {d:?}", cwd.display());
+                }
+            }
+        }
+    }
+
+    /// Each command is decided the same with the listed file present as with nothing
+    /// listed, for the lead and a sidekick in every mode.
+    #[track_caller]
+    fn assert_git_quiet(fx: &Fx, cmds: &[&str]) {
+        for (mode, unattended, _) in GIT_MODES {
+            let listed = git_pair(fx, mode, unattended, Some(fx.matcher.clone()));
+            let plain = git_pair(fx, mode, unattended, None);
+            for ((p, cwd), (q, _)) in listed.iter().zip(&plain) {
+                for cmd in cmds {
+                    let d = decide(p, "Bash", json!({ "command": cmd }), cwd);
+                    let e = decide(q, "Bash", json!({ "command": cmd }), cwd);
+                    assert_eq!(d, e, "{mode:?} {}: {cmd}", cwd.display());
+                }
+            }
+        }
+    }
+
+    /// With nothing listed, attended bypass allows each command: so a person ask with the
+    /// listed file present comes from the content read alone.
+    #[track_caller]
+    fn assert_bypass_allows_unlisted(fx: &Fx, cmds: &[&str]) {
+        for (p, cwd) in git_pair(fx, PermissionMode::BypassPermissions, false, None) {
+            for cmd in cmds {
+                let d = decide(&p, "Bash", json!({ "command": cmd }), &cwd);
+                assert_eq!(d, Decision::Allow, "{}: {cmd}", cwd.display());
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_git_subcommand_reads_the_whole_repository() {
+        let fx = Fx::new();
+        add_docs(&fx);
+        let printing = [
+            "git diff-tree -p HEAD",
+            "git diff-index -p HEAD",
+            "git merge-tree A B",
+            "git request-pull -p A .",
+            "git cherry -v",
+            "git notes list",
+            "git whatchanged",
+            "git shortlog -sn",
+            "git for-each-ref --format='%(raw)'",
+            "git hash-object docs/readme.md",
+        ];
+        let unknown = ["git frobnicate", "git lg", "git co -p"];
+        assert_git_readers(&fx, &printing);
+        assert_git_readers(&fx, &unknown);
+        // Not a person ask for any other reason: with nothing listed, bypass allows them.
+        assert_bypass_allows_unlisted(&fx, &printing);
+        // An unknown subcommand, or a global option the policy does not know, is already
+        // a person ask (an alias may run anything), so its shape cannot show the read;
+        // the content read is the one sticky ask once the Denied class is out of the way,
+        // as `git::tests` pins for the rule itself. Here a known subcommand behind an
+        // unknown global option stands for both.
+        assert_git_readers(&fx, &["git --frob status", "git --frob log --oneline"]);
+    }
+
+    #[test]
+    fn an_option_off_a_quiet_forms_list_makes_it_a_reader() {
+        let fx = Fx::new();
+        add_docs(&fx);
+        let off = [
+            "git log --dd",
+            "git log --remerge-diff",
+            "git log --pat",
+            "git log --oneline --pat",
+            "git log --oneline -p",
+            "git log --oneline --cc",
+            "git log --oneline -m",
+            "git log --oneline --format=%N",
+            "git log --format='%+N'",
+            "git log --oneline --notes",
+            "git log --onel",
+            "git log",
+            "git log -5",
+            "git log --stat",
+            "git reflog -p",
+            "git reflog --format=%N",
+            "git status -v",
+            "git status --verbose",
+            "git status --verb",
+            "git add -p",
+            "git add --patch",
+            "git add --pa",
+            "git add -i",
+            "git add -e",
+            "git add --pathspec-from-file=docs/readme.md",
+            "git stash push -p",
+            "git stash -p",
+            "git stash list -p",
+            "git stash list --oneline",
+            "git stash show",
+            "git commit -v -m x",
+            "git commit -p -m x",
+            "git commit --interactive",
+            "git commit",
+            "git commit -F docs/readme.md",
+            "git checkout -p",
+            "git checkout --patch",
+            "git restore -p",
+            "git reset -p",
+            "git rebase --show-current-patch",
+            "git tag --format='%(contents)'",
+            "git branch --format='%(raw)'",
+            "git config --blob HEAD:docs/readme.md --list",
+            "git config -f docs/readme.md --list",
+            "git config user.name x",
+            "git update-ref --stdin",
+            "git rev-list --header HEAD",
+            "git rev-list --format=%N HEAD",
+        ];
+        assert_git_readers(&fx, &off);
+        // With nothing listed none of these is a person ask for another reason.
+        assert_bypass_allows_unlisted(
+            &fx,
+            &[
+                "git log --dd",
+                "git log --oneline --pat",
+                "git log --stat",
+                "git status -v",
+                "git status --verb",
+                "git add --pa",
+                "git stash list -p",
+                "git commit -v -m x",
+                "git checkout -p",
+                "git rev-list --header HEAD",
+            ],
+        );
+    }
+
+    /// The quiet forms a session runs, one or more per entry of the table, are decided as
+    /// they are with nothing listed (and as at the base, in the fixture below).
+    #[test]
+    fn quiet_forms_stay_as_they_were() {
+        let fx = Fx::new();
+        add_docs(&fx);
+        let quiet = [
+            "git status",
+            "git status -sb",
+            "git status --short --branch",
+            "git status --porcelain=v2",
+            "git status --shor",
+            "git add f",
+            "git add -A",
+            "git add -u .",
+            "git add --all",
+            "git commit -m x",
+            "git commit -am x",
+            "git commit --amend --no-edit",
+            "git commit -m x --allow-empty",
+            "git log --oneline",
+            "git log --oneline -5",
+            "git log --oneline -n 3 --graph --decorate --all",
+            "git log --format=%H%x09%s",
+            "git log --pretty=format:%h --stat",
+            "git log --no-notes",
+            "git log --oneline -- docs",
+            "git reflog",
+            "git reflog -5",
+            "git reflog expire --all",
+            "git branch",
+            "git branch -a -vv",
+            "git branch -d x",
+            "git branch --show-current",
+            "git switch -c x",
+            "git switch main",
+            "git checkout x",
+            "git checkout -b x",
+            "git restore --staged f",
+            "git restore f",
+            "git reset HEAD~1",
+            "git reset --soft HEAD~1",
+            "git merge x",
+            "git merge --no-ff x",
+            "git merge --abort",
+            "git rebase main",
+            "git rebase --continue",
+            "git rebase --onto a b",
+            "git cherry-pick abc",
+            "git cherry-pick --continue",
+            "git revert --no-edit abc",
+            "git tag",
+            "git tag -l",
+            "git tag -a v1 -m x",
+            "git fetch",
+            "git fetch --all --prune",
+            "git pull",
+            "git pull --rebase",
+            "git push",
+            "git push -u origin x",
+            "git remote -v",
+            "git remote add origin u",
+            "git rev-parse HEAD",
+            "git rev-parse --show-toplevel",
+            "git rev-parse --abbrev-ref HEAD",
+            "git rev-list --count HEAD",
+            "git rev-list -n 3 HEAD",
+            "git ls-files",
+            "git ls-files -s",
+            "git ls-files --others --exclude-standard",
+            "git ls-tree -r HEAD",
+            "git ls-tree --name-only HEAD",
+            "git stash",
+            "git stash push -m x",
+            "git stash -u",
+            "git stash list",
+            "git stash pop",
+            "git stash apply --index",
+            "git stash drop",
+            "git worktree list",
+            "git worktree add ../w x",
+            "git worktree remove w",
+            "git config user.name",
+            "git config --get user.email",
+            "git config --list",
+            "git config get user.name",
+            "git init",
+            "git init -q x",
+            "git clean -n",
+            "git clean -fd",
+            "git mv a b",
+            "git rm --cached f",
+            "git rm -r x",
+            "git describe --tags",
+            "git describe",
+            "git merge-base HEAD main",
+            "git merge-base --is-ancestor a b",
+            "git symbolic-ref HEAD",
+            "git symbolic-ref --short HEAD",
+            "git update-ref refs/heads/x HEAD",
+            "git update-ref -d refs/heads/x",
+            "git gc",
+            "git gc --auto",
+            "git version",
+            "git --version",
+            "git help",
+            "git help -a",
+            "git -C docs status",
+            "git --no-pager log --oneline",
+            "git -c color.ui=never status",
+            "git -c user.name=x -c user.email=y commit -m x",
+            "git -c core.quotePath=false status",
+            "git -c advice.detachedHead=false checkout x",
+            "git --config-env=color.ui=X status",
+        ];
+        assert_git_quiet(&fx, &quiet);
+        // Pins: with nothing listed attended bypass allows these, so a reader with the
+        // listed file present would show as a person ask above.
+        assert_bypass_allows_unlisted(
+            &fx,
+            &[
+                "git status",
+                "git add f",
+                "git commit -m x",
+                "git log --oneline",
+                "git branch",
+                "git stash list",
+                "git rev-parse HEAD",
+                "git merge x",
+                "git rebase main",
+                "git cherry-pick abc",
+                "git revert --no-edit abc",
+                "git tag",
+                "git fetch",
+                "git pull",
+                "git remote -v",
+                "git rev-list --count HEAD",
+                "git ls-files",
+                "git ls-tree -r HEAD",
+                "git worktree list",
+                "git config user.name",
+                "git init",
+                "git clean -n",
+                "git mv a b",
+                "git rm --cached f",
+                "git describe",
+                "git merge-base HEAD main",
+                "git symbolic-ref HEAD",
+                "git update-ref refs/heads/x HEAD",
+                "git gc",
+                "git version",
+                "git help",
+                "git switch main",
+                "git checkout x",
+                "git restore f",
+                "git reset HEAD~1",
+                "git reflog",
+                "git stash",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_config_key_off_the_quiet_list_makes_it_a_reader() {
+        let fx = Fx::new();
+        add_docs(&fx);
+        assert_git_readers(
+            &fx,
+            &[
+                "git -c diff.external=x status",
+                "git -c log.decorate=full status",
+                "git -c log.showSignature=true log --oneline",
+                "git -c stash.showPatch=true stash list",
+                "git -c core.pager=cat status",
+                "git -c include.path=x status",
+                "git --config-env=diff.external=X status",
+                "git --config-env log.decorate=X status",
+                "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=diff.external GIT_CONFIG_VALUE_0=x git log --oneline",
+                "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=log.decorate GIT_CONFIG_VALUE_0=x git status",
+                "GIT_CONFIG_PARAMETERS=\"'user.name'='x'\" git status",
+                "GIT_EXTERNAL_DIFF=x git status",
+                "GIT_PAGER=cat git status",
+                "env GIT_PAGER=cat git status",
+                "export GIT_CONFIG_COUNT=1; git status",
+                "HOME=/tmp/h git status",
+            ],
+        );
+        // A safe key off the quiet list is not a person ask for another reason.
+        assert_bypass_allows_unlisted(
+            &fx,
+            &[
+                "git -c log.decorate=full status",
+                "git --config-env log.decorate=X status",
+            ],
+        );
+    }
+
+    #[test]
+    fn difftool_and_mergetool_are_readers() {
+        let fx = Fx::new();
+        add_docs(&fx);
+        assert_git_readers(
+            &fx,
+            &[
+                "git difftool",
+                "git difftool HEAD",
+                "git difftool --tool=vimdiff",
+                "git difftool -t vimdiff HEAD",
+                "git mergetool",
+                "git mergetool --tool=meld",
+                "git mergetool -t meld",
+            ],
+        );
+    }
+
+    /// A pathspec's magic is read: what remains is matched against the secret and listed
+    /// names as a glob, and without regard to case under `icase` or the environment.
+    #[test]
+    fn pathspec_magic_is_read_by_the_secret_check() {
+        let fx = Fx::new();
+        add_docs(&fx);
+        let lead = fx.lead(PermissionMode::BypassPermissions, false);
+        let worker = fx.worker_of(&lead);
+        // The secret names are checked with nothing listed, so only the name denies.
+        let [(plain_lead, _), (plain_worker, _)] =
+            git_pair(&fx, PermissionMode::BypassPermissions, false, None);
+        let secret_deny = |p: &Policy, cwd: &Path, cmd: &str| {
+            let d = decide(p, "Bash", json!({ "command": cmd }), cwd);
+            assert!(
+                matches!(&d, Decision::Deny { reason } if reason.contains("secret path")),
+                "{cmd}: {d:?}"
+            );
+        };
+        let listed_deny = |p: &Policy, cwd: &Path, cmd: &str| {
+            let d = decide(p, "Bash", json!({ "command": cmd }), cwd);
+            assert!(
+                matches!(&d, Decision::Deny { reason } if reason.contains(".fusorignore")),
+                "{cmd}: {d:?}"
+            );
+        };
+        for ((p, cwd), plain) in [(&lead, &fx.user), (&worker, &fx.work)]
+            .into_iter()
+            .zip([&plain_lead, &plain_worker])
+        {
+            for cmd in [
+                "git show HEAD -- .env",
+                "git show HEAD -- ':(icase).ENV'",
+                "git show HEAD -- ':(glob)**/.env'",
+                "git show HEAD -- ':!x' ':(icase).Env'",
+                "git show HEAD -- ':(icase)*.ENV'",
+                "git show HEAD -- ':(top,icase)sub/*.ENV'",
+                "git log --oneline -- ':(icase)*.ENV'",
+                "git log --oneline -- ':(icase)?env'",
+                "git log --oneline -- ':/*env'",
+            ] {
+                secret_deny(plain, cwd, cmd);
+            }
+            for cmd in [
+                "git log --oneline -- ':(icase)SECRET.YAML'",
+                "git log --oneline -- ':(icase)docs/Secret.Yaml'",
+                "GIT_ICASE_PATHSPECS=1 git log --oneline -- docs/SECRET.yaml",
+                "git --icase-pathspecs log --oneline -- docs/SECRET.yaml",
+            ] {
+                listed_deny(p, cwd, cmd);
+            }
+            // Magic git does not know (it stops): unresolvable, a person ask.
+            for cmd in [
+                "git log --oneline -- ':(foo)x'",
+                "git log --oneline -- ':(TOP)x'",
+                "git log --oneline -- ':(top'",
+                "git status -- ':-x'",
+                "git add ':@x'",
+            ] {
+                let d = decide(p, "Bash", json!({ "command": cmd }), cwd);
+                assert_eq!(shape(&d), "ask-person", "{cmd}: {d:?}");
+                assert!(
+                    matches!(&d, Decision::Ask { reason, .. } if reason.contains("magic")),
+                    "{cmd}: {d:?}"
+                );
+            }
+            // Known magic over plain names is decided as before.
+            for cmd in [
+                "git log --oneline -- ':(top)docs/readme.md'",
+                "git log --oneline -- ':(glob)other/**'",
+                "git log --oneline -- ':!other'",
+                "git log --oneline -- ':(icase)OTHER'",
+                "git log --oneline -- ':(attr:x)other'",
+                "git log --oneline -- ':(literal)other'",
+                "git ls-files -- ':.envrc.d'",
+            ] {
+                let d = decide(p, "Bash", json!({ "command": cmd }), cwd);
+                assert_eq!(d, Decision::Allow, "{cmd}");
+            }
+        }
+    }
+
+    /// Git commands of every kind: quiet forms with their options and abbreviations,
+    /// readers, unknown subcommands, global options, config keys and pathspecs that name
+    /// nothing secret.
+    const GIT_SHAPES: &[&str] = &[
+        "git status",
+        "git status -sb",
+        "git status -v",
+        "git status --verb",
+        "git status --porcelain=v2 -uno",
+        "git add f",
+        "git add -A",
+        "git add -p",
+        "git add --pa",
+        "git commit -m x",
+        "git commit -v -m x",
+        "git commit",
+        "git commit --amend --no-edit",
+        "git log",
+        "git log --oneline",
+        "git log --oneline -p",
+        "git log -p",
+        "git log --dd",
+        "git log --pat",
+        "git log --remerge-diff",
+        "git log --format=%H --stat",
+        "git log --oneline --format=%N",
+        "git log --onel",
+        "git log --oneline -- docs",
+        "git reflog",
+        "git reflog -p",
+        "git reflog expire --all",
+        "git branch",
+        "git branch -vv",
+        "git branch --format='%(raw)'",
+        "git switch -c x",
+        "git checkout x",
+        "git checkout -p",
+        "git restore --staged f",
+        "git restore -p",
+        "git reset --hard",
+        "git reset -p",
+        "git merge x",
+        "git merge -s ours x",
+        "git rebase main",
+        "git rebase -i main",
+        "git rebase --show-current-patch",
+        "git cherry-pick abc",
+        "git revert abc",
+        "git tag -l",
+        "git tag -v x",
+        "git fetch --all",
+        "git pull --rebase",
+        "git push",
+        "git remote -v",
+        "git rev-parse HEAD",
+        "git rev-list --count HEAD",
+        "git rev-list --header HEAD",
+        "git ls-files -s",
+        "git ls-tree -r HEAD",
+        "git stash",
+        "git stash list",
+        "git stash list -p",
+        "git stash show",
+        "git stash show -p",
+        "git stash push -p",
+        "git stash pop",
+        "git worktree list",
+        "git config user.name",
+        "git config --list",
+        "git config user.name x",
+        "git init",
+        "git clean -n",
+        "git mv a b",
+        "git rm f",
+        "git describe",
+        "git merge-base a b",
+        "git symbolic-ref HEAD",
+        "git update-ref -d refs/heads/x",
+        "git update-ref --stdin",
+        "git gc",
+        "git version",
+        "git help",
+        "git show",
+        "git show HEAD:docs/readme.md",
+        "git diff",
+        "git diff --stat",
+        "git diff -- docs",
+        "git grep MARK",
+        "git blame docs/readme.md",
+        "git cat-file -p HEAD",
+        "git archive HEAD",
+        "git format-patch -1",
+        "git difftool",
+        "git mergetool",
+        "git diff-tree -p HEAD",
+        "git diff-index -p HEAD",
+        "git diff-files -p",
+        "git merge-tree a b",
+        "git request-pull -p a .",
+        "git range-diff a...b",
+        "git fast-export HEAD",
+        "git bundle create o HEAD",
+        "git notes show",
+        "git notes list",
+        "git cherry -v",
+        "git whatchanged",
+        "git shortlog -sn",
+        "git for-each-ref",
+        "git show-ref",
+        "git hash-object docs/readme.md",
+        "git apply x.patch",
+        "git am x.patch",
+        "git bisect start",
+        "git submodule status",
+        "git sparse-checkout list",
+        "git frobnicate",
+        "git lg",
+        "git -C docs status",
+        "git -C docs log -p",
+        "git --no-pager log --oneline",
+        "git --no-pager diff",
+        "git -p status",
+        "git --frob status",
+        "git -c color.ui=never status",
+        "git -c log.decorate=full status",
+        "git -c diff.external=x status",
+        "git -c user.name=x commit -m x",
+        "git --config-env=color.ui=X status",
+        "git --config-env=log.decorate=X status",
+        "GIT_PAGER=cat git log --oneline",
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=color.ui GIT_CONFIG_VALUE_0=never git status",
+        "HOME=/tmp/h git status",
+        "LANG=C git status",
+        "git log --oneline -- ':(top)docs'",
+        "git log --oneline -- ':(glob)docs/**'",
+        "git log --oneline -- ':!other'",
+        "git log --oneline -- ':(icase)OTHER'",
+        "git show HEAD -- ':(top)other'",
+        "git status -- ':/other'",
+    ];
+
+    /// Each shape for the lead and a sidekick, in default mode, attended bypass, unattended
+    /// bypass and unattended `auto`, in that order.
+    fn git_table(fx: &Fx, matcher: Option<Arc<dyn IgnoredPaths>>) -> Vec<String> {
+        let mut out = Vec::new();
+        for (mode, unattended) in [
+            (PermissionMode::Default, false),
+            (PermissionMode::BypassPermissions, false),
+            (PermissionMode::BypassPermissions, true),
+            (PermissionMode::Auto, true),
+        ] {
+            for (who, (p, cwd)) in
+                ["lead", "worker"]
+                    .into_iter()
+                    .zip(git_pair(fx, mode, unattended, matcher.clone()))
+            {
+                for cmd in GIT_SHAPES {
+                    let d = decide(&p, "Bash", json!({ "command": cmd }), &cwd);
+                    out.push(format!(
+                        "{who} {mode:?} unattended={unattended} {cmd}: {}",
+                        shape(&d)
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    /// With nothing listed, every shape is decided as it was at the base (the shapes
+    /// recorded at 70fab8f, before Task 13b).
+    #[test]
+    fn with_nothing_listed_no_git_decision_changes() {
+        let fx = Fx::new();
+        add_docs(&fx);
+        let none = git_table(&fx, None);
+        for m in [
+            Arc::new(Nothing { says_so: true }) as Arc<dyn IgnoredPaths>,
+            Arc::new(Nothing { says_so: false }),
+        ] {
+            assert_eq!(git_table(&fx, Some(m)), none);
+        }
+        let want = include_str!("fixtures/git_shapes_nothing_listed.txt");
+        let want: Vec<&str> = want.lines().collect();
+        assert_eq!(none.len(), want.len());
+        for (got, want) in none.iter().zip(want) {
+            assert_eq!(got, want);
         }
     }
 }

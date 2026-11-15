@@ -635,6 +635,12 @@ fn resolve<'n>(word: &str, names: &[&'n str]) -> Option<&'n str> {
 }
 
 fn parse<'a>(o: &Opts, args: &'a [String]) -> Option<Parsed<'a>> {
+    parse_as(o, args, false)
+}
+
+/// [`parse`], with long options resolved by unique prefix, or only when written in full
+/// if `exact` (git's revision options, which it never abbreviates).
+fn parse_as<'a>(o: &Opts, args: &'a [String], exact: bool) -> Option<Parsed<'a>> {
     let names: Vec<&'static str> = o.long.iter().chain(o.long_valued).copied().collect();
     let mut p = Parsed {
         operands: Vec::new(),
@@ -654,7 +660,11 @@ fn parse<'a>(o: &Opts, args: &'a [String]) -> Option<Parsed<'a>> {
                 Some((w, v)) => (w, Some(v.to_owned())),
                 None => (long, None),
             };
-            let name = resolve(word, &names)?;
+            let name = if exact {
+                names.iter().find(|n| **n == word).copied()?
+            } else {
+                resolve(word, &names)?
+            };
             let value = match attached {
                 Some(v) => Some(v),
                 None if o.long_valued.contains(&name) => {
@@ -1014,4 +1024,1611 @@ pub(crate) fn pathspec_magic(args: &[String]) -> bool {
     args[i + 1..]
         .iter()
         .any(|a| !a.starts_with('-') && (a.contains(['*', '?', '[']) || a.starts_with(':')))
+}
+
+// ---- Which git commands print file contents (Task 13b) ----
+//
+// A git command is read as printing the repository's contents (and so as reading every
+// path under it) unless its form is on the list below: a subcommand with the options it
+// may carry, each checked against real git with a listed file present and its content
+// absent from the output. Everything else is a reader: a subcommand off the list, an
+// alias or `git-<name>` program, an option off its subcommand's list, an abbreviation the
+// list cannot resolve to one of its options, a config key or variable off the quiet
+// list, and a global option the policy does not know.
+
+/// A quiet subcommand's options, and whether git abbreviates its long options.
+fn quiet_opts(sub: &str) -> Option<(Opts, bool)> {
+    let prefix = |o: Opts| Some((o, false));
+    match sub {
+        // Not `-v`/`--verbose`: the staged diff.
+        "status" => prefix(Opts {
+            flags: "sbz",
+            attached: "u",
+            long: &[
+                "short",
+                "branch",
+                "porcelain",
+                "long",
+                "untracked-files",
+                "ignored",
+                "ignore-submodules",
+                "column",
+                "no-column",
+                "ahead-behind",
+                "no-ahead-behind",
+                "renames",
+                "no-renames",
+                "find-renames",
+                "show-stash",
+                "null",
+            ],
+            ..NONE
+        }),
+        // Not `-p`, `-i`, `-e` (hunks), nor `--pathspec-from-file` (its lines come back
+        // in errors).
+        "add" => prefix(Opts {
+            flags: "nvfuAN",
+            long: &[
+                "dry-run",
+                "verbose",
+                "force",
+                "update",
+                "all",
+                "no-all",
+                "ignore-removal",
+                "no-ignore-removal",
+                "intent-to-add",
+                "refresh",
+                "ignore-errors",
+                "ignore-missing",
+                "sparse",
+                "renormalize",
+            ],
+            long_valued: &["chmod"],
+            ..NONE
+        }),
+        // Not `-p`, `-v`, `--interactive` (the diff), `-F`/`-t` (a file's text as the
+        // message), `-e` or `-c` (an editor); a message is required (see `quiet_form`).
+        "commit" => prefix(Opts {
+            flags: "aqsn",
+            valued: "m",
+            long: &[
+                "all",
+                "quiet",
+                "signoff",
+                "no-verify",
+                "amend",
+                "no-edit",
+                "allow-empty",
+                "allow-empty-message",
+                "reset-author",
+            ],
+            long_valued: &["message", "author", "date"],
+            ..NONE
+        }),
+        // Not `--format` (`%(raw)` prints the object a ref names) or `--edit-description`.
+        "branch" => prefix(Opts {
+            flags: "arvdDmMcCfql",
+            valued: "u",
+            long: &[
+                "all",
+                "remotes",
+                "verbose",
+                "delete",
+                "move",
+                "copy",
+                "force",
+                "quiet",
+                "list",
+                "show-current",
+                "unset-upstream",
+                "track",
+                "no-track",
+                "merged",
+                "no-merged",
+                "contains",
+                "no-contains",
+                "column",
+                "no-column",
+                "color",
+                "no-color",
+                "abbrev",
+                "no-abbrev",
+                "ignore-case",
+                "create-reflog",
+            ],
+            long_valued: &["set-upstream-to", "points-at", "sort"],
+            ..NONE
+        }),
+        "switch" => prefix(Opts {
+            flags: "dfmqt",
+            valued: "cC",
+            long: &[
+                "detach",
+                "guess",
+                "no-guess",
+                "discard-changes",
+                "force",
+                "merge",
+                "quiet",
+                "track",
+                "no-track",
+                "ignore-other-worktrees",
+                "progress",
+                "no-progress",
+            ],
+            long_valued: &["create", "force-create", "orphan", "conflict"],
+            ..NONE
+        }),
+        // Not `-p`/`--patch` or `--pathspec-from-file`.
+        "checkout" => prefix(Opts {
+            flags: "fqmt",
+            valued: "bB",
+            long: &[
+                "detach",
+                "force",
+                "quiet",
+                "merge",
+                "track",
+                "no-track",
+                "guess",
+                "no-guess",
+                "ignore-other-worktrees",
+                "ours",
+                "theirs",
+                "progress",
+                "no-progress",
+                "overlay",
+                "no-overlay",
+            ],
+            long_valued: &["orphan", "conflict"],
+            ..NONE
+        }),
+        "restore" => prefix(Opts {
+            flags: "SWqm",
+            valued: "s",
+            long: &[
+                "staged",
+                "worktree",
+                "quiet",
+                "ours",
+                "theirs",
+                "merge",
+                "overlay",
+                "no-overlay",
+                "ignore-unmerged",
+                "progress",
+                "no-progress",
+            ],
+            long_valued: &["source", "conflict"],
+            ..NONE
+        }),
+        "reset" => prefix(Opts {
+            flags: "qN",
+            long: &[
+                "soft",
+                "mixed",
+                "hard",
+                "merge",
+                "keep",
+                "quiet",
+                "refresh",
+                "no-refresh",
+                "intent-to-add",
+            ],
+            ..NONE
+        }),
+        // Not `-s`/`-X` (a strategy may be a program), `-e`/`--edit`.
+        "merge" => prefix(Opts {
+            flags: "qvn",
+            valued: "m",
+            long: &[
+                "no-edit",
+                "ff",
+                "no-ff",
+                "ff-only",
+                "squash",
+                "no-squash",
+                "commit",
+                "no-commit",
+                "stat",
+                "no-stat",
+                "abort",
+                "continue",
+                "quit",
+                "quiet",
+                "verbose",
+                "allow-unrelated-histories",
+                "autostash",
+                "no-autostash",
+                "no-verify",
+                "signoff",
+                "progress",
+                "no-progress",
+            ],
+            ..NONE
+        }),
+        // Not `-i`, `-x`/`--exec`, `--edit-todo`, `--show-current-patch` (the patch) or
+        // `--apply` (whose failures quote the lines they looked for).
+        "rebase" => prefix(Opts {
+            flags: "qvfn",
+            long: &[
+                "continue",
+                "abort",
+                "skip",
+                "quit",
+                "root",
+                "autostash",
+                "no-autostash",
+                "quiet",
+                "verbose",
+                "keep-base",
+                "no-verify",
+                "verify",
+                "force-rebase",
+                "no-ff",
+                "fork-point",
+                "no-fork-point",
+                "stat",
+                "no-stat",
+                "update-refs",
+                "no-update-refs",
+                "committer-date-is-author-date",
+                "reset-author-date",
+                "signoff",
+            ],
+            long_valued: &["onto"],
+            ..NONE
+        }),
+        "cherry-pick" => prefix(Opts {
+            flags: "xns",
+            valued: "m",
+            long: &[
+                "continue",
+                "abort",
+                "skip",
+                "quit",
+                "no-commit",
+                "signoff",
+                "ff",
+                "allow-empty",
+                "allow-empty-message",
+                "keep-redundant-commits",
+            ],
+            long_valued: &["mainline"],
+            ..NONE
+        }),
+        "revert" => prefix(Opts {
+            flags: "ns",
+            valued: "m",
+            long: &[
+                "continue",
+                "abort",
+                "skip",
+                "quit",
+                "no-edit",
+                "no-commit",
+                "signoff",
+                "reference",
+            ],
+            long_valued: &["mainline"],
+            ..NONE
+        }),
+        // Not `-n` (annotation lines, which may be a blob's), `--format`, `-v`, `-F`,
+        // `-e`, `-s` or `-u`.
+        "tag" => prefix(Opts {
+            flags: "ldafi",
+            valued: "m",
+            long: &[
+                "list",
+                "delete",
+                "annotate",
+                "force",
+                "contains",
+                "no-contains",
+                "merged",
+                "no-merged",
+                "ignore-case",
+                "column",
+                "no-column",
+                "create-reflog",
+            ],
+            long_valued: &["message", "sort", "points-at"],
+            ..NONE
+        }),
+        "fetch" => prefix(Opts {
+            flags: "qvpPtfm",
+            long: &[
+                "all",
+                "prune",
+                "no-prune",
+                "prune-tags",
+                "tags",
+                "no-tags",
+                "quiet",
+                "verbose",
+                "dry-run",
+                "force",
+                "multiple",
+                "atomic",
+                "unshallow",
+                "progress",
+                "no-progress",
+                "set-upstream",
+                "write-fetch-head",
+                "no-write-fetch-head",
+            ],
+            long_valued: &["depth", "deepen", "jobs"],
+            ..NONE
+        }),
+        "pull" => prefix(Opts {
+            flags: "qvn",
+            long: &[
+                "rebase",
+                "no-rebase",
+                "ff",
+                "no-ff",
+                "ff-only",
+                "quiet",
+                "verbose",
+                "autostash",
+                "no-autostash",
+                "no-edit",
+                "stat",
+                "no-stat",
+                "squash",
+                "no-squash",
+                "commit",
+                "no-commit",
+                "tags",
+                "no-tags",
+                "prune",
+                "no-prune",
+                "all",
+                "unshallow",
+                "verify",
+                "no-verify",
+                "progress",
+                "no-progress",
+                "set-upstream",
+                "signoff",
+                "allow-unrelated-histories",
+            ],
+            long_valued: &["depth"],
+            ..NONE
+        }),
+        "push" => prefix(Opts {
+            flags: "ufnqvd",
+            long: &[
+                "set-upstream",
+                "force",
+                "force-with-lease",
+                "force-if-includes",
+                "dry-run",
+                "quiet",
+                "verbose",
+                "delete",
+                "tags",
+                "follow-tags",
+                "no-verify",
+                "verify",
+                "atomic",
+                "porcelain",
+                "progress",
+                "no-progress",
+            ],
+            ..NONE
+        }),
+        // Any subcommand word (`add`, `remove`, `get-url`, ...) is an operand.
+        "remote" => prefix(Opts {
+            flags: "v",
+            long: &["verbose"],
+            ..NONE
+        }),
+        // Not `--header`, `--pretty`, `--format` or `--objects`.
+        "rev-list" => Some((
+            Opts {
+                valued: "n",
+                long: &[
+                    "all",
+                    "count",
+                    "reverse",
+                    "first-parent",
+                    "no-merges",
+                    "merges",
+                    "abbrev-commit",
+                    "topo-order",
+                    "date-order",
+                    "left-right",
+                    "left-only",
+                    "right-only",
+                    "branches",
+                    "tags",
+                    "remotes",
+                    "ancestry-path",
+                    "boundary",
+                    "not",
+                    "parents",
+                    "children",
+                    "timestamp",
+                ],
+                long_valued: &[
+                    "max-count",
+                    "skip",
+                    "since",
+                    "until",
+                    "after",
+                    "before",
+                    "author",
+                    "committer",
+                    "grep",
+                ],
+                numeric: true,
+                ..NONE
+            },
+            true,
+        )),
+        // Not `--format`, `--eol` or `-X`/`--exclude-from` (a file).
+        "ls-files" => prefix(Opts {
+            flags: "cdmoisukzt",
+            valued: "x",
+            long: &[
+                "cached",
+                "deleted",
+                "modified",
+                "others",
+                "ignored",
+                "stage",
+                "unmerged",
+                "killed",
+                "directory",
+                "no-empty-directory",
+                "exclude-standard",
+                "full-name",
+                "error-unmatch",
+                "abbrev",
+                "deduplicate",
+                "sparse",
+            ],
+            long_valued: &["exclude"],
+            ..NONE
+        }),
+        // Not `--format`.
+        "ls-tree" => prefix(Opts {
+            flags: "rtdlz",
+            long: &[
+                "name-only",
+                "name-status",
+                "object-only",
+                "full-name",
+                "full-tree",
+                "abbrev",
+                "long",
+            ],
+            ..NONE
+        }),
+        // Not `-i` (interactive).
+        "clean" => prefix(Opts {
+            flags: "nfdxXq",
+            valued: "e",
+            long: &["dry-run", "force", "quiet"],
+            long_valued: &["exclude"],
+            ..NONE
+        }),
+        "mv" => prefix(Opts {
+            flags: "fknv",
+            long: &["force", "dry-run", "verbose"],
+            ..NONE
+        }),
+        // Not `--pathspec-from-file`.
+        "rm" => prefix(Opts {
+            flags: "rfnq",
+            long: &[
+                "cached",
+                "force",
+                "dry-run",
+                "quiet",
+                "ignore-unmatch",
+                "sparse",
+            ],
+            ..NONE
+        }),
+        "describe" => prefix(Opts {
+            long: &[
+                "all",
+                "tags",
+                "contains",
+                "abbrev",
+                "long",
+                "always",
+                "dirty",
+                "broken",
+                "exact-match",
+                "first-parent",
+                "candidates",
+            ],
+            long_valued: &["match", "exclude"],
+            ..NONE
+        }),
+        "merge-base" => prefix(Opts {
+            flags: "a",
+            long: &["all", "octopus", "independent", "is-ancestor", "fork-point"],
+            ..NONE
+        }),
+        "symbolic-ref" => prefix(Opts {
+            flags: "qd",
+            valued: "m",
+            long: &["quiet", "delete", "short", "no-recurse"],
+            ..NONE
+        }),
+        // Not `--stdin` (its lines come back in errors).
+        "update-ref" => prefix(Opts {
+            flags: "d",
+            valued: "m",
+            long: &["no-deref", "create-reflog"],
+            ..NONE
+        }),
+        "gc" => prefix(Opts {
+            flags: "q",
+            long: &[
+                "aggressive",
+                "auto",
+                "prune",
+                "no-prune",
+                "quiet",
+                "force",
+                "keep-largest-pack",
+            ],
+            ..NONE
+        }),
+        // Not `-w`/`--web` or `-i`/`--info`.
+        "help" => prefix(Opts {
+            flags: "agcm",
+            long: &["all", "guides", "config", "man"],
+            ..NONE
+        }),
+        // Every subcommand's options at once; a subcommand word is an operand.
+        "worktree" => prefix(Opts {
+            flags: "fdqvnz",
+            valued: "bB",
+            long: &[
+                "detach",
+                "force",
+                "lock",
+                "porcelain",
+                "verbose",
+                "quiet",
+                "track",
+                "no-track",
+                "checkout",
+                "no-checkout",
+                "orphan",
+                "guess-remote",
+                "no-guess-remote",
+                "dry-run",
+            ],
+            long_valued: &["expire", "reason"],
+            ..NONE
+        }),
+        _ => None,
+    }
+}
+
+/// `log` and the `reflog` that shows: only options that print no patch, notes or other
+/// file contents, written in full (the revision options are never abbreviated). Not
+/// `-p`, `-u`, `-m`, `-c`, `--cc`, `--dd`, `-L`, `--remerge-diff`, `--notes` or any other
+/// diff or notes option.
+const LOG_OPTS: Opts = Opts {
+    valued: "n",
+    long: &[
+        "oneline",
+        "graph",
+        "decorate",
+        "no-decorate",
+        "all",
+        "branches",
+        "tags",
+        "remotes",
+        "stat",
+        "shortstat",
+        "name-only",
+        "name-status",
+        "format",
+        "pretty",
+        "first-parent",
+        "no-merges",
+        "merges",
+        "reverse",
+        "follow",
+        "abbrev-commit",
+        "no-abbrev-commit",
+        "left-right",
+        "topo-order",
+        "date-order",
+        "source",
+        "no-notes",
+        "all-match",
+        "invert-grep",
+        "regexp-ignore-case",
+        "no-color",
+        "ancestry-path",
+        "boundary",
+    ],
+    long_valued: &[
+        "max-count",
+        "skip",
+        "author",
+        "committer",
+        "since",
+        "until",
+        "after",
+        "before",
+        "grep",
+        "date",
+    ],
+    numeric: true,
+    ..NONE
+};
+
+/// The pretty formats built into git. Any other name may be a `pretty.<name>` alias.
+const PRETTY_NAMES: &[&str] = &[
+    "oneline",
+    "short",
+    "medium",
+    "full",
+    "fuller",
+    "reference",
+    "raw",
+];
+
+/// Whether a `--format`/`--pretty` value prints no notes: a built-in format, or a format
+/// string with no `%N` (with or without a `+`, `-` or space modifier).
+fn quiet_format(value: Option<&str>) -> bool {
+    let Some(v) = value else {
+        return true;
+    };
+    if PRETTY_NAMES.contains(&v) {
+        return true;
+    }
+    let text = v
+        .strip_prefix("format:")
+        .or_else(|| v.strip_prefix("tformat:"))
+        .unwrap_or(v);
+    if !text.contains('%') && text.len() == v.len() {
+        // Neither a built-in nor a format string: a `pretty.<name>` alias.
+        return false;
+    }
+    let b = text.as_bytes();
+    !b.iter().enumerate().any(|(i, &c)| {
+        c == b'%' && {
+            let mut j = i + 1;
+            if matches!(b.get(j), Some(b'+' | b'-' | b' ')) {
+                j += 1;
+            }
+            b.get(j) == Some(&b'N')
+        }
+    })
+}
+
+/// `log` (`notes`: its default format prints the notes, which may hold a blob's text,
+/// so a format must be named or `--no-notes` given) and the reflog's show.
+fn quiet_log(args: &[String], notes: bool) -> bool {
+    let Some(p) = parse_as(&LOG_OPTS, args, true) else {
+        return false;
+    };
+    let formats_quiet = p
+        .longs
+        .iter()
+        .filter(|(n, _)| matches!(*n, "format" | "pretty"))
+        .all(|(n, v)| (*n == "pretty" || v.is_some()) && quiet_format(v.as_deref()));
+    let named = p
+        .longs
+        .iter()
+        .any(|(n, _)| matches!(*n, "oneline" | "format" | "pretty" | "no-notes"));
+    formats_quiet && (!notes || named)
+}
+
+/// Whether `git SUB REST` (after its global options) prints no file contents.
+pub(crate) fn quiet_form(sub: &str, rest: &[String]) -> bool {
+    let first = rest.first().map(String::as_str);
+    match sub {
+        // Every option is quiet.
+        "rev-parse" | "init" | "version" => true,
+        "log" => quiet_log(rest, true),
+        "reflog" => match first {
+            Some("show") => quiet_log(&rest[1..], false),
+            Some("expire") => parse(
+                &Opts {
+                    flags: "n",
+                    long: &[
+                        "all",
+                        "rewrite",
+                        "updateref",
+                        "stale-fix",
+                        "dry-run",
+                        "verbose",
+                        "single-worktree",
+                    ],
+                    long_valued: &["expire", "expire-unreachable"],
+                    ..NONE
+                },
+                &rest[1..],
+            )
+            .is_some(),
+            Some("delete") => parse(
+                &Opts {
+                    flags: "n",
+                    long: &["rewrite", "updateref", "dry-run", "verbose"],
+                    ..NONE
+                },
+                &rest[1..],
+            )
+            .is_some(),
+            Some("exists" | "list") => parse(&NONE, &rest[1..]).is_some(),
+            _ => quiet_log(rest, false),
+        },
+        // `push` (also bare, or options first), `pop`, `apply`, `drop` and `list`; not
+        // `show`, a patch option, or `--pathspec-from-file`.
+        "stash" => {
+            let (o, args) = match first {
+                Some("pop" | "apply") => (
+                    Opts {
+                        flags: "q",
+                        long: &["index", "quiet"],
+                        ..NONE
+                    },
+                    &rest[1..],
+                ),
+                Some("drop") => (
+                    Opts {
+                        flags: "q",
+                        long: &["quiet"],
+                        ..NONE
+                    },
+                    &rest[1..],
+                ),
+                Some("list") => (NONE, &rest[1..]),
+                Some(f) if f != "push" && !f.starts_with('-') => return false,
+                _ => (
+                    Opts {
+                        flags: "ukaqS",
+                        valued: "m",
+                        long: &[
+                            "include-untracked",
+                            "keep-index",
+                            "no-keep-index",
+                            "all",
+                            "quiet",
+                            "staged",
+                        ],
+                        long_valued: &["message"],
+                        ..NONE
+                    },
+                    if first == Some("push") {
+                        &rest[1..]
+                    } else {
+                        rest
+                    },
+                ),
+            };
+            parse(&o, args).is_some()
+        }
+        "config" => quiet_config(rest),
+        "commit" => {
+            let Some((o, _)) = quiet_opts(sub) else {
+                return false;
+            };
+            // With no message given, an editor opens on a template (with the diff under
+            // `commit.verbose`).
+            parse(&o, rest).is_some_and(|p| {
+                p.shorts.iter().any(|(f, _)| *f == 'm')
+                    || p.longs
+                        .iter()
+                        .any(|(n, _)| matches!(*n, "message" | "no-edit"))
+            })
+        }
+        _ => quiet_opts(sub).is_some_and(|(o, exact)| parse_as(&o, rest, exact).is_some()),
+    }
+}
+
+/// `git config` reading: `get`, `list`, `--get*`, `--list`, or one key; not `--file`,
+/// `--blob` (any file or blob read as config), `--edit` or a write.
+fn quiet_config(rest: &[String]) -> bool {
+    const READS: Opts = Opts {
+        flags: "lz",
+        long: &[
+            "list",
+            "get",
+            "get-all",
+            "get-regexp",
+            "global",
+            "local",
+            "system",
+            "worktree",
+            "show-origin",
+            "show-scope",
+            "name-only",
+            "null",
+            "bool",
+            "int",
+            "bool-or-int",
+            "path",
+            "all",
+            "regexp",
+        ],
+        long_valued: &["type", "default"],
+        ..NONE
+    };
+    let Some(p) = parse(&READS, rest) else {
+        return false;
+    };
+    let action = p.shorts.iter().any(|(f, _)| *f == 'l')
+        || p.longs
+            .iter()
+            .any(|(n, _)| matches!(*n, "list" | "get" | "get-all" | "get-regexp"));
+    match p.operands.first().map(|o| o.as_str()) {
+        Some("get" | "list") => true,
+        _ if action => true,
+        // `git config KEY` reads; `git config KEY VALUE` writes.
+        Some(_) => p.operands.len() == 1,
+        None => false,
+    }
+}
+
+/// Whether a config key, set for one run, cannot change what a quiet form prints:
+/// `user.*`, `color.*`, `advice.*` and `core.quotePath`. Sections and variable names
+/// ignore case.
+pub(crate) fn quiet_config_key(key: &str) -> bool {
+    if is_dynamic(key) {
+        return false;
+    }
+    let Some((section, rest)) = key.split_once('.') else {
+        return false;
+    };
+    let section = section.to_lowercase();
+    let var = rest.rsplit('.').next().unwrap_or(rest).to_lowercase();
+    if section.is_empty() || var.is_empty() {
+        return false;
+    }
+    match section.as_str() {
+        "user" | "color" | "advice" => true,
+        "core" => rest.to_lowercase() == "quotepath",
+        _ => false,
+    }
+}
+
+/// Whether the variables set for a git command leave its output as it would be: none
+/// that git or its pager and editor read, except the author and committer identity and
+/// `GIT_CONFIG_COUNT` with every `GIT_CONFIG_KEY_<n>` below it set here to a quiet key.
+pub(crate) fn quiet_env(vars: &[(String, Option<String>)]) -> bool {
+    let value = |name: &str| {
+        vars.iter()
+            .find(|(n, _)| n == name)
+            .and_then(|(_, v)| v.as_deref())
+    };
+    vars.iter().all(|(name, v)| {
+        let name = name.as_str();
+        if let Some(n) = name.strip_prefix("GIT_CONFIG_KEY_") {
+            return !n.is_empty()
+                && n.bytes().all(|b| b.is_ascii_digit())
+                && v.as_deref().is_some_and(quiet_config_key);
+        }
+        if name.starts_with("GIT_CONFIG_VALUE_") {
+            return true;
+        }
+        if name == "GIT_CONFIG_COUNT" {
+            let Some(count) = v
+                .as_deref()
+                .filter(|c| !c.is_empty() && c.len() < 4 && c.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|c| c.parse::<usize>().ok())
+            else {
+                return false;
+            };
+            return (0..count)
+                .all(|i| value(&format!("GIT_CONFIG_KEY_{i}")).is_some_and(quiet_config_key));
+        }
+        if matches!(
+            name,
+            "GIT_AUTHOR_NAME"
+                | "GIT_AUTHOR_EMAIL"
+                | "GIT_AUTHOR_DATE"
+                | "GIT_COMMITTER_NAME"
+                | "GIT_COMMITTER_EMAIL"
+                | "GIT_COMMITTER_DATE"
+        ) {
+            return true;
+        }
+        !(name.starts_with("GIT_")
+            || matches!(
+                name,
+                "HOME"
+                    | "XDG_CONFIG_HOME"
+                    | "PAGER"
+                    | "LESS"
+                    | "LESSOPEN"
+                    | "LESSCLOSE"
+                    | "EDITOR"
+                    | "VISUAL"
+            )
+            || name.ends_with("_PAGER")
+            || name.ends_with("_EDITOR"))
+    })
+}
+
+/// Whether `git ARGS`, run with `vars` set, may print file contents from the
+/// repository: anything but a quiet form under quiet global options and variables.
+pub(crate) fn reads_content(args: &[String], vars: &[(String, Option<String>)]) -> bool {
+    if !quiet_env(vars) {
+        return true;
+    }
+    let g = crate::denied::git_args(args);
+    if g.unknown {
+        return true;
+    }
+    let quiet_global = |(flag, value): &(String, Option<String>)| match flag.as_str() {
+        "-C"
+        | "--git-dir"
+        | "--work-tree"
+        | "--no-pager"
+        | "-P"
+        | "--no-optional-locks"
+        | "--no-advice"
+        | "--version"
+        | "--help" => true,
+        "-c" | "--config-env" => value
+            .as_deref()
+            .is_some_and(|v| quiet_config_key(v.split_once('=').map_or(v, |(k, _)| k))),
+        _ => false,
+    };
+    if !g.globals.iter().all(quiet_global) {
+        return true;
+    }
+    match g.sub {
+        Some(i) => !quiet_form(&args[i], &args[i + 1..]),
+        // No subcommand: git prints its usage or version.
+        None => false,
+    }
+}
+
+/// A pathspec's magic, as git reads it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Magic {
+    /// It had any magic.
+    pub any: bool,
+    pub icase: bool,
+    pub glob: bool,
+    pub literal: bool,
+    /// Magic git does not know, a missing `)`, or a short form git refuses: git stops,
+    /// and the policy cannot tell what the rest names.
+    pub unknown: bool,
+}
+
+/// A `:`-led pathspec split into its magic and the path that follows: long magic
+/// `:(top,icase,...)`, or short magic `:/`, `:!` and `:^`, optionally closed by `:`.
+pub(crate) fn pathspec_magic_of(word: &str) -> (Magic, &str) {
+    let Some(after) = word.strip_prefix(':') else {
+        return (Magic::default(), word);
+    };
+    let mut m = Magic {
+        any: true,
+        ..Magic::default()
+    };
+    if let Some(long) = after.strip_prefix('(') {
+        let Some((words, rest)) = long.split_once(')') else {
+            m.unknown = true;
+            return (m, "");
+        };
+        for w in words.split(',') {
+            match w {
+                "" | "top" | "exclude" => {}
+                "icase" => m.icase = true,
+                "glob" => m.glob = true,
+                "literal" => m.literal = true,
+                w if w.starts_with("attr:") || w.starts_with("prefix:") => {}
+                _ => m.unknown = true,
+            }
+        }
+        return (m, rest);
+    }
+    for (i, ch) in after.char_indices() {
+        match ch {
+            ':' => return (m, &after[i + 1..]),
+            '/' | '!' | '^' => {}
+            // Characters git reserves for magic it has not implemented: it stops.
+            '-' | '@' | '~' | '_' | '#' | '%' | '=' | ',' | '\'' | ';' | '<' | '&' | '"' | '`' => {
+                m.unknown = true;
+                return (m, &after[i + 1..]);
+            }
+            _ => return (m, &after[i..]),
+        }
+    }
+    (m, "")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Magic, pathspec_magic_of, quiet_config_key, quiet_env, reads_content};
+
+    fn words(cmd: &str) -> Vec<String> {
+        cmd.split_whitespace().map(str::to_owned).collect()
+    }
+
+    fn reads(cmd: &str) -> bool {
+        reads_content(&words(cmd), &[])
+    }
+
+    fn vars(list: &[(&str, &str)]) -> Vec<(String, Option<String>)> {
+        list.iter()
+            .map(|(n, v)| (n.to_string(), Some(v.to_string())))
+            .collect()
+    }
+
+    /// One or more quiet forms per entry of the table, and for each a form one option
+    /// off its list: removing an entry makes its quiet forms readers.
+    #[test]
+    fn each_quiet_form_is_quiet_and_an_option_off_its_list_reads() {
+        let pairs: &[(&[&str], &[&str])] = &[
+            (
+                &[
+                    "status",
+                    "status -sb",
+                    "status --porcelain=v2 -uno",
+                    "status --shor",
+                ],
+                &[
+                    "status -v",
+                    "status --verbose",
+                    "status --verb",
+                    "status --sh",
+                ],
+            ),
+            (
+                &["add f", "add -A", "add --chmod +x f", "add --dry-run ."],
+                &[
+                    "add -p",
+                    "add -i",
+                    "add -e",
+                    "add --pa",
+                    "add --pathspec-from-file=x",
+                ],
+            ),
+            (
+                &[
+                    "commit -m x",
+                    "commit -am x",
+                    "commit --amend --no-edit",
+                    "commit --message=x",
+                ],
+                &[
+                    "commit",
+                    "commit -v -m x",
+                    "commit -p -m x",
+                    "commit --interactive",
+                    "commit -F f",
+                    "commit -t f -m x",
+                    "commit -e -m x",
+                    "commit -c HEAD",
+                ],
+            ),
+            (
+                &[
+                    "branch",
+                    "branch -a -vv",
+                    "branch --sort=-committerdate",
+                    "branch -u origin/x",
+                ],
+                &["branch --format=%(raw)", "branch --edit-description"],
+            ),
+            (
+                &["switch x", "switch -c x", "switch --detach x"],
+                &["switch --frob"],
+            ),
+            (
+                &["checkout x", "checkout -b x", "checkout -- f"],
+                &[
+                    "checkout -p",
+                    "checkout --patch",
+                    "checkout --pathspec-from-file=x",
+                ],
+            ),
+            (
+                &["restore f", "restore --staged f", "restore -s HEAD f"],
+                &["restore -p", "restore --patch"],
+            ),
+            (
+                &["reset", "reset --hard", "reset -q HEAD~1"],
+                &["reset -p", "reset --patch"],
+            ),
+            (
+                &["merge x", "merge --no-ff -m x y", "merge --abort"],
+                &["merge -s ours x", "merge -X ours x", "merge -e x"],
+            ),
+            (
+                &["rebase main", "rebase --continue", "rebase --onto a b"],
+                &[
+                    "rebase -i main",
+                    "rebase --interactive",
+                    "rebase -x make",
+                    "rebase --exec make",
+                    "rebase --show-current-patch",
+                    "rebase --apply main",
+                    "rebase --edit-todo",
+                ],
+            ),
+            (
+                &[
+                    "cherry-pick abc",
+                    "cherry-pick -x abc",
+                    "cherry-pick --continue",
+                ],
+                &["cherry-pick -e abc"],
+            ),
+            (&["revert abc", "revert --no-edit abc"], &["revert -e abc"]),
+            (
+                &["tag", "tag -l", "tag -a v1 -m x", "tag -d v1"],
+                &[
+                    "tag -n",
+                    "tag -n5",
+                    "tag --format=%(contents)",
+                    "tag -v v1",
+                    "tag -F f v1",
+                    "tag -s v1",
+                ],
+            ),
+            (
+                &["fetch", "fetch --all --prune", "fetch -p origin"],
+                &["fetch --upload-pack=x"],
+            ),
+            (
+                &["pull", "pull --rebase", "pull --ff-only"],
+                &["pull --upload-pack=x", "pull -s ours"],
+            ),
+            (
+                &["push", "push -u origin x", "push --force-with-lease"],
+                &["push --receive-pack=x"],
+            ),
+            (
+                &[
+                    "remote",
+                    "remote -v",
+                    "remote add origin u",
+                    "remote get-url origin",
+                ],
+                &["remote add -f origin u"],
+            ),
+            (&["rev-parse HEAD", "rev-parse --anything --at-all"], &[]),
+            (
+                &[
+                    "rev-list --count HEAD",
+                    "rev-list -n 3 HEAD",
+                    "rev-list -5 HEAD",
+                ],
+                &[
+                    "rev-list --header HEAD",
+                    "rev-list --pretty HEAD",
+                    "rev-list --format=%B HEAD",
+                    "rev-list --objects HEAD",
+                    "rev-list --cou HEAD",
+                ],
+            ),
+            (
+                &[
+                    "ls-files",
+                    "ls-files -s",
+                    "ls-files --others --exclude-standard",
+                ],
+                &[
+                    "ls-files --format=%(objectname)",
+                    "ls-files -X f",
+                    "ls-files --exclude-from=f",
+                    "ls-files --eol",
+                ],
+            ),
+            (
+                &["ls-tree -r HEAD", "ls-tree --name-only HEAD"],
+                &["ls-tree --format=%(objectname) HEAD"],
+            ),
+            (
+                &["clean -n", "clean -fdx"],
+                &["clean -i", "clean --interactive"],
+            ),
+            (&["mv a b", "mv -f a b"], &["mv --frob a b"]),
+            (
+                &["rm f", "rm --cached -r d"],
+                &["rm --pathspec-from-file=x"],
+            ),
+            (
+                &["describe", "describe --tags --always"],
+                &["describe --frob"],
+            ),
+            (
+                &["merge-base a b", "merge-base --is-ancestor a b"],
+                &["merge-base --frob a b"],
+            ),
+            (
+                &["symbolic-ref HEAD", "symbolic-ref --short HEAD"],
+                &["symbolic-ref --frob HEAD"],
+            ),
+            (
+                &["update-ref refs/heads/x HEAD", "update-ref -d refs/heads/x"],
+                &["update-ref --stdin"],
+            ),
+            (&["gc", "gc --auto", "gc --prune=now"], &["gc --frob"]),
+            (
+                &["help", "help -a", "help log"],
+                &["help -w log", "help --web log", "help -i log"],
+            ),
+            (
+                &[
+                    "worktree list",
+                    "worktree add -b x ../w",
+                    "worktree remove --force w",
+                ],
+                &["worktree add --frob ../w"],
+            ),
+            (&["init", "init -q x", "init --anything"], &[]),
+            (&["version", "version --build-options"], &[]),
+        ];
+        for (quiet, off) in pairs {
+            for cmd in *quiet {
+                assert!(!reads(cmd), "quiet: git {cmd}");
+            }
+            for cmd in *off {
+                assert!(reads(cmd), "reader: git {cmd}");
+            }
+        }
+    }
+
+    /// `log` must name a format (its default prints notes, which may be a blob's text),
+    /// takes only options that print no patch, written in full, and a format with no
+    /// `%N`; the reflog's show prints no notes by default.
+    #[test]
+    fn log_and_reflog_need_a_quiet_format() {
+        for cmd in [
+            "log --oneline",
+            "log --oneline -5",
+            "log --oneline -n 3 --graph --decorate --all",
+            "log --format=%H%x09%s",
+            "log --format=tformat:%h",
+            "log --pretty",
+            "log --pretty=medium --stat",
+            "log --pretty=fuller",
+            "log --no-notes",
+            "log --oneline --author x --since=1.week",
+            "log --oneline -- docs",
+            "reflog",
+            "reflog -5",
+            "reflog show --oneline",
+            "reflog main",
+            "reflog expire --all",
+            "reflog expire --expire=now --all",
+            "reflog delete HEAD@{1}",
+            "reflog exists HEAD",
+            "reflog list",
+        ] {
+            assert!(!reads(cmd), "quiet: git {cmd}");
+        }
+        for cmd in [
+            "log",
+            "log -5",
+            "log --stat",
+            "log --oneline -p",
+            "log --oneline -u",
+            "log --oneline --patch",
+            "log --oneline --pat",
+            "log --oneline --dd",
+            "log --oneline --cc",
+            "log --oneline -m",
+            "log --oneline -c",
+            "log --oneline --remerge-diff",
+            "log --oneline -L1,2:f",
+            "log --oneline --notes",
+            "log --oneline --show-notes",
+            "log --onel",
+            "log --oneline --stat-count=3",
+            "log --format=%N",
+            "log --format=%+N",
+            "log --format=%-N",
+            "log --format=tformat:%N",
+            "log --format",
+            "log --pretty=myalias",
+            "log --format=oneline-ish",
+            "reflog -p",
+            "reflog --format=%N",
+            "reflog show -p",
+            "reflog expire --frob",
+            "reflog delete --frob x",
+            "reflog exists -p",
+        ] {
+            assert!(reads(cmd), "reader: git {cmd}");
+        }
+        // The space modifier, in one word.
+        assert!(reads_content(&["log".into(), "--format=% N".into()], &[]));
+        assert!(!reads_content(&["log".into(), "--format=% H".into()], &[]));
+    }
+
+    /// `stash` with no subcommand or options first is `push`; `pop`, `apply`, `drop` and
+    /// `list` are quiet; `show`, any other subcommand and any patch option read.
+    #[test]
+    fn stash_forms() {
+        for cmd in [
+            "stash",
+            "stash -u",
+            "stash -- f",
+            "stash push -m x",
+            "stash push --keep-index",
+            "stash pop",
+            "stash pop --index",
+            "stash apply -q",
+            "stash drop",
+            "stash list",
+        ] {
+            assert!(!reads(cmd), "quiet: git {cmd}");
+        }
+        for cmd in [
+            "stash show",
+            "stash show -p",
+            "stash -p",
+            "stash push -p",
+            "stash push --patch",
+            "stash push --pathspec-from-file=x",
+            "stash list -p",
+            "stash list --oneline",
+            "stash pop -p",
+            "stash drop --index",
+            "stash save x",
+            "stash branch x",
+            "stash create",
+        ] {
+            assert!(reads(cmd), "reader: git {cmd}");
+        }
+    }
+
+    /// `config` reads only: never a file, a blob, an editor or a write.
+    #[test]
+    fn config_reads_only() {
+        for cmd in [
+            "config user.name",
+            "config --get user.email",
+            "config --get-all remote.origin.fetch",
+            "config --get-regexp ^user",
+            "config --list",
+            "config -l",
+            "config --global --list --show-origin",
+            "config get user.name",
+            "config list",
+        ] {
+            assert!(!reads(cmd), "quiet: git {cmd}");
+        }
+        for cmd in [
+            "config",
+            "config user.name x",
+            "config set user.name x",
+            "config --unset user.name",
+            "config -f f --list",
+            "config --file f --list",
+            "config --blob HEAD:f --list",
+            "config --edit",
+            "config -e",
+            "config --includes --list",
+        ] {
+            assert!(reads(cmd), "reader: git {cmd}");
+        }
+    }
+
+    /// Subcommands off the list read, whatever git ships, an alias or a program.
+    #[test]
+    fn a_subcommand_off_the_list_reads() {
+        for cmd in [
+            "show",
+            "diff",
+            "grep x",
+            "blame f",
+            "cat-file -p HEAD",
+            "diff-tree -p HEAD",
+            "diff-index -p HEAD",
+            "diff-files -p",
+            "merge-tree a b",
+            "request-pull -p a .",
+            "difftool",
+            "difftool --tool=x",
+            "mergetool",
+            "mergetool -t x",
+            "whatchanged",
+            "shortlog",
+            "cherry -v",
+            "notes list",
+            "for-each-ref",
+            "hash-object f",
+            "archive HEAD",
+            "frobnicate",
+            "lg",
+        ] {
+            assert!(reads(cmd), "reader: git {cmd}");
+        }
+    }
+
+    /// Global options: only the ones that change nothing printed, and `-c` and
+    /// `--config-env` with a quiet key.
+    #[test]
+    fn global_options_and_config_keys() {
+        for cmd in [
+            "status",
+            "-C d status",
+            "--git-dir=g status",
+            "--git-dir g status",
+            "--work-tree=w status",
+            "--no-pager log --oneline",
+            "-P status",
+            "--no-optional-locks status",
+            "--no-advice status",
+            "--version",
+            "--help",
+            "-c color.ui=never status",
+            "-c color.diff.meta=red status",
+            "-c user.name=x commit -m x",
+            "-c USER.Email=x commit -m x",
+            "-c advice.detachedHead=false checkout x",
+            "-c core.quotePath=false status",
+            "-c core.QUOTEPATH status",
+            "--config-env=color.ui=X status",
+            "--config-env color.ui=X status",
+        ] {
+            assert!(!reads(cmd), "quiet: git {cmd}");
+        }
+        for cmd in [
+            "--frob status",
+            "-p status",
+            "--paginate status",
+            "--exec-path=/x status",
+            "--namespace=x status",
+            "--literal-pathspecs status",
+            "--icase-pathspecs status",
+            "--attr-source=x status",
+            "-c diff.external=x status",
+            "-c log.decorate=full status",
+            "-c stash.showPatch=true stash list",
+            "-c core.pager=cat status",
+            "-c core.autocrlf=true status",
+            "-c include.path=x status",
+            "-c user status",
+            "-c .name=x status",
+            "-c $K=x status",
+            "-c",
+            "--config-env=diff.external=X status",
+            "--config-env=log.decorate=X status",
+        ] {
+            assert!(reads(cmd), "reader: git {cmd}");
+        }
+        assert!(quiet_config_key("user.anything"));
+        assert!(!quiet_config_key("core.pager"));
+        assert!(!quiet_config_key("user."));
+    }
+
+    /// Variables set for the command: only the identity, and config keys that are quiet;
+    /// anything else git, its pager or its editor reads makes it a reader.
+    #[test]
+    fn variables_set_for_the_command() {
+        for set in [
+            vec![],
+            vars(&[("LANG", "C"), ("TZ", "UTC"), ("FOO", "1")]),
+            vars(&[
+                ("GIT_AUTHOR_NAME", "x"),
+                ("GIT_AUTHOR_EMAIL", "x"),
+                ("GIT_AUTHOR_DATE", "x"),
+            ]),
+            vars(&[
+                ("GIT_COMMITTER_NAME", "x"),
+                ("GIT_COMMITTER_EMAIL", "x"),
+                ("GIT_COMMITTER_DATE", "x"),
+            ]),
+            vars(&[
+                ("GIT_CONFIG_COUNT", "1"),
+                ("GIT_CONFIG_KEY_0", "color.ui"),
+                ("GIT_CONFIG_VALUE_0", "never"),
+            ]),
+            vars(&[
+                ("GIT_CONFIG_COUNT", "2"),
+                ("GIT_CONFIG_KEY_0", "user.name"),
+                ("GIT_CONFIG_KEY_1", "advice.x"),
+            ]),
+        ] {
+            assert!(quiet_env(&set), "{set:?}");
+            assert!(!reads_content(&words("status"), &set), "{set:?}");
+        }
+        for set in [
+            vars(&[
+                ("GIT_CONFIG_COUNT", "1"),
+                ("GIT_CONFIG_KEY_0", "diff.external"),
+            ]),
+            vars(&[
+                ("GIT_CONFIG_COUNT", "1"),
+                ("GIT_CONFIG_KEY_0", "log.decorate"),
+            ]),
+            vars(&[("GIT_CONFIG_COUNT", "2"), ("GIT_CONFIG_KEY_0", "color.ui")]),
+            vars(&[("GIT_CONFIG_COUNT", "x")]),
+            vars(&[("GIT_CONFIG_COUNT", "")]),
+            vars(&[("GIT_CONFIG_KEY_0", "diff.external")]),
+            vars(&[("GIT_CONFIG_KEY_", "color.ui")]),
+            vars(&[("GIT_CONFIG_PARAMETERS", "'user.name'='x'")]),
+            vars(&[("GIT_EXTERNAL_DIFF", "x")]),
+            vars(&[("GIT_PAGER", "cat")]),
+            vars(&[("GIT_ICASE_PATHSPECS", "1")]),
+            vars(&[("HOME", "/tmp/h")]),
+            vars(&[("XDG_CONFIG_HOME", "/tmp/h")]),
+            vars(&[("PAGER", "cat")]),
+            vars(&[("LESS", "x")]),
+            vars(&[("LESSOPEN", "x")]),
+            vars(&[("LESSCLOSE", "x")]),
+            vars(&[("EDITOR", "x")]),
+            vars(&[("VISUAL", "x")]),
+            vars(&[("MY_PAGER", "x")]),
+            vars(&[("MY_EDITOR", "x")]),
+        ] {
+            assert!(!quiet_env(&set), "{set:?}");
+            assert!(reads_content(&words("status"), &set), "{set:?}");
+        }
+        // A key named without a value (`export GIT_CONFIG_KEY_0`) is not known quiet.
+        assert!(!quiet_env(&[("GIT_CONFIG_KEY_0".into(), None)]));
+    }
+
+    /// Long magic words and the short forms, as git reads them.
+    #[test]
+    fn pathspec_magic_is_read_as_git_reads_it() {
+        let m = pathspec_magic_of;
+        assert_eq!(m("plain"), (Magic::default(), "plain"));
+        let any = Magic {
+            any: true,
+            ..Magic::default()
+        };
+        assert_eq!(m(":(top)x"), (any, "x"));
+        assert_eq!(m(":(exclude)x"), (any, "x"));
+        assert_eq!(m(":(top,)x"), (any, "x"));
+        assert_eq!(m(":(attr:a b)x"), (any, "x"));
+        assert_eq!(m(":(prefix:0)x"), (any, "x"));
+        assert_eq!(m(":(icase).ENV"), (Magic { icase: true, ..any }, ".ENV"));
+        assert_eq!(m(":(glob)**/x"), (Magic { glob: true, ..any }, "**/x"));
+        assert_eq!(
+            m(":(literal)*"),
+            (
+                Magic {
+                    literal: true,
+                    ..any
+                },
+                "*"
+            )
+        );
+        assert_eq!(
+            m(":(top,icase,glob)x"),
+            (
+                Magic {
+                    icase: true,
+                    glob: true,
+                    ..any
+                },
+                "x"
+            )
+        );
+        let unknown = Magic {
+            unknown: true,
+            ..any
+        };
+        assert_eq!(m(":(foo)x"), (unknown, "x"));
+        assert_eq!(m(":(TOP)x"), (unknown, "x"));
+        assert_eq!(m(":( top)x"), (unknown, "x"));
+        assert_eq!(m(":(top"), (unknown, ""));
+        assert_eq!(m(":/x"), (any, "x"));
+        assert_eq!(m(":!x"), (any, "x"));
+        assert_eq!(m(":^x"), (any, "x"));
+        assert_eq!(m(":/!:x"), (any, "x"));
+        assert_eq!(m("::x"), (any, "x"));
+        assert_eq!(m(":.env"), (any, ".env"));
+        assert_eq!(m(":*x"), (any, "*x"));
+        assert_eq!(m(":"), (any, ""));
+        for c in [
+            '-', '@', '~', '_', '#', '%', '=', ',', '\'', ';', '<', '&', '"', '`',
+        ] {
+            assert_eq!(m(&format!(":{c}x")), (unknown, "x"), "{c}");
+        }
+    }
 }
