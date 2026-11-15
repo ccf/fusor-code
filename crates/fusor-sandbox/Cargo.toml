@@ -1,0 +1,21 @@
+[package]
+name = "fusor-sandbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fusor-config.workspace = true
+fusor-policy.workspace = true
+fusor-protocol.workspace = true
+
+[features]
+# Test helpers for this crate's and later crates' tests (the BPF evaluator, from Task 24).
+test-util = []
+
+[dev-dependencies]
+# Self-dependency so this crate's own integration tests get `test-util`.
+fusor-sandbox = { path = ".", features = ["test-util"] }
+tempfile.workspace = true

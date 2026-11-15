@@ -163,7 +163,10 @@ mod worker;
 pub use denied::denied_class;
 pub use evaluate::{PermissionMode, Policy, ToolCall, UNATTENDED_PREFIX, evaluate};
 pub use overlay::{GrantError, GrantScope, PolicyOverlay, hash_policy_files};
-pub use paths::{fold, fold_forms, is_secret_path, secret_file_name as is_secret_name};
+pub use paths::{
+    fold, fold_forms, home_secret_paths, is_env_name, is_secret_path,
+    secret_file_name as is_secret_name,
+};
 pub use readonly::is_read_only;
 pub use rule::{Rule, RuleError, RuleKind, parse_rule};
 pub use shell::{Redirect, SimpleCommand, Unparseable, split_commands};

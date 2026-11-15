@@ -654,6 +654,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fusor-sandbox"
+version = "0.0.1"
+dependencies = [
+ "fusor-config",
+ "fusor-policy",
+ "fusor-protocol",
+ "fusor-sandbox",
+ "tempfile",
+]
+
+[[package]]
 name = "fusor-secrets"
 version = "0.0.1"
 dependencies = [
