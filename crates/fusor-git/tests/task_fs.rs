@@ -458,3 +458,29 @@ fn remove_tree_of_a_deep_chain_never_overflows_the_stack() {
     let rp = r.unwrap();
     assert!(fs::symlink_metadata(rp.join("t1")).is_err(), "t1 left");
 }
+
+#[test]
+fn remove_tree_that_cannot_finish_is_an_error() {
+    // A file that cannot be unlinked (its directory is mode 0500), and a directory that
+    // cannot be opened (mode 000), met below the name or as the name itself: the removal
+    // reports it, never `Ok`.
+    let (_tmp, _base, root, rp) = root();
+    for (sub, m) in [("ro", 0o500), ("shut", 0o000)] {
+        let t = rp.join(sub);
+        fs::create_dir_all(t.join("d")).unwrap();
+        fs::write(t.join("d/f"), "x").unwrap();
+        fs::set_permissions(t.join("d"), fs::Permissions::from_mode(m)).unwrap();
+        let below = remove_tree(&root, &rp, sub);
+        let named = remove_tree(&root, &t, "d");
+        fs::set_permissions(t.join("d"), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            below.is_err(),
+            "{sub}: a removal that did not finish was Ok"
+        );
+        assert!(
+            named.is_err(),
+            "{sub}/d: a removal that did not finish was Ok"
+        );
+        assert!(t.join("d/f").exists(), "{sub}");
+    }
+}
