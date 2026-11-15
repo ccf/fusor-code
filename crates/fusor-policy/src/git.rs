@@ -1992,6 +1992,16 @@ pub(crate) fn reads_content(args: &[String], vars: &[(String, Option<String>)]) 
     }
 }
 
+/// Whether `sub` reads its operands only as pathspecs, so that a `:`-led operand
+/// before `--` is magic. Any other subcommand first reads `:NAME` as a revision, the
+/// index entry `NAME`, where git reads no magic (`git show :_config.yml`).
+pub(crate) fn pathspec_operands(sub: &str) -> bool {
+    matches!(
+        sub,
+        "add" | "status" | "ls-files" | "rm" | "clean" | "commit" | "restore"
+    )
+}
+
 /// A pathspec's magic, as git reads it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Magic {

@@ -2658,7 +2658,14 @@ fn git_rev_paths(c: &SimpleCommand, vars: &[(String, Option<String>)]) -> Vec<Gi
         } else if let Some(rest) = a.strip_prefix(':') {
             out.push(match rest.split_once(':') {
                 Some(("0" | "1" | "2" | "3", path)) => plain(a, path.to_owned()),
-                _ => pathspec(a),
+                // Read as a revision first: with magic git refuses, the index entry is
+                // the only reading that reads anything, and it is the old strip.
+                _ => match pathspec(a) {
+                    gp if gp.magic.unknown && !crate::git::pathspec_operands(&args[sub]) => {
+                        plain(a, gp.path)
+                    }
+                    gp => gp,
+                },
             });
         } else if let Some((_, path)) = a.split_once(':') {
             out.push(plain(a, path.trim_start_matches('/').to_owned()));

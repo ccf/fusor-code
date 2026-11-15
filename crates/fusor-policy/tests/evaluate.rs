@@ -7540,7 +7540,10 @@ mod fusorignore {
                 "git log --oneline -- ':(TOP)x'",
                 "git log --oneline -- ':(top'",
                 "git status -- ':-x'",
+                "git status ':-x'",
                 "git add ':@x'",
+                "git add ':_config.yml'",
+                "git show HEAD -- ':_config.yml'",
             ] {
                 let d = decide(p, "Bash", json!({ "command": cmd }), cwd);
                 assert_eq!(shape(&d), "ask-person", "{cmd}: {d:?}");
@@ -7560,6 +7563,18 @@ mod fusorignore {
                 "git ls-files -- ':.envrc.d'",
             ] {
                 let d = decide(p, "Bash", json!({ "command": cmd }), cwd);
+                assert_eq!(d, Decision::Allow, "{cmd}");
+            }
+            // Before `--`, a revision-taking subcommand reads `:NAME` as the index entry
+            // NAME, which git never reads as magic: it is checked as a path, as it was,
+            // so with nothing listed bypass allows it (every mode is in the fixture).
+            for cmd in [
+                "git show :_config.yml",
+                "git show :__init__.py",
+                "git cat-file -p :_config.yml",
+                "git log --oneline :_posts/x.md",
+            ] {
+                let d = decide(plain, "Bash", json!({ "command": cmd }), cwd);
                 assert_eq!(d, Decision::Allow, "{cmd}");
             }
         }
@@ -7704,6 +7719,9 @@ mod fusorignore {
         "git log --oneline -- ':(icase)OTHER'",
         "git show HEAD -- ':(top)other'",
         "git status -- ':/other'",
+        "git show :_config.yml",
+        "git show :__init__.py",
+        "git cat-file -p :_config.yml",
     ];
 
     /// Each shape for the lead and a sidekick, in default mode, attended bypass, unattended
