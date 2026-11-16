@@ -59,6 +59,9 @@ pub const DEFAULT_CAP_CHARS: usize = 30_000;
 /// Default for `providers.maxWaitMinutes`: how long the lead waits out a rate limit.
 pub const DEFAULT_MAX_WAIT_MINUTES: u64 = 60;
 
+/// The range `autoCompactWindow` is clamped to, in tokens.
+const AUTO_COMPACT_WINDOW: (u64, u64) = (100_000, 1_000_000);
+
 /// Fusor's own keys, accepted only in Fusor-layer files. A trailing `.*` accepts anything
 /// below the key.
 pub const FUSOR_KEYS: &[&str] = &[
@@ -563,6 +566,21 @@ impl MergedSettings {
             .pointer("/output/capChars")
             .and_then(cap_chars_of)
             .unwrap_or(DEFAULT_CAP_CHARS)
+    }
+
+    /// From `autoCompactEnabled`; only `false` turns compaction off.
+    pub fn auto_compact_enabled(&self) -> bool {
+        self.value
+            .get("autoCompactEnabled")
+            .and_then(Value::as_bool)
+            != Some(false)
+    }
+
+    /// From `autoCompactWindow`, clamped to Claude Code's range of 100,000 to 1,000,000
+    /// tokens; a value that is not a whole number reads as unset.
+    pub fn auto_compact_window(&self) -> Option<u64> {
+        let w = self.value.get("autoCompactWindow")?.as_u64()?;
+        Some(w.clamp(AUTO_COMPACT_WINDOW.0, AUTO_COMPACT_WINDOW.1))
     }
 
     /// From `providers.anthropic.baseUrl`, honoured only from `~/.fusor/settings.json`.

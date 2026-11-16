@@ -498,3 +498,29 @@ fn prices_key_by_provider_and_bare_means_anthropic() {
     let b = builtin();
     assert_eq!(b.require_ref(&opus).unwrap().base.input, d("4.00"));
 }
+
+#[test]
+fn every_builtin_model_has_a_context_window() {
+    let t = builtin();
+    for (model, p) in &t.models {
+        assert_eq!(p.context_window, Some(1_000_000), "{model}");
+    }
+}
+
+#[test]
+fn an_override_may_set_or_omit_the_context_window() {
+    let s = Scratch::new("window");
+    let path = s.0.join("prices.json");
+    let rates = r#"{"input": "1", "output": "1", "cache_read": "1", "cache_write_5m": "1", "cache_write_1h": "1"}"#;
+    fs::write(
+        &path,
+        format!(
+            r#"{{"models": {{"openai:gpt-x": {{"base": {rates}, "context_window": 400000}},
+                "openai:gpt-y": {{"base": {rates}}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let t = load_price_table(BUILTIN_PRICES, Some(&path)).unwrap();
+    assert_eq!(t.models["openai:gpt-x"].context_window, Some(400_000));
+    assert_eq!(t.models["openai:gpt-y"].context_window, None);
+}

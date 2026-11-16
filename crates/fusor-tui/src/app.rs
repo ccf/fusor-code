@@ -338,6 +338,7 @@ impl App {
                 }
             }
             LiveEvent::Paused(_) => {}
+            LiveEvent::CompactionStarted { .. } | LiveEvent::CompactionDone { .. } => {}
             LiveEvent::RateLimitWait { provider, until } => self
                 .transcript
                 .rate_limit_wait(&fusor_agent::live::wait_line(provider, until)),

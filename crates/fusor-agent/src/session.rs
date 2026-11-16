@@ -14,9 +14,9 @@ use fusor_policy::{Policy, PolicyOverlay, ToolCall, evaluate};
 use fusor_protocol::journal::AnswerSource;
 use fusor_protocol::task::TaskId;
 use fusor_protocol::{
-    AgentRole, CacheTtl, ContentBlock, Decision, Effort, ErrorClass, LogEvent, Message, ModelRef,
-    ParentRef, RequestMeta, Role, SessionMeta, SessionOutcome, StopReason, ToolSpec,
-    UndeliveredEvent, Usage,
+    AgentRole, CacheTtl, CompactionReason, ContentBlock, Decision, Effort, ErrorClass, LogEvent,
+    Message, ModelRef, ParentRef, RequestMeta, Role, SessionMeta, SessionOutcome, StopReason,
+    ToolSpec, UndeliveredEvent, Usage,
 };
 use fusor_provider::anthropic::INVALID_JSON_KEY;
 use fusor_provider::errors::{RetryAction, retry_action};
@@ -38,6 +38,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::approval::{Answer, ApprovalRequest, Approver, Asker};
+use crate::compact::{CONTINUE, Compactor, instruction};
 use crate::inbox::{Inbox, LeadEvent, Pause};
 use crate::live::LiveEvent;
 use crate::meter::SpendMeter;
@@ -72,6 +73,9 @@ pub struct LeadConfig {
     /// Whether the lead tools are registered: `delegation.md` is then sent as a second
     /// system block (Ruling 77).
     pub delegation: bool,
+    /// The prompt size, in tokens, at which the session compacts its history before the
+    /// next request ([`crate::compact_at`]); `None` compacts only on a context overflow.
+    pub compact_at: Option<u64>,
 }
 
 impl LeadConfig {
@@ -257,6 +261,9 @@ pub struct SessionDeps {
     pub scanner: Option<Arc<Scanner>>,
     /// Where the session shows what it does as it happens (Ruling T8); `None` sends nothing.
     pub live: Option<mpsc::UnboundedSender<LiveEvent>>,
+    /// What a compaction re-injects after its summary (Ruling P11); `None` re-injects only
+    /// the on-demand instructions placed so far.
+    pub compactor: Option<Arc<dyn Compactor>>,
 }
 
 #[derive(Debug)]
@@ -334,6 +341,19 @@ pub struct Session {
     turns: u32,
     /// Whether `run` has been called.
     ran: bool,
+    compactor: Option<Arc<dyn Compactor>>,
+    /// The prompt tokens of the last ordinary turn, which compaction resets.
+    prompt_tokens: u64,
+    /// How many messages the last ordinary request that succeeded carried: what an overflow
+    /// summarizes, known to fit. Zero after a compaction.
+    last_ok: usize,
+    /// Whether a threshold compaction failed: the session then compacts only on overflow.
+    compact_failed: bool,
+    /// Whether an overflow compacted since the last ordinary turn succeeded.
+    overflowed: bool,
+    /// Every on-demand instruction body placed so far, in load order, which a compaction
+    /// keeps since `OnDemand` will not load them again.
+    placed: Vec<String>,
 }
 
 impl Session {
@@ -440,6 +460,12 @@ impl Session {
             spend: Decimal::ZERO,
             turns: 0,
             ran: false,
+            compactor: deps.compactor,
+            prompt_tokens: 0,
+            last_ok: 0,
+            compact_failed: false,
+            overflowed: false,
+            placed: Vec::new(),
         })
     }
 
@@ -567,7 +593,7 @@ impl Session {
                     return Ok(o);
                 }
             }
-            resend = false;
+            let resent = std::mem::take(&mut resend);
             if self.meter.exhausted() {
                 match self
                     .pause(Pause::BudgetReached, TurnOutcome::BudgetReached, cancel)
@@ -579,6 +605,19 @@ impl Session {
                 }
             }
             self.flush()?;
+            if !resent
+                && !self.compact_failed
+                && self
+                    .cfg
+                    .compact_at
+                    .is_some_and(|at| self.prompt_tokens >= at)
+                && self
+                    .compact(CompactionReason::Threshold, self.history.len(), cancel)
+                    .await?
+                    == Compacted::Interrupted
+            {
+                return Ok(TurnOutcome::Interrupted);
+            }
 
             let req = ModelRequest {
                 model: self.cfg.model.model.clone(),
@@ -727,6 +766,27 @@ impl Session {
                 (Ok(t), Some(Halt::Budget)) => t,
                 // The budget check above stops the run, or waits for a raise.
                 (Err(_), Some(Halt::Budget)) => continue,
+                // A lead's overflow compacts what the last request that succeeded carried,
+                // once a step, and sends again. Sidekicks do not compact yet.
+                (Err(e), None)
+                    if e.class == ErrorClass::ContextOverflow
+                        && self.cfg.role == AgentRole::Lead
+                        && !self.overflowed
+                        && self.last_ok > 0 =>
+                {
+                    self.overflowed = true;
+                    match self
+                        .compact(CompactionReason::Overflow, self.last_ok, cancel)
+                        .await?
+                    {
+                        Compacted::Accepted => {
+                            resend = true;
+                            continue;
+                        }
+                        Compacted::Rejected => return Ok(stopped_by(e.class)),
+                        Compacted::Interrupted => return Ok(TurnOutcome::Interrupted),
+                    }
+                }
                 (Err(e), None) => return Ok(stopped_by(e.class)),
             };
             let duration_ms = millis(self.clock.now(), started);
@@ -735,6 +795,9 @@ impl Session {
             let cost = turn_cost(&self.price, &usage);
             self.charge(cost);
             self.turns += 1;
+            self.prompt_tokens = usage.prompt_tokens();
+            self.last_ok = req.messages.len();
+            self.overflowed = false;
             let prefix = self.store.put_blob(&self.lock, &prefix_bytes(&req))?;
             self.history.push(message.clone());
             self.log(&LogEvent::ModelTurn {
@@ -895,6 +958,7 @@ impl Session {
             )?;
         }
         for body in std::mem::take(&mut self.pending_system) {
+            self.placed.push(body.clone());
             if let Some(m) = place_system(&self.history, &mut self.outbox, body) {
                 self.push_history(m, &[])?;
             }
@@ -906,6 +970,139 @@ impl Session {
     fn charge(&mut self, usd: Decimal) {
         self.spend += usd;
         self.meter.charge(usd);
+    }
+
+    /// Summarizes the first `n` history messages in one model turn on the session's own
+    /// provider, system blocks and tools (Ruling P11), and on acceptance replaces them with
+    /// one user message: the summary, the compactor's blocks, the on-demand instructions
+    /// placed so far and "Continue from here." The messages after them stay as they are.
+    ///
+    /// The turn is logged and charged like any other, but neither the instruction nor the
+    /// reply joins the history. The summary is accepted only if the reply is text with no
+    /// tool call and its output is under half its prompt. A failure keeps the history and
+    /// stops threshold compaction for the session. One attempt is made: a failed request is
+    /// a failed compaction.
+    async fn compact(
+        &mut self,
+        reason: CompactionReason,
+        n: usize,
+        cancel: &CancellationToken,
+    ) -> Result<Compacted, StoreError> {
+        if self.meter.exhausted() {
+            return Ok(Compacted::Rejected);
+        }
+        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        self.log(&LogEvent::CompactionStarted {
+            reason,
+            messages: count(n),
+        })?;
+        self.show(LiveEvent::CompactionStarted { reason });
+        let mut messages = self.history[..n].to_vec();
+        messages.push(instruction());
+        let req = ModelRequest {
+            model: self.cfg.model.model.clone(),
+            system: self.system.clone(),
+            messages,
+            tools: self.specs.clone(),
+            max_tokens: self.cfg.max_tokens,
+            effort: self.cfg.effort,
+            cache_ttl: self.cfg.cache_ttl,
+            session_key: Some(self.id().to_string()),
+        };
+        let started = self.clock.now();
+        // Not shown live: the summary is not the model's answer to anyone.
+        let sent = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(Compacted::Interrupted),
+            r = stream_turn(self.provider.as_ref(), &req, None) => r,
+        };
+        let summary = match sent {
+            Err(e) => {
+                if let Some(u) = &e.usage {
+                    self.charge(turn_cost(&self.price, u));
+                }
+                self.log(&LogEvent::ProviderError {
+                    class: e.class.clone(),
+                    attempt: 1,
+                    usage: e.usage,
+                    message: Some(
+                        self.scanner
+                            .redact(&e.message)
+                            .text
+                            .chars()
+                            .take(PROVIDER_MESSAGE_CHARS)
+                            .collect(),
+                    ),
+                })?;
+                None
+            }
+            Ok((stop, usage, message)) => {
+                let cost = turn_cost(&self.price, &usage);
+                self.charge(cost);
+                let prefix = self.store.put_blob(&self.lock, &prefix_bytes(&req))?;
+                self.log(&LogEvent::ModelTurn {
+                    model: req.model.clone(),
+                    request: RequestMeta {
+                        effort: req.effort,
+                        cache_ttl: req.cache_ttl,
+                        max_tokens: req.max_tokens,
+                        prefix,
+                        message_count: count(req.messages.len()),
+                    },
+                    message: message.clone(),
+                    usage,
+                    cost_usd: cost,
+                    stop: stop.clone(),
+                    duration_ms: millis(self.clock.now(), started),
+                })?;
+                self.show(LiveEvent::TurnDone {
+                    usage,
+                    cost_usd: cost,
+                });
+                let summary = message_text(&message);
+                let accepted = stop == StopReason::EndTurn
+                    && !has_tool_use(&message)
+                    && !summary.trim().is_empty()
+                    && usage.output.saturating_mul(2) < usage.prompt_tokens();
+                accepted.then_some(summary)
+            }
+        };
+        let Some(summary) = summary else {
+            self.compact_failed = true;
+            self.show(LiveEvent::CompactionDone { accepted: false });
+            return Ok(Compacted::Rejected);
+        };
+        let mut content = vec![text(format!(
+            "<fusor_summary>\n{}\n</fusor_summary>",
+            summary.trim()
+        ))];
+        content.extend(
+            self.compactor
+                .as_ref()
+                .map(|c| c.reinject())
+                .unwrap_or_default(),
+        );
+        content.extend(self.placed.iter().cloned().map(text));
+        content.push(text(CONTINUE.to_owned()));
+        // Redacted as every history message is; text already redacted stays as it was.
+        for block in &mut content {
+            if let ContentBlock::Text { text: t, .. } = block {
+                *t = self.redact(std::mem::take(t), true)?;
+            }
+        }
+        let message = Message {
+            role: Role::User,
+            content,
+        };
+        self.log(&LogEvent::HistoryReplaced {
+            messages: count(n),
+            message: message.clone(),
+        })?;
+        self.history.splice(..n, [message]);
+        self.prompt_tokens = 0;
+        self.last_ok = 0;
+        self.show(LiveEvent::CompactionDone { accepted: true });
+        Ok(Compacted::Accepted)
     }
 
     /// Answers every tool call in `message` in the next user message, and queues any
@@ -1395,6 +1592,16 @@ fn place_system(
         outbox.push(text(body));
         None
     }
+}
+
+/// How a compaction ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Compacted {
+    Accepted,
+    /// The history is kept.
+    Rejected,
+    /// `cancel` fired.
+    Interrupted,
 }
 
 /// Why the loop stopped retrying a request early.

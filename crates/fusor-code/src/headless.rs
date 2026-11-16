@@ -1183,6 +1183,7 @@ mod tests {
                 final_tool: None,
                 role: AgentRole::Lead,
                 delegation: false,
+                compact_at: None,
             };
             let meta = cfg.meta(
                 &self.repo,

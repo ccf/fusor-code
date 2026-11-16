@@ -66,6 +66,7 @@ fn prices() -> PriceTable {
             ModelPrice {
                 base,
                 long_prompt: None,
+                context_window: Some(1_000_000),
             },
         )]),
     }
@@ -111,6 +112,7 @@ pub(crate) fn launch(
         task_mark: None,
         scanner,
         live: None,
+        compactor: None,
     };
     let cfg = LeadConfig {
         model: ModelRef {
@@ -127,6 +129,7 @@ pub(crate) fn launch(
         final_tool: None,
         role: AgentRole::Lead,
         delegation: false,
+        compact_at: None,
     };
     TuiLaunch {
         deps,

@@ -73,6 +73,7 @@ fn prices() -> PriceTable {
         ModelPrice {
             base: rates(),
             long_prompt: None,
+            context_window: None,
         },
     );
     PriceTable {
@@ -112,6 +113,7 @@ fn cfg() -> LeadConfig {
         final_tool: None,
         role: AgentRole::Lead,
         delegation: false,
+        compact_at: None,
     }
 }
 
@@ -159,6 +161,7 @@ fn deps_with(
         task_mark: None,
         scanner: None,
         live: None,
+        compactor: None,
     };
     (deps, fake, groups)
 }

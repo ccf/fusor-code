@@ -100,6 +100,13 @@ pub struct Summary {
     pub wasted_usd: Option<Decimal>,
     /// Delegated plan steps over plan steps; `None` without a plan.
     pub delegation_share: Option<f64>,
+    /// The lead's compactions whose summary replaced its history.
+    pub compactions: u32,
+    /// Compactions started whose summary was rejected or failed.
+    pub compactions_failed: u32,
+    /// The cost of every summary turn and billed failed summary attempt, accepted or not;
+    /// `None` when one of them has no price.
+    pub compaction_usd: Option<Decimal>,
 }
 
 impl Summary {
@@ -109,13 +116,25 @@ impl Summary {
     pub fn from_log(records: &[LogRecord], prices: &PriceTable) -> Self {
         let mut s = Self {
             logged: true,
+            compaction_usd: Some(Decimal::ZERO),
             ..Self::default()
         };
         let mut requested = None;
+        // The messages a compaction started summarizing, until its summary turn (the next
+        // turn whose request held one more message, as `rebuild_requests` reads it) or the
+        // next history message.
+        let mut compacting: Option<u32> = None;
+        let mut started = 0u32;
         let mut prev: Option<(DateTime<Utc>, String)> = None;
         for record in records {
             match &record.event {
                 LogEvent::SessionStarted { meta } => requested = Some(meta.model.clone()),
+                LogEvent::CompactionStarted { messages, .. } => {
+                    started += 1;
+                    compacting = Some(*messages);
+                }
+                LogEvent::HistoryReplaced { .. } => s.compactions += 1,
+                LogEvent::HistoryMessage { .. } => compacting = None,
                 LogEvent::ModelTurn {
                     model,
                     request,
@@ -124,6 +143,12 @@ impl Summary {
                     duration_ms,
                     ..
                 } => {
+                    if compacting
+                        .take()
+                        .is_some_and(|n| request.message_count == n.saturating_add(1))
+                    {
+                        s.compaction_usd = s.compaction_usd.and_then(|c| c.checked_add(*cost_usd));
+                    }
                     s.turns += 1;
                     s.add(
                         &model_key(requested.as_ref(), model),
@@ -168,10 +193,18 @@ impl Summary {
                     let model = requested.as_ref().map(|m| m.model.as_str());
                     let key = model_key(requested.as_ref(), model.unwrap_or_default());
                     s.add(&key, usage, cost);
+                    // The summary makes one attempt: its failure ends the compaction.
+                    if compacting.take().is_some() {
+                        s.compaction_usd = s
+                            .compaction_usd
+                            .zip(cost)
+                            .and_then(|(a, b)| a.checked_add(b));
+                    }
                 }
                 _ => {}
             }
         }
+        s.compactions_failed = started.saturating_sub(s.compactions);
         s
     }
 
@@ -583,6 +616,9 @@ fn stats_json(id: &SessionId, s: &Summary, prices: &PriceTable) -> Value {
         "sidekick_usd": decimal_json(s.sidekick_usd),
         "wasted_spend_usd": decimal_json(s.wasted_usd),
         "delegation_share": s.delegation_share,
+        "compactions": s.compactions,
+        "compactions_failed": s.compactions_failed,
+        "compaction_usd": decimal_json(s.compaction_usd),
         // Needs plan 3's calibration.
         "lead_only_range_usd": null,
         "prices": prices_json(prices),
@@ -679,6 +715,15 @@ fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> String {
                 let _ = writeln!(out, "Delegation share: {:.0}%", share * 100.0);
             }
         }
+    }
+    if s.compactions + s.compactions_failed > 0 {
+        let _ = writeln!(
+            out,
+            "Compactions: {}, {} failed, cost {} USD",
+            s.compactions,
+            s.compactions_failed,
+            usd(s.compaction_usd)
+        );
     }
     out.push_str("Lead-only range: n/a until plan 3\n");
     out

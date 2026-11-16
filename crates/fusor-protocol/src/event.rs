@@ -214,6 +214,29 @@ pub enum LogEvent {
         kinds: Vec<String>,
         count: u32,
     },
+    /// The lead starts compacting: it sends its first `messages` history messages with the
+    /// fixed compaction instruction. The next `ModelTurn` whose request holds `messages + 1`
+    /// messages is the summary's; neither the instruction nor the reply joins the history.
+    CompactionStarted {
+        reason: CompactionReason,
+        messages: u32,
+    },
+    /// The summary was accepted: the first `messages` history messages became `message`,
+    /// and the messages after them follow it unchanged.
+    HistoryReplaced {
+        messages: u32,
+        message: Message,
+    },
+}
+
+/// Why the lead compacts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionReason {
+    /// A turn's prompt reached the threshold.
+    Threshold,
+    /// The provider refused a request as too long for the context window.
+    Overflow,
 }
 
 /// An inbox event that never reached the model.

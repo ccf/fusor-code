@@ -492,6 +492,7 @@ pub mod sup {
                     cache_write_1h: d("10"),
                 },
                 long_prompt: None,
+                context_window: None,
             },
         );
         // A second provider's sidekick model, keyed `provider:model` (Ruling P2).
@@ -711,6 +712,7 @@ pub mod sup {
             final_tool: None,
             role: AgentRole::Lead,
             delegation: true,
+            compact_at: None,
         }
     }
 
@@ -1008,6 +1010,7 @@ pub mod sup {
                 task_mark: None,
                 scanner: None,
                 live: None,
+                compactor: None,
             };
             Session::new(deps, lead_cfg()).unwrap()
         }

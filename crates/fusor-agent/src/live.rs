@@ -1,7 +1,7 @@
 //! What a running session shows as it happens, for a terminal UI (Ruling T8).
 
 use chrono::{DateTime, Local, Utc};
-use fusor_protocol::{Decision, ProviderId, Usage};
+use fusor_protocol::{CompactionReason, Decision, ProviderId, Usage};
 use rust_decimal::Decimal;
 use serde_json::Value;
 
@@ -37,6 +37,10 @@ pub enum LiveEvent {
     TurnDone { usage: Usage, cost_usd: Decimal },
     /// The session waits on its inbox for this.
     Paused(Pause),
+    /// The session started summarizing its history.
+    CompactionStarted { reason: CompactionReason },
+    /// The summary replaced the history (`accepted`), or the history was kept.
+    CompactionDone { accepted: bool },
     /// The provider's rate limit asked for a wait, which the session now waits out before
     /// it sends again.
     RateLimitWait {

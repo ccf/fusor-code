@@ -75,6 +75,7 @@ fn price() -> ModelPrice {
             cache_write_1h: d("10"),
         },
         long_prompt: None,
+        context_window: None,
     }
 }
 
@@ -124,6 +125,7 @@ fn cfg() -> LeadConfig {
         final_tool: None,
         role: AgentRole::Lead,
         delegation: false,
+        compact_at: None,
     }
 }
 
@@ -156,6 +158,7 @@ fn deps(e: &Env, fake: &Arc<FakeProvider>, policy: Policy) -> SessionDeps {
         task_mark: None,
         scanner: None,
         live: None,
+        compactor: None,
     }
 }
 

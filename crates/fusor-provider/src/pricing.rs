@@ -54,6 +54,9 @@ pub struct Rates {
 pub struct ModelPrice {
     pub base: Rates,
     pub long_prompt: Option<(u64, Rates)>,
+    /// The model's context window in tokens, from the vendor's model page; `None` when
+    /// unknown, which turns compaction off.
+    pub context_window: Option<u64>,
 }
 
 /// A dated price table.
@@ -114,6 +117,8 @@ struct ModelEntry {
     base: Rates,
     #[serde(default)]
     long_prompt: Option<TierEntry>,
+    #[serde(default)]
+    context_window: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -237,6 +242,7 @@ fn convert(
             let price = ModelPrice {
                 base: entry.base,
                 long_prompt,
+                context_window: entry.context_window,
             };
             Ok((model, price))
         })

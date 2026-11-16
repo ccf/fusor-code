@@ -1493,3 +1493,28 @@ fn non_object_sandbox_in_other_layers_is_dropped() {
         }
     }
 }
+
+#[test]
+fn auto_compact_settings_are_read() {
+    let t = Tree::new();
+    let (merged, _) = load(&t, None);
+    assert!(merged.auto_compact_enabled());
+    assert_eq!(merged.auto_compact_window(), None);
+
+    write(
+        &t.user(),
+        json!({ "autoCompactEnabled": false, "autoCompactWindow": 200000 }),
+    );
+    let (merged, report) = load(&t, None);
+    assert!(report.unknown_keys.is_empty(), "{report:?}");
+    assert!(!merged.auto_compact_enabled());
+    assert_eq!(merged.auto_compact_window(), Some(200_000));
+
+    // Clamped to Claude Code's range; a value that is not a whole number reads as unset.
+    write(&t.user(), json!({ "autoCompactWindow": 5 }));
+    assert_eq!(load(&t, None).0.auto_compact_window(), Some(100_000));
+    write(&t.user(), json!({ "autoCompactWindow": 9000000 }));
+    assert_eq!(load(&t, None).0.auto_compact_window(), Some(1_000_000));
+    write(&t.user(), json!({ "autoCompactWindow": "big" }));
+    assert_eq!(load(&t, None).0.auto_compact_window(), None);
+}

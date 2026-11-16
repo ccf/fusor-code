@@ -23,6 +23,7 @@
       }
     },
     "claude-fable-5-2": {
+      "context_window": 1000000,
       "base": {
         "input": "8.00",
         "output": "40.00",
@@ -32,6 +33,7 @@
       }
     },
     "claude-fable-5-1": {
+      "context_window": 1000000,
       "base": {
         "input": "10.00",
         "output": "50.00",
@@ -41,6 +43,7 @@
       }
     },
     "claude-opus-5-5": {
+      "context_window": 1000000,
       "base": {
         "input": "4.00",
         "output": "20.00",
@@ -50,6 +53,7 @@
       }
     },
     "claude-sonnet-5-5": {
+      "context_window": 1000000,
       "base": {
         "input": "2.00",
         "output": "10.00",
@@ -59,6 +63,7 @@
       }
     },
     "claude-haiku-5-5": {
+      "context_window": 1000000,
       "base": {
         "input": "0.10",
         "output": "0.50",
