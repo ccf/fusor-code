@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder};
 use std::io::{self, BufRead, IsTerminal, Write};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 
 use fusor_config::{TrustState, load_settings};
@@ -355,5 +355,45 @@ fn write_pairing(fusor_dir: &Path, lead: &ModelRef, sidekick: &ModelRef) -> Resu
         entry["model"] = json!(model.to_string());
     }
     let text = serde_json::to_string_pretty(&Value::Object(doc)).expect("a map serializes");
-    fs::write(&file, format!("{text}\n")).map_err(|e| format!("{}: {e}", file.display()))
+    // Written whole and renamed into place, keeping the old file's mode, so a full disk or
+    // an interruption cannot lose the settings already there.
+    let mode = fs::metadata(&file).map_or(0o644, |m| m.permissions().mode() & 0o777);
+    credentials::write_whole(&file, format!("{text}\n").as_bytes(), mode)
+        .map_err(|e| format!("{}: {e}", file.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::MetadataExt;
+
+    use super::*;
+
+    #[test]
+    fn write_pairing_replaces_the_settings_file_whole() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("settings.json");
+        fs::write(&file, r#"{"output": {"capChars": 1234}}"#).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        let before = fs::metadata(&file).unwrap().ino();
+        let lead = ModelRef {
+            provider: ProviderId::Anthropic,
+            model: "claude-opus-5-5".to_owned(),
+        };
+        let sidekick = ModelRef {
+            provider: ProviderId::OpenAi,
+            model: "gpt-6-luna".to_owned(),
+        };
+        write_pairing(dir.path(), &lead, &sidekick).unwrap();
+        // A new file was renamed into place, so a failed write could not have truncated
+        // the old one; it keeps the old file's mode and other keys.
+        let meta = fs::metadata(&file).unwrap();
+        assert_ne!(meta.ino(), before);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o640);
+        let doc: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(doc["output"]["capChars"], 1234);
+        assert_eq!(doc["lead"]["model"], "anthropic:claude-opus-5-5");
+        // No temporary file is left behind.
+        let names: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(names.len(), 1);
+    }
 }
