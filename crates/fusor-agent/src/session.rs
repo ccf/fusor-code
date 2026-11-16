@@ -357,7 +357,8 @@ pub struct Session {
     /// Whether a threshold compaction failed other than with a retryable error: the session
     /// then compacts only on overflow.
     compact_failed: bool,
-    /// Whether an overflow compacted since the last ordinary turn succeeded.
+    /// Whether an overflow compacted since the last ordinary turn succeeded. An interrupted
+    /// attempt does not count.
     overflowed: bool,
     /// Every on-demand instruction body placed so far, in load order, with the history index
     /// it was placed at (its message is there or later), which a compaction keeps since
@@ -815,8 +816,12 @@ impl Session {
                             continue;
                         }
                         Compacted::Rejected => return Ok(stopped_by(e.class)),
-                        // Ended or paused at the loop's top.
-                        Compacted::Interrupted => continue,
+                        // Ended or paused at the loop's top. The attempt never finished, so
+                        // the next overflow gets its own.
+                        Compacted::Interrupted => {
+                            self.overflowed = false;
+                            continue;
+                        }
                     }
                 }
                 (Err(e), None) => return Ok(stopped_by(e.class)),
