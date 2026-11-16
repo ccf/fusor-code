@@ -1026,6 +1026,45 @@ fn stats_count_compactions_and_their_cost() {
 }
 
 #[test]
+fn an_unbilled_summary_failure_ends_the_compaction() {
+    // The summary failed before any usage was reported: a billed failure of the ordinary
+    // request after it is not the compaction's.
+    let env = Env::new();
+    let id = write_log(&env, |t0| {
+        let at = |s: i64| t0 + Duration::seconds(s);
+        vec![
+            sized(at(10), 1, "0.01"),
+            (
+                at(11),
+                LogEvent::CompactionStarted {
+                    reason: fusor_protocol::CompactionReason::Threshold,
+                    messages: 3,
+                },
+            ),
+            (
+                at(12),
+                LogEvent::ProviderError {
+                    class: fusor_protocol::ErrorClass::Dropped,
+                    attempt: 1,
+                    usage: None,
+                    message: None,
+                },
+            ),
+            failed(at(13), 1_000_000),
+            sized(at(20), 4, "0.03"),
+        ]
+    });
+    let v = stats_of(&env, &id);
+    assert_eq!(v["compactions"], 0);
+    assert_eq!(v["compactions_failed"], 1);
+    assert_eq!(decimal(&v["compaction_usd"]), Decimal::ZERO);
+    assert_eq!(
+        decimal(&v["total"]["cost_usd"]),
+        Decimal::from_str("4.04").unwrap()
+    );
+}
+
+#[test]
 fn a_run_past_the_threshold_compacts_and_stats_show_it() {
     // Opus 5.5's window is 1M tokens, so the lead compacts at 850,000.
     let env = Env::new();
