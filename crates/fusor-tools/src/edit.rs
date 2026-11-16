@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::{Tool, ToolCtx, ToolOutput, parse, regular_file, replace_file};
 
 /// The largest file Edit loads; a ranged Read does not lift it.
-const MAX_EDIT_BYTES: u64 = 16 << 20;
+const MAX_EDIT_BYTES: u64 = crate::MAX_FILE_BYTES;
 
 pub(crate) struct Edit;
 

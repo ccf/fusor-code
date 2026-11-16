@@ -1567,8 +1567,8 @@ impl Session {
             _ => return None,
         };
         let p = input.get(key).and_then(Value::as_str)?;
-        let path = guard(&self.ctx.cwd).join(p);
-        std::fs::read_to_string(path).ok()
+        // Bounded, and never a FIFO or device, which the tool would refuse anyway.
+        fusor_tools::file_before(&guard(&self.ctx.cwd).join(p))
     }
 
     /// Redacts `message`, then logs it as sent and appends it to history. Every text and

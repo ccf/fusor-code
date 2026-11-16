@@ -15,6 +15,7 @@ fusor-protocol.workspace = true
 fusor-secrets.workspace = true
 fusor-store.workspace = true
 fusor-supervisor.workspace = true
+fusor-tools.workspace = true
 futures.workspace = true
 ratatui.workspace = true
 unicode-width.workspace = true
@@ -28,7 +29,6 @@ tokio-util.workspace = true
 [dev-dependencies]
 fusor-config.workspace = true
 fusor-provider = { workspace = true, features = ["test-util"] }
-fusor-tools.workspace = true
 rust_decimal.workspace = true
 chrono.workspace = true
 tempfile.workspace = true

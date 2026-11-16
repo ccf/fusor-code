@@ -125,7 +125,7 @@ pub fn for_request(req: &fusor_agent::ApprovalRequest) -> Vec<Row> {
     let before = ["file_path", "path"]
         .iter()
         .find_map(|k| req.input.get(*k).and_then(Value::as_str))
-        .and_then(|p| std::fs::read_to_string(req.cwd.join(p)).ok());
+        .and_then(|p| fusor_tools::file_before(&req.cwd.join(p)));
     let Some((path, lines)) = for_call(&req.tool, &req.input, before.as_deref()) else {
         return Vec::new();
     };
@@ -277,5 +277,54 @@ mod tests {
             texts(&rows("a.py", &lines).0),
             ["    x = 1", "   -y = 2", "   +y = 3"]
         );
+    }
+
+    fn request(tool: &str, input: Value, cwd: &std::path::Path) -> fusor_agent::ApprovalRequest {
+        fusor_agent::ApprovalRequest {
+            tool: tool.into(),
+            input,
+            cwd: cwd.to_owned(),
+            reason: "it changes files".into(),
+            asker: fusor_agent::Asker::Lead,
+            class: fusor_protocol::AskClass::Person,
+        }
+    }
+
+    /// A prompt aimed at a FIFO shows no preview, and drawing it does not block on the
+    /// FIFO; nor does one for a file past the tools' size limit.
+    #[test]
+    fn a_prompt_for_a_special_or_huge_file_shows_no_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let req = request(
+            "Write",
+            json!({"file_path": "pipe", "content": "x\n"}),
+            dir.path(),
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(for_request(&req).len()));
+        let n = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the preview blocked on a FIFO");
+        // Against no file: the new content alone.
+        assert_eq!(n, 1);
+        let big = dir.path().join("big.txt");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(fusor_tools::MAX_FILE_BYTES + 1)
+            .unwrap();
+        let req = request(
+            "Write",
+            json!({"file_path": "big.txt", "content": "x\n"}),
+            dir.path(),
+        );
+        assert_eq!(texts(&for_request(&req)), ["  1 +x"]);
     }
 }

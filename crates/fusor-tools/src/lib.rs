@@ -24,6 +24,7 @@ mod glob;
 mod grep;
 pub mod guard;
 pub mod patch;
+mod preview;
 mod process;
 mod read;
 mod read_stored;
@@ -40,6 +41,7 @@ pub(crate) use replace::replace_file;
 
 pub use cap::{Captured, cap_output};
 pub use env::{child_env, is_secret_name};
+pub use preview::{MAX_FILE_BYTES, file_before};
 pub use process::{Exec, ExecOutcome, ExecSpec, LocalExec, ProcessGroups, log_cut_note};
 pub use registry::ToolRegistry;
 pub use stored::StoredBlobs;
