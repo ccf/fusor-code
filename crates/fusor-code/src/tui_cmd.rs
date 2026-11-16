@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use fusor_tui::{TuiLaunch, TuiText};
 
-use crate::headless::RunArgs;
+use crate::headless::{self, RunArgs};
 use crate::launch::{self, LaunchMode};
 use crate::{exit, output};
 
@@ -38,7 +38,8 @@ pub fn run(args: RunArgs) -> u8 {
             Ok(l) => l,
             Err(code) => return code,
         };
-        fusor_tui::run(TuiLaunch {
+        let (sup, store) = (launch.sup.clone(), launch.store.clone());
+        let end = fusor_tui::run(TuiLaunch {
             deps: launch.deps,
             cfg: launch.cfg,
             requests: launch.requests,
@@ -49,7 +50,14 @@ pub fn run(args: RunArgs) -> u8 {
                 exit_code: |o| output::exit_code(o, None),
             },
         })
-        .await
+        .await;
+        // What the end of the run left, once the terminal is back, as `-p` reports it.
+        if let (Some(r), Some(sup)) = (&end.report, &sup) {
+            for line in headless::end_notes(r, sup, &store) {
+                eprintln!("fusor: {line}");
+            }
+        }
+        end.code
     });
     rt.shutdown_timeout(Duration::from_secs(5));
     code

@@ -27,7 +27,7 @@ use fusor_agent::{
     TurnInterrupt, TurnOutcome,
 };
 use fusor_store::SessionId;
-use fusor_supervisor::Supervisor;
+use fusor_supervisor::{RunEnd, RunReport, Supervisor};
 use futures::{Stream, StreamExt};
 use ratatui::backend::{Backend, ClearType, CrosstermBackend};
 use ratatui::{Terminal, TerminalOptions, Viewport};
@@ -66,21 +66,31 @@ pub struct TuiLaunch {
     pub text: TuiText,
 }
 
+/// How the chat ended, for `fusor`.
+pub struct ChatEnd {
+    /// The exit code.
+    pub code: u8,
+    /// What the supervisor's end of the run left, when it ended the run; `fusor` reports it
+    /// once the terminal is back.
+    pub report: Option<RunReport>,
+}
+
 /// Runs the chat on this process's terminal until the person quits or the session ends,
-/// and returns the exit code. The terminal is restored on every way out, a panic included.
-pub async fn run(launch: TuiLaunch) -> u8 {
+/// and returns how it ended. The terminal is restored on every way out, a panic included.
+pub async fn run(launch: TuiLaunch) -> ChatEnd {
     let text = launch.text;
+    let failed = |code| ChatEnd { code, report: None };
     if let Err(e) = enter() {
         eprintln!("fusor: cannot set up the terminal: {e}");
         restore_terminal();
-        return 1;
+        return failed(1);
     }
     let chat = match Chat::start(launch, CrosstermBackend::new(std::io::stdout()), true) {
         Ok(c) => c,
         Err((code, msg)) => {
             restore_terminal();
             eprintln!("fusor: {msg}");
-            return code;
+            return failed(code);
         }
     };
     let ended = chat.run_loop(EventStream::new()).await;
@@ -91,7 +101,10 @@ pub async fn run(launch: TuiLaunch) -> u8 {
     {
         eprintln!("fusor: session {}: {}", ended.id, (text.describe)(o));
     }
-    ended.code
+    ChatEnd {
+        code: ended.code,
+        report: ended.report,
+    }
 }
 
 /// Whether this process has the terminal in raw mode.
@@ -149,6 +162,8 @@ struct Ended {
     /// The person quit after interrupting the lead: the session's last turn was interrupted,
     /// but the session ended as they asked.
     quit: bool,
+    /// What the supervisor's end of the run left, when it ended the run.
+    report: Option<RunReport>,
 }
 
 /// A running chat: the app, its terminal and the session task.
@@ -159,6 +174,8 @@ struct Chat<B: Backend> {
     height: u16,
     /// The supervisor's tasks and journal, when the session delegates.
     watcher: Option<Watcher>,
+    /// The supervisor, which ends the run when the session ends.
+    sup: Option<Arc<Supervisor>>,
     live: mpsc::UnboundedReceiver<LiveEvent>,
     /// The approval requests, shown as prompts.
     requests: Option<Requests>,
@@ -190,7 +207,7 @@ impl<B: Backend> Chat<B> {
             .clone()
             .zip(lead_id)
             .map(|(sup, id)| Watcher::new(sup, deps.store.clone(), id));
-        let (inbox, user) = ChatInbox::new(deps.inbox.take(), sup);
+        let (inbox, user) = ChatInbox::new(deps.inbox.take(), sup.clone());
         let inbox = Arc::new(inbox.with_live(Some(tx)));
         deps.inbox = Some(inbox.clone());
         let interrupt = Arc::new(TurnInterrupt::new());
@@ -251,6 +268,7 @@ impl<B: Backend> Chat<B> {
             term,
             height,
             watcher,
+            sup,
             live,
             requests,
             session,
@@ -338,7 +356,10 @@ impl<B: Backend> Chat<B> {
         tasks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut dirty = true;
         let mut keys_open = true;
-        let joined = loop {
+        // The session's end, kept while the supervisor ends the run.
+        let mut joined = None;
+        let mut ending: Option<JoinHandle<RunReport>> = None;
+        let (joined, report) = loop {
             tokio::select! {
                 ev = events.next(), if keys_open => match ev {
                     Some(Ok(ev)) => { self.on_event(ev); dirty = true; }
@@ -367,7 +388,18 @@ impl<B: Backend> Chat<B> {
                     self.poll_tasks();
                     dirty = true;
                 }
-                r = &mut self.session => break r,
+                r = &mut self.session, if joined.is_none() => match self.end_run(&r) {
+                    // Prompts and the panel stay live while the run ends: a merge may ask.
+                    Some(h) => {
+                        ending = Some(h);
+                        joined = Some(r);
+                        dirty = true;
+                    }
+                    None => break (r, None),
+                },
+                rep = async { ending.as_mut().expect("guarded").await }, if ending.is_some() => {
+                    break (joined.take().expect("set with ending"), rep.ok());
+                }
                 _ = tick.tick(), if dirty => {
                     let _ = self.draw();
                     dirty = false;
@@ -377,7 +409,34 @@ impl<B: Backend> Chat<B> {
         // The key reader stops before the end is drawn.
         drop(events);
         let panicked = joined.is_err();
-        self.finish(joined.ok().flatten(), panicked)
+        let mut ended = self.finish(joined.ok().flatten(), panicked);
+        ended.report = report;
+        ended
+    }
+
+    /// Starts the supervisor's end of the run, as `-p` ends one, for every way the session
+    /// can end but the person quitting, which leaves the run as it is (Task 22 decides that
+    /// exit). `None` without delegation.
+    fn end_run(
+        &mut self,
+        joined: &Result<Option<TurnOutcome>, tokio::task::JoinError>,
+    ) -> Option<JoinHandle<RunReport>> {
+        let sup = self.sup.clone()?;
+        if self.app.quitting && !self.cancel.is_cancelled() {
+            return None;
+        }
+        let why = match joined {
+            _ if self.cancel.is_cancelled() => RunEnd::Interrupted,
+            Ok(Some(o)) => RunEnd::of(o),
+            // No message was sent: only a signal or a lost terminal ends it so.
+            Ok(None) => RunEnd::Interrupted,
+            // The session task panicked: as at a limit, live work is stopped.
+            Err(_) => RunEnd::Limit,
+        };
+        self.app
+            .transcript
+            .note("the session ended; stopping its tasks and finishing their merges");
+        Some(tokio::spawn(async move { sup.end_run(why).await }))
     }
 
     /// Shows what is left of the session's events, then clears the live region, leaving the
@@ -418,6 +477,7 @@ impl<B: Backend> Chat<B> {
             outcome,
             code,
             quit,
+            report: None,
         }
     }
 }

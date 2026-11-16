@@ -22,7 +22,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
-use fusor_agent::LeadEvent;
+use fusor_agent::{LeadEvent, TurnOutcome};
 use fusor_git::task_fs::create_private_dir;
 use fusor_protocol::journal::{HoldReason, JournalEntry, LandingId};
 use fusor_protocol::task::{CheckOutcome, GitSha, TaskId, TaskState};
@@ -45,6 +45,19 @@ pub enum RunEnd {
     Limit,
     /// The run was interrupted (`SIGINT` or `SIGTERM`; Ruling 64).
     Interrupted,
+}
+
+impl RunEnd {
+    /// How the lead's run ended, from its session's outcome. A lead that did not finish (a
+    /// failure, a refusal, a pause) ends as at a limit: live work is stopped, never landed
+    /// unfinished.
+    pub fn of(o: &TurnOutcome) -> Self {
+        match o {
+            TurnOutcome::Interrupted => Self::Interrupted,
+            TurnOutcome::Completed { .. } | TurnOutcome::Reported { .. } => Self::Done,
+            _ => Self::Limit,
+        }
+    }
 }
 
 /// What the run left for the user.

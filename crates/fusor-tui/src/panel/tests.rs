@@ -839,6 +839,58 @@ async fn bell_rings_when_a_task_finishes() {
     c.quit().await;
 }
 
+/// The lead's session ends on `--max-turns` while a sidekick works: before the chat closes,
+/// the supervisor ends the run as `-p` does, parking the task, and the chat reports it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limit_parks_live_tasks_before_the_chat_closes() {
+    let fx = fixture();
+    let lead = delegate(&brief(TaskKind::Query, "find the readme", &[]));
+    let sidekick = Arc::new(HeldProvider::new(vec![call(
+        "k1",
+        "Report",
+        report("README.md says hello"),
+    )]));
+    let (mut l, sup) = delegating(&fx, Arc::new(FakeProvider::new(lead)), sidekick, None).await;
+    // The lead plans and delegates; its next turn is past the limit, while the sidekick is
+    // held mid-request.
+    l.cfg.max_turns = Some(2);
+    let mut c = chat(l);
+    c.send("where is the readme?");
+    let ended = tokio::time::timeout(
+        Duration::from_secs(30),
+        c.run_loop(futures::stream::pending()),
+    )
+    .await
+    .expect("the chat closes once the run has ended");
+    assert_eq!(ended.outcome, Some(TurnOutcome::MaxTurns));
+    let report = ended.report.expect("the supervisor ended the run");
+    assert_eq!(report.parked, [TaskId(1)]);
+    assert!(
+        journal(&fx, &sup)
+            .iter()
+            .any(|e| matches!(e, JournalEntry::Parked { task, .. } if *task == TaskId(1))),
+        "{:?}",
+        journal(&fx, &sup)
+    );
+}
+
+/// Quitting keeps today's end: the run is not ended for the person (Task 22 decides that).
+#[tokio::test(flavor = "multi_thread")]
+async fn quitting_leaves_the_run_as_it_is() {
+    let fx = fixture();
+    let (l, _sup) = delegating(
+        &fx,
+        Arc::new(FakeProvider::new(vec![end("hi")])),
+        Arc::new(FakeProvider::new(vec![])),
+        None,
+    )
+    .await;
+    let mut c = chat(l);
+    c.send("hello");
+    c.idle().await;
+    assert!(c.quit().await.report.is_none());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn queued_messages_reach_the_lead_after_an_interrupt_with_delegation() {
     let fx = fixture();
