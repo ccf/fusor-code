@@ -651,3 +651,49 @@ async fn clear_and_quit_say_a_held_landing_stays_held() {
         c.quit().await;
     }
 }
+
+/// A session that delegated resumes without delegation in this build, but its held landing
+/// is not hidden: the resume note names it and `/land` lists it from the journal, with the
+/// command that lands it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_session_lists_its_held_landing() {
+    let fx = fixture();
+    let (mut c, first, side) = run(
+        &fx,
+        &[("done.txt", "done\n"), ("build.rs", "fn main() {}\n")],
+    )
+    .await;
+    until_held(&mut c, &side).await;
+    let id = c.quit().await.id;
+    // The run is over: its supervisor lets go of the session.
+    drop(first);
+
+    let lead = Arc::new(FakeProvider::new(vec![]));
+    let (mut l, _sup) = delegating(&fx, lead.clone(), lead, None).await;
+    l.sup = None;
+    l.deps.session = Some(fusor_agent::CreatedSession::reopen(&fx.store, &id).unwrap());
+    l.resume = Some(crate::Resumed::default());
+    let mut c = chat(l);
+    assert!(!c.app.delegating);
+    c.draw().unwrap();
+    let tag = id.tag();
+    assert!(
+        has(
+            &c.committed(),
+            &format!("{tag}/L1 is still held; /land lists it")
+        ),
+        "{}",
+        c.screen()
+    );
+    c.send("/land");
+    let lines = c.committed();
+    assert!(has(&lines, "L1 (t1) held: flagged"), "{}", c.screen());
+    assert!(
+        has(&lines, &format!("`fusor land apply {tag}/L1`")),
+        "{}",
+        c.screen()
+    );
+    // Listed, not offered: nothing here could resolve it.
+    assert!(c.app.landings.row().is_none());
+    c.quit().await;
+}

@@ -318,6 +318,13 @@ impl<B: Backend> Chat<B> {
             for line in resume::resume_notes(&id, r.reconciled.as_ref(), text.reconcile_notes) {
                 app.transcript.note(&line);
             }
+            // Without a supervisor nothing here resolves a landing still held: said, not
+            // hidden.
+            if sup.is_none() {
+                for line in landings::held_notes(&deps.store, &id) {
+                    app.transcript.note(&line);
+                }
+            }
             app.transcript.note(&format!(
                 "resumed session {} · the lead has its full history",
                 id.tag()

@@ -14,11 +14,12 @@ use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use fusor_protocol::journal::{LandingId, LandingKind};
+use fusor_store::{SessionId, SessionStore};
 use fusor_supervisor::Supervisor;
 use fusor_supervisor::events::hold_reason;
 use fusor_supervisor::landing::{
     LandingError, LandingInfo, LandingOutcome, LandingState, Resolution, Resolver, RevertOutcome,
-    reason_lines,
+    journal_landings, reason_lines,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -267,6 +268,72 @@ impl LandingView {
 }
 
 /// `L1 (t1)`, or `L2 (final)`.
+/// A session's landings as its journal records them, for a session with no supervisor: one
+/// resumed in this build, which runs without delegation. `None` when it has none.
+fn from_journal(store: &SessionStore, id: &SessionId) -> Result<Option<Vec<LandingInfo>>, String> {
+    let entries: Vec<_> = store
+        .read_journal(id)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|r| r.entry)
+        .collect();
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let j = journal_landings(&entries).map_err(|e| e.to_string())?;
+    Ok((!j.landings.is_empty()).then_some(j.landings))
+}
+
+/// What the chat says of a resumed session's landings that are still held, which nothing in
+/// it can resolve: where to find them.
+pub fn held_notes(store: &SessionStore, id: &SessionId) -> Vec<String> {
+    match from_journal(store, id) {
+        Ok(list) => list
+            .unwrap_or_default()
+            .iter()
+            .filter(|l| matches!(l.state, LandingState::Held(_)))
+            .map(|l| {
+                let addr = format!("{}/{}", id.tag(), l.id);
+                format!(
+                    "{addr} is still held; /land lists it and `fusor land apply {addr}` lands it"
+                )
+            })
+            .collect(),
+        Err(e) => vec![format!(
+            "cannot read this session's landings ({e}); `fusor land list` shows them"
+        )],
+    }
+}
+
+/// `/land` in a session without delegation: the landings its journal records, each held one
+/// with the commands that resolve it, or `None` when it has none.
+pub fn journal_lines(store: &SessionStore, id: &SessionId) -> Option<Vec<String>> {
+    let list = match from_journal(store, id) {
+        Ok(list) => list?,
+        Err(e) => {
+            return Some(vec![format!(
+                "cannot read this session's landings ({e}); `fusor land list` shows them"
+            )]);
+        }
+    };
+    let held: Vec<LandingId> = list
+        .iter()
+        .filter(|l| matches!(l.state, LandingState::Held(_)))
+        .map(|l| l.id)
+        .collect();
+    let mut view = LandingView::default();
+    view.update(list, None);
+    let mut out = view.list_lines();
+    out.push("delegation is off in this session, so these are resolved from the shell:".into());
+    for l in held {
+        let addr = format!("{}/{l}", id.tag());
+        out.push(format!(
+            "  `fusor land apply {addr}` lands {l}, `fusor land revert {addr}` reverts it"
+        ));
+    }
+    Some(out)
+}
+
 fn label(l: &LandingInfo) -> String {
     match &l.kind {
         LandingKind::Merge { task, .. } => format!("{} ({task})", l.id),
