@@ -863,6 +863,8 @@ pub(crate) fn cancel_on_signals(cancel: CancellationToken) -> std::io::Result<()
         }
     });
     tokio::spawn(on_signals(rx, cancel, || {
+        // The chat may have the terminal in raw mode; give it back before exiting.
+        fusor_tui::restore_terminal();
         std::process::exit(i32::from(exit::INTERRUPTED))
     }));
     Ok(())

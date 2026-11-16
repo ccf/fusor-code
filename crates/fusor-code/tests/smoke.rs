@@ -37,3 +37,26 @@ fn version_line_pattern() {
     assert!(!is_version_line("fusor 0.0.2 (unknown)\n"));
     assert!(!is_version_line("fusor 0.0.1 ()\n"));
 }
+
+/// Ruling T14: with no prompt and no terminal there is nobody to chat with, so `fusor`
+/// prints the usage and changes nothing.
+#[test]
+fn no_terminal_prints_usage() {
+    let home = tempfile::tempdir().unwrap();
+    let out = assert_cmd::Command::cargo_bin("fusor")
+        .unwrap()
+        .env("HOME", home.path())
+        .current_dir(home.path())
+        .write_stdin("")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("needs a terminal"), "{stderr}");
+    assert!(
+        stderr.contains("fusor -p PROMPT --land in-place"),
+        "{stderr}"
+    );
+    assert!(out.stdout.is_empty());
+    assert!(!home.path().join(".fusor").exists(), "nothing was set up");
+}

@@ -1663,3 +1663,38 @@ async fn no_live_sender_changes_nothing() {
     assert!(!q.is_empty());
     assert_eq!(q, l);
 }
+
+#[tokio::test]
+async fn text_delta_arrives_while_the_provider_is_held() {
+    let e = env();
+    let held = Arc::new(fusor_agent::HeldProvider::new(vec![end("one\ntwo")]));
+    let clock = Arc::new(FakeClock::new());
+    let (mut deps, _fake, _groups) = deps_with(
+        &e,
+        vec![],
+        policy(&e, PermissionMode::Default, true),
+        vec![],
+        None,
+        clock,
+    );
+    deps.provider = held.clone();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    deps.live = Some(tx);
+    let mut s = Session::new(deps, cfg()).unwrap();
+    let run = tokio::spawn(async move { s.run("hi".into(), CancellationToken::new()).await });
+    // The provider holds its stream after the first chunk; the chunk is already shown.
+    let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("the first chunk arrives while the provider is held");
+    assert_eq!(first, Some(LiveEvent::TextDelta("one\n".into())));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(rx.try_recv().is_err(), "nothing more until the release");
+    assert!(!run.is_finished());
+    held.release();
+    let out = tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out, completed("one\ntwo"));
+    assert_eq!(rx.recv().await, Some(LiveEvent::TextDelta("two".into())));
+}

@@ -7,6 +7,7 @@ mod launch;
 mod output;
 mod stats;
 mod trust_cmd;
+mod tui_cmd;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -123,13 +124,7 @@ fn main() -> ExitCode {
             eprintln!("fusor: --approve-exec-config needs -p");
             exit::USAGE
         }
-        None => {
-            eprintln!(
-                "fusor: the interactive TUI arrives later in M1. For now, run one prompt \
-                 headlessly with `fusor -p PROMPT --land in-place` (or `--land hold`)."
-            );
-            exit::USAGE
-        }
+        None => tui_cmd::run(cli.run),
     };
     ExitCode::from(code)
 }

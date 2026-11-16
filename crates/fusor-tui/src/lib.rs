@@ -1,0 +1,325 @@
+//! The interactive terminal UI: a chat with the lead in an inline viewport (Ruling T3).
+//!
+//! Finished lines go into the terminal's own scrollback; the live region below them holds
+//! the streaming tail of the answer, running tool calls, the editor and the status line.
+
+mod app;
+mod chat_inbox;
+mod editor;
+mod render;
+mod transcript;
+
+use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use crossterm::event::{Event, EventStream};
+use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
+use fusor_agent::{
+    Answer, Answered, ApprovalRequest, LeadConfig, LiveEvent, Session, SessionDeps, SessionError,
+    TurnOutcome,
+};
+use fusor_protocol::journal::AnswerSource;
+use fusor_store::SessionId;
+use fusor_supervisor::Supervisor;
+use futures::{Stream, StreamExt};
+use ratatui::backend::{Backend, ClearType, CrosstermBackend};
+use ratatui::{Terminal, TerminalOptions, Viewport};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use crate::app::{Action, App};
+pub use crate::chat_inbox::{ChatInbox, UserInput};
+use crate::render::{LIVE_HEIGHT, draw_lines, render, row_lines};
+
+/// The comment on the `No` every approval request gets until approval prompts are built.
+pub const NO_PROMPTS_YET: &str = "approval prompts arrive in the next build";
+
+/// The approval requests the session sends, each with its answer's sender.
+pub type Requests = mpsc::Receiver<(ApprovalRequest, oneshot::Sender<Answered>)>;
+
+/// Text `fusor-code` formats, passed in so this crate need not depend on it.
+#[derive(Clone, Copy)]
+pub struct TuiText {
+    /// How a session ended, in a few words.
+    pub describe: fn(&TurnOutcome) -> String,
+    /// The exit code for how the session ended.
+    pub exit_code: fn(&TurnOutcome) -> u8,
+}
+
+/// Everything the chat needs, built by `fusor-code`'s launch.
+pub struct TuiLaunch {
+    pub deps: SessionDeps,
+    pub cfg: LeadConfig,
+    /// The approval requests, the lead's and the supervisor's.
+    pub requests: Option<Requests>,
+    /// The supervisor, when the session delegates.
+    pub sup: Option<Arc<Supervisor>>,
+    /// The session's cancel token, which the signal handler cancels.
+    pub cancel: CancellationToken,
+    pub text: TuiText,
+}
+
+/// Runs the chat on this process's terminal until the person quits or the session ends,
+/// and returns the exit code. The terminal is restored on every way out, a panic included.
+pub async fn run(launch: TuiLaunch) -> u8 {
+    let text = launch.text;
+    if let Err(e) = enter() {
+        eprintln!("fusor: cannot set up the terminal: {e}");
+        restore_terminal();
+        return 1;
+    }
+    let chat = match Chat::start(launch, CrosstermBackend::new(std::io::stdout()), true) {
+        Ok(c) => c,
+        Err((code, msg)) => {
+            restore_terminal();
+            eprintln!("fusor: {msg}");
+            return code;
+        }
+    };
+    let ended = chat.run_loop(EventStream::new()).await;
+    leave(false);
+    if let Some(o) = &ended.outcome
+        && !matches!(o, TurnOutcome::Completed { .. })
+    {
+        eprintln!("fusor: session {}: {}", ended.id, (text.describe)(o));
+    }
+    ended.code
+}
+
+/// Whether this process has the terminal in raw mode.
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Puts the terminal back as it was: cooked mode, the cursor shown, on a fresh line. Safe to
+/// call from anywhere, at any time, more than once; it does nothing unless the chat set the
+/// terminal up. For the panic hook and for an exit that cannot wait, such as a second signal.
+pub fn restore_terminal() {
+    leave(true);
+}
+
+fn enter() -> std::io::Result<()> {
+    crossterm::terminal::enable_raw_mode()?;
+    ACTIVE.store(true, Ordering::SeqCst);
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        prev(info);
+    }));
+    Ok(())
+}
+
+fn leave(newline: bool) {
+    if ACTIVE.swap(false, Ordering::SeqCst) {
+        let _ = crossterm::terminal::disable_raw_mode();
+        let mut out = std::io::stdout();
+        let _ = crossterm::execute!(out, EndSynchronizedUpdate, crossterm::cursor::Show);
+        if newline {
+            let _ = write!(out, "\r\n");
+        }
+        let _ = out.flush();
+    }
+}
+
+/// How the chat ended.
+struct Ended {
+    id: SessionId,
+    /// `None` when the person quit before sending anything.
+    outcome: Option<TurnOutcome>,
+    code: u8,
+}
+
+/// A running chat: the app, its terminal and the session task.
+struct Chat<B: Backend> {
+    app: App,
+    term: Terminal<B>,
+    live: mpsc::UnboundedReceiver<LiveEvent>,
+    session: JoinHandle<Option<TurnOutcome>>,
+    cancel: CancellationToken,
+    /// Draw inside synchronized output: on a real terminal, not on a test backend.
+    sync: bool,
+    id: SessionId,
+    text: TuiText,
+}
+
+impl<B: Backend> Chat<B> {
+    /// Creates the session and starts its task, which waits for the person's first message.
+    /// An error is the exit code and what to print.
+    fn start(launch: TuiLaunch, backend: B, sync: bool) -> Result<Self, (u8, String)> {
+        let TuiLaunch {
+            mut deps,
+            cfg,
+            requests,
+            sup,
+            cancel,
+            text,
+        } = launch;
+        let (tx, live) = mpsc::unbounded_channel();
+        deps.live = Some(tx);
+        let delegating = sup.is_some();
+        let (inbox, user) = ChatInbox::new(deps.inbox.take(), sup);
+        let inbox = Arc::new(inbox);
+        deps.inbox = Some(inbox.clone());
+        if let Some(requests) = requests {
+            tokio::spawn(deny_approvals(requests));
+        }
+        let status = format!(
+            "{} · {} · delegation: {}",
+            cfg.model.model,
+            serde_json::to_value(cfg.effort)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default(),
+            if delegating {
+                "on"
+            } else {
+                "off in this build"
+            }
+        );
+        let app = App::new(status, deps.scanner.clone(), user, deps.cwd.clone());
+        let mut session = Session::new(deps, cfg).map_err(|e| {
+            let code = match e {
+                SessionError::Price(_) => 2,
+                SessionError::Store(_) => 1,
+            };
+            (code, e.to_string())
+        })?;
+        let id = *session.id();
+        let c = cancel.clone();
+        let session = tokio::spawn(async move {
+            let first = inbox.first_message(&c).await?;
+            Some(session.run(first, c).await)
+        });
+        let term = Terminal::with_options(
+            backend,
+            TerminalOptions {
+                viewport: Viewport::Inline(LIVE_HEIGHT),
+            },
+        )
+        .map_err(|e| (1, format!("cannot draw on the terminal: {e}")))?;
+        Ok(Self {
+            app,
+            term,
+            live,
+            session,
+            cancel,
+            sync,
+            id,
+            text,
+        })
+    }
+
+    fn on_event(&mut self, ev: Event) {
+        if let Event::Key(k) = ev
+            && self.app.on_key(k) == Action::Cancel
+        {
+            self.cancel.cancel();
+        }
+    }
+
+    /// Writes the finished rows above the live region, then draws it.
+    fn draw(&mut self) -> std::io::Result<()> {
+        if self.sync {
+            crossterm::execute!(std::io::stdout(), BeginSynchronizedUpdate)?;
+        }
+        let r = self.draw_inner();
+        if self.sync {
+            crossterm::execute!(std::io::stdout(), EndSynchronizedUpdate)?;
+        }
+        r
+    }
+
+    fn draw_inner(&mut self) -> std::io::Result<()> {
+        let io = |e: B::Error| std::io::Error::other(e.to_string());
+        let rows = self.app.transcript.take_pending();
+        if !rows.is_empty() {
+            let width = self.term.size().map_err(io)?.width;
+            let lines = row_lines(&rows, width);
+            let height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+            self.term
+                .insert_before(height, |buf| draw_lines(&lines, buf))
+                .map_err(io)?;
+        }
+        let app = &self.app;
+        self.term.draw(|f| render(app, f)).map_err(io)?;
+        Ok(())
+    }
+
+    /// Reads keys from `events` and the session's live events, drawing at most 60 frames a
+    /// second, until the session ends.
+    async fn run_loop<S>(mut self, mut events: S) -> Ended
+    where
+        S: Stream<Item = std::io::Result<Event>> + Unpin,
+    {
+        let mut tick = tokio::time::interval(Duration::from_millis(1000 / 60));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut dirty = true;
+        let mut keys_open = true;
+        let joined = loop {
+            tokio::select! {
+                ev = events.next(), if keys_open => match ev {
+                    Some(Ok(ev)) => { self.on_event(ev); dirty = true; }
+                    // The terminal is gone: nobody can type, so the session ends.
+                    Some(Err(_)) | None => { keys_open = false; self.cancel.cancel(); }
+                },
+                Some(ev) = self.live.recv() => { self.app.on_live(ev); dirty = true; }
+                r = &mut self.session => break r,
+                _ = tick.tick(), if dirty => {
+                    let _ = self.draw();
+                    dirty = false;
+                }
+            }
+        };
+        // The key reader stops before the end is drawn.
+        drop(events);
+        let panicked = joined.is_err();
+        self.finish(joined.ok().flatten(), panicked)
+    }
+
+    /// Shows what is left of the session's events, then clears the live region, leaving the
+    /// transcript in the scrollback.
+    fn finish(mut self, outcome: Option<TurnOutcome>, panicked: bool) -> Ended {
+        while let Ok(ev) = self.live.try_recv() {
+            self.app.on_live(ev);
+        }
+        self.app.transcript.finish();
+        let code = match &outcome {
+            _ if panicked => {
+                self.app.transcript.note("the session stopped unexpectedly");
+                1
+            }
+            None => 0,
+            // `run` prints how it ended, with the session id, once the terminal is back.
+            Some(o) => (self.text.exit_code)(o),
+        };
+        let _ = self.draw();
+        // The live region is cleared from its top, where the shell's prompt then appears. Not
+        // `Terminal::clear`, which asks the terminal where its cursor is.
+        let top = self.term.get_frame().area().as_position();
+        let _ = self.term.set_cursor_position(top);
+        let _ = self.term.backend_mut().clear_region(ClearType::AfterCursor);
+        let _ = self.term.backend_mut().flush();
+        Ended {
+            id: self.id,
+            outcome,
+            code,
+        }
+    }
+}
+
+/// Until approval prompts are built, every request is answered No, so a session never hangs
+/// on a question nobody is shown.
+async fn deny_approvals(mut requests: Requests) {
+    while let Some((_req, answer)) = requests.recv().await {
+        let _ = answer.send(Answered {
+            answer: Answer::No {
+                comment: Some(NO_PROMPTS_YET.into()),
+            },
+            source: AnswerSource::Unavailable,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests;
