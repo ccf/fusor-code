@@ -12,8 +12,8 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use common::{
-    Env, Reply, body, delayed, end_turn, events, openai_tool_call, openai_usage, read_log,
-    tool_call, usage,
+    Env, Reply, body, delayed, end_turn, events, openai_patch_call, openai_tool_call, openai_usage,
+    read_log, tool_call, usage,
 };
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -954,17 +954,17 @@ fn p_result_cost_includes_sidekick_spend() {
 
 const LUNA: &str = "gpt-6-luna";
 
-/// `sidekick` on the OpenAI mock: read and write each file, then report Done.
-fn openai_sidekick(files: &[(&str, &str)]) -> Vec<Reply> {
+/// `sidekick` on the OpenAI mock: read each file and patch its one line from `old` to
+/// `new` with apply_patch, then report Done.
+fn openai_sidekick(files: &[(&str, &str, &str)]) -> Vec<Reply> {
     let u = || openai_usage(1000, 200, 300, 100);
     let mut s: Vec<Reply> = Vec::new();
-    for (i, (p, c)) in files.iter().enumerate() {
+    for (i, (p, old, new)) in files.iter().enumerate() {
         s.push(openai_tool_call(&format!("r{i}"), "Read", json!({ "file_path": p }), u()).into());
         s.push(
-            openai_tool_call(
-                &format!("w{i}"),
-                "Write",
-                json!({"file_path": p, "content": c}),
+            openai_patch_call(
+                &format!("p{i}"),
+                json!({"type": "update_file", "path": p, "diff": format!("@@\n-{old}\n+{new}\n")}),
                 u(),
             )
             .into(),
@@ -997,7 +997,7 @@ fn p_delegates_to_an_openai_sidekick_and_reports_its_cost() {
         LEAD,
         lead_delegates(&brief(&["a.txt"], &[CHECK], false)),
     )]);
-    env.script_openai(openai_sidekick(&[("a.txt", "fixed\n")]));
+    env.script_openai(openai_sidekick(&[("a.txt", "broken", "fixed")]));
     let out = run(&env, "in-place", &["--sidekick-model", "openai:gpt-6-luna"]);
     assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
     assert_eq!(user_file(&env, "a.txt").as_deref(), Some("fixed\n"));
@@ -1018,6 +1018,28 @@ fn p_delegates_to_an_openai_sidekick_and_reports_its_cost() {
         let auth = r.headers.get("authorization").unwrap().to_str().unwrap();
         assert_eq!(auth, format!("Bearer {}", common::OPENAI_TEST_KEY));
     }
+    // Luna edits through the native apply_patch tool, and its result goes back as the call's
+    // output.
+    let tools = side_reqs[0]["tools"].as_array().unwrap();
+    assert!(
+        tools.contains(&json!({"type": "apply_patch"})),
+        "{tools:#?}"
+    );
+    assert!(
+        !tools
+            .iter()
+            .any(|t| t["name"] == "Edit" || t["name"] == "Write")
+    );
+    let outputs: Vec<&Value> = side_reqs
+        .iter()
+        .flat_map(|b| b["input"].as_array().unwrap())
+        .filter(|i| i["type"] == "apply_patch_call_output")
+        .collect();
+    assert!(!outputs.is_empty(), "{side_reqs:#?}");
+    assert!(
+        outputs.iter().all(|o| o["status"] == "completed"),
+        "{outputs:#?}"
+    );
     // The sidekick session logged its turns at the OpenAI model.
     let child = &env.child_dirs()[0];
     assert_eq!(events(&read_log(child), "model_turn")[0]["model"], LUNA);

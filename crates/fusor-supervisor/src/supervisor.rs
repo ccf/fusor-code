@@ -1841,7 +1841,8 @@ impl Supervisor {
             .map_err(|e| e.to_string())?;
         let deps = SessionDeps {
             provider,
-            tools: ToolRegistry::sidekick_default().with(Box::new(crate::tools::ReportTool)),
+            tools: ToolRegistry::sidekick_for(&self.sidekick.model)
+                .with(Box::new(crate::tools::ReportTool)),
             policy,
             store: self.store.clone(),
             prices: self.prices.clone(),

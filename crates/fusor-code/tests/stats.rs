@@ -1079,3 +1079,105 @@ fn a_run_past_the_threshold_compacts_and_stats_show_it() {
         "{text}"
     );
 }
+
+/// A logged call of `name` at `ts` with `decision`, and its result.
+fn edit_call(
+    ts: DateTime<Utc>,
+    id: &str,
+    name: &str,
+    decision: fusor_protocol::Decision,
+    is_error: bool,
+) -> Vec<(DateTime<Utc>, LogEvent)> {
+    vec![
+        (
+            ts,
+            LogEvent::ToolCall {
+                id: id.into(),
+                name: name.into(),
+                input: json!({}),
+                decision,
+            },
+        ),
+        (
+            ts,
+            LogEvent::ToolResult {
+                id: id.into(),
+                content: if is_error { "failed" } else { "ok" }.into(),
+                pointer: None,
+                is_error,
+                duration_ms: 1,
+            },
+        ),
+    ]
+}
+
+#[test]
+fn stats_count_edit_failures_per_model() {
+    use fusor_protocol::Decision;
+    // A Claude lead with two edits, one failed; a GPT sidekick with four apply_patch calls,
+    // one failed and one denied, which the policy refused and so is not counted.
+    let env = Env::new();
+    let store = Arc::new(SessionStore::open(&env.fusor_dir()).unwrap());
+    let t0: DateTime<Utc> = "2026-11-01T10:00:00Z".parse().unwrap();
+    let at = |s: i64| t0 + Duration::seconds(s);
+    let lead_meta = meta_for("claude-opus-5-5", None, t0);
+    let (lead, lock) = store.create_session(&lead_meta).unwrap();
+    let lead = lead.to_string();
+    let mut m = meta_for("gpt-6-luna", Some((&lead, 1, 1)), at(5));
+    m.model.provider = ProviderId::OpenAi;
+    let (child, l) = store.create_child_session(&lock, &m).unwrap();
+    drop(l);
+    let mut records = vec![priced(at(10), "gpt-6-luna", "0.001")];
+    records.extend(edit_call(
+        at(11),
+        "p1",
+        "apply_patch",
+        Decision::Allow,
+        false,
+    ));
+    records.extend(edit_call(
+        at(12),
+        "p2",
+        "apply_patch",
+        Decision::Allow,
+        true,
+    ));
+    records.extend(edit_call(
+        at(13),
+        "p3",
+        "apply_patch",
+        Decision::Allow,
+        false,
+    ));
+    let deny = Decision::Deny {
+        reason: "no".into(),
+    };
+    records.extend(edit_call(at(14), "p4", "apply_patch", deny, true));
+    records.extend(edit_call(at(15), "r1", "Read", Decision::Allow, true));
+    write_records(&env, &child.to_string(), &m, records);
+    drop(lock);
+    let mut records = vec![priced(at(20), "claude-opus-5-5", "0.010")];
+    records.extend(edit_call(at(21), "e1", "Edit", Decision::Allow, true));
+    records.extend(edit_call(at(22), "w1", "Write", Decision::Allow, false));
+    write_records(&env, &lead, &lead_meta, records);
+
+    let v = stats_of(&env, &lead);
+    let gpt = &v["models"]["openai:gpt-6-luna"];
+    assert_eq!(
+        (&gpt["edit_calls"], &gpt["edit_failures"]),
+        (&json!(3), &json!(1)),
+        "{v:#}"
+    );
+    let claude = &v["models"]["anthropic:claude-opus-5-5"];
+    assert_eq!(
+        (&claude["edit_calls"], &claude["edit_failures"]),
+        (&json!(2), &json!(1)),
+        "{v:#}"
+    );
+
+    let out = env.fusor().args(["stats", &lead]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("Edit failures:"), "{text}");
+    assert!(text.contains("openai:gpt-6-luna: 1 of 3"), "{text}");
+    assert!(text.contains("anthropic:claude-opus-5-5: 1 of 2"), "{text}");
+}

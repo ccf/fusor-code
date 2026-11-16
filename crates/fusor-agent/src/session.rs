@@ -46,7 +46,7 @@ use crate::prompt::{env_facts, instruction_text, lead_system_prompt};
 use crate::scanning::redact_framed;
 
 /// The tools whose `file_path` or `path` input brings in on-demand instruction files.
-const FILE_TOOLS: [&str; 5] = ["Read", "Write", "Edit", "Glob", "Grep"];
+const FILE_TOOLS: [&str; 6] = ["Read", "Write", "Edit", "Glob", "Grep", "apply_patch"];
 
 /// The most characters of a provider error's message logged. The message is redacted
 /// first, so a cut never leaves part of a secret.
@@ -1344,14 +1344,27 @@ impl Session {
         // The overlay is read at every call, so a grant or write root added since the last
         // call applies to this one.
         let policy = self.overlay.apply(&self.policy, self.task);
-        let decision = evaluate(
-            &policy,
-            &ToolCall {
-                tool: name,
-                input,
-                cwd: &cwd,
-            },
-        );
+        let decision = match self.tools.get(name).and_then(|t| t.canonical(input)) {
+            // Judged as the calls it stands for; the log keeps the call as made (Ruling P7).
+            Some(calls) => strictest(calls.iter().map(|(tool, input)| {
+                evaluate(
+                    &policy,
+                    &ToolCall {
+                        tool,
+                        input,
+                        cwd: &cwd,
+                    },
+                )
+            })),
+            None => evaluate(
+                &policy,
+                &ToolCall {
+                    tool: name,
+                    input,
+                    cwd: &cwd,
+                },
+            ),
+        };
         self.log_call(id, name, input, decision.clone())?;
         match decision {
             Decision::Allow => {}
@@ -1627,6 +1640,19 @@ fn takeover_roots(policy: &Policy) -> Vec<PathBuf> {
 }
 
 /// What the model gets for a `No` from `source`. "Do not retry" is said once.
+/// The strictest of `decisions`: the first Deny, else the first Ask, else Allow.
+fn strictest(decisions: impl Iterator<Item = Decision>) -> Decision {
+    let mut ask = None;
+    for d in decisions {
+        match d {
+            Decision::Deny { .. } => return d,
+            Decision::Ask { .. } if ask.is_none() => ask = Some(d),
+            _ => {}
+        }
+    }
+    ask.unwrap_or(Decision::Allow)
+}
+
 fn refusal(source: AnswerSource, comment: Option<String>) -> String {
     let who = match source {
         AnswerSource::Unavailable => {

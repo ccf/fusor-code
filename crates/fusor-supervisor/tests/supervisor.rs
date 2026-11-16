@@ -3424,7 +3424,7 @@ async fn line_added_mid_session_reaches_a_running_sidekick() {
 async fn sidekick_uses_its_own_provider() {
     use fusor_agent::FakeProvider;
     use fusor_protocol::{ModelRef, ProviderId};
-    let luna = Arc::new(FakeProvider::new(writes_done("ok")).with_id(ProviderId::OpenAi));
+    let luna = Arc::new(FakeProvider::new(patches_done("ok")).with_id(ProviderId::OpenAi));
     let h = H::new(Opts {
         // The lead hears of the task's result after its first end of turn, and ends again.
         lead: vec![end("all done"), end("all done")],
@@ -3690,4 +3690,82 @@ async fn reinjected_plan_lists_task_states_and_drops_retracted_steps() {
         })
         .collect();
     assert!(!again.join("\n").contains(&nonce));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gpt_sidekick_gets_apply_patch_and_claude_keeps_edit() {
+    use fusor_agent::FakeProvider;
+    use fusor_protocol::{ModelRef, ProviderId};
+    let names = |r: &fusor_provider::ModelRequest| -> Vec<String> {
+        r.tools.iter().map(|t| t.name.clone()).collect()
+    };
+    let luna = Arc::new(FakeProvider::new(patches_done("ok")).with_id(ProviderId::OpenAi));
+    let h = H::new(Opts {
+        lead: vec![end("all done"), end("all done")],
+        sidekick_model: Some(ModelRef {
+            provider: ProviderId::OpenAi,
+            model: LUNA.into(),
+        }),
+        providers: vec![luna.clone()],
+        ..Opts::default()
+    })
+    .await;
+    let ev = run_one(&h, &done_brief()).await;
+    assert!(ev.contains("done"), "{ev}");
+    let sent = luna.requests();
+    let gpt = names(&sent[0]);
+    assert!(gpt.contains(&"apply_patch".into()), "{gpt:?}");
+    assert!(
+        !gpt.contains(&"Edit".into()) && !gpt.contains(&"Write".into()),
+        "{gpt:?}"
+    );
+
+    let h = H::new(Opts {
+        lead: vec![end("all done"), end("all done")],
+        ..Opts::default()
+    })
+    .await;
+    h.router.sidekick("t1", writes_done("ok"));
+    let ev = run_one(&h, &done_brief()).await;
+    assert!(ev.contains("done"), "{ev}");
+    let claude = names(&h.router.sidekick_requests("t1")[0]);
+    assert!(
+        claude.contains(&"Edit".into()) && claude.contains(&"Write".into()),
+        "{claude:?}"
+    );
+    assert!(!claude.contains(&"apply_patch".into()), "{claude:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gpt_sidekick_resumed_after_a_rate_limit_still_gets_apply_patch() {
+    use fusor_agent::FakeProvider;
+    use fusor_protocol::{ModelRef, ProviderId};
+    let mut script = vec![limited(None)];
+    script.extend(patches_done("after the wait"));
+    let luna = Arc::new(FakeProvider::new(script).with_id(ProviderId::OpenAi));
+    let h = H::new(Opts {
+        lead: vec![end("all done"), end("all done")],
+        sidekick_model: Some(ModelRef {
+            provider: ProviderId::OpenAi,
+            model: LUNA.into(),
+        }),
+        providers: vec![luna.clone()],
+        ..Opts::default()
+    })
+    .await;
+    let ev = run_one(&h, &done_brief()).await;
+    assert!(header(&ev).contains("state=\"review\""), "{ev}");
+    assert_eq!(h.clock.sleeps(), vec![Duration::from_secs(60)]);
+    // The session after the wait is a new one, and it is offered apply_patch, not Edit or
+    // Write.
+    let sent = luna.requests();
+    let after = sent.last().unwrap();
+    let first = serde_json::to_string(&after.messages[0]).unwrap();
+    assert!(first.contains("limit has lifted"), "{first}");
+    let names: Vec<String> = after.tools.iter().map(|t| t.name.clone()).collect();
+    assert!(names.contains(&"apply_patch".into()), "{names:?}");
+    assert!(
+        !names.contains(&"Edit".into()) && !names.contains(&"Write".into()),
+        "{names:?}"
+    );
 }

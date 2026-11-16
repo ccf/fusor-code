@@ -1,8 +1,9 @@
 //! The tools offered to the lead, in a fixed order.
 
-use fusor_protocol::ToolSpec;
+use fusor_protocol::{ModelRef, ProviderId, ToolSpec};
 
 use crate::Tool;
+use crate::apply_patch::ApplyPatch;
 use crate::bash::Bash;
 use crate::edit::Edit;
 use crate::glob::Glob;
@@ -37,6 +38,30 @@ impl ToolRegistry {
     /// with [`ToolRegistry::with`].
     pub fn sidekick_default() -> Self {
         Self::m0_default()
+    }
+
+    /// The sidekick's base tools for `model`. OpenAI models, direct or through OpenRouter,
+    /// are trained on `apply_patch`, so they get it in place of Write and Edit; every other
+    /// model gets [`ToolRegistry::sidekick_default`].
+    pub fn sidekick_for(model: &ModelRef) -> Self {
+        let openai = match model.provider {
+            ProviderId::OpenAi => true,
+            ProviderId::OpenRouter => model.model.starts_with("openai/"),
+            _ => false,
+        };
+        if !openai {
+            return Self::sidekick_default();
+        }
+        Self {
+            tools: vec![
+                Box::new(Read),
+                Box::new(ApplyPatch),
+                Box::new(Glob),
+                Box::new(Grep),
+                Box::new(Bash),
+                Box::new(ReadStored),
+            ],
+        }
     }
 
     /// `self` with `tool` appended. Tools are offered in the order they were added, which

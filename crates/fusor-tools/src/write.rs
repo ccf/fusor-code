@@ -68,7 +68,11 @@ impl Tool for Write {
 }
 
 /// Writes `content` to `path`, returning the canonical path and its metadata afterwards.
-fn write(ctx: &ToolCtx, path: &Path, content: &[u8]) -> Result<(PathBuf, Metadata), String> {
+pub(crate) fn write(
+    ctx: &ToolCtx,
+    path: &Path,
+    content: &[u8],
+) -> Result<(PathBuf, Metadata), String> {
     // A dangling link counts as existing: writing through it would create its target.
     let meta = if std::fs::symlink_metadata(path).is_ok() {
         let canonical = std::fs::canonicalize(path).map_err(|e| e.to_string())?;

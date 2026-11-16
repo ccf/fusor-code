@@ -1,5 +1,7 @@
 //! The Responses API request body.
 
+use std::collections::HashSet;
+
 use fusor_protocol::{ContentBlock, Effort, Message, Role};
 use serde_json::{Map, Value, json};
 
@@ -9,6 +11,12 @@ use crate::provider::ModelRequest;
 /// The `extra` key under which a text or tool-call block keeps the id of the output item
 /// it came from, so the item is replayed with its id beside the reasoning that led to it.
 pub const ITEM_ID_KEY: &str = "openai_item_id";
+
+/// The tool offered as OpenAI's native `apply_patch` rather than as a function. Its calls
+/// arrive as `apply_patch_call` items, become tool calls of this name with the operation as
+/// input, and go back with their results as `apply_patch_call_output` items. Checked
+/// against https://developers.openai.com/api/docs/guides/tools-apply-patch on 2026-11-16.
+pub const APPLY_PATCH: &str = "apply_patch";
 
 /// The highest `reasoning.effort` each model accepts, from its model page. A model not
 /// listed gets at most `high`, which every reasoning model accepts.
@@ -68,8 +76,9 @@ fn with_id(mut item: Value, extra: &Map<String, Value>) -> Value {
 /// message as `developer`); tool results become `function_call_output` items. Assistant
 /// text becomes an output message, each tool call a `function_call`, and a `Raw` block
 /// (a reasoning item) is sent exactly as received. Anthropic thinking blocks have no
-/// Responses form and are left out.
-fn push_items(m: &Message, items: &mut Vec<Value>) {
+/// Responses form and are left out. An `apply_patch` call and its result take their native
+/// forms; `patch_calls` collects those calls' ids so their results can be told apart.
+fn push_items(m: &Message, items: &mut Vec<Value>, patch_calls: &mut HashSet<String>) {
     let role = match m.role {
         Role::User => "user",
         Role::Assistant => "assistant",
@@ -90,6 +99,30 @@ fn push_items(m: &Message, items: &mut Vec<Value>) {
                 items.push(item);
             }
             ContentBlock::Text { text, .. } => items.push(input_text(role, text)),
+            ContentBlock::ToolUse {
+                id,
+                name,
+                input,
+                extra,
+            } if name == APPLY_PATCH => {
+                patch_calls.insert(id.clone());
+                items.push(with_id(
+                    json!({"type": "apply_patch_call", "call_id": id, "status": "completed",
+                           "operation": input}),
+                    extra,
+                ));
+            }
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+                ..
+            } if patch_calls.contains(tool_use_id) => items.push(json!({
+                "type": "apply_patch_call_output",
+                "call_id": tool_use_id,
+                "status": if *is_error { "failed" } else { "completed" },
+                "output": content,
+            })),
             ContentBlock::ToolUse {
                 id,
                 name,
@@ -135,13 +168,17 @@ pub fn build_body(req: &ModelRequest) -> Value {
         .collect::<Vec<_>>()
         .join("\n\n");
     let mut input = Vec::new();
+    let mut patch_calls = HashSet::new();
     for m in &req.messages {
-        push_items(m, &mut input);
+        push_items(m, &mut input, &mut patch_calls);
     }
     let tools: Vec<Value> = req
         .tools
         .iter()
         .map(|t| {
+            if t.name == APPLY_PATCH {
+                return json!({"type": "apply_patch"});
+            }
             json!({
                 "type": "function",
                 "name": t.name,

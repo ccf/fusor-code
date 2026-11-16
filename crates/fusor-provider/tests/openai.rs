@@ -573,3 +573,61 @@ fn http_408_and_409_without_a_code_are_dropped_and_retried() {
         );
     }
 }
+
+#[tokio::test]
+async fn openai_request_offers_native_apply_patch() {
+    let mut r = req(vec![first_user()]);
+    r.tools = vec![tool("read"), tool("apply_patch")];
+    let body = build_body(&r);
+    assert_eq!(body["tools"][0]["type"], "function");
+    // The native tool carries no schema: the model knows the operation's shape.
+    assert_eq!(body["tools"][1], json!({"type": "apply_patch"}));
+}
+
+#[tokio::test]
+async fn apply_patch_call_round_trips_as_tool_use() {
+    let server = server_with(&fixture("apply_patch_turn.sse")).await;
+    let (stop, _, message) = done(&run(&provider(&server), &req(vec![first_user()])).await);
+    assert_eq!(stop, StopReason::ToolUse);
+    let op = json!({
+        "type": "update_file",
+        "path": "lib/fib.py",
+        "diff": "@@\n-def fib(n):\n+def fibonacci(n):\n     if n <= 1:\n",
+    });
+    match &message.content[1] {
+        ContentBlock::ToolUse {
+            id, name, input, ..
+        } => {
+            assert_eq!((id.as_str(), name.as_str()), ("call_p1", "apply_patch"));
+            assert_eq!(input, &op);
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // The call goes back as the item it came from, and its result as the call's output.
+    let result = |is_error| {
+        msg(
+            Role::User,
+            vec![ContentBlock::ToolResult {
+                tool_use_id: "call_p1".to_owned(),
+                content: "Updated lib/fib.py".to_owned(),
+                is_error,
+                extra: Map::new(),
+            }],
+        )
+    };
+    let body = build_body(&req(vec![first_user(), message.clone(), result(false)]));
+    let input = body["input"].as_array().unwrap();
+    assert_eq!(
+        input[2],
+        json!({"type": "apply_patch_call", "id": "apc_1", "call_id": "call_p1",
+               "status": "completed", "operation": op})
+    );
+    assert_eq!(
+        input[3],
+        json!({"type": "apply_patch_call_output", "call_id": "call_p1",
+               "status": "completed", "output": "Updated lib/fib.py"})
+    );
+    let body = build_body(&req(vec![first_user(), message, result(true)]));
+    assert_eq!(body["input"][3]["status"], "failed");
+}

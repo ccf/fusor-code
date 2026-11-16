@@ -14,7 +14,7 @@ use futures::stream::{self, BoxStream, Stream, StreamExt};
 use reqwest::header::HeaderMap;
 use serde_json::{Map, Value, json};
 
-use super::request::ITEM_ID_KEY;
+use super::request::{APPLY_PATCH, ITEM_ID_KEY};
 use crate::anthropic::INVALID_JSON_KEY;
 use crate::anthropic::sse::Decoder;
 use crate::errors::classify_openai;
@@ -70,7 +70,7 @@ struct Accumulator {
 
 impl Accumulator {
     /// A finished output item as a block: a message as text (a refusal's text included),
-    /// a function call as a tool call, and anything else, such as a reasoning item, kept
+    /// a function call or an `apply_patch` call as a tool call, and anything else, such as a reasoning item, kept
     /// verbatim to be sent back.
     fn block(&mut self, item: Value) -> ContentBlock {
         let mut extra = Map::new();
@@ -105,6 +105,15 @@ impl Accumulator {
                     id: field("call_id"),
                     name: field("name"),
                     input,
+                    extra,
+                }
+            }
+            Some("apply_patch_call") => {
+                self.tool_use = true;
+                ContentBlock::ToolUse {
+                    id: field("call_id"),
+                    name: APPLY_PATCH.to_owned(),
+                    input: item["operation"].clone(),
                     extra,
                 }
             }

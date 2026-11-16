@@ -1836,3 +1836,119 @@ async fn a_rate_limit_past_the_lead_wait_announces_no_wait() {
             .any(|ev| matches!(ev, LiveEvent::RateLimitWait { .. }))
     );
 }
+
+/// A session offering a GPT sidekick's tools, in `acceptEdits` mode with `deny` added, so
+/// a file edit in the project is allowed unless the rule denies it.
+fn patching_session(
+    e: &Env,
+    script: Vec<Result<ScriptedTurn, ProviderError>>,
+    deny: &str,
+) -> (Session, Arc<FakeProvider>) {
+    let mut p = policy(e, PermissionMode::AcceptEdits, true);
+    p.deny.push(
+        fusor_policy::parse_rule(
+            deny,
+            fusor_config::RuleOrigin {
+                scope: Scope::Project,
+                base_dir: e.root.clone(),
+            },
+        )
+        .unwrap(),
+    );
+    let (mut deps, fake, _) = deps_with(e, script, p, vec![], None, Arc::new(FakeClock::new()));
+    deps.tools = ToolRegistry::sidekick_for(&ModelRef {
+        provider: ProviderId::OpenAi,
+        model: "gpt-6-luna".into(),
+    });
+    (Session::new(deps, cfg()).unwrap(), fake)
+}
+
+fn patch(id: &str, op: &str, path: &str, diff: &str) -> ContentBlock {
+    tool_use(
+        id,
+        "apply_patch",
+        json!({"type": op, "path": path, "diff": diff}),
+    )
+}
+
+#[tokio::test]
+async fn apply_patch_is_judged_as_edit_by_rules() {
+    let e = env();
+    fs::create_dir_all(e.root.join("src")).unwrap();
+    fs::write(e.root.join("src/secret.rs"), "let key = 1;\n").unwrap();
+    fs::write(e.root.join("src/ok.rs"), "let x = 1;\n").unwrap();
+    let script = vec![
+        turn(
+            vec![
+                patch(
+                    "a",
+                    "update_file",
+                    "src/secret.rs",
+                    "@@\n-let key = 1;\n+let key = 2;\n",
+                ),
+                patch(
+                    "b",
+                    "update_file",
+                    "src/ok.rs",
+                    "@@\n-let x = 1;\n+let x = 2;\n",
+                ),
+                patch("c", "delete_file", "src/secret.rs", ""),
+            ],
+            StopReason::ToolUse,
+        ),
+        end("done"),
+    ];
+    let (mut s, fake) = patching_session(&e, script, "Edit(src/secret.rs)");
+    assert_eq!(
+        s.run("edit".into(), CancellationToken::new()).await,
+        completed("done")
+    );
+    let r = last_results(&fake.requests()[1]);
+    assert!(r[0].2 && r[0].1.starts_with("permission denied"), "{r:?}");
+    assert!(!r[1].2, "{r:?}");
+    assert!(r[2].2 && r[2].1.starts_with("permission denied"), "{r:?}");
+    assert_eq!(
+        fs::read_to_string(e.root.join("src/secret.rs")).unwrap(),
+        "let key = 1;\n"
+    );
+    assert_eq!(
+        fs::read_to_string(e.root.join("src/ok.rs")).unwrap(),
+        "let x = 2;\n"
+    );
+    // The log records the call as the model made it.
+    let ev = events(&e.store, s.id());
+    assert!(ev.iter().any(|ev| matches!(ev,
+        LogEvent::ToolCall { id, name, decision: Decision::Deny { .. }, .. }
+            if id == "a" && name == "apply_patch")));
+}
+
+#[tokio::test]
+async fn apply_patch_create_is_judged_as_write() {
+    let e = env();
+    fs::create_dir_all(e.root.join("src")).unwrap();
+    fs::write(e.root.join("src/old.rs"), "a\n").unwrap();
+    let script = vec![
+        turn(
+            vec![
+                patch("a", "create_file", "src/gen.rs", "+fn gen() {}\n"),
+                // A Write rule does not cover an update, which is judged as Edit.
+                patch("b", "update_file", "src/old.rs", "@@\n-a\n+b\n"),
+            ],
+            StopReason::ToolUse,
+        ),
+        end("done"),
+    ];
+    let (mut s, fake) = patching_session(&e, script, "Write");
+    assert_eq!(
+        s.run("edit".into(), CancellationToken::new()).await,
+        completed("done")
+    );
+    let r = last_results(&fake.requests()[1]);
+    assert!(r[0].2 && r[0].1.starts_with("permission denied"), "{r:?}");
+    assert!(!r[1].2, "{r:?}");
+    assert!(!e.root.join("src/gen.rs").exists());
+    assert_eq!(
+        fs::read_to_string(e.root.join("src/old.rs")).unwrap(),
+        "b\n"
+    );
+}
