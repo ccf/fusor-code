@@ -1764,7 +1764,14 @@ async fn lead_waits_through_a_known_reset() {
     assert_eq!(out, completed("done"));
     assert_eq!(b.fake.requests().len(), 2);
     assert_eq!(b.clock.sleeps(), vec![Duration::from_secs(120)]);
-    let waits: Vec<_> = drain(&mut rx)
+    let evs = drain(&mut rx);
+    // The wait is announced before the request is made again, then the attempt boundary.
+    let at = |want: fn(&LiveEvent) -> bool| evs.iter().position(want).expect("sent");
+    assert!(
+        at(|e| matches!(e, LiveEvent::RateLimitWait { .. })) < at(|e| *e == LiveEvent::Retrying),
+        "{evs:#?}"
+    );
+    let waits: Vec<_> = evs
         .into_iter()
         .filter_map(|ev| match ev {
             LiveEvent::RateLimitWait { provider, until } => Some((provider, until)),

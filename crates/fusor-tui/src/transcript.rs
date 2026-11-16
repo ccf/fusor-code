@@ -81,6 +81,19 @@ impl Transcript {
     /// unfinished tail is dropped, and the lines the failed attempt already committed are
     /// marked as such.
     pub fn retrying(&mut self) {
+        self.end_attempt("connection dropped, retrying");
+    }
+
+    /// The request hit a rate limit and is sent again after `wait_line`'s wait: the attempt
+    /// ends here, as for `retrying`, and the wait is noted below it. The retry that follows
+    /// then finds nothing left to mark.
+    pub fn rate_limit_wait(&mut self, wait_line: &str) {
+        self.end_attempt("rate limited");
+        self.push(Row::new(Kind::Note, wait_line));
+    }
+
+    /// Drops the failed attempt's unfinished tail and marks the lines it committed.
+    fn end_attempt(&mut self, why: &str) {
         self.tail.clear();
         let n = std::mem::take(&mut self.attempt_rows);
         let above = match n {
@@ -90,7 +103,7 @@ impl Transcript {
         };
         self.push(Row::new(
             Kind::Note,
-            format!("connection dropped, retrying: {above} from the failed attempt"),
+            format!("{why}: {above} from the failed attempt"),
         ));
     }
 

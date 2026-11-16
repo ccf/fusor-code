@@ -452,10 +452,11 @@ async fn refused_message_stays_in_the_editor() {
     assert_eq!((ended.outcome, ended.code), (None, 0));
 }
 
-/// A provider whose first response streams two lines' worth of text and then drops; every
-/// later request goes to the scripted fake.
+/// A provider whose first response streams two lines' worth of text and then fails with
+/// `class`; every later request goes to the scripted fake.
 struct DropsOnce {
     dropped: std::sync::atomic::AtomicBool,
+    class: fusor_protocol::ErrorClass,
     then: FakeProvider,
 }
 
@@ -480,7 +481,7 @@ impl Provider for DropsOnce {
             Ok(StreamEvent::TextDelta("Let me think.\n".into())),
             Ok(StreamEvent::TextDelta("The answer is ".into())),
             Err(ProviderError {
-                class: fusor_protocol::ErrorClass::Dropped,
+                class: self.class.clone(),
                 status: None,
                 message: "connection reset".into(),
                 usage: None,
@@ -495,6 +496,7 @@ async fn retried_request_replaces_the_failed_attempts_text() {
     let e = env();
     let provider = Arc::new(DropsOnce {
         dropped: AtomicBool::new(false),
+        class: fusor_protocol::ErrorClass::Dropped,
         then: FakeProvider::new(vec![end("Let me think.\nThe answer is 42")]),
     });
     let mut c = chat(launch(&e, provider, None));
@@ -523,6 +525,42 @@ async fn retried_request_replaces_the_failed_attempts_text() {
         "{}",
         lines[retry]
     );
+    c.quit().await;
+}
+
+/// A rate limit mid-answer: the wait note comes after the failed attempt's lines, which are
+/// marked as such without claiming a dropped connection, and its unfinished line is dropped.
+#[tokio::test]
+async fn rate_limit_mid_answer_drops_the_unfinished_line_and_notes_the_wait() {
+    let e = env();
+    let provider = Arc::new(DropsOnce {
+        dropped: AtomicBool::new(false),
+        class: fusor_protocol::ErrorClass::RateLimited {
+            retry_after: Some(Duration::from_secs(120)),
+        },
+        then: FakeProvider::new(vec![end("Let me think.\nThe answer is 42")]),
+    });
+    let mut c = chat(launch(&e, provider, None));
+    c.send("question");
+    c.idle().await;
+    let lines = c.committed();
+    let screen = c.screen();
+    assert!(!has(&lines, "connection dropped"), "{screen}");
+    // Only the retried attempt's line holds "The answer is": the failed one's tail is gone.
+    let answers: Vec<_> = lines
+        .iter()
+        .filter(|l| l.contains("The answer is"))
+        .collect();
+    assert_eq!(answers.len(), 1, "{screen}");
+    assert!(answers[0].contains("The answer is 42"), "{screen}");
+    let pos = |s: &str| lines.iter().position(|l| l.contains(s)).expect(s);
+    let (first, mark, wait) = (
+        pos("Let me think."),
+        pos("the line above is from the failed attempt"),
+        pos("anthropic rate limit; waiting until "),
+    );
+    assert!(first < mark && mark < wait, "{screen}");
+    assert!(wait < pos("The answer is 42"), "{screen}");
     c.quit().await;
 }
 
