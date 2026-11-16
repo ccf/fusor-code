@@ -1,0 +1,768 @@
+//! The lead's answer as markdown, rendered line by line while it streams.
+//!
+//! Source lines arrive complete, and each becomes styled rows at once from what came before
+//! it alone, so a row once committed never changes. The block structure (fences, headings,
+//! lists, quotes, tables) is followed here line by line; the text within a line is parsed by
+//! `pulldown-cmark`. A table is the one thing held back: its columns need every row, so it
+//! stays in the live tail from its header until a blank line or the end of its block.
+//!
+//! Because a committed row never changes, markup that needs a later line is shown as written:
+//! a setext heading (text underlined by `===` or `---` on the next line), and emphasis or a
+//! link that spans lines.
+
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use crate::highlight::Highlighter;
+
+/// Code, inline or in a fenced block.
+const CODE: Style = Style::new().fg(Color::Cyan);
+/// List markers.
+const MARKER: Style = Style::new().fg(Color::Cyan);
+/// Fence lines, link targets and table rules.
+const DIM: Style = Style::new().add_modifier(Modifier::DIM);
+
+/// One block of markdown being rendered as it streams.
+#[derive(Debug, Default)]
+pub struct Markdown {
+    /// The fenced code block the next line is in.
+    fence: Option<Fence>,
+    /// Lines held back: a line that may be a table's header, or a table's lines so far.
+    held: Vec<String>,
+    /// Whether the held lines are a table, its header and delimiter row seen.
+    table: bool,
+}
+
+#[derive(Debug)]
+struct Fence {
+    ch: char,
+    len: usize,
+    /// Its language's highlighter, which follows the block line by line.
+    hl: Highlighter,
+}
+
+impl Markdown {
+    /// A complete source line: the rows it commits, which may be none while a table is held,
+    /// or several when it ends one.
+    pub fn line(&mut self, src: &str) -> Vec<Line<'static>> {
+        let mut out = Vec::new();
+        if !self.held.is_empty() {
+            let keep = if self.table {
+                // A line that starts another block ends the table, pipe or not.
+                src.contains('|') && kind(src) == Block::Paragraph && opens(src).is_none()
+            } else {
+                is_delimiter_row(src, cells(&self.held[0]).len())
+            };
+            if keep {
+                self.held.push(src.to_owned());
+                self.table = true;
+                return out;
+            }
+            out.extend(self.flush());
+        }
+        if let Some(f) = &mut self.fence {
+            if closes(f, src) {
+                self.fence = None;
+                out.push(styled(src.to_owned(), DIM));
+            } else {
+                out.push(code_line(&mut f.hl, src));
+            }
+        } else if let Some(f) = opens(src) {
+            self.fence = Some(f);
+            out.push(styled(src.to_owned(), DIM));
+        } else if src.contains('|') && kind(src) == Block::Paragraph {
+            // It may be a table's header: the next line says.
+            self.held.push(src.to_owned());
+        } else {
+            out.push(block_line(src));
+        }
+        out
+    }
+
+    /// The block ended: what was held, rendered, and any fence left open closed.
+    pub fn finish(&mut self) -> Vec<Line<'static>> {
+        self.fence = None;
+        self.flush()
+    }
+
+    /// Whether lines are held back that the person has not seen committed.
+    pub fn holding(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    /// What the live region shows: the held lines, then the unfinished `tail` as it would
+    /// render now. Nothing changes; the rows commit when their lines are complete.
+    pub fn preview(&self, tail: &str) -> Vec<Line<'static>> {
+        let mut out = if self.table {
+            table(&self.held)
+        } else {
+            self.held.iter().map(|l| block_line(l)).collect()
+        };
+        if !tail.is_empty() {
+            out.push(match &self.fence {
+                // In the code colour until it is complete, since the highlighter's state
+                // moves on with each line it is given.
+                Some(f) if !closes(f, tail) => styled(tail.to_owned(), CODE),
+                Some(_) => styled(tail.to_owned(), DIM),
+                None if self.table => Line::raw(tail.to_owned()),
+                None => block_line(tail),
+            });
+        }
+        out
+    }
+
+    fn flush(&mut self) -> Vec<Line<'static>> {
+        let held = std::mem::take(&mut self.held);
+        if std::mem::take(&mut self.table) {
+            table(&held)
+        } else {
+            held.iter().map(|l| block_line(l)).collect()
+        }
+    }
+}
+
+/// A complete line of a fenced code block, highlighted by the block's language; in the
+/// plain code colour for a language it does not know, or none.
+fn code_line(hl: &mut Highlighter, src: &str) -> Line<'static> {
+    if hl.is_plain() {
+        return styled(src.to_owned(), CODE);
+    }
+    let spans: Vec<Span<'static>> = hl
+        .line(src)
+        .into_iter()
+        .map(|(style, text)| Span::styled(text, style))
+        .collect();
+    Line::from(spans)
+}
+
+/// The fence `src` opens: up to three spaces, then three or more backticks or tildes, then
+/// the language.
+fn opens(src: &str) -> Option<Fence> {
+    let t = indented(src)?;
+    let ch = t.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let len = t.chars().take_while(|c| *c == ch).count();
+    let info = t[len..].trim();
+    if len < 3 || (ch == '`' && info.contains('`')) {
+        return None;
+    }
+    let lang = info.split_whitespace().next().unwrap_or("");
+    Some(Fence {
+        ch,
+        len,
+        hl: Highlighter::for_lang(lang),
+    })
+}
+
+fn closes(f: &Fence, src: &str) -> bool {
+    indented(src).is_some_and(|t| {
+        let t = t.trim_end();
+        t.chars().count() >= f.len && t.chars().all(|c| c == f.ch)
+    })
+}
+
+/// `src` without its indent, if that is at most three spaces.
+fn indented(src: &str) -> Option<&str> {
+    let t = src.trim_start_matches(' ');
+    (src.len() - t.len() <= 3).then_some(t)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Block<'a> {
+    Blank,
+    Rule,
+    Heading {
+        level: usize,
+        marker: &'a str,
+        text: &'a str,
+    },
+    Quote {
+        depth: usize,
+        text: &'a str,
+    },
+    /// A list item: its indent, its marker (`-`, `*`, `+` or `1.`) and its text.
+    Item {
+        indent: &'a str,
+        marker: &'a str,
+        text: &'a str,
+    },
+    Paragraph,
+}
+
+fn kind(src: &str) -> Block<'_> {
+    if src.trim().is_empty() {
+        return Block::Blank;
+    }
+    if let Some(t) = indented(src) {
+        let squeezed: String = t.chars().filter(|c| !c.is_whitespace()).collect();
+        if squeezed.len() >= 3
+            && ["-", "*", "_"]
+                .iter()
+                .any(|m| squeezed.chars().all(|c| m.starts_with(c)))
+        {
+            return Block::Rule;
+        }
+        let level = t.chars().take_while(|c| *c == '#').count();
+        if (1..=6).contains(&level) && (t.len() == level || t[level..].starts_with(' ')) {
+            return Block::Heading {
+                level,
+                marker: &t[..level],
+                text: t[level..].trim(),
+            };
+        }
+        if t.starts_with('>') {
+            let mut rest = t;
+            let mut depth = 0;
+            while let Some(r) = rest.strip_prefix('>') {
+                depth += 1;
+                rest = r.strip_prefix(' ').unwrap_or(r).trim_start_matches(' ');
+            }
+            return Block::Quote { depth, text: rest };
+        }
+    }
+    let body = src.trim_start();
+    let indent = &src[..src.len() - body.len()];
+    let digits = body.chars().take_while(char::is_ascii_digit).count();
+    let marker_len = if body.starts_with(['-', '*', '+']) {
+        1
+    } else if (1..=9).contains(&digits) && body[digits..].starts_with(['.', ')']) {
+        digits + 1
+    } else {
+        0
+    };
+    if marker_len > 0 {
+        let rest = &body[marker_len..];
+        if rest.is_empty() || rest.starts_with(' ') {
+            return Block::Item {
+                indent,
+                marker: &body[..marker_len],
+                text: rest.trim_start(),
+            };
+        }
+    }
+    Block::Paragraph
+}
+
+/// One line outside a fence and a table.
+fn block_line(src: &str) -> Line<'static> {
+    match kind(src) {
+        Block::Blank => Line::default(),
+        Block::Rule => styled("─".repeat(24), DIM),
+        Block::Heading {
+            level,
+            marker,
+            text,
+        } => {
+            let style = match level {
+                1 => Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                2 => Style::new().add_modifier(Modifier::BOLD),
+                _ => Style::new().add_modifier(Modifier::BOLD | Modifier::ITALIC),
+            };
+            // The marker is not underlined with the text.
+            let marker_style = style.remove_modifier(Modifier::UNDERLINED);
+            let mut spans = vec![Span::styled(format!("{marker} "), marker_style)];
+            spans.extend(inline(text, style));
+            Line::from(spans)
+        }
+        Block::Quote { depth, text } => {
+            let mut spans = vec![Span::styled(
+                "│ ".repeat(depth),
+                Style::new().fg(Color::Green),
+            )];
+            spans.extend(inline(text, Style::new().add_modifier(Modifier::ITALIC)));
+            Line::from(spans)
+        }
+        Block::Item {
+            indent,
+            marker,
+            text,
+        } => {
+            let shown = if marker.len() == 1 { "•" } else { marker };
+            let mut spans = vec![
+                Span::raw(indent.to_owned()),
+                Span::styled(format!("{shown} "), MARKER),
+            ];
+            spans.extend(inline(text, Style::new()));
+            Line::from(spans)
+        }
+        Block::Paragraph => {
+            let body = src.trim_start();
+            let mut spans = vec![Span::raw(src[..src.len() - body.len()].to_owned())];
+            spans.extend(inline(body, Style::new()));
+            Line::from(spans)
+        }
+    }
+}
+
+/// The text of one line with its emphasis, code and links styled and their markup dropped.
+/// A link shows its target after it unless the text is the target.
+fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut styles = vec![base];
+    // The open links' targets, each with the length of the text before it.
+    let mut links: Vec<(String, usize)> = Vec::new();
+    let mut shown = String::new();
+    let top = |styles: &Vec<Style>| *styles.last().unwrap_or(&base);
+    let escaped = escape_block_marker(text);
+    for ev in Parser::new_ext(&escaped, Options::ENABLE_STRIKETHROUGH) {
+        match ev {
+            Event::Start(tag) => {
+                let add = match tag {
+                    Tag::Strong => Style::new().add_modifier(Modifier::BOLD),
+                    Tag::Emphasis => Style::new().add_modifier(Modifier::ITALIC),
+                    Tag::Strikethrough => Style::new().add_modifier(Modifier::CROSSED_OUT),
+                    Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
+                        links.push((dest_url.into_string(), shown.len()));
+                        Style::new()
+                            .fg(Color::Blue)
+                            .add_modifier(Modifier::UNDERLINED)
+                    }
+                    _ => continue,
+                };
+                styles.push(top(&styles).patch(add));
+            }
+            Event::End(end) => match end {
+                TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough => {
+                    styles.pop();
+                }
+                TagEnd::Link | TagEnd::Image => {
+                    styles.pop();
+                    if let Some((url, from)) = links.pop()
+                        && shown[from..] != url
+                        && !url.is_empty()
+                    {
+                        push(
+                            &mut spans,
+                            &mut shown,
+                            &format!(" ({url})"),
+                            base.patch(DIM),
+                        );
+                    }
+                }
+                _ => {}
+            },
+            Event::Text(t) | Event::Html(t) | Event::InlineHtml(t) => {
+                push(&mut spans, &mut shown, &t, top(&styles));
+            }
+            Event::Code(t) => push(&mut spans, &mut shown, &t, top(&styles).patch(CODE)),
+            Event::SoftBreak | Event::HardBreak => push(&mut spans, &mut shown, " ", top(&styles)),
+            _ => {}
+        }
+    }
+    // Markup the parser keeps no text for, such as a link definition, is shown as written.
+    if shown.trim().is_empty() && !text.trim().is_empty() {
+        return vec![Span::styled(text.to_owned(), base)];
+    }
+    spans
+}
+
+/// `text` with a leading block marker (`#` to `######`, `>`, `-`, `+`, `*` or `1.`) escaped,
+/// so the inline parser keeps it as text rather than starting a heading, quote or list and
+/// dropping it.
+fn escape_block_marker(text: &str) -> std::borrow::Cow<'_, str> {
+    let ends = |rest: &str| rest.is_empty() || rest.starts_with([' ', '\t']);
+    let digits = text.chars().take_while(char::is_ascii_digit).count();
+    let hashes = text.chars().take_while(|c| *c == '#').count();
+    let at = if text.starts_with('>')
+        || (text.starts_with(['-', '+', '*']) && ends(&text[1..]))
+        || ((1..=6).contains(&hashes) && ends(&text[hashes..]))
+    {
+        Some(0)
+    } else if (1..=9).contains(&digits)
+        && text[digits..].starts_with(['.', ')'])
+        && ends(&text[digits + 1..])
+    {
+        Some(digits)
+    } else {
+        None
+    };
+    match at {
+        Some(i) => format!("{}\\{}", &text[..i], &text[i..]).into(),
+        None => text.into(),
+    }
+}
+
+/// One span of `text` in `style`, as a line.
+fn styled(text: impl Into<String>, style: Style) -> Line<'static> {
+    Line::from(Span::styled(text.into(), style))
+}
+
+fn push(spans: &mut Vec<Span<'static>>, shown: &mut String, t: &str, style: Style) {
+    shown.push_str(t);
+    spans.push(Span::styled(t.to_owned(), style));
+}
+
+/// The cells of a table row, without its outer pipes. A cell is split only at an unescaped
+/// pipe, and an escaped one is shown without its backslash.
+fn cells(src: &str) -> Vec<String> {
+    let t = src.trim();
+    let t = t.strip_prefix('|').unwrap_or(t);
+    let mut out = vec![String::new()];
+    let mut chars = t.chars();
+    while let Some(c) = chars.next() {
+        let cell = out.last_mut().expect("never empty");
+        match c {
+            '\\' => match chars.next() {
+                Some('|') => cell.push('|'),
+                Some(next) => {
+                    cell.push('\\');
+                    cell.push(next);
+                }
+                None => cell.push('\\'),
+            },
+            '|' => out.push(String::new()),
+            _ => cell.push(c),
+        }
+    }
+    // The closing pipe leaves an empty last cell.
+    if out.len() > 1 && t.ends_with('|') && out.last().is_some_and(String::is_empty) {
+        out.pop();
+    }
+    out.iter().map(|c| c.trim().to_owned()).collect()
+}
+
+/// Whether `src` is a table's delimiter row for a header of `n` cells, such as `|---|:-:|`.
+fn is_delimiter_row(src: &str, n: usize) -> bool {
+    let c = cells(src);
+    c.len() == n
+        && c.iter().all(|cell| {
+            let d = cell.trim_start_matches(':').trim_end_matches(':');
+            !d.is_empty() && d.chars().all(|ch| ch == '-')
+        })
+}
+
+/// A table's lines (header, delimiter row, then rows) as rows with their columns lined up;
+/// a row's last cell is not padded.
+fn table(lines: &[String]) -> Vec<Line<'static>> {
+    let rows: Vec<Vec<Vec<Span<'static>>>> = lines
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != 1)
+        .map(|(i, l)| {
+            let base = if i == 0 {
+                Style::new().add_modifier(Modifier::BOLD)
+            } else {
+                Style::new()
+            };
+            cells(l).iter().map(|c| inline(c, base)).collect()
+        })
+        .collect();
+    let width = |spans: &[Span<'_>]| spans.iter().map(|s| s.content.width()).sum::<usize>();
+    let ncols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let widths: Vec<usize> = (0..ncols)
+        .map(|c| {
+            rows.iter()
+                .filter_map(|r| r.get(c))
+                .map(|s| width(s))
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let sep = Span::styled(" │ ", DIM);
+    let mut out = Vec::new();
+    for (i, row) in rows.into_iter().enumerate() {
+        let mut spans = Vec::new();
+        let n = row.len();
+        for (c, (cell, w)) in row.into_iter().zip(&widths).enumerate() {
+            if c > 0 {
+                spans.push(sep.clone());
+            }
+            let pad = w - width(&cell);
+            spans.extend(cell);
+            if c + 1 < n && pad > 0 {
+                spans.push(Span::raw(" ".repeat(pad)));
+            }
+        }
+        out.push(Line::from(spans));
+        if i == 0 {
+            let rule: Vec<String> = widths.iter().map(|w| "─".repeat(*w)).collect();
+            out.push(styled(rule.join("─┼─"), DIM));
+        }
+    }
+    out
+}
+
+/// `line` broken into rows of at most `width` columns, each span keeping its style; a tab is
+/// four spaces and other control characters are dropped. An empty line is one empty row.
+pub fn wrap_line(line: &Line<'_>, width: u16) -> Vec<Line<'static>> {
+    let width = usize::from(width.max(1));
+    let mut out = Vec::new();
+    let mut row: Vec<Span<'static>> = Vec::new();
+    let mut used = 0;
+    for span in &line.spans {
+        let style = line.style.patch(span.style);
+        let mut buf = String::new();
+        for c in span
+            .content
+            .replace('\t', "    ")
+            .chars()
+            .filter(|c| !c.is_control())
+        {
+            let w = c.width().unwrap_or(0);
+            if used + w > width && used > 0 {
+                if !buf.is_empty() {
+                    row.push(Span::styled(std::mem::take(&mut buf), style));
+                }
+                out.push(Line::from(std::mem::take(&mut row)));
+                used = 0;
+            }
+            buf.push(c);
+            used += w;
+        }
+        if !buf.is_empty() {
+            row.push(Span::styled(buf, style));
+        }
+    }
+    out.push(Line::from(row));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plain(l: &Line<'_>) -> String {
+        l.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    /// The span holding `text` in `l`, which must be there.
+    fn span<'a>(l: &'a Line<'_>, text: &str) -> &'a Span<'a> {
+        l.spans
+            .iter()
+            .find(|s| s.content.contains(text))
+            .unwrap_or_else(|| panic!("no span with {text:?} in {l:?}"))
+    }
+
+    fn feed(md: &mut Markdown, src: &str) -> Vec<Line<'static>> {
+        src.lines().flat_map(|l| md.line(l)).collect()
+    }
+
+    #[test]
+    fn heading_and_list_render_styled() {
+        let mut md = Markdown::default();
+        let out = feed(
+            &mut md,
+            "# Plan\nSome **bold**, *soft* and `code`.\n- first [docs](https://x.dev)\n  2. nested\n> quoted",
+        );
+        let text: Vec<String> = out.iter().map(plain).collect();
+        assert_eq!(
+            text,
+            [
+                "# Plan",
+                "Some bold, soft and code.",
+                "• first docs (https://x.dev)",
+                "  2. nested",
+                "│ quoted",
+            ]
+        );
+        assert!(
+            span(&out[0], "Plan")
+                .style
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
+        let h1_marker = span(&out[0], "#").style.add_modifier;
+        assert!(h1_marker.contains(Modifier::BOLD) && !h1_marker.contains(Modifier::UNDERLINED));
+        assert!(
+            span(&out[1], "bold")
+                .style
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
+        assert!(
+            span(&out[1], "soft")
+                .style
+                .add_modifier
+                .contains(Modifier::ITALIC)
+        );
+        assert_eq!(span(&out[1], "code").style.fg, Some(Color::Cyan));
+        assert!(
+            span(&out[2], "docs")
+                .style
+                .add_modifier
+                .contains(Modifier::UNDERLINED)
+        );
+        assert_eq!(span(&out[3], "2.").style.fg, Some(Color::Cyan));
+        // A numbered heading, or a list marker inside a quote, keeps its marker.
+        let out = feed(
+            &mut md,
+            "## 1. Overview\n### 2) Setup\n> - quoted item\n> 1. quoted step\n| a |\n|---|\n| 3. cell |\n",
+        );
+        let out = [out, md.finish()].concat();
+        let text: Vec<String> = out.iter().map(plain).collect();
+        assert_eq!(
+            text[..4],
+            [
+                "## 1. Overview",
+                "### 2) Setup",
+                "│ - quoted item",
+                "│ 1. quoted step"
+            ]
+        );
+        assert!(text.iter().any(|t| t.contains("3. cell")), "{text:?}");
+    }
+
+    #[test]
+    fn fenced_code_is_highlighted() {
+        let mut md = Markdown::default();
+        let out = feed(&mut md, "```rust\nlet **x** = 1;\n```\nafter *it*");
+        let text: Vec<String> = out.iter().map(plain).collect();
+        // The code is shown as written, markdown in it left alone, between its fences.
+        assert_eq!(text, ["```rust", "let **x** = 1;", "```", "after it"]);
+        // Highlighted by its language, a block over two lines coloured across them.
+        assert!(out[1].spans.len() > 1, "{:?}", out[1]);
+        assert!(
+            out[1]
+                .spans
+                .iter()
+                .all(|s| matches!(s.style.fg, Some(Color::Rgb(..)))),
+            "{:?}",
+            out[1]
+        );
+        assert!(
+            span(&out[0], "rust")
+                .style
+                .add_modifier
+                .contains(Modifier::DIM)
+        );
+        assert!(
+            span(&out[3], "it")
+                .style
+                .add_modifier
+                .contains(Modifier::ITALIC)
+        );
+        let mut md = Markdown::default();
+        let comment = feed(&mut md, "```rust\n/* a\nb */ let x = 1;\n```");
+        let fg = |l: usize, t: &str| span(&comment[l], t).style.fg;
+        assert_eq!(fg(2, "b"), fg(1, "a"));
+        assert_ne!(fg(2, "let"), fg(2, "b"));
+        // A language it does not know, or none, takes the plain code colour.
+        let mut md = Markdown::default();
+        let unknown = feed(&mut md, "```zzqq\nlet x\n```");
+        assert_eq!(span(&unknown[1], "let").style.fg, Some(Color::Cyan));
+
+        // Still streaming: inside an unclosed fence, the half-typed line is code too.
+        let mut md = Markdown::default();
+        assert_eq!(feed(&mut md, "```\nfn a() {").len(), 2);
+        let live = md.preview("    *b");
+        assert_eq!(plain(&live[0]), "    *b");
+        assert_eq!(live[0].spans[0].style.fg, Some(Color::Cyan));
+        // The block ends with the fence still open: what came is kept, and the next block
+        // starts outside it.
+        assert!(md.finish().is_empty());
+        assert_eq!(plain(&feed(&mut md, "*x*")[0]), "x");
+    }
+
+    #[test]
+    fn half_typed_table_is_held_back() {
+        let mut md = Markdown::default();
+        assert_eq!(plain(&feed(&mut md, "Results:")[0]), "Results:");
+        // The header, its rule and a row commit nothing: the columns are not known yet.
+        assert!(feed(&mut md, "| name | n |\n|---|--:|\n| alpha | 1 |").is_empty());
+        assert!(md.holding());
+        // The live tail shows the table so far, and the row being typed.
+        let live: Vec<String> = md.preview("| be").iter().map(plain).collect();
+        assert_eq!(live, ["name  │ n", "──────┼──", "alpha │ 1", "| be"]);
+        // The blank line ends it: the whole table commits, its columns fitted to every row.
+        let out = feed(&mut md, "| beta-long | 22 |\n\nnext");
+        let text: Vec<String> = out.iter().map(plain).collect();
+        assert_eq!(
+            text,
+            [
+                "name      │ n",
+                "──────────┼───",
+                "alpha     │ 1",
+                "beta-long │ 22",
+                "",
+                "next",
+            ]
+        );
+        assert!(
+            span(&out[0], "name")
+                .style
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
+        assert!(!md.holding());
+
+        // A line with a pipe that turns out not to start a table is shown as written.
+        let mut md = Markdown::default();
+        assert!(feed(&mut md, "use a | b").is_empty());
+        let text: Vec<String> = feed(&mut md, "here").iter().map(plain).collect();
+        assert_eq!(text, ["use a | b", "here"]);
+
+        // The block ending flushes a table cut off without a blank line.
+        let mut md = Markdown::default();
+        assert!(feed(&mut md, "a | b\n- | -\n1 | 2").is_empty());
+        let text: Vec<String> = md.finish().iter().map(plain).collect();
+        assert_eq!(text, ["a │ b", "──┼──", "1 │ 2"]);
+    }
+
+    /// An escaped pipe stays in its cell, shown without the escape.
+    #[test]
+    fn escaped_pipes_stay_in_their_cell() {
+        let mut md = Markdown::default();
+        assert!(
+            feed(
+                &mut md,
+                "| op | means |\n|---|---|\n| `a \\| b` | either \\| or |"
+            )
+            .is_empty()
+        );
+        let text: Vec<String> = md.finish().iter().map(plain).collect();
+        assert_eq!(
+            text,
+            [
+                "op    │ means",
+                "──────┼────────────",
+                "a | b │ either | or"
+            ]
+        );
+    }
+
+    /// A line that starts a new block ends the table above it, though it has a pipe.
+    #[test]
+    fn a_new_block_ends_a_table() {
+        let mut md = Markdown::default();
+        let out = feed(
+            &mut md,
+            "| a | b |\n|---|---|\n| 1 | 2 |\n# Left | Right\n| c | d |\n|---|---|\n- one | two",
+        );
+        let text: Vec<String> = [out, md.finish()].concat().iter().map(plain).collect();
+        assert_eq!(
+            text,
+            [
+                "a │ b",
+                "──┼──",
+                "1 │ 2",
+                "# Left | Right",
+                "c │ d",
+                "──┼──",
+                "• one | two"
+            ]
+        );
+    }
+
+    /// Hashes that would start a heading of any level stay in a cell or a heading's text.
+    #[test]
+    fn heading_marks_of_every_length_stay_as_text() {
+        let mut md = Markdown::default();
+        let out = feed(&mut md, "# ## title\n| h |\n|---|\n| ### cell |\n");
+        let text: Vec<String> = [out, md.finish()].concat().iter().map(plain).collect();
+        assert_eq!(text, ["# ## title", "h", "────────", "### cell"]);
+    }
+
+    #[test]
+    fn styled_lines_wrap_keeping_their_style() {
+        let line = Line::from(vec![
+            Span::raw("ab"),
+            Span::styled("cdef", Style::new().fg(Color::Cyan)),
+        ]);
+        let rows = wrap_line(&line, 3);
+        let text: Vec<String> = rows.iter().map(plain).collect();
+        assert_eq!(text, ["abc", "def"]);
+        assert_eq!(rows[1].spans[0].style.fg, Some(Color::Cyan));
+        assert_eq!(wrap_line(&Line::default(), 3).len(), 1);
+    }
+}

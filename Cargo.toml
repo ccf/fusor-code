@@ -37,6 +37,8 @@ grep-regex = "0.1.14"
 grep-searcher = "0.1.17"
 ignore = "0.4.34"
 libc = "0.2.191"
+# The TUI's markdown: only the parser, not the HTML writer or the command-line tool.
+pulldown-cmark = { version = "0.13.6", default-features = false }
 # Scrolling regions: inserting finished lines above the inline viewport never clears the
 # screen or asks the terminal where its cursor is (a query that races the key reader).
 ratatui = { version = "0.30.2", features = ["scrolling-regions"] }

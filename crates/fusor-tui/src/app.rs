@@ -171,7 +171,7 @@ impl App {
             KeyCode::Char('u') if ctrl => self.editor.clear_to_start(),
             KeyCode::Char('o') if ctrl => {
                 let rows = self.tools.toggle();
-                self.transcript.rows(rows);
+                self.transcript.aside(rows);
             }
             KeyCode::Char(c) if !ctrl => self.editor.insert(c),
             // Where the terminal reports it.

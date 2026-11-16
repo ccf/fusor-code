@@ -9,6 +9,7 @@ mod chat_inbox;
 mod diff;
 mod editor;
 mod highlight;
+mod markdown;
 mod render;
 mod tool_rows;
 mod transcript;
