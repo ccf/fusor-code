@@ -27,14 +27,14 @@ use super::*;
 
 const MODEL: &str = "claude-opus-5-5";
 
-struct Env {
+pub(crate) struct Env {
     _tmp: TempDir,
-    base: PathBuf,
-    root: PathBuf,
-    store: Arc<SessionStore>,
+    pub(crate) base: PathBuf,
+    pub(crate) root: PathBuf,
+    pub(crate) store: Arc<SessionStore>,
 }
 
-fn env() -> Env {
+pub(crate) fn env() -> Env {
     let tmp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(tmp.path()).unwrap();
     let root = base.join("project");
@@ -71,7 +71,11 @@ fn prices() -> PriceTable {
     }
 }
 
-fn launch(e: &Env, provider: Arc<dyn Provider>, scanner: Option<Arc<Scanner>>) -> TuiLaunch {
+pub(crate) fn launch(
+    e: &Env,
+    provider: Arc<dyn Provider>,
+    scanner: Option<Arc<Scanner>>,
+) -> TuiLaunch {
     let (approver, requests) = fusor_agent::ChannelApprover::new();
     let deps = SessionDeps {
         provider,
@@ -140,21 +144,24 @@ fn launch(e: &Env, provider: Arc<dyn Provider>, scanner: Option<Arc<Scanner>>) -
     }
 }
 
-fn chat(launch: TuiLaunch) -> Chat<TestBackend> {
+pub(crate) fn chat(launch: TuiLaunch) -> Chat<TestBackend> {
     match Chat::start(launch, TestBackend::new(80, 30), false) {
         Ok(c) => c,
         Err((code, msg)) => panic!("start failed ({code}): {msg}"),
     }
 }
 
-fn text(s: &str) -> ContentBlock {
+pub(crate) fn text(s: &str) -> ContentBlock {
     ContentBlock::Text {
         text: s.into(),
         extra: Map::new(),
     }
 }
 
-fn turn(blocks: Vec<ContentBlock>, stop: StopReason) -> Result<ScriptedTurn, ProviderError> {
+pub(crate) fn turn(
+    blocks: Vec<ContentBlock>,
+    stop: StopReason,
+) -> Result<ScriptedTurn, ProviderError> {
     Ok(ScriptedTurn {
         message: Message {
             role: Role::Assistant,
@@ -169,7 +176,7 @@ fn turn(blocks: Vec<ContentBlock>, stop: StopReason) -> Result<ScriptedTurn, Pro
     })
 }
 
-fn end(s: &str) -> Result<ScriptedTurn, ProviderError> {
+pub(crate) fn end(s: &str) -> Result<ScriptedTurn, ProviderError> {
     turn(vec![text(s)], StopReason::EndTurn)
 }
 
@@ -188,7 +195,7 @@ fn rows(buf: &ratatui::buffer::Buffer) -> Vec<String> {
 }
 
 impl Chat<TestBackend> {
-    fn type_str(&mut self, s: &str) {
+    pub(crate) fn type_str(&mut self, s: &str) {
         for c in s.chars() {
             self.on_event(Event::Key(KeyEvent::new(
                 KeyCode::Char(c),
@@ -197,7 +204,7 @@ impl Chat<TestBackend> {
         }
     }
 
-    fn send(&mut self, s: &str) {
+    pub(crate) fn send(&mut self, s: &str) {
         self.type_str(s);
         self.on_event(Event::Key(KeyEvent::new(
             KeyCode::Enter,
@@ -207,27 +214,41 @@ impl Chat<TestBackend> {
     }
 
     /// Applies the session's live events, drawing after each, until `done` holds.
-    async fn pump_until(&mut self, done: impl Fn(&mut Self) -> bool) {
+    pub(crate) async fn pump_until(&mut self, done: impl Fn(&mut Self) -> bool) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             self.draw().unwrap();
             if done(self) {
                 return;
             }
-            match tokio::time::timeout_at(deadline, self.live.recv()).await {
-                Ok(Some(ev)) => self.app.on_live(ev),
+            if self.app.approvals.prune() {
+                continue;
+            }
+            let step = tokio::time::timeout_at(deadline, async {
+                tokio::select! {
+                    ev = self.live.recv() => ev.map(Step::Live),
+                    Some(r) = recv(&mut self.requests) => Some(Step::Ask(r)),
+                    // A withdrawn ask is noticed on the next pass.
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => Some(Step::Again),
+                }
+            })
+            .await;
+            match step {
+                Ok(Some(Step::Live(ev))) => self.app.on_live(ev),
+                Ok(Some(Step::Ask((req, tx)))) => self.app.on_request(req, tx),
+                Ok(Some(Step::Again)) => {}
                 Ok(None) => panic!("the session ended first:\n{}", self.screen()),
                 Err(_) => panic!("timed out:\n{}", self.screen()),
             }
         }
     }
 
-    async fn idle(&mut self) {
+    pub(crate) async fn idle(&mut self) {
         self.pump_until(|c| !c.app.busy).await;
     }
 
     /// The rows above the live region, the scrollback's included.
-    fn committed(&mut self) -> Vec<String> {
+    pub(crate) fn committed(&mut self) -> Vec<String> {
         let top = usize::from(self.term.get_frame().area().y);
         let backend = self.term.backend();
         let mut out = rows(backend.scrollback());
@@ -235,12 +256,12 @@ impl Chat<TestBackend> {
         out
     }
 
-    fn live_region(&mut self) -> String {
+    pub(crate) fn live_region(&mut self) -> String {
         let top = usize::from(self.term.get_frame().area().y);
         rows(self.term.backend().buffer())[top..].join("\n")
     }
 
-    fn screen(&mut self) -> String {
+    pub(crate) fn screen(&mut self) -> String {
         let mut all = self.committed().join("\n");
         all.push_str("\n----\n");
         all.push_str(&self.live_region());
@@ -248,7 +269,7 @@ impl Chat<TestBackend> {
     }
 
     /// Quits and runs the chat to its end.
-    async fn quit(mut self) -> Ended {
+    pub(crate) async fn quit(mut self) -> Ended {
         self.send("/quit");
         tokio::time::timeout(
             Duration::from_secs(10),
@@ -259,7 +280,13 @@ impl Chat<TestBackend> {
     }
 }
 
-fn has(lines: &[String], s: &str) -> bool {
+enum Step {
+    Live(LiveEvent),
+    Ask((ApprovalRequest, oneshot::Sender<Answered>)),
+    Again,
+}
+
+pub(crate) fn has(lines: &[String], s: &str) -> bool {
     lines.iter().any(|l| l.contains(s))
 }
 

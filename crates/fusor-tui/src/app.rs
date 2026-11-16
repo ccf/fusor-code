@@ -3,12 +3,14 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use fusor_agent::{LiveEvent, Pause, check_input};
+use fusor_agent::{Answer, Answered, ApprovalRequest, LiveEvent, Pause, check_input};
 use fusor_secrets::Scanner;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
+use crate::approvals::{ApprovalQueue, lasting_choice, quiet_long_enough, subject};
 use crate::chat_inbox::UserInput;
 use crate::editor::Editor;
 use crate::transcript::{Transcript, tool_label};
@@ -19,6 +21,18 @@ pub enum Action {
     None,
     /// Stop the session now: Ctrl+C while it works.
     Cancel,
+}
+
+/// How far the person is in answering the prompt on screen.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum PromptInput {
+    /// Nothing chosen yet.
+    #[default]
+    Choosing,
+    /// No is chosen: Enter sends it, Tab adds a comment.
+    No,
+    /// No, with a comment being typed.
+    Comment(Editor),
 }
 
 /// The chat's state.
@@ -36,6 +50,14 @@ pub struct App {
     pub quitting: bool,
     /// The status line's fixed part: model, effort and delegation.
     pub status: String,
+    /// The approval prompts, the oldest on screen.
+    pub approvals: ApprovalQueue,
+    /// How the person is answering the prompt on screen.
+    pub prompt: PromptInput,
+    /// When the person last pressed a key.
+    last_key: Option<Instant>,
+    /// Ring the terminal's bell at the next draw.
+    pub bell: bool,
     scanner: Option<Arc<Scanner>>,
     user: mpsc::UnboundedSender<UserInput>,
     cwd: PathBuf,
@@ -56,6 +78,10 @@ impl App {
             queued: Default::default(),
             quitting: false,
             status,
+            approvals: ApprovalQueue::default(),
+            prompt: PromptInput::default(),
+            last_key: None,
+            bell: false,
             scanner,
             user,
             cwd,
@@ -66,12 +92,17 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return Action::None;
         }
+        self.last_key = Some(Instant::now());
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if self.busy && ctrl && key.code == KeyCode::Char('c') {
+            return Action::Cancel;
+        }
+        if self.approvals.current().is_some() {
+            self.prompt_key(key, ctrl);
+            return Action::None;
+        }
         match key.code {
             KeyCode::Char('c') if ctrl => {
-                if self.busy {
-                    return Action::Cancel;
-                }
                 if self.editor.is_empty() {
                     self.quit();
                 } else {
@@ -100,9 +131,117 @@ impl App {
         Action::None
     }
 
+    /// An approval request: queued, and shown when it is the oldest. The bell rings when a
+    /// prompt appears and the person has not typed for a while.
+    pub fn on_request(&mut self, req: ApprovalRequest, waiter: oneshot::Sender<Answered>) {
+        if self.approvals.push(req, waiter) && quiet_long_enough(self.last_key, Instant::now()) {
+            self.bell = true;
+        }
+    }
+
+    /// Writes the prompt on screen in full above the live region, once, for a prompt too tall
+    /// for it.
+    pub fn announce_prompt(&mut self) {
+        let Some(req) = self.approvals.current() else {
+            return;
+        };
+        let card = vec![
+            format!(
+                "{} asks to run {}:",
+                crate::approvals::asker_label(&req.asker),
+                req.tool
+            ),
+            subject(req),
+            format!("why: {}", req.reason),
+            format!("in: {}", req.cwd.display()),
+        ];
+        if self.approvals.announce() {
+            self.transcript.prompt_card(&card);
+        }
+    }
+
+    /// A key while a prompt is on screen: `y` Yes, `a` Yes and don't ask again (a command
+    /// only), `n` picks No, which Enter sends and Tab adds a comment to, and Esc denies.
+    fn prompt_key(&mut self, key: KeyEvent, ctrl: bool) {
+        if let PromptInput::Comment(editor) = &mut self.prompt {
+            match key.code {
+                KeyCode::Enter => {
+                    let comment = editor.text().trim().to_owned();
+                    if let Some(scanner) = &self.scanner
+                        && let Err(e) = check_input(scanner, &comment)
+                    {
+                        self.notice = Some(format!("not sent: {e}"));
+                        return;
+                    }
+                    let comment = (!comment.is_empty()).then_some(comment);
+                    self.answer(Answer::No { comment });
+                }
+                KeyCode::Esc => self.prompt = PromptInput::No,
+                KeyCode::Char('u') if ctrl => editor.clear_to_start(),
+                KeyCode::Char(c) if !ctrl => editor.insert(c),
+                KeyCode::Backspace => editor.backspace(),
+                KeyCode::Delete => editor.delete(),
+                KeyCode::Left => editor.left(),
+                KeyCode::Right => editor.right(),
+                KeyCode::Home => editor.home(),
+                KeyCode::End => editor.end(),
+                _ => {}
+            }
+            return;
+        }
+        if ctrl {
+            return;
+        }
+        match key.code {
+            KeyCode::Char('y' | 'Y') => self.answer(Answer::Yes),
+            KeyCode::Char('a' | 'A') => {
+                if let Some(scope) = self.approvals.current().and_then(lasting_choice) {
+                    self.answer(Answer::YesRule { scope });
+                }
+            }
+            KeyCode::Char('n' | 'N') => self.prompt = PromptInput::No,
+            KeyCode::Tab => self.prompt = PromptInput::Comment(Editor::default()),
+            KeyCode::Enter if self.prompt == PromptInput::No => {
+                self.answer(Answer::No { comment: None });
+            }
+            KeyCode::Esc => self.answer(Answer::No { comment: None }),
+            _ => {}
+        }
+    }
+
+    /// Answers the prompt on screen, and notes the answer under it in the transcript.
+    fn answer(&mut self, answer: Answer) {
+        self.prompt = PromptInput::Choosing;
+        self.notice = None;
+        let note = match &answer {
+            Answer::Yes => "↳ allowed".to_owned(),
+            Answer::YesRule { .. } => "↳ allowed, and not asked again".to_owned(),
+            Answer::No { comment: None } => "↳ denied".to_owned(),
+            Answer::No { comment: Some(c) } => format!("↳ denied: {c}"),
+        };
+        if let Some(req) = self.approvals.answer(answer) {
+            self.transcript.note(&format!(
+                "{note} · {} {}",
+                req.tool,
+                first_line(&subject(&req))
+            ));
+        }
+    }
+
     /// Pasted text goes into the editor as typed text, its newlines kept; nothing is sent.
+    /// Into a prompt's comment it goes on one line.
     pub fn on_paste(&mut self, text: &str) {
-        for c in text.replace("\r\n", "\n").replace('\r', "\n").chars() {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        if let PromptInput::Comment(editor) = &mut self.prompt {
+            text.chars()
+                .map(|c| if c == '\n' { ' ' } else { c })
+                .for_each(|c| editor.insert(c));
+            return;
+        }
+        if self.approvals.current().is_some() {
+            return;
+        }
+        for c in text.chars() {
             self.editor.insert(c);
         }
     }
@@ -188,6 +327,14 @@ impl App {
 
     /// The status line's text.
     pub fn status_line(&self) -> String {
+        if self.approvals.current().is_some() {
+            let keys = match self.prompt {
+                PromptInput::Choosing => "waiting for your answer",
+                PromptInput::No => "No: Enter sends it · Tab adds a comment",
+                PromptInput::Comment(_) => "type why, Enter sends · Esc goes back",
+            };
+            return format!("{keys} · {}", self.status);
+        }
         let state = match (self.quitting, self.busy) {
             (true, true) => "quitting after this turn",
             (true, false) => "quitting",
@@ -196,4 +343,8 @@ impl App {
         };
         format!("{state} · {}", self.status)
     }
+}
+
+fn first_line(s: &str) -> &str {
+    s.lines().next().unwrap_or("")
 }

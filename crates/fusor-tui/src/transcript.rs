@@ -18,6 +18,8 @@ pub enum Kind {
     ToolErr,
     /// Something Fusor says, such as how the session ended.
     Note,
+    /// An approval prompt written out in full.
+    Prompt,
     Blank,
 }
 
@@ -128,6 +130,19 @@ impl Transcript {
     pub fn note(&mut self, text: &str) {
         self.finish_tail();
         self.push(Row::new(Kind::Note, text));
+    }
+
+    /// An approval prompt in full: its lines, the first a heading.
+    pub fn prompt_card(&mut self, lines: &[String]) {
+        self.finish_tail();
+        for (i, l) in lines.iter().enumerate() {
+            let text = if i == 0 {
+                format!("? {l}")
+            } else {
+                format!("  {l}")
+            };
+            self.push(Row::new(Kind::Prompt, text));
+        }
     }
 
     /// Commits everything still live: the tail, and running tool calls as unfinished.
