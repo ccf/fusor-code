@@ -12,6 +12,9 @@ use crate::transcript::{Kind, Row};
 /// The most diff lines shown; the rest are counted.
 pub const DIFF_CAP: usize = 200;
 
+/// The line a V4A diff may end a hunk with, which the patch tool skips.
+const EOF_MARKER: &str = "*** End of File";
+
 /// Lines of context kept around each change.
 const CONTEXT: usize = 3;
 
@@ -80,12 +83,14 @@ pub fn for_call(
             let (old, new) = (field("old_string")?, field("new_string")?);
             let all = input.get("replace_all").and_then(Value::as_bool) == Some(true);
             // Against the whole file where it is known, for its real line numbers.
-            let lines = match before {
-                Some(b) if !old.is_empty() && b.contains(old) => {
+            // Matched as the tool matches, CRLF files included.
+            let matched = before.map(|b| (b, fusor_tools::edit_strings(b, old, new)));
+            let lines = match matched {
+                Some((b, (old, new))) if !old.is_empty() && b.contains(&old) => {
                     let after = if all {
-                        b.replace(old, new)
+                        b.replace(&old, &new)
                     } else {
-                        b.replacen(old, new, 1)
+                        b.replacen(&old, &new, 1)
                     };
                     unified(b, &after)
                 }
@@ -105,6 +110,7 @@ pub fn for_call(
                 "create_file" => {
                     let content: String = diff
                         .lines()
+                        .filter(|l| *l != EOF_MARKER)
                         .map(|l| format!("{}\n", l.strip_prefix('+').unwrap_or(l)))
                         .collect();
                     unified(before.unwrap_or(""), &content)
@@ -154,7 +160,7 @@ fn v4a(diff: &str) -> Vec<DiffLine> {
         text: text.to_owned(),
     };
     let mut out = Vec::new();
-    for l in diff.lines() {
+    for l in diff.lines().filter(|l| *l != EOF_MARKER) {
         if l.starts_with("@@") {
             if !out.is_empty() {
                 out.push(line(Change::Gap, ""));
@@ -276,6 +282,30 @@ mod tests {
         assert_eq!(
             texts(&rows("a.py", &lines).0),
             ["    x = 1", "   -y = 2", "   +y = 3"]
+        );
+    }
+
+    #[test]
+    fn apply_patch_skips_the_end_of_file_marker() {
+        let create =
+            json!({"type": "create_file", "path": "a.py", "diff": "+x = 1\n*** End of File\n"});
+        let (_, lines) = for_call("apply_patch", &create, None).unwrap();
+        assert_eq!(texts(&rows("a.py", &lines).0), ["  1 +x = 1"]);
+        let update = json!({"type": "update_file", "path": "a.py", "diff": "@@\n-y = 2\n+y = 3\n*** End of File\n"});
+        let (_, lines) = for_call("apply_patch", &update, Some("y = 2\n")).unwrap();
+        assert_eq!(texts(&rows("a.py", &lines).0), ["   -y = 2", "   +y = 3"]);
+    }
+
+    /// An `Edit` written with `\n` against a CRLF file matches as the tool does, so the
+    /// preview has the file's line numbers and context.
+    #[test]
+    fn edit_of_a_crlf_file_previews_in_place() {
+        let before = "a\r\nb\r\nc\r\n";
+        let input = json!({"file_path": "x.txt", "old_string": "b\n", "new_string": "B\n"});
+        let (_, lines) = for_call("Edit", &input, Some(before)).unwrap();
+        assert_eq!(
+            texts(&rows("x.txt", &lines).0),
+            ["  1  a", "  2 -b", "  2 +B", "  3  c"]
         );
     }
 
