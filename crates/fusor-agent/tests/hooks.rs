@@ -2308,6 +2308,7 @@ async fn request_holding_a_known_value_is_refused() {
         max_tokens: 100,
         effort: Effort::Medium,
         cache_ttl: CacheTtl::OneHour,
+        session_key: None,
     };
     let mut in_system = base.clone();
     in_system.system = vec![SystemBlock {

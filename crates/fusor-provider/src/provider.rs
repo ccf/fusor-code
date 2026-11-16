@@ -25,6 +25,9 @@ pub struct ModelRequest {
     pub max_tokens: u32,
     pub effort: Effort,
     pub cache_ttl: CacheTtl,
+    /// A stable key for the conversation, set by the session to its id. OpenAI sends it
+    /// as `prompt_cache_key`; Anthropic ignores it.
+    pub session_key: Option<String>,
 }
 
 /// One item of a streamed response.

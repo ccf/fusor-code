@@ -1,7 +1,7 @@
 //! The Anthropic Messages API client.
 
 mod request;
-mod sse;
+pub(crate) mod sse;
 
 use std::time::Duration;
 

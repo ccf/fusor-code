@@ -34,16 +34,17 @@ fn invalid(message: impl Into<String>) -> ProviderError {
 
 /// Splits a byte stream into SSE events and yields each event's `data`.
 ///
-/// Only `data` fields matter: every Messages API event repeats its type inside the JSON.
+/// Only `data` fields matter: every Messages API and Responses API event repeats its type
+/// inside the JSON.
 /// An event still incomplete when the bytes end is discarded, as the SSE spec requires.
 #[derive(Default)]
-struct Decoder {
+pub(crate) struct Decoder {
     buf: Vec<u8>,
     data: Option<String>,
 }
 
 impl Decoder {
-    fn push(&mut self, chunk: &[u8]) -> Result<Vec<String>, ProviderError> {
+    pub(crate) fn push(&mut self, chunk: &[u8]) -> Result<Vec<String>, ProviderError> {
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
         while let Some(end) = self.buf.iter().position(|&b| b == b'\n') {

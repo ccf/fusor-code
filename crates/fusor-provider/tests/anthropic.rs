@@ -58,6 +58,7 @@ fn req(effort: Effort, ttl: CacheTtl) -> ModelRequest {
         max_tokens: 64000,
         effort,
         cache_ttl: ttl,
+        session_key: None,
     }
 }
 
@@ -537,6 +538,7 @@ fn live_request(effort: Effort, messages: Vec<Message>) -> ModelRequest {
         max_tokens: 2048,
         effort,
         cache_ttl: CacheTtl::OneHour,
+        session_key: None,
     }
 }
 
@@ -655,6 +657,7 @@ fn mid_conversation_system_request() -> ModelRequest {
         max_tokens: 256,
         effort: Effort::Low,
         cache_ttl: CacheTtl::FiveMinutes,
+        session_key: None,
     }
 }
 

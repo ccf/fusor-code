@@ -135,3 +135,112 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     let v = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
     v.parse::<u64>().ok().map(Duration::from_secs)
 }
+
+/// The 429 codes the error-codes guide lists for billing limits a retry cannot fix.
+/// Source: https://developers.openai.com/api/docs/guides/error-codes (checked 2026-11-15).
+const OPENAI_SPEND_CODES: [&str; 3] = [
+    "organization_spend_limit_exceeded",
+    "project_spend_limit_exceeded",
+    "organization_usage_limit_exceeded",
+];
+
+/// Classifies an OpenAI error. `status` is the HTTP status, or `None` for an error that
+/// arrived mid-stream (an `error` event or a `response.failed` response) or had no HTTP
+/// response at all. `body` is the `{"error":{"message","type","param","code"}}` envelope,
+/// the stream event's data, or any text describing the failure.
+///
+/// `error.code` decides first, then `error.type` (the guide says billing errors may
+/// carry only `type: insufficient_quota`), then the status. With none of them, the
+/// request was cut off: `Dropped`. `model_not_found` and `context_length_exceeded` are
+/// the codes the API sends for an unknown model and an over-long input; the guide does
+/// not list them.
+/// Source: https://developers.openai.com/api/docs/guides/error-codes (checked 2026-11-15).
+pub fn classify_openai(status: Option<u16>, headers: &HeaderMap, body: &str) -> ErrorClass {
+    let (code, kind) = openai_code(body);
+    let rate_limited = || ErrorClass::RateLimited {
+        retry_after: openai_retry_after(headers),
+    };
+    match code.as_deref() {
+        Some("insufficient_quota" | "credit_balance_exhausted") => {
+            return ErrorClass::CreditsExhausted;
+        }
+        Some(c) if OPENAI_SPEND_CODES.contains(&c) => return ErrorClass::SpendCap,
+        Some("context_length_exceeded") => return ErrorClass::ContextOverflow,
+        Some("model_not_found") => return ErrorClass::RetiredModel,
+        Some("invalid_api_key") => return ErrorClass::Auth,
+        Some("rate_limit_exceeded" | "slow_down") => return rate_limited(),
+        Some("server_error" | "server_is_overloaded") => return ErrorClass::Overloaded,
+        _ => {}
+    }
+    if kind.as_deref() == Some("insufficient_quota") {
+        return ErrorClass::CreditsExhausted;
+    }
+    match status {
+        Some(429) => rate_limited(),
+        Some(401 | 403) => ErrorClass::Auth,
+        Some(404) => ErrorClass::RetiredModel,
+        Some(500..=599) => ErrorClass::Overloaded,
+        Some(_) => ErrorClass::Invalid,
+        None if code.is_some() || kind.is_some() => ErrorClass::Invalid,
+        None => ErrorClass::Dropped,
+    }
+}
+
+/// The error's `code` and `type`, from an HTTP error envelope (`error`), a failed
+/// response (`response.error`) or a stream `error` event (top level, where `type` names
+/// the event and is not returned).
+fn openai_code(body: &str) -> (Option<String>, Option<String>) {
+    let Ok(v) = serde_json::from_str::<Value>(body) else {
+        return (None, None);
+    };
+    let text = |v: &Value| v.as_str().map(str::to_owned);
+    for error in [&v["error"], &v["response"]["error"]] {
+        if error.is_object() {
+            return (text(&error["code"]), text(&error["type"]));
+        }
+    }
+    (text(&v["code"]), None)
+}
+
+/// How long a 429 asks to wait: `retry-after` in seconds when sent, else the longer of
+/// the `x-ratelimit-reset-requests` and `x-ratelimit-reset-tokens` durations (`1s`,
+/// `6m0s`, `20ms`).
+fn openai_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    retry_after(headers).or_else(|| {
+        ["x-ratelimit-reset-requests", "x-ratelimit-reset-tokens"]
+            .into_iter()
+            .filter_map(|h| headers.get(h)?.to_str().ok().and_then(go_duration))
+            .max()
+    })
+}
+
+/// Parses a duration written as number-and-unit pairs (`h`, `m`, `s`, `ms`), such as
+/// `1h2m3.5s` or `20ms`.
+fn go_duration(s: &str) -> Option<Duration> {
+    let mut rest = s.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let mut total = 0f64;
+    while !rest.is_empty() {
+        let end = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        let n: f64 = rest[..end].parse().ok()?;
+        rest = &rest[end..];
+        let (scale, len) = if rest.starts_with("ms") {
+            (0.001, 2)
+        } else if rest.starts_with('h') {
+            (3600.0, 1)
+        } else if rest.starts_with('m') {
+            (60.0, 1)
+        } else if rest.starts_with('s') {
+            (1.0, 1)
+        } else {
+            return None;
+        };
+        total += n * scale;
+        rest = &rest[len..];
+    }
+    Duration::try_from_secs_f64(total).ok()
+}

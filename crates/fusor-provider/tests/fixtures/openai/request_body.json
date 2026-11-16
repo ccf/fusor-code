@@ -1,0 +1,22 @@
+{
+  "model": "gpt-6-luna",
+  "instructions": "You are Fusor.\n\nProject instructions.",
+  "input": [
+    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Read src/main.rs"}]},
+    {"id": "rs_1", "type": "reasoning", "summary": [], "encrypted_content": "gAAAAB-enc-1/+=="},
+    {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Reading the file.", "annotations": []}], "id": "msg_1", "status": "completed"},
+    {"type": "function_call", "call_id": "call_1", "name": "read", "arguments": "{\"path\":\"src/main.rs\"}", "id": "fc_1"},
+    {"type": "function_call_output", "call_id": "call_1", "output": "fn main() {}"},
+    {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Rules for src/ now apply."}]}
+  ],
+  "tools": [
+    {"type": "function", "name": "read", "description": "The read tool.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}, "strict": false},
+    {"type": "function", "name": "write", "description": "The write tool.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}, "strict": false}
+  ],
+  "max_output_tokens": 64000,
+  "reasoning": {"effort": "max"},
+  "store": false,
+  "include": ["reasoning.encrypted_content"],
+  "stream": true,
+  "prompt_cache_key": "sess-1"
+}

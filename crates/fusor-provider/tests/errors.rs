@@ -510,6 +510,7 @@ fn request() -> ModelRequest {
         max_tokens: 1024,
         effort: Effort::Medium,
         cache_ttl: CacheTtl::OneHour,
+        session_key: None,
     }
 }
 

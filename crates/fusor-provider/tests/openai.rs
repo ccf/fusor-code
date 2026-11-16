@@ -1,0 +1,530 @@
+//! The OpenAI Responses provider, against hand-written SSE fixtures in the documented
+//! shapes served by a mock server. No test calls the live API.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use fusor_protocol::{
+    CacheTtl, ContentBlock, Effort, ErrorClass, Message, ModelRef, ProviderId, Role, StopReason,
+    ToolSpec, Usage,
+};
+use fusor_provider::errors::classify_openai;
+use fusor_provider::openai::{OpenAiProvider, effort_for};
+use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table, turn_cost};
+use fusor_provider::{ModelRequest, Provider, ProviderError, StreamEvent, SystemBlock};
+use futures::StreamExt;
+use reqwest::header::{HeaderMap, HeaderValue};
+use rust_decimal::Decimal;
+use secrecy::SecretString;
+use serde_json::{Map, Value, json};
+use url::Url;
+use wiremock::matchers::{header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const TEST_KEY: &str = "test-openai-key";
+
+fn fixture(name: &str) -> String {
+    let p: PathBuf = [env!("CARGO_MANIFEST_DIR"), "tests/fixtures/openai", name]
+        .iter()
+        .collect();
+    std::fs::read_to_string(p).unwrap()
+}
+
+fn text(s: &str) -> ContentBlock {
+    ContentBlock::Text {
+        text: s.to_owned(),
+        extra: Map::new(),
+    }
+}
+
+fn msg(role: Role, content: Vec<ContentBlock>) -> Message {
+    Message { role, content }
+}
+
+fn tool(name: &str) -> ToolSpec {
+    ToolSpec {
+        name: name.to_owned(),
+        description: format!("The {name} tool."),
+        input_schema: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
+    }
+}
+
+fn req(messages: Vec<Message>) -> ModelRequest {
+    ModelRequest {
+        model: "gpt-6-luna".to_owned(),
+        system: vec![
+            SystemBlock {
+                text: "You are Fusor.".to_owned(),
+                cache: false,
+            },
+            SystemBlock {
+                text: "Project instructions.".to_owned(),
+                cache: true,
+            },
+        ],
+        messages,
+        tools: vec![tool("read"), tool("write")],
+        max_tokens: 64000,
+        effort: Effort::Max,
+        cache_ttl: CacheTtl::OneHour,
+        session_key: Some("sess-1".to_owned()),
+    }
+}
+
+fn first_user() -> Message {
+    msg(Role::User, vec![text("Read src/main.rs")])
+}
+
+fn tool_result() -> Message {
+    msg(
+        Role::User,
+        vec![ContentBlock::ToolResult {
+            tool_use_id: "call_1".to_owned(),
+            content: "fn main() {}".to_owned(),
+            is_error: false,
+            extra: Map::new(),
+        }],
+    )
+}
+
+async fn server_with(sse: &str) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .and(header(
+            "authorization",
+            format!("Bearer {TEST_KEY}").as_str(),
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(sse.as_bytes().to_vec(), "text/event-stream"),
+        )
+        .mount(&server)
+        .await;
+    server
+}
+
+fn provider(server: &MockServer) -> OpenAiProvider {
+    OpenAiProvider::new(
+        Url::parse(&server.uri()).unwrap(),
+        SecretString::from(TEST_KEY),
+    )
+}
+
+async fn run(p: &OpenAiProvider, r: &ModelRequest) -> Vec<Result<StreamEvent, ProviderError>> {
+    p.stream(r).await.unwrap().collect().await
+}
+
+fn done(events: &[Result<StreamEvent, ProviderError>]) -> (StopReason, Usage, Message) {
+    match events.last() {
+        Some(Ok(StreamEvent::Done {
+            stop,
+            usage,
+            message,
+        })) => (stop.clone(), *usage, message.clone()),
+        other => panic!("expected Done, got {other:?}"),
+    }
+}
+
+/// The assistant message `tool_turn.sse` produces.
+async fn tool_turn_message() -> Message {
+    let server = server_with(&fixture("tool_turn.sse")).await;
+    let events = run(&provider(&server), &req(vec![first_user()])).await;
+    done(&events).2
+}
+
+#[tokio::test]
+async fn request_body_matches_fixture() {
+    let server = server_with(&fixture("text_turn.sse")).await;
+    let assistant = tool_turn_message().await;
+    let mut r = req(vec![first_user(), assistant, tool_result()]);
+    r.messages
+        .push(msg(Role::System, vec![text("Rules for src/ now apply.")]));
+    run(&provider(&server), &r).await;
+
+    let sent = server.received_requests().await.unwrap();
+    assert_eq!(sent.len(), 1);
+    let body: Value = serde_json::from_slice(&sent[0].body).unwrap();
+    let want: Value = serde_json::from_str(&fixture("request_body.json")).unwrap();
+    assert_eq!(body, want);
+    assert_eq!(
+        sent[0]
+            .headers
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "application/json"
+    );
+}
+
+#[tokio::test]
+async fn streams_text_and_tool_calls() {
+    let server = server_with(&fixture("tool_turn.sse")).await;
+    let events = run(&provider(&server), &req(vec![first_user()])).await;
+
+    let deltas: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            Ok(StreamEvent::TextDelta(t)) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deltas, ["Reading ", "the file."]);
+    let blocks = events
+        .iter()
+        .filter(|e| matches!(e, Ok(StreamEvent::BlockDone(_))))
+        .count();
+    assert_eq!(blocks, 3);
+
+    let (stop, _, message) = done(&events);
+    assert_eq!(stop, StopReason::ToolUse);
+    assert_eq!(message.role, Role::Assistant);
+    assert_eq!(message.content.len(), 3);
+    assert!(
+        matches!(&message.content[0], ContentBlock::Raw(v) if v["type"] == "reasoning"),
+        "{:?}",
+        message.content[0]
+    );
+    match &message.content[1] {
+        ContentBlock::Text { text, .. } => assert_eq!(text, "Reading the file."),
+        other => panic!("{other:?}"),
+    }
+    match &message.content[2] {
+        ContentBlock::ToolUse {
+            id, name, input, ..
+        } => {
+            assert_eq!(id, "call_1");
+            assert_eq!(name, "read");
+            assert_eq!(input, &json!({"path":"src/main.rs"}));
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // A text-only turn ends the turn.
+    let server = server_with(&fixture("text_turn.sse")).await;
+    let (stop, _, message) = done(&run(&provider(&server), &req(vec![first_user()])).await);
+    assert_eq!(stop, StopReason::EndTurn);
+    assert_eq!(message.content.len(), 1);
+}
+
+#[tokio::test]
+async fn usage_counts_reasoning_in_output_and_cached_as_read() {
+    let server = server_with(&fixture("tool_turn.sse")).await;
+    let (_, usage, _) = done(&run(&provider(&server), &req(vec![first_user()])).await);
+    // 12000 input tokens, of which 4000 were read from the cache and 7000 written to it
+    // (3000 at the 30-minute tier, 4000 at the 12-hour tier): 1000 are ordinary input.
+    assert_eq!(
+        usage,
+        Usage {
+            input: 1000,
+            cache_write_5m: 3000,
+            cache_write_1h: 4000,
+            cache_read: 4000,
+            output: 2000,
+            thinking: Some(1500),
+        }
+    );
+    assert_eq!(usage.prompt_tokens(), 12000);
+
+    // The older usage shape, with no cache-write fields: nothing is written.
+    let server = server_with(&fixture("text_turn.sse")).await;
+    let (_, usage, _) = done(&run(&provider(&server), &req(vec![first_user()])).await);
+    assert_eq!(
+        usage,
+        Usage {
+            input: 50,
+            cache_write_5m: 0,
+            cache_write_1h: 0,
+            cache_read: 0,
+            output: 3,
+            thinking: Some(0),
+        }
+    );
+}
+
+#[tokio::test]
+async fn reasoning_items_replay_verbatim() {
+    let assistant = tool_turn_message().await;
+    let server = server_with(&fixture("text_turn.sse")).await;
+    run(
+        &provider(&server),
+        &req(vec![first_user(), assistant, tool_result()]),
+    )
+    .await;
+
+    let sent = server.received_requests().await.unwrap();
+    let body = String::from_utf8(sent[0].body.clone()).unwrap();
+    let original = fixture("tool_turn.sse");
+    let item = original
+        .lines()
+        .find(|l| l.contains("response.output_item.done") && l.contains("\"reasoning\""))
+        .and_then(|l| l.split_once(",\"item\":"))
+        .map(|(_, rest)| rest.strip_suffix('}').unwrap())
+        .unwrap();
+    assert!(item.contains("encrypted_content"), "{item}");
+    assert!(
+        body.contains(item),
+        "second request lacks the reasoning item byte for byte:\n{item}\n{body}"
+    );
+}
+
+#[test]
+fn effort_max_clamps_to_the_models_highest() {
+    // GPT-6 models accept `max`.
+    assert_eq!(effort_for("gpt-6-luna", Effort::Max), "max");
+    assert_eq!(effort_for("gpt-6-luna", Effort::XHigh), "xhigh");
+    // GPT-5.5 tops out at `xhigh`.
+    assert_eq!(effort_for("gpt-5.5", Effort::Max), "xhigh");
+    assert_eq!(effort_for("gpt-5.5", Effort::XHigh), "xhigh");
+    // A model the table does not know gets no more than `high`, which every reasoning
+    // model accepts.
+    assert_eq!(effort_for("gpt-unknown", Effort::Max), "high");
+    assert_eq!(effort_for("gpt-unknown", Effort::XHigh), "high");
+    for model in ["gpt-6-luna", "gpt-5.5", "gpt-unknown"] {
+        assert_eq!(effort_for(model, Effort::Low), "low");
+        assert_eq!(effort_for(model, Effort::Medium), "medium");
+        assert_eq!(effort_for(model, Effort::High), "high");
+    }
+}
+
+fn error_body(kind: &str, code: &str, message: &str) -> String {
+    json!({"error": {"message": message, "type": kind, "param": null, "code": code}}).to_string()
+}
+
+#[test]
+fn classify_openai_maps_limits_quota_auth_and_context() {
+    let none = HeaderMap::new();
+    let mut reset = HeaderMap::new();
+    reset.insert("x-ratelimit-reset-requests", HeaderValue::from_static("1s"));
+    reset.insert("x-ratelimit-reset-tokens", HeaderValue::from_static("6m0s"));
+    let mut retry_after = HeaderMap::new();
+    retry_after.insert("retry-after", HeaderValue::from_static("7"));
+    let limit = error_body(
+        "requests",
+        "rate_limit_exceeded",
+        "Rate limit reached for gpt-6-luna",
+    );
+
+    let rows: Vec<(Option<u16>, &HeaderMap, String, ErrorClass)> = vec![
+        (
+            Some(429),
+            &reset,
+            limit.clone(),
+            ErrorClass::RateLimited {
+                retry_after: Some(Duration::from_secs(360)),
+            },
+        ),
+        (
+            Some(429),
+            &retry_after,
+            limit.clone(),
+            ErrorClass::RateLimited {
+                retry_after: Some(Duration::from_secs(7)),
+            },
+        ),
+        (
+            Some(429),
+            &none,
+            limit,
+            ErrorClass::RateLimited { retry_after: None },
+        ),
+        (
+            Some(429),
+            &reset,
+            error_body(
+                "insufficient_quota",
+                "insufficient_quota",
+                "You exceeded your current quota",
+            ),
+            ErrorClass::CreditsExhausted,
+        ),
+        (
+            Some(401),
+            &none,
+            error_body(
+                "invalid_request_error",
+                "invalid_api_key",
+                "Incorrect API key",
+            ),
+            ErrorClass::Auth,
+        ),
+        (
+            Some(403),
+            &none,
+            error_body(
+                "invalid_request_error",
+                "unsupported_country_region_territory",
+                "Country not supported",
+            ),
+            ErrorClass::Auth,
+        ),
+        (
+            Some(404),
+            &none,
+            error_body(
+                "invalid_request_error",
+                "model_not_found",
+                "The model `gpt-4-retired` does not exist or you do not have access to it.",
+            ),
+            ErrorClass::RetiredModel,
+        ),
+        (
+            Some(400),
+            &none,
+            error_body(
+                "invalid_request_error",
+                "context_length_exceeded",
+                "Your input exceeds the context window of this model.",
+            ),
+            ErrorClass::ContextOverflow,
+        ),
+        (
+            Some(400),
+            &none,
+            error_body("invalid_request_error", "invalid_value", "Bad value"),
+            ErrorClass::Invalid,
+        ),
+        (
+            Some(500),
+            &none,
+            error_body("server_error", "server_error", "oops"),
+            ErrorClass::Overloaded,
+        ),
+        (Some(503), &none, "upstream down".to_owned(), ErrorClass::Overloaded),
+        // The billing and pacing codes the error-codes guide lists.
+        (
+            Some(429),
+            &reset,
+            error_body("rate_limit_error", "slow_down", "Slow down"),
+            ErrorClass::RateLimited {
+                retry_after: Some(Duration::from_secs(360)),
+            },
+        ),
+        (
+            Some(429),
+            &none,
+            error_body("insufficient_quota", "credit_balance_exhausted", "No credits"),
+            ErrorClass::CreditsExhausted,
+        ),
+        (
+            Some(429),
+            &none,
+            json!({"error": {"message": "Quota", "type": "insufficient_quota", "code": null}})
+                .to_string(),
+            ErrorClass::CreditsExhausted,
+        ),
+        (
+            Some(429),
+            &none,
+            error_body(
+                "insufficient_quota",
+                "project_spend_limit_exceeded",
+                "Spend limit",
+            ),
+            ErrorClass::SpendCap,
+        ),
+        (
+            Some(429),
+            &none,
+            error_body(
+                "insufficient_quota",
+                "organization_spend_limit_exceeded",
+                "Spend limit",
+            ),
+            ErrorClass::SpendCap,
+        ),
+        (
+            Some(503),
+            &none,
+            error_body(
+                "service_unavailable_error",
+                "server_is_overloaded",
+                "Overloaded",
+            ),
+            ErrorClass::Overloaded,
+        ),
+        // Mid-stream: the `error` event and a failed response carry no status.
+        (
+            None,
+            &none,
+            json!({"type":"error","code":"server_error","message":"oops","param":null})
+                .to_string(),
+            ErrorClass::Overloaded,
+        ),
+        (
+            None,
+            &none,
+            json!({"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded","message":"slow down"}}})
+                .to_string(),
+            ErrorClass::RateLimited { retry_after: None },
+        ),
+        (None, &none, String::new(), ErrorClass::Dropped),
+    ];
+    for (status, headers, body, want) in rows {
+        assert_eq!(
+            classify_openai(status, headers, &body),
+            want,
+            "{status:?} {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn http_errors_are_classified() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(429).set_body_string(error_body(
+            "insufficient_quota",
+            "insufficient_quota",
+            "You exceeded your current quota",
+        )))
+        .mount(&server)
+        .await;
+    let err = match provider(&server).stream(&req(vec![first_user()])).await {
+        Err(e) => e,
+        Ok(_) => panic!("expected an error"),
+    };
+    assert_eq!(err.class, ErrorClass::CreditsExhausted);
+    assert_eq!(err.status, Some(429));
+}
+
+#[test]
+fn turn_cost_prices_luna_from_the_table() {
+    let table = load_price_table(BUILTIN_PRICES, None).unwrap();
+    let luna = ModelRef {
+        provider: ProviderId::OpenAi,
+        model: "gpt-6-luna".to_owned(),
+    };
+    let price = table.require_ref(&luna).unwrap();
+    // The usage `tool_turn.sse` yields.
+    let usage = Usage {
+        input: 1000,
+        cache_write_5m: 3000,
+        cache_write_1h: 4000,
+        cache_read: 4000,
+        output: 2000,
+        thinking: Some(1500),
+    };
+    // 1000 × 0.10 + 3000 × 0.125 + 4000 × 0.25 + 4000 × 0.01 + 2000 × 0.50, per million.
+    assert_eq!(turn_cost(price, &usage), Decimal::new(2515, 6));
+    // The 1500 reasoning tokens are inside `output` and priced once, at the output rate:
+    // without them the turn would cost 1500 × 0.50 / 1e6 less.
+    let visible_only = Usage {
+        output: 500,
+        ..usage
+    };
+    assert_eq!(
+        turn_cost(price, &usage) - turn_cost(price, &visible_only),
+        Decimal::new(75, 5)
+    );
+    // Over 272K input tokens, the long-context rates apply.
+    let long = Usage {
+        input: 300_000,
+        cache_write_5m: 0,
+        cache_write_1h: 0,
+        cache_read: 0,
+        output: 0,
+        thinking: None,
+    };
+    assert_eq!(turn_cost(price, &long), Decimal::new(6, 2));
+}

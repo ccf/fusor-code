@@ -2,6 +2,26 @@
   "as_of": "2026-11-11",
   "source": "https://platform.claude.com/docs/en/about-claude/pricing",
   "models": {
+    "openai:gpt-6-luna": {
+      "source": "https://developers.openai.com/api/docs/pricing (Standard, GPT-6; checked 2026-11-15)",
+      "base": {
+        "input": "0.10",
+        "output": "0.50",
+        "cache_read": "0.01",
+        "cache_write_5m": "0.125",
+        "cache_write_1h": "0.25"
+      },
+      "long_prompt": {
+        "threshold": 272000,
+        "rates": {
+          "input": "0.20",
+          "output": "0.75",
+          "cache_read": "0.02",
+          "cache_write_5m": "0.25",
+          "cache_write_1h": "0.50"
+        }
+      }
+    },
     "claude-fable-5-2": {
       "base": {
         "input": "8.00",

@@ -46,7 +46,7 @@ fn builtin_table_has_the_dated_source_and_exact_rates() {
         t.source,
         "https://platform.claude.com/docs/en/about-claude/pricing"
     );
-    assert_eq!(t.models.len(), 5);
+    assert_eq!(t.models.len(), 6);
 
     let opus = t.lookup("claude-opus-5-5").unwrap();
     assert_eq!(opus.base.input, d("4.00"));
@@ -210,7 +210,7 @@ fn absent_override_file_is_ignored() {
     let dir = Scratch::new("absent");
     let path = dir.0.join("prices.json");
     let t = load_price_table(BUILTIN_PRICES, Some(&path)).unwrap();
-    assert_eq!(t.models.len(), 5);
+    assert_eq!(t.models.len(), 6);
 }
 
 #[test]
