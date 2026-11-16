@@ -986,3 +986,68 @@ fn fallback_lead_is_denied_fusorignored_reads() {
     let stderr = lead_reads_are_denied(&env, &["--trust"]);
     assert!(stderr.contains("delegation off"), "{stderr}");
 }
+
+#[test]
+fn default_and_opusplan_still_fall_back() {
+    for model in ["default", "opusplan"] {
+        let env = Env::new();
+        env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+        let out = env
+            .fusor()
+            .args(RUN)
+            .args(["--trust", "--model", model])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{model}: {out:?}");
+        assert_eq!(
+            body(&env.requests()[0])["model"],
+            "claude-opus-5-5",
+            "{model}"
+        );
+        let note = "opusplan (plan-mode model switching) is not supported yet";
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            stderr.contains(note),
+            model == "opusplan",
+            "{model}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn p_model_with_unbuilt_provider_exits_2() {
+    for flag in ["--model", "--sidekick-model"] {
+        for (model, provider) in [
+            ("openai:gpt-6-luna", "openai"),
+            ("gpt-6-luna", "openai"),
+            ("openrouter:openai/gpt-6-luna", "openrouter"),
+        ] {
+            let env = Env::new();
+            env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+            let out = env
+                .fusor()
+                .args(RUN)
+                .args(["--trust", flag, model])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(2), "{flag} {model}: {out:?}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains(&format!("fusor: provider {provider} is not available yet")),
+                "{flag} {model}: {stderr}"
+            );
+            assert!(env.requests().is_empty());
+        }
+    }
+    // A bare name that is no known family is a usage error naming the form.
+    let env = Env::new();
+    let out = env
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--model", "llama-3"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("provider:model"), "{stderr}");
+}

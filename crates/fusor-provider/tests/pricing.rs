@@ -442,3 +442,59 @@ fn override_error_inside_models_carries_a_position() {
     assert!(matches!(err, PriceError::Parse { .. }), "{err:?}");
     assert!(err.to_string().contains("line"), "{err}");
 }
+
+#[test]
+fn prices_key_by_provider_and_bare_means_anthropic() {
+    use fusor_protocol::{ModelRef, ProviderId};
+    let r = |provider, model: &str| ModelRef {
+        provider,
+        model: model.into(),
+    };
+    let rate = |input: &str| {
+        format!(
+            r#"{{ "base": {{ "input": "{input}", "output": "1", "cache_read": "1",
+                    "cache_write_5m": "1", "cache_write_1h": "1" }} }}"#
+        )
+    };
+    let table = format!(
+        r#"{{ "as_of": "2026-11-11", "source": "s", "models": {{
+            "claude-opus-5-5": {}, "openai:gpt-6-luna": {}, "gpt-bare": {},
+            "anthropic:claude-haiku-5-5": {} }} }}"#,
+        rate("4"),
+        rate("2"),
+        rate("3"),
+        rate("1")
+    );
+    let t = load_price_table(&table, None).unwrap();
+    // A bare key is Anthropic's.
+    let opus = r(ProviderId::Anthropic, "claude-opus-5-5");
+    assert_eq!(t.lookup_ref(&opus).unwrap().base.input, d("4"));
+    assert!(
+        t.lookup_ref(&r(ProviderId::OpenAi, "claude-opus-5-5"))
+            .is_none()
+    );
+    assert!(t.lookup_ref(&r(ProviderId::OpenAi, "gpt-bare")).is_none());
+    // A prefixed key is that provider's.
+    let luna = r(ProviderId::OpenAi, "gpt-6-luna");
+    assert_eq!(t.lookup_ref(&luna).unwrap().base.input, d("2"));
+    assert!(
+        t.lookup_ref(&r(ProviderId::OpenRouter, "gpt-6-luna"))
+            .is_none()
+    );
+    assert_eq!(
+        t.lookup_ref(&r(ProviderId::Anthropic, "claude-haiku-5-5"))
+            .unwrap()
+            .base
+            .input,
+        d("1")
+    );
+    // `require_ref` names the model in its `provider:model` form.
+    match t.require_ref(&r(ProviderId::OpenRouter, "openai/gpt-6-luna")) {
+        Err(PriceError::Missing { model }) => assert_eq!(model, "openrouter:openai/gpt-6-luna"),
+        other => panic!("expected Missing, got {other:?}"),
+    }
+    assert!(t.require_ref(&luna).is_ok());
+    // The built-in rows still price Anthropic models.
+    let b = builtin();
+    assert_eq!(b.require_ref(&opus).unwrap().base.input, d("4.00"));
+}

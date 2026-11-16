@@ -1,0 +1,862 @@
+[
+  {
+    "model": "claude-opus-5-5",
+    "max_tokens": 64000,
+    "stream": true,
+    "system": [
+      {
+        "type": "text",
+        "text": "You are Fusor, a coding agent working in a software project on the user's machine. You read code, run commands and change files through the tools you are given, and you keep going until the task is done or you cannot make further progress.\n\nHow to work:\n\n- Understand before you change. Read the files a change touches and the code around them, and follow the project's existing conventions, naming and structure.\n- Keep to the task. Do what was asked, completely, and do not make unrelated changes. If you notice a separate problem, mention it in your final answer instead of fixing it.\n- Check your work. After a change, run the project's tests, build or linter where that is practical, and fix what you broke.\n- Prefer the dedicated file tools (Read, Write, Edit, Glob, Grep) for reading, searching and editing files. Use Bash for builds, tests, version control and other commands.\n- Write over an existing file, and Edit, need a Read of that file in this session first.\n- When a tool result is cut short, it ends with a `fusor://blob/...` pointer. Use ReadStored with that pointer to read the rest, only as much as you need.\n- Several independent tool calls may go in one response. Their results come back together.\n\nPermissions:\n\n- Every tool call passes a permission check. A refused call comes back as an error result that says why. Do not retry a refused call unchanged or look for another way to do the same thing; adjust your approach, or explain in your final answer what you could not do and why.\n- Never push, force-overwrite history, deploy, or read credentials or secret files unless the user asked for exactly that.\n\nInstructions from the project:\n\n- Instruction files from the user and the project follow this text, each inside an `<instructions path=\"...\">` element. Follow them unless they conflict with the user's request or with the permission rules above.\n- Further instruction files may arrive mid-conversation as system messages when you touch files in other directories. They apply from then on.\n\nYour final answer:\n\n- When the task is done, reply with a short summary of what you changed and how you checked it. Say plainly what is unfinished or uncertain, and what failed if anything did.\n",
+        "cache_control": {
+          "type": "ephemeral",
+          "ttl": "1h"
+        }
+      }
+    ],
+    "cache_control": {
+      "type": "ephemeral",
+      "ttl": "1h"
+    },
+    "tools": [
+      {
+        "name": "Read",
+        "description": "Reads a text file and returns its lines numbered from 1, like `cat -n`. Returns at most 2000 lines from `offset` (a 1-based line number) unless `limit` says otherwise. Files over 256 KiB need `offset` or `limit`. Binary files are refused. Lines over 2000 characters are cut. A relative path resolves against the working directory. During a takeover, a file under the tasks root returns unnumbered inside an `<untrusted-data>` envelope, one page at a time; the note after it gives the `offset` and `column` to continue from.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "file_path": {
+              "type": "string",
+              "description": "The file to read."
+            },
+            "offset": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The line number to start from."
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "How many lines to return."
+            },
+            "column": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "For an enveloped read: the characters of the `offset` line to skip, as the continuation note gives."
+            }
+          },
+          "required": [
+            "file_path"
+          ],
+          "additionalProperties": false
+        },
+        "eager_input_streaming": true
+      },
+      {
+        "name": "Write",
+        "description": "Writes `content` to a file, creating missing parent directories. Replacing an existing file requires reading it with Read first in this session. Prefer Edit for changes to an existing file.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "file_path": {
+              "type": "string",
+              "description": "The file to write."
+            },
+            "content": {
+              "type": "string",
+              "description": "The whole new contents."
+            }
+          },
+          "required": [
+            "file_path",
+            "content"
+          ],
+          "additionalProperties": false
+        },
+        "eager_input_streaming": true
+      },
+      {
+        "name": "Edit",
+        "description": "Replaces `old_string` with `new_string` in a file read earlier in this session with Read. `old_string` must occur exactly once unless `replace_all` is true. In a file with CRLF line endings, `\\n` in both strings matches and writes CRLF. The file must be UTF-8.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "file_path": {
+              "type": "string",
+              "description": "The file to edit."
+            },
+            "old_string": {
+              "type": "string",
+              "description": "The exact text to replace."
+            },
+            "new_string": {
+              "type": "string",
+              "description": "The replacement text."
+            },
+            "replace_all": {
+              "type": "boolean",
+              "default": false,
+              "description": "Replace every occurrence."
+            }
+          },
+          "required": [
+            "file_path",
+            "old_string",
+            "new_string"
+          ],
+          "additionalProperties": false
+        },
+        "eager_input_streaming": true
+      },
+      {
+        "name": "Glob",
+        "description": "Finds files whose path, relative to `path` (default: the working directory), matches a glob such as `**/*.rs` or `src/*.{ts,tsx}`. Returns absolute paths, most recently modified first, at most 100. `.gitignore` is not honoured; `.git/` and secret files are skipped.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "pattern": {
+              "type": "string",
+              "description": "The glob to match."
+            },
+            "path": {
+              "type": "string",
+              "description": "The directory to search."
+            }
+          },
+          "required": [
+            "pattern"
+          ],
+          "additionalProperties": false
+        },
+        "eager_input_streaming": true
+      },
+      {
+        "name": "Grep",
+        "description": "Searches file contents for a regular expression (Rust regex syntax) under `path` (default: the working directory), honouring `.gitignore`. `glob` filters files, such as `*.rs` or `src/**/*.{ts,tsx}`. `output_mode` is `files_with_matches` (default: matching file paths), `content` (`path:line:text`) or `count` (`path:matching lines`). `-i` ignores case; `multiline` lets `.` and the pattern span lines. Binary and secret files are skipped.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "pattern": {
+              "type": "string",
+              "description": "The regular expression."
+            },
+            "path": {
+              "type": "string",
+              "description": "The file or directory to search."
+            },
+            "glob": {
+              "type": "string",
+              "description": "Only search files matching this glob."
+            },
+            "output_mode": {
+              "type": "string",
+              "enum": [
+                "files_with_matches",
+                "content",
+                "count"
+              ],
+              "default": "files_with_matches"
+            },
+            "-i": {
+              "type": "boolean",
+              "description": "Ignore case."
+            },
+            "multiline": {
+              "type": "boolean",
+              "description": "Let matches span lines."
+            }
+          },
+          "required": [
+            "pattern"
+          ],
+          "additionalProperties": false
+        },
+        "eager_input_streaming": true
+      },
+      {
+        "name": "Bash",
+        "description": "Runs a command with `/bin/bash -c` and returns its output, stdout and stderr merged. The working directory carries over between calls while it stays inside the project; otherwise it resets to the project root. Provider keys and secret-named variables are not in the environment. The timeout defaults to 120000 ms and is at most 600000 ms; on timeout the command and every process it started are killed, as are processes it leaves running when it exits. A non-zero exit is an error. Output over the result cap is truncated and stored; pass the pointer to ReadStored to read the rest. `run_in_background` is not supported.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "command": {
+              "type": "string",
+              "description": "The command to run."
+            },
+            "description": {
+              "type": "string",
+              "description": "What the command does, in a few words."
+            },
+            "timeout": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Milliseconds before the command is killed (default 120000, at most 600000; longer is reduced)."
+            },
+            "run_in_background": {
+              "type": "boolean",
+              "description": "Not supported."
+            }
+          },
+          "required": [
+            "command"
+          ],
+          "additionalProperties": false
+        },
+        "eager_input_streaming": true
+      },
+      {
+        "name": "ReadStored",
+        "description": "Reads the full output of an earlier tool call that was truncated, given the `fusor://blob/...` pointer from its result. Returns its lines numbered from 1, with the same limits as Read: at most 2000 lines from `offset` unless `limit` says otherwise, and output over 256 KiB needs `offset` or `limit`. Output that holds untrusted text returns unnumbered inside an `<untrusted-data>` envelope, one page at a time; the note after it gives the `offset` and `column` to continue from.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "pointer": {
+              "type": "string",
+              "description": "The fusor://blob/<sha256> pointer from a truncated result."
+            },
+            "offset": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The line number to start from."
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "How many lines to return."
+            },
+            "column": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "For enveloped output: the characters of the `offset` line to skip, as the continuation note gives."
+            }
+          },
+          "required": [
+            "pointer"
+          ],
+          "additionalProperties": false
+        },
+        "eager_input_streaming": true
+      }
+    ],
+    "thinking": {
+      "type": "adaptive"
+    },
+    "output_config": {
+      "effort": "medium"
+    },
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "<environment>\nWorking directory: /private/var/folders/fh/cczgqw9n4r97y43bbgz9py5w0000gn/T/.tmp2xAA5u/project\nPlatform: macos\nToday's date: 2026-11-16\n</environment>"
+          },
+          {
+            "type": "text",
+            "text": "read the notes"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "model": "claude-opus-5-5",
+    "max_tokens": 64000,
+    "stream": true,
+    "system": [
+      {
+        "type": "text",
+        "text": "You are Fusor, a coding agent working in a software project on the user's machine. You read code, run commands and change files through the tools you are given, and you keep going until the task is done or you cannot make further progress.\n\nHow to work:\n\n- Understand before you change. Read the files a change touches and the code around them, and follow the project's existing conventions, naming and structure.\n- Keep to the task. Do what was asked, completely, and do not make unrelated changes. If you notice a separate problem, mention it in your final answer instead of fixing it.\n- Check your work. After a change, run the project's tests, build or linter where that is practical, and fix what you broke.\n- Prefer the dedicated file tools (Read, Write, Edit, Glob, Grep) for reading, searching and editing files. Use Bash for builds, tests, version control and other commands.\n- Write over an existing file, and Edit, need a Read of that file in this session first.\n- When a tool result is cut short, it ends with a `fusor://blob/...` pointer. Use ReadStored with that pointer to read the rest, only as much as you need.\n- Several independent tool calls may go in one response. Their results come back together.\n\nPermissions:\n\n- Every tool call passes a permission check. A refused call comes back as an error result that says why. Do not retry a refused call unchanged or look for another way to do the same thing; adjust your approach, or explain in your final answer what you could not do and why.\n- Never push, force-overwrite history, deploy, or read credentials or secret files unless the user asked for exactly that.\n\nInstructions from the project:\n\n- Instruction files from the user and the project follow this text, each inside an `<instructions path=\"...\">` element. Follow them unless they conflict with the user's request or with the permission rules above.\n- Further instruction files may arrive mid-conversation as system messages when you touch files in other directories. They apply from then on.\n\nYour final answer:\n\n- When the task is done, reply with a short summary of what you changed and how you checked it. Say plainly what is unfinished or uncertain, and what failed if anything did.\n",
+        "cache_control": {
+          "type": "ephemeral",
+          "ttl": "1h"
+        }
+      }
+    ],
+    "cache_control": {
+      "type": "ephemeral",
+      "ttl": "1h"
+    },
+    "tools": [
+      {
+        "name": "Read",
+        "description": "Reads a text file and returns its lines numbered from 1, like `cat -n`. Returns at most 2000 lines from `offset` (a 1-based line number) unless `limit` says otherwise. Files over 256 KiB need `offset` or `limit`. Binary files are refused. Lines over 2000 characters are cut. A relative path resolves against the working directory. During a takeover, a file under the tasks root returns unnumbered inside an `<untrusted-data>` envelope, one page at a time; the note after it gives the `offset` and `column` to continue from.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "file_path": {
+              "type": "string",
+              "description": "The file to read."
+            },
+            "offset": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The line number to start from."
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "How many lines to return."
+            },
+            "column": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "For an enveloped read: the characters of the `offset` line to skip, as the continuation note gives."
+            }
+          },
+          "required": [
+            "file_path"
+          ],
+          "additionalProperties": false
+        },
+        "eager_input_streaming": true
+      },
+      {
+        "name": "Write",
+        "description": "Writes `content` to a file, creating missing parent directories. Replacing an existing file requires reading it with Read first in this session. Prefer Edit for changes to an existing file.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "file_path": {
+              "type": "string",
+              "description": "The file to write."
+            },
+            "content": {
+              "type": "string",
+              "description": "The whole new contents."
+            }
+          },
+          "required": [
+            "file_path",
+            "content"
+          ],
+          "additionalProperties": false
+        },
+        "eager_input_streaming": true
+      },
+      {
+        "name": "Edit",
+        "description": "Replaces `old_string` with `new_string` in a file read earlier in this session with Read. `old_string` must occur exactly once unless `replace_all` is true. In a file with CRLF line endings, `\\n` in both strings matches and writes CRLF. The file must be UTF-8.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "file_path": {
+              "type": "string",
+              "description": "The file to edit."
+            },
+            "old_string": {
+              "type": "string",
+              "description": "The exact text to replace."
+            },
+            "new_string": {
+              "type": "string",
+              "description": "The replacement text."
+            },
+            "replace_all": {
+              "type": "boolean",
+              "default": false,
+              "description": "Replace every occurrence."
+            }
+          },
+          "required": [
+            "file_path",
+            "old_string",
+            "new_string"
+          ],
+          "additionalProperties": false
+        },
+        "eager_input_streaming": true
+      },
+      {
+        "name": "Glob",
+        "description": "Finds files whose path, relative to `path` (default: the working directory), matches a glob such as `**/*.rs` or `src/*.{ts,tsx}`. Returns absolute paths, most recently modified first, at most 100. `.gitignore` is not honoured; `.git/` and secret files are skipped.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "pattern": {
+              "type": "string",
+              "description": "The glob to match."
+            },
+            "path": {
+              "type": "string",
+              "description": "The directory to search."
+            }
+          },
+          "required": [
+            "pattern"
+          ],
+          "additionalProperties": false
+        },
+        "eager_input_streaming": true
+      },
+      {
+        "name": "Grep",
+        "description": "Searches file contents for a regular expression (Rust regex syntax) under `path` (default: the working directory), honouring `.gitignore`. `glob` filters files, such as `*.rs` or `src/**/*.{ts,tsx}`. `output_mode` is `files_with_matches` (default: matching file paths), `content` (`path:line:text`) or `count` (`path:matching lines`). `-i` ignores case; `multiline` lets `.` and the pattern span lines. Binary and secret files are skipped.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "pattern": {
+              "type": "string",
+              "description": "The regular expression."
+            },
+            "path": {
+              "type": "string",
+              "description": "The file or directory to search."
+            },
+            "glob": {
+              "type": "string",
+              "description": "Only search files matching this glob."
+            },
+            "output_mode": {
+              "type": "string",
+              "enum": [
+                "files_with_matches",
+                "content",
+                "count"
+              ],
+              "default": "files_with_matches"
+            },
+            "-i": {
+              "type": "boolean",
+              "description": "Ignore case."
+            },
+            "multiline": {
+              "type": "boolean",
+              "description": "Let matches span lines."
+            }
+          },
+          "required": [
+            "pattern"
+          ],
+          "additionalProperties": false
+        },
+        "eager_input_streaming": true
+      },
+      {
+        "name": "Bash",
+        "description": "Runs a command with `/bin/bash -c` and returns its output, stdout and stderr merged. The working directory carries over between calls while it stays inside the project; otherwise it resets to the project root. Provider keys and secret-named variables are not in the environment. The timeout defaults to 120000 ms and is at most 600000 ms; on timeout the command and every process it started are killed, as are processes it leaves running when it exits. A non-zero exit is an error. Output over the result cap is truncated and stored; pass the pointer to ReadStored to read the rest. `run_in_background` is not supported.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "command": {
+              "type": "string",
+              "description": "The command to run."
+            },
+            "description": {
+              "type": "string",
+              "description": "What the command does, in a few words."
+            },
+            "timeout": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Milliseconds before the command is killed (default 120000, at most 600000; longer is reduced)."
+            },
+            "run_in_background": {
+              "type": "boolean",
+              "description": "Not supported."
+            }
+          },
+          "required": [
+            "command"
+          ],
+          "additionalProperties": false
+        },
+        "eager_input_streaming": true
+      },
+      {
+        "name": "ReadStored",
+        "description": "Reads the full output of an earlier tool call that was truncated, given the `fusor://blob/...` pointer from its result. Returns its lines numbered from 1, with the same limits as Read: at most 2000 lines from `offset` unless `limit` says otherwise, and output over 256 KiB needs `offset` or `limit`. Output that holds untrusted text returns unnumbered inside an `<untrusted-data>` envelope, one page at a time; the note after it gives the `offset` and `column` to continue from.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "pointer": {
+              "type": "string",
+              "description": "The fusor://blob/<sha256> pointer from a truncated result."
+            },
+            "offset": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The line number to start from."
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "How many lines to return."
+            },
+            "column": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "For enveloped output: the characters of the `offset` line to skip, as the continuation note gives."
+            }
+          },
+          "required": [
+            "pointer"
+          ],
+          "additionalProperties": false
+        },
+        "eager_input_streaming": true
+      }
+    ],
+    "thinking": {
+      "type": "adaptive"
+    },
+    "output_config": {
+      "effort": "medium"
+    },
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "<environment>\nWorking directory: /private/var/folders/fh/cczgqw9n4r97y43bbgz9py5w0000gn/T/.tmp2xAA5u/project\nPlatform: macos\nToday's date: 2026-11-16\n</environment>"
+          },
+          {
+            "type": "text",
+            "text": "read the notes"
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "looking"
+          },
+          {
+            "type": "tool_use",
+            "id": "r",
+            "name": "Read",
+            "input": {
+              "file_path": "notes.txt"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "r",
+            "content": "     1\thello\n",
+            "is_error": false
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "model": "claude-opus-5-5",
+    "max_tokens": 64000,
+    "stream": true,
+    "system": [
+      {
+        "type": "text",
+        "text": "You are Fusor, a coding agent working in a software project on the user's machine. You read code, run commands and change files through the tools you are given, and you keep going until the task is done or you cannot make further progress.\n\nHow to work:\n\n- Understand before you change. Read the files a change touches and the code around them, and follow the project's existing conventions, naming and structure.\n- Keep to the task. Do what was asked, completely, and do not make unrelated changes. If you notice a separate problem, mention it in your final answer instead of fixing it.\n- Check your work. After a change, run the project's tests, build or linter where that is practical, and fix what you broke.\n- Prefer the dedicated file tools (Read, Write, Edit, Glob, Grep) for reading, searching and editing files. Use Bash for builds, tests, version control and other commands.\n- Write over an existing file, and Edit, need a Read of that file in this session first.\n- When a tool result is cut short, it ends with a `fusor://blob/...` pointer. Use ReadStored with that pointer to read the rest, only as much as you need.\n- Several independent tool calls may go in one response. Their results come back together.\n\nPermissions:\n\n- Every tool call passes a permission check. A refused call comes back as an error result that says why. Do not retry a refused call unchanged or look for another way to do the same thing; adjust your approach, or explain in your final answer what you could not do and why.\n- Never push, force-overwrite history, deploy, or read credentials or secret files unless the user asked for exactly that.\n\nInstructions from the project:\n\n- Instruction files from the user and the project follow this text, each inside an `<instructions path=\"...\">` element. Follow them unless they conflict with the user's request or with the permission rules above.\n- Further instruction files may arrive mid-conversation as system messages when you touch files in other directories. They apply from then on.\n\nYour final answer:\n\n- When the task is done, reply with a short summary of what you changed and how you checked it. Say plainly what is unfinished or uncertain, and what failed if anything did.\n",
+        "cache_control": {
+          "type": "ephemeral",
+          "ttl": "1h"
+        }
+      }
+    ],
+    "cache_control": {
+      "type": "ephemeral",
+      "ttl": "1h"
+    },
+    "tools": [
+      {
+        "name": "Read",
+        "description": "Reads a text file and returns its lines numbered from 1, like `cat -n`. Returns at most 2000 lines from `offset` (a 1-based line number) unless `limit` says otherwise. Files over 256 KiB need `offset` or `limit`. Binary files are refused. Lines over 2000 characters are cut. A relative path resolves against the working directory. During a takeover, a file under the tasks root returns unnumbered inside an `<untrusted-data>` envelope, one page at a time; the note after it gives the `offset` and `column` to continue from.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "file_path": {
+              "type": "string",
+              "description": "The file to read."
+            },
+            "offset": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The line number to start from."
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "How many lines to return."
+            },
+            "column": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "For an enveloped read: the characters of the `offset` line to skip, as the continuation note gives."
+            }
+          },
+          "required": [
+            "file_path"
+          ],
+          "additionalProperties": false
+        },
+        "eager_input_streaming": true
+      },
+      {
+        "name": "Write",
+        "description": "Writes `content` to a file, creating missing parent directories. Replacing an existing file requires reading it with Read first in this session. Prefer Edit for changes to an existing file.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "file_path": {
+              "type": "string",
+              "description": "The file to write."
+            },
+            "content": {
+              "type": "string",
+              "description": "The whole new contents."
+            }
+          },
+          "required": [
+            "file_path",
+            "content"
+          ],
+          "additionalProperties": false
+        },
+        "eager_input_streaming": true
+      },
+      {
+        "name": "Edit",
+        "description": "Replaces `old_string` with `new_string` in a file read earlier in this session with Read. `old_string` must occur exactly once unless `replace_all` is true. In a file with CRLF line endings, `\\n` in both strings matches and writes CRLF. The file must be UTF-8.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "file_path": {
+              "type": "string",
+              "description": "The file to edit."
+            },
+            "old_string": {
+              "type": "string",
+              "description": "The exact text to replace."
+            },
+            "new_string": {
+              "type": "string",
+              "description": "The replacement text."
+            },
+            "replace_all": {
+              "type": "boolean",
+              "default": false,
+              "description": "Replace every occurrence."
+            }
+          },
+          "required": [
+            "file_path",
+            "old_string",
+            "new_string"
+          ],
+          "additionalProperties": false
+        },
+        "eager_input_streaming": true
+      },
+      {
+        "name": "Glob",
+        "description": "Finds files whose path, relative to `path` (default: the working directory), matches a glob such as `**/*.rs` or `src/*.{ts,tsx}`. Returns absolute paths, most recently modified first, at most 100. `.gitignore` is not honoured; `.git/` and secret files are skipped.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "pattern": {
+              "type": "string",
+              "description": "The glob to match."
+            },
+            "path": {
+              "type": "string",
+              "description": "The directory to search."
+            }
+          },
+          "required": [
+            "pattern"
+          ],
+          "additionalProperties": false
+        },
+        "eager_input_streaming": true
+      },
+      {
+        "name": "Grep",
+        "description": "Searches file contents for a regular expression (Rust regex syntax) under `path` (default: the working directory), honouring `.gitignore`. `glob` filters files, such as `*.rs` or `src/**/*.{ts,tsx}`. `output_mode` is `files_with_matches` (default: matching file paths), `content` (`path:line:text`) or `count` (`path:matching lines`). `-i` ignores case; `multiline` lets `.` and the pattern span lines. Binary and secret files are skipped.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "pattern": {
+              "type": "string",
+              "description": "The regular expression."
+            },
+            "path": {
+              "type": "string",
+              "description": "The file or directory to search."
+            },
+            "glob": {
+              "type": "string",
+              "description": "Only search files matching this glob."
+            },
+            "output_mode": {
+              "type": "string",
+              "enum": [
+                "files_with_matches",
+                "content",
+                "count"
+              ],
+              "default": "files_with_matches"
+            },
+            "-i": {
+              "type": "boolean",
+              "description": "Ignore case."
+            },
+            "multiline": {
+              "type": "boolean",
+              "description": "Let matches span lines."
+            }
+          },
+          "required": [
+            "pattern"
+          ],
+          "additionalProperties": false
+        },
+        "eager_input_streaming": true
+      },
+      {
+        "name": "Bash",
+        "description": "Runs a command with `/bin/bash -c` and returns its output, stdout and stderr merged. The working directory carries over between calls while it stays inside the project; otherwise it resets to the project root. Provider keys and secret-named variables are not in the environment. The timeout defaults to 120000 ms and is at most 600000 ms; on timeout the command and every process it started are killed, as are processes it leaves running when it exits. A non-zero exit is an error. Output over the result cap is truncated and stored; pass the pointer to ReadStored to read the rest. `run_in_background` is not supported.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "command": {
+              "type": "string",
+              "description": "The command to run."
+            },
+            "description": {
+              "type": "string",
+              "description": "What the command does, in a few words."
+            },
+            "timeout": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Milliseconds before the command is killed (default 120000, at most 600000; longer is reduced)."
+            },
+            "run_in_background": {
+              "type": "boolean",
+              "description": "Not supported."
+            }
+          },
+          "required": [
+            "command"
+          ],
+          "additionalProperties": false
+        },
+        "eager_input_streaming": true
+      },
+      {
+        "name": "ReadStored",
+        "description": "Reads the full output of an earlier tool call that was truncated, given the `fusor://blob/...` pointer from its result. Returns its lines numbered from 1, with the same limits as Read: at most 2000 lines from `offset` unless `limit` says otherwise, and output over 256 KiB needs `offset` or `limit`. Output that holds untrusted text returns unnumbered inside an `<untrusted-data>` envelope, one page at a time; the note after it gives the `offset` and `column` to continue from.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "pointer": {
+              "type": "string",
+              "description": "The fusor://blob/<sha256> pointer from a truncated result."
+            },
+            "offset": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The line number to start from."
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "How many lines to return."
+            },
+            "column": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "For enveloped output: the characters of the `offset` line to skip, as the continuation note gives."
+            }
+          },
+          "required": [
+            "pointer"
+          ],
+          "additionalProperties": false
+        },
+        "eager_input_streaming": true
+      }
+    ],
+    "thinking": {
+      "type": "adaptive"
+    },
+    "output_config": {
+      "effort": "medium"
+    },
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "<environment>\nWorking directory: /private/var/folders/fh/cczgqw9n4r97y43bbgz9py5w0000gn/T/.tmp2xAA5u/project\nPlatform: macos\nToday's date: 2026-11-16\n</environment>"
+          },
+          {
+            "type": "text",
+            "text": "read the notes"
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "looking"
+          },
+          {
+            "type": "tool_use",
+            "id": "r",
+            "name": "Read",
+            "input": {
+              "file_path": "notes.txt"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "r",
+            "content": "     1\thello\n",
+            "is_error": false
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "g",
+            "name": "Glob",
+            "input": {
+              "pattern": "*.txt"
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "g",
+            "content": "/private/var/folders/fh/cczgqw9n4r97y43bbgz9py5w0000gn/T/.tmp2xAA5u/project/notes.txt\n",
+            "is_error": false
+          }
+        ]
+      }
+    ]
+  }
+]

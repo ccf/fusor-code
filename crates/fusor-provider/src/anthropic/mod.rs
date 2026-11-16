@@ -15,7 +15,9 @@ use url::Url;
 use crate::errors::classify_anthropic;
 use crate::provider::{ModelRequest, Provider, ProviderError, StreamEvent};
 
-pub use request::{build_body, parse_prefix, prefix_bytes};
+/// Moved to [`crate::prefix`] (Ruling P3); re-exported here for one release.
+pub use crate::prefix::{parse_prefix, prefix_bytes};
+pub use request::build_body;
 pub use sse::INVALID_JSON_KEY;
 
 /// The API version every request sends.

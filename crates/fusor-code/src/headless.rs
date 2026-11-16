@@ -21,11 +21,11 @@ use fusor_git::{BorrowerFactory, CheckoutFactory, GitError, HarnessRepo, TasksRo
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
 use fusor_protocol::journal::{HoldReason, LandMode, NotLanded};
 use fusor_protocol::task::Flag;
-use fusor_protocol::{Effort, SessionMeta};
-use fusor_provider::Provider;
-use fusor_provider::models::{Choice, OverrideError, choose, opusplan_note};
+use fusor_protocol::{Effort, ModelRef, ProviderId, SessionMeta};
+use fusor_provider::models::{Choice, ModelRefError, choose, opusplan_note, parse_model_ref};
 use fusor_provider::pricing::PriceTable;
 use fusor_provider::retry::SystemClock;
+use fusor_provider::{MissingProvider, Providers};
 use fusor_secrets::Scanner;
 use fusor_store::{SessionId, SessionStore, StoreError};
 use fusor_supervisor::landing::{self, LandingState, PendingMerge};
@@ -54,8 +54,8 @@ const DEFAULT_MODEL: &str = "claude-opus-5-5";
 
 /// The lead model a run uses.
 pub struct LeadModel {
-    /// The full model id.
-    pub id: String,
+    /// The model at its provider, the id in full.
+    pub model: ModelRef,
     /// The name asked for the 1M context window with `[1m]`.
     pub one_m: bool,
     /// Why the named model was not used, when it names an unsupported mode.
@@ -63,27 +63,28 @@ pub struct LeadModel {
 }
 
 /// The lead model: `--model`, else the `model` setting, else the default, with aliases
-/// resolved. An alias's override variable counts only from the user-level settings `env`
-/// or, failing that, the process environment.
+/// resolved and the provider named (Ruling P1). An alias's override variable counts only
+/// from the user-level settings `env` or, failing that, the process environment.
 pub fn lead_model(
     flag: Option<&str>,
     settings: &MergedSettings,
     env: &BTreeMap<String, String>,
-) -> Result<LeadModel, OverrideError> {
+) -> Result<LeadModel, ModelRefError> {
     let lookup = |var: &str| settings.user_env(var).or_else(|| env.get(var).cloned());
     let setting = settings.model();
     let mut lead = LeadModel {
-        id: DEFAULT_MODEL.to_owned(),
+        model: ModelRef {
+            provider: ProviderId::Anthropic,
+            model: DEFAULT_MODEL.to_owned(),
+        },
         one_m: false,
         unsupported: None,
     };
-    match flag
-        .or(setting.as_deref())
-        .map(|m| choose(m, &lookup))
-        .transpose()?
-    {
+    let named = flag.or(setting.as_deref());
+    // `default` and `opusplan` fall back before any provider is parsed.
+    match named.map(|m| choose(m, &lookup)).transpose()? {
         Some(Choice::Model(r)) => {
-            lead.id = r.id;
+            lead.model = parse_model_ref(named.unwrap_or_default(), &lookup)?;
             lead.one_m = r.one_m;
         }
         Some(Choice::OpusPlan) => {
@@ -98,22 +99,36 @@ pub fn lead_model(
 const DEFAULT_SIDEKICK: &str = "claude-haiku-5-5";
 
 /// The sidekick model: `--sidekick-model`, else the `sidekick.model` setting, else
-/// [`DEFAULT_SIDEKICK`], with aliases resolved as the lead's are.
+/// [`DEFAULT_SIDEKICK`], with aliases resolved and the provider named as the lead's are.
 pub(crate) fn sidekick_model(
     flag: Option<&str>,
     settings: &MergedSettings,
     env: &BTreeMap<String, String>,
-) -> Result<String, OverrideError> {
+) -> Result<ModelRef, ModelRefError> {
     let lookup = |var: &str| settings.user_env(var).or_else(|| env.get(var).cloned());
     let setting = settings.sidekick_model();
-    let chosen = flag
-        .or(setting.as_deref())
-        .map(|m| choose(m, &lookup))
-        .transpose()?;
-    Ok(match chosen {
-        Some(Choice::Model(r)) => r.id,
-        Some(Choice::OpusPlan | Choice::Default) | None => DEFAULT_SIDEKICK.to_owned(),
-    })
+    let named = flag.or(setting.as_deref());
+    match named.map(|m| choose(m, &lookup)).transpose()? {
+        Some(Choice::Model(_)) => parse_model_ref(named.unwrap_or_default(), &lookup),
+        Some(Choice::OpusPlan | Choice::Default) | None => Ok(ModelRef {
+            provider: ProviderId::Anthropic,
+            model: DEFAULT_SIDEKICK.to_owned(),
+        }),
+    }
+}
+
+/// The providers a launch can build so far.
+const BUILT_PROVIDERS: [ProviderId; 1] = [ProviderId::Anthropic];
+
+/// Refuses a model whose provider is not built yet.
+pub(crate) fn built(model: &ModelRef) -> Result<(), MissingProvider> {
+    if BUILT_PROVIDERS.contains(&model.provider) {
+        Ok(())
+    } else {
+        Err(MissingProvider {
+            provider: model.provider,
+        })
+    }
 }
 
 /// The endpoint when `~/.fusor/settings.json` sets no `providers.anthropic.baseUrl`.
@@ -134,7 +149,8 @@ pub struct RunArgs {
     /// Run the lead alone, as M0 does: no delegation tools and no delegation prompt.
     #[arg(long)]
     pub(crate) no_delegate: bool,
-    /// The sidekick model (default `claude-haiku-5-5`, or the `sidekick.model` setting).
+    /// The sidekick model, an alias or `provider:model` (default `claude-haiku-5-5`, or the
+    /// `sidekick.model` setting).
     #[arg(long, value_name = "ID")]
     pub(crate) sidekick_model: Option<String>,
     /// Approve executable-config changes (build scripts, hooks, CI config) up front, so an
@@ -146,7 +162,8 @@ pub struct RunArgs {
     /// session log event as it is written, then the result object.
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     pub(crate) output_format: OutputFormat,
-    /// The lead model (default `claude-opus-5-5`, or the `model` setting).
+    /// The lead model, an alias or `provider:model` (default `claude-opus-5-5`, or the
+    /// `model` setting).
     #[arg(long)]
     pub(crate) model: Option<String>,
     /// Reasoning effort (default `medium`, or the `effortLevel` setting).
@@ -298,7 +315,7 @@ pub(crate) struct DelegationIn {
     pub(crate) store: Arc<SessionStore>,
     pub(crate) paths: ConfigPaths,
     pub(crate) env: BTreeMap<String, String>,
-    pub(crate) provider: Arc<dyn Provider>,
+    pub(crate) providers: Providers,
     pub(crate) prices: PriceTable,
     /// The lead's base policy, from `reload`.
     pub(crate) policy: Policy,
@@ -445,7 +462,7 @@ pub(crate) async fn start_delegation(
         harness,
         user,
         paths: d.paths.clone(),
-        provider: d.provider.clone(),
+        providers: d.providers.clone(),
         prices: d.prices.clone(),
         base_policy: d.policy.clone(),
         reload_policy: d.reload.clone(),
@@ -1092,10 +1109,10 @@ mod tests {
                     ("HOME".into(), self.home.to_string_lossy().into_owned()),
                 ]),
                 // Never called: the run falls back before any request.
-                provider: Arc::new(AnthropicProvider::new(
+                providers: Providers::new().with(Arc::new(AnthropicProvider::new(
                     Url::parse("http://127.0.0.1:9").unwrap(),
                     SecretString::from("unused".to_owned()),
-                )),
+                ))),
                 prices: stats::prices(Path::new("/nonexistent-fusor-home")).unwrap(),
                 policy,
                 reload,

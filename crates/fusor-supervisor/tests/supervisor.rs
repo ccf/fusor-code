@@ -3419,3 +3419,61 @@ async fn line_added_mid_session_reaches_a_running_sidekick() {
     assert_listed_deny(read_decision(&lead, &h.repo.user.join("later.txt")));
     assert_listed_deny(read_decision(&lead, &h.task_dir(1).join("work/later.txt")));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sidekick_uses_its_own_provider() {
+    use fusor_agent::FakeProvider;
+    use fusor_protocol::{ModelRef, ProviderId};
+    let luna = Arc::new(FakeProvider::new(writes_done("ok")).with_id(ProviderId::OpenAi));
+    let h = H::new(Opts {
+        // The lead hears of the task's result after its first end of turn, and ends again.
+        lead: vec![end("all done"), end("all done")],
+        sidekick_model: Some(ModelRef {
+            provider: ProviderId::OpenAi,
+            model: LUNA.into(),
+        }),
+        providers: vec![luna.clone()],
+        ..Opts::default()
+    })
+    .await;
+    let ev = run_one(&h, &done_brief()).await;
+    assert!(ev.contains("done"), "{ev}");
+    let out = h.run_lead("hi").await;
+    assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+
+    // The sidekick's requests went to its own provider, with its own model.
+    let sent = luna.requests();
+    assert_eq!(sent.len(), 2);
+    assert!(sent.iter().all(|r| r.model == LUNA), "{sent:?}");
+    // The lead's provider saw only the lead's request.
+    assert!(h.router.sidekick_requests("t1").is_empty());
+    let lead = h.router.lead.requests();
+    assert!(!lead.is_empty());
+    for r in &lead {
+        assert_eq!(r.model, model().model);
+        assert_ne!(r.system[0].text, fusor_agent::SIDEKICK_PROMPT);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sidekick_on_a_missing_provider_refuses_to_start() {
+    use fusor_protocol::{ModelRef, ProviderId};
+    let r = H::try_new(
+        Repo::new(),
+        Opts {
+            sidekick_model: Some(ModelRef {
+                provider: ProviderId::OpenAi,
+                model: LUNA.into(),
+            }),
+            ..Opts::default()
+        },
+    )
+    .await;
+    match r {
+        Err(e @ SupervisorError::Provider(_)) => {
+            assert_eq!(e.to_string(), "provider openai is not available yet")
+        }
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("started without the sidekick's provider"),
+    }
+}

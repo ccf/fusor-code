@@ -208,7 +208,7 @@ pub mod sup {
     };
     use fusor_provider::pricing::{ModelPrice, PriceTable, Rates};
     use fusor_provider::retry::{Clock, FakeClock, RetryPolicy};
-    use fusor_provider::{ModelRequest, Provider, ProviderError, StreamEvent};
+    use fusor_provider::{ModelRequest, Provider, ProviderError, Providers, StreamEvent};
     use fusor_secrets::Scanner;
     use fusor_store::SessionStore;
     use fusor_supervisor::{
@@ -494,12 +494,18 @@ pub mod sup {
                 long_prompt: None,
             },
         );
+        // A second provider's sidekick model, keyed `provider:model` (Ruling P2).
+        let luna = models[MODEL].clone();
+        models.insert(format!("openai:{LUNA}"), luna);
         PriceTable {
             as_of: chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
             source: "test".into(),
             models,
         }
     }
+
+    /// An OpenAI sidekick model.
+    pub const LUNA: &str = "gpt-6-luna";
 
     pub fn model() -> ModelRef {
         ModelRef {
@@ -541,6 +547,10 @@ pub mod sup {
         pub settings_flag: Option<PathBuf>,
         /// The secret scanner; `Scanner::empty()` by default.
         pub scanner: Option<Arc<Scanner>>,
+        /// The sidekick's model; [`model`] by default.
+        pub sidekick_model: Option<ModelRef>,
+        /// Providers besides the router, which answers Anthropic.
+        pub providers: Vec<Arc<dyn Provider>>,
     }
 
     impl Default for Opts {
@@ -564,6 +574,8 @@ pub mod sup {
                 land: LandMode::Attended,
                 settings_flag: None,
                 scanner: None,
+                sidekick_model: None,
+                providers: Vec::new(),
             }
         }
     }
@@ -764,7 +776,12 @@ pub mod sup {
             harness: repo.harness.clone(),
             user: repo.repo.clone(),
             paths: repo.paths(o.tasks_dir.clone()),
-            provider: router.clone(),
+            providers: o
+                .providers
+                .iter()
+                .fold(Providers::new().with(router.clone()), |p, extra| {
+                    p.with(extra.clone())
+                }),
             prices: prices(),
             base_policy: policy.clone(),
             reload_policy,
@@ -785,7 +802,7 @@ pub mod sup {
                 l
             },
             sidekick: SidekickConfig {
-                model: model(),
+                model: o.sidekick_model.clone().unwrap_or_else(model),
                 effort: Effort::Medium,
                 keep_remote: o.keep_remote,
             },

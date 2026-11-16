@@ -1,10 +1,13 @@
 //! Model aliases: the short names Claude Code's `model` setting and `--model` accept,
-//! resolved to the full model ids the API, the price table and the session log use.
+//! resolved to the full model ids the API, the price table and the session log use; and
+//! model references, `provider:model` (Ruling P1).
 //!
 //! The table follows the Anthropic API column of Claude Code's model configuration docs,
 //! <https://code.claude.com/docs/en/model-config#model-aliases>.
 
 use std::fmt;
+
+use fusor_protocol::{ModelRef, ProviderId};
 
 /// Each alias, the model id it stands for, and the variable that redirects it.
 pub const ALIASES: &[(&str, &str, &str)] = &[
@@ -96,6 +99,109 @@ pub fn choose(model: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Choic
         None => name.to_owned(),
     };
     Ok(Choice::Model(Resolved { id, one_m }))
+}
+
+/// A model name that does not say which provider runs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelRefError {
+    /// An alias's override variable names an alias.
+    Override(OverrideError),
+    /// `provider:` names no provider Fusor knows.
+    UnknownProvider { provider: String },
+    /// `provider:` with nothing after it.
+    NoModel { provider: ProviderId },
+    /// A bare name that is neither an alias, `claude-*` nor `gpt-*`; or `default` or
+    /// `opusplan`, which callers handle before parsing.
+    Bare { name: String },
+    /// A trailing `[1m]` on a model another provider runs.
+    OneMNotAnthropic { name: String },
+}
+
+impl fmt::Display for ModelRefError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const FORM: &str = "write it as provider:model, such as openai:gpt-6-luna or \
+                            openrouter:openai/gpt-6-luna";
+        match self {
+            Self::Override(e) => e.fmt(f),
+            Self::UnknownProvider { provider } => {
+                let known: Vec<&str> = ProviderId::ALL.iter().map(|p| p.as_str()).collect();
+                write!(
+                    f,
+                    "unknown provider `{provider}`: use one of {}",
+                    known.join(", ")
+                )
+            }
+            Self::NoModel { provider } => write!(f, "`{provider}:` names no model; {FORM}"),
+            Self::Bare { name } => write!(f, "model `{name}` names no provider; {FORM}"),
+            Self::OneMNotAnthropic { name } => write!(
+                f,
+                "model `{name}`: the 1M-context suffix [1m] applies to Anthropic models only"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ModelRefError {}
+
+impl From<OverrideError> for ModelRefError {
+    fn from(e: OverrideError) -> Self {
+        Self::Override(e)
+    }
+}
+
+/// Parses a `--model`, `--sidekick-model` or settings value into a model at a provider
+/// (Ruling P1). Aliases resolve first, as [`choose`] resolves them, to Anthropic models; a
+/// trailing `[1m]` is dropped, and is an error on any other provider's model. Then
+/// `provider:model` names its provider, a bare `claude-*` name or alias means Anthropic and a
+/// bare `gpt-*` name means OpenAI. Any other bare name is an error naming the form. An
+/// Anthropic model given as `anthropic:<alias>` resolves too.
+pub fn parse_model_ref(
+    s: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<ModelRef, ModelRefError> {
+    let anthropic = |name: &str| -> Result<String, ModelRefError> {
+        match choose(name, env)? {
+            Choice::Model(r) => Ok(r.id),
+            Choice::Default | Choice::OpusPlan => Err(ModelRefError::Bare {
+                name: name.to_owned(),
+            }),
+        }
+    };
+    let (provider, model) = match s.split_once(':') {
+        Some((p, rest)) => {
+            let provider = ProviderId::ALL
+                .into_iter()
+                .find(|id| id.as_str() == p)
+                .ok_or_else(|| ModelRefError::UnknownProvider {
+                    provider: p.to_owned(),
+                })?;
+            if rest.is_empty() {
+                return Err(ModelRefError::NoModel { provider });
+            }
+            let model = match provider {
+                ProviderId::Anthropic => anthropic(rest)?,
+                _ => rest.to_owned(),
+            };
+            (provider, model)
+        }
+        None => {
+            let id = anthropic(s)?;
+            // An alias is Anthropic's, whatever its override variable names.
+            let alias = ALIASES.iter().any(|(a, _, _)| *a == strip_one_m(s).0);
+            let provider = if alias || id.starts_with("claude-") {
+                ProviderId::Anthropic
+            } else if id.starts_with("gpt-") {
+                ProviderId::OpenAi
+            } else {
+                return Err(ModelRefError::Bare { name: s.to_owned() });
+            };
+            (provider, id)
+        }
+    };
+    if provider != ProviderId::Anthropic && strip_one_m(s).1 {
+        return Err(ModelRefError::OneMNotAnthropic { name: s.to_owned() });
+    }
+    Ok(ModelRef { provider, model })
 }
 
 /// An alias, `default` or `opusplan`: a name, not a model id.

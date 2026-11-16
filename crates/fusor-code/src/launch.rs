@@ -16,8 +16,8 @@ use fusor_git::UserRepo;
 use fusor_git::fusorignore::SessionIgnore;
 use fusor_policy::{PermissionMode, PolicyOverlay};
 use fusor_protocol::journal::LandMode;
-use fusor_protocol::{AgentRole, CacheTtl, Effort, ModelRef, ProviderId};
-use fusor_provider::Provider;
+use fusor_protocol::{AgentRole, CacheTtl, Effort};
+use fusor_provider::Providers;
 use fusor_provider::anthropic::AnthropicProvider;
 use fusor_provider::pricing::PriceTable;
 use fusor_provider::retry::{RetryPolicy, SystemClock};
@@ -31,8 +31,8 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::headless::{
-    DEFAULT_BASE_URL, Delegation, DelegationIn, Land, LoadOptions, RunArgs, cancel_on_signals,
-    lead_model, policy_loader, run_limits, sidekick_model, start_delegation,
+    DEFAULT_BASE_URL, Delegation, DelegationIn, Land, LoadOptions, RunArgs, built,
+    cancel_on_signals, lead_model, policy_loader, run_limits, sidekick_model, start_delegation,
 };
 use crate::{Launch as Process, exit, stats, trust_cmd};
 
@@ -174,7 +174,11 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
             "fusor: 1M context was asked for; Fusor uses the model's standard window for now"
         );
     }
-    let model = lead.id;
+    let model = lead.model;
+    if let Err(e) = built(&model) {
+        eprintln!("fusor: {e}");
+        return Err(exit::USAGE);
+    }
     let effort = args
         .effort
         .map(Effort::from)
@@ -215,7 +219,7 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
         exit::USAGE
     })?;
     // A run never starts on a model it cannot price, the sidekick's included.
-    if let Err(e) = prices.require(&model) {
+    if let Err(e) = prices.require_ref(&model) {
         eprintln!("fusor: {e}");
         return Err(exit::USAGE);
     }
@@ -230,7 +234,11 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
                 exit::USAGE
             },
         )?;
-        if let Err(e) = prices.require(&m) {
+        if let Err(e) = built(&m) {
+            eprintln!("fusor: {e}");
+            return Err(exit::USAGE);
+        }
+        if let Err(e) = prices.require_ref(&m) {
             eprintln!("fusor: the sidekick model: {e}");
             return Err(exit::USAGE);
         }
@@ -292,15 +300,16 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
         return Err(exit::FAILED);
     }
     // Every request, the lead's and each sidekick's, passes the backstop (Ruling S10).
-    let provider: Arc<dyn Provider> = Arc::new(ScanningProvider {
+    let providers = Providers::new().with(Arc::new(ScanningProvider {
         inner: Arc::new(AnthropicProvider::new(base_url, SecretString::from(key))),
         scanner: scanner.clone(),
-    });
+    }));
+    let provider = providers.get(model.provider).map_err(|e| {
+        eprintln!("fusor: {e}");
+        exit::USAGE
+    })?;
     let mut cfg = LeadConfig {
-        model: ModelRef {
-            provider: ProviderId::Anthropic,
-            model,
-        },
+        model,
         effort,
         max_tokens: LeadConfig::DEFAULT_MAX_TOKENS,
         cache_ttl: CacheTtl::OneHour,
@@ -347,17 +356,14 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
             store: store.clone(),
             paths: paths.clone(),
             env: launch.env.clone(),
-            provider: provider.clone(),
+            providers: providers.clone(),
             prices: prices.clone(),
             policy: policy.clone(),
             reload,
             overlay: overlay.clone(),
             meta: meta.clone(),
             sidekick: SidekickConfig {
-                model: ModelRef {
-                    provider: ProviderId::Anthropic,
-                    model: sidekick,
-                },
+                model: sidekick,
                 effort: Effort::Medium,
                 keep_remote: settings.keep_remote_credentials(),
             },
@@ -487,6 +493,7 @@ mod tests {
 
     use clap::Parser;
     use fusor_config::{ConfigPaths, StdFs};
+    use fusor_protocol::ProviderId;
     use fusor_protocol::journal::JournalEntry;
     use tempfile::TempDir;
 
@@ -588,6 +595,38 @@ mod tests {
             })
             .unwrap();
         assert_eq!(init, (true, LandMode::Attended));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn both_launches_parse_the_models_and_refuse_an_unbuilt_provider() {
+        let f = Fixture::new();
+        for kind in [LaunchMode::Print, LaunchMode::Interactive] {
+            for flags in [
+                &["--model", "openai:gpt-6-luna"][..],
+                &["--sidekick-model", "openai:gpt-6-luna"],
+            ] {
+                let mut argv = vec!["-p", "hi", "--land", "hold", "--trust"];
+                argv.extend_from_slice(flags);
+                let refused = prepare_in(f.process(), &args(&argv), kind).await;
+                assert_eq!(refused.err(), Some(exit::USAGE), "{kind:?} {flags:?}");
+            }
+            // A named provider reaches the lead's config, and the session's provider is its.
+            let argv = [
+                "-p",
+                "hi",
+                "--land",
+                "hold",
+                "--no-delegate",
+                "--trust",
+                "--model",
+                "anthropic:claude-opus-5-5",
+            ];
+            let Ok(launch) = prepare_in(f.process(), &args(&argv), kind).await else {
+                panic!("the {kind:?} launch failed");
+            };
+            assert_eq!(launch.cfg.model.to_string(), "anthropic:claude-opus-5-5");
+            assert_eq!(launch.deps.provider.id(), ProviderId::Anthropic);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

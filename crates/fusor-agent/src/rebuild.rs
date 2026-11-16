@@ -2,7 +2,7 @@
 
 use fusor_protocol::LogEvent;
 use fusor_provider::ModelRequest;
-use fusor_provider::anthropic::parse_prefix;
+use fusor_provider::prefix::parse_prefix;
 use fusor_store::{SessionId, SessionStore, StoreError};
 
 /// Every successful request of the session, rebuilt from its log and blobs, in order.

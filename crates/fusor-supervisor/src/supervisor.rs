@@ -36,9 +36,9 @@ use fusor_protocol::task::{
     TaskBrief, TaskEnvelope, TaskId, TaskKind, TaskResult, TaskState, parse_model_input,
 };
 use fusor_protocol::{AgentRole, CacheTtl, Effort, ErrorClass, ModelRef, ParentRef};
-use fusor_provider::Provider;
 use fusor_provider::pricing::PriceTable;
 use fusor_provider::retry::{Clock, RetryPolicy};
+use fusor_provider::{MissingProvider, Provider, Providers};
 use fusor_secrets::Scanner;
 use fusor_store::SessionStore;
 use fusor_tools::envelope::{Cursor, Nonces, PAGE_RESERVE, page, page_cap, untrusted};
@@ -103,7 +103,8 @@ pub struct SupervisorDeps {
     pub harness: Arc<HarnessRepo>,
     pub user: UserRepo,
     pub paths: ConfigPaths,
-    pub provider: Arc<dyn Provider>,
+    /// A provider per `ProviderId`: each sidekick gets its model's.
+    pub providers: Providers,
     pub prices: PriceTable,
     /// The lead's policy, without its overlay.
     pub base_policy: Policy,
@@ -163,6 +164,8 @@ pub enum SupervisorError {
     /// The policy could not be built from the policy files as they are at the start, so no
     /// baseline exists to check later changes against (Ruling 87): delegation is refused.
     Policy(String),
+    /// No provider was given for the sidekick's model.
+    Provider(MissingProvider),
 }
 
 impl fmt::Display for SupervisorError {
@@ -177,6 +180,7 @@ impl fmt::Display for SupervisorError {
             Self::Git(e) => write!(f, "{e}"),
             Self::Journal(e) => write!(f, "writing the journal failed: {e}"),
             Self::Policy(e) => write!(f, "the policy could not be built from its files: {e}"),
+            Self::Provider(e) => write!(f, "{e}"),
         }
     }
 }
@@ -250,7 +254,7 @@ pub struct Supervisor {
     pub(crate) paths: ConfigPaths,
     pub(crate) root: TasksRoot,
     pub(crate) session_dir: PathBuf,
-    provider: Arc<dyn Provider>,
+    providers: Providers,
     prices: PriceTable,
     /// The lead's base policy, rebuilt when a policy file changes (Ruling 87).
     pub(crate) base_policy: Mutex<Policy>,
@@ -390,6 +394,9 @@ impl Supervisor {
         if deps.approve_exec_config && deps.attended {
             return Err(SupervisorError::UpFrontApprovalAttended);
         }
+        deps.providers
+            .get(deps.sidekick.model.provider)
+            .map_err(SupervisorError::Provider)?;
         let canonical = deps
             .paths
             .check_tasks_dir(deps.user.root())
@@ -513,11 +520,16 @@ impl Supervisor {
             session_dir,
             // Every sidekick request is scanned, whoever built the provider: one that still
             // holds a known value is refused, never sent (Ruling S10). Headless has wrapped
-            // it already; a second scan costs a pass over the request.
-            provider: Arc::new(fusor_agent::ScanningProvider {
-                inner: deps.provider,
-                scanner: deps.scanner.clone(),
-            }),
+            // them already; a second scan costs a pass over the request.
+            providers: {
+                let scanner = deps.scanner.clone();
+                deps.providers.map(move |inner| {
+                    Arc::new(fusor_agent::ScanningProvider {
+                        inner,
+                        scanner: scanner.clone(),
+                    }) as Arc<dyn Provider>
+                })
+            },
             prices: deps.prices,
             base_policy: Mutex::new(base_policy),
             reload_policy: deps.reload_policy,
@@ -1773,8 +1785,12 @@ impl Supervisor {
             self.sidekick.keep_remote,
         );
         let cap_clock = clock.clone();
+        let provider = self
+            .providers
+            .get(self.sidekick.model.provider)
+            .map_err(|e| e.to_string())?;
         let deps = SessionDeps {
-            provider: self.provider.clone(),
+            provider,
             tools: ToolRegistry::sidekick_default().with(Box::new(crate::tools::ReportTool)),
             policy,
             store: self.store.clone(),
