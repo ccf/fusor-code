@@ -980,9 +980,9 @@ impl Session {
     ///
     /// The turn is logged and charged like any other, but neither the instruction nor the
     /// reply joins the history. The summary is accepted only if the reply is text with no
-    /// tool call and its output is under half its prompt. A failure keeps the history and
-    /// stops threshold compaction for the session. One attempt is made: a failed request is
-    /// a failed compaction.
+    /// tool call and its output is under half its prompt, and the compactor's blocks build.
+    /// A failure keeps the history and stops threshold compaction for the session. One
+    /// attempt is made: a failed request is a failed compaction.
     async fn compact(
         &mut self,
         reason: CompactionReason,
@@ -1071,7 +1071,15 @@ impl Session {
                 accepted.then_some(summary)
             }
         };
-        let Some(summary) = summary else {
+        // Built after the summary, so the re-injected state is current. A compactor that
+        // cannot build it rejects the compaction rather than drop that state.
+        let reinjected = match (&summary, &self.compactor) {
+            (Some(_), Some(c)) => c.reinject().map_err(|e| {
+                tracing::error!(error = %e, "re-injected state unavailable; compaction rejected");
+            }),
+            _ => Ok(Vec::new()),
+        };
+        let (Some(summary), Ok(reinjected)) = (summary, reinjected) else {
             self.compact_failed = true;
             self.show(LiveEvent::CompactionDone { accepted: false });
             return Ok(Compacted::Rejected);
@@ -1080,12 +1088,7 @@ impl Session {
             "<fusor_summary>\n{}\n</fusor_summary>",
             summary.trim()
         ))];
-        content.extend(
-            self.compactor
-                .as_ref()
-                .map(|c| c.reinject())
-                .unwrap_or_default(),
-        );
+        content.extend(reinjected);
         // Only bodies inside the summarized range: one placed later is still in the kept tail.
         content.extend(
             self.placed

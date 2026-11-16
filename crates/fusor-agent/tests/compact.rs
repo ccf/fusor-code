@@ -104,8 +104,17 @@ fn cfg(compact_at: Option<u64>) -> LeadConfig {
 struct Fixed(&'static str);
 
 impl Compactor for Fixed {
-    fn reinject(&self) -> Vec<ContentBlock> {
-        vec![text(self.0)]
+    fn reinject(&self) -> Result<Vec<ContentBlock>, String> {
+        Ok(vec![text(self.0)])
+    }
+}
+
+/// Cannot build its blocks, as when the journal cannot be read.
+struct Unreadable;
+
+impl Compactor for Unreadable {
+    fn reinject(&self) -> Result<Vec<ContentBlock>, String> {
+        Err("the journal cannot be read".into())
     }
 }
 
@@ -543,6 +552,38 @@ async fn overflow_summary_sends_less_than_the_rejected_request() {
         size(&reqs[2]),
         size(&reqs[1])
     );
+}
+
+#[tokio::test]
+async fn compactor_error_keeps_the_history_and_fails_the_compaction() {
+    let e = env();
+    let script = vec![
+        read("r1", "f.txt", 2 * AT),
+        summary("SUMMARY", 2 * AT, 10),
+        read("r2", "f.txt", 2 * AT),
+        end("done"),
+    ];
+    let (mut s, fake) = session(
+        &e,
+        script,
+        Opts {
+            compactor: Some(Arc::new(Unreadable)),
+            ..Opts::default()
+        },
+    );
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("done")
+    );
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 4);
+    // The summary was asked for, but the history it would replace stays whole.
+    assert_eq!(reqs[1].messages.last(), Some(&instruction()));
+    assert_eq!(reqs[2].messages[..], reqs[1].messages[..3]);
+    // The cycle failed like a rejected summary: no second threshold compaction.
+    assert_eq!(reqs[3].messages.len(), 5);
+    assert!(replaced(&events(&e.store, s.id())).is_empty());
+    assert_eq!(rebuild_requests(&e.store, s.id()).unwrap(), reqs);
 }
 
 #[tokio::test]

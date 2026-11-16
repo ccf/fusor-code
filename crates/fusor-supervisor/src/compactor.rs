@@ -17,14 +17,15 @@ use crate::supervisor::{Supervisor, lock};
 
 /// Re-injects the plan as `Plan::fold` leaves it, without retracted or superseded steps, and
 /// each task's state and its last report's notes. Tasks of a retracted step are left out.
+/// An unreadable journal is an error: the notes are not silently dropped.
 pub(crate) struct PlanCompactor {
     pub sup: Weak<Supervisor>,
 }
 
 impl Compactor for PlanCompactor {
-    fn reinject(&self) -> Vec<ContentBlock> {
+    fn reinject(&self) -> Result<Vec<ContentBlock>, String> {
         let Some(sup) = self.sup.upgrade() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let (plan, tasks) = {
             let st = lock(&sup.state);
@@ -54,7 +55,7 @@ impl Compactor for PlanCompactor {
             .filter(|s| s.status == StepStatus::Active)
             .collect();
         if active.is_empty() && tasks.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let mut out =
             String::from("<fusor_plan>\nThe plan now, without retracted or superseded steps:\n");
@@ -80,11 +81,13 @@ impl Compactor for PlanCompactor {
 
         // Each task's last report's notes, from the journal, in fresh envelopes.
         let mut notes = std::collections::BTreeMap::new();
-        if let Ok(journal) = sup.store.read_journal(sup.lead.id()) {
-            for r in journal {
-                if let JournalEntry::TaskResult { task, result } = r.entry {
-                    notes.insert(task, result.report.notes);
-                }
+        let journal = sup
+            .store
+            .read_journal(sup.lead.id())
+            .map_err(|e| format!("reading the journal for task notes: {e}"))?;
+        for r in journal {
+            if let JournalEntry::TaskResult { task, result } = r.entry {
+                notes.insert(task, result.report.notes);
             }
         }
         for (id, ..) in &tasks {
@@ -108,7 +111,7 @@ impl Compactor for PlanCompactor {
             };
             blocks.push(text(format!("{task}'s last report notes:\n{wrapped}")));
         }
-        blocks
+        Ok(blocks)
     }
 }
 

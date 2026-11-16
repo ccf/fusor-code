@@ -26,7 +26,8 @@ const THRESHOLD_PERCENT: u64 = 85;
 /// What is re-injected after a summary (Ruling P11).
 pub trait Compactor: Send + Sync {
     /// Blocks to place after the summary in the replaced history, built fresh each time.
-    fn reinject(&self) -> Vec<ContentBlock>;
+    /// An error rejects the compaction: the history stays whole.
+    fn reinject(&self) -> Result<Vec<ContentBlock>, String>;
 }
 
 /// The prompt size at which the lead compacts: 85% of the smaller of the model's `window`
