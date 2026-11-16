@@ -278,11 +278,18 @@ pub fn retired_replacement(model: &str, offered: &[String]) -> Option<String> {
             .map(str::to_owned)
             .collect()
     };
+    // The version numbers in order, compared as numbers: `6-10` is newer than `6-9`.
+    let version = |id: &str| -> Vec<u64> {
+        id.split(['-', '/', '.'])
+            .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            .map(|p| p.parse().unwrap_or(u64::MAX))
+            .collect()
+    };
     let want = family(bare);
     offered
         .iter()
         .filter(|id| id.as_str() != bare && family(id) == want)
-        .max()
+        .max_by_key(|id| (version(id), id.as_str()))
         .cloned()
 }
 

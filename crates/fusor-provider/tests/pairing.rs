@@ -121,4 +121,22 @@ fn retired_models_name_a_replacement() {
         Some("anthropic/claude-opus-6")
     );
     assert_eq!(retired_replacement("gpt-6-luna", &offered), None);
+    // Versions compare as numbers, not as text: 6-10 is newer than 6-9, 6.10 than 6.9.
+    let offered = [
+        "claude-opus-6-9".to_owned(),
+        "claude-opus-6-10".to_owned(),
+        "claude-opus-6-2".to_owned(),
+    ];
+    assert_eq!(
+        retired_replacement("claude-opus-5-5", &offered).as_deref(),
+        Some("claude-opus-6-10")
+    );
+    let offered = [
+        "anthropic/claude-opus-6.10".to_owned(),
+        "anthropic/claude-opus-6.9".to_owned(),
+    ];
+    assert_eq!(
+        retired_replacement("anthropic/claude-opus-5.5", &offered).as_deref(),
+        Some("anthropic/claude-opus-6.10")
+    );
 }
