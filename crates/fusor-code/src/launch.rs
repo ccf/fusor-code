@@ -24,7 +24,8 @@ use fusor_provider::pricing::PriceTable;
 use fusor_provider::retry::{RetryPolicy, SystemClock};
 use fusor_provider::{MissingProvider, Provider, Providers};
 use fusor_secrets::{KnownSecrets, Scanner};
-use fusor_store::SessionStore;
+use fusor_store::{SessionId, SessionStore};
+use fusor_supervisor::reconcile::{self, ReconcileReport};
 use fusor_supervisor::{SidekickConfig, Supervisor};
 use fusor_tools::{IgnoreMatcher, ProcessGroups};
 use secrecy::SecretString;
@@ -79,6 +80,10 @@ pub(crate) struct Launch {
     pub sidekick: Option<ModelRef>,
     /// The cache tier a model gets from these settings, for a `/model` switch.
     pub cache_tier: fusor_tui::CacheTier,
+    /// Whether `deps.session` is an earlier session reopened, to continue it.
+    pub resumed: bool,
+    /// What reconcile did before a resumed session was reopened, when it ran.
+    pub reconciled: Option<ReconcileReport>,
 }
 
 /// Checks the arguments, the trust, the config, the prices and the key, in that order, then
@@ -89,8 +94,24 @@ pub(crate) async fn prepare(args: &RunArgs, kind: LaunchMode) -> Result<Launch, 
     prepare_in(Process::here()?, args, kind).await
 }
 
+/// [`prepare`] for the interactive session that continues the lead session `id`, which must
+/// have been started in this folder. It is reopened once reconcile has settled it.
+pub(crate) async fn prepare_resumed(args: &RunArgs, id: SessionId) -> Result<Launch, u8> {
+    prepare_resuming(Process::here()?, args, LaunchMode::Interactive, Some(id)).await
+}
+
 /// [`prepare`] for the working directory and environment `launch` holds.
 async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result<Launch, u8> {
+    prepare_resuming(launch, args, kind, None).await
+}
+
+/// [`prepare_in`], continuing the session `resume` when it is given.
+async fn prepare_resuming(
+    launch: Process,
+    args: &RunArgs,
+    kind: LaunchMode,
+    resume: Option<SessionId>,
+) -> Result<Launch, u8> {
     let print = kind == LaunchMode::Print;
     // `-p` takes its prompt from the command line or stdin; the interactive session from the
     // person, once it runs.
@@ -306,6 +327,7 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
     // `.fusorignore` is read before anything else runs, delegation or not (Ruling S12): one
     // that exists and cannot be read safely stops the run, since a lead without the matcher
     // would read the paths it lists.
+    let user_repo = discovered.as_ref().ok().cloned();
     let user_root = discovered.as_ref().map_or(root.as_path(), |u| u.root());
     let fusorignore =
         SessionIgnore::load(user_root, &paths.fusor_dir, Some(&paths.tasks_dir), None)
@@ -319,6 +341,9 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
         exit::FAILED
     })?;
     let store = Arc::new(store);
+    if let Some(id) = &resume {
+        resumable(&store, id, root)?;
+    }
     // Listening before any session or sidekick exists, so an early signal still ends the
     // run cleanly. Only the handler cancels this token: a normal end never does (Ruling 64).
     let cancel = CancellationToken::new();
@@ -444,6 +469,7 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
                 settings_flag: args.settings.clone(),
                 scanner: scanner.clone(),
                 fusorignore,
+                resume,
             };
             let d =
                 start_delegation(&input, Ok(user), level.apply(run_limits(&launch.env))).await?;
@@ -459,12 +485,28 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
         }
         _ => Delegation::off("--no-delegate", None),
     };
-    let lead_session = match delegation.lead.take() {
-        Some(l) => l,
-        None => CreatedSession::lead(&store, meta).map_err(|e| {
+    let mut reconciled = delegation.reconciled.take();
+    let lead_session = match (delegation.lead.take(), resume) {
+        (Some(l), _) => l,
+        (None, None) => CreatedSession::lead(&store, meta).map_err(|e| {
             eprintln!("fusor: {e}");
             exit::FAILED
         })?,
+        // Delegation did not run: a session that delegated is still reconciled first, so
+        // its tasks are parked rather than left as they were (Ruling T16).
+        (None, Some(id)) => {
+            let journal = store.read_journal(&id).map(|j| j.len()).unwrap_or(0);
+            if reconciled.is_none()
+                && journal > 0
+                && let Some(user) = &user_repo
+            {
+                reconciled = Some(reconcile::run(&store, paths, user, None).await);
+            }
+            CreatedSession::reopen(&store, &id).map_err(|e| {
+                eprintln!("fusor: {e}");
+                exit::FAILED
+            })?
+        }
     };
     let tools = delegation.tools();
     let on_demand = (view.state_for(root) == TrustState::Trusted)
@@ -545,7 +587,31 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
             let settings = settings.clone();
             Arc::new(move |m: &ModelRef| cache_tier(&settings, m))
         },
+        resumed: resume.is_some(),
+        reconciled,
     })
+}
+
+/// Refuses to resume `id` unless it is a lead session started in the project at `root`.
+fn resumable(store: &SessionStore, id: &SessionId, root: &std::path::Path) -> Result<(), u8> {
+    let meta = store.meta(id).map_err(|_| {
+        eprintln!("fusor: there is no session {id}");
+        exit::USAGE
+    })?;
+    if meta.parent.is_some() {
+        eprintln!("fusor: session {id} is a sidekick's; resume its lead session instead");
+        return Err(exit::USAGE);
+    }
+    let canonical =
+        |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    if canonical(&meta.project_root) != canonical(root) {
+        eprintln!(
+            "fusor: session {id} was started in {}; resume it from there",
+            meta.project_root.display()
+        );
+        return Err(exit::USAGE);
+    }
+    Ok(())
 }
 
 /// The client for `provider` at `base_url`, or at the provider's own endpoint when no

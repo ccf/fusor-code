@@ -34,7 +34,7 @@ pub struct Controls {
 }
 
 /// The commands, each with what it does, as `/help` and the popup list them.
-pub const COMMANDS: [(&str, &str); 11] = [
+pub const COMMANDS: [(&str, &str); 12] = [
     ("/help", "list the commands"),
     (
         "/model",
@@ -49,6 +49,7 @@ pub const COMMANDS: [(&str, &str); 11] = [
     ("/status", "model, context, spend, mode and where code goes"),
     ("/land", "list the landings, and why any is held"),
     ("/clear", "end this session and start a new one"),
+    ("/resume", "end this session and pick one to continue"),
     ("/compact", "not available in this build"),
     ("/sandbox", "not available in this build"),
     ("/quit", "end the session (also /exit or Ctrl+D)"),
@@ -113,6 +114,7 @@ pub fn run(app: &mut App, line: &str) {
         "/status" => status(app),
         "/land" => land(app),
         "/clear" => clear(app),
+        "/resume" => resume(app),
         "/compact" => app.transcript.aside_note(
             "/compact is not available in this build: the conversation compacts by itself \
              when its context nears the model's window",
@@ -329,6 +331,12 @@ fn clear(app: &mut App) {
     }
     stays_held(app);
     app.cleared = true;
+    app.quit();
+}
+
+/// Ends this session as `/quit` would and has `fusor` open the session picker next.
+fn resume(app: &mut App) {
+    app.resume = true;
     app.quit();
 }
 

@@ -43,6 +43,7 @@ use crate::inbox::{Inbox, LeadEvent, Pause, TurnInterrupt};
 use crate::live::LiveEvent;
 use crate::meter::SpendMeter;
 use crate::prompt::{env_facts, instruction_text, lead_system_prompt};
+use crate::rebuild::Replay;
 use crate::scanning::redact_framed;
 
 /// The tools whose `file_path` or `path` input brings in on-demand instruction files.
@@ -189,6 +190,21 @@ impl CreatedSession {
         let (id, lock) = store.create_child_session(parent, &meta)?;
         Ok(Self {
             id,
+            lock: Arc::new(lock),
+            meta,
+        })
+    }
+
+    /// Opens the existing lead session `id` again, to continue it, taking its live lock with
+    /// `store.lock_session`. A lock another process (or this one) holds is refused: the
+    /// session is open elsewhere.
+    pub fn reopen(store: &SessionStore, id: &SessionId) -> Result<Self, StoreError> {
+        let meta = store.meta(id)?;
+        let lock = store
+            .lock_session(id)?
+            .ok_or(StoreError::OpenElsewhere(*id))?;
+        Ok(Self {
+            id: *id,
             lock: Arc::new(lock),
             meta,
         })
@@ -402,6 +418,38 @@ impl Session {
     /// Logs `SessionStarted` in `deps.session`, or in a session it creates in the store when
     /// that is `None`. Errors before writing anything if the model has no price.
     pub fn new(deps: SessionDeps, cfg: LeadConfig) -> Result<Self, SessionError> {
+        Self::open(deps, cfg, None)
+    }
+
+    /// Continues the session `deps.session` holds, which [`CreatedSession::reopen`] opened:
+    /// its history is rebuilt from its log as [`crate::rebuild_requests`] replays it, a
+    /// compaction and an interrupted turn included, and `SessionResumed` is logged in place
+    /// of `SessionStarted`. Its next prompt goes after that history, with no environment
+    /// block. Its turns and spend so far count, but its meter starts from what `deps` gives.
+    ///
+    /// If the log ends with a turn whose tool calls nothing answered (the session stopped
+    /// mid-tool), the answering message is appended first: each call's logged result where
+    /// there is one, otherwise an error saying the session stopped before the call finished.
+    /// No call is run again. Errors before writing anything if the model has no price or the
+    /// log does not replay.
+    pub fn resume(deps: SessionDeps, cfg: LeadConfig) -> Result<Self, SessionError> {
+        let Some(created) = &deps.session else {
+            return Err(SessionError::Store(StoreError::Corrupt(
+                "only a reopened session can be resumed".into(),
+            )));
+        };
+        let mut replay = Replay::default();
+        for record in deps.store.read_log(created.id())? {
+            replay.step(&record)?;
+        }
+        Self::open(deps, cfg, Some(replay))
+    }
+
+    fn open(
+        deps: SessionDeps,
+        cfg: LeadConfig,
+        resumed: Option<Replay>,
+    ) -> Result<Self, SessionError> {
         let price = deps.prices.require_ref(&cfg.model)?.clone();
         // The caller builds a lead's own meter with the budget as its limit (I30).
         if cfg.role == AgentRole::Lead && deps.meter.parent().is_none() {
@@ -459,9 +507,17 @@ impl Session {
             ctx = ctx.with_ignored(m);
         }
         *guard(&ctx.cwd) = deps.cwd.clone();
-        deps.store
-            .append(&lock, &LogEvent::SessionStarted { meta })?;
-        Ok(Self {
+        let start = match &resumed {
+            Some(_) => LogEvent::SessionResumed {
+                model: cfg.model.clone(),
+                fusor_version: env!("CARGO_PKG_VERSION").to_owned(),
+            },
+            None => LogEvent::SessionStarted { meta },
+        };
+        deps.store.append(&lock, &start)?;
+        let mut replay = resumed.unwrap_or_default();
+        let unanswered = replay.unanswered();
+        let mut session = Self {
             system: deps
                 .system
                 .unwrap_or_else(|| lead_system_prompt(&deps.instructions, cfg.delegation)),
@@ -491,7 +547,7 @@ impl Session {
             cfg,
             lock,
             ctx,
-            history: Vec::new(),
+            history: std::mem::take(&mut replay.history),
             outbox: Vec::new(),
             events: Vec::new(),
             pending_system: Vec::new(),
@@ -505,16 +561,44 @@ impl Session {
             live: deps.live,
             interrupt: deps.interrupt,
             turn: CancellationToken::new(),
-            spend: Decimal::ZERO,
-            turns: 0,
+            spend: replay.spend,
+            turns: replay.turns,
             ran: false,
             compactor: deps.compactor,
-            prompt_tokens: 0,
-            last_ok: 0,
+            prompt_tokens: replay.prompt_tokens,
+            last_ok: replay.last_ok,
             compact_failed: false,
             overflowed: false,
             placed: Vec::new(),
-        })
+        };
+        // A session that stopped mid-tool: every call is answered, none run again.
+        if !unanswered.is_empty() {
+            let content = unanswered
+                .into_iter()
+                .map(|id| {
+                    let (content, is_error) = replay.results.remove(&id).unwrap_or_else(|| {
+                        (
+                            "interrupted: the session stopped before this call finished".into(),
+                            true,
+                        )
+                    });
+                    ContentBlock::ToolResult {
+                        tool_use_id: id,
+                        content,
+                        is_error,
+                        extra: Map::new(),
+                    }
+                })
+                .collect();
+            session.push_history(
+                Message {
+                    role: Role::User,
+                    content,
+                },
+                &[],
+            )?;
+        }
+        Ok(session)
     }
 
     /// What on-demand instruction loading skipped or could not read since the last call;

@@ -8,3 +8,4 @@
 {"type":"provider_error","class":"invalid","attempt":1,"message":"the request was not sent: it held the value of MY_TOKEN"}
 {"type":"session_ended","outcome":{"paused":{"class":"spend_cap"}}}
 {"type":"session_ended","outcome":{"failed":{"class":"auth"}}}
+{"type":"session_resumed","model":{"provider":"openai","model":"gpt-5.5"},"fusor_version":"0.0.1"}

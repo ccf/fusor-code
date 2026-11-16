@@ -386,6 +386,12 @@ pub struct RunArgs {
     /// Trust the project for this run only, without recording it.
     #[arg(long)]
     pub(crate) trust: bool,
+    /// Continue the most recent session started in this folder.
+    #[arg(short = 'c', long = "continue", conflicts_with = "resume")]
+    pub(crate) continue_session: bool,
+    /// Resume a session: the one with this id, or one chosen from this folder's sessions.
+    #[arg(short = 'r', long, value_name = "ID", num_args = 0..=1)]
+    pub(crate) resume: Option<Option<String>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -567,6 +573,8 @@ pub(crate) struct DelegationIn {
     pub(crate) scanner: Arc<Scanner>,
     /// The session's `.fusorignore` matcher (Ruling S12).
     pub(crate) fusorignore: Arc<SessionIgnore>,
+    /// The lead session to reopen and continue, in place of a new one.
+    pub(crate) resume: Option<SessionId>,
 }
 
 /// The supervisor's side of the lead session, when the run delegates.
@@ -583,6 +591,9 @@ pub(crate) struct Delegation {
     pub(crate) status: String,
     pub(crate) lead: Option<CreatedSession>,
     pub(crate) on: Option<On>,
+    /// What reconcile did, when it ran for a resumed session: the session shows it, rather
+    /// than stderr (Ruling T16).
+    pub(crate) reconciled: Option<ReconcileReport>,
 }
 
 impl Delegation {
@@ -591,6 +602,7 @@ impl Delegation {
             status: format!("off: {reason}"),
             lead,
             on: None,
+            reconciled: None,
         }
     }
 
@@ -669,13 +681,39 @@ pub(crate) async fn start_delegation(
         gate_reap_for_tests: None,
     };
     let reconciled = reconcile::run(&d.store, &d.paths, &user, Some(&queue)).await;
-    for line in reconcile_notes(&reconciled) {
-        eprintln!("fusor: {line}");
-    }
-    let lead = CreatedSession::lead(&d.store, d.meta.clone()).map_err(|e| {
-        eprintln!("fusor: {e}");
-        exit::FAILED
-    })?;
+    let (lead, reconciled) = match d.resume {
+        // Reopened once reconcile has settled it. A session that already delegated keeps its
+        // journal for its tasks to come back from, which this build does not do: the lead
+        // runs alone (Ruling T16).
+        Some(id) => {
+            let lead = CreatedSession::reopen(&d.store, &id).map_err(|e| {
+                eprintln!("fusor: {e}");
+                exit::FAILED
+            })?;
+            let delegated = d.store.read_journal(&id).map_or(true, |j| !j.is_empty());
+            if delegated {
+                return Ok(Delegation {
+                    reconciled: Some(reconciled),
+                    ..Delegation::off(
+                        "a session that had delegation on resumes without delegation in this \
+                         build",
+                        Some(lead),
+                    )
+                });
+            }
+            (lead, Some(reconciled))
+        }
+        None => {
+            for line in reconcile_notes(&reconciled) {
+                eprintln!("fusor: {line}");
+            }
+            let lead = CreatedSession::lead(&d.store, d.meta.clone()).map_err(|e| {
+                eprintln!("fusor: {e}");
+                exit::FAILED
+            })?;
+            (lead, None)
+        }
+    };
     let approver = d.approver.clone();
     let nonces = Arc::new(Nonces::default());
     let stored = Arc::new(StoredBlobs::default());
@@ -724,11 +762,12 @@ pub(crate) async fn start_delegation(
                 nonces,
                 stored,
             }),
+            reconciled,
         }),
-        Err(SupervisorError::Snapshot(e)) => Ok(Delegation::off(
-            format_args!("the first snapshot failed: {e}"),
-            Some(lead),
-        )),
+        Err(SupervisorError::Snapshot(e)) => Ok(Delegation {
+            reconciled,
+            ..Delegation::off(format_args!("the first snapshot failed: {e}"), Some(lead))
+        }),
         Err(SupervisorError::TasksDir(e)) => {
             eprintln!("fusor: {e}");
             Err(exit::USAGE)
@@ -824,6 +863,8 @@ async fn drive(launch: Launch, format: OutputFormat) -> u8 {
         profile,
         sidekick: _,
         cache_tier: _,
+        resumed: _,
+        reconciled: _,
     } = launch;
     // `-p` always has its prompt.
     let prompt = prompt.unwrap_or_default();
@@ -1354,8 +1395,61 @@ mod tests {
                 fusorignore: Arc::new(
                     SessionIgnore::load(&self.repo, &self.paths.fusor_dir, None, None).unwrap(),
                 ),
+                resume: None,
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resume_of_a_session_that_never_delegated_delegates_in_it() {
+        let fx = Fixture::new();
+        let mut input = fx.input();
+        let (id, lock) = input.store.create_session(&input.meta).unwrap();
+        drop(lock);
+        input.resume = Some(id);
+        let user = UserRepo::discover_with(&fx.repo, UserEnv::isolated(&fx.home));
+        let d = start_delegation(&input, user, Limits::default())
+            .await
+            .unwrap();
+        assert!(d.on.is_some(), "{}", d.status);
+        assert_eq!(d.lead.as_ref().map(|l| *l.id()), Some(id));
+        assert!(d.reconciled.is_some());
+        // Its journal now starts the delegation.
+        assert!(!input.store.read_journal(&id).unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resume_of_a_session_that_delegated_reconciles_it_and_runs_the_lead_alone() {
+        let fx = Fixture::new();
+        let mut input = fx.input();
+        // A session that delegated, then quit without ending its run.
+        let user = UserRepo::discover_with(&fx.repo, UserEnv::isolated(&fx.home));
+        let first = start_delegation(&input, user, Limits::default())
+            .await
+            .unwrap();
+        let id = *first.lead.as_ref().unwrap().id();
+        drop(first);
+        input.resume = Some(id);
+        let user = UserRepo::discover_with(&fx.repo, UserEnv::isolated(&fx.home));
+        let d = start_delegation(&input, user, Limits::default())
+            .await
+            .unwrap();
+        assert!(d.on.is_none());
+        assert!(
+            d.status.contains("resumes without delegation"),
+            "{}",
+            d.status
+        );
+        assert_eq!(d.lead.as_ref().map(|l| *l.id()), Some(id));
+        let reconciled = d.reconciled.as_ref().expect("reconcile ran");
+        assert!(
+            reconciled.session(&id.to_string()).is_some(),
+            "{reconciled:?}"
+        );
+        assert_eq!(
+            d.tools().specs().len(),
+            ToolRegistry::m0_default().specs().len()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

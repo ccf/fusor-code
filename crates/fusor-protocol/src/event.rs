@@ -205,6 +205,12 @@ pub enum LogEvent {
     SessionEnded {
         outcome: SessionOutcome,
     },
+    /// The session was opened again to continue it: its history is the log's, as
+    /// `rebuild_requests` replays it, and its requests from here on go to `model`.
+    SessionResumed {
+        model: ModelRef,
+        fusor_version: String,
+    },
     /// Inbox events the session took but never sent to the model, because the run ended
     /// (or was cancelled) before a request carried them.
     UndeliveredEvents {

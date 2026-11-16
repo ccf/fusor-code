@@ -88,6 +88,8 @@ pub enum StoreError {
     Io(io::Error),
     /// Stored data that does not parse or does not match its address.
     Corrupt(String),
+    /// The session's live lock is held: another process, or this one, has it open.
+    OpenElsewhere(SessionId),
 }
 
 impl fmt::Display for StoreError {
@@ -99,6 +101,7 @@ impl fmt::Display for StoreError {
             ),
             StoreError::Io(e) => write!(f, "session store I/O error: {e}"),
             StoreError::Corrupt(msg) => write!(f, "session store is corrupt: {msg}"),
+            StoreError::OpenElsewhere(id) => write!(f, "session {id} is open elsewhere"),
         }
     }
 }
@@ -412,6 +415,32 @@ impl SessionStore {
         Ok(lead)
     }
 
+    /// The newest lead session started in the project at `root`: what `fusor --continue`
+    /// reopens. Roots are compared in canonical form, so another spelling of the same folder
+    /// matches. Unlike [`SessionStore::latest_lead`], a session whose meta cannot be read is
+    /// skipped: its folder is unknown, so it may well be another project's.
+    pub fn latest_lead_in(&self, root: &Path) -> Result<Option<SessionId>, StoreError> {
+        let root = canonical(root);
+        Ok(self
+            .sessions()?
+            .sessions
+            .iter()
+            .rev()
+            .find(|(_, m)| m.parent.is_none() && canonical(&m.project_root) == root)
+            .map(|(id, _)| *id))
+    }
+
+    /// The meta of session `id`.
+    pub fn meta(&self, id: &SessionId) -> Result<SessionMeta, StoreError> {
+        match read_meta(&self.session_dir(id)) {
+            Ok(Some(m)) => Ok(m),
+            Ok(None) => Err(StoreError::Corrupt(format!(
+                "session {id} has no meta.json"
+            ))),
+            Err(e) => Err(StoreError::Corrupt(e)),
+        }
+    }
+
     fn session_dir(&self, id: &SessionId) -> PathBuf {
         self.root.join("sessions").join(id.to_string())
     }
@@ -483,6 +512,11 @@ pub struct Children {
     /// In id (creation) order.
     pub ids: Vec<SessionId>,
     pub unreadable: Vec<SessionId>,
+}
+
+/// `p` canonical, or as given when it cannot be resolved (a folder since removed).
+fn canonical(p: &Path) -> PathBuf {
+    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
 /// Reads a session directory's `meta.json`: `None` if it has none yet, an error message if it

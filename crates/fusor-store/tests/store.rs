@@ -469,3 +469,41 @@ fn gc_skips_a_session_it_cannot_read_and_continues() {
     assert_eq!(report.errors[0].0, bad.to_string());
     assert!(blobs.exists());
 }
+
+#[test]
+fn continue_picks_the_latest_lead_in_this_repo() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(tmp.path()).unwrap();
+    let (here, there) = (base.join("here"), base.join("there"));
+    fs::create_dir_all(&here).unwrap();
+    fs::create_dir_all(&there).unwrap();
+    let store = SessionStore::open(&base.join("fusor")).unwrap();
+    let in_repo = |root: &Path| SessionMeta {
+        cwd: root.to_path_buf(),
+        project_root: root.to_path_buf(),
+        ..meta(Utc::now())
+    };
+    assert_eq!(store.latest_lead_in(&here).unwrap(), None);
+    let (old, old_lock) = store.create_session(&in_repo(&here)).unwrap();
+    let (mine, mine_lock) = store.create_session(&in_repo(&here)).unwrap();
+    // A sidekick of this repo's session, newer than it, is not a lead.
+    let mut child = in_repo(&here);
+    child.parent = Some(fusor_protocol::ParentRef {
+        session: mine.to_string(),
+        task: fusor_protocol::task::TaskId(1),
+        attempt: 1,
+    });
+    child.role = fusor_protocol::AgentRole::Sidekick;
+    store.create_child_session(&mine_lock, &child).unwrap();
+    // A newer session in another repo is ignored.
+    let (theirs, _l) = store.create_session(&in_repo(&there)).unwrap();
+    drop((old_lock, mine_lock));
+
+    assert_eq!(store.latest_lead_in(&here).unwrap(), Some(mine));
+    assert_ne!(Some(old), store.latest_lead_in(&here).unwrap());
+    // Through another spelling of the same folder too.
+    let dotted = here.join("..").join("here");
+    assert_eq!(store.latest_lead_in(&dotted).unwrap(), Some(mine));
+    // The whole store's latest lead is the other repo's.
+    assert_eq!(store.latest_lead().unwrap(), Some(theirs));
+}

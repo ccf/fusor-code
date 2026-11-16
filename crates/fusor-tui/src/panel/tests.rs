@@ -605,6 +605,7 @@ pub(crate) async fn delegating(
         sidekick: None,
         text: crate::tests::test_text(),
         cache_tier: Arc::new(|_| fusor_protocol::CacheTtl::OneHour),
+        resume: None,
     };
     (l, sup)
 }

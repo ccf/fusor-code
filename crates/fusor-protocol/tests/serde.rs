@@ -356,6 +356,13 @@ fn log_events_match_golden_lines() {
                 class: ErrorClass::Auth,
             },
         },
+        LogEvent::SessionResumed {
+            model: ModelRef {
+                provider: ProviderId::OpenAi,
+                model: "gpt-5.5".into(),
+            },
+            fusor_version: "0.0.1".into(),
+        },
     ];
     let lines: Vec<&str> = include_str!("fixtures/log_events.jsonl").lines().collect();
     assert_eq!(lines.len(), expected.len());

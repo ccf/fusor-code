@@ -71,11 +71,23 @@ impl ToolRows {
     /// then the diff of a file it changed, or its output collapsed to [`PREVIEW`] lines. A
     /// result for no running call commits nothing.
     pub fn result(&mut self, id: &str, is_error: bool, content: &str) -> Vec<Row> {
+        self.result_took(id, is_error, content, None)
+    }
+
+    /// [`ToolRows::result`], with how long the call took when it is known otherwise, such
+    /// as from the log of a session being resumed.
+    pub fn result_took(
+        &mut self,
+        id: &str,
+        is_error: bool,
+        content: &str,
+        took: Option<Duration>,
+    ) -> Vec<Row> {
         let Some(n) = self.running.iter().position(|c| c.id == id) else {
             return Vec::new();
         };
         let call = self.running.remove(n);
-        let took = elapsed(call.started.elapsed());
+        let took = elapsed(took.unwrap_or_else(|| call.started.elapsed()));
         let (mark, kind) = if is_error {
             ("✗", Kind::ToolErr)
         } else {

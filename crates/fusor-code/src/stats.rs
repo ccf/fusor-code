@@ -183,6 +183,8 @@ impl Summary {
                     }
                 }
                 LogEvent::SessionStarted { meta } => requested = Some(meta.model.clone()),
+                // A resumed session's requests go to the model it was resumed with.
+                LogEvent::SessionResumed { model, .. } => requested = Some(model.clone()),
                 LogEvent::CompactionStarted { messages, .. } => {
                     started += 1;
                     compacting = Some(*messages);
@@ -533,6 +535,10 @@ fn wasted(
         let cost = match &record.event {
             LogEvent::SessionStarted { meta } => {
                 requested = Some(&meta.model);
+                continue;
+            }
+            LogEvent::SessionResumed { model: m, .. } => {
+                requested = Some(m);
                 continue;
             }
             LogEvent::ModelTurn { cost_usd, .. } if in_takeover(&record.ts) => Some(*cost_usd),

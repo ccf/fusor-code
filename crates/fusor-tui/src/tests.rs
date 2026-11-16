@@ -143,6 +143,7 @@ pub(crate) fn launch(
         sidekick: None,
         text: test_text(),
         cache_tier: Arc::new(|_| CacheTtl::OneHour),
+        resume: None,
     }
 }
 
@@ -157,6 +158,7 @@ pub(crate) fn test_text() -> TuiText {
         stats: |_, id, _| format!("stats for {id}\nmodel  input  output"),
         cost: |_, _, _| "cost $0.01: lead anthropic:claude-opus-5-5 $0.01".into(),
         destinations: |lead, _| format!("{} (lead {})", lead.provider, lead.model),
+        reconcile_notes: |_| Vec::new(),
     }
 }
 
