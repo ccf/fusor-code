@@ -1960,14 +1960,17 @@ impl Supervisor {
     /// and the sidekick runs again. The end of the run or a cancel stops the wait, and the
     /// task stays where it is.
     async fn wait_out_limit(&self, id: TaskId, class: Option<ErrorClass>) -> Next {
-        if !matches!(
-            self.move_task(id, Event::ProviderLimit),
-            Ok(TaskState::Waiting)
-        ) {
-            return Next::Done;
-        }
+        // The move to Waiting and the pause it records are one update under one lock: an end
+        // of the run between them would find the task Waiting, leave it so, and report it
+        // without the pause, so a lead that finished would not name it (PR review).
         let Some((token, wait)) = ({
             let mut st = lock(&self.state);
+            if !matches!(
+                self.move_locked(&mut st, id, Event::ProviderLimit),
+                Ok(TaskState::Waiting)
+            ) {
+                return Next::Done;
+            }
             st.tasks.get_mut(&id).map(|t| {
                 t.paused = class.clone();
                 t.limit_waits = t.limit_waits.saturating_add(1);
