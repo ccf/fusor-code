@@ -96,14 +96,10 @@ fn find(target: Target) -> Result<Option<SessionId>, u8> {
         }
     };
     if matches!(target, Target::Latest) {
-        return match store.latest_lead_in(&root) {
-            Ok(Some(id)) => Ok(Some(id)),
-            Ok(None) => {
+        return match fusor_tui::resume::latest(&store, &root) {
+            Some(id) => Ok(Some(id)),
+            None => {
                 eprintln!("fusor: no earlier session in this folder to continue");
-                Err(exit::FAILED)
-            }
-            Err(e) => {
-                eprintln!("fusor: {e}");
                 Err(exit::FAILED)
             }
         };

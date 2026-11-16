@@ -206,3 +206,39 @@ async fn choices_are_this_folders_sessions_newest_first() {
     );
     assert!(choices(&e.store, &e.base).is_empty());
 }
+
+/// A person's message that starts with `<` is theirs: the replay and the picker show it, and
+/// only the runtime's tagged blocks are left out.
+#[tokio::test]
+async fn a_prompt_that_starts_with_a_tag_is_kept() {
+    let e = env();
+    let prompt = "<div> is never closed in index.html, why?";
+    let fake = Arc::new(FakeProvider::new(vec![end("a missing </div>")]));
+    let mut c = chat(launch(&e, fake, None));
+    c.send(prompt);
+    c.idle().await;
+    let id = c.quit().await.id;
+
+    let list = choices(&e.store, &e.root);
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(list[0].prompt, prompt);
+    let mut c = chat(resumed(&e, &id, Arc::new(FakeProvider::new(vec![])), None));
+    c.draw().unwrap();
+    let lines = c.committed();
+    assert!(has(&lines, &format!("› {prompt}")), "{}", c.screen());
+    assert!(!has(&lines, "<environment>"), "{}", c.screen());
+    c.quit().await;
+}
+
+/// `--continue` takes the latest session that got a message: one opened and left without
+/// one has nothing to continue.
+#[tokio::test]
+async fn continue_skips_a_session_with_no_message() {
+    let e = env();
+    let id = one_exchange(&e, "one").await;
+    let c = chat(launch(&e, Arc::new(FakeProvider::new(vec![])), None));
+    let empty = c.quit().await.id;
+    assert_ne!(empty, id);
+    assert_eq!(e.store.latest_lead_in(&e.root).unwrap(), Some(empty));
+    assert_eq!(latest(&e.store, &e.root), Some(id));
+}

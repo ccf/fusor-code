@@ -51,7 +51,7 @@ pub fn transcript_tail(records: &[LogRecord], cwd: &Path) -> Vec<Row> {
                 }
                 for b in &message.content {
                     if let ContentBlock::Text { text, .. } = b
-                        && !text.starts_with('<')
+                        && !runtime_block(text)
                     {
                         t.user(text);
                     }
@@ -169,7 +169,7 @@ pub fn choices(store: &SessionStore, root: &Path) -> Vec<Choice> {
             let prompt = log.iter().find_map(|r| match &r.event {
                 LogEvent::HistoryMessage { message } if message.role == Role::User => {
                     message.content.iter().find_map(|b| match b {
-                        ContentBlock::Text { text, .. } if !text.starts_with('<') => {
+                        ContentBlock::Text { text, .. } if !runtime_block(text) => {
                             Some(text.split_whitespace().collect::<Vec<_>>().join(" "))
                         }
                         _ => None,
@@ -195,6 +195,37 @@ pub fn choices(store: &SessionStore, root: &Path) -> Vec<Choice> {
         .collect();
     out.sort_by_key(|c| std::cmp::Reverse(c.last));
     out
+}
+
+/// `fusor --continue`'s session: the latest lead session started in the project at `root`
+/// that got a message. One opened and left without a message has nothing to continue.
+pub fn latest(store: &SessionStore, root: &Path) -> Option<SessionId> {
+    choices(store, root).into_iter().map(|c| c.id).max()
+}
+
+/// The tags of the blocks the runtime puts in a user message beside the person's: the
+/// environment, instruction files, events, a compaction's summary and plan, and the
+/// envelopes around untrusted data.
+const RUNTIME_TAGS: [&str; 6] = [
+    "environment",
+    "instructions",
+    "fusor_event",
+    "fusor_summary",
+    "fusor_plan",
+    "untrusted-data",
+];
+
+/// Whether `text` is one of the runtime's blocks: it opens with one of [`RUNTIME_TAGS`] and
+/// closes it. A person's message that merely starts with `<` is not.
+fn runtime_block(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix('<') else {
+        return false;
+    };
+    let name: &str = rest
+        .split(|c: char| c == '>' || c.is_whitespace())
+        .next()
+        .unwrap_or_default();
+    RUNTIME_TAGS.contains(&name) && text.trim_end().contains(&format!("</{name}"))
 }
 
 /// How long ago `then` was, for a person: `just now`, `5m ago`, `3h ago`, `2d ago`.
