@@ -59,6 +59,9 @@ pub struct PolicyOverlay {
     /// The session's `.fusorignore` matcher, kept apart from `base` so a rebuilt base keeps
     /// it (Ruling 87: what plan 2 adds to the policy goes through the overlay).
     ignored: RwLock<Option<Arc<dyn IgnoredPaths>>>,
+    /// The lead's overlay, for a sidekick's: its session grants apply here too, so a grant
+    /// for the session reaches every task, those already running included.
+    parent: RwLock<Option<Arc<PolicyOverlay>>>,
 }
 
 impl PolicyOverlay {
@@ -80,6 +83,20 @@ impl PolicyOverlay {
         // Copied over whatever the base holds: a rebuilt base never drops it.
         if let Some(m) = self.ignored() {
             p.ignored = Some(m);
+        }
+        if let Some(parent) = self
+            .parent
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            p.allow.extend(
+                parent
+                    .grants()
+                    .into_iter()
+                    .filter(|(_, scope)| *scope == GrantScope::Session)
+                    .map(|(rule, _)| rule),
+            );
         }
         let grants = self.grants.lock().unwrap_or_else(|e| e.into_inner());
         p.allow.extend(
@@ -202,6 +219,12 @@ impl PolicyOverlay {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Takes the session grants of `parent`, the lead's overlay, as this one's own from the
+    /// next call on.
+    pub fn set_parent(&self, parent: Option<Arc<PolicyOverlay>>) {
+        *self.parent.write().unwrap_or_else(|e| e.into_inner()) = parent;
     }
 
     /// Every grant so far, in order.

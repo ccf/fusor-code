@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::marker::PhantomData;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
@@ -79,7 +79,7 @@ impl<R: Record> Writer<R> {
             // The file may be new: make its directory entry durable.
             fsync_dir(path.parent().expect("record files have a parent"))?;
         }
-        let scan = scan::<R>(&file, path, false)?;
+        let scan = scan::<R>(&file, path, false, 0)?;
         if len > scan.end {
             file.set_len(scan.end)?;
             file.sync_all()?;
@@ -144,14 +144,18 @@ struct Scan<R> {
     end: u64,
 }
 
-/// Parses the file, keeping the records if `keep` is set.
-fn scan<R: Record>(file: &File, path: &Path, keep: bool) -> Result<Scan<R>, StoreError> {
+/// Parses the file from byte `from`, the start of a record, keeping the records if `keep` is
+/// set. `end` is a byte offset in the file. From the start the first seq must be 0; from
+/// elsewhere the first record read sets it.
+fn scan<R: Record>(file: &File, path: &Path, keep: bool, from: u64) -> Result<Scan<R>, StoreError> {
     let mut reader = BufReader::new(file);
+    reader.seek(SeekFrom::Start(from))?;
     let mut out = Scan {
         records: Vec::new(),
         next_seq: 0,
-        end: 0,
+        end: from,
     };
+    let mut first = from > 0;
     let mut line = Vec::new();
     // A line that failed to parse: an error only if another line follows it.
     let mut bad: Option<String> = None;
@@ -203,6 +207,9 @@ fn scan<R: Record>(file: &File, path: &Path, keep: bool) -> Result<Scan<R>, Stor
                 supported: SCHEMA_VERSION,
             });
         }
+        if std::mem::take(&mut first) {
+            out.next_seq = rec.seq();
+        }
         if rec.seq() != out.next_seq {
             return Err(StoreError::Corrupt(format!(
                 "{}: expected seq {}, found {}",
@@ -230,5 +237,28 @@ pub(crate) fn read_all<R: Record>(path: &Path, dir: &Path) -> Result<Vec<R>, Sto
         }
         Err(e) => return Err(e.into()),
     };
-    Ok(scan::<R>(&file, path, true)?.records)
+    Ok(scan::<R>(&file, path, true, 0)?.records)
+}
+
+/// The committed records of the file at `path` after byte `from`, which is 0 or an offset a
+/// previous call returned, and the offset to read from next. As [`read_all`], a torn final
+/// line is not read: the offset stays before it.
+pub(crate) fn read_from<R: Record>(
+    path: &Path,
+    dir: &Path,
+    from: u64,
+) -> Result<(Vec<R>, u64), StoreError> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir.is_dir() => {
+            return Ok((Vec::new(), from));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    // Nothing past the offset yet, or a file cut back below it (a torn tail it never read).
+    if file.metadata()?.len() <= from {
+        return Ok((Vec::new(), from));
+    }
+    let scan = scan::<R>(&file, path, true, from)?;
+    Ok((scan.records, scan.end))
 }

@@ -42,6 +42,17 @@ pub enum LiveEvent {
     TurnDone { usage: Usage, cost_usd: Decimal },
     /// The session waits on its inbox for this.
     Paused(Pause),
+    /// The inbox ended the pause with something for the model: a new turn starts, whether
+    /// the person spoke or not.
+    Resumed,
+    /// The person's messages were refused before they reached the session, with why (a
+    /// known secret, say): the model never sees them. `waiting`: the session still waits
+    /// for the person, as nothing else resumed it.
+    Refused {
+        texts: Vec<String>,
+        reason: String,
+        waiting: bool,
+    },
     /// The session started summarizing its history.
     CompactionStarted { reason: CompactionReason },
     /// The summary replaced the history (`accepted`), or the history was kept.

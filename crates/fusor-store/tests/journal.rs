@@ -750,3 +750,42 @@ fn live_lock_unlocks_even_when_its_fd_was_duplicated() {
     assert!(other.lock_session(&id).unwrap().is_some());
     drop(dup);
 }
+
+#[test]
+fn journal_cursor_reads_only_new_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    // Nothing journalled yet: nothing, and the cursor stays at the start.
+    assert_eq!(store.read_journal_from(&id, 0).unwrap(), (vec![], 0));
+    store.journal_append(&lock, &msg("a")).unwrap();
+    store.journal_append(&lock, &msg("b")).unwrap();
+    let (first, at) = store.read_journal_from(&id, 0).unwrap();
+    assert_eq!(
+        first.iter().map(|r| r.entry.clone()).collect::<Vec<_>>(),
+        [msg("a"), msg("b")]
+    );
+    let path = session_file(tmp.path(), &id, "journal.jsonl");
+    assert_eq!(at, fs::metadata(&path).unwrap().len());
+    // Read again from there: nothing new.
+    assert_eq!(store.read_journal_from(&id, at).unwrap(), (vec![], at));
+
+    store.journal_append(&lock, &msg("c")).unwrap();
+    let (next, at2) = store.read_journal_from(&id, at).unwrap();
+    assert_eq!(next.len(), 1);
+    assert_eq!((next[0].seq, &next[0].entry), (2, &msg("c")));
+    assert!(at2 > at);
+
+    // A torn tail (an append in progress) is not read, and the cursor stays before it.
+    let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+    f.write_all(b"{\"seq\":3,\"en").unwrap();
+    drop(f);
+    assert_eq!(store.read_journal_from(&id, at2).unwrap(), (vec![], at2));
+    // The next append replaces it, and the cursor reads that.
+    store.journal_append(&lock, &msg("d")).unwrap();
+    let (last, _) = store.read_journal_from(&id, at2).unwrap();
+    assert_eq!(
+        last.iter().map(|r| r.entry.clone()).collect::<Vec<_>>(),
+        [msg("d")]
+    );
+}

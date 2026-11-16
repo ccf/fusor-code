@@ -9,10 +9,10 @@ use fusor_policy::GrantScope;
 use fusor_protocol::journal::AnswerSource;
 use tokio::sync::oneshot;
 
-/// One prompt: a request and every asker waiting on its answer.
+/// One prompt: a request and every asker waiting on its answer, each with who it is.
 struct Pending {
     req: ApprovalRequest,
-    waiters: Vec<oneshot::Sender<Answered>>,
+    waiters: Vec<(Asker, oneshot::Sender<Answered>)>,
     /// Whether the prompt was written above the live region in full, because it did not fit.
     announced: bool,
 }
@@ -41,12 +41,13 @@ impl ApprovalQueue {
     /// prompt on screen, which happens only when the queue was empty.
     pub fn push(&mut self, req: ApprovalRequest, waiter: oneshot::Sender<Answered>) -> bool {
         if let Some(p) = self.items.iter_mut().find(|p| same(&p.req, &req)) {
-            p.waiters.push(waiter);
+            p.waiters.push((req.asker, waiter));
             return false;
         }
+        let asker = req.asker.clone();
         self.items.push_back(Pending {
             req,
-            waiters: vec![waiter],
+            waiters: vec![(asker, waiter)],
             announced: false,
         });
         self.items.len() == 1
@@ -56,7 +57,7 @@ impl ApprovalQueue {
     pub fn prune(&mut self) -> Withdrawn {
         let before = self.waiting();
         for p in &mut self.items {
-            p.waiters.retain(|w| !w.is_closed());
+            p.waiters.retain(|(_, w)| !w.is_closed());
         }
         let on_screen = self.items.front().is_some_and(|p| p.waiters.is_empty());
         self.items.retain(|p| !p.waiters.is_empty());
@@ -80,10 +81,17 @@ impl ApprovalQueue {
     /// Sends `answer`, as the person's, to every asker of the prompt on screen and takes it
     /// off the queue. Returns the request answered.
     pub fn answer(&mut self, answer: Answer) -> Option<ApprovalRequest> {
+        self.answer_each(|_| answer.clone())
+    }
+
+    /// Sends each asker of the prompt on screen its own answer, as the person's, and takes
+    /// the prompt off the queue: askers joined on one command may need different scopes.
+    /// Returns the request answered.
+    pub fn answer_each(&mut self, answer: impl Fn(&Asker) -> Answer) -> Option<ApprovalRequest> {
         let p = self.items.pop_front()?;
-        for w in p.waiters {
+        for (asker, w) in p.waiters {
             let _ = w.send(Answered {
-                answer: answer.clone(),
+                answer: answer(&asker),
                 source: AnswerSource::User,
             });
         }
@@ -150,15 +158,19 @@ fn same(a: &ApprovalRequest, b: &ApprovalRequest) -> bool {
 
 /// The scope "Yes, don't ask again" grants for `req`, or `None` where it is not offered: it is
 /// offered only for a `Bash` command, which the prompt shows in full (Ruling T10). The lead's
-/// grant lasts the session; a task's lasts that task.
+/// grant lasts the session; a task's lasts that task, unless the person widens it.
 pub fn lasting_choice(req: &ApprovalRequest) -> Option<GrantScope> {
-    if req.tool != "Bash" {
-        return None;
-    }
-    Some(match &req.asker {
+    (req.tool == "Bash").then(|| scope_for(&req.asker, false))
+}
+
+/// The scope a lasting grant has for `asker`: the session for the lead, and for a task its
+/// own task, or the session when `widened` (Tab, Ruling T10).
+pub fn scope_for(asker: &Asker, widened: bool) -> GrantScope {
+    match asker {
         Asker::Lead => GrantScope::Session,
+        _ if widened => GrantScope::Session,
         Asker::Sidekick { task, .. } | Asker::Runtime { task } => GrantScope::Task(*task),
-    })
+    }
 }
 
 /// Who asks, as the prompt names them: "lead", "t3 · <model>" or "runtime · t3".
@@ -170,6 +182,14 @@ pub fn asker_label(asker: &Asker) -> String {
     }
 }
 
+/// The task a task's asker is for, as "t3".
+pub fn asker_task(asker: &Asker) -> String {
+    match asker {
+        Asker::Lead => "the lead".into(),
+        Asker::Sidekick { task, .. } | Asker::Runtime { task } => task.to_string(),
+    }
+}
+
 /// What the request would do, in full: a command, or the tool's input.
 pub fn subject(req: &ApprovalRequest) -> String {
     let field = |k: &str| req.input.get(k).and_then(serde_json::Value::as_str);
@@ -178,6 +198,7 @@ pub fn subject(req: &ApprovalRequest) -> String {
         "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => field("file_path")
             .or_else(|| field("notebook_path"))
             .map(str::to_owned),
+        "apply_patch" => field("path").map(str::to_owned),
         "WebFetch" => field("url").map(str::to_owned),
         _ => None,
     }

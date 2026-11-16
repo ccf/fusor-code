@@ -242,6 +242,23 @@ pub(crate) struct State {
     pub(crate) end: crate::end_run::EndState,
 }
 
+/// One task as [`Supervisor::task_rows`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskRow {
+    pub id: TaskId,
+    /// The first line of the brief's goal.
+    pub title: String,
+    pub state: TaskState,
+    /// The sidekick's model.
+    pub model: ModelRef,
+    /// What the task's step has spent, every attempt included.
+    pub spent: Decimal,
+    /// When the task was claimed.
+    pub since: std::time::SystemTime,
+    /// Why the provider paused the task's run, or the rate limit it waits out in Waiting.
+    pub paused: Option<ErrorClass>,
+}
+
 /// The supervisor of one lead session.
 pub struct Supervisor {
     pub(crate) store: Arc<SessionStore>,
@@ -1762,6 +1779,8 @@ impl Supervisor {
         // session through its overlay (Ruling 87, amended 2026-11-13).
         let overlay = Arc::new(PolicyOverlay::new());
         overlay.set_ignored(self.lead_overlay.ignored());
+        // A grant for the whole session, the lead's or a task's, reaches this session too.
+        overlay.set_parent(Some(self.lead_overlay.clone()));
         let policy = {
             let mut st = lock(&self.state);
             let p = self
@@ -3102,6 +3121,27 @@ impl Supervisor {
             return Err(format!("there is no task {t}"));
         }
         Ok(serde_json::Value::Array(out).to_string())
+    }
+
+    /// Each task as a person watching the session sees it, oldest first: read from the same
+    /// state as `Delegate status`, since the journal carries no per-task model or spend.
+    pub fn task_rows(&self) -> Vec<TaskRow> {
+        let st = lock(&self.state);
+        st.tasks
+            .values()
+            .map(|t| TaskRow {
+                id: t.id,
+                title: t.brief.goal.lines().next().unwrap_or("").trim().to_owned(),
+                state: t.state,
+                model: self.sidekick.model.clone(),
+                spent: st
+                    .steps
+                    .get(&t.step)
+                    .map_or(Decimal::ZERO, |s| s.meter.spent()),
+                since: t.claimed_at,
+                paused: t.paused.clone(),
+            })
+            .collect()
     }
 
     /// `Delegate cancel` (and the interrupt): cancels the task, kills and reaps its processes

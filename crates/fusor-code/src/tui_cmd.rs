@@ -1,17 +1,18 @@
-//! `fusor` with no prompt: the interactive chat with the lead, in this terminal.
+//! `fusor` with no prompt: the interactive chat with the lead, in this terminal, delegating
+//! to sidekicks unless `--no-delegate` says not to.
 
 use std::io::IsTerminal;
 use std::time::Duration;
 
 use fusor_tui::{TuiLaunch, TuiText};
 
-use crate::headless::RunArgs;
+use crate::headless::{self, RunArgs};
 use crate::launch::{self, LaunchMode};
 use crate::{exit, output};
 
 /// Runs the chat. Without a terminal on stdin and stdout there is nobody to chat with, so it
 /// prints the usage instead (Ruling T14).
-pub fn run(mut args: RunArgs) -> u8 {
+pub fn run(args: RunArgs) -> u8 {
     if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
         eprintln!(
             "fusor: the interactive session needs a terminal. To run one prompt without one, \
@@ -22,8 +23,6 @@ pub fn run(mut args: RunArgs) -> u8 {
     if args.land.is_some() {
         eprintln!("fusor: --land is for -p; the interactive session ignores it");
     }
-    // The lead works alone in this build: delegation comes to the chat later in M1.
-    args.no_delegate = true;
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -39,7 +38,8 @@ pub fn run(mut args: RunArgs) -> u8 {
             Ok(l) => l,
             Err(code) => return code,
         };
-        fusor_tui::run(TuiLaunch {
+        let (sup, store) = (launch.sup.clone(), launch.store.clone());
+        let end = fusor_tui::run(TuiLaunch {
             deps: launch.deps,
             cfg: launch.cfg,
             requests: launch.requests,
@@ -50,7 +50,14 @@ pub fn run(mut args: RunArgs) -> u8 {
                 exit_code: |o| output::exit_code(o, None),
             },
         })
-        .await
+        .await;
+        // What the end of the run left, once the terminal is back, as `-p` reports it.
+        if let (Some(r), Some(sup)) = (&end.report, &sup) {
+            for line in headless::end_notes(r, sup, &store) {
+                eprintln!("fusor: {line}");
+            }
+        }
+        end.code
     });
     rt.shutdown_timeout(Duration::from_secs(5));
     code

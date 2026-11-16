@@ -669,16 +669,6 @@ fn not_landed(why: Option<NotLanded>) -> &'static str {
     }
 }
 
-/// How the lead's run ended, as `end_run` takes it. A lead that did not finish (a failure,
-/// a refusal, a pause) ends as at a limit: live work is stopped, never landed unfinished.
-fn run_end(o: &TurnOutcome) -> RunEnd {
-    match o {
-        TurnOutcome::Interrupted => RunEnd::Interrupted,
-        TurnOutcome::Completed { .. } | TurnOutcome::Reported { .. } => RunEnd::Done,
-        _ => RunEnd::Limit,
-    }
-}
-
 async fn drive(launch: Launch, format: OutputFormat) -> u8 {
     let Launch {
         deps,
@@ -740,7 +730,7 @@ async fn drive(launch: Launch, format: OutputFormat) -> u8 {
             let why = if cancel.is_cancelled() {
                 RunEnd::Interrupted
             } else {
-                run_end(&outcome)
+                RunEnd::of(&outcome)
             };
             Some(sup.end_run(why).await)
         }
@@ -808,6 +798,15 @@ fn pending_merges(store: &SessionStore, id: &SessionId) -> Vec<PendingMerge> {
     landing::journal_landings(&entries)
         .map(|j| j.pending)
         .unwrap_or_default()
+}
+
+/// What the interactive run `sup` ended left for a person, as `-p` reports it: one line each,
+/// for stderr.
+pub(crate) fn end_notes(r: &RunReport, sup: &Supervisor, store: &SessionStore) -> Vec<String> {
+    let Ok(id) = sup.session_id().parse::<SessionId>() else {
+        return Vec::new();
+    };
+    report_notes(r, sup, &id.tag(), &pending_merges(store, &id))
 }
 
 /// What the run left for a person, one line each, for stderr.

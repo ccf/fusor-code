@@ -2776,6 +2776,42 @@ async fn live_human_messages_show_after_the_tool_results_they_follow() {
     assert!(result < human && human < answer, "{seen:?}");
 }
 
+#[tokio::test]
+async fn live_resumed_follows_a_pause_that_the_inbox_ends() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![end("one"), end("two")]));
+    // The end of the first turn is resumed by a runtime event alone: no person speaks.
+    let inbox = Arc::new(ScriptInbox::new(
+        vec![],
+        vec![Some(vec![LeadEvent::runtime("t1 finished")]), None],
+    ));
+    let mut d = deps(&e, &fake, bypass(&e));
+    d.inbox = Some(inbox);
+    let (tx, mut live) = tokio::sync::mpsc::unbounded_channel();
+    d.live = Some(tx);
+    let mut s = Session::new(d, cfg()).unwrap();
+    assert_eq!(s.run("go".into(), go()).await, completed("two"));
+    let mut seen = Vec::new();
+    while let Ok(ev) = live.try_recv() {
+        seen.push(ev);
+    }
+    let pauses: Vec<usize> = seen
+        .iter()
+        .enumerate()
+        .filter(|(_, ev)| matches!(ev, LiveEvent::Paused(_)))
+        .map(|(i, _)| i)
+        .collect();
+    let resumed: Vec<usize> = seen
+        .iter()
+        .enumerate()
+        .filter(|(_, ev)| **ev == LiveEvent::Resumed)
+        .map(|(i, _)| i)
+        .collect();
+    // One resume, right after the first pause; the last pause ends the run.
+    assert_eq!(resumed, [pauses[0] + 1], "{seen:?}");
+    assert_eq!(pauses.len(), 2, "{seen:?}");
+}
+
 // ---- the turn interrupt with compaction and provider waits ----
 
 #[tokio::test]

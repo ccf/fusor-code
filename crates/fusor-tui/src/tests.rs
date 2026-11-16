@@ -223,6 +223,7 @@ impl Chat<TestBackend> {
     pub(crate) async fn pump_until(&mut self, done: impl Fn(&mut Self) -> bool) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
+            self.poll_tasks();
             self.draw().unwrap();
             if done(self) {
                 return;

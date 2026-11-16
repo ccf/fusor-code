@@ -1161,6 +1161,27 @@ async fn delegate_status_reports_state() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn task_rows_follow_each_task_with_its_title_model_and_spend() {
+    let h = H::new(Opts::default()).await;
+    assert!(h.sup.task_rows().is_empty());
+    h.router.sidekick("t1", writes_done("ok"));
+    let mut b = done_brief();
+    b.goal = "write done.txt\nwith more detail below".into();
+    run_one(&h, &b).await;
+    let rows = h.sup.task_rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let r = &rows[0];
+    assert_eq!(r.id, TaskId(1));
+    // The goal's first line, the sidekick's model, and what its step has spent.
+    assert_eq!(r.title, "write done.txt");
+    assert_eq!(r.model, model());
+    assert_eq!(r.state, fusor_protocol::task::TaskState::Review);
+    assert!(r.spent > rust_decimal::Decimal::ZERO, "{r:?}");
+    assert!(r.since <= std::time::SystemTime::now());
+    assert_eq!(r.paused, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn cancel_kills_processes_and_keeps_task_dir() {
     let h = H::new(Opts::default()).await;
     let (tx, rx) = mpsc::channel::<()>();

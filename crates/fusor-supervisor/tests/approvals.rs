@@ -1680,3 +1680,80 @@ async fn start_fails_closed_when_the_baseline_cannot_be_built() {
     .expect("start refused");
     assert!(err.to_string().contains("expected value"), "{err}");
 }
+
+// ---- a lasting grant's scope (Ruling T10) ----
+
+/// A sidekick that runs `make --version`, which the policy asks about, writes `done.txt` and
+/// reports Done.
+fn echoes(id: &str) -> Vec<Result<fusor_agent::ScriptedTurn, fusor_provider::ProviderError>> {
+    vec![
+        call(
+            &format!("{id}b"),
+            "Bash",
+            json!({"command": "make --version"}),
+        ),
+        call(
+            &format!("{id}w"),
+            "Write",
+            json!({"file_path": "done.txt", "content": "done\n"}),
+        ),
+        call(&format!("{id}r"), "Report", report("ran it")),
+    ]
+}
+
+/// Runs one Edit task on its own step to its result.
+async fn run_edit(h: &H) {
+    let s = h.add_step("the step").await;
+    let out = h.start(&s, &done_brief()).await;
+    assert!(!out.is_error, "{}", out.content);
+    h.next_events().await.expect("a result event");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sidekick_grant_for_the_session_reaches_the_lead_and_later_tasks() {
+    let approver = Scripted::answering(Answer::YesRule {
+        scope: fusor_policy::GrantScope::Session,
+    });
+    let h = H::new(Opts {
+        approver: Some(approver.clone()),
+        ..Opts::default()
+    })
+    .await;
+    h.router.sidekick("t1", echoes("a"));
+    h.router.sidekick("t2", echoes("b"));
+    run_edit(&h).await;
+    // The grant is the session's: the lead's overlay holds it.
+    let grants = h.overlay.grants();
+    assert!(
+        grants
+            .iter()
+            .any(|(_, s)| *s == fusor_policy::GrantScope::Session),
+        "{grants:?}"
+    );
+    // A later task runs the same command unasked.
+    run_edit(&h).await;
+    let asked: Vec<String> = approver
+        .asked()
+        .iter()
+        .map(|r| r.input["command"].as_str().unwrap_or("").to_owned())
+        .collect();
+    assert_eq!(asked, ["make --version"], "{asked:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sidekick_grant_for_its_task_stays_with_the_task() {
+    let approver = Scripted::answering(Answer::YesRule {
+        scope: fusor_policy::GrantScope::Task(TaskId(1)),
+    });
+    let h = H::new(Opts {
+        approver: Some(approver.clone()),
+        ..Opts::default()
+    })
+    .await;
+    h.router.sidekick("t1", echoes("a"));
+    h.router.sidekick("t2", echoes("b"));
+    run_edit(&h).await;
+    assert!(h.overlay.grants().is_empty());
+    run_edit(&h).await;
+    assert_eq!(approver.asked().len(), 2);
+}

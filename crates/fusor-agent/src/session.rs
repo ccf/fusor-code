@@ -936,6 +936,7 @@ impl Session {
                     self.queue_events(ev);
                     // What follows is a new turn, with a fresh interrupt.
                     self.arm(cancel);
+                    self.show(LiveEvent::Resumed);
                     return None;
                 }
             }
