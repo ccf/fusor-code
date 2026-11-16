@@ -825,12 +825,7 @@ fn report_notes(
             .collect::<Vec<_>>()
             .join(", ")
     };
-    if !r.parked.is_empty() {
-        out.push(format!(
-            "parked for you: {}; their task directories are kept",
-            ids(&r.parked)
-        ));
-    }
+    out.extend(output::parked_line(r));
     out.extend(output::paused_task_lines(r));
     if !r.queued.is_empty() {
         out.push(format!(
@@ -1323,6 +1318,25 @@ mod tests {
         std::fs::write(&flag, "{ not json").unwrap();
         let e = load().unwrap_err();
         assert!(e.contains("--settings"), "{e}");
+    }
+
+    #[test]
+    fn a_paused_task_is_not_also_listed_as_parked() {
+        use fusor_protocol::task::TaskId;
+        let r = RunReport {
+            parked: vec![TaskId(2), TaskId(3)],
+            paused: vec![(TaskId(3), fusor_protocol::ErrorClass::CreditsExhausted)],
+            ..RunReport::default()
+        };
+        assert_eq!(
+            output::parked_line(&r).as_deref(),
+            Some("parked for you: t2; their task directories are kept")
+        );
+        let only_paused = RunReport {
+            parked: vec![TaskId(3)],
+            ..r
+        };
+        assert_eq!(output::parked_line(&only_paused), None);
     }
 
     #[test]

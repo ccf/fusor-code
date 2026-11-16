@@ -2,8 +2,10 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Utc};
 use fusor_agent::TurnOutcome;
+use fusor_agent::live::clock_time;
+pub use fusor_agent::live::wait_line;
 use fusor_protocol::journal::LandingKind;
 use fusor_protocol::{ErrorClass, ProviderId};
 use fusor_provider::pricing::PriceTable;
@@ -85,20 +87,6 @@ pub fn pause_hint(c: &ErrorClass) -> &'static str {
     }
 }
 
-/// A time for stderr, in the user's time zone.
-fn clock_time(t: DateTime<Utc>) -> String {
-    t.with_timezone(&Local).format("%H:%M:%S").to_string()
-}
-
-/// The line a lead's rate-limit wait prints: `<provider> rate limit; waiting until <time>`.
-pub fn wait_line(provider: ProviderId, until: DateTime<Utc>) -> String {
-    format!(
-        "{} rate limit; waiting until {}",
-        provider.as_str(),
-        clock_time(until)
-    )
-}
-
 /// The line a paused lead prints: its class and the fix. A rate limit past
 /// `providers.maxWaitMinutes` (`max_wait`) gives the reset time, counted from `ended_at`,
 /// when the provider sent one.
@@ -118,7 +106,7 @@ pub fn pause_line(
                 .and_then(|d| ended_at.checked_add_signed(d));
             let at = reset.map_or_else(|| "a time too far to show".to_owned(), clock_time);
             format!(
-                "paused: {name}; the {} rate limit lasts past providers.maxWaitMinutes ({} min): \
+                "paused: {name}; the {} rate limit wait would pass the providers.maxWaitMinutes budget ({} min): \
                  the limit resets at {at}; {}",
                 provider.as_str(),
                 max_wait.as_secs() / 60,
@@ -133,6 +121,23 @@ pub fn pause_line(
         ),
         _ => format!("paused: {name}; {}", pause_hint(c)),
     }
+}
+
+/// The tasks parked for the person, less those the provider paused, which
+/// `paused_task_lines` names with their fix.
+pub fn parked_line(r: &RunReport) -> Option<String> {
+    let ids: Vec<String> = r
+        .parked
+        .iter()
+        .filter(|t| !r.paused.iter().any(|(p, _)| p == *t))
+        .map(ToString::to_string)
+        .collect();
+    (!ids.is_empty()).then(|| {
+        format!(
+            "parked for you: {}; their task directories are kept",
+            ids.join(", ")
+        )
+    })
 }
 
 /// One line for each task the provider paused or left waiting: its class and the fix.

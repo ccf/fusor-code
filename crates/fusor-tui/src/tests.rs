@@ -555,3 +555,28 @@ fn bracketed_paste_is_turned_on_and_off() {
     paste_mode(&mut off, false).unwrap();
     assert_eq!(off, b"\x1b[?2004l");
 }
+
+#[tokio::test]
+async fn rate_limit_wait_shows_a_note() {
+    let e = env();
+    let limited = Err(ProviderError {
+        class: fusor_protocol::ErrorClass::RateLimited {
+            retry_after: Some(Duration::from_secs(120)),
+        },
+        status: None,
+        message: "scripted failure".into(),
+        usage: None,
+    });
+    let fake = Arc::new(FakeProvider::new(vec![limited, end("done")]));
+    let mut c = chat(launch(&e, fake, None));
+    c.send("hello");
+    c.idle().await;
+    let lines = c.committed();
+    assert!(
+        has(&lines, "anthropic rate limit; waiting until "),
+        "{}",
+        c.screen()
+    );
+    assert!(has(&lines, "done"), "{}", c.screen());
+    assert_eq!(c.quit().await.code, 0);
+}

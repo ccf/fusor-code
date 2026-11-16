@@ -338,7 +338,9 @@ impl App {
                 }
             }
             LiveEvent::Paused(_) => {}
-            LiveEvent::RateLimitWait { .. } => {}
+            LiveEvent::RateLimitWait { provider, until } => self
+                .transcript
+                .note(&fusor_agent::live::wait_line(provider, until)),
         }
     }
 

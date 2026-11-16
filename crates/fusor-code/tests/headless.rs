@@ -1152,6 +1152,10 @@ fn lead_wait_past_max_exits_4_with_reset_time() {
         .find(|l| l.contains("the limit resets at "))
         .unwrap_or_else(|| panic!("{err}"));
     assert!(line.contains("1 min"), "{line}");
+    assert!(
+        line.contains("would pass the providers.maxWaitMinutes budget"),
+        "{line}"
+    );
 }
 
 #[test]
