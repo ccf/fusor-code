@@ -183,7 +183,7 @@ impl App {
         let state = match (self.quitting, self.busy) {
             (true, true) => "quitting after this turn",
             (true, false) => "quitting",
-            (false, true) => "working (Ctrl+C stops)",
+            (false, true) => "working (Ctrl+C ends the session)",
             (false, false) => "ready (/quit to quit)",
         };
         format!("{state} · {}", self.status)
