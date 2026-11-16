@@ -1339,3 +1339,131 @@ async fn long_output_shows_five_lines_until_ctrl_o() {
     assert!(lines.iter().any(|l| l == "  12"), "{}", c.screen());
     c.quit().await;
 }
+
+// Markdown answers and tool rows together.
+
+fn call(id: &str, name: &str, input: serde_json::Value) -> LiveEvent {
+    LiveEvent::ToolCall {
+        id: id.into(),
+        name: name.into(),
+        input,
+        decision: fusor_protocol::Decision::Allow,
+        before: None,
+    }
+}
+
+fn result(id: &str, content: &str, is_error: bool) -> LiveEvent {
+    LiveEvent::ToolResult {
+        id: id.into(),
+        content: content.into(),
+        is_error,
+    }
+}
+
+fn delta(t: &str) -> LiveEvent {
+    LiveEvent::TextDelta(t.into())
+}
+
+/// The committed rows, and whether each is drawn in the code colour.
+fn rows_and_code(a: &mut App) -> Vec<(String, bool)> {
+    let cyan = Some(ratatui::style::Color::Cyan);
+    a.transcript
+        .take_pending()
+        .into_iter()
+        .map(|r| {
+            let code = r
+                .line
+                .as_ref()
+                .is_some_and(|l| l.spans.iter().any(|s| s.style.fg == cyan));
+            (r.text, code)
+        })
+        .collect()
+}
+
+/// Text, a tool call with its output, then more text keep that order; an open code fence
+/// and a held table are flushed when the call starts, and the text after it is a new block.
+#[test]
+fn answer_text_and_tool_rows_keep_their_order() {
+    let e = env();
+    let (mut a, _rx) = app(&e);
+    a.on_live(delta("| a | b |\n|---|---|\n| 1 | 2 |\nthen\n```\nlet x"));
+    a.on_live(call("b1", "Bash", json!({"command": "echo hi"})));
+    a.on_live(result("b1", "hi", false));
+    a.on_live(delta("after `y`\n"));
+    a.on_live(LiveEvent::BlockDone);
+    let rows = rows_and_code(&mut a);
+    let text: Vec<&str> = rows.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(
+        text[..6],
+        ["a │ b", "──┼──", "1 │ 2", "then", "```", "let x"]
+    );
+    assert!(rows[5].1, "{rows:?}");
+    assert!(text[6].starts_with("✓ Bash  echo hi · "), "{rows:?}");
+    assert_eq!(text[7..], ["  hi", "after y"], "{rows:?}");
+    // The fence closed with its block: `after` is markdown, `y` inline code.
+    assert!(rows[8].1, "{rows:?}");
+}
+
+/// A retry drops the failed attempt's open fence: the retried answer is not code.
+#[test]
+fn retry_resets_the_markdown_state() {
+    let e = env();
+    let (mut a, _rx) = app(&e);
+    a.on_live(delta("```\ncode\n"));
+    a.on_live(LiveEvent::Retrying);
+    a.on_live(delta("plain\n"));
+    let rows = rows_and_code(&mut a);
+    assert_eq!(rows.last(), Some(&("plain".to_owned(), false)), "{rows:?}");
+}
+
+/// An interrupt mid-call ends the running row with its result, and the fence the cut answer
+/// left open does not colour the next answer.
+#[test]
+fn interrupt_resets_the_markdown_and_the_running_row() {
+    let e = env();
+    let (mut a, _rx) = app(&e);
+    a.on_live(delta("```\nhalf"));
+    a.on_live(call("b1", "Bash", json!({"command": "sleep 9"})));
+    assert!(a.tools.is_running());
+    a.on_live(result(
+        "b1",
+        "interrupted by the user; the call was stopped",
+        true,
+    ));
+    a.on_live(LiveEvent::Paused(fusor_agent::Pause::Interrupted));
+    assert!(!a.tools.is_running());
+    a.on_live(delta("next\n"));
+    let rows = rows_and_code(&mut a);
+    assert!(
+        rows.iter().any(|(t, _)| t.starts_with("✗ Bash  sleep 9")),
+        "{rows:?}"
+    );
+    assert_eq!(rows.last(), Some(&("next".to_owned(), false)), "{rows:?}");
+}
+
+/// Ctrl+O while an answer line is half streamed shows the output above it and leaves the
+/// line, and the code block it is in, whole.
+#[test]
+fn ctrl_o_mid_line_keeps_the_answer_line_whole() {
+    let e = env();
+    let (mut a, _rx) = app(&e);
+    let long: Vec<String> = (1..=12).map(|n| n.to_string()).collect();
+    a.on_live(call("b1", "Bash", json!({"command": "seq 1 12"})));
+    a.on_live(result("b1", &long.join("\n"), false));
+    a.on_live(delta("```\nhalf"));
+    press(&mut a, ctrl('o'));
+    a.on_live(delta(" line\nnext\n```\n"));
+    a.on_live(LiveEvent::BlockDone);
+    let rows = rows_and_code(&mut a);
+    let at = rows
+        .iter()
+        .position(|(t, _)| t == "half line")
+        .unwrap_or_else(|| panic!("{rows:?}"));
+    assert!(
+        rows[at].1 && rows[at + 1] == ("next".to_owned(), true),
+        "{rows:?}"
+    );
+    // The rest of the output came before it.
+    let twelve = rows.iter().position(|(t, _)| t == "  12").unwrap();
+    assert!(twelve < at, "{rows:?}");
+}

@@ -147,6 +147,15 @@ impl Transcript {
         }
     }
 
+    /// Rows the person asked for, such as a tool's output Ctrl+O shows, committed as they
+    /// are: an answer line half streamed stays whole in the live tail, and its block, such
+    /// as an open code fence, goes on under them.
+    pub fn aside(&mut self, rows: Vec<Row>) {
+        for r in rows {
+            self.push(r);
+        }
+    }
+
     /// The person interrupted the lead. Lines of an answer cut short are already in the
     /// scrollback, but the lead never got them.
     pub fn interrupted(&mut self) {
