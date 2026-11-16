@@ -4,6 +4,7 @@
 //! the streaming tail of the answer, running tool calls, the editor and the status line.
 
 mod app;
+mod approvals;
 mod chat_inbox;
 mod editor;
 mod render;
@@ -17,10 +18,9 @@ use std::time::Duration;
 use crossterm::event::{Event, EventStream};
 use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use fusor_agent::{
-    Answer, Answered, ApprovalRequest, LeadConfig, LiveEvent, Session, SessionDeps, SessionError,
+    Answered, ApprovalRequest, LeadConfig, LiveEvent, Session, SessionDeps, SessionError,
     TurnOutcome,
 };
-use fusor_protocol::journal::AnswerSource;
 use fusor_store::SessionId;
 use fusor_supervisor::Supervisor;
 use futures::{Stream, StreamExt};
@@ -32,10 +32,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::app::{Action, App};
 pub use crate::chat_inbox::{ChatInbox, UserInput};
-use crate::render::{LIVE_HEIGHT, draw_lines, render, row_lines};
-
-/// The comment on the `No` every approval request gets until approval prompts are built.
-pub const NO_PROMPTS_YET: &str = "approval prompts arrive in the next build";
+use crate::render::{LIVE_HEIGHT, draw_lines, prompt_fits, render, row_lines};
 
 /// The approval requests the session sends, each with its answer's sender.
 pub type Requests = mpsc::Receiver<(ApprovalRequest, oneshot::Sender<Answered>)>;
@@ -102,6 +99,8 @@ pub fn restore_terminal() {
 fn enter() -> std::io::Result<()> {
     crossterm::terminal::enable_raw_mode()?;
     ACTIVE.store(true, Ordering::SeqCst);
+    // A paste arrives as one event, so its newlines do not each send a message.
+    paste_mode(&mut std::io::stdout(), true)?;
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore_terminal();
@@ -114,11 +113,22 @@ fn leave(newline: bool) {
     if ACTIVE.swap(false, Ordering::SeqCst) {
         let _ = crossterm::terminal::disable_raw_mode();
         let mut out = std::io::stdout();
+        let _ = paste_mode(&mut out, false);
         let _ = crossterm::execute!(out, EndSynchronizedUpdate, crossterm::cursor::Show);
         if newline {
             let _ = write!(out, "\r\n");
         }
         let _ = out.flush();
+    }
+}
+
+/// Turns the terminal's bracketed paste on or off.
+fn paste_mode(out: &mut impl Write, on: bool) -> std::io::Result<()> {
+    use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
+    if on {
+        crossterm::execute!(out, EnableBracketedPaste)
+    } else {
+        crossterm::execute!(out, DisableBracketedPaste)
     }
 }
 
@@ -135,6 +145,8 @@ struct Chat<B: Backend> {
     app: App,
     term: Terminal<B>,
     live: mpsc::UnboundedReceiver<LiveEvent>,
+    /// The approval requests, shown as prompts.
+    requests: Option<Requests>,
     session: JoinHandle<Option<TurnOutcome>>,
     cancel: CancellationToken,
     /// Draw inside synchronized output: on a real terminal, not on a test backend.
@@ -161,9 +173,6 @@ impl<B: Backend> Chat<B> {
         let (inbox, user) = ChatInbox::new(deps.inbox.take(), sup);
         let inbox = Arc::new(inbox);
         deps.inbox = Some(inbox.clone());
-        if let Some(requests) = requests {
-            tokio::spawn(deny_approvals(requests));
-        }
         let status = format!(
             "{} · {} · delegation: {}",
             cfg.model.model,
@@ -202,6 +211,7 @@ impl<B: Backend> Chat<B> {
             app,
             term,
             live,
+            requests,
             session,
             cancel,
             sync,
@@ -211,15 +221,25 @@ impl<B: Backend> Chat<B> {
     }
 
     fn on_event(&mut self, ev: Event) {
-        if let Event::Key(k) = ev
-            && self.app.on_key(k) == Action::Cancel
-        {
-            self.cancel.cancel();
+        match ev {
+            Event::Key(k) => {
+                if self.app.on_key(k) == Action::Cancel {
+                    self.cancel.cancel();
+                }
+            }
+            Event::Paste(text) => self.app.on_paste(&text),
+            _ => {}
         }
     }
 
-    /// Writes the finished rows above the live region, then draws it.
+    /// Writes the finished rows above the live region, then draws it, after the bell when a
+    /// prompt asks for it.
     fn draw(&mut self) -> std::io::Result<()> {
+        if self.sync && std::mem::take(&mut self.app.bell) {
+            let mut out = std::io::stdout();
+            out.write_all(b"\x07")?;
+            out.flush()?;
+        }
         if self.sync {
             crossterm::execute!(std::io::stdout(), BeginSynchronizedUpdate)?;
         }
@@ -232,9 +252,13 @@ impl<B: Backend> Chat<B> {
 
     fn draw_inner(&mut self) -> std::io::Result<()> {
         let io = |e: B::Error| std::io::Error::other(e.to_string());
+        let width = self.term.size().map_err(io)?.width;
+        // A prompt too tall for the live region is written in full above it, once.
+        if !prompt_fits(&self.app, width, LIVE_HEIGHT - 1) {
+            self.app.announce_prompt();
+        }
         let rows = self.app.transcript.take_pending();
         if !rows.is_empty() {
-            let width = self.term.size().map_err(io)?.width;
             let lines = row_lines(&rows, width);
             let height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
             self.term
@@ -254,6 +278,8 @@ impl<B: Backend> Chat<B> {
     {
         let mut tick = tokio::time::interval(Duration::from_millis(1000 / 60));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // How often a prompt is checked for an asker that stopped waiting.
+        let mut withdrawn = tokio::time::interval(Duration::from_millis(100));
         let mut dirty = true;
         let mut keys_open = true;
         let joined = loop {
@@ -264,6 +290,14 @@ impl<B: Backend> Chat<B> {
                     Some(Err(_)) | None => { keys_open = false; self.cancel.cancel(); }
                 },
                 Some(ev) = self.live.recv() => { self.app.on_live(ev); dirty = true; }
+                Some((req, tx)) = recv(&mut self.requests) => {
+                    self.app.on_request(req, tx);
+                    dirty = true;
+                }
+                _ = withdrawn.tick(), if !self.app.approvals.is_empty() => {
+                    dirty |= self.app.withdraw();
+                    dirty |= self.app.lift_guard(std::time::Instant::now());
+                }
                 r = &mut self.session => break r,
                 _ = tick.tick(), if dirty => {
                     let _ = self.draw();
@@ -283,6 +317,7 @@ impl<B: Backend> Chat<B> {
         while let Ok(ev) = self.live.try_recv() {
             self.app.on_live(ev);
         }
+        self.app.approvals.clear();
         self.app.transcript.finish();
         let code = match &outcome {
             _ if panicked => {
@@ -308,17 +343,18 @@ impl<B: Backend> Chat<B> {
     }
 }
 
-/// Until approval prompts are built, every request is answered No, so a session never hangs
-/// on a question nobody is shown.
-async fn deny_approvals(mut requests: Requests) {
-    while let Some((_req, answer)) = requests.recv().await {
-        let _ = answer.send(Answered {
-            answer: Answer::No {
-                comment: Some(NO_PROMPTS_YET.into()),
-            },
-            source: AnswerSource::Unavailable,
-        });
+/// The next approval request, or never when there are none to come.
+async fn recv(
+    requests: &mut Option<Requests>,
+) -> Option<(ApprovalRequest, oneshot::Sender<Answered>)> {
+    let Some(r) = requests else {
+        return std::future::pending().await;
+    };
+    let next = r.recv().await;
+    if next.is_none() {
+        *requests = None;
     }
+    next
 }
 
 #[cfg(test)]

@@ -10,6 +10,7 @@ repository.workspace = true
 async-trait.workspace = true
 crossterm.workspace = true
 fusor-agent.workspace = true
+fusor-policy.workspace = true
 fusor-protocol.workspace = true
 fusor-secrets.workspace = true
 fusor-store.workspace = true
@@ -23,7 +24,6 @@ tokio-util.workspace = true
 
 [dev-dependencies]
 fusor-config.workspace = true
-fusor-policy.workspace = true
 fusor-provider = { workspace = true, features = ["test-util"] }
 fusor-tools.workspace = true
 rust_decimal.workspace = true
