@@ -50,7 +50,8 @@ impl Markdown {
         let mut out = Vec::new();
         if !self.held.is_empty() {
             let keep = if self.table {
-                src.contains('|') && !src.trim().is_empty()
+                // A line that starts another block ends the table, pipe or not.
+                src.contains('|') && kind(src) == Block::Paragraph && opens(src).is_none()
             } else {
                 is_delimiter_row(src, cells(&self.held[0]).len())
             };
@@ -356,22 +357,26 @@ fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
     spans
 }
 
-/// `text` with a leading block marker (`#`, `>`, `-`, `+`, `*` or `1.`) escaped, so the
-/// inline parser keeps it as text rather than starting a heading, quote or list and dropping it.
+/// `text` with a leading block marker (`#` to `######`, `>`, `-`, `+`, `*` or `1.`) escaped,
+/// so the inline parser keeps it as text rather than starting a heading, quote or list and
+/// dropping it.
 fn escape_block_marker(text: &str) -> std::borrow::Cow<'_, str> {
     let ends = |rest: &str| rest.is_empty() || rest.starts_with([' ', '\t']);
     let digits = text.chars().take_while(char::is_ascii_digit).count();
-    let at =
-        if text.starts_with('>') || (text.starts_with(['#', '-', '+', '*']) && ends(&text[1..])) {
-            Some(0)
-        } else if (1..=9).contains(&digits)
-            && text[digits..].starts_with(['.', ')'])
-            && ends(&text[digits + 1..])
-        {
-            Some(digits)
-        } else {
-            None
-        };
+    let hashes = text.chars().take_while(|c| *c == '#').count();
+    let at = if text.starts_with('>')
+        || (text.starts_with(['-', '+', '*']) && ends(&text[1..]))
+        || ((1..=6).contains(&hashes) && ends(&text[hashes..]))
+    {
+        Some(0)
+    } else if (1..=9).contains(&digits)
+        && text[digits..].starts_with(['.', ')'])
+        && ends(&text[digits + 1..])
+    {
+        Some(digits)
+    } else {
+        None
+    };
     match at {
         Some(i) => format!("{}\\{}", &text[..i], &text[i..]).into(),
         None => text.into(),
@@ -388,12 +393,33 @@ fn push(spans: &mut Vec<Span<'static>>, shown: &mut String, t: &str, style: Styl
     spans.push(Span::styled(t.to_owned(), style));
 }
 
-/// The cells of a table row, without its outer pipes.
-fn cells(src: &str) -> Vec<&str> {
+/// The cells of a table row, without its outer pipes. A cell is split only at an unescaped
+/// pipe, and an escaped one is shown without its backslash.
+fn cells(src: &str) -> Vec<String> {
     let t = src.trim();
     let t = t.strip_prefix('|').unwrap_or(t);
-    let t = t.strip_suffix('|').unwrap_or(t);
-    t.split('|').map(str::trim).collect()
+    let mut out = vec![String::new()];
+    let mut chars = t.chars();
+    while let Some(c) = chars.next() {
+        let cell = out.last_mut().expect("never empty");
+        match c {
+            '\\' => match chars.next() {
+                Some('|') => cell.push('|'),
+                Some(next) => {
+                    cell.push('\\');
+                    cell.push(next);
+                }
+                None => cell.push('\\'),
+            },
+            '|' => out.push(String::new()),
+            _ => cell.push(c),
+        }
+    }
+    // The closing pipe leaves an empty last cell.
+    if out.len() > 1 && t.ends_with('|') && out.last().is_some_and(String::is_empty) {
+        out.pop();
+    }
+    out.iter().map(|c| c.trim().to_owned()).collect()
 }
 
 /// Whether `src` is a table's delimiter row for a header of `n` cells, such as `|---|:-:|`.
@@ -419,7 +445,7 @@ fn table(lines: &[String]) -> Vec<Line<'static>> {
             } else {
                 Style::new()
             };
-            cells(l).into_iter().map(|c| inline(c, base)).collect()
+            cells(l).iter().map(|c| inline(c, base)).collect()
         })
         .collect();
     let width = |spans: &[Span<'_>]| spans.iter().map(|s| s.content.width()).sum::<usize>();
@@ -671,6 +697,60 @@ mod tests {
         assert!(feed(&mut md, "a | b\n- | -\n1 | 2").is_empty());
         let text: Vec<String> = md.finish().iter().map(plain).collect();
         assert_eq!(text, ["a │ b", "──┼──", "1 │ 2"]);
+    }
+
+    /// An escaped pipe stays in its cell, shown without the escape.
+    #[test]
+    fn escaped_pipes_stay_in_their_cell() {
+        let mut md = Markdown::default();
+        assert!(
+            feed(
+                &mut md,
+                "| op | means |\n|---|---|\n| `a \\| b` | either \\| or |"
+            )
+            .is_empty()
+        );
+        let text: Vec<String> = md.finish().iter().map(plain).collect();
+        assert_eq!(
+            text,
+            [
+                "op    │ means",
+                "──────┼────────────",
+                "a | b │ either | or"
+            ]
+        );
+    }
+
+    /// A line that starts a new block ends the table above it, though it has a pipe.
+    #[test]
+    fn a_new_block_ends_a_table() {
+        let mut md = Markdown::default();
+        let out = feed(
+            &mut md,
+            "| a | b |\n|---|---|\n| 1 | 2 |\n# Left | Right\n| c | d |\n|---|---|\n- one | two",
+        );
+        let text: Vec<String> = [out, md.finish()].concat().iter().map(plain).collect();
+        assert_eq!(
+            text,
+            [
+                "a │ b",
+                "──┼──",
+                "1 │ 2",
+                "# Left | Right",
+                "c │ d",
+                "──┼──",
+                "• one | two"
+            ]
+        );
+    }
+
+    /// Hashes that would start a heading of any level stay in a cell or a heading's text.
+    #[test]
+    fn heading_marks_of_every_length_stay_as_text() {
+        let mut md = Markdown::default();
+        let out = feed(&mut md, "# ## title\n| h |\n|---|\n| ### cell |\n");
+        let text: Vec<String> = [out, md.finish()].concat().iter().map(plain).collect();
+        assert_eq!(text, ["# ## title", "h", "────────", "### cell"]);
     }
 
     #[test]
