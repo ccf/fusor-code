@@ -177,7 +177,10 @@ async fn queue_counts_and_shows_oldest_first() {
         shown.contains("2 of 3") && shown.contains("echo two"),
         "{shown}"
     );
+    // Each prompt the queue moves on to waits for a pause.
+    c.app.pause();
     c.on_event(key(KeyCode::Char('y')));
+    c.app.pause();
     c.on_event(key(KeyCode::Char('y')));
     for a in asks {
         assert_eq!(a.await.unwrap().answer, Answer::Yes);
@@ -263,6 +266,7 @@ async fn esc_denies_only_the_prompt_on_screen() {
     c.draw().unwrap();
     assert!(c.live_region().contains("2 of 2"), "{}", c.screen());
     assert!(c.live_region().contains("echo two"), "{}", c.screen());
+    c.app.pause();
     c.on_event(key(KeyCode::Char('y')));
     assert_eq!(second.await.unwrap().answer, Answer::Yes);
     c.quit().await;
@@ -474,5 +478,56 @@ async fn a_long_comment_scrolls_sideways() {
             comment: Some(long)
         }
     );
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_paste_counts_as_typing_when_a_prompt_appears() {
+    let e = env();
+    let l = launch(&e, Arc::new(FakeProvider::new(vec![])), None);
+    let approver = l.deps.approver.clone();
+    let mut c = chat(l);
+    c.on_event(Event::Paste("rename the ".into()));
+    let a = ask(&approver, cmd("rm -rf build"));
+    c.pump_until(|c| c.app.approvals.current().is_some()).await;
+    // The next key was meant for the pasted draft: it goes there, and answers nothing.
+    c.on_event(key(KeyCode::Char('a')));
+    assert!(!a.is_finished());
+    assert_eq!(c.app.editor.text(), "rename the a");
+    // A paste while the prompt waits for a pause goes into the draft too.
+    c.on_event(Event::Paste("pp".into()));
+    assert_eq!(c.app.editor.text(), "rename the app");
+    c.app.pause();
+    c.on_event(key(KeyCode::Char('y')));
+    assert_eq!(a.await.unwrap().answer, Answer::Yes);
+    c.on_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+    )));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn the_next_queued_prompt_waits_for_a_pause() {
+    let e = env();
+    let l = launch(&e, Arc::new(FakeProvider::new(vec![])), None);
+    let approver = l.deps.approver.clone();
+    let mut c = chat(l);
+    let first = ask(&approver, cmd("echo one"));
+    let second = ask(&approver, cmd("echo two"));
+    c.pump_until(|c| c.app.approvals.position() == Some((1, 2)))
+        .await;
+    // A held `y` answers the prompt on screen only; the next one waits for a pause.
+    c.on_event(key(KeyCode::Char('y')));
+    c.on_event(key(KeyCode::Char('y')));
+    assert_eq!(first.await.unwrap().answer, Answer::Yes);
+    assert!(!second.is_finished());
+    c.app.pause();
+    c.on_event(key(KeyCode::Char('y')));
+    assert_eq!(second.await.unwrap().answer, Answer::Yes);
+    c.on_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+    )));
     c.quit().await;
 }

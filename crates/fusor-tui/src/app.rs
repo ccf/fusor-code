@@ -283,11 +283,21 @@ impl App {
                 first_line(&subject(&req))
             ));
         }
+        // The next prompt starts afresh: a held or repeated key answers nothing unread.
+        if self.approvals.current().is_some() {
+            self.prompt_shown(Instant::now());
+        }
     }
 
     /// Pasted text goes into the editor as typed text, its newlines kept; nothing is sent.
     /// Into a prompt's comment it goes on one line.
     pub fn on_paste(&mut self, text: &str) {
+        // A paste is typing: a prompt that appears next, or one waiting for a pause, waits on.
+        let now = Instant::now();
+        self.last_key = Some(now);
+        if self.guarded(now) {
+            self.guard = Some(now);
+        }
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         if let PromptInput::Comment(editor) = &mut self.prompt {
             text.chars()
