@@ -2259,6 +2259,13 @@ fn r8_program_environment_is_sticky() {
         "PAGER=x git log",
         "LESSOPEN='|x %s' less a",
         "SYSTEMD_PAGER=x journalctl",
+        // `man` and `git help` run the program `MANPAGER` names, and man-db reads
+        // `MANOPT` as options, `-P PAGER` and `-H BROWSER` among them.
+        "MANPAGER=x git help log",
+        "MANPAGER=x man ls",
+        "export MANPAGER=x; man ls",
+        "MANOPT='-P x' man ls",
+        "MANOPT='-P x' git help log",
         "sudo GIT_DIR=x git status",
         "sudo ls",
         "doas ls",
@@ -6811,7 +6818,6 @@ mod fusorignore {
             "git grep -- MARK HEAD -- other",
             // A glob pathspec reads every directory it can reach.
             "git diff -- 'oth*'",
-            "git diff -- '*.md'",
             // A backslash makes a pathspec a glob: `do\cs` matches `docs`.
             "git grep MARK -- 'do\\cs/*'",
             "git log -p -- 'docs/secret.yam\\l' other",
@@ -6821,6 +6827,11 @@ mod fusorignore {
             "git archive HEAD -- other",
             "git format-patch -1 --stdout -- other",
             "git range-diff A...B -- other",
+            // A `git-<sub>` program run by its own name is `git <sub>`.
+            "git-log -p -- other",
+            "git-diff -- other",
+            "git-show HEAD -- other",
+            "git-grep MARK -- other",
             "git cat-file -p HEAD -- other",
             "git difftool -- other",
             // log: following, the full diff, or pathspecs read from stdin.
@@ -6870,6 +6881,10 @@ mod fusorignore {
                 for cmd in [
                     "git blame --contents docs/secret.yaml -- other/readme.md",
                     "git archive --add-file=docs/secret.yaml HEAD -- other",
+                    // A glob pathspec git matches across `/` reaches below the listed
+                    // `private/` (Task 12b), as `:(icase)*.md` does.
+                    "git diff -- '*.md'",
+                    "git diff -- ':(icase)*.md'",
                 ] {
                     let d = decide(p, "Bash", json!({ "command": cmd }), cwd);
                     assert_eq!(
@@ -7557,6 +7572,14 @@ mod fusorignore {
                 "git log --oneline -- ':(icase)?env'",
                 "git log --oneline -- ':/*env'",
                 "git show HEAD -- ':(top)a*.env'",
+                // A pathspec without magic is a glob as git reads one: `*` and `?` match a
+                // leading `.` and `*` reaches across `/`.
+                "git show HEAD -- '*.env'",
+                "git log -p -- '?env'",
+                "git log -p -- '[.]env'",
+                "git log -p -- 's*v'",
+                "git log -p -- 'docs*.env'",
+                "git diff HEAD~1 '*env'",
             ] {
                 secret_deny(plain, cwd, cmd);
             }
@@ -7575,6 +7598,7 @@ mod fusorignore {
                 "git log --oneline -- ':(top'",
                 "git status -- ':-x'",
                 "git status ':-x'",
+                "git status ':>x'",
                 "git add ':@x'",
                 "git add ':_config.yml'",
                 "git show HEAD -- ':_config.yml'",

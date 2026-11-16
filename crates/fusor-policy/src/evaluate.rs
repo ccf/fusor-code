@@ -2619,6 +2619,9 @@ struct GitPath {
     /// Matched without regard to case: `icase` magic, `--icase-pathspecs` or
     /// `GIT_ICASE_PATHSPECS`.
     icase: bool,
+    /// git may read it as a pathspec, which it matches as its own glob, not the shell's;
+    /// a `REV:PATH` or index path is a literal path.
+    pathspec: bool,
 }
 
 /// The paths git reads from its objects, index or work tree: `REV:PATH`, `:PATH` and
@@ -2626,13 +2629,10 @@ struct GitPath {
 /// for a subcommand that prints file contents, every operand (a revision such as `HEAD`
 /// read as a path names nothing). An empty path is the top of the repository.
 fn git_rev_paths(c: &SimpleCommand, vars: &[(String, Option<String>)]) -> Vec<GitPath> {
-    let argv = strip_wrappers(&c.argv, Strip::All);
-    let Some((name, args)) = argv.split_first() else {
+    let Some(args) = git_words(c) else {
         return Vec::new();
     };
-    if basename(name) != "git" {
-        return Vec::new();
-    }
+    let args = &args[..];
     let g = git_args(args);
     let Some(sub) = g.sub else {
         return Vec::new();
@@ -2645,6 +2645,12 @@ fn git_rev_paths(c: &SimpleCommand, vars: &[(String, Option<String>)]) -> Vec<Gi
         path,
         magic: crate::git::Magic::default(),
         icase,
+        pathspec: false,
+    };
+    // A word git may read as a pathspec without magic.
+    let plain_spec = |a: &str| GitPath {
+        pathspec: true,
+        ..plain(a, a.to_owned())
     };
     // A pathspec `:/PATH` or `:(magic)PATH` is from the top of the repository.
     let pathspec = |a: &str| -> GitPath {
@@ -2660,6 +2666,7 @@ fn git_rev_paths(c: &SimpleCommand, vars: &[(String, Option<String>)]) -> Vec<Gi
             rest: rest.trim_start_matches('/').to_owned(),
             icase: icase || magic.icase,
             magic,
+            pathspec: true,
         }
     };
     let mut out = Vec::new();
@@ -2681,7 +2688,7 @@ fn git_rev_paths(c: &SimpleCommand, vars: &[(String, Option<String>)]) -> Vec<Gi
             out.push(if a.starts_with(':') {
                 pathspec(a)
             } else {
-                plain(a, a.clone())
+                plain_spec(a)
             });
         } else if a.starts_with('-') || a.contains("://") {
             continue;
@@ -2705,9 +2712,10 @@ fn git_rev_paths(c: &SimpleCommand, vars: &[(String, Option<String>)]) -> Vec<Gi
 
 /// The words the secret check reads for one git path: the path as written and after its
 /// magic; under `icase`, its lower and upper case and a pattern matching any case; and
-/// for a magic pattern, the readings git's own matching adds to a glob's: a leading `*`
-/// or `?` that matches a leading `.`, and a `*` that reaches across `/` (except under
-/// `glob` magic), so `:(icase)*.ENV` is read as `.env` at any depth.
+/// for a pathspec pattern, magic or not, the readings git's own matching adds to a
+/// glob's: a leading `*` or `?` that matches a leading `.`, and a `*` that reaches across
+/// `/` (except under `glob` magic), so `:(icase)*.ENV` and `*.env` are read as `.env` at
+/// any depth.
 fn git_path_variants(gp: &GitPath) -> Vec<String> {
     let mut out = vec![gp.path.clone()];
     let mut push = |s: String| {
@@ -2734,7 +2742,7 @@ fn git_path_variants(gp: &GitPath) -> Vec<String> {
         push(rest.to_lowercase());
         push(rest.to_uppercase());
     }
-    if gp.magic.any && !gp.magic.literal && has_glob(rest) {
+    if gp.pathspec && !gp.magic.literal && has_glob(rest) {
         let (dir, last) = match rest.rsplit_once('/') {
             Some((d, l)) => (Some(d), l),
             None => (None, rest),
@@ -2794,11 +2802,25 @@ fn git_path_variants(gp: &GitPath) -> Vec<String> {
 /// Whether `c` may print file contents from a repository: any git command but a quiet
 /// form under quiet global options and variables (Task 13b).
 fn reads_git_content(c: &SimpleCommand, vars: &[(String, Option<String>)]) -> bool {
+    git_words(c).is_some_and(|args| crate::git::reads_content(&args, vars))
+}
+
+/// The words after `git` that `c` runs: its arguments for `git`, and for a `git-<sub>`
+/// program run by its own name (`git-log -p`), `<sub>` and its arguments, as `git <sub>`
+/// would run it.
+fn git_words(c: &SimpleCommand) -> Option<Vec<String>> {
     let argv = strip_wrappers(&c.argv, Strip::All);
-    match argv.split_first() {
-        Some((name, args)) if basename(name) == "git" => crate::git::reads_content(args, vars),
-        _ => false,
+    let (name, args) = argv.split_first()?;
+    let name = basename(name);
+    if name == "git" {
+        return Some(args.to_vec());
     }
+    let sub = name.strip_prefix("git-").filter(|s| !s.is_empty())?;
+    Some(
+        std::iter::once(sub.to_owned())
+            .chain(args.iter().cloned())
+            .collect(),
+    )
 }
 
 /// The variables a bare or declared assignment sets anywhere in the line (`export
