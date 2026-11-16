@@ -102,6 +102,8 @@ pub fn restore_terminal() {
 fn enter() -> std::io::Result<()> {
     crossterm::terminal::enable_raw_mode()?;
     ACTIVE.store(true, Ordering::SeqCst);
+    // A paste arrives as one event, so its newlines do not each send a message.
+    paste_mode(&mut std::io::stdout(), true)?;
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore_terminal();
@@ -114,11 +116,22 @@ fn leave(newline: bool) {
     if ACTIVE.swap(false, Ordering::SeqCst) {
         let _ = crossterm::terminal::disable_raw_mode();
         let mut out = std::io::stdout();
+        let _ = paste_mode(&mut out, false);
         let _ = crossterm::execute!(out, EndSynchronizedUpdate, crossterm::cursor::Show);
         if newline {
             let _ = write!(out, "\r\n");
         }
         let _ = out.flush();
+    }
+}
+
+/// Turns the terminal's bracketed paste on or off.
+fn paste_mode(out: &mut impl Write, on: bool) -> std::io::Result<()> {
+    use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
+    if on {
+        crossterm::execute!(out, EnableBracketedPaste)
+    } else {
+        crossterm::execute!(out, DisableBracketedPaste)
     }
 }
 
@@ -211,10 +224,14 @@ impl<B: Backend> Chat<B> {
     }
 
     fn on_event(&mut self, ev: Event) {
-        if let Event::Key(k) = ev
-            && self.app.on_key(k) == Action::Cancel
-        {
-            self.cancel.cancel();
+        match ev {
+            Event::Key(k) => {
+                if self.app.on_key(k) == Action::Cancel {
+                    self.cancel.cancel();
+                }
+            }
+            Event::Paste(text) => self.app.on_paste(&text),
+            _ => {}
         }
     }
 

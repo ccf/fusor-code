@@ -100,6 +100,13 @@ impl App {
         Action::None
     }
 
+    /// Pasted text goes into the editor as typed text, its newlines kept; nothing is sent.
+    pub fn on_paste(&mut self, text: &str) {
+        for c in text.replace("\r\n", "\n").replace('\r', "\n").chars() {
+            self.editor.insert(c);
+        }
+    }
+
     pub fn on_live(&mut self, ev: LiveEvent) {
         match ev {
             LiveEvent::TextDelta(t) => self.transcript.delta(&t),

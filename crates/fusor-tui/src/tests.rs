@@ -498,3 +498,33 @@ async fn retried_request_replaces_the_failed_attempts_text() {
     );
     c.quit().await;
 }
+
+#[tokio::test]
+async fn pasted_text_goes_into_the_editor() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![end("never")]));
+    let mut c = chat(launch(&e, fake.clone(), None));
+    c.on_event(Event::Paste("fn main() {\r\n    /quit\r\n}\n".into()));
+    c.draw().unwrap();
+    // Kept as text, newlines included: nothing is sent and the pasted `/quit` does not quit.
+    assert_eq!(c.app.editor.text(), "fn main() {\n    /quit\n}\n");
+    assert!(!c.app.busy && !c.app.quitting);
+    assert!(c.live_region().contains("fn main() {↵"), "{}", c.screen());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(fake.requests().is_empty(), "nothing was sent");
+    c.on_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+    )));
+    c.quit().await;
+}
+
+#[test]
+fn bracketed_paste_is_turned_on_and_off() {
+    let mut on = Vec::new();
+    paste_mode(&mut on, true).unwrap();
+    assert_eq!(on, b"\x1b[?2004h");
+    let mut off = Vec::new();
+    paste_mode(&mut off, false).unwrap();
+    assert_eq!(off, b"\x1b[?2004l");
+}

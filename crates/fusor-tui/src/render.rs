@@ -68,7 +68,13 @@ pub fn render(app: &App, frame: &mut Frame) {
     );
 
     // The editor, scrolled sideways to keep the cursor in view.
-    let text: Vec<char> = app.editor.text().chars().collect();
+    // A newline in the editor (from a paste) shows as a mark, keeping the editor on one row.
+    let text: Vec<char> = app
+        .editor
+        .text()
+        .chars()
+        .map(|c| if c == '\n' { '↵' } else { c })
+        .collect();
     let room = usize::from(editor.width)
         .saturating_sub(PROMPT.len() + 1)
         .max(1);
