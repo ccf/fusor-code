@@ -306,6 +306,8 @@ fn fusor_credentials_file_is_secret() {
         );
     }
     assert_bash(&p, "cat ~/.fusor/credentials.json", "deny");
+    // The copy setup keeps of a broken credentials file may hold a working key.
+    assert_bash(&p, "cat ~/.fusor/credentials.json.bad", "deny");
     assert_bash(&p, "cat ~/.fusor/*.json", "deny");
     assert_always_denied("cat ~/.fusor/credentials.json");
     // Fusor's other files stay readable.

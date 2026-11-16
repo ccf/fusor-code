@@ -26,7 +26,7 @@ const SECRET_FILES: &[&str] = &[
 ];
 /// Files in Fusor's directory (`~/.fusor`, or `FUSOR_HOME`) that are secret: the trust
 /// file, and the provider keys `fusor setup` stores.
-const FUSOR_SECRET_FILES: &[&str] = &["trust.json", "credentials.json"];
+const FUSOR_SECRET_FILES: &[&str] = &["trust.json", "credentials.json", "credentials.json.bad"];
 /// Files under `/proc/<pid>/` that expose a process's environment, memory or arguments.
 const PROC_SECRETS: &[&str] = &["environ", "mem", "cmdline"];
 /// `.env.*` files that hold no secrets by convention.

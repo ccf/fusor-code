@@ -340,6 +340,9 @@ pub fn run(non_interactive: bool) -> u8 {
 /// keys. A file that is not a JSON object is left alone.
 fn write_pairing(fusor_dir: &Path, lead: &ModelRef, sidekick: &ModelRef) -> Result<(), String> {
     let file = fusor_dir.join("settings.json");
+    // A settings file that is a link to a shared one is written through the link: the
+    // rename below replaces the file the link names, never the link.
+    let file = fs::canonicalize(&file).unwrap_or(file);
     let mut doc = match fs::read_to_string(&file) {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
             Ok(Value::Object(m)) => m,
@@ -373,6 +376,34 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
 
     use super::*;
+
+    #[test]
+    fn write_pairing_writes_through_a_link_and_keeps_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let shared = dir.path().join("shared.json");
+        fs::write(&shared, r#"{"output": {"capChars": 1234}}"#).unwrap();
+        let home = dir.path().join("fusor");
+        fs::create_dir(&home).unwrap();
+        std::os::unix::fs::symlink(&shared, home.join("settings.json")).unwrap();
+        let lead = ModelRef {
+            provider: ProviderId::Anthropic,
+            model: "claude-opus-5-5".to_owned(),
+        };
+        let sidekick = ModelRef {
+            provider: ProviderId::OpenAi,
+            model: "gpt-6-luna".to_owned(),
+        };
+        write_pairing(&home, &lead, &sidekick).unwrap();
+        assert!(
+            fs::symlink_metadata(home.join("settings.json"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let text = fs::read_to_string(&shared).unwrap();
+        assert!(text.contains("anthropic:claude-opus-5-5"), "{text}");
+        assert!(text.contains("capChars"), "{text}");
+    }
 
     #[test]
     fn write_pairing_replaces_the_settings_file_whole() {
