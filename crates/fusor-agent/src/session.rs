@@ -652,9 +652,17 @@ impl Session {
                 let provider = self.provider.as_ref();
                 let req = &req;
                 let gated = &gated;
+                let mut attempts = 0u32;
                 let send = with_retries(&self.cfg.retry, self.clock.as_ref(), on_attempt, || {
                     let stop = meter.exhausted();
                     gated.store(stop, Ordering::Relaxed);
+                    attempts += 1;
+                    if attempts > 1
+                        && !stop
+                        && let Some(live) = live
+                    {
+                        let _ = live.send(LiveEvent::Retrying);
+                    }
                     async move {
                         if stop {
                             return Err(ProviderError {

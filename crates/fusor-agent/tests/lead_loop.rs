@@ -1698,3 +1698,20 @@ async fn text_delta_arrives_while_the_provider_is_held() {
     assert_eq!(out, completed("one\ntwo"));
     assert_eq!(rx.recv().await, Some(LiveEvent::TextDelta("two".into())));
 }
+
+#[tokio::test]
+async fn retried_request_sends_an_attempt_boundary() {
+    let e = env();
+    let script = vec![err(ErrorClass::Overloaded, None), end("ok")];
+    let (mut s, _b, mut rx) = live_session(&e, script, None);
+    let out = s.run("hi".into(), CancellationToken::new()).await;
+    assert_eq!(out, completed("ok"));
+    let evs = drain(&mut rx);
+    // The boundary comes once, just before the retried attempt streams its text.
+    assert_eq!(
+        evs[..2],
+        [LiveEvent::Retrying, LiveEvent::TextDelta("ok".into())]
+    );
+    let boundaries = evs.iter().filter(|e| **e == LiveEvent::Retrying).count();
+    assert_eq!(boundaries, 1, "{evs:#?}");
+}

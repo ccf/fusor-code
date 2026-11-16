@@ -424,3 +424,77 @@ async fn refused_message_stays_in_the_editor() {
     let ended = c.quit().await;
     assert_eq!((ended.outcome, ended.code), (None, 0));
 }
+
+/// A provider whose first response streams two lines' worth of text and then drops; every
+/// later request goes to the scripted fake.
+struct DropsOnce {
+    dropped: std::sync::atomic::AtomicBool,
+    then: FakeProvider,
+}
+
+#[async_trait::async_trait]
+impl Provider for DropsOnce {
+    fn id(&self) -> ProviderId {
+        ProviderId::Anthropic
+    }
+
+    async fn stream(
+        &self,
+        req: &fusor_provider::ModelRequest,
+    ) -> Result<
+        futures::stream::BoxStream<'static, Result<fusor_provider::StreamEvent, ProviderError>>,
+        ProviderError,
+    > {
+        use fusor_provider::StreamEvent;
+        if self.dropped.swap(true, Ordering::SeqCst) {
+            return self.then.stream(req).await;
+        }
+        let events = vec![
+            Ok(StreamEvent::TextDelta("Let me think.\n".into())),
+            Ok(StreamEvent::TextDelta("The answer is ".into())),
+            Err(ProviderError {
+                class: fusor_protocol::ErrorClass::Dropped,
+                status: None,
+                message: "connection reset".into(),
+                usage: None,
+            }),
+        ];
+        Ok(futures::stream::iter(events).boxed())
+    }
+}
+
+#[tokio::test]
+async fn retried_request_replaces_the_failed_attempts_text() {
+    let e = env();
+    let provider = Arc::new(DropsOnce {
+        dropped: AtomicBool::new(false),
+        then: FakeProvider::new(vec![end("Let me think.\nThe answer is 42")]),
+    });
+    let mut c = chat(launch(&e, provider, None));
+    c.send("question");
+    c.idle().await;
+    let lines = c.committed();
+    assert!(
+        !c.screen().contains("The answer is The answer is")
+            && !c.screen().contains("The answer is Let me think."),
+        "{}",
+        c.screen()
+    );
+    assert!(has(&lines, "The answer is 42"), "{}", c.screen());
+    // The line committed from the failed attempt stays, marked as such.
+    let retry = lines
+        .iter()
+        .position(|l| l.contains("retrying"))
+        .expect("a retry note");
+    let first = lines
+        .iter()
+        .position(|l| l.contains("Let me think."))
+        .unwrap();
+    assert!(first < retry, "{}", c.screen());
+    assert!(
+        lines[retry].contains("the line above is from the failed attempt"),
+        "{}",
+        lines[retry]
+    );
+    c.quit().await;
+}

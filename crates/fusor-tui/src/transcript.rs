@@ -48,12 +48,16 @@ pub struct Transcript {
     running: Vec<(String, String)>,
     /// Whether anything was committed yet, so the first message has no blank row above it.
     started: bool,
+    /// Rows of the answer committed since the current request was sent, which a retry of the
+    /// request leaves in the scrollback from the failed attempt.
+    attempt_rows: usize,
 }
 
 impl Transcript {
     /// The person's message, a blank row above it.
     pub fn user(&mut self, text: &str) {
         self.finish_tail();
+        self.attempt_rows = 0;
         self.blank();
         for (i, line) in text.lines().enumerate() {
             let mark = if i == 0 { "› " } else { "  " };
@@ -67,8 +71,30 @@ impl Transcript {
         self.tail.push_str(text);
         while let Some(i) = self.tail.find('\n') {
             let line: String = self.tail.drain(..=i).collect();
-            self.push(Row::new(Kind::Assistant, line.trim_end_matches('\n')));
+            self.push_answer(line.trim_end_matches('\n'));
         }
+    }
+
+    /// The request failed and is sent again, so its answer streams again from the start: the
+    /// unfinished tail is dropped, and the lines the failed attempt already committed are
+    /// marked as such.
+    pub fn retrying(&mut self) {
+        self.tail.clear();
+        let n = std::mem::take(&mut self.attempt_rows);
+        let above = match n {
+            0 => return,
+            1 => "the line above is".to_owned(),
+            n => format!("the {n} lines above are"),
+        };
+        self.push(Row::new(
+            Kind::Note,
+            format!("connection dropped, retrying: {above} from the failed attempt"),
+        ));
+    }
+
+    /// The request's answer arrived in full: its rows are no longer an attempt's.
+    pub fn attempt_done(&mut self) {
+        self.attempt_rows = 0;
     }
 
     /// A content block ended: its last line is finished, newline or not.
@@ -133,8 +159,13 @@ impl Transcript {
     fn finish_tail(&mut self) {
         if !self.tail.is_empty() {
             let line = std::mem::take(&mut self.tail);
-            self.push(Row::new(Kind::Assistant, line));
+            self.push_answer(&line);
         }
+    }
+
+    fn push_answer(&mut self, line: &str) {
+        self.attempt_rows += 1;
+        self.push(Row::new(Kind::Assistant, line));
     }
 
     fn blank(&mut self) {

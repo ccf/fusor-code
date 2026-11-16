@@ -104,6 +104,7 @@ impl App {
         match ev {
             LiveEvent::TextDelta(t) => self.transcript.delta(&t),
             LiveEvent::BlockDone => self.transcript.block_done(),
+            LiveEvent::Retrying => self.transcript.retrying(),
             LiveEvent::ToolCall {
                 id, name, input, ..
             } => {
@@ -115,7 +116,7 @@ impl App {
                 content,
                 is_error,
             } => self.transcript.tool_result(&id, is_error, &content),
-            LiveEvent::TurnDone { .. } => {}
+            LiveEvent::TurnDone { .. } => self.transcript.attempt_done(),
             // "Would stop here": the lead is idle unless a message is already waiting for it.
             // Nothing is drawn for the pause itself, since most pauses end the run at once.
             LiveEvent::Paused(Pause::EndTurn) => {

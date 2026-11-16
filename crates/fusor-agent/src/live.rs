@@ -16,6 +16,9 @@ pub enum LiveEvent {
     TextDelta(String),
     /// A content block of the streaming response finished.
     BlockDone,
+    /// The request failed and is sent again: the text the failed attempt streamed is not part
+    /// of the answer, which streams again from its start.
+    Retrying,
     /// A tool call and the decision on it, as it is logged, before it runs.
     ToolCall {
         id: String,
