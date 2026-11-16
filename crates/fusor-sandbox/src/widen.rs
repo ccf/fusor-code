@@ -119,7 +119,9 @@ pub fn widen_operands(
         })
     };
     // The working directories outside the scope, canonical: named below, never widened, not
-    // even where the command also names one as an operand (`cd /x` lists `/x` as read).
+    // even where the command also names one as an operand (`cd /x` lists `/x` as read), nor
+    // by an operand they lie under (`cd /x/y && cd ..` lists `/x` and, read against `/x`,
+    // its parent too), since widening that would widen them.
     let outside_cwds: Vec<Option<PathBuf>> = cwds
         .iter()
         .map(|dir| {
@@ -151,7 +153,7 @@ pub fn widen_operands(
             skip(&op.path, NotWidenedReason::Unresolvable);
             continue;
         };
-        if standard_device(&c) || outside_cwds.iter().flatten().any(|d| *d == c) {
+        if standard_device(&c) || outside_cwds.iter().flatten().any(|d| d.starts_with(&c)) {
             continue;
         }
         let (inside, protected, list) = match op.access {

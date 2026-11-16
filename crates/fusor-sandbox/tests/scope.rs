@@ -2463,6 +2463,37 @@ fn widen_for_leaves_run_time_operands_and_outside_cwds() {
     assert_eq!(w.not_widened.len(), 1, "{w:?}");
     assert_eq!(w.not_widened[0].reason, NotWidenedReason::OutsideCwd);
 
+    // `..` after a `cd` is read against every directory the line may run in, so it names
+    // the parent of an earlier working directory too. An operand an outside working
+    // directory lies under is not widened: widening it would widen that directory, and
+    // here all of home. Neither the read nor the write form widens home.
+    let p = fx.dir("home/p/sub");
+    let p = p.parent().unwrap().to_path_buf();
+    fx.file("home/.zsh_history");
+    fx.file("home/notes");
+    for command in [
+        format!("cd {}/sub && cd .. && ls", p.display()),
+        format!("cd {} && cd sub && rm -rf ..", p.display()),
+    ] {
+        let w = widen_for(&command, &cwd, &home, &s);
+        for r in w.read.iter().chain(&w.write) {
+            assert!(!p.starts_with(r), "`{command}` widens {r:?}: {w:?}");
+        }
+        let mut widened = s.clone();
+        assert!(widened.widen(&w, vec![]).is_empty(), "`{command}`");
+        assert!(
+            !widened.readable(&home.join(".zsh_history")),
+            "`{command}`: {w:?}"
+        );
+        assert!(!widened.writable(&home.join("notes")), "`{command}`: {w:?}");
+        assert!(
+            w.not_widened
+                .iter()
+                .any(|n| n.reason == NotWidenedReason::OutsideCwd),
+            "`{command}`: {w:?}"
+        );
+    }
+
     // A run-time write target and a run-time program: named, never widened.
     let w = widen_for("cat a > \"$OUT\" && $RUN", &cwd, &home, &s);
     assert!(w.read.is_empty() && w.write.is_empty(), "{w:?}");
