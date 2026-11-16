@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use fusor_config::SandboxSettings;
 use fusor_protocol::task::TaskId;
 use fusor_sandbox::env::{RealHomes, sandbox_env};
-use fusor_sandbox::widen::{Access, NotWidenedReason, Operand, Widen, widen_operands};
+use fusor_sandbox::widen::{Access, NotWidenedReason, Operand, Widen, widen_for, widen_operands};
 use fusor_sandbox::{
     FixedDenies, LeadScopeInputs, ProxyEndpoint, ReadOnly, ScopeKind, ScopePolicy, SharedReads,
     UserGitDirs,
@@ -2327,4 +2327,414 @@ fn run_time_operand_and_outside_cwd_are_not_widened() {
     );
     assert!(w.write.is_empty());
     assert_eq!(w.not_widened[0].reason, NotWidenedReason::Protected);
+}
+
+/// A sidekick scope over `fx.task()`, with its working directory `work/`.
+fn sidekick_scope(fx: &Fx) -> (ScopePolicy, PathBuf) {
+    let (task, objects) = fx.task();
+    let s = ScopePolicy::sidekick(
+        &task,
+        &objects,
+        &fx.shared(&settings()),
+        vec![],
+        &fx.fixed(),
+    );
+    (s, task.join("work"))
+}
+
+#[test]
+fn widen_for_names_outside_paths_by_access() {
+    let fx = Fx::new();
+    let (s, cwd) = sidekick_scope(&fx);
+    let home = fx.home();
+    let input = fx.file("tmpx/in");
+    let read = fx.file("tmpx/r");
+    let tool = fx.file("tools/run.sh");
+    let dest = fx.p("dest/new.txt");
+    fx.file("work-src/x");
+
+    // `cp <tmp>/in out.txt`: a copy's source is a write operand as `evaluate` reads it, so
+    // it is widened as one (Task 20b's ruling); the target inside the scope widens nothing.
+    let w = widen_for(&format!("cp {} out.txt", input.display()), &cwd, &home, &s);
+    assert_eq!(w.write, vec![input.clone()]);
+    assert!(w.read.is_empty(), "{w:?}");
+    assert!(w.not_widened.is_empty(), "{w:?}");
+
+    // A read, a program run (widened as a read, never a write) and a redirect's target.
+    let w = widen_for(
+        &format!(
+            "cat {} > {} && {}",
+            read.display(),
+            dest.display(),
+            tool.display()
+        ),
+        &cwd,
+        &home,
+        &s,
+    );
+    assert_eq!(w.read, vec![read.clone(), tool.clone()]);
+    assert_eq!(w.write, vec![dest.clone()]);
+    assert!(w.not_widened.is_empty(), "{w:?}");
+
+    // An interpreter's program file is run: read, never write.
+    let w = widen_for(&format!("bash {}", tool.display()), &cwd, &home, &s);
+    assert_eq!(w.read, vec![tool.clone()]);
+    assert!(w.write.is_empty(), "{w:?}");
+
+    // `~/notes` is listed as `<cwd>/~/notes` and `<home>/notes`: the first is inside the
+    // scope and widens nothing. An option word read as a path inside the scope neither.
+    let w = widen_for("ls -la ~/notes", &cwd, &home, &s);
+    assert_eq!(w.read, vec![home.join("notes")]);
+    assert!(w.write.is_empty() && w.not_widened.is_empty(), "{w:?}");
+
+    // What a fixed deny or the scope's read-only entries cover is named, never widened.
+    let w = widen_for(
+        &format!(
+            "cat {} > {} && touch {}",
+            home.join(".ssh/id_rsa").display(),
+            home.join(".fusor/settings.json").display(),
+            cwd.join(".git/hooks/pre-commit").display(),
+        ),
+        &cwd,
+        &home,
+        &s,
+    );
+    assert!(w.read.is_empty() && w.write.is_empty(), "{w:?}");
+    assert_eq!(w.not_widened.len(), 3, "{w:?}");
+    assert!(
+        w.not_widened
+            .iter()
+            .all(|n| n.reason == NotWidenedReason::Protected),
+        "{w:?}"
+    );
+}
+
+#[test]
+fn widen_for_never_widens_standard_device_files() {
+    let fx = Fx::new();
+    let (s, cwd) = sidekick_scope(&fx);
+    let home = fx.home();
+    for command in [
+        "cat /dev/null > /dev/null 2>/dev/stderr",
+        "head -c 8 /dev/urandom < /dev/zero | tee /dev/stdout /dev/tty",
+        "cat /dev/random /dev/stdin /dev/fd/3 > /dev/fd/1",
+        "cp /dev/null x && echo hi >&2 2>/dev/null",
+    ] {
+        let w = widen_for(command, &cwd, &home, &s);
+        assert_eq!(w, Widen::default(), "`{command}`");
+    }
+    // A device that is not one of the standard few is not exempt.
+    let w = widen_for("cat /dev/disk0", &cwd, &home, &s);
+    assert!(
+        !w.read.is_empty() || !w.not_widened.is_empty(),
+        "{w:?}: /dev/disk0 neither widened nor named"
+    );
+}
+
+#[test]
+fn widen_for_leaves_run_time_operands_and_outside_cwds() {
+    let fx = Fx::new();
+    let (s, cwd) = sidekick_scope(&fx);
+    let home = fx.home();
+    let outside = fx.file("outside/a");
+
+    // `cat /outside/a $X`
+    let w = widen_for(&format!("cat {} $X", outside.display()), &cwd, &home, &s);
+    assert_eq!(w.read, vec![outside.clone()]);
+    assert!(w.write.is_empty(), "{w:?}");
+    assert_eq!(w.not_widened.len(), 1, "{w:?}");
+    assert!(w.not_widened[0].operand.ends_with("$X"), "{w:?}");
+    assert_eq!(w.not_widened[0].reason, NotWidenedReason::RunTime);
+
+    // `cd /x && make`: the working directory is named, never widened.
+    let x = fx.dir("x");
+    let w = widen_for(&format!("cd {} && make", x.display()), &cwd, &home, &s);
+    assert!(w.read.is_empty() && w.write.is_empty(), "{w:?}");
+    assert_eq!(w.not_widened.len(), 1, "{w:?}");
+    assert_eq!(w.not_widened[0].operand, x.to_string_lossy());
+    assert_eq!(w.not_widened[0].reason, NotWidenedReason::OutsideCwd);
+
+    // `cd /x && cat y`: the directory is still only named, but `y`, made absolute against
+    // the directory it is read in, is a literal operand like any other (Ruling S21).
+    fx.file("x/y");
+    let w = widen_for(&format!("cd {} && cat y", x.display()), &cwd, &home, &s);
+    assert_eq!(w.read, vec![x.join("y")]);
+    assert!(w.write.is_empty(), "{w:?}");
+    assert_eq!(w.not_widened.len(), 1, "{w:?}");
+    assert_eq!(w.not_widened[0].reason, NotWidenedReason::OutsideCwd);
+
+    // `..` after a `cd` is read against every directory the line may run in, so it names
+    // the parent of an earlier working directory too. An operand an outside working
+    // directory lies under is not widened: widening it would widen that directory, and
+    // here all of home. Neither the read nor the write form widens home.
+    let p = fx.dir("home/p/sub");
+    let p = p.parent().unwrap().to_path_buf();
+    fx.file("home/.zsh_history");
+    fx.file("home/notes");
+    for command in [
+        format!("cd {}/sub && cd .. && ls", p.display()),
+        format!("cd {} && cd sub && rm -rf ..", p.display()),
+    ] {
+        let w = widen_for(&command, &cwd, &home, &s);
+        for r in w.read.iter().chain(&w.write) {
+            assert!(!p.starts_with(r), "`{command}` widens {r:?}: {w:?}");
+        }
+        let mut widened = s.clone();
+        assert!(widened.widen(&w, vec![]).is_empty(), "`{command}`");
+        assert!(
+            !widened.readable(&home.join(".zsh_history")),
+            "`{command}`: {w:?}"
+        );
+        assert!(!widened.writable(&home.join("notes")), "`{command}`: {w:?}");
+        assert!(
+            w.not_widened
+                .iter()
+                .any(|n| n.reason == NotWidenedReason::OutsideCwd),
+            "`{command}`: {w:?}"
+        );
+    }
+
+    // A run-time write target and a run-time program: named, never widened.
+    let w = widen_for("cat a > \"$OUT\" && $RUN", &cwd, &home, &s);
+    assert!(w.read.is_empty() && w.write.is_empty(), "{w:?}");
+    assert!(
+        w.not_widened
+            .iter()
+            .any(|n| n.operand.ends_with("$OUT") && n.reason == NotWidenedReason::RunTime),
+        "{w:?}"
+    );
+}
+
+#[test]
+fn widen_for_an_unparseable_command_widens_nothing() {
+    let fx = Fx::new();
+    let (s, cwd) = sidekick_scope(&fx);
+    let home = fx.home();
+    let outside = fx.file("outside/a");
+    let o = outside.display();
+    // Each names a path outside the scope that a parse would widen.
+    assert_eq!(
+        widen_for(&format!("cat {o}"), &cwd, &home, &s).read,
+        vec![outside.clone()]
+    );
+    let many_dirs: String = (0..200)
+        .map(|i| format!("cd {}/d{i}; ", fx.base.display()))
+        .collect();
+    for command in [
+        // A syntax error.
+        format!("cat {o} 'unterminated"),
+        format!("cat {o} && ( echo"),
+        // A nested script that cannot be parsed.
+        format!("cat {o}; bash -c 'cat \"'"),
+        // More working directories than the policy judges.
+        format!("{many_dirs}cat {o}"),
+    ] {
+        assert!(
+            fusor_policy::path_operands(&command, &cwd, &home).is_err(),
+            "`{command}` parsed"
+        );
+        assert_eq!(
+            widen_for(&command, &cwd, &home, &s),
+            Widen::default(),
+            "`{command}`"
+        );
+    }
+}
+
+/// Puts a mask in place under the project root and returns its path.
+type MakeMask = fn(&Fx, &Path) -> PathBuf;
+
+#[test]
+fn deny_whose_links_cannot_be_walked_withholds_writes() {
+    use std::os::unix::fs::PermissionsExt;
+    // Each case puts a mask in the project root behind a link the builder cannot walk.
+    let cases: [(&str, MakeMask); 5] = [
+        ("control character in the link text", |_, root| {
+            let link = root.join("conf");
+            let text = PathBuf::from(std::ffi::OsString::from_vec(b"con\x01f".to_vec()));
+            symlink(text, &link).unwrap();
+            link.join(".env")
+        }),
+        // A mask given relative cannot be walked at all.
+        ("a relative mask", |_, _| PathBuf::from("proj/.env")),
+        ("41 links", |fx, root| {
+            let real = fx.dir("proj/real");
+            let mut next = real;
+            for i in 0..41 {
+                let l = root.join(format!("l{i}"));
+                symlink(&next, &l).unwrap();
+                next = l;
+            }
+            next.join(".env")
+        }),
+        ("a link into an unsearchable directory", |fx, root| {
+            let locked = fx.dir("proj/locked/inner");
+            let locked = locked.parent().unwrap().to_path_buf();
+            symlink(locked.join("inner"), root.join("in")).unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            root.join("in/.env")
+        }),
+        ("a mask whose own directory is unsearchable", |fx, _| {
+            let locked = fx.dir("proj/shut");
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            locked.join(".env")
+        }),
+    ];
+    for (what, make) in cases {
+        let fx = Fx::new();
+        let root = fx.plain_repo();
+        let home = fx.home();
+        let mask = make(&fx, &root);
+        let mut inputs = fx.lead_inputs(&root, Some(plain_git(&root)));
+        inputs.masks = vec![mask];
+        let mut s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
+        // The sidekick and gate scopes walk their masks the same way.
+        let (task, objects) = fx.task();
+        let side = ScopePolicy::sidekick(
+            &task,
+            &objects,
+            &fx.shared(&settings()),
+            inputs.masks.clone(),
+            &fx.fixed(),
+        );
+        for d in ["proj/locked", "proj/shut"] {
+            let _ = fs::set_permissions(fx.p(d), fs::Permissions::from_mode(0o755));
+        }
+        assert!(s.writes_withheld(), "{what}: lead writes not withheld");
+        assert!(s.write.is_empty(), "{what}");
+        assert!(
+            side.writes_withheld(),
+            "{what}: sidekick writes not withheld"
+        );
+        assert!(side.write.is_empty(), "{what}");
+        // Widening grants no write: not by a command's text, nor by the scope.
+        let out = fx.dir("out");
+        let w = widen_for(
+            &format!("touch {}/f {}/g", out.display(), root.display()),
+            &root,
+            &home,
+            &s,
+        );
+        assert!(w.write.is_empty(), "{what}: {w:?}");
+        assert!(
+            w.not_widened
+                .iter()
+                .any(|n| n.reason == NotWidenedReason::Protected),
+            "{what}: {w:?}"
+        );
+        let refused = s.widen(
+            &Widen {
+                read: vec![],
+                write: vec![out.clone(), root.clone()],
+                not_widened: vec![],
+            },
+            vec![],
+        );
+        assert_eq!(refused.len(), 2, "{what}");
+        assert!(!s.writable(&out.join("f")) && !s.writable(&root.join("src/a.rs")));
+    }
+
+    // A fixed deny reached the same ways: `~/.ssh` behind a control-character link, with
+    // the project root at home. The link itself is still pinned.
+    let fx = Fx::new();
+    let root = fx.plain_repo();
+    let home = fx.home();
+    let text = PathBuf::from(std::ffi::OsString::from_vec(b"ss\x01h".to_vec()));
+    symlink(&text, home.join(".ssh")).unwrap();
+    fx.file("home/.git/HEAD");
+    fx.dir("home/.git/hooks");
+    let mut s = ScopePolicy::lead(
+        &fx.lead_inputs(&home, Some(plain_git(&home))),
+        &fx.shared(&settings()),
+        &fx.fixed(),
+    );
+    assert!(s.writes_withheld(), "a fixed deny's control-character link");
+    assert!(
+        s.links_must_stay
+            .contains(&(home.join(".ssh"), text.clone())),
+        "{:?}",
+        s.links_must_stay
+    );
+    let refused = s.widen(
+        &Widen {
+            read: vec![],
+            write: vec![root.clone()],
+            not_widened: vec![],
+        },
+        vec![],
+    );
+    assert_eq!(refused, vec![root.clone()]);
+
+    // `~/.fusor` linked into a directory the builder cannot search.
+    let fx = Fx::new();
+    let root = fx.plain_repo();
+    let home = fx.home();
+    let locked = fx.dir("home/locked/fusor");
+    let locked = locked.parent().unwrap().to_path_buf();
+    symlink("locked/fusor", home.join(".fusor")).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let s = ScopePolicy::lead(
+        &fx.lead_inputs(&root, Some(plain_git(&root))),
+        &fx.shared(&settings()),
+        &fx.fixed(),
+    );
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        s.writes_withheld(),
+        "a fixed deny linked into a locked directory"
+    );
+
+    // A widening whose mask walk fails widens nothing (Ruling S21): a mask under the
+    // widened roots behind a control-character link, or behind 41 links.
+    let bad: [(&str, MakeMask); 2] = [
+        ("control character in the link text", |_, out| {
+            let text = PathBuf::from(std::ffi::OsString::from_vec(b"con\x01f".to_vec()));
+            symlink(text, out.join("conf")).unwrap();
+            out.join("conf/.env")
+        }),
+        ("41 links", |fx, out| {
+            let mut next = fx.dir("out/real");
+            for i in 0..41 {
+                let l = out.join(format!("l{i}"));
+                symlink(&next, &l).unwrap();
+                next = l;
+            }
+            next.join(".env")
+        }),
+    ];
+    for (what, make) in bad {
+        let fx = Fx::new();
+        let (mut s, _) = sidekick_scope(&fx);
+        let out = fx.dir("out");
+        let seen = fx.dir("seen");
+        let mask = make(&fx, &out);
+        let widen = Widen {
+            read: vec![seen.clone()],
+            write: vec![out.clone()],
+            not_widened: vec![],
+        };
+        // The same widening with a mask that can be walked grants both.
+        let mut good = s.clone();
+        assert!(good.widen(&widen, vec![out.join(".env")]).is_empty());
+        assert!(good.writable(&out.join("f")) && good.readable(&seen.join("f")));
+
+        let refused = s.widen(&widen, vec![mask]);
+        assert_eq!(refused, vec![seen.clone(), out.clone()], "{what}");
+        assert!(!s.writable(&out.join("f")), "{what}");
+        assert!(!s.readable(&out.join("f")), "{what}");
+        assert!(!s.readable(&seen.join("f")), "{what}");
+    }
+
+    // A loop is walked to its end: every link is pinned and nothing is withheld.
+    let fx = Fx::new();
+    let root = fx.plain_repo();
+    symlink("loop-b", root.join("loop-a")).unwrap();
+    symlink("loop-a", root.join("loop-b")).unwrap();
+    let mut inputs = fx.lead_inputs(&root, Some(plain_git(&root)));
+    inputs.masks = vec![root.join("loop-a/.env")];
+    let s = ScopePolicy::lead(&inputs, &fx.shared(&settings()), &fx.fixed());
+    assert!(!s.writes_withheld());
+    for l in ["loop-a", "loop-b"] {
+        assert!(s.links_must_stay.contains(&link_text(&root.join(l))), "{l}");
+    }
 }

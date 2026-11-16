@@ -13,8 +13,9 @@
 //!   Seatbelt checks after resolving links.
 //! - **The environment (Ruling S19).** [`env::sandbox_env`] is an allowlist applied on top of
 //!   the environment `fusor-tools` already built.
-//! - **Widening (Ruling S21).** [`widen`] names the paths a command reaches outside its scope,
-//!   and [`ScopePolicy::widen`] adds them, keeping every mask and read-only entry.
+//! - **Widening (Ruling S21).** [`widen::widen_for`] names the paths a command's text reaches
+//!   outside its scope, as `fusor_policy::path_operands` reads them (Ruling S42), and
+//!   [`ScopePolicy::widen`] adds them, keeping every mask and read-only entry.
 
 pub mod env;
 mod scope;
