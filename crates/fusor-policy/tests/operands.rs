@@ -757,6 +757,37 @@ fn a_program_file_option_is_run() {
             "rules.sed",
             "input.txt",
         ),
+        (
+            "uv run /usr/bin/sed -f rules.sed input.txt",
+            "rules.sed",
+            "input.txt",
+        ),
+        (
+            "poetry run sed -f rules.sed input.txt",
+            "rules.sed",
+            "input.txt",
+        ),
+        (
+            "hatch run sed -f rules.sed input.txt",
+            "rules.sed",
+            "input.txt",
+        ),
+        (
+            "uv tool run sed -f rules.sed input.txt",
+            "rules.sed",
+            "input.txt",
+        ),
+        ("uvx sed -f rules.sed input.txt", "rules.sed", "input.txt"),
+        (
+            "sudo uv run sed -f rules.sed input.txt",
+            "rules.sed",
+            "input.txt",
+        ),
+        (
+            "pipx run sed -f rules.sed input.txt",
+            "rules.sed",
+            "input.txt",
+        ),
         ("awk -f ./p.awk input.txt", "p.awk", "input.txt"),
         ("awk -f./p.awk input.txt", "p.awk", "input.txt"),
         ("awk --file=./p.awk input.txt", "p.awk", "input.txt"),
@@ -817,6 +848,18 @@ fn a_program_file_option_is_run() {
         let ops = operands(&d, command);
         assert!(runs(&ops, &d.cwd.join(file)), "`{command}`: {ops:?}");
         assert!(ops.exec_unresolved, "`{command}`: {ops:?}");
+    }
+    // gawk's `-i` and `-l` are read, not doubted: the input stays a read.
+    for command in [
+        "awk -i ./lib.awk '{print}' input.txt",
+        "gawk -l ./ext '{print}' input.txt",
+    ] {
+        let ops = operands(&d, command);
+        assert_eq!(
+            uses(&ops, &d.cwd.join("input.txt")),
+            vec![(Access::Read, true)],
+            "`{command}`"
+        );
     }
     // An awk option this reading does not know may name a program file (mawk's
     // `-W exec FILE`): every operand is run and the flag is set.

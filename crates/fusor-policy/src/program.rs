@@ -34,7 +34,7 @@ pub(crate) struct Program {
 /// The program files a command's options name: sed's `-f`/`--file`, awk's `-f`/`--file`
 /// and `-E`/`--exec`, and gawk's `-i`/`--include` and `-l`/`--load`. Nothing judged by
 /// [`program`] reads them.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub(crate) struct ProgramFiles {
     /// Each file as (argument index, byte offset of the value in that word): a value
     /// glued on (`-frules.sed`, `--file=rules.sed`) starts inside its word.
@@ -181,16 +181,8 @@ fn runner(name: &str, rest: &[String], skip: usize, depth: usize) -> Option<Prog
         .bsd_file
         .take()
         .or_else(|| broad.iter().find_map(|p| p.bsd_file.clone()));
-    if prog.files == ProgramFiles::default()
-        && let Some(p) = broad.iter().find(|p| p.files != ProgramFiles::default())
-    {
-        prog.files = p.files.clone();
-    }
     // Indexes are into the runner's arguments: the subcommand and the command come first.
     for w in &mut prog.words {
-        *w += skip;
-    }
-    for (w, _) in &mut prog.files.at {
         *w += skip;
     }
     Some(prog)
@@ -729,7 +721,7 @@ fn awk(args: &[String]) -> Program {
 }
 
 /// The program files awk's options name, read past the options [`awk`] stops at: `-f`
-/// and `-E` (which ends the options) and gawk's `-i` and `-l`, glued on, after `=` or
+/// and gawk's `-E`, `-i` and `-l`, glued on, after `=` or
 /// in the next word. gawk searches AWKPATH for a `-f` or `-E` file with no `/`, and for
 /// an `-i` or `-l` one with a suffix added: unresolved. `-F`, `-v` and gawk's `-e` take a
 /// value that is not a file. Any other option may name one (mawk's `-W exec FILE`):
@@ -775,9 +767,6 @@ fn awk_files(args: &[String]) -> ProgramFiles {
         };
         if file {
             at.push(value);
-            if matches!(name, "E" | "exec") {
-                break;
-            }
         }
         i += 1;
     }
