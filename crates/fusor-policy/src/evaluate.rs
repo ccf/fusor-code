@@ -4408,9 +4408,10 @@ pub struct Operands {
     /// customizations) are not counted.
     ///
     /// The flag covers the files the command line itself runs: the programs, scripts,
-    /// modules and package commands its words name or look up. A false flag does not mean
-    /// no other project file runs: a build tool, test runner, package script or git hook
-    /// runs files no operand names.
+    /// modules and package commands its words name or look up; every `npm`, `pnpm`,
+    /// `yarn`, `bun` and `corepack` command sets it, whatever its verb. A false flag does
+    /// not mean no other project file runs: a build tool, a test runner or a git hook runs
+    /// files no operand names.
     pub exec_unresolved: bool,
 }
 
@@ -4728,6 +4729,12 @@ fn executed_words(c: &SimpleCommand) -> Executed<'_> {
             || args
                 .iter()
                 .any(|w| crate::shell::package_exec_verb(&basename(name), w));
+        // A package manager under any verb may run a package's command, a script or a
+        // lifecycle hook that no word names (`npm create vite`, `npm install`).
+        out.unresolved |= matches!(
+            basename(name).as_str(),
+            "npm" | "pnpm" | "yarn" | "bun" | "corepack"
+        );
         // A program known only at run time (`$SHELL t.sh`) may run any operand.
         out.doubt |= run_time_word(c, name);
         if name.contains('/') {

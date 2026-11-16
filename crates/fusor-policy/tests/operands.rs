@@ -588,6 +588,18 @@ fn a_file_the_parse_cannot_place_is_unresolved() {
         "pnpm --filter a exec eslint .",
         "pnpm -C a dlx eslint",
         "yarn workspace a exec eslint",
+        // A package manager under any verb may run a project or package file no word
+        // names (a package's command, a script, a lifecycle hook).
+        "npm init foo",
+        "npm create vite",
+        "npm init @scope",
+        "pnpm create foo",
+        "yarn create foo",
+        "yarn node t.js",
+        "npm explore foo -- ./t.sh",
+        "corepack pnpm dlx eslint",
+        "npm test",
+        "npm install",
         "bash",
         "bash < t.sh",
         "bash -s < t.sh",
