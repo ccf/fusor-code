@@ -822,7 +822,7 @@ impl Guard {
         let (end, hops) = walk(p);
         self.pin_all(hops);
         match (resolve_through(p), end) {
-            (Some(r), Some(_)) => self.list(r, make),
+            (Some(r), Ok(_)) => self.list(r, make),
             _ => self.unresolved = true,
         }
     }
@@ -862,9 +862,13 @@ impl Guard {
 
     /// A fixed deny or a mask, which the deny lists already cover: every link on the way to
     /// it, a loop's included, is pinned, and where it, or where it leads, does not exist it
-    /// must stay absent.
+    /// must stay absent. A deny whose links cannot be walked (a relative path, link text
+    /// holding a control character, more than [`MAX_LINK_HOPS`] links, an entry on the way
+    /// that cannot be looked at) leaves where it leads unknown, so the scope withholds its
+    /// writes (Ruling S47); a loop is walked to its end, every link of it pinned.
     fn deny(&mut self, p: &Path) {
         if !p.is_absolute() {
+            self.unresolved = true;
             return;
         }
         let (end, hops) = walk(p);
@@ -874,10 +878,14 @@ impl Guard {
         if std::fs::symlink_metadata(&own).is_err() {
             self.absent.push(own);
         }
-        if let Some(r) = end
-            && std::fs::symlink_metadata(&r).is_err()
-        {
-            self.absent.push(r);
+        match end {
+            Ok(r) => {
+                if std::fs::symlink_metadata(&r).is_err() {
+                    self.absent.push(r);
+                }
+            }
+            Err(Stop::Loop) => {}
+            Err(Stop::Unknown) => self.unresolved = true,
         }
     }
 
@@ -1020,26 +1028,37 @@ const MAX_LINK_HOPS: usize = 40;
 /// (relative to the link's directory) to where it would lead. `None` when [`walk`] cannot
 /// follow it.
 fn resolve_through(p: &Path) -> Option<PathBuf> {
-    canonical(p).or_else(|| walk(p).0)
+    canonical(p).or_else(|| walk(p).0.ok())
+}
+
+/// Why [`walk`] could not tell where a path leads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    /// It met a link again with the same path left to resolve: a loop, every link of which
+    /// it has met.
+    Loop,
+    /// Anything else: the path relative or holding a control character, link text holding
+    /// one, more than [`MAX_LINK_HOPS`] links, `..` past a missing entry, or an entry that
+    /// cannot be looked at (no permission). Links past the stop are not known.
+    Unknown,
 }
 
 /// `p` resolved one entry at a time, as the kernel resolves it: where it leads, and every
 /// link met on the way (`p` itself, a linked directory above it, each link of a chain), each
 /// as itself, its directory resolved. Past the first entry that does not exist the rest is
-/// appended as written. Where it leads is `None` when that cannot be done: `p` relative or
-/// holding a control character, a loop or more than [`MAX_LINK_HOPS`] links, `..` past a
-/// missing entry, or an entry that cannot be looked at (no permission); the links met before
-/// that are still returned, so a loop's links can be pinned.
-fn walk(p: &Path) -> (Option<PathBuf>, Vec<PathBuf>) {
+/// appended as written. Where it leads is a [`Stop`] when that cannot be done; the links met
+/// before that are still returned (a link whose text holds a control character among them),
+/// so a loop's links can be pinned.
+fn walk(p: &Path) -> (Result<PathBuf, Stop>, Vec<PathBuf>) {
     let mut hops = Vec::new();
     let end = walk_into(p, &mut hops);
     (end, hops)
 }
 
-fn walk_into(p: &Path, hops: &mut Vec<PathBuf>) -> Option<PathBuf> {
+fn walk_into(p: &Path, hops: &mut Vec<PathBuf>) -> Result<PathBuf, Stop> {
     let control = |p: &Path| p.to_string_lossy().chars().any(char::is_control);
     if !p.is_absolute() || control(p) {
-        return None;
+        return Err(Stop::Unknown);
     }
     // The components still to resolve, the next one last.
     let mut todo: Vec<OsString> = Vec::new();
@@ -1055,10 +1074,12 @@ fn walk_into(p: &Path, hops: &mut Vec<PathBuf>) -> Option<PathBuf> {
     push(&mut todo, p);
     let mut done = PathBuf::from("/");
     let mut missing = false;
+    // Each link met, with what was left to resolve after it: meeting one again is a loop.
+    let mut met = BTreeSet::new();
     while let Some(c) = todo.pop() {
         if c == ".." {
             if missing {
-                return None;
+                return Err(Stop::Unknown);
             }
             done.pop();
             continue;
@@ -1070,14 +1091,18 @@ fn walk_into(p: &Path, hops: &mut Vec<PathBuf>) -> Option<PathBuf> {
         }
         match std::fs::symlink_metadata(&next) {
             Ok(m) if m.file_type().is_symlink() => {
+                if !met.insert((next.clone(), todo.clone())) {
+                    return Err(Stop::Loop);
+                }
                 if hops.len() >= MAX_LINK_HOPS {
-                    return None;
+                    return Err(Stop::Unknown);
                 }
-                let text = std::fs::read_link(&next).ok()?;
-                if control(&text) {
-                    return None;
-                }
+                let text = std::fs::read_link(&next).map_err(|_| Stop::Unknown)?;
+                // Pinned with its text before the walk stops on it.
                 hops.push(next);
+                if control(&text) {
+                    return Err(Stop::Unknown);
+                }
                 if text.is_absolute() {
                     done = PathBuf::from("/");
                 }
@@ -1093,10 +1118,10 @@ fn walk_into(p: &Path, hops: &mut Vec<PathBuf>) -> Option<PathBuf> {
                 missing = true;
                 done = next;
             }
-            Err(_) => return None,
+            Err(_) => return Err(Stop::Unknown),
         }
     }
-    Some(done)
+    Ok(done)
 }
 
 /// The links inside the directory `hooks` (itself perhaps a link). `None` when it exists
