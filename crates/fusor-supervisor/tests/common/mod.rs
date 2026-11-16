@@ -478,6 +478,18 @@ pub mod sup {
         ]
     }
 
+    /// [`writes_done`] for a GPT sidekick, which has apply_patch in place of Write.
+    pub fn patches_done(notes: &str) -> Vec<Result<ScriptedTurn, ProviderError>> {
+        vec![
+            call(
+                "p1",
+                "apply_patch",
+                json!({"type": "create_file", "path": "done.txt", "diff": "+done\n"}),
+            ),
+            call("r1", "Report", report(notes)),
+        ]
+    }
+
     pub fn prices() -> PriceTable {
         let d = |s: &str| s.parse::<Decimal>().unwrap();
         let mut models = BTreeMap::new();

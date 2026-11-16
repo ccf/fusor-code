@@ -11,6 +11,8 @@
 //! - per-model effort values: https://developers.openai.com/api/docs/models/gpt-6-luna,
 //!   .../models/gpt-6-sol and .../models/gpt-5.5
 //! - error codes: https://developers.openai.com/api/docs/guides/error-codes
+//! - the native `apply_patch` tool, its call and its output (2026-11-16):
+//!   https://developers.openai.com/api/docs/guides/tools-apply-patch
 
 mod request;
 mod sse;
@@ -28,7 +30,7 @@ use crate::anthropic::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT};
 use crate::errors::classify_openai;
 use crate::provider::{ModelRequest, Provider, ProviderError, StreamEvent};
 
-pub use request::{ITEM_ID_KEY, build_body, effort_for};
+pub use request::{APPLY_PATCH, ITEM_ID_KEY, build_body, effort_for};
 
 fn provider_error(class: ErrorClass, status: Option<u16>, message: String) -> ProviderError {
     ProviderError {

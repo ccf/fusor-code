@@ -13,6 +13,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+mod apply_patch;
 mod bash;
 mod cap;
 pub mod cgroup;
@@ -22,6 +23,7 @@ pub mod envelope;
 mod glob;
 mod grep;
 pub mod guard;
+pub mod patch;
 mod process;
 mod read;
 mod read_stored;
@@ -437,6 +439,14 @@ pub trait Tool: Send + Sync {
     fn name(&self) -> &'static str;
     fn spec(&self) -> ToolSpec;
     async fn call(&self, input: Value, ctx: &ToolCtx) -> ToolOutput;
+
+    /// The calls the policy judges in this call's place, each a tool name and input in that
+    /// tool's form, or `None` to judge the call as it is (Ruling P7). The session acts on
+    /// the strictest of their decisions. An empty list leaves nothing to judge, for an
+    /// input the tool refuses anyway.
+    fn canonical(&self, _input: &Value) -> Option<Vec<(&'static str, Value)>> {
+        None
+    }
 }
 
 /// `input` deserialized as `T`, or an error result carrying serde's message.

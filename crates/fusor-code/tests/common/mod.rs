@@ -680,6 +680,17 @@ pub fn openai_end_turn(text: &str, u: OpenAiUsage) -> String {
 }
 
 /// An OpenAI response that calls tool `name` with `input`.
+/// A turn that makes one native `apply_patch` call with `operation`.
+pub fn openai_patch_call(id: &str, operation: Value, u: OpenAiUsage) -> String {
+    openai_response(
+        vec![
+            json!({"id": format!("apc_{id}"), "type": "apply_patch_call", "status": "completed",
+            "call_id": id, "operation": operation}),
+        ],
+        u,
+    )
+}
+
 pub fn openai_tool_call(id: &str, name: &str, input: Value, u: OpenAiUsage) -> String {
     openai_response(
         vec![

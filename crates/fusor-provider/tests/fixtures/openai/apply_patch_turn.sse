@@ -1,0 +1,15 @@
+event: response.created
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_2","object":"response","status":"in_progress","model":"gpt-6-luna","output":[],"usage":null}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":1,"output_index":0,"item":{"id":"rs_2","type":"reasoning","summary":[],"encrypted_content":"gAAAAB-enc-2/+=="}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":2,"output_index":1,"item":{"id":"apc_1","type":"apply_patch_call","status":"in_progress","call_id":"call_p1"}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":3,"output_index":1,"item":{"id":"apc_1","type":"apply_patch_call","status":"completed","call_id":"call_p1","operation":{"type":"update_file","path":"lib/fib.py","diff":"@@\n-def fib(n):\n+def fibonacci(n):\n     if n <= 1:\n"}}}
+
+event: response.completed
+data: {"type":"response.completed","sequence_number":4,"response":{"id":"resp_2","object":"response","status":"completed","model":"gpt-6-luna","output":[],"usage":{"input_tokens":900,"input_tokens_details":{"cached_tokens":0},"output_tokens":120,"output_tokens_details":{"reasoning_tokens":80},"total_tokens":1020}}}
+

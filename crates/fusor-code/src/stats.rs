@@ -55,6 +55,17 @@ impl Tally {
     }
 }
 
+/// The tools that change files, whose failures `fusor stats` counts per model.
+const EDIT_TOOLS: [&str; 3] = ["Edit", "Write", "apply_patch"];
+
+/// A model's calls of the [`EDIT_TOOLS`] that the policy let run, and how many of them
+/// returned an error, such as a patch whose context did not match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EditCount {
+    pub calls: u32,
+    pub failures: u32,
+}
+
 /// A model turn after the first that read nothing from the cache.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Miss {
@@ -80,6 +91,8 @@ pub struct Summary {
     pub total: Tally,
     /// Model turns that completed.
     pub turns: u32,
+    /// Edit calls and failures per model, keyed as `models`.
+    pub edits: BTreeMap<String, EditCount>,
     /// Misses explained by an expired cache or a changed prefix.
     pub cold_resumes: Vec<Miss>,
     /// Misses with the same prefix inside the TTL: the cache should have hit.
@@ -126,8 +139,31 @@ impl Summary {
         let mut compacting: Option<u32> = None;
         let mut started = 0u32;
         let mut prev: Option<(DateTime<Utc>, String)> = None;
+        // The model whose turn made the calls that follow, and the edit calls not yet
+        // answered with the model that made each.
+        let mut caller: Option<String> = None;
+        let mut pending: BTreeMap<String, String> = BTreeMap::new();
         for record in records {
             match &record.event {
+                LogEvent::ToolCall {
+                    id, name, decision, ..
+                } if EDIT_TOOLS.contains(&name.as_str())
+                    && !matches!(decision, fusor_protocol::Decision::Deny { .. }) =>
+                {
+                    let key = caller.clone().unwrap_or_else(|| {
+                        let model = requested.as_ref().map(|m: &ModelRef| m.model.as_str());
+                        model_key(requested.as_ref(), model.unwrap_or_default())
+                    });
+                    s.edits.entry(key.clone()).or_default().calls += 1;
+                    pending.insert(id.clone(), key);
+                }
+                LogEvent::ToolResult { id, is_error, .. } => {
+                    if let Some(key) = pending.remove(id)
+                        && *is_error
+                    {
+                        s.edits.entry(key).or_default().failures += 1;
+                    }
+                }
                 LogEvent::SessionStarted { meta } => requested = Some(meta.model.clone()),
                 LogEvent::CompactionStarted { messages, .. } => {
                     started += 1;
@@ -150,11 +186,9 @@ impl Summary {
                         s.compaction_usd = s.compaction_usd.and_then(|c| c.checked_add(*cost_usd));
                     }
                     s.turns += 1;
-                    s.add(
-                        &model_key(requested.as_ref(), model),
-                        usage,
-                        Some(*cost_usd),
-                    );
+                    let key = model_key(requested.as_ref(), model);
+                    s.add(&key, usage, Some(*cost_usd));
+                    caller = Some(key);
                     // A duration too large to subtract leaves the start unknown, and no miss
                     // is classified for the turn.
                     let started = i64::try_from(*duration_ms)
@@ -278,6 +312,11 @@ impl Summary {
         }
         self.total.add(&c.total.usage, c.total.cost_usd);
         self.turns += c.turns;
+        for (model, e) in &c.edits {
+            let mine = self.edits.entry(model.clone()).or_default();
+            mine.calls += e.calls;
+            mine.failures += e.failures;
+        }
         let mark = |m: &Miss| Miss {
             session: Some(*child),
             ..m.clone()
@@ -306,10 +345,17 @@ impl Summary {
         self.total.add(usage, cost);
     }
 
+    /// Each model's tally, with its edit calls and failures beside it.
     pub fn models_json(&self) -> Value {
         self.models
             .iter()
-            .map(|(m, t)| (m.clone(), t.json()))
+            .map(|(m, t)| {
+                let mut v = t.json();
+                let e = self.edits.get(m).copied().unwrap_or_default();
+                v["edit_calls"] = json!(e.calls);
+                v["edit_failures"] = json!(e.failures);
+                (m.clone(), v)
+            })
             .collect::<serde_json::Map<_, _>>()
             .into()
     }
@@ -666,6 +712,16 @@ fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> String {
     }
     row(&mut out, "total", &s.total);
     let _ = writeln!(out, "Prices {}", prices_as_of(prices));
+    if s.edits.values().any(|e| e.calls > 0) {
+        out.push_str("Edit failures:\n");
+        for (model, e) in &s.edits {
+            let _ = writeln!(
+                out,
+                "  {model}: {} of {} edit calls failed",
+                e.failures, e.calls
+            );
+        }
+    }
     let _ = writeln!(out, "Cold resumes: {}", s.cold_resumes.len());
     for m in &s.cold_resumes {
         let why = if m.prefix_changed {
