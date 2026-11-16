@@ -1,0 +1,172 @@
+//! `~/.fusor/credentials.json`: the provider keys `fusor setup` stores, by provider name
+//! (`{"anthropic": "...", "openai": "...", "openrouter": "..."}`). Fusor writes it with mode
+//! 0600 and refuses to read it when group or others can (Ruling P8). Keys in the environment
+//! come first; this file fills in the rest.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use fusor_protocol::ProviderId;
+use serde_json::{Map, Value};
+
+/// The file's name in the Fusor home.
+pub(crate) const FILE: &str = "credentials.json";
+
+/// The credentials file in `fusor_dir`.
+pub(crate) fn path(fusor_dir: &Path) -> PathBuf {
+    fusor_dir.join(FILE)
+}
+
+/// Keys by provider. It has no `Debug`, so a key is never printed by accident.
+#[derive(Default, Clone)]
+pub(crate) struct Keys(pub(crate) BTreeMap<ProviderId, String>);
+
+/// The credentials file cannot be used.
+#[derive(Debug)]
+pub(crate) enum CredentialsError {
+    /// Group or others can read or write it.
+    Exposed {
+        path: PathBuf,
+        mode: u32,
+    },
+    Io {
+        path: PathBuf,
+        error: io::Error,
+    },
+    /// It is not a JSON object of strings.
+    Invalid {
+        path: PathBuf,
+    },
+}
+
+impl fmt::Display for CredentialsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exposed { path, mode } => write!(
+                f,
+                "{p} has mode {mode:03o}, so group or others can read it, and Fusor will not \
+                 use its keys; run `chmod 600 {p}`",
+                p = path.display()
+            ),
+            Self::Io { path, error } => write!(f, "{}: {error}", path.display()),
+            Self::Invalid { path } => write!(
+                f,
+                "{} is not a JSON object of provider keys; fix it or run `fusor setup`",
+                path.display()
+            ),
+        }
+    }
+}
+
+/// The keys in `fusor_dir`'s credentials file; none when it does not exist.
+pub(crate) fn load(fusor_dir: &Path) -> Result<Keys, CredentialsError> {
+    let path = path(fusor_dir);
+    let io = |error| CredentialsError::Io {
+        path: path.clone(),
+        error,
+    };
+    let meta = match fs::metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Keys::default()),
+        Err(e) => return Err(io(e)),
+    };
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(CredentialsError::Exposed { path, mode });
+    }
+    let text = fs::read_to_string(&path).map_err(io)?;
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) else {
+        return Err(CredentialsError::Invalid { path });
+    };
+    let mut keys = BTreeMap::new();
+    for (name, v) in map {
+        let Some(provider) = ProviderId::ALL.into_iter().find(|p| p.as_str() == name) else {
+            continue;
+        };
+        match v {
+            Value::String(k) if !k.is_empty() => {
+                keys.insert(provider, k);
+            }
+            Value::String(_) => {}
+            _ => return Err(CredentialsError::Invalid { path }),
+        }
+    }
+    Ok(Keys(keys))
+}
+
+/// Adds `keys` to `fusor_dir`'s credentials file, keeping the keys already there for other
+/// providers. The file is written whole to a temporary file created with mode 0600 and
+/// renamed over the old one, so it is never readable by others, even for a moment.
+pub(crate) fn store(fusor_dir: &Path, keys: &Keys) -> Result<(), CredentialsError> {
+    let path = path(fusor_dir);
+    let mut all = load(fusor_dir)?;
+    all.0.extend(keys.0.iter().map(|(p, k)| (*p, k.clone())));
+    let map: Map<String, Value> = all
+        .0
+        .iter()
+        .map(|(p, k)| (p.as_str().to_owned(), Value::String(k.clone())))
+        .collect();
+    let text = serde_json::to_string_pretty(&Value::Object(map)).expect("a map serializes");
+    let tmp = fusor_dir.join(format!(".{FILE}.{}", std::process::id()));
+    let write = || -> io::Result<()> {
+        let _ = fs::remove_file(&tmp);
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.write_all(b"\n")?;
+        f.sync_all()?;
+        fs::rename(&tmp, &path)
+    };
+    write().map_err(|error| {
+        let _ = fs::remove_file(&tmp);
+        CredentialsError::Io {
+            path: path.clone(),
+            error,
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_then_load_round_trips_and_keeps_other_keys() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let one = Keys(BTreeMap::from([(
+            ProviderId::Anthropic,
+            "a-key".to_owned(),
+        )]));
+        store(dir.path(), &one).unwrap();
+        let two = Keys(BTreeMap::from([(ProviderId::OpenAi, "o-key".to_owned())]));
+        store(dir.path(), &two).unwrap();
+        let got = load(dir.path()).unwrap().0;
+        assert_eq!(
+            got.get(&ProviderId::Anthropic).map(String::as_str),
+            Some("a-key")
+        );
+        assert_eq!(
+            got.get(&ProviderId::OpenAi).map(String::as_str),
+            Some("o-key")
+        );
+        let mode = fs::metadata(path(dir.path())).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn a_file_others_can_read_is_refused() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(path(dir.path()), r#"{"anthropic": "a-key"}"#).unwrap();
+        fs::set_permissions(path(dir.path()), fs::Permissions::from_mode(0o644)).unwrap();
+        let e = load(dir.path()).err().unwrap().to_string();
+        assert!(e.contains("chmod 600"), "{e}");
+        assert!(!e.contains("a-key"), "{e}");
+    }
+}

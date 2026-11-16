@@ -34,8 +34,8 @@ use url::Url;
 
 use crate::headless::{
     DEFAULT_BASE_URL, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENROUTER_BASE_URL, Delegation,
-    DelegationIn, Land, LoadOptions, RunArgs, built, cancel_on_signals, destinations, key_var,
-    lead_model, policy_loader, provider_keys, run_limits, sidekick_model, start_delegation,
+    DelegationIn, Land, LoadOptions, RunArgs, built, cancel_on_signals, choose_models,
+    destinations, key_var, policy_loader, provider_keys, run_limits, start_delegation, stored_keys,
 };
 use crate::{Launch as Process, exit, stats, trust_cmd};
 
@@ -163,10 +163,26 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
         );
     }
 
-    let lead = lead_model(args.model.as_deref(), &settings, &launch.env).map_err(|e| {
+    // The keys decide the default pairing, so they are found first: the environment's,
+    // then the credentials file's (Ruling P8).
+    let keys = provider_keys(&launch.env, &stored_keys(&paths.fusor_dir));
+    // Delegation needs a git repository, so outside one no sidekick is chosen, priced, keyed
+    // or named as a destination.
+    let discovered = UserRepo::discover(root);
+    let may_delegate = !args.no_delegate && discovered.is_ok();
+    let models = choose_models(
+        args.model.as_deref(),
+        args.sidekick_model.as_deref(),
+        may_delegate,
+        &settings,
+        &launch.env,
+        &keys.available(),
+    )
+    .map_err(|e| {
         eprintln!("fusor: {e}");
         exit::USAGE
     })?;
+    let lead = models.lead;
     if let Some(note) = &lead.unsupported {
         eprintln!("fusor: {note}");
     }
@@ -224,29 +240,20 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
         eprintln!("fusor: {e}");
         return Err(exit::USAGE);
     }
-    // A lead-only run never uses the sidekick model, so it is not resolved or priced; a run
-    // that may delegate checks it here, before any fallback is known.
-    let sidekick = if args.no_delegate {
-        None
-    } else {
-        let m = sidekick_model(args.sidekick_model.as_deref(), &settings, &launch.env).map_err(
-            |e| {
-                eprintln!("fusor: {e}");
-                exit::USAGE
-            },
-        )?;
-        if let Err(e) = built(&m) {
+    // A run that cannot delegate never uses the sidekick model, so it is not resolved or
+    // priced; a run that may delegate checks it here, before any fallback is known.
+    let sidekick = models.sidekick;
+    if let Some(m) = &sidekick {
+        if let Err(e) = built(m) {
             eprintln!("fusor: {e}");
             return Err(exit::USAGE);
         }
-        if let Err(e) = prices.require_ref(&m) {
+        if let Err(e) = prices.require_ref(m) {
             eprintln!("fusor: the sidekick model: {e}");
             return Err(exit::USAGE);
         }
-        Some(m)
-    };
+    }
     // Only the providers the lead and the sidekick use are built, and each needs its key.
-    let keys = provider_keys(&launch.env);
     let mut used = vec![model.provider];
     if let Some(m) = &sidekick
         && m.provider != model.provider
@@ -256,7 +263,7 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
     for p in &used {
         if keys.get(*p).is_none() {
             let (var, what) = key_var(*p);
-            eprintln!("fusor: set {var} to {what}");
+            eprintln!("fusor: set {var} to {what}, or run `fusor setup`");
             return Err(exit::USAGE);
         }
     }
@@ -282,7 +289,6 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
     // `.fusorignore` is read before anything else runs, delegation or not (Ruling S12): one
     // that exists and cannot be read safely stops the run, since a lead without the matcher
     // would read the paths it lists.
-    let discovered = UserRepo::discover(root);
     let user_root = discovered.as_ref().map_or(root.as_path(), |u| u.root());
     let fusorignore =
         SessionIgnore::load(user_root, &paths.fusor_dir, Some(&paths.tasks_dir), None)
@@ -322,6 +328,9 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
             "fusor: sending code to {}",
             destinations(&model, sidekick.as_ref())
         );
+        if let (Some(label), Some(m)) = (models.label, &sidekick) {
+            eprintln!("fusor: the sidekick is {}, the {label}", m.model);
+        }
     }
     let provider = providers.get(model.provider).map_err(|e| {
         eprintln!("fusor: {e}");
@@ -389,40 +398,46 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
         LaunchMode::Interactive => Some(requests),
     };
 
-    let mut delegation = if let Some(sidekick) = sidekick {
-        let input = DelegationIn {
-            store: store.clone(),
-            paths: paths.clone(),
-            env: launch.env.clone(),
-            providers: providers.clone(),
-            prices: prices.clone(),
-            policy: policy.clone(),
-            reload,
-            overlay: overlay.clone(),
-            meta: meta.clone(),
-            sidekick: SidekickConfig {
-                model: sidekick,
-                effort: Effort::Medium,
-                keep_remote: settings.keep_remote_credentials(),
-            },
-            land,
-            attended: !print,
-            approver: approver.clone(),
-            approve_exec_config: args.approve_exec_config,
-            meter: meter.clone(),
-            budget: args.max_budget_usd,
-            cancel: cancel.clone(),
-            settings_flag: args.settings.clone(),
-            scanner: scanner.clone(),
-            fusorignore,
-        };
-        let d = start_delegation(&input, discovered, run_limits(&launch.env)).await?;
-        if d.on.is_none() {
-            eprintln!("fusor: delegation {}", d.status);
+    let mut delegation = match (sidekick, discovered) {
+        (Some(sidekick), Ok(user)) => {
+            let input = DelegationIn {
+                store: store.clone(),
+                paths: paths.clone(),
+                env: launch.env.clone(),
+                providers: providers.clone(),
+                prices: prices.clone(),
+                policy: policy.clone(),
+                reload,
+                overlay: overlay.clone(),
+                meta: meta.clone(),
+                sidekick: SidekickConfig {
+                    model: sidekick,
+                    effort: Effort::Medium,
+                    keep_remote: settings.keep_remote_credentials(),
+                },
+                land,
+                attended: !print,
+                approver: approver.clone(),
+                approve_exec_config: args.approve_exec_config,
+                meter: meter.clone(),
+                budget: args.max_budget_usd,
+                cancel: cancel.clone(),
+                settings_flag: args.settings.clone(),
+                scanner: scanner.clone(),
+                fusorignore,
+            };
+            let d = start_delegation(&input, Ok(user), run_limits(&launch.env)).await?;
+            if d.on.is_none() {
+                eprintln!("fusor: delegation {}", d.status);
+            }
+            d
         }
-        d
-    } else {
-        Delegation::off("--no-delegate", None)
+        (_, Err(e)) if !args.no_delegate => {
+            let d = Delegation::off(e, None);
+            eprintln!("fusor: delegation {}", d.status);
+            d
+        }
+        _ => Delegation::off("--no-delegate", None),
     };
     let lead_session = match delegation.lead.take() {
         Some(l) => l,
@@ -506,7 +521,7 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
 
 /// The client for `provider` at `base_url`, or at the provider's own endpoint when no
 /// `providers.<provider>.baseUrl` is set. `zdr` is OpenRouter's zero-data-retention switch.
-fn build_provider(
+pub(crate) fn build_provider(
     provider: ProviderId,
     base_url: Option<Url>,
     key: SecretString,

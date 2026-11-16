@@ -1,0 +1,297 @@
+//! `fusor setup`: finds the provider keys in the environment and the credentials file, asks
+//! for each missing one with hidden input, tests every key against its provider's free model
+//! list, picks the default pairing (Ruling P10) and writes it to `~/.fusor/settings.json`,
+//! then says where code will go, what the prices date from, and what this release cannot do
+//! yet. It stores only keys typed in, never the environment's (Ruling P8).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, DirBuilder};
+use std::io::{self, BufRead, IsTerminal, Write};
+use std::os::unix::fs::DirBuilderExt;
+use std::path::Path;
+
+use fusor_config::{TrustState, load_settings};
+use fusor_protocol::{ErrorClass, ModelRef, ProviderId};
+use fusor_provider::models::retired_replacement;
+use fusor_provider::pairing::default_pairing;
+use secrecy::SecretString;
+use serde_json::{Map, Value, json};
+
+use crate::credentials::{self, Keys};
+use crate::headless::{destinations, key_var};
+use crate::launch::build_provider;
+use crate::{Launch, exit, output, stats};
+
+/// The providers setup asks about, in order.
+const PROVIDERS: [ProviderId; 3] = [
+    ProviderId::Anthropic,
+    ProviderId::OpenAi,
+    ProviderId::OpenRouter,
+];
+
+/// The two lines every setup ends with: what this release does not have.
+pub(crate) const NOT_AVAILABLE: [&str; 2] = [
+    "Sandbox: not available in this release; commands run with your user's rights.",
+    "Auto reviewer: not available in this release; auto mode asks or denies as manual mode does.",
+];
+
+/// A provider's name as a person reads it.
+fn display_name(p: ProviderId) -> &'static str {
+    match p {
+        ProviderId::Anthropic => "Anthropic",
+        ProviderId::OpenAi => "OpenAI",
+        ProviderId::OpenRouter => "OpenRouter",
+        ProviderId::Local => "Local",
+    }
+}
+
+/// Where a key came from.
+enum Source {
+    Env(&'static str),
+    File,
+    Typed,
+}
+
+impl Source {
+    fn describe(&self) -> String {
+        match self {
+            Self::Env(var) => format!("from {var}"),
+            Self::File => format!("from ~/.fusor/{}", credentials::FILE),
+            Self::Typed => "typed in".to_owned(),
+        }
+    }
+}
+
+/// Asks for a key: hidden on a terminal, a plain line otherwise (a pipe, a test). Enter, or
+/// the end of input, skips it.
+fn ask(prompt: &str) -> Option<String> {
+    let line = if io::stdin().is_terminal() {
+        rpassword::prompt_password(prompt).ok()?
+    } else {
+        eprint!("{prompt}");
+        let _ = io::stderr().flush();
+        let mut line = String::new();
+        io::stdin().lock().read_line(&mut line).ok()?;
+        line
+    };
+    let key = line.trim();
+    (!key.is_empty()).then(|| key.to_owned())
+}
+
+/// What to do about a key its provider refused.
+fn check_fix(c: &ErrorClass) -> &'static str {
+    match c {
+        ErrorClass::Auth => "check the key in the provider's console and run fusor setup again",
+        ErrorClass::Dropped | ErrorClass::Overloaded => {
+            "the provider could not be reached; run fusor setup again later"
+        }
+        other => output::pause_hint(other),
+    }
+}
+
+pub fn run(non_interactive: bool) -> u8 {
+    let launch = match Launch::here() {
+        Ok(l) => l,
+        Err(code) => return code,
+    };
+    let paths = &launch.paths;
+    let fusor_dir = &paths.fusor_dir;
+    if let Err(e) = DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(fusor_dir)
+    {
+        eprintln!("fusor: {}: {e}", fusor_dir.display());
+        return exit::FAILED;
+    }
+    // Only `~/.fusor/settings.json`'s endpoints count, so no repo config is read.
+    let (settings, _) = load_settings(paths, &launch.fs, TrustState::Untrusted, None);
+    let stored = credentials::load(fusor_dir).unwrap_or_else(|e| {
+        println!("{e}");
+        Keys::default()
+    });
+
+    // 1. Find each key, or ask for it.
+    let mut keys: Vec<(ProviderId, String, Source)> = Vec::new();
+    for p in PROVIDERS {
+        let (var, _) = key_var(p);
+        if let Some(k) = launch.env.get(var).filter(|k| !k.is_empty()) {
+            keys.push((p, k.clone(), Source::Env(var)));
+        } else if let Some(k) = stored.0.get(&p) {
+            keys.push((p, k.clone(), Source::File));
+        } else if !non_interactive
+            && let Some(k) = ask(&format!("{} API key (Enter to skip): ", display_name(p)))
+        {
+            keys.push((p, k, Source::Typed));
+        }
+    }
+
+    // 2. Test each key; a bad one does not stop the others.
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("fusor: cannot start the async runtime: {e}");
+            return exit::FAILED;
+        }
+    };
+    println!("Keys:");
+    let mut available = BTreeSet::new();
+    let mut lists: BTreeMap<ProviderId, Option<Vec<String>>> = BTreeMap::new();
+    let mut to_store = Keys::default();
+    for p in PROVIDERS {
+        let Some((_, key, source)) = keys.iter().find(|(k, _, _)| *k == p) else {
+            println!(
+                "  {p}: no key; set {} or type one in fusor setup",
+                key_var(p).0
+            );
+            continue;
+        };
+        let checked = build_provider(
+            p,
+            settings.base_url(p.as_str()),
+            SecretString::from(key.clone()),
+            settings.openrouter_zdr(),
+        )
+        .map_err(|e| e.to_string())
+        .and_then(|provider| {
+            rt.block_on(provider.check()).map_err(|e| {
+                let status = e.status.map(|s| format!(", HTTP {s}")).unwrap_or_default();
+                format!(
+                    "{}{status}; {}",
+                    output::class_name(&e.class),
+                    check_fix(&e.class)
+                )
+            })
+        });
+        match checked {
+            Ok(list) => {
+                let count = list
+                    .as_ref()
+                    .map(|l| format!(", {} models", l.len()))
+                    .unwrap_or_default();
+                println!("  {p}: ok, key {}{count}", source.describe());
+                available.insert(p);
+                lists.insert(p, list);
+                if matches!(source, Source::Typed) {
+                    to_store.0.insert(p, key.clone());
+                }
+            }
+            Err(why) => println!("  {p}: key {} refused: {why}", source.describe()),
+        }
+    }
+    if !to_store.0.is_empty() {
+        match credentials::store(fusor_dir, &to_store) {
+            Ok(()) => println!(
+                "Saved {} key(s) to {} (readable only by you)",
+                to_store.0.len(),
+                credentials::path(fusor_dir).display()
+            ),
+            Err(e) => {
+                println!("Could not save the keys: {e}");
+                return exit::FAILED;
+            }
+        }
+    }
+
+    // 3. Pick the pairing and check both models are offered.
+    let pairing = match default_pairing(&available) {
+        Ok(p) => p,
+        Err(e) => {
+            println!("No pairing: {e}");
+            return exit::FAILED;
+        }
+    };
+    let mut missing = false;
+    for m in [&pairing.lead, &pairing.sidekick] {
+        let Some(Some(list)) = lists.get(&m.provider) else {
+            continue;
+        };
+        if list.contains(&m.model) {
+            continue;
+        }
+        missing = true;
+        match retired_replacement(&m.model, list) {
+            Some(new) => println!("model {} is retired; try {new}", m.model),
+            None => println!(
+                "model {} is not offered to this {} key; pick another with --model or \
+                 --sidekick-model",
+                m.model, m.provider
+            ),
+        }
+    }
+    if missing {
+        println!(
+            "The pairing was not saved; set lead.model and sidekick.model in {} instead.",
+            fusor_dir.join("settings.json").display()
+        );
+        return exit::FAILED;
+    }
+    if let Err(e) = write_pairing(fusor_dir, &pairing.lead, &pairing.sidekick) {
+        println!("Could not save the pairing: {e}");
+        return exit::FAILED;
+    }
+
+    // 4. Say what was chosen and where code goes.
+    let label = pairing.label.map(|l| format!(" ({l})")).unwrap_or_default();
+    println!(
+        "Pairing: lead {}, sidekick {}{label}",
+        pairing.lead, pairing.sidekick
+    );
+    println!(
+        "Code goes to: {}",
+        destinations(&pairing.lead, Some(&pairing.sidekick))
+    );
+    match stats::prices(fusor_dir) {
+        Ok(prices) => {
+            println!("Prices: {}", stats::prices_as_of(&prices));
+            for m in [&pairing.lead, &pairing.sidekick] {
+                if prices.lookup_ref(m).is_none() {
+                    println!(
+                        "Warning: {m} has no price, so runs refuse it; add it to {}",
+                        fusor_dir.join("prices.json").display()
+                    );
+                }
+            }
+        }
+        Err(e) => println!("Prices: {e}"),
+    }
+    for line in NOT_AVAILABLE {
+        println!("{line}");
+    }
+    println!(
+        "Saved lead.model and sidekick.model to {}",
+        fusor_dir.join("settings.json").display()
+    );
+    exit::OK
+}
+
+/// Sets `lead.model` and `sidekick.model` in `fusor_dir`'s `settings.json`, keeping its other
+/// keys. A file that is not a JSON object is left alone.
+fn write_pairing(fusor_dir: &Path, lead: &ModelRef, sidekick: &ModelRef) -> Result<(), String> {
+    let file = fusor_dir.join("settings.json");
+    let mut doc = match fs::read_to_string(&file) {
+        Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(Value::Object(m)) => m,
+            _ => {
+                return Err(format!(
+                    "{} is not a JSON object; fix it and run fusor setup again",
+                    file.display()
+                ));
+            }
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Map::new(),
+        Err(e) => return Err(format!("{}: {e}", file.display())),
+    };
+    for (key, model) in [("lead", lead), ("sidekick", sidekick)] {
+        let entry = doc.entry(key).or_insert_with(|| json!({}));
+        if !entry.is_object() {
+            *entry = json!({});
+        }
+        entry["model"] = json!(model.to_string());
+    }
+    let text = serde_json::to_string_pretty(&Value::Object(doc)).expect("a map serializes");
+    fs::write(&file, format!("{text}\n")).map_err(|e| format!("{}: {e}", file.display()))
+}

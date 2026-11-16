@@ -396,3 +396,22 @@ fn classify_openrouter_402_is_credits() {
     );
     assert_eq!(c(None, ""), ErrorClass::Dropped);
 }
+
+#[test]
+fn openrouter_effort_is_clamped_to_the_upstream() {
+    let effort = |model: &str, e: Effort| {
+        let mut r = req(model, CacheTtl::OneHour, vec![first_user()]);
+        r.effort = e;
+        build_body(&r, false)["reasoning"]["effort"].clone()
+    };
+    // An OpenAI upstream clamps as the OpenAI provider does.
+    assert_eq!(effort("openai/gpt-5.5", Effort::Max), "xhigh");
+    assert_eq!(effort(LUNA, Effort::Max), "max");
+    assert_eq!(effort("openai/gpt-5.5", Effort::Low), "low");
+    // A Claude upstream takes what Anthropic's own API takes.
+    assert_eq!(effort(OPUS, Effort::Max), "max");
+    assert_eq!(effort(OPUS, Effort::XHigh), "xhigh");
+    // Any other upstream gets at most `high`.
+    assert_eq!(effort("meta/llama-5", Effort::Max), "high");
+    assert_eq!(effort("meta/llama-5", Effort::Medium), "medium");
+}

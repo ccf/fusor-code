@@ -18,7 +18,7 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 /// The provider key every run gets.
 pub const TEST_KEY: &str = "sk-ant-test-secret-4f1c9e";
-/// The OpenAI key every run gets.
+/// The OpenAI key a test sets when it uses OpenAI.
 pub const OPENAI_TEST_KEY: &str = "openai-test-secret-9b2d7e51";
 /// The OpenRouter key a test sets when it runs through OpenRouter.
 pub const OPENROUTER_TEST_KEY: &str = "openrouter-test-secret-3c8a41f0";
@@ -142,6 +142,20 @@ impl Env {
         fs::write(self.fusor_dir().join("settings.json"), v.to_string()).unwrap();
     }
 
+    /// Writes `~/.fusor/credentials.json` holding `keys` with file mode `mode`.
+    pub fn write_credentials(&self, keys: Value, mode: u32) {
+        let file = self.fusor_dir().join("credentials.json");
+        fs::write(&file, keys.to_string()).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Writes `~/.claude/settings.json` holding `v`.
+    pub fn write_claude_settings(&self, v: Value) {
+        let dir = self.home.path().join(".claude");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("settings.json"), v.to_string()).unwrap();
+    }
+
     /// Writes `~/.claude/settings.json` with these permission rules.
     pub fn permissions(&self, allow: &[&str], deny: &[&str]) {
         let dir = self.home.path().join(".claude");
@@ -257,7 +271,8 @@ impl Env {
     }
 
     /// `fusor` in the project directory, with a clean environment: only `PATH`, `HOME`,
-    /// `FUSOR_HOME`, `CLAUDE_CONFIG_DIR` and the provider key.
+    /// `FUSOR_HOME`, `CLAUDE_CONFIG_DIR` and the Anthropic key, so the default pairing is
+    /// Opus with Haiku. A test that uses OpenAI sets `OPENAI_API_KEY` itself.
     pub fn fusor(&self) -> assert_cmd::Command {
         let mut cmd = assert_cmd::Command::cargo_bin("fusor").unwrap();
         self.configure(cmd.env_clear());
@@ -274,7 +289,6 @@ impl Env {
             .env("FUSOR_HOME", self.fusor_dir())
             .env("CLAUDE_CONFIG_DIR", self.home.path().join(".claude"))
             .env("ANTHROPIC_API_KEY", TEST_KEY)
-            .env("OPENAI_API_KEY", OPENAI_TEST_KEY)
             .current_dir(self.repo.path());
         if let Some(t) = &self.tasks {
             cmd.env("FUSOR_TASKS_DIR", t.path())
@@ -288,8 +302,7 @@ impl Env {
             .env("HOME", self.home.path())
             .env("FUSOR_HOME", self.fusor_dir())
             .env("CLAUDE_CONFIG_DIR", self.home.path().join(".claude"))
-            .env("ANTHROPIC_API_KEY", TEST_KEY)
-            .env("OPENAI_API_KEY", OPENAI_TEST_KEY);
+            .env("ANTHROPIC_API_KEY", TEST_KEY);
         if let Some(t) = &self.tasks {
             cmd.env("FUSOR_TASKS_DIR", t.path())
                 // The free-space floor reads the real disk, which a CI runner may have

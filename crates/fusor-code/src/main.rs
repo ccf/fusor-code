@@ -1,10 +1,12 @@
 //! The `fusor` command-line interface.
 
 mod config_cmd;
+mod credentials;
 mod headless;
 mod land_cmd;
 mod launch;
 mod output;
+mod setup;
 mod stats;
 mod trust_cmd;
 mod tui_cmd;
@@ -56,6 +58,13 @@ enum Command {
         session: String,
         #[arg(long)]
         json: bool,
+    },
+    /// Find or ask for provider keys, test each, pick the lead and sidekick pairing, and
+    /// show where code will be sent.
+    Setup {
+        /// Never prompt: use the keys in the environment and the credentials file only.
+        #[arg(long)]
+        non_interactive: bool,
     },
     /// Configuration commands.
     Config {
@@ -109,6 +118,7 @@ fn main() -> ExitCode {
     let code = match cli.command {
         Some(Command::Trust { dir }) => trust_cmd::run(dir),
         Some(Command::Stats { session, json }) => stats::run(&session, json),
+        Some(Command::Setup { non_interactive }) => setup::run(non_interactive),
         Some(Command::Config {
             command: ConfigCommand::Report { json },
         }) => config_cmd::run(json),

@@ -67,6 +67,7 @@ const AUTO_COMPACT_WINDOW: (u64, u64) = (100_000, 1_000_000);
 pub const FUSOR_KEYS: &[&str] = &[
     "output.capChars",
     "providers.*",
+    "lead.model",
     "sidekick.model",
     "sidekick.keepRemoteCredentials",
     // Fusor's sandbox, honoured only from `~/.fusor/settings.json` (Ruling S38).
@@ -625,6 +626,15 @@ impl MergedSettings {
             && self.value.pointer(POINTER).and_then(Value::as_bool) == Some(true)
     }
 
+    /// From `lead.model`, set in a Fusor-layer file; `fusor setup` writes it (plan 3,
+    /// Ruling P9).
+    pub fn lead_model(&self) -> Option<String> {
+        self.value
+            .pointer("/lead/model")?
+            .as_str()
+            .map(str::to_owned)
+    }
+
     /// From `sidekick.model`, set in a Fusor-layer file (Ruling 10).
     pub fn sidekick_model(&self) -> Option<String> {
         self.value
@@ -1165,7 +1175,7 @@ fn check_keys(
 /// mask a valid value from a lower scope.
 fn check_typed_leaves(value: &mut Map<String, Value>, file: &Path, report: &mut ParseReport) {
     type Check = fn(&Value) -> bool;
-    let checks: [(&[&str], &str, Check); 11] = [
+    let checks: [(&[&str], &str, Check); 12] = [
         (&["model"], "a string", Value::is_string),
         (&["effortLevel"], "an effort level", |v| {
             serde_json::from_value::<Effort>(v.clone()).is_ok()
@@ -1203,6 +1213,7 @@ fn check_typed_leaves(value: &mut Map<String, Value>, file: &Path, report: &mut 
             "a boolean",
             Value::is_boolean,
         ),
+        (&["lead", "model"], "a string", Value::is_string),
         (&["sidekick", "model"], "a string", Value::is_string),
         (
             &["sidekick", "keepRemoteCredentials"],

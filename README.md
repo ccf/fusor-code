@@ -57,9 +57,22 @@ sidekicks' merged work reaches it only at the end of the run.
   `core.autocrlf=true`), or when the first snapshot of your tree fails. Fusor
   prints one line saying why, and the JSON result records it in
   `fusor.delegation`.
-- `--sidekick-model ID` picks the sidekick model. The default is
-  `claude-haiku-5-5`, or the `sidekick.model` setting in a Fusor settings file.
-  Like the lead model, it needs a price.
+- `--model ID` and `--sidekick-model ID` pick the lead and sidekick models,
+  as an alias or `provider:model`. Without them, the lead is the `lead.model`
+  setting in `~/.fusor/settings.json`, else Claude Code's `model` setting; the
+  sidekick is the `sidekick.model` setting. Anything left unnamed comes from
+  the default pairing, chosen by the keys present: Anthropic and OpenAI keys
+  give Opus 5.5 with GPT-6 Luna; otherwise an OpenRouter key gives the same
+  pair through OpenRouter; otherwise an Anthropic key gives Opus 5.5 with Haiku
+  5.5. Every model needs a price.
+
+`fusor setup` finds your provider keys in the environment and in
+`~/.fusor/credentials.json`, asks for each missing one with hidden input (Enter
+skips it; `--non-interactive` never asks), tests each key, writes the pairing
+to `lead.model` and `sidekick.model` in `~/.fusor/settings.json`, and prints
+where code will be sent. Keys you type are saved to `credentials.json` with
+mode 0600; keys from the environment are never saved, and Fusor refuses to read
+the file if group or others can.
 - `--approve-exec-config` approves changes to executable config, such as build
   scripts, git hooks and CI files, before the run starts. Without it, an
   unattended run parks a task that changes them, and the run exits 7. The flag

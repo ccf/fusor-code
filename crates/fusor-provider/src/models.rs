@@ -149,25 +149,40 @@ impl From<OverrideError> for ModelRefError {
     }
 }
 
-/// Parses a `--model`, `--sidekick-model` or settings value into a model at a provider
-/// (Ruling P1). Aliases resolve first, as [`choose`] resolves them, to Anthropic models; a
-/// trailing `[1m]` is dropped, and is an error on any other provider's model. Then
-/// `provider:model` names its provider, a bare `claude-*` name or alias means Anthropic and a
-/// bare `gpt-*` name means OpenAI. Any other bare name is an error naming the form. An
-/// Anthropic model given as `anthropic:<alias>` resolves too.
-pub fn parse_model_ref(
-    s: &str,
-    env: &dyn Fn(&str) -> Option<String>,
-) -> Result<ModelRef, ModelRefError> {
-    let anthropic = |name: &str| -> Result<String, ModelRefError> {
+/// What a `--model`, `--sidekick-model` or settings value chooses, with its provider named.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Chosen {
+    /// A model at its provider. `one_m`: the name, or the override variable an alias
+    /// resolved through, asked for the 1M context window with `[1m]`.
+    Model { model: ModelRef, one_m: bool },
+    /// `default`: no override, so the caller's default model applies.
+    Default,
+    /// `opusplan`: plan-mode model switching, not supported yet.
+    OpusPlan,
+}
+
+/// Resolves a `--model`, `--sidekick-model` or settings value in one pass (Ruling P1):
+/// `default` and `opusplan` first, then the provider. Aliases resolve as [`choose`]
+/// resolves them, to Anthropic models, bare or as `anthropic:<alias>`; a trailing `[1m]`,
+/// on the name or on the override variable it resolved through, is recorded, and is an
+/// error on any other provider's model. `provider:model` names its provider, a bare
+/// `claude-*` name or alias means Anthropic and a bare `gpt-*` name means OpenAI. Any other
+/// bare name is an error naming the form.
+pub fn choose_ref(s: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Chosen, ModelRefError> {
+    match s {
+        "default" => return Ok(Chosen::Default),
+        "opusplan" => return Ok(Chosen::OpusPlan),
+        _ => {}
+    }
+    let anthropic = |name: &str| -> Result<Resolved, ModelRefError> {
         match choose(name, env)? {
-            Choice::Model(r) => Ok(r.id),
+            Choice::Model(r) => Ok(r),
             Choice::Default | Choice::OpusPlan => Err(ModelRefError::Bare {
                 name: name.to_owned(),
             }),
         }
     };
-    let (provider, model) = match s.split_once(':') {
+    let (provider, model, one_m) = match s.split_once(':') {
         Some((p, rest)) => {
             let provider = ProviderId::ALL
                 .into_iter()
@@ -178,30 +193,97 @@ pub fn parse_model_ref(
             if rest.is_empty() {
                 return Err(ModelRefError::NoModel { provider });
             }
-            let model = match provider {
-                ProviderId::Anthropic => anthropic(rest)?,
-                _ => rest.to_owned(),
-            };
-            (provider, model)
+            match provider {
+                ProviderId::Anthropic => {
+                    let r = anthropic(rest)?;
+                    (provider, r.id, r.one_m)
+                }
+                _ => (provider, rest.to_owned(), strip_one_m(rest).1),
+            }
         }
         None => {
-            let id = anthropic(s)?;
+            let r = anthropic(s)?;
             // An alias is Anthropic's, whatever its override variable names.
             let alias = ALIASES.iter().any(|(a, _, _)| *a == strip_one_m(s).0);
-            let provider = if alias || id.starts_with("claude-") {
+            let provider = if alias || r.id.starts_with("claude-") {
                 ProviderId::Anthropic
-            } else if id.starts_with("gpt-") {
+            } else if r.id.starts_with("gpt-") {
                 ProviderId::OpenAi
             } else {
                 return Err(ModelRefError::Bare { name: s.to_owned() });
             };
-            (provider, id)
+            (provider, r.id, r.one_m)
         }
     };
-    if provider != ProviderId::Anthropic && strip_one_m(s).1 {
+    if provider != ProviderId::Anthropic && one_m {
         return Err(ModelRefError::OneMNotAnthropic { name: s.to_owned() });
     }
-    Ok(ModelRef { provider, model })
+    Ok(Chosen::Model {
+        model: ModelRef { provider, model },
+        one_m,
+    })
+}
+
+/// [`choose_ref`] for a value that must name a model: `default` and `opusplan` are errors
+/// naming the form, and the `[1m]` flag is dropped.
+pub fn parse_model_ref(
+    s: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<ModelRef, ModelRefError> {
+    match choose_ref(s, env)? {
+        Chosen::Model { model, .. } => Ok(model),
+        Chosen::Default | Chosen::OpusPlan => Err(ModelRefError::Bare { name: s.to_owned() }),
+    }
+}
+
+/// The OpenRouter slug of an Anthropic model id, as OpenRouter's model list and the price
+/// table write it: `claude-opus-5-5` is `anthropic/claude-opus-5.5`. An id that does not end
+/// in a two-part version keeps its form.
+pub fn openrouter_claude(id: &str) -> String {
+    let dotted = id
+        .rsplit_once('-')
+        .filter(|(head, minor)| {
+            let major = head.rsplit_once('-').map_or("", |(_, m)| m);
+            [major, *minor]
+                .iter()
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .map(|(head, minor)| format!("{head}.{minor}"));
+    format!("anthropic/{}", dotted.as_deref().unwrap_or(id))
+}
+
+/// Retired model ids and the model to try instead, from Anthropic's model deprecations page.
+/// A retired model's requests fail, so `-p` and `fusor setup` name the replacement.
+pub const RETIRED: &[(&str, &str)] = &[
+    ("claude-2.0", "claude-sonnet-5-5"),
+    ("claude-2.1", "claude-sonnet-5-5"),
+    ("claude-instant-1.2", "claude-haiku-5-5"),
+    ("claude-3-sonnet-20240229", "claude-sonnet-5-5"),
+    ("claude-3-opus-20240229", "claude-opus-5-5"),
+    ("claude-3-5-sonnet-20240620", "claude-sonnet-5-5"),
+    ("claude-3-5-sonnet-20241022", "claude-sonnet-5-5"),
+];
+
+/// The model to try in place of `model`, which a provider refused as retired or does not
+/// offer: its [`RETIRED`] replacement, else the newest model of the same family (the same
+/// name with its version numbers left out) in `offered`, a provider's model list.
+pub fn retired_replacement(model: &str, offered: &[String]) -> Option<String> {
+    let bare = model.rsplit_once(':').map_or(model, |(_, m)| m);
+    if let Some((_, new)) = RETIRED.iter().find(|(old, _)| *old == bare) {
+        return Some((*new).to_owned());
+    }
+    let family = |id: &str| -> Vec<String> {
+        id.split(['-', '/'])
+            .filter(|p| !p.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+            .map(str::to_owned)
+            .collect()
+    };
+    let want = family(bare);
+    offered
+        .iter()
+        .filter(|id| id.as_str() != bare && family(id) == want)
+        .max()
+        .cloned()
 }
 
 /// An alias, `default` or `opusplan`: a name, not a model id.

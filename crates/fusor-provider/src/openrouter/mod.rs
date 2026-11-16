@@ -28,7 +28,7 @@ use url::Url;
 
 use crate::anthropic::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT};
 use crate::errors::classify_openrouter;
-use crate::provider::{ModelRequest, Provider, ProviderError, StreamEvent};
+use crate::provider::{ModelRequest, Provider, ProviderError, StreamEvent, join, list_ids};
 
 pub use request::{build_body, claude_upstream};
 
@@ -165,5 +165,18 @@ impl Provider for OpenRouterProvider {
             ));
         }
         Ok(sse::events(resp.bytes_stream(), req.cache_ttl))
+    }
+
+    /// `GET /v1/key` tests the key, since the model list needs none; then `GET /v1/models`
+    /// lists the models OpenRouter routes to, in its slugs. Both cost nothing.
+    async fn check(&self) -> Result<Option<Vec<String>>, ProviderError> {
+        let mut headers = self.headers()?;
+        headers.remove(CONTENT_TYPE);
+        let key = join(&self.base_url, &["v1", "key"])?;
+        list_ids(&self.client, key, headers.clone(), classify_openrouter).await?;
+        let models = join(&self.base_url, &["v1", "models"])?;
+        list_ids(&self.client, models, headers, classify_openrouter)
+            .await
+            .map(Some)
     }
 }

@@ -28,7 +28,7 @@ use url::Url;
 
 use crate::anthropic::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT};
 use crate::errors::classify_openai;
-use crate::provider::{ModelRequest, Provider, ProviderError, StreamEvent};
+use crate::provider::{ModelRequest, Provider, ProviderError, StreamEvent, join, list_ids};
 
 pub use request::{APPLY_PATCH, ITEM_ID_KEY, build_body, effort_for};
 
@@ -159,5 +159,15 @@ impl Provider for OpenAiProvider {
             ));
         }
         Ok(sse::events(resp.bytes_stream()))
+    }
+
+    /// `GET /v1/models`, which costs nothing and lists the models the key can use.
+    async fn check(&self) -> Result<Option<Vec<String>>, ProviderError> {
+        let url = join(&self.base_url, &["v1", "models"])?;
+        let mut headers = self.headers()?;
+        headers.remove(CONTENT_TYPE);
+        list_ids(&self.client, url, headers, classify_openai)
+            .await
+            .map(Some)
     }
 }
