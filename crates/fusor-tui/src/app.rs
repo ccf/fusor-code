@@ -13,7 +13,9 @@ use fusor_protocol::{CompactionReason, Decision};
 use fusor_secrets::Scanner;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::approvals::{ApprovalQueue, PAUSE, lasting_choice, quiet_long_enough, subject, typing};
+use crate::approvals::{
+    ApprovalQueue, PAUSE, lasting_choice, quiet_long_enough, scope_for, subject, typing,
+};
 use crate::chat_inbox::{Steering, UserInput};
 use crate::editor::{Editor, History};
 use crate::tool_rows::ToolRows;
@@ -29,6 +31,9 @@ pub enum PromptInput {
     No,
     /// No, with a comment being typed.
     Comment(Editor),
+    /// A task's "don't ask again" is chosen: Enter sends it, Tab switches its scope between
+    /// the task and every task of the session (`session`, Ruling T10).
+    Lasting { session: bool },
 }
 
 /// The chat's state.
@@ -73,6 +78,10 @@ pub struct App {
     guard: Option<Instant>,
     /// Ring the terminal's bell at the next draw.
     pub bell: bool,
+    /// Whether the session delegates: messages then go through the supervisor (Ruling T5).
+    pub delegating: bool,
+    /// The delegated tasks, one row each.
+    pub panel: crate::panel::Panel,
     scanner: Option<Arc<Scanner>>,
     user: mpsc::UnboundedSender<UserInput>,
     cwd: PathBuf,
@@ -109,6 +118,8 @@ impl App {
             last_key: None,
             guard: None,
             bell: false,
+            delegating: false,
+            panel: crate::panel::Panel::default(),
             scanner,
             user,
             cwd,
@@ -247,6 +258,21 @@ impl App {
             self.transcript.user(&text);
         }
         self.busy = true;
+        self.panel.prompt_sent();
+    }
+
+    /// The supervisor's task rows and the labelled rows its journal gave since the last
+    /// poll. The bell rings when a task ends or is parked while the person is away from the
+    /// keys.
+    pub fn on_tasks(&mut self, rows: Vec<fusor_supervisor::TaskRow>, notes: Vec<String>) {
+        for n in &notes {
+            self.transcript.note(n);
+        }
+        if self.panel.update(rows, std::time::SystemTime::now())
+            && quiet_long_enough(self.last_key, Instant::now())
+        {
+            self.bell = true;
+        }
     }
 
     /// An approval request: queued, and shown when it is the oldest. The bell rings when a
@@ -351,16 +377,32 @@ impl App {
             }
             return;
         }
+        if let PromptInput::Lasting { session } = self.prompt {
+            match key.code {
+                KeyCode::Enter | KeyCode::Char('a' | 'A') if !ctrl => self.grant(session),
+                KeyCode::Tab => self.prompt = PromptInput::Lasting { session: !session },
+                KeyCode::Esc => self.prompt = PromptInput::Choosing,
+                _ => {}
+            }
+            return;
+        }
         if ctrl {
             return;
         }
         match key.code {
             KeyCode::Char('y' | 'Y') => self.answer(Answer::Yes),
-            KeyCode::Char('a' | 'A') => {
-                if let Some(scope) = self.approvals.current().and_then(lasting_choice) {
-                    self.answer(Answer::YesRule { scope });
+            KeyCode::Char('a' | 'A') => match self.approvals.current() {
+                Some(req) if lasting_choice(req).is_some() => {
+                    // A task's choice of scope is the person's to make; the lead's is the
+                    // session.
+                    if req.asker == fusor_agent::Asker::Lead {
+                        self.grant(false);
+                    } else {
+                        self.prompt = PromptInput::Lasting { session: false };
+                    }
                 }
-            }
+                _ => {}
+            },
             KeyCode::Char('n' | 'N') => self.prompt = PromptInput::No,
             KeyCode::Tab => self.prompt = PromptInput::Comment(Editor::default()),
             KeyCode::Enter if self.prompt == PromptInput::No => {
@@ -368,6 +410,29 @@ impl App {
             }
             KeyCode::Esc => self.answer(Answer::No { comment: None }),
             _ => {}
+        }
+    }
+
+    /// "Yes, don't ask again" for the prompt on screen: each asker joined on it gets its own
+    /// scope, a task's widened to the session when `session` (Ruling T10).
+    fn grant(&mut self, session: bool) {
+        self.prompt = PromptInput::Choosing;
+        self.notice = None;
+        if let Some(req) = self.approvals.answer_each(|asker| Answer::YesRule {
+            scope: scope_for(asker, session),
+        }) {
+            let whom = match (&req.asker, session) {
+                (fusor_agent::Asker::Lead, _) | (_, true) => String::new(),
+                (a, false) => format!(" in {}", crate::approvals::asker_task(a)),
+            };
+            self.transcript.note(&format!(
+                "↳ allowed, and not asked again{whom} · {} {}",
+                req.tool,
+                first_line(&subject(&req))
+            ));
+        }
+        if self.approvals.current().is_some() {
+            self.prompt_shown(Instant::now());
         }
     }
 
@@ -468,6 +533,19 @@ impl App {
                 self.steer.resumed();
                 self.busy = true;
             }
+            LiveEvent::Paused(Pause::Interrupted) if self.delegating => {
+                self.transcript.interrupted();
+                self.interrupting = false;
+                self.interrupt.clear();
+                self.steer.resumed();
+                // The messages sent while it worked went to the supervisor's journal as they
+                // were sent (Ruling T7): they reach the lead now, with a send-now's after them.
+                if let Some(text) = self.send_after.take() {
+                    self.steer.push(text);
+                    self.panel.prompt_sent();
+                }
+                self.busy = self.steer.will_resume();
+            }
             LiveEvent::Paused(Pause::Interrupted) => {
                 self.transcript.interrupted();
                 self.busy = false;
@@ -491,6 +569,26 @@ impl App {
                 }
             }
             LiveEvent::Paused(_) => {}
+            // A new turn: the person's messages, or a task's result, resumed the lead.
+            LiveEvent::Resumed => self.busy = true,
+            // The supervisor refused them: back to the editor, before any draft, with why.
+            LiveEvent::Refused {
+                texts,
+                reason,
+                waiting,
+            } => {
+                let mut text = texts.join("\n");
+                if !self.editor.is_empty() {
+                    text.push('\n');
+                    text.push_str(self.editor.text());
+                }
+                self.editor.set(&text);
+                self.notice = Some(format!("not sent: {reason}"));
+                if waiting {
+                    self.steer.resumed();
+                    self.busy = self.steer.will_resume();
+                }
+            }
             // The summary itself is never shown: it is not the lead's answer to anyone.
             LiveEvent::CompactionStarted { reason } => self.transcript.note(match reason {
                 CompactionReason::Threshold => "Compacting the conversation…",
@@ -519,6 +617,7 @@ impl App {
         self.history.push(&text);
         if self.busy {
             self.steer.push(text);
+            self.panel.prompt_sent();
         } else {
             self.send(text);
         }
@@ -588,6 +687,13 @@ impl App {
         self.guard = self.guard.map(back);
     }
 
+    /// As if the person had been away from the keys long enough for the bell.
+    #[cfg(test)]
+    pub(crate) fn away(&mut self) {
+        self.last_key = None;
+        self.guard = None;
+    }
+
     /// The status line's text.
     pub fn status_line(&self) -> String {
         if self.approvals.current().is_some() {
@@ -596,6 +702,9 @@ impl App {
                 PromptInput::Choosing => "waiting for your answer",
                 PromptInput::No => "No: Enter sends it · Tab adds a comment",
                 PromptInput::Comment(_) => "type why, Enter sends · Esc goes back",
+                PromptInput::Lasting { .. } => {
+                    "don't ask again: Enter sends · Tab changes the scope · Esc goes back"
+                }
             };
             return format!("{keys} · {}", self.status);
         }

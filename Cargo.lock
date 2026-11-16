@@ -1129,6 +1129,7 @@ dependencies = [
  "crossterm",
  "fusor-agent",
  "fusor-config",
+ "fusor-git",
  "fusor-policy",
  "fusor-protocol",
  "fusor-provider",

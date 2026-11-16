@@ -41,5 +41,5 @@ pub use end_run::{RunEnd, RunReport};
 pub use limits::Limits;
 pub use supervisor::{
     IdleHook, PREPARING_COPY, ReloadPolicy, SidekickConfig, Supervisor, SupervisorDeps,
-    SupervisorError, result_cap,
+    SupervisorError, TaskRow, result_cap,
 };

@@ -1,4 +1,5 @@
-//! `fusor` with no prompt: the interactive chat with the lead, in this terminal.
+//! `fusor` with no prompt: the interactive chat with the lead, in this terminal, delegating
+//! to sidekicks unless `--no-delegate` says not to.
 
 use std::io::IsTerminal;
 use std::time::Duration;
@@ -11,7 +12,7 @@ use crate::{exit, output};
 
 /// Runs the chat. Without a terminal on stdin and stdout there is nobody to chat with, so it
 /// prints the usage instead (Ruling T14).
-pub fn run(mut args: RunArgs) -> u8 {
+pub fn run(args: RunArgs) -> u8 {
     if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
         eprintln!(
             "fusor: the interactive session needs a terminal. To run one prompt without one, \
@@ -22,8 +23,6 @@ pub fn run(mut args: RunArgs) -> u8 {
     if args.land.is_some() {
         eprintln!("fusor: --land is for -p; the interactive session ignores it");
     }
-    // The lead works alone in this build: delegation comes to the chat later in M1.
-    args.no_delegate = true;
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

@@ -26,7 +26,7 @@ use std::sync::{Arc, Weak};
 use async_trait::async_trait;
 use fusor_agent::approval::nobody_can_answer;
 use fusor_agent::{Answer, Answered, ApprovalRequest, Approver, LeadEvent};
-use fusor_policy::{Policy, PolicyOverlay, hash_policy_files};
+use fusor_policy::{GrantScope, Policy, PolicyOverlay, hash_policy_files};
 use fusor_protocol::journal::{AnswerSource, JournalEntry};
 use fusor_protocol::task::{TaskId, TaskState};
 
@@ -99,8 +99,24 @@ impl Supervisor {
             (Some(r), false) => r.clone(),
             _ => self.approver.clone(),
         };
+        let command = (req.tool == "Bash")
+            .then(|| req.input.get("command").and_then(|c| c.as_str()))
+            .flatten()
+            .map(str::to_owned);
         let answered = approver.ask(req).await;
         self.count_answer(id, &answered);
+        // "Don't ask again" for the whole session is the lead's grant, which every task's
+        // policy takes (Ruling T10); the sidekick's session adds it to its own as well.
+        if let (
+            Answer::YesRule {
+                scope: GrantScope::Session,
+            },
+            Some(c),
+        ) = (&answered.answer, command)
+            && let Err(e) = self.lead_overlay.add_exact(&c, GrantScope::Session)
+        {
+            tracing::warn!(error = %e, "the session grant was not added");
+        }
         answered
     }
 

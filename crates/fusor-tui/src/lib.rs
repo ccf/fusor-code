@@ -10,6 +10,7 @@ mod diff;
 mod editor;
 mod highlight;
 mod markdown;
+mod panel;
 mod render;
 mod tool_rows;
 mod transcript;
@@ -37,6 +38,7 @@ use tokio_util::sync::CancellationToken;
 use crate::app::App;
 pub use crate::chat_inbox::{ChatInbox, Steering, UserInput};
 use crate::editor::{History, history_path};
+use crate::panel::Watcher;
 use crate::render::{LIVE_HEIGHT, draw_lines, prompt_fits, render, row_lines};
 
 /// The approval requests the session sends, each with its answer's sender.
@@ -153,6 +155,10 @@ struct Ended {
 struct Chat<B: Backend> {
     app: App,
     term: Terminal<B>,
+    /// The live region's height.
+    height: u16,
+    /// The supervisor's tasks and journal, when the session delegates.
+    watcher: Option<Watcher>,
     live: mpsc::UnboundedReceiver<LiveEvent>,
     /// The approval requests, shown as prompts.
     requests: Option<Requests>,
@@ -177,10 +183,15 @@ impl<B: Backend> Chat<B> {
             text,
         } = launch;
         let (tx, live) = mpsc::unbounded_channel();
-        deps.live = Some(tx);
+        deps.live = Some(tx.clone());
         let delegating = sup.is_some();
+        let lead_id = deps.session.as_ref().map(|s| *s.id());
+        let watcher = sup
+            .clone()
+            .zip(lead_id)
+            .map(|(sup, id)| Watcher::new(sup, deps.store.clone(), id));
         let (inbox, user) = ChatInbox::new(deps.inbox.take(), sup);
-        let inbox = Arc::new(inbox);
+        let inbox = Arc::new(inbox.with_live(Some(tx)));
         deps.inbox = Some(inbox.clone());
         let interrupt = Arc::new(TurnInterrupt::new());
         deps.interrupt = Some(interrupt.clone());
@@ -195,11 +206,7 @@ impl<B: Backend> Chat<B> {
                 .ok()
                 .and_then(|v| v.as_str().map(str::to_owned))
                 .unwrap_or_default(),
-            if delegating {
-                "on"
-            } else {
-                "off in this build"
-            }
+            if delegating { "on" } else { "off" }
         );
         let app = App::new(
             status,
@@ -210,6 +217,8 @@ impl<B: Backend> Chat<B> {
             interrupt,
             history,
         );
+        let mut app = app;
+        app.delegating = delegating;
         let mut session = Session::new(deps, cfg).map_err(|e| {
             let code = match e {
                 SessionError::Price(_) => 2,
@@ -223,16 +232,25 @@ impl<B: Backend> Chat<B> {
             let first = inbox.first_message(&c).await?;
             Some(session.run(first, c).await)
         });
+        // With delegation the panel's rows sit above the input, so the live region is taller.
+        let height = LIVE_HEIGHT
+            + if delegating {
+                panel::MAX_ROWS as u16
+            } else {
+                0
+            };
         let term = Terminal::with_options(
             backend,
             TerminalOptions {
-                viewport: Viewport::Inline(LIVE_HEIGHT),
+                viewport: Viewport::Inline(height),
             },
         )
         .map_err(|e| (1, format!("cannot draw on the terminal: {e}")))?;
         Ok(Self {
             app,
             term,
+            height,
+            watcher,
             live,
             requests,
             session,
@@ -241,6 +259,14 @@ impl<B: Backend> Chat<B> {
             id,
             text,
         })
+    }
+
+    /// Reads the supervisor's task rows and its journal's new entries into the app.
+    fn poll_tasks(&mut self) {
+        if let Some(w) = &mut self.watcher {
+            let (rows, notes) = w.poll();
+            self.app.on_tasks(rows, notes);
+        }
     }
 
     fn on_event(&mut self, ev: Event) {
@@ -279,7 +305,8 @@ impl<B: Backend> Chat<B> {
             .approvals
             .current()
             .is_some_and(|r| diff::has_diff(&r.tool));
-        if diff || !prompt_fits(&self.app, width, LIVE_HEIGHT - 1) {
+        let rows = self.height - 1 - self.app.panel.height();
+        if diff || !prompt_fits(&self.app, width, rows) {
             self.app.announce_prompt();
         }
         let rows = self.app.transcript.take_pending();
@@ -307,6 +334,8 @@ impl<B: Backend> Chat<B> {
         let mut withdrawn = tokio::time::interval(Duration::from_millis(100));
         // The running tool calls' clocks.
         let mut second = tokio::time::interval(Duration::from_secs(1));
+        let mut tasks = tokio::time::interval(panel::POLL);
+        tasks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut dirty = true;
         let mut keys_open = true;
         let joined = loop {
@@ -316,7 +345,15 @@ impl<B: Backend> Chat<B> {
                     // The terminal is gone: nobody can type, so the session ends.
                     Some(Err(_)) | None => { keys_open = false; self.cancel.cancel(); }
                 },
-                Some(ev) = self.live.recv() => { self.app.on_live(ev); dirty = true; }
+                Some(ev) = self.live.recv() => {
+                    // What the supervisor journalled before it resumed the lead (a merge, a
+                    // landing) shows above what the lead says about it.
+                    if ev == LiveEvent::Resumed {
+                        self.poll_tasks();
+                    }
+                    self.app.on_live(ev);
+                    dirty = true;
+                }
                 Some((req, tx)) = recv(&mut self.requests) => {
                     self.app.on_request(req, tx);
                     dirty = true;
@@ -326,6 +363,10 @@ impl<B: Backend> Chat<B> {
                     dirty |= self.app.lift_guard(std::time::Instant::now());
                 }
                 _ = second.tick(), if self.app.tools.is_running() => dirty = true,
+                _ = tasks.tick(), if self.watcher.is_some() => {
+                    self.poll_tasks();
+                    dirty = true;
+                }
                 r = &mut self.session => break r,
                 _ = tick.tick(), if dirty => {
                     let _ = self.draw();
@@ -345,6 +386,7 @@ impl<B: Backend> Chat<B> {
         while let Ok(ev) = self.live.try_recv() {
             self.app.on_live(ev);
         }
+        self.poll_tasks();
         self.app.approvals.clear();
         self.app.transcript.finish();
         let unfinished = self.app.tools.finish();

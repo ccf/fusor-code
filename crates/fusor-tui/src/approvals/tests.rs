@@ -600,3 +600,94 @@ async fn a_refusal_notice_never_pushes_the_heading_out() {
     assert_eq!(a.await.unwrap().answer, Answer::No { comment: None });
     c.quit().await;
 }
+
+fn sidekick(c: &str, task: u32) -> ApprovalRequest {
+    req(
+        "Bash",
+        json!({"command": c}),
+        Asker::Sidekick {
+            task: TaskId(task),
+            model: "claude-haiku-5-5".into(),
+        },
+    )
+}
+
+fn yes_rule(scope: GrantScope) -> Answered {
+    Answered {
+        answer: Answer::YesRule { scope },
+        source: AnswerSource::User,
+    }
+}
+
+#[tokio::test]
+async fn merged_asks_from_different_askers_each_get_their_own_scope() {
+    let e = env();
+    let l = launch(&e, Arc::new(FakeProvider::new(vec![])), None);
+    let approver = l.deps.approver.clone();
+    let mut c = chat(l);
+    // The lead asks first, then t3 asks the same.
+    let lead = ask(&approver, cmd("cargo build"));
+    c.pump_until(|c| c.app.approvals.waiting() == 1).await;
+    let task = ask(&approver, sidekick("cargo build", 3));
+    c.pump_until(|c| c.app.approvals.waiting() == 2).await;
+    c.app.pause();
+    c.on_event(key(KeyCode::Char('a')));
+    // The lead's grant is the session's; t3's is its own task's.
+    assert_eq!(lead.await.unwrap(), yes_rule(GrantScope::Session));
+    assert_eq!(task.await.unwrap(), yes_rule(GrantScope::Task(TaskId(3))));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn sidekick_ask_offers_task_and_session_scopes() {
+    let e = env();
+    let l = launch(&e, Arc::new(FakeProvider::new(vec![])), None);
+    let approver = l.deps.approver.clone();
+    let mut c = chat(l);
+    // A sidekick's lasting choice is its task by default.
+    let first = ask(&approver, sidekick("cargo test", 2));
+    c.pump_until(|c| c.app.approvals.current().is_some()).await;
+    c.app.pause();
+    let shown = c.live_region();
+    assert!(shown.contains("t2 · claude-haiku-5-5"), "{shown}");
+    assert!(shown.contains("don't ask again in t2"), "{shown}");
+    c.on_event(key(KeyCode::Char('a')));
+    c.draw().unwrap();
+    // `a` picks the choice; Enter sends it for the task.
+    assert!(c.app.approvals.current().is_some());
+    let shown = c.live_region();
+    assert!(shown.contains("Tab"), "{shown}");
+    assert!(
+        shown.contains("● in t2") && shown.contains("○ all tasks this session"),
+        "{shown}"
+    );
+    c.on_event(key(KeyCode::Enter));
+    assert_eq!(first.await.unwrap(), yes_rule(GrantScope::Task(TaskId(2))));
+
+    // Tab switches it to every task of the session.
+    let second = ask(&approver, sidekick("cargo doc", 2));
+    c.pump_until(|c| c.app.approvals.current().is_some()).await;
+    c.app.pause();
+    c.on_event(key(KeyCode::Char('a')));
+    c.on_event(key(KeyCode::Tab));
+    c.draw().unwrap();
+    let shown = c.live_region();
+    assert!(
+        shown.contains("○ in t2") && shown.contains("● all tasks this session"),
+        "{shown}"
+    );
+    c.on_event(key(KeyCode::Enter));
+    assert_eq!(second.await.unwrap(), yes_rule(GrantScope::Session));
+
+    // Esc goes back to the choices, and nothing is answered.
+    let third = ask(&approver, sidekick("cargo fmt", 2));
+    c.pump_until(|c| c.app.approvals.current().is_some()).await;
+    c.app.pause();
+    c.on_event(key(KeyCode::Char('a')));
+    c.on_event(key(KeyCode::Esc));
+    assert_eq!(c.app.prompt, PromptInput::Choosing);
+    assert!(!third.is_finished());
+    c.on_event(key(KeyCode::Char('y')));
+    assert_eq!(third.await.unwrap().answer, Answer::Yes);
+    c.quit().await;
+}

@@ -47,6 +47,17 @@ impl SessionStore {
         jsonl::read_all(&self.journal_path(id), &self.session_dir(id))
     }
 
+    /// The session's journal entries after byte `offset` (0, or an offset this returned
+    /// before) and the offset after them, so a poll reads only what is new (Ruling T9). As
+    /// [`SessionStore::read_journal`], a torn final line is not read.
+    pub fn read_journal_from(
+        &self,
+        id: &SessionId,
+        offset: u64,
+    ) -> Result<(Vec<JournalRecord>, u64), StoreError> {
+        jsonl::read_from(&self.journal_path(id), &self.session_dir(id), offset)
+    }
+
     fn journal_path(&self, id: &SessionId) -> std::path::PathBuf {
         self.session_dir(id).join("journal.jsonl")
     }

@@ -19,6 +19,7 @@ fusor-tools.workspace = true
 futures.workspace = true
 pulldown-cmark.workspace = true
 ratatui.workspace = true
+rust_decimal.workspace = true
 unicode-width.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -30,6 +31,6 @@ tokio-util.workspace = true
 [dev-dependencies]
 fusor-config.workspace = true
 fusor-provider = { workspace = true, features = ["test-util"] }
-rust_decimal.workspace = true
+fusor-git = { workspace = true, features = ["test-util"] }
 chrono.workspace = true
 tempfile.workspace = true

@@ -43,16 +43,29 @@ pub fn render(app: &App, frame: &mut Frame) {
         height: u16::try_from(editor_rows).unwrap_or(1),
         ..area
     };
+    // The task panel, above the input (Ruling T9); never so tall it leaves no room.
+    let mut panel = app.panel.lines(area.width, std::time::SystemTime::now());
+    panel.truncate(usize::from(editor.y - area.y));
+    let panel_rows = u16::try_from(panel.len()).unwrap_or(0);
     let content = Rect {
-        height: editor.y - area.y,
+        height: editor.y - area.y - panel_rows,
         ..area
     };
     if app.approvals.current().is_some() {
+        // A prompt takes the input's place, with the panel at the top.
+        Paragraph::new(panel).render(
+            Rect {
+                height: panel_rows,
+                ..area
+            },
+            frame.buffer_mut(),
+        );
         render_prompt(
             app,
             frame,
             Rect {
-                height: area.height - 1,
+                y: area.y + panel_rows,
+                height: area.height - 1 - panel_rows,
                 ..area
             },
         );
@@ -97,6 +110,15 @@ pub fn render(app: &App, frame: &mut Frame) {
             y: top,
             height: content.bottom() - top,
             ..content
+        },
+        frame.buffer_mut(),
+    );
+
+    Paragraph::new(panel).render(
+        Rect {
+            y: content.bottom(),
+            height: panel_rows,
+            ..area
         },
         frame.buffer_mut(),
     );
@@ -250,6 +272,36 @@ fn render_prompt(app: &App, frame: &mut Frame, area: Rect) {
             lines.push(Line::from(vec![
                 Span::styled(label, Style::new().fg(Color::Red)),
                 Span::raw(visible),
+            ]));
+        }
+        PromptInput::Lasting { session } => {
+            let key = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+            let task = app
+                .approvals
+                .current()
+                .map(|r| crate::approvals::asker_task(&r.asker))
+                .unwrap_or_default();
+            let on = Style::new()
+                .fg(Color::Green)
+                .add_modifier(Modifier::REVERSED);
+            // The chosen scope is marked, in words as well as in colour.
+            let pick = |chosen: bool, text: String| {
+                if chosen {
+                    Span::styled(format!("● {text}"), on)
+                } else {
+                    Span::raw(format!("○ {text}"))
+                }
+            };
+            lines.push(Line::from(vec![
+                Span::raw("don't ask again: "),
+                pick(!*session, format!("in {task}")),
+                Span::raw("  "),
+                pick(*session, "all tasks this session".into()),
+                Span::raw("  "),
+                Span::styled("[Tab]", key),
+                Span::raw(" switch  "),
+                Span::styled("[Enter]", key),
+                Span::raw(" yes"),
             ]));
         }
         choice => {

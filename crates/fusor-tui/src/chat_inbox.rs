@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use fusor_agent::{Inbox, LeadEvent, Pause, SafePoint};
+use fusor_agent::{Inbox, LeadEvent, LiveEvent, Pause, SafePoint};
 use fusor_supervisor::Supervisor;
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -94,6 +94,8 @@ pub struct ChatInbox {
     sup: Option<Arc<Supervisor>>,
     user: Mutex<mpsc::UnboundedReceiver<UserInput>>,
     steer: Arc<Steering>,
+    /// The session's live events, where a refused message is told, in order with the rest.
+    live: Option<mpsc::UnboundedSender<LiveEvent>>,
 }
 
 impl ChatInbox {
@@ -108,8 +110,39 @@ impl ChatInbox {
             sup,
             user: Mutex::new(rx),
             steer: Arc::default(),
+            live: None,
         };
         (inbox, tx)
+    }
+
+    /// Tells a refused message on `live`, the channel the session's own events go on.
+    pub fn with_live(mut self, live: Option<mpsc::UnboundedSender<LiveEvent>>) -> Self {
+        self.live = live;
+        self
+    }
+
+    /// Hands `texts` to the supervisor, which journals each and queues it for the lead.
+    /// Those it refuses are told on the live channel, with `waiting`; returns how many it
+    /// took.
+    fn hand_over(&self, sup: &Supervisor, texts: Vec<String>, waiting: bool) -> usize {
+        let total = texts.len();
+        let mut refused = Vec::new();
+        let mut reason = None;
+        for t in texts {
+            if let Err(e) = sup.human_message(&t) {
+                reason.get_or_insert_with(|| e.to_string());
+                refused.push(t);
+            }
+        }
+        let taken = total - refused.len();
+        if let (Some(reason), Some(live)) = (reason, &self.live) {
+            let _ = live.send(LiveEvent::Refused {
+                texts: refused,
+                reason,
+                waiting: waiting && taken == 0,
+            });
+        }
+        taken
     }
 
     /// The queue of messages sent while the lead works.
@@ -172,7 +205,8 @@ impl ChatInbox {
     ) -> Option<Vec<LeadEvent>> {
         match (&self.sup, &self.inner) {
             (Some(sup), Some(inner)) => {
-                if texts.iter().any(|t| sup.human_message(t).is_err()) {
+                // None taken: the session waits again, and the person has them back.
+                if self.hand_over(sup, texts, true) == 0 {
                     return Some(Vec::new());
                 }
                 inner.wait(Pause::EndTurn, cancel).await
@@ -187,10 +221,10 @@ impl Inbox for ChatInbox {
     async fn at_safe_point(&self) -> SafePoint {
         let queued = self.steer.take();
         // With a supervisor the messages are journalled and its safe point returns them.
-        if let Some(sup) = &self.sup {
-            for t in &queued {
-                let _ = sup.human_message(t);
-            }
+        if let Some(sup) = &self.sup
+            && !queued.is_empty()
+        {
+            self.hand_over(sup, queued.clone(), false);
         }
         let mut point = match &self.inner {
             Some(i) => i.at_safe_point().await,
@@ -211,30 +245,44 @@ impl Inbox for ChatInbox {
     }
 
     async fn wait(&self, why: Pause, cancel: &CancellationToken) -> Option<Vec<LeadEvent>> {
-        // An interrupt is answered here and never reaches the supervisor, whose wait ends
-        // the session on any pause but an end of turn (Ruling T6).
         let interrupted = why == Pause::Interrupted;
         let turn_over = why == Pause::EndTurn || interrupted;
-        if let Some(i) = &self.inner {
-            let got = i
-                .wait(if interrupted { Pause::EndTurn } else { why }, cancel)
-                .await;
-            match got {
-                Some(ev) if !ev.is_empty() => return Some(ev),
-                // Anything but the end of a turn ends as the inner inbox says.
-                other if !turn_over => return other,
-                _ => {}
-            }
-        } else if !turn_over {
-            return None;
+        // Anything but the end of a turn ends as the inner inbox says.
+        if !turn_over {
+            return match &self.inner {
+                Some(i) => i.wait(why, cancel).await,
+                None => None,
+            };
         }
-        // After an interrupt the app takes back the messages the lead did not get (Ruling
-        // T7); with a supervisor they go on to the lead.
-        let texts = if interrupted && self.sup.is_none() {
-            vec![self.next(cancel).await?]
-        } else {
-            self.next_or_queued(cancel).await?
-        };
+        // An interrupt is answered here and never reaches the supervisor, whose wait ends
+        // the session on any pause but an end of turn (Ruling T6). The person speaks next:
+        // what the supervisor has for the lead goes with their message, so Esc never
+        // restarts the lead by itself. Without a supervisor the app takes back the messages
+        // the lead did not get (Ruling T7); with one they go on to the lead.
+        if interrupted {
+            let texts = if self.sup.is_none() {
+                vec![self.next(cancel).await?]
+            } else {
+                self.next_or_queued(cancel).await?
+            };
+            return self.deliver(texts, cancel).await;
+        }
+        // The end of a turn: the supervisor's next events (a task's result, a landing) or the
+        // person's next message, whichever comes first. The supervisor's wait is safe to
+        // drop: it takes events only as it returns them.
+        if let Some(i) = &self.inner {
+            tokio::select! {
+                got = i.wait(Pause::EndTurn, cancel) => match got {
+                    Some(ev) if !ev.is_empty() => return Some(ev),
+                    // Nothing live: only the person can go on.
+                    _ => {}
+                },
+                texts = self.next_or_queued(cancel) => {
+                    return self.deliver(texts?, cancel).await;
+                }
+            }
+        }
+        let texts = self.next_or_queued(cancel).await?;
         self.deliver(texts, cancel).await
     }
 }
