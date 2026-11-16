@@ -19,6 +19,7 @@ use fusor_protocol::journal::LandMode;
 use fusor_protocol::{AgentRole, CacheTtl, Effort, ProviderId};
 use fusor_provider::anthropic::AnthropicProvider;
 use fusor_provider::openai::OpenAiProvider;
+use fusor_provider::openrouter::OpenRouterProvider;
 use fusor_provider::pricing::PriceTable;
 use fusor_provider::retry::{RetryPolicy, SystemClock};
 use fusor_provider::{MissingProvider, Provider, Providers};
@@ -32,9 +33,9 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::headless::{
-    DEFAULT_BASE_URL, DEFAULT_OPENAI_BASE_URL, Delegation, DelegationIn, Land, LoadOptions,
-    RunArgs, built, cancel_on_signals, destinations, key_var, lead_model, policy_loader,
-    provider_keys, run_limits, sidekick_model, start_delegation,
+    DEFAULT_BASE_URL, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENROUTER_BASE_URL, Delegation,
+    DelegationIn, Land, LoadOptions, RunArgs, built, cancel_on_signals, destinations, key_var,
+    lead_model, policy_loader, provider_keys, run_limits, sidekick_model, start_delegation,
 };
 use crate::{Launch as Process, exit, stats, trust_cmd};
 
@@ -306,7 +307,8 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
     let mut providers = Providers::new();
     for p in &used {
         let key = SecretString::from(keys.get(*p).unwrap_or_default().to_owned());
-        let inner = build_provider(*p, settings.base_url(p.as_str()), key).map_err(|e| {
+        let base_url = settings.base_url(p.as_str());
+        let inner = build_provider(*p, base_url, key, settings.openrouter_zdr()).map_err(|e| {
             eprintln!("fusor: {e}");
             exit::USAGE
         })?;
@@ -503,11 +505,12 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
 }
 
 /// The client for `provider` at `base_url`, or at the provider's own endpoint when no
-/// `providers.<provider>.baseUrl` is set.
+/// `providers.<provider>.baseUrl` is set. `zdr` is OpenRouter's zero-data-retention switch.
 fn build_provider(
     provider: ProviderId,
     base_url: Option<Url>,
     key: SecretString,
+    zdr: bool,
 ) -> Result<Arc<dyn Provider>, MissingProvider> {
     let url = |default: &str| {
         base_url
@@ -520,7 +523,12 @@ fn build_provider(
             url(DEFAULT_OPENAI_BASE_URL),
             key,
         ))),
-        ProviderId::OpenRouter | ProviderId::Local => Err(MissingProvider { provider }),
+        ProviderId::OpenRouter => Ok(Arc::new(OpenRouterProvider::new(
+            url(DEFAULT_OPENROUTER_BASE_URL),
+            key,
+            zdr,
+        ))),
+        ProviderId::Local => Err(MissingProvider { provider }),
     }
 }
 
@@ -664,8 +672,8 @@ mod tests {
         let f = Fixture::new();
         for kind in [LaunchMode::Print, LaunchMode::Interactive] {
             for flags in [
-                &["--model", "openrouter:openai/gpt-6-luna"][..],
-                &["--sidekick-model", "openrouter:openai/gpt-6-luna"],
+                &["--model", "local:llama-3"][..],
+                &["--sidekick-model", "local:llama-3"],
                 // Built, but no OPENAI_API_KEY is set.
                 &["--sidekick-model", "openai:gpt-6-luna"],
             ] {

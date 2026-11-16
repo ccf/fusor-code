@@ -46,7 +46,7 @@ fn builtin_table_has_the_dated_source_and_exact_rates() {
         t.source,
         "https://platform.claude.com/docs/en/about-claude/pricing"
     );
-    assert_eq!(t.models.len(), 6);
+    assert_eq!(t.models.len(), 9);
 
     let opus = t.lookup("claude-opus-5-5").unwrap();
     assert_eq!(opus.base.input, d("4.00"));
@@ -69,6 +69,16 @@ fn builtin_table_has_the_dated_source_and_exact_rates() {
     assert_eq!(tier.cache_read, d("0.05"));
     assert_eq!(tier.cache_write_5m, d("0.625"));
     assert_eq!(tier.cache_write_1h, d("1.00"));
+
+    // OpenRouter passes the upstream's price through: its rows match the direct ones.
+    for (via, direct) in [
+        ("openrouter:anthropic/claude-opus-5.5", "claude-opus-5-5"),
+        ("openrouter:anthropic/claude-haiku-5.5", "claude-haiku-5-5"),
+        ("openrouter:openai/gpt-6-luna", "openai:gpt-6-luna"),
+    ] {
+        let (a, b) = (t.lookup(via).unwrap(), t.lookup(direct).unwrap());
+        assert_eq!(a, b, "{via}");
+    }
 
     // (model, input, output, cache read, 5m write, 1h write); none has a long-prompt tier.
     for (id, input, output, read, w5, w1) in [
@@ -210,7 +220,7 @@ fn absent_override_file_is_ignored() {
     let dir = Scratch::new("absent");
     let path = dir.0.join("prices.json");
     let t = load_price_table(BUILTIN_PRICES, Some(&path)).unwrap();
-    assert_eq!(t.models.len(), 6);
+    assert_eq!(t.models.len(), 9);
 }
 
 #[test]
@@ -503,8 +513,9 @@ fn prices_key_by_provider_and_bare_means_anthropic() {
 fn every_builtin_model_has_a_context_window() {
     let t = builtin();
     for (model, p) in &t.models {
-        // OpenAI documents 1,050,000 for GPT-6 Luna; every Claude model has 1,000,000.
-        let want = if model.starts_with("openai:") {
+        // OpenAI documents 1,050,000 for GPT-6 Luna, direct or through OpenRouter; every Claude
+        // model has 1,000,000.
+        let want = if model.starts_with("openai:") || model.starts_with("openrouter:openai/") {
             1_050_000
         } else {
             1_000_000

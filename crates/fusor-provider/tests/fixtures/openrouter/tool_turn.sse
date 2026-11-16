@@ -1,0 +1,18 @@
+: OPENROUTER PROCESSING
+
+data: {"id":"gen-1","object":"chat.completion.chunk","created":1763251200,"model":"anthropic/claude-opus-5.5","provider":"Anthropic","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning_details":[{"type":"reasoning.text","text":"I should read ","format":"anthropic-claude-v1","index":0}]},"finish_reason":null}]}
+
+data: {"id":"gen-1","object":"chat.completion.chunk","created":1763251200,"model":"anthropic/claude-opus-5.5","provider":"Anthropic","choices":[{"index":0,"delta":{"content":"","reasoning_details":[{"type":"reasoning.text","text":"the file.","signature":"sig_abc","format":"anthropic-claude-v1","index":0}]},"finish_reason":null}]}
+
+data: {"id":"gen-1","object":"chat.completion.chunk","created":1763251200,"model":"anthropic/claude-opus-5.5","provider":"Anthropic","choices":[{"index":0,"delta":{"content":"Reading it."},"finish_reason":null}]}
+
+data: {"id":"gen-1","object":"chat.completion.chunk","created":1763251200,"model":"anthropic/claude-opus-5.5","provider":"Anthropic","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":""}}]},"finish_reason":null}]}
+
+data: {"id":"gen-1","object":"chat.completion.chunk","created":1763251200,"model":"anthropic/claude-opus-5.5","provider":"Anthropic","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":"}}]},"finish_reason":null}]}
+
+data: {"id":"gen-1","object":"chat.completion.chunk","created":1763251200,"model":"anthropic/claude-opus-5.5","provider":"Anthropic","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"src/main.rs\"}"}}]},"finish_reason":"tool_calls"}]}
+
+data: {"id":"gen-1","object":"chat.completion.chunk","created":1763251200,"model":"anthropic/claude-opus-5.5","provider":"Anthropic","choices":[{"index":0,"delta":{"content":""},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":12000,"completion_tokens":300,"total_tokens":12300,"cost":0.0123,"is_byok":false,"prompt_tokens_details":{"cached_tokens":8000,"cache_write_tokens":3000},"completion_tokens_details":{"reasoning_tokens":120}}}
+
+data: [DONE]
+

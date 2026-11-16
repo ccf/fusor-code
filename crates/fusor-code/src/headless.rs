@@ -118,7 +118,11 @@ pub(crate) fn sidekick_model(
 }
 
 /// The providers a launch can build so far.
-const BUILT_PROVIDERS: [ProviderId; 2] = [ProviderId::Anthropic, ProviderId::OpenAi];
+const BUILT_PROVIDERS: [ProviderId; 3] = [
+    ProviderId::Anthropic,
+    ProviderId::OpenAi,
+    ProviderId::OpenRouter,
+];
 
 /// Refuses a model whose provider is not built yet.
 pub(crate) fn built(model: &ModelRef) -> Result<(), MissingProvider> {
@@ -135,6 +139,9 @@ pub(crate) fn built(model: &ModelRef) -> Result<(), MissingProvider> {
 pub(crate) const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 /// The endpoint when `~/.fusor/settings.json` sets no `providers.openai.baseUrl`.
 pub(crate) const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com";
+/// The endpoint when `~/.fusor/settings.json` sets no `providers.openrouter.baseUrl`; the
+/// client adds `/v1/chat/completions`.
+pub(crate) const DEFAULT_OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api";
 
 /// The variable that holds `provider`'s API key, and the key's name in messages.
 pub(crate) fn key_var(provider: ProviderId) -> (&'static str, &'static str) {
