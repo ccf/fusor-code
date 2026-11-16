@@ -98,11 +98,17 @@ impl Transcript {
         }
     }
 
-    /// The request failed and is sent again, so its answer streams again from the start: the
-    /// unfinished tail is dropped, and the lines the failed attempt already committed are
-    /// marked as such.
-    pub fn retrying(&mut self) {
-        self.end_attempt("connection dropped, retrying");
+    /// The request failed with `class` and is sent again, so its answer streams again from
+    /// the start: the unfinished tail is dropped, and the lines the failed attempt already
+    /// committed are marked as such, worded by why it failed.
+    pub fn retrying(&mut self, class: &fusor_protocol::ErrorClass) {
+        use fusor_protocol::ErrorClass;
+        self.end_attempt(match class {
+            ErrorClass::Dropped => "connection dropped, retrying",
+            ErrorClass::Overloaded => "the provider is overloaded, retrying",
+            ErrorClass::RateLimited { .. } => "rate limited, retrying",
+            _ => "the request failed, retrying",
+        });
     }
 
     /// The request hit a rate limit and is sent again after `wait_line`'s wait: the attempt

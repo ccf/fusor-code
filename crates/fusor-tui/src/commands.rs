@@ -1,0 +1,318 @@
+//! Slash commands, the popup that completes them, and Shift+Tab's switch of the permission
+//! mode (Ruling T11). A command never reaches the lead: what it says goes into the
+//! transcript, and why it did nothing into the notice.
+
+use std::sync::Arc;
+
+use fusor_agent::ModelSwitch;
+use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
+use fusor_protocol::ModelRef;
+use fusor_provider::models::parse_model_ref;
+use fusor_store::{SessionId, SessionStore};
+use fusor_supervisor::Supervisor;
+
+use crate::TuiText;
+use crate::app::App;
+use crate::status::SANDBOX;
+
+/// What the commands act on, set once the session exists.
+pub struct Controls {
+    /// The lead's model, from its next request.
+    pub model: ModelRef,
+    pub switch: ModelSwitch,
+    /// The supervisor, which switches the mode for the lead and later tasks and journals it.
+    pub sup: Option<Arc<Supervisor>>,
+    /// The lead's own policy and overlay, through which the mode switches without one.
+    pub policy: Policy,
+    pub overlay: Arc<PolicyOverlay>,
+    pub store: Arc<SessionStore>,
+    pub id: SessionId,
+    /// The sidekicks' model, when the session delegates.
+    pub sidekick: Option<ModelRef>,
+    pub text: TuiText,
+}
+
+/// The commands, each with what it does, as `/help` and the popup list them.
+pub const COMMANDS: [(&str, &str); 10] = [
+    ("/help", "list the commands"),
+    (
+        "/model",
+        "[name] show the lead's model, or switch it from the next request",
+    ),
+    (
+        "/permissions",
+        "[mode] show the mode, or switch it: default, acceptEdits or plan (Shift+Tab cycles)",
+    ),
+    ("/cost", "what the session has spent so far, per model"),
+    ("/stats", "this session's usage and cost per model"),
+    ("/status", "model, context, spend, mode and where code goes"),
+    ("/clear", "end this session and start a new one"),
+    ("/compact", "not available in this build"),
+    ("/sandbox", "not available in this build"),
+    ("/quit", "end the session (also /exit or Ctrl+D)"),
+];
+
+/// The modes Shift+Tab and `/permissions` switch between; the rest come only from the
+/// command line (Ruling T11).
+const CYCLE: [PermissionMode; 3] = [
+    PermissionMode::Default,
+    PermissionMode::AcceptEdits,
+    PermissionMode::Plan,
+];
+
+/// The commands whose names start with `text`, while it is a command name being typed: a
+/// `/` and no space yet.
+pub fn popup(text: &str) -> Vec<(&'static str, &'static str)> {
+    if !text.starts_with('/') || text.contains(char::is_whitespace) {
+        return Vec::new();
+    }
+    COMMANDS
+        .into_iter()
+        .filter(|(name, _)| name.starts_with(text))
+        .collect()
+}
+
+/// Tab on a command name being typed: the one command it names with a space after it, or as
+/// far as the names it may be agree. `None` when that adds nothing.
+pub fn complete(text: &str) -> Option<String> {
+    let names: Vec<&str> = popup(text).into_iter().map(|(n, _)| n).collect();
+    let first = *names.first()?;
+    if names.len() == 1 {
+        return Some(format!("{first} "));
+    }
+    let common = names.iter().fold(first.len(), |n, name| {
+        first
+            .chars()
+            .zip(name.chars())
+            .take_while(|(a, b)| a == b)
+            .count()
+            .min(n)
+    });
+    (common > text.len()).then(|| first[..common].to_owned())
+}
+
+/// Runs the command line `line`, which starts with `/`.
+pub fn run(app: &mut App, line: &str) {
+    let (name, arg) = match line.split_once(char::is_whitespace) {
+        Some((n, a)) => (n, a.trim()),
+        None => (line, ""),
+    };
+    app.notice = None;
+    match name {
+        "/quit" | "/exit" => app.quit(),
+        "/help" => help(app),
+        "/model" => model(app, arg),
+        "/permissions" => permissions(app, arg),
+        "/cost" => cost(app),
+        "/stats" => stats(app),
+        "/status" => status(app),
+        "/clear" => clear(app),
+        "/compact" => app.transcript.aside_note(
+            "/compact is not available in this build: the conversation compacts by itself \
+             when its context nears the model's window",
+        ),
+        "/sandbox" => app.transcript.aside_note(
+            "/sandbox is not available: the sandbox is not available in this build, and \
+             settings that turn it on (sandbox.enabled: true) are refused at launch",
+        ),
+        _ => {
+            app.notice = Some(format!(
+                "unknown command {name}; /help lists the commands. Nothing was sent"
+            ));
+        }
+    }
+}
+
+fn notes(app: &mut App, lines: &[String]) {
+    for l in lines {
+        app.transcript.aside_note(l);
+    }
+}
+
+fn help(app: &mut App) {
+    let mut lines = vec!["commands:".to_owned()];
+    lines.extend(
+        COMMANDS
+            .iter()
+            .map(|(name, what)| format!("  {name:<13} {what}")),
+    );
+    lines.push(
+        "keys: Enter sends · Ctrl+J new line · Esc interrupts · Shift+Tab switches the mode · \
+         Ctrl+O shows tool output"
+            .into(),
+    );
+    notes(app, &lines);
+}
+
+/// The commands that need a session say so without one.
+fn no_session(app: &mut App) {
+    app.notice = Some("not available: the session has not started".into());
+}
+
+fn model(app: &mut App, arg: &str) {
+    let Some(ctl) = &mut app.ctl else {
+        return no_session(app);
+    };
+    if arg.is_empty() {
+        let line = format!(
+            "model: {} · /model NAME switches it from the next request",
+            ctl.model
+        );
+        app.transcript.aside_note(&line);
+        return;
+    }
+    let env = |var: &str| std::env::var(var).ok();
+    let next = match parse_model_ref(arg, &env) {
+        Ok(m) => m,
+        Err(e) => {
+            app.notice = Some(format!("not switched: {e}"));
+            return;
+        }
+    };
+    if next.provider != ctl.model.provider {
+        app.notice = Some(format!(
+            "not switched: {next} runs at another provider than the lead's ({}); start \
+             fusor with --model to change provider",
+            ctl.model.provider
+        ));
+        return;
+    }
+    if let Err(e) = ctl.switch.set(next.clone()) {
+        app.notice = Some(format!("not switched: {e}"));
+        return;
+    }
+    app.status.window = ctl
+        .switch
+        .prices()
+        .lookup_ref(&next)
+        .and_then(|p| p.context_window);
+    app.status.model.clone_from(&next.model);
+    let line = format!("model: switched to {next}, from the next request");
+    ctl.model = next;
+    app.transcript.aside_note(&line);
+}
+
+fn permissions(app: &mut App, arg: &str) {
+    if arg.is_empty() {
+        let line = format!(
+            "mode: {} · /permissions default, acceptEdits or plan switches it (Shift+Tab \
+             cycles them)",
+            app.status.mode.name()
+        );
+        app.transcript.aside_note(&line);
+        return;
+    }
+    match PermissionMode::parse(arg) {
+        Some(m) if CYCLE.contains(&m) => set_mode(app, m),
+        Some(m) => {
+            app.notice = Some(format!(
+                "not switched: {} can be set only on the command line (--permission-mode); \
+                 here use default, acceptEdits or plan",
+                m.name()
+            ));
+        }
+        None => {
+            app.notice = Some(format!(
+                "not switched: unknown mode {arg:?}; use default, acceptEdits or plan"
+            ));
+        }
+    }
+}
+
+/// Shift+Tab: the next of `default`, `acceptEdits` and `plan`; from a mode outside them,
+/// `default`.
+pub fn cycle_mode(app: &mut App) {
+    let at = CYCLE.iter().position(|m| *m == app.status.mode);
+    let next = at.map_or(PermissionMode::Default, |i| CYCLE[(i + 1) % CYCLE.len()]);
+    set_mode(app, next);
+}
+
+/// Switches the lead's mode from its next tool call, and later tasks' through the
+/// supervisor, which journals it.
+fn set_mode(app: &mut App, mode: PermissionMode) {
+    let Some(ctl) = &app.ctl else {
+        return no_session(app);
+    };
+    match &ctl.sup {
+        Some(sup) => sup.set_mode(mode),
+        None => {
+            let mut p = ctl.policy.clone();
+            p.mode = mode;
+            ctl.overlay.set_base(Some(p));
+        }
+    }
+    app.status.mode = mode;
+    app.transcript.aside_note(&format!("mode: {}", mode.name()));
+}
+
+fn cost(app: &mut App) {
+    let Some(ctl) = &app.ctl else {
+        return no_session(app);
+    };
+    let lines = vec![
+        format!("spend so far: {}", app.status.spend()),
+        (ctl.text.cost)(&ctl.store, &ctl.id, ctl.switch.prices()),
+        "an answer you interrupt is not counted: the provider reports a request's cost only \
+         when its answer finishes"
+            .into(),
+    ];
+    notes(app, &lines);
+}
+
+fn stats(app: &mut App) {
+    let Some(ctl) = &app.ctl else {
+        return no_session(app);
+    };
+    let text = (ctl.text.stats)(&ctl.store, &ctl.id, ctl.switch.prices());
+    let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    notes(app, &lines);
+}
+
+fn status(app: &mut App) {
+    let Some(ctl) = &app.ctl else {
+        return no_session(app);
+    };
+    let s = &app.status;
+    let window = s
+        .window
+        .map_or_else(String::new, |w| format!(" of {w} tokens"));
+    let mut lines = vec![
+        format!("session: {}", ctl.id),
+        format!("model: {} · effort {}", ctl.model, s.effort),
+        format!("{}{window}", s.context_use()),
+        format!("spend so far: {}", s.spend()),
+        format!("mode: {}", s.mode.name()),
+    ];
+    if s.mode == PermissionMode::Auto {
+        lines.push("auto reviewer: not available, asks come to you".into());
+    }
+    lines.push(format!(
+        "delegation: {}",
+        if s.delegating { "on" } else { "off" }
+    ));
+    lines.push(SANDBOX.into());
+    lines.push(format!(
+        "code goes to: {}",
+        (ctl.text.destinations)(&ctl.model, ctl.sidekick.as_ref())
+    ));
+    notes(app, &lines);
+}
+
+/// Ends this session as `/quit` would and has `fusor` start a new one (Ruling T12); refused
+/// while delegated tasks are live, which the new session could not see.
+fn clear(app: &mut App) {
+    let live = app.panel.live();
+    if live > 0 {
+        app.notice = Some(format!(
+            "not cleared: {live} task{} still running; wait for {} or /quit",
+            if live == 1 { " is" } else { "s are" },
+            if live == 1 { "it" } else { "them" },
+        ));
+        return;
+    }
+    app.cleared = true;
+    app.quit();
+}
+
+#[cfg(test)]
+mod tests;

@@ -39,8 +39,8 @@ use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
 use super::*;
+use crate::TuiLaunch;
 use crate::tests::{chat, end, env, has, launch, turn};
-use crate::{TuiLaunch, TuiText};
 
 const LEAD: &str = "claude-opus-5-5";
 const SIDEKICK: &str = "claude-haiku-5-5";
@@ -197,7 +197,7 @@ fn bare_app(
 ) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let mut a = crate::app::App::new(
-        "status".into(),
+        crate::status::Status::default(),
         None,
         tx,
         e.root.clone(),
@@ -595,13 +595,8 @@ async fn delegating(
         requests: Some(requests),
         sup: Some(sup.clone()),
         cancel,
-        text: TuiText {
-            describe: |o| format!("{o:?}"),
-            exit_code: |o| match o {
-                TurnOutcome::Completed { .. } => 0,
-                _ => 1,
-            },
-        },
+        sidekick: None,
+        text: crate::tests::test_text(),
     };
     (l, sup)
 }
@@ -1121,6 +1116,7 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
         input: json!({"command": "cargo test --workspace"}),
         decision: fusor_protocol::Decision::Allow,
         before: None,
+        existing: false,
     });
     for (i, l) in ["one", "two", "three", "four"].iter().enumerate() {
         if i > 0 {
@@ -1156,9 +1152,9 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     let all = s.join("\n");
     assert!(has(&s, "⋯ Bash  cargo test --workspace"), "{all}");
     assert!(has(&s, "+3 more"), "{all}");
-    // The editor scrolls to its cursor's line, above the status line.
-    let n = s.len();
-    assert!(s[n - 1].ends_with("· status"), "{all}");
+    // The editor scrolls to its cursor's line, above the status line's rows.
+    assert!(s[s.len() - 1].ends_with(crate::status::SANDBOX), "{all}");
+    let n = s.len() + 1 - a.status_rows(80).len();
     assert!(
         s[n - 2].ends_with("four") && s[n - 4].ends_with("two"),
         "{all}"
@@ -1179,5 +1175,5 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     assert!(has(&s, "  nestednested"), "{all}");
     assert!(has(&s, "(shown in full above)"), "{all}");
     assert!(has(&s, "[y] yes"), "{all}");
-    assert!(s[n - 1].ends_with("· status"), "{all}");
+    assert!(s[s.len() - 1].ends_with(crate::status::SANDBOX), "{all}");
 }

@@ -140,13 +140,22 @@ pub(crate) fn launch(
         requests: Some(requests),
         sup: None,
         cancel: CancellationToken::new(),
-        text: TuiText {
-            describe: |o| format!("{o:?}"),
-            exit_code: |o| match o {
-                TurnOutcome::Completed { .. } => 0,
-                _ => 1,
-            },
+        sidekick: None,
+        text: test_text(),
+    }
+}
+
+/// The text `fusor-code` passes, as stand-ins.
+pub(crate) fn test_text() -> TuiText {
+    TuiText {
+        describe: |o| format!("{o:?}"),
+        exit_code: |o| match o {
+            TurnOutcome::Completed { .. } => 0,
+            _ => 1,
         },
+        stats: |_, id, _| format!("stats for {id}\nmodel  input  output"),
+        cost: |_, _, _| "cost $0.01: lead anthropic:claude-opus-5-5 $0.01".into(),
+        destinations: |lead, _| format!("{} (lead {})", lead.provider, lead.model),
     }
 }
 
@@ -827,7 +836,7 @@ fn app(e: &Env) -> (App, mpsc::UnboundedReceiver<UserInput>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let history = History::load(Some(history_path(&e.base.join("fusor"), &e.root)));
     let app = App::new(
-        "status".into(),
+        crate::status::Status::default(),
         None,
         tx,
         e.root.clone(),
@@ -857,7 +866,7 @@ async fn queued_messages_that_resume_the_lead_keep_the_chat_busy() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let history = History::load(Some(history_path(&e.base.join("fusor"), &e.root)));
     let mut a = App::new(
-        "status".into(),
+        crate::status::Status::default(),
         None,
         tx,
         e.root.clone(),
@@ -906,7 +915,7 @@ fn send_now_as_the_turn_ends_is_answered() {
     let history = History::load(Some(history_path(&e.base.join("fusor"), &e.root)));
     let interrupt = Arc::new(fusor_agent::TurnInterrupt::new());
     let mut a = App::new(
-        "status".into(),
+        crate::status::Status::default(),
         None,
         tx,
         e.root.clone(),
@@ -1350,6 +1359,7 @@ fn call(id: &str, name: &str, input: serde_json::Value) -> LiveEvent {
         input,
         decision: fusor_protocol::Decision::Allow,
         before: None,
+        existing: false,
     }
 }
 
@@ -1411,7 +1421,7 @@ fn retry_resets_the_markdown_state() {
     let e = env();
     let (mut a, _rx) = app(&e);
     a.on_live(delta("```\ncode\n"));
-    a.on_live(LiveEvent::Retrying);
+    a.on_live(LiveEvent::Retrying(fusor_protocol::ErrorClass::Dropped));
     a.on_live(delta("plain\n"));
     let rows = rows_and_code(&mut a);
     assert_eq!(rows.last(), Some(&("plain".to_owned(), false)), "{rows:?}");

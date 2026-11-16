@@ -1581,7 +1581,7 @@ async fn live_events_stream_text_then_tool_then_turn_done() {
         ]
     );
     assert!(
-        matches!(&evs[6], LiveEvent::ToolCall { id, name, input, decision: Decision::Allow, before: None }
+        matches!(&evs[6], LiveEvent::ToolCall { id, name, input, decision: Decision::Allow, before: None, existing: false }
             if id == "t1" && name == "Read" && *input == read),
         "{:?}",
         evs[6]
@@ -1717,11 +1717,10 @@ async fn retried_request_sends_an_attempt_boundary() {
     assert_eq!(out, completed("ok"));
     let evs = drain(&mut rx);
     // The boundary comes once, just before the retried attempt streams its text.
-    assert_eq!(
-        evs[..2],
-        [LiveEvent::Retrying, LiveEvent::TextDelta("ok".into())]
-    );
-    let boundaries = evs.iter().filter(|e| **e == LiveEvent::Retrying).count();
+    // It says why the attempt failed, so the chat words its note by the class.
+    let retry = LiveEvent::Retrying(ErrorClass::Overloaded);
+    assert_eq!(evs[..2], [retry.clone(), LiveEvent::TextDelta("ok".into())]);
+    let boundaries = evs.iter().filter(|e| **e == retry).count();
     assert_eq!(boundaries, 1, "{evs:#?}");
 }
 
@@ -1772,7 +1771,8 @@ async fn lead_waits_through_a_known_reset() {
     // The wait is announced before the request is made again, then the attempt boundary.
     let at = |want: fn(&LiveEvent) -> bool| evs.iter().position(want).expect("sent");
     assert!(
-        at(|e| matches!(e, LiveEvent::RateLimitWait { .. })) < at(|e| *e == LiveEvent::Retrying),
+        at(|e| matches!(e, LiveEvent::RateLimitWait { .. }))
+            < at(|e| matches!(e, LiveEvent::Retrying(_))),
         "{evs:#?}"
     );
     let waits: Vec<_> = evs
@@ -1951,4 +1951,60 @@ async fn apply_patch_create_is_judged_as_write() {
         fs::read_to_string(e.root.join("src/old.rs")).unwrap(),
         "b\n"
     );
+}
+
+// ---- the lead's model switch (Ruling T11) ----
+
+const OTHER: &str = "claude-sonnet-5-5";
+
+#[tokio::test]
+async fn switched_model_is_used_from_the_next_request() {
+    let e = env();
+    let clock = Arc::new(FakeClock::new());
+    let (mut deps, fake, _) = deps_with(
+        &e,
+        vec![end("ok")],
+        policy(&e, PermissionMode::Default, true),
+        vec![],
+        None,
+        clock,
+    );
+    let mut cheaper = price();
+    cheaper.base.output = "1".parse().unwrap();
+    deps.prices.models.insert(OTHER.into(), cheaper.clone());
+    let mut s = Session::new(deps, cfg()).unwrap();
+    let other = ModelRef {
+        provider: ProviderId::Anthropic,
+        model: OTHER.into(),
+    };
+    // The handle a UI keeps while the session runs elsewhere.
+    s.model_switch().set(other).unwrap();
+    let out = s.run("hi".into(), CancellationToken::new()).await;
+    assert_eq!(out, completed("ok"));
+    assert_eq!(fake.requests()[0].model, OTHER);
+    // Logged and charged as the model that answered.
+    let turn = events(&e.store, s.id())
+        .into_iter()
+        .find_map(|ev| match ev {
+            LogEvent::ModelTurn {
+                model, cost_usd, ..
+            } => Some((model, cost_usd)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(turn, (OTHER.to_owned(), turn_cost(&cheaper, &usage(10))));
+}
+
+#[tokio::test]
+async fn switch_to_an_unpriced_model_is_refused() {
+    let e = env();
+    let (mut s, b) = session(&e, vec![end("ok")], cfg());
+    let unknown = ModelRef {
+        provider: ProviderId::Anthropic,
+        model: "claude-unknown-9".into(),
+    };
+    assert!(s.model_switch().set(unknown.clone()).is_err());
+    assert!(s.set_model(unknown).is_err());
+    s.run("hi".into(), CancellationToken::new()).await;
+    assert_eq!(b.fake.requests()[0].model, MODEL);
 }

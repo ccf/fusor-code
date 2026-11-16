@@ -705,7 +705,7 @@ fn stats_json(id: &SessionId, s: &Summary, prices: &PriceTable) -> Value {
     })
 }
 
-fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> String {
+pub(crate) fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,

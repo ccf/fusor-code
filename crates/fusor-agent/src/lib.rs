@@ -24,5 +24,6 @@ pub use prompt::{
 pub use rebuild::rebuild_requests;
 pub use scanning::{InputRefused, ScanningProvider, check_input};
 pub use session::{
-    CreatedSession, LeadConfig, Session, SessionDeps, SessionError, TurnOutcome, refused,
+    CreatedSession, LeadConfig, ModelSwitch, Session, SessionDeps, SessionError, TurnOutcome,
+    refused,
 };

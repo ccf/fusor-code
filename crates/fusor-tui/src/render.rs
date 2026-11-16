@@ -14,8 +14,33 @@ use crate::approvals::{asker_label, lasting_choice, subject};
 use crate::markdown::wrap_line;
 use crate::transcript::{Kind, Row};
 
-/// The live region's height, in rows.
-pub const LIVE_HEIGHT: u16 = 7;
+/// The live region's height, in rows: room for the status line's two rows (three on a
+/// narrow terminal) with the old five above it.
+pub const LIVE_HEIGHT: u16 = 8;
+
+/// The most rows the status line takes; past them it is cut.
+const STATUS_ROWS: usize = 3;
+
+/// The status line's rows at `width`, at most [`STATUS_ROWS`].
+fn status_rows(app: &App, width: u16) -> Vec<String> {
+    let mut rows = app.status_rows(width);
+    rows.truncate(STATUS_ROWS);
+    rows
+}
+
+/// How many rows the status line takes at `width`.
+pub fn status_height(app: &App, width: u16) -> u16 {
+    u16::try_from(status_rows(app, width).len()).unwrap_or(1)
+}
+
+/// Draws the status line's rows into `area`, dimmed.
+fn render_status(app: &App, frame: &mut Frame, area: Rect) {
+    let lines: Vec<Line> = status_rows(app, area.width)
+        .into_iter()
+        .map(|r| Line::styled(r, Style::new().add_modifier(Modifier::DIM)))
+        .collect();
+    Paragraph::new(lines).render(area, frame.buffer_mut());
+}
 
 const PROMPT: &str = "› ";
 
@@ -28,16 +53,18 @@ pub fn render(app: &App, frame: &mut Frame) {
     if area.height < 2 || area.width < 4 {
         return;
     }
+    // The status line's rows, leaving at least one for the editor.
+    let status_h = status_height(app, area.width).min(area.height - 1).max(1);
     let status = Rect {
-        y: area.bottom() - 1,
-        height: 1,
+        y: area.bottom() - status_h,
+        height: status_h,
         ..area
     };
     let text_lines: Vec<&str> = app.editor.text().split('\n').collect();
     let editor_rows = text_lines
         .len()
         .min(EDITOR_ROWS)
-        .min(usize::from(area.height - 1));
+        .min(usize::from(area.height - status_h));
     let editor = Rect {
         y: status.y - u16::try_from(editor_rows).unwrap_or(1),
         height: u16::try_from(editor_rows).unwrap_or(1),
@@ -65,14 +92,11 @@ pub fn render(app: &App, frame: &mut Frame) {
             frame,
             Rect {
                 y: area.y + panel_rows,
-                height: area.height - 1 - panel_rows,
+                height: area.height.saturating_sub(status_h + panel_rows),
                 ..area
             },
         );
-        frame.render_widget(
-            Line::styled(app.status_line(), Style::new().add_modifier(Modifier::DIM)),
-            status,
-        );
+        render_status(app, frame, status);
         return;
     }
 
@@ -101,6 +125,14 @@ pub fn render(app: &App, frame: &mut Frame) {
         for l in wrap(n, content.width) {
             lines.push(Line::styled(l, Style::new().fg(Color::Red)));
         }
+    }
+    // The commands that complete what is typed, nearest the editor.
+    for (name, what) in app.popup() {
+        let what = format!(" {what}");
+        lines.push(Line::from(vec![
+            Span::styled(format!("{name:<13}"), Style::new().fg(Color::Cyan)),
+            Span::styled(what, Style::new().add_modifier(Modifier::DIM)),
+        ]));
     }
     let skip = lines.len().saturating_sub(usize::from(content.height));
     let shown: Vec<Line> = lines.into_iter().skip(skip).collect();
@@ -153,10 +185,7 @@ pub fn render(app: &App, frame: &mut Frame) {
         }
     }
 
-    frame.render_widget(
-        Line::styled(app.status_line(), Style::new().add_modifier(Modifier::DIM)),
-        status,
-    );
+    render_status(app, frame, status);
 }
 
 /// One row's text after a `label` columns wide, scrolled sideways to keep `cursor` in view in

@@ -17,7 +17,9 @@ use crate::approvals::{
     ApprovalQueue, PAUSE, lasting_choice, quiet_long_enough, scope_for, subject, typing,
 };
 use crate::chat_inbox::{Steering, UserInput};
+use crate::commands::{self, Controls};
 use crate::editor::{Editor, History};
+use crate::status::{Status, pack};
 use crate::tool_rows::ToolRows;
 use crate::transcript::Transcript;
 
@@ -65,8 +67,12 @@ pub struct App {
     history: History,
     /// A quit was sent: the session ends at its next stop.
     pub quitting: bool,
-    /// The status line's fixed part: model, effort and delegation.
-    pub status: String,
+    /// The status line's facts: model, context, spend, mode, delegation and sandbox.
+    pub status: Status,
+    /// What the slash commands act on, once the session exists.
+    pub ctl: Option<Controls>,
+    /// `/clear` ended the session: `fusor` starts a new one (Ruling T12).
+    pub cleared: bool,
     /// The approval prompts, the oldest on screen.
     pub approvals: ApprovalQueue,
     /// How the person is answering the prompt on screen.
@@ -89,7 +95,7 @@ pub struct App {
 
 impl App {
     pub fn new(
-        status: String,
+        status: Status,
         scanner: Option<Arc<Scanner>>,
         user: mpsc::UnboundedSender<UserInput>,
         cwd: PathBuf,
@@ -113,6 +119,8 @@ impl App {
             history,
             quitting: false,
             status,
+            ctl: None,
+            cleared: false,
             approvals: ApprovalQueue::default(),
             prompt: PromptInput::default(),
             last_key: None,
@@ -185,6 +193,12 @@ impl App {
                 self.transcript.aside(rows);
             }
             KeyCode::Char(c) if !ctrl => self.editor.insert(c),
+            KeyCode::Tab => {
+                if let Some(t) = commands::complete(self.editor.text()) {
+                    self.editor.set(&t);
+                }
+            }
+            KeyCode::BackTab => commands::cycle_mode(self),
             // Where the terminal reports it.
             KeyCode::Enter if ctrl => self.send_now(),
             KeyCode::Enter => self.submit(),
@@ -485,18 +499,20 @@ impl App {
         match ev {
             LiveEvent::TextDelta(t) => self.transcript.delta(&t),
             LiveEvent::BlockDone => self.transcript.block_done(),
-            LiveEvent::Retrying => self.transcript.retrying(),
+            LiveEvent::Retrying(class) => self.transcript.retrying(&class),
             LiveEvent::ToolCall {
                 id,
                 name,
                 input,
                 decision,
                 before,
+                existing,
             } => {
                 self.transcript.block_done();
                 // An asked file change's prompt showed its diff.
                 let asked = matches!(decision, Decision::Ask { .. });
-                self.tools.call(&id, &name, input, before, asked, &self.cwd);
+                self.tools
+                    .call(&id, &name, input, (before, existing), asked, &self.cwd);
             }
             LiveEvent::ToolResult {
                 id,
@@ -506,7 +522,10 @@ impl App {
                 let rows = self.tools.result(&id, is_error, &content);
                 self.transcript.rows(rows);
             }
-            LiveEvent::TurnDone { .. } => self.transcript.attempt_done(),
+            LiveEvent::TurnDone { usage, .. } => {
+                self.status.context = Some(usage.prompt_tokens());
+                self.transcript.attempt_done();
+            }
             // "Would stop here": the lead is idle unless a message is already waiting for it.
             // Nothing is drawn for the pause itself, since most pauses end the run at once.
             LiveEvent::Paused(Pause::EndTurn) => {
@@ -632,18 +651,10 @@ impl App {
             return None;
         }
         if text.starts_with('/') {
-            match text.as_str() {
-                "/quit" | "/exit" => {
-                    self.editor.take();
-                    self.quit();
-                }
-                _ => {
-                    let name = text.split_whitespace().next().unwrap_or(&text);
-                    self.notice = Some(format!(
-                        "unknown command {name}; /quit is the only command in this build"
-                    ));
-                }
-            }
+            // A command, never a message: it goes into the history, so Up recalls it.
+            self.editor.take();
+            self.history.push(&text);
+            commands::run(self, &text);
             return None;
         }
         if self.quitting {
@@ -662,7 +673,7 @@ impl App {
 
     /// Ends the session at its next stop. Messages still queued for the lead are dropped,
     /// and the transcript says so.
-    fn quit(&mut self) {
+    pub(crate) fn quit(&mut self) {
         if self.quitting {
             return;
         }
@@ -694,8 +705,34 @@ impl App {
         self.guard = None;
     }
 
-    /// The status line's text.
+    /// The commands the popup offers for what is typed, while no prompt is on screen.
+    pub fn popup(&self) -> Vec<(&'static str, &'static str)> {
+        if self.approvals.current().is_some() {
+            return Vec::new();
+        }
+        commands::popup(self.editor.text())
+    }
+
+    /// The status line's text, on one row.
+    #[cfg(test)]
     pub fn status_line(&self) -> String {
+        self.status_parts().join(" · ")
+    }
+
+    /// The status line in rows of at most `width` columns, broken between its parts.
+    pub fn status_rows(&self, width: u16) -> Vec<String> {
+        pack(&self.status_parts(), usize::from(width))
+    }
+
+    /// What the chat is doing, then the session's facts.
+    fn status_parts(&self) -> Vec<String> {
+        let mut parts = vec![self.state()];
+        parts.extend(self.status.facts());
+        parts
+    }
+
+    /// What the chat is doing, or the keys of the prompt on screen.
+    fn state(&self) -> String {
         if self.approvals.current().is_some() {
             let keys = match self.prompt {
                 _ if self.guarded(Instant::now()) => "(keys active in a moment)",
@@ -706,16 +743,16 @@ impl App {
                     "don't ask again: Enter sends · Tab changes the scope · Esc goes back"
                 }
             };
-            return format!("{keys} · {}", self.status);
+            return keys.to_owned();
         }
         let state = match (self.quitting, self.busy) {
             (true, true) => "quitting after this turn",
             (true, false) => "quitting",
             (false, true) if self.interrupting => "interrupting…",
             (false, true) => "working (Esc or Ctrl+C interrupts · Enter queues)",
-            (false, false) => "ready (/quit to quit)",
+            (false, false) => "ready (/help for commands)",
         };
-        format!("{state} · {}", self.status)
+        state.to_owned()
     }
 }
 

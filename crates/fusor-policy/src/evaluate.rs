@@ -60,6 +60,18 @@ impl PermissionMode {
             .map(|(_, m)| m)
     }
 
+    /// The mode's name as settings and `--permission-mode` write it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::AcceptEdits => "acceptEdits",
+            Self::Plan => "plan",
+            Self::Auto => "auto",
+            Self::DontAsk => "dontAsk",
+            Self::BypassPermissions => "bypassPermissions",
+        }
+    }
+
     /// The mode a setting names, or `Default` when it is unset or not a mode.
     pub fn from_setting(s: Option<&str>) -> Self {
         s.and_then(Self::parse).unwrap_or(Self::Default)

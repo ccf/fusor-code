@@ -305,6 +305,35 @@ impl From<PriceError> for SessionError {
     }
 }
 
+/// A handle that switches a running session's model from its next request (Ruling T11), for
+/// a UI that does not own the session while it runs. A model with no price is refused, as
+/// at launch. The model must be one the session's provider serves: the session keeps its
+/// provider.
+#[derive(Clone)]
+pub struct ModelSwitch {
+    prices: Arc<PriceTable>,
+    next: Arc<Mutex<Option<(ModelRef, ModelPrice)>>>,
+}
+
+impl ModelSwitch {
+    /// Sets the model the next request uses, or refuses one with no price and changes
+    /// nothing.
+    pub fn set(&self, model: ModelRef) -> Result<(), PriceError> {
+        let price = self.prices.require_ref(&model)?.clone();
+        *self.next.lock().unwrap_or_else(|e| e.into_inner()) = Some((model, price));
+        Ok(())
+    }
+
+    /// The price table models are priced from.
+    pub fn prices(&self) -> &PriceTable {
+        &self.prices
+    }
+
+    fn take(&self) -> Option<(ModelRef, ModelPrice)> {
+        self.next.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
 /// A lead session. It holds the session's live lock until it and every tool context drop.
 pub struct Session {
     provider: Arc<dyn Provider>,
@@ -312,6 +341,8 @@ pub struct Session {
     policy: Policy,
     store: Arc<SessionStore>,
     price: ModelPrice,
+    /// A model switch waiting for the next request.
+    switch: ModelSwitch,
     on_demand: Option<OnDemand>,
     fs: Arc<dyn ReadFs + Send + Sync>,
     groups: Arc<ProcessGroups>,
@@ -439,6 +470,10 @@ impl Session {
             policy: deps.policy,
             store: deps.store,
             price,
+            switch: ModelSwitch {
+                prices: Arc::new(deps.prices),
+                next: Arc::default(),
+            },
             on_demand: deps.on_demand,
             // `vars()` panics on an entry that is not UTF-8; such entries are skipped, as
             // at launch.
@@ -503,6 +538,27 @@ impl Session {
     /// here (Ruling 69).
     pub fn stored(&self) -> &Arc<StoredBlobs> {
         &self.stored
+    }
+
+    /// Switches the model from the next request; a model with no price is refused and
+    /// changes nothing (Ruling T11).
+    pub fn set_model(&mut self, model: ModelRef) -> Result<(), PriceError> {
+        self.switch.set(model)?;
+        self.apply_switch();
+        Ok(())
+    }
+
+    /// A handle that switches this session's model from its next request while it runs.
+    pub fn model_switch(&self) -> ModelSwitch {
+        self.switch.clone()
+    }
+
+    /// Takes up a waiting model switch, before a request is built.
+    fn apply_switch(&mut self) {
+        if let Some((model, price)) = self.switch.take() {
+            self.cfg.model = model;
+            self.price = price;
+        }
     }
 
     /// This session's own spend so far in USD: the sum of every billed attempt's cost. Its
@@ -633,6 +689,7 @@ impl Session {
                 }
             }
             self.flush()?;
+            self.apply_switch();
             if !resent
                 && !self.compact_failed
                 && self
@@ -670,6 +727,8 @@ impl Session {
             // Rate-limit waits so far, as `with_retries` counts them, so each wait it
             // will make is announced once.
             let mut waits = RateLimitWaits::default();
+            // The last failed attempt's class, which the retry's boundary event carries.
+            let failed: Mutex<Option<ErrorClass>> = Mutex::new(None);
             let turn = self.turn.clone();
             let sent = {
                 let (store, lock, price, spend, meter, scanner, live) = (
@@ -692,6 +751,7 @@ impl Session {
                         halted = Some(Halt::Budget);
                         return ControlFlow::Break(());
                     }
+                    *failed.lock().unwrap_or_else(|p| p.into_inner()) = Some(e.class.clone());
                     if let Some(u) = &e.usage {
                         let cost = turn_cost(price, u);
                         *spend += cost;
@@ -749,6 +809,7 @@ impl Session {
                 let provider = self.provider.as_ref();
                 let req = &req;
                 let gated = &gated;
+                let failed = &failed;
                 let mut attempts = 0u32;
                 let send = with_retries(&self.cfg.retry, self.clock.as_ref(), on_attempt, || {
                     let stop = meter.exhausted();
@@ -758,7 +819,12 @@ impl Session {
                         && !stop
                         && let Some(live) = live
                     {
-                        let _ = live.send(LiveEvent::Retrying);
+                        let class = failed
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone()
+                            .unwrap_or(ErrorClass::Dropped);
+                        let _ = live.send(LiveEvent::Retrying(class));
                     }
                     async move {
                         if stop {
@@ -1563,30 +1629,39 @@ impl Session {
             decision: decision.clone(),
         })?;
         // Read only for a live view, and only for a call that may run.
-        let before = (self.live.is_some() && !matches!(decision, Decision::Deny { .. }))
-            .then(|| self.file_before(name, input))
-            .flatten();
+        let (before, existing) =
+            if self.live.is_some() && !matches!(decision, Decision::Deny { .. }) {
+                self.file_before(name, input)
+            } else {
+                (None, false)
+            };
         self.show(LiveEvent::ToolCall {
             id: id.to_owned(),
             name: name.to_owned(),
             input: input.clone(),
             decision,
             before,
+            existing,
         });
         Ok(())
     }
 
     /// The text of the file a file-changing call acts on, read before it runs, so a live
-    /// view can show what the call changed.
-    fn file_before(&self, name: &str, input: &Value) -> Option<String> {
+    /// view can show what the call changed, and whether that file exists as a regular file
+    /// (its text may still be too large to read).
+    fn file_before(&self, name: &str, input: &Value) -> (Option<String>, bool) {
         let key = match name {
             "Write" | "Edit" => "file_path",
             "apply_patch" => "path",
-            _ => return None,
+            _ => return (None, false),
         };
-        let p = input.get(key).and_then(Value::as_str)?;
+        let Some(p) = input.get(key).and_then(Value::as_str) else {
+            return (None, false);
+        };
+        let path = guard(&self.ctx.cwd).join(p);
+        let existing = std::fs::metadata(&path).is_ok_and(|m| m.is_file());
         // Bounded, and never a FIFO or device, which the tool would refuse anyway.
-        fusor_tools::file_before(&guard(&self.ctx.cwd).join(p))
+        (fusor_tools::file_before(&path), existing)
     }
 
     /// Redacts `message`, then logs it as sent and appends it to history. Every text and

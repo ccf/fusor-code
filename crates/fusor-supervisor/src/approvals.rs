@@ -463,6 +463,27 @@ impl Supervisor {
         ))
     }
 
+    /// The permission mode the lead and the tasks started next run under.
+    pub fn mode(&self) -> fusor_policy::PermissionMode {
+        lock(&self.base_policy).mode
+    }
+
+    /// Switches the permission mode (Ruling T11): the lead's from its next tool call, through
+    /// its overlay, and that of tasks started afterwards; tasks already running keep theirs.
+    /// Journalled as `ModeChanged`, and kept by every later rebuild, which pins the base
+    /// policy's mode.
+    pub fn set_mode(&self, mode: fusor_policy::PermissionMode) {
+        let policy = {
+            let mut base = lock(&self.base_policy);
+            base.mode = mode;
+            base.clone()
+        };
+        self.lead_overlay.set_base(Some(policy));
+        let _ = self.journal(&JournalEntry::ModeChanged {
+            mode: mode.name().to_owned(),
+        });
+    }
+
     /// A rebuilt policy keeps how the run approves: the session's `unattended` flag and
     /// permission mode overwrite what the files now say, so a settings edit can neither turn
     /// a run unattended nor widen its mode mid-session, and does not stop later rebuilds

@@ -1757,3 +1757,37 @@ async fn a_sidekick_grant_for_its_task_stays_with_the_task() {
     run_edit(&h).await;
     assert_eq!(approver.asked().len(), 2);
 }
+
+/// `/permissions` (Ruling T11): the switch is journalled, the lead's next call and tasks
+/// started afterwards run under the new mode, and a policy rebuild keeps it.
+#[tokio::test(flavor = "multi_thread")]
+async fn permissions_switch_is_journalled_and_pinned() {
+    use fusor_policy::PermissionMode;
+    let h = reloading(true, Limits::default()).await;
+    assert_eq!(h.sup.mode(), PermissionMode::Default);
+    h.sup.set_mode(PermissionMode::AcceptEdits);
+    assert!(
+        h.journal().contains(&JournalEntry::ModeChanged {
+            mode: "acceptEdits".into()
+        }),
+        "{:?}",
+        h.journal()
+    );
+    assert_eq!(h.sup.mode(), PermissionMode::AcceptEdits);
+    // The lead's next call.
+    assert_eq!(
+        h.overlay.apply(&h.policy, None).mode,
+        PermissionMode::AcceptEdits
+    );
+    // A policy file changes: the rebuild pins the mode the person chose.
+    write_settings(&settings(&h), &[&format!("Bash({SECRET})")]);
+    let point = h.inbox.at_safe_point().await;
+    let ev: String = point.events.iter().map(|e| e.text.clone()).collect();
+    assert!(ev.contains("kind=\"policy_changed\""), "{ev}");
+    assert_eq!(rebuilds(&h).len(), 1);
+    assert_eq!(h.sup.mode(), PermissionMode::AcceptEdits);
+    assert_eq!(
+        h.overlay.apply(&h.policy, None).mode,
+        PermissionMode::AcceptEdits
+    );
+}
