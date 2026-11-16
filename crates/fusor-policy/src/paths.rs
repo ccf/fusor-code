@@ -804,12 +804,155 @@ pub fn resolve_links(p: &Path) -> Option<PathBuf> {
     walk_links(p).real
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The file-system calls this thread's path checks have made, so a test can pin what
+    /// a check costs without timing it.
+    pub(crate) static FS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one file-system call in [`FS_CALLS`] (in tests only).
+pub(crate) fn count_fs_call() {
+    #[cfg(test)]
+    FS_CALLS.with(|c| c.set(c.get() + 1));
+}
+
+/// `std::fs::symlink_metadata`, counted.
+pub(crate) fn lstat(p: &Path) -> std::io::Result<std::fs::Metadata> {
+    count_fs_call();
+    std::fs::symlink_metadata(p)
+}
+
 /// What resolving a path's links found.
 struct Walk {
     /// The path with every link resolved, or `None` for a loop or an unreadable link.
     real: Option<PathBuf>,
     /// Some link on the way had a target with a `..` segment.
     parent_target: bool,
+    /// The components it looked at, link targets' included: one `lstat` each.
+    steps: usize,
+}
+
+/// A path resolved once, as [`forms`], [`has_unresolved_link`] and [`in_git_dir`] would
+/// read it, so a check of each entry below it costs at most a couple of file-system
+/// calls rather than a walk of the whole path (Task 12b review round 2).
+pub(crate) struct Place {
+    /// The path as given, joined but not normalized.
+    written: PathBuf,
+    lexical: PathBuf,
+    /// With its links resolved; `None` for a loop or an unreadable link.
+    real: Option<PathBuf>,
+    /// Some link on the way had a target with a `..` segment.
+    parent_target: bool,
+    /// For each of [`Self::forms`], whether a directory above it looks like a git
+    /// directory.
+    above: Vec<bool>,
+    /// For each form, whether it looks like a git directory itself: read when an entry
+    /// below it is first resolved.
+    is_git: std::cell::OnceCell<Vec<bool>>,
+}
+
+impl Place {
+    /// `p` resolved, and the file-system calls that took, about one per component of
+    /// each form and of its links' targets.
+    pub(crate) fn new(p: &Path) -> (Self, usize) {
+        let walk = walk_links(p);
+        let mut place = Self {
+            written: p.to_path_buf(),
+            lexical: normalize(p),
+            real: walk.real,
+            parent_target: walk.parent_target,
+            above: Vec::new(),
+            is_git: std::cell::OnceCell::new(),
+        };
+        let mut steps = walk.steps;
+        if !place.unresolved() {
+            place.above = place
+                .forms()
+                .iter()
+                .map(|f| {
+                    steps += f.ancestors().count();
+                    f.ancestors().skip(1).any(looks_like_git_dir)
+                })
+                .collect();
+        }
+        (place, steps)
+    }
+
+    pub(crate) fn written(&self) -> &Path {
+        &self.written
+    }
+
+    /// As [`has_unresolved_link`].
+    pub(crate) fn unresolved(&self) -> bool {
+        self.real.is_none() || self.parent_target
+    }
+
+    /// As [`forms`].
+    pub(crate) fn forms(&self) -> Vec<PathBuf> {
+        let mut out = vec![self.lexical.clone()];
+        if let Some(real) = &self.real
+            && *real != self.lexical
+        {
+            out.push(real.clone());
+        }
+        out
+    }
+
+    /// As [`in_git_dir`] of the form `f`, which is `self.forms()[i]`.
+    pub(crate) fn in_git_dir(&self, i: usize, f: &Path) -> bool {
+        self.above.get(i).copied().unwrap_or(true) || git_dir_name(f)
+    }
+
+    /// The entry `name` (one plain component) below `self`, and the file-system calls
+    /// that took; `link` says whether it is a symlink, when its directory listing told.
+    /// `None` when it is a link: where it leads is not known from `self`, and
+    /// [`Self::new`] resolves it.
+    pub(crate) fn child(
+        &self,
+        name: &std::ffi::OsStr,
+        link: Option<bool>,
+    ) -> Option<(Self, usize)> {
+        let mut calls = 0;
+        let place = |above| Self {
+            written: self.written.join(name),
+            lexical: self.lexical.join(name),
+            real: self.real.as_ref().map(|r| r.join(name)),
+            parent_target: self.parent_target,
+            above,
+            is_git: std::cell::OnceCell::new(),
+        };
+        // Below a link that cannot be resolved nothing is read: the entry is unresolved
+        // too.
+        if self.unresolved() {
+            return Some((place(Vec::new()), 0));
+        }
+        let link = link.unwrap_or_else(|| {
+            calls += 1;
+            self.real
+                .as_ref()
+                .is_some_and(|r| lstat(&r.join(name)).is_ok_and(|m| m.file_type().is_symlink()))
+        });
+        if link {
+            return None;
+        }
+        let is_git = self.is_git.get_or_init(|| {
+            self.forms()
+                .iter()
+                .map(|f| {
+                    calls += 1;
+                    looks_like_git_dir(f)
+                })
+                .collect()
+        });
+        let above = self
+            .above
+            .iter()
+            .zip(is_git)
+            .map(|(&above, &is_git)| above || is_git)
+            .collect();
+        Some((place(above), calls))
+    }
 }
 
 /// `p` resolved one component at a time as the kernel would: each symlink is read and its
@@ -825,6 +968,7 @@ fn walk_links(p: &Path) -> Walk {
     let mut real = PathBuf::from("/");
     let mut hops = 0;
     let mut parent_target = false;
+    let mut steps = 0;
     while let Some(c) = pending.pop() {
         if c == "." {
             continue;
@@ -833,15 +977,18 @@ fn walk_links(p: &Path) -> Walk {
             real.pop();
             continue;
         }
+        steps += 1;
         let next = real.join(&c);
-        if std::fs::symlink_metadata(&next).is_ok_and(|m| m.file_type().is_symlink()) {
+        if lstat(&next).is_ok_and(|m| m.file_type().is_symlink()) {
             hops += 1;
+            count_fs_call();
             let target = match std::fs::read_link(&next) {
                 Ok(target) if hops <= 40 => target,
                 _ => {
                     return Walk {
                         real: None,
                         parent_target,
+                        steps,
                     };
                 }
             };
@@ -863,6 +1010,7 @@ fn walk_links(p: &Path) -> Walk {
     Walk {
         real: Some(real),
         parent_target,
+        steps,
     }
 }
 
@@ -1301,7 +1449,7 @@ pub(crate) fn hooks_paths(project_root: &Path, home: &Path) -> Vec<PathBuf> {
 /// any kind (a file or a symlink, dangling included) beside any of `objects`, `refs`,
 /// `commondir` or `gitdir` (any kind, links included).
 pub(crate) fn looks_like_git_dir(dir: &Path) -> bool {
-    let exists = |name: &str| std::fs::symlink_metadata(dir.join(name)).is_ok();
+    let exists = |name: &str| lstat(&dir.join(name)).is_ok();
     exists("HEAD")
         && ["objects", "refs", "commondir", "gitdir"]
             .iter()
@@ -1323,12 +1471,20 @@ const GIT_DIR_FILES: &[&str] = &[
 /// `commondir`, `gitdir`, `config.worktree` or `packed-refs` anywhere, a `config` beside
 /// a `HEAD`, `objects` or `refs` entry, or anything under a directory that looks like a git directory. git
 /// discovers such a directory and runs what its config names (`core.fsmonitor`, hooks).
+/// The protected check reads it through [`Place::in_git_dir`]; this whole-path form is
+/// what that is tested against.
+#[cfg(test)]
 pub(crate) fn in_git_dir(path: &Path) -> bool {
+    git_dir_name(path) || path.ancestors().skip(1).any(looks_like_git_dir)
+}
+
+/// The part of [`in_git_dir`] the path's name and its directory's entries decide.
+fn git_dir_name(path: &Path) -> bool {
     // A `HEAD` entry, or `objects`/`refs`, beside it: the rest can be written next.
     let has_head = |d: &Path| {
         ["HEAD", "objects", "refs"]
             .iter()
-            .any(|n| std::fs::symlink_metadata(d.join(n)).is_ok())
+            .any(|n| lstat(&d.join(n)).is_ok())
     };
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
     if name.as_deref().is_some_and(|n| {
@@ -1338,12 +1494,8 @@ pub(crate) fn in_git_dir(path: &Path) -> bool {
     }) {
         return true;
     }
-    if name.is_some_and(|n| fold_forms(&n).iter().any(|f| f == "config"))
+    name.is_some_and(|n| fold_forms(&n).iter().any(|f| f == "config"))
         && path.parent().is_some_and(has_head)
-    {
-        return true;
-    }
-    path.ancestors().skip(1).any(looks_like_git_dir)
 }
 
 /// Whether git, run in `dir`, would treat it as a repository it was not meant to find: a
@@ -1375,6 +1527,72 @@ pub(crate) fn configured_remotes(project_root: &Path) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    // Task 12b review round 2: an entry resolved from its directory's [`Place`] reads as
+    // the whole-path functions read it, through links, loops, `..` targets and git
+    // directories alike.
+    #[test]
+    fn a_place_entry_reads_as_its_whole_path() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        std::fs::create_dir_all(t.join("a/b")).unwrap();
+        std::fs::create_dir_all(t.join("g/objects")).unwrap();
+        std::fs::write(t.join("g/HEAD"), "").unwrap();
+        std::fs::create_dir_all(t.join("g/sub")).unwrap();
+        std::fs::create_dir_all(t.join("h")).unwrap();
+        std::fs::write(t.join("h/HEAD"), "").unwrap();
+        symlink(t.join("a"), t.join("to_a")).unwrap();
+        symlink("../a", t.join("a/b/up")).unwrap();
+        symlink("loop", t.join("loop")).unwrap();
+        symlink(t.join("g"), t.join("to_g")).unwrap();
+        for d in [
+            t,
+            &t.join("a"),
+            &t.join("a/b"),
+            &t.join("g"),
+            &t.join("g/sub"),
+            &t.join("h"),
+        ] {
+            for n in ["config", "HEAD"] {
+                let _ = std::fs::write(d.join(n), "");
+            }
+        }
+        let dirs = [
+            "", "a", "a/b", "to_a", "to_a/b", "a/b/up", "loop", "g", "g/sub", "to_g", "to_g/sub",
+            "h", "a/../g", "missing",
+        ];
+        let names = [
+            "a", "b", "up", "to_a", "loop", "config", "HEAD", "sub", "objects", "missing", "g",
+        ];
+        for d in dirs {
+            let dir = t.join(d);
+            let (place, _) = super::Place::new(&dir);
+            for n in names {
+                let path = dir.join(n);
+                let name = std::ffi::OsStr::new(n);
+                let (entry, _) = place
+                    .child(name, None)
+                    .unwrap_or_else(|| super::Place::new(&path));
+                let forms = super::forms(&path);
+                assert_eq!(entry.forms(), forms, "{d}/{n}");
+                assert_eq!(
+                    entry.unresolved(),
+                    super::has_unresolved_link(&path),
+                    "{d}/{n}"
+                );
+                if !entry.unresolved() {
+                    for (i, f) in forms.iter().enumerate() {
+                        assert_eq!(
+                            entry.in_git_dir(i, f),
+                            super::in_git_dir(f),
+                            "{d}/{n}: {f:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn every_home_secret_path_is_a_secret_path() {
         let home = Path::new("/home/u");

@@ -12,9 +12,9 @@ use serde_json::Value;
 use crate::denied::{denied_class, git_args, is_denied_tool};
 use crate::lexer::lex;
 use crate::paths::{
-    ComponentGlob, FOLDS, ListedScan, configured_remotes, embedded_git_dir, expand_braces,
-    expand_home, file_negates_secret, fold_path, forms, glob_may_hit_secret, global_excludes,
-    has_broken_link, has_glob, has_unresolved_link, holds_secret, hooks_paths, in_git_dir,
+    ComponentGlob, FOLDS, ListedScan, Place, configured_remotes, count_fs_call, embedded_git_dir,
+    expand_braces, expand_home, file_negates_secret, fold_path, forms, glob_may_hit_secret,
+    global_excludes, has_broken_link, has_glob, has_unresolved_link, holds_secret, hooks_paths,
     is_protected_path, is_secret_path, looks_like_git_dir, negates_ignore, normalize, resolve,
     scan_for_listed, scan_for_secrets,
 };
@@ -222,9 +222,12 @@ struct Ctx<'a> {
     /// The entries and matching work the call's glob expansions for the `.fusorignore`
     /// check have done so far.
     glob_spent: std::cell::Cell<GlobBudget>,
-    /// The entries and matching work the call's protected-path check has done so far, in
-    /// its glob expansions and its reads of target directories (Task 12b).
-    protect_spent: std::cell::Cell<GlobBudget>,
+    /// The file-system work the call's protected-path check has done so far
+    /// ([`Self::charge_protected`]), and the most it may do.
+    protect_work: std::cell::Cell<usize>,
+    protect_bound: usize,
+    /// The matching work its glob expansions have done so far, against [`GLOB_WORK`].
+    protect_matching: std::cell::Cell<usize>,
     /// The answers the protected-path check has given in this call, by glob pattern (and
     /// whether the leading-dot rule held) and by directory: both parsers' readings of a
     /// line name the same targets, and a repeat costs nothing.
@@ -253,7 +256,9 @@ impl<'a> Ctx<'a> {
             },
             extra: p.extra_write_roots.iter().flat_map(|r| forms(r)).collect(),
             glob_spent: std::cell::Cell::default(),
-            protect_spent: std::cell::Cell::default(),
+            protect_work: std::cell::Cell::default(),
+            protect_bound: PROTECT_CALL_WORK,
+            protect_matching: std::cell::Cell::default(),
             globs_protected: std::cell::RefCell::default(),
             dirs_protected: std::cell::RefCell::default(),
         }
@@ -554,9 +559,18 @@ impl<'a> Ctx<'a> {
         }) || has_broken_link(dir)
     }
 
+    /// Whether writing `path` (joined but not normalized) changes a protected path. Its
+    /// walk is charged against the call's bound; past it, it counts as protected.
     fn is_protected(&self, path: &Path) -> bool {
-        has_unresolved_link(path)
-            || forms(path).iter().any(|f| {
+        let (place, work) = Place::new(path);
+        !self.charge_protected(work) || self.place_protected(&place)
+    }
+
+    /// [`Self::is_protected`] of a resolved place: it reads nothing more, except whether
+    /// a `config` entry sits beside a `HEAD`.
+    fn place_protected(&self, place: &Place) -> bool {
+        place.unresolved()
+            || place.forms().iter().enumerate().any(|(i, f)| {
                 self.roots
                     .iter()
                     .any(|r| self.fusor_dirs.iter().any(|d| is_protected_path(f, r, d)))
@@ -565,7 +579,7 @@ impl<'a> Ctx<'a> {
                             .iter()
                             .any(|&g| fold_path(f, g).starts_with(fold_path(h, g)))
                     })
-                    || in_git_dir(f)
+                    || place.in_git_dir(i, f)
             })
     }
 
@@ -602,33 +616,47 @@ impl<'a> Ctx<'a> {
             .filter(|c| **c != Component::CurDir)
             .map(|c| c.as_os_str().to_string_lossy().into_owned())
             .collect();
-        self.expand_protected(&prefix, &rest, dot_rule)
+        let (prefix, work) = Place::new(&prefix);
+        if !self.charge_protected(work) {
+            return true;
+        }
+        self.expand_protected(&prefix, &rest, None, dot_rule)
             .unwrap_or(true)
     }
 
-    /// Charges one directory entry the protected-path check reads against the bound every
-    /// target and working directory of the call shares ([`PROTECT_CALL_ENTRIES`]; the
-    /// glob matching it does shares [`GLOB_WORK`] the same way); false once the call is
-    /// past it.
-    fn charge_protected(&self) -> bool {
-        let spent = self.protect_spent.get();
-        self.protect_spent.set(GlobBudget {
-            entries: spent.entries + 1,
-            ..spent
-        });
-        spent.entries < PROTECT_CALL_ENTRIES
+    /// Charges `work` file-system calls of the protected-path check against the bound
+    /// every target and working directory of the call shares ([`PROTECT_CALL_WORK`]):
+    /// one for each directory entry read or directory listed, and one for each path
+    /// component a path's resolution walks. False once the call is past it.
+    fn charge_protected(&self, work: usize) -> bool {
+        let spent = self.protect_work.get().saturating_add(work);
+        self.protect_work.set(spent);
+        spent <= self.protect_bound
     }
 
     /// Whether some path `rest` matches below `dir` is protected; `None` when that cannot
-    /// be known within the bound.
-    fn expand_protected(&self, dir: &Path, rest: &[String], dot_rule: bool) -> Option<bool> {
+    /// be known within the bound. `kind` is `dir`'s file type, when its listing told.
+    fn expand_protected(
+        &self,
+        dir: &Place,
+        rest: &[String],
+        kind: Option<std::fs::FileType>,
+        dot_rule: bool,
+    ) -> Option<bool> {
         let Some((head, tail)) = rest.split_first() else {
-            return Some(self.is_protected(dir) || self.dir_holds_protected(dir));
+            // Only a directory, or a link that may lead to one, holds entries.
+            let listable = kind.is_none_or(|k| k.is_dir() || k.is_symlink());
+            return Some(
+                self.place_protected(dir) || (listable && self.place_holds_protected(dir)),
+            );
         };
         if !has_glob(head) {
-            return self.expand_protected(&dir.join(head), tail, dot_rule);
+            let name = std::ffi::OsStr::new(head);
+            let next = self.entry(dir, name, None)?;
+            return self.expand_protected(&next, tail, None, dot_rule);
         }
-        let list = match std::fs::read_dir(dir) {
+        count_fs_call();
+        let list = match std::fs::read_dir(dir.written()) {
             Ok(list) => list,
             Err(e)
                 if matches!(
@@ -640,53 +668,91 @@ impl<'a> Ctx<'a> {
             }
             Err(_) => return None,
         };
+        if !self.charge_protected(1) {
+            return None;
+        }
         let mut glob = ComponentGlob::new(head);
         for entry in list {
             let entry = entry.ok()?;
-            if !self.charge_protected() {
+            if !self.charge_protected(1) {
                 return None;
             }
             let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if dot_rule && name.starts_with('.') && !head.starts_with('.') {
+            let text = name.to_string_lossy();
+            if dot_rule && text.starts_with('.') && !head.starts_with('.') {
                 continue;
             }
             // The matching work is counted against the call's bound too.
-            let mut spent = self.protect_spent.get();
-            let matched = glob.matches_within(&name, true, &mut spent.work, GLOB_WORK);
-            self.protect_spent.set(spent);
+            let mut work = self.protect_matching.get();
+            let matched = glob.matches_within(&text, true, &mut work, GLOB_WORK);
+            self.protect_matching.set(work);
             if !matched? {
                 continue;
             }
-            let path = entry.path();
-            if (tail.is_empty() || path.is_dir()) && self.expand_protected(&path, tail, dot_rule)? {
+            let kind = entry.file_type().ok();
+            let next = self.entry(dir, &name, kind.map(|k| k.is_symlink()))?;
+            let enters = || match kind {
+                Some(k) if k.is_dir() => true,
+                Some(k) if !k.is_symlink() => false,
+                _ => {
+                    count_fs_call();
+                    entry.path().is_dir()
+                }
+            };
+            if (tail.is_empty() || enters())
+                && self.expand_protected(&next, tail, kind, dot_rule)?
+            {
                 return Some(true);
             }
         }
         Some(false)
     }
 
+    /// The entry `name` below `dir`, resolved; a link is resolved in full. `None` once
+    /// the call is past its bound.
+    fn entry(&self, dir: &Place, name: &std::ffi::OsStr, link: Option<bool>) -> Option<Place> {
+        let (place, work) = dir
+            .child(name, link)
+            .unwrap_or_else(|| Place::new(&dir.written().join(name)));
+        self.charge_protected(work).then_some(place)
+    }
+
     /// Whether `dir` is a directory that directly holds a protected entry (other than
     /// `.git`, which `checkout` and `restore` do not write) or a `core.hooksPath`
-    /// directory: writing all of it writes those. Each entry read is charged against the
-    /// call's bound ([`Self::charge_protected`]); past it, the directory counts as holding
-    /// one.
+    /// directory: writing all of it writes those. Its walk and each entry read are
+    /// charged against the call's bound ([`Self::charge_protected`]); past it, the
+    /// directory counts as holding one.
     fn dir_holds_protected(&self, dir: &Path) -> bool {
         if let Some(&known) = self.dirs_protected.borrow().get(dir) {
+            return known;
+        }
+        let (place, work) = Place::new(dir);
+        !self.charge_protected(work) || self.place_holds_protected(&place)
+    }
+
+    fn place_holds_protected(&self, dir: &Place) -> bool {
+        if let Some(&known) = self.dirs_protected.borrow().get(dir.written()) {
             return known;
         }
         let holds = self.read_dir_protected(dir);
         self.dirs_protected
             .borrow_mut()
-            .insert(dir.to_path_buf(), holds);
+            .insert(dir.written().to_path_buf(), holds);
         holds
     }
 
-    fn read_dir_protected(&self, dir: &Path) -> bool {
-        let Ok(entries) = std::fs::read_dir(dir) else {
+    /// Each entry costs a file-system call or two whatever `dir`'s depth: it is judged
+    /// from `dir`'s resolution ([`Place::child`]), and only an entry that is a link is
+    /// resolved in full, charged by its walk.
+    fn read_dir_protected(&self, dir: &Place) -> bool {
+        count_fs_call();
+        let Ok(entries) = std::fs::read_dir(dir.written()) else {
             return false;
         };
-        let dir_forms = forms(dir);
+        if !self.charge_protected(1) {
+            return true;
+        }
+        let dir_forms = dir.forms();
         self.hooks.iter().any(|h| {
             dir_forms.iter().any(|d| {
                 FOLDS
@@ -694,7 +760,16 @@ impl<'a> Ctx<'a> {
                     .any(|&g| fold_path(h, g).starts_with(fold_path(d, g)))
             })
         }) || entries.flatten().any(|e| {
-            !self.charge_protected() || (e.file_name() != ".git" && self.is_protected(&e.path()))
+            if !self.charge_protected(1) {
+                return true;
+            }
+            let name = e.file_name();
+            if name == ".git" {
+                return false;
+            }
+            let link = e.file_type().ok().map(|k| k.is_symlink());
+            self.entry(dir, &name, link)
+                .is_none_or(|place| self.place_protected(&place))
         })
     }
 
@@ -766,10 +841,12 @@ const GLOB_ENTRIES: usize = 20_000;
 /// The steps are real ones, so this bounds the check's time per operand.
 const GLOB_WORK: usize = 20_000_000;
 
-/// The most directory entries the protected-path check reads in one call, in its glob
-/// expansions and its reads of target directories together, before a target counts as
-/// protected (Task 12b). Each entry is checked as a path, so this bounds the check's time.
-const PROTECT_CALL_ENTRIES: usize = GLOB_ENTRIES;
+/// The most file-system work the protected-path check does in one call, in its glob
+/// expansions, its reads of target directories and its walks of paths together, before a
+/// target counts as protected (Task 12b): as many directory entries as one glob reads for
+/// the `.fusorignore` check, and as much again for directories listed and paths walked.
+/// Each unit is a file-system call or two, so this bounds the check's time.
+const PROTECT_CALL_WORK: usize = 2 * GLOB_ENTRIES;
 
 /// The most entries and matching work all of one call's glob expansions do together for
 /// the `.fusorignore` check; past it, each later operand counts as unknown.
@@ -5051,6 +5128,131 @@ mod tests {
         assert!(cx.glob_protected(&root.join("locked/*"), true));
         std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o755))
             .unwrap();
+    }
+
+    /// A call of the protected check on a fresh context.
+    type Check<'a> = &'a dyn Fn(&Ctx) -> bool;
+
+    /// A directory `depth` components of `q` below `root`, holding `files` files and
+    /// `dirs` directories of three files each.
+    fn deep_dir(root: &Path, depth: usize, files: usize, dirs: usize) -> std::path::PathBuf {
+        let d = (0..depth).fold(root.to_path_buf(), |d, _| d.join("q"));
+        std::fs::create_dir_all(&d).unwrap();
+        for i in 0..files {
+            std::fs::write(d.join(format!("f{i}")), "").unwrap();
+        }
+        for i in 0..dirs {
+            let sub = d.join(format!("d{i}"));
+            std::fs::create_dir(&sub).unwrap();
+            for j in 0..3 {
+                std::fs::write(sub.join(format!("g{j}")), "").unwrap();
+            }
+        }
+        d
+    }
+
+    // Task 12b review round 2 (N1): an entry the protected check reads costs a bounded
+    // number of file-system calls whatever its depth, and what the check charges against
+    // the call's bound covers those calls. Counted, not timed: before the fix each entry
+    // walked its whole path twice, so 200 entries at depth 60 made some 30,000 calls.
+    #[test]
+    fn the_protected_check_costs_the_same_per_entry_at_any_depth() {
+        use crate::paths::FS_CALLS;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let home = dir.path().join("home");
+        let p = Policy::from_settings(
+            &PermissionSettings::default(),
+            PermissionMode::Default,
+            false,
+            &root,
+            &home,
+            &home.join(".fusor"),
+        );
+        let n = 200;
+        for depth in [5, 60] {
+            let files = deep_dir(&root.join(format!("f{depth}")), depth, n, 0);
+            let dirs = deep_dir(&root.join(format!("d{depth}")), depth, 0, n);
+            // Each directory's path is walked a few times over (its links, the git
+            // directories above it, each parser's reading); each entry costs a few calls.
+            let len = files.components().count();
+            // Units charged per entry: a file is read once; a directory is read, listed,
+            // and its three entries read, with its git reading once per form.
+            let checks: [(&str, Check, usize); 4] = [
+                (
+                    "rm -f D/*",
+                    &|cx| cx.glob_protected(&files.join("*"), true),
+                    1,
+                ),
+                ("rm -rf D", &|cx| cx.dir_holds_protected(&files), 1),
+                (
+                    "rm -rf D/*",
+                    &|cx| cx.glob_protected(&dirs.join("*"), true),
+                    7,
+                ),
+                (
+                    "rm -rf D/d*/g*",
+                    &|cx| cx.glob_protected(&dirs.join("d*/g*"), true),
+                    7,
+                ),
+            ];
+            for (what, check, per_entry) in checks {
+                let cx = Ctx::new(&p);
+                FS_CALLS.with(|c| c.set(0));
+                assert!(!check(&cx), "{what} at depth {depth}");
+                let calls = FS_CALLS.with(std::cell::Cell::get);
+                let charged = cx.protect_work.get();
+                assert!(
+                    calls <= 3 * per_entry * n + 12 * len,
+                    "{what} at depth {depth}: {calls} calls for {n} entries"
+                );
+                assert!(
+                    charged >= n && charged <= per_entry * n + 6 * len,
+                    "{what} at depth {depth}: charged {charged} for {n} entries"
+                );
+                assert!(
+                    calls <= 3 * charged,
+                    "{what} at depth {depth}: {calls} calls, charged {charged}"
+                );
+            }
+        }
+    }
+
+    // Task 12b review round 2: the bound charges work, path components walked included,
+    // and past it a target counts as protected.
+    #[test]
+    fn past_the_work_bound_a_target_is_protected() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let home = dir.path().join("home");
+        let p = Policy::from_settings(
+            &PermissionSettings::default(),
+            PermissionMode::Default,
+            false,
+            &root,
+            &home,
+            &home.join(".fusor"),
+        );
+        let deep = deep_dir(&root, 40, 30, 0);
+        let checks: [(&str, Check); 2] = [
+            ("rm -f D/*", &|cx| cx.glob_protected(&deep.join("*"), true)),
+            ("rm -rf D", &|cx| cx.dir_holds_protected(&deep)),
+        ];
+        for (what, check) in checks {
+            let cx = Ctx::new(&p);
+            assert!(!check(&cx), "{what}");
+            let need = cx.protect_work.get();
+            // Below the deep path's own depth its walk alone is past the bound.
+            for (bound, protected) in [(need, false), (need - 1, true), (40, true)] {
+                let mut cx = Ctx::new(&p);
+                cx.protect_bound = bound;
+                assert_eq!(check(&cx), protected, "{what}, bound {bound} of {need}");
+            }
+        }
+        // A literal path deeper than the bound is protected too.
+        let mut cx = Ctx::new(&p);
+        cx.protect_bound = 10;
+        assert!(cx.is_protected(&deep.join("f0")));
     }
 
     // PR #53, Greptile round 6: once a shell's directory is unknown its possible

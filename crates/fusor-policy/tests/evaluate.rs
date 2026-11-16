@@ -8632,48 +8632,49 @@ mod ask_classes {
         }
     }
 
-    /// The protected check's glob expansions and directory reads share one bound on the
-    /// entries they read across the whole line, every target and every working directory;
-    /// past it, a removal counts as reaching a protected path.
+    /// The protected check's glob expansions, directory reads and path walks share one
+    /// bound on the work they do across the whole line, every target and every working
+    /// directory; past it, a removal counts as reaching a protected path. So does a glob
+    /// whose matching is past its own bound (Task 12b review round 2, N2).
     #[test]
     fn the_protected_check_of_one_line_shares_a_bound() {
         let fx = Fx::new();
-        let wide = fx.user.join("wide");
-        fs::create_dir_all(&wide).unwrap();
-        let wide2 = fx.user.join("wide2");
-        fs::create_dir_all(&wide2).unwrap();
-        for i in 0..12_000 {
-            fs::write(wide.join(format!("w{i}")), "").unwrap();
-        }
-        for i in 0..9_000 {
-            fs::write(wide2.join(format!("w{i}")), "").unwrap();
-        }
-        // 1,000 directories of 20 files: 21,000 entries once each directory's own entries
-        // are read.
+        // `deep` holds two directories of 21,000 and 20,000 files: either alone is within
+        // the bound of 40,000, both together are past it.
         let deep = fx.user.join("deep");
-        for i in 0..1_000 {
-            let d = deep.join(format!("d{i}"));
+        for (dir, count) in [("wide", 21_000), ("wide2", 20_000)] {
+            let d = deep.join(dir);
             fs::create_dir_all(&d).unwrap();
-            for j in 0..20 {
-                fs::write(d.join(format!("f{j}")), "").unwrap();
+            for i in 0..count {
+                fs::write(d.join(format!("w{i}")), "").unwrap();
             }
+        }
+        // 3,000 long names a pattern of thirty stars cannot settle within its matching
+        // bound.
+        let w = fx.user.join("w");
+        fs::create_dir_all(&w).unwrap();
+        for i in 0..3_000 {
+            fs::write(w.join(format!("{}{i}a", "a".repeat(200))), "").unwrap();
         }
         let p = fx.lead(Default, false);
         // A target named again, or read by both parsers, is not read again.
         for under in [
-            "rm -f wide/x*",
-            "rm -rf wide",
-            "rm -rf wide wide; rm -rf wide",
-            "rm -f wide/x* wide/x*",
-            "rm -rf deep/d1*",
+            "rm -f deep/wide/x*",
+            "rm -rf deep/wide",
+            "rm -rf deep/wide deep/wide; rm -rf deep/wide",
+            "rm -f deep/wide/x* deep/wide/x*",
+            "rm -rf deep/wide2*",
+            "rm -f w/a*b",
         ] {
             assert_reviewable(&fx, &p, under);
         }
+        let stars = format!("rm -f w/{}b*a", "a*".repeat(30));
         for over in [
-            "rm -f wide/x* wide/y*",
-            "rm -rf wide wide2",
-            "rm -f wide/x*; rm -f wide/y*",
+            "rm -f deep/wide/x* deep/wide/y*",
+            "rm -rf deep/wide deep/wide2",
+            "rm -f deep/wide/x*; rm -f deep/wide/y*",
             "rm -rf deep/*",
+            &stars,
         ] {
             let d = run(&fx, &p, over);
             assert_eq!(ask_class(&d, over), AskClass::Person, "{over}: {d:?}");
