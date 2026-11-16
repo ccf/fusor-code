@@ -5,6 +5,10 @@
 //! lists, quotes, tables) is followed here line by line; the text within a line is parsed by
 //! `pulldown-cmark`. A table is the one thing held back: its columns need every row, so it
 //! stays in the live tail from its header until a blank line or the end of its block.
+//!
+//! Because a committed row never changes, markup that needs a later line is shown as written:
+//! a setext heading (text underlined by `===` or `---` on the next line), and emphasis or a
+//! link that spans lines.
 
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Color, Modifier, Style};
@@ -237,7 +241,9 @@ fn block_line(src: &str) -> Line<'static> {
                 2 => Style::new().add_modifier(Modifier::BOLD),
                 _ => Style::new().add_modifier(Modifier::BOLD | Modifier::ITALIC),
             };
-            let mut spans = vec![Span::styled(format!("{marker} "), style)];
+            // The marker is not underlined with the text.
+            let marker_style = style.remove_modifier(Modifier::UNDERLINED);
+            let mut spans = vec![Span::styled(format!("{marker} "), marker_style)];
             spans.extend(inline(text, style));
             Line::from(spans)
         }
@@ -280,7 +286,8 @@ fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
     let mut links: Vec<(String, usize)> = Vec::new();
     let mut shown = String::new();
     let top = |styles: &Vec<Style>| *styles.last().unwrap_or(&base);
-    for ev in Parser::new_ext(text, Options::ENABLE_STRIKETHROUGH) {
+    let escaped = escape_block_marker(text);
+    for ev in Parser::new_ext(&escaped, Options::ENABLE_STRIKETHROUGH) {
         match ev {
             Event::Start(tag) => {
                 let add = match tag {
@@ -330,6 +337,28 @@ fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
         return vec![Span::styled(text.to_owned(), base)];
     }
     spans
+}
+
+/// `text` with a leading block marker (`#`, `>`, `-`, `+`, `*` or `1.`) escaped, so the
+/// inline parser keeps it as text rather than starting a heading, quote or list and dropping it.
+fn escape_block_marker(text: &str) -> std::borrow::Cow<'_, str> {
+    let ends = |rest: &str| rest.is_empty() || rest.starts_with([' ', '\t']);
+    let digits = text.chars().take_while(char::is_ascii_digit).count();
+    let at =
+        if text.starts_with('>') || (text.starts_with(['#', '-', '+', '*']) && ends(&text[1..])) {
+            Some(0)
+        } else if (1..=9).contains(&digits)
+            && text[digits..].starts_with(['.', ')'])
+            && ends(&text[digits + 1..])
+        {
+            Some(digits)
+        } else {
+            None
+        };
+    match at {
+        Some(i) => format!("{}\\{}", &text[..i], &text[i..]).into(),
+        None => text.into(),
+    }
 }
 
 /// One span of `text` in `style`, as a line.
@@ -490,6 +519,8 @@ mod tests {
                 .add_modifier
                 .contains(Modifier::BOLD)
         );
+        let h1_marker = span(&out[0], "#").style.add_modifier;
+        assert!(h1_marker.contains(Modifier::BOLD) && !h1_marker.contains(Modifier::UNDERLINED));
         assert!(
             span(&out[1], "bold")
                 .style
@@ -510,6 +541,23 @@ mod tests {
                 .contains(Modifier::UNDERLINED)
         );
         assert_eq!(span(&out[3], "2.").style.fg, Some(Color::Cyan));
+        // A numbered heading, or a list marker inside a quote, keeps its marker.
+        let out = feed(
+            &mut md,
+            "## 1. Overview\n### 2) Setup\n> - quoted item\n> 1. quoted step\n| a |\n|---|\n| 3. cell |\n",
+        );
+        let out = [out, md.finish()].concat();
+        let text: Vec<String> = out.iter().map(plain).collect();
+        assert_eq!(
+            text[..4],
+            [
+                "## 1. Overview",
+                "### 2) Setup",
+                "│ - quoted item",
+                "│ 1. quoted step"
+            ]
+        );
+        assert!(text.iter().any(|t| t.contains("3. cell")), "{text:?}");
     }
 
     #[test]
