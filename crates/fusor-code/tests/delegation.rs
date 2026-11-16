@@ -1110,7 +1110,22 @@ fn p_prints_destinations_at_start() {
 fn p_reports_stale_prices() {
     let env = fix_repo();
     env.script(vec![(LEAD, vec![end("done")])]);
-    let out = run(&env, "in-place", &[]);
+    // A day after the table's date, whatever today is, so this half never expires.
+    let out = env
+        .fusor()
+        .env("FUSOR_TEST_TODAY", "2026-11-12")
+        .args([
+            "-p",
+            PROMPT,
+            "--land",
+            "in-place",
+            "--trust",
+            "--output-format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
     let cost = stderr(&out);
     let cost = line_starting(&cost, "fusor: cost ");
     assert!(!cost.contains("stale"), "{cost}");
