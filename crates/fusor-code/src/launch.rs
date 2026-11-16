@@ -493,6 +493,7 @@ mod tests {
 
     use clap::Parser;
     use fusor_config::{ConfigPaths, StdFs};
+    use fusor_protocol::ProviderId;
     use fusor_protocol::journal::JournalEntry;
     use tempfile::TempDir;
 
@@ -594,6 +595,38 @@ mod tests {
             })
             .unwrap();
         assert_eq!(init, (true, LandMode::Attended));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn both_launches_parse_the_models_and_refuse_an_unbuilt_provider() {
+        let f = Fixture::new();
+        for kind in [LaunchMode::Print, LaunchMode::Interactive] {
+            for flags in [
+                &["--model", "openai:gpt-6-luna"][..],
+                &["--sidekick-model", "openai:gpt-6-luna"],
+            ] {
+                let mut argv = vec!["-p", "hi", "--land", "hold", "--trust"];
+                argv.extend_from_slice(flags);
+                let refused = prepare_in(f.process(), &args(&argv), kind).await;
+                assert_eq!(refused.err(), Some(exit::USAGE), "{kind:?} {flags:?}");
+            }
+            // A named provider reaches the lead's config, and the session's provider is its.
+            let argv = [
+                "-p",
+                "hi",
+                "--land",
+                "hold",
+                "--no-delegate",
+                "--trust",
+                "--model",
+                "anthropic:claude-opus-5-5",
+            ];
+            let Ok(launch) = prepare_in(f.process(), &args(&argv), kind).await else {
+                panic!("the {kind:?} launch failed");
+            };
+            assert_eq!(launch.cfg.model.to_string(), "anthropic:claude-opus-5-5");
+            assert_eq!(launch.deps.provider.id(), ProviderId::Anthropic);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
