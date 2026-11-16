@@ -222,6 +222,14 @@ struct Ctx<'a> {
     /// The entries and matching work the call's glob expansions for the `.fusorignore`
     /// check have done so far.
     glob_spent: std::cell::Cell<GlobBudget>,
+    /// The entries and matching work the call's protected-path check has done so far, in
+    /// its glob expansions and its reads of target directories (Task 12b).
+    protect_spent: std::cell::Cell<GlobBudget>,
+    /// The answers the protected-path check has given in this call, by glob pattern (and
+    /// whether the leading-dot rule held) and by directory: both parsers' readings of a
+    /// line name the same targets, and a repeat costs nothing.
+    globs_protected: std::cell::RefCell<HashMap<(PathBuf, bool), bool>>,
+    dirs_protected: std::cell::RefCell<HashMap<PathBuf, bool>>,
 }
 
 impl<'a> Ctx<'a> {
@@ -245,6 +253,9 @@ impl<'a> Ctx<'a> {
             },
             extra: p.extra_write_roots.iter().flat_map(|r| forms(r)).collect(),
             glob_spent: std::cell::Cell::default(),
+            protect_spent: std::cell::Cell::default(),
+            globs_protected: std::cell::RefCell::default(),
+            dirs_protected: std::cell::RefCell::default(),
         }
     }
 
@@ -564,8 +575,19 @@ impl<'a> Ctx<'a> {
     /// ignoring case; a leading `.` is matched only by a leading `.` where `dot_rule`
     /// holds. A pattern that matches nothing is passed on as written, and that word is
     /// checked as a literal target already. A `..` after a glob, a directory that cannot
-    /// be listed, or more than [`GLOB_ENTRIES`] entries count as reaching one.
+    /// be listed, or passing the call's bound ([`Self::charge_protected`]) count as
+    /// reaching one.
     fn glob_protected(&self, pattern: &Path, dot_rule: bool) -> bool {
+        let key = (pattern.to_path_buf(), dot_rule);
+        if let Some(&known) = self.globs_protected.borrow().get(&key) {
+            return known;
+        }
+        let protected = self.expand_glob_protected(pattern, dot_rule);
+        self.globs_protected.borrow_mut().insert(key, protected);
+        protected
+    }
+
+    fn expand_glob_protected(&self, pattern: &Path, dot_rule: bool) -> bool {
         let comps: Vec<Component> = pattern.components().collect();
         let is_glob = |c: &Component| has_glob(&c.as_os_str().to_string_lossy());
         let Some(first) = comps.iter().position(is_glob) else {
@@ -580,25 +602,31 @@ impl<'a> Ctx<'a> {
             .filter(|c| **c != Component::CurDir)
             .map(|c| c.as_os_str().to_string_lossy().into_owned())
             .collect();
-        let mut entries = 0;
-        self.expand_protected(&prefix, &rest, dot_rule, &mut entries)
+        self.expand_protected(&prefix, &rest, dot_rule)
             .unwrap_or(true)
+    }
+
+    /// Charges one directory entry the protected-path check reads against the bound every
+    /// target and working directory of the call shares ([`PROTECT_CALL_ENTRIES`]; the
+    /// glob matching it does shares [`GLOB_WORK`] the same way); false once the call is
+    /// past it.
+    fn charge_protected(&self) -> bool {
+        let spent = self.protect_spent.get();
+        self.protect_spent.set(GlobBudget {
+            entries: spent.entries + 1,
+            ..spent
+        });
+        spent.entries < PROTECT_CALL_ENTRIES
     }
 
     /// Whether some path `rest` matches below `dir` is protected; `None` when that cannot
     /// be known within the bound.
-    fn expand_protected(
-        &self,
-        dir: &Path,
-        rest: &[String],
-        dot_rule: bool,
-        entries: &mut usize,
-    ) -> Option<bool> {
+    fn expand_protected(&self, dir: &Path, rest: &[String], dot_rule: bool) -> Option<bool> {
         let Some((head, tail)) = rest.split_first() else {
             return Some(self.is_protected(dir) || self.dir_holds_protected(dir));
         };
         if !has_glob(head) {
-            return self.expand_protected(&dir.join(head), tail, dot_rule, entries);
+            return self.expand_protected(&dir.join(head), tail, dot_rule);
         }
         let list = match std::fs::read_dir(dir) {
             Ok(list) => list,
@@ -613,11 +641,9 @@ impl<'a> Ctx<'a> {
             Err(_) => return None,
         };
         let mut glob = ComponentGlob::new(head);
-        let mut work = 0;
         for entry in list {
             let entry = entry.ok()?;
-            *entries += 1;
-            if *entries > GLOB_ENTRIES {
+            if !self.charge_protected() {
                 return None;
             }
             let name = entry.file_name();
@@ -625,13 +651,15 @@ impl<'a> Ctx<'a> {
             if dot_rule && name.starts_with('.') && !head.starts_with('.') {
                 continue;
             }
-            if !glob.matches_within(&name, true, &mut work, GLOB_WORK)? {
+            // The matching work is counted against the call's bound too.
+            let mut spent = self.protect_spent.get();
+            let matched = glob.matches_within(&name, true, &mut spent.work, GLOB_WORK);
+            self.protect_spent.set(spent);
+            if !matched? {
                 continue;
             }
             let path = entry.path();
-            if (tail.is_empty() || path.is_dir())
-                && self.expand_protected(&path, tail, dot_rule, entries)?
-            {
+            if (tail.is_empty() || path.is_dir()) && self.expand_protected(&path, tail, dot_rule)? {
                 return Some(true);
             }
         }
@@ -640,8 +668,21 @@ impl<'a> Ctx<'a> {
 
     /// Whether `dir` is a directory that directly holds a protected entry (other than
     /// `.git`, which `checkout` and `restore` do not write) or a `core.hooksPath`
-    /// directory: writing all of it writes those.
+    /// directory: writing all of it writes those. Each entry read is charged against the
+    /// call's bound ([`Self::charge_protected`]); past it, the directory counts as holding
+    /// one.
     fn dir_holds_protected(&self, dir: &Path) -> bool {
+        if let Some(&known) = self.dirs_protected.borrow().get(dir) {
+            return known;
+        }
+        let holds = self.read_dir_protected(dir);
+        self.dirs_protected
+            .borrow_mut()
+            .insert(dir.to_path_buf(), holds);
+        holds
+    }
+
+    fn read_dir_protected(&self, dir: &Path) -> bool {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return false;
         };
@@ -652,10 +693,9 @@ impl<'a> Ctx<'a> {
                     .iter()
                     .any(|&g| fold_path(h, g).starts_with(fold_path(d, g)))
             })
-        }) || entries
-            .flatten()
-            .filter(|e| e.file_name() != ".git")
-            .any(|e| self.is_protected(&e.path()))
+        }) || entries.flatten().any(|e| {
+            !self.charge_protected() || (e.file_name() != ".git" && self.is_protected(&e.path()))
+        })
     }
 
     /// The first directory git may discover as a repository it was not meant to find,
@@ -725,6 +765,11 @@ const GLOB_ENTRIES: usize = 20_000;
 /// operand's expansion does for the `.fusorignore` check before it counts as unknown.
 /// The steps are real ones, so this bounds the check's time per operand.
 const GLOB_WORK: usize = 20_000_000;
+
+/// The most directory entries the protected-path check reads in one call, in its glob
+/// expansions and its reads of target directories together, before a target counts as
+/// protected (Task 12b). Each entry is checked as a path, so this bounds the check's time.
+const PROTECT_CALL_ENTRIES: usize = GLOB_ENTRIES;
 
 /// The most entries and matching work all of one call's glob expansions do together for
 /// the `.fusorignore` check; past it, each later operand counts as unknown.
@@ -4976,7 +5021,37 @@ mod tests {
     use crate::shell::split_commands_marked as split_commands;
     use crate::{PermissionMode, Policy};
     use fusor_config::PermissionSettings;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
+
+    // Task 12b review: what the protected check's glob expansion cannot settle counts as
+    // reaching a protected path. The Bash path also asks a person for these through the
+    // secret check, so only a direct call shows the expansion's own reading.
+    #[test]
+    fn a_glob_the_protected_check_cannot_settle_is_protected() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(root.join("build/sub")).unwrap();
+        std::fs::write(root.join("build/out.o"), "").unwrap();
+        std::fs::create_dir_all(root.join("locked")).unwrap();
+        std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        let p = Policy::from_settings(
+            &PermissionSettings::default(),
+            PermissionMode::Default,
+            false,
+            &root,
+            &home,
+            &home.join(".fusor"),
+        );
+        let cx = Ctx::new(&p);
+        assert!(!cx.glob_protected(&root.join("build/*"), true));
+        assert!(cx.glob_protected(&root.join("build/*/.."), true));
+        assert!(cx.glob_protected(&root.join("locked/*"), true));
+        std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
 
     // PR #53, Greptile round 6: once a shell's directory is unknown its possible
     // directories are still bounded, so a long chain of cds stays linear.

@@ -7913,6 +7913,7 @@ mod fusorignore {
 
 mod ask_classes {
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
 
     use fusor_config::{ConfigPaths, PermissionSettings, RuleOrigin, Scope};
@@ -8527,6 +8528,9 @@ mod ask_classes {
             ] {
                 fs::write(dir.join(f), "x").unwrap();
             }
+            fs::create_dir_all(dir.join("build/sub")).unwrap();
+            fs::create_dir_all(dir.join("locked")).unwrap();
+            fs::set_permissions(dir.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
         }
         let removals = [
             ("rm .fusorignore", ".fusorignore"),
@@ -8548,6 +8552,11 @@ mod ask_classes {
         // Words known only in part: with the run-time part empty, or by name for a glob.
         let partial = [
             "rm ${x}.fusorignore",
+            // A component that is only a run-time part, beside a protected name.
+            "rm \"$d\"/.fusorignore",
+            "rm -rf ${x}/.fusorignore",
+            // Where no file matches the `*` reading, the empty reading names it.
+            "rm -f build/${x}.fusorignore",
             "rm .fusorign?re",
             "rm -rf .vs*",
             "truncate -s0 .env[r]c",
@@ -8555,6 +8564,8 @@ mod ask_classes {
             "rm -f hooks/*",
             // A run-time part may start with a `.`: `${x}rc` may be `.envrc`.
             "rm -f ${x}rc",
+            // A directory the expansion cannot list counts as reaching a protected path.
+            "rm -f locked/*",
         ];
         for cmd in partial {
             for mode in [Default, Auto, PermissionMode::AcceptEdits] {
@@ -8615,6 +8626,58 @@ mod ask_classes {
             "rm -f nothing/*",
         ] {
             assert_reviewable(&fx, &fx.lead(Default, false), cmd);
+        }
+        for dir in [&fx.user, &fx.work] {
+            fs::set_permissions(dir.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    /// The protected check's glob expansions and directory reads share one bound on the
+    /// entries they read across the whole line, every target and every working directory;
+    /// past it, a removal counts as reaching a protected path.
+    #[test]
+    fn the_protected_check_of_one_line_shares_a_bound() {
+        let fx = Fx::new();
+        let wide = fx.user.join("wide");
+        fs::create_dir_all(&wide).unwrap();
+        let wide2 = fx.user.join("wide2");
+        fs::create_dir_all(&wide2).unwrap();
+        for i in 0..12_000 {
+            fs::write(wide.join(format!("w{i}")), "").unwrap();
+        }
+        for i in 0..9_000 {
+            fs::write(wide2.join(format!("w{i}")), "").unwrap();
+        }
+        // 1,000 directories of 20 files: 21,000 entries once each directory's own entries
+        // are read.
+        let deep = fx.user.join("deep");
+        for i in 0..1_000 {
+            let d = deep.join(format!("d{i}"));
+            fs::create_dir_all(&d).unwrap();
+            for j in 0..20 {
+                fs::write(d.join(format!("f{j}")), "").unwrap();
+            }
+        }
+        let p = fx.lead(Default, false);
+        // A target named again, or read by both parsers, is not read again.
+        for under in [
+            "rm -f wide/x*",
+            "rm -rf wide",
+            "rm -rf wide wide; rm -rf wide",
+            "rm -f wide/x* wide/x*",
+            "rm -rf deep/d1*",
+        ] {
+            assert_reviewable(&fx, &p, under);
+        }
+        for over in [
+            "rm -f wide/x* wide/y*",
+            "rm -rf wide wide2",
+            "rm -f wide/x*; rm -f wide/y*",
+            "rm -rf deep/*",
+        ] {
+            let d = run(&fx, &p, over);
+            assert_eq!(ask_class(&d, over), AskClass::Person, "{over}: {d:?}");
+            assert!(reason(&d).contains("protected"), "{over}: {d:?}");
         }
     }
 
