@@ -260,5 +260,8 @@ async fn resume_status_goes_on_from_the_log() {
     let c = chat(l);
     assert_eq!(c.app.status.spend(), "$0.42");
     assert_eq!(c.app.status.context, Some(100));
+    // `/cost` and `/stats` read the session's log by its id, which a resume keeps: they
+    // cover the whole session.
+    assert_eq!(c.app.ctl.as_ref().map(|ctl| ctl.id), Some(id));
     c.quit().await;
 }

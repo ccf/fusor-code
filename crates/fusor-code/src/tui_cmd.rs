@@ -156,11 +156,21 @@ async fn chat(args: &RunArgs, resume: Option<SessionId>) -> (u8, Option<Target>)
             eprintln!("fusor: {line}");
         }
     }
-    if end.clear {
+    let next = next(end.clear, end.resume);
+    if matches!(next, Some(Target::New)) {
         eprintln!("fusor: cleared; starting a new session");
-        return (end.code, Some(Target::New));
     }
-    (end.code, end.resume.then_some(Target::Pick))
+    (end.code, next)
+}
+
+/// The session after one that ended: a new one after `/clear`, one the person picks after
+/// `/resume`, or none.
+fn next(clear: bool, resume: bool) -> Option<Target> {
+    match (clear, resume) {
+        (true, _) => Some(Target::New),
+        (_, true) => Some(Target::Pick),
+        _ => None,
+    }
 }
 
 /// What session `id` has spent, its sidekicks included, as `/cost` counts it; zero when its
@@ -202,6 +212,14 @@ mod tests {
     };
 
     use super::*;
+
+    /// `/clear` and `/resume` go round the one relaunch loop: a new session, or the picker.
+    #[test]
+    fn clear_starts_a_new_session_and_resume_opens_the_picker() {
+        assert!(matches!(next(true, false), Some(Target::New)));
+        assert!(matches!(next(false, true), Some(Target::Pick)));
+        assert!(next(false, false).is_none());
+    }
 
     /// `/cost` and `/stats` read the session's log as `-p` and `fusor stats` do.
     #[test]
