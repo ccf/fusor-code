@@ -3477,6 +3477,39 @@ async fn sidekick_uses_its_own_provider() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn sidekick_ttl_follows_its_provider() {
+    // Plan 3, Ruling P4: the sidekick's cache tier is its own provider's, never the lead's.
+    use fusor_agent::FakeProvider;
+    use fusor_protocol::{CacheTtl, ModelRef, ProviderId};
+    let luna = Arc::new(FakeProvider::new(patches_done("ok")).with_id(ProviderId::OpenAi));
+    let h = H::new(Opts {
+        lead: vec![end("all done"), end("all done")],
+        sidekick_model: Some(ModelRef {
+            provider: ProviderId::OpenAi,
+            model: LUNA.into(),
+        }),
+        providers: vec![luna.clone()],
+        ..Opts::default()
+    })
+    .await;
+    let ev = run_one(&h, &done_brief()).await;
+    assert!(ev.contains("done"), "{ev}");
+    h.run_lead("hi").await;
+
+    // The lead, an Anthropic model, asks for the long tier; Luna for OpenAI's default.
+    let lead = h.router.lead.requests();
+    assert!(!lead.is_empty());
+    assert!(lead.iter().all(|r| r.cache_ttl == CacheTtl::OneHour));
+    let sent = luna.requests();
+    assert!(!sent.is_empty());
+    assert!(
+        sent.iter().all(|r| r.cache_ttl == CacheTtl::FiveMinutes),
+        "{:?}",
+        sent.iter().map(|r| r.cache_ttl).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_sidekick_on_a_missing_provider_refuses_to_start() {
     use fusor_protocol::{ModelRef, ProviderId};
     let r = H::try_new(

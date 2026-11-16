@@ -152,7 +152,8 @@ fn push_messages(m: &Message, out: &mut Vec<Value>) {
 /// collection and never sets `order` (which turns sticky routing off); `zdr` restricts
 /// routing to zero-data-retention endpoints. A Claude upstream gets `cache_control` with
 /// the request's tier on each cached system block and at the top level, where OpenRouter
-/// moves the breakpoint forward with the conversation.
+/// moves the breakpoint forward with the conversation; an OpenAI upstream on the long tier
+/// gets `prompt_cache_options` asking for 12 hours.
 pub fn build_body(req: &ModelRequest, zdr: bool) -> Value {
     let mut messages: Vec<Value> = system_message(req).into_iter().collect();
     for m in &req.messages {
@@ -185,6 +186,12 @@ pub fn build_body(req: &ModelRequest, zdr: bool) -> Value {
     }
     if claude_upstream(&req.model) {
         body["cache_control"] = cache_control(req.cache_ttl);
+    } else if let Some(options) = req
+        .model
+        .strip_prefix("openai/")
+        .and_then(|id| crate::cache::openai_cache_options(id, req.cache_ttl))
+    {
+        body["prompt_cache_options"] = options;
     }
     body
 }

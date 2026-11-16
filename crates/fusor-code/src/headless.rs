@@ -21,7 +21,7 @@ use fusor_git::{BorrowerFactory, CheckoutFactory, GitError, HarnessRepo, TasksRo
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
 use fusor_protocol::journal::{HoldReason, LandMode, NotLanded};
 use fusor_protocol::task::Flag;
-use fusor_protocol::{Effort, ModelRef, ProviderId, SessionMeta};
+use fusor_protocol::{CacheTtl, Effort, ModelRef, ProviderId, SessionMeta};
 use fusor_provider::models::{Chosen, ModelRefError, choose_ref, openrouter_claude, opusplan_note};
 use fusor_provider::pairing::{NoPairing, default_pairing};
 use fusor_provider::pricing::PriceTable;
@@ -303,6 +303,14 @@ pub(crate) fn stored_keys(fusor_dir: &Path) -> Keys {
         eprintln!("fusor: {e}");
         Keys::default()
     })
+}
+
+/// The cache tier `model` asks for: `providers.<id>.cacheTtl` when pinned, else its
+/// provider's default (plan 3, Ruling P4). The lead and the sidekick each get their own.
+pub(crate) fn cache_tier(settings: &MergedSettings, model: &ModelRef) -> CacheTtl {
+    settings
+        .cache_ttl(model.provider.as_str())
+        .unwrap_or_else(|| fusor_provider::cache::default_tier(model))
 }
 
 /// Where the run sends code, one provider each: `anthropic (lead claude-opus-5-5), openai
@@ -1334,6 +1342,7 @@ mod tests {
                         model: fusor_provider::pairing::FALLBACK_SIDEKICK.into(),
                     },
                     effort: Effort::Medium,
+                    cache_ttl: CacheTtl::OneHour,
                     keep_remote: false,
                 },
                 land: LandMode::InPlace,

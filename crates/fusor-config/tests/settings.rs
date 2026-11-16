@@ -739,6 +739,48 @@ fn openrouter_zdr_only_from_fusor_user_settings() {
 }
 
 #[test]
+fn cache_ttl_pins_only_from_fusor_user_settings() {
+    // Plan 3, Ruling P4: `providers.<id>.cacheTtl` is `short` or `long`, per provider.
+    use fusor_protocol::CacheTtl;
+    let t = Tree::new();
+    let pin = |id: &str, v: Value| json!({ "providers": { id: { "cacheTtl": v } } });
+    let (merged, _) = load(&t, None);
+    assert_eq!(merged.cache_ttl("anthropic"), None, "unset by default");
+    write(&t.managed_file(), pin("anthropic", json!("short")));
+    write(&t.flag(), pin("anthropic", json!("short")));
+    write(&t.fusor_project(), pin("anthropic", json!("short")));
+    let (merged, _) = load(&t, Some(&t.flag()));
+    assert_eq!(merged.cache_ttl("anthropic"), None);
+
+    write(
+        &t.fusor_user(),
+        json!({ "providers": {
+            "anthropic": { "cacheTtl": "short" },
+            "openai": { "cacheTtl": "long" },
+        } }),
+    );
+    let (merged, report) = load(&t, Some(&t.flag()));
+    assert_eq!(
+        merged.cache_ttl("anthropic"),
+        Some(CacheTtl::FiveMinutes),
+        "{report:?}"
+    );
+    assert_eq!(merged.cache_ttl("openai"), Some(CacheTtl::OneHour));
+    assert_eq!(merged.cache_ttl("openrouter"), None);
+    // Any other value is a file error, and is not used.
+    write(&t.fusor_user(), pin("openai", json!("1h")));
+    let (merged, report) = load(&t, None);
+    assert_eq!(merged.cache_ttl("openai"), None);
+    assert!(
+        report
+            .file_errors
+            .iter()
+            .any(|(_, e)| e.contains("/providers/openai/cacheTtl")),
+        "{report:?}"
+    );
+}
+
+#[test]
 fn keep_remote_credentials_is_ignored_from_a_project() {
     // Ruling 16: only `~/.fusor/settings.json` may hand remote credentials to sidekicks.
     let t = Tree::new();
