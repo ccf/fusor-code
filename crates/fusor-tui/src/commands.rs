@@ -320,13 +320,7 @@ fn land(app: &mut App) {
 /// Ends this session as `/quit` would and has `fusor` start a new one (Ruling T12); refused
 /// while delegated tasks are live, which the new session could not see.
 fn clear(app: &mut App) {
-    let live = app.panel.live();
-    if live > 0 {
-        app.notice = Some(format!(
-            "not cleared: {live} task{} still running; wait for {} or /quit",
-            if live == 1 { " is" } else { "s are" },
-            if live == 1 { "it" } else { "them" },
-        ));
+    if refused_while_live(app, "not cleared") {
         return;
     }
     stays_held(app);
@@ -334,10 +328,29 @@ fn clear(app: &mut App) {
     app.quit();
 }
 
-/// Ends this session as `/quit` would and has `fusor` open the session picker next.
+/// Ends this session as `/quit` would and has `fusor` open the session picker next; refused,
+/// as `/clear` is, while delegated tasks are live.
 fn resume(app: &mut App) {
+    if refused_while_live(app, "not resumed") {
+        return;
+    }
+    stays_held(app);
     app.resume = true;
     app.quit();
+}
+
+/// Refuses, saying `not` and why, while delegated tasks are live: the next session could
+/// not see them.
+fn refused_while_live(app: &mut App, not: &str) -> bool {
+    let live = app.panel.live();
+    if live > 0 {
+        app.notice = Some(format!(
+            "{not}: {live} task{} still running; wait for {} or /quit",
+            if live == 1 { " is" } else { "s are" },
+            if live == 1 { "it" } else { "them" },
+        ));
+    }
+    live > 0
 }
 
 /// Ending the session leaves its held landings held: says so, and where they are found
