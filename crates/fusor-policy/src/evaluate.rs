@@ -13,10 +13,10 @@ use crate::denied::{denied_class, git_args, is_denied_tool};
 use crate::lexer::lex;
 use crate::paths::{
     ComponentGlob, FOLDS, ListedScan, configured_remotes, embedded_git_dir, expand_braces,
-    expand_home, file_negates_secret, fold_path, forms, glob_may_hit_secret, global_excludes,
-    has_broken_link, has_glob, has_unresolved_link, holds_secret, hooks_paths, in_git_dir,
-    is_protected_path, is_secret_path, looks_like_git_dir, negates_ignore, normalize, resolve,
-    scan_for_listed, scan_for_secrets,
+    expand_home, file_negates_secret, fold_path, forms, glob_may_be_protected, glob_may_hit_secret,
+    global_excludes, has_broken_link, has_glob, has_unresolved_link, holds_secret, hooks_paths,
+    in_git_dir, is_protected_path, is_secret_path, looks_like_git_dir, negates_ignore, normalize,
+    resolve, scan_for_listed, scan_for_secrets,
 };
 use crate::readonly::{grep_recurses, harmless_prefix, is_read_only};
 use crate::rule::{Rule, RuleError, RuleKind, parse_rule};
@@ -907,7 +907,9 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     let Some(command) = call.input.get("command").and_then(Value::as_str) else {
         return Outcome::Ask(AskKind::Plain, "the Bash call has no command string".into());
     };
-    // 1. A command that cannot be parsed needs a person.
+    // 1. A command that cannot be parsed needs a person. A construct the parser refuses
+    // is marked and the rest of the line is still judged (Task 12b); only a line nothing
+    // can be read from is refused here.
     let ts_cmds = match split_commands_marked(command) {
         Ok(cmds) => cmds,
         Err(e) if plan => {
@@ -960,7 +962,11 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
         ));
     }
     let mut asks: Vec<(AskKind, String)> = Vec::new();
+    // A construct the parser refused: what it runs is not known. Its ask is raised last,
+    // so its reason is the one given among equals.
+    let refusal = cmds.iter().find_map(|c| c.refused.clone());
     // A script handed to a shell that cannot be parsed: what it runs is not known.
+    let mut unparsed: Option<String> = None;
     if let Some((c, why)) = cmds.iter().find_map(|c| {
         c.unparsed_script.clone().map(|w| (c, w)).or_else(|| {
             c.unjudged
@@ -978,9 +984,7 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
                 show(c)
             )
         };
-        if plan {
-            return Outcome::Deny(format!("plan mode runs only read-only commands, and {why}"));
-        }
+        unparsed = Some(why.clone());
         asks.push((AskKind::Sticky, why));
     }
     // Too many words to judge each as the command a wrapper runs (PR #50 review).
@@ -1659,6 +1663,14 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     }
 
     if plan {
+        if let Some(e) = &refusal {
+            return Outcome::Deny(format!(
+                "plan mode runs only read-only commands, and this one cannot be parsed: {e}"
+            ));
+        }
+        if let Some(why) = &unparsed {
+            return Outcome::Deny(format!("plan mode runs only read-only commands, and {why}"));
+        }
         if let Some(e) = &gate_error {
             return Outcome::Deny(format!(
                 "plan mode runs only read-only commands, and this one is outside the narrow grammar automatic approval reads: {e}"
@@ -1774,6 +1786,7 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
             if paths
                 .iter()
                 .any(|path| cx.is_protected(path) || cx.dir_holds_protected(path))
+                || may_name_protected(cx, &target, &cwds)
             {
                 asks.push((
                     AskKind::Protected,
@@ -1876,6 +1889,14 @@ fn bash(cx: &Ctx, call: &ToolCall) -> Outcome {
     // non-literal like any other brace expansion, never a Deny.
     if let Some(reason) = brace_overflow {
         asks.push((AskKind::NonLiteral, reason));
+    }
+    // A refused construct inside a script handed to a shell already asks, as that
+    // script's command.
+    if let (Some(e), None) = (refusal, &unparsed) {
+        asks.push((
+            AskKind::Sticky,
+            format!("the command cannot be parsed safely: {e}"),
+        ));
     }
     if asks.is_empty() {
         Outcome::Allow
@@ -3006,6 +3027,25 @@ fn expanded_word_secrecy(cx: &Ctx, word: &str, cwds: &[PathBuf]) -> Secrecy {
         };
         // Each expansion or substitution stands for any text.
         let raw = candidate;
+        // A run-time part beside a literal secret name (`${x}.env`, `"$d"/.env`) is judged
+        // by its literal part: with each expansion empty, as Bash reads an unset variable,
+        // a word that names a secret is a secret read (Task 12b).
+        if raw.contains(['$', '`']) {
+            let empty = dynamic_as(&raw, None);
+            if !empty.is_empty() {
+                for cwd in &bases {
+                    let path = cwd.join(&empty);
+                    let found = if has_glob(&empty) {
+                        cx.glob_secrecy(&path)
+                    } else {
+                        cx.secrecy(&path)
+                    };
+                    if found == Secrecy::Secret {
+                        return found;
+                    }
+                }
+            }
+        }
         let candidate = dynamic_as_glob(&raw);
         if candidate.is_empty() {
             continue;
@@ -3085,9 +3125,11 @@ struct Writes {
 /// non-option word (GNU options may follow the operands, so the destination need not be
 /// last), the value of `t` in any short cluster (`-vt DIR`, `-at.git/hooks`), and of any
 /// prefix of `--target-directory` down to `--t`, plus `DEST/basename(SOURCE)` for each
-/// pair; the files of `tee`; `dd of=FILE`; and the files `sed`/`perl` edit in place (`-i`
+/// pair; the files of `tee`; `dd of=FILE`; the files `sed`/`perl` edit in place (`-i`
 /// in a cluster or any prefix of `--in-place` down to `--i`; the script word is checked
-/// too, which is harmless).
+/// too, which is harmless); and every non-option word of `rm`, `unlink`, `truncate` and
+/// `shred`, which remove or empty what they name (an option's value, such as a size, is
+/// checked too, which is harmless).
 fn write_targets(argv: &[String]) -> Writes {
     let Some((name, args)) = argv.split_first() else {
         return Writes::default();
@@ -3219,8 +3261,35 @@ fn write_targets(argv: &[String]) -> Writes {
             targets: operands(),
             ..Writes::default()
         },
+        // Removing or emptying a file changes it as a write does (Task 12b).
+        "rm" | "unlink" | "truncate" | "shred" => Writes {
+            targets: operands(),
+            ..Writes::default()
+        },
         _ => Writes::default(),
     }
+}
+
+/// Whether a write target known only in part may name a protected path: with each
+/// run-time part empty, as Bash reads an unset variable (`${x}.fusorignore`), or, for a
+/// glob, by name in a broad reading ([`glob_may_be_protected`]) (Task 12b).
+fn may_name_protected(cx: &Ctx, target: &str, cwds: &[PathBuf]) -> bool {
+    let mut words = vec![target.to_owned()];
+    if target.contains(['$', '`']) {
+        words.push(dynamic_as(target, None));
+        words.push(dynamic_as_glob(target));
+    }
+    words.iter().filter(|w| !w.is_empty()).any(|w| {
+        cwds.iter()
+            .flat_map(|cwd| resolve(w, cwd, &cx.p.home))
+            .any(|path| {
+                if has_glob(w) {
+                    glob_may_be_protected(&path)
+                } else {
+                    cx.is_protected(&path)
+                }
+            })
+    })
 }
 
 /// Whether `argv` reads the files below the directories it is given: `rg`, `ag`, `ack`
@@ -4854,9 +4923,11 @@ mod tests {
     // options of a builtin that sets a variable are read only where every word is literal.
     #[test]
     fn run_time_options_may_set_oldpwd() {
-        // `${x:--v}` is not read at all: the whole line is refused.
-        assert!(split_commands("printf ${x:--v} OLDPWD %s /x").is_err());
+        // `${x:--v}` is refused, and the command it stands in is still read (Task 12b).
+        let cmds = split_commands("printf ${x:--v} OLDPWD %s /x").unwrap();
+        assert!(cmds.iter().any(|c| c.refused.is_some()));
         for cmd in [
+            "printf ${x:--v} OLDPWD %s /x",
             "opt=-v; printf \"$opt\" OLDPWD %s ../..",
             "printf $opt OLDPWD %s /x",
             "printf \"$fmt\" OLDPWD",

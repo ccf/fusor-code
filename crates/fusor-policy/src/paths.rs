@@ -651,6 +651,10 @@ impl ComponentGlob {
     }
 }
 
+/// Whether the path component `pattern`, as Bash globs it, may match `name`: read by
+/// [`ComponentGlob`] in its broad reading, so a POSIX class matches as the shell matches
+/// it (`.e[[:lower:]]v` is `.env`) and every way quoting could read a `[` is held, in
+/// either fold of both. A leading dot is matched only by a leading dot, as Bash globs.
 fn component_matches(pattern: &str, name: &str) -> bool {
     if !has_glob(pattern) {
         let names = fold_forms(name);
@@ -659,15 +663,40 @@ fn component_matches(pattern: &str, name: &str) -> bool {
     if name.starts_with('.') && !pattern.starts_with('.') {
         return false;
     }
-    match GlobBuilder::new(pattern)
-        .case_insensitive(true)
-        .literal_separator(true)
-        .build()
-    {
-        Ok(g) => g.compile_matcher().is_match(name),
-        // A pattern globset cannot read might still match in Bash.
-        Err(_) => true,
-    }
+    let names = fold_forms(name);
+    fold_forms(pattern).iter().any(|p| {
+        let mut glob = ComponentGlob::new(p);
+        names.iter().any(|n| {
+            glob.matches_within(n, true, &mut 0, usize::MAX)
+                .unwrap_or(true)
+        })
+    })
+}
+
+/// Whether a glob path may name a protected path by name, read broadly: a component that
+/// may match a protected directory's name, `.config/git`, or a last component that may
+/// match a protected file's name. Only names are compared; the file system is not read.
+pub(crate) fn glob_may_be_protected(pattern: &Path) -> bool {
+    let comps: Vec<String> = normalize(pattern)
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let globbed = |c: &str| has_glob(c);
+    comps
+        .iter()
+        .any(|c| globbed(c) && PROTECTED_DIRS.iter().any(|d| component_matches(c, d)))
+        || comps.windows(2).any(|w| {
+            (globbed(&w[0]) || globbed(&w[1]))
+                && component_matches(&w[0], ".config")
+                && component_matches(&w[1], "git")
+        })
+        || comps.last().is_some_and(|last| {
+            globbed(last)
+                && PROTECTED_FILES
+                    .iter()
+                    .chain(&["lefthook", ".lefthook"])
+                    .any(|f| component_matches(last, f))
+        })
 }
 
 /// Whether Edit and Write must ask before changing `p`: a protected directory or file name
