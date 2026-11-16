@@ -309,6 +309,23 @@ async fn mid_stream_error_is_classified() {
     assert_eq!(err.class, ErrorClass::Overloaded);
 }
 
+/// A stream that reports its usage and then stops before `[DONE]` was paid for: the
+/// error carries that usage, so the session charges the attempt.
+#[tokio::test]
+async fn a_stream_cut_after_its_usage_keeps_the_usage() {
+    let sse = "data: {\"id\":\"gen-4\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"gen-4\",\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":7,\"total_tokens\":107}}\n\n";
+    let server = server_with(sse).await;
+    let events = run(
+        &provider(&server, false),
+        &req(OPUS, CacheTtl::OneHour, vec![first_user()]),
+    )
+    .await;
+    let err = events.last().unwrap().as_ref().unwrap_err();
+    assert_eq!(err.class, ErrorClass::Dropped);
+    let usage = err.usage.expect("the reported usage");
+    assert_eq!((usage.input, usage.output), (100, 7));
+}
+
 #[tokio::test]
 async fn http_error_is_classified() {
     let server = MockServer::start().await;

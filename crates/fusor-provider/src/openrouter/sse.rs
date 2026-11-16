@@ -243,7 +243,10 @@ struct State<S> {
 }
 
 impl<S> State<S> {
-    fn fail(&mut self, e: ProviderError) {
+    /// Ends the stream with `e`, carrying any usage already reported: the attempt was paid
+    /// for even though it failed.
+    fn fail(&mut self, mut e: ProviderError) {
+        e.usage = e.usage.or(self.acc.usage);
         self.queue.push_back(Err(e));
         self.over = true;
     }
