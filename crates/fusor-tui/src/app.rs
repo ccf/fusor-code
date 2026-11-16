@@ -168,7 +168,10 @@ impl App {
             self.prompt_key(key, ctrl);
             return;
         }
-        if !ctrl && self.landings.takes_key(&key, now) {
+        // Tab's users in order: the prompt above, then a command name being typed, then the
+        // held-landing row.
+        let completing = key.code == KeyCode::Tab && self.editor.text().starts_with('/');
+        if !ctrl && !completing && self.landings.takes_key(&key, now) {
             let (took, lines) = self.landings.on_key(key);
             for l in &lines {
                 self.transcript.aside_note(l);

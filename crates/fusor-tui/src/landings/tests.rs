@@ -424,3 +424,78 @@ async fn a_resolve_that_panics_reports_an_error() {
     let line = v.resolved(&(id, r, out));
     assert!(line.starts_with("↳ L1 not applied: "), "{line}");
 }
+
+/// Tab has three users. An approval prompt on screen takes it first (its grant scope);
+/// else a command name being typed (the popup completes it); else the held-landing row.
+/// Shift+Tab always switches the mode.
+#[tokio::test]
+async fn tab_goes_to_the_prompt_then_the_popup_then_the_held_row() {
+    use fusor_agent::{Answer, ApprovalRequest, Asker};
+    use fusor_policy::{GrantScope, PermissionMode};
+    use fusor_protocol::AskClass;
+
+    let e = env();
+    let l = crate::tests::launch(&e, Arc::new(FakeProvider::new(vec![])), None);
+    let approver = l.deps.approver.clone();
+    let mut c = chat(l);
+    c.app.delegating = true;
+    c.app.on_landings(vec![info(
+        1,
+        1,
+        LandingState::Held(HoldReason::Flagged(vec![])),
+    )]);
+    c.app.pause();
+    let in_front =
+        |c: &Chat<TestBackend>| c.app.landings.row().is_some_and(|r| r.contains("[Esc]"));
+
+    // A command name being typed: Tab completes it, and the row stays behind.
+    c.type_str("/cl");
+    c.on_event(key(KeyCode::Tab));
+    assert_eq!(c.app.editor.text(), "/clear ");
+    assert!(!in_front(&c));
+    // Even when nothing completes.
+    c.app.editor.set("/zz");
+    c.on_event(key(KeyCode::Tab));
+    assert_eq!(c.app.editor.text(), "/zz");
+    assert!(!in_front(&c));
+    c.app.editor.take();
+
+    // An approval prompt on screen: Tab switches its grant scope.
+    let ask = ApprovalRequest {
+        tool: "Bash".into(),
+        input: json!({"command": "cargo doc"}),
+        cwd: PathBuf::from("/repo"),
+        reason: "it runs a command".into(),
+        asker: Asker::Sidekick {
+            task: TaskId(2),
+            model: "claude-haiku-5-5".into(),
+        },
+        class: AskClass::Person,
+    };
+    let a = approver.clone();
+    let answer = tokio::spawn(async move { a.ask(ask).await });
+    c.pump_until(|c| c.app.approvals.current().is_some()).await;
+    c.app.pause();
+    c.on_event(key(KeyCode::Char('a')));
+    c.on_event(key(KeyCode::Tab));
+    assert!(!in_front(&c));
+    c.on_event(key(KeyCode::Enter));
+    assert_eq!(
+        answer.await.unwrap().answer,
+        Answer::YesRule {
+            scope: GrantScope::Session
+        }
+    );
+    assert!(c.app.landings.take_request().is_none());
+
+    // Neither: Tab puts the row in front, and Shift+Tab still switches the mode.
+    c.on_event(key(KeyCode::Tab));
+    assert!(in_front(&c));
+    let mode = c.app.status.mode;
+    c.on_event(key(KeyCode::BackTab));
+    assert_ne!(c.app.status.mode, mode);
+    assert!(!in_front(&c));
+    assert_eq!(c.app.status.mode, PermissionMode::AcceptEdits);
+    assert!(c.app.landings.take_request().is_none());
+    c.quit().await;
+}
