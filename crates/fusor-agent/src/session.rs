@@ -6,7 +6,7 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use fusor_config::{InstructionFile, OnDemand, ParseReport, ReadFs, StdFs};
@@ -22,7 +22,7 @@ use fusor_provider::anthropic::INVALID_JSON_KEY;
 use fusor_provider::errors::{RetryAction, retry_action};
 use fusor_provider::prefix::prefix_bytes;
 use fusor_provider::pricing::{ModelPrice, PriceError, PriceTable, turn_cost};
-use fusor_provider::retry::{Clock, RetryPolicy, with_retries};
+use fusor_provider::retry::{Clock, RateLimitWaits, RetryPolicy, with_retries};
 use fusor_provider::{ModelRequest, Provider, ProviderError, StreamEvent, SystemBlock};
 use fusor_secrets::Scanner;
 use fusor_store::{LiveLock, SessionId, SessionStore, StoreError};
@@ -599,9 +599,9 @@ impl Session {
             // sent past an exhausted meter.
             let mut halted = None;
             let gated = AtomicBool::new(false);
-            // Server-requested waits so far, as `with_retries` counts them, so each wait it
+            // Rate-limit waits so far, as `with_retries` counts them, so each wait it
             // will make is announced once.
-            let mut waited = Duration::ZERO;
+            let mut waits = RateLimitWaits::default();
             let sent = {
                 let (store, lock, price, spend, meter, scanner, live) = (
                     &self.store,
@@ -663,10 +663,7 @@ impl Session {
                             return ControlFlow::Break(());
                         }
                         // The wait `with_retries` makes, as it decides it.
-                        if let Some(d) = retry_after.map(|d| d.max(retry.base))
-                            && waited.saturating_add(d) <= retry.max_wait
-                        {
-                            waited += d;
+                        if let Some(d) = waits.next(retry, *retry_after) {
                             let until = chrono::Duration::from_std(d)
                                 .ok()
                                 .and_then(|d| clock.utc_now().checked_add_signed(d));

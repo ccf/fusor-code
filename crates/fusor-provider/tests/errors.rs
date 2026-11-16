@@ -220,11 +220,11 @@ fn retry_actions_follow_the_class() {
             ErrorClass::RateLimited {
                 retry_after: Some(wait),
             },
-            RetryAction::WaitFor(wait),
+            RetryAction::WaitFor(Some(wait)),
         ),
         (
             ErrorClass::RateLimited { retry_after: None },
-            RetryAction::Backoff,
+            RetryAction::WaitFor(None),
         ),
         (ErrorClass::SpendCap, RetryAction::Pause),
         (ErrorClass::CreditsExhausted, RetryAction::Pause),
@@ -386,6 +386,19 @@ async fn rate_limit_waits_share_one_max_wait_budget() {
     assert_eq!(calls, 16);
     let attempts: Vec<u32> = seen.iter().map(|(_, n)| *n).collect();
     assert_eq!(attempts, (1..=16).collect::<Vec<u32>>());
+}
+
+#[tokio::test]
+async fn rate_limit_without_reset_waits_from_a_minute_doubling_within_max_wait() {
+    let clock = FakeClock::new();
+    let limited = err(ErrorClass::RateLimited { retry_after: None });
+    let script = (0..20).map(|_| Err(limited.clone())).collect();
+    let (out, calls, _) = run_script(&clock, script).await;
+    assert_eq!(out.unwrap_err().class, limited.class);
+    // 60 + 120 + 240 + 480 s fill the 15-minute budget; the fifth attempt returns.
+    let secs: Vec<u64> = clock.sleeps().iter().map(Duration::as_secs).collect();
+    assert_eq!(secs, vec![60, 120, 240, 480]);
+    assert_eq!(calls, 5);
 }
 
 #[tokio::test]

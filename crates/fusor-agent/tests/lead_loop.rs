@@ -614,15 +614,20 @@ async fn long_rate_limit_ends_paused() {
 }
 
 #[tokio::test]
-async fn rate_limit_without_retry_after_that_exhausts_backoff_ends_paused() {
+async fn rate_limit_without_retry_after_waits_within_max_wait_then_pauses() {
     let e = env();
     let mut c = cfg();
-    c.retry.max_backoff_attempts = 1;
+    c.retry.max_wait = Duration::from_secs(60);
     let class = ErrorClass::RateLimited { retry_after: None };
-    let script = vec![err(class.clone(), None), err(class.clone(), None), end("x")];
+    let script = (0..5)
+        .map(|_| err(class.clone(), None))
+        .chain([end("x")])
+        .collect();
     let (mut s, b) = session(&e, script, c);
     let out = s.run("go".into(), CancellationToken::new()).await;
     assert_eq!(out, TurnOutcome::Paused { class });
+    // One 60 s wait fills a one-minute budget; the second limit pauses.
+    assert_eq!(b.clock.sleeps(), vec![Duration::from_secs(60)]);
     assert_eq!(b.fake.requests().len(), 2);
 }
 
@@ -1772,6 +1777,35 @@ async fn lead_waits_through_a_known_reset() {
             ProviderId::Anthropic,
             start + chrono::Duration::seconds(120)
         )]
+    );
+}
+
+#[tokio::test]
+async fn lead_waits_through_an_unknown_reset_and_announces_it() {
+    let e = env();
+    let class = ErrorClass::RateLimited { retry_after: None };
+    let script = vec![err(class.clone(), None), err(class, None), end("done")];
+    let (mut s, b, mut rx) = live_session(&e, script, None);
+    let start = b.clock.utc_now();
+    let out = s.run("go".into(), CancellationToken::new()).await;
+    assert_eq!(out, completed("done"));
+    assert_eq!(
+        b.clock.sleeps(),
+        vec![Duration::from_secs(60), Duration::from_secs(120)]
+    );
+    let untils: Vec<_> = drain(&mut rx)
+        .into_iter()
+        .filter_map(|ev| match ev {
+            LiveEvent::RateLimitWait { until, .. } => Some(until),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        untils,
+        vec![
+            start + chrono::Duration::seconds(60),
+            start + chrono::Duration::seconds(180)
+        ]
     );
 }
 
