@@ -673,32 +673,6 @@ fn component_matches(pattern: &str, name: &str) -> bool {
     })
 }
 
-/// Whether a glob path may name a protected path by name, read broadly: a component that
-/// may match a protected directory's name, `.config/git`, or a last component that may
-/// match a protected file's name. Only names are compared; the file system is not read.
-pub(crate) fn glob_may_be_protected(pattern: &Path) -> bool {
-    let comps: Vec<String> = normalize(pattern)
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    let globbed = |c: &str| has_glob(c);
-    comps
-        .iter()
-        .any(|c| globbed(c) && PROTECTED_DIRS.iter().any(|d| component_matches(c, d)))
-        || comps.windows(2).any(|w| {
-            (globbed(&w[0]) || globbed(&w[1]))
-                && component_matches(&w[0], ".config")
-                && component_matches(&w[1], "git")
-        })
-        || comps.last().is_some_and(|last| {
-            globbed(last)
-                && PROTECTED_FILES
-                    .iter()
-                    .chain(&["lefthook", ".lefthook"])
-                    .any(|f| component_matches(last, f))
-        })
-}
-
 /// Whether Edit and Write must ask before changing `p`: a protected directory or file name
 /// at any depth below the project root (or anywhere in the path outside it), or anything
 /// under `fusor_dir`.

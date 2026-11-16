@@ -8514,7 +8514,11 @@ mod ask_classes {
         for dir in [&fx.user, &fx.work] {
             fs::create_dir_all(dir.join(".vscode")).unwrap();
             fs::create_dir_all(dir.join(".github/workflows")).unwrap();
+            fs::create_dir_all(dir.join("build")).unwrap();
+            fs::create_dir_all(dir.join("hooks")).unwrap();
             for f in [
+                "build/out.o",
+                "hooks/lefthook.yml",
                 ".fusorignore",
                 ".envrc",
                 ".vscode/settings.json",
@@ -8547,6 +8551,10 @@ mod ask_classes {
             "rm .fusorign?re",
             "rm -rf .vs*",
             "truncate -s0 .env[r]c",
+            // A glob that expands to a protected file.
+            "rm -f hooks/*",
+            // A run-time part may start with a `.`: `${x}rc` may be `.envrc`.
+            "rm -f ${x}rc",
         ];
         for cmd in partial {
             for mode in [Default, Auto, PermissionMode::AcceptEdits] {
@@ -8601,6 +8609,10 @@ mod ask_classes {
             "unlink plain.txt",
             "truncate -s0 .github/workflows/ci.yml",
             "git rm plain.txt",
+            // A glob is read as Bash expands it: these reach no protected path.
+            "rm -rf build/*",
+            "rm -f *.txt",
+            "rm -f nothing/*",
         ] {
             assert_reviewable(&fx, &fx.lead(Default, false), cmd);
         }

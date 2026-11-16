@@ -3481,4 +3481,21 @@ mod tests {
             }
         }
     }
+
+    /// A refused construct in a script handed to a shell marks that command as one whose
+    /// script does not parse, and the script's commands are still read beside the mark
+    /// (Task 12b).
+    #[test]
+    fn a_refused_construct_in_a_nested_script_marks_its_command() {
+        let cmds = super::split_commands_marked("bash -c 'cat a; diff <(true) b'").unwrap();
+        assert!(
+            cmds[0]
+                .unparsed_script
+                .as_deref()
+                .is_some_and(|w| w.contains("process substitution")),
+            "{cmds:?}"
+        );
+        assert!(cmds.iter().any(|c| c.argv == ["cat", "a"]), "{cmds:?}");
+        assert!(cmds.iter().any(|c| c.refused.is_some()), "{cmds:?}");
+    }
 }

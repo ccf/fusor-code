@@ -13,10 +13,10 @@ use crate::denied::{denied_class, git_args, is_denied_tool};
 use crate::lexer::lex;
 use crate::paths::{
     ComponentGlob, FOLDS, ListedScan, configured_remotes, embedded_git_dir, expand_braces,
-    expand_home, file_negates_secret, fold_path, forms, glob_may_be_protected, glob_may_hit_secret,
-    global_excludes, has_broken_link, has_glob, has_unresolved_link, holds_secret, hooks_paths,
-    in_git_dir, is_protected_path, is_secret_path, looks_like_git_dir, negates_ignore, normalize,
-    resolve, scan_for_listed, scan_for_secrets,
+    expand_home, file_negates_secret, fold_path, forms, glob_may_hit_secret, global_excludes,
+    has_broken_link, has_glob, has_unresolved_link, holds_secret, hooks_paths, in_git_dir,
+    is_protected_path, is_secret_path, looks_like_git_dir, negates_ignore, normalize, resolve,
+    scan_for_listed, scan_for_secrets,
 };
 use crate::readonly::{grep_recurses, harmless_prefix, is_read_only};
 use crate::rule::{Rule, RuleError, RuleKind, parse_rule};
@@ -556,6 +556,86 @@ impl<'a> Ctx<'a> {
                     })
                     || in_git_dir(f)
             })
+    }
+
+    /// Whether a glob write target (joined but not normalized) reaches a protected path as
+    /// Bash expands it: each match on the file system is checked as a literal target is,
+    /// itself and the protected entries directly in it. Read broadly ([`ComponentGlob`]),
+    /// ignoring case; a leading `.` is matched only by a leading `.` where `dot_rule`
+    /// holds. A pattern that matches nothing is passed on as written, and that word is
+    /// checked as a literal target already. A `..` after a glob, a directory that cannot
+    /// be listed, or more than [`GLOB_ENTRIES`] entries count as reaching one.
+    fn glob_protected(&self, pattern: &Path, dot_rule: bool) -> bool {
+        let comps: Vec<Component> = pattern.components().collect();
+        let is_glob = |c: &Component| has_glob(&c.as_os_str().to_string_lossy());
+        let Some(first) = comps.iter().position(is_glob) else {
+            return self.is_protected(pattern) || self.dir_holds_protected(pattern);
+        };
+        if comps[first..].contains(&Component::ParentDir) {
+            return true;
+        }
+        let prefix: PathBuf = comps[..first].iter().collect();
+        let rest: Vec<String> = comps[first..]
+            .iter()
+            .filter(|c| **c != Component::CurDir)
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        let mut entries = 0;
+        self.expand_protected(&prefix, &rest, dot_rule, &mut entries)
+            .unwrap_or(true)
+    }
+
+    /// Whether some path `rest` matches below `dir` is protected; `None` when that cannot
+    /// be known within the bound.
+    fn expand_protected(
+        &self,
+        dir: &Path,
+        rest: &[String],
+        dot_rule: bool,
+        entries: &mut usize,
+    ) -> Option<bool> {
+        let Some((head, tail)) = rest.split_first() else {
+            return Some(self.is_protected(dir) || self.dir_holds_protected(dir));
+        };
+        if !has_glob(head) {
+            return self.expand_protected(&dir.join(head), tail, dot_rule, entries);
+        }
+        let list = match std::fs::read_dir(dir) {
+            Ok(list) => list,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Some(false);
+            }
+            Err(_) => return None,
+        };
+        let mut glob = ComponentGlob::new(head);
+        let mut work = 0;
+        for entry in list {
+            let entry = entry.ok()?;
+            *entries += 1;
+            if *entries > GLOB_ENTRIES {
+                return None;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if dot_rule && name.starts_with('.') && !head.starts_with('.') {
+                continue;
+            }
+            if !glob.matches_within(&name, true, &mut work, GLOB_WORK)? {
+                continue;
+            }
+            let path = entry.path();
+            if (tail.is_empty() || path.is_dir())
+                && self.expand_protected(&path, tail, dot_rule, entries)?
+            {
+                return Some(true);
+            }
+        }
+        Some(false)
     }
 
     /// Whether `dir` is a directory that directly holds a protected entry (other than
@@ -3292,26 +3372,39 @@ fn write_targets(argv: &[String]) -> Writes {
     }
 }
 
-/// Whether a write target known only in part may name a protected path: with each
-/// run-time part empty, as Bash reads an unset variable (`${x}.fusorignore`), or, for a
-/// glob, by name in a broad reading ([`glob_may_be_protected`]) (Task 12b).
+/// Whether a write target known only in part may name a protected path (Task 12b): a
+/// glob as Bash expands it on the file system ([`Ctx::glob_protected`]); with each
+/// run-time part empty, as Bash reads an unset variable (`${x}.fusorignore`); and with
+/// each run-time part as `*`, which may start with a `.`, where every component it is in
+/// has static text (a component that is only run-time parts could be anything, and is
+/// left to its own ask).
 fn may_name_protected(cx: &Ctx, target: &str, cwds: &[PathBuf]) -> bool {
-    let mut words = vec![target.to_owned()];
+    // (word, whether Bash's leading-dot rule applies to its wildcards)
+    let mut words = vec![(target.to_owned(), true)];
     if target.contains(['$', '`']) {
-        words.push(dynamic_as(target, None));
-        words.push(dynamic_as_glob(target));
+        words.push((dynamic_as(target, None), true));
+        let marked = dynamic_as(target, Some(DYNAMIC));
+        let only_dynamic = marked
+            .split('/')
+            .any(|c| c.contains(DYNAMIC) && c.chars().all(|ch| matches!(ch, DYNAMIC | '*' | '?')));
+        if !only_dynamic {
+            words.push((marked.replace(DYNAMIC, "*"), false));
+        }
     }
-    words.iter().filter(|w| !w.is_empty()).any(|w| {
-        cwds.iter()
-            .flat_map(|cwd| resolve(w, cwd, &cx.p.home))
-            .any(|path| {
-                if has_glob(w) {
-                    glob_may_be_protected(&path)
-                } else {
-                    cx.is_protected(&path)
-                }
-            })
-    })
+    words
+        .iter()
+        .filter(|(w, _)| !w.is_empty())
+        .any(|(w, dot_rule)| {
+            cwds.iter()
+                .flat_map(|cwd| resolve(w, cwd, &cx.p.home))
+                .any(|path| {
+                    if has_glob(w) {
+                        cx.glob_protected(&path, *dot_rule)
+                    } else {
+                        cx.is_protected(&path)
+                    }
+                })
+        })
 }
 
 /// Whether `argv` reads the files below the directories it is given: `rg`, `ag`, `ack`
