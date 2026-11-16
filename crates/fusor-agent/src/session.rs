@@ -638,11 +638,12 @@ impl Session {
                     .compact_at
                     .is_some_and(|at| self.prompt_tokens >= at)
                 && self
-                    .compact(CompactionReason::Threshold, self.history.len(), cancel)
+                    .compact(CompactionReason::Threshold, self.history.len())
                     .await?
                     == Compacted::Interrupted
             {
-                return Ok(TurnOutcome::Interrupted);
+                // Ended or paused at the loop's top.
+                continue;
             }
 
             let req = ModelRequest {
@@ -805,7 +806,7 @@ impl Session {
                 {
                     self.overflowed = true;
                     match self
-                        .compact(CompactionReason::Overflow, self.last_ok, cancel)
+                        .compact(CompactionReason::Overflow, self.last_ok)
                         .await?
                     {
                         Compacted::Accepted => {
@@ -813,7 +814,8 @@ impl Session {
                             continue;
                         }
                         Compacted::Rejected => return Ok(stopped_by(e.class)),
-                        Compacted::Interrupted => return Ok(TurnOutcome::Interrupted),
+                        // Ended or paused at the loop's top.
+                        Compacted::Interrupted => continue,
                     }
                 }
                 (Err(e), None) => return Ok(stopped_by(e.class)),
@@ -1030,12 +1032,12 @@ impl Session {
     /// reply joins the history. The summary is accepted only if the reply is text with no
     /// tool call and its output is under half its prompt, and the compactor's blocks build.
     /// A failure keeps the history and stops threshold compaction for the session. One
-    /// attempt is made: a failed request is a failed compaction.
+    /// attempt is made: a failed request is a failed compaction. The turn's signal, which
+    /// the run's cancel and the person's interrupt both fire, ends it unfinished.
     async fn compact(
         &mut self,
         reason: CompactionReason,
         n: usize,
-        cancel: &CancellationToken,
     ) -> Result<Compacted, StoreError> {
         if self.meter.exhausted() {
             return Ok(Compacted::Rejected);
@@ -1059,10 +1061,11 @@ impl Session {
             session_key: Some(self.id().to_string()),
         };
         let started = self.clock.now();
+        let turn = self.turn.clone();
         // Not shown live: the summary is not the model's answer to anyone.
         let sent = tokio::select! {
             biased;
-            _ = cancel.cancelled() => {
+            _ = turn.cancelled() => {
                 self.show(LiveEvent::CompactionDone { accepted: false });
                 return Ok(Compacted::Interrupted);
             }

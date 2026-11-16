@@ -2775,3 +2775,113 @@ async fn live_human_messages_show_after_the_tool_results_they_follow() {
         .unwrap();
     assert!(result < human && human < answer, "{seen:?}");
 }
+
+// ---- the turn interrupt with compaction and provider waits ----
+
+#[tokio::test]
+async fn interrupt_during_a_summary_ends_the_compaction_and_the_session_goes_on() {
+    let e = env();
+    // Every turn's 100 prompt tokens reach the threshold, so the turn after the first
+    // compacts first. The first summary is held until it is interrupted.
+    let held = Arc::new(HeldProvider::new(vec![
+        end("one"),
+        end("FIRST SUMMARY"),
+        end("SECOND SUMMARY"),
+        end("after"),
+    ]));
+    let inbox = Arc::new(ScriptInbox::new(
+        vec![],
+        vec![
+            Some(vec![LeadEvent::human("next")]),
+            Some(vec![LeadEvent::human("go on")]),
+            None,
+        ],
+    ));
+    let fake = Arc::new(FakeProvider::default());
+    let mut d = deps(&e, &fake, bypass(&e));
+    d.provider = held.clone();
+    d.inbox = Some(inbox.clone());
+    let interrupt = Arc::new(TurnInterrupt::new());
+    d.interrupt = Some(interrupt.clone());
+    let (tx, mut live) = tokio::sync::mpsc::unbounded_channel();
+    d.live = Some(tx);
+    let mut c = cfg();
+    c.compact_at = Some(100);
+    let mut s = Session::new(d, c).unwrap();
+    let id = *s.id();
+    let run = tokio::spawn(async move { s.run("go".into(), go()).await });
+    held.release();
+    live_until(&mut live, |ev| {
+        matches!(ev, LiveEvent::CompactionStarted { .. })
+    })
+    .await;
+    interrupt.fire();
+    // The chat's compaction line ends before the interrupt's pause.
+    live_until(&mut live, |ev| {
+        *ev == LiveEvent::CompactionDone { accepted: false }
+    })
+    .await;
+    live_until(&mut live, |ev| *ev == LiveEvent::Paused(Pause::Interrupted)).await;
+    // The next turn compacts again, then answers.
+    held.release();
+    held.release();
+    let out = tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .expect("the session goes on")
+        .unwrap();
+    assert_eq!(out, completed("after"));
+    assert_eq!(
+        inbox.paused(),
+        vec![Pause::EndTurn, Pause::Interrupted, Pause::EndTurn]
+    );
+    let reqs = held.requests();
+    assert_eq!(reqs.len(), 4);
+    // The interrupted summary, like an interrupted answer, logged no turn; every other
+    // request rebuilds byte for byte.
+    let mut answered = reqs.clone();
+    answered.remove(1);
+    assert_eq!(rebuild_requests(&e.store, &id).unwrap(), answered);
+}
+
+#[tokio::test]
+async fn interrupt_during_a_rate_limit_wait_ends_the_wait_and_the_session_goes_on() {
+    let e = env();
+    let limited = Err(ProviderError {
+        class: fusor_protocol::ErrorClass::RateLimited {
+            retry_after: Some(Duration::from_secs(120)),
+        },
+        status: None,
+        message: "scripted failure".into(),
+        usage: None,
+    });
+    let fake = Arc::new(FakeProvider::new(vec![limited, end("after")]));
+    let inbox = Arc::new(ScriptInbox::new(
+        vec![],
+        vec![Some(vec![LeadEvent::human("go on")]), None],
+    ));
+    let mut d = deps(&e, &fake, bypass(&e));
+    d.clock = Arc::new(fusor_provider::retry::SystemClock) as Arc<dyn Clock>;
+    d.inbox = Some(inbox.clone());
+    let interrupt = Arc::new(TurnInterrupt::new());
+    d.interrupt = Some(interrupt.clone());
+    let (tx, mut live) = tokio::sync::mpsc::unbounded_channel();
+    d.live = Some(tx);
+    let mut s = Session::new(d, cfg()).unwrap();
+    let id = *s.id();
+    let run = tokio::spawn(async move { s.run("go".into(), go()).await });
+    live_until(&mut live, |ev| {
+        matches!(ev, LiveEvent::RateLimitWait { .. })
+    })
+    .await;
+    interrupt.fire();
+    live_until(&mut live, |ev| *ev == LiveEvent::Paused(Pause::Interrupted)).await;
+    let out = tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .expect("the wait is not waited out")
+        .unwrap();
+    assert_eq!(out, completed("after"));
+    assert_eq!(inbox.paused(), vec![Pause::Interrupted, Pause::EndTurn]);
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(rebuild_requests(&e.store, &id).unwrap(), reqs[1..]);
+}
