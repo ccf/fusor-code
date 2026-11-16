@@ -11,7 +11,7 @@
 - Task 1 comes first; everything else needs it.
 - **Providers:** 1 → 2 → 3 → 4 → 5 → 6.
 - **Compaction:** Task 7 needs only Task 1 and may run in parallel with Tasks 2 to 6.
-- **Waits:** Task 8 needs only Task 1 and may run in parallel with Tasks 2 to 7. Tasks 7 and 8 both edit `crates/fusor-agent/src/session.rs` in different functions; whichever merges second rebases.
+- **Waits:** Task 8 needs only Task 1 and may run in parallel with Tasks 2 to 7, but merges before Task 6, which adds the retired model's replacement to its `pause_hint`. Tasks 7 and 8 both edit `crates/fusor-agent/src/session.rs` in different functions; whichever merges second rebases.
 - **Tuning:** Task 9 needs Task 5; Task 10 needs Task 6; Task 11 needs Task 10.
 
 **First usable milestone: Task 3.** After it, `fusor -p "..." --sidekick-model openai:gpt-6-luna` with `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` set delegates to a GPT sidekick, and the run ends with a cost line per model; `fusor stats last` shows the same split. Task 5 adds the one-key OpenRouter route, and Task 6 makes the default pairing appear without flags.
@@ -26,7 +26,7 @@
 4. `fusor setup` finds or asks for keys, tests each, picks the pairing, prints where code will be sent, and says plainly that the sandbox and the auto reviewer are not available in this release.
 5. A lead whose context passes its threshold compacts itself, keeps the plan and every task's state, and never loses history to a failed summary; a context overflow compacts once and retries.
 6. A rate limit makes a sidekick wait and resume by itself, and a lead wait up to a set limit; a spend cap, credit, auth or retired-model error stops with the reason and the fix.
-7. `--effort-level max` runs the pairing's Max profile, and the lead gets routing advice it must give a reason to ignore.
+7. `--level max` runs the pairing's Max profile, and the lead gets routing advice it must give a reason to ignore.
 
 ## Rulings
 
@@ -40,7 +40,7 @@ Numbered P1, P2, … to keep them apart from plan 1's and plan 2's.
 - **P6. OpenRouter API.** The OpenRouter provider uses its OpenAI-compatible Chat Completions endpoint for every upstream. `apply_patch` is offered there as an ordinary function tool with the same operation schema, because the native tool type exists only in OpenAI's Responses API; Task 4's per-model failure counts show whether that costs edits.
 - **P7. Canonical tools.** A tool may name the canonical calls that rules judge (`Tool::canonical`). `apply_patch`'s `create_file` is judged as `Write` and `update_file` and `delete_file` as `Edit`, on the operation's path, through the existing `evaluate` with no policy change. The model sees one call per operation, so a patch never half-applies across files.
 - **P8. Key storage.** Keys come from the environment first, then from `~/.fusor/credentials.json`, which `fusor setup` writes with mode 0600 and which Fusor refuses to read if group or others can. The OS keychain is Later. Every loaded key joins `KnownSecrets`' extras.
-- **P9. Which model is the lead.** The lead is `--model`, else Fusor's new `lead.model` key, else Claude Code's `model` setting, else the default pairing. `lead.model` sits above `model` because `fusor setup` writes the pairing and Claude Code's `model` names only Claude models.
+- **P9. Which model is the lead.** The lead is `--model`, else Fusor's new `lead.model` key, else Claude Code's `model` setting, else the default pairing. `lead.model` sits above `model` because `fusor setup` writes the pairing and Claude Code's `model` names only Claude models. The sidekick is `--sidekick-model`, else `sidekick.model`, else the pairing's sidekick; a bare Claude model from `model` goes through OpenRouter (`openrouter:anthropic/<id>`) when only an OpenRouter key is present.
 - **P10. Default pairing.** With no model named, the pairing comes from the keys present: direct Anthropic and OpenAI keys give Opus 5.5 with Luna; otherwise an OpenRouter key gives the same pair through OpenRouter; otherwise an Anthropic key gives Opus 5.5 with Haiku 5.5, labelled "same-vendor fallback". An OpenAI key alone is refused with a message naming the keys that work (owner question 2).
 - **P11. Summary call.** The compaction summary is an ordinary, logged and metered model turn on the lead's own provider, system blocks and tools, so it reuses the cached prefix and `rebuild_requests` reproduces it. This narrows plan 1's sketched `Compactor` API to supplying what is re-injected; the session owns the call.
 - **P12. Lead waits.** The lead waits out a rate limit inside its session up to `providers.maxWaitMinutes` (default 60, read only from `~/.fusor/settings.json`) instead of the fixed 15 minutes; past that it pauses with exit 4. Waits are in-process only; persisted waits are M2.
@@ -236,14 +236,15 @@ Numbered P1, P2, … to keep them apart from plan 1's and plan 2's.
 
 **Interfaces:**
 - Produces:
-  - `Provider::check(&self) -> Result<Vec<String>, ProviderError>`: lists the models the key can use through the provider's free model-list or key endpoint, with a default that returns an empty list.
+  - `Provider::check(&self) -> Result<Option<Vec<String>>, ProviderError>`: lists the models the key can use through the provider's free model-list or key endpoint. The default returns `None`, meaning unknown, and setup then skips the presence check.
   - `pairing::default_pairing(available: &BTreeSet<ProviderId>) -> Result<Pairing, NoPairing>` with `Pairing { lead: ModelRef, sidekick: ModelRef, label: Option<&'static str> }` (Ruling P10). `headless` uses it when no model is named (Ruling P9), replacing `DEFAULT_SIDEKICK` as the only default.
-  - `models::RETIRED: &[(&str, &str)]` (retired id, suggested replacement). A `RetiredModel` error prints "model X is retired; try Y" in `-p` and in setup.
+  - `models::RETIRED: &[(&str, &str)]` (retired id, suggested replacement). A `RetiredModel` error prints "model X is retired; try Y" in `-p` (through Task 8's `pause_hint`) and in setup.
+  - Model choice follows Ruling P9, including the sidekick's precedence and a Claude `model` setting routed through OpenRouter.
   - `credentials::{load, store}` for `~/.fusor/credentials.json` (Ruling P8).
   - `fusor setup [--non-interactive]`:
     1. Finds keys in the environment and the credentials file. Interactively, asks for each missing one with hidden input; Enter skips it.
     2. Calls `check` on each key and prints ok, or the error class and fix. A bad key does not stop the others.
-    3. Picks the pairing, confirms both models appear in `check`'s list (else the retired-model message), and writes `lead.model` and `sidekick.model` to `~/.fusor/settings.json`, keeping its other keys. It stores only keys typed in, never ones from the environment.
+    3. Picks the pairing, confirms both models appear in `check`'s list when it has one (else the retired-model message), and writes `lead.model` and `sidekick.model` to `~/.fusor/settings.json`, keeping its other keys. It stores only keys typed in, never ones from the environment.
     4. Prints the pairing and its label, the destinations, the price table's date with the stale label, a warning for any chosen model with no price, and two fixed lines: "Sandbox: not available in this release; commands run with your user's rights." and "Auto reviewer: not available in this release; auto mode asks or denies as manual mode does."
 - Consumes: `Providers` and the three providers (Tasks 1, 2, 5), `PriceTable`.
 
@@ -260,6 +261,7 @@ Numbered P1, P2, … to keep them apart from plan 1's and plan 2's.
 #[test] fn p_uses_credentials_file_key()
 #[test] fn p_default_pairing_uses_luna_when_openai_key_set()
 #[test] fn lead_model_setting_beats_claude_model_setting()
+#[test] fn claude_model_setting_with_only_openrouter_key_goes_through_openrouter()   // sidekick from the pairing
 ```
 
 - [ ] **Step 2:** Run `cargo test -p fusor-provider --test pairing` and `cargo test -p fusor-code --test setup`. Expected: FAIL.
@@ -320,20 +322,20 @@ Numbered P1, P2, … to keep them apart from plan 1's and plan 2's.
 
 **Interfaces:**
 - Produces:
-  - **Sidekick waits.** When `after_run` moves a task to Waiting on `Event::ProviderLimit`, the supervisor starts a timer: `retry_after` when known, else 60 s doubling to 15 min. When it fires, the supervisor sends `Event::LimitLifted`, the task returns to its saved state, and the sidekick restarts the way a malformed-report restart does (`Next::Again`) with "The provider's limit has lifted; continue the task." Time in Waiting does not count against the step's wall clock. Ending the run cancels the timers.
+  - **Sidekick waits.** The supervisor owns the wait: a sidekick's `LeadConfig.retry.max_wait` is zero, so its session returns a rate limit at once instead of waiting inside `with_retries`. When `after_run` moves the task to Waiting on `Event::ProviderLimit`, it awaits the wait inline (`retry_after` when known, else 60 s doubling to 15 min), raced against the end-of-run cancel. When the wait ends it sends `Event::LimitLifted`, the task returns to its saved state, and `after_run` returns `Next::Again` with "The provider's limit has lifted; continue the task.", as a malformed-report restart does. Time in Waiting does not count against the step's wall clock. Ending the run cancels the wait and the task stays Waiting.
   - **Sidekick pauses.** `ProviderPause` (spend cap, credits, auth, a retired model) keeps today's behaviour: the task pauses and the lead is told. The end-of-run summary now lists each paused task with its class and fix.
   - **Lead waits.** `LeadConfig.retry.max_wait` comes from `providers.maxWaitMinutes` (Ruling P12). Each wait prints one stderr line: `fusor: <provider> rate limit; waiting until <time>`. Past the limit the lead pauses and `-p` exits 4, as today, printing the reset time.
-  - `output::pause_hint(&ErrorClass) -> &'static str`: the fix line for each pausing class ("raise the spend limit in the provider's console", "add credits", "check the key with fusor setup", the retired model's replacement).
+  - `output::pause_hint(&ErrorClass) -> &'static str`: the fix line for each pausing class ("raise the spend limit in the provider's console", "add credits", "check the key with fusor setup", "pick another model with --model or fusor setup" for a retired model, to which Task 6 adds the replacement).
   - A paused lead in `-p` ends the run through plan 1's `end_run`, which already stops sidekicks at a safe boundary, so no new task starts.
-- Consumes: `machine`'s Waiting transitions and `saved` (plan 1), `classify_*` (Tasks 2 and 5), `models::RETIRED` (Task 6, if merged; else the hint names the model only).
+- Consumes: `machine`'s Waiting transitions and `saved` (plan 1), `ErrorClass` (`fusor-protocol`), `FakeProvider` scripting error classes.
 
 - [ ] **Step 1: Write the failing tests** (tokio paused time):
 
 ```rust
-#[tokio::test] async fn sidekick_rate_limit_waits_and_resumes()      // Waiting → LimitLifted → Running; task finishes
+#[tokio::test] async fn sidekick_rate_limit_waits_and_resumes()      // session does not wait itself; Waiting → LimitLifted → Running; task finishes
 #[tokio::test] async fn waiting_time_does_not_count_against_the_step_clock()
 #[tokio::test] async fn sidekick_credits_exhausted_pauses_and_lead_is_told()
-#[tokio::test] async fn ending_the_run_cancels_wait_timers()
+#[tokio::test] async fn ending_the_run_cancels_waits()
 #[tokio::test] async fn lead_waits_through_a_known_reset()
 #[test] fn lead_wait_past_max_exits_4_with_reset_time()
 #[test] fn p_pause_prints_class_and_fix()
@@ -346,7 +348,7 @@ Numbered P1, P2, … to keep them apart from plan 1's and plan 2's.
 
 ---
 
-### Task 9: Cache TTL per provider and the miss report
+### Task 9: Cache TTL per provider
 
 **Files:**
 - Create: `crates/fusor-provider/src/cache.rs`
@@ -357,7 +359,7 @@ Numbered P1, P2, … to keep them apart from plan 1's and plan 2's.
 - Produces:
   - `cache::ttl_duration(provider: ProviderId, model: &str, tier: CacheTtl) -> Duration` and `cache::default_tier(&ModelRef) -> CacheTtl` (Ruling P4), with the spec's values: Anthropic and Claude upstreams 5 min and 1 h, defaulting to 1 h; OpenAI models 30 min and 12 h on OpenRouter and the provider's documented retention when direct. Check the values and the OpenAI retention parameter at build time.
   - The lead's and the sidekick's tiers each come from their own provider, or from a pinned `providers.<id>.cacheTtl`; the hard-coded `CacheTtl::OneHour` in `headless` goes, and the sidekick no longer inherits the lead's.
-  - `stats`: the expected-miss check compares gaps with `ttl_duration`. For each unexpected miss, `first_differing_block(prev: &[u8], cur: &[u8]) -> Option<String>` compares the two logged prefix blobs and names the first differing block (`system[1]`, or `tools[3] (Bash)`). Text output shows it, and JSON adds `cache.misses[] { request, block }`.
+  - `stats`: the expected-miss check compares gaps with the request's provider's `ttl_duration`.
 - Consumes: the neutral prefix (Task 1), the OpenAI and OpenRouter request builders (Tasks 2 and 5).
 
 - [ ] **Step 1: Write the failing tests:**
@@ -367,13 +369,12 @@ Numbered P1, P2, … to keep them apart from plan 1's and plan 2's.
 #[tokio::test] async fn sidekick_ttl_follows_its_provider()
 #[test] fn pinned_ttl_setting_wins()
 #[test] fn stats_uses_provider_ttl_for_expected_misses()
-#[test] fn stats_names_first_differing_block()
 ```
 
 - [ ] **Step 2:** Run `cargo test -p fusor-provider --test cache` and the named supervisor and stats tests. Expected: FAIL.
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Run `cargo test -p fusor-provider -p fusor-supervisor -p fusor-config -p fusor-code` and `cargo build --workspace --tests`. Expected: PASS.
-- [ ] **Step 5:** Commit: `feat(provider): cache tiers per provider, and stats name the block that broke the cache`.
+- [ ] **Step 5:** Commit: `feat(provider): cache tiers per provider, and stats judge misses by them`.
 
 ---
 
@@ -381,7 +382,7 @@ Numbered P1, P2, … to keep them apart from plan 1's and plan 2's.
 
 **Files:**
 - Create: `crates/fusor-supervisor/src/profile.rs`, `crates/fusor-supervisor/profiles/{opus-luna.json,opus-luna-openrouter.json,opus-haiku.json,generic.json}`
-- Modify: `crates/fusor-supervisor/src/{lib.rs,limits.rs}`, `crates/fusor-config/src/settings.rs` (Fusor key `effort.level`), `crates/fusor-code/src/{headless.rs,output.rs}`
+- Modify: `crates/fusor-supervisor/src/{lib.rs,limits.rs}`, `crates/fusor-config/src/settings.rs` (Fusor key `profile.level`), `crates/fusor-code/src/{headless.rs,output.rs}`
 - Test: `crates/fusor-supervisor/tests/profile.rs`, `crates/fusor-code/tests/headless.rs`
 
 **Interfaces:**
@@ -389,7 +390,7 @@ Numbered P1, P2, … to keep them apart from plan 1's and plan 2's.
   - `Profile { name, version: u32, lead: ModelRef, sidekick: ModelRef, levels: { standard: Level, max: Level } }` and `Level { lead_effort: Effort, sidekick_effort: Effort, limits: LimitOverrides, routing: RoutingRules }`, deserialised with unknown keys refused (Ruling P14). `LimitOverrides` covers only `max_attempts`, `lead_decisions`, `step_budget_max_cents` and `step_budget_max_s`, applied over `Limits::default()`. `RoutingRules` is consumed by Task 11 and is empty here.
   - `profile::for_pairing(lead: &ModelRef, sidekick: &ModelRef) -> &'static Profile`: the built-in for a shipped pairing, else `generic`.
   - Standard delegates freely with medium sidekick effort. Max raises both efforts and the attempt and decision limits; its routing keeps more work on the lead once Task 11 lands.
-  - `--effort-level standard|max` and the `effort.level` setting pick the level, Standard by default. `--effort` still sets the lead's per-request effort and wins over the profile. The `-p` JSON result reports `fusor.profile` as `"<name>@<version>/<level>"`.
+  - `--level standard|max` and the Fusor `profile.level` setting pick the level, Standard by default. The names avoid `effort`: Claude Code's `effortLevel` setting and `--effort` keep their per-request meaning, and `--effort` still sets the lead's per-request effort and wins over the profile. The `-p` JSON result reports `fusor.profile` as `"<name>@<version>/<level>"`.
 - Consumes: `Pairing` (Task 6), `Limits` (plan 1).
 
 - [ ] **Step 1: Write the failing tests:**
@@ -421,7 +422,7 @@ Numbered P1, P2, … to keep them apart from plan 1's and plan 2's.
 - Produces:
   - `RoutingRules { keep_on_lead: Vec<String> /* path globs */, max_files: Option<u32> }` in each `Level`.
   - `Router::advise(&TaskBrief, &RoutingRules) -> Advice { Delegate, KeepOnLead { why: String } }`. It looks only at `brief.files` against the globs and the file count; it never reads file contents.
-  - `Delegate start` consults the router before `delegate_start`. On `KeepOnLead` without the Delegate tool's existing `reason` field, it returns a tool error carrying the advice and saying the lead may retry with a `reason` or do the work itself. With a `reason`, the task starts and `RouterOverride { step, advice, reason }` is journalled (Ruling P13).
+  - `Delegate start` consults the router before `delegate_start`. On `KeepOnLead` without the Delegate tool's existing `reason` field, it returns a tool error carrying the advice and saying the lead may retry with a `reason` or do the work itself. With a `reason`, the task starts and `RouterOverride { step, advice, reason }` is journalled (Ruling P13). The `reason` field's description becomes "cancel: why; start: why you override routing advice", and the tool description says the same.
   - `fusor stats`: overrides counted beside `delegation_share`.
 - Consumes: `Profile` and `Level` (Task 10), `TaskBrief` (`fusor-protocol`).
 
@@ -465,6 +466,9 @@ Numbered P1, P2, … to keep them apart from plan 1's and plan 2's.
 - Compaction for sidekicks, and a sidekick reporting Blocked near its window.
 - Cold-wake rebuild from the run record without a summary.
 - Persisted waits across process restarts (M2).
+- Naming the prompt block that broke the cache in `fusor stats` (`first_differing_block`, `cache.misses[]`).
+- Spend totals across sessions (`fusor stats --since`).
+- A GPT or other non-Claude lead, once tested (Ruling P10).
 - Comparing OpenRouter's reported `cost` with Fusor's own pricing.
 - Confirming that HTTP proxy variables are honoured, with a test (the OS trust store already is).
 
