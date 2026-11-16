@@ -46,7 +46,7 @@ fn builtin_table_has_the_dated_source_and_exact_rates() {
         t.source,
         "https://platform.claude.com/docs/en/about-claude/pricing"
     );
-    assert_eq!(t.models.len(), 6);
+    assert_eq!(t.models.len(), 9);
 
     let opus = t.lookup("claude-opus-5-5").unwrap();
     assert_eq!(opus.base.input, d("4.00"));
@@ -69,6 +69,16 @@ fn builtin_table_has_the_dated_source_and_exact_rates() {
     assert_eq!(tier.cache_read, d("0.05"));
     assert_eq!(tier.cache_write_5m, d("0.625"));
     assert_eq!(tier.cache_write_1h, d("1.00"));
+
+    // OpenRouter passes the upstream's price through: its rows match the direct ones.
+    for (via, direct) in [
+        ("openrouter:anthropic/claude-opus-5.5", "claude-opus-5-5"),
+        ("openrouter:anthropic/claude-haiku-5.5", "claude-haiku-5-5"),
+        ("openrouter:openai/gpt-6-luna", "openai:gpt-6-luna"),
+    ] {
+        let (a, b) = (t.lookup(via).unwrap(), t.lookup(direct).unwrap());
+        assert_eq!(a, b, "{via}");
+    }
 
     // (model, input, output, cache read, 5m write, 1h write); none has a long-prompt tier.
     for (id, input, output, read, w5, w1) in [
@@ -210,7 +220,7 @@ fn absent_override_file_is_ignored() {
     let dir = Scratch::new("absent");
     let path = dir.0.join("prices.json");
     let t = load_price_table(BUILTIN_PRICES, Some(&path)).unwrap();
-    assert_eq!(t.models.len(), 6);
+    assert_eq!(t.models.len(), 9);
 }
 
 #[test]

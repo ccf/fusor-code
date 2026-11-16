@@ -711,6 +711,34 @@ fn openai_base_url_only_from_fusor_user_settings() {
 }
 
 #[test]
+fn openrouter_zdr_only_from_fusor_user_settings() {
+    let t = Tree::new();
+    let zdr = |v: Value| json!({ "providers": { "openrouter": { "zdr": v } } });
+    let (merged, _) = load(&t, None);
+    assert!(!merged.openrouter_zdr(), "off by default");
+    write(&t.managed_file(), zdr(json!(true)));
+    write(&t.flag(), zdr(json!(true)));
+    write(&t.fusor_project(), zdr(json!(true)));
+    let (merged, _) = load(&t, Some(&t.flag()));
+    assert!(!merged.openrouter_zdr());
+
+    write(&t.fusor_user(), zdr(json!(true)));
+    let (merged, report) = load(&t, Some(&t.flag()));
+    assert!(merged.openrouter_zdr(), "{report:?}");
+    // A value that is not a boolean is a file error, and is not used.
+    write(&t.fusor_user(), zdr(json!("yes")));
+    let (merged, report) = load(&t, None);
+    assert!(!merged.openrouter_zdr());
+    assert!(
+        report
+            .file_errors
+            .iter()
+            .any(|(_, e)| e.contains("/providers/openrouter/zdr")),
+        "{report:?}"
+    );
+}
+
+#[test]
 fn keep_remote_credentials_is_ignored_from_a_project() {
     // Ruling 16: only `~/.fusor/settings.json` may hand remote credentials to sidekicks.
     let t = Tree::new();

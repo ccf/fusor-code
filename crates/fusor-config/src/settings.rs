@@ -615,6 +615,16 @@ impl MergedSettings {
         Duration::from_secs(minutes.saturating_mul(60))
     }
 
+    /// From `providers.openrouter.zdr`, honoured only from `~/.fusor/settings.json`: whether
+    /// OpenRouter routes only to zero-data-retention endpoints. Off unless set to `true`.
+    pub fn openrouter_zdr(&self) -> bool {
+        const POINTER: &str = "/providers/openrouter/zdr";
+        self.sources
+            .get(POINTER)
+            .is_some_and(|(scope, _)| *scope == Scope::FusorUser)
+            && self.value.pointer(POINTER).and_then(Value::as_bool) == Some(true)
+    }
+
     /// From `sidekick.model`, set in a Fusor-layer file (Ruling 10).
     pub fn sidekick_model(&self) -> Option<String> {
         self.value
@@ -1155,7 +1165,7 @@ fn check_keys(
 /// mask a valid value from a lower scope.
 fn check_typed_leaves(value: &mut Map<String, Value>, file: &Path, report: &mut ParseReport) {
     type Check = fn(&Value) -> bool;
-    let checks: [(&[&str], &str, Check); 10] = [
+    let checks: [(&[&str], &str, Check); 11] = [
         (&["model"], "a string", Value::is_string),
         (&["effortLevel"], "an effort level", |v| {
             serde_json::from_value::<Effort>(v.clone()).is_ok()
@@ -1187,6 +1197,11 @@ fn check_typed_leaves(value: &mut Map<String, Value>, file: &Path, report: &mut 
             &["providers", "maxWaitMinutes"],
             "a positive integer",
             |v| v.as_u64().is_some_and(|m| m > 0),
+        ),
+        (
+            &["providers", "openrouter", "zdr"],
+            "a boolean",
+            Value::is_boolean,
         ),
         (&["sidekick", "model"], "a string", Value::is_string),
         (

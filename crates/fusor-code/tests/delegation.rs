@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use common::{
     Env, Reply, body, delayed, end_turn, events, openai_patch_call, openai_tool_call, openai_usage,
-    read_log, tool_call, usage,
+    openrouter_end_turn, openrouter_tool_call, openrouter_usage, read_log, tool_call, usage,
 };
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -1269,4 +1269,208 @@ fn p_paused_sidekick_spend_is_in_the_cost_by_model_and_cost_line() {
             .any(|l| l.starts_with("fusor: task t1 paused: spend_cap")),
         "{e}"
     );
+}
+
+// ---- one OpenRouter key for both ----
+
+const OR_LEAD: &str = "anthropic/claude-opus-5.5";
+const OR_SIDEKICK: &str = "openai/gpt-6-luna";
+
+/// `lead_delegates` and `sidekick` on the OpenRouter mock.
+fn openrouter_scripts(b: &Value, files: &[(&str, &str)]) -> Vec<(&'static str, Vec<Reply>)> {
+    let u = || openrouter_usage(2000, 1000, 500, 200, 50);
+    let call = |id: &str, name: &str, input: Value| -> Reply {
+        openrouter_tool_call(id, name, input, u()).into()
+    };
+    let lead = vec![
+        call("p1", "Plan", json!({"action": "add", "text": "the change"})),
+        call(
+            "d1",
+            "Delegate",
+            json!({"action": "start", "step": "s1", "brief": b}),
+        ),
+        openrouter_end_turn("waiting", u()).into(),
+        call(
+            "a1",
+            "TaskReview",
+            json!({"action": "accept", "task": "t1"}),
+        ),
+        openrouter_end_turn("done", u()).into(),
+    ];
+    let mut side = Vec::new();
+    for (i, (p, c)) in files.iter().enumerate() {
+        side.push(call(&format!("r{i}"), "Read", json!({ "file_path": p })));
+        side.push(call(
+            &format!("w{i}"),
+            "Write",
+            json!({"file_path": p, "content": c}),
+        ));
+    }
+    side.push(call(
+        "rep",
+        "Report",
+        json!({"claimed_status": "done", "findings": [], "open_questions": [], "notes": "done"}),
+    ));
+    vec![(OR_LEAD, lead), (OR_SIDEKICK, side)]
+}
+
+#[test]
+fn p_runs_lead_and_sidekick_through_one_openrouter_key() {
+    let env = fix_repo();
+    env.permissions(&[&format!("Bash({CHECK})")], &[]);
+    env.script_openrouter(openrouter_scripts(
+        &brief(&["a.txt"], &[CHECK], false),
+        &[("a.txt", "fixed\n")],
+    ));
+    // Only the OpenRouter key is set.
+    let out = env
+        .fusor()
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env("OPENROUTER_API_KEY", common::OPENROUTER_TEST_KEY)
+        .args([
+            "-p",
+            PROMPT,
+            "--land",
+            "in-place",
+            "--trust",
+            "--output-format",
+            "json",
+        ])
+        .args(["--model", &format!("openrouter:{OR_LEAD}")])
+        .args(["--sidekick-model", &format!("openrouter:{OR_SIDEKICK}")])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    assert_eq!(user_file(&env, "a.txt").as_deref(), Some("fixed\n"));
+    assert!(env.requests().is_empty());
+    assert!(env.openai_requests().is_empty());
+
+    // Both models went to the one mock with the one key, each with its own sticky session,
+    // no data collection and no provider order.
+    let reqs = env.openrouter_requests();
+    let mut sessions: Vec<(String, String)> = Vec::new();
+    for r in &reqs {
+        let auth = r.headers.get("authorization").unwrap().to_str().unwrap();
+        assert_eq!(auth, format!("Bearer {}", common::OPENROUTER_TEST_KEY));
+        let b = body(r);
+        assert_eq!(
+            b["provider"],
+            json!({"data_collection": "deny", "zdr": false}),
+            "{b:#}"
+        );
+        let model = b["model"].as_str().unwrap().to_owned();
+        let session = b["session_id"].as_str().unwrap().to_owned();
+        if !sessions.contains(&(model.clone(), session.clone())) {
+            sessions.push((model, session));
+        }
+    }
+    let models: Vec<&str> = sessions.iter().map(|(m, _)| m.as_str()).collect();
+    assert_eq!(models, [OR_LEAD, OR_SIDEKICK], "{sessions:?}");
+    assert_ne!(sessions[0].1, sessions[1].1);
+    // The Claude upstream gets its cache marker; the OpenAI one does not.
+    let lead_body = body(&reqs[0]);
+    assert_eq!(
+        lead_body["cache_control"]["type"], "ephemeral",
+        "{lead_body:#}"
+    );
+    let side_body = reqs
+        .iter()
+        .map(body)
+        .find(|b| b["model"] == OR_SIDEKICK)
+        .unwrap();
+    assert!(side_body.get("cache_control").is_none());
+
+    let e = stderr(&out);
+    assert_eq!(
+        line_starting(&e, "fusor: sending code to "),
+        format!("fusor: sending code to openrouter (lead {OR_LEAD}, sidekick {OR_SIDEKICK})")
+    );
+    let v = json_out(&out.stdout);
+    let by_model = v["fusor"]["cost_by_model"].as_object().unwrap();
+    let keys: Vec<&str> = by_model.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        [
+            format!("openrouter:{OR_LEAD}"),
+            format!("openrouter:{OR_SIDEKICK}")
+        ],
+        "{v:#}"
+    );
+    assert!(
+        by_model.values().all(|c| decimal(c) > Decimal::ZERO),
+        "{v:#}"
+    );
+    let sum: Decimal = by_model.values().map(decimal).sum();
+    assert_eq!(sum, decimal(&v["fusor"]["total_cost_usd"]), "{v:#}");
+    let cost = line_starting(&e, "fusor: cost ");
+    assert!(
+        cost.contains(&format!("lead openrouter:{OR_LEAD} $")),
+        "{cost}"
+    );
+    assert!(
+        cost.contains(&format!("sidekick openrouter:{OR_SIDEKICK} $")),
+        "{cost}"
+    );
+}
+
+#[test]
+fn p_openrouter_model_without_key_exits_2_naming_it() {
+    let env = fix_repo();
+    let out = env
+        .fusor()
+        .args(["-p", PROMPT, "--land", "in-place", "--trust"])
+        .args(["--model", &format!("openrouter:{OR_LEAD}")])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        stderr(&out).contains("set OPENROUTER_API_KEY to an OpenRouter API key"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(env.openrouter_requests().is_empty());
+}
+
+/// One tiny delegated run through the real OpenRouter, capped at $0.50: the route tested end
+/// to end. Run by hand only: `FUSOR_LIVE_OPENROUTER=1 OPENROUTER_API_KEY=... cargo test -p
+/// fusor-code --test delegation -- --ignored live_openrouter_smoke`.
+#[test]
+#[ignore = "calls the live OpenRouter API; needs FUSOR_LIVE_OPENROUTER=1 and a key"]
+fn live_openrouter_smoke() {
+    let key = std::env::var("OPENROUTER_API_KEY").unwrap_or_default();
+    if std::env::var("FUSOR_LIVE_OPENROUTER").as_deref() != Ok("1") || key.is_empty() {
+        eprintln!("skipped: set FUSOR_LIVE_OPENROUTER=1 and OPENROUTER_API_KEY");
+        return;
+    }
+    let env = fix_repo();
+    // The real endpoint: no baseUrl override.
+    env.write_fusor_settings(json!({"providers": {}}));
+    env.permissions(&[&format!("Bash({CHECK})")], &[]);
+    let out = env
+        .fusor()
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env("OPENROUTER_API_KEY", key)
+        .args([
+            "-p",
+            "a.txt says broken. Delegate one task to a sidekick: change a.txt to say fixed, \
+             with `sh check.sh` as its acceptance check. Accept it when it passes.",
+            "--land",
+            "in-place",
+            "--trust",
+            "--output-format",
+            "json",
+            "--max-budget-usd",
+            "0.50",
+        ])
+        .args(["--model", &format!("openrouter:{OR_LEAD}")])
+        .args(["--sidekick-model", &format!("openrouter:{OR_SIDEKICK}")])
+        .output()
+        .unwrap();
+    eprintln!("{}", stderr(&out));
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    let v = json_out(&out.stdout);
+    assert!(decimal(&v["fusor"]["total_cost_usd"]) <= Decimal::from_str("0.50").unwrap());
+    assert_eq!(user_file(&env, "a.txt").as_deref(), Some("fixed\n"));
 }

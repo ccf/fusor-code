@@ -24,6 +24,56 @@
         }
       }
     },
+    "openrouter:anthropic/claude-opus-5.5": {
+      "source": "https://openrouter.ai/anthropic/claude-opus-5.5 (input and output, checked 2026-11-16); OpenRouter passes the upstream's price through, so the cache columns are the upstream's own row",
+      "base": {
+        "input": "4.00",
+        "output": "20.00",
+        "cache_read": "0.20",
+        "cache_write_5m": "5.00",
+        "cache_write_1h": "8.00"
+      }
+    },
+    "openrouter:openai/gpt-6-luna": {
+      "source": "https://openrouter.ai/openai/gpt-6-luna (input and output, checked 2026-11-16); OpenRouter passes the upstream's price through, so the cache columns are the upstream's own row",
+      "base": {
+        "input": "0.10",
+        "output": "0.50",
+        "cache_read": "0.01",
+        "cache_write_5m": "0.125",
+        "cache_write_1h": "0.25"
+      },
+      "long_prompt": {
+        "threshold": 272000,
+        "rates": {
+          "input": "0.20",
+          "output": "0.75",
+          "cache_read": "0.02",
+          "cache_write_5m": "0.25",
+          "cache_write_1h": "0.50"
+        }
+      }
+    },
+    "openrouter:anthropic/claude-haiku-5.5": {
+      "source": "https://openrouter.ai/anthropic/claude-haiku-5.5 (input and output, checked 2026-11-16); OpenRouter passes the upstream's price through, so the cache columns are the upstream's own row",
+      "base": {
+        "input": "0.10",
+        "output": "0.50",
+        "cache_read": "0.01",
+        "cache_write_5m": "0.125",
+        "cache_write_1h": "0.20"
+      },
+      "long_prompt": {
+        "threshold": 100000,
+        "rates": {
+          "input": "0.50",
+          "output": "2.50",
+          "cache_read": "0.05",
+          "cache_write_5m": "0.625",
+          "cache_write_1h": "1.00"
+        }
+      }
+    },
     "claude-fable-5-2": {
       "context_window": 1000000,
       "base": {

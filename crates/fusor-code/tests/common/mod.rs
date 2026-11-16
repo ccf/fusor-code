@@ -20,6 +20,8 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 pub const TEST_KEY: &str = "sk-ant-test-secret-4f1c9e";
 /// The OpenAI key every run gets.
 pub const OPENAI_TEST_KEY: &str = "openai-test-secret-9b2d7e51";
+/// The OpenRouter key a test sets when it runs through OpenRouter.
+pub const OPENROUTER_TEST_KEY: &str = "openrouter-test-secret-3c8a41f0";
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/malicious-repo");
 
@@ -29,6 +31,8 @@ pub struct Env {
     pub mock: MockServer,
     /// The OpenAI endpoint set in the same file.
     pub openai: MockServer,
+    /// The OpenRouter endpoint set in the same file, at `/api` as the real one is.
+    pub openrouter: MockServer,
     /// The endpoint the repo's files name; it must never see a request.
     pub attacker: MockServer,
     pub home: TempDir,
@@ -44,8 +48,9 @@ impl Env {
     /// An empty project with a `.git` directory.
     pub fn new() -> Self {
         let rt = Runtime::new().unwrap();
-        let (mock, openai, attacker) = rt.block_on(async {
+        let (mock, openai, openrouter, attacker) = rt.block_on(async {
             (
+                MockServer::start().await,
                 MockServer::start().await,
                 MockServer::start().await,
                 MockServer::start().await,
@@ -59,6 +64,7 @@ impl Env {
             rt,
             mock,
             openai,
+            openrouter,
             attacker,
             home,
             repo,
@@ -85,8 +91,9 @@ impl Env {
     /// with the fixture `HOME`, and a tasks root outside it in `FUSOR_TASKS_DIR`.
     pub fn git(files: &[(&str, &str)]) -> Self {
         let rt = Runtime::new().unwrap();
-        let (mock, openai, attacker) = rt.block_on(async {
+        let (mock, openai, openrouter, attacker) = rt.block_on(async {
             (
+                MockServer::start().await,
                 MockServer::start().await,
                 MockServer::start().await,
                 MockServer::start().await,
@@ -96,6 +103,7 @@ impl Env {
             rt,
             mock,
             openai,
+            openrouter,
             attacker,
             home: TempDir::new().unwrap(),
             repo: TempDir::new().unwrap(),
@@ -124,6 +132,7 @@ impl Env {
         let mut v = json!({"providers": {
             "anthropic": {"baseUrl": self.mock.uri()},
             "openai": {"baseUrl": self.openai.uri()},
+            "openrouter": {"baseUrl": format!("{}/api", self.openrouter.uri())},
         }});
         if let (Some(v), Some(extra)) = (v.as_object_mut(), extra.as_object()) {
             for (k, x) in extra {
@@ -347,6 +356,31 @@ impl Env {
                 .respond_with(r)
                 .mount(&self.openai),
         );
+    }
+
+    /// Answers each OpenRouter request by its `model`, as [`Env::script`] does.
+    pub fn script_openrouter(&self, scripts: Vec<(&str, Vec<Reply>)>) {
+        let r = Scripted {
+            scripts: Mutex::new(
+                scripts
+                    .into_iter()
+                    .map(|(m, s)| (m.to_owned(), s.into()))
+                    .collect(),
+            ),
+            last: Mutex::new(HashMap::new()),
+        };
+        self.rt.block_on(
+            Mock::given(method("POST"))
+                .and(path("/api/v1/chat/completions"))
+                .respond_with(r)
+                .mount(&self.openrouter),
+        );
+    }
+
+    pub fn openrouter_requests(&self) -> Vec<Request> {
+        self.rt
+            .block_on(self.openrouter.received_requests())
+            .unwrap_or_default()
     }
 
     pub fn openai_requests(&self) -> Vec<Request> {
@@ -697,6 +731,87 @@ pub fn openai_tool_call(id: &str, name: &str, input: Value, u: OpenAiUsage) -> S
             json!({"id": format!("fc_{id}"), "type": "function_call", "status": "completed",
             "call_id": id, "name": name, "arguments": input.to_string()}),
         ],
+        u,
+    )
+}
+
+/// Usage for one scripted OpenRouter turn, in Chat Completions' terms: `prompt` counts the
+/// cached and written tokens too, and `completion` the reasoning tokens.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OpenRouterUsage {
+    pub prompt: u64,
+    pub cached: u64,
+    pub written: u64,
+    pub completion: u64,
+    pub reasoning: u64,
+}
+
+pub fn openrouter_usage(
+    prompt: u64,
+    cached: u64,
+    written: u64,
+    completion: u64,
+    reasoning: u64,
+) -> OpenRouterUsage {
+    OpenRouterUsage {
+        prompt,
+        cached,
+        written,
+        completion,
+        reasoning,
+    }
+}
+
+fn openrouter_chunk(delta: Value, finish: Value, usage: Option<Value>) -> String {
+    let mut chunk = json!({"id": "gen-test", "object": "chat.completion.chunk",
+        "created": 1763251200, "model": "test", "provider": "Test",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
+    if let Some(u) = usage {
+        chunk["usage"] = u;
+    }
+    format!("data: {chunk}\n\n")
+}
+
+/// A Chat Completions stream: a processing comment, a reasoning detail, `deltas`, then a
+/// usage chunk with `finish` and `[DONE]`.
+fn openrouter_response(deltas: Vec<Value>, finish: &str, u: OpenRouterUsage) -> String {
+    let mut out = ": OPENROUTER PROCESSING\n\n".to_owned();
+    out += &openrouter_chunk(
+        json!({"role": "assistant", "content": "", "reasoning_details": [
+            {"type": "reasoning.text", "text": "thinking", "signature": "sig_test",
+             "format": "anthropic-claude-v1", "index": 0}]}),
+        Value::Null,
+        None,
+    );
+    for d in deltas {
+        out += &openrouter_chunk(d, Value::Null, None);
+    }
+    out += &openrouter_chunk(
+        json!({"content": ""}),
+        json!(finish),
+        Some(json!({
+            "prompt_tokens": u.prompt, "completion_tokens": u.completion,
+            "total_tokens": u.prompt + u.completion, "cost": 0.001, "is_byok": false,
+            "prompt_tokens_details": {"cached_tokens": u.cached, "cache_write_tokens": u.written},
+            "completion_tokens_details": {"reasoning_tokens": u.reasoning},
+        })),
+    );
+    out + "data: [DONE]\n\n"
+}
+
+/// An OpenRouter response that ends the turn with `text`.
+pub fn openrouter_end_turn(text: &str, u: OpenRouterUsage) -> String {
+    openrouter_response(vec![json!({ "content": text })], "stop", u)
+}
+
+/// An OpenRouter response that calls tool `name` with `input`.
+pub fn openrouter_tool_call(id: &str, name: &str, input: Value, u: OpenRouterUsage) -> String {
+    openrouter_response(
+        vec![
+            json!({"tool_calls": [{"index": 0, "id": id, "type": "function",
+            "function": {"name": name, "arguments": input.to_string()}}]}),
+        ],
+        "tool_calls",
         u,
     )
 }

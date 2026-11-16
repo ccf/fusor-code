@@ -245,3 +245,42 @@ fn go_duration(s: &str) -> Option<Duration> {
     }
     Duration::try_from_secs_f64(total).ok()
 }
+
+/// Classifies an OpenRouter error. `status` is the HTTP status, or `None` for an error
+/// that arrived mid-stream (a chunk with a top-level `error`) or had no HTTP response at
+/// all. `body` is the `{"error":{"code","message","metadata"}}` envelope, the stream
+/// chunk, or any text describing the failure.
+///
+/// The status decides, else the envelope's numeric `error.code`, which is HTTP-style. An
+/// over-long input is a 400 whose `metadata.error_type`, or whose message, names the
+/// context length. With neither status nor code, the request was cut off: `Dropped`.
+/// Source: https://openrouter.ai/docs/api/reference/errors-and-debugging (checked
+/// 2026-11-16).
+pub fn classify_openrouter(status: Option<u16>, headers: &HeaderMap, body: &str) -> ErrorClass {
+    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let error = &v["error"];
+    let code = error["code"].as_u64().and_then(|c| u16::try_from(c).ok());
+    let Some(code) = status.or(code) else {
+        return ErrorClass::Dropped;
+    };
+    let message = error["message"]
+        .as_str()
+        .unwrap_or(body)
+        .to_ascii_lowercase();
+    let overflow = error["metadata"]["error_type"] == "context_length_exceeded"
+        || message.contains("context_length_exceeded")
+        || message.contains("context length")
+        || message.contains("prompt is too long");
+    match code {
+        402 => ErrorClass::CreditsExhausted,
+        429 => ErrorClass::RateLimited {
+            retry_after: retry_after(headers),
+        },
+        401 | 403 => ErrorClass::Auth,
+        404 => ErrorClass::RetiredModel,
+        408 => ErrorClass::Dropped,
+        400 | 413 if overflow => ErrorClass::ContextOverflow,
+        500..=599 => ErrorClass::Overloaded,
+        _ => ErrorClass::Invalid,
+    }
+}

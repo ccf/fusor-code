@@ -1009,8 +1009,8 @@ fn default_and_opusplan_still_fall_back() {
 
 #[test]
 fn p_model_with_unbuilt_provider_exits_2() {
-    // OpenAI is built; OpenRouter comes later.
-    let model = "openrouter:openai/gpt-6-luna";
+    // Anthropic, OpenAI and OpenRouter are built; a local model is not.
+    let model = "local:llama-3";
     for flag in ["--model", "--sidekick-model"] {
         let env = Env::new();
         env.respond(end_turn("hello", usage(10, 0, 0, 5)));
@@ -1023,7 +1023,7 @@ fn p_model_with_unbuilt_provider_exits_2() {
         assert_eq!(out.status.code(), Some(2), "{flag} {model}: {out:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            stderr.contains("fusor: provider openrouter is not available yet"),
+            stderr.contains("fusor: provider local is not available yet"),
             "{flag} {model}: {stderr}"
         );
         assert!(env.requests().is_empty());
