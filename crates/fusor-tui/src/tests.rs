@@ -973,3 +973,66 @@ async fn a_signal_before_the_first_message_exits_130() {
     .unwrap();
     assert_eq!((ended.outcome, ended.code), (None, 130));
 }
+
+#[tokio::test]
+async fn esc_during_a_summary_ends_the_compaction_and_the_chat_goes_on() {
+    let e = env();
+    // The first answer passes the threshold, so the next message compacts first; that
+    // summary is held until Esc.
+    let held = Arc::new(HeldProvider::new(vec![
+        end("one"),
+        end("FIRST SUMMARY"),
+        end("SECOND SUMMARY"),
+        end("two"),
+    ]));
+    let mut l = launch(&e, held.clone(), None);
+    l.cfg.compact_at = Some(50);
+    let mut c = chat(l);
+    held.release();
+    c.send("hello");
+    c.idle().await;
+    c.send("again");
+    c.pump_until(|c| has(&c.committed(), "Compacting the conversation"))
+        .await;
+    c.on_event(key(KeyCode::Esc));
+    c.idle().await;
+    let lines = c.committed();
+    assert!(has(&lines, "Compaction did not finish"), "{}", c.screen());
+    assert!(!c.app.interrupting, "{}", c.screen());
+    assert!(!c.live_region().contains("interrupting"), "{}", c.screen());
+    held.release();
+    held.release();
+    c.send("go on");
+    c.idle().await;
+    assert!(has(&c.committed(), "two"), "{}", c.screen());
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn esc_during_a_rate_limit_wait_ends_the_wait_and_the_chat_goes_on() {
+    let e = env();
+    let limited = Err(ProviderError {
+        class: fusor_protocol::ErrorClass::RateLimited {
+            retry_after: Some(Duration::from_secs(120)),
+        },
+        status: None,
+        message: "scripted failure".into(),
+        usage: None,
+    });
+    let fake = Arc::new(FakeProvider::new(vec![limited, end("after")]));
+    let mut l = launch(&e, fake.clone(), None);
+    l.deps.clock = Arc::new(fusor_provider::retry::SystemClock);
+    let mut c = chat(l);
+    c.send("hello");
+    c.pump_until(|c| has(&c.committed(), "rate limit; waiting until"))
+        .await;
+    c.on_event(key(KeyCode::Esc));
+    c.idle().await;
+    assert!(!c.app.interrupting, "{}", c.screen());
+    assert!(!c.live_region().contains("interrupting"), "{}", c.screen());
+    c.send("go on");
+    c.idle().await;
+    assert!(has(&c.committed(), "after"), "{}", c.screen());
+    assert_eq!(fake.requests().len(), 2);
+    c.quit().await;
+}
