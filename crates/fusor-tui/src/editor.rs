@@ -6,6 +6,8 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+
 /// The text being typed, newlines included, and the cursor, as a char index into it.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Editor {
@@ -152,13 +154,11 @@ impl Editor {
 pub const HISTORY_KEEP: usize = 200;
 
 /// Where the history of the repo at `project_root` is kept: one file per repo, in the session
-/// store's directory.
+/// store's directory, named by a hash of the repo's full path.
 pub fn history_path(fusor_dir: &Path, project_root: &Path) -> PathBuf {
-    let name: String = project_root
-        .to_string_lossy()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
+    use std::os::unix::ffi::OsStrExt;
+    let digest = Sha256::digest(project_root.as_os_str().as_bytes());
+    let name: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
     fusor_dir.join("history").join(format!("{name}.jsonl"))
 }
 
@@ -177,34 +177,26 @@ pub struct History {
 
 impl History {
     pub fn load(path: Option<PathBuf>) -> Self {
-        let mut entries: Vec<String> = path
-            .as_deref()
-            .and_then(|p| fs::read_to_string(p).ok())
-            .map(|s| {
-                s.lines()
-                    .filter_map(|l| serde_json::from_str(l).ok())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let extra = entries.len().saturating_sub(HISTORY_KEEP);
-        entries.drain(..extra);
         Self {
-            entries,
+            entries: path.as_deref().map(read).unwrap_or_default(),
             path,
             ..Self::default()
         }
     }
 
     /// A message just sent. The walk ends; a repeat of the last entry is not kept twice.
+    /// Saved on top of what other chats in the repo have saved since, which this chat then
+    /// sees too.
     pub fn push(&mut self, text: &str) {
         self.at = None;
-        if self.entries.last().map(String::as_str) == Some(text) {
+        if let Some(path) = &self.path
+            && let Ok(entries) = save(path, text)
+        {
+            self.entries = entries;
             return;
         }
-        self.entries.push(text.to_owned());
-        let extra = self.entries.len().saturating_sub(HISTORY_KEEP);
-        self.entries.drain(..extra);
-        self.save();
+        // History is a convenience: a failed save leaves it to this session.
+        add(&mut self.entries, text);
     }
 
     /// The entry before the one shown, the draft `current` kept when the walk begins.
@@ -233,31 +225,72 @@ impl History {
             Some(std::mem::take(&mut self.draft))
         }
     }
+}
 
-    fn save(&self) {
-        let Some(path) = &self.path else { return };
-        let mut body = String::new();
-        for e in &self.entries {
-            if let Ok(line) = serde_json::to_string(e) {
-                body.push_str(&line);
-                body.push('\n');
-            }
-        }
-        let write = || -> std::io::Result<()> {
-            if let Some(dir) = path.parent() {
-                fs::create_dir_all(dir)?;
-            }
-            fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(path)?
-                .write_all(body.as_bytes())
-        };
-        // History is a convenience: a failed save loses nothing the session needs.
-        let _ = write();
+/// The entries saved at `path`, oldest first, the last [`HISTORY_KEEP`].
+fn read(path: &Path) -> Vec<String> {
+    let mut entries: Vec<String> = fs::read_to_string(path)
+        .map(|s| {
+            s.lines()
+                .filter_map(|l| serde_json::from_str(l).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let extra = entries.len().saturating_sub(HISTORY_KEEP);
+    entries.drain(..extra);
+    entries
+}
+
+/// Adds `text` unless it repeats the last entry, keeping the last [`HISTORY_KEEP`].
+fn add(entries: &mut Vec<String>, text: &str) {
+    if entries.last().map(String::as_str) == Some(text) {
+        return;
     }
+    entries.push(text.to_owned());
+    let extra = entries.len().saturating_sub(HISTORY_KEEP);
+    entries.drain(..extra);
+}
+
+/// Adds `text` to the history at `path` and returns the history saved. Under a lock on a file
+/// beside it, so chats in the same repo add to it in turn; written through a mode 0600
+/// temporary file and a rename, so a reader sees the old file or the whole new one.
+fn save(path: &Path, text: &str) -> std::io::Result<Vec<String>> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(dir)?;
+    let mut lock_name = path.as_os_str().to_owned();
+    lock_name.push(".lock");
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(PathBuf::from(lock_name))?;
+    lock.lock()?;
+    let mut entries = read(path);
+    add(&mut entries, text);
+    let mut body = String::new();
+    for e in &entries {
+        if let Ok(line) = serde_json::to_string(e) {
+            body.push_str(&line);
+            body.push('\n');
+        }
+    }
+    let mut tmp_name = path.as_os_str().to_owned();
+    tmp_name.push(format!(".tmp-{}", std::process::id()));
+    let tmp = PathBuf::from(tmp_name);
+    let written = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(body.as_bytes()))
+        .and_then(|()| fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written?;
+    Ok(entries)
 }
 
 #[cfg(test)]
@@ -284,5 +317,49 @@ mod tests {
         assert_eq!((e.text(), e.cursor()), ("!", 0));
         assert_eq!(e.take(), "!");
         assert!(e.is_empty());
+    }
+
+    #[test]
+    fn each_repo_path_has_its_own_history_file() {
+        let dir = Path::new("/fusor");
+        let a = history_path(dir, Path::new("/work/a-b"));
+        let b = history_path(dir, Path::new("/work/a/b"));
+        assert_ne!(a, b);
+        assert_eq!(a.parent(), Some(dir.join("history").as_path()));
+        // Fixed length whatever the path's.
+        let long = history_path(dir, &Path::new("/work").join("x".repeat(500)));
+        assert_eq!(
+            long.file_name().unwrap().len(),
+            history_path(dir, Path::new("/w"))
+                .file_name()
+                .unwrap()
+                .len()
+        );
+    }
+
+    #[test]
+    fn two_chats_in_one_repo_keep_each_others_messages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("history").join("repo.jsonl");
+        let mut a = History::load(Some(path.clone()));
+        let mut b = History::load(Some(path.clone()));
+        a.push("from a");
+        b.push("from b");
+        a.push("again a");
+        let mut c = History::load(Some(path.clone()));
+        assert_eq!(c.prev(""), Some("again a"));
+        assert_eq!(c.prev(""), Some("from b"));
+        assert_eq!(c.prev(""), Some("from a"));
+        assert_eq!(c.prev(""), None);
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // Only the history and its lock are left in the directory.
+        let mut names: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["repo.jsonl", "repo.jsonl.lock"]);
     }
 }
