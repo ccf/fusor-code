@@ -2684,6 +2684,47 @@ fn deny_whose_links_cannot_be_walked_withholds_writes() {
         "a fixed deny linked into a locked directory"
     );
 
+    // A widening whose mask walk fails widens nothing (Ruling S21): a mask under the
+    // widened roots behind a control-character link, or behind 41 links.
+    let bad: [(&str, MakeMask); 2] = [
+        ("control character in the link text", |_, out| {
+            let text = PathBuf::from(std::ffi::OsString::from_vec(b"con\x01f".to_vec()));
+            symlink(text, out.join("conf")).unwrap();
+            out.join("conf/.env")
+        }),
+        ("41 links", |fx, out| {
+            let mut next = fx.dir("out/real");
+            for i in 0..41 {
+                let l = out.join(format!("l{i}"));
+                symlink(&next, &l).unwrap();
+                next = l;
+            }
+            next.join(".env")
+        }),
+    ];
+    for (what, make) in bad {
+        let fx = Fx::new();
+        let (mut s, _) = sidekick_scope(&fx);
+        let out = fx.dir("out");
+        let seen = fx.dir("seen");
+        let mask = make(&fx, &out);
+        let widen = Widen {
+            read: vec![seen.clone()],
+            write: vec![out.clone()],
+            not_widened: vec![],
+        };
+        // The same widening with a mask that can be walked grants both.
+        let mut good = s.clone();
+        assert!(good.widen(&widen, vec![out.join(".env")]).is_empty());
+        assert!(good.writable(&out.join("f")) && good.readable(&seen.join("f")));
+
+        let refused = s.widen(&widen, vec![mask]);
+        assert_eq!(refused, vec![seen.clone(), out.clone()], "{what}");
+        assert!(!s.writable(&out.join("f")), "{what}");
+        assert!(!s.readable(&out.join("f")), "{what}");
+        assert!(!s.readable(&seen.join("f")), "{what}");
+    }
+
     // A loop is walked to its end: every link is pinned and nothing is withheld.
     let fx = Fx::new();
     let root = fx.plain_repo();

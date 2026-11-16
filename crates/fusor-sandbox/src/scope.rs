@@ -761,10 +761,17 @@ impl ScopePolicy {
     /// reads or the writes, `masks` (the mask walk under the widened roots) join the masks,
     /// and the widened roots become mask roots. A path a mask, a fixed deny or a read-only
     /// entry covers, or one that no longer resolves to itself, is not widened; those are
+    /// returned. When a mask's links cannot be walked, nothing is widened and every path is
     /// returned.
     pub fn widen(&mut self, widen: &Widen, masks: Vec<PathBuf>) -> Vec<PathBuf> {
+        let mut g = Guard::default();
+        for m in &masks {
+            g.deny(m);
+        }
+        let walked = !g.unresolved;
         let mut refused = Vec::new();
-        let resolved = |p: &PathBuf| canonical(p).filter(|c| c == p);
+        // Nothing resolves when a mask walk failed, so every path is refused below.
+        let resolved = |p: &PathBuf| walked.then(|| canonical(p)).flatten().filter(|c| c == p);
         for p in &widen.read {
             match resolved(p) {
                 Some(c) if !self.read_protected(&c) => {
@@ -785,10 +792,6 @@ impl ScopePolicy {
             }
         }
         self.masks.extend(masks.iter().flat_map(|m| deny_forms(m)));
-        let mut g = Guard::default();
-        for m in &masks {
-            g.deny(m);
-        }
         self.take(g);
         self.finish();
         refused
