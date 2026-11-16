@@ -139,6 +139,22 @@ impl Transcript {
         self.push(row);
     }
 
+    /// The person interrupted the lead. Lines of an answer cut short are already in the
+    /// scrollback, but the lead never got them.
+    pub fn interrupted(&mut self) {
+        let cut = !self.tail.is_empty() || self.attempt_rows > 0;
+        self.finish_tail();
+        self.attempt_rows = 0;
+        self.push(Row::new(
+            Kind::Note,
+            if cut {
+                "interrupted · the lead does not see the unfinished answer above"
+            } else {
+                "interrupted"
+            },
+        ));
+    }
+
     /// A line from Fusor itself.
     pub fn note(&mut self, text: &str) {
         self.finish_tail();

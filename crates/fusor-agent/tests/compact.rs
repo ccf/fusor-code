@@ -180,6 +180,7 @@ fn session_on(e: &Env, provider: Arc<dyn Provider>, o: Opts) -> Session {
         scanner: None,
         live: o.live,
         compactor: o.compactor,
+        interrupt: None,
     };
     Session::new(deps, cfg(o.compact_at)).unwrap()
 }

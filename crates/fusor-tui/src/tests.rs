@@ -24,6 +24,8 @@ use serde_json::{Map, json};
 use tempfile::TempDir;
 
 use super::*;
+use crate::chat_inbox::Steering;
+use crate::editor::{History, history_path};
 
 const MODEL: &str = "claude-opus-5-5";
 
@@ -113,6 +115,7 @@ pub(crate) fn launch(
         scanner,
         live: None,
         compactor: None,
+        interrupt: None,
     };
     let cfg = LeadConfig {
         model: ModelRef {
@@ -604,7 +607,7 @@ async fn pasted_text_goes_into_the_editor() {
     // Kept as text, newlines included: nothing is sent and the pasted `/quit` does not quit.
     assert_eq!(c.app.editor.text(), "fn main() {\n    /quit\n}\n");
     assert!(!c.app.busy && !c.app.quitting);
-    assert!(c.live_region().contains("fn main() {↵"), "{}", c.screen());
+    assert!(c.live_region().contains("    /quit"), "{}", c.screen());
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(fake.requests().is_empty(), "nothing was sent");
     c.on_event(Event::Key(KeyEvent::new(
@@ -647,4 +650,522 @@ async fn rate_limit_wait_shows_a_note() {
     );
     assert!(has(&lines, "done"), "{}", c.screen());
     assert_eq!(c.quit().await.code, 0);
+}
+
+// ---- interrupt, steer and input history (Rulings T6 and T7) ----
+
+fn key(code: KeyCode) -> Event {
+    Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+fn ctrl(c: char) -> Event {
+    Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+}
+
+fn read_call(id: &str) -> ContentBlock {
+    ContentBlock::ToolUse {
+        id: id.into(),
+        name: "Read".into(),
+        input: json!({"file_path": "a.txt"}),
+        extra: Map::new(),
+    }
+}
+
+/// The texts of the last message of request `n`.
+fn last_texts(reqs: &[fusor_provider::ModelRequest], n: usize) -> Vec<String> {
+    reqs[n]
+        .messages
+        .last()
+        .unwrap()
+        .content
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn enter_while_busy_arrives_at_the_next_tool_boundary() {
+    let e = env();
+    fs::write(e.root.join("a.txt"), "a\n").unwrap();
+    let held = Arc::new(HeldProvider::new(vec![
+        turn(
+            vec![text("Looking.\n"), read_call("r1")],
+            StopReason::ToolUse,
+        ),
+        end("done"),
+    ]));
+    let mut c = chat(launch(&e, held.clone(), None));
+    c.send("check a");
+    c.pump_until(|c| has(&c.committed(), "Looking.")).await;
+    c.send("also check b");
+    // Queued, not yet the lead's: shown under the answer, not in the transcript.
+    assert!(!has(&c.committed(), "› also check b"), "{}", c.screen());
+    assert!(c.live_region().contains("also check b"), "{}", c.screen());
+    held.release();
+    c.pump_until(|c| has(&c.committed(), "› also check b"))
+        .await;
+    held.release();
+    c.idle().await;
+    let reqs = held.requests();
+    assert_eq!(reqs.len(), 2);
+    // The tool's result, then the message, in the request after the tool call.
+    let last = reqs[1].messages.last().unwrap();
+    assert!(matches!(last.content[0], ContentBlock::ToolResult { .. }));
+    assert_eq!(last_texts(&reqs, 1), ["also check b"]);
+    let lines = c.committed();
+    let order: Vec<usize> = ["Read  a.txt", "› also check b", "done"]
+        .iter()
+        .map(|s| lines.iter().position(|l| l.contains(s)).unwrap())
+        .collect();
+    assert!(order.is_sorted(), "{}", c.screen());
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn send_now_interrupts_then_sends() {
+    let e = env();
+    let held = Arc::new(HeldProvider::new(vec![
+        end("a long answer\nthat goes on"),
+        end("ok"),
+    ]));
+    let mut c = chat(launch(&e, held.clone(), None));
+    c.send("first");
+    c.pump_until(|c| has(&c.committed(), "a long answer")).await;
+    c.type_str("do this instead");
+    c.on_event(ctrl('x'));
+    c.on_event(ctrl('s'));
+    assert!(c.app.editor.is_empty());
+    c.pump_until(|c| has(&c.committed(), "› do this instead"))
+        .await;
+    held.release();
+    c.idle().await;
+    let reqs = held.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(last_texts(&reqs, 1), ["do this instead"]);
+    assert!(has(&c.committed(), "interrupted"), "{}", c.screen());
+    assert!(has(&c.committed(), "ok"), "{}", c.screen());
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn queued_messages_return_to_the_editor_on_interrupt() {
+    let e = env();
+    let held = Arc::new(HeldProvider::new(vec![end("an answer\nstill going")]));
+    let mut c = chat(launch(&e, held.clone(), None));
+    c.send("first");
+    c.pump_until(|c| has(&c.committed(), "an answer")).await;
+    c.send("queued one");
+    c.send("queued two");
+    c.on_event(key(KeyCode::Esc));
+    c.idle().await;
+    assert_eq!(c.app.editor.text(), "queued one\nqueued two");
+    assert!(c.live_region().contains("ready"), "{}", c.screen());
+    assert_eq!(held.requests().len(), 1, "nothing more was sent");
+    c.on_event(ctrl('u'));
+    c.on_event(ctrl('u'));
+    let ended = c.quit().await;
+    assert_eq!(ended.code, 0);
+}
+
+#[tokio::test]
+async fn ctrl_c_while_busy_interrupts_and_the_session_goes_on() {
+    let e = env();
+    let held = Arc::new(HeldProvider::new(vec![end("one\ntwo"), end("again")]));
+    let mut c = chat(launch(&e, held.clone(), None));
+    c.send("first");
+    c.pump_until(|c| has(&c.committed(), "one")).await;
+    assert!(
+        c.live_region().contains("Esc or Ctrl+C interrupts"),
+        "{}",
+        c.screen()
+    );
+    c.on_event(ctrl('c'));
+    c.idle().await;
+    assert!(!c.cancel.is_cancelled());
+    c.send("second");
+    held.release();
+    c.idle().await;
+    assert!(has(&c.committed(), "again"), "{}", c.screen());
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn esc_right_after_enter_interrupts_that_message() {
+    let e = env();
+    let held = Arc::new(HeldProvider::new(vec![end("unwanted"), end("ok")]));
+    let mut c = chat(launch(&e, held.clone(), None));
+    // The session task has not run yet: no turn is armed when Esc lands.
+    c.send("first");
+    c.on_event(key(KeyCode::Esc));
+    c.idle().await;
+    assert!(has(&c.committed(), "interrupted"), "{}", c.screen());
+    assert_eq!(
+        held.requests().len(),
+        0,
+        "the interrupted message sent nothing"
+    );
+    // Between turns the old turn's signal is gone: Esc reaches the next one.
+    c.send("second");
+    c.on_event(key(KeyCode::Esc));
+    c.idle().await;
+    assert_eq!(held.requests().len(), 0, "{}", c.screen());
+    // A turn nobody interrupted runs.
+    c.send("third");
+    held.release();
+    c.idle().await;
+    assert_eq!(held.requests().len(), 1);
+    assert!(has(&c.committed(), "unwanted"), "{}", c.screen());
+    c.quit().await;
+}
+
+/// An app with no session behind it, and the receiver of what it sends.
+fn app(e: &Env) -> (App, mpsc::UnboundedReceiver<UserInput>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let history = History::load(Some(history_path(&e.base.join("fusor"), &e.root)));
+    let app = App::new(
+        "status".into(),
+        None,
+        tx,
+        e.root.clone(),
+        Arc::new(Steering::default()),
+        Arc::new(fusor_agent::TurnInterrupt::new()),
+        history,
+    );
+    (app, rx)
+}
+
+fn press(app: &mut App, ev: Event) {
+    let Event::Key(k) = ev else { unreachable!() };
+    app.on_key(k);
+}
+
+fn type_into(app: &mut App, s: &str) {
+    for c in s.chars() {
+        press(app, key(KeyCode::Char(c)));
+    }
+}
+
+#[tokio::test]
+async fn queued_messages_that_resume_the_lead_keep_the_chat_busy() {
+    use fusor_agent::Inbox as _;
+    let e = env();
+    let (inbox, _user) = crate::chat_inbox::ChatInbox::new(None, None);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let history = History::load(Some(history_path(&e.base.join("fusor"), &e.root)));
+    let mut a = App::new(
+        "status".into(),
+        None,
+        tx,
+        e.root.clone(),
+        inbox.steering(),
+        Arc::new(fusor_agent::TurnInterrupt::new()),
+        history,
+    );
+    type_into(&mut a, "first");
+    press(&mut a, key(KeyCode::Enter));
+    assert_eq!(rx.try_recv().unwrap(), UserInput::Message("first".into()));
+    type_into(&mut a, "queued");
+    press(&mut a, key(KeyCode::Enter));
+    // The inbox resumes the lead with the queue before the app reads the pause.
+    let cancel = tokio_util::sync::CancellationToken::new();
+    assert_eq!(
+        inbox.wait(fusor_agent::Pause::EndTurn, &cancel).await,
+        Some(vec![fusor_agent::LeadEvent::human("queued")])
+    );
+    a.on_live(LiveEvent::Paused(fusor_agent::Pause::EndTurn));
+    assert!(a.busy, "the lead works on the queued message");
+    // Enter still queues, and Esc still interrupts.
+    type_into(&mut a, "more");
+    press(&mut a, key(KeyCode::Enter));
+    assert!(rx.try_recv().is_err(), "nothing went to an idle lead");
+    assert_eq!(a.queued(), ["more"]);
+    a.on_live(LiveEvent::HumanSent(vec!["queued".into()]));
+    press(&mut a, key(KeyCode::Esc));
+    assert!(a.interrupting);
+    a.on_live(LiveEvent::Paused(fusor_agent::Pause::Interrupted));
+    assert!(!a.busy);
+    assert_eq!(a.editor.take(), "more");
+    // The resume was the one turn: the next end of turn with nothing queued is idle.
+    type_into(&mut a, "next");
+    press(&mut a, key(KeyCode::Enter));
+    assert_eq!(rx.try_recv().unwrap(), UserInput::Message("next".into()));
+    a.on_live(LiveEvent::Paused(fusor_agent::Pause::EndTurn));
+    assert!(!a.busy);
+}
+
+/// The session finished the turn, and so disarmed it, before the app read the pause: a
+/// send-now in that gap fires for the next turn, which is the replacement's own.
+#[test]
+fn send_now_as_the_turn_ends_is_answered() {
+    let e = env();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let history = History::load(Some(history_path(&e.base.join("fusor"), &e.root)));
+    let interrupt = Arc::new(fusor_agent::TurnInterrupt::new());
+    let mut a = App::new(
+        "status".into(),
+        None,
+        tx,
+        e.root.clone(),
+        Arc::new(Steering::default()),
+        interrupt.clone(),
+        history,
+    );
+    type_into(&mut a, "first");
+    press(&mut a, key(KeyCode::Enter));
+    assert_eq!(rx.try_recv().unwrap(), UserInput::Message("first".into()));
+    // No turn is armed: the session has disarmed the one that ended.
+    type_into(&mut a, "instead");
+    press(&mut a, ctrl('x'));
+    press(&mut a, ctrl('s'));
+    a.on_live(LiveEvent::Paused(fusor_agent::Pause::EndTurn));
+    assert_eq!(rx.try_recv().unwrap(), UserInput::Message("instead".into()));
+    let session = tokio_util::sync::CancellationToken::new();
+    assert!(
+        !interrupt.arm(&session).is_cancelled(),
+        "the replacement's turn starts uninterrupted"
+    );
+}
+
+/// A second send-now while the first waits for the interrupt is refused, and its text stays.
+#[test]
+fn second_send_now_while_interrupting_keeps_its_text() {
+    let e = env();
+    let (mut a, mut rx) = app(&e);
+    type_into(&mut a, "first");
+    press(&mut a, key(KeyCode::Enter));
+    assert_eq!(rx.try_recv().unwrap(), UserInput::Message("first".into()));
+    type_into(&mut a, "one");
+    press(&mut a, ctrl('x'));
+    press(&mut a, ctrl('s'));
+    assert!(a.editor.is_empty());
+    type_into(&mut a, "two");
+    press(&mut a, ctrl('x'));
+    press(&mut a, ctrl('s'));
+    assert_eq!(a.editor.text(), "two");
+    assert!(a.notice.is_some());
+    a.on_live(LiveEvent::Paused(fusor_agent::Pause::Interrupted));
+    assert_eq!(rx.try_recv().unwrap(), UserInput::Message("one".into()));
+    assert!(rx.try_recv().is_err());
+    assert_eq!(a.editor.text(), "two");
+}
+
+#[test]
+fn ctrl_j_adds_a_newline() {
+    let e = env();
+    let (mut a, mut rx) = app(&e);
+    type_into(&mut a, "one");
+    press(&mut a, ctrl('j'));
+    type_into(&mut a, "two");
+    assert_eq!(a.editor.text(), "one\ntwo");
+    assert!(rx.try_recv().is_err(), "nothing was sent");
+    press(&mut a, key(KeyCode::Enter));
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        UserInput::Message("one\ntwo".into())
+    );
+}
+
+#[test]
+fn up_recalls_the_previous_prompt() {
+    let e = env();
+    let (mut a, _rx) = app(&e);
+    for m in ["first", "second"] {
+        type_into(&mut a, m);
+        press(&mut a, key(KeyCode::Enter));
+        a.on_live(LiveEvent::Paused(fusor_agent::Pause::EndTurn));
+    }
+    type_into(&mut a, "draft");
+    press(&mut a, key(KeyCode::Up));
+    assert_eq!(a.editor.text(), "second");
+    press(&mut a, key(KeyCode::Up));
+    assert_eq!(a.editor.text(), "first");
+    press(&mut a, key(KeyCode::Up));
+    assert_eq!(a.editor.text(), "first");
+    press(&mut a, key(KeyCode::Down));
+    press(&mut a, key(KeyCode::Down));
+    assert_eq!(a.editor.text(), "draft");
+    // Kept per repo, for the next session in it.
+    let (mut b, _rx) = app(&e);
+    press(&mut b, key(KeyCode::Up));
+    assert_eq!(b.editor.text(), "second");
+}
+
+#[test]
+fn up_and_down_move_between_lines_before_recalling() {
+    let e = env();
+    let (mut a, _rx) = app(&e);
+    type_into(&mut a, "sent");
+    press(&mut a, key(KeyCode::Enter));
+    a.on_live(LiveEvent::Paused(fusor_agent::Pause::EndTurn));
+    type_into(&mut a, "ab");
+    press(&mut a, ctrl('j'));
+    type_into(&mut a, "cd");
+    press(&mut a, key(KeyCode::Up));
+    assert_eq!((a.editor.text(), a.editor.cursor()), ("ab\ncd", 2));
+    press(&mut a, key(KeyCode::Down));
+    assert_eq!(a.editor.cursor(), 5);
+    press(&mut a, key(KeyCode::Up));
+    press(&mut a, key(KeyCode::Up));
+    assert_eq!(a.editor.text(), "sent");
+}
+
+#[test]
+fn history_keeps_the_last_200() {
+    let e = env();
+    let (mut a, _rx) = app(&e);
+    for i in 0..205 {
+        type_into(&mut a, &format!("m{i}"));
+        press(&mut a, key(KeyCode::Enter));
+        a.on_live(LiveEvent::Paused(fusor_agent::Pause::EndTurn));
+    }
+    let (mut b, _rx) = app(&e);
+    for _ in 0..300 {
+        press(&mut b, key(KeyCode::Up));
+    }
+    assert_eq!(b.editor.text(), "m5");
+}
+
+#[test]
+fn ctrl_c_twice_on_an_empty_editor_quits() {
+    let e = env();
+    let (mut a, mut rx) = app(&e);
+    press(&mut a, ctrl('c'));
+    assert!(!a.quitting);
+    assert!(rx.try_recv().is_err());
+    assert!(
+        a.notice
+            .as_deref()
+            .is_some_and(|n| n.contains("Ctrl+C again"))
+    );
+    press(&mut a, ctrl('c'));
+    assert!(a.quitting);
+    assert_eq!(rx.try_recv().unwrap(), UserInput::Quit);
+    // Another key in between starts the count again.
+    let (mut b, mut rx) = app(&e);
+    press(&mut b, ctrl('c'));
+    press(&mut b, key(KeyCode::Left));
+    press(&mut b, ctrl('c'));
+    assert!(!b.quitting && rx.try_recv().is_err());
+}
+
+#[test]
+fn a_message_typed_while_quitting_is_not_sent() {
+    let e = env();
+    let (mut a, mut rx) = app(&e);
+    a.busy = true;
+    type_into(&mut a, "/quit");
+    press(&mut a, key(KeyCode::Enter));
+    assert_eq!(rx.try_recv().unwrap(), UserInput::Quit);
+    type_into(&mut a, "one more");
+    press(&mut a, key(KeyCode::Enter));
+    assert!(rx.try_recv().is_err());
+    assert!(a.queued().is_empty());
+    assert_eq!(a.editor.text(), "one more");
+    assert!(
+        a.transcript
+            .take_pending()
+            .iter()
+            .all(|r| !r.text.contains("one more"))
+    );
+}
+
+#[test]
+fn quit_while_busy_drops_the_queued_messages() {
+    let e = env();
+    let (mut a, mut rx) = app(&e);
+    a.busy = true;
+    type_into(&mut a, "later");
+    press(&mut a, key(KeyCode::Enter));
+    assert_eq!(a.queued(), ["later"]);
+    type_into(&mut a, "/quit");
+    press(&mut a, key(KeyCode::Enter));
+    assert_eq!(rx.try_recv().unwrap(), UserInput::Quit);
+    assert!(a.queued().is_empty());
+    let rows = a.transcript.take_pending();
+    assert!(
+        rows.iter()
+            .any(|r| r.text.contains("1 queued message not sent")),
+        "{rows:?}"
+    );
+    assert!(a.status_line().starts_with("quitting after this turn"));
+}
+
+#[tokio::test]
+async fn a_signal_before_the_first_message_exits_130() {
+    let e = env();
+    let c = chat(launch(&e, Arc::new(FakeProvider::new(vec![])), None));
+    c.cancel.cancel();
+    let ended = tokio::time::timeout(
+        Duration::from_secs(10),
+        c.run_loop(futures::stream::pending()),
+    )
+    .await
+    .unwrap();
+    assert_eq!((ended.outcome, ended.code), (None, 130));
+}
+
+#[tokio::test]
+async fn esc_during_a_summary_ends_the_compaction_and_the_chat_goes_on() {
+    let e = env();
+    // The first answer passes the threshold, so the next message compacts first; that
+    // summary is held until Esc.
+    let held = Arc::new(HeldProvider::new(vec![
+        end("one"),
+        end("FIRST SUMMARY"),
+        end("SECOND SUMMARY"),
+        end("two"),
+    ]));
+    let mut l = launch(&e, held.clone(), None);
+    l.cfg.compact_at = Some(50);
+    let mut c = chat(l);
+    held.release();
+    c.send("hello");
+    c.idle().await;
+    c.send("again");
+    c.pump_until(|c| has(&c.committed(), "Compacting the conversation"))
+        .await;
+    c.on_event(key(KeyCode::Esc));
+    c.idle().await;
+    let lines = c.committed();
+    assert!(has(&lines, "Compaction did not finish"), "{}", c.screen());
+    assert!(!c.app.interrupting, "{}", c.screen());
+    assert!(!c.live_region().contains("interrupting"), "{}", c.screen());
+    held.release();
+    held.release();
+    c.send("go on");
+    c.idle().await;
+    assert!(has(&c.committed(), "two"), "{}", c.screen());
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn esc_during_a_rate_limit_wait_ends_the_wait_and_the_chat_goes_on() {
+    let e = env();
+    let limited = Err(ProviderError {
+        class: fusor_protocol::ErrorClass::RateLimited {
+            retry_after: Some(Duration::from_secs(120)),
+        },
+        status: None,
+        message: "scripted failure".into(),
+        usage: None,
+    });
+    let fake = Arc::new(FakeProvider::new(vec![limited, end("after")]));
+    let mut l = launch(&e, fake.clone(), None);
+    l.deps.clock = Arc::new(fusor_provider::retry::SystemClock);
+    let mut c = chat(l);
+    c.send("hello");
+    c.pump_until(|c| has(&c.committed(), "rate limit; waiting until"))
+        .await;
+    c.on_event(key(KeyCode::Esc));
+    c.idle().await;
+    assert!(!c.app.interrupting, "{}", c.screen());
+    assert!(!c.live_region().contains("interrupting"), "{}", c.screen());
+    c.send("go on");
+    c.idle().await;
+    assert!(has(&c.committed(), "after"), "{}", c.screen());
+    assert_eq!(fake.requests().len(), 2);
+    c.quit().await;
 }

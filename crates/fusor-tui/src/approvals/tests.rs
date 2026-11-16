@@ -564,3 +564,39 @@ async fn a_refused_comment_says_why_beside_the_prompt() {
     assert_eq!(a.await.unwrap().answer, Answer::No { comment: None });
     c.quit().await;
 }
+
+#[tokio::test]
+async fn a_refusal_notice_never_pushes_the_heading_out() {
+    let e = env();
+    let secret = ["fake-known-", "value-3b9f01aa"].concat();
+    let scanner = Arc::new(fusor_secrets::Scanner::new(
+        fusor_secrets::KnownSecrets::from_env(
+            &std::collections::BTreeMap::from([("MY_SECRET_TOKEN".to_owned(), secret.clone())]),
+            &[],
+        ),
+    ));
+    let l = launch(&e, Arc::new(FakeProvider::new(vec![])), Some(scanner));
+    let approver = l.deps.approver.clone();
+    let mut c = chat(l);
+    // Fits the live region by itself: heading, two command lines, why and where.
+    let a = ask(&approver, cmd("echo one\necho two"));
+    c.pump_until(|c| c.app.approvals.current().is_some()).await;
+    c.on_event(key(KeyCode::Tab));
+    c.type_str(&format!("use {secret} {}", "x".repeat(80)));
+    c.on_event(key(KeyCode::Enter));
+    c.draw().unwrap();
+    let live = c.live_region();
+    assert!(live.contains("Allow Bash?"), "{}", c.screen());
+    assert!(live.contains("not sent:"), "{}", c.screen());
+    assert!(live.contains("no, because:"), "{}", c.screen());
+    // The command, if it no longer fits, is written in full above.
+    assert!(
+        live.contains("echo one") || has(&c.committed(), "echo one"),
+        "{}",
+        c.screen()
+    );
+    c.on_event(key(KeyCode::Esc));
+    c.on_event(key(KeyCode::Esc));
+    assert_eq!(a.await.unwrap().answer, Answer::No { comment: None });
+    c.quit().await;
+}

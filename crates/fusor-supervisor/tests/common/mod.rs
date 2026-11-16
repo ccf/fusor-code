@@ -1011,6 +1011,7 @@ pub mod sup {
                 scanner: None,
                 live: None,
                 compactor: None,
+                interrupt: None,
             };
             Session::new(deps, lead_cfg()).unwrap()
         }

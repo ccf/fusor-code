@@ -1,6 +1,8 @@
 //! The inbox: how the runtime reaches a running session between requests, and what a session
 //! waits on when it would otherwise stop.
 
+use std::sync::Mutex;
+
 use async_trait::async_trait;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -42,6 +44,68 @@ pub enum Pause {
     BudgetReached,
     /// A safe point reported the step's deadline.
     Deadline,
+    /// The person interrupted the turn (Ruling T6). Calls left unanswered have an
+    /// "interrupted by the user" result; the session goes on if the wait returns events.
+    Interrupted,
+}
+
+/// Ends the turn in progress without ending the session (Ruling T6). Distinct from the
+/// session's cancel token: firing it stops the stream, kills running commands and pauses
+/// with [`Pause::Interrupted`]. Each turn waits on a fresh signal. A fire while no turn is
+/// armed (before the first, or once the session has paused) is kept for the next turn to
+/// start, so an interrupt sent right after a message reaches that message's turn, and never
+/// the turn before it; the chat clears it when it goes idle.
+#[derive(Debug, Default)]
+pub struct TurnInterrupt {
+    state: Mutex<Armed>,
+}
+
+#[derive(Debug, Default)]
+struct Armed {
+    current: Option<CancellationToken>,
+    /// Fired while no turn was armed: the next turn starts interrupted.
+    pending: bool,
+}
+
+impl TurnInterrupt {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Interrupts the turn in progress, or else the next one to start.
+    pub fn fire(&self) {
+        let mut s = self.lock();
+        match &s.current {
+            Some(t) => t.cancel(),
+            None => s.pending = true,
+        }
+    }
+
+    /// A fresh signal for the turn that starts now: cancelled by [`TurnInterrupt::fire`],
+    /// or when `session` is. Already cancelled if a fire is pending.
+    pub fn arm(&self, session: &CancellationToken) -> CancellationToken {
+        let t = session.child_token();
+        let mut s = self.lock();
+        if std::mem::take(&mut s.pending) {
+            t.cancel();
+        }
+        s.current = Some(t.clone());
+        t
+    }
+
+    /// The turn is over (the session pauses): a fire from now on is for the next turn.
+    pub fn disarm(&self) {
+        self.lock().current = None;
+    }
+
+    /// Drops a pending fire: the chat is idle, so it was for a turn already over.
+    pub fn clear(&self) {
+        self.lock().pending = false;
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Armed> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 /// What a safe point brings: events to send with the next request, and whether the step's
@@ -75,4 +139,50 @@ pub trait Inbox: Send + Sync {
     /// Called when the session would stop for `why`. `Some(events)` continues the session
     /// with them; `None` ends it with the outcome `why` names.
     async fn wait(&self, why: Pause, cancel: &CancellationToken) -> Option<Vec<LeadEvent>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fire_before_the_turn_is_armed_interrupts_it() {
+        let i = TurnInterrupt::new();
+        let session = CancellationToken::new();
+        i.fire();
+        assert!(i.arm(&session).is_cancelled());
+        // Taken by that turn: the next one starts clean.
+        assert!(!i.arm(&session).is_cancelled());
+    }
+
+    #[test]
+    fn a_fire_after_the_turn_ended_interrupts_the_next_one_not_the_old() {
+        let i = TurnInterrupt::new();
+        let session = CancellationToken::new();
+        let old = i.arm(&session);
+        i.disarm();
+        i.fire();
+        assert!(!old.is_cancelled());
+        assert!(i.arm(&session).is_cancelled());
+    }
+
+    #[test]
+    fn a_fire_during_a_turn_ends_it_and_nothing_later() {
+        let i = TurnInterrupt::new();
+        let session = CancellationToken::new();
+        let t = i.arm(&session);
+        i.fire();
+        assert!(t.is_cancelled());
+        i.disarm();
+        assert!(!i.arm(&session).is_cancelled());
+    }
+
+    #[test]
+    fn clear_drops_a_fire_no_turn_took() {
+        let i = TurnInterrupt::new();
+        let session = CancellationToken::new();
+        i.fire();
+        i.clear();
+        assert!(!i.arm(&session).is_cancelled());
+    }
 }

@@ -12,9 +12,9 @@ use async_trait::async_trait;
 use fusor_agent::scanning::ScanningProvider;
 use fusor_agent::{
     Answer, Answered, ApprovalRequest, Approver, Asker, ChannelApprover, CreatedSession,
-    DELEGATION_PROMPT, DenyAll, FakeProvider, Inbox, LeadConfig, LeadEvent, Pause, SafePoint,
-    ScriptedTurn, Session, SessionDeps, SpendMeter, TurnOutcome, lead_system_prompt,
-    rebuild_requests, sidekick_system, system_prompt,
+    DELEGATION_PROMPT, DenyAll, FakeProvider, HeldProvider, Inbox, LeadConfig, LeadEvent,
+    LiveEvent, Pause, SafePoint, ScriptedTurn, Session, SessionDeps, SpendMeter, TurnInterrupt,
+    TurnOutcome, lead_system_prompt, rebuild_requests, sidekick_system, system_prompt,
 };
 use fusor_config::{InstructionFile, LoadReason, Scope};
 use fusor_policy::{GrantScope, PermissionMode, Policy, PolicyOverlay};
@@ -159,6 +159,7 @@ fn deps(e: &Env, fake: &Arc<FakeProvider>, policy: Policy) -> SessionDeps {
         scanner: None,
         live: None,
         compactor: None,
+        interrupt: None,
     }
 }
 
@@ -2580,4 +2581,307 @@ async fn plain_read_of_the_same_shape_is_redacted_to_its_end() {
     ] {
         assert!(!r[0].1.contains(gone), "{gone}: {}", r[0].1);
     }
+}
+
+// ---- the turn interrupt (Ruling T6) ----
+
+/// Waits on `live` until `found` holds for an event.
+async fn live_until(
+    live: &mut tokio::sync::mpsc::UnboundedReceiver<LiveEvent>,
+    found: impl Fn(&LiveEvent) -> bool,
+) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(ev) = live.recv().await {
+            if found(&ev) {
+                return;
+            }
+        }
+        panic!("the live channel closed first");
+    })
+    .await
+    .expect("the live event arrives");
+}
+
+#[tokio::test]
+async fn interrupt_mid_stream_keeps_the_session() {
+    let e = env();
+    let held = Arc::new(HeldProvider::new(vec![
+        end("the first line\nand more to come"),
+        end("second"),
+    ]));
+    let inbox = Arc::new(ScriptInbox::new(
+        vec![],
+        vec![Some(vec![LeadEvent::human("do this instead")]), None],
+    ));
+    let fake = Arc::new(FakeProvider::default());
+    let mut d = deps(&e, &fake, bypass(&e));
+    d.provider = held.clone();
+    d.inbox = Some(inbox.clone());
+    let interrupt = Arc::new(TurnInterrupt::new());
+    d.interrupt = Some(interrupt.clone());
+    let (tx, mut live) = tokio::sync::mpsc::unbounded_channel();
+    d.live = Some(tx);
+    let mut s = Session::new(d, cfg()).unwrap();
+    let id = *s.id();
+    let run = tokio::spawn(async move { s.run("go".into(), go()).await });
+    live_until(&mut live, |ev| matches!(ev, LiveEvent::TextDelta(_))).await;
+    interrupt.fire();
+    live_until(&mut live, |ev| *ev == LiveEvent::Paused(Pause::Interrupted)).await;
+    // The second request streams once let go.
+    held.release();
+    assert_eq!(run.await.unwrap(), completed("second"));
+    assert_eq!(inbox.paused(), vec![Pause::Interrupted, Pause::EndTurn]);
+    let reqs = held.requests();
+    assert_eq!(reqs.len(), 2);
+    // The interrupted answer is not history: the next message follows the prompt.
+    assert_eq!(reqs[1].messages[..1], reqs[0].messages[..]);
+    assert_eq!(last_user(&reqs[1]).content, vec![text("do this instead")]);
+    // The log is still the byte-exact source of every answered request; the interrupted
+    // one, like a failed attempt, logged no turn.
+    assert_eq!(rebuild_requests(&e.store, &id).unwrap(), reqs[1..]);
+    assert!(matches!(
+        events(&e.store, &id).last(),
+        Some(LogEvent::SessionEnded {
+            outcome: SessionOutcome::Completed
+        })
+    ));
+}
+
+#[tokio::test]
+async fn interrupt_mid_tool_records_interrupted_results() {
+    let e = env();
+    let pid_file = e.base.join("pid");
+    let command = format!("echo $$ > '{}'; sleep 30", pid_file.display());
+    let fake = Arc::new(FakeProvider::new(vec![
+        calls(vec![
+            tool_use("b1", "Bash", json!({"command": command})),
+            tool_use("r1", "Read", json!({"file_path": "a.txt"})),
+        ]),
+        end("stopped"),
+    ]));
+    let inbox = Arc::new(ScriptInbox::new(
+        vec![],
+        vec![Some(vec![LeadEvent::human("never mind")]), None],
+    ));
+    let mut d = deps(&e, &fake, bypass(&e));
+    d.inbox = Some(inbox.clone());
+    let interrupt = Arc::new(TurnInterrupt::new());
+    d.interrupt = Some(interrupt.clone());
+    let (tx, mut live) = tokio::sync::mpsc::unbounded_channel();
+    d.live = Some(tx);
+    let mut s = Session::new(d, cfg()).unwrap();
+    let id = *s.id();
+    let started = std::time::Instant::now();
+    let run = tokio::spawn(async move { s.run("go".into(), go()).await });
+    live_until(&mut live, |ev| matches!(ev, LiveEvent::ToolCall { .. })).await;
+    // The command is running once its pid is written.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while fs::read_to_string(&pid_file).map_or(true, |s| s.trim().is_empty()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the command starts");
+    interrupt.fire();
+    assert_eq!(run.await.unwrap(), completed("stopped"));
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "the sleep was not waited out"
+    );
+    assert_eq!(inbox.paused(), vec![Pause::Interrupted, Pause::EndTurn]);
+    // The command's process is gone.
+    let pid = fs::read_to_string(&pid_file).unwrap();
+    let alive = std::process::Command::new("kill")
+        .args(["-0", pid.trim()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success();
+    assert!(!alive, "the command was killed");
+    // Every call has its result, then the person's message, in one user message.
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 2);
+    fake.assert_tool_pairing();
+    let m = last_user(&reqs[1]);
+    let r = results(m);
+    assert_eq!(r.len(), 2);
+    for (id, content, is_error) in &r {
+        assert!(
+            content.contains("interrupted by the user") && *is_error,
+            "{id}: {content}"
+        );
+    }
+    assert_eq!(m.content.last(), Some(&text("never mind")));
+    assert_eq!(rebuild_requests(&e.store, &id).unwrap(), reqs);
+}
+
+#[tokio::test]
+async fn interrupt_without_an_inbox_ends_the_run_interrupted() {
+    let e = env();
+    let held = Arc::new(HeldProvider::new(vec![end("one\ntwo")]));
+    let fake = Arc::new(FakeProvider::default());
+    let mut d = deps(&e, &fake, bypass(&e));
+    d.provider = held.clone();
+    let interrupt = Arc::new(TurnInterrupt::new());
+    d.interrupt = Some(interrupt.clone());
+    let (tx, mut live) = tokio::sync::mpsc::unbounded_channel();
+    d.live = Some(tx);
+    let mut s = Session::new(d, cfg()).unwrap();
+    let run = tokio::spawn(async move { s.run("go".into(), go()).await });
+    live_until(&mut live, |ev| matches!(ev, LiveEvent::TextDelta(_))).await;
+    interrupt.fire();
+    assert_eq!(run.await.unwrap(), TurnOutcome::Interrupted);
+}
+
+#[tokio::test]
+async fn live_human_messages_show_after_the_tool_results_they_follow() {
+    let e = env();
+    fs::write(e.root.join("a.txt"), "a\n").unwrap();
+    let fake = Arc::new(FakeProvider::new(vec![
+        calls(vec![tool_use("r1", "Read", json!({"file_path": "a.txt"}))]),
+        end("done"),
+    ]));
+    let inbox = Arc::new(ScriptInbox::new(
+        vec![SafePoint {
+            events: vec![
+                LeadEvent::runtime("t1 finished"),
+                LeadEvent::human("also do b"),
+            ],
+            deadline: false,
+        }],
+        vec![None],
+    ));
+    let mut d = deps(&e, &fake, bypass(&e));
+    d.inbox = Some(inbox);
+    let (tx, mut live) = tokio::sync::mpsc::unbounded_channel();
+    d.live = Some(tx);
+    let mut s = Session::new(d, cfg()).unwrap();
+    assert_eq!(s.run("go".into(), go()).await, completed("done"));
+    let mut seen = Vec::new();
+    while let Ok(ev) = live.try_recv() {
+        seen.push(ev);
+    }
+    let result = seen
+        .iter()
+        .position(|ev| matches!(ev, LiveEvent::ToolResult { .. }))
+        .unwrap();
+    let human = seen
+        .iter()
+        .position(|ev| *ev == LiveEvent::HumanSent(vec!["also do b".into()]))
+        .expect("the person's message is shown, the runtime event is not");
+    let answer = seen
+        .iter()
+        .rposition(|ev| matches!(ev, LiveEvent::TextDelta(_)))
+        .unwrap();
+    assert!(result < human && human < answer, "{seen:?}");
+}
+
+// ---- the turn interrupt with compaction and provider waits ----
+
+#[tokio::test]
+async fn interrupt_during_a_summary_ends_the_compaction_and_the_session_goes_on() {
+    let e = env();
+    // Every turn's 100 prompt tokens reach the threshold, so the turn after the first
+    // compacts first. The first summary is held until it is interrupted.
+    let held = Arc::new(HeldProvider::new(vec![
+        end("one"),
+        end("FIRST SUMMARY"),
+        end("SECOND SUMMARY"),
+        end("after"),
+    ]));
+    let inbox = Arc::new(ScriptInbox::new(
+        vec![],
+        vec![
+            Some(vec![LeadEvent::human("next")]),
+            Some(vec![LeadEvent::human("go on")]),
+            None,
+        ],
+    ));
+    let fake = Arc::new(FakeProvider::default());
+    let mut d = deps(&e, &fake, bypass(&e));
+    d.provider = held.clone();
+    d.inbox = Some(inbox.clone());
+    let interrupt = Arc::new(TurnInterrupt::new());
+    d.interrupt = Some(interrupt.clone());
+    let (tx, mut live) = tokio::sync::mpsc::unbounded_channel();
+    d.live = Some(tx);
+    let mut c = cfg();
+    c.compact_at = Some(100);
+    let mut s = Session::new(d, c).unwrap();
+    let id = *s.id();
+    let run = tokio::spawn(async move { s.run("go".into(), go()).await });
+    held.release();
+    live_until(&mut live, |ev| {
+        matches!(ev, LiveEvent::CompactionStarted { .. })
+    })
+    .await;
+    interrupt.fire();
+    // The chat's compaction line ends before the interrupt's pause.
+    live_until(&mut live, |ev| {
+        *ev == LiveEvent::CompactionDone { accepted: false }
+    })
+    .await;
+    live_until(&mut live, |ev| *ev == LiveEvent::Paused(Pause::Interrupted)).await;
+    // The next turn compacts again, then answers.
+    held.release();
+    held.release();
+    let out = tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .expect("the session goes on")
+        .unwrap();
+    assert_eq!(out, completed("after"));
+    assert_eq!(
+        inbox.paused(),
+        vec![Pause::EndTurn, Pause::Interrupted, Pause::EndTurn]
+    );
+    let reqs = held.requests();
+    assert_eq!(reqs.len(), 4);
+    // The interrupted summary, like an interrupted answer, logged no turn; every other
+    // request rebuilds byte for byte.
+    let mut answered = reqs.clone();
+    answered.remove(1);
+    assert_eq!(rebuild_requests(&e.store, &id).unwrap(), answered);
+}
+
+#[tokio::test]
+async fn interrupt_during_a_rate_limit_wait_ends_the_wait_and_the_session_goes_on() {
+    let e = env();
+    let limited = Err(ProviderError {
+        class: fusor_protocol::ErrorClass::RateLimited {
+            retry_after: Some(Duration::from_secs(120)),
+        },
+        status: None,
+        message: "scripted failure".into(),
+        usage: None,
+    });
+    let fake = Arc::new(FakeProvider::new(vec![limited, end("after")]));
+    let inbox = Arc::new(ScriptInbox::new(
+        vec![],
+        vec![Some(vec![LeadEvent::human("go on")]), None],
+    ));
+    let mut d = deps(&e, &fake, bypass(&e));
+    d.clock = Arc::new(fusor_provider::retry::SystemClock) as Arc<dyn Clock>;
+    d.inbox = Some(inbox.clone());
+    let interrupt = Arc::new(TurnInterrupt::new());
+    d.interrupt = Some(interrupt.clone());
+    let (tx, mut live) = tokio::sync::mpsc::unbounded_channel();
+    d.live = Some(tx);
+    let mut s = Session::new(d, cfg()).unwrap();
+    let id = *s.id();
+    let run = tokio::spawn(async move { s.run("go".into(), go()).await });
+    live_until(&mut live, |ev| {
+        matches!(ev, LiveEvent::RateLimitWait { .. })
+    })
+    .await;
+    interrupt.fire();
+    live_until(&mut live, |ev| *ev == LiveEvent::Paused(Pause::Interrupted)).await;
+    let out = tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .expect("the wait is not waited out")
+        .unwrap();
+    assert_eq!(out, completed("after"));
+    assert_eq!(inbox.paused(), vec![Pause::Interrupted, Pause::EndTurn]);
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(rebuild_requests(&e.store, &id).unwrap(), reqs[1..]);
 }

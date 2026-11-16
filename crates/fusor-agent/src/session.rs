@@ -39,7 +39,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::approval::{Answer, ApprovalRequest, Approver, Asker};
 use crate::compact::{CONTINUE, Compactor, instruction};
-use crate::inbox::{Inbox, LeadEvent, Pause};
+use crate::inbox::{Inbox, LeadEvent, Pause, TurnInterrupt};
 use crate::live::LiveEvent;
 use crate::meter::SpendMeter;
 use crate::prompt::{env_facts, instruction_text, lead_system_prompt};
@@ -264,6 +264,9 @@ pub struct SessionDeps {
     /// What a compaction re-injects after its summary (Ruling P11); `None` re-injects only
     /// the on-demand instructions placed so far.
     pub compactor: Option<Arc<dyn Compactor>>,
+    /// Ends the turn in progress without ending the session (Ruling T6); `None` for a
+    /// session nobody interrupts.
+    pub interrupt: Option<Arc<TurnInterrupt>>,
 }
 
 #[derive(Debug)]
@@ -335,6 +338,10 @@ pub struct Session {
     stored: Arc<StoredBlobs>,
     scanner: Arc<Scanner>,
     live: Option<mpsc::UnboundedSender<LiveEvent>>,
+    interrupt: Option<Arc<TurnInterrupt>>,
+    /// The current turn's signal: a child of the run's cancel token that `interrupt` also
+    /// fires. Tools run under it.
+    turn: CancellationToken,
     /// Every billed attempt of this session so far, failed ones included, in USD.
     spend: Decimal,
     /// Model turns that completed.
@@ -458,6 +465,8 @@ impl Session {
             stored,
             scanner,
             live: deps.live,
+            interrupt: deps.interrupt,
+            turn: CancellationToken::new(),
             spend: Decimal::ZERO,
             turns: 0,
             ran: false,
@@ -514,7 +523,7 @@ impl Session {
             };
         }
         self.ran = true;
-        self.ctx.cancel = cancel.clone();
+        self.arm(&cancel);
         let mut outcome = match self.drive(prompt, &cancel).await {
             Ok(o) => o,
             Err(e) => {
@@ -573,6 +582,20 @@ impl Session {
             if cancel.is_cancelled() {
                 return Ok(TurnOutcome::Interrupted);
             }
+            // The person interrupted the turn: any unanswered calls already have their
+            // results in the outbox, so history stays valid whatever comes next.
+            if self.turn.is_cancelled() {
+                match self
+                    .pause(Pause::Interrupted, TurnOutcome::Interrupted, cancel)
+                    .await
+                {
+                    Some(o) => return Ok(o),
+                    None => {
+                        resend = false;
+                        continue;
+                    }
+                }
+            }
             if self.cfg.max_turns.is_some_and(|max| self.turns >= max) {
                 return Ok(TurnOutcome::MaxTurns);
             }
@@ -580,9 +603,11 @@ impl Session {
                 && !resend
                 && let Some(inbox) = self.inbox.clone()
             {
+                let turn = self.turn.clone();
                 let point = tokio::select! {
                     biased;
-                    _ = cancel.cancelled() => return Ok(TurnOutcome::Interrupted),
+                    // A cancel ends the run and an interrupt pauses it, at the loop's top.
+                    _ = turn.cancelled() => continue,
                     p = inbox.at_safe_point() => p,
                 };
                 self.queue_events(point.events);
@@ -613,11 +638,12 @@ impl Session {
                     .compact_at
                     .is_some_and(|at| self.prompt_tokens >= at)
                 && self
-                    .compact(CompactionReason::Threshold, self.history.len(), cancel)
+                    .compact(CompactionReason::Threshold, self.history.len())
                     .await?
                     == Compacted::Interrupted
             {
-                return Ok(TurnOutcome::Interrupted);
+                // Ended or paused at the loop's top.
+                continue;
             }
 
             let req = ModelRequest {
@@ -642,6 +668,7 @@ impl Session {
             // Rate-limit waits so far, as `with_retries` counts them, so each wait it
             // will make is announced once.
             let mut waits = RateLimitWaits::default();
+            let turn = self.turn.clone();
             let sent = {
                 let (store, lock, price, spend, meter, scanner, live) = (
                     &self.store,
@@ -748,12 +775,14 @@ impl Session {
                 // exposes running usage.
                 tokio::select! {
                     biased;
-                    _ = cancel.cancelled() => None,
+                    _ = turn.cancelled() => None,
                     r = send => Some(r),
                 }
             };
+            // A cancel ends the run and an interrupt pauses it, at the loop's top; the
+            // interrupted answer is not history.
             let Some(sent) = sent else {
-                return Ok(TurnOutcome::Interrupted);
+                continue;
             };
             let (stop, usage, message) = match (sent, halted) {
                 (Ok(t), None) => t,
@@ -777,7 +806,7 @@ impl Session {
                 {
                     self.overflowed = true;
                     match self
-                        .compact(CompactionReason::Overflow, self.last_ok, cancel)
+                        .compact(CompactionReason::Overflow, self.last_ok)
                         .await?
                     {
                         Compacted::Accepted => {
@@ -785,7 +814,8 @@ impl Session {
                             continue;
                         }
                         Compacted::Rejected => return Ok(stopped_by(e.class)),
-                        Compacted::Interrupted => return Ok(TurnOutcome::Interrupted),
+                        // Ended or paused at the loop's top.
+                        Compacted::Interrupted => continue,
                     }
                 }
                 (Err(e), None) => return Ok(stopped_by(e.class)),
@@ -848,9 +878,10 @@ impl Session {
                     });
                 }
             };
-            match self.answer_tools(&message, cut_off, cancel).await? {
+            match self.answer_tools(&message, cut_off, &turn).await? {
                 Answers::Done => {}
-                Answers::Interrupted => return Ok(TurnOutcome::Interrupted),
+                // Ended or paused at the loop's top.
+                Answers::Interrupted => continue,
                 // The call's result is already first in the next user message (Ruling 67).
                 Answers::Reported(report) => {
                     let done = TurnOutcome::Reported {
@@ -879,6 +910,10 @@ impl Session {
         let Some(inbox) = self.inbox.clone() else {
             return Some(stop);
         };
+        // An interrupt from here on is for the turn a resume starts.
+        if let Some(i) = &self.interrupt {
+            i.disarm();
+        }
         self.show(LiveEvent::Paused(why.clone()));
         loop {
             let events = inbox.wait(why.clone(), cancel).await;
@@ -889,13 +924,26 @@ impl Session {
             }
             match events {
                 None => return Some(stop),
-                Some(ev) if ev.is_empty() && why == Pause::EndTurn => {}
+                Some(ev) if ev.is_empty() && matches!(why, Pause::EndTurn | Pause::Interrupted) => {
+                }
                 Some(ev) => {
                     self.queue_events(ev);
+                    // What follows is a new turn, with a fresh interrupt.
+                    self.arm(cancel);
                     return None;
                 }
             }
         }
+    }
+
+    /// Starts a turn: a fresh signal that `cancel` or the interrupt ends, which the tools
+    /// run under too.
+    fn arm(&mut self, cancel: &CancellationToken) {
+        self.turn = match &self.interrupt {
+            Some(i) => i.arm(cancel),
+            None => cancel.child_token(),
+        };
+        self.ctx.cancel = self.turn.clone();
     }
 
     /// Adds `events` to the next user message, after its tool results.
@@ -910,13 +958,19 @@ impl Session {
         // Human messages and runtime events both go as text; a runtime event's text already
         // carries any envelope it needs. Only a human message goes unredacted.
         let mut typed = Vec::new();
+        let mut human = Vec::new();
         for ev in self.events.drain(..) {
             if ev.human {
                 typed.push(content.len());
+                human.push(ev.text.clone());
             }
             content.push(text(ev.text));
         }
-        self.push_answers(content, &typed)
+        self.push_answers(content, &typed)?;
+        if !human.is_empty() {
+            self.show(LiveEvent::HumanSent(human));
+        }
+        Ok(())
     }
 
     /// At the end of a run: logs the tool results not yet sent, so history holds no dangling
@@ -982,12 +1036,12 @@ impl Session {
     /// reply joins the history. The summary is accepted only if the reply is text with no
     /// tool call and its output is under half its prompt, and the compactor's blocks build.
     /// A failure keeps the history and stops threshold compaction for the session. One
-    /// attempt is made: a failed request is a failed compaction.
+    /// attempt is made: a failed request is a failed compaction. The turn's signal, which
+    /// the run's cancel and the person's interrupt both fire, ends it unfinished.
     async fn compact(
         &mut self,
         reason: CompactionReason,
         n: usize,
-        cancel: &CancellationToken,
     ) -> Result<Compacted, StoreError> {
         if self.meter.exhausted() {
             return Ok(Compacted::Rejected);
@@ -1011,10 +1065,11 @@ impl Session {
             session_key: Some(self.id().to_string()),
         };
         let started = self.clock.now();
+        let turn = self.turn.clone();
         // Not shown live: the summary is not the model's answer to anyone.
         let sent = tokio::select! {
             biased;
-            _ = cancel.cancelled() => {
+            _ = turn.cancelled() => {
                 self.show(LiveEvent::CompactionDone { accepted: false });
                 return Ok(Compacted::Interrupted);
             }
@@ -1193,6 +1248,9 @@ impl Session {
                     }
                     None => {
                         interrupted = true;
+                        // The call's commands, and any it started, stop with it.
+                        let groups = self.groups.clone();
+                        let _ = tokio::task::spawn_blocking(move || groups.kill_all()).await;
                         ToolOutput::error("interrupted by the user; the call was stopped")
                     }
                 }

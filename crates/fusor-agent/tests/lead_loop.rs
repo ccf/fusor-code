@@ -162,6 +162,7 @@ fn deps_with(
         scanner: None,
         live: None,
         compactor: None,
+        interrupt: None,
     };
     (deps, fake, groups)
 }

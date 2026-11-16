@@ -1876,6 +1876,7 @@ impl Supervisor {
             // A sidekick's progress shows through the journal, not live (Ruling T9).
             live: None,
             compactor: None,
+            interrupt: None,
         };
         let mut session = Session::new(deps, cfg).map_err(|e| e.to_string())?;
         let prompt = render_brief(&envelope, &brief, note);
