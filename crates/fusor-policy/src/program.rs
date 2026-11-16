@@ -185,6 +185,9 @@ fn runner(name: &str, rest: &[String], skip: usize, depth: usize) -> Option<Prog
     for w in &mut prog.words {
         *w += skip;
     }
+    for (w, _) in &mut prog.files.at {
+        *w += skip;
+    }
     Some(prog)
 }
 

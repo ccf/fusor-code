@@ -778,6 +778,20 @@ fn a_program_file_option_is_run() {
             "input.txt",
         ),
         ("uvx sed -f rules.sed input.txt", "rules.sed", "input.txt"),
+        // A glued value behind a runner: the file's place is counted in the runner's words.
+        (
+            "uv run sed --file=rules.sed input.txt",
+            "rules.sed",
+            "input.txt",
+        ),
+        (
+            "uvx sed --file=rules.sed input.txt",
+            "rules.sed",
+            "input.txt",
+        ),
+        ("uvx sed -frules.sed input.txt", "rules.sed", "input.txt"),
+        ("uv run awk --file=./p.awk input.txt", "p.awk", "input.txt"),
+        ("poetry run gawk -f./p.awk x", "p.awk", "x"),
         (
             "sudo uv run sed -f rules.sed input.txt",
             "rules.sed",

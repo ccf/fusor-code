@@ -4760,16 +4760,25 @@ fn executed_words(c: &SimpleCommand) -> Executed<'_> {
             {
                 out.words.push(word.as_str());
             }
-            out.files
-                .extend(prog.files.at.iter().map(|&(i, off)| &args[i][off..]));
+            // A place outside the words is doubt, never a panic.
+            for &(i, off) in &prog.files.at {
+                match args.get(i).and_then(|w| w.get(off..)) {
+                    Some(file) => out.files.push(file),
+                    None => out.doubt = true,
+                }
+            }
             out.doubt |= prog.files.doubt;
             out.unresolved |= prog.files.unresolved;
             out.stdin |= prog.files.stdin;
         }
         // Every word that may be the program file, where the options leave it in doubt.
         let found = crate::program::inline_code(name, args);
-        out.words
-            .extend(found.runs.into_iter().map(|i| args[i].as_str()));
+        out.words.extend(
+            found
+                .runs
+                .into_iter()
+                .filter_map(|i| args.get(i).map(String::as_str)),
+        );
         out.doubt |= found.doubt;
         out.unresolved |= found.unresolved;
         out.stdin |= found.stdin;
