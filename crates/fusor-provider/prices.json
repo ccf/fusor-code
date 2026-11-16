@@ -4,7 +4,8 @@
   "context_window_source": "https://platform.claude.com/docs/en/about-claude/models/overview",
   "models": {
     "openai:gpt-6-luna": {
-      "source": "https://developers.openai.com/api/docs/pricing (Standard, GPT-6; checked 2026-11-15)",
+      "source": "https://developers.openai.com/api/docs/pricing (Standard, GPT-6; checked 2026-11-15); context window from https://developers.openai.com/api/docs/models/gpt-6-luna (checked 2026-11-16)",
+      "context_window": 1050000,
       "base": {
         "input": "0.10",
         "output": "0.50",

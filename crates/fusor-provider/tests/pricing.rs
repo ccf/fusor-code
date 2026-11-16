@@ -503,7 +503,13 @@ fn prices_key_by_provider_and_bare_means_anthropic() {
 fn every_builtin_model_has_a_context_window() {
     let t = builtin();
     for (model, p) in &t.models {
-        assert_eq!(p.context_window, Some(1_000_000), "{model}");
+        // OpenAI documents 1,050,000 for GPT-6 Luna; every Claude model has 1,000,000.
+        let want = if model.starts_with("openai:") {
+            1_050_000
+        } else {
+            1_000_000
+        };
+        assert_eq!(p.context_window, Some(want), "{model}");
     }
 }
 
