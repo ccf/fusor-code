@@ -178,6 +178,12 @@ fn render_prompt(app: &App, frame: &mut Frame, area: Rect) {
             Style::new().add_modifier(Modifier::DIM),
         ));
     }
+    // Why the comment was not sent, while the prompt stays open.
+    if let Some(n) = &app.notice {
+        for l in wrap(n, area.width) {
+            lines.push(Line::styled(l, Style::new().fg(Color::Red)));
+        }
+    }
     let mut cursor = None;
     match &app.prompt {
         PromptInput::Comment(editor) => {

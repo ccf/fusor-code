@@ -531,3 +531,36 @@ async fn the_next_queued_prompt_waits_for_a_pause() {
     )));
     c.quit().await;
 }
+
+#[tokio::test]
+async fn a_refused_comment_says_why_beside_the_prompt() {
+    let e = env();
+    let secret = ["fake-known-", "value-3b9f01aa"].concat();
+    let scanner = Arc::new(fusor_secrets::Scanner::new(
+        fusor_secrets::KnownSecrets::from_env(
+            &std::collections::BTreeMap::from([("MY_SECRET_TOKEN".to_owned(), secret.clone())]),
+            &[],
+        ),
+    ));
+    let l = launch(&e, Arc::new(FakeProvider::new(vec![])), Some(scanner));
+    let approver = l.deps.approver.clone();
+    let mut c = chat(l);
+    let a = ask(&approver, cmd("echo hi"));
+    c.pump_until(|c| c.app.approvals.current().is_some()).await;
+    c.on_event(key(KeyCode::Tab));
+    c.type_str(&format!("use {secret}"));
+    c.on_event(key(KeyCode::Enter));
+    assert!(!a.is_finished());
+    c.draw().unwrap();
+    let live = c.live_region();
+    assert!(
+        live.contains("not sent:") && live.contains("MY_SECRET_TOKEN"),
+        "{}",
+        c.screen()
+    );
+    assert!(live.contains("no, because:"), "{}", c.screen());
+    c.on_event(key(KeyCode::Esc));
+    c.on_event(key(KeyCode::Esc));
+    assert_eq!(a.await.unwrap().answer, Answer::No { comment: None });
+    c.quit().await;
+}
