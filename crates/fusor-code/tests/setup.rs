@@ -368,3 +368,65 @@ fn setup_no_pairing_does_not_send_you_to_setup() {
         .unwrap_or_else(|| panic!("{stdout}"));
     assert!(!line.contains("fusor setup"), "{line}");
 }
+
+/// A credentials file that is not a JSON object of keys, mode 0600 as Fusor writes it.
+fn broken_credentials(env: &Env) -> std::path::PathBuf {
+    let file = env.fusor_dir().join("credentials.json");
+    fs::write(&file, "{\"anthropic\": \"half-written").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    file
+}
+
+#[test]
+fn setup_replaces_a_broken_credentials_file_and_keeps_a_copy() {
+    let env = Env::new();
+    all_models(&env);
+    let file = broken_credentials(&env);
+    let typed = format!("{TEST_KEY}\n{OPENAI_TEST_KEY}\n\n");
+    let out = setup(&env, &[], &[], &typed);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    no_key_printed(&out);
+    let all = text(&out);
+    assert!(all.contains("credentials.json.bad"), "{all}");
+
+    let creds: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(
+        creds,
+        json!({"anthropic": TEST_KEY, "openai": OPENAI_TEST_KEY})
+    );
+    let bad = env.fusor_dir().join("credentials.json.bad");
+    assert_eq!(
+        fs::read_to_string(&bad).unwrap(),
+        "{\"anthropic\": \"half-written"
+    );
+    let mode = fs::metadata(&bad).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let s = settings(&env);
+    assert_eq!(s["lead"]["model"], "anthropic:claude-opus-5-5", "{s:#}");
+}
+
+#[test]
+fn setup_non_interactive_stops_at_a_broken_credentials_file() {
+    let env = Env::new();
+    all_models(&env);
+    let file = broken_credentials(&env);
+    let out = setup(
+        &env,
+        &[("ANTHROPIC_API_KEY", TEST_KEY)],
+        &["--non-interactive"],
+        "",
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    no_key_printed(&out);
+    let all = text(&out);
+    // What to do: run setup interactively to replace it, or move it aside.
+    assert!(all.contains("without --non-interactive"), "{all}");
+    assert!(all.contains("credentials.json.bad"), "{all}");
+    // Nothing was checked or written.
+    assert!(env.requests().is_empty(), "{all}");
+    assert!(settings(&env).get("lead").is_none());
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "{\"anthropic\": \"half-written"
+    );
+}

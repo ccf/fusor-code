@@ -17,7 +17,7 @@ use fusor_provider::pairing::default_pairing;
 use secrecy::SecretString;
 use serde_json::{Map, Value, json};
 
-use crate::credentials::{self, Keys};
+use crate::credentials::{self, CredentialsError, Keys};
 use crate::headless::{destinations, key_var};
 use crate::launch::build_provider;
 use crate::{Launch, exit, output, stats};
@@ -117,10 +117,37 @@ pub fn run(non_interactive: bool) -> u8 {
     }
     // Only `~/.fusor/settings.json`'s endpoints count, so no repo config is read.
     let (settings, _) = load_settings(paths, &launch.fs, TrustState::Untrusted, None);
-    let stored = credentials::load(fusor_dir).unwrap_or_else(|e| {
-        println!("{e}");
-        Keys::default()
-    });
+    // A credentials file that is not keys is replaced when setup saves one, with a copy kept
+    // beside it; unattended, setup stops first, since it would ask for nothing to save.
+    let mut broken = false;
+    let stored = match credentials::load(fusor_dir) {
+        Ok(keys) => keys,
+        Err(CredentialsError::Invalid { path }) => {
+            let bad = credentials::bad_path(fusor_dir);
+            if non_interactive {
+                println!(
+                    "{p} is not a JSON object of provider keys. Run `fusor setup` without \
+                     --non-interactive to replace it (the old file is kept as {b}), or move it \
+                     aside with `mv {p} {b}` and run this again.",
+                    p = path.display(),
+                    b = bad.display()
+                );
+                return exit::FAILED;
+            }
+            println!(
+                "{} is not a JSON object of provider keys; setup replaces it when it saves a \
+                 key, and keeps the old file as {}.",
+                path.display(),
+                bad.display()
+            );
+            broken = true;
+            Keys::default()
+        }
+        Err(e) => {
+            println!("{e}");
+            Keys::default()
+        }
+    };
 
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -208,7 +235,12 @@ pub fn run(non_interactive: bool) -> u8 {
         }
     }
     if !to_store.0.is_empty() {
-        match credentials::store(fusor_dir, &to_store) {
+        let saved = if broken {
+            credentials::replace(fusor_dir, &to_store)
+        } else {
+            credentials::store(fusor_dir, &to_store)
+        };
+        match saved {
             Ok(()) => println!(
                 "Saved {} key(s) to {} (readable only by you)",
                 to_store.0.len(),

@@ -99,37 +99,65 @@ pub(crate) fn load(fusor_dir: &Path) -> Result<Keys, CredentialsError> {
 }
 
 /// Adds `keys` to `fusor_dir`'s credentials file, keeping the keys already there for other
-/// providers. The file is written whole to a temporary file created with mode 0600 and
-/// renamed over the old one, so it is never readable by others, even for a moment.
+/// providers. The file is written whole ([`write_whole`]) with mode 0600, so it is never
+/// readable by others, even for a moment.
 pub(crate) fn store(fusor_dir: &Path, keys: &Keys) -> Result<(), CredentialsError> {
-    let path = path(fusor_dir);
     let mut all = load(fusor_dir)?;
     all.0.extend(keys.0.iter().map(|(p, k)| (*p, k.clone())));
-    let map: Map<String, Value> = all
+    write_keys(fusor_dir, &all)
+}
+
+/// The name beside the credentials file that [`replace`] keeps a broken file's copy under.
+pub(crate) fn bad_path(fusor_dir: &Path) -> PathBuf {
+    fusor_dir.join(format!("{FILE}.bad"))
+}
+
+/// Replaces a credentials file that cannot be read as keys with `keys` alone, first keeping
+/// a copy of it at [`bad_path`] with mode 0600.
+pub(crate) fn replace(fusor_dir: &Path, keys: &Keys) -> Result<(), CredentialsError> {
+    let path = path(fusor_dir);
+    let bad = bad_path(fusor_dir);
+    let kept = match fs::read(&path) {
+        Ok(old) => write_whole(&bad, &old, 0o600),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    };
+    kept.map_err(|error| CredentialsError::Io { path: bad, error })?;
+    write_keys(fusor_dir, keys)
+}
+
+fn write_keys(fusor_dir: &Path, keys: &Keys) -> Result<(), CredentialsError> {
+    let path = path(fusor_dir);
+    let map: Map<String, Value> = keys
         .0
         .iter()
         .map(|(p, k)| (p.as_str().to_owned(), Value::String(k.clone())))
         .collect();
     let text = serde_json::to_string_pretty(&Value::Object(map)).expect("a map serializes");
-    let tmp = fusor_dir.join(format!(".{FILE}.{}", std::process::id()));
+    write_whole(&path, format!("{text}\n").as_bytes(), 0o600)
+        .map_err(|error| CredentialsError::Io { path, error })
+}
+
+/// Writes `bytes` to `path` whole: to a temporary file beside it, created with `mode` and
+/// synced, then renamed over `path`. A full disk or an interruption leaves the old file as
+/// it was.
+pub(crate) fn write_whole(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dir.join(format!(".{name}.{}", std::process::id()));
     let write = || -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
         let mut f = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o600)
+            .mode(mode)
             .open(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        f.write_all(b"\n")?;
+        f.write_all(bytes)?;
         f.sync_all()?;
-        fs::rename(&tmp, &path)
+        fs::rename(&tmp, path)
     };
-    write().map_err(|error| {
+    write().inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
-        CredentialsError::Io {
-            path: path.clone(),
-            error,
-        }
     })
 }
 
@@ -157,6 +185,31 @@ mod tests {
             Some("o-key")
         );
         let mode = fs::metadata(path(dir.path())).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn replace_keeps_a_copy_of_a_broken_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::write(path(dir.path()), "not json").unwrap();
+        fs::set_permissions(path(dir.path()), fs::Permissions::from_mode(0o600)).unwrap();
+        let one = Keys(BTreeMap::from([(
+            ProviderId::Anthropic,
+            "a-key".to_owned(),
+        )]));
+        assert!(matches!(
+            store(dir.path(), &one),
+            Err(CredentialsError::Invalid { .. })
+        ));
+        replace(dir.path(), &one).unwrap();
+        let got = load(dir.path()).unwrap().0;
+        assert_eq!(
+            got.get(&ProviderId::Anthropic).map(String::as_str),
+            Some("a-key")
+        );
+        let bad = bad_path(dir.path());
+        assert_eq!(fs::read_to_string(&bad).unwrap(), "not json");
+        let mode = fs::metadata(&bad).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
     }
 
