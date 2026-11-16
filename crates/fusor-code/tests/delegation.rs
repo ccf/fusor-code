@@ -1276,42 +1276,66 @@ fn p_paused_sidekick_spend_is_in_the_cost_by_model_and_cost_line() {
 const OR_LEAD: &str = "anthropic/claude-opus-5.5";
 const OR_SIDEKICK: &str = "openai/gpt-6-luna";
 
-/// `lead_delegates` and `sidekick` on the OpenRouter mock.
-fn openrouter_scripts(b: &Value, files: &[(&str, &str)]) -> Vec<(&'static str, Vec<Reply>)> {
+const OR_CLAUDE_SIDEKICK: &str = "anthropic/claude-haiku-5.5";
+
+/// One scripted OpenRouter turn calling tool `name` with `input`.
+fn or_call(id: &str, name: &str, input: Value) -> Reply {
+    openrouter_tool_call(id, name, input, openrouter_usage(2000, 1000, 500, 200, 50)).into()
+}
+
+/// `lead_delegates` on the OpenRouter mock, with `side` scripted for `side_model`.
+fn openrouter_scripts(
+    b: &Value,
+    side_model: &'static str,
+    mut side: Vec<Reply>,
+) -> Vec<(&'static str, Vec<Reply>)> {
     let u = || openrouter_usage(2000, 1000, 500, 200, 50);
-    let call = |id: &str, name: &str, input: Value| -> Reply {
-        openrouter_tool_call(id, name, input, u()).into()
-    };
     let lead = vec![
-        call("p1", "Plan", json!({"action": "add", "text": "the change"})),
-        call(
+        or_call("p1", "Plan", json!({"action": "add", "text": "the change"})),
+        or_call(
             "d1",
             "Delegate",
             json!({"action": "start", "step": "s1", "brief": b}),
         ),
         openrouter_end_turn("waiting", u()).into(),
-        call(
+        or_call(
             "a1",
             "TaskReview",
             json!({"action": "accept", "task": "t1"}),
         ),
         openrouter_end_turn("done", u()).into(),
     ];
-    let mut side = Vec::new();
-    for (i, (p, c)) in files.iter().enumerate() {
-        side.push(call(&format!("r{i}"), "Read", json!({ "file_path": p })));
-        side.push(call(
-            &format!("w{i}"),
-            "Write",
-            json!({"file_path": p, "content": c}),
-        ));
-    }
-    side.push(call(
+    side.push(or_call(
         "rep",
         "Report",
         json!({"claimed_status": "done", "findings": [], "open_questions": [], "notes": "done"}),
     ));
-    vec![(OR_LEAD, lead), (OR_SIDEKICK, side)]
+    vec![(OR_LEAD, lead), (side_model, side)]
+}
+
+/// A GPT sidekick through OpenRouter: read each file and patch its one line from `old` to
+/// `new` with apply_patch, called as a function.
+fn openrouter_gpt_side(files: &[(&str, &str, &str)]) -> Vec<Reply> {
+    let mut side = Vec::new();
+    for (i, (p, old, new)) in files.iter().enumerate() {
+        side.push(or_call(&format!("r{i}"), "Read", json!({ "file_path": p })));
+        side.push(or_call(
+            &format!("p{i}"),
+            "apply_patch",
+            json!({"type": "update_file", "path": p, "diff": format!("@@\n-{old}\n+{new}\n")}),
+        ));
+    }
+    side
+}
+
+/// The tool names a Chat Completions body offers.
+fn offered(b: &Value) -> Vec<String> {
+    b["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t["function"]["name"].as_str().map(str::to_owned))
+        .collect()
 }
 
 #[test]
@@ -1320,7 +1344,8 @@ fn p_runs_lead_and_sidekick_through_one_openrouter_key() {
     env.permissions(&[&format!("Bash({CHECK})")], &[]);
     env.script_openrouter(openrouter_scripts(
         &brief(&["a.txt"], &[CHECK], false),
-        &[("a.txt", "fixed\n")],
+        OR_SIDEKICK,
+        openrouter_gpt_side(&[("a.txt", "broken", "fixed")]),
     ));
     // Only the OpenRouter key is set.
     let out = env
@@ -1381,6 +1406,46 @@ fn p_runs_lead_and_sidekick_through_one_openrouter_key() {
         .unwrap();
     assert!(side_body.get("cache_control").is_none());
 
+    // The GPT sidekick is offered apply_patch as a function, in place of Edit and Write.
+    let tools = offered(&side_body);
+    assert!(tools.contains(&"apply_patch".into()), "{tools:?}");
+    assert!(
+        !tools.contains(&"Edit".into()) && !tools.contains(&"Write".into()),
+        "{tools:?}"
+    );
+    let spec = side_body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["function"]["name"] == "apply_patch")
+        .unwrap();
+    assert_eq!(spec["type"], "function", "{spec:#}");
+    assert_eq!(
+        spec["function"]["parameters"]["required"],
+        json!(["type", "path"]),
+        "{spec:#}"
+    );
+    // Its call went back as an assistant tool call named apply_patch, and its result as a
+    // `tool` message for that call.
+    let last = reqs
+        .iter()
+        .map(body)
+        .rfind(|b| b["model"] == OR_SIDEKICK)
+        .unwrap();
+    let msgs = last["messages"].as_array().unwrap();
+    let call = msgs
+        .iter()
+        .flat_map(|m| m["tool_calls"].as_array().into_iter().flatten())
+        .find(|c| c["id"] == "p0")
+        .unwrap_or_else(|| panic!("{last:#}"));
+    assert_eq!(call["type"], "function");
+    assert_eq!(call["function"]["name"], "apply_patch");
+    let result = msgs
+        .iter()
+        .find(|m| m["role"] == "tool" && m["tool_call_id"] == "p0")
+        .unwrap_or_else(|| panic!("{last:#}"));
+    assert_eq!(result["content"], "Updated a.txt", "{result:#}");
+
     let e = stderr(&out);
     assert_eq!(
         line_starting(&e, "fusor: sending code to "),
@@ -1412,6 +1477,52 @@ fn p_runs_lead_and_sidekick_through_one_openrouter_key() {
         cost.contains(&format!("sidekick openrouter:{OR_SIDEKICK} $")),
         "{cost}"
     );
+}
+
+#[test]
+fn openrouter_claude_sidekick_keeps_edit_and_write() {
+    let env = fix_repo();
+    env.permissions(&[&format!("Bash({CHECK})")], &[]);
+    let side = vec![
+        or_call("r0", "Read", json!({"file_path": "a.txt"})),
+        or_call(
+            "w0",
+            "Write",
+            json!({"file_path": "a.txt", "content": "fixed\n"}),
+        ),
+    ];
+    env.script_openrouter(openrouter_scripts(
+        &brief(&["a.txt"], &[CHECK], false),
+        OR_CLAUDE_SIDEKICK,
+        side,
+    ));
+    let out = env
+        .fusor()
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env("OPENROUTER_API_KEY", common::OPENROUTER_TEST_KEY)
+        .args(["-p", PROMPT, "--land", "in-place", "--trust"])
+        .args(["--model", &format!("openrouter:{OR_LEAD}")])
+        .args([
+            "--sidekick-model",
+            &format!("openrouter:{OR_CLAUDE_SIDEKICK}"),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    assert_eq!(user_file(&env, "a.txt").as_deref(), Some("fixed\n"));
+    let side_body = env
+        .openrouter_requests()
+        .iter()
+        .map(body)
+        .find(|b| b["model"] == OR_CLAUDE_SIDEKICK)
+        .unwrap();
+    let tools = offered(&side_body);
+    assert!(
+        tools.contains(&"Edit".into()) && tools.contains(&"Write".into()),
+        "{tools:?}"
+    );
+    assert!(!tools.contains(&"apply_patch".into()), "{tools:?}");
 }
 
 #[test]
