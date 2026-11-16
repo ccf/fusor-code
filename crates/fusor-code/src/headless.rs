@@ -76,6 +76,10 @@ pub(crate) enum ModelError {
     Ref(ModelRefError),
     /// A model was needed from the default pairing, and the keys present give none.
     NoPairing(NoPairing),
+    /// The lead was named, but the keys present give no default sidekick.
+    NoSidekick {
+        lead: ModelRef,
+    },
 }
 
 impl Display for ModelError {
@@ -83,6 +87,11 @@ impl Display for ModelError {
         match self {
             Self::Ref(e) => e.fmt(f),
             Self::NoPairing(e) => e.fmt(f),
+            Self::NoSidekick { lead } => write!(
+                f,
+                "{lead} leads, but the keys present give no default sidekick: name one with \
+                 --sidekick-model or the sidekick.model setting"
+            ),
         }
     }
 }
@@ -123,12 +132,14 @@ pub(crate) fn choose_models(
         .or_else(|| settings.lead_model());
     let from_claude = fusor_named.is_none();
     let named = fusor_named.or_else(|| settings.model());
+    let mut lead_named = false;
     let lead = match named
         .as_deref()
         .map(|n| choose_ref(n, &lookup))
         .transpose()?
     {
         Some(Chosen::Model { model, one_m }) => {
+            lead_named = true;
             let bare = named.as_deref().is_some_and(|n| !n.contains(':'));
             let only_openrouter = available.contains(&ProviderId::OpenRouter)
                 && !available.contains(&ProviderId::Anthropic);
@@ -176,7 +187,15 @@ pub(crate) fn choose_models(
         {
             Some(Chosen::Model { model, .. }) => Some(model),
             Some(Chosen::Default | Chosen::OpusPlan) | None => {
-                let p = pairing()?;
+                let p = pairing().map_err(|e| {
+                    if lead_named {
+                        ModelError::NoSidekick {
+                            lead: lead.model.clone(),
+                        }
+                    } else {
+                        e.into()
+                    }
+                })?;
                 label = p.label;
                 Some(p.sidekick)
             }

@@ -1313,6 +1313,25 @@ fn p_with_no_key_names_the_keys_that_work() {
 }
 
 #[test]
+fn p_named_lead_without_a_sidekick_asks_for_sidekick_model() {
+    // The lead is named and its key is present; only the pairing's sidekick is missing.
+    let env = Env::git(&[]);
+    let out = env
+        .fusor()
+        .env_remove("ANTHROPIC_API_KEY")
+        .env("OPENAI_API_KEY", OPENAI_TEST_KEY)
+        .args(RUN)
+        .args(["--trust", "--model", "openai:gpt-6-luna"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let err = stderr_of(&out);
+    assert!(!err.contains("cannot run the lead"), "{err}");
+    assert!(err.contains("--sidekick-model"), "{err}");
+    assert!(env.requests().is_empty() && env.openai_requests().is_empty());
+}
+
+#[test]
 fn p_default_pairing_uses_luna_when_openai_key_set() {
     let env = Env::git(&[]);
     env.respond(end_turn("hello", usage(10, 0, 0, 5)));
