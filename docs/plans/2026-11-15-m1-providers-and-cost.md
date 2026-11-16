@@ -32,7 +32,7 @@
 
 Numbered P1, P2, … to keep them apart from plan 1's and plan 2's.
 
-- **P1. Model names.** A model is written `provider:model` (`openai:gpt-6-luna`, `openrouter:openai/gpt-6-luna`). A bare `claude-*` name or alias means Anthropic and a bare `gpt-*` name means OpenAI, so every existing setting and flag keeps working; any other bare name is a usage error naming the form.
+- **P1. Model names.** A model is written `provider:model` (`openai:gpt-6-luna`, `openrouter:openai/gpt-6-luna`). A bare `claude-*` name or alias means Anthropic and a bare `gpt-*` name means OpenAI, so every existing setting and flag keeps working; `default` and `opusplan` keep today's fallback to the default model (with `opusplan`'s note) and are handled before any of this. Any other bare name is a usage error naming the form.
 - **P2. Price keys.** `prices.json` keys are `provider:model`, and a bare key means Anthropic, so the five existing rows and old logs price unchanged. Each new row records its source page; prices and ids for Luna and the OpenRouter upstreams are copied from the vendors' public pricing pages when Task 2 and Task 5 are built, never guessed.
 - **P3. The logged prefix.** The blob that `anthropic::prefix_bytes` writes today (system blocks and tools as JSON) becomes Fusor's canonical, provider-neutral prefix form, moved to `fusor_provider::prefix` unchanged. It describes the `ModelRequest`, not any wire body, so `rebuild_requests` rebuilds requests for every provider and old logs read as before.
 - **P4. Cache tiers.** `CacheTtl` keeps its two values and their `5m`/`1h` serde names, read as the short and the long tier. Each provider maps a tier to its own wire value and duration (`fusor_provider::cache::ttl_duration`); `Usage.cache_write_5m` and `cache_write_1h` and the matching `Rates` columns hold short-tier and long-tier writes. No log or schema migration is needed; a provider that charges nothing for writes prices them at zero.
@@ -58,7 +58,7 @@ Numbered P1, P2, … to keep them apart from plan 1's and plan 2's.
 
 **Interfaces:**
 - Produces:
-  - `fusor_provider::models::parse_model_ref(s: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<ModelRef, ModelRefError>`, resolving `ALIASES` first and then Ruling P1. `impl Display for ModelRef` prints `provider:model`.
+  - `fusor_provider::models::parse_model_ref(s: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<ModelRef, ModelRefError>`, resolving `ALIASES` first and then Ruling P1. `headless` still runs `choose` first, so `default` and `opusplan` fall back as today and never reach `parse_model_ref`. `impl Display for ModelRef` prints `provider:model`.
   - `PriceTable::lookup_ref(&ModelRef)` and `require_ref(&ModelRef)` (Ruling P2). `Session::new` and `Summary::from_session` price by `ModelRef`.
   - `fusor_provider::prefix::{prefix_bytes, parse_prefix}`, moved from `anthropic::request` with identical output (Ruling P3); `anthropic` re-exports them for one release. `session.rs` and `rebuild.rs` import the neutral path.
   - `fusor_provider::Providers`: a map from `ProviderId` to `Arc<dyn Provider>` with `get(ProviderId) -> Result<Arc<dyn Provider>, MissingProvider>`. `SupervisorDeps.provider` becomes `providers: Providers`; the lead uses `providers.get(lead.provider)` and each sidekick `providers.get(SidekickConfig.model.provider)`, each wrapped in `ScanningProvider` as the single provider is today.
@@ -71,13 +71,14 @@ Numbered P1, P2, … to keep them apart from plan 1's and plan 2's.
 ```rust
 #[test] fn parses_provider_prefixed_and_bare_models()   // "openai:gpt-6-luna", "openrouter:openai/gpt-6-luna",
                                                         // "opus" → anthropic alias, "gpt-6-luna" → OpenAi, "llama-3" → error naming the form
+#[test] fn default_and_opusplan_still_fall_back()       // --model default and --model opusplan run the default model; opusplan prints its note
 #[test] fn prices_key_by_provider_and_bare_means_anthropic()
 #[tokio::test] async fn sidekick_uses_its_own_provider() // two FakeProviders; the lead's sees only lead requests
 #[test] fn old_logs_still_rebuild()                     // fixture log from main → rebuild_requests byte-identical
 #[test] fn p_model_with_unbuilt_provider_exits_2()
 ```
 
-- [ ] **Step 2:** Run `cargo test -p fusor-provider -p fusor-agent -p fusor-supervisor -p fusor-code -- parses_provider prices_key sidekick_uses old_logs p_model_with`. Expected: FAIL.
+- [ ] **Step 2:** Run `cargo test -p fusor-provider -p fusor-agent -p fusor-supervisor -p fusor-code -- parses_provider default_and_opusplan prices_key sidekick_uses old_logs p_model_with`. Expected: FAIL.
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Run `cargo test -p fusor-provider -p fusor-agent -p fusor-supervisor -p fusor-code` and `cargo build --workspace --tests`. Expected: PASS.
 - [ ] **Step 5:** Commit: `refactor(provider): models name their provider, and lead and sidekick each get their own`.
@@ -275,7 +276,7 @@ Numbered P1, P2, … to keep them apart from plan 1's and plan 2's.
 
 **Files:**
 - Create: `crates/fusor-agent/src/compact.rs`, `crates/fusor-supervisor/src/compactor.rs`
-- Modify: `crates/fusor-protocol/src/event.rs` (`LogEvent::CompactionStarted`, `LogEvent::HistoryReplaced`), `crates/fusor-provider/src/pricing.rs` and `prices.json` (`context_window`), `crates/fusor-agent/src/{lib.rs,session.rs,rebuild.rs}`, `crates/fusor-supervisor/src/supervisor.rs`, `crates/fusor-config/src/settings.rs` (interpret `autoCompactEnabled` and `autoCompactWindow`), `crates/fusor-code/src/{headless.rs,stats.rs}`
+- Modify: `crates/fusor-protocol/src/event.rs` (`LogEvent::CompactionStarted { reason, messages }`, `LogEvent::HistoryReplaced`), `crates/fusor-provider/src/pricing.rs` and `prices.json` (`context_window`), `crates/fusor-agent/src/{lib.rs,session.rs,rebuild.rs}`, `crates/fusor-supervisor/src/supervisor.rs`, `crates/fusor-config/src/settings.rs` (interpret `autoCompactEnabled` and `autoCompactWindow`), `crates/fusor-code/src/{headless.rs,stats.rs}`
 - Test: `crates/fusor-agent/tests/compact.rs`, `crates/fusor-supervisor/tests/supervisor.rs`, `crates/fusor-code/tests/stats.rs`
 
 **Interfaces:**
@@ -284,12 +285,12 @@ Numbered P1, P2, … to keep them apart from plan 1's and plan 2's.
   - `LeadConfig.compact_at: Option<u64>`: 85% of the smaller of the model's window and `autoCompactWindow`; `None` when the window is unknown or `autoCompactEnabled` is false. A turn with no window prints one notice that compaction is off.
   - `pub trait Compactor: Send + Sync { fn reinject(&self) -> Vec<ContentBlock>; }` and `SessionDeps.compactor: Option<Arc<dyn Compactor>>` (Ruling P11).
   - The session's cycle, at the first safe point after a turn whose prompt tokens (input, cache reads and cache writes) reach `compact_at`, after `Inbox::at_safe_point` and before the next request is built:
-    1. It logs `CompactionStarted { reason: Threshold }` and sends the current history plus the fixed `COMPACT_INSTRUCTION` user message, with the same system blocks and tools. The reply is an ordinary logged, metered `ModelTurn`.
+    1. It logs `CompactionStarted { reason: Threshold, messages }`, where `messages` is how many history messages it summarizes (all of them here), and sends those messages plus the fixed `COMPACT_INSTRUCTION` user message, with the same system blocks and tools. The reply is an ordinary logged, metered `ModelTurn`, but neither the instruction nor the reply ever joins the history.
     2. It accepts the summary only if the reply is text with no tool call and its output tokens are under half the prompt tokens it replaces.
-    3. On acceptance the history becomes one user message: the summary inside `<fusor_summary>`, then `reinject()`'s blocks, then "Continue from here." It logs `HistoryReplaced { messages }` before the next request.
+    3. On acceptance the history becomes one user message: the summary inside `<fusor_summary>`, then `reinject()`'s blocks, then every on-demand instruction body the session has placed so far (nested `CLAUDE.md` files and path rules, kept in load order, since `OnDemand` will not load them again), then "Continue from here."; any messages not summarized follow it unchanged. It logs `HistoryReplaced { messages }` before the next request.
     4. On failure it keeps the history, logs nothing more, and does not try again in that session except on overflow.
-  - Overflow: a `ContextOverflow` on an ordinary request triggers the cycle once with `reason: Overflow` and retries the request; a second overflow in the same step fails the turn as today.
-  - `rebuild_requests` appends `COMPACT_INSTRUCTION` for the turn after `CompactionStarted` and replaces its history at `HistoryReplaced`, so every request still rebuilds byte for byte.
+  - Overflow: a `ContextOverflow` on an ordinary request triggers the cycle once with `reason: Overflow` and retries the request; a second overflow in the same step fails the turn as today. The overflow cycle summarizes only the messages of the last request that succeeded, which are known to fit, so its request is smaller than the rejected one; the messages added since stay after the summary.
+  - `rebuild_requests` rebuilds the turn after `CompactionStarted` from the first `messages` history messages plus `COMPACT_INSTRUCTION`, adds neither to the history, and changes the history only at `HistoryReplaced`, so a rejected summary leaves replay where the live session is and every request still rebuilds byte for byte.
   - `PlanCompactor` (supervisor): re-injects the current plan from `Plan::fold`, leaving out retracted and superseded steps, and each task's state; sidekick-written notes go inside the untrusted envelope with fresh nonces from the session's `Nonces` (plan 1, Ruling 59). A `--no-delegate` session gets no compactor beyond the summary itself. The system prompt, root instructions and rules live in the system blocks, which compaction never touches.
   - `fusor stats`: `compactions`, `compaction_usd` and failed attempts.
 - Consumes: `Providers` (Task 1); `Inbox`, `Plan::fold`, `Nonces` (plan 1).
@@ -301,6 +302,9 @@ Numbered P1, P2, … to keep them apart from plan 1's and plan 2's.
 #[tokio::test] async fn failed_summary_keeps_history()
 #[tokio::test] async fn non_shrinking_summary_keeps_history()
 #[tokio::test] async fn overflow_compacts_and_retries_once()
+#[tokio::test] async fn overflow_summary_sends_less_than_the_rejected_request()
+#[tokio::test] async fn rejected_summary_then_ordinary_turn_rebuilds()
+#[tokio::test] async fn loaded_instructions_survive_compaction()   // a nested CLAUDE.md read before compaction is in the replaced history, byte for byte
 #[tokio::test] async fn second_overflow_fails_the_turn()
 #[tokio::test] async fn no_window_no_compaction()
 #[tokio::test] async fn reinjected_plan_lists_task_states_and_drops_retracted_steps()
@@ -322,7 +326,7 @@ Numbered P1, P2, … to keep them apart from plan 1's and plan 2's.
 
 **Interfaces:**
 - Produces:
-  - **Sidekick waits.** The supervisor owns the wait: a sidekick's `LeadConfig.retry.max_wait` is zero, so its session returns a rate limit at once instead of waiting inside `with_retries`. When `after_run` moves the task to Waiting on `Event::ProviderLimit`, it awaits the wait inline (`retry_after` when known, else 60 s doubling to 15 min), raced against the end-of-run cancel. When the wait ends it sends `Event::LimitLifted`, the task returns to its saved state, and `after_run` returns `Next::Again` with "The provider's limit has lifted; continue the task.", as a malformed-report restart does. Time in Waiting does not count against the step's wall clock. Ending the run cancels the wait and the task stays Waiting.
+  - **Sidekick waits.** The supervisor owns the wait: a sidekick's `LeadConfig.retry.max_wait` is zero, and its session's `on_attempt` breaks on any `RateLimited`, with or without `retry_after`, so the session returns a rate limit at once instead of waiting or backing off inside `with_retries`; `Overloaded` and `Dropped` keep their backoff retries. When `after_run` moves the task to Waiting on `Event::ProviderLimit`, it awaits the wait inline (`retry_after` when known, else 60 s doubling to 15 min), raced against the end-of-run cancel. When the wait ends it sends `Event::LimitLifted`, the task returns to its saved state, and `after_run` returns `Next::Again` with "The provider's limit has lifted; continue the task.", as a malformed-report restart does. Time in Waiting does not count against the step's wall clock. Ending the run cancels the wait and the task stays Waiting.
   - **Sidekick pauses.** `ProviderPause` (spend cap, credits, auth, a retired model) keeps today's behaviour: the task pauses and the lead is told. The end-of-run summary now lists each paused task with its class and fix.
   - **Lead waits.** `LeadConfig.retry.max_wait` comes from `providers.maxWaitMinutes` (Ruling P12). Each wait prints one stderr line: `fusor: <provider> rate limit; waiting until <time>`. Past the limit the lead pauses and `-p` exits 4, as today, printing the reset time.
   - `output::pause_hint(&ErrorClass) -> &'static str`: the fix line for each pausing class ("raise the spend limit in the provider's console", "add credits", "check the key with fusor setup", "pick another model with --model or fusor setup" for a retired model, to which Task 6 adds the replacement).
@@ -333,6 +337,7 @@ Numbered P1, P2, … to keep them apart from plan 1's and plan 2's.
 
 ```rust
 #[tokio::test] async fn sidekick_rate_limit_waits_and_resumes()      // session does not wait itself; Waiting → LimitLifted → Running; task finishes
+#[tokio::test] async fn sidekick_session_returns_rate_limits_with_and_without_reset() // both return on the first attempt; an Overloaded still retries
 #[tokio::test] async fn waiting_time_does_not_count_against_the_step_clock()
 #[tokio::test] async fn sidekick_credits_exhausted_pauses_and_lead_is_told()
 #[tokio::test] async fn ending_the_run_cancels_waits()
@@ -341,7 +346,7 @@ Numbered P1, P2, … to keep them apart from plan 1's and plan 2's.
 #[test] fn p_pause_prints_class_and_fix()
 ```
 
-- [ ] **Step 2:** Run `cargo test -p fusor-supervisor -p fusor-agent -p fusor-code -- sidekick_rate_limit waiting_time sidekick_credits ending_the_run lead_waits lead_wait_past p_pause_prints`. Expected: FAIL.
+- [ ] **Step 2:** Run `cargo test -p fusor-supervisor -p fusor-agent -p fusor-code -- sidekick_rate_limit sidekick_session_returns waiting_time sidekick_credits ending_the_run lead_waits lead_wait_past p_pause_prints`. Expected: FAIL.
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Run `cargo test -p fusor-supervisor -p fusor-agent -p fusor-config -p fusor-code` and `cargo build --workspace --tests`. Expected: PASS.
 - [ ] **Step 5:** Commit: `feat(supervisor): sidekicks wait out provider limits and resume; the lead waits up to a set limit`.
