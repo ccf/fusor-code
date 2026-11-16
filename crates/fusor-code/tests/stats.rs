@@ -71,7 +71,7 @@ fn stats_totals_match_the_session_log() {
         .to_owned();
     assert_eq!(v["session_id"], id);
     assert_eq!(decimal(&v["total"]["cost_usd"]), logged);
-    let model = &v["models"]["claude-opus-5-5"];
+    let model = &v["models"]["anthropic:claude-opus-5-5"];
     assert_eq!(decimal(&model["cost_usd"]), logged);
     for field in [
         "input",
@@ -527,11 +527,11 @@ fn stats_sum_sidekick_sessions_and_report_wasted_spend() {
     assert_eq!(v["session_id"], lead, "{v:#}");
     assert_eq!(v["total"]["cost_usd"], "0.044", "{v:#}");
     assert_eq!(
-        decimal(&v["models"]["claude-opus-5-5"]["cost_usd"]),
+        decimal(&v["models"]["anthropic:claude-opus-5-5"]["cost_usd"]),
         d("0.030")
     );
     assert_eq!(
-        decimal(&v["models"]["claude-haiku-5-5"]["cost_usd"]),
+        decimal(&v["models"]["anthropic:claude-haiku-5-5"]["cost_usd"]),
         d("0.014")
     );
     assert_eq!(decimal(&v["sidekick_usd"]), d("0.014"), "{v:#}");
@@ -833,4 +833,80 @@ fn stats_default_session_is_the_lead() {
         "{v:#}"
     );
     assert!(v["sidekick_usd"].is_string(), "{v:#}");
+}
+
+#[test]
+fn stats_rows_are_per_provider_model() {
+    // An Anthropic lead with one OpenAI sidekick session.
+    let env = Env::new();
+    let store = Arc::new(SessionStore::open(&env.fusor_dir()).unwrap());
+    let t0: DateTime<Utc> = "2026-11-01T10:00:00Z".parse().unwrap();
+    let at = |s: i64| t0 + Duration::seconds(s);
+    let lead_meta = meta_for("claude-opus-5-5", None, t0);
+    let (lead, lock) = store.create_session(&lead_meta).unwrap();
+    let lead = lead.to_string();
+    let mut m = meta_for("gpt-6-luna", Some((&lead, 1, 1)), at(5));
+    m.model.provider = ProviderId::OpenAi;
+    let (child, l) = store.create_child_session(&lock, &m).unwrap();
+    drop(l);
+    write_records(
+        &env,
+        &child.to_string(),
+        &m,
+        vec![
+            priced(at(10), "gpt-6-luna", "0.001"),
+            priced(at(12), "gpt-6-luna", "0.002"),
+        ],
+    );
+    drop(lock);
+    write_records(
+        &env,
+        &lead,
+        &lead_meta,
+        vec![priced(at(20), "claude-opus-5-5", "0.010")],
+    );
+    let v = stats_of(&env, &lead);
+    let models: Vec<&str> = v["models"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        models,
+        ["anthropic:claude-opus-5-5", "openai:gpt-6-luna"],
+        "{v:#}"
+    );
+    assert_eq!(
+        decimal(&v["models"]["openai:gpt-6-luna"]["cost_usd"]),
+        Decimal::from_str("0.003").unwrap()
+    );
+    assert_eq!(
+        decimal(&v["providers"]["openai"]["cost_usd"]),
+        Decimal::from_str("0.003").unwrap(),
+        "{v:#}"
+    );
+    assert_eq!(
+        decimal(&v["providers"]["anthropic"]["cost_usd"]),
+        Decimal::from_str("0.010").unwrap(),
+        "{v:#}"
+    );
+
+    let out = env.fusor().args(["stats", &lead]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let row = |name: &str| {
+        text.lines()
+            .find(|l| l.split_whitespace().next() == Some(name))
+            .unwrap_or_else(|| panic!("no row {name}: {text}"))
+            .to_owned()
+    };
+    assert!(
+        row("anthropic:claude-opus-5-5").ends_with("0.010"),
+        "{text}"
+    );
+    assert!(row("openai:gpt-6-luna").ends_with("0.003"), "{text}");
+    // A subtotal per provider, after its rows.
+    assert!(text.contains("  subtotal openai"), "{text}");
+    assert!(text.contains("  subtotal anthropic"), "{text}");
+    assert!(text.contains("Prices as of 2026-11-11"), "{text}");
 }

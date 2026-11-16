@@ -11,7 +11,10 @@ use std::process::Output;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use common::{Env, Reply, body, delayed, end_turn, events, read_log, tool_call, usage};
+use common::{
+    Env, Reply, body, delayed, end_turn, events, openai_tool_call, openai_usage, read_log,
+    tool_call, usage,
+};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
@@ -939,5 +942,231 @@ fn p_result_cost_includes_sidekick_spend() {
     let want: f64 = (lead + sidekicks).to_string().parse().unwrap();
     assert!((f - want).abs() < 1e-12, "{f} vs {want}");
     // Both models appear in the per-model usage.
-    assert!(v["fusor"]["model_usage"].get(SIDEKICK).is_some(), "{v:#}");
+    assert!(
+        v["fusor"]["model_usage"]
+            .get(format!("anthropic:{SIDEKICK}"))
+            .is_some(),
+        "{v:#}"
+    );
+}
+
+// ---- an OpenAI sidekick ----
+
+const LUNA: &str = "gpt-6-luna";
+
+/// `sidekick` on the OpenAI mock: read and write each file, then report Done.
+fn openai_sidekick(files: &[(&str, &str)]) -> Vec<Reply> {
+    let u = || openai_usage(1000, 200, 300, 100);
+    let mut s: Vec<Reply> = Vec::new();
+    for (i, (p, c)) in files.iter().enumerate() {
+        s.push(openai_tool_call(&format!("r{i}"), "Read", json!({ "file_path": p }), u()).into());
+        s.push(
+            openai_tool_call(
+                &format!("w{i}"),
+                "Write",
+                json!({"file_path": p, "content": c}),
+                u(),
+            )
+            .into(),
+        );
+    }
+    s.push(
+        openai_tool_call(
+            "rep",
+            "Report",
+            json!({"claimed_status": "done", "findings": [], "open_questions": [], "notes": "done"}),
+            u(),
+        )
+        .into(),
+    );
+    s
+}
+
+/// The one stderr line that starts with `prefix`.
+fn line_starting<'a>(stderr: &'a str, prefix: &str) -> &'a str {
+    let lines: Vec<&str> = stderr.lines().filter(|l| l.starts_with(prefix)).collect();
+    assert_eq!(lines.len(), 1, "{prefix}: {stderr}");
+    lines[0]
+}
+
+#[test]
+fn p_delegates_to_an_openai_sidekick_and_reports_its_cost() {
+    let env = fix_repo();
+    env.permissions(&[&format!("Bash({CHECK})")], &[]);
+    env.script(vec![(
+        LEAD,
+        lead_delegates(&brief(&["a.txt"], &[CHECK], false)),
+    )]);
+    env.script_openai(openai_sidekick(&[("a.txt", "fixed\n")]));
+    let out = run(&env, "in-place", &["--sidekick-model", "openai:gpt-6-luna"]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    assert_eq!(user_file(&env, "a.txt").as_deref(), Some("fixed\n"));
+    // The lead's requests reach the Anthropic mock only, the sidekick's the OpenAI mock only.
+    let lead_reqs: Vec<Value> = env.requests().iter().map(body).collect();
+    assert!(!lead_reqs.is_empty());
+    assert!(
+        lead_reqs.iter().all(|b| b["model"] == LEAD),
+        "{lead_reqs:#?}"
+    );
+    let side_reqs: Vec<Value> = env.openai_requests().iter().map(body).collect();
+    assert!(!side_reqs.is_empty());
+    assert!(
+        side_reqs.iter().all(|b| b["model"] == LUNA),
+        "{side_reqs:#?}"
+    );
+    for r in env.openai_requests() {
+        let auth = r.headers.get("authorization").unwrap().to_str().unwrap();
+        assert_eq!(auth, format!("Bearer {}", common::OPENAI_TEST_KEY));
+    }
+    // The sidekick session logged its turns at the OpenAI model.
+    let child = &env.child_dirs()[0];
+    assert_eq!(events(&read_log(child), "model_turn")[0]["model"], LUNA);
+
+    let v = json_out(&out.stdout);
+    let by_model = v["fusor"]["cost_by_model"].as_object().unwrap();
+    let keys: Vec<&str> = by_model.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        ["anthropic:claude-opus-5-5", "openai:gpt-6-luna"],
+        "{v:#}"
+    );
+    let sum: Decimal = by_model.values().map(decimal).sum();
+    assert_eq!(sum, decimal(&v["fusor"]["total_cost_usd"]), "{v:#}");
+    assert_eq!(
+        decimal(&by_model["openai:gpt-6-luna"]),
+        logged_cost(child),
+        "{v:#}"
+    );
+    assert!(decimal(&by_model["openai:gpt-6-luna"]) > Decimal::ZERO);
+    assert_eq!(v["fusor"]["prices_as_of"], "2026-11-11", "{v:#}");
+
+    // One stderr cost line naming both models.
+    let e = stderr(&out);
+    let cost = line_starting(&e, "fusor: cost ");
+    assert!(
+        cost.contains(&format!(
+            "${}",
+            v["fusor"]["total_cost_usd"].as_str().unwrap()
+        )),
+        "{cost}"
+    );
+    assert!(cost.contains("lead anthropic:claude-opus-5-5 $"), "{cost}");
+    assert!(cost.contains("sidekick openai:gpt-6-luna $"), "{cost}");
+    assert!(cost.contains("prices as of 2026-11-11"), "{cost}");
+}
+
+#[test]
+fn p_openai_sidekick_without_key_exits_2_naming_it() {
+    let env = fix_repo();
+    let out = env
+        .fusor()
+        .env_remove("OPENAI_API_KEY")
+        .args(["-p", PROMPT, "--land", "in-place", "--trust"])
+        .args(["--sidekick-model", "openai:gpt-6-luna"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(stderr(&out).contains("OPENAI_API_KEY"), "{}", stderr(&out));
+    assert!(env.requests().is_empty());
+    assert!(env.openai_requests().is_empty());
+    assert!(env.sessions().is_empty(), "no session before the key check");
+}
+
+#[test]
+fn p_prints_destinations_at_start() {
+    let env = fix_repo();
+    env.script(vec![(LEAD, vec![end("done")])]);
+    let out = run(&env, "in-place", &["--sidekick-model", "openai:gpt-6-luna"]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    let e = stderr(&out);
+    assert_eq!(
+        line_starting(&e, "fusor: sending code to "),
+        "fusor: sending code to anthropic (lead claude-opus-5-5), openai (sidekick gpt-6-luna)"
+    );
+    // It comes before the cost line.
+    assert!(
+        e.find("sending code").unwrap() < e.find("fusor: cost ").unwrap(),
+        "{e}"
+    );
+
+    // One provider for both, and the lead alone without delegation.
+    let env = fix_repo();
+    env.script(vec![(LEAD, vec![end("done")])]);
+    let out = run(&env, "in-place", &[]);
+    assert_eq!(
+        line_starting(&stderr(&out), "fusor: sending code to "),
+        "fusor: sending code to anthropic (lead claude-opus-5-5, sidekick claude-haiku-5-5)"
+    );
+    let env = fix_repo();
+    env.script(vec![(LEAD, vec![end("done")])]);
+    let out = run(&env, "in-place", &["--no-delegate"]);
+    assert_eq!(
+        line_starting(&stderr(&out), "fusor: sending code to "),
+        "fusor: sending code to anthropic (lead claude-opus-5-5)"
+    );
+}
+
+#[test]
+fn p_reports_stale_prices() {
+    let env = fix_repo();
+    env.script(vec![(LEAD, vec![end("done")])]);
+    // A day after the table's date, whatever today is, so this half never expires.
+    let out = env
+        .fusor()
+        .env("FUSOR_TEST_TODAY", "2026-11-12")
+        .args([
+            "-p",
+            PROMPT,
+            "--land",
+            "in-place",
+            "--trust",
+            "--output-format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    let cost = stderr(&out);
+    let cost = line_starting(&cost, "fusor: cost ");
+    assert!(!cost.contains("stale"), "{cost}");
+    assert_eq!(json_out(&out.stdout)["fusor"]["prices"]["stale"], false);
+
+    // Long after the table's date, the line and the result say it may be stale.
+    let env = fix_repo();
+    env.script(vec![(LEAD, vec![end("done")])]);
+    let out = env
+        .fusor()
+        .env("FUSOR_TEST_TODAY", "2027-06-01")
+        .args([
+            "-p",
+            PROMPT,
+            "--land",
+            "in-place",
+            "--trust",
+            "--output-format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    let e = stderr(&out);
+    let cost = line_starting(&e, "fusor: cost ");
+    assert!(
+        cost.ends_with("prices as of 2026-11-11 (estimate may be stale)"),
+        "{cost}"
+    );
+    let v = json_out(&out.stdout);
+    assert_eq!(v["fusor"]["prices"]["stale"], true, "{v:#}");
+    // `fusor stats` says so too.
+    let stats = env
+        .fusor()
+        .env("FUSOR_TEST_TODAY", "2027-06-01")
+        .args(["stats", "last"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&stats.stdout);
+    assert!(
+        text.contains("Prices as of 2026-11-11 (estimate may be stale)"),
+        "{text}"
+    );
 }

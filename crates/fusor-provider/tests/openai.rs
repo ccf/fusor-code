@@ -9,7 +9,7 @@ use fusor_protocol::{
     ToolSpec, Usage,
 };
 use fusor_provider::errors::classify_openai;
-use fusor_provider::openai::{OpenAiProvider, effort_for};
+use fusor_provider::openai::{OpenAiProvider, build_body, effort_for};
 use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table, turn_cost};
 use fusor_provider::{ModelRequest, Provider, ProviderError, StreamEvent, SystemBlock};
 use futures::StreamExt;
@@ -527,4 +527,49 @@ fn turn_cost_prices_luna_from_the_table() {
         thinking: None,
     };
     assert_eq!(turn_cost(price, &long), Decimal::new(6, 2));
+}
+
+#[test]
+fn non_reasoning_models_get_no_reasoning_fields() {
+    // A model outside the known reasoning families rejects `reasoning` with a 400.
+    for model in ["gpt-4.1", "gpt-4o-mini"] {
+        let mut r = req(vec![first_user()]);
+        r.model = model.to_owned();
+        let body = build_body(&r);
+        assert!(body.get("reasoning").is_none(), "{model}: {body:#}");
+        assert!(body.get("include").is_none(), "{model}: {body:#}");
+        assert_eq!(body["store"], false);
+    }
+    for model in ["gpt-6-luna", "gpt-5.5", "o3", "o4-mini"] {
+        let mut r = req(vec![first_user()]);
+        r.model = model.to_owned();
+        let body = build_body(&r);
+        assert!(body["reasoning"]["effort"].is_string(), "{model}: {body:#}");
+        assert_eq!(
+            body["include"],
+            json!(["reasoning.encrypted_content"]),
+            "{model}"
+        );
+    }
+}
+
+#[test]
+fn http_408_and_409_without_a_code_are_dropped_and_retried() {
+    let none = HeaderMap::new();
+    for status in [408, 409] {
+        assert_eq!(
+            classify_openai(Some(status), &none, ""),
+            ErrorClass::Dropped,
+            "{status}"
+        );
+        assert_eq!(
+            classify_openai(
+                Some(status),
+                &none,
+                &error_body("server_error", "", "try again")
+            ),
+            ErrorClass::Dropped,
+            "{status}"
+        );
+    }
 }

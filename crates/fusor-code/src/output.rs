@@ -11,7 +11,7 @@ use rust_decimal::prelude::ToPrimitive;
 use serde_json::{Value, json};
 
 use crate::exit;
-use crate::stats::{Summary, prices_json};
+use crate::stats::{Summary, Tally, prices_as_of, prices_json};
 
 /// The exit code for how the run ended. With delegation, `r` is what the run left: a
 /// stopped supervisor fails the run, and anything left for a person exits 7 (Ruling 34).
@@ -221,6 +221,15 @@ pub fn result_json(
         "fusor": {
             "total_cost_usd": cost.map(|c| c.to_string()),
             "model_usage": known(s.models_json()),
+            // `provider:model` to USD; the values sum to `total_cost_usd`.
+            "cost_by_model": known(
+                s.models
+                    .iter()
+                    .map(|(m, t)| (m.clone(), json!(t.cost_usd.map(|c| c.to_string()))))
+                    .collect::<serde_json::Map<_, _>>()
+                    .into()
+            ),
+            "prices_as_of": prices.as_of.to_string(),
             "prices": prices_json(prices),
             "outcome": outcome_json(o, id, run),
             // Lead plus sidekicks is `total_cost_usd`; this is the sidekicks' part.
@@ -229,4 +238,30 @@ pub fn result_json(
             "approve_exec_config": run.approve_exec_config,
         },
     })
+}
+
+/// The run's one cost line for stderr: the total, then the lead's and the sidekicks' cost
+/// per `provider:model`, then the price table's date, labelled when it may be stale.
+pub fn cost_line(s: &Summary, prices: &PriceTable) -> String {
+    let usd = |c: Option<rust_decimal::Decimal>| {
+        c.map_or_else(|| "unknown".to_owned(), |c| format!("${c}"))
+    };
+    let mut parts = Vec::new();
+    let mut role = |name: &str, models: &std::collections::BTreeMap<String, Tally>| {
+        for (m, t) in models {
+            parts.push(format!("{name} {m} {}", usd(t.cost_usd)));
+        }
+    };
+    role("lead", &s.lead_models);
+    role("sidekick", &s.sidekick_models);
+    let split = if s.logged && !parts.is_empty() {
+        format!(": {}", parts.join(", "))
+    } else {
+        String::new()
+    };
+    format!(
+        "fusor: cost {}{split}; prices {}",
+        usd(s.total.cost_usd),
+        prices_as_of(prices)
+    )
 }

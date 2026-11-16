@@ -18,6 +18,15 @@ const HIGHEST_EFFORT: &[(&str, Effort)] = &[
     ("gpt-5.5", Effort::XHigh),
 ];
 
+/// The model families that reason, by id prefix. Any other model, such as `gpt-4.1`,
+/// rejects the `reasoning` field, so it is sent without it.
+const REASONING_FAMILIES: &[&str] = &["gpt-5", "gpt-6", "o1", "o3", "o4"];
+
+/// Whether `model` takes `reasoning` and returns reasoning items.
+fn reasons(model: &str) -> bool {
+    REASONING_FAMILIES.iter().any(|f| model.starts_with(f))
+}
+
 /// Every effort level, lowest first.
 const EFFORTS: [Effort; 5] = [
     Effort::Low,
@@ -116,6 +125,7 @@ fn push_items(m: &Message, items: &mut Vec<Value>) {
 /// System blocks are joined into `instructions`; `max_tokens` is sent as
 /// `max_output_tokens` and the effort as `reasoning.effort`, clamped to the model. It is
 /// stateless (`store: false`) and asks for the encrypted reasoning so it can be replayed.
+/// A model outside the reasoning families gets neither field.
 /// `session_key`, when set, is sent as `prompt_cache_key`.
 pub fn build_body(req: &ModelRequest) -> Value {
     let instructions = req
@@ -147,11 +157,13 @@ pub fn build_body(req: &ModelRequest) -> Value {
         "input": input,
         "tools": tools,
         "max_output_tokens": req.max_tokens,
-        "reasoning": {"effort": effort_for(&req.model, req.effort)},
         "store": false,
-        "include": ["reasoning.encrypted_content"],
         "stream": true,
     });
+    if reasons(&req.model) {
+        body["reasoning"] = json!({"effort": effort_for(&req.model, req.effort)});
+        body["include"] = json!(["reasoning.encrypted_content"]);
+    }
     if let Some(key) = &req.session_key {
         body["prompt_cache_key"] = json!(key);
     }
