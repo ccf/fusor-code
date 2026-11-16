@@ -12,11 +12,11 @@ use serde_json::Value;
 use crate::denied::{denied_class, git_args, is_denied_tool};
 use crate::lexer::lex;
 use crate::paths::{
-    ComponentGlob, FOLDS, ListedScan, Place, configured_remotes, count_fs_call, embedded_git_dir,
-    expand_braces, expand_home, file_negates_secret, fold_path, forms, glob_may_hit_secret,
-    global_excludes, has_broken_link, has_glob, has_unresolved_link, holds_secret, hooks_paths,
-    is_protected_path, is_secret_path, looks_like_git_dir, negates_ignore, normalize, resolve,
-    scan_for_listed, scan_for_secrets,
+    ComponentGlob, FOLDS, ListedScan, NamesBelow, Place, configured_remotes, count_fs_call,
+    embedded_git_dir, expand_braces, expand_home, file_negates_secret, fold_path, forms,
+    glob_may_hit_secret, global_excludes, has_broken_link, has_glob, has_unresolved_link,
+    holds_secret, hooks_paths, is_secret_path, looks_like_git_dir, names_protected, negates_ignore,
+    normalize, resolve, scan_for_listed, scan_for_secrets,
 };
 use crate::readonly::{grep_recurses, harmless_prefix, is_read_only};
 use crate::rule::{Rule, RuleError, RuleKind, parse_rule};
@@ -569,17 +569,18 @@ impl<'a> Ctx<'a> {
     /// [`Self::is_protected`] of a resolved place: it reads nothing more, except whether
     /// a `config` entry sits beside a `HEAD`.
     fn place_protected(&self, place: &Place) -> bool {
-        place.unresolved()
-            || place.forms().iter().enumerate().any(|(i, f)| {
-                self.roots
+        if place.unresolved() {
+            return true;
+        }
+        let forms = place.forms();
+        forms
+            .iter()
+            .enumerate()
+            .any(|(i, f)| place.in_git_dir(i, f))
+            || place.names_hit.unwrap_or_else(|| {
+                forms
                     .iter()
-                    .any(|r| self.fusor_dirs.iter().any(|d| is_protected_path(f, r, d)))
-                    || self.hooks.iter().any(|h| {
-                        FOLDS
-                            .iter()
-                            .any(|&g| fold_path(f, g).starts_with(fold_path(h, g)))
-                    })
-                    || place.in_git_dir(i, f)
+                    .any(|f| names_protected(f, &self.roots, &self.fusor_dirs, &self.hooks))
             })
     }
 
@@ -710,10 +711,23 @@ impl<'a> Ctx<'a> {
 
     /// The entry `name` below `dir`, resolved; a link is resolved in full. `None` once
     /// the call is past its bound.
+    /// Its names are judged from `dir`'s [`NamesBelow`], so the entry's own name is all
+    /// that is read.
     fn entry(&self, dir: &Place, name: &std::ffi::OsStr, link: Option<bool>) -> Option<Place> {
-        let (place, work) = dir
-            .child(name, link)
-            .unwrap_or_else(|| Place::new(&dir.written().join(name)));
+        let (place, work) = match dir.child(name, link) {
+            Some((mut place, work)) => {
+                if !place.unresolved() {
+                    let below = dir.names_below(|f| {
+                        NamesBelow::new(f, &self.roots, &self.fusor_dirs, &self.hooks)
+                    });
+                    place.names_hit = below
+                        .iter()
+                        .try_fold(false, |hit, b| Some(hit || b.as_ref()?.protects(name)?));
+                }
+                (place, work)
+            }
+            None => Place::new(&dir.written().join(name)),
+        };
         self.charge_protected(work).then_some(place)
     }
 
@@ -5157,7 +5171,7 @@ mod tests {
     // walked its whole path twice, so 200 entries at depth 60 made some 30,000 calls.
     #[test]
     fn the_protected_check_costs_the_same_per_entry_at_any_depth() {
-        use crate::paths::FS_CALLS;
+        use crate::paths::{FS_CALLS, WHOLE_NAME_CHECKS};
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
         let home = dir.path().join("home");
@@ -5199,8 +5213,16 @@ mod tests {
             for (what, check, per_entry) in checks {
                 let cx = Ctx::new(&p);
                 FS_CALLS.with(|c| c.set(0));
+                WHOLE_NAME_CHECKS.with(|c| c.set(0));
                 assert!(!check(&cx), "{what} at depth {depth}");
                 let calls = FS_CALLS.with(std::cell::Cell::get);
+                // An entry's names are judged by its own name: only the paths walked in
+                // full are read whole.
+                let whole = WHOLE_NAME_CHECKS.with(std::cell::Cell::get);
+                assert!(
+                    whole <= 4,
+                    "{what} at depth {depth}: {whole} whole-path checks"
+                );
                 let charged = cx.protect_work.get();
                 assert!(
                     calls <= 3 * per_entry * n + 12 * len,
