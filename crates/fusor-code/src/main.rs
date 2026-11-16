@@ -3,6 +3,7 @@
 mod config_cmd;
 mod headless;
 mod land_cmd;
+mod launch;
 mod output;
 mod stats;
 mod trust_cmd;

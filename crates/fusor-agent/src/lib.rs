@@ -3,6 +3,7 @@
 pub mod approval;
 mod fake;
 pub mod inbox;
+pub mod live;
 pub mod meter;
 mod prompt;
 mod rebuild;
@@ -12,6 +13,7 @@ mod session;
 pub use approval::{Answer, Answered, ApprovalRequest, Approver, Asker, ChannelApprover, DenyAll};
 pub use fake::{FakeProvider, ScriptedTurn};
 pub use inbox::{Inbox, LeadEvent, Pause, SafePoint};
+pub use live::LiveEvent;
 pub use meter::SpendMeter;
 pub use prompt::{
     DELEGATION_PROMPT, SIDEKICK_PROMPT, env_facts, lead_system_prompt, sidekick_system,

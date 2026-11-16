@@ -17,7 +17,8 @@ pub struct ScriptedTurn {
 }
 
 /// A provider that answers each request with the next scripted item and records every
-/// request. A scripted `Ok` streams each block as `BlockDone`, then `Done`; a scripted `Err`
+/// request. A scripted `Ok` streams each block as `BlockDone`, a text block's text first as one
+/// `TextDelta` per line, then `Done`; a scripted `Err`
 /// fails the request before its stream starts. Past the end of the script, every request
 /// fails with `Invalid`.
 #[derive(Debug, Default)]
@@ -95,13 +96,16 @@ impl Provider for FakeProvider {
             })
         });
         let turn = next?;
-        let mut events: Vec<Result<StreamEvent, ProviderError>> = turn
-            .message
-            .content
-            .iter()
-            .cloned()
-            .map(|b| Ok(StreamEvent::BlockDone(b)))
-            .collect();
+        let mut events: Vec<Result<StreamEvent, ProviderError>> = Vec::new();
+        for b in &turn.message.content {
+            if let ContentBlock::Text { text, .. } = b {
+                events.extend(
+                    text.split_inclusive('\n')
+                        .map(|line| Ok(StreamEvent::TextDelta(line.to_owned()))),
+                );
+            }
+            events.push(Ok(StreamEvent::BlockDone(b.clone())));
+        }
         events.push(Ok(StreamEvent::Done {
             stop: turn.stop,
             usage: turn.usage,

@@ -10,14 +10,14 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
 use fusor_agent::{
-    DenyAll, FakeProvider, LeadConfig, ScriptedTurn, Session, SessionDeps, SpendMeter, TurnOutcome,
-    rebuild_requests,
+    DenyAll, FakeProvider, LeadConfig, LiveEvent, ScriptedTurn, Session, SessionDeps, SpendMeter,
+    TurnOutcome, rebuild_requests,
 };
 use fusor_config::{ConfigPaths, InstructionFile, LoadReason, OnDemand, Scope, StdFs};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay, UNATTENDED_PREFIX};
 use fusor_protocol::{
-    AgentRole, CacheTtl, ContentBlock, Effort, ErrorClass, LogEvent, Message, ModelRef, ProviderId,
-    Role, SessionOutcome, StopReason, Usage,
+    AgentRole, CacheTtl, ContentBlock, Decision, Effort, ErrorClass, LogEvent, Message, ModelRef,
+    ProviderId, Role, SessionOutcome, StopReason, Usage,
 };
 use fusor_provider::anthropic::build_body;
 use fusor_provider::pricing::{ModelPrice, PriceTable, Rates, turn_cost};
@@ -28,6 +28,7 @@ use fusor_tools::{ProcessGroups, ToolRegistry};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 const MODEL: &str = "claude-opus-5-5";
@@ -157,6 +158,7 @@ fn deps_with(
         on_demand_fs: None,
         task_mark: None,
         scanner: None,
+        live: None,
     };
     (deps, fake, groups)
 }
@@ -1490,4 +1492,174 @@ async fn log_failure_stops_retries_and_keeps_paid_spend() {
         assert_eq!(breaker.inner.requests().len(), requests);
         assert_eq!(s.spend_usd(), cost(1_000));
     }
+}
+
+// ---- live events (Ruling T8) ----
+
+/// A session like [`session`] whose live events go to the returned receiver.
+fn live_session(
+    e: &Env,
+    script: Vec<Result<ScriptedTurn, ProviderError>>,
+    scanner: Option<Arc<fusor_secrets::Scanner>>,
+) -> (Session, Built, mpsc::UnboundedReceiver<LiveEvent>) {
+    let clock = Arc::new(FakeClock::new());
+    let (mut deps, fake, groups) = deps_with(
+        e,
+        script,
+        policy(e, PermissionMode::Default, true),
+        vec![],
+        None,
+        clock.clone(),
+    );
+    let (tx, rx) = mpsc::unbounded_channel();
+    deps.live = Some(tx);
+    deps.scanner = scanner;
+    let s = Session::new(deps, cfg()).unwrap();
+    (
+        s,
+        Built {
+            fake,
+            clock,
+            groups,
+        },
+        rx,
+    )
+}
+
+/// Every live event sent so far.
+fn drain(rx: &mut mpsc::UnboundedReceiver<LiveEvent>) -> Vec<LiveEvent> {
+    let mut out = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        out.push(ev);
+    }
+    out
+}
+
+#[tokio::test]
+async fn live_events_stream_text_then_tool_then_turn_done() {
+    let e = env();
+    fs::write(e.root.join("a.txt"), "alpha\n").unwrap();
+    let read = json!({"file_path": "a.txt"});
+    let script = vec![
+        turn(
+            vec![
+                text("one\ntwo\nthree"),
+                tool_use("t1", "Read", read.clone()),
+            ],
+            StopReason::ToolUse,
+        ),
+        end("done"),
+    ];
+    let (mut s, _b, mut rx) = live_session(&e, script, None);
+    let out = s.run("read a".into(), CancellationToken::new()).await;
+    assert_eq!(out, completed("done"));
+    let evs = drain(&mut rx);
+    let cost = turn_cost(&price(), &usage(10));
+    // No inbox, so the end of the turn ends the run: nothing pauses.
+    assert_eq!(evs.len(), 11, "{evs:#?}");
+    assert_eq!(
+        evs[..6],
+        [
+            LiveEvent::TextDelta("one\n".into()),
+            LiveEvent::TextDelta("two\n".into()),
+            LiveEvent::TextDelta("three".into()),
+            LiveEvent::BlockDone,
+            LiveEvent::BlockDone,
+            LiveEvent::TurnDone {
+                usage: usage(10),
+                cost_usd: cost,
+            },
+        ]
+    );
+    assert!(
+        matches!(&evs[6], LiveEvent::ToolCall { id, name, input, decision: Decision::Allow }
+            if id == "t1" && name == "Read" && *input == read),
+        "{:?}",
+        evs[6]
+    );
+    assert!(
+        matches!(&evs[7], LiveEvent::ToolResult { id, content, is_error: false }
+            if id == "t1" && content.contains("alpha")),
+        "{:?}",
+        evs[7]
+    );
+    assert_eq!(
+        evs[8..],
+        [
+            LiveEvent::TextDelta("done".into()),
+            LiveEvent::BlockDone,
+            LiveEvent::TurnDone {
+                usage: usage(10),
+                cost_usd: cost,
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn live_tool_result_is_redacted() {
+    let e = env();
+    let secret = ["fake-known-", "value-7d41e2c9"].concat();
+    fs::write(e.root.join("a.txt"), format!("key={secret}\n")).unwrap();
+    let scanner = Arc::new(fusor_secrets::Scanner::new(
+        fusor_secrets::KnownSecrets::from_env(
+            &BTreeMap::from([("MY_SECRET_TOKEN".to_owned(), secret.clone())]),
+            &[],
+        ),
+    ));
+    let script = vec![
+        turn(
+            vec![tool_use("t1", "Read", json!({"file_path": "a.txt"}))],
+            StopReason::ToolUse,
+        ),
+        end("done"),
+    ];
+    let (mut s, _b, mut rx) = live_session(&e, script, Some(scanner));
+    s.run("read a".into(), CancellationToken::new()).await;
+    let result = drain(&mut rx)
+        .into_iter()
+        .find_map(|ev| match ev {
+            LiveEvent::ToolResult { content, .. } => Some(content),
+            _ => None,
+        })
+        .unwrap();
+    assert!(result.contains("[redacted"), "{result}");
+    assert!(!result.contains(&secret), "{result}");
+}
+
+#[tokio::test]
+async fn no_live_sender_changes_nothing() {
+    let script = || {
+        vec![
+            turn(
+                vec![
+                    text("one\ntwo"),
+                    tool_use("t1", "Read", json!({"file_path": "a.txt"})),
+                ],
+                StopReason::ToolUse,
+            ),
+            end("done"),
+        ]
+    };
+    let logged = |e: &Env, id: &SessionId| {
+        // The start event holds the session's own id and time; everything after it is compared.
+        events(&e.store, id)
+            .into_iter()
+            .filter(|ev| !matches!(ev, LogEvent::SessionStarted { .. }))
+            .map(|ev| serde_json::to_string(&ev).unwrap())
+            .collect::<Vec<_>>()
+    };
+    // Two sessions in one project and store, one without a live sender and one with.
+    let e = env();
+    fs::write(e.root.join("a.txt"), "alpha\n").unwrap();
+    let (mut a, _) = session(&e, script(), cfg());
+    a.run("read a".into(), CancellationToken::new()).await;
+    let (mut b, _, mut rx) = live_session(&e, script(), None);
+    b.run("read a".into(), CancellationToken::new()).await;
+    assert!(!drain(&mut rx).is_empty());
+    let (a_id, b_id) = (*a.id(), *b.id());
+    drop((a, b));
+    let (q, l) = (logged(&e, &a_id), logged(&e, &b_id));
+    assert!(!q.is_empty());
+    assert_eq!(q, l);
 }

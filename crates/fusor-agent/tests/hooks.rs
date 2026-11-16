@@ -155,6 +155,7 @@ fn deps(e: &Env, fake: &Arc<FakeProvider>, policy: Policy) -> SessionDeps {
         on_demand_fs: None,
         task_mark: None,
         scanner: None,
+        live: None,
     }
 }
 

@@ -1,0 +1,610 @@
+//! The launch `fusor -p` and the interactive session share: the trust, the settings, the
+//! sandbox refusal, the models and their prices, the scanner, `.fusorignore`, the store, the
+//! signals and delegation, checked and built once, in that order. `-p` runs unattended and
+//! needs `--land`; the interactive session is attended, lands as the person decides, and
+//! answers approvals through the receiver it keeps.
+
+use std::io::{IsTerminal, Read};
+use std::sync::Arc;
+
+use fusor_agent::{
+    Answered, ApprovalRequest, Approver, ChannelApprover, CreatedSession, DenyAll, LeadConfig,
+    ScanningProvider, SessionDeps, SpendMeter, check_input,
+};
+use fusor_config::{OnDemand, TrustState, load_launch_instructions, load_settings};
+use fusor_git::UserRepo;
+use fusor_git::fusorignore::SessionIgnore;
+use fusor_policy::{PermissionMode, PolicyOverlay};
+use fusor_protocol::journal::LandMode;
+use fusor_protocol::{AgentRole, CacheTtl, Effort, ModelRef, ProviderId};
+use fusor_provider::Provider;
+use fusor_provider::anthropic::AnthropicProvider;
+use fusor_provider::pricing::PriceTable;
+use fusor_provider::retry::{RetryPolicy, SystemClock};
+use fusor_secrets::{KnownSecrets, Scanner};
+use fusor_store::SessionStore;
+use fusor_supervisor::{SidekickConfig, Supervisor};
+use fusor_tools::{IgnoreMatcher, ProcessGroups};
+use secrecy::SecretString;
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+use crate::headless::{
+    DEFAULT_BASE_URL, Delegation, DelegationIn, Land, LoadOptions, RunArgs, cancel_on_signals,
+    lead_model, policy_loader, run_limits, sidekick_model, start_delegation,
+};
+use crate::{Launch as Process, exit, stats, trust_cmd};
+
+/// Who the session runs for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaunchMode {
+    /// `fusor -p`: one prompt, unattended, landing as `--land` says.
+    Print,
+    /// The interactive session: attended, with no `--land`.
+    #[allow(dead_code, reason = "the interactive session starts in Task 2")]
+    Interactive,
+}
+
+/// The approval requests the interactive session answers, each with its answer's sender.
+pub(crate) type Requests = mpsc::Receiver<(ApprovalRequest, oneshot::Sender<Answered>)>;
+
+/// Everything decided before the lead session starts.
+pub(crate) struct Launch {
+    pub deps: SessionDeps,
+    pub cfg: LeadConfig,
+    /// The `-p` prompt; `None` in the interactive session.
+    pub prompt: Option<String>,
+    pub prices: PriceTable,
+    pub store: Arc<SessionStore>,
+    /// The lead's cancel token, which only the signal handler cancels (Ruling 64).
+    pub cancel: CancellationToken,
+    /// The supervisor, when the run delegates.
+    pub sup: Option<Arc<Supervisor>>,
+    /// `on`, `off: --no-delegate` or `off: <reason>`.
+    pub delegation: String,
+    pub approve_exec_config: bool,
+    /// The session ceiling's meter: the lead's spend and, through every sidekick's meter
+    /// chain, the sidekicks' (Ruling 17).
+    pub meter: Arc<SpendMeter>,
+    /// The interactive session's approval requests, the lead's and the supervisor's; `None`
+    /// in `-p`, where nobody answers.
+    #[allow(dead_code, reason = "the interactive session reads it from Task 2")]
+    pub requests: Option<Requests>,
+}
+
+/// Checks the arguments, the trust, the config, the prices and the key, in that order, then
+/// starts delegation (or falls back from it) and creates the lead session, for the process's
+/// working directory and environment. No request is sent and no session is created before all
+/// the checks pass.
+pub(crate) async fn prepare(args: &RunArgs, kind: LaunchMode) -> Result<Launch, u8> {
+    prepare_in(Process::here()?, args, kind).await
+}
+
+/// [`prepare`] for the working directory and environment `launch` holds.
+async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result<Launch, u8> {
+    let print = kind == LaunchMode::Print;
+    // `-p` takes its prompt from the command line or stdin; the interactive session from the
+    // person, once it runs.
+    let prompt = match (kind, &args.print) {
+        (LaunchMode::Print, Some(p)) => Some(p.clone()),
+        (LaunchMode::Print, None) => return Err(exit::USAGE),
+        (LaunchMode::Interactive, _) => None,
+    };
+    let land = match (kind, args.land) {
+        (LaunchMode::Interactive, _) => LandMode::Attended,
+        (LaunchMode::Print, Some(Land::InPlace)) => LandMode::InPlace,
+        (LaunchMode::Print, Some(Land::Hold)) => LandMode::Hold,
+        (LaunchMode::Print, None) => {
+            eprintln!("fusor: -p needs --land in-place or --land hold");
+            return Err(exit::USAGE);
+        }
+    };
+    let flag_mode = match &args.permission_mode {
+        None => None,
+        Some(s) => match PermissionMode::parse(s) {
+            Some(m) => Some(m),
+            None => {
+                eprintln!(
+                    "fusor: unknown permission mode {s:?}: use default, acceptEdits, plan, \
+                     dontAsk or bypassPermissions"
+                );
+                return Err(exit::USAGE);
+            }
+        },
+    };
+
+    let paths = &launch.paths;
+    let root = &paths.project_root;
+    let view = trust_cmd::for_run(paths, args.trust)?;
+    let state = view.state_for(root);
+    if state != TrustState::Trusted {
+        eprintln!(
+            "fusor: {r} is not trusted, so Fusor will not load its config or run in it. Run \
+             `fusor trust {r}` to trust it, or pass --trust to trust it for this run only.",
+            r = root.display()
+        );
+        return Err(exit::UNTRUSTED);
+    }
+
+    let (settings, mut report) = load_settings(paths, &launch.fs, state, args.settings.as_deref());
+    if let Some(flag) = &args.settings {
+        let flag = paths.cwd.join(flag);
+        if let Some((_, e)) = report.file_errors.iter().find(|(f, _)| *f == flag) {
+            eprintln!("fusor: --settings {}: {e}", flag.display());
+            return Err(exit::USAGE);
+        }
+    }
+    // Ruling S45's stand-in, removed by Task 29: nothing reads the switch yet, so a run the
+    // user asked to sandbox must not start unsandboxed. Exit 4, as when the sandbox is
+    // unavailable.
+    let sandbox = settings.sandbox();
+    if sandbox.invalid {
+        eprintln!(
+            "fusor: sandbox in ~/.fusor/settings.json must be an object whose `enabled` is \
+             true or false; set sandbox.enabled to one of them"
+        );
+        return Err(exit::PAUSED);
+    }
+    if sandbox.enabled {
+        eprintln!(
+            "fusor: the sandbox is not available in this build; turn it off with \
+             `sandbox.enabled: false` in ~/.fusor/settings.json to run without it"
+        );
+        return Err(exit::PAUSED);
+    }
+    let (instructions, skipped) = load_launch_instructions(paths, &launch.fs, &view.as_fn());
+    report.merge(skipped);
+    if !report.is_empty() {
+        eprintln!(
+            "fusor: some config was skipped or is not supported yet; run `fusor config report` \
+             for details"
+        );
+    }
+
+    let lead = lead_model(args.model.as_deref(), &settings, &launch.env).map_err(|e| {
+        eprintln!("fusor: {e}");
+        exit::USAGE
+    })?;
+    if let Some(note) = &lead.unsupported {
+        eprintln!("fusor: {note}");
+    }
+    if lead.one_m {
+        eprintln!(
+            "fusor: 1M context was asked for; Fusor uses the model's standard window for now"
+        );
+    }
+    let model = lead.id;
+    let effort = args
+        .effort
+        .map(Effort::from)
+        .or_else(|| settings.effort())
+        .unwrap_or(Effort::Medium);
+    let perms = settings.permissions();
+    let mode = flag_mode.unwrap_or_else(|| {
+        if let Some(m) = &perms.default_mode
+            && PermissionMode::parse(m).is_none()
+        {
+            eprintln!("fusor: ignoring unknown permissions.defaultMode {m:?}");
+        }
+        PermissionMode::from_setting(perms.default_mode.as_deref())
+    });
+    // The policy is built by the closure that rebuilds it after a policy file changes, so a
+    // rebuild builds it exactly as this first build did (Ruling 87).
+    let reload = policy_loader(
+        paths,
+        root,
+        LoadOptions {
+            trust: state,
+            flag_file: args.settings.clone(),
+            mode,
+            env: launch.env.clone(),
+            unattended: print,
+        },
+    );
+    let policy = reload().map_err(|e| {
+        eprintln!("fusor: {e}");
+        exit::USAGE
+    })?;
+    for e in &policy.invalid_rules {
+        eprintln!("fusor: ignoring {e}");
+    }
+
+    let prices = stats::prices(&paths.fusor_dir).map_err(|e| {
+        eprintln!("fusor: {e}");
+        exit::USAGE
+    })?;
+    // A run never starts on a model it cannot price, the sidekick's included.
+    if let Err(e) = prices.require(&model) {
+        eprintln!("fusor: {e}");
+        return Err(exit::USAGE);
+    }
+    // A lead-only run never uses the sidekick model, so it is not resolved or priced; a run
+    // that may delegate checks it here, before any fallback is known.
+    let sidekick = if args.no_delegate {
+        None
+    } else {
+        let m = sidekick_model(args.sidekick_model.as_deref(), &settings, &launch.env).map_err(
+            |e| {
+                eprintln!("fusor: {e}");
+                exit::USAGE
+            },
+        )?;
+        if let Err(e) = prices.require(&m) {
+            eprintln!("fusor: the sidekick model: {e}");
+            return Err(exit::USAGE);
+        }
+        Some(m)
+    };
+    let Some(key) = launch
+        .env
+        .get("ANTHROPIC_API_KEY")
+        .filter(|k| !k.is_empty())
+        .cloned()
+    else {
+        eprintln!("fusor: set ANTHROPIC_API_KEY to an Anthropic API key");
+        return Err(exit::USAGE);
+    };
+    let base_url = settings
+        .provider_base_url()
+        .unwrap_or_else(|| Url::parse(DEFAULT_BASE_URL).expect("the default URL parses"));
+
+    let prompt = match prompt {
+        Some(p) => Some(print_prompt(p)?),
+        None => None,
+    };
+    // The run's one scanner: the launch environment's secret values and the provider key
+    // (Ruling S9). A prompt holding one is refused before anything is logged or sent
+    // (Ruling S10).
+    let scanner = Arc::new(Scanner::new(KnownSecrets::from_env(
+        &launch.env,
+        &[("ANTHROPIC_API_KEY", key.as_str())],
+    )));
+    if let Some(prompt) = &prompt
+        && let Err(e) = check_input(&scanner, prompt)
+    {
+        eprintln!("fusor: the prompt was refused: {e}");
+        return Err(exit::USAGE);
+    }
+
+    // `.fusorignore` is read before anything else runs, delegation or not (Ruling S12): one
+    // that exists and cannot be read safely stops the run, since a lead without the matcher
+    // would read the paths it lists.
+    let discovered = UserRepo::discover(root);
+    let user_root = discovered.as_ref().map_or(root.as_path(), |u| u.root());
+    let fusorignore =
+        SessionIgnore::load(user_root, &paths.fusor_dir, Some(&paths.tasks_dir), None)
+            .map(Arc::new)
+            .map_err(|e| {
+                eprintln!("fusor: {e}; fix or remove it");
+                exit::USAGE
+            })?;
+    let store = SessionStore::open(&paths.fusor_dir).map_err(|e| {
+        eprintln!("fusor: {e}");
+        exit::FAILED
+    })?;
+    let store = Arc::new(store);
+    // Listening before any session or sidekick exists, so an early signal still ends the
+    // run cleanly. Only the handler cancels this token: a normal end never does (Ruling 64).
+    let cancel = CancellationToken::new();
+    if let Err(e) = cancel_on_signals(cancel.clone()) {
+        eprintln!("fusor: cannot listen for signals: {e}");
+        return Err(exit::FAILED);
+    }
+    // Every request, the lead's and each sidekick's, passes the backstop (Ruling S10).
+    let provider: Arc<dyn Provider> = Arc::new(ScanningProvider {
+        inner: Arc::new(AnthropicProvider::new(base_url, SecretString::from(key))),
+        scanner: scanner.clone(),
+    });
+    let mut cfg = LeadConfig {
+        model: ModelRef {
+            provider: ProviderId::Anthropic,
+            model,
+        },
+        effort,
+        max_tokens: LeadConfig::DEFAULT_MAX_TOKENS,
+        cache_ttl: CacheTtl::OneHour,
+        max_turns: args.max_turns,
+        budget_usd: args.max_budget_usd,
+        retry: RetryPolicy::default(),
+        cap_chars: settings.cap_chars(),
+        final_tool: None,
+        role: AgentRole::Lead,
+        delegation: false,
+    };
+    // Recorded with `--no-delegate` too, where nothing merges, so runs stay comparable.
+    let mut meta = cfg.meta(
+        &paths.cwd,
+        root,
+        print,
+        chrono::Utc::now(),
+        AgentRole::Lead,
+        None,
+    );
+    meta.approve_exec_config = args.approve_exec_config;
+    // The lead's meter is the session ceiling, the end of every sidekick's meter chain.
+    let meter = Arc::new(SpendMeter::new(args.max_budget_usd, None));
+    let overlay = Arc::new(PolicyOverlay::new());
+    // The lead is denied what `.fusorignore` lists in every mode, delegation on or off
+    // (Ruling S13); with delegation off nothing refreshes it. Its tools share this matcher
+    // through the overlay, and the supervisor's sidekicks share it too.
+    overlay.set_ignored(Some(Arc::new(IgnoreMatcher::new(fusorignore.clone()))));
+    // The lead's and the supervisor's one approver. Nobody answers in `-p`: a merge-time
+    // approval parks its task, unless `--approve-exec-config` answered it up front (Rulings
+    // 53 and 68). The interactive session answers each request the receiver brings.
+    let (approver, requests) = ChannelApprover::new();
+    let approver: Arc<dyn Approver> = Arc::new(approver);
+    let requests = match kind {
+        LaunchMode::Print => {
+            drop(requests);
+            None
+        }
+        LaunchMode::Interactive => Some(requests),
+    };
+
+    let mut delegation = if let Some(sidekick) = sidekick {
+        let input = DelegationIn {
+            store: store.clone(),
+            paths: paths.clone(),
+            env: launch.env.clone(),
+            provider: provider.clone(),
+            prices: prices.clone(),
+            policy: policy.clone(),
+            reload,
+            overlay: overlay.clone(),
+            meta: meta.clone(),
+            sidekick: SidekickConfig {
+                model: ModelRef {
+                    provider: ProviderId::Anthropic,
+                    model: sidekick,
+                },
+                effort: Effort::Medium,
+                keep_remote: settings.keep_remote_credentials(),
+            },
+            land,
+            attended: !print,
+            approver: approver.clone(),
+            approve_exec_config: args.approve_exec_config,
+            meter: meter.clone(),
+            budget: args.max_budget_usd,
+            cancel: cancel.clone(),
+            settings_flag: args.settings.clone(),
+            scanner: scanner.clone(),
+            fusorignore,
+        };
+        let d = start_delegation(&input, discovered, run_limits(&launch.env)).await?;
+        if d.on.is_none() {
+            eprintln!("fusor: delegation {}", d.status);
+        }
+        d
+    } else {
+        Delegation::off("--no-delegate", None)
+    };
+    let lead_session = match delegation.lead.take() {
+        Some(l) => l,
+        None => CreatedSession::lead(&store, meta).map_err(|e| {
+            eprintln!("fusor: {e}");
+            exit::FAILED
+        })?,
+    };
+    let tools = delegation.tools();
+    let on_demand = (view.state_for(root) == TrustState::Trusted)
+        .then(|| OnDemand::new(paths, &instructions, &launch.fs));
+    let mut deps = SessionDeps {
+        provider,
+        tools,
+        // The same base policy the supervisor holds, so a rebuild reaches the lead through
+        // the overlay (Ruling 87).
+        policy,
+        store: store.clone(),
+        prices: prices.clone(),
+        instructions,
+        on_demand,
+        groups: Arc::new(ProcessGroups::new()),
+        clock: Arc::new(SystemClock),
+        cwd: paths.cwd.clone(),
+        project_root: root.clone(),
+        session: Some(lead_session),
+        // Unattended: the policy turns every Ask into a Deny, except a reviewable ask in
+        // `auto`, which reaches this and is refused. Attended: the person answers.
+        approver: match kind {
+            LaunchMode::Print => Arc::new(DenyAll),
+            LaunchMode::Interactive => approver,
+        },
+        overlay,
+        inbox: None,
+        // The lead's meter is the only budget the session reads.
+        meter: meter.clone(),
+        task: None,
+        parent_env: None,
+        timeout_cap: None,
+        system: None,
+        stored: None,
+        nonces: None,
+        on_demand_fs: None,
+        task_mark: None,
+        scanner: Some(scanner),
+        live: None,
+    };
+    let sup = match delegation.on {
+        Some(on) => {
+            deps.approver = on.approver;
+            deps.inbox = Some(on.inbox);
+            deps.stored = Some(on.stored);
+            deps.nonces = Some(on.nonces);
+            cfg.delegation = true;
+            // The prompt reaches the lead as its first message; the journal records it once.
+            if let Some(prompt) = &prompt {
+                on.sup.record_human_message(prompt);
+            }
+            Some(on.sup)
+        }
+        None => None,
+    };
+    Ok(Launch {
+        deps,
+        cfg,
+        prompt,
+        prices,
+        store,
+        cancel,
+        sup,
+        delegation: delegation.status,
+        approve_exec_config: args.approve_exec_config,
+        meter,
+        requests,
+    })
+}
+
+/// The `-p` prompt: as given, or read from stdin when it is not given and stdin is not a
+/// terminal. Refused when empty.
+fn print_prompt(given: Option<String>) -> Result<String, u8> {
+    let prompt = match given {
+        Some(p) => p,
+        None if !std::io::stdin().is_terminal() => {
+            let mut buf = String::new();
+            if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
+                eprintln!("fusor: reading the prompt from stdin: {e}");
+                return Err(exit::USAGE);
+            }
+            buf
+        }
+        None => String::new(),
+    };
+    if prompt.trim().is_empty() {
+        eprintln!("fusor: no prompt: give it after -p or on stdin");
+        return Err(exit::USAGE);
+    }
+    Ok(prompt)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+
+    use clap::Parser;
+    use fusor_config::{ConfigPaths, StdFs};
+    use fusor_protocol::journal::JournalEntry;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        run: RunArgs,
+    }
+
+    fn args(argv: &[&str]) -> RunArgs {
+        Cli::parse_from(std::iter::once("fusor").chain(argv.iter().copied())).run
+    }
+
+    /// A trusted-for-the-run git repo with one commit, a Fusor home and a tasks root, each
+    /// in its own temporary directory, and a launch environment that points at them.
+    struct Fixture {
+        home: TempDir,
+        repo: TempDir,
+        tasks: TempDir,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let f = Self {
+                home: TempDir::new().unwrap(),
+                repo: TempDir::new().unwrap(),
+                tasks: TempDir::new().unwrap(),
+            };
+            let repo = f.repo_path();
+            fs::write(repo.join("README.md"), "hello\n").unwrap();
+            for argv in [
+                &["init", "-q", "-b", "main"][..],
+                &["add", "-A"],
+                &["commit", "-q", "-m", "first"],
+            ] {
+                let out = Command::new("git")
+                    .env_clear()
+                    .env("PATH", std::env::var_os("PATH").unwrap())
+                    .env("HOME", f.home.path())
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_AUTHOR_NAME", "Fixture")
+                    .env("GIT_AUTHOR_EMAIL", "fixture@example.com")
+                    .env("GIT_COMMITTER_NAME", "Fixture")
+                    .env("GIT_COMMITTER_EMAIL", "fixture@example.com")
+                    .current_dir(&repo)
+                    .args(argv)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "git {argv:?}: {out:?}");
+            }
+            f
+        }
+
+        fn repo_path(&self) -> std::path::PathBuf {
+            fs::canonicalize(self.repo.path()).unwrap()
+        }
+
+        fn process(&self) -> Process {
+            let path = |p: &Path| fs::canonicalize(p).unwrap().display().to_string();
+            let env = BTreeMap::from([
+                ("HOME".to_owned(), path(self.home.path())),
+                ("FUSOR_TASKS_DIR".to_owned(), path(self.tasks.path())),
+                ("PATH".to_owned(), std::env::var("PATH").unwrap_or_default()),
+                // Never sent: nothing here makes a request.
+                (
+                    "ANTHROPIC_API_KEY".to_owned(),
+                    "test-key-not-a-real-one".to_owned(),
+                ),
+            ]);
+            let fs = StdFs::new(&env);
+            let paths = ConfigPaths::from_env(&env, &self.repo_path(), &fs);
+            Process { env, fs, paths }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn interactive_launch_is_attended_and_needs_no_land() {
+        let f = Fixture::new();
+        let Ok(launch) =
+            prepare_in(f.process(), &args(&["--trust"]), LaunchMode::Interactive).await
+        else {
+            panic!("the interactive launch failed");
+        };
+        assert_eq!(launch.prompt, None);
+        assert!(launch.requests.is_some(), "the receiver is kept");
+        assert!(!launch.deps.policy.unattended, "the policy asks the person");
+        let lead = launch.deps.session.as_ref().unwrap();
+        assert!(!lead.meta().unattended);
+        assert_eq!(launch.delegation, "on");
+        assert!(launch.sup.is_some());
+        let journal = launch.store.read_journal(lead.id()).unwrap();
+        let init = journal
+            .iter()
+            .find_map(|r| match &r.entry {
+                JournalEntry::SessionInit { attended, land, .. } => Some((*attended, *land)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(init, (true, LandMode::Attended));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn print_launch_is_unchanged() {
+        let f = Fixture::new();
+        // `-p` still needs `--land`, and checks it before anything else.
+        let no_land = args(&["-p", "hi", "--trust"]);
+        let refused = prepare_in(f.process(), &no_land, LaunchMode::Print).await;
+        assert_eq!(refused.err(), Some(exit::USAGE));
+        let argv = ["-p", "hi", "--land", "hold", "--no-delegate", "--trust"];
+        let Ok(launch) = prepare_in(f.process(), &args(&argv), LaunchMode::Print).await else {
+            panic!("the -p launch failed");
+        };
+        assert_eq!(launch.prompt.as_deref(), Some("hi"));
+        assert!(launch.requests.is_none(), "nobody answers in -p");
+        assert!(launch.deps.policy.unattended);
+        assert!(launch.deps.session.as_ref().unwrap().meta().unattended);
+        assert_eq!(launch.delegation, "off: --no-delegate");
+    }
+}

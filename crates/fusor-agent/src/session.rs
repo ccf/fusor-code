@@ -33,10 +33,12 @@ use fusor_tools::{
 use futures::StreamExt;
 use rust_decimal::Decimal;
 use serde_json::{Map, Value};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::approval::{Answer, ApprovalRequest, Approver, Asker};
 use crate::inbox::{Inbox, LeadEvent, Pause};
+use crate::live::LiveEvent;
 use crate::meter::SpendMeter;
 use crate::prompt::{env_facts, instruction_text, lead_system_prompt};
 use crate::scanning::redact_framed;
@@ -252,6 +254,8 @@ pub struct SessionDeps {
     /// Redacts tool results and runtime events before they are logged or sent (Ruling S10);
     /// `None` is `Scanner::empty()`, whose format rules still apply.
     pub scanner: Option<Arc<Scanner>>,
+    /// Where the session shows what it does as it happens (Ruling T8); `None` sends nothing.
+    pub live: Option<mpsc::UnboundedSender<LiveEvent>>,
 }
 
 #[derive(Debug)]
@@ -322,6 +326,7 @@ pub struct Session {
     task: Option<TaskId>,
     stored: Arc<StoredBlobs>,
     scanner: Arc<Scanner>,
+    live: Option<mpsc::UnboundedSender<LiveEvent>>,
     /// Every billed attempt of this session so far, failed ones included, in USD.
     spend: Decimal,
     /// Model turns that completed.
@@ -430,6 +435,7 @@ impl Session {
             task: deps.task,
             stored,
             scanner,
+            live: deps.live,
             spend: Decimal::ZERO,
             turns: 0,
             ran: false,
@@ -592,13 +598,14 @@ impl Session {
             let mut halted = None;
             let gated = AtomicBool::new(false);
             let sent = {
-                let (store, lock, price, spend, meter, scanner) = (
+                let (store, lock, price, spend, meter, scanner, live) = (
                     &self.store,
                     &self.lock,
                     &self.price,
                     &mut self.spend,
                     &self.meter,
                     &self.scanner,
+                    self.live.as_ref(),
                 );
                 let on_attempt = |e: &ProviderError, attempt: u32| {
                     // Not a provider error: the gate below refused to send.
@@ -655,7 +662,7 @@ impl Session {
                                 usage: None,
                             });
                         }
-                        stream_turn(provider, req).await
+                        stream_turn(provider, req, live).await
                     }
                 });
                 // A cancel mid-stream drops the attempt, and with it the usage billed so far:
@@ -707,6 +714,10 @@ impl Session {
                 stop: stop.clone(),
                 duration_ms,
             })?;
+            self.show(LiveEvent::TurnDone {
+                usage,
+                cost_usd: cost,
+            });
 
             let cut_off = match stop {
                 StopReason::EndTurn => {
@@ -766,6 +777,7 @@ impl Session {
         let Some(inbox) = self.inbox.clone() else {
             return Some(stop);
         };
+        self.show(LiveEvent::Paused(why.clone()));
         loop {
             let events = inbox.wait(why.clone(), cancel).await;
             if cancel.is_cancelled() {
@@ -945,6 +957,11 @@ impl Session {
                 is_error: out.is_error,
                 duration_ms: millis(self.clock.now(), started),
             })?;
+            self.show(LiveEvent::ToolResult {
+                id: id.clone(),
+                content: out.content.clone(),
+                is_error: out.is_error,
+            });
             results.push(ContentBlock::ToolResult {
                 tool_use_id: id.clone(),
                 content: out.content,
@@ -1201,8 +1218,15 @@ impl Session {
             id: id.to_owned(),
             name: name.to_owned(),
             input: input.clone(),
+            decision: decision.clone(),
+        })?;
+        self.show(LiveEvent::ToolCall {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            input: input.clone(),
             decision,
-        })
+        });
+        Ok(())
     }
 
     /// Redacts `message`, then logs it as sent and appends it to history. Every text and
@@ -1256,6 +1280,13 @@ impl Session {
 
     fn log(&self, ev: &LogEvent) -> Result<(), StoreError> {
         self.store.append(&self.lock, ev).map(|_| ())
+    }
+
+    /// Sends `ev` to the live channel, if there is one and anyone still reads it.
+    fn show(&self, ev: LiveEvent) {
+        if let Some(live) = &self.live {
+            let _ = live.send(ev);
+        }
     }
 }
 
@@ -1336,22 +1367,30 @@ enum Halt {
     Log(StoreError),
 }
 
-/// Streams one response to its end: its stop reason, usage and whole message.
+/// Streams one response to its end: its stop reason, usage and whole message. Text deltas
+/// and finished blocks go to `live` as they arrive.
 async fn stream_turn(
     provider: &dyn Provider,
     req: &ModelRequest,
+    live: Option<&mpsc::UnboundedSender<LiveEvent>>,
 ) -> Result<(StopReason, Usage, Message), ProviderError> {
     let mut events = provider.stream(req).await?;
+    let show = |ev| {
+        if let Some(live) = live {
+            let _ = live.send(ev);
+        }
+    };
     // Tool calls run only from the finished message: a retried stream yields its completed
     // blocks again.
     while let Some(ev) = events.next().await {
-        if let StreamEvent::Done {
-            stop,
-            usage,
-            message,
-        } = ev?
-        {
-            return Ok((stop, usage, message));
+        match ev? {
+            StreamEvent::TextDelta(t) => show(LiveEvent::TextDelta(t)),
+            StreamEvent::BlockDone(_) => show(LiveEvent::BlockDone),
+            StreamEvent::Done {
+                stop,
+                usage,
+                message,
+            } => return Ok((stop, usage, message)),
         }
     }
     Err(ProviderError {
