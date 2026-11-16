@@ -351,9 +351,10 @@ pub struct Session {
     compact_failed: bool,
     /// Whether an overflow compacted since the last ordinary turn succeeded.
     overflowed: bool,
-    /// Every on-demand instruction body placed so far, in load order, which a compaction
-    /// keeps since `OnDemand` will not load them again.
-    placed: Vec<String>,
+    /// Every on-demand instruction body placed so far, in load order, with the history index
+    /// it was placed at (its message is there or later), which a compaction keeps since
+    /// `OnDemand` will not load them again.
+    placed: Vec<(usize, String)>,
 }
 
 impl Session {
@@ -958,7 +959,7 @@ impl Session {
             )?;
         }
         for body in std::mem::take(&mut self.pending_system) {
-            self.placed.push(body.clone());
+            self.placed.push((self.history.len(), body.clone()));
             if let Some(m) = place_system(&self.history, &mut self.outbox, body) {
                 self.push_history(m, &[])?;
             }
@@ -975,7 +976,7 @@ impl Session {
     /// Summarizes the first `n` history messages in one model turn on the session's own
     /// provider, system blocks and tools (Ruling P11), and on acceptance replaces them with
     /// one user message: the summary, the compactor's blocks, the on-demand instructions
-    /// placed so far and "Continue from here." The messages after them stay as they are.
+    /// placed within those messages and "Continue from here." The messages after them stay as they are.
     ///
     /// The turn is logged and charged like any other, but neither the instruction nor the
     /// reply joins the history. The summary is accepted only if the reply is text with no
@@ -1013,7 +1014,10 @@ impl Session {
         // Not shown live: the summary is not the model's answer to anyone.
         let sent = tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Ok(Compacted::Interrupted),
+            _ = cancel.cancelled() => {
+                self.show(LiveEvent::CompactionDone { accepted: false });
+                return Ok(Compacted::Interrupted);
+            }
             r = stream_turn(self.provider.as_ref(), &req, None) => r,
         };
         let summary = match sent {
@@ -1082,7 +1086,13 @@ impl Session {
                 .map(|c| c.reinject())
                 .unwrap_or_default(),
         );
-        content.extend(self.placed.iter().cloned().map(text));
+        // Only bodies inside the summarized range: one placed later is still in the kept tail.
+        content.extend(
+            self.placed
+                .iter()
+                .filter(|(at, _)| *at < n)
+                .map(|(_, body)| text(body.clone())),
+        );
         content.push(text(CONTINUE.to_owned()));
         // Redacted as every history message is; text already redacted stays as it was.
         for block in &mut content {
@@ -1099,6 +1109,11 @@ impl Session {
             message: message.clone(),
         })?;
         self.history.splice(..n, [message]);
+        // The summarized bodies now sit in the summary message; the others moved up with
+        // their messages.
+        for (at, _) in &mut self.placed {
+            *at = if *at < n { 0 } else { *at - n + 1 };
+        }
         self.prompt_tokens = 0;
         self.last_ok = 0;
         self.show(LiveEvent::CompactionDone { accepted: true });

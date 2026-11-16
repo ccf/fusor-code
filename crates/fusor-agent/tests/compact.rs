@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use fusor_agent::{
-    COMPACT_INSTRUCTION, Compactor, DenyAll, FakeProvider, LeadConfig, LiveEvent, ScriptedTurn,
-    Session, SessionDeps, SpendMeter, TurnOutcome, compact_at, rebuild_requests,
+    COMPACT_INSTRUCTION, Compactor, DenyAll, FakeProvider, HeldProvider, LeadConfig, LiveEvent,
+    ScriptedTurn, Session, SessionDeps, SpendMeter, TurnOutcome, compact_at, rebuild_requests,
 };
 use fusor_config::{ConfigPaths, OnDemand, StdFs};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
@@ -18,7 +18,7 @@ use fusor_protocol::{
 };
 use fusor_provider::pricing::{ModelPrice, PriceTable, Rates};
 use fusor_provider::retry::{FakeClock, RetryPolicy};
-use fusor_provider::{ModelRequest, ProviderError};
+use fusor_provider::{ModelRequest, Provider, ProviderError};
 use fusor_store::{SessionId, SessionStore};
 use fusor_tools::{ProcessGroups, ToolRegistry};
 use rust_decimal::Decimal;
@@ -133,8 +133,12 @@ fn session(
     o: Opts,
 ) -> (Session, Arc<FakeProvider>) {
     let fake = Arc::new(FakeProvider::new(script));
+    (session_on(e, fake.clone(), o), fake)
+}
+
+fn session_on(e: &Env, provider: Arc<dyn Provider>, o: Opts) -> Session {
     let deps = SessionDeps {
-        provider: fake.clone(),
+        provider,
         tools: ToolRegistry::m0_default(),
         policy: Policy::new(
             PermissionMode::Default,
@@ -168,7 +172,21 @@ fn session(
         live: o.live,
         compactor: o.compactor,
     };
-    (Session::new(deps, cfg(o.compact_at)).unwrap(), fake)
+    Session::new(deps, cfg(o.compact_at)).unwrap()
+}
+
+/// On-demand instructions for the project, which load a nested `CLAUDE.md` on a read below it.
+fn on_demand(e: &Env) -> OnDemand {
+    let paths = ConfigPaths {
+        home: e.base.join("home"),
+        claude_dir: e.base.join("home/.claude"),
+        fusor_dir: e.base.join("fusor"),
+        managed_dir: None,
+        cwd: e.root.clone(),
+        project_root: e.root.clone(),
+        tasks_dir: e.base.join("tasks"),
+    };
+    OnDemand::new(&paths, &[], &StdFs::new(&BTreeMap::new()))
 }
 
 fn text(s: &str) -> ContentBlock {
@@ -552,16 +570,7 @@ async fn loaded_instructions_survive_compaction() {
     fs::create_dir_all(e.root.join("sub")).unwrap();
     fs::write(e.root.join("sub/CLAUDE.md"), "Nested rule: use tabs.\n").unwrap();
     fs::write(e.root.join("sub/f.txt"), "content\n").unwrap();
-    let paths = ConfigPaths {
-        home: e.base.join("home"),
-        claude_dir: e.base.join("home/.claude"),
-        fusor_dir: e.base.join("fusor"),
-        managed_dir: None,
-        cwd: e.root.clone(),
-        project_root: e.root.clone(),
-        tasks_dir: e.base.join("tasks"),
-    };
-    let od = OnDemand::new(&paths, &[], &StdFs::new(&BTreeMap::new()));
+    let od = on_demand(&e);
     let script = vec![
         read("r1", "sub/f.txt", 2 * AT),
         summary("SUMMARY", 2 * AT, 10),
@@ -660,4 +669,92 @@ async fn no_window_no_compaction() {
     );
     assert_eq!(fake.requests().len(), 3);
     assert!(started(&events(&e.store, s.id())).is_empty());
+}
+
+#[tokio::test]
+async fn overflow_does_not_repeat_instructions_loaded_after_the_summarized_range() {
+    // The read whose result overflowed also brought in a nested CLAUDE.md. Its system message
+    // stays in the kept tail, so the summary message must not carry it a second time.
+    let e = env();
+    fs::create_dir_all(e.root.join("sub")).unwrap();
+    fs::write(e.root.join("sub/CLAUDE.md"), "Nested rule: use tabs.\n").unwrap();
+    fs::write(e.root.join("sub/f.txt"), "content\n").unwrap();
+    let script = vec![
+        read("r1", "sub/f.txt", 100),
+        err(ErrorClass::ContextOverflow),
+        summary("SUMMARY", 100, 10),
+        end("done"),
+    ];
+    let (mut s, fake) = session(
+        &e,
+        script,
+        Opts {
+            compact_at: None,
+            on_demand: Some(on_demand(&e)),
+            ..Opts::default()
+        },
+    );
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("done")
+    );
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 4);
+    assert_eq!(
+        texts(&reqs[3].messages[0]),
+        vec![
+            "<fusor_summary>\nSUMMARY\n</fusor_summary>",
+            "Continue from here."
+        ]
+    );
+    let copies = reqs[3]
+        .messages
+        .iter()
+        .flat_map(texts)
+        .filter(|t| t.contains("Nested rule: use tabs."))
+        .count();
+    assert_eq!(copies, 1);
+    assert_eq!(
+        rebuild_requests(&e.store, s.id()).unwrap(),
+        vec![reqs[0].clone(), reqs[2].clone(), reqs[3].clone()]
+    );
+}
+
+#[tokio::test]
+async fn interrupted_compaction_tells_the_ui_it_ended() {
+    let e = env();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let held = Arc::new(HeldProvider::new(vec![
+        read("r1", "f.txt", 2 * AT),
+        summary("SUMMARY", 2 * AT, 10),
+    ]));
+    let mut s = session_on(
+        &e,
+        held.clone(),
+        Opts {
+            live: Some(tx),
+            ..Opts::default()
+        },
+    );
+    // The first request goes through; the summary request is held until the cancel.
+    held.release();
+    let cancel = CancellationToken::new();
+    let watch = async {
+        while let Some(ev) = rx.recv().await {
+            if matches!(ev, LiveEvent::CompactionStarted { .. }) {
+                cancel.cancel();
+                break;
+            }
+        }
+    };
+    let (outcome, ()) = tokio::join!(s.run("go".into(), cancel.clone()), watch);
+    assert_eq!(outcome, TurnOutcome::Interrupted);
+    let mut rest = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        rest.push(ev);
+    }
+    assert!(
+        rest.contains(&LiveEvent::CompactionDone { accepted: false }),
+        "{rest:?}"
+    );
 }
