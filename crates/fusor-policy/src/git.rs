@@ -1933,6 +1933,8 @@ pub(crate) fn quiet_env(vars: &[(String, Option<String>)]) -> bool {
                     | "LESSCLOSE"
                     | "EDITOR"
                     | "VISUAL"
+                    | "MANPAGER"
+                    | "MANOPT"
             )
             || name.ends_with("_PAGER")
             || name.ends_with("_EDITOR"))
@@ -2060,7 +2062,8 @@ pub(crate) fn pathspec_magic_of(word: &str) -> (Magic, &str) {
             ':' => return (m, &after[i + 1..]),
             '/' | '!' | '^' => {}
             // Characters git reserves for magic it has not implemented: it stops.
-            '-' | '@' | '~' | '_' | '#' | '%' | '=' | ',' | '\'' | ';' | '<' | '&' | '"' | '`' => {
+            '-' | '@' | '~' | '_' | '#' | '%' | '=' | ',' | '\'' | ';' | '<' | '>' | '&' | '"'
+            | '`' => {
                 m.unknown = true;
                 return (m, &after[i + 1..]);
             }
@@ -2665,6 +2668,8 @@ mod tests {
             vars(&[("VISUAL", "x")]),
             vars(&[("MY_PAGER", "x")]),
             vars(&[("MY_EDITOR", "x")]),
+            vars(&[("MANPAGER", "x")]),
+            vars(&[("MANOPT", "-P x")]),
         ] {
             assert!(!quiet_env(&set), "{set:?}");
             assert!(reads_content(&words("status"), &set), "{set:?}");
@@ -2730,6 +2735,13 @@ mod tests {
             '-', '@', '~', '_', '#', '%', '=', ',', '\'', ';', '<', '&', '"', '`',
         ] {
             assert_eq!(m(&format!(":{c}x")), (unknown, "x"), "{c}");
+        }
+        // Every short magic character git 2.54 refuses as unimplemented (`git status
+        // ':>x'`), and no other printable one but those it reads.
+        let refused = "\"#%&',-;<=>@_`~";
+        for c in (33u8..127).map(char::from) {
+            let (magic, _) = m(&format!(":{c}x"));
+            assert_eq!(magic.unknown, refused.contains(c) || c == '(', "{c}");
         }
     }
 }

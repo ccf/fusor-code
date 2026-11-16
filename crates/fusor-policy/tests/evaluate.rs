@@ -2259,6 +2259,13 @@ fn r8_program_environment_is_sticky() {
         "PAGER=x git log",
         "LESSOPEN='|x %s' less a",
         "SYSTEMD_PAGER=x journalctl",
+        // `man` and `git help` run the program `MANPAGER` names, and man-db reads
+        // `MANOPT` as options, `-P PAGER` and `-H BROWSER` among them.
+        "MANPAGER=x git help log",
+        "MANPAGER=x man ls",
+        "export MANPAGER=x; man ls",
+        "MANOPT='-P x' man ls",
+        "MANOPT='-P x' git help log",
         "sudo GIT_DIR=x git status",
         "sudo ls",
         "doas ls",
@@ -6811,7 +6818,6 @@ mod fusorignore {
             "git grep -- MARK HEAD -- other",
             // A glob pathspec reads every directory it can reach.
             "git diff -- 'oth*'",
-            "git diff -- '*.md'",
             // A backslash makes a pathspec a glob: `do\cs` matches `docs`.
             "git grep MARK -- 'do\\cs/*'",
             "git log -p -- 'docs/secret.yam\\l' other",
@@ -6821,6 +6827,11 @@ mod fusorignore {
             "git archive HEAD -- other",
             "git format-patch -1 --stdout -- other",
             "git range-diff A...B -- other",
+            // A `git-<sub>` program run by its own name is `git <sub>`.
+            "git-log -p -- other",
+            "git-diff -- other",
+            "git-show HEAD -- other",
+            "git-grep MARK -- other",
             "git cat-file -p HEAD -- other",
             "git difftool -- other",
             // log: following, the full diff, or pathspecs read from stdin.
@@ -6870,6 +6881,10 @@ mod fusorignore {
                 for cmd in [
                     "git blame --contents docs/secret.yaml -- other/readme.md",
                     "git archive --add-file=docs/secret.yaml HEAD -- other",
+                    // A glob pathspec git matches across `/` reaches below the listed
+                    // `private/` (Task 12b), as `:(icase)*.md` does.
+                    "git diff -- '*.md'",
+                    "git diff -- ':(icase)*.md'",
                 ] {
                     let d = decide(p, "Bash", json!({ "command": cmd }), cwd);
                     assert_eq!(
@@ -7557,6 +7572,14 @@ mod fusorignore {
                 "git log --oneline -- ':(icase)?env'",
                 "git log --oneline -- ':/*env'",
                 "git show HEAD -- ':(top)a*.env'",
+                // A pathspec without magic is a glob as git reads one: `*` and `?` match a
+                // leading `.` and `*` reaches across `/`.
+                "git show HEAD -- '*.env'",
+                "git log -p -- '?env'",
+                "git log -p -- '[.]env'",
+                "git log -p -- 's*v'",
+                "git log -p -- 'docs*.env'",
+                "git diff HEAD~1 '*env'",
             ] {
                 secret_deny(plain, cwd, cmd);
             }
@@ -7575,6 +7598,7 @@ mod fusorignore {
                 "git log --oneline -- ':(top'",
                 "git status -- ':-x'",
                 "git status ':-x'",
+                "git status ':>x'",
                 "git add ':@x'",
                 "git add ':_config.yml'",
                 "git show HEAD -- ':_config.yml'",
@@ -7889,6 +7913,7 @@ mod fusorignore {
 
 mod ask_classes {
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
 
     use fusor_config::{ConfigPaths, PermissionSettings, RuleOrigin, Scope};
@@ -8365,6 +8390,369 @@ mod ask_classes {
             }
             for cmd in person {
                 assert_unattended_deny(&run(&fx, &p, cmd), cmd);
+            }
+        }
+    }
+
+    /// Every mode, for the loops below.
+    const MODES: [PermissionMode; 6] = [
+        Default,
+        PermissionMode::AcceptEdits,
+        PermissionMode::Plan,
+        Auto,
+        PermissionMode::DontAsk,
+        BypassPermissions,
+    ];
+
+    /// Constructs the parser refuses: those Task 12's review found, then one of each other
+    /// kind of refusal (Task 12b). Each is a whole statement, so text after a newline is a
+    /// new command; two heredocs on one line carry their bodies.
+    const REFUSED: &[&str] = &[
+        "diff <(true) ok.txt",
+        "echo ${x:-`a`}",
+        "cat <<A <<B\nx\nA\ny\nB",
+        // A syntax error.
+        "echo (",
+        // A backslash-newline that joins two parts of a word.
+        "tr\\\nap x",
+        // A control character.
+        "echo a\u{b}b",
+        // A `#` after an escaped blank: Bash reads it as part of a word, and what follows
+        // on the line as more of the command line.
+        "echo \\ #x",
+        "coproc { ls; }",
+        "echo $((x))",
+        "[[ $a -eq 1 ]]",
+        "echo $'\\q'",
+        // Quoted text that looks like a substitution beside an expression Bash evaluates.
+        "echo '$(id)' $((1+2))",
+        // `find -exec` nested past the bound.
+        "find . -exec find . -exec find . -exec find . -exec find . -exec find . -exec ls {} + {} + {} + {} + {} + {} +",
+    ];
+
+    /// A refused construct is marked and the walk goes on, so a deny elsewhere on the line
+    /// still decides it, before, after or around the construct, for the lead and a
+    /// sidekick, in every mode, attended or not.
+    #[test]
+    fn a_refused_construct_does_not_hide_a_deny_beside_it() {
+        let fx = Fx::new();
+        for mode in MODES {
+            for unattended in [false, true] {
+                for p in [fx.lead(mode, unattended), fx.worker(mode, unattended)] {
+                    let alone = run(&fx, &p, "cat .env");
+                    assert!(
+                        matches!(alone, Decision::Deny { .. }),
+                        "{mode:?} {unattended}: `cat .env` gave {alone:?}"
+                    );
+                    // A backtick in a here-string, which review found refused, now parses.
+                    for construct in REFUSED.iter().chain(&["cat <<< `a`"]) {
+                        let mut lines = vec![
+                            format!("cat .env; {construct}"),
+                            format!("cat .env && {construct}"),
+                            format!("{construct}\ncat .env"),
+                            format!("echo $(cat .env) $({construct}\n)"),
+                            format!("( {construct}\n) || cat .env"),
+                        ];
+                        if !construct.contains('\n') {
+                            lines.push(format!("{construct}; cat .env"));
+                        }
+                        for line in lines {
+                            let d = run(&fx, &p, &line);
+                            assert!(
+                                matches!(&d, Decision::Deny { reason } if reason.contains(".env")),
+                                "{mode:?} unattended {unattended} worker {}: {line:?} gave {d:?}, alone {alone:?}",
+                                p.worker.is_some()
+                            );
+                        }
+                        // The line is the decision `cat .env` gets alone.
+                        let line = format!("cat .env; {construct}");
+                        assert_eq!(run(&fx, &p, &line), alone, "{mode:?} {line:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Alone, each refused construct is what it was before: a person's ask that no mode
+    /// allows, a Deny in plan and dontAsk modes, and a Deny unattended.
+    #[test]
+    fn a_refused_construct_alone_is_still_a_person_ask() {
+        let fx = Fx::new();
+        for mode in MODES {
+            for unattended in [false, true] {
+                for p in [fx.lead(mode, unattended), fx.worker(mode, unattended)] {
+                    for construct in REFUSED {
+                        let d = run(&fx, &p, construct);
+                        let at = format!(
+                            "{mode:?} unattended {unattended} worker {}: {construct:?} gave {d:?}",
+                            p.worker.is_some()
+                        );
+                        match (mode, unattended) {
+                            (PermissionMode::Plan | PermissionMode::DontAsk, _) => {
+                                assert!(matches!(d, Decision::Deny { .. }), "{at}");
+                                assert!(reason(&d).contains("cannot be parsed"), "{at}");
+                            }
+                            (_, true) => {
+                                assert_unattended_deny(&d, &at);
+                                assert!(reason(&d).contains("cannot be parsed safely"), "{at}");
+                            }
+                            _ => {
+                                assert_eq!(ask_class(&d, &at), AskClass::Person, "{at}");
+                                assert!(reason(&d).contains("cannot be parsed safely"), "{at}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Removing or emptying a protected file is the protected write a write to it is:
+    /// `rm`, `unlink`, `truncate`, `shred`, `git rm` and `mv` away from it.
+    #[test]
+    fn removing_a_protected_file_is_a_protected_write() {
+        let fx = Fx::new();
+        for dir in [&fx.user, &fx.work] {
+            fs::create_dir_all(dir.join(".vscode")).unwrap();
+            fs::create_dir_all(dir.join(".github/workflows")).unwrap();
+            fs::create_dir_all(dir.join("build")).unwrap();
+            fs::create_dir_all(dir.join("hooks")).unwrap();
+            for f in [
+                "build/out.o",
+                "hooks/lefthook.yml",
+                ".fusorignore",
+                ".envrc",
+                ".vscode/settings.json",
+                ".github/workflows/ci.yml",
+                "plain.txt",
+            ] {
+                fs::write(dir.join(f), "x").unwrap();
+            }
+            fs::create_dir_all(dir.join("build/sub")).unwrap();
+            fs::create_dir_all(dir.join("locked")).unwrap();
+            fs::set_permissions(dir.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let removals = [
+            ("rm .fusorignore", ".fusorignore"),
+            ("rm -f -- .fusorignore", ".fusorignore"),
+            ("rm -rf .vscode", ".vscode/settings.json"),
+            ("unlink .envrc", ".envrc"),
+            (
+                "truncate -s0 .vscode/settings.json",
+                ".vscode/settings.json",
+            ),
+            ("truncate --size=0 .envrc", ".envrc"),
+            ("shred -u .envrc", ".envrc"),
+            ("git rm .fusorignore", ".fusorignore"),
+            ("git rm --cached -q .fusorignore", ".fusorignore"),
+            ("git -C . rm -- .fusorignore", ".fusorignore"),
+            ("mv .fusorignore x", ".fusorignore"),
+            ("nice -n 5 rm .envrc", ".envrc"),
+        ];
+        // Words known only in part: with the run-time part empty, or by name for a glob.
+        let partial = [
+            "rm ${x}.fusorignore",
+            // A component that is only a run-time part, beside a protected name.
+            "rm \"$d\"/.fusorignore",
+            "rm -rf ${x}/.fusorignore",
+            // Where no file matches the `*` reading, the empty reading names it.
+            "rm -f build/${x}.fusorignore",
+            "rm .fusorign?re",
+            "rm -rf .vs*",
+            "truncate -s0 .env[r]c",
+            // A glob that expands to a protected file.
+            "rm -f hooks/*",
+            // A run-time part may start with a `.`: `${x}rc` may be `.envrc`.
+            "rm -f ${x}rc",
+            // A directory the expansion cannot list counts as reaching a protected path.
+            "rm -f locked/*",
+        ];
+        for cmd in partial {
+            for mode in [Default, Auto, PermissionMode::AcceptEdits] {
+                for p in [fx.lead(mode, false), fx.worker(mode, false)] {
+                    let d = run(&fx, &p, cmd);
+                    assert_eq!(
+                        ask_class(&d, cmd),
+                        AskClass::Person,
+                        "{mode:?} {cmd}: {d:?}"
+                    );
+                }
+                let d = run(&fx, &fx.lead(mode, false), cmd);
+                assert!(reason(&d).contains("protected"), "{mode:?} {cmd}: {d:?}");
+            }
+        }
+        for (cmd, path) in removals {
+            let write = format!(": > {path}");
+            for mode in [Default, Auto, PermissionMode::AcceptEdits] {
+                for p in [fx.lead(mode, false), fx.worker(mode, false)] {
+                    let d = run(&fx, &p, cmd);
+                    assert_eq!(
+                        ask_class(&d, cmd),
+                        AskClass::Person,
+                        "{mode:?} {cmd}: {d:?}"
+                    );
+                    assert!(reason(&d).contains("protected"), "{mode:?} {cmd}: {d:?}");
+                }
+            }
+            // Every mode decides it as it decides a write to the same path: attended bypass
+            // allows a protected write, as it allows an edit (Ruling S12); unattended, every
+            // mode denies it.
+            for mode in MODES {
+                for unattended in [false, true] {
+                    for p in [fx.lead(mode, unattended), fx.worker(mode, unattended)] {
+                        let d = run(&fx, &p, cmd);
+                        let w = run(&fx, &p, &write);
+                        assert_eq!(
+                            kind_of(&d),
+                            kind_of(&w),
+                            "{mode:?} {unattended} {cmd}: {d:?} / {w:?}"
+                        );
+                        if unattended && mode != Auto {
+                            assert!(matches!(d, Decision::Deny { .. }), "{mode:?} {cmd}: {d:?}");
+                        }
+                    }
+                }
+            }
+        }
+        // Removing a path that is not protected is the reviewable ask it was.
+        for cmd in [
+            "rm plain.txt",
+            "unlink plain.txt",
+            "truncate -s0 .github/workflows/ci.yml",
+            "git rm plain.txt",
+            // A glob is read as Bash expands it: these reach no protected path.
+            "rm -rf build/*",
+            "rm -f *.txt",
+            "rm -f nothing/*",
+        ] {
+            assert_reviewable(&fx, &fx.lead(Default, false), cmd);
+        }
+        for dir in [&fx.user, &fx.work] {
+            fs::set_permissions(dir.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    /// The protected check's glob expansions, directory reads and path walks share one
+    /// bound on the entries they read and one on the work they do (Task 12b review round
+    /// 2), across the whole line, every target and every working directory; past either, a
+    /// removal counts as reaching a protected path. So does a glob whose matching is past
+    /// its own bound (N2).
+    #[test]
+    fn the_protected_check_of_one_line_shares_a_bound() {
+        let fx = Fx::new();
+        // `deep` holds two directories of 12,000 and 9,000 files: either alone is within
+        // the bound of 20,000 entries, both together are past it.
+        let deep = fx.user.join("deep");
+        for (dir, count) in [("wide", 12_000), ("wide2", 9_000)] {
+            let d = deep.join(dir);
+            fs::create_dir_all(&d).unwrap();
+            for i in 0..count {
+                fs::write(d.join(format!("w{i}")), "").unwrap();
+            }
+        }
+        // 3,000 long names a pattern of thirty stars cannot settle within its matching
+        // bound.
+        let w = fx.user.join("w");
+        fs::create_dir_all(&w).unwrap();
+        for i in 0..3_000 {
+            fs::write(w.join(format!("{}{i}a", "a".repeat(200))), "").unwrap();
+        }
+        // 5,000 directories 80 deep: few entries, but listing each walks its whole path,
+        // past the bound on work.
+        let many = (0..80).fold(fx.user.join("many"), |d, _| d.join("q"));
+        fs::create_dir_all(&many).unwrap();
+        for i in 0..5_000 {
+            fs::create_dir(many.join(format!("s{i}"))).unwrap();
+        }
+        let many = format!("many/{}", ["q"; 80].join("/"));
+        let p = fx.lead(Default, false);
+        // A target named again, or read by both parsers, is not read again.
+        for under in [
+            "rm -f deep/wide/x*",
+            "rm -rf deep/wide",
+            "rm -rf deep/wide deep/wide; rm -rf deep/wide",
+            "rm -f deep/wide/x* deep/wide/x*",
+            "rm -rf deep/wide2*",
+            "rm -f w/a*b",
+            &format!("rm -f {many}/x*"),
+        ] {
+            assert_reviewable(&fx, &p, under);
+        }
+        let stars = format!("rm -f w/{}b*a", "a*".repeat(30));
+        for over in [
+            "rm -f deep/wide/x* deep/wide/y*",
+            "rm -rf deep/wide deep/wide2",
+            "rm -f deep/wide/x*; rm -f deep/wide/y*",
+            "rm -rf deep/*",
+            &stars,
+            &format!("rm -rf {many}/*"),
+        ] {
+            let d = run(&fx, &p, over);
+            assert_eq!(ask_class(&d, over), AskClass::Person, "{over}: {d:?}");
+            assert!(reason(&d).contains("protected"), "{over}: {d:?}");
+        }
+    }
+
+    fn kind_of(d: &Decision) -> &'static str {
+        match d {
+            Decision::Allow => "allow",
+            Decision::Ask { .. } => "ask",
+            Decision::Deny { .. } => "deny",
+        }
+    }
+
+    /// The secret check reads a bracket expression as the shell does, POSIX classes
+    /// included.
+    #[test]
+    fn the_secret_check_matches_posix_classes() {
+        let fx = Fx::new();
+        for p in [
+            fx.lead(Default, false),
+            fx.lead(BypassPermissions, false),
+            fx.worker(Default, false),
+        ] {
+            let alone = run(&fx, &p, "cat .env");
+            assert!(matches!(alone, Decision::Deny { .. }), "{alone:?}");
+            for cmd in [
+                "cat .e[[:lower:]]v",
+                "cat .[[:alpha:]]nv",
+                "cat .en[[:alnum:]]",
+                "cat .e[[=n=]]v",
+                "cat .env.[[:lower:]]*",
+            ] {
+                let d = run(&fx, &p, cmd);
+                assert!(
+                    matches!(&d, Decision::Deny { reason } if reason.contains("secret")),
+                    "{cmd}: {d:?}, alone {alone:?}"
+                );
+            }
+        }
+    }
+
+    /// A word whose run-time part stands beside a literal secret name is judged by its
+    /// literal part.
+    #[test]
+    fn a_run_time_prefix_before_a_secret_name_is_a_secret_read() {
+        let fx = Fx::new();
+        for p in [
+            fx.lead(Default, false),
+            fx.lead(BypassPermissions, false),
+            fx.worker(Default, false),
+        ] {
+            let alone = run(&fx, &p, "cat .env");
+            for cmd in [
+                "cat ${x}.env",
+                "cat \"$x\".env",
+                "cat $x.env.local",
+                "cat \"$d\"/.env",
+                "cat $(pwd)/.env",
+                "cat `pwd`/.env",
+            ] {
+                let d = run(&fx, &p, cmd);
+                assert!(
+                    matches!(&d, Decision::Deny { reason } if reason.contains(".env")),
+                    "{cmd}: {d:?}, alone {alone:?}"
+                );
             }
         }
     }

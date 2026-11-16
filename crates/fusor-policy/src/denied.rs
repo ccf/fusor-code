@@ -661,12 +661,14 @@ pub(crate) fn config_class(rest: &[String]) -> Option<&'static str> {
 }
 
 /// Whether `name`, set in the environment, makes a program run: an editor or pager
-/// (`EDITOR`, `VISUAL`, `PAGER`, `LESSOPEN`, `LESSCLOSE`, `*_EDITOR`, `*_PAGER`), or any
-/// `GIT_*` variable other than the author and committer identity.
+/// (`EDITOR`, `VISUAL`, `PAGER`, `LESSOPEN`, `LESSCLOSE`, `*_EDITOR`, `*_PAGER`), the pager
+/// `man` and `git help` run (`MANPAGER`) or the options man-db reads before its own,
+/// which may name a pager or browser (`MANOPT`), or any `GIT_*` variable other than the
+/// author and committer identity.
 fn program_var(name: &str) -> bool {
     matches!(
         name,
-        "EDITOR" | "VISUAL" | "PAGER" | "LESSOPEN" | "LESSCLOSE"
+        "EDITOR" | "VISUAL" | "PAGER" | "LESSOPEN" | "LESSCLOSE" | "MANPAGER" | "MANOPT"
     ) || name.ends_with("_EDITOR")
         || name.ends_with("_PAGER")
         || (name.starts_with("GIT_")
@@ -775,5 +777,44 @@ mod tests {
         assert_eq!(resolve_long("--get", &names), Some("--get"));
         assert_eq!(resolve_long("--un", &names), None);
         assert_eq!(resolve_long("--nope", &names), None);
+    }
+
+    /// No `git config` form is quiet (Task 13b): each of config's options and action
+    /// words, alone and in every pair, with and without a key after, is a content reader,
+    /// so a quiet `config` form added later fails here whatever words it lists.
+    #[test]
+    fn no_git_config_form_is_quiet() {
+        let mut words: Vec<&str> = CONFIG_OPTIONS.iter().map(|(n, _)| *n).collect();
+        words.extend([
+            "-l",
+            "-f",
+            "-z",
+            "-e",
+            "--no-includes",
+            "get",
+            "set",
+            "unset",
+            "list",
+            "edit",
+            "rename-section",
+            "remove-section",
+            "user.name",
+        ]);
+        let reads = |rest: &[&str]| {
+            let args: Vec<String> = std::iter::once("config")
+                .chain(rest.iter().copied())
+                .map(str::to_owned)
+                .collect();
+            crate::git::reads_content(&args, &[])
+        };
+        assert!(reads(&[]));
+        for a in &words {
+            assert!(reads(&[a]), "config {a}");
+            assert!(reads(&[a, "user.name"]), "config {a} user.name");
+            for b in &words {
+                assert!(reads(&[a, b]), "config {a} {b}");
+                assert!(reads(&[a, b, "user.name"]), "config {a} {b} user.name");
+            }
+        }
     }
 }

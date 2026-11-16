@@ -651,6 +651,10 @@ impl ComponentGlob {
     }
 }
 
+/// Whether the path component `pattern`, as Bash globs it, may match `name`: read by
+/// [`ComponentGlob`] in its broad reading, so a POSIX class matches as the shell matches
+/// it (`.e[[:lower:]]v` is `.env`) and every way quoting could read a `[` is held, in
+/// either fold of both. A leading dot is matched only by a leading dot, as Bash globs.
 fn component_matches(pattern: &str, name: &str) -> bool {
     if !has_glob(pattern) {
         let names = fold_forms(name);
@@ -659,15 +663,14 @@ fn component_matches(pattern: &str, name: &str) -> bool {
     if name.starts_with('.') && !pattern.starts_with('.') {
         return false;
     }
-    match GlobBuilder::new(pattern)
-        .case_insensitive(true)
-        .literal_separator(true)
-        .build()
-    {
-        Ok(g) => g.compile_matcher().is_match(name),
-        // A pattern globset cannot read might still match in Bash.
-        Err(_) => true,
-    }
+    let names = fold_forms(name);
+    fold_forms(pattern).iter().any(|p| {
+        let mut glob = ComponentGlob::new(p);
+        names.iter().any(|n| {
+            glob.matches_within(n, true, &mut 0, usize::MAX)
+                .unwrap_or(true)
+        })
+    })
 }
 
 /// Whether Edit and Write must ask before changing `p`: a protected directory or file name
@@ -690,17 +693,148 @@ fn protected_path_in(p: &Path, project_root: &Path, fusor_dir: &Path, f: Fold) -
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect();
-    if comps.iter().any(|c| PROTECTED_DIRS.contains(&c.as_str())) {
-        return true;
+    dirs_protected(&comps) || comps.last().is_some_and(|f| protected_file(f))
+}
+
+/// Whether folded path components hold a protected directory, or `.config/git`.
+fn dirs_protected(comps: &[String]) -> bool {
+    comps.iter().any(|c| PROTECTED_DIRS.contains(&c.as_str()))
+        || comps.windows(2).any(|w| w[0] == ".config" && w[1] == "git")
+}
+
+/// Whether a folded last component is a protected file name.
+fn protected_file(f: &str) -> bool {
+    PROTECTED_FILES.contains(&f) || f.starts_with(".lefthook") || f.starts_with("lefthook")
+}
+
+/// Whether writing `f` (one form of a path) changes a protected path by its names alone:
+/// [`is_protected_path`] against any of `roots` and `fusor_dirs`, or a `core.hooksPath`
+/// directory (`hooks`) at or above it.
+pub(crate) fn names_protected(
+    f: &Path,
+    roots: &[PathBuf],
+    fusor_dirs: &[PathBuf],
+    hooks: &[PathBuf],
+) -> bool {
+    #[cfg(test)]
+    WHOLE_NAME_CHECKS.with(|c| c.set(c.get() + 1));
+    roots
+        .iter()
+        .any(|r| fusor_dirs.iter().any(|d| is_protected_path(f, r, d)))
+        || hooks.iter().any(|h| {
+            FOLDS
+                .iter()
+                .any(|&g| fold_path(f, g).starts_with(fold_path(h, g)))
+        })
+}
+
+/// [`names_protected`] of every entry of one directory, read once from the directory's
+/// path, so an entry is judged by its own name alone, whatever the directory's depth
+/// (Task 12b review round 2). Only for ASCII paths, which every fold folds component by
+/// component to their ASCII lowercase.
+pub(crate) struct NamesBelow {
+    /// Some path above decides: every entry is protected.
+    all: bool,
+    /// What each root and Fusor directory pair says of an entry.
+    pairs: Vec<NamesPair>,
+    /// The names of hooks directories directly in it, lowercased.
+    hooks: Vec<String>,
+}
+
+struct NamesPair {
+    /// The Fusor directory's name, when it sits directly in the directory.
+    fusor: Option<String>,
+    /// The root's name, when it sits directly in the directory: the entry is the root
+    /// itself, and no name below the root is in its path.
+    root: Option<String>,
+    /// The directory's components below the root (or all of them) hold a protected one.
+    dirs: bool,
+    /// Its last component below the root is `.config`.
+    in_config: bool,
+}
+
+impl NamesBelow {
+    /// `None` when a path is not ASCII: each entry is then checked in full.
+    pub(crate) fn new(
+        dir: &Path,
+        roots: &[PathBuf],
+        fusor_dirs: &[PathBuf],
+        hooks: &[PathBuf],
+    ) -> Option<Self> {
+        let ascii = |p: &Path| p.as_os_str().as_encoded_bytes().is_ascii();
+        if !std::iter::once(dir)
+            .chain(
+                roots
+                    .iter()
+                    .chain(fusor_dirs)
+                    .chain(hooks)
+                    .map(PathBuf::as_path),
+            )
+            .all(ascii)
+        {
+            return None;
+        }
+        let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_ascii_lowercase());
+        let d = lower(&normalize(dir));
+        let name_in_d = |p: &Path| {
+            (p.parent() == Some(d.as_path()))
+                .then(|| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .flatten()
+        };
+        let mut all = false;
+        let mut pairs = Vec::new();
+        for r in roots {
+            for fd in fusor_dirs {
+                let fd = lower(&normalize(fd));
+                let r = lower(&normalize(r));
+                all |= d.starts_with(&fd);
+                let (rel, root) = match d.strip_prefix(&r) {
+                    Ok(rel) => (rel.to_path_buf(), None),
+                    Err(_) => (d.clone(), name_in_d(&r)),
+                };
+                let comps: Vec<String> = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect();
+                pairs.push(NamesPair {
+                    fusor: name_in_d(&fd),
+                    root,
+                    dirs: dirs_protected(&comps),
+                    in_config: comps.last().is_some_and(|c| c == ".config"),
+                });
+            }
+        }
+        let mut hook_names = Vec::new();
+        for h in hooks {
+            let h = lower(h);
+            all |= d.starts_with(&h);
+            hook_names.extend(name_in_d(&h));
+        }
+        Some(Self {
+            all,
+            pairs,
+            hooks: hook_names,
+        })
     }
-    if comps.windows(2).any(|w| w[0] == ".config" && w[1] == "git") {
-        return true;
+
+    /// [`names_protected`] of the entry `name`; `None` when the name is not ASCII.
+    pub(crate) fn protects(&self, name: &std::ffi::OsStr) -> Option<bool> {
+        if self.all {
+            return Some(true);
+        }
+        let n = name.to_str().filter(|n| n.is_ascii())?.to_ascii_lowercase();
+        Some(
+            self.hooks.contains(&n)
+                || self.pairs.iter().any(|p| {
+                    p.fusor.as_ref() == Some(&n)
+                        || (p.root.as_ref() != Some(&n)
+                            && (p.dirs
+                                || (p.in_config && n == "git")
+                                || PROTECTED_DIRS.contains(&n.as_str())
+                                || protected_file(&n)))
+                }),
+        )
     }
-    comps.last().is_some_and(|f| {
-        PROTECTED_FILES.contains(&f.as_str())
-            || f.starts_with(".lefthook")
-            || f.starts_with("lefthook")
-    })
 }
 
 /// `p` without `.` and `..` components. `..` at the root stays at the root.
@@ -801,12 +935,173 @@ pub fn resolve_links(p: &Path) -> Option<PathBuf> {
     walk_links(p).real
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The file-system calls this thread's path checks have made, so a test can pin what
+    /// a check costs without timing it.
+    pub(crate) static FS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The whole paths [`names_protected`] has read, whose cost grows with their length.
+    pub(crate) static WHOLE_NAME_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    /// The path components this thread's file-system calls have passed to the kernel
+    /// ([`path_work`]).
+    static PATH_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The path components this thread's metered file-system calls have passed so far. The
+/// kernel walks each component of a path it is given, so this, not the count of calls,
+/// grows with a path's depth; the protected check charges it against its bound (Task 12b
+/// review round 2).
+pub(crate) fn path_work() -> usize {
+    PATH_WORK.with(std::cell::Cell::get)
+}
+
+/// Meters one file-system call on `p`: the components the kernel walks for it.
+pub(crate) fn count_fs_call(p: &Path) {
+    #[cfg(test)]
+    FS_CALLS.with(|c| c.set(c.get() + 1));
+    let walked = p.components().count().max(1);
+    PATH_WORK.with(|w| w.set(w.get().saturating_add(walked)));
+}
+
+/// `std::fs::symlink_metadata`, metered.
+pub(crate) fn lstat(p: &Path) -> std::io::Result<std::fs::Metadata> {
+    count_fs_call(p);
+    std::fs::symlink_metadata(p)
+}
+
 /// What resolving a path's links found.
 struct Walk {
     /// The path with every link resolved, or `None` for a loop or an unreadable link.
     real: Option<PathBuf>,
     /// Some link on the way had a target with a `..` segment.
     parent_target: bool,
+}
+
+/// A path resolved once, as [`forms`], [`has_unresolved_link`] and [`in_git_dir`] would
+/// read it, so a check of each entry below it costs at most a couple of file-system
+/// calls rather than a walk of the whole path (Task 12b review round 2). Its calls are
+/// metered ([`path_work`]).
+pub(crate) struct Place {
+    /// The path as given, joined but not normalized.
+    written: PathBuf,
+    lexical: PathBuf,
+    /// With its links resolved; `None` for a loop or an unreadable link.
+    real: Option<PathBuf>,
+    /// Some link on the way had a target with a `..` segment.
+    parent_target: bool,
+    /// For each of [`Self::forms`], whether a directory above it looks like a git
+    /// directory.
+    above: Vec<bool>,
+    /// For each form, whether it looks like a git directory itself: read when an entry
+    /// below it is first resolved.
+    is_git: std::cell::OnceCell<Vec<bool>>,
+    /// For each form, what its path says of its entries' names, read when an entry below
+    /// it is first judged ([`Self::names_below`]).
+    names: std::cell::OnceCell<Vec<Option<NamesBelow>>>,
+    /// What [`names_protected`] says of this place, when its directory's
+    /// [`NamesBelow`] told.
+    pub(crate) names_hit: Option<bool>,
+}
+
+impl Place {
+    /// `p` resolved.
+    pub(crate) fn new(p: &Path) -> Self {
+        let walk = walk_links(p);
+        let mut place = Self {
+            written: p.to_path_buf(),
+            lexical: normalize(p),
+            real: walk.real,
+            parent_target: walk.parent_target,
+            above: Vec::new(),
+            is_git: std::cell::OnceCell::new(),
+            names: std::cell::OnceCell::new(),
+            names_hit: None,
+        };
+        if !place.unresolved() {
+            place.above = place
+                .forms()
+                .iter()
+                .map(|f| f.ancestors().skip(1).any(looks_like_git_dir))
+                .collect();
+        }
+        place
+    }
+
+    pub(crate) fn written(&self) -> &Path {
+        &self.written
+    }
+
+    /// As [`has_unresolved_link`].
+    pub(crate) fn unresolved(&self) -> bool {
+        self.real.is_none() || self.parent_target
+    }
+
+    /// As [`forms`].
+    pub(crate) fn forms(&self) -> Vec<PathBuf> {
+        let mut out = vec![self.lexical.clone()];
+        if let Some(real) = &self.real
+            && *real != self.lexical
+        {
+            out.push(real.clone());
+        }
+        out
+    }
+
+    /// [`NamesBelow`] of each of its forms, made by `make` the first time.
+    pub(crate) fn names_below(
+        &self,
+        make: impl Fn(&Path) -> Option<NamesBelow>,
+    ) -> &[Option<NamesBelow>] {
+        self.names
+            .get_or_init(|| self.forms().iter().map(|f| make(f)).collect())
+    }
+
+    /// As [`in_git_dir`] of the form `f`, which is `self.forms()[i]`.
+    pub(crate) fn in_git_dir(&self, i: usize, f: &Path) -> bool {
+        self.above.get(i).copied().unwrap_or(true) || git_dir_name(f)
+    }
+
+    /// The entry `name` (one plain component) below `self`; `link` says whether it is a
+    /// symlink, when its directory listing told. `None` when it is a link: where it leads
+    /// is not known from `self`, and [`Self::new`] resolves it.
+    pub(crate) fn child(&self, name: &std::ffi::OsStr, link: Option<bool>) -> Option<Self> {
+        let place = |above| Self {
+            written: self.written.join(name),
+            lexical: self.lexical.join(name),
+            real: self.real.as_ref().map(|r| r.join(name)),
+            parent_target: self.parent_target,
+            above,
+            is_git: std::cell::OnceCell::new(),
+            names: std::cell::OnceCell::new(),
+            names_hit: None,
+        };
+        // Below a link that cannot be resolved nothing is read: the entry is unresolved
+        // too.
+        if self.unresolved() {
+            return Some(place(Vec::new()));
+        }
+        let link = link.unwrap_or_else(|| {
+            self.real
+                .as_ref()
+                .is_some_and(|r| lstat(&r.join(name)).is_ok_and(|m| m.file_type().is_symlink()))
+        });
+        if link {
+            return None;
+        }
+        let is_git = self
+            .is_git
+            .get_or_init(|| self.forms().iter().map(|f| looks_like_git_dir(f)).collect());
+        let above = self
+            .above
+            .iter()
+            .zip(is_git)
+            .map(|(&above, &is_git)| above || is_git)
+            .collect();
+        Some(place(above))
+    }
 }
 
 /// `p` resolved one component at a time as the kernel would: each symlink is read and its
@@ -831,8 +1126,9 @@ fn walk_links(p: &Path) -> Walk {
             continue;
         }
         let next = real.join(&c);
-        if std::fs::symlink_metadata(&next).is_ok_and(|m| m.file_type().is_symlink()) {
+        if lstat(&next).is_ok_and(|m| m.file_type().is_symlink()) {
             hops += 1;
+            count_fs_call(&next);
             let target = match std::fs::read_link(&next) {
                 Ok(target) if hops <= 40 => target,
                 _ => {
@@ -1298,7 +1594,7 @@ pub(crate) fn hooks_paths(project_root: &Path, home: &Path) -> Vec<PathBuf> {
 /// any kind (a file or a symlink, dangling included) beside any of `objects`, `refs`,
 /// `commondir` or `gitdir` (any kind, links included).
 pub(crate) fn looks_like_git_dir(dir: &Path) -> bool {
-    let exists = |name: &str| std::fs::symlink_metadata(dir.join(name)).is_ok();
+    let exists = |name: &str| lstat(&dir.join(name)).is_ok();
     exists("HEAD")
         && ["objects", "refs", "commondir", "gitdir"]
             .iter()
@@ -1320,12 +1616,20 @@ const GIT_DIR_FILES: &[&str] = &[
 /// `commondir`, `gitdir`, `config.worktree` or `packed-refs` anywhere, a `config` beside
 /// a `HEAD`, `objects` or `refs` entry, or anything under a directory that looks like a git directory. git
 /// discovers such a directory and runs what its config names (`core.fsmonitor`, hooks).
+/// The protected check reads it through [`Place::in_git_dir`]; this whole-path form is
+/// what that is tested against.
+#[cfg(test)]
 pub(crate) fn in_git_dir(path: &Path) -> bool {
+    git_dir_name(path) || path.ancestors().skip(1).any(looks_like_git_dir)
+}
+
+/// The part of [`in_git_dir`] the path's name and its directory's entries decide.
+fn git_dir_name(path: &Path) -> bool {
     // A `HEAD` entry, or `objects`/`refs`, beside it: the rest can be written next.
     let has_head = |d: &Path| {
         ["HEAD", "objects", "refs"]
             .iter()
-            .any(|n| std::fs::symlink_metadata(d.join(n)).is_ok())
+            .any(|n| lstat(&d.join(n)).is_ok())
     };
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
     if name.as_deref().is_some_and(|n| {
@@ -1335,12 +1639,8 @@ pub(crate) fn in_git_dir(path: &Path) -> bool {
     }) {
         return true;
     }
-    if name.is_some_and(|n| fold_forms(&n).iter().any(|f| f == "config"))
+    name.is_some_and(|n| fold_forms(&n).iter().any(|f| f == "config"))
         && path.parent().is_some_and(has_head)
-    {
-        return true;
-    }
-    path.ancestors().skip(1).any(looks_like_git_dir)
 }
 
 /// Whether git, run in `dir`, would treat it as a repository it was not meant to find: a
@@ -1372,6 +1672,168 @@ pub(crate) fn configured_remotes(project_root: &Path) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    // Task 12b review round 2: an entry resolved from its directory's [`Place`] reads as
+    // the whole-path functions read it, through links, loops, `..` targets and git
+    // directories alike.
+    #[test]
+    fn a_place_entry_reads_as_its_whole_path() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        std::fs::create_dir_all(t.join("a/b")).unwrap();
+        std::fs::create_dir_all(t.join("g/objects")).unwrap();
+        std::fs::write(t.join("g/HEAD"), "").unwrap();
+        std::fs::create_dir_all(t.join("g/sub")).unwrap();
+        std::fs::create_dir_all(t.join("h")).unwrap();
+        std::fs::write(t.join("h/HEAD"), "").unwrap();
+        symlink(t.join("a"), t.join("to_a")).unwrap();
+        symlink("../a", t.join("a/b/up")).unwrap();
+        symlink("loop", t.join("loop")).unwrap();
+        symlink(t.join("g"), t.join("to_g")).unwrap();
+        for d in [
+            t,
+            &t.join("a"),
+            &t.join("a/b"),
+            &t.join("g"),
+            &t.join("g/sub"),
+            &t.join("h"),
+        ] {
+            for n in ["config", "HEAD"] {
+                let _ = std::fs::write(d.join(n), "");
+            }
+        }
+        let dirs = [
+            "", "a", "a/b", "to_a", "to_a/b", "a/b/up", "loop", "g", "g/sub", "to_g", "to_g/sub",
+            "h", "a/../g", "missing",
+        ];
+        let names = [
+            "a", "b", "up", "to_a", "loop", "config", "HEAD", "sub", "objects", "missing", "g",
+        ];
+        for d in dirs {
+            let dir = t.join(d);
+            let place = super::Place::new(&dir);
+            for n in names {
+                let path = dir.join(n);
+                let name = std::ffi::OsStr::new(n);
+                let entry = place
+                    .child(name, None)
+                    .unwrap_or_else(|| super::Place::new(&path));
+                let forms = super::forms(&path);
+                assert_eq!(entry.forms(), forms, "{d}/{n}");
+                assert_eq!(
+                    entry.unresolved(),
+                    super::has_unresolved_link(&path),
+                    "{d}/{n}"
+                );
+                if !entry.unresolved() {
+                    for (i, f) in forms.iter().enumerate() {
+                        assert_eq!(
+                            entry.in_git_dir(i, f),
+                            super::in_git_dir(f),
+                            "{d}/{n}: {f:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Task 12b review round 2: a directory's `NamesBelow` judges each entry by its name as
+    // `names_protected` judges the entry's whole path.
+    #[test]
+    fn names_below_a_directory_read_as_the_whole_path() {
+        let paths = |ps: &[&str]| ps.iter().map(std::path::PathBuf::from).collect::<Vec<_>>();
+        let dirs = [
+            "/",
+            "/r",
+            "/R",
+            "/r/a",
+            "/r/A",
+            "/r/.config",
+            "/r/a/.Config",
+            "/r/.git",
+            "/r/a/.vscode/x",
+            "/h",
+            "/h/.fusor",
+            "/h/.fusor/x",
+            "/h/hooks",
+            "/h/hooks/x",
+            "/other",
+            "/other/.config",
+            "/r/lefthook.yml",
+            "/r/a/git",
+        ];
+        let names = [
+            "a",
+            "A",
+            "git",
+            "GIT",
+            ".git",
+            ".vscode",
+            ".fusor",
+            "hooks",
+            "r",
+            "R",
+            "h",
+            ".config",
+            ".fusorignore",
+            "lefthook-x",
+            ".Lefthook.yml",
+            "x",
+            "HOOKS",
+            ".envrc",
+            "other",
+        ];
+        let root_sets = [
+            paths(&["/r"]),
+            paths(&["/r", "/R"]),
+            paths(&["/r/a"]),
+            paths(&["/"]),
+            paths(&["/r/.vscode", "/other"]),
+            paths(&["/r/.vscode"]),
+        ];
+        let fusor_sets = [
+            paths(&["/h/.fusor"]),
+            paths(&["/r/.fusor", "/h/.FUSOR"]),
+            paths(&["/r/a"]),
+        ];
+        let hook_sets = [
+            paths(&[]),
+            paths(&["/h/hooks"]),
+            paths(&["/r/a", "/other/x"]),
+            paths(&["/r/a/git"]),
+        ];
+        let mut hits = 0;
+        for d in dirs {
+            for roots in &root_sets {
+                for fusor in &fusor_sets {
+                    for hooks in &hook_sets {
+                        let below = super::NamesBelow::new(Path::new(d), roots, fusor, hooks)
+                            .expect("an ASCII directory");
+                        for n in names {
+                            let whole =
+                                super::names_protected(&Path::new(d).join(n), roots, fusor, hooks);
+                            hits += usize::from(whole);
+                            assert_eq!(
+                                below.protects(std::ffi::OsStr::new(n)),
+                                Some(whole),
+                                "{d} / {n}, roots {roots:?}, fusor {fusor:?}, hooks {hooks:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // Both answers are well represented.
+        let all = dirs.len() * names.len() * root_sets.len() * fusor_sets.len() * hook_sets.len();
+        assert!(hits > all / 10 && hits < all * 9 / 10, "{hits} of {all}");
+        // A path that is not ASCII is checked in full.
+        let roots = paths(&["/r"]);
+        assert!(super::NamesBelow::new(Path::new("/r/caf\u{e9}"), &roots, &roots, &[]).is_none());
+        let below = super::NamesBelow::new(Path::new("/r"), &roots, &paths(&["/h"]), &[]).unwrap();
+        assert_eq!(below.protects(std::ffi::OsStr::new("\u{212a}")), None);
+    }
+
     #[test]
     fn every_home_secret_path_is_a_secret_path() {
         let home = Path::new("/home/u");

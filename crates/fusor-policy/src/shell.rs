@@ -3,8 +3,10 @@
 //! Written for Fusor rather than vendored: Codex's parser (`codex-rs/shell-command/src/bash.rs`)
 //! accepts only plain word sequences and rejects everything else, while this policy has to
 //! descend into subshells, substitutions and control-flow bodies and keep redirects and
-//! assignments. Whatever this module cannot model is `Unparseable`, which the policy turns
-//! into Ask.
+//! assignments. Whatever this module cannot model is marked on a command of its own
+//! ([`SimpleCommand::refused`]) and the walk goes on, so the policy asks a person for the
+//! line and still judges every command it could read; [`split_commands`] turns the mark
+//! into `Unparseable` for callers that need the whole line.
 
 use std::fmt;
 
@@ -62,6 +64,10 @@ pub struct SimpleCommand {
     /// It stands for the backtick commands of an unquoted heredoc body: the heredoc as it
     /// is written on its command's line (`cat <<EOF`), so a message can name it.
     pub heredoc: Option<String>,
+    /// It stands for a construct the parser refused, and why: what that construct runs is
+    /// not known, so the line needs a person. The rest of the line is still read and
+    /// judged, so a deny beside the construct still decides the line (Task 12b).
+    pub refused: Option<String>,
 }
 
 /// Where a command sits in one and-or list (`a && b || c`): which list, which element
@@ -144,10 +150,13 @@ const MAX_NESTING: usize = 4;
 /// control-flow and function bodies, and the scripts given to `sh -c` and `eval`.
 /// Process substitution, parse errors and dangling operators are `Unparseable`.
 /// A command whose nested script cannot be parsed or judged is `Unparseable` too, as it
-/// always was for every caller (PR #50 review, Greptile round 4): only the deny-rule path
-/// reads such a command, through [`split_commands_marked`].
+/// always was for every caller (PR #50 review, Greptile round 4): only the policy's own
+/// walk reads such a line, through [`split_commands_marked`].
 pub fn split_commands(cmd: &str) -> Result<Vec<SimpleCommand>, Unparseable> {
     let cmds = split_commands_marked(cmd)?;
+    if let Some(why) = cmds.iter().find_map(|c| c.refused.clone()) {
+        return Err(unparseable(why));
+    }
     if let Some(c) = cmds
         .iter()
         .find(|c| c.unparsed_script.is_some() || c.unjudged)
@@ -176,7 +185,9 @@ pub(crate) const SUBSCRIPT_CODE: &str =
 
 /// [`split_commands`], but a command whose nested script cannot be parsed is kept and
 /// marked ([`SimpleCommand::unparsed_script`], [`SimpleCommand::unjudged`]), so deny
-/// rules still judge it as written. For the deny-rule path only.
+/// rules still judge it as written, and a construct the parser refuses is a command of
+/// its own ([`SimpleCommand::refused`]) beside the commands it could read. `Err` only when
+/// nothing can be read at all. For the policy's own walk only.
 pub(crate) fn split_commands_marked(cmd: &str) -> Result<Vec<SimpleCommand>, Unparseable> {
     split_nested(
         cmd,
@@ -235,16 +246,19 @@ fn split_nested(
     if depth > MAX_NESTING {
         return Err(unparseable("shell scripts are nested too deeply"));
     }
-    check_continuations(cmd)?;
+    // Refusals of the whole script: each is marked, and the script is still read as
+    // tree-sitter reads it, so the commands it finds are judged too (Task 12b).
+    let mut refusals: Vec<String> = Vec::new();
+    if let Err(e) = check_continuations(cmd) {
+        refusals.push(e.reason);
+    }
     // tree-sitter and Bash disagree on where CR, vertical tab and the like end a word or
     // a line, so only newline and tab are accepted.
     if let Some(b) = cmd
         .bytes()
         .find(|&b| b.is_ascii_control() && b != b'\n' && b != b'\t')
     {
-        return Err(unparseable(format!(
-            "the command holds the control character 0x{b:02x}"
-        )));
+        refusals.push(format!("the command holds the control character 0x{b:02x}"));
     }
     let mut parser = Parser::new();
     parser
@@ -255,9 +269,7 @@ fn split_nested(
         .ok_or_else(|| unparseable("the parser gave up"))?;
     let root = tree.root_node();
     if root.has_error() {
-        return Err(unparseable(
-            "the command does not parse (a syntax error or dangling operator)",
-        ));
+        refusals.push("the command does not parse (a syntax error or dangling operator)".into());
     }
     let mut walker = Walker {
         src: cmd,
@@ -273,6 +285,10 @@ fn split_nested(
         defines: Vec::new(),
         places: places(root),
     };
+    // Marked first, so the reason given is the script's own.
+    for why in refusals {
+        walker.refuse(why);
+    }
     walker.walk(root, &[])?;
     budget.walked = walker.next_shell;
     budget.lists = walker.next_list;
@@ -282,22 +298,20 @@ fn split_nested(
         match walker.out.last_mut() {
             Some(c) => c.defines.append(&mut walker.defines),
             None => {
-                return Err(unparseable(
-                    "a function definition with no simple command in or after it",
-                ));
+                walker.refuse("a function definition with no simple command in or after it");
             }
         }
     }
     if walker.evaluates && walker.code_text {
         // Arithmetic, `[[ ]]`, subscripts and `${x@P}` evaluate variable values as code,
         // so quoted text that looks like a substitution could run.
-        return Err(unparseable(
+        walker.refuse(
             "quoted text containing `$(`, `${` or a backtick meets an expression Bash evaluates",
-        ));
+        );
     }
     let mut out = Vec::with_capacity(walker.out.len());
     for c in walker.out {
-        push_with_children(c, depth, &mut out, budget)?;
+        push_with_children(c, depth, &mut out, budget);
     }
     Ok(out)
 }
@@ -306,17 +320,21 @@ fn split_nested(
 const MAX_SCRIPTS: usize = 8;
 
 /// Pushes `c`, then the commands it runs: a nested shell script, or the command after
-/// `find -exec` and the like or `fd -x`.
+/// `find -exec` and the like or `fd -x`. Past the nesting bound, `c` is pushed refused,
+/// without the commands it runs, so the rest of the line is still judged.
 fn push_with_children(
     c: SimpleCommand,
     depth: usize,
     out: &mut Vec<SimpleCommand>,
     budget: &mut Budget,
-) -> Result<(), Unparseable> {
-    if depth > MAX_NESTING {
-        return Err(unparseable("commands are nested too deeply"));
-    }
+) {
     let mut c = c;
+    if depth > MAX_NESTING {
+        c.refused
+            .get_or_insert_with(|| "commands are nested too deeply".to_owned());
+        out.push(c);
+        return;
+    }
     let (mut nested, unread) = nested_scripts(&c.argv);
     nested.extend(
         std::mem::take(&mut c.substitutions)
@@ -353,13 +371,21 @@ fn push_with_children(
     // A script `eval` or `trap` runs is in the command's own shell, so a `cd` there moves
     // it; any other script runs in a shell of its own, under the command's.
     let mut parsed: Vec<(Vec<SimpleCommand>, Runs)> = Vec::new();
+    // A script with a refused construct marks the command as one that does not parse
+    // did, and its commands are judged as well.
+    let refused = |cmds: &[SimpleCommand]| cmds.iter().find_map(|n| n.refused.clone());
     for (script, runs) in &nested {
         if !budget.take() {
             c.unjudged = true;
             break;
         }
         match split_nested(script, depth + 1, budget) {
-            Ok(cmds) => parsed.push((cmds, *runs)),
+            Ok(cmds) => {
+                if let Some(why) = refused(&cmds) {
+                    c.unparsed_script.get_or_insert(why);
+                }
+                parsed.push((cmds, *runs));
+            }
             Err(e) => {
                 c.unparsed_script.get_or_insert(e.reason);
             }
@@ -371,7 +397,10 @@ fn push_with_children(
             break;
         }
         match split_nested(&script, depth + 1, budget) {
-            Ok(cmds) => parsed.push((cmds, runs)),
+            Ok(cmds) => {
+                c.unjudged |= refused(&cmds).is_some();
+                parsed.push((cmds, runs));
+            }
             Err(_) => c.unjudged = true,
         }
     }
@@ -419,9 +448,8 @@ fn push_with_children(
             depth + 1,
             out,
             budget,
-        )?;
+        );
     }
-    Ok(())
 }
 
 /// The commands `find -exec|-execdir|-ok|-okdir CMD ... ;|+` and `fd -x|-X CMD ...` run.
@@ -1245,13 +1273,46 @@ impl<'s> Walker<'s> {
         }
         self.repeating += usize::from(repeats);
         self.detaching += usize::from(detaches);
-        let walked = self.walk_node(node, redirects);
+        // A construct that cannot be read is marked where it stands and the walk goes on,
+        // so a doubt never hides the rest of the line (Task 12b).
+        let walked = self
+            .walk_node(node, redirects)
+            .or_else(|e| self.refused_node(node, e));
         self.repeating -= usize::from(repeats);
         self.detaching -= usize::from(detaches);
         if new_shell {
             self.shell.pop();
         }
         walked
+    }
+
+    /// Marks a construct `walk_node` refused, in the shell and lists it stands in. A `#`
+    /// that tree-sitter reads as a comment but Bash as part of a word leaves the rest of
+    /// its line to Bash as more of the command line, so that text is read as a script of
+    /// its own.
+    fn refused_node(&mut self, node: Node, e: Unparseable) -> Result<(), Unparseable> {
+        let substitutions = if node.kind() == "comment" {
+            let rest = self.text(node).strip_prefix('#').unwrap_or_default();
+            vec![rest.to_owned()]
+        } else {
+            Vec::new()
+        };
+        self.push(SimpleCommand {
+            non_literal: true,
+            refused: Some(e.reason),
+            substitutions,
+            ..Default::default()
+        });
+        Ok(())
+    }
+
+    /// Marks a refusal of the whole script.
+    fn refuse(&mut self, why: impl Into<String>) {
+        self.push(SimpleCommand {
+            non_literal: true,
+            refused: Some(why.into()),
+            ..Default::default()
+        });
     }
 
     fn walk_node(&mut self, node: Node, redirects: &[Redirect]) -> Result<(), Unparseable> {
@@ -3419,5 +3480,22 @@ mod tests {
                 assert!(candidates.contains(&&argv[k..]), "{line}: head {k}");
             }
         }
+    }
+
+    /// A refused construct in a script handed to a shell marks that command as one whose
+    /// script does not parse, and the script's commands are still read beside the mark
+    /// (Task 12b).
+    #[test]
+    fn a_refused_construct_in_a_nested_script_marks_its_command() {
+        let cmds = super::split_commands_marked("bash -c 'cat a; diff <(true) b'").unwrap();
+        assert!(
+            cmds[0]
+                .unparsed_script
+                .as_deref()
+                .is_some_and(|w| w.contains("process substitution")),
+            "{cmds:?}"
+        );
+        assert!(cmds.iter().any(|c| c.argv == ["cat", "a"]), "{cmds:?}");
+        assert!(cmds.iter().any(|c| c.refused.is_some()), "{cmds:?}");
     }
 }

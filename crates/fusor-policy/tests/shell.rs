@@ -133,6 +133,39 @@ fn dangling_operator_is_unparseable() {
     }
 }
 
+/// The policy's own walk marks a refused construct and reads on (Task 12b); every other
+/// caller still gets the whole line refused, with the construct's reason, wherever it
+/// stands on the line.
+#[test]
+fn a_refused_construct_still_refuses_the_whole_split() {
+    for (construct, why) in [
+        ("diff <(true) ok.txt", "process substitution"),
+        ("echo ${x:-`a`}", "parameter expansion"),
+        ("cat <<A <<B\nx\nA\ny\nB", "does not parse"),
+        ("tr\\\nap x", "backslash-newline"),
+        ("echo a\u{b}b", "control character"),
+        ("echo \\ #x", "escaped blank"),
+        ("echo '$(id)' $((1+2))", "quoted text"),
+        (
+            "find . -exec find . -exec find . -exec find . -exec find . -exec find . -exec ls {} + {} + {} + {} + {} + {} +",
+            "nested too deeply",
+        ),
+    ] {
+        let mut lines = vec![
+            construct.to_owned(),
+            format!("cat a; {construct}"),
+            format!("echo $({construct}\n) && ls"),
+        ];
+        if !construct.contains('\'') {
+            lines.push(format!("bash -c '{construct}'"));
+        }
+        for line in lines {
+            let e = split_commands(&line).unwrap_err();
+            assert!(e.reason.contains(why), "{line:?}: {e}");
+        }
+    }
+}
+
 #[test]
 fn code_text_in_quotes_with_arithmetic_is_unparseable() {
     // The literal text becomes code once arithmetic evaluates `$x`.
