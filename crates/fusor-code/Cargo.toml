@@ -23,6 +23,7 @@ fusor-secrets.workspace = true
 fusor-store.workspace = true
 fusor-supervisor.workspace = true
 fusor-tools.workspace = true
+fusor-tui.workspace = true
 rust_decimal.workspace = true
 secrecy.workspace = true
 serde_json.workspace = true

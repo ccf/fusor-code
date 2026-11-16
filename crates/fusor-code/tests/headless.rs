@@ -40,16 +40,6 @@ fn p_without_land_flag_exits_2() {
 }
 
 #[test]
-fn bare_fusor_points_to_m1_and_exits_2() {
-    let env = Env::new();
-    let out = env.fusor().output().unwrap();
-    assert_eq!(out.status.code(), Some(2), "{out:?}");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("M1"), "{stderr}");
-    assert!(stderr.contains("-p"), "{stderr}");
-}
-
-#[test]
 fn text_output_prints_the_final_message() {
     let env = Env::new();
     env.respond(end_turn("hello there", usage(10, 0, 0, 5)));

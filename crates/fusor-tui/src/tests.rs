@@ -1,0 +1,426 @@
+//! The chat driven by keys on a test terminal, with a scripted provider.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use fusor_agent::{FakeProvider, HeldProvider, ScriptedTurn, SpendMeter};
+use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
+use fusor_protocol::{
+    AgentRole, CacheTtl, ContentBlock, Effort, LogEvent, Message, ModelRef, ProviderId, Role,
+    SessionOutcome, StopReason, Usage,
+};
+use fusor_provider::pricing::{ModelPrice, PriceTable, Rates};
+use fusor_provider::retry::{FakeClock, RetryPolicy};
+use fusor_provider::{Provider, ProviderError};
+use fusor_secrets::{KnownSecrets, Scanner};
+use fusor_store::SessionStore;
+use fusor_tools::{ProcessGroups, ToolRegistry};
+use ratatui::backend::TestBackend;
+use rust_decimal::Decimal;
+use serde_json::{Map, json};
+use tempfile::TempDir;
+
+use super::*;
+
+const MODEL: &str = "claude-opus-5-5";
+
+struct Env {
+    _tmp: TempDir,
+    base: PathBuf,
+    root: PathBuf,
+    store: Arc<SessionStore>,
+}
+
+fn env() -> Env {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(tmp.path()).unwrap();
+    let root = base.join("project");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::create_dir_all(base.join("home")).unwrap();
+    let store = Arc::new(SessionStore::open(&base.join("fusor")).unwrap());
+    Env {
+        _tmp: tmp,
+        base,
+        root,
+        store,
+    }
+}
+
+fn prices() -> PriceTable {
+    let d = |s: &str| s.parse::<Decimal>().unwrap();
+    let base = Rates {
+        input: d("5"),
+        output: d("25"),
+        cache_read: d("0.5"),
+        cache_write_5m: d("6.25"),
+        cache_write_1h: d("10"),
+    };
+    PriceTable {
+        as_of: chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
+        source: "test".into(),
+        models: BTreeMap::from([(
+            MODEL.to_owned(),
+            ModelPrice {
+                base,
+                long_prompt: None,
+            },
+        )]),
+    }
+}
+
+fn launch(e: &Env, provider: Arc<dyn Provider>, scanner: Option<Arc<Scanner>>) -> TuiLaunch {
+    let (approver, requests) = fusor_agent::ChannelApprover::new();
+    let deps = SessionDeps {
+        provider,
+        tools: ToolRegistry::m0_default(),
+        // Attended, as the interactive launch builds it.
+        policy: Policy::new(
+            PermissionMode::Default,
+            false,
+            &e.root,
+            &e.base.join("home"),
+            &e.base.join("fusor"),
+        ),
+        store: e.store.clone(),
+        prices: prices(),
+        instructions: vec![],
+        on_demand: None,
+        groups: Arc::new(ProcessGroups::new()),
+        clock: Arc::new(FakeClock::new()),
+        cwd: e.root.clone(),
+        project_root: e.root.clone(),
+        session: None,
+        approver: Arc::new(approver),
+        overlay: Arc::new(PolicyOverlay::new()),
+        inbox: None,
+        meter: Arc::new(SpendMeter::new(None, None)),
+        task: None,
+        parent_env: None,
+        timeout_cap: None,
+        system: None,
+        stored: None,
+        nonces: None,
+        on_demand_fs: None,
+        task_mark: None,
+        scanner,
+        live: None,
+    };
+    let cfg = LeadConfig {
+        model: ModelRef {
+            provider: ProviderId::Anthropic,
+            model: MODEL.into(),
+        },
+        effort: Effort::Medium,
+        max_tokens: LeadConfig::DEFAULT_MAX_TOKENS,
+        cache_ttl: CacheTtl::OneHour,
+        max_turns: None,
+        budget_usd: None,
+        retry: RetryPolicy::default(),
+        cap_chars: 30_000,
+        final_tool: None,
+        role: AgentRole::Lead,
+        delegation: false,
+    };
+    TuiLaunch {
+        deps,
+        cfg,
+        requests: Some(requests),
+        sup: None,
+        cancel: CancellationToken::new(),
+        text: TuiText {
+            describe: |o| format!("{o:?}"),
+            exit_code: |o| match o {
+                TurnOutcome::Completed { .. } => 0,
+                _ => 1,
+            },
+        },
+    }
+}
+
+fn chat(launch: TuiLaunch) -> Chat<TestBackend> {
+    match Chat::start(launch, TestBackend::new(80, 30), false) {
+        Ok(c) => c,
+        Err((code, msg)) => panic!("start failed ({code}): {msg}"),
+    }
+}
+
+fn text(s: &str) -> ContentBlock {
+    ContentBlock::Text {
+        text: s.into(),
+        extra: Map::new(),
+    }
+}
+
+fn turn(blocks: Vec<ContentBlock>, stop: StopReason) -> Result<ScriptedTurn, ProviderError> {
+    Ok(ScriptedTurn {
+        message: Message {
+            role: Role::Assistant,
+            content: blocks,
+        },
+        usage: Usage {
+            input: 100,
+            output: 10,
+            ..Usage::default()
+        },
+        stop,
+    })
+}
+
+fn end(s: &str) -> Result<ScriptedTurn, ProviderError> {
+    turn(vec![text(s)], StopReason::EndTurn)
+}
+
+fn rows(buf: &ratatui::buffer::Buffer) -> Vec<String> {
+    let w = usize::from(buf.area.width);
+    buf.content()
+        .chunks(w)
+        .map(|r| {
+            r.iter()
+                .map(|c| c.symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .collect()
+}
+
+impl Chat<TestBackend> {
+    fn type_str(&mut self, s: &str) {
+        for c in s.chars() {
+            self.on_event(Event::Key(KeyEvent::new(
+                KeyCode::Char(c),
+                KeyModifiers::NONE,
+            )));
+        }
+    }
+
+    fn send(&mut self, s: &str) {
+        self.type_str(s);
+        self.on_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        self.draw().unwrap();
+    }
+
+    /// Applies the session's live events, drawing after each, until `done` holds.
+    async fn pump_until(&mut self, done: impl Fn(&mut Self) -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            self.draw().unwrap();
+            if done(self) {
+                return;
+            }
+            match tokio::time::timeout_at(deadline, self.live.recv()).await {
+                Ok(Some(ev)) => self.app.on_live(ev),
+                Ok(None) => panic!("the session ended first:\n{}", self.screen()),
+                Err(_) => panic!("timed out:\n{}", self.screen()),
+            }
+        }
+    }
+
+    async fn idle(&mut self) {
+        self.pump_until(|c| !c.app.busy).await;
+    }
+
+    /// The rows above the live region, the scrollback's included.
+    fn committed(&mut self) -> Vec<String> {
+        let top = usize::from(self.term.get_frame().area().y);
+        let backend = self.term.backend();
+        let mut out = rows(backend.scrollback());
+        out.extend(rows(backend.buffer()).into_iter().take(top));
+        out
+    }
+
+    fn live_region(&mut self) -> String {
+        let top = usize::from(self.term.get_frame().area().y);
+        rows(self.term.backend().buffer())[top..].join("\n")
+    }
+
+    fn screen(&mut self) -> String {
+        let mut all = self.committed().join("\n");
+        all.push_str("\n----\n");
+        all.push_str(&self.live_region());
+        all
+    }
+
+    /// Quits and runs the chat to its end.
+    async fn quit(mut self) -> Ended {
+        self.send("/quit");
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            self.run_loop(futures::stream::pending()),
+        )
+        .await
+        .expect("the session ends after /quit")
+    }
+}
+
+fn has(lines: &[String], s: &str) -> bool {
+    lines.iter().any(|l| l.contains(s))
+}
+
+#[tokio::test]
+async fn typed_prompt_streams_the_answer() {
+    let e = env();
+    let held = Arc::new(HeldProvider::new(vec![end(
+        "Hello there!\nHow can I help?",
+    )]));
+    let mut c = chat(launch(&e, held.clone(), None));
+    c.send("hello");
+    assert!(has(&c.committed(), "› hello"), "{}", c.screen());
+    // The first line is on screen while the rest is still to come.
+    c.pump_until(|c| has(&c.committed(), "Hello there!")).await;
+    assert!(!c.screen().contains("How can I help?"));
+    assert!(c.live_region().contains("working"), "{}", c.screen());
+    held.release();
+    c.idle().await;
+    assert!(has(&c.committed(), "How can I help?"), "{}", c.screen());
+    assert!(c.live_region().contains("ready"), "{}", c.screen());
+    assert_eq!(c.quit().await.code, 0);
+}
+
+#[tokio::test]
+async fn partial_line_is_not_committed() {
+    let e = env();
+    let held = Arc::new(HeldProvider::new(vec![end("abc")]));
+    let mut c = chat(launch(&e, held.clone(), None));
+    c.send("hello");
+    c.pump_until(|c| c.live_region().contains("abc")).await;
+    assert!(!has(&c.committed(), "abc"), "{}", c.screen());
+    held.release();
+    c.idle().await;
+    assert!(has(&c.committed(), "abc"), "{}", c.screen());
+    assert!(!c.live_region().contains("abc"), "{}", c.screen());
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn second_prompt_continues_the_same_session() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![
+        end("first answer"),
+        end("second answer"),
+    ]));
+    let mut c = chat(launch(&e, fake.clone(), None));
+    c.send("one");
+    c.idle().await;
+    c.send("two");
+    c.idle().await;
+    let lines = c.committed();
+    assert!(has(&lines, "second answer"), "{}", c.screen());
+    let ended = c.quit().await;
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 2);
+    let second = &reqs[1].messages;
+    assert!(
+        second
+            .iter()
+            .any(|m| m.role == Role::Assistant && m.content.contains(&text("first answer"))),
+        "request 2 holds turn 1: {second:?}"
+    );
+    let last = second.last().unwrap();
+    assert!(
+        last.role == Role::User
+            && last
+                .content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::Text { text, .. } if text.contains("two")))
+    );
+    // One session, from first prompt to quit.
+    let log = e.store.read_log(&ended.id).unwrap();
+    let starts = log
+        .iter()
+        .filter(|r| matches!(r.event, LogEvent::SessionStarted { .. }))
+        .count();
+    let turns = log
+        .iter()
+        .filter(|r| matches!(r.event, LogEvent::ModelTurn { .. }))
+        .count();
+    assert_eq!((starts, turns), (1, 2));
+}
+
+#[tokio::test]
+async fn tool_call_shows_one_row() {
+    let e = env();
+    fs::create_dir_all(e.root.join("src")).unwrap();
+    fs::write(e.root.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    let read = ContentBlock::ToolUse {
+        id: "t1".into(),
+        name: "Read".into(),
+        input: json!({"file_path": "src/lib.rs"}),
+        extra: Map::new(),
+    };
+    let fake = Arc::new(FakeProvider::new(vec![
+        turn(vec![text("Let me look."), read], StopReason::ToolUse),
+        end("done"),
+    ]));
+    let mut c = chat(launch(&e, fake, None));
+    c.send("read it");
+    c.idle().await;
+    let lines = c.committed();
+    let tool: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.contains("Read  src/lib.rs"))
+        .collect();
+    assert_eq!(tool.len(), 1, "{}", c.screen());
+    assert!(tool[0].starts_with("✓ Read  src/lib.rs"), "{}", tool[0]);
+    let order: Vec<usize> = ["Let me look.", "Read  src/lib.rs", "done"]
+        .iter()
+        .map(|s| lines.iter().position(|l| l.contains(s)).unwrap())
+        .collect();
+    assert!(order.is_sorted(), "{}", c.screen());
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn quit_ends_the_session_cleanly() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![end("hi")]));
+    let mut c = chat(launch(&e, fake, None));
+    c.send("hello");
+    c.idle().await;
+    let ended = c.quit().await;
+    assert_eq!(ended.code, 0);
+    let log = e.store.read_log(&ended.id).unwrap();
+    assert_eq!(
+        log.last().map(|r| &r.event),
+        Some(&LogEvent::SessionEnded {
+            outcome: SessionOutcome::Completed
+        })
+    );
+}
+
+#[tokio::test]
+async fn refused_message_stays_in_the_editor() {
+    let e = env();
+    let secret = ["fake-known-", "value-3b9f01aa"].concat();
+    let scanner = Arc::new(Scanner::new(KnownSecrets::from_env(
+        &BTreeMap::from([("MY_SECRET_TOKEN".to_owned(), secret.clone())]),
+        &[],
+    )));
+    let fake = Arc::new(FakeProvider::new(vec![end("never")]));
+    let mut c = chat(launch(&e, fake.clone(), Some(scanner)));
+    let typed = format!("use {secret}");
+    c.send(&typed);
+    assert_eq!(c.app.editor.text(), typed);
+    let screen = c.screen();
+    assert!(
+        screen.contains("not sent:") && screen.contains("MY_SECRET_TOKEN"),
+        "{screen}"
+    );
+    assert!(!c.app.busy);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(fake.requests().is_empty(), "nothing was sent");
+    // Quitting clears nothing it should not: the editor is emptied by hand first.
+    c.on_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(c.app.editor.is_empty());
+    let ended = c.quit().await;
+    assert_eq!((ended.outcome, ended.code), (None, 0));
+}

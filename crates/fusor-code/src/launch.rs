@@ -42,7 +42,6 @@ pub(crate) enum LaunchMode {
     /// `fusor -p`: one prompt, unattended, landing as `--land` says.
     Print,
     /// The interactive session: attended, with no `--land`.
-    #[allow(dead_code, reason = "the interactive session starts in Task 2")]
     Interactive,
 }
 
@@ -69,7 +68,6 @@ pub(crate) struct Launch {
     pub meter: Arc<SpendMeter>,
     /// The interactive session's approval requests, the lead's and the supervisor's; `None`
     /// in `-p`, where nobody answers.
-    #[allow(dead_code, reason = "the interactive session reads it from Task 2")]
     pub requests: Option<Requests>,
 }
 

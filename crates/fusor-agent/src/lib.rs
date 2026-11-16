@@ -11,7 +11,7 @@ pub mod scanning;
 mod session;
 
 pub use approval::{Answer, Answered, ApprovalRequest, Approver, Asker, ChannelApprover, DenyAll};
-pub use fake::{FakeProvider, ScriptedTurn};
+pub use fake::{FakeProvider, HeldProvider, ScriptedTurn};
 pub use inbox::{Inbox, LeadEvent, Pause, SafePoint};
 pub use live::LiveEvent;
 pub use meter::SpendMeter;

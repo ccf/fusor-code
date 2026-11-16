@@ -14,6 +14,8 @@ assert_cmd = "2.2.2"
 async-trait = "0.1.92"
 chrono = { version = "0.4.45", default-features = false, features = ["std", "clock", "serde"] }
 clap = { version = "4.6.7", features = ["derive"] }
+# The TUI's terminal: the same version ratatui's backend uses, with its async event stream.
+crossterm = { version = "0.29.0", features = ["event-stream"] }
 fastrand = "2.5.0"
 fusor-agent = { path = "crates/fusor-agent", version = "0.0.1" }
 fusor-config = { path = "crates/fusor-config", version = "0.0.1" }
@@ -26,6 +28,7 @@ fusor-secrets = { path = "crates/fusor-secrets", version = "0.0.1" }
 fusor-store = { path = "crates/fusor-store", version = "0.0.1" }
 fusor-supervisor = { path = "crates/fusor-supervisor", version = "0.0.1" }
 fusor-tools = { path = "crates/fusor-tools", version = "0.0.1" }
+fusor-tui = { path = "crates/fusor-tui", version = "0.0.1" }
 futures = { version = "0.3.34", default-features = false, features = ["std"] }
 # Envelope nonces from the OS CSPRNG.
 getrandom = "0.3.4"
@@ -34,6 +37,10 @@ grep-regex = "0.1.14"
 grep-searcher = "0.1.17"
 ignore = "0.4.34"
 libc = "0.2.191"
+# Scrolling regions: inserting finished lines above the inline viewport never clears the
+# screen or asks the terminal where its cursor is (a query that races the key reader).
+ratatui = { version = "0.30.2", features = ["scrolling-regions"] }
+unicode-width = "0.2.3"
 caseless = "0.2.2"
 # rustls with the ring provider and native roots; not aws-lc-rs or webpki-roots. 0.13 always
 # pulls rustls-platform-verifier, whose wasm32 dependency webpki-root-certs fails the licence check.
