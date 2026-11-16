@@ -249,6 +249,9 @@ pub(crate) fn key_var(provider: ProviderId) -> (&'static str, &'static str) {
 /// The provider keys a launch found. Never printed: it has no `Debug`.
 pub(crate) struct ProviderKeys {
     keys: Vec<(ProviderId, String)>,
+    /// Every key found in the environment or the credentials file, the ones another key
+    /// overrides too, by its variable's name.
+    found: Vec<(&'static str, String)>,
 }
 
 impl ProviderKeys {
@@ -265,12 +268,10 @@ impl ProviderKeys {
         self.keys.iter().map(|(p, _)| *p).collect()
     }
 
-    /// Every key found, by its variable's name, for the scanner's known values (Ruling P8).
+    /// Every key found, by its variable's name, for the scanner's known values (Ruling P8):
+    /// a stored key the environment overrides is still a secret the run must not send.
     pub(crate) fn secrets(&self) -> Vec<(&'static str, &str)> {
-        self.keys
-            .iter()
-            .map(|(p, k)| (key_var(*p).0, k.as_str()))
-            .collect()
+        self.found.iter().map(|(n, k)| (*n, k.as_str())).collect()
     }
 }
 
@@ -278,21 +279,22 @@ impl ProviderKeys {
 /// the launch environment, each when set and not empty, else the provider's key in
 /// `stored`, the credentials file's (Ruling P8).
 pub(crate) fn provider_keys(env: &BTreeMap<String, String>, stored: &Keys) -> ProviderKeys {
-    let keys = [
+    let providers = [
         ProviderId::Anthropic,
         ProviderId::OpenAi,
         ProviderId::OpenRouter,
-    ]
-    .into_iter()
-    .filter_map(|p| {
-        let k = env
-            .get(key_var(p).0)
-            .filter(|k| !k.is_empty())
-            .or_else(|| stored.0.get(&p))?;
-        Some((p, k.clone()))
-    })
-    .collect();
-    ProviderKeys { keys }
+    ];
+    let from_env = |p: ProviderId| env.get(key_var(p).0).filter(|k| !k.is_empty());
+    let keys = providers
+        .into_iter()
+        .filter_map(|p| Some((p, from_env(p).or_else(|| stored.0.get(&p))?.clone())))
+        .collect();
+    let found = providers
+        .into_iter()
+        .flat_map(|p| [from_env(p), stored.0.get(&p)].map(|k| Some((key_var(p).0, k?.clone()))))
+        .flatten()
+        .collect();
+    ProviderKeys { keys, found }
 }
 
 /// The credentials file's keys, or none, after saying why, when it cannot be used.
@@ -1376,6 +1378,38 @@ mod tests {
         assert_eq!(names, m0);
         // The lead session was made before the snapshot, and the M0 path runs in it.
         assert!(d.lead.is_some());
+    }
+
+    #[test]
+    fn a_stored_key_the_environment_overrides_stays_a_known_secret() {
+        let env = BTreeMap::from([(
+            "ANTHROPIC_API_KEY".to_owned(),
+            "env-anthropic-value-0001".to_owned(),
+        )]);
+        let stored = Keys(BTreeMap::from([
+            (
+                ProviderId::Anthropic,
+                "stored-anthropic-value-0002".to_owned(),
+            ),
+            (ProviderId::OpenAi, "stored-openai-value-0003".to_owned()),
+        ]));
+        let keys = provider_keys(&env, &stored);
+        // The environment's key is the one used.
+        assert_eq!(
+            keys.get(ProviderId::Anthropic),
+            Some("env-anthropic-value-0001")
+        );
+        // Every key found is known to the scanner, the overridden one too.
+        let mut known: Vec<&str> = keys.secrets().into_iter().map(|(_, v)| v).collect();
+        known.sort_unstable();
+        assert_eq!(
+            known,
+            [
+                "env-anthropic-value-0001",
+                "stored-anthropic-value-0002",
+                "stored-openai-value-0003"
+            ]
+        );
     }
 
     #[test]
