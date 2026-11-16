@@ -101,7 +101,10 @@ pub fn run(app: &mut App, line: &str) {
     };
     app.notice = None;
     match name {
-        "/quit" | "/exit" => app.quit(),
+        "/quit" | "/exit" => {
+            stays_held(app);
+            app.quit();
+        }
         "/help" => help(app),
         "/model" => model(app, arg),
         "/permissions" => permissions(app, arg),
@@ -324,8 +327,20 @@ fn clear(app: &mut App) {
         ));
         return;
     }
+    stays_held(app);
     app.cleared = true;
     app.quit();
+}
+
+/// Ending the session leaves its held landings held: says so, and where they are found
+/// after it.
+fn stays_held(app: &mut App) {
+    for id in app.landings.held_ids() {
+        app.transcript.aside_note(&format!(
+            "{id} stays held: once this session ends, `fusor land list` shows it and `fusor \
+             land apply` lands it"
+        ));
+    }
 }
 
 #[cfg(test)]

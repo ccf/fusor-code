@@ -79,6 +79,11 @@ impl LandingView {
             .filter(|l| matches!(l.state, LandingState::Held(_)))
     }
 
+    /// Every held landing, those put off with `l` too.
+    pub fn held_ids(&self) -> Vec<LandingId> {
+        self.held().map(|l| l.id).collect()
+    }
+
     /// The held landing the row shows: the oldest not put off.
     pub fn current(&self) -> Option<&LandingInfo> {
         self.held().find(|l| !self.later.contains(&l.id))

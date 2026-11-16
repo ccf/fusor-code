@@ -499,3 +499,36 @@ async fn tab_goes_to_the_prompt_then_the_popup_then_the_held_row() {
     assert!(c.app.landings.take_request().is_none());
     c.quit().await;
 }
+
+/// `/clear` and `/quit` with a held landing go ahead and say it stays held and where to find
+/// it once the session has ended.
+#[tokio::test]
+async fn clear_and_quit_say_a_held_landing_stays_held() {
+    for cmd in ["/clear", "/quit"] {
+        let e = env();
+        let mut c = chat(crate::tests::launch(
+            &e,
+            Arc::new(FakeProvider::new(vec![])),
+            None,
+        ));
+        c.app.delegating = true;
+        c.app.on_landings(vec![
+            info(1, 1, LandingState::Landed),
+            info(2, 2, LandingState::Held(HoldReason::Flagged(vec![]))),
+        ]);
+        c.send(cmd);
+        assert!(c.app.quitting, "{cmd}");
+        assert_eq!(c.app.cleared, cmd == "/clear");
+        let lines = c.committed();
+        assert!(
+            has(
+                &lines,
+                "L2 stays held: once this session ends, `fusor land list` shows it"
+            ),
+            "{cmd}: {}",
+            c.screen()
+        );
+        assert!(!has(&lines, "L1 stays held"), "{cmd}: {}", c.screen());
+        c.quit().await;
+    }
+}
