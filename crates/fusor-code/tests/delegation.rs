@@ -1170,3 +1170,81 @@ fn p_reports_stale_prices() {
         "{text}"
     );
 }
+
+// ---- a sidekick the provider pauses ----
+
+/// Answers the sidekick's first request with a Read call that costs something and every
+/// later one with a 429 spend cap, which pauses it.
+struct SidekickThenSpendCap {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl wiremock::Respond for SidekickThenSpendCap {
+    fn respond(&self, _: &wiremock::Request) -> wiremock::ResponseTemplate {
+        use std::sync::atomic::Ordering;
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            let read = tool_call("r0", "Read", json!({"file_path": "a.txt"}), cheap());
+            return wiremock::ResponseTemplate::new(200).set_body_raw(read, "text/event-stream");
+        }
+        wiremock::ResponseTemplate::new(429).set_body_json(json!({
+            "type": "error",
+            "error": {
+                "type": "rate_limit_error",
+                "message": "You have reached your API usage limits.",
+                "details": {"error_code": "enforced_spend_limit_reached"}
+            }
+        }))
+    }
+}
+
+#[test]
+fn p_paused_sidekick_spend_is_in_the_cost_by_model_and_cost_line() {
+    use wiremock::matchers::{body_partial_json, method, path};
+    let env = fix_repo();
+    env.permissions(&[&format!("Bash({CHECK})")], &[]);
+    env.script(vec![(
+        LEAD,
+        vec![
+            plan_add("p1", "the change"),
+            delegate("d1", "s1", &brief(&["a.txt"], &[CHECK], false)),
+            end("waiting"),
+            end("done"),
+        ],
+    )]);
+    env.rt.block_on(
+        wiremock::Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(body_partial_json(json!({"model": SIDEKICK})))
+            .respond_with(SidekickThenSpendCap {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            })
+            .with_priority(1)
+            .mount(&env.mock),
+    );
+    let out = run(&env, "in-place", &[]);
+    let v = json_out(&out.stdout);
+    // The run names the paused task in its result.
+    let paused = v["fusor"]["outcome"]["left"]["paused"].as_array().cloned();
+    assert!(
+        paused.as_ref().is_some_and(|p| p
+            .iter()
+            .any(|t| t["task"] == "t1" && t["error_class"] == "spend_cap")),
+        "{v:#}\n{}",
+        trace(&env, &out)
+    );
+    // Its spend before the pause is in the per-model cost and the cost line.
+    let child = &env.child_dirs()[0];
+    let spent = logged_cost(child);
+    assert!(spent > Decimal::ZERO);
+    let by_model = v["fusor"]["cost_by_model"].as_object().unwrap();
+    let key = format!("anthropic:{SIDEKICK}");
+    assert_eq!(decimal(&by_model[&key]), spent, "{v:#}");
+    let e = stderr(&out);
+    let cost = line_starting(&e, "fusor: cost ");
+    assert!(cost.contains(&format!("sidekick {key} $")), "{cost}");
+    assert!(
+        e.lines()
+            .any(|l| l.starts_with("fusor: task t1 paused: spend_cap")),
+        "{e}"
+    );
+}

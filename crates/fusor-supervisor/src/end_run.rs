@@ -24,9 +24,9 @@ use std::sync::{Arc, Weak};
 
 use fusor_agent::LeadEvent;
 use fusor_git::task_fs::create_private_dir;
-use fusor_protocol::BlobRef;
 use fusor_protocol::journal::{HoldReason, JournalEntry, LandingId};
 use fusor_protocol::task::{CheckOutcome, GitSha, TaskId, TaskState};
+use fusor_protocol::{BlobRef, ErrorClass};
 
 use crate::gates::{
     Baseline, GateMode, GateReport, GateRun, GateSet, LogAt, LogBlobs, LogSink, run_gates,
@@ -65,6 +65,9 @@ pub struct RunReport {
     pub final_refused: Option<String>,
     /// Tasks left in Merge queue: an entry waiting on an approval nobody could give.
     pub queued: Vec<TaskId>,
+    /// Tasks the provider paused (spend cap, credits, key, retired model), or left Waiting
+    /// on a rate limit as the run ended, each with its error class.
+    pub paused: Vec<(TaskId, ErrorClass)>,
 }
 
 impl RunReport {
@@ -79,6 +82,7 @@ impl RunReport {
             || self.final_gates_failed
             || self.final_refused.is_some()
             || !self.queued.is_empty()
+            || !self.paused.is_empty()
     }
 }
 
@@ -136,12 +140,14 @@ impl Supervisor {
     /// - `Done`: in `-p`, the end-of-run sequence, if the lead's wait has not run it, with no
     ///   lead to wake (a final-gate failure ends the run with nothing landed).
     /// - `Limit`: the running sidekick is cancelled and its task Parked, Merge queue tasks
-    ///   finish the queue, every other non-terminal task is Parked, and in `-p` the
-    ///   sequence follows `--land` with no lead call.
+    ///   finish the queue, every other non-terminal task is Parked but a Waiting one, whose
+    ///   wait stops, and in `-p` the sequence follows `--land` with no lead call.
     /// - `Interrupted`: every live task is cancelled with reason `interrupted`, its processes
     ///   killed and reaped, and its driver waited for, so each sidekick session logs its end;
     ///   nothing lands.
     pub async fn end_run(self: &Arc<Self>, why: RunEnd) -> RunReport {
+        // A sidekick waiting out a rate limit stops waiting; its task stays Waiting.
+        self.run_end.cancel();
         let _end = self.end_lock.lock().await;
         if let Some(r) = lock(&self.state).end.report.clone() {
             return r;
@@ -522,13 +528,14 @@ impl Supervisor {
         self.park_live(reason).await;
     }
 
-    /// Every live task outside Merge queue takes `RunLimit` to Parked, its sidekick and gate
-    /// run cancelled with it. `false` once the supervisor has stopped.
+    /// Every live task outside Merge queue and Waiting takes `RunLimit` to Parked, its
+    /// sidekick and gate run cancelled with it; a Waiting task stays Waiting, its wait
+    /// stopped by `run_end`, and is reported paused. `false` once the supervisor has stopped.
     async fn park_live(self: &Arc<Self>, reason: &str) -> bool {
         let live: Vec<TaskId> = lock(&self.state)
             .tasks
             .values()
-            .filter(|t| t.live() && t.state != TaskState::MergeQueue)
+            .filter(|t| t.live() && !matches!(t.state, TaskState::MergeQueue | TaskState::Waiting))
             .map(|t| t.id)
             .collect();
         for id in live {
@@ -609,6 +616,12 @@ impl Supervisor {
                 .values()
                 .filter(|t| t.state == TaskState::MergeQueue)
                 .map(|t| t.id)
+                .collect(),
+            paused: st
+                .tasks
+                .values()
+                .filter(|t| !t.state.is_terminal())
+                .filter_map(|t| t.paused.clone().map(|c| (t.id, c)))
                 .collect(),
             ..RunReport::default()
         };

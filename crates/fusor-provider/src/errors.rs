@@ -11,8 +11,10 @@ use serde_json::Value;
 pub enum RetryAction {
     /// Retry after an exponential backoff with full jitter.
     Backoff,
-    /// Retry after exactly this long, as the server asked.
-    WaitFor(Duration),
+    /// A rate limit: retry after the server's wait, or, when it sent no reset time
+    /// (`None`), after a wait from one minute doubling to 15 minutes. Either counts
+    /// against `RetryPolicy::max_wait`.
+    WaitFor(Option<Duration>),
     /// Stop and pause the session: only the user can fix it (spend, credits, key, model).
     Pause,
     /// Stop and fail the turn: retrying the same request cannot succeed.
@@ -23,10 +25,7 @@ pub enum RetryAction {
 pub fn retry_action(c: &ErrorClass) -> RetryAction {
     match c {
         ErrorClass::Overloaded | ErrorClass::Dropped => RetryAction::Backoff,
-        ErrorClass::RateLimited {
-            retry_after: Some(d),
-        } => RetryAction::WaitFor(*d),
-        ErrorClass::RateLimited { retry_after: None } => RetryAction::Backoff,
+        ErrorClass::RateLimited { retry_after } => RetryAction::WaitFor(*retry_after),
         ErrorClass::SpendCap
         | ErrorClass::CreditsExhausted
         | ErrorClass::Auth

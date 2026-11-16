@@ -3477,3 +3477,134 @@ async fn a_sidekick_on_a_missing_provider_refuses_to_start() {
         Ok(_) => panic!("started without the sidekick's provider"),
     }
 }
+
+// ---- provider waits (plan 3, Task 8) ----
+
+fn limited(
+    retry_after: Option<Duration>,
+) -> Result<fusor_agent::ScriptedTurn, fusor_provider::ProviderError> {
+    Err(fusor_provider::ProviderError {
+        class: fusor_protocol::ErrorClass::RateLimited { retry_after },
+        status: Some(429),
+        message: "rate limited".into(),
+        usage: None,
+    })
+}
+
+/// Waits until task `id` is in `state`.
+async fn until_state(h: &H, id: u32, state: TaskState) {
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    while h.sup.task_state(TaskId(id)) != Some(state) {
+        assert!(
+            std::time::Instant::now() < end,
+            "t{id} never reached {state:?}: {:?}",
+            h.sup.task_state(TaskId(id))
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sidekick_rate_limit_waits_and_resumes() {
+    let h = H::new(Opts::default()).await;
+    let mut script = vec![limited(None)];
+    script.extend(writes_done("after the wait"));
+    h.router.sidekick("t1", script);
+    let ev = run_one(&h, &done_brief()).await;
+    assert!(header(&ev).contains("state=\"review\""), "{ev}");
+    assert!(ev.contains("after the wait"));
+    // The session returned the limit at once; the supervisor waited 60 s, the first wait
+    // with no reset time.
+    assert_eq!(h.clock.sleeps(), vec![Duration::from_secs(60)]);
+    let m = moves(&h.journal());
+    let i = m
+        .iter()
+        .position(|x| x.3 == "ProviderLimit" && x.2 == TaskState::Waiting)
+        .unwrap_or_else(|| panic!("{m:?}"));
+    assert_eq!(m[i + 1].3, "LimitLifted", "{m:?}");
+    assert_eq!(m[i + 1].2, TaskState::Running, "{m:?}");
+    // The second session is told why it starts again.
+    let reqs = h.router.sidekick_requests("t1");
+    let last = serde_json::to_string(&reqs.last().unwrap().messages[0]).unwrap();
+    assert!(last.contains("limit has lifted"), "{last}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_time_does_not_count_against_the_step_clock() {
+    let h = H::new(Opts::default()).await;
+    // The brief's wall clock is 600 s; the provider asks for 900.
+    let mut script = vec![limited(Some(Duration::from_secs(900)))];
+    script.extend(writes_done("after a long wait"));
+    h.router.sidekick("t1", script);
+    let ev = run_one(&h, &done_brief()).await;
+    assert!(header(&ev).contains("state=\"review\""), "{ev}");
+    assert!(h.clock.sleeps().contains(&Duration::from_secs(900)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sidekick_credits_exhausted_pauses_and_lead_is_told() {
+    let h = H::new(Opts::default()).await;
+    h.router.sidekick(
+        "t1",
+        vec![Err(fusor_provider::ProviderError {
+            class: fusor_protocol::ErrorClass::CreditsExhausted,
+            status: Some(402),
+            message: "no credits".into(),
+            usage: None,
+        })],
+    );
+    let ev = run_one(&h, &done_brief()).await;
+    assert!(header(&ev).contains("status=\"paused\""), "{ev}");
+    assert!(ev.contains("credits_exhausted"), "{ev}");
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Running));
+    assert!(h.clock.sleeps().is_empty(), "a pause does not wait");
+    let r = h.sup.end_run(fusor_supervisor::RunEnd::Limit).await;
+    assert_eq!(
+        r.paused,
+        vec![(TaskId(1), fusor_protocol::ErrorClass::CreditsExhausted)]
+    );
+    assert!(r.needs_you());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ending_the_run_cancels_waits() {
+    let h = H::new(Opts::default()).await;
+    // The wait never ends by itself.
+    h.sup
+        .set_limit_wait_for_tests(Some(Box::new(|_| Box::pin(std::future::pending()))));
+    let (idle_tx, idle_rx) = mpsc::channel::<TaskId>();
+    let idle_tx = std::sync::Mutex::new(idle_tx);
+    h.sup.set_before_idle(Box::new(move |id| {
+        let _ = idle_tx.lock().unwrap().send(id);
+        Box::pin(async {})
+    }));
+    h.router
+        .sidekick("t1", vec![limited(Some(Duration::from_secs(30)))]);
+    let s = h.add_step("the step").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    until_state(&h, 1, TaskState::Waiting).await;
+    let r = tokio::time::timeout(
+        Duration::from_secs(60),
+        h.sup.end_run(fusor_supervisor::RunEnd::Limit),
+    )
+    .await
+    .expect("end_run finished");
+    // The driver left its wait and went idle; the task stays Waiting.
+    let idle = tokio::task::spawn_blocking(move || idle_rx.recv_timeout(Duration::from_secs(60)))
+        .await
+        .unwrap();
+    assert_eq!(idle, Ok(TaskId(1)));
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Waiting));
+    assert!(!moves(&h.journal()).iter().any(|x| x.3 == "LimitLifted"));
+    assert_eq!(
+        r.paused,
+        vec![(
+            TaskId(1),
+            fusor_protocol::ErrorClass::RateLimited {
+                retry_after: Some(Duration::from_secs(30))
+            }
+        )]
+    );
+    assert!(r.parked.is_empty(), "{r:?}");
+    assert_eq!(h.router.sidekick_requests("t1").len(), 1);
+}

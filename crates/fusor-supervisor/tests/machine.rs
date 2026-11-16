@@ -1762,15 +1762,12 @@ fn rebrief_from_hazard_park_is_attended_only() {
 
 #[test]
 fn dormant_rows_are_implemented() {
-    // Plan 1 never emits these (Ruling 36); each still has a row.
+    // Plan 1 never emits these (Ruling 36), nor plan 3; each still has a row.
     let l = Limits::default();
     let cases = [
         (S::Queued, E::SetupNeeded, EDIT),
         (S::Setup, E::SetupDone, EDIT),
         (S::Setup, E::SetupFailed, EDIT),
-        (S::Running, E::ProviderLimit, EDIT),
-        (S::Running, E::ProviderPause, EDIT),
-        (S::Waiting, E::LimitLifted, saved(S::Running)),
         (S::Parked, E::UserAnswered, saved(S::Running)),
         (S::Parked, E::UserCancelled, EDIT),
         (S::Parked, E::UserAbandoned, EDIT),
@@ -1779,6 +1776,23 @@ fn dormant_rows_are_implemented() {
     let events: Vec<E> = cases.iter().map(|(_, e, _)| *e).collect();
     assert_eq!(DORMANT, events.as_slice());
     for (from, ev, cx) in cases {
+        assert!(
+            next(from, &ev, &mut fresh(), &cx, &l).is_ok(),
+            "{from:?} {ev:?}"
+        );
+    }
+}
+
+#[test]
+fn provider_waits_are_no_longer_dormant() {
+    // Plan 3 emits them (Task 8).
+    let l = Limits::default();
+    for (from, ev, cx) in [
+        (S::Running, E::ProviderLimit, EDIT),
+        (S::Running, E::ProviderPause, EDIT),
+        (S::Waiting, E::LimitLifted, saved(S::Running)),
+    ] {
+        assert!(!DORMANT.contains(&ev), "{ev:?}");
         assert!(
             next(from, &ev, &mut fresh(), &cx, &l).is_ok(),
             "{from:?} {ev:?}"

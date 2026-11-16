@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use fusor_protocol::Effort;
 use serde_json::{Map, Value};
@@ -54,6 +55,9 @@ impl Scope {
 
 /// Default for `output.capChars`: characters kept per tool result.
 pub const DEFAULT_CAP_CHARS: usize = 30_000;
+
+/// Default for `providers.maxWaitMinutes`: how long the lead waits out a rate limit.
+pub const DEFAULT_MAX_WAIT_MINUTES: u64 = 60;
 
 /// Fusor's own keys, accepted only in Fusor-layer files. A trailing `.*` accepts anything
 /// below the key.
@@ -575,6 +579,22 @@ impl MergedSettings {
             return None;
         }
         parse_base_url(self.value.pointer(&pointer)?.as_str()?)
+    }
+
+    /// From `providers.maxWaitMinutes`, honoured only from `~/.fusor/settings.json`: the
+    /// longest the lead waits out a rate limit before it pauses (plan 3, Ruling P12).
+    /// Missing, zero or not an integer gives [`DEFAULT_MAX_WAIT_MINUTES`].
+    pub fn max_wait(&self) -> Duration {
+        const POINTER: &str = "/providers/maxWaitMinutes";
+        let minutes = self
+            .sources
+            .get(POINTER)
+            .filter(|(scope, _)| *scope == Scope::FusorUser)
+            .and_then(|_| self.value.pointer(POINTER))
+            .and_then(Value::as_u64)
+            .filter(|&m| m > 0)
+            .unwrap_or(DEFAULT_MAX_WAIT_MINUTES);
+        Duration::from_secs(minutes.saturating_mul(60))
     }
 
     /// From `sidekick.model`, set in a Fusor-layer file (Ruling 10).
@@ -1117,7 +1137,7 @@ fn check_keys(
 /// mask a valid value from a lower scope.
 fn check_typed_leaves(value: &mut Map<String, Value>, file: &Path, report: &mut ParseReport) {
     type Check = fn(&Value) -> bool;
-    let checks: [(&[&str], &str, Check); 9] = [
+    let checks: [(&[&str], &str, Check); 10] = [
         (&["model"], "a string", Value::is_string),
         (&["effortLevel"], "an effort level", |v| {
             serde_json::from_value::<Effort>(v.clone()).is_ok()
@@ -1144,6 +1164,11 @@ fn check_typed_leaves(value: &mut Map<String, Value>, file: &Path, report: &mut 
             &["providers", "openrouter", "baseUrl"],
             "an http or https URL",
             |v| v.as_str().and_then(parse_base_url).is_some(),
+        ),
+        (
+            &["providers", "maxWaitMinutes"],
+            "a positive integer",
+            |v| v.as_u64().is_some_and(|m| m > 0),
         ),
         (&["sidekick", "model"], "a string", Value::is_string),
         (
@@ -1376,6 +1401,32 @@ mod tests {
         assert_eq!(merged.user_env(OPUS), Some("fusor-user".to_owned()));
         // Nothing user-level set it.
         assert_eq!(merged.user_env(HAIKU), None);
+    }
+
+    #[test]
+    fn max_wait_reads_only_from_fusor_user() {
+        let from = |scope: Scope, v: Value| MergedSettings {
+            value: serde_json::json!({ "providers": { "maxWaitMinutes": v } }),
+            sources: BTreeMap::from([(
+                "/providers/maxWaitMinutes".to_string(),
+                (scope, PathBuf::from("/f")),
+            )]),
+            permissions: PermissionSettings::default(),
+            user_env: BTreeMap::new(),
+        };
+        let default = Duration::from_secs(DEFAULT_MAX_WAIT_MINUTES * 60);
+        assert_eq!(
+            from(Scope::FusorUser, serde_json::json!(5)).max_wait(),
+            Duration::from_secs(300)
+        );
+        assert_eq!(from(Scope::User, serde_json::json!(5)).max_wait(), default);
+        assert_eq!(
+            from(Scope::FusorUser, serde_json::json!(0)).max_wait(),
+            default
+        );
+        let mut unset = from(Scope::FusorUser, Value::Null);
+        unset.value = serde_json::json!({});
+        assert_eq!(unset.max_wait(), default);
     }
 
     #[test]

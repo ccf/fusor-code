@@ -1,8 +1,13 @@
 //! How a headless run reports its result: exit codes, and the `json` result object.
 
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
 use fusor_agent::TurnOutcome;
-use fusor_protocol::ErrorClass;
+use fusor_agent::live::clock_time;
+pub use fusor_agent::live::wait_line;
 use fusor_protocol::journal::LandingKind;
+use fusor_protocol::{ErrorClass, ProviderId};
 use fusor_provider::pricing::PriceTable;
 use fusor_store::SessionId;
 use fusor_supervisor::RunReport;
@@ -67,6 +72,80 @@ fn class(o: &TurnOutcome) -> Option<&ErrorClass> {
         TurnOutcome::Paused { class } | TurnOutcome::Failed { class } => Some(class),
         _ => None,
     }
+}
+
+/// The fix for an error class that pauses a run, as one phrase for stderr.
+pub fn pause_hint(c: &ErrorClass) -> &'static str {
+    match c {
+        ErrorClass::SpendCap => "raise the spend limit in the provider's console",
+        ErrorClass::CreditsExhausted => "add credits",
+        ErrorClass::Auth => "check the key with fusor setup",
+        ErrorClass::RetiredModel => "pick another model with --model or fusor setup",
+        ErrorClass::RateLimited { .. } => "run again once the provider's rate limit resets",
+        ErrorClass::Overloaded | ErrorClass::Dropped => "run again later",
+        ErrorClass::ContextOverflow | ErrorClass::Invalid => "see the session log",
+    }
+}
+
+/// The line a paused lead prints: its class and the fix. A rate limit past
+/// `providers.maxWaitMinutes` (`max_wait`) gives the reset time, counted from `ended_at`,
+/// when the provider sent one.
+pub fn pause_line(
+    c: &ErrorClass,
+    provider: ProviderId,
+    max_wait: Duration,
+    ended_at: DateTime<Utc>,
+) -> String {
+    let name = class_name(c);
+    match c {
+        ErrorClass::RateLimited {
+            retry_after: Some(d),
+        } => {
+            let reset = chrono::Duration::from_std(*d)
+                .ok()
+                .and_then(|d| ended_at.checked_add_signed(d));
+            let at = reset.map_or_else(|| "a time too far to show".to_owned(), clock_time);
+            format!(
+                "paused: {name}; the {} rate limit wait would pass the providers.maxWaitMinutes budget ({} min): \
+                 the limit resets at {at}; {}",
+                provider.as_str(),
+                max_wait.as_secs() / 60,
+                pause_hint(c)
+            )
+        }
+        ErrorClass::RateLimited { retry_after: None } => format!(
+            "paused: {name}; the {} rate limit did not lift after retries and its reset time is \
+             unknown; {}",
+            provider.as_str(),
+            pause_hint(c)
+        ),
+        _ => format!("paused: {name}; {}", pause_hint(c)),
+    }
+}
+
+/// The tasks parked for the person, less those the provider paused, which
+/// `paused_task_lines` names with their fix.
+pub fn parked_line(r: &RunReport) -> Option<String> {
+    let ids: Vec<String> = r
+        .parked
+        .iter()
+        .filter(|t| !r.paused.iter().any(|(p, _)| p == *t))
+        .map(ToString::to_string)
+        .collect();
+    (!ids.is_empty()).then(|| {
+        format!(
+            "parked for you: {}; their task directories are kept",
+            ids.join(", ")
+        )
+    })
+}
+
+/// One line for each task the provider paused or left waiting: its class and the fix.
+pub fn paused_task_lines(r: &RunReport) -> Vec<String> {
+    r.paused
+        .iter()
+        .map(|(task, c)| format!("task {task} paused: {}; {}", class_name(c), pause_hint(c)))
+        .collect()
 }
 
 /// One line saying how a run that did not complete ended.
@@ -149,9 +228,17 @@ fn left_json(r: &RunReport, tag: &str, run: &RunInfo<'_>) -> Value {
             })
         })
         .collect();
+    let paused: Vec<Value> = r
+        .paused
+        .iter()
+        .map(|(task, c)| {
+            json!({"task": task.to_string(), "error_class": class_name(c), "fix": pause_hint(c)})
+        })
+        .collect();
     json!({
         "parked": ids(&r.parked),
         "queued": ids(&r.queued),
+        "paused": paused,
         "landings": landings,
         "pending": pending,
         "final_gates_failed": r.final_gates_failed,
