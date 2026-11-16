@@ -347,6 +347,37 @@ pub fn outcome_text(
     }
 }
 
+/// Sends a resolve's outcome once: the one it ended with, or, when its task dies first, an
+/// error saying so, so the row never waits on it for good.
+pub(crate) struct Report {
+    tx: mpsc::UnboundedSender<Resolved>,
+    what: Option<(LandingId, Resolution)>,
+}
+
+impl Report {
+    pub(crate) fn new(tx: mpsc::UnboundedSender<Resolved>, id: LandingId, r: Resolution) -> Self {
+        Self {
+            tx,
+            what: Some((id, r)),
+        }
+    }
+
+    fn send(mut self, out: Result<LandingOutcome, LandingError>) {
+        if let Some((id, r)) = self.what.take() {
+            let _ = self.tx.send((id, r, out));
+        }
+    }
+}
+
+impl Drop for Report {
+    fn drop(&mut self) {
+        if let Some((id, r)) = self.what.take() {
+            let e = LandingError::Failed("the resolve stopped before it finished".into());
+            let _ = self.tx.send((id, r, Err(e)));
+        }
+    }
+}
+
 /// Runs the person's resolves against the supervisor's landings, one task each.
 pub struct Driver {
     sup: Arc<Supervisor>,
@@ -367,10 +398,10 @@ impl Driver {
 
     /// Starts resolving landing `id` as the person asked.
     pub fn start(&self, (id, r): (LandingId, Resolution)) {
-        let (sup, tx) = (self.sup.clone(), self.tx.clone());
+        let (sup, report) = (self.sup.clone(), Report::new(self.tx.clone(), id, r));
         tokio::spawn(async move {
             let out = sup.landings().resolve(id, r, Resolver::User).await;
-            let _ = tx.send((id, r, out));
+            report.send(out);
         });
     }
 

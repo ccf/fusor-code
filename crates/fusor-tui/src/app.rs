@@ -90,6 +90,9 @@ pub struct App {
     pub panel: crate::panel::Panel,
     /// The session's landings, a held one as a prompt row.
     pub landings: crate::landings::LandingView,
+    /// A landing a resolve just found still held: its outcome line said so, so the journal's
+    /// note of the same hold is not written again.
+    said_held: Option<fusor_protocol::journal::LandingId>,
     scanner: Option<Arc<Scanner>>,
     user: mpsc::UnboundedSender<UserInput>,
     cwd: PathBuf,
@@ -131,6 +134,7 @@ impl App {
             delegating: false,
             panel: crate::panel::Panel::default(),
             landings: crate::landings::LandingView::default(),
+            said_held: None,
             scanner,
             user,
             cwd,
@@ -291,8 +295,15 @@ impl App {
     /// poll. The bell rings when a task ends or is parked while the person is away from the
     /// keys.
     pub fn on_tasks(&mut self, rows: Vec<fusor_supervisor::TaskRow>, notes: Vec<String>) {
+        let said = self.said_held.take().map(|id| format!("held · {id}"));
         for n in &notes {
-            self.transcript.aside_note(n);
+            let again = said.as_ref().is_some_and(|p| {
+                n.strip_prefix(p.as_str())
+                    .is_some_and(|r| r.starts_with([' ', ':']))
+            });
+            if !again {
+                self.transcript.aside_note(n);
+            }
         }
         if self.panel.update(rows, std::time::SystemTime::now())
             && quiet_long_enough(self.last_key, Instant::now())
@@ -315,6 +326,9 @@ impl App {
     pub fn on_resolved(&mut self, done: &crate::landings::Resolved) {
         let line = self.landings.resolved(done);
         self.transcript.aside_note(&line);
+        if let (id, _, Ok(fusor_supervisor::landing::LandingOutcome::Held { .. })) = done {
+            self.said_held = Some(*id);
+        }
     }
 
     /// An approval request: queued, and shown when it is the oldest. The bell rings when a

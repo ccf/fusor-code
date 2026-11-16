@@ -314,6 +314,13 @@ async fn tree_moved_landing_can_be_applied_after_a_fresh_snapshot() {
     c.on_event(key(KeyCode::Char('a')));
     resolved(&mut c).await;
     assert!(has(&c.committed(), "↳ L1 is still held"), "{}", c.screen());
+    // Said once: the first hold's note, then the outcome line, not the note again.
+    let notes = c
+        .committed()
+        .iter()
+        .filter(|l| l.contains("held · L1"))
+        .count();
+    assert_eq!(notes, 1, "{}", c.screen());
     assert_eq!(user_file(&fx, "done.txt").as_deref(), Some("mine\n"));
     // The person moves theirs aside: the next apply lands.
     fs::remove_file(fx.user.join("done.txt")).unwrap();
@@ -398,4 +405,22 @@ async fn typing_a_message_under_a_held_row_resolves_nothing() {
     );
     assert!(c.app.editor.is_empty());
     c.quit().await;
+}
+
+/// A resolve whose task dies without an outcome still reports one, so the row does not
+/// read "applying…" for good.
+#[tokio::test]
+async fn a_resolve_that_panics_reports_an_error() {
+    use fusor_supervisor::landing::Resolution;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        let _report = super::Report::new(tx, LandingId(1), Resolution::Apply);
+        panic!("the resolve broke");
+    });
+    assert!(task.await.is_err());
+    let (id, r, out) = rx.recv().await.expect("an outcome");
+    assert_eq!((id, r), (LandingId(1), Resolution::Apply));
+    let mut v = super::LandingView::default();
+    let line = v.resolved(&(id, r, out));
+    assert!(line.starts_with("↳ L1 not applied: "), "{line}");
 }
