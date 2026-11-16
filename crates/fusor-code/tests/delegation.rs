@@ -765,7 +765,12 @@ fn p_budget_hit_with_task_in_review_finishes_queue_and_parks() {
     ]);
     let out = run(&env, "in-place", &["--max-budget-usd", "0.10"]);
     assert_eq!(out.status.code(), Some(7), "{}", trace(&env, &out));
-    assert_eq!(user_file(&env, "a.txt").as_deref(), Some("fixed\n"));
+    assert_eq!(
+        user_file(&env, "a.txt").as_deref(),
+        Some("fixed\n"),
+        "{}",
+        trace(&env, &out)
+    );
     let j = journal(&env);
     assert_eq!(moves_to(&j, 1, "merged").len(), 1, "{j:#?}");
     assert_eq!(moves_to(&j, 2, "parked").len(), 1, "{j:#?}");
