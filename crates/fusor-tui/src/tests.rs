@@ -929,6 +929,29 @@ fn send_now_as_the_turn_ends_is_answered() {
     );
 }
 
+/// A second send-now while the first waits for the interrupt is refused, and its text stays.
+#[test]
+fn second_send_now_while_interrupting_keeps_its_text() {
+    let e = env();
+    let (mut a, mut rx) = app(&e);
+    type_into(&mut a, "first");
+    press(&mut a, key(KeyCode::Enter));
+    assert_eq!(rx.try_recv().unwrap(), UserInput::Message("first".into()));
+    type_into(&mut a, "one");
+    press(&mut a, ctrl('x'));
+    press(&mut a, ctrl('s'));
+    assert!(a.editor.is_empty());
+    type_into(&mut a, "two");
+    press(&mut a, ctrl('x'));
+    press(&mut a, ctrl('s'));
+    assert_eq!(a.editor.text(), "two");
+    assert!(a.notice.is_some());
+    a.on_live(LiveEvent::Paused(fusor_agent::Pause::Interrupted));
+    assert_eq!(rx.try_recv().unwrap(), UserInput::Message("one".into()));
+    assert!(rx.try_recv().is_err());
+    assert_eq!(a.editor.text(), "two");
+}
+
 #[test]
 fn ctrl_j_adds_a_newline() {
     let e = env();

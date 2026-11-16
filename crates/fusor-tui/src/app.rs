@@ -208,6 +208,12 @@ impl App {
             self.submit();
             return;
         }
+        // One replacement at a time: a second would overwrite the first after both left the
+        // editor.
+        if self.send_after.is_some() {
+            self.notice = Some("a message is already waiting for the interrupt".into());
+            return;
+        }
         let Some(text) = self.checked() else {
             return;
         };
