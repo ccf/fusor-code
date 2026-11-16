@@ -430,3 +430,28 @@ fn setup_non_interactive_stops_at_a_broken_credentials_file() {
         "{\"anthropic\": \"half-written"
     );
 }
+
+#[test]
+fn setup_says_a_key_it_could_not_reach_its_provider_for_was_not_checked() {
+    let env = Env::new();
+    all_models(&env);
+    // Nothing listens on port 1, so the check is dropped before any answer.
+    let mut s = settings(&env);
+    s["providers"]["anthropic"]["baseUrl"] = json!("http://127.0.0.1:1");
+    fs::write(env.fusor_dir().join("settings.json"), s.to_string()).unwrap();
+    let out = setup(
+        &env,
+        &[("ANTHROPIC_API_KEY", TEST_KEY)],
+        &["--non-interactive"],
+        "",
+    );
+    no_key_printed(&out);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let line = stdout
+        .lines()
+        .find(|l| l.trim_start().starts_with("anthropic:"))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(line.contains("could not be checked"), "{line}");
+    assert!(line.contains("try again"), "{line}");
+    assert!(!line.contains("refused"), "{line}");
+}

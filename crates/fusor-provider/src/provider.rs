@@ -128,7 +128,19 @@ pub(crate) async fn list_ids(
         .map_err(|e| error(ErrorClass::Dropped, None, format!("request failed: {e}")))?;
     let status = resp.status();
     let resp_headers = resp.headers().clone();
-    let text = resp.text().await.unwrap_or_default();
+    // A body cut off is a dropped request, like a failed send; a refusal is still
+    // classified by its status alone.
+    let text = match resp.text().await {
+        Ok(text) => text,
+        Err(e) if status.is_success() => {
+            return Err(error(
+                ErrorClass::Dropped,
+                None,
+                format!("reading the model list failed: {e}"),
+            ));
+        }
+        Err(_) => String::new(),
+    };
     if !status.is_success() {
         let status = Some(status.as_u16());
         return Err(error(classify(status, &resp_headers, &text), status, text));

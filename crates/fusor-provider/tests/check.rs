@@ -97,3 +97,33 @@ async fn openrouter_check_tests_the_key_then_lists_models() {
     let bad = OpenRouterProvider::new(url(&server, "/api"), SecretString::from("wrong"), false);
     assert_eq!(bad.check().await.unwrap_err().class, ErrorClass::Auth);
 }
+
+/// A server that answers one request with HTTP 200 and then hangs up partway through the
+/// body it promised.
+fn cut_off_server() -> Url {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+            line.clear();
+        }
+        let _ = stream.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n\
+              {\"data\": [",
+        );
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+    });
+    Url::parse(&format!("http://{addr}")).unwrap()
+}
+
+#[tokio::test]
+async fn a_body_that_cannot_be_read_is_dropped_not_refused() {
+    let p = AnthropicProvider::new(cut_off_server(), SecretString::from(KEY));
+    let e = p.check().await.unwrap_err();
+    assert_eq!(e.class, ErrorClass::Dropped, "{e}");
+    assert_eq!(e.status, None, "{e}");
+}

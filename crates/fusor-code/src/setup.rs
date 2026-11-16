@@ -94,7 +94,7 @@ fn check_fix(c: &ErrorClass, source: &Source, fusor_dir: &Path) -> String {
             }
         },
         ErrorClass::Dropped | ErrorClass::Overloaded => {
-            "the provider could not be reached; run fusor setup again later".to_owned()
+            "the provider could not be reached; try again later with fusor setup".to_owned()
         }
         other => output::pause_hint(other).to_owned(),
     }
@@ -228,9 +228,15 @@ pub fn run(non_interactive: bool) -> u8 {
             }
             Err((why, class)) => {
                 let fix = class
-                    .map(|c| format!("; {}", check_fix(&c, &source, fusor_dir)))
+                    .as_ref()
+                    .map(|c| format!("; {}", check_fix(c, &source, fusor_dir)))
                     .unwrap_or_default();
-                println!("  {p}: key {} refused: {why}{fix}", source.describe());
+                // A check that got no answer says nothing about the key.
+                let outcome = match class {
+                    Some(ErrorClass::Dropped | ErrorClass::Overloaded) => "could not be checked",
+                    _ => "refused",
+                };
+                println!("  {p}: key {} {outcome}: {why}{fix}", source.describe());
             }
         }
     }
