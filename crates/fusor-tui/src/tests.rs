@@ -1244,14 +1244,18 @@ async fn write_diff_uses_the_file_before_the_call() {
 #[tokio::test]
 async fn edit_prompt_shows_the_diff() {
     let e = env();
-    fs::create_dir_all(e.root.join("src")).unwrap();
-    fs::write(e.root.join("src/lib.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+    // A path too long for one row, so the prompt does not fit the live region whatever the
+    // temp directory's length.
+    let dir = format!("src/{}", "nested".repeat(14));
+    let file = format!("{dir}/lib.rs");
+    fs::create_dir_all(e.root.join(&dir)).unwrap();
+    fs::write(e.root.join(&file), "fn a() {}\nfn b() {}\n").unwrap();
     let edit = tool(
         "e1",
         "Edit",
-        json!({"file_path": "src/lib.rs", "old_string": "fn b() {}", "new_string": "fn c() {}"}),
+        json!({"file_path": file, "old_string": "fn b() {}", "new_string": "fn c() {}"}),
     );
-    let read = tool("r1", "Read", json!({"file_path": "src/lib.rs"}));
+    let read = tool("r1", "Read", json!({"file_path": file}));
     let fake = Arc::new(FakeProvider::new(vec![
         turn(vec![read], StopReason::ToolUse),
         turn(vec![edit], StopReason::ToolUse),
@@ -1274,20 +1278,21 @@ async fn edit_prompt_shows_the_diff() {
         "{}",
         c.screen()
     );
-    // At this width the prompt's long path does not fit the live region either.
+    // The diff is above the prompt, which the live region points to.
+    let live = c.live_region();
     assert!(
-        c.live_region().contains("shown in full above"),
+        live.contains("Allow Edit?") && live.contains("shown in full above"),
         "{}",
         c.screen()
     );
     c.on_event(key(KeyCode::Char('y')));
     c.idle().await;
     assert_eq!(
-        fs::read_to_string(e.root.join("src/lib.rs")).unwrap(),
+        fs::read_to_string(e.root.join(&file)).unwrap(),
         "fn a() {}\nfn c() {}\n"
     );
     let lines = c.committed();
-    assert!(has(&lines, "✓ Edit  src/lib.rs · "), "{}", c.screen());
+    assert!(has(&lines, "✓ Edit  src/nested"), "{}", c.screen());
     assert_eq!(
         lines.iter().filter(|l| l.contains("+fn c() {}")).count(),
         1,
