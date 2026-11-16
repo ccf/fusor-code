@@ -381,6 +381,27 @@ fn slash_popup_completes_a_prefix() {
     );
 }
 
+/// `/land` is a command like the rest: in the popup and in `/help`, and it says so without
+/// delegation.
+#[test]
+fn land_is_a_listed_command() {
+    let (mut a, _rx) = app(Status::default());
+    type_into(&mut a, "/la");
+    key(&mut a, KeyCode::Tab);
+    assert_eq!(a.editor.text(), "/land ");
+    a.editor.take();
+    a.transcript.take_pending();
+    type_into(&mut a, "/help");
+    key(&mut a, KeyCode::Enter);
+    let help = texts(&a.transcript.take_pending());
+    assert!(help.iter().any(|l| l.starts_with("  /land ")), "{help:?}");
+    type_into(&mut a, "/land");
+    key(&mut a, KeyCode::Enter);
+    let said = texts(&a.transcript.take_pending());
+    assert_eq!(said, ["delegation is off: this session has no landings"]);
+    assert_eq!(a.notice, None);
+}
+
 #[tokio::test]
 async fn status_and_cost_say_where_code_goes_and_what_it_cost() {
     let e = env();
