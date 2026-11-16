@@ -25,6 +25,7 @@ fusor-supervisor.workspace = true
 fusor-tools.workspace = true
 fusor-tui.workspace = true
 rust_decimal.workspace = true
+rpassword.workspace = true
 secrecy.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["signal", "sync", "time"] }

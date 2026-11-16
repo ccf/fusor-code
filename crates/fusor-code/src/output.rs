@@ -8,6 +8,7 @@ use fusor_agent::live::clock_time;
 pub use fusor_agent::live::wait_line;
 use fusor_protocol::journal::LandingKind;
 use fusor_protocol::{ErrorClass, ProviderId};
+use fusor_provider::models::retired_replacement;
 use fusor_provider::pricing::PriceTable;
 use fusor_store::SessionId;
 use fusor_supervisor::RunReport;
@@ -59,7 +60,7 @@ fn kind(o: &TurnOutcome) -> &'static str {
 }
 
 /// An error class's snake_case name, without its data (`rate_limited`, not its wait).
-fn class_name(c: &ErrorClass) -> String {
+pub(crate) fn class_name(c: &ErrorClass) -> String {
     match serde_json::to_value(c).expect("an error class serializes") {
         Value::String(s) => s,
         Value::Object(m) => m.keys().next().cloned().unwrap_or_default(),
@@ -87,12 +88,24 @@ pub fn pause_hint(c: &ErrorClass) -> &'static str {
     }
 }
 
-/// The line a paused lead prints: its class and the fix. A rate limit past
+/// The fix for `c` when `model` paused on it: [`pause_hint`], led for a retired model by
+/// the model to try instead, when one is known.
+pub fn pause_fix(c: &ErrorClass, model: &str) -> String {
+    match (c, retired_replacement(model, &[])) {
+        (ErrorClass::RetiredModel, Some(new)) => {
+            format!("model {model} is retired; try {new}; {}", pause_hint(c))
+        }
+        _ => pause_hint(c).to_owned(),
+    }
+}
+
+/// The line a paused lead on `model` prints: its class and the fix. A rate limit past
 /// `providers.maxWaitMinutes` (`max_wait`) gives the reset time, counted from `ended_at`,
 /// when the provider sent one.
 pub fn pause_line(
     c: &ErrorClass,
     provider: ProviderId,
+    model: &str,
     max_wait: Duration,
     ended_at: DateTime<Utc>,
 ) -> String {
@@ -119,7 +132,7 @@ pub fn pause_line(
             provider.as_str(),
             pause_hint(c)
         ),
-        _ => format!("paused: {name}; {}", pause_hint(c)),
+        _ => format!("paused: {name}; {}", pause_fix(c, model)),
     }
 }
 

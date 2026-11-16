@@ -180,6 +180,24 @@ fn run(env: &Env, land: &str, extra: &[&str]) -> Output {
         .unwrap()
 }
 
+/// [`run`] with `OPENAI_API_KEY` set too.
+fn run_with_openai(env: &Env, land: &str, extra: &[&str]) -> Output {
+    env.fusor()
+        .env("OPENAI_API_KEY", common::OPENAI_TEST_KEY)
+        .args([
+            "-p",
+            PROMPT,
+            "--land",
+            land,
+            "--trust",
+            "--output-format",
+            "json",
+        ])
+        .args(extra)
+        .output()
+        .unwrap()
+}
+
 /// The lead's journal entries.
 fn journal(env: &Env) -> Vec<Value> {
     let path = env.lead_dir().join("journal.jsonl");
@@ -998,7 +1016,7 @@ fn p_delegates_to_an_openai_sidekick_and_reports_its_cost() {
         lead_delegates(&brief(&["a.txt"], &[CHECK], false)),
     )]);
     env.script_openai(openai_sidekick(&[("a.txt", "broken", "fixed")]));
-    let out = run(&env, "in-place", &["--sidekick-model", "openai:gpt-6-luna"]);
+    let out = run_with_openai(&env, "in-place", &["--sidekick-model", "openai:gpt-6-luna"]);
     assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
     assert_eq!(user_file(&env, "a.txt").as_deref(), Some("fixed\n"));
     // The lead's requests reach the Anthropic mock only, the sidekick's the OpenAI mock only.
@@ -1098,7 +1116,7 @@ fn p_openai_sidekick_without_key_exits_2_naming_it() {
 fn p_prints_destinations_at_start() {
     let env = fix_repo();
     env.script(vec![(LEAD, vec![end("done")])]);
-    let out = run(&env, "in-place", &["--sidekick-model", "openai:gpt-6-luna"]);
+    let out = run_with_openai(&env, "in-place", &["--sidekick-model", "openai:gpt-6-luna"]);
     assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
     let e = stderr(&out);
     assert_eq!(

@@ -49,6 +49,8 @@ caseless = "0.2.2"
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-native-roots", "http2", "stream"] }
 # The effective uid, for the trust store's ownership check.
 rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] }
+# Hidden key input for `fusor setup`.
+rpassword = "7.5.5"
 rust_decimal = { version = "1.43.0", features = ["serde", "serde-with-str"] }
 # JSON Schema for the model-written task contract.
 schemars = "1.2.3"

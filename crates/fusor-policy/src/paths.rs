@@ -24,6 +24,9 @@ const SECRET_FILES: &[&str] = &[
     ".cargo/credentials",
     ".cargo/credentials.toml",
 ];
+/// Files in Fusor's directory (`~/.fusor`, or `FUSOR_HOME`) that are secret: the trust
+/// file, and the provider keys `fusor setup` stores.
+const FUSOR_SECRET_FILES: &[&str] = &["trust.json", "credentials.json", "credentials.json.bad"];
 /// Files under `/proc/<pid>/` that expose a process's environment, memory or arguments.
 const PROC_SECRETS: &[&str] = &["environ", "mem", "cmdline"];
 /// `.env.*` files that hold no secrets by convention.
@@ -168,7 +171,7 @@ pub(crate) fn fold_path(p: &Path, f: Fold) -> PathBuf {
 }
 
 /// Whether `p` is a secret every tool is denied: credentials under home, Fusor's trust
-/// file under `fusor_dir`, and `.env` files other than the example, sample and template.
+/// and credentials files under `fusor_dir`, and `.env` files other than the example, sample and template.
 /// `p` is compared lexically after removing `.` and `..`.
 pub fn is_secret_path(p: &Path, home: &Path, fusor_dir: &Path) -> bool {
     let p = normalize(p);
@@ -179,7 +182,7 @@ pub fn is_secret_path(p: &Path, home: &Path, fusor_dir: &Path) -> bool {
             .any(|&f| secret_path_in(&p, home, fusor_dir, f))
 }
 
-/// Whether `p` (normalized) is a secret under home or Fusor's trust file, compared in `f`.
+/// Whether `p` (normalized) is a secret under home or in Fusor's directory, compared in `f`.
 fn secret_path_in(p: &Path, home: &Path, fusor_dir: &Path, f: Fold) -> bool {
     let p = fold_path(p, f);
     let home = fold_path(&normalize(home), f);
@@ -189,7 +192,8 @@ fn secret_path_in(p: &Path, home: &Path, fusor_dir: &Path, f: Fold) -> bool {
     if SECRET_FILES.iter().any(|f| p == home.join(f)) {
         return true;
     }
-    if p == fold_path(&normalize(fusor_dir), f).join("trust.json") {
+    let fusor_dir = fold_path(&normalize(fusor_dir), f);
+    if FUSOR_SECRET_FILES.iter().any(|n| p == fusor_dir.join(n)) {
         return true;
     }
     p.starts_with("/proc")
@@ -220,7 +224,7 @@ pub fn is_env_name(name: &str) -> bool {
     env && !ENV_EXCEPTIONS.contains(&forms[0].as_str())
 }
 
-/// Whether `dir` is, or is an ancestor of, a secret under home, Fusor's trust file or a
+/// Whether `dir` is, or is an ancestor of, a secret under home, a Fusor secret file or a
 /// `/proc` secret, so a recursive reader given `dir` reaches it. `.env` files are left
 /// out: every directory may hold one.
 pub(crate) fn holds_secret(dir: &Path, home: &Path, fusor_dir: &Path) -> bool {
@@ -239,7 +243,11 @@ fn holds_secret_in(dir: &Path, home: &Path, fusor_dir: &Path, f: Fold) -> bool {
         .iter()
         .chain(SECRET_FILES)
         .map(|s| home.join(s))
-        .chain([fold_path(&normalize(fusor_dir), f).join("trust.json")])
+        .chain(
+            FUSOR_SECRET_FILES
+                .iter()
+                .map(|n| fold_path(&normalize(fusor_dir), f).join(n)),
+        )
         .any(|secret| secret.starts_with(&dir))
 }
 
@@ -265,7 +273,11 @@ pub(crate) fn glob_may_hit_secret(pattern: &Path, home: &Path, fusor_dir: &Path)
     let files = SECRET_FILES
         .iter()
         .map(|f| home.join(f))
-        .chain([normalize(fusor_dir).join("trust.json")])
+        .chain(
+            FUSOR_SECRET_FILES
+                .iter()
+                .map(|n| normalize(fusor_dir).join(n)),
+        )
         .map(|f| (comps_of(f), false));
     for (target, is_dir) in dirs.chain(files) {
         // `**` can reach anything below the components before it.

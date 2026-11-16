@@ -4,6 +4,7 @@ use fusor_protocol::{CacheTtl, ContentBlock, Effort, Message, Role};
 use serde_json::{Value, json};
 
 use crate::anthropic::INVALID_JSON_KEY;
+use crate::openai::effort_for;
 use crate::provider::ModelRequest;
 
 /// Whether the upstream is Anthropic's, by its `anthropic/` slug (or the `~anthropic/`
@@ -25,7 +26,15 @@ fn cache_control(ttl: CacheTtl) -> Value {
     }
 }
 
-fn effort(e: Effort) -> &'static str {
+/// The wire value of `e` for the upstream `model`: a Claude upstream takes what Anthropic's
+/// own API takes, every level; any other is clamped as the OpenAI provider clamps, by its
+/// id after the vendor's slug, so an OpenAI model gets at most its highest and an unknown
+/// model at most `high`.
+fn effort(model: &str, e: Effort) -> &'static str {
+    if !claude_upstream(model) {
+        let id = model.rsplit_once('/').map_or(model, |(_, id)| id);
+        return effort_for(id, e);
+    }
     match e {
         Effort::Low => "low",
         Effort::Medium => "medium",
@@ -165,7 +174,7 @@ pub fn build_body(req: &ModelRequest, zdr: bool) -> Value {
         "messages": messages,
         "max_tokens": req.max_tokens,
         "stream": true,
-        "reasoning": {"effort": effort(req.effort)},
+        "reasoning": {"effort": effort(&req.model, req.effort)},
         "provider": {"data_collection": "deny", "zdr": zdr},
     });
     if !tools.is_empty() {

@@ -6,6 +6,7 @@ pub mod errors;
 pub mod models;
 pub mod openai;
 pub mod openrouter;
+pub mod pairing;
 pub mod prefix;
 pub mod pricing;
 mod provider;

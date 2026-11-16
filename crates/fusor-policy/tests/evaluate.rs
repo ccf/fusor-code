@@ -291,6 +291,53 @@ fn secret_paths_denied_for_read_and_bash_reads() {
 }
 
 #[test]
+fn fusor_credentials_file_is_secret() {
+    // The provider keys `fusor setup` stores, in Fusor's directory beside the trust file.
+    let p = policy(
+        allow(&["Bash(cat *)", "Read(**)"]),
+        PermissionMode::Default,
+        false,
+    );
+    for path in ["~/.fusor/credentials.json", "/hm/u/.fusor/credentials.json"] {
+        assert_eq!(
+            kind(&call(&p, "Read", json!({ "file_path": path }))),
+            "deny",
+            "{path}"
+        );
+    }
+    assert_bash(&p, "cat ~/.fusor/credentials.json", "deny");
+    // The copy setup keeps of a broken credentials file may hold a working key.
+    assert_bash(&p, "cat ~/.fusor/credentials.json.bad", "deny");
+    assert_bash(&p, "cat ~/.fusor/*.json", "deny");
+    assert_always_denied("cat ~/.fusor/credentials.json");
+    // Fusor's other files stay readable.
+    assert_eq!(
+        kind(&call(
+            &p,
+            "Read",
+            json!({ "file_path": "/hm/u/.fusor/settings.json" })
+        )),
+        "allow"
+    );
+    // FUSOR_HOME moves it with the trust file.
+    let p = policy_with(
+        allow(&["Bash(cat *)", "Read(**)"]),
+        PermissionMode::Default,
+        false,
+        "/tmp/fh",
+    );
+    assert_eq!(
+        kind(&call(
+            &p,
+            "Read",
+            json!({ "file_path": "/tmp/fh/credentials.json" })
+        )),
+        "deny"
+    );
+    assert_bash(&p, "cat /tmp/fh/credentials.json", "deny");
+}
+
+#[test]
 fn fusor_config_dir_is_secret() {
     let p = policy(
         allow(&["Bash(cat *)", "Read(**)"]),

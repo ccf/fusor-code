@@ -13,7 +13,7 @@ use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 
 use crate::errors::classify_anthropic;
-use crate::provider::{ModelRequest, Provider, ProviderError, StreamEvent};
+use crate::provider::{ModelRequest, Provider, ProviderError, StreamEvent, join, list_ids};
 
 /// Moved to [`crate::prefix`] (Ruling P3); re-exported here for one release.
 pub use crate::prefix::{parse_prefix, prefix_bytes};
@@ -160,5 +160,16 @@ impl Provider for AnthropicProvider {
             ));
         }
         Ok(sse::events(resp.bytes_stream(), req.cache_ttl))
+    }
+
+    /// `GET /v1/models`, which costs nothing and lists the models the key can use.
+    async fn check(&self) -> Result<Option<Vec<String>>, ProviderError> {
+        let mut url = join(&self.base_url, &["v1", "models"])?;
+        url.query_pairs_mut().append_pair("limit", "1000");
+        let mut headers = self.headers()?;
+        headers.remove(CONTENT_TYPE);
+        list_ids(&self.client, url, headers, classify_anthropic)
+            .await
+            .map(Some)
     }
 }

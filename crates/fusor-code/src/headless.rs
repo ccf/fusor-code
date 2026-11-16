@@ -2,7 +2,7 @@
 //! sidekicks through the supervisor, and the run ends with the end-of-run landing (Rulings
 //! 34, 43 and 77); otherwise, or with `--no-delegate`, it is M0's lead.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::fs::File;
 use std::hash::BuildHasher;
@@ -22,7 +22,8 @@ use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
 use fusor_protocol::journal::{HoldReason, LandMode, NotLanded};
 use fusor_protocol::task::Flag;
 use fusor_protocol::{Effort, ModelRef, ProviderId, SessionMeta};
-use fusor_provider::models::{Choice, ModelRefError, choose, opusplan_note, parse_model_ref};
+use fusor_provider::models::{Chosen, ModelRefError, choose_ref, openrouter_claude, opusplan_note};
+use fusor_provider::pairing::{NoPairing, default_pairing};
 use fusor_provider::pricing::PriceTable;
 use fusor_provider::retry::SystemClock;
 use fusor_provider::{MissingProvider, Providers};
@@ -44,13 +45,11 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::config_cmd::report_text;
+use crate::credentials::{self, Keys};
 use crate::launch::{self, Launch, LaunchMode};
 use crate::output::RunInfo;
 use crate::stats::Summary;
 use crate::{exit, output};
-
-/// The lead model when neither `--model` nor the `model` setting names one.
-const DEFAULT_MODEL: &str = "claude-opus-5-5";
 
 /// The lead model a run uses.
 pub struct LeadModel {
@@ -62,59 +61,153 @@ pub struct LeadModel {
     pub unsupported: Option<String>,
 }
 
-/// The lead model: `--model`, else the `model` setting, else the default, with aliases
-/// resolved and the provider named (Ruling P1). An alias's override variable counts only
-/// from the user-level settings `env` or, failing that, the process environment.
-pub fn lead_model(
-    flag: Option<&str>,
-    settings: &MergedSettings,
-    env: &BTreeMap<String, String>,
-) -> Result<LeadModel, ModelRefError> {
-    let lookup = |var: &str| settings.user_env(var).or_else(|| env.get(var).cloned());
-    let setting = settings.model();
-    let mut lead = LeadModel {
-        model: ModelRef {
-            provider: ProviderId::Anthropic,
-            model: DEFAULT_MODEL.to_owned(),
-        },
-        one_m: false,
-        unsupported: None,
-    };
-    let named = flag.or(setting.as_deref());
-    // `default` and `opusplan` fall back before any provider is parsed.
-    match named.map(|m| choose(m, &lookup)).transpose()? {
-        Some(Choice::Model(r)) => {
-            lead.model = parse_model_ref(named.unwrap_or_default(), &lookup)?;
-            lead.one_m = r.one_m;
-        }
-        Some(Choice::OpusPlan) => {
-            lead.unsupported = Some(opusplan_note(DEFAULT_MODEL));
-        }
-        Some(Choice::Default) | None => {}
-    }
-    Ok(lead)
+/// The models a run uses.
+pub(crate) struct Models {
+    pub(crate) lead: LeadModel,
+    /// The sidekick, when the run may delegate.
+    pub(crate) sidekick: Option<ModelRef>,
+    /// The default pairing's label, when the pairing chose the sidekick and has one.
+    pub(crate) label: Option<&'static str>,
 }
-/// The sidekick model when neither `--sidekick-model` nor the `sidekick.model` setting names
-/// one (Ruling 10).
-const DEFAULT_SIDEKICK: &str = "claude-haiku-5-5";
 
-/// The sidekick model: `--sidekick-model`, else the `sidekick.model` setting, else
-/// [`DEFAULT_SIDEKICK`], with aliases resolved and the provider named as the lead's are.
-pub(crate) fn sidekick_model(
-    flag: Option<&str>,
+/// No model can be chosen.
+#[derive(Debug)]
+pub(crate) enum ModelError {
+    Ref(ModelRefError),
+    /// A model was needed from the default pairing, and the keys present give none.
+    NoPairing(NoPairing),
+    /// The lead was named, but the keys present give no default sidekick.
+    NoSidekick {
+        lead: ModelRef,
+    },
+}
+
+impl Display for ModelError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ref(e) => e.fmt(f),
+            Self::NoPairing(e) => e.fmt(f),
+            Self::NoSidekick { lead } => write!(
+                f,
+                "{lead} leads, but the keys present give no default sidekick: name one with \
+                 --sidekick-model or the sidekick.model setting"
+            ),
+        }
+    }
+}
+
+impl From<ModelRefError> for ModelError {
+    fn from(e: ModelRefError) -> Self {
+        Self::Ref(e)
+    }
+}
+
+impl From<NoPairing> for ModelError {
+    fn from(e: NoPairing) -> Self {
+        Self::NoPairing(e)
+    }
+}
+
+/// The run's models (Ruling P9), each name resolved once with its provider named (Ruling
+/// P1). The lead is `--model`, else the Fusor setting `lead.model`, else Claude Code's
+/// `model` setting, else the default pairing's lead (Ruling P10); `default` and `opusplan`
+/// fall back to the pairing's lead too. A bare Claude model from `model` goes through
+/// OpenRouter when only an OpenRouter key (of Anthropic's and OpenRouter's) is present.
+/// The sidekick, resolved only when `delegate`, is `--sidekick-model`, else
+/// `sidekick.model`, else the pairing's sidekick. `available` is the providers with a key.
+/// An alias's override variable counts only from the user-level settings `env` or, failing
+/// that, the process environment.
+pub(crate) fn choose_models(
+    lead_flag: Option<&str>,
+    sidekick_flag: Option<&str>,
+    delegate: bool,
     settings: &MergedSettings,
     env: &BTreeMap<String, String>,
-) -> Result<ModelRef, ModelRefError> {
+    available: &BTreeSet<ProviderId>,
+) -> Result<Models, ModelError> {
     let lookup = |var: &str| settings.user_env(var).or_else(|| env.get(var).cloned());
-    let setting = settings.sidekick_model();
-    let named = flag.or(setting.as_deref());
-    match named.map(|m| choose(m, &lookup)).transpose()? {
-        Some(Choice::Model(_)) => parse_model_ref(named.unwrap_or_default(), &lookup),
-        Some(Choice::OpusPlan | Choice::Default) | None => Ok(ModelRef {
-            provider: ProviderId::Anthropic,
-            model: DEFAULT_SIDEKICK.to_owned(),
-        }),
-    }
+    let pairing = || default_pairing(available);
+    let fusor_named = lead_flag
+        .map(str::to_owned)
+        .or_else(|| settings.lead_model());
+    let from_claude = fusor_named.is_none();
+    let named = fusor_named.or_else(|| settings.model());
+    let mut lead_named = false;
+    let lead = match named
+        .as_deref()
+        .map(|n| choose_ref(n, &lookup))
+        .transpose()?
+    {
+        Some(Chosen::Model { model, one_m }) => {
+            lead_named = true;
+            let bare = named.as_deref().is_some_and(|n| !n.contains(':'));
+            let only_openrouter = available.contains(&ProviderId::OpenRouter)
+                && !available.contains(&ProviderId::Anthropic);
+            let model = if from_claude
+                && bare
+                && model.provider == ProviderId::Anthropic
+                && only_openrouter
+            {
+                ModelRef {
+                    provider: ProviderId::OpenRouter,
+                    model: openrouter_claude(&model.model),
+                }
+            } else {
+                model
+            };
+            LeadModel {
+                model,
+                one_m,
+                unsupported: None,
+            }
+        }
+        Some(Chosen::OpusPlan) => {
+            let model = pairing()?.lead;
+            LeadModel {
+                unsupported: Some(opusplan_note(&model.model)),
+                model,
+                one_m: false,
+            }
+        }
+        Some(Chosen::Default) | None => LeadModel {
+            model: pairing()?.lead,
+            one_m: false,
+            unsupported: None,
+        },
+    };
+    let mut label = None;
+    let sidekick = if delegate {
+        let named = sidekick_flag
+            .map(str::to_owned)
+            .or_else(|| settings.sidekick_model());
+        match named
+            .as_deref()
+            .map(|n| choose_ref(n, &lookup))
+            .transpose()?
+        {
+            Some(Chosen::Model { model, .. }) => Some(model),
+            Some(Chosen::Default | Chosen::OpusPlan) | None => {
+                let p = pairing().map_err(|e| {
+                    if lead_named {
+                        ModelError::NoSidekick {
+                            lead: lead.model.clone(),
+                        }
+                    } else {
+                        e.into()
+                    }
+                })?;
+                label = p.label;
+                Some(p.sidekick)
+            }
+        }
+    } else {
+        None
+    };
+    Ok(Models {
+        lead,
+        sidekick,
+        label,
+    })
 }
 
 /// The providers a launch can build so far.
@@ -156,6 +249,9 @@ pub(crate) fn key_var(provider: ProviderId) -> (&'static str, &'static str) {
 /// The provider keys a launch found. Never printed: it has no `Debug`.
 pub(crate) struct ProviderKeys {
     keys: Vec<(ProviderId, String)>,
+    /// Every key found in the environment or the credentials file, the ones another key
+    /// overrides too, by its variable's name.
+    found: Vec<(&'static str, String)>,
 }
 
 impl ProviderKeys {
@@ -167,31 +263,46 @@ impl ProviderKeys {
             .map(|(_, k)| k.as_str())
     }
 
-    /// Every key found, by its variable's name, for the scanner's known values (Ruling P8).
+    /// The providers with a key.
+    pub(crate) fn available(&self) -> BTreeSet<ProviderId> {
+        self.keys.iter().map(|(p, _)| *p).collect()
+    }
+
+    /// Every key found, by its variable's name, for the scanner's known values (Ruling P8):
+    /// a stored key the environment overrides is still a secret the run must not send.
     pub(crate) fn secrets(&self) -> Vec<(&'static str, &str)> {
-        self.keys
-            .iter()
-            .map(|(p, k)| (key_var(*p).0, k.as_str()))
-            .collect()
+        self.found.iter().map(|(n, k)| (*n, k.as_str())).collect()
     }
 }
 
-/// The provider keys in the launch environment: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and
-/// `OPENROUTER_API_KEY`, each when set and not empty. Keys come from the environment only
-/// until `fusor setup` writes a credentials file (Ruling P8).
-pub(crate) fn provider_keys(env: &BTreeMap<String, String>) -> ProviderKeys {
-    let keys = [
+/// The provider keys: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `OPENROUTER_API_KEY` from
+/// the launch environment, each when set and not empty, else the provider's key in
+/// `stored`, the credentials file's (Ruling P8).
+pub(crate) fn provider_keys(env: &BTreeMap<String, String>, stored: &Keys) -> ProviderKeys {
+    let providers = [
         ProviderId::Anthropic,
         ProviderId::OpenAi,
         ProviderId::OpenRouter,
-    ]
-    .into_iter()
-    .filter_map(|p| {
-        let k = env.get(key_var(p).0).filter(|k| !k.is_empty())?;
-        Some((p, k.clone()))
+    ];
+    let from_env = |p: ProviderId| env.get(key_var(p).0).filter(|k| !k.is_empty());
+    let keys = providers
+        .into_iter()
+        .filter_map(|p| Some((p, from_env(p).or_else(|| stored.0.get(&p))?.clone())))
+        .collect();
+    let found = providers
+        .into_iter()
+        .flat_map(|p| [from_env(p), stored.0.get(&p)].map(|k| Some((key_var(p).0, k?.clone()))))
+        .flatten()
+        .collect();
+    ProviderKeys { keys, found }
+}
+
+/// The credentials file's keys, or none, after saying why, when it cannot be used.
+pub(crate) fn stored_keys(fusor_dir: &Path) -> Keys {
+    credentials::load(fusor_dir).unwrap_or_else(|e| {
+        eprintln!("fusor: {e}");
+        Keys::default()
     })
-    .collect();
-    ProviderKeys { keys }
 }
 
 /// Where the run sends code, one provider each: `anthropic (lead claude-opus-5-5), openai
@@ -226,8 +337,8 @@ pub struct RunArgs {
     /// Run the lead alone, as M0 does: no delegation tools and no delegation prompt.
     #[arg(long)]
     pub(crate) no_delegate: bool,
-    /// The sidekick model, an alias or `provider:model` (default `claude-haiku-5-5`, or the
-    /// `sidekick.model` setting).
+    /// The sidekick model, an alias or `provider:model` (default: the `sidekick.model`
+    /// setting, else the default pairing's sidekick).
     #[arg(long, value_name = "ID")]
     pub(crate) sidekick_model: Option<String>,
     /// Approve executable-config changes (build scripts, hooks, CI config) up front, so an
@@ -239,8 +350,8 @@ pub struct RunArgs {
     /// session log event as it is written, then the result object.
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     pub(crate) output_format: OutputFormat,
-    /// The lead model, an alias or `provider:model` (default `claude-opus-5-5`, or the
-    /// `model` setting).
+    /// The lead model, an alias or `provider:model` (default: the `lead.model` setting, else
+    /// the `model` setting, else the default pairing's lead).
     #[arg(long)]
     pub(crate) model: Option<String>,
     /// Reasoning effort (default `medium`, or the `effortLevel` setting).
@@ -687,6 +798,7 @@ async fn drive(launch: Launch, format: OutputFormat) -> u8 {
     let prompt = prompt.unwrap_or_default();
     let started = Instant::now();
     let (lead_provider, max_wait) = (cfg.model.provider, cfg.retry.max_wait);
+    let lead_model = cfg.model.model.clone();
     // Each rate-limit wait of the lead prints one line (Ruling P12). The printer ends when
     // the session, which holds the sender, is dropped.
     let mut deps = deps;
@@ -776,7 +888,7 @@ async fn drive(launch: Launch, format: OutputFormat) -> u8 {
     if let TurnOutcome::Paused { class } = &outcome {
         eprintln!(
             "fusor: {}",
-            output::pause_line(class, lead_provider, max_wait, ended_at)
+            output::pause_line(class, lead_provider, &lead_model, max_wait, ended_at)
         );
     }
     if let (Some(r), Some(sup)) = (&report, &sup) {
@@ -1177,7 +1289,7 @@ mod tests {
             let cfg = LeadConfig {
                 model: ModelRef {
                     provider: ProviderId::Anthropic,
-                    model: DEFAULT_MODEL.into(),
+                    model: fusor_provider::pairing::LEAD.into(),
                 },
                 effort: Effort::Medium,
                 max_tokens: LeadConfig::DEFAULT_MAX_TOKENS,
@@ -1219,7 +1331,7 @@ mod tests {
                 sidekick: SidekickConfig {
                     model: ModelRef {
                         provider: ProviderId::Anthropic,
-                        model: DEFAULT_SIDEKICK.into(),
+                        model: fusor_provider::pairing::FALLBACK_SIDEKICK.into(),
                     },
                     effort: Effort::Medium,
                     keep_remote: false,
@@ -1265,6 +1377,38 @@ mod tests {
         assert_eq!(names, m0);
         // The lead session was made before the snapshot, and the M0 path runs in it.
         assert!(d.lead.is_some());
+    }
+
+    #[test]
+    fn a_stored_key_the_environment_overrides_stays_a_known_secret() {
+        let env = BTreeMap::from([(
+            "ANTHROPIC_API_KEY".to_owned(),
+            "env-anthropic-value-0001".to_owned(),
+        )]);
+        let stored = Keys(BTreeMap::from([
+            (
+                ProviderId::Anthropic,
+                "stored-anthropic-value-0002".to_owned(),
+            ),
+            (ProviderId::OpenAi, "stored-openai-value-0003".to_owned()),
+        ]));
+        let keys = provider_keys(&env, &stored);
+        // The environment's key is the one used.
+        assert_eq!(
+            keys.get(ProviderId::Anthropic),
+            Some("env-anthropic-value-0001")
+        );
+        // Every key found is known to the scanner, the overridden one too.
+        let mut known: Vec<&str> = keys.secrets().into_iter().map(|(_, v)| v).collect();
+        known.sort_unstable();
+        assert_eq!(
+            known,
+            [
+                "env-anthropic-value-0001",
+                "stored-anthropic-value-0002",
+                "stored-openai-value-0003"
+            ]
+        );
     }
 
     #[test]

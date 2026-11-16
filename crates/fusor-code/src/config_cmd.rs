@@ -40,8 +40,11 @@ pub fn run(as_json: bool) -> u8 {
     );
     let trusted = state == TrustState::Trusted;
     // A run with this config would stop on a bad override variable; the report says why.
-    let (lead, model_error) = match headless::lead_model(None, &settings, &launch.env) {
-        Ok(lead) => (Some(lead), None),
+    let keys = headless::provider_keys(&launch.env, &headless::stored_keys(&paths.fusor_dir));
+    let chosen =
+        headless::choose_models(None, None, false, &settings, &launch.env, &keys.available());
+    let (lead, model_error) = match chosen {
+        Ok(models) => (Some(models.lead), None),
         Err(e) => (None, Some(e.to_string())),
     };
     // An unsupported model mode is listed with the unsupported keys, at the `model` key.

@@ -1010,10 +1010,11 @@ fn default_and_opusplan_still_fall_back() {
 
 #[test]
 fn p_model_with_unbuilt_provider_exits_2() {
-    // Anthropic, OpenAI and OpenRouter are built; a local model is not.
+    // Anthropic, OpenAI and OpenRouter are built; a local model is not. A sidekick is chosen
+    // only in a git repository, where the run may delegate.
     let model = "local:llama-3";
     for flag in ["--model", "--sidekick-model"] {
-        let env = Env::new();
+        let env = Env::git(&[]);
         env.respond(end_turn("hello", usage(10, 0, 0, 5)));
         let out = env
             .fusor()
@@ -1063,6 +1064,7 @@ fn openai_key_is_redacted_from_tool_output() {
     ]);
     let out = env
         .fusor()
+        .env("OPENAI_API_KEY", OPENAI_TEST_KEY)
         .args(RUN)
         .args(["--trust", "--no-delegate", "--model", "openai:gpt-6-luna"])
         .output()
@@ -1213,4 +1215,284 @@ fn p_openrouter_rate_limit_waits_like_any_provider() {
         .count();
     assert_eq!(waits, 1, "{err}");
     assert_eq!(env.openrouter_requests().len(), 2);
+}
+
+fn stderr_of(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// The one stderr line that starts with `prefix`.
+fn line_starting(stderr: &str, prefix: &str) -> String {
+    let lines: Vec<&str> = stderr.lines().filter(|l| l.starts_with(prefix)).collect();
+    assert_eq!(lines.len(), 1, "{prefix}: {stderr}");
+    lines[0].to_owned()
+}
+
+#[test]
+fn p_uses_credentials_file_key() {
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    env.write_credentials(json!({"anthropic": TEST_KEY}), 0o600);
+    let out = env
+        .fusor()
+        .env_remove("ANTHROPIC_API_KEY")
+        .args(RUN)
+        .arg("--trust")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let reqs = env.requests();
+    assert!(!reqs.is_empty());
+    for r in &reqs {
+        assert_eq!(r.headers.get("x-api-key").unwrap(), TEST_KEY);
+    }
+    // A key from the file is a known secret too, and never printed.
+    assert!(!stderr_of(&out).contains(TEST_KEY));
+    // The environment's key comes first.
+    let env2 = Env::new();
+    env2.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    env2.write_credentials(
+        json!({"anthropic": "anthropic-key-from-the-file-0000"}),
+        0o600,
+    );
+    let out = env2.fusor().args(RUN).arg("--trust").output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        env2.requests()[0].headers.get("x-api-key").unwrap(),
+        TEST_KEY
+    );
+}
+
+#[test]
+fn credentials_file_readable_by_group_is_refused() {
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    env.write_credentials(json!({"anthropic": TEST_KEY}), 0o640);
+    let out = env
+        .fusor()
+        .env_remove("ANTHROPIC_API_KEY")
+        .args(RUN)
+        .arg("--trust")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let err = stderr_of(&out);
+    assert!(err.contains("credentials.json"), "{err}");
+    assert!(err.contains("chmod 600"), "{err}");
+    assert!(!err.contains(TEST_KEY), "{err}");
+    assert!(env.requests().is_empty());
+}
+
+#[test]
+fn p_with_no_key_names_the_keys_that_work() {
+    let env = Env::new();
+    let out = env
+        .fusor()
+        .env_remove("ANTHROPIC_API_KEY")
+        .args(RUN)
+        .arg("--trust")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let err = stderr_of(&out);
+    assert!(err.contains("no provider key found"), "{err}");
+    assert!(err.contains("fusor setup"), "{err}");
+    // An OpenAI key alone is refused the same way, naming the keys that work.
+    let out = env
+        .fusor()
+        .env_remove("ANTHROPIC_API_KEY")
+        .env("OPENAI_API_KEY", OPENAI_TEST_KEY)
+        .args(RUN)
+        .arg("--trust")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let err = stderr_of(&out);
+    assert!(err.contains("an OpenAI key alone"), "{err}");
+    assert!(env.requests().is_empty() && env.openai_requests().is_empty());
+}
+
+#[test]
+fn p_named_lead_without_a_sidekick_asks_for_sidekick_model() {
+    // The lead is named and its key is present; only the pairing's sidekick is missing.
+    let env = Env::git(&[]);
+    let out = env
+        .fusor()
+        .env_remove("ANTHROPIC_API_KEY")
+        .env("OPENAI_API_KEY", OPENAI_TEST_KEY)
+        .args(RUN)
+        .args(["--trust", "--model", "openai:gpt-6-luna"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let err = stderr_of(&out);
+    assert!(!err.contains("cannot run the lead"), "{err}");
+    assert!(err.contains("--sidekick-model"), "{err}");
+    assert!(env.requests().is_empty() && env.openai_requests().is_empty());
+}
+
+#[test]
+fn p_default_pairing_uses_luna_when_openai_key_set() {
+    let env = Env::git(&[]);
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env
+        .fusor()
+        .env("OPENAI_API_KEY", OPENAI_TEST_KEY)
+        .args(RUN)
+        .arg("--trust")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        line_starting(&stderr_of(&out), "fusor: sending code to "),
+        "fusor: sending code to anthropic (lead claude-opus-5-5), openai (sidekick gpt-6-luna)"
+    );
+    assert_eq!(body(&env.requests()[0])["model"], "claude-opus-5-5");
+    // Without the OpenAI key the sidekick is Haiku, and the run says it is the fallback.
+    let env = Env::git(&[]);
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env.fusor().args(RUN).arg("--trust").output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let err = stderr_of(&out);
+    assert_eq!(
+        line_starting(&err, "fusor: sending code to "),
+        "fusor: sending code to anthropic (lead claude-opus-5-5, sidekick claude-haiku-5-5)"
+    );
+    assert!(err.contains("same-vendor fallback"), "{err}");
+}
+
+#[test]
+fn lead_model_setting_beats_claude_model_setting() {
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    env.write_fusor_settings(json!({"lead": {"model": "claude-sonnet-5-5"}}));
+    env.write_claude_settings(json!({"model": "claude-fable-5-2"}));
+    let out = env.fusor().args(RUN).arg("--trust").output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(body(&env.requests()[0])["model"], "claude-sonnet-5-5");
+    // `--model` beats both.
+    let out = env
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--model", "haiku"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        body(env.requests().last().unwrap())["model"],
+        "claude-haiku-5-5"
+    );
+}
+
+#[test]
+fn claude_model_setting_with_only_openrouter_key_goes_through_openrouter() {
+    let env = Env::git(&[]);
+    env.write_claude_settings(json!({"model": "haiku"}));
+    const LEAD: &str = "anthropic/claude-haiku-5.5";
+    env.script_openrouter(vec![(
+        LEAD,
+        vec![openrouter_end_turn("hello", openrouter_usage(10, 0, 0, 5, 0)).into()],
+    )]);
+    let out = env
+        .fusor()
+        .env_remove("ANTHROPIC_API_KEY")
+        .env("OPENROUTER_API_KEY", OPENROUTER_TEST_KEY)
+        .args(RUN)
+        .arg("--trust")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    // The sidekick is the pairing's, through the same key.
+    assert_eq!(
+        line_starting(&stderr_of(&out), "fusor: sending code to "),
+        "fusor: sending code to openrouter (lead anthropic/claude-haiku-5.5, sidekick \
+         openai/gpt-6-luna)"
+    );
+    assert!(env.requests().is_empty());
+    let reqs = env.openrouter_requests();
+    assert_eq!(body(&reqs[0])["model"], LEAD);
+}
+
+#[test]
+fn the_1m_flag_survives_a_provider_prefix() {
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    env.write_claude_settings(
+        json!({"env": {"ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-5-5[1m]"}}),
+    );
+    let out = env
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--model", "anthropic:opus"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(
+        stderr_of(&out).contains("1M context was asked for"),
+        "{out:?}"
+    );
+    assert_eq!(body(&env.requests()[0])["model"], "claude-opus-5-5");
+    // `config report` says so too.
+    env.write_claude_settings(json!({
+        "model": "anthropic:opus",
+        "env": {"ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-5-5[1m]"},
+    }));
+    let out = env
+        .fusor()
+        .args(["config", "report", "--json"])
+        .output()
+        .unwrap();
+    let report = json_out(&out.stdout);
+    assert_eq!(report["model"], "claude-opus-5-5", "{report:#}");
+    assert_eq!(report["model_1m"], true, "{report:#}");
+}
+
+#[test]
+fn p_outside_a_repo_needs_no_sidekick_key() {
+    // M0's fixture is no git repo, so the run cannot delegate: the sidekick's provider is
+    // neither named nor needs its key.
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--sidekick-model", "openai:gpt-6-luna"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        line_starting(&stderr_of(&out), "fusor: sending code to "),
+        "fusor: sending code to anthropic (lead claude-opus-5-5)"
+    );
+}
+
+#[test]
+fn p_retired_lead_names_the_replacement() {
+    let env = Env::new();
+    const OLD: &str = "claude-3-opus-20240229";
+    fs::write(
+        env.fusor_dir().join("prices.json"),
+        json!({"models": {OLD: {"base": {
+            "input": "15", "output": "75", "cache_write_5m": "18.75",
+            "cache_write_1h": "30", "cache_read": "1.5"
+        }}}})
+        .to_string(),
+    )
+    .unwrap();
+    env.respond_error(
+        404,
+        json!({"type": "error", "error": {"type": "not_found_error", "message": format!("model: {OLD}")}}),
+    );
+    let out = env
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--model", OLD])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(4), "{out:?}");
+    let err = stderr_of(&out);
+    assert!(
+        err.contains(&format!("model {OLD} is retired; try claude-opus-5-5")),
+        "{err}"
+    );
 }

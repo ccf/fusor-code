@@ -780,6 +780,36 @@ fn sidekick_model_comes_from_a_fusor_layer() {
 }
 
 #[test]
+fn lead_model_comes_from_a_fusor_layer() {
+    // Ruling P9: the Fusor-layer setting `lead.model`, which `fusor setup` writes.
+    let t = Tree::new();
+    write(&t.user(), json!({ "lead": { "model": "claude-x" } }));
+    let (merged, report) = load(&t, None);
+    assert_eq!(merged.lead_model(), None);
+    assert_eq!(report.unknown_keys.len(), 1, "{report:?}");
+    write(
+        &t.fusor_user(),
+        json!({ "lead": { "model": "anthropic:claude-opus-5-5" } }),
+    );
+    let (merged, report) = load(&t, None);
+    assert_eq!(
+        merged.lead_model().as_deref(),
+        Some("anthropic:claude-opus-5-5")
+    );
+    assert!(
+        report.unknown_keys.iter().all(|k| k.file != t.fusor_user()),
+        "{report:?}"
+    );
+    write(&t.fusor_project(), json!({ "lead": { "model": 7 } }));
+    let (merged, report) = load(&t, None);
+    assert_eq!(
+        merged.lead_model().as_deref(),
+        Some("anthropic:claude-opus-5-5")
+    );
+    assert!(!report.file_errors.is_empty(), "{report:?}");
+}
+
+#[test]
 fn parse_report_merge_and_is_empty() {
     let mut a = ParseReport::default();
     assert!(a.is_empty());

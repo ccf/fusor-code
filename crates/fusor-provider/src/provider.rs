@@ -7,6 +7,8 @@ use fusor_protocol::{
     CacheTtl, ContentBlock, Effort, ErrorClass, Message, ProviderId, StopReason, ToolSpec, Usage,
 };
 use futures::stream::BoxStream;
+use reqwest::header::HeaderMap;
+use url::Url;
 
 /// One block of the system prompt. `cache: true` puts a cache breakpoint after it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,4 +83,79 @@ pub trait Provider: Send + Sync {
         &self,
         req: &ModelRequest,
     ) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError>;
+
+    /// Tests the key: the model ids it can use, from the provider's free model-list or key
+    /// endpoint. `None` means the provider cannot say, so callers skip the presence check.
+    async fn check(&self) -> Result<Option<Vec<String>>, ProviderError> {
+        Ok(None)
+    }
+}
+
+/// `base` with `segments` appended, keeping any path prefix and query on it.
+pub(crate) fn join(base: &Url, segments: &[&str]) -> Result<Url, ProviderError> {
+    let mut url = base.clone();
+    url.path_segments_mut()
+        .map_err(|()| ProviderError {
+            class: ErrorClass::Invalid,
+            status: None,
+            message: format!("base URL {base} cannot take a path"),
+            usage: None,
+        })?
+        .pop_if_empty()
+        .extend(segments);
+    Ok(url)
+}
+
+/// GETs `url` with `headers` and returns the `id` of each item of the body's `data` list.
+/// A failed request or status is classified by `classify`, as a request's would be.
+pub(crate) async fn list_ids(
+    client: &reqwest::Client,
+    url: Url,
+    headers: HeaderMap,
+    classify: fn(Option<u16>, &HeaderMap, &str) -> ErrorClass,
+) -> Result<Vec<String>, ProviderError> {
+    let error = |class, status, message| ProviderError {
+        class,
+        status,
+        message,
+        usage: None,
+    };
+    let resp = client
+        .get(url)
+        .headers(headers)
+        .send()
+        .await
+        .map_err(|e| error(ErrorClass::Dropped, None, format!("request failed: {e}")))?;
+    let status = resp.status();
+    let resp_headers = resp.headers().clone();
+    // A body cut off is a dropped request, like a failed send; a refusal is still
+    // classified by its status alone.
+    let text = match resp.text().await {
+        Ok(text) => text,
+        Err(e) if status.is_success() => {
+            return Err(error(
+                ErrorClass::Dropped,
+                None,
+                format!("reading the model list failed: {e}"),
+            ));
+        }
+        Err(_) => String::new(),
+    };
+    if !status.is_success() {
+        let status = Some(status.as_u16());
+        return Err(error(classify(status, &resp_headers, &text), status, text));
+    }
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+        error(
+            ErrorClass::Invalid,
+            Some(status.as_u16()),
+            format!("the model list is not JSON: {e}"),
+        )
+    })?;
+    Ok(v["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["id"].as_str().map(str::to_owned))
+        .collect())
 }

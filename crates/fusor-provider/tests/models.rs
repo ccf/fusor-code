@@ -142,3 +142,30 @@ fn provider_names_match_the_log() {
         assert_eq!(serde_json::to_value(p).unwrap(), p.as_str());
     }
 }
+
+#[test]
+fn choose_ref_resolves_once_and_keeps_the_1m_flag() {
+    use fusor_provider::models::{Chosen, choose_ref};
+    let env = |var: &str| (var == "ANTHROPIC_DEFAULT_OPUS_MODEL").then(|| "my-opus[1m]".to_owned());
+    // A provider-prefixed alias resolves through its override, and keeps the override's [1m].
+    for s in ["anthropic:opus", "opus", "anthropic:my-opus[1m]"] {
+        assert_eq!(
+            choose_ref(s, &env).unwrap(),
+            Chosen::Model {
+                model: mref(ProviderId::Anthropic, "my-opus"),
+                one_m: true
+            },
+            "{s}"
+        );
+    }
+    assert_eq!(
+        choose_ref("openai:gpt-6-luna", &none).unwrap(),
+        Chosen::Model {
+            model: mref(ProviderId::OpenAi, "gpt-6-luna"),
+            one_m: false
+        }
+    );
+    assert_eq!(choose_ref("default", &none).unwrap(), Chosen::Default);
+    assert_eq!(choose_ref("opusplan", &none).unwrap(), Chosen::OpusPlan);
+    assert!(choose_ref("openai:gpt-6-luna[1m]", &none).is_err());
+}
