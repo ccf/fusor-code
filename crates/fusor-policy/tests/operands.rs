@@ -732,3 +732,149 @@ fn a_run_time_command_name_lists_every_operand_as_run() {
         assert!(runs(&ops, &d.cwd.join(file)), "`{command}`: {ops:?}");
     }
 }
+
+#[test]
+fn a_program_file_option_is_run() {
+    let d = dirs();
+    // A program file handed to sed or awk by option runs, and the input stays a read
+    // (PR #84, Greptile: `sed -f rules.sed` was not listed). Each form checked against
+    // the real BSD sed and awk.
+    for (command, program, input) in [
+        ("sed -f rules.sed input.txt", "rules.sed", "input.txt"),
+        ("sed -frules.sed input.txt", "rules.sed", "input.txt"),
+        ("sed -nf rules.sed input.txt", "rules.sed", "input.txt"),
+        (
+            "sed -n -f rules.sed -e p input.txt",
+            "rules.sed",
+            "input.txt",
+        ),
+        ("sed --file=rules.sed input.txt", "rules.sed", "input.txt"),
+        ("sed --file rules.sed input.txt", "rules.sed", "input.txt"),
+        ("sed --fi=rules.sed input.txt", "rules.sed", "input.txt"),
+        ("./sed -f rules.sed input.txt", "rules.sed", "input.txt"),
+        (
+            "uv run sed -f rules.sed input.txt",
+            "rules.sed",
+            "input.txt",
+        ),
+        ("awk -f ./p.awk input.txt", "p.awk", "input.txt"),
+        ("awk -f./p.awk input.txt", "p.awk", "input.txt"),
+        ("awk --file=./p.awk input.txt", "p.awk", "input.txt"),
+        ("awk --file ./p.awk input.txt", "p.awk", "input.txt"),
+        ("awk -v x=1 -F, -f ./p.awk input.txt", "p.awk", "input.txt"),
+        (
+            "awk -e 'BEGIN{}' -f ./p.awk input.txt",
+            "p.awk",
+            "input.txt",
+        ),
+        ("awk -E ./p.awk input.txt", "p.awk", "input.txt"),
+        ("awk --exec=./p.awk input.txt", "p.awk", "input.txt"),
+        ("gawk -f ./a.awk -f ./p.awk input.txt", "p.awk", "input.txt"),
+    ] {
+        let ops = operands(&d, command);
+        assert!(
+            uses(&ops, &d.cwd.join(program)).contains(&(Access::Exec, true)),
+            "`{command}`: {ops:?}"
+        );
+        assert_eq!(
+            uses(&ops, &d.cwd.join(input)),
+            vec![(Access::Read, true)],
+            "`{command}`"
+        );
+    }
+    // A certain reading leaves the flag false; plain program text is unchanged.
+    let ops = operands(&d, "sed -f rules.sed input.txt");
+    assert_eq!(
+        uses(&ops, &d.cwd.join("rules.sed")),
+        vec![(Access::Exec, true)]
+    );
+    assert!(!ops.exec_unresolved, "{ops:?}");
+    // An awk program file is a path word too, listed once, as run.
+    let ops = operands(&d, "awk -f ./p.awk input.txt");
+    assert_eq!(uses(&ops, &d.cwd.join("p.awk")), vec![(Access::Exec, true)]);
+    for command in ["sed 's/a/b/' f", "awk '{print}' f", "awk -f ./p.awk f"] {
+        let ops = operands(&d, command);
+        assert!(!ops.exec_unresolved, "`{command}`: {ops:?}");
+    }
+    let ops = operands(&d, "sed 's/a/b/' f");
+    assert!(
+        ops.paths.iter().all(|o| o.access == Access::Read),
+        "{ops:?}"
+    );
+    assert_eq!(uses(&ops, &d.cwd.join("f")), vec![(Access::Read, true)]);
+    // A program file from standard input (`-f -`, real BSD sed and awk read it), found by
+    // a search path (gawk's AWKPATH for a name with no `/`, `-i` and `-l` with a suffix
+    // added), or known only at run time is unresolved.
+    for (command, file) in [
+        ("sed -f - input.txt < rules.sed", "rules.sed"),
+        ("awk -f - input.txt < p.awk", "p.awk"),
+        ("awk -f p.awk input.txt", "p.awk"),
+        ("awk -i ./lib.awk '{print}' input.txt", "lib.awk"),
+        ("gawk --include=./lib.awk '{print}' input.txt", "lib.awk"),
+        ("gawk -l ./ext '{print}' input.txt", "ext"),
+        ("sed -f $X input.txt", "$X"),
+    ] {
+        let ops = operands(&d, command);
+        assert!(runs(&ops, &d.cwd.join(file)), "`{command}`: {ops:?}");
+        assert!(ops.exec_unresolved, "`{command}`: {ops:?}");
+    }
+    // An awk option this reading does not know may name a program file (mawk's
+    // `-W exec FILE`): every operand is run and the flag is set.
+    for (command, file) in [
+        ("awk -W exec ./p.awk input.txt", "p.awk"),
+        ("awk --posix -f ./p.awk input.txt", "p.awk"),
+        ("awk --posix -f ./p.awk input.txt", "input.txt"),
+    ] {
+        let ops = operands(&d, command);
+        assert!(runs(&ops, &d.cwd.join(file)), "`{command}`: {ops:?}");
+        assert!(ops.exec_unresolved, "`{command}`: {ops:?}");
+    }
+}
+
+#[test]
+fn code_that_runs_before_the_script_does_not_replace_it() {
+    let d = dirs();
+    // fish's `-C`/`--init-command` runs its code and then the script (PR #84, Greptile);
+    // fish is not installed here, so its reading is doubt.
+    for command in [
+        "fish -C 'true' t.fish",
+        "fish --init-command 'true' t.fish",
+        "fish --init-command='true' t.fish",
+    ] {
+        let ops = operands(&d, command);
+        assert!(runs(&ops, &d.cwd.join("t.fish")), "`{command}`: {ops:?}");
+        assert!(ops.exec_unresolved, "`{command}`: {ops:?}");
+    }
+    // Where the interpreter is not installed to show its code replaces the script, the
+    // word after the code is listed as run.
+    for (command, file) in [
+        ("pypy3 -c 'x' t.py", "t.py"),
+        ("ipython -c 'x' t.py", "t.py"),
+        ("php -r 'echo 1;' t.php", "t.php"),
+        ("php -B 'x' t.php", "t.php"),
+        ("Rscript -e 'x' t.R", "t.R"),
+        ("bun -e 'x' t.ts", "t.ts"),
+        ("bun --eval 'x' t.ts", "t.ts"),
+        ("deno eval 'x' t.ts", "t.ts"),
+    ] {
+        let ops = operands(&d, command);
+        assert!(runs(&ops, &d.cwd.join(file)), "`{command}`: {ops:?}");
+    }
+    // Verified against the real interpreter: the code replaces the script, whose word is
+    // an argument.
+    for (command, file) in [
+        ("perl -e 1 t.pl", "t.pl"),
+        ("ruby -e 1 t.rb", "t.rb"),
+        ("node -e 1 t.js", "t.js"),
+        ("python3 -c 1 t.py", "t.py"),
+        ("osascript -e 1 t.scpt", "t.scpt"),
+        ("zsh -c 'echo' t.sh", "t.sh"),
+    ] {
+        let ops = operands(&d, command);
+        assert_eq!(
+            uses(&ops, &d.cwd.join(file)),
+            vec![(Access::Read, true)],
+            "`{command}`"
+        );
+    }
+}

@@ -4527,6 +4527,7 @@ pub fn path_operands(
         out.exec_unresolved |=
             doubt || reading.unresolved || reading.stdin || reads_fd_zero(c, command);
         let runs = reading.words;
+        let files = reading.files;
         let (mut skip, _) = non_path_words(c);
         if !doubt {
             skip.extend(program_text(c));
@@ -4549,7 +4550,7 @@ pub fn path_operands(
         let writes_all = !moves && !is_read_only(c) && (operands_written || recursive_writer(c));
         for word in words {
             let literal = !run_time_word(c, word);
-            let exec = doubt || runs.contains(&word);
+            let exec = doubt || runs.contains(&word) || files.contains(&word);
             let write = writes_all || targets.iter().chain(&sources).any(|t| t == word);
             if exec {
                 push(word, Access::Exec, literal, unknown);
@@ -4575,6 +4576,10 @@ pub fn path_operands(
             if !exec && !write {
                 push(word, Access::Read, literal, unknown);
             }
+        }
+        // A program file an option names is program text to `evaluate`, so no path word.
+        for file in files {
+            push(file, Access::Exec, !run_time_word(c, file), unknown);
         }
         for r in c.redirects.iter().filter(|r| !r.is_data()) {
             if let Some(target) = r.output_file() {
@@ -4703,6 +4708,9 @@ fn program_text(c: &SimpleCommand) -> Vec<usize> {
 struct Executed<'a> {
     /// The words it runs as a program file.
     words: Vec<&'a str>,
+    /// The program files its options name (`sed -f F`, `awk --file=F`), a value glued
+    /// on taken from inside its word.
+    files: Vec<&'a str>,
     /// Some reading's options are in doubt: every operand may be run.
     doubt: bool,
     /// It may run a file no word names (a module by name, a `PATH` lookup, a lone `-`).
@@ -4714,8 +4722,8 @@ struct Executed<'a> {
 /// The words of `c` it runs as a program: the command name with a `/`, as written and
 /// wherever the command may start past wrappers; an interpreter's program file, under
 /// any name it may be, and every word that may be it where the options leave it in doubt
-/// ([`crate::program::inline_code`]); and the file `.` or `source` reads, which is found
-/// on `PATH` when its name has no `/`.
+/// ([`crate::program::inline_code`]); the program files sed's and awk's options name;
+/// and the file `.` or `source` reads, which is found on `PATH` when its name has no `/`.
 fn executed_words(c: &SimpleCommand) -> Executed<'_> {
     let mut out = Executed::default();
     for argv in std::iter::once(&c.argv[..]).chain(command_candidates(&c.argv)) {
@@ -4752,6 +4760,11 @@ fn executed_words(c: &SimpleCommand) -> Executed<'_> {
             {
                 out.words.push(word.as_str());
             }
+            out.files
+                .extend(prog.files.at.iter().map(|&(i, off)| &args[i][off..]));
+            out.doubt |= prog.files.doubt;
+            out.unresolved |= prog.files.unresolved;
+            out.stdin |= prog.files.stdin;
         }
         // Every word that may be the program file, where the options leave it in doubt.
         let found = crate::program::inline_code(name, args);
