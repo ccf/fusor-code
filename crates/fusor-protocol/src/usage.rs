@@ -1,5 +1,7 @@
 //! Token usage, model identity and per-request settings.
 
+use std::fmt;
+
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Token counts for one request, or a running total.
@@ -53,11 +55,39 @@ pub enum ProviderId {
     Local,
 }
 
+impl ProviderId {
+    /// Every provider, in the order messages list them.
+    pub const ALL: [ProviderId; 4] = [Self::Anthropic, Self::OpenAi, Self::OpenRouter, Self::Local];
+
+    /// The provider's name, as `provider:model` and the session log write it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::OpenAi => "openai",
+            Self::OpenRouter => "openrouter",
+            Self::Local => "local",
+        }
+    }
+}
+
+impl fmt::Display for ProviderId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// A model at a provider.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ModelRef {
     pub provider: ProviderId,
     pub model: String,
+}
+
+/// `provider:model`, such as `openai:gpt-6-luna` (Ruling P1).
+impl fmt::Display for ModelRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.provider, self.model)
+    }
 }
 
 /// Why the model stopped. Unrecognised API values are kept in `Other`.

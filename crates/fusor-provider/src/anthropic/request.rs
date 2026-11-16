@@ -1,10 +1,10 @@
-//! The Messages API request body, and the cacheable prefix it starts with.
+//! The Messages API request body. Its `tools` and `system` fields are serialized as
+//! [`crate::prefix::prefix_bytes`] writes them.
 
-use fusor_protocol::{CacheTtl, ToolSpec};
-use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use fusor_protocol::CacheTtl;
+use serde_json::{Value, json};
 
-use crate::provider::{ModelRequest, SystemBlock};
+use crate::provider::ModelRequest;
 
 /// The `cache_control` marker for `ttl`.
 fn cache_control(ttl: CacheTtl) -> Value {
@@ -55,49 +55,4 @@ pub fn build_body(req: &ModelRequest) -> Value {
         "output_config": {"effort": req.effort},
         "messages": req.messages,
     })
-}
-
-/// The `tools` and `system` fields of [`build_body`], serialized as sent: the prompt
-/// prefix that a cache hit depends on. It does not depend on messages or effort.
-pub fn prefix_bytes(req: &ModelRequest) -> Vec<u8> {
-    let mut prefix = Map::new();
-    prefix.insert("tools".to_owned(), tools_json(req));
-    prefix.insert("system".to_owned(), system_json(req));
-    serde_json::to_vec(&Value::Object(prefix)).expect("a JSON value always serializes")
-}
-
-/// The wire shape of a prefix, read back.
-#[derive(Deserialize)]
-struct Prefix {
-    tools: Vec<Map<String, Value>>,
-    system: Vec<WireSystemBlock>,
-}
-
-#[derive(Deserialize)]
-struct WireSystemBlock {
-    text: String,
-    cache_control: Option<Value>,
-}
-
-/// The inverse of [`prefix_bytes`]: recovers each block's `cache` flag from its
-/// `cache_control` and drops the `eager_input_streaming` the body adds to tools.
-pub fn parse_prefix(bytes: &[u8]) -> Result<(Vec<SystemBlock>, Vec<ToolSpec>), serde_json::Error> {
-    let prefix: Prefix = serde_json::from_slice(bytes)?;
-    let system = prefix
-        .system
-        .into_iter()
-        .map(|b| SystemBlock {
-            text: b.text,
-            cache: b.cache_control.is_some(),
-        })
-        .collect();
-    let tools = prefix
-        .tools
-        .into_iter()
-        .map(|mut t| {
-            t.remove("eager_input_streaming");
-            serde_json::from_value(Value::Object(t))
-        })
-        .collect::<Result<_, _>>()?;
-    Ok((system, tools))
 }

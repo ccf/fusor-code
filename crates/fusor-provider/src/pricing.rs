@@ -3,6 +3,9 @@
 //! Prices are USD per million tokens, held as `Decimal` and never as floats. The built-in
 //! table ships in `prices.json`; a user file (`~/.fusor/prices.json`) replaces entries by
 //! model id.
+//!
+//! Keys are `provider:model`; a bare key is an Anthropic model, so the original rows and
+//! old logs price unchanged (Ruling P2).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -10,7 +13,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use chrono::NaiveDate;
-use fusor_protocol::Usage;
+use fusor_protocol::{ModelRef, ProviderId, Usage};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
@@ -265,6 +268,23 @@ impl PriceTable {
     pub fn require(&self, model: &str) -> Result<&ModelPrice, PriceError> {
         self.lookup(model).ok_or_else(|| PriceError::Missing {
             model: model.to_owned(),
+        })
+    }
+
+    /// The price of `model` at its provider: the `provider:model` key, else, for an
+    /// Anthropic model, the bare model id (Ruling P2).
+    pub fn lookup_ref(&self, model: &ModelRef) -> Option<&ModelPrice> {
+        self.lookup(&model.to_string()).or_else(|| {
+            (model.provider == ProviderId::Anthropic)
+                .then(|| self.lookup(&model.model))
+                .flatten()
+        })
+    }
+
+    /// Like `lookup_ref`, but a missing price is an error naming `provider:model`.
+    pub fn require_ref(&self, model: &ModelRef) -> Result<&ModelPrice, PriceError> {
+        self.lookup_ref(model).ok_or_else(|| PriceError::Missing {
+            model: model.to_string(),
         })
     }
 

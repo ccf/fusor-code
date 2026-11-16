@@ -18,8 +18,9 @@ use fusor_protocol::{
     ParentRef, RequestMeta, Role, SessionMeta, SessionOutcome, StopReason, ToolSpec,
     UndeliveredEvent, Usage,
 };
-use fusor_provider::anthropic::{INVALID_JSON_KEY, prefix_bytes};
+use fusor_provider::anthropic::INVALID_JSON_KEY;
 use fusor_provider::errors::{RetryAction, retry_action};
+use fusor_provider::prefix::prefix_bytes;
 use fusor_provider::pricing::{ModelPrice, PriceError, PriceTable, turn_cost};
 use fusor_provider::retry::{Clock, RetryPolicy, with_retries};
 use fusor_provider::{ModelRequest, Provider, ProviderError, StreamEvent, SystemBlock};
@@ -339,7 +340,7 @@ impl Session {
     /// Logs `SessionStarted` in `deps.session`, or in a session it creates in the store when
     /// that is `None`. Errors before writing anything if the model has no price.
     pub fn new(deps: SessionDeps, cfg: LeadConfig) -> Result<Self, SessionError> {
-        let price = deps.prices.require(&cfg.model.model)?.clone();
+        let price = deps.prices.require_ref(&cfg.model)?.clone();
         // The caller builds a lead's own meter with the budget as its limit (I30).
         if cfg.role == AgentRole::Lead && deps.meter.parent().is_none() {
             debug_assert_eq!(

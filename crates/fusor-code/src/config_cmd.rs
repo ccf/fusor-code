@@ -60,7 +60,7 @@ pub fn run(as_json: bool) -> u8 {
         let mut doc = report_json(&report, &policy.invalid_rules);
         doc["project_root"] = json!(root);
         doc["trusted"] = json!(trusted);
-        doc["model"] = json!(lead.as_ref().map(|l| &l.id));
+        doc["model"] = json!(lead.as_ref().map(|l| model_name(&l.model)));
         doc["model_1m"] = json!(lead.as_ref().is_some_and(|l| l.one_m));
         doc["model_error"] = json!(model_error);
         if let Some((file, note)) = &unsupported_model {
@@ -88,7 +88,7 @@ pub fn run(as_json: bool) -> u8 {
                 } else {
                     ""
                 };
-                println!("Model: {}{one_m}", lead.id);
+                println!("Model: {}{one_m}", model_name(&lead.model));
             }
             (None, Some(e)) => println!("Model: none, since {e}"),
             (None, None) => {}
@@ -160,4 +160,13 @@ pub fn report_json(report: &ParseReport, invalid_rules: &[RuleError]) -> Value {
             .map(|e| json!({"rule": e.rule, "reason": e.reason}))
             .collect::<Value>(),
     })
+}
+
+/// An Anthropic model by its bare id, as before models named their provider; any other as
+/// `provider:model`.
+fn model_name(model: &fusor_protocol::ModelRef) -> String {
+    match model.provider {
+        fusor_protocol::ProviderId::Anthropic => model.model.clone(),
+        _ => model.to_string(),
+    }
 }

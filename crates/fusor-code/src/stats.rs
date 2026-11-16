@@ -111,7 +111,7 @@ impl Summary {
         let mut prev: Option<(DateTime<Utc>, String)> = None;
         for record in records {
             match &record.event {
-                LogEvent::SessionStarted { meta } => requested = Some(meta.model.model.clone()),
+                LogEvent::SessionStarted { meta } => requested = Some(meta.model.clone()),
                 LogEvent::ModelTurn {
                     model,
                     request,
@@ -153,9 +153,12 @@ impl Summary {
                 LogEvent::ProviderError {
                     usage: Some(usage), ..
                 } => {
-                    let model = requested.clone().unwrap_or_default();
-                    let cost = prices.lookup(&model).map(|p| turn_cost(p, usage));
-                    s.add(&model, usage, cost);
+                    let cost = requested
+                        .as_ref()
+                        .and_then(|m| prices.lookup_ref(m))
+                        .map(|p| turn_cost(p, usage));
+                    let model = requested.as_ref().map(|m| m.model.as_str());
+                    s.add(model.unwrap_or_default(), usage, cost);
                 }
                 _ => {}
             }
@@ -390,15 +393,15 @@ fn wasted(
     for record in lead_log {
         let cost = match &record.event {
             LogEvent::SessionStarted { meta } => {
-                model = Some(meta.model.model.clone());
+                model = Some(meta.model.clone());
                 continue;
             }
             LogEvent::ModelTurn { cost_usd, .. } if in_takeover(&record.ts) => Some(*cost_usd),
             LogEvent::ProviderError {
                 usage: Some(usage), ..
             } if in_takeover(&record.ts) => model
-                .as_deref()
-                .and_then(|m| prices.lookup(m))
+                .as_ref()
+                .and_then(|m| prices.lookup_ref(m))
                 .map(|p| turn_cost(p, usage)),
             _ => continue,
         };

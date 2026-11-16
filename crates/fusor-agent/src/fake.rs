@@ -20,19 +20,34 @@ pub struct ScriptedTurn {
 /// request. A scripted `Ok` streams each block as `BlockDone`, a text block's text first as one
 /// `TextDelta` per line, then `Done`; a scripted `Err`
 /// fails the request before its stream starts. Past the end of the script, every request
-/// fails with `Invalid`.
-#[derive(Debug, Default)]
+/// fails with `Invalid`. It is an Anthropic provider unless [`FakeProvider::with_id`] says
+/// otherwise.
+#[derive(Debug)]
 pub struct FakeProvider {
+    id: ProviderId,
     script: Mutex<VecDeque<Result<ScriptedTurn, ProviderError>>>,
     requests: Mutex<Vec<ModelRequest>>,
+}
+
+impl Default for FakeProvider {
+    fn default() -> Self {
+        Self::new(Vec::new())
+    }
 }
 
 impl FakeProvider {
     pub fn new(script: Vec<Result<ScriptedTurn, ProviderError>>) -> Self {
         Self {
+            id: ProviderId::Anthropic,
             script: Mutex::new(script.into()),
             requests: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The same provider, reporting `id`, so a test can hold two apart.
+    pub fn with_id(mut self, id: ProviderId) -> Self {
+        self.id = id;
+        self
     }
 
     /// Every request received so far, in order.
@@ -79,7 +94,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[async_trait]
 impl Provider for FakeProvider {
     fn id(&self) -> ProviderId {
-        ProviderId::Anthropic
+        self.id
     }
 
     async fn stream(
