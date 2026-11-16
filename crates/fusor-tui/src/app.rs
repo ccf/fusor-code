@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use fusor_agent::{Answer, Answered, ApprovalRequest, LiveEvent, Pause, check_input};
+use fusor_protocol::CompactionReason;
 use fusor_secrets::Scanner;
 use tokio::sync::{mpsc, oneshot};
 
@@ -338,6 +339,18 @@ impl App {
                 }
             }
             LiveEvent::Paused(_) => {}
+            // The summary itself is never shown: it is not the lead's answer to anyone.
+            LiveEvent::CompactionStarted { reason } => self.transcript.note(match reason {
+                CompactionReason::Threshold => "Compacting the conversation…",
+                CompactionReason::Overflow => {
+                    "Compacting the conversation: the last request did not fit…"
+                }
+            }),
+            LiveEvent::CompactionDone { accepted } => self.transcript.note(if accepted {
+                "Conversation compacted"
+            } else {
+                "Compaction did not finish; kept the full history"
+            }),
             LiveEvent::RateLimitWait { provider, until } => self
                 .transcript
                 .rate_limit_wait(&fusor_agent::live::wait_line(provider, until)),

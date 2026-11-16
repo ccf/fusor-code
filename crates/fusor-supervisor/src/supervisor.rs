@@ -648,6 +648,13 @@ impl Supervisor {
         crate::tools::lead_tools(self)
     }
 
+    /// What the lead's compaction re-injects: the plan and each task's state (Ruling P11).
+    pub fn compactor(self: &Arc<Self>) -> Arc<dyn fusor_agent::Compactor> {
+        Arc::new(crate::compactor::PlanCompactor {
+            sup: Arc::downgrade(self),
+        })
+    }
+
     /// The lead session's id.
     pub fn session_id(&self) -> &str {
         &self.session
@@ -1800,6 +1807,8 @@ impl Supervisor {
             final_tool: Some("Report"),
             role: AgentRole::Sidekick,
             delegation: false,
+            // Compaction for sidekicks is Later (plan 3).
+            compact_at: None,
         };
         let meta = cfg.meta(
             &work,
@@ -1866,6 +1875,7 @@ impl Supervisor {
             scanner: Some(self.scanner.clone()),
             // A sidekick's progress shows through the journal, not live (Ruling T9).
             live: None,
+            compactor: None,
         };
         let mut session = Session::new(deps, cfg).map_err(|e| e.to_string())?;
         let prompt = render_brief(&envelope, &brief, note);

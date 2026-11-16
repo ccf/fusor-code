@@ -910,3 +910,172 @@ fn stats_rows_are_per_provider_model() {
     assert!(text.contains("  subtotal anthropic"), "{text}");
     assert!(text.contains("Prices as of 2026-11-11"), "{text}");
 }
+
+// ---- compaction (plan 3, Task 7) ----
+
+/// A completed model turn whose request carried `messages` messages and cost `cost`.
+fn sized(ended: DateTime<Utc>, messages: u32, cost: &str) -> (DateTime<Utc>, LogEvent) {
+    let (ts, mut e) = priced(ended, "claude-opus-5-5", cost);
+    if let LogEvent::ModelTurn { request, .. } = &mut e {
+        request.message_count = messages;
+    }
+    (ts, e)
+}
+
+/// A failed attempt billed for `input` tokens.
+fn failed(at: DateTime<Utc>, input: u64) -> (DateTime<Utc>, LogEvent) {
+    let e = LogEvent::ProviderError {
+        class: fusor_protocol::ErrorClass::Overloaded,
+        attempt: 1,
+        usage: Some(Usage {
+            input,
+            ..Usage::default()
+        }),
+        message: None,
+    };
+    (at, e)
+}
+
+#[test]
+fn stats_count_compactions_and_their_cost() {
+    let env = Env::new();
+    let summary_message = Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: "<fusor_summary>\nS\n</fusor_summary>".into(),
+            extra: Default::default(),
+        }],
+    };
+    let id = write_log(&env, |t0| {
+        let at = |s: i64| t0 + Duration::seconds(s);
+        vec![
+            sized(at(10), 1, "0.01"),
+            // An accepted summary of three messages: its request carried four.
+            (
+                at(11),
+                LogEvent::CompactionStarted {
+                    reason: fusor_protocol::CompactionReason::Threshold,
+                    messages: 3,
+                },
+            ),
+            sized(at(20), 4, "0.25"),
+            (
+                at(21),
+                LogEvent::HistoryReplaced {
+                    messages: 3,
+                    message: summary_message.clone(),
+                },
+            ),
+            sized(at(30), 1, "0.02"),
+            // A rejected summary.
+            (
+                at(31),
+                LogEvent::CompactionStarted {
+                    reason: fusor_protocol::CompactionReason::Threshold,
+                    messages: 3,
+                },
+            ),
+            sized(at(40), 4, "0.5"),
+            // A summary request that failed after it was billed; the summary makes one
+            // attempt, so the failed ordinary attempt after it is not the compaction's.
+            (
+                at(41),
+                LogEvent::CompactionStarted {
+                    reason: fusor_protocol::CompactionReason::Overflow,
+                    messages: 1,
+                },
+            ),
+            failed(at(42), 1_000_000),
+            failed(at(43), 1_000),
+            sized(at(50), 2, "0.03"),
+        ]
+    });
+    let v = stats_of(&env, &id);
+    assert_eq!(v["compactions"], 1);
+    assert_eq!(v["compactions_failed"], 2);
+    // Both summary turns and the billed summary attempt, priced at the session's model ($4
+    // per million input tokens).
+    assert_eq!(
+        decimal(&v["compaction_usd"]),
+        Decimal::from_str("4.75").unwrap()
+    );
+    // They are part of the total too.
+    assert_eq!(
+        decimal(&v["total"]["cost_usd"]),
+        Decimal::from_str("4.814").unwrap()
+    );
+    // And of the lead's own `provider:model` row, the only one.
+    let models: Vec<&str> = v["models"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(models, ["anthropic:claude-opus-5-5"], "{v:#}");
+    assert_eq!(
+        decimal(&v["models"]["anthropic:claude-opus-5-5"]["cost_usd"]),
+        Decimal::from_str("4.814").unwrap()
+    );
+
+    let text = env.fusor().args(["stats", &id]).output().unwrap();
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        text.contains("Compactions: 1, 2 failed, cost 4.75 USD"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_run_past_the_threshold_compacts_and_stats_show_it() {
+    // Opus 5.5's window is 1M tokens, so the lead compacts at 850,000.
+    let env = Env::new();
+    env.script(vec![(
+        "claude-opus-5-5",
+        vec![
+            tool_call(
+                "toolu_1",
+                "Glob",
+                json!({"pattern": "*"}),
+                usage(900_000, 0, 0, 40),
+            )
+            .into(),
+            end_turn(
+                "The user asked to list files; Glob ran.",
+                usage(900_000, 0, 0, 300),
+            )
+            .into(),
+            end_turn("done", usage(2_000, 0, 0, 25)).into(),
+        ],
+    )]);
+    let run = env
+        .fusor()
+        .args(["-p", "list files", "--land", "in-place", "--trust"])
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "done");
+
+    let log = env.log();
+    assert_eq!(events(&log, "compaction_started").len(), 1);
+    assert_eq!(events(&log, "history_replaced").len(), 1);
+    // The last request starts from the summary.
+    let reqs = env.requests_for("claude-opus-5-5");
+    assert_eq!(reqs.len(), 3);
+    let first = reqs[2]["messages"][0].to_string();
+    assert!(first.contains("<fusor_summary>"), "{first}");
+
+    let v = stats_of(&env, "last");
+    assert_eq!(v["compactions"], 1);
+    assert_eq!(v["compactions_failed"], 0);
+    // 900,000 input tokens at $4 and 300 output at $20 per million.
+    assert_eq!(
+        decimal(&v["compaction_usd"]),
+        Decimal::from_str("3.606").unwrap()
+    );
+    let text = env.fusor().args(["stats", "last"]).output().unwrap();
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        text.contains("Compactions: 1, 0 failed, cost 3.606 USD"),
+        "{text}"
+    );
+}

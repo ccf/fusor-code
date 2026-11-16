@@ -1,6 +1,7 @@
 //! The lead agent loop.
 
 pub mod approval;
+mod compact;
 mod fake;
 pub mod inbox;
 pub mod live;
@@ -11,6 +12,7 @@ pub mod scanning;
 mod session;
 
 pub use approval::{Answer, Answered, ApprovalRequest, Approver, Asker, ChannelApprover, DenyAll};
+pub use compact::{COMPACT_INSTRUCTION, Compactor, compact_at};
 pub use fake::{FakeProvider, HeldProvider, ScriptedTurn};
 pub use inbox::{Inbox, LeadEvent, Pause, SafePoint};
 pub use live::LiveEvent;

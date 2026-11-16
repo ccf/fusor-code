@@ -3608,3 +3608,86 @@ async fn ending_the_run_cancels_waits() {
     assert!(r.parked.is_empty(), "{r:?}");
     assert_eq!(h.router.sidekick_requests("t1").len(), 1);
 }
+
+// ---- compaction (plan 3, Task 7) ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reinject_fails_when_the_journal_cannot_be_read() {
+    let h = H::new(Opts::default()).await;
+    h.router.sidekick("t1", writes_done("SIDEKICK NOTE TEXT"));
+    run_one(&h, &done_brief()).await;
+    // A directory where the journal file should be: reading it fails.
+    let journal = h
+        .repo
+        .fusor
+        .join("sessions")
+        .join(h.lead_id())
+        .join("journal.jsonl");
+    let moved = journal.with_extension("jsonl.bak");
+    std::fs::rename(&journal, &moved).unwrap();
+    std::fs::create_dir(&journal).unwrap();
+    let r = h.sup.compactor().reinject();
+    std::fs::remove_dir(&journal).unwrap();
+    std::fs::rename(&moved, &journal).unwrap();
+    assert!(r.is_err(), "{r:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reinjected_plan_lists_task_states_and_drops_retracted_steps() {
+    let h = H::new(Opts::default()).await;
+    h.router.sidekick("t1", writes_done("SIDEKICK NOTE TEXT"));
+    run_one(&h, &done_brief()).await;
+    let kept = h.add_step("KEPT STEP TEXT").await;
+    let gone = h.add_step("RETRACTED STEP TEXT").await;
+    let old = h.add_step("SUPERSEDED STEP TEXT").await;
+    for (action, step) in [("retract", &gone), ("supersede", &old)] {
+        let out = h
+            .tool(
+                "Plan",
+                json!({"action": action, "step": step, "reason": "wrong"}),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+    }
+
+    let blocks = h.sup.compactor().reinject().unwrap();
+    let all: String = blocks
+        .iter()
+        .map(|b| match b {
+            ContentBlock::Text { text, .. } => text.clone(),
+            other => panic!("not text: {other:?}"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    // The current plan, without retracted or superseded steps.
+    assert!(all.contains(&format!("{kept} KEPT STEP TEXT")), "{all}");
+    assert!(!all.contains("RETRACTED STEP TEXT"), "{all}");
+    assert!(!all.contains("SUPERSEDED STEP TEXT"), "{all}");
+    // Each task's state.
+    let state = fusor_supervisor::events::state_name(h.sup.task_state(TaskId(1)).unwrap());
+    assert!(all.contains("t1 "), "{all}");
+    assert!(all.contains(&state), "{all}");
+    // The sidekick's notes only inside an envelope whose nonce the session issued.
+    let (nonce, body) = envelopes(&all)
+        .into_iter()
+        .find(|(_, b)| b.contains("SIDEKICK NOTE TEXT"))
+        .unwrap_or_else(|| panic!("no envelope holds the notes: {all}"));
+    assert_eq!(body, "SIDEKICK NOTE TEXT");
+    assert_eq!(
+        h.nonces.find_issued(&nonce).as_deref(),
+        Some(nonce.as_str())
+    );
+    let outside: String = all.replace(&format!(">{body}</untrusted-data"), "");
+    assert!(!outside.contains("SIDEKICK NOTE TEXT"), "{all}");
+
+    // A second call draws fresh nonces.
+    let again = h.sup.compactor().reinject().unwrap();
+    let again: Vec<String> = again
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(!again.join("\n").contains(&nonce));
+}

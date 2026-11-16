@@ -66,6 +66,7 @@ fn prices() -> PriceTable {
             ModelPrice {
                 base,
                 long_prompt: None,
+                context_window: Some(1_000_000),
             },
         )]),
     }
@@ -111,6 +112,7 @@ pub(crate) fn launch(
         task_mark: None,
         scanner,
         live: None,
+        compactor: None,
     };
     let cfg = LeadConfig {
         model: ModelRef {
@@ -127,6 +129,7 @@ pub(crate) fn launch(
         final_tool: None,
         role: AgentRole::Lead,
         delegation: false,
+        compact_at: None,
     };
     TuiLaunch {
         deps,
@@ -308,6 +311,33 @@ async fn typed_prompt_streams_the_answer() {
     assert!(has(&c.committed(), "How can I help?"), "{}", c.screen());
     assert!(c.live_region().contains("ready"), "{}", c.screen());
     assert_eq!(c.quit().await.code, 0);
+}
+
+#[tokio::test]
+async fn compaction_shows_a_line_when_it_starts_and_ends() {
+    let e = env();
+    // Every scripted prompt holds 100 tokens, so the first answer passes the threshold and
+    // the next message compacts first. The summary's 10 output tokens are accepted.
+    let fake = Arc::new(FakeProvider::new(vec![
+        end("one"),
+        end("SUMMARY TEXT"),
+        end("two"),
+    ]));
+    let mut l = launch(&e, fake.clone(), None);
+    l.cfg.compact_at = Some(50);
+    let mut c = chat(l);
+    c.send("hello");
+    c.idle().await;
+    c.send("again");
+    c.idle().await;
+    let lines = c.committed();
+    assert!(has(&lines, "Compacting the conversation"), "{}", c.screen());
+    assert!(has(&lines, "Conversation compacted"), "{}", c.screen());
+    assert!(has(&lines, "two"), "{}", c.screen());
+    // The summary is not the lead's answer to anyone.
+    assert!(!has(&lines, "SUMMARY TEXT"), "{}", c.screen());
+    assert_eq!(fake.requests().len(), 3);
+    c.quit().await;
 }
 
 #[tokio::test]

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use fusor_agent::{
     Answered, ApprovalRequest, Approver, ChannelApprover, CreatedSession, DenyAll, LeadConfig,
-    ScanningProvider, SessionDeps, SpendMeter, check_input,
+    ScanningProvider, SessionDeps, SpendMeter, check_input, compact_at,
 };
 use fusor_config::{OnDemand, TrustState, load_launch_instructions, load_settings};
 use fusor_git::UserRepo;
@@ -325,6 +325,20 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
         eprintln!("fusor: {e}");
         exit::USAGE
     })?;
+    // The lead compacts at 85% of its window, or of `autoCompactWindow` when smaller; with no
+    // known window it never compacts at a threshold, and says so once.
+    let window = prices.lookup_ref(&model).and_then(|p| p.context_window);
+    if window.is_none() && settings.auto_compact_enabled() {
+        eprintln!(
+            "fusor: compaction is off: the context window of {model} is unknown; add \
+             `context_window` to its entry in ~/.fusor/prices.json"
+        );
+    }
+    let compact_at = compact_at(
+        window,
+        settings.auto_compact_enabled(),
+        settings.auto_compact_window(),
+    );
     let mut cfg = LeadConfig {
         model,
         effort,
@@ -341,6 +355,7 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
         final_tool: None,
         role: AgentRole::Lead,
         delegation: false,
+        compact_at,
     };
     // Recorded with `--no-delegate` too, where nothing merges, so runs stay comparable.
     let mut meta = cfg.meta(
@@ -452,6 +467,8 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
         task_mark: None,
         scanner: Some(scanner),
         live: None,
+        // A `--no-delegate` session re-injects nothing beyond the summary itself.
+        compactor: None,
     };
     let sup = match delegation.on {
         Some(on) => {
@@ -459,6 +476,7 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
             deps.inbox = Some(on.inbox);
             deps.stored = Some(on.stored);
             deps.nonces = Some(on.nonces);
+            deps.compactor = Some(on.sup.compactor());
             cfg.delegation = true;
             // The prompt reaches the lead as its first message; the journal records it once.
             if let Some(prompt) = &prompt {

@@ -16,6 +16,7 @@ mod approvals;
 pub mod base_fs;
 pub mod citations;
 pub mod clock;
+mod compactor;
 pub mod end_run;
 pub mod events;
 pub mod flags;
