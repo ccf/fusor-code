@@ -2,13 +2,16 @@
 //! driven by a scripted provider.
 
 use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use fusor_agent::{
-    COMPACT_INSTRUCTION, Compactor, DenyAll, FakeProvider, HeldProvider, LeadConfig, LiveEvent,
-    ScriptedTurn, Session, SessionDeps, SpendMeter, TurnOutcome, compact_at, rebuild_requests,
+    COMPACT_INSTRUCTION, Compactor, DenyAll, FakeProvider, HeldProvider, Inbox, LeadConfig,
+    LeadEvent, LiveEvent, Pause, SafePoint, ScriptedTurn, Session, SessionDeps, SpendMeter,
+    TurnInterrupt, TurnOutcome, compact_at, rebuild_requests,
 };
 use fusor_config::{ConfigPaths, OnDemand, StdFs};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
@@ -123,6 +126,8 @@ struct Opts {
     compactor: Option<Arc<dyn Compactor>>,
     on_demand: Option<OnDemand>,
     live: Option<mpsc::UnboundedSender<LiveEvent>>,
+    inbox: Option<Arc<dyn Inbox>>,
+    interrupt: Option<Arc<TurnInterrupt>>,
 }
 
 impl Default for Opts {
@@ -132,7 +137,23 @@ impl Default for Opts {
             compactor: None,
             on_demand: None,
             live: None,
+            inbox: None,
+            interrupt: None,
         }
+    }
+}
+
+/// An inbox whose waits return the scripted answers in order, then `None`.
+struct Waits(Mutex<VecDeque<Option<Vec<LeadEvent>>>>);
+
+#[async_trait]
+impl Inbox for Waits {
+    async fn at_safe_point(&self) -> SafePoint {
+        SafePoint::default()
+    }
+
+    async fn wait(&self, _why: Pause, _cancel: &CancellationToken) -> Option<Vec<LeadEvent>> {
+        self.0.lock().unwrap().pop_front().flatten()
     }
 }
 
@@ -167,7 +188,7 @@ fn session_on(e: &Env, provider: Arc<dyn Provider>, o: Opts) -> Session {
         session: None,
         approver: Arc::new(DenyAll),
         overlay: Arc::new(PolicyOverlay::new()),
-        inbox: None,
+        inbox: o.inbox,
         meter: Arc::new(SpendMeter::new(None, None)),
         task: None,
         parent_env: None,
@@ -180,7 +201,7 @@ fn session_on(e: &Env, provider: Arc<dyn Provider>, o: Opts) -> Session {
         scanner: None,
         live: o.live,
         compactor: o.compactor,
-        interrupt: None,
+        interrupt: o.interrupt,
     };
     Session::new(deps, cfg(o.compact_at)).unwrap()
 }
@@ -411,7 +432,8 @@ async fn compaction_replaces_history_and_requests_rebuild() {
 
 #[tokio::test]
 async fn failed_summary_keeps_history() {
-    // A reply that calls a tool is not a summary; neither is a request that fails.
+    // A reply that calls a tool is not a summary; neither is a request that fails with an
+    // error retrying cannot fix.
     let replies = [
         turn(
             vec![
@@ -421,7 +443,7 @@ async fn failed_summary_keeps_history() {
             StopReason::ToolUse,
             usage(2 * AT, 10),
         ),
-        err(ErrorClass::Overloaded),
+        err(ErrorClass::Invalid),
     ];
     for (reply, logged) in replies.into_iter().zip([true, false]) {
         let e = env();
@@ -454,6 +476,53 @@ async fn failed_summary_keeps_history() {
             sent.remove(1);
         }
         assert_eq!(rebuilt, sent);
+    }
+}
+
+#[tokio::test]
+async fn retryable_summary_failure_tries_again_at_the_next_safe_point() {
+    // A rate limit, an overload or a dropped connection fails this cycle's one attempt and
+    // keeps the history, but the next safe point past the threshold tries again.
+    let classes = [
+        ErrorClass::RateLimited { retry_after: None },
+        ErrorClass::Overloaded,
+        ErrorClass::Dropped,
+    ];
+    for class in classes {
+        let e = env();
+        let script = vec![
+            read("r1", "f.txt", 2 * AT),
+            err(class.clone()),
+            read("r2", "f.txt", 3 * AT),
+            summary("SUMMARY", 3 * AT, 10),
+            end("done"),
+        ];
+        let (mut s, fake) = session(&e, script, Opts::default());
+        assert_eq!(
+            s.run("go".into(), CancellationToken::new()).await,
+            completed("done"),
+            "{class:?}"
+        );
+        let reqs = fake.requests();
+        assert_eq!(reqs.len(), 5, "{class:?}");
+        // The failed attempt kept the history.
+        assert_eq!(reqs[2].messages[..], reqs[1].messages[..3]);
+        // The second attempt summarized the whole history and replaced it.
+        assert_eq!(reqs[3].messages.len(), 6);
+        assert_eq!(reqs[4].messages.len(), 1);
+        let ev = events(&e.store, s.id());
+        assert_eq!(
+            started(&ev),
+            vec![
+                (CompactionReason::Threshold, 3),
+                (CompactionReason::Threshold, 5)
+            ]
+        );
+        assert_eq!(replaced(&ev).len(), 1);
+        // A failed request logs no turn and is not rebuilt.
+        let mut sent = reqs.clone();
+        sent.remove(1);
+        assert_eq!(rebuild_requests(&e.store, s.id()).unwrap(), sent);
     }
 }
 
@@ -798,5 +867,67 @@ async fn interrupted_compaction_tells_the_ui_it_ended() {
     assert!(
         rest.contains(&LiveEvent::CompactionDone { accepted: false }),
         "{rest:?}"
+    );
+}
+
+#[tokio::test]
+async fn interrupted_overflow_compaction_leaves_the_next_overflow_its_attempt() {
+    // Esc during an overflow's summary pauses the session; the request after the resume
+    // overflows again and gets its own compaction rather than failing the turn.
+    let e = env();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let held = Arc::new(HeldProvider::new(vec![
+        read("r1", "f.txt", 100),
+        err(ErrorClass::ContextOverflow),
+        summary("FIRST", 100, 10),
+        err(ErrorClass::ContextOverflow),
+        summary("SECOND", 100, 10),
+        end("done"),
+    ]));
+    let interrupt = Arc::new(TurnInterrupt::new());
+    let mut s = session_on(
+        &e,
+        held.clone(),
+        Opts {
+            compact_at: None,
+            live: Some(tx),
+            inbox: Some(Arc::new(Waits(Mutex::new(
+                vec![Some(vec![LeadEvent::human("go on")])].into(),
+            )))),
+            interrupt: Some(interrupt.clone()),
+            ..Opts::default()
+        },
+    );
+    held.release();
+    let watch = async {
+        while let Some(ev) = rx.recv().await {
+            if matches!(ev, LiveEvent::CompactionStarted { .. }) {
+                // The first summary is held: interrupt it, then let the rest through.
+                interrupt.fire();
+                for _ in 0..3 {
+                    held.release();
+                }
+                break;
+            }
+        }
+    };
+    let (outcome, ()) = tokio::join!(s.run("go".into(), CancellationToken::new()), watch);
+    assert_eq!(outcome, completed("done"));
+    let reqs = held.requests();
+    assert_eq!(reqs.len(), 6);
+    assert_eq!(
+        texts(&reqs[5].messages[0])[0],
+        "<fusor_summary>\nSECOND\n</fusor_summary>"
+    );
+    let ev = events(&e.store, s.id());
+    assert_eq!(
+        started(&ev).into_iter().map(|(r, _)| r).collect::<Vec<_>>(),
+        vec![CompactionReason::Overflow, CompactionReason::Overflow]
+    );
+    assert_eq!(replaced(&ev).len(), 1);
+    // The failed requests and the interrupted summary log no turn and are not rebuilt.
+    assert_eq!(
+        rebuild_requests(&e.store, s.id()).unwrap(),
+        vec![reqs[0].clone(), reqs[4].clone(), reqs[5].clone()]
     );
 }

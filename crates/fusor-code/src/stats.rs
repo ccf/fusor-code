@@ -217,9 +217,11 @@ impl Summary {
                     }
                     prev = Some((record.ts, request.prefix.sha256.clone()));
                 }
-                LogEvent::ProviderError {
-                    usage: Some(usage), ..
-                } => {
+                LogEvent::ProviderError { usage, .. } => {
+                    // The summary makes one attempt: its failure, billed or not, ends the
+                    // compaction.
+                    let summary = compacting.take().is_some();
+                    let Some(usage) = usage else { continue };
                     let cost = requested
                         .as_ref()
                         .and_then(|m| prices.lookup_ref(m))
@@ -227,8 +229,7 @@ impl Summary {
                     let model = requested.as_ref().map(|m| m.model.as_str());
                     let key = model_key(requested.as_ref(), model.unwrap_or_default());
                     s.add(&key, usage, cost);
-                    // The summary makes one attempt: its failure ends the compaction.
-                    if compacting.take().is_some() {
+                    if summary {
                         s.compaction_usd = s
                             .compaction_usd
                             .zip(cost)
