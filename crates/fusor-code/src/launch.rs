@@ -35,7 +35,8 @@ use url::Url;
 use crate::headless::{
     DEFAULT_BASE_URL, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENROUTER_BASE_URL, Delegation,
     DelegationIn, Land, LoadOptions, RunArgs, built, cache_tier, cancel_on_signals, choose_models,
-    destinations, key_var, policy_loader, provider_keys, run_limits, start_delegation, stored_keys,
+    destinations, key_var, policy_loader, provider_keys, run_limits, run_profile, start_delegation,
+    stored_keys,
 };
 use crate::{Launch as Process, exit, stats, trust_cmd};
 
@@ -72,6 +73,8 @@ pub(crate) struct Launch {
     /// The interactive session's approval requests, the lead's and the supervisor's; `None`
     /// in `-p`, where nobody answers.
     pub requests: Option<Requests>,
+    /// The pairing profile and level, `<name>@<version>/<level>`.
+    pub profile: String,
 }
 
 /// Checks the arguments, the trust, the config, the prices and the key, in that order, then
@@ -196,11 +199,21 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
         eprintln!("fusor: {e}");
         return Err(exit::USAGE);
     }
+    // The level sets both models' efforts and the delegation limits; the lead's per-request
+    // effort is still `--effort`, else `effortLevel`, and only then the level's.
+    let (profile, level_name) = run_profile(
+        args.level,
+        &settings,
+        &model,
+        models.sidekick.as_ref(),
+        &keys.available(),
+    );
+    let level = profile.level(level_name);
     let effort = args
         .effort
         .map(Effort::from)
         .or_else(|| settings.effort())
-        .unwrap_or(Effort::Medium);
+        .unwrap_or(level.lead_effort);
     let perms = settings.permissions();
     let mode = flag_mode.unwrap_or_else(|| {
         if let Some(m) = &perms.default_mode
@@ -413,7 +426,7 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
                 sidekick: SidekickConfig {
                     cache_ttl: cache_tier(&settings, &sidekick),
                     model: sidekick,
-                    effort: Effort::Medium,
+                    effort: level.sidekick_effort,
                     keep_remote: settings.keep_remote_credentials(),
                 },
                 land,
@@ -427,7 +440,12 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
                 scanner: scanner.clone(),
                 fusorignore,
             };
-            let d = start_delegation(&input, Ok(user), run_limits(&launch.env)).await?;
+            let d = start_delegation(
+                &input,
+                Ok(user),
+                level.limits.apply(run_limits(&launch.env)),
+            )
+            .await?;
             if d.on.is_none() {
                 eprintln!("fusor: delegation {}", d.status);
             }
@@ -517,6 +535,7 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
         approve_exec_config: args.approve_exec_config,
         meter,
         requests,
+        profile: profile.label(level_name),
     })
 }
 
@@ -748,6 +767,25 @@ mod tests {
             };
             assert_eq!(launch.cfg.model.to_string(), "anthropic:claude-opus-5-5");
             assert_eq!(launch.deps.provider.id(), ProviderId::Anthropic);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn both_launches_run_the_chosen_level() {
+        let f = Fixture::new();
+        for kind in [LaunchMode::Print, LaunchMode::Interactive] {
+            let argv = ["-p", "hi", "--land", "hold", "--trust"];
+            let Ok(launch) = prepare_in(f.process(), &args(&argv), kind).await else {
+                panic!("the {kind:?} launch failed");
+            };
+            assert_eq!(launch.profile, "opus-haiku@1/standard");
+            assert_eq!(launch.cfg.effort, Effort::Medium);
+            let argv = ["-p", "hi", "--land", "hold", "--trust", "--level", "max"];
+            let Ok(launch) = prepare_in(f.process(), &args(&argv), kind).await else {
+                panic!("the {kind:?} launch at max failed");
+            };
+            assert_eq!(launch.profile, "opus-haiku@1/max");
+            assert_eq!(launch.cfg.effort, Effort::High, "{kind:?}");
         }
     }
 

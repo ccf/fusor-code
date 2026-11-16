@@ -1,0 +1,25 @@
+{
+  "name": "generic",
+  "version": 1,
+  "lead": null,
+  "sidekick": null,
+  "levels": {
+    "standard": {
+      "lead_effort": "medium",
+      "sidekick_effort": "medium",
+      "limits": {},
+      "routing": {}
+    },
+    "max": {
+      "lead_effort": "high",
+      "sidekick_effort": "high",
+      "limits": {
+        "max_attempts": 3,
+        "lead_decisions": 5,
+        "step_budget_max_cents": 2000,
+        "step_budget_max_s": 10800
+      },
+      "routing": {}
+    }
+  }
+}

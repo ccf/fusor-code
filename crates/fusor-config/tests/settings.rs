@@ -1618,3 +1618,27 @@ fn auto_compact_settings_are_read() {
     write(&t.user(), json!({ "autoCompactWindow": "big" }));
     assert_eq!(load(&t, None).0.auto_compact_window(), None);
 }
+
+#[test]
+fn profile_level_comes_from_a_fusor_layer() {
+    // Plan 3, Task 10: `profile.level` is Fusor's, and `effortLevel` keeps its meaning.
+    let t = Tree::new();
+    write(
+        &t.user(),
+        json!({ "profile": { "level": "max" }, "effortLevel": "low" }),
+    );
+    let (merged, report) = load(&t, None);
+    assert_eq!(merged.profile_level(), None);
+    assert_eq!(merged.effort(), Some(Effort::Low));
+    assert_eq!(report.unknown_keys.len(), 1, "{report:?}");
+    write(&t.fusor_user(), json!({ "profile": { "level": "max" } }));
+    let (merged, _) = load(&t, None);
+    assert_eq!(merged.profile_level().as_deref(), Some("max"));
+    write(
+        &t.fusor_project(),
+        json!({ "profile": { "level": "ultra" } }),
+    );
+    let (merged, report) = load(&t, None);
+    assert_eq!(merged.profile_level().as_deref(), Some("max"));
+    assert!(!report.file_errors.is_empty(), "{report:?}");
+}

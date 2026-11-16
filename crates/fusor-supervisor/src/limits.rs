@@ -1,5 +1,6 @@
-//! The delegation limits (Ruling 17): starting values in one struct, so a profile (plan 3)
-//! can override them.
+//! The delegation limits (Ruling 17): starting values in one struct, so a profile can
+//! override them. A level overrides `max_attempts`, `lead_decisions`,
+//! `step_budget_max_cents` and `step_budget_max_s` (`profile::LimitOverrides`).
 
 use fusor_git::Caps;
 
