@@ -15,6 +15,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::highlight::Highlighter;
+
 /// Code, inline or in a fenced block.
 const CODE: Style = Style::new().fg(Color::Cyan);
 /// List markers.
@@ -37,7 +39,8 @@ pub struct Markdown {
 struct Fence {
     ch: char,
     len: usize,
-    lang: String,
+    /// Its language's highlighter, which follows the block line by line.
+    hl: Highlighter,
 }
 
 impl Markdown {
@@ -58,12 +61,12 @@ impl Markdown {
             }
             out.extend(self.flush());
         }
-        if let Some(f) = &self.fence {
+        if let Some(f) = &mut self.fence {
             if closes(f, src) {
                 self.fence = None;
                 out.push(styled(src.to_owned(), DIM));
             } else {
-                out.push(code_line(&f.lang, src));
+                out.push(code_line(&mut f.hl, src));
             }
         } else if let Some(f) = opens(src) {
             self.fence = Some(f);
@@ -98,7 +101,9 @@ impl Markdown {
         };
         if !tail.is_empty() {
             out.push(match &self.fence {
-                Some(f) if !closes(f, tail) => code_line(&f.lang, tail),
+                // In the code colour until it is complete, since the highlighter's state
+                // moves on with each line it is given.
+                Some(f) if !closes(f, tail) => styled(tail.to_owned(), CODE),
                 Some(_) => styled(tail.to_owned(), DIM),
                 None if self.table => Line::raw(tail.to_owned()),
                 None => block_line(tail),
@@ -117,10 +122,18 @@ impl Markdown {
     }
 }
 
-/// A line of a fenced code block in `lang` (empty when the fence names none). Plain code
-/// colour for now; a highlighter for the language goes here.
-fn code_line(_lang: &str, src: &str) -> Line<'static> {
-    styled(src.to_owned(), CODE)
+/// A complete line of a fenced code block, highlighted by the block's language; in the
+/// plain code colour for a language it does not know, or none.
+fn code_line(hl: &mut Highlighter, src: &str) -> Line<'static> {
+    if hl.is_plain() {
+        return styled(src.to_owned(), CODE);
+    }
+    let spans: Vec<Span<'static>> = hl
+        .line(src)
+        .into_iter()
+        .map(|(style, text)| Span::styled(text, style))
+        .collect();
+    Line::from(spans)
 }
 
 /// The fence `src` opens: up to three spaces, then three or more backticks or tildes, then
@@ -133,8 +146,12 @@ fn opens(src: &str) -> Option<Fence> {
     if len < 3 || (ch == '`' && info.contains('`')) {
         return None;
     }
-    let lang = info.split_whitespace().next().unwrap_or("").to_owned();
-    Some(Fence { ch, len, lang })
+    let lang = info.split_whitespace().next().unwrap_or("");
+    Some(Fence {
+        ch,
+        len,
+        hl: Highlighter::for_lang(lang),
+    })
 }
 
 fn closes(f: &Fence, src: &str) -> bool {
@@ -567,7 +584,16 @@ mod tests {
         let text: Vec<String> = out.iter().map(plain).collect();
         // The code is shown as written, markdown in it left alone, between its fences.
         assert_eq!(text, ["```rust", "let **x** = 1;", "```", "after it"]);
-        assert_eq!(span(&out[1], "let").style.fg, Some(Color::Cyan));
+        // Highlighted by its language, a block over two lines coloured across them.
+        assert!(out[1].spans.len() > 1, "{:?}", out[1]);
+        assert!(
+            out[1]
+                .spans
+                .iter()
+                .all(|s| matches!(s.style.fg, Some(Color::Rgb(..)))),
+            "{:?}",
+            out[1]
+        );
         assert!(
             span(&out[0], "rust")
                 .style
@@ -580,6 +606,15 @@ mod tests {
                 .add_modifier
                 .contains(Modifier::ITALIC)
         );
+        let mut md = Markdown::default();
+        let comment = feed(&mut md, "```rust\n/* a\nb */ let x = 1;\n```");
+        let fg = |l: usize, t: &str| span(&comment[l], t).style.fg;
+        assert_eq!(fg(2, "b"), fg(1, "a"));
+        assert_ne!(fg(2, "let"), fg(2, "b"));
+        // A language it does not know, or none, takes the plain code colour.
+        let mut md = Markdown::default();
+        let unknown = feed(&mut md, "```zzqq\nlet x\n```");
+        assert_eq!(span(&unknown[1], "let").style.fg, Some(Color::Cyan));
 
         // Still streaming: inside an unclosed fence, the half-typed line is code too.
         let mut md = Markdown::default();

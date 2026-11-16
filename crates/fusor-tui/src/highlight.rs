@@ -55,6 +55,22 @@ impl Highlighter {
         }
     }
 
+    /// A highlighter for a fenced code block's language, such as `rust` or `py`; a language
+    /// it does not know is plain.
+    pub fn for_lang(lang: &str) -> Self {
+        let syntax = syntaxes()
+            .find_syntax_by_token(lang)
+            .filter(|s| s.name != "Plain Text");
+        Self {
+            lines: syntax.map(|s| HighlightLines::new(s, theme())),
+        }
+    }
+
+    /// Whether it draws every line plain, knowing no grammar for it.
+    pub fn is_plain(&self) -> bool {
+        self.lines.is_none()
+    }
+
     /// `line`, the next line of the file, without its newline, as styled pieces. Plain text
     /// is one piece with the default style.
     pub fn line(&mut self, line: &str) -> Vec<Span> {
@@ -73,6 +89,14 @@ impl Highlighter {
                 (!text.is_empty()).then(|| (convert(style), text.to_owned()))
             })
             .collect()
+    }
+}
+
+impl std::fmt::Debug for Highlighter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Highlighter")
+            .field("plain", &self.is_plain())
+            .finish()
     }
 }
 
