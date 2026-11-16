@@ -1,6 +1,7 @@
 //! What a running session shows as it happens, for a terminal UI (Ruling T8).
 
-use fusor_protocol::{Decision, Usage};
+use chrono::{DateTime, Utc};
+use fusor_protocol::{Decision, ProviderId, Usage};
 use rust_decimal::Decimal;
 use serde_json::Value;
 
@@ -36,4 +37,10 @@ pub enum LiveEvent {
     TurnDone { usage: Usage, cost_usd: Decimal },
     /// The session waits on its inbox for this.
     Paused(Pause),
+    /// The provider's rate limit asked for a wait, which the session now waits out before
+    /// it sends again.
+    RateLimitWait {
+        provider: ProviderId,
+        until: DateTime<Utc>,
+    },
 }

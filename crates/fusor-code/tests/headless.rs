@@ -1083,3 +1083,87 @@ fn openai_key_is_redacted_from_tool_output() {
         "{stderr}"
     );
 }
+
+// ---- provider waits (plan 3, Task 8) ----
+
+fn rate_limit_body() -> Value {
+    json!({
+        "type": "error",
+        "error": {"type": "rate_limit_error", "message": "Number of requests has exceeded your rate limit."}
+    })
+}
+
+/// Answers the next request with a 429 asking for `retry_after_s` seconds.
+fn limit_once(env: &Env, retry_after_s: u64) {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    env.rt.block_on(
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("retry-after", retry_after_s.to_string().as_str())
+                    .set_body_json(rate_limit_body()),
+            )
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&env.mock),
+    );
+}
+
+/// `~/.fusor/settings.json` with the mock endpoint and `providers.maxWaitMinutes`.
+fn max_wait_minutes(env: &Env, minutes: u64) {
+    env.write_fusor_settings(json!({"providers": {
+        "anthropic": {"baseUrl": env.mock.uri()},
+        "maxWaitMinutes": minutes,
+    }}));
+}
+
+#[test]
+fn p_lead_wait_prints_one_line_per_wait() {
+    let env = Env::new();
+    limit_once(&env, 1);
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env.fusor().args(RUN).arg("--trust").output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    let waits: Vec<&str> = err
+        .lines()
+        .filter(|l| l.starts_with("fusor: anthropic rate limit; waiting until "))
+        .collect();
+    assert_eq!(waits.len(), 1, "{err}");
+    assert_eq!(env.requests().len(), 2);
+}
+
+#[test]
+fn lead_wait_past_max_exits_4_with_reset_time() {
+    let env = Env::new();
+    max_wait_minutes(&env, 1);
+    limit_once(&env, 120);
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env.fusor().args(RUN).arg("--trust").output().unwrap();
+    assert_eq!(out.status.code(), Some(4), "{out:?}");
+    assert_eq!(env.requests().len(), 1, "no wait past the limit");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("waiting until"), "{err}");
+    assert!(err.contains("rate_limited"), "{err}");
+    let line = err
+        .lines()
+        .find(|l| l.contains("the limit resets at "))
+        .unwrap_or_else(|| panic!("{err}"));
+    assert!(line.contains("1 min"), "{line}");
+}
+
+#[test]
+fn p_pause_prints_class_and_fix() {
+    let env = Env::new();
+    env.respond_error(429, spend_cap_body());
+    let out = env.fusor().args(RUN).arg("--trust").output().unwrap();
+    assert_eq!(out.status.code(), Some(4), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.lines().any(|l| l.contains("spend_cap")
+            && l.contains("raise the spend limit in the provider's console")),
+        "{err}"
+    );
+}

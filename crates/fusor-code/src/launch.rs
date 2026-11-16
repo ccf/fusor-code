@@ -332,7 +332,11 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
         cache_ttl: CacheTtl::OneHour,
         max_turns: args.max_turns,
         budget_usd: args.max_budget_usd,
-        retry: RetryPolicy::default(),
+        // The lead waits out a rate limit up to `providers.maxWaitMinutes` (Ruling P12).
+        retry: RetryPolicy {
+            max_wait: settings.max_wait(),
+            ..RetryPolicy::default()
+        },
         cap_chars: settings.cap_chars(),
         final_tool: None,
         role: AgentRole::Lead,

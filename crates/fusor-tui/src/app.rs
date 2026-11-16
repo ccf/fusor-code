@@ -338,6 +338,7 @@ impl App {
                 }
             }
             LiveEvent::Paused(_) => {}
+            LiveEvent::RateLimitWait { .. } => {}
         }
     }
 

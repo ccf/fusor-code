@@ -53,8 +53,11 @@ pub(crate) struct Task {
     /// Whether the task's driver is working on it, so its state may change or its result
     /// is not queued yet.
     pub busy: bool,
-    /// Whether the provider paused the task's run (it keeps its state, or waits).
-    pub paused: bool,
+    /// Why the provider paused the task's run (it keeps its state), or the rate limit it
+    /// waits out in Waiting; cleared when the limit lifts.
+    pub paused: Option<fusor_protocol::ErrorClass>,
+    /// Rate-limit waits in a row with no reset time, which double each wait.
+    pub limit_waits: u32,
     /// The sidekick slot while the task is Running (Ruling 9); released when it leaves.
     pub slot: Option<tokio::sync::OwnedSemaphorePermit>,
     /// Whether a sidekick session is paused in its inbox for the lead's decision (a Blocked
@@ -140,7 +143,7 @@ impl Task {
     /// Whether the runtime advances the task without the lead (Ruling 51).
     pub fn runtime_advances(&self) -> bool {
         self.busy
-            || !self.paused
+            || self.paused.is_none()
                 && !self.merge_deferred
                 && matches!(
                     self.state,

@@ -1,8 +1,11 @@
 //! How a headless run reports its result: exit codes, and the `json` result object.
 
+use std::time::Duration;
+
+use chrono::{DateTime, Local, Utc};
 use fusor_agent::TurnOutcome;
-use fusor_protocol::ErrorClass;
 use fusor_protocol::journal::LandingKind;
+use fusor_protocol::{ErrorClass, ProviderId};
 use fusor_provider::pricing::PriceTable;
 use fusor_store::SessionId;
 use fusor_supervisor::RunReport;
@@ -67,6 +70,77 @@ fn class(o: &TurnOutcome) -> Option<&ErrorClass> {
         TurnOutcome::Paused { class } | TurnOutcome::Failed { class } => Some(class),
         _ => None,
     }
+}
+
+/// The fix for an error class that pauses a run, as one phrase for stderr.
+pub fn pause_hint(c: &ErrorClass) -> &'static str {
+    match c {
+        ErrorClass::SpendCap => "raise the spend limit in the provider's console",
+        ErrorClass::CreditsExhausted => "add credits",
+        ErrorClass::Auth => "check the key with fusor setup",
+        ErrorClass::RetiredModel => "pick another model with --model or fusor setup",
+        ErrorClass::RateLimited { .. } => "run again once the provider's rate limit resets",
+        ErrorClass::Overloaded | ErrorClass::Dropped => "run again later",
+        ErrorClass::ContextOverflow | ErrorClass::Invalid => "see the session log",
+    }
+}
+
+/// A time for stderr, in the user's time zone.
+fn clock_time(t: DateTime<Utc>) -> String {
+    t.with_timezone(&Local).format("%H:%M:%S").to_string()
+}
+
+/// The line a lead's rate-limit wait prints: `<provider> rate limit; waiting until <time>`.
+pub fn wait_line(provider: ProviderId, until: DateTime<Utc>) -> String {
+    format!(
+        "{} rate limit; waiting until {}",
+        provider.as_str(),
+        clock_time(until)
+    )
+}
+
+/// The line a paused lead prints: its class and the fix. A rate limit past
+/// `providers.maxWaitMinutes` (`max_wait`) gives the reset time, counted from `ended_at`,
+/// when the provider sent one.
+pub fn pause_line(
+    c: &ErrorClass,
+    provider: ProviderId,
+    max_wait: Duration,
+    ended_at: DateTime<Utc>,
+) -> String {
+    let name = class_name(c);
+    match c {
+        ErrorClass::RateLimited {
+            retry_after: Some(d),
+        } => {
+            let reset = chrono::Duration::from_std(*d)
+                .ok()
+                .and_then(|d| ended_at.checked_add_signed(d));
+            let at = reset.map_or_else(|| "a time too far to show".to_owned(), clock_time);
+            format!(
+                "paused: {name}; the {} rate limit lasts past providers.maxWaitMinutes ({} min): \
+                 the limit resets at {at}; {}",
+                provider.as_str(),
+                max_wait.as_secs() / 60,
+                pause_hint(c)
+            )
+        }
+        ErrorClass::RateLimited { retry_after: None } => format!(
+            "paused: {name}; the {} rate limit did not lift after retries and its reset time is \
+             unknown; {}",
+            provider.as_str(),
+            pause_hint(c)
+        ),
+        _ => format!("paused: {name}; {}", pause_hint(c)),
+    }
+}
+
+/// One line for each task the provider paused or left waiting: its class and the fix.
+pub fn paused_task_lines(r: &RunReport) -> Vec<String> {
+    r.paused
+        .iter()
+        .map(|(task, c)| format!("task {task} paused: {}; {}", class_name(c), pause_hint(c)))
+        .collect()
 }
 
 /// One line saying how a run that did not complete ended.
@@ -149,9 +223,17 @@ fn left_json(r: &RunReport, tag: &str, run: &RunInfo<'_>) -> Value {
             })
         })
         .collect();
+    let paused: Vec<Value> = r
+        .paused
+        .iter()
+        .map(|(task, c)| {
+            json!({"task": task.to_string(), "error_class": class_name(c), "fix": pause_hint(c)})
+        })
+        .collect();
     json!({
         "parked": ids(&r.parked),
         "queued": ids(&r.queued),
+        "paused": paused,
         "landings": landings,
         "pending": pending,
         "final_gates_failed": r.final_gates_failed,

@@ -4,7 +4,7 @@
 //! [`Invalid`] when the table has no row for the pair. It does no I/O; the caller journals
 //! and acts on the [`Step`]. Every row of the table is implemented, including the rows that
 //! later plans own and plan 1 never emits (Ruling 36): Setup (plan 4), Waiting and the run's
-//! pause (plan 3), and Parked answered from the review queue (M2). The integration-branch
+//! pause (plan 3, emitted since), and Parked answered from the review queue (M2). The integration-branch
 //! rows describe landings, not tasks, and live with landing.
 //!
 //! Counters follow Ruling 57: lead decisions, the budget raise and takeover cycles belong to
@@ -129,16 +129,13 @@ pub enum Event {
     Hazard,
 }
 
-/// The events of rows that later plans own; plan 1's supervisor never emits them
-/// (Ruling 36). Setup is plan 4's, Waiting and the pause are plan 3's, the review queue's
-/// answers are M2's and `Restart` is plan 5's resume.
+/// The events of rows that later plans own; the supervisor never emits them yet
+/// (Ruling 36). Setup is plan 4's, the review queue's answers are M2's and `Restart` is
+/// plan 5's resume. Waiting and the pause are emitted since plan 3.
 pub const DORMANT: &[Event] = &[
     Event::SetupNeeded,
     Event::SetupDone,
     Event::SetupFailed,
-    Event::ProviderLimit,
-    Event::ProviderPause,
-    Event::LimitLifted,
     Event::UserAnswered,
     Event::UserCancelled,
     Event::UserAbandoned,

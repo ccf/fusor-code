@@ -328,6 +328,33 @@ pub struct Supervisor {
     reap_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Run with each gate run's staging directory just before its clean-up, for tests.
     gate_cleanup_hook: Mutex<Option<crate::gates::CleanupFn>>,
+    /// Cancelled as the run ends: a sidekick's provider-limit wait stops, and its task
+    /// stays Waiting.
+    pub(crate) run_end: CancellationToken,
+    /// Run inside each provider-limit wait, after the clock's sleep, for tests.
+    limit_wait: Mutex<Option<IdleHook>>,
+}
+
+/// The shortest provider-limit wait, so a reset time of zero cannot spin.
+const LIMIT_WAIT_MIN: Duration = Duration::from_secs(1);
+
+/// The wait for rate limit number `n` in a row with no reset time: 60 s, doubling to
+/// 15 min.
+fn limit_backoff(n: u32) -> Duration {
+    let factor = 1u32.checked_shl(n.saturating_sub(1)).unwrap_or(u32::MAX);
+    Duration::from_secs(60)
+        .saturating_mul(factor)
+        .min(Duration::from_secs(15 * 60))
+}
+
+/// An error class's snake_case name, without its data (`rate_limited`, not its wait).
+pub(crate) fn class_name(c: &ErrorClass) -> String {
+    match serde_json::to_value(c) {
+        Ok(serde_json::Value::String(s)) => s,
+        Ok(serde_json::Value::Object(m)) => m.keys().next().cloned().unwrap_or_default(),
+        Ok(other) => other.to_string(),
+        Err(_) => format!("{c:?}"),
+    }
 }
 
 /// A test hook run at a point in a task's driver.
@@ -597,6 +624,8 @@ impl Supervisor {
             after_final_gates: Mutex::new(None),
             reap_hook: Mutex::new(None),
             gate_cleanup_hook: Mutex::new(None),
+            run_end: CancellationToken::new(),
+            limit_wait: Mutex::new(None),
             lead: deps.lead,
         });
         sup.spawn_queue();
@@ -676,6 +705,12 @@ impl Supervisor {
     #[doc(hidden)]
     pub fn set_before_idle(&self, hook: IdleHook) {
         *lock(&self.before_idle) = Some(hook);
+    }
+
+    /// Runs `hook` inside each provider-limit wait, after the clock's sleep, for tests.
+    #[doc(hidden)]
+    pub fn set_limit_wait_for_tests(&self, hook: Option<IdleHook>) {
+        *lock(&self.limit_wait) = hook;
     }
 
     /// Marks a new driver for `task`, as a decision that starts one does, so the driver
@@ -1263,7 +1298,8 @@ impl Supervisor {
                 claimed_at: SystemTime::now(),
                 baseline: None,
                 busy: true,
-                paused: false,
+                paused: None,
+                limit_waits: 0,
                 slot: None,
                 waiting: false,
                 resume: None,
@@ -1754,7 +1790,12 @@ impl Supervisor {
             cache_ttl: self.cache_ttl,
             max_turns: None,
             budget_usd: None,
-            retry: RetryPolicy::default(),
+            // The supervisor waits out a rate limit (`after_run`), so the session returns it
+            // at once rather than holding the slot and the step clock.
+            retry: RetryPolicy {
+                max_wait: Duration::ZERO,
+                ..RetryPolicy::default()
+            },
             cap_chars: DEFAULT_CAP_CHARS,
             final_tool: Some("Report"),
             role: AgentRole::Sidekick,
@@ -1836,6 +1877,10 @@ impl Supervisor {
 
     /// Acts on a sidekick session's outcome.
     async fn after_run(&self, id: TaskId, outcome: TurnOutcome) -> Next {
+        let class = match &outcome {
+            TurnOutcome::Paused { class } => Some(class.clone()),
+            _ => None,
+        };
         let (event, report) = match outcome {
             TurnOutcome::Reported { report } => match parse_model_input::<SidekickReport>(report) {
                 Ok(r) if r.claimed_status == ClaimedStatus::Done => (Event::ReportDone, Some(r)),
@@ -1857,25 +1902,27 @@ impl Supervisor {
         if event != Event::ReportDone {
             self.reap_after_session(id).await;
         }
+        if event != Event::ProviderLimit
+            && let Some(t) = lock(&self.state).tasks.get_mut(&id)
+        {
+            t.limit_waits = 0;
+        }
         match event {
             Event::ReportDone => self.report_done(id, report, flags).await,
-            Event::ProviderLimit | Event::ProviderPause => {
-                // The run is paused (Waiting, or Running kept): nothing resumes it in plan 1,
-                // so the runtime no longer advances it, and the lead is told.
+            Event::ProviderLimit => self.wait_out_limit(id, class).await,
+            Event::ProviderPause => {
+                // Only a person can fix it: the task keeps its state, the runtime no longer
+                // advances it, and the lead is told.
                 if let Ok(state) = self.move_task(id, event) {
                     if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
-                        t.paused = true;
+                        t.paused = class.clone();
                     }
+                    let name = class.as_ref().map_or_else(String::new, class_name);
                     let text = format!(
                         "<fusor_event kind=\"task\" task=\"{id}\" state=\"{}\" \
-                         status=\"paused\">\nthe sidekick's provider paused the run ({}); the \
-                         task keeps its state until the run resumes\n</fusor_event>",
+                         status=\"paused\">\nthe sidekick's provider paused the run ({name}), an \
+                         error only a person can fix; the task keeps its state\n</fusor_event>",
                         events::state_name(state),
-                        if event == Event::ProviderLimit {
-                            "a rate limit"
-                        } else {
-                            "an error only a person can fix"
-                        }
                     );
                     self.deliver(id, text);
                 }
@@ -1904,6 +1951,59 @@ impl Supervisor {
                 }
                 Next::Done
             }
+        }
+    }
+
+    /// A rate limit on task `id`'s sidekick (`class`): the task waits in Waiting, off the
+    /// slot and the step clock, for the reset time when the provider gave one, else 60 s
+    /// doubling to 15 min over waits in a row; then `LimitLifted` returns it to its state
+    /// and the sidekick runs again. The end of the run or a cancel stops the wait, and the
+    /// task stays where it is.
+    async fn wait_out_limit(&self, id: TaskId, class: Option<ErrorClass>) -> Next {
+        if !matches!(
+            self.move_task(id, Event::ProviderLimit),
+            Ok(TaskState::Waiting)
+        ) {
+            return Next::Done;
+        }
+        let Some((token, wait)) = ({
+            let mut st = lock(&self.state);
+            st.tasks.get_mut(&id).map(|t| {
+                t.paused = class.clone();
+                t.limit_waits = t.limit_waits.saturating_add(1);
+                let wait = match &class {
+                    Some(ErrorClass::RateLimited {
+                        retry_after: Some(d),
+                    }) => (*d).max(LIMIT_WAIT_MIN),
+                    _ => limit_backoff(t.limit_waits),
+                };
+                (t.cancel.clone(), wait)
+            })
+        }) else {
+            return Next::Done;
+        };
+        tracing::info!(task = %id, ?wait, "the sidekick's provider is rate limited; waiting");
+        let hook = lock(&self.limit_wait).as_ref().map(|h| h(id));
+        let waited = async {
+            self.clock.sleep(wait).await;
+            if let Some(h) = hook {
+                h.await;
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => return Next::Done,
+            _ = self.run_end.cancelled() => return Next::Done,
+            _ = waited => {}
+        }
+        match self.move_task(id, Event::LimitLifted) {
+            Ok(TaskState::Running) => {
+                if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
+                    t.paused = None;
+                }
+                Next::Again("The provider's limit has lifted; continue the task.".into())
+            }
+            _ => Next::Done,
         }
     }
 

@@ -20,7 +20,8 @@ pub use instructions::{
 pub use paths::{ConfigPaths, TasksDirError};
 pub use report::{KeyRef, ParseReport};
 pub use settings::{
-    DEFAULT_CAP_CHARS, FUSOR_KEYS, MergedSettings, PROJECT_SETTINGS_FILES, PermissionSettings,
-    RuleOrigin, SandboxSettings, Scope, TrustState, is_secret_name, load_settings,
+    DEFAULT_CAP_CHARS, DEFAULT_MAX_WAIT_MINUTES, FUSOR_KEYS, MergedSettings,
+    PROJECT_SETTINGS_FILES, PermissionSettings, RuleOrigin, SandboxSettings, Scope, TrustState,
+    is_secret_name, load_settings,
 };
 pub use trust::{ContentKind, TrustError, TrustStore, TrustView, too_broad};

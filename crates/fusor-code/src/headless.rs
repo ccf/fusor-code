@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Args, ValueEnum};
 use fusor_agent::{
-    Approver, CreatedSession, Inbox, Session, SessionError, SpendMeter, TurnOutcome,
+    Approver, CreatedSession, Inbox, LiveEvent, Session, SessionError, SpendMeter, TurnOutcome,
 };
 use fusor_config::{ConfigPaths, MergedSettings, StdFs, TrustState, load_settings};
 use fusor_git::fusorignore::SessionIgnore;
@@ -689,6 +689,21 @@ async fn drive(launch: Launch, format: OutputFormat) -> u8 {
     // `-p` always has its prompt.
     let prompt = prompt.unwrap_or_default();
     let started = Instant::now();
+    let (lead_provider, max_wait) = (cfg.model.provider, cfg.retry.max_wait);
+    // Each rate-limit wait of the lead prints one line (Ruling P12). The printer ends when
+    // the session, which holds the sender, is dropped.
+    let mut deps = deps;
+    if deps.live.is_none() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        deps.live = Some(tx);
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                if let LiveEvent::RateLimitWait { provider, until } = ev {
+                    eprintln!("fusor: {}", output::wait_line(provider, until));
+                }
+            }
+        });
+    }
     let mut session = match Session::new(deps, cfg) {
         Ok(s) => s,
         Err(e) => {
@@ -709,6 +724,7 @@ async fn drive(launch: Launch, format: OutputFormat) -> u8 {
     // A signal cancels the run, which then kills the commands still running and logs
     // `SessionEnded`; the run is always awaited to its end, never dropped.
     let mut outcome = session.run(prompt, cancel.clone()).await;
+    let ended_at = chrono::Utc::now();
     // The supervisor ends the run: it parks or cancels what is live, finishes the merge
     // queue and lands or holds the work (Rulings 34, 55 and 64). A signal that came after
     // the lead's session returned is an interrupt all the same.
@@ -760,6 +776,12 @@ async fn drive(launch: Launch, format: OutputFormat) -> u8 {
     };
     print_result(format, &outcome, &id, duration_ms, &summary, &prices, &run);
     eprintln!("{}", output::cost_line(&summary, &prices));
+    if let TurnOutcome::Paused { class } = &outcome {
+        eprintln!(
+            "fusor: {}",
+            output::pause_line(class, lead_provider, max_wait, ended_at)
+        );
+    }
     if let (Some(r), Some(sup)) = (&report, &sup) {
         for line in report_notes(r, sup, &id.tag(), &pending) {
             eprintln!("fusor: {line}");
@@ -809,6 +831,7 @@ fn report_notes(
             ids(&r.parked)
         ));
     }
+    out.extend(output::paused_task_lines(r));
     if !r.queued.is_empty() {
         out.push(format!(
             "still in the merge queue, waiting on an approval nobody could give: {}",

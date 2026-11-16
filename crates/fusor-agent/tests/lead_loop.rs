@@ -1715,3 +1715,79 @@ async fn retried_request_sends_an_attempt_boundary() {
     let boundaries = evs.iter().filter(|e| **e == LiveEvent::Retrying).count();
     assert_eq!(boundaries, 1, "{evs:#?}");
 }
+
+// ---- provider waits (plan 3, Task 8) ----
+
+/// A sidekick's config as the supervisor builds it: no rate-limit waits of its own.
+fn sidekick_cfg() -> LeadConfig {
+    let mut c = cfg();
+    c.role = AgentRole::Sidekick;
+    c.retry.max_wait = Duration::ZERO;
+    c
+}
+
+#[tokio::test]
+async fn sidekick_session_returns_rate_limits_with_and_without_reset() {
+    for retry_after in [Some(Duration::from_secs(30)), None] {
+        let e = env();
+        let class = ErrorClass::RateLimited { retry_after };
+        let (mut s, b) = session(&e, vec![err(class.clone(), None), end("x")], sidekick_cfg());
+        let out = s.run("go".into(), CancellationToken::new()).await;
+        assert_eq!(out, TurnOutcome::Paused { class }, "{retry_after:?}");
+        assert_eq!(b.fake.requests().len(), 1, "{retry_after:?}");
+        assert!(b.clock.sleeps().is_empty(), "{:?}", b.clock.sleeps());
+    }
+    // An overload still backs off and retries inside the session.
+    let e = env();
+    let script = vec![err(ErrorClass::Overloaded, None), end("x")];
+    let (mut s, b) = session(&e, script, sidekick_cfg());
+    let out = s.run("go".into(), CancellationToken::new()).await;
+    assert_eq!(out, completed("x"));
+    assert_eq!(b.fake.requests().len(), 2);
+    assert_eq!(b.clock.sleeps().len(), 1);
+}
+
+#[tokio::test]
+async fn lead_waits_through_a_known_reset() {
+    let e = env();
+    let class = ErrorClass::RateLimited {
+        retry_after: Some(Duration::from_secs(120)),
+    };
+    let (mut s, b, mut rx) = live_session(&e, vec![err(class, None), end("done")], None);
+    let start = b.clock.utc_now();
+    let out = s.run("go".into(), CancellationToken::new()).await;
+    assert_eq!(out, completed("done"));
+    assert_eq!(b.fake.requests().len(), 2);
+    assert_eq!(b.clock.sleeps(), vec![Duration::from_secs(120)]);
+    let waits: Vec<_> = drain(&mut rx)
+        .into_iter()
+        .filter_map(|ev| match ev {
+            LiveEvent::RateLimitWait { provider, until } => Some((provider, until)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        waits,
+        vec![(
+            ProviderId::Anthropic,
+            start + chrono::Duration::seconds(120)
+        )]
+    );
+}
+
+#[tokio::test]
+async fn a_rate_limit_past_the_lead_wait_announces_no_wait() {
+    let e = env();
+    let class = ErrorClass::RateLimited {
+        retry_after: Some(Duration::from_secs(2 * 3600)),
+    };
+    let (mut s, b, mut rx) = live_session(&e, vec![err(class.clone(), None), end("x")], None);
+    let out = s.run("go".into(), CancellationToken::new()).await;
+    assert_eq!(out, TurnOutcome::Paused { class });
+    assert!(b.clock.sleeps().is_empty());
+    assert!(
+        !drain(&mut rx)
+            .iter()
+            .any(|ev| matches!(ev, LiveEvent::RateLimitWait { .. }))
+    );
+}

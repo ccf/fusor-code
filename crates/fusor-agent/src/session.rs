@@ -6,7 +6,7 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use fusor_config::{InstructionFile, OnDemand, ParseReport, ReadFs, StdFs};
@@ -599,6 +599,9 @@ impl Session {
             // sent past an exhausted meter.
             let mut halted = None;
             let gated = AtomicBool::new(false);
+            // Server-requested waits so far, as `with_retries` counts them, so each wait it
+            // will make is announced once.
+            let mut waited = Duration::ZERO;
             let sent = {
                 let (store, lock, price, spend, meter, scanner, live) = (
                     &self.store,
@@ -608,6 +611,11 @@ impl Session {
                     &self.meter,
                     &self.scanner,
                     self.live.as_ref(),
+                );
+                let (retry, clock, provider_id) = (
+                    &self.cfg.retry,
+                    self.clock.as_ref(),
+                    self.cfg.model.provider,
                 );
                 let on_attempt = |e: &ProviderError, attempt: u32| {
                     // Not a provider error: the gate below refused to send.
@@ -646,6 +654,29 @@ impl Session {
                     if retries && meter.exhausted() {
                         halted = Some(Halt::Budget);
                         return ControlFlow::Break(());
+                    }
+                    if let ErrorClass::RateLimited { retry_after } = &e.class {
+                        // A session that may not wait (a sidekick's) returns every rate
+                        // limit at once, with or without a reset time: its supervisor
+                        // waits instead (plan 3, Task 8).
+                        if retry.max_wait.is_zero() {
+                            return ControlFlow::Break(());
+                        }
+                        // The wait `with_retries` makes, as it decides it.
+                        if let Some(d) = retry_after.map(|d| d.max(retry.base))
+                            && waited.saturating_add(d) <= retry.max_wait
+                        {
+                            waited += d;
+                            let until = chrono::Duration::from_std(d)
+                                .ok()
+                                .and_then(|d| clock.utc_now().checked_add_signed(d));
+                            if let (Some(live), Some(until)) = (live, until) {
+                                let _ = live.send(LiveEvent::RateLimitWait {
+                                    provider: provider_id,
+                                    until,
+                                });
+                            }
+                        }
                     }
                     ControlFlow::Continue(())
                 };
@@ -1412,7 +1443,7 @@ async fn stream_turn(
 }
 
 /// The outcome for an error `with_retries` gave up on. Any rate limit it returns waited
-/// past its budget, so the session pauses.
+/// past its budget, or the session may not wait (a sidekick's), so the session pauses.
 fn stopped_by(class: ErrorClass) -> TurnOutcome {
     match class {
         ErrorClass::RateLimited { .. } => TurnOutcome::Paused { class },
