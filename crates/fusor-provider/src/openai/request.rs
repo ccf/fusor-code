@@ -1,0 +1,159 @@
+//! The Responses API request body.
+
+use fusor_protocol::{ContentBlock, Effort, Message, Role};
+use serde_json::{Map, Value, json};
+
+use crate::anthropic::INVALID_JSON_KEY;
+use crate::provider::ModelRequest;
+
+/// The `extra` key under which a text or tool-call block keeps the id of the output item
+/// it came from, so the item is replayed with its id beside the reasoning that led to it.
+pub const ITEM_ID_KEY: &str = "openai_item_id";
+
+/// The highest `reasoning.effort` each model accepts, from its model page. A model not
+/// listed gets at most `high`, which every reasoning model accepts.
+const HIGHEST_EFFORT: &[(&str, Effort)] = &[
+    ("gpt-6-luna", Effort::Max),
+    ("gpt-6-sol", Effort::Max),
+    ("gpt-5.5", Effort::XHigh),
+];
+
+/// Every effort level, lowest first.
+const EFFORTS: [Effort; 5] = [
+    Effort::Low,
+    Effort::Medium,
+    Effort::High,
+    Effort::XHigh,
+    Effort::Max,
+];
+
+/// The wire value of `effort` for `model`, clamped to the highest the model accepts.
+pub fn effort_for(model: &str, effort: Effort) -> &'static str {
+    let highest = HIGHEST_EFFORT
+        .iter()
+        .find(|(id, _)| *id == model)
+        .map_or(Effort::High, |(_, e)| *e);
+    let rank = |e: Effort| EFFORTS.iter().position(|x| *x == e).unwrap_or(0);
+    match EFFORTS[rank(effort).min(rank(highest))] {
+        Effort::Low => "low",
+        Effort::Medium => "medium",
+        Effort::High => "high",
+        Effort::XHigh => "xhigh",
+        Effort::Max => "max",
+    }
+}
+
+fn input_text(role: &str, text: &str) -> Value {
+    json!({"type": "message", "role": role, "content": [{"type": "input_text", "text": text}]})
+}
+
+/// Adds `extra[ITEM_ID_KEY]` to `item` as `id`.
+fn with_id(mut item: Value, extra: &Map<String, Value>) -> Value {
+    if let Some(id) = extra.get(ITEM_ID_KEY) {
+        item["id"] = id.clone();
+    }
+    item
+}
+
+/// One message as input items. User and system text become input messages (a system
+/// message as `developer`); tool results become `function_call_output` items. Assistant
+/// text becomes an output message, each tool call a `function_call`, and a `Raw` block
+/// (a reasoning item) is sent exactly as received. Anthropic thinking blocks have no
+/// Responses form and are left out.
+fn push_items(m: &Message, items: &mut Vec<Value>) {
+    let role = match m.role {
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::System => "developer",
+    };
+    for block in &m.content {
+        match block {
+            ContentBlock::Text { text, extra } if m.role == Role::Assistant => {
+                let mut item = json!({
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": text, "annotations": []}],
+                });
+                if extra.contains_key(ITEM_ID_KEY) {
+                    item = with_id(item, extra);
+                    item["status"] = json!("completed");
+                }
+                items.push(item);
+            }
+            ContentBlock::Text { text, .. } => items.push(input_text(role, text)),
+            ContentBlock::ToolUse {
+                id,
+                name,
+                input,
+                extra,
+            } => {
+                let arguments = match input.get(INVALID_JSON_KEY).and_then(Value::as_str) {
+                    Some(raw) => raw.to_owned(),
+                    None => input.to_string(),
+                };
+                items.push(with_id(
+                    json!({"type": "function_call", "call_id": id, "name": name, "arguments": arguments}),
+                    extra,
+                ));
+            }
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                ..
+            } => items.push(json!({
+                "type": "function_call_output",
+                "call_id": tool_use_id,
+                "output": content,
+            })),
+            ContentBlock::Raw(item) => items.push(item.clone()),
+            ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {}
+        }
+    }
+}
+
+/// The streaming Responses API body for `req`.
+///
+/// System blocks are joined into `instructions`; `max_tokens` is sent as
+/// `max_output_tokens` and the effort as `reasoning.effort`, clamped to the model. It is
+/// stateless (`store: false`) and asks for the encrypted reasoning so it can be replayed.
+/// `session_key`, when set, is sent as `prompt_cache_key`.
+pub fn build_body(req: &ModelRequest) -> Value {
+    let instructions = req
+        .system
+        .iter()
+        .map(|b| b.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let mut input = Vec::new();
+    for m in &req.messages {
+        push_items(m, &mut input);
+    }
+    let tools: Vec<Value> = req
+        .tools
+        .iter()
+        .map(|t| {
+            json!({
+                "type": "function",
+                "name": t.name,
+                "description": t.description,
+                "parameters": t.input_schema,
+                "strict": false,
+            })
+        })
+        .collect();
+    let mut body = json!({
+        "model": req.model,
+        "instructions": instructions,
+        "input": input,
+        "tools": tools,
+        "max_output_tokens": req.max_tokens,
+        "reasoning": {"effort": effort_for(&req.model, req.effort)},
+        "store": false,
+        "include": ["reasoning.encrypted_content"],
+        "stream": true,
+    });
+    if let Some(key) = &req.session_key {
+        body["prompt_cache_key"] = json!(key);
+    }
+    body
+}

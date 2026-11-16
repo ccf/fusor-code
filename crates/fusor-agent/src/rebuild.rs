@@ -9,8 +9,8 @@ use fusor_store::{SessionId, SessionStore, StoreError};
 ///
 /// History is replayed from `HistoryMessage` and `ModelTurn.message` events in log order.
 /// Each `ModelTurn` gives its request's first `message_count` messages, its settings, its
-/// `model`, and its `system` and `tools` from the prefix blob. Failed attempts log no
-/// `ModelTurn`, so they are not rebuilt.
+/// `model`, and its `system` and `tools` from the prefix blob; `session_key` is the session
+/// id, as the session sets it. Failed attempts log no `ModelTurn`, so they are not rebuilt.
 pub fn rebuild_requests(
     store: &SessionStore,
     id: &SessionId,
@@ -45,6 +45,7 @@ pub fn rebuild_requests(
                     max_tokens: request.max_tokens,
                     effort: request.effort,
                     cache_ttl: request.cache_ttl,
+                    session_key: Some(id.to_string()),
                 });
                 history.push(message);
             }

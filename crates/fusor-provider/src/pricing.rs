@@ -5,7 +5,9 @@
 //! model id.
 //!
 //! Keys are `provider:model`; a bare key is an Anthropic model, so the original rows and
-//! old logs price unchanged (Ruling P2).
+//! old logs price unchanged (Ruling P2). A row from another vendor names its own `source`.
+//! For OpenAI rows, `cache_write_5m` and `cache_write_1h` hold the 30-minute and 12-hour
+//! write rates, the short and long tiers (Ruling P4).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -105,6 +107,10 @@ impl std::error::Error for PriceError {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ModelEntry {
+    /// Where a row's prices were copied from, when it differs from the table's source.
+    /// Documentation only: it is not kept in the loaded table.
+    #[serde(default, rename = "source")]
+    _source: Option<String>,
     base: Rates,
     #[serde(default)]
     long_prompt: Option<TierEntry>,

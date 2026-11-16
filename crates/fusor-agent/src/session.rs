@@ -588,6 +588,7 @@ impl Session {
                 max_tokens: self.cfg.max_tokens,
                 effort: self.cfg.effort,
                 cache_ttl: self.cfg.cache_ttl,
+                session_key: Some(self.id().to_string()),
             };
             let started = self.clock.now();
             // Each failed attempt is logged and its billed usage charged here, once; the

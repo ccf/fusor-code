@@ -1,8 +1,10 @@
-//! The model provider layer: the `Provider` trait and its Anthropic implementation.
+//! The model provider layer: the `Provider` trait and its Anthropic and OpenAI
+//! implementations.
 
 pub mod anthropic;
 pub mod errors;
 pub mod models;
+pub mod openai;
 pub mod prefix;
 pub mod pricing;
 mod provider;
