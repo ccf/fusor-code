@@ -792,6 +792,35 @@ async fn ctrl_c_while_busy_interrupts_and_the_session_goes_on() {
     c.quit().await;
 }
 
+#[tokio::test]
+async fn esc_right_after_enter_interrupts_that_message() {
+    let e = env();
+    let held = Arc::new(HeldProvider::new(vec![end("unwanted"), end("ok")]));
+    let mut c = chat(launch(&e, held.clone(), None));
+    // The session task has not run yet: no turn is armed when Esc lands.
+    c.send("first");
+    c.on_event(key(KeyCode::Esc));
+    c.idle().await;
+    assert!(has(&c.committed(), "interrupted"), "{}", c.screen());
+    assert_eq!(
+        held.requests().len(),
+        0,
+        "the interrupted message sent nothing"
+    );
+    // Between turns the old turn's signal is gone: Esc reaches the next one.
+    c.send("second");
+    c.on_event(key(KeyCode::Esc));
+    c.idle().await;
+    assert_eq!(held.requests().len(), 0, "{}", c.screen());
+    // A turn nobody interrupted runs.
+    c.send("third");
+    held.release();
+    c.idle().await;
+    assert_eq!(held.requests().len(), 1);
+    assert!(has(&c.committed(), "unwanted"), "{}", c.screen());
+    c.quit().await;
+}
+
 /// An app with no session behind it, and the receiver of what it sends.
 fn app(e: &Env) -> (App, mpsc::UnboundedReceiver<UserInput>) {
     let (tx, rx) = mpsc::unbounded_channel();
@@ -817,6 +846,54 @@ fn type_into(app: &mut App, s: &str) {
     for c in s.chars() {
         press(app, key(KeyCode::Char(c)));
     }
+}
+
+#[tokio::test]
+async fn queued_messages_that_resume_the_lead_keep_the_chat_busy() {
+    use fusor_agent::Inbox as _;
+    let e = env();
+    let (inbox, _user) = crate::chat_inbox::ChatInbox::new(None, None);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let history = History::load(Some(history_path(&e.base.join("fusor"), &e.root)));
+    let mut a = App::new(
+        "status".into(),
+        None,
+        tx,
+        e.root.clone(),
+        inbox.steering(),
+        Arc::new(fusor_agent::TurnInterrupt::new()),
+        history,
+    );
+    type_into(&mut a, "first");
+    press(&mut a, key(KeyCode::Enter));
+    assert_eq!(rx.try_recv().unwrap(), UserInput::Message("first".into()));
+    type_into(&mut a, "queued");
+    press(&mut a, key(KeyCode::Enter));
+    // The inbox resumes the lead with the queue before the app reads the pause.
+    let cancel = tokio_util::sync::CancellationToken::new();
+    assert_eq!(
+        inbox.wait(fusor_agent::Pause::EndTurn, &cancel).await,
+        Some(vec![fusor_agent::LeadEvent::human("queued")])
+    );
+    a.on_live(LiveEvent::Paused(fusor_agent::Pause::EndTurn));
+    assert!(a.busy, "the lead works on the queued message");
+    // Enter still queues, and Esc still interrupts.
+    type_into(&mut a, "more");
+    press(&mut a, key(KeyCode::Enter));
+    assert!(rx.try_recv().is_err(), "nothing went to an idle lead");
+    assert_eq!(a.queued(), ["more"]);
+    a.on_live(LiveEvent::HumanSent(vec!["queued".into()]));
+    press(&mut a, key(KeyCode::Esc));
+    assert!(a.interrupting);
+    a.on_live(LiveEvent::Paused(fusor_agent::Pause::Interrupted));
+    assert!(!a.busy);
+    assert_eq!(a.editor.take(), "more");
+    // The resume was the one turn: the next end of turn with nothing queued is idle.
+    type_into(&mut a, "next");
+    press(&mut a, key(KeyCode::Enter));
+    assert_eq!(rx.try_recv().unwrap(), UserInput::Message("next".into()));
+    a.on_live(LiveEvent::Paused(fusor_agent::Pause::EndTurn));
+    assert!(!a.busy);
 }
 
 #[test]

@@ -424,8 +424,10 @@ impl App {
                 self.interrupting = false;
                 if let Some(text) = self.send_after.take() {
                     self.send(text);
-                } else if self.steer.pending().is_empty() {
+                } else if !self.steer.will_resume() {
                     self.busy = false;
+                    // An Esc that reached no turn was for the one just over.
+                    self.interrupt.clear();
                 }
                 // Otherwise the queued messages are the lead's next.
             }
@@ -435,12 +437,16 @@ impl App {
                 for t in &texts {
                     self.transcript.user(t);
                 }
+                self.steer.resumed();
                 self.busy = true;
             }
             LiveEvent::Paused(Pause::Interrupted) => {
                 self.transcript.interrupted();
                 self.busy = false;
                 self.interrupting = false;
+                // A second Esc for this turn interrupts nothing after it.
+                self.interrupt.clear();
+                self.steer.resumed();
                 // What the lead did not take goes back to the editor, before any draft
                 // (Ruling T7).
                 let back = self.steer.take_back();

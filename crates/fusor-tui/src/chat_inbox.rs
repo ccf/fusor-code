@@ -13,35 +13,66 @@ use tokio_util::sync::CancellationToken;
 /// taken.
 #[derive(Debug, Default)]
 pub struct Steering {
-    /// Not yet taken, oldest first.
-    pending: std::sync::Mutex<Vec<String>>,
+    queue: std::sync::Mutex<Queue>,
     added: Notify,
+}
+
+#[derive(Debug, Default)]
+struct Queue {
+    /// Not yet taken, oldest first.
+    pending: Vec<String>,
+    /// The inbox resumed an ended turn with queued messages the app has not seen sent yet.
+    resuming: bool,
 }
 
 impl Steering {
     /// Queues a message for the lead.
     pub fn push(&self, text: String) {
-        self.lock().push(text);
+        self.lock().pending.push(text);
         self.added.notify_one();
     }
 
     /// The messages not yet taken.
     pub fn pending(&self) -> Vec<String> {
-        self.lock().clone()
+        self.lock().pending.clone()
+    }
+
+    /// Whether the lead goes on after its end of turn: messages are queued for it, or the
+    /// inbox has already resumed it with some.
+    pub fn will_resume(&self) -> bool {
+        let q = self.lock();
+        q.resuming || !q.pending.is_empty()
+    }
+
+    /// The app saw the resume through: the lead sent the messages, or its turn was
+    /// interrupted.
+    pub fn resumed(&self) {
+        self.lock().resuming = false;
     }
 
     /// Removes and returns the messages not yet taken: they never reach the lead.
     pub fn take_back(&self) -> Vec<String> {
-        std::mem::take(&mut *self.lock())
+        std::mem::take(&mut self.lock().pending)
     }
 
     /// Takes the pending messages for the lead.
     fn take(&self) -> Vec<String> {
-        std::mem::take(&mut *self.lock())
+        std::mem::take(&mut self.lock().pending)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    /// Takes the pending messages to resume an ended turn with, and notes the resume in the
+    /// same step, so the app never sees an empty queue and no resume.
+    fn take_to_resume(&self) -> Vec<String> {
+        let mut q = self.lock();
+        let taken = std::mem::take(&mut q.pending);
+        if !taken.is_empty() {
+            q.resuming = true;
+        }
+        taken
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -114,7 +145,7 @@ impl ChatInbox {
     /// sent, whichever comes first. `None` on a quit, a closed channel or `cancel`.
     async fn next_or_queued(&self, cancel: &CancellationToken) -> Option<Vec<String>> {
         loop {
-            let queued = self.steer.take();
+            let queued = self.steer.take_to_resume();
             if !queued.is_empty() {
                 return Some(queued);
             }
@@ -260,5 +291,10 @@ mod tests {
         steer.push("d".into());
         let (_, got) = waiting.await.unwrap();
         assert_eq!(got, Some(vec![LeadEvent::human("d")]));
+        // The app is told the lead goes on, though the queue is empty.
+        assert!(steer.pending().is_empty());
+        assert!(steer.will_resume());
+        steer.resumed();
+        assert!(!steer.will_resume());
     }
 }

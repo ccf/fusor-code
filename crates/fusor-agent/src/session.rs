@@ -910,6 +910,10 @@ impl Session {
         let Some(inbox) = self.inbox.clone() else {
             return Some(stop);
         };
+        // An interrupt from here on is for the turn a resume starts.
+        if let Some(i) = &self.interrupt {
+            i.disarm();
+        }
         self.show(LiveEvent::Paused(why.clone()));
         loop {
             let events = inbox.wait(why.clone(), cancel).await;
