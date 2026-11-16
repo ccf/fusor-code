@@ -24,7 +24,7 @@ struct Running {
     started: Instant,
 }
 
-/// The rows the last finished call did not show, for Ctrl+O.
+/// The rows the last call that hid output did not show, for Ctrl+O.
 struct Hidden {
     label: String,
     rows: Vec<Row>,
@@ -41,8 +41,8 @@ pub struct ToolRows {
 
 impl ToolRows {
     /// A call started: shown running in the live region until its result. `before` is the
-    /// file it acts on as it was before the call; `asked` says its approval prompt showed
-    /// the diff, which its result then does not show again.
+    /// file it acts on as it was before the call; `asked` says it was asked about. Only a
+    /// file-changing call's prompt showed a diff, which its result then does not show again.
     pub fn call(
         &mut self,
         id: &str,
@@ -58,7 +58,7 @@ impl ToolRows {
             label: tool_label(name, &input, cwd),
             input,
             before,
-            asked,
+            asked: asked && diff::has_diff(name),
             started: Instant::now(),
         });
     }
@@ -93,12 +93,11 @@ impl ToolRows {
             output(content)
         };
         rows.extend(shown);
-        if hidden.is_empty() {
-            self.last = None;
-        } else if self.expanded {
+        // Output that hides nothing leaves an earlier call's promise standing. While
+        // expanded nothing is held: Ctrl+O showed it.
+        if self.expanded {
             rows.extend(hidden);
-            self.last = None;
-        } else {
+        } else if !hidden.is_empty() {
             rows.push(Row::new(
                 Kind::Note,
                 format!("  … {what} (Ctrl+O shows them)"),
@@ -112,7 +111,7 @@ impl ToolRows {
     }
 
     /// Ctrl+O: switches between collapsed and full output. Expanding also shows, once, what
-    /// the last call left out. Lines already in the scrollback stay as they are.
+    /// the last call that hid output left out. Lines already in the scrollback stay as they are.
     pub fn toggle(&mut self) -> Vec<Row> {
         self.expanded = !self.expanded;
         if !self.expanded {
@@ -306,6 +305,49 @@ mod tests {
             Path::new("/r"),
         );
         assert_eq!(t.result("t1", false, "1\tfn a() {}\n").len(), 1);
+    }
+
+    /// An approved command was asked about, but its prompt showed no diff: its output shows
+    /// as usual, and Ctrl+O shows the rest.
+    #[test]
+    fn an_asked_command_shows_its_output() {
+        let mut t = ToolRows::default();
+        t.call(
+            "t1",
+            "Bash",
+            json!({"command": "seq 12"}),
+            None,
+            true,
+            Path::new("/r"),
+        );
+        let out: String = (1..=12).map(|i| format!("{i}\n")).collect();
+        let rows = texts(&t.result("t1", false, &out));
+        assert_eq!(rows.len(), 1 + 5 + 1, "{rows:?}");
+        assert_eq!(texts(&t.toggle()).len(), 2 + 7);
+    }
+
+    /// Output Ctrl+O promised stays until it is shown, though later calls hide nothing.
+    #[test]
+    fn hidden_output_waits_for_ctrl_o() {
+        let mut t = ToolRows::default();
+        bash(&mut t, "t1");
+        let out: String = (1..=8).map(|i| format!("{i}\n")).collect();
+        t.result("t1", false, &out);
+        bash(&mut t, "t2");
+        t.result("t2", false, "ok\n");
+        t.call(
+            "t3",
+            "Read",
+            json!({"file_path": "/r/a.rs"}),
+            None,
+            false,
+            Path::new("/r"),
+        );
+        t.result("t3", false, "1\tfn a() {}\n");
+        assert_eq!(
+            texts(&t.toggle())[1..],
+            ["the rest of Bash  seq 12:", "  6", "  7", "  8"]
+        );
     }
 
     #[test]

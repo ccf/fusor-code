@@ -429,7 +429,7 @@ impl App {
                 before,
             } => {
                 self.transcript.block_done();
-                // An asked edit's prompt showed its diff.
+                // An asked file change's prompt showed its diff.
                 let asked = matches!(decision, Decision::Ask { .. });
                 self.tools.call(&id, &name, input, before, asked, &self.cwd);
             }
