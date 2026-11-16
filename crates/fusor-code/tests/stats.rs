@@ -1004,6 +1004,18 @@ fn stats_count_compactions_and_their_cost() {
         decimal(&v["total"]["cost_usd"]),
         Decimal::from_str("4.814").unwrap()
     );
+    // And of the lead's own `provider:model` row, the only one.
+    let models: Vec<&str> = v["models"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(models, ["anthropic:claude-opus-5-5"], "{v:#}");
+    assert_eq!(
+        decimal(&v["models"]["anthropic:claude-opus-5-5"]["cost_usd"]),
+        Decimal::from_str("4.814").unwrap()
+    );
 
     let text = env.fusor().args(["stats", &id]).output().unwrap();
     let text = String::from_utf8_lossy(&text.stdout);
