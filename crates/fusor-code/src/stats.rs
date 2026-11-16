@@ -6,11 +6,11 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::str::FromStr;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use fusor_protocol::journal::JournalEntry;
 use fusor_protocol::plan::PlanEntry;
 use fusor_protocol::task::{StepId, TaskId, TaskState};
-use fusor_protocol::{CacheTtl, LogEvent, Usage};
+use fusor_protocol::{CacheTtl, LogEvent, ModelRef, ProviderId, Usage};
 use fusor_provider::pricing::{BUILTIN_PRICES, PriceTable, load_price_table, turn_cost};
 use fusor_store::{JournalRecord, LogRecord, SessionId, SessionStore, StoreError};
 use rust_decimal::Decimal;
@@ -71,8 +71,12 @@ pub struct Miss {
 /// What a session's log says about its usage and cost.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Summary {
-    /// Per model as requested.
+    /// Per model as requested, keyed `provider:model`.
     pub models: BTreeMap<String, Tally>,
+    /// The lead session's own part of `models`.
+    pub lead_models: BTreeMap<String, Tally>,
+    /// The sidekick sessions' part of `models`.
+    pub sidekick_models: BTreeMap<String, Tally>,
     pub total: Tally,
     /// Model turns that completed.
     pub turns: u32,
@@ -121,7 +125,11 @@ impl Summary {
                     ..
                 } => {
                     s.turns += 1;
-                    s.add(model, usage, Some(*cost_usd));
+                    s.add(
+                        &model_key(requested.as_ref(), model),
+                        usage,
+                        Some(*cost_usd),
+                    );
                     // A duration too large to subtract leaves the start unknown, and no miss
                     // is classified for the turn.
                     let started = i64::try_from(*duration_ms)
@@ -158,7 +166,8 @@ impl Summary {
                         .and_then(|m| prices.lookup_ref(m))
                         .map(|p| turn_cost(p, usage));
                     let model = requested.as_ref().map(|m| m.model.as_str());
-                    s.add(model.unwrap_or_default(), usage, cost);
+                    let key = model_key(requested.as_ref(), model.unwrap_or_default());
+                    s.add(&key, usage, cost);
                 }
                 _ => {}
             }
@@ -178,6 +187,7 @@ impl Summary {
     ) -> Result<Self, StoreError> {
         let lead_log = store.read_log(id)?;
         let mut s = Self::from_log(&lead_log, prices);
+        s.lead_models = s.models.clone();
         s.sidekick_usd = Some(Decimal::ZERO);
         let mut spend: Spend = BTreeMap::new();
         let listed = store.children(id);
@@ -227,10 +237,11 @@ impl Summary {
     /// Adds a sidekick session's summary: its spend per model, its turns and its misses.
     fn absorb(&mut self, child: &SessionId, c: &Summary) {
         for (model, t) in &c.models {
-            self.models
-                .entry(model.clone())
-                .or_default()
-                .add(&t.usage, t.cost_usd);
+            for m in [&mut self.models, &mut self.sidekick_models] {
+                m.entry(model.clone())
+                    .or_default()
+                    .add(&t.usage, t.cost_usd);
+            }
         }
         self.total.add(&c.total.usage, c.total.cost_usd);
         self.turns += c.turns;
@@ -269,6 +280,25 @@ impl Summary {
             .collect::<serde_json::Map<_, _>>()
             .into()
     }
+
+    /// Each provider's subtotal of `models`, by the provider named in the key.
+    pub fn providers(&self) -> BTreeMap<String, Tally> {
+        let mut out: BTreeMap<String, Tally> = BTreeMap::new();
+        for (key, t) in &self.models {
+            let provider = key.split_once(':').map_or(key.as_str(), |(p, _)| p);
+            out.entry(provider.to_owned())
+                .or_default()
+                .add(&t.usage, t.cost_usd);
+        }
+        out
+    }
+}
+
+/// A model's key in a summary: `provider:model`, at the provider of the session's
+/// requested model. A log with no `SessionStarted` is an Anthropic one (Ruling P2).
+fn model_key(requested: Option<&ModelRef>, model: &str) -> String {
+    let provider = requested.map_or(ProviderId::Anthropic, |m| m.provider);
+    format!("{provider}:{model}")
 }
 
 /// Each sidekick session's task and attempt, when its log says, and its spend, when known.
@@ -423,12 +453,35 @@ pub fn prices(fusor_dir: &std::path::Path) -> Result<PriceTable, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Today's date, which judges whether the price table is stale. A test build takes it from
+/// `FUSOR_TEST_TODAY` (`YYYY-MM-DD`) when set.
+pub fn today() -> NaiveDate {
+    #[cfg(feature = "test-util")]
+    if let Some(d) = std::env::var("FUSOR_TEST_TODAY")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return d;
+    }
+    Utc::now().date_naive()
+}
+
 /// `{"as_of": ..., "stale": ...}` for the price table today.
 pub fn prices_json(prices: &PriceTable) -> Value {
     json!({
         "as_of": prices.as_of.to_string(),
-        "stale": prices.is_stale(Utc::now().date_naive()),
+        "stale": prices.is_stale(today()),
     })
+}
+
+/// `as of <date>`, with `(estimate may be stale)` once the table is old.
+pub fn prices_as_of(prices: &PriceTable) -> String {
+    let stale = if prices.is_stale(today()) {
+        " (estimate may be stale)"
+    } else {
+        ""
+    };
+    format!("as of {}{stale}", prices.as_of)
 }
 
 pub fn run(session: &str, as_json: bool) -> u8 {
@@ -476,7 +529,7 @@ pub fn run(session: &str, as_json: bool) -> u8 {
     if as_json {
         println!("{:#}", stats_json(&id, &summary, &prices));
     } else {
-        print!("{}", stats_text(&id, &summary));
+        print!("{}", stats_text(&id, &summary, &prices));
     }
     exit::OK
 }
@@ -513,6 +566,12 @@ fn stats_json(id: &SessionId, s: &Summary, prices: &PriceTable) -> Value {
         "session_id": id.to_string(),
         "turns": s.turns,
         "models": s.models_json(),
+        // Each provider's subtotal.
+        "providers": s
+            .providers()
+            .iter()
+            .map(|(p, t)| (p.clone(), t.json()))
+            .collect::<serde_json::Map<_, _>>(),
         "total": s.total.json(),
         "cold_resumes": {
             "count": s.cold_resumes.len(),
@@ -530,7 +589,7 @@ fn stats_json(id: &SessionId, s: &Summary, prices: &PriceTable) -> Value {
     })
 }
 
-fn stats_text(id: &SessionId, s: &Summary) -> String {
+fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -539,7 +598,7 @@ fn stats_text(id: &SessionId, s: &Summary) -> String {
     );
     let _ = writeln!(
         out,
-        "{:<24} {:>12} {:>12} {:>12} {:>12} {:>12} {:>14}",
+        "{:<32} {:>12} {:>12} {:>12} {:>12} {:>12} {:>14}",
         "model", "input", "write 5m", "write 1h", "cache read", "output", "cost (USD)"
     );
     let row = |out: &mut String, name: &str, t: &Tally| {
@@ -549,14 +608,28 @@ fn stats_text(id: &SessionId, s: &Summary) -> String {
             .map_or_else(|| "unknown".to_owned(), |c| c.to_string());
         let _ = writeln!(
             out,
-            "{name:<24} {:>12} {:>12} {:>12} {:>12} {:>12} {cost:>14}",
+            "{name:<32} {:>12} {:>12} {:>12} {:>12} {:>12} {cost:>14}",
             u.input, u.cache_write_5m, u.cache_write_1h, u.cache_read, u.output
         );
     };
-    for (model, t) in &s.models {
+    // The rows are keyed `provider:model`, so each provider's rows are together; its
+    // subtotal follows them.
+    let subtotals = s.providers();
+    let mut models = s.models.iter().peekable();
+    while let Some((model, t)) = models.next() {
         row(&mut out, model, t);
+        let provider = model.split_once(':').map_or(model.as_str(), |(p, _)| p);
+        let next = models
+            .peek()
+            .map(|(m, _)| m.split_once(':').map_or(m.as_str(), |(p, _)| p));
+        if next != Some(provider)
+            && let Some(sub) = subtotals.get(provider)
+        {
+            row(&mut out, &format!("  subtotal {provider}"), sub);
+        }
     }
     row(&mut out, "total", &s.total);
+    let _ = writeln!(out, "Prices {}", prices_as_of(prices));
     let _ = writeln!(out, "Cold resumes: {}", s.cold_resumes.len());
     for m in &s.cold_resumes {
         let why = if m.prefix_changed {

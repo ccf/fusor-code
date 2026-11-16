@@ -5,7 +5,10 @@ mod common;
 use std::fs;
 use std::time::{Duration, Instant};
 
-use common::{Env, TEST_KEY, body, end_turn, events, refusal, tool_call, usage};
+use common::{
+    Env, OPENAI_TEST_KEY, TEST_KEY, body, end_turn, events, openai_end_turn, openai_tool_call,
+    openai_usage, refusal, tool_call, usage,
+};
 use serde_json::{Value, json};
 
 const RUN: [&str; 4] = ["-p", "say hello", "--land", "in-place"];
@@ -99,7 +102,7 @@ fn json_output_has_cost_and_per_model_usage() {
     assert_eq!(v["usage"]["output_tokens"], 50);
 
     let f = &v["fusor"];
-    let model = &f["model_usage"]["claude-opus-5-5"];
+    let model = &f["model_usage"]["anthropic:claude-opus-5-5"];
     assert_eq!(model["input"], 100);
     assert_eq!(model["cache_write_1h"], 1000);
     assert_eq!(model["output"], 50);
@@ -1006,28 +1009,24 @@ fn default_and_opusplan_still_fall_back() {
 
 #[test]
 fn p_model_with_unbuilt_provider_exits_2() {
+    // OpenAI is built; OpenRouter comes later.
+    let model = "openrouter:openai/gpt-6-luna";
     for flag in ["--model", "--sidekick-model"] {
-        for (model, provider) in [
-            ("openai:gpt-6-luna", "openai"),
-            ("gpt-6-luna", "openai"),
-            ("openrouter:openai/gpt-6-luna", "openrouter"),
-        ] {
-            let env = Env::new();
-            env.respond(end_turn("hello", usage(10, 0, 0, 5)));
-            let out = env
-                .fusor()
-                .args(RUN)
-                .args(["--trust", flag, model])
-                .output()
-                .unwrap();
-            assert_eq!(out.status.code(), Some(2), "{flag} {model}: {out:?}");
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert!(
-                stderr.contains(&format!("fusor: provider {provider} is not available yet")),
-                "{flag} {model}: {stderr}"
-            );
-            assert!(env.requests().is_empty());
-        }
+        let env = Env::new();
+        env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+        let out = env
+            .fusor()
+            .args(RUN)
+            .args(["--trust", flag, model])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{flag} {model}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("fusor: provider openrouter is not available yet"),
+            "{flag} {model}: {stderr}"
+        );
+        assert!(env.requests().is_empty());
     }
     // A bare name that is no known family is a usage error naming the form.
     let env = Env::new();
@@ -1040,4 +1039,47 @@ fn p_model_with_unbuilt_provider_exits_2() {
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("provider:model"), "{stderr}");
+}
+
+#[test]
+fn openai_key_is_redacted_from_tool_output() {
+    // An OpenAI lead reads a file holding the OpenAI key: the model never sees it.
+    let env = Env::new();
+    fs::write(
+        env.repo.path().join("cfg.txt"),
+        format!("key = {OPENAI_TEST_KEY}\n"),
+    )
+    .unwrap();
+    env.script_openai(vec![
+        openai_tool_call(
+            "r1",
+            "Read",
+            json!({"file_path": "cfg.txt"}),
+            openai_usage(10, 0, 5, 0),
+        )
+        .into(),
+        openai_end_turn("done", openai_usage(10, 0, 5, 0)).into(),
+    ]);
+    let out = env
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--no-delegate", "--model", "openai:gpt-6-luna"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(env.requests().is_empty(), "nothing reaches Anthropic");
+    let reqs = env.openai_requests();
+    assert_eq!(reqs.len(), 2);
+    let sent = body(&reqs[1])["input"].to_string();
+    assert!(sent.contains("[redacted: OPENAI_API_KEY]"), "{sent}");
+    for r in &reqs {
+        assert!(!String::from_utf8_lossy(&r.body).contains(OPENAI_TEST_KEY));
+    }
+    assert!(files_holding(&env.fusor_dir(), OPENAI_TEST_KEY).is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains(OPENAI_TEST_KEY), "{stderr}");
+    assert!(
+        stderr.contains("fusor: sending code to openai (lead gpt-6-luna)"),
+        "{stderr}"
+    );
 }

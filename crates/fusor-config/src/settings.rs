@@ -564,11 +564,17 @@ impl MergedSettings {
     /// From `providers.anthropic.baseUrl`, honoured only from `~/.fusor/settings.json`.
     /// Only an `http` or `https` URL counts.
     pub fn provider_base_url(&self) -> Option<Url> {
-        const POINTER: &str = "/providers/anthropic/baseUrl";
-        if self.sources.get(POINTER)?.0 != Scope::FusorUser {
+        self.base_url("anthropic")
+    }
+
+    /// From `providers.<provider>.baseUrl` (`anthropic`, `openai` or `openrouter`),
+    /// honoured only from `~/.fusor/settings.json`. Only an `http` or `https` URL counts.
+    pub fn base_url(&self, provider: &str) -> Option<Url> {
+        let pointer = format!("/providers/{}/baseUrl", escape(provider));
+        if self.sources.get(&pointer)?.0 != Scope::FusorUser {
             return None;
         }
-        parse_base_url(self.value.pointer(POINTER)?.as_str()?)
+        parse_base_url(self.value.pointer(&pointer)?.as_str()?)
     }
 
     /// From `sidekick.model`, set in a Fusor-layer file (Ruling 10).
@@ -1111,7 +1117,7 @@ fn check_keys(
 /// mask a valid value from a lower scope.
 fn check_typed_leaves(value: &mut Map<String, Value>, file: &Path, report: &mut ParseReport) {
     type Check = fn(&Value) -> bool;
-    let checks: [(&[&str], &str, Check); 7] = [
+    let checks: [(&[&str], &str, Check); 9] = [
         (&["model"], "a string", Value::is_string),
         (&["effortLevel"], "an effort level", |v| {
             serde_json::from_value::<Effort>(v.clone()).is_ok()
@@ -1126,6 +1132,16 @@ fn check_typed_leaves(value: &mut Map<String, Value>, file: &Path, report: &mut 
         }),
         (
             &["providers", "anthropic", "baseUrl"],
+            "an http or https URL",
+            |v| v.as_str().and_then(parse_base_url).is_some(),
+        ),
+        (
+            &["providers", "openai", "baseUrl"],
+            "an http or https URL",
+            |v| v.as_str().and_then(parse_base_url).is_some(),
+        ),
+        (
+            &["providers", "openrouter", "baseUrl"],
             "an http or https URL",
             |v| v.as_str().and_then(parse_base_url).is_some(),
         ),

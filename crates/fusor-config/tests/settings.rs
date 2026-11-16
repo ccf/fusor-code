@@ -668,6 +668,49 @@ fn provider_base_url_comes_from_fusor_user_only() {
 }
 
 #[test]
+fn openai_base_url_only_from_fusor_user_settings() {
+    let t = Tree::new();
+    let providers = |url: &str| {
+        json!({ "providers": {
+            "openai": { "baseUrl": url },
+            "openrouter": { "baseUrl": format!("{url}/or") },
+        } })
+    };
+    write(&t.managed_file(), providers("https://managed.example"));
+    write(&t.flag(), providers("https://flag.example"));
+    write(&t.user(), providers("https://claude-user.example"));
+    write(&t.fusor_project(), providers("https://repo.example"));
+    let (merged, _) = load(&t, Some(&t.flag()));
+    assert_eq!(merged.base_url("openai"), None);
+    assert_eq!(merged.base_url("openrouter"), None);
+
+    write(&t.fusor_user(), providers("https://fusor-user.example"));
+    let (merged, _) = load(&t, Some(&t.flag()));
+    assert_eq!(
+        merged.base_url("openai").map(|u| u.to_string()),
+        Some("https://fusor-user.example/".to_string())
+    );
+    assert_eq!(
+        merged.base_url("openrouter").map(|u| u.to_string()),
+        Some("https://fusor-user.example/or".to_string())
+    );
+    // The Anthropic one is not set by them.
+    assert_eq!(merged.provider_base_url(), None);
+    assert_eq!(merged.base_url("anthropic"), None);
+    // An endpoint that is not http or https is a file error, and is not used.
+    write(&t.fusor_user(), providers("file:///etc"));
+    let (merged, report) = load(&t, None);
+    assert_eq!(merged.base_url("openai"), None);
+    assert!(
+        report
+            .file_errors
+            .iter()
+            .any(|(_, e)| e.contains("/providers/openai/baseUrl")),
+        "{report:?}"
+    );
+}
+
+#[test]
 fn keep_remote_credentials_is_ignored_from_a_project() {
     // Ruling 16: only `~/.fusor/settings.json` may hand remote credentials to sidekicks.
     let t = Tree::new();

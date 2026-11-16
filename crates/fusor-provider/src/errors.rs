@@ -179,6 +179,8 @@ pub fn classify_openai(status: Option<u16>, headers: &HeaderMap, body: &str) -> 
         Some(429) => rate_limited(),
         Some(401 | 403) => ErrorClass::Auth,
         Some(404) => ErrorClass::RetiredModel,
+        // A request timeout or a conflict with no known code is transient: send it again.
+        Some(408 | 409) => ErrorClass::Dropped,
         Some(500..=599) => ErrorClass::Overloaded,
         Some(_) => ErrorClass::Invalid,
         None if code.is_some() || kind.is_some() => ErrorClass::Invalid,

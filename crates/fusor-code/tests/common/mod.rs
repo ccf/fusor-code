@@ -18,6 +18,8 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 /// The provider key every run gets.
 pub const TEST_KEY: &str = "sk-ant-test-secret-4f1c9e";
+/// The OpenAI key every run gets.
+pub const OPENAI_TEST_KEY: &str = "openai-test-secret-9b2d7e51";
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/malicious-repo");
 
@@ -25,6 +27,8 @@ pub struct Env {
     pub rt: Runtime,
     /// The endpoint set in the user-level `~/.fusor/settings.json`.
     pub mock: MockServer,
+    /// The OpenAI endpoint set in the same file.
+    pub openai: MockServer,
     /// The endpoint the repo's files name; it must never see a request.
     pub attacker: MockServer,
     pub home: TempDir,
@@ -40,8 +44,13 @@ impl Env {
     /// An empty project with a `.git` directory.
     pub fn new() -> Self {
         let rt = Runtime::new().unwrap();
-        let (mock, attacker) =
-            rt.block_on(async { (MockServer::start().await, MockServer::start().await) });
+        let (mock, openai, attacker) = rt.block_on(async {
+            (
+                MockServer::start().await,
+                MockServer::start().await,
+                MockServer::start().await,
+            )
+        });
         let home = TempDir::new().unwrap();
         let repo = TempDir::new().unwrap();
         let markers = TempDir::new().unwrap();
@@ -49,6 +58,7 @@ impl Env {
         let env = Self {
             rt,
             mock,
+            openai,
             attacker,
             home,
             repo,
@@ -58,11 +68,7 @@ impl Env {
         let fusor = env.fusor_dir();
         fs::create_dir_all(&fusor).unwrap();
         fs::set_permissions(&fusor, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::write(
-            fusor.join("settings.json"),
-            json!({"providers": {"anthropic": {"baseUrl": env.mock.uri()}}}).to_string(),
-        )
-        .unwrap();
+        env.write_fusor_settings(json!({}));
         env
     }
 
@@ -79,11 +85,17 @@ impl Env {
     /// with the fixture `HOME`, and a tasks root outside it in `FUSOR_TASKS_DIR`.
     pub fn git(files: &[(&str, &str)]) -> Self {
         let rt = Runtime::new().unwrap();
-        let (mock, attacker) =
-            rt.block_on(async { (MockServer::start().await, MockServer::start().await) });
+        let (mock, openai, attacker) = rt.block_on(async {
+            (
+                MockServer::start().await,
+                MockServer::start().await,
+                MockServer::start().await,
+            )
+        });
         let env = Self {
             rt,
             mock,
+            openai,
             attacker,
             home: TempDir::new().unwrap(),
             repo: TempDir::new().unwrap(),
@@ -107,9 +119,12 @@ impl Env {
         env
     }
 
-    /// Writes `~/.fusor/settings.json`: the mock endpoint, merged with `extra`.
+    /// Writes `~/.fusor/settings.json`: the mock endpoints, merged with `extra`.
     pub fn write_fusor_settings(&self, extra: Value) {
-        let mut v = json!({"providers": {"anthropic": {"baseUrl": self.mock.uri()}}});
+        let mut v = json!({"providers": {
+            "anthropic": {"baseUrl": self.mock.uri()},
+            "openai": {"baseUrl": self.openai.uri()},
+        }});
         if let (Some(v), Some(extra)) = (v.as_object_mut(), extra.as_object()) {
             for (k, x) in extra {
                 v.insert(k.clone(), x.clone());
@@ -250,6 +265,7 @@ impl Env {
             .env("FUSOR_HOME", self.fusor_dir())
             .env("CLAUDE_CONFIG_DIR", self.home.path().join(".claude"))
             .env("ANTHROPIC_API_KEY", TEST_KEY)
+            .env("OPENAI_API_KEY", OPENAI_TEST_KEY)
             .current_dir(self.repo.path());
         if let Some(t) = &self.tasks {
             cmd.env("FUSOR_TASKS_DIR", t.path())
@@ -263,7 +279,8 @@ impl Env {
             .env("HOME", self.home.path())
             .env("FUSOR_HOME", self.fusor_dir())
             .env("CLAUDE_CONFIG_DIR", self.home.path().join(".claude"))
-            .env("ANTHROPIC_API_KEY", TEST_KEY);
+            .env("ANTHROPIC_API_KEY", TEST_KEY)
+            .env("OPENAI_API_KEY", OPENAI_TEST_KEY);
         if let Some(t) = &self.tasks {
             cmd.env("FUSOR_TASKS_DIR", t.path())
                 // The free-space floor reads the real disk, which a CI runner may have
@@ -314,6 +331,27 @@ impl Env {
     pub fn requests(&self) -> Vec<Request> {
         self.rt
             .block_on(self.mock.received_requests())
+            .unwrap_or_default()
+    }
+
+    /// Answers each OpenAI request from `replies` in order; once they run out, the last
+    /// repeats.
+    pub fn script_openai(&self, replies: Vec<Reply>) {
+        let r = Queued {
+            replies: Mutex::new(replies.into()),
+            last: Mutex::new(None),
+        };
+        self.rt.block_on(
+            Mock::given(method("POST"))
+                .and(path("/v1/responses"))
+                .respond_with(r)
+                .mount(&self.openai),
+        );
+    }
+
+    pub fn openai_requests(&self) -> Vec<Request> {
+        self.rt
+            .block_on(self.openai.received_requests())
             .unwrap_or_default()
     }
 
@@ -415,6 +453,31 @@ impl Respond for Scripted {
             None => ResponseTemplate::new(400).set_body_json(json!({
                 "type": "error",
                 "error": {"type": "invalid_request_error", "message": format!("no script for {model}")}
+            })),
+        }
+    }
+}
+
+/// Answers each request with the next reply, repeating the last.
+struct Queued {
+    replies: Mutex<VecDeque<Reply>>,
+    last: Mutex<Option<Reply>>,
+}
+
+impl Respond for Queued {
+    fn respond(&self, _: &Request) -> ResponseTemplate {
+        let next = self.replies.lock().unwrap().pop_front();
+        let reply = match next {
+            Some(r) => {
+                *self.last.lock().unwrap() = Some(r.clone());
+                Some(r)
+            }
+            None => self.last.lock().unwrap().clone(),
+        };
+        match reply {
+            Some(r) => sse(r.body),
+            None => ResponseTemplate::new(400).set_body_json(json!({
+                "error": {"type": "invalid_request_error", "code": null, "message": "no script"}
             })),
         }
     }
@@ -557,4 +620,72 @@ pub fn usage(input: u64, cache_write_1h: u64, cache_read: u64, output: u64) -> T
 /// The JSON body of a request.
 pub fn body(r: &Request) -> Value {
     serde_json::from_slice(&r.body).unwrap()
+}
+
+/// Usage for one scripted OpenAI turn: `input` counts the cached tokens too, and
+/// `output` the reasoning tokens, as the Responses API reports them.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OpenAiUsage {
+    pub input: u64,
+    pub cached: u64,
+    pub output: u64,
+    pub reasoning: u64,
+}
+
+pub fn openai_usage(input: u64, cached: u64, output: u64, reasoning: u64) -> OpenAiUsage {
+    OpenAiUsage {
+        input,
+        cached,
+        output,
+        reasoning,
+    }
+}
+
+fn openai_event(data: Value) -> String {
+    format!(
+        "event: {}\ndata: {data}\n\n",
+        data["type"].as_str().unwrap()
+    )
+}
+
+/// A Responses API stream: a reasoning item, then `items`, then `response.completed`.
+fn openai_response(items: Vec<Value>, u: OpenAiUsage) -> String {
+    let mut out = openai_event(json!({"type": "response.created", "response": {
+        "id": "resp_test", "object": "response", "status": "in_progress",
+        "model": "gpt-6-luna", "output": [], "usage": null}}));
+    let reasoning = json!({"id": "rs_test", "type": "reasoning", "summary": [],
+        "encrypted_content": "gAAAAB-test=="});
+    for (i, item) in std::iter::once(reasoning).chain(items).enumerate() {
+        out += &openai_event(
+            json!({"type": "response.output_item.done", "output_index": i, "item": item}),
+        );
+    }
+    out + &openai_event(json!({"type": "response.completed", "response": {
+        "id": "resp_test", "object": "response", "status": "completed", "model": "gpt-6-luna",
+        "output": [],
+        "usage": {"input_tokens": u.input, "input_tokens_details": {"cached_tokens": u.cached},
+            "output_tokens": u.output, "output_tokens_details": {"reasoning_tokens": u.reasoning},
+            "total_tokens": u.input + u.output}}}))
+}
+
+/// An OpenAI response that ends the turn with `text`.
+pub fn openai_end_turn(text: &str, u: OpenAiUsage) -> String {
+    openai_response(
+        vec![
+            json!({"id": "msg_test", "type": "message", "status": "completed", "role": "assistant",
+            "content": [{"type": "output_text", "text": text, "annotations": []}]}),
+        ],
+        u,
+    )
+}
+
+/// An OpenAI response that calls tool `name` with `input`.
+pub fn openai_tool_call(id: &str, name: &str, input: Value, u: OpenAiUsage) -> String {
+    openai_response(
+        vec![
+            json!({"id": format!("fc_{id}"), "type": "function_call", "status": "completed",
+            "call_id": id, "name": name, "arguments": input.to_string()}),
+        ],
+        u,
+    )
 }

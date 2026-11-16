@@ -16,11 +16,12 @@ use fusor_git::UserRepo;
 use fusor_git::fusorignore::SessionIgnore;
 use fusor_policy::{PermissionMode, PolicyOverlay};
 use fusor_protocol::journal::LandMode;
-use fusor_protocol::{AgentRole, CacheTtl, Effort};
-use fusor_provider::Providers;
+use fusor_protocol::{AgentRole, CacheTtl, Effort, ProviderId};
 use fusor_provider::anthropic::AnthropicProvider;
+use fusor_provider::openai::OpenAiProvider;
 use fusor_provider::pricing::PriceTable;
 use fusor_provider::retry::{RetryPolicy, SystemClock};
+use fusor_provider::{MissingProvider, Provider, Providers};
 use fusor_secrets::{KnownSecrets, Scanner};
 use fusor_store::SessionStore;
 use fusor_supervisor::{SidekickConfig, Supervisor};
@@ -31,8 +32,9 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::headless::{
-    DEFAULT_BASE_URL, Delegation, DelegationIn, Land, LoadOptions, RunArgs, built,
-    cancel_on_signals, lead_model, policy_loader, run_limits, sidekick_model, start_delegation,
+    DEFAULT_BASE_URL, DEFAULT_OPENAI_BASE_URL, Delegation, DelegationIn, Land, LoadOptions,
+    RunArgs, built, cancel_on_signals, destinations, key_var, lead_model, policy_loader,
+    provider_keys, run_limits, sidekick_model, start_delegation,
 };
 use crate::{Launch as Process, exit, stats, trust_cmd};
 
@@ -242,29 +244,32 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
         }
         Some(m)
     };
-    let Some(key) = launch
-        .env
-        .get("ANTHROPIC_API_KEY")
-        .filter(|k| !k.is_empty())
-        .cloned()
-    else {
-        eprintln!("fusor: set ANTHROPIC_API_KEY to an Anthropic API key");
-        return Err(exit::USAGE);
-    };
-    let base_url = settings
-        .provider_base_url()
-        .unwrap_or_else(|| Url::parse(DEFAULT_BASE_URL).expect("the default URL parses"));
+    // Only the providers the lead and the sidekick use are built, and each needs its key.
+    let keys = provider_keys(&launch.env);
+    let mut used = vec![model.provider];
+    if let Some(m) = &sidekick
+        && m.provider != model.provider
+    {
+        used.push(m.provider);
+    }
+    for p in &used {
+        if keys.get(*p).is_none() {
+            let (var, what) = key_var(*p);
+            eprintln!("fusor: set {var} to {what}");
+            return Err(exit::USAGE);
+        }
+    }
 
     let prompt = match prompt {
         Some(p) => Some(print_prompt(p)?),
         None => None,
     };
-    // The run's one scanner: the launch environment's secret values and the provider key
-    // (Ruling S9). A prompt holding one is refused before anything is logged or sent
-    // (Ruling S10).
+    // The run's one scanner: the launch environment's secret values and every provider key
+    // found (Rulings S9 and P8). A prompt holding one is refused before anything is logged
+    // or sent (Ruling S10).
     let scanner = Arc::new(Scanner::new(KnownSecrets::from_env(
         &launch.env,
-        &[("ANTHROPIC_API_KEY", key.as_str())],
+        &keys.secrets(),
     )));
     if let Some(prompt) = &prompt
         && let Err(e) = check_input(&scanner, prompt)
@@ -298,10 +303,24 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
         return Err(exit::FAILED);
     }
     // Every request, the lead's and each sidekick's, passes the backstop (Ruling S10).
-    let providers = Providers::new().with(Arc::new(ScanningProvider {
-        inner: Arc::new(AnthropicProvider::new(base_url, SecretString::from(key))),
-        scanner: scanner.clone(),
-    }));
+    let mut providers = Providers::new();
+    for p in &used {
+        let key = SecretString::from(keys.get(*p).unwrap_or_default().to_owned());
+        let inner = build_provider(*p, settings.base_url(p.as_str()), key).map_err(|e| {
+            eprintln!("fusor: {e}");
+            exit::USAGE
+        })?;
+        providers = providers.with(Arc::new(ScanningProvider {
+            inner,
+            scanner: scanner.clone(),
+        }));
+    }
+    if print {
+        eprintln!(
+            "fusor: sending code to {}",
+            destinations(&model, sidekick.as_ref())
+        );
+    }
     let provider = providers.get(model.provider).map_err(|e| {
         eprintln!("fusor: {e}");
         exit::USAGE
@@ -460,6 +479,28 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
     })
 }
 
+/// The client for `provider` at `base_url`, or at the provider's own endpoint when no
+/// `providers.<provider>.baseUrl` is set.
+fn build_provider(
+    provider: ProviderId,
+    base_url: Option<Url>,
+    key: SecretString,
+) -> Result<Arc<dyn Provider>, MissingProvider> {
+    let url = |default: &str| {
+        base_url
+            .clone()
+            .unwrap_or_else(|| Url::parse(default).expect("the default URL parses"))
+    };
+    match provider {
+        ProviderId::Anthropic => Ok(Arc::new(AnthropicProvider::new(url(DEFAULT_BASE_URL), key))),
+        ProviderId::OpenAi => Ok(Arc::new(OpenAiProvider::new(
+            url(DEFAULT_OPENAI_BASE_URL),
+            key,
+        ))),
+        ProviderId::OpenRouter | ProviderId::Local => Err(MissingProvider { provider }),
+    }
+}
+
 /// The `-p` prompt: as given, or read from stdin when it is not given and stdin is not a
 /// terminal. Refused when empty.
 fn print_prompt(given: Option<String>) -> Result<String, u8> {
@@ -600,7 +641,9 @@ mod tests {
         let f = Fixture::new();
         for kind in [LaunchMode::Print, LaunchMode::Interactive] {
             for flags in [
-                &["--model", "openai:gpt-6-luna"][..],
+                &["--model", "openrouter:openai/gpt-6-luna"][..],
+                &["--sidekick-model", "openrouter:openai/gpt-6-luna"],
+                // Built, but no OPENAI_API_KEY is set.
                 &["--sidekick-model", "openai:gpt-6-luna"],
             ] {
                 let mut argv = vec!["-p", "hi", "--land", "hold", "--trust"];
@@ -608,6 +651,40 @@ mod tests {
                 let refused = prepare_in(f.process(), &args(&argv), kind).await;
                 assert_eq!(refused.err(), Some(exit::USAGE), "{kind:?} {flags:?}");
             }
+            // With its key, an OpenAI model leads or delegates in either launch.
+            let with_key = || {
+                let mut p = f.process();
+                p.env
+                    .insert("OPENAI_API_KEY".into(), "openai-test-key-not-real".into());
+                p
+            };
+            let argv = [
+                "-p",
+                "hi",
+                "--land",
+                "hold",
+                "--trust",
+                "--sidekick-model",
+                "openai:gpt-6-luna",
+            ];
+            let Ok(launch) = prepare_in(with_key(), &args(&argv), kind).await else {
+                panic!("the {kind:?} launch with an OpenAI sidekick failed");
+            };
+            assert_eq!(launch.delegation, "on");
+            let argv = [
+                "-p",
+                "hi",
+                "--land",
+                "hold",
+                "--no-delegate",
+                "--trust",
+                "--model",
+                "openai:gpt-6-luna",
+            ];
+            let Ok(launch) = prepare_in(with_key(), &args(&argv), kind).await else {
+                panic!("the {kind:?} launch with an OpenAI lead failed");
+            };
+            assert_eq!(launch.deps.provider.id(), ProviderId::OpenAi);
             // A named provider reaches the lead's config, and the session's provider is its.
             let argv = [
                 "-p",

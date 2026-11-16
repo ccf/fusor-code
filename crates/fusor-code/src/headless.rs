@@ -118,7 +118,7 @@ pub(crate) fn sidekick_model(
 }
 
 /// The providers a launch can build so far.
-const BUILT_PROVIDERS: [ProviderId; 1] = [ProviderId::Anthropic];
+const BUILT_PROVIDERS: [ProviderId; 2] = [ProviderId::Anthropic, ProviderId::OpenAi];
 
 /// Refuses a model whose provider is not built yet.
 pub(crate) fn built(model: &ModelRef) -> Result<(), MissingProvider> {
@@ -133,6 +133,76 @@ pub(crate) fn built(model: &ModelRef) -> Result<(), MissingProvider> {
 
 /// The endpoint when `~/.fusor/settings.json` sets no `providers.anthropic.baseUrl`.
 pub(crate) const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
+/// The endpoint when `~/.fusor/settings.json` sets no `providers.openai.baseUrl`.
+pub(crate) const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com";
+
+/// The variable that holds `provider`'s API key, and the key's name in messages.
+pub(crate) fn key_var(provider: ProviderId) -> (&'static str, &'static str) {
+    match provider {
+        ProviderId::Anthropic => ("ANTHROPIC_API_KEY", "an Anthropic API key"),
+        ProviderId::OpenAi => ("OPENAI_API_KEY", "an OpenAI API key"),
+        ProviderId::OpenRouter => ("OPENROUTER_API_KEY", "an OpenRouter API key"),
+        ProviderId::Local => ("", "no key"),
+    }
+}
+
+/// The provider keys a launch found. Never printed: it has no `Debug`.
+pub(crate) struct ProviderKeys {
+    keys: Vec<(ProviderId, String)>,
+}
+
+impl ProviderKeys {
+    /// `provider`'s key, if one was set.
+    pub(crate) fn get(&self, provider: ProviderId) -> Option<&str> {
+        self.keys
+            .iter()
+            .find(|(p, _)| *p == provider)
+            .map(|(_, k)| k.as_str())
+    }
+
+    /// Every key found, by its variable's name, for the scanner's known values (Ruling P8).
+    pub(crate) fn secrets(&self) -> Vec<(&'static str, &str)> {
+        self.keys
+            .iter()
+            .map(|(p, k)| (key_var(*p).0, k.as_str()))
+            .collect()
+    }
+}
+
+/// The provider keys in the launch environment: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and
+/// `OPENROUTER_API_KEY`, each when set and not empty. Keys come from the environment only
+/// until `fusor setup` writes a credentials file (Ruling P8).
+pub(crate) fn provider_keys(env: &BTreeMap<String, String>) -> ProviderKeys {
+    let keys = [
+        ProviderId::Anthropic,
+        ProviderId::OpenAi,
+        ProviderId::OpenRouter,
+    ]
+    .into_iter()
+    .filter_map(|p| {
+        let k = env.get(key_var(p).0).filter(|k| !k.is_empty())?;
+        Some((p, k.clone()))
+    })
+    .collect();
+    ProviderKeys { keys }
+}
+
+/// Where the run sends code, one provider each: `anthropic (lead claude-opus-5-5), openai
+/// (sidekick gpt-6-luna)`, or both roles under one provider when they share it.
+pub(crate) fn destinations(lead: &ModelRef, sidekick: Option<&ModelRef>) -> String {
+    let mut by: Vec<(ProviderId, Vec<String>)> = Vec::new();
+    for (role, m) in std::iter::once(("lead", lead)).chain(sidekick.map(|m| ("sidekick", m))) {
+        let entry = format!("{role} {}", m.model);
+        match by.iter_mut().find(|(p, _)| *p == m.provider) {
+            Some((_, roles)) => roles.push(entry),
+            None => by.push((m.provider, vec![entry])),
+        }
+    }
+    by.iter()
+        .map(|(p, roles)| format!("{p} ({})", roles.join(", ")))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 /// How often `stream-json` checks the log for new events.
 const TAIL_EVERY: Duration = Duration::from_millis(100);
 
@@ -689,6 +759,7 @@ async fn drive(launch: Launch, format: OutputFormat) -> u8 {
         pending: &pending,
     };
     print_result(format, &outcome, &id, duration_ms, &summary, &prices, &run);
+    eprintln!("{}", output::cost_line(&summary, &prices));
     if let (Some(r), Some(sup)) = (&report, &sup) {
         for line in report_notes(r, sup, &id.tag(), &pending) {
             eprintln!("fusor: {line}");
