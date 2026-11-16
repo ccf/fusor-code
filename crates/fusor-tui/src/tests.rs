@@ -896,6 +896,39 @@ async fn queued_messages_that_resume_the_lead_keep_the_chat_busy() {
     assert!(!a.busy);
 }
 
+/// The session finished the turn, and so disarmed it, before the app read the pause: a
+/// send-now in that gap fires for the next turn, which is the replacement's own.
+#[test]
+fn send_now_as_the_turn_ends_is_answered() {
+    let e = env();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let history = History::load(Some(history_path(&e.base.join("fusor"), &e.root)));
+    let interrupt = Arc::new(fusor_agent::TurnInterrupt::new());
+    let mut a = App::new(
+        "status".into(),
+        None,
+        tx,
+        e.root.clone(),
+        Arc::new(Steering::default()),
+        interrupt.clone(),
+        history,
+    );
+    type_into(&mut a, "first");
+    press(&mut a, key(KeyCode::Enter));
+    assert_eq!(rx.try_recv().unwrap(), UserInput::Message("first".into()));
+    // No turn is armed: the session has disarmed the one that ended.
+    type_into(&mut a, "instead");
+    press(&mut a, ctrl('x'));
+    press(&mut a, ctrl('s'));
+    a.on_live(LiveEvent::Paused(fusor_agent::Pause::EndTurn));
+    assert_eq!(rx.try_recv().unwrap(), UserInput::Message("instead".into()));
+    let session = tokio_util::sync::CancellationToken::new();
+    assert!(
+        !interrupt.arm(&session).is_cancelled(),
+        "the replacement's turn starts uninterrupted"
+    );
+}
+
 #[test]
 fn ctrl_j_adds_a_newline() {
     let e = env();

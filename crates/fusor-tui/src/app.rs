@@ -423,6 +423,9 @@ impl App {
                 self.transcript.block_done();
                 self.interrupting = false;
                 if let Some(text) = self.send_after.take() {
+                    // The turn ended before the send-now's interrupt reached it: that fire
+                    // is pending, and must not end the replacement's turn.
+                    self.interrupt.clear();
                     self.send(text);
                 } else if !self.steer.will_resume() {
                     self.busy = false;
