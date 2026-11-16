@@ -40,7 +40,10 @@ fn resumed(
 ) -> crate::TuiLaunch {
     let mut l = launch(e, fake, None);
     l.deps.session = Some(CreatedSession::reopen(&e.store, id).unwrap());
-    l.resume = Some(Resumed { reconciled });
+    l.resume = Some(Resumed {
+        reconciled,
+        spent: Decimal::ZERO,
+    });
     l
 }
 
@@ -241,4 +244,21 @@ async fn continue_skips_a_session_with_no_message() {
     assert_ne!(empty, id);
     assert_eq!(e.store.latest_lead_in(&e.root).unwrap(), Some(empty));
     assert_eq!(latest(&e.store, &e.root), Some(id));
+}
+
+/// A resumed session's status line goes on from where it was: the spend the log records
+/// (passed in by `fusor`, the sidekicks' too) and the last request's context, not zero.
+#[tokio::test]
+async fn resume_status_goes_on_from_the_log() {
+    let e = env();
+    let id = one_exchange(&e, "done").await;
+    let mut l = resumed(&e, &id, Arc::new(FakeProvider::new(vec![])), None);
+    l.resume = Some(Resumed {
+        reconciled: None,
+        spent: "0.42".parse().unwrap(),
+    });
+    let c = chat(l);
+    assert_eq!(c.app.status.spend(), "$0.42");
+    assert_eq!(c.app.status.context, Some(100));
+    c.quit().await;
 }

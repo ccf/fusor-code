@@ -8,6 +8,7 @@ use std::time::Duration;
 use fusor_provider::pricing::PriceTable;
 use fusor_store::{SessionId, SessionStore};
 use fusor_tui::{Resumed, TuiLaunch, TuiText};
+use rust_decimal::Decimal;
 
 use crate::headless::{self, RunArgs};
 use crate::launch::{self, LaunchMode};
@@ -122,6 +123,11 @@ async fn chat(args: &RunArgs, resume: Option<SessionId>) -> (u8, Option<Target>)
         Err(code) => return (code, None),
     };
     let (sup, store) = (launch.sup.clone(), launch.store.clone());
+    // What a resumed session spent before, read before this launch adds to its log.
+    let spent = match (launch.resumed, &launch.deps.session) {
+        (true, Some(s)) => spent(&store, s.id(), &launch.deps.prices),
+        _ => Decimal::ZERO,
+    };
     let end = fusor_tui::run(TuiLaunch {
         deps: launch.deps,
         cfg: launch.cfg,
@@ -140,6 +146,7 @@ async fn chat(args: &RunArgs, resume: Option<SessionId>) -> (u8, Option<Target>)
         cache_tier: launch.cache_tier,
         resume: launch.resumed.then_some(Resumed {
             reconciled: launch.reconciled,
+            spent,
         }),
     })
     .await;
@@ -154,6 +161,15 @@ async fn chat(args: &RunArgs, resume: Option<SessionId>) -> (u8, Option<Target>)
         return (end.code, Some(Target::New));
     }
     (end.code, end.resume.then_some(Target::Pick))
+}
+
+/// What session `id` has spent, its sidekicks included, as `/cost` counts it; zero when its
+/// logs cannot be read or the spend is unknown.
+fn spent(store: &SessionStore, id: &SessionId, prices: &PriceTable) -> Decimal {
+    Summary::from_session(store, id, prices)
+        .ok()
+        .and_then(|s| s.total.cost_usd)
+        .unwrap_or(Decimal::ZERO)
 }
 
 /// `/stats`: the session as `fusor stats` prints it.
@@ -247,6 +263,10 @@ mod tests {
         assert!(
             cost.contains("lead anthropic:claude-opus-5-5 $0.25"),
             "{cost}"
+        );
+        assert_eq!(
+            spent(&store, &id, &prices),
+            "0.25".parse::<Decimal>().unwrap()
         );
         let stats = stats_text(&store, &id, &prices);
         assert!(stats.contains(&format!("Session {id}")), "{stats}");

@@ -281,6 +281,7 @@ impl<B: Backend> Chat<B> {
                 .and_then(|p| p.context_window),
             context: None,
             meter: Some(deps.meter.clone()),
+            earlier: rust_decimal::Decimal::ZERO,
             mode: deps.policy.mode,
             delegating,
         };
@@ -311,6 +312,9 @@ impl<B: Backend> Chat<B> {
                 .map_err(|e| (1, format!("session {id}: {e}")))?;
             app.transcript
                 .aside(resume::transcript_tail(&log, &deps.cwd));
+            // The status line goes on from where the session was.
+            app.status.earlier = r.spent;
+            app.status.context = resume::last_context(&log);
             for line in resume::resume_notes(&id, r.reconciled.as_ref(), text.reconcile_notes) {
                 app.transcript.note(&line);
             }
