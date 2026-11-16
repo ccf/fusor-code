@@ -17,6 +17,7 @@ fusor-store.workspace = true
 fusor-supervisor.workspace = true
 fusor-tools.workspace = true
 futures.workspace = true
+pulldown-cmark.workspace = true
 ratatui.workspace = true
 unicode-width.workspace = true
 serde_json.workspace = true

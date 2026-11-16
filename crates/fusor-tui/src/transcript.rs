@@ -3,8 +3,10 @@
 
 use std::path::Path;
 
-use ratatui::style::Style;
+use ratatui::text::Line;
 use serde_json::Value;
+
+use crate::markdown::Markdown;
 
 /// What a row is, which sets how it is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,8 +33,10 @@ pub enum Kind {
 pub struct Row {
     pub kind: Kind,
     pub text: String,
-    /// The text in styled pieces, drawn in place of the kind's one style; empty for most.
-    pub spans: Vec<(Style, String)>,
+    /// The row in styled pieces, drawn in place of the kind's one style, such as an
+    /// answer's rendered markdown or a highlighted diff line; `text` is its plain text.
+    /// `None` for most.
+    pub line: Option<Line<'static>>,
 }
 
 impl Row {
@@ -40,16 +44,17 @@ impl Row {
         Self {
             kind,
             text: text.into(),
-            spans: Vec::new(),
+            line: None,
         }
     }
 
-    /// A row drawn in styled pieces, such as a highlighted diff line.
-    pub fn styled(kind: Kind, spans: Vec<(Style, String)>) -> Self {
+    /// A row drawn in styled pieces, such as a markdown line or a highlighted diff line.
+    pub fn styled(kind: Kind, line: impl Into<Line<'static>>) -> Self {
+        let line = line.into();
         Self {
             kind,
-            text: spans.iter().map(|(_, t)| t.as_str()).collect(),
-            spans,
+            text: line.spans.iter().map(|s| s.content.as_ref()).collect(),
+            line: Some(line),
         }
     }
 }
@@ -61,6 +66,8 @@ pub struct Transcript {
     /// Finished rows not yet written to the scrollback.
     pending: Vec<Row>,
     tail: String,
+    /// The answer's markdown, rendered as its lines complete.
+    md: Markdown,
     /// Whether anything was committed yet, so the first message has no blank row above it.
     started: bool,
     /// Rows of the answer committed since the current request was sent, which a retry of the
@@ -86,7 +93,8 @@ impl Transcript {
         self.tail.push_str(text);
         while let Some(i) = self.tail.find('\n') {
             let line: String = self.tail.drain(..=i).collect();
-            self.push_answer(line.trim_end_matches('\n'));
+            let rows = self.md.line(line.trim_end_matches('\n'));
+            self.push_answer(rows);
         }
     }
 
@@ -108,6 +116,7 @@ impl Transcript {
     /// Drops the failed attempt's unfinished tail and marks the lines it committed.
     fn end_attempt(&mut self, why: &str) {
         self.tail.clear();
+        self.md = Markdown::default();
         let n = std::mem::take(&mut self.attempt_rows);
         let above = match n {
             0 => return,
@@ -141,7 +150,7 @@ impl Transcript {
     /// The person interrupted the lead. Lines of an answer cut short are already in the
     /// scrollback, but the lead never got them.
     pub fn interrupted(&mut self) {
-        let cut = !self.tail.is_empty() || self.attempt_rows > 0;
+        let cut = !self.tail.is_empty() || self.md.holding() || self.attempt_rows > 0;
         self.finish_tail();
         self.attempt_rows = 0;
         self.push(Row::new(
@@ -184,20 +193,33 @@ impl Transcript {
     }
 
     /// The unfinished last line of the answer.
+    #[cfg(test)]
     pub fn tail(&self) -> &str {
         &self.tail
     }
 
-    fn finish_tail(&mut self) {
-        if !self.tail.is_empty() {
-            let line = std::mem::take(&mut self.tail);
-            self.push_answer(&line);
-        }
+    /// The live part of the answer as it renders now: lines held back, such as a table
+    /// still arriving, then the unfinished last line.
+    pub fn live_lines(&self) -> Vec<Line<'static>> {
+        self.md.preview(&self.tail)
     }
 
-    fn push_answer(&mut self, line: &str) {
-        self.attempt_rows += 1;
-        self.push(Row::new(Kind::Assistant, line));
+    /// Ends the answer's block: the tail and any held lines are committed.
+    fn finish_tail(&mut self) {
+        let mut rows = Vec::new();
+        if !self.tail.is_empty() {
+            let line = std::mem::take(&mut self.tail);
+            rows = self.md.line(&line);
+        }
+        rows.extend(self.md.finish());
+        self.push_answer(rows);
+    }
+
+    fn push_answer(&mut self, rows: Vec<Line<'static>>) {
+        for line in rows {
+            self.attempt_rows += 1;
+            self.push(Row::styled(Kind::Assistant, line));
+        }
     }
 
     fn blank(&mut self) {
@@ -259,6 +281,27 @@ mod tests {
         t.block_done();
         assert_eq!(texts(&mut t), ["thr"]);
         assert_eq!(t.tail(), "");
+    }
+
+    #[test]
+    fn answer_rows_are_rendered_markdown_and_tables_wait() {
+        let mut t = Transcript::default();
+        t.delta("# Title\nsee `x`\n| a | b |\n|---|---|\n| 1 |");
+        let rows = t.take_pending();
+        let shown: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(shown, ["# Title", "see x"]);
+        assert!(rows.iter().all(|r| r.line.is_some()));
+        // The table and the half-typed row are live, not committed.
+        let live: Vec<String> = t
+            .live_lines()
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert_eq!(live, ["a │ b", "──┼──", "| 1 |"]);
+        // The block's end commits the whole table.
+        t.block_done();
+        assert_eq!(texts(&mut t), ["a │ b", "──┼──", "1"]);
+        assert!(t.live_lines().is_empty());
     }
 
     #[test]

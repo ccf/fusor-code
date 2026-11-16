@@ -212,6 +212,10 @@ pub fn rows(path: &str, lines: &[DiffLine]) -> (Vec<Row>, Vec<Row>) {
                     spans.extend(hl.line(&l.text));
                 }
             }
+            let spans: Vec<ratatui::text::Span<'static>> = spans
+                .into_iter()
+                .map(|(style, text)| ratatui::text::Span::styled(text, style))
+                .collect();
             Row::styled(Kind::Output, spans)
         })
         .collect();

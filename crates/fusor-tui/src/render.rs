@@ -11,6 +11,7 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::app::{App, PromptInput};
 use crate::approvals::{asker_label, lasting_choice, subject};
+use crate::markdown::wrap_line;
 use crate::transcript::{Kind, Row};
 
 /// The live region's height, in rows.
@@ -71,8 +72,8 @@ pub fn render(app: &App, frame: &mut Frame) {
             Style::new().fg(Color::Yellow),
         ));
     }
-    for l in wrap(app.transcript.tail(), content.width) {
-        lines.push(Line::raw(l));
+    for l in app.transcript.live_lines() {
+        lines.extend(wrap_line(&l, content.width));
     }
     // Sent while the lead works, and not yet taken by it.
     for q in app.queued() {
@@ -301,8 +302,8 @@ fn render_prompt(app: &App, frame: &mut Frame, area: Rect) {
 pub fn row_lines(rows: &[Row], width: u16) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     for r in rows {
-        if !r.spans.is_empty() {
-            out.extend(wrap_spans(&r.spans, width));
+        if let Some(line) = &r.line {
+            out.extend(wrap_line(line, width));
             continue;
         }
         let style = style(r.kind);
@@ -367,39 +368,6 @@ pub fn wrap(text: &str, width: u16) -> Vec<String> {
     out
 }
 
-/// Styled pieces as terminal lines of at most `width` columns, each piece keeping its
-/// style across a break; tabs and control characters as in [`wrap`].
-fn wrap_spans(spans: &[(Style, String)], width: u16) -> Vec<Line<'static>> {
-    let width = usize::from(width.max(1));
-    let mut out = Vec::new();
-    let mut line: Vec<Span<'static>> = Vec::new();
-    let mut used = 0;
-    for (style, text) in spans {
-        let mut piece = String::new();
-        for c in text
-            .replace('\t', "    ")
-            .chars()
-            .filter(|c| !c.is_control())
-        {
-            let w = c.width().unwrap_or(0);
-            if used + w > width && used > 0 {
-                if !piece.is_empty() {
-                    line.push(Span::styled(std::mem::take(&mut piece), *style));
-                }
-                out.push(Line::from(std::mem::take(&mut line)));
-                used = 0;
-            }
-            piece.push(c);
-            used += w;
-        }
-        if !piece.is_empty() {
-            line.push(Span::styled(piece, *style));
-        }
-    }
-    out.push(Line::from(line));
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,7 +382,8 @@ mod tests {
     #[test]
     fn styled_rows_wrap_and_keep_their_styles() {
         let red = Style::new().fg(Color::Red);
-        let lines = wrap_spans(&[(red, "abc".into()), (Style::new(), "def".into())], 4);
+        let line = Line::from(vec![Span::styled("abc", red), Span::raw("def")]);
+        let lines = wrap_line(&line, 4);
         let text: Vec<String> = lines.iter().map(ToString::to_string).collect();
         assert_eq!(text, ["abcd", "ef"]);
         assert_eq!(lines[0].spans[0].style, red);
