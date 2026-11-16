@@ -1112,7 +1112,10 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     );
 
     let (tx, _waiter) = tokio::sync::oneshot::channel();
-    let edit = json!({"file_path": "a.txt", "old_string": "old", "new_string": "new"});
+    // A path too long for one row, so the card does not fit whatever the temp directory's
+    // length.
+    let file = format!("{}/a.txt", "nested".repeat(14));
+    let edit = json!({"file_path": file, "old_string": "old", "new_string": "new"});
     a.on_request(sidekick_req(&e.root, "Edit", edit), tx);
     let s = screen(&mut term, &a);
     let all = s.join("\n");
@@ -1120,7 +1123,7 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     // Its card and diff are written above, but a long diff scrolls the card away: the
     // command stays in the live region too.
     assert!(has(&s, "Allow Edit? · t1"), "{all}");
-    assert!(has(&s, "Edit  a.txt") || has(&s, "  a.txt"), "{all}");
+    assert!(has(&s, "  nestednested"), "{all}");
     assert!(has(&s, "(shown in full above)"), "{all}");
     assert!(has(&s, "[y] yes"), "{all}");
     assert!(s[n - 1].ends_with("· status"), "{all}");
