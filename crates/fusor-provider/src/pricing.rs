@@ -133,6 +133,9 @@ struct TierEntry {
 struct BuiltinFile {
     as_of: NaiveDate,
     source: String,
+    /// Where the `context_window` values come from; for people, not read.
+    #[serde(default, rename = "context_window_source")]
+    _context_window_source: Option<String>,
     models: BTreeMap<String, ModelEntry>,
 }
 

@@ -1,6 +1,7 @@
 {
   "as_of": "2026-11-11",
   "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+  "context_window_source": "https://platform.claude.com/docs/en/about-claude/models/overview",
   "models": {
     "openai:gpt-6-luna": {
       "source": "https://developers.openai.com/api/docs/pricing (Standard, GPT-6; checked 2026-11-15)",
