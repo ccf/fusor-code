@@ -990,6 +990,7 @@ pub mod sup {
                 on_demand_fs: None,
                 task_mark: None,
                 scanner: None,
+                live: None,
             };
             Session::new(deps, lead_cfg()).unwrap()
         }

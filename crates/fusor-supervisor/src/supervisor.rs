@@ -1807,6 +1807,8 @@ impl Supervisor {
             on_demand_fs: Some(base_fs),
             task_mark: Some(mark),
             scanner: Some(self.scanner.clone()),
+            // A sidekick's progress shows through the journal, not live (Ruling T9).
+            live: None,
         };
         let mut session = Session::new(deps, cfg).map_err(|e| e.to_string())?;
         let prompt = render_brief(&envelope, &brief, note);

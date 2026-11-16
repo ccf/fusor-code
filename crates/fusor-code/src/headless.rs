@@ -6,32 +6,27 @@ use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::fs::File;
 use std::hash::BuildHasher;
-use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::{Args, ValueEnum};
 use fusor_agent::{
-    Approver, ChannelApprover, CreatedSession, DenyAll, Inbox, LeadConfig, ScanningProvider,
-    Session, SessionDeps, SessionError, SpendMeter, TurnOutcome, check_input,
+    Approver, CreatedSession, Inbox, Session, SessionError, SpendMeter, TurnOutcome,
 };
-use fusor_config::{
-    ConfigPaths, MergedSettings, OnDemand, StdFs, TrustState, load_launch_instructions,
-    load_settings,
-};
+use fusor_config::{ConfigPaths, MergedSettings, StdFs, TrustState, load_settings};
 use fusor_git::fusorignore::SessionIgnore;
 use fusor_git::{BorrowerFactory, CheckoutFactory, GitError, HarnessRepo, TasksRoot, UserRepo};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
 use fusor_protocol::journal::{HoldReason, LandMode, NotLanded};
 use fusor_protocol::task::Flag;
-use fusor_protocol::{AgentRole, CacheTtl, Effort, ModelRef, ProviderId, SessionMeta};
+use fusor_protocol::{Effort, SessionMeta};
 use fusor_provider::Provider;
-use fusor_provider::anthropic::AnthropicProvider;
 use fusor_provider::models::{Choice, OverrideError, choose, opusplan_note};
 use fusor_provider::pricing::PriceTable;
-use fusor_provider::retry::{RetryPolicy, SystemClock};
-use fusor_secrets::{KnownSecrets, Scanner};
+use fusor_provider::retry::SystemClock;
+use fusor_secrets::Scanner;
 use fusor_store::{SessionId, SessionStore, StoreError};
 use fusor_supervisor::landing::{self, LandingState, PendingMerge};
 use fusor_supervisor::queue::QueueDeps;
@@ -41,19 +36,18 @@ use fusor_supervisor::{
     SupervisorDeps, SupervisorError,
 };
 use fusor_tools::envelope::Nonces;
-use fusor_tools::{IgnoreMatcher, LocalExec, ProcessGroups, StoredBlobs, ToolRegistry};
+use fusor_tools::{LocalExec, StoredBlobs, ToolRegistry};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
-use secrecy::SecretString;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use url::Url;
 
 use crate::config_cmd::report_text;
+use crate::launch::{self, Launch, LaunchMode};
 use crate::output::RunInfo;
-use crate::stats::{self, Summary};
-use crate::{Launch, exit, output, trust_cmd};
+use crate::stats::Summary;
+use crate::{exit, output};
 
 /// The lead model when neither `--model` nor the `model` setting names one.
 const DEFAULT_MODEL: &str = "claude-opus-5-5";
@@ -105,7 +99,7 @@ const DEFAULT_SIDEKICK: &str = "claude-haiku-5-5";
 
 /// The sidekick model: `--sidekick-model`, else the `sidekick.model` setting, else
 /// [`DEFAULT_SIDEKICK`], with aliases resolved as the lead's are.
-fn sidekick_model(
+pub(crate) fn sidekick_model(
     flag: Option<&str>,
     settings: &MergedSettings,
     env: &BTreeMap<String, String>,
@@ -123,7 +117,7 @@ fn sidekick_model(
 }
 
 /// The endpoint when `~/.fusor/settings.json` sets no `providers.anthropic.baseUrl`.
-const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
+pub(crate) const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 /// How often `stream-json` checks the log for new events.
 const TAIL_EVERY: Duration = Duration::from_millis(100);
 
@@ -136,13 +130,13 @@ pub struct RunArgs {
     /// Where the run's work lands: `in-place` writes it into the working tree at the end of
     /// the run; `hold` runs the same final gates and holds it for `fusor land apply`.
     #[arg(long, value_enum)]
-    land: Option<Land>,
+    pub(crate) land: Option<Land>,
     /// Run the lead alone, as M0 does: no delegation tools and no delegation prompt.
     #[arg(long)]
-    no_delegate: bool,
+    pub(crate) no_delegate: bool,
     /// The sidekick model (default `claude-haiku-5-5`, or the `sidekick.model` setting).
     #[arg(long, value_name = "ID")]
-    sidekick_model: Option<String>,
+    pub(crate) sidekick_model: Option<String>,
     /// Approve executable-config changes (build scripts, hooks, CI config) up front, so an
     /// unattended run merges and lands them. For eval and CI runs only; needs -p. Deny rules,
     /// removed tests and gate overrides still stop it.
@@ -151,45 +145,45 @@ pub struct RunArgs {
     /// text: the final message. json: one result object. stream-json: one line per
     /// session log event as it is written, then the result object.
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
-    output_format: OutputFormat,
+    pub(crate) output_format: OutputFormat,
     /// The lead model (default `claude-opus-5-5`, or the `model` setting).
     #[arg(long)]
-    model: Option<String>,
+    pub(crate) model: Option<String>,
     /// Reasoning effort (default `medium`, or the `effortLevel` setting).
     #[arg(long, value_enum)]
-    effort: Option<EffortArg>,
+    pub(crate) effort: Option<EffortArg>,
     /// Stop after this many model turns.
     #[arg(long)]
-    max_turns: Option<u32>,
+    pub(crate) max_turns: Option<u32>,
     /// Stop before a request once the session has spent this many US dollars.
     #[arg(long, value_parser = parse_budget)]
-    max_budget_usd: Option<Decimal>,
+    pub(crate) max_budget_usd: Option<Decimal>,
     /// default, acceptEdits, plan, dontAsk or bypassPermissions (ASCII case ignored).
     #[arg(long)]
-    permission_mode: Option<String>,
+    pub(crate) permission_mode: Option<String>,
     /// A settings file applied over user and project settings.
     #[arg(long, value_name = "FILE")]
-    settings: Option<PathBuf>,
+    pub(crate) settings: Option<PathBuf>,
     /// Trust the project for this run only, without recording it.
     #[arg(long)]
-    trust: bool,
+    pub(crate) trust: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum Land {
+pub(crate) enum Land {
     InPlace,
     Hold,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum OutputFormat {
+pub(crate) enum OutputFormat {
     Text,
     Json,
     StreamJson,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
-enum EffortArg {
+pub(crate) enum EffortArg {
     Low,
     Medium,
     High,
@@ -217,26 +211,6 @@ fn parse_budget(s: &str) -> Result<Decimal, String> {
     Ok(d)
 }
 
-/// Everything decided before the session starts.
-struct Plan {
-    deps: SessionDeps,
-    cfg: LeadConfig,
-    prompt: String,
-    format: OutputFormat,
-    prices: PriceTable,
-    store: Arc<SessionStore>,
-    /// The lead's cancel token, which only the signal handler cancels (Ruling 64).
-    cancel: CancellationToken,
-    /// The supervisor, when the run delegates.
-    sup: Option<Arc<Supervisor>>,
-    /// `on`, `off: --no-delegate` or `off: <reason>`.
-    delegation: String,
-    approve_exec_config: bool,
-    /// The session ceiling's meter: the lead's spend and, through every sidekick's meter
-    /// chain, the sidekicks' (Ruling 17).
-    meter: Arc<SpendMeter>,
-}
-
 pub fn run(args: RunArgs) -> u8 {
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -249,8 +223,8 @@ pub fn run(args: RunArgs) -> u8 {
         }
     };
     let code = rt.block_on(async {
-        match prepare(args).await {
-            Ok(plan) => drive(plan).await,
+        match launch::prepare(&args, LaunchMode::Print).await {
+            Ok(launch) => drive(launch, args.output_format).await,
             Err(code) => code,
         }
     });
@@ -258,370 +232,9 @@ pub fn run(args: RunArgs) -> u8 {
     code
 }
 
-/// Checks the arguments, the trust, the config, the prices and the key, in that order, then
-/// starts delegation (or falls back from it) and creates the lead session. No request is
-/// sent and no session is created before all the checks pass.
-async fn prepare(args: RunArgs) -> Result<Plan, u8> {
-    let Some(prompt) = args.print else {
-        return Err(exit::USAGE);
-    };
-    let land = match args.land {
-        Some(Land::InPlace) => LandMode::InPlace,
-        Some(Land::Hold) => LandMode::Hold,
-        None => {
-            eprintln!("fusor: -p needs --land in-place or --land hold");
-            return Err(exit::USAGE);
-        }
-    };
-    let flag_mode = match &args.permission_mode {
-        None => None,
-        Some(s) => match PermissionMode::parse(s) {
-            Some(m) => Some(m),
-            None => {
-                eprintln!(
-                    "fusor: unknown permission mode {s:?}: use default, acceptEdits, plan, \
-                     dontAsk or bypassPermissions"
-                );
-                return Err(exit::USAGE);
-            }
-        },
-    };
-
-    let launch = Launch::here()?;
-    let paths = &launch.paths;
-    let root = &paths.project_root;
-    let view = trust_cmd::for_run(paths, args.trust)?;
-    let state = view.state_for(root);
-    if state != TrustState::Trusted {
-        eprintln!(
-            "fusor: {r} is not trusted, so Fusor will not load its config or run in it. Run \
-             `fusor trust {r}` to trust it, or pass --trust to trust it for this run only.",
-            r = root.display()
-        );
-        return Err(exit::UNTRUSTED);
-    }
-
-    let (settings, mut report) = load_settings(paths, &launch.fs, state, args.settings.as_deref());
-    if let Some(flag) = &args.settings {
-        let flag = paths.cwd.join(flag);
-        if let Some((_, e)) = report.file_errors.iter().find(|(f, _)| *f == flag) {
-            eprintln!("fusor: --settings {}: {e}", flag.display());
-            return Err(exit::USAGE);
-        }
-    }
-    // Ruling S45's stand-in, removed by Task 29: nothing reads the switch yet, so a run the
-    // user asked to sandbox must not start unsandboxed. Exit 4, as when the sandbox is
-    // unavailable.
-    let sandbox = settings.sandbox();
-    if sandbox.invalid {
-        eprintln!(
-            "fusor: sandbox in ~/.fusor/settings.json must be an object whose `enabled` is \
-             true or false; set sandbox.enabled to one of them"
-        );
-        return Err(exit::PAUSED);
-    }
-    if sandbox.enabled {
-        eprintln!(
-            "fusor: the sandbox is not available in this build; turn it off with \
-             `sandbox.enabled: false` in ~/.fusor/settings.json to run without it"
-        );
-        return Err(exit::PAUSED);
-    }
-    let (instructions, skipped) = load_launch_instructions(paths, &launch.fs, &view.as_fn());
-    report.merge(skipped);
-    if !report.is_empty() {
-        eprintln!(
-            "fusor: some config was skipped or is not supported yet; run `fusor config report` \
-             for details"
-        );
-    }
-
-    let lead = lead_model(args.model.as_deref(), &settings, &launch.env).map_err(|e| {
-        eprintln!("fusor: {e}");
-        exit::USAGE
-    })?;
-    if let Some(note) = &lead.unsupported {
-        eprintln!("fusor: {note}");
-    }
-    if lead.one_m {
-        eprintln!(
-            "fusor: 1M context was asked for; Fusor uses the model's standard window for now"
-        );
-    }
-    let model = lead.id;
-    let effort = args
-        .effort
-        .map(Effort::from)
-        .or_else(|| settings.effort())
-        .unwrap_or(Effort::Medium);
-    let perms = settings.permissions();
-    let mode = flag_mode.unwrap_or_else(|| {
-        if let Some(m) = &perms.default_mode
-            && PermissionMode::parse(m).is_none()
-        {
-            eprintln!("fusor: ignoring unknown permissions.defaultMode {m:?}");
-        }
-        PermissionMode::from_setting(perms.default_mode.as_deref())
-    });
-    // The policy is built by the closure that rebuilds it after a policy file changes, so a
-    // rebuild builds it exactly as this first build did (Ruling 87).
-    let reload = policy_loader(
-        paths,
-        root,
-        LoadOptions {
-            trust: state,
-            flag_file: args.settings.clone(),
-            mode,
-            env: launch.env.clone(),
-        },
-    );
-    let policy = reload().map_err(|e| {
-        eprintln!("fusor: {e}");
-        exit::USAGE
-    })?;
-    for e in &policy.invalid_rules {
-        eprintln!("fusor: ignoring {e}");
-    }
-
-    let prices = stats::prices(&paths.fusor_dir).map_err(|e| {
-        eprintln!("fusor: {e}");
-        exit::USAGE
-    })?;
-    // An unattended run never starts on a model it cannot price, the sidekick's included.
-    if let Err(e) = prices.require(&model) {
-        eprintln!("fusor: {e}");
-        return Err(exit::USAGE);
-    }
-    // A lead-only run never uses the sidekick model, so it is not resolved or priced; a run
-    // that may delegate checks it here, before any fallback is known.
-    let sidekick = if args.no_delegate {
-        None
-    } else {
-        let m = sidekick_model(args.sidekick_model.as_deref(), &settings, &launch.env).map_err(
-            |e| {
-                eprintln!("fusor: {e}");
-                exit::USAGE
-            },
-        )?;
-        if let Err(e) = prices.require(&m) {
-            eprintln!("fusor: the sidekick model: {e}");
-            return Err(exit::USAGE);
-        }
-        Some(m)
-    };
-    let Some(key) = launch
-        .env
-        .get("ANTHROPIC_API_KEY")
-        .filter(|k| !k.is_empty())
-        .cloned()
-    else {
-        eprintln!("fusor: set ANTHROPIC_API_KEY to an Anthropic API key");
-        return Err(exit::USAGE);
-    };
-    let base_url = settings
-        .provider_base_url()
-        .unwrap_or_else(|| Url::parse(DEFAULT_BASE_URL).expect("the default URL parses"));
-
-    let prompt = match prompt {
-        Some(p) => p,
-        None if !std::io::stdin().is_terminal() => {
-            let mut buf = String::new();
-            if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
-                eprintln!("fusor: reading the prompt from stdin: {e}");
-                return Err(exit::USAGE);
-            }
-            buf
-        }
-        None => String::new(),
-    };
-    if prompt.trim().is_empty() {
-        eprintln!("fusor: no prompt: give it after -p or on stdin");
-        return Err(exit::USAGE);
-    }
-    // The run's one scanner: the launch environment's secret values and the provider key
-    // (Ruling S9). A prompt holding one is refused before anything is logged or sent
-    // (Ruling S10).
-    let scanner = Arc::new(Scanner::new(KnownSecrets::from_env(
-        &launch.env,
-        &[("ANTHROPIC_API_KEY", key.as_str())],
-    )));
-    if let Err(e) = check_input(&scanner, &prompt) {
-        eprintln!("fusor: the prompt was refused: {e}");
-        return Err(exit::USAGE);
-    }
-
-    // `.fusorignore` is read before anything else runs, delegation or not (Ruling S12): one
-    // that exists and cannot be read safely stops the run, since a lead without the matcher
-    // would read the paths it lists.
-    let discovered = UserRepo::discover(root);
-    let user_root = discovered.as_ref().map_or(root.as_path(), |u| u.root());
-    let fusorignore =
-        SessionIgnore::load(user_root, &paths.fusor_dir, Some(&paths.tasks_dir), None)
-            .map(Arc::new)
-            .map_err(|e| {
-                eprintln!("fusor: {e}; fix or remove it");
-                exit::USAGE
-            })?;
-    let store = SessionStore::open(&paths.fusor_dir).map_err(|e| {
-        eprintln!("fusor: {e}");
-        exit::FAILED
-    })?;
-    let store = Arc::new(store);
-    // Listening before any session or sidekick exists, so an early signal still ends the
-    // run cleanly. Only the handler cancels this token: a normal end never does (Ruling 64).
-    let cancel = CancellationToken::new();
-    if let Err(e) = cancel_on_signals(cancel.clone()) {
-        eprintln!("fusor: cannot listen for signals: {e}");
-        return Err(exit::FAILED);
-    }
-    // Every request, the lead's and each sidekick's, passes the backstop (Ruling S10).
-    let provider: Arc<dyn Provider> = Arc::new(ScanningProvider {
-        inner: Arc::new(AnthropicProvider::new(base_url, SecretString::from(key))),
-        scanner: scanner.clone(),
-    });
-    let mut cfg = LeadConfig {
-        model: ModelRef {
-            provider: ProviderId::Anthropic,
-            model,
-        },
-        effort,
-        max_tokens: LeadConfig::DEFAULT_MAX_TOKENS,
-        cache_ttl: CacheTtl::OneHour,
-        max_turns: args.max_turns,
-        budget_usd: args.max_budget_usd,
-        retry: RetryPolicy::default(),
-        cap_chars: settings.cap_chars(),
-        final_tool: None,
-        role: AgentRole::Lead,
-        delegation: false,
-    };
-    // Recorded with `--no-delegate` too, where nothing merges, so runs stay comparable.
-    let mut meta = cfg.meta(
-        &paths.cwd,
-        root,
-        true,
-        chrono::Utc::now(),
-        AgentRole::Lead,
-        None,
-    );
-    meta.approve_exec_config = args.approve_exec_config;
-    // The lead's meter is the session ceiling, the end of every sidekick's meter chain.
-    let meter = Arc::new(SpendMeter::new(args.max_budget_usd, None));
-    let overlay = Arc::new(PolicyOverlay::new());
-    // The lead is denied what `.fusorignore` lists in every mode, delegation on or off
-    // (Ruling S13); with delegation off nothing refreshes it. Its tools share this matcher
-    // through the overlay, and the supervisor's sidekicks share it too.
-    overlay.set_ignored(Some(Arc::new(IgnoreMatcher::new(fusorignore.clone()))));
-
-    let mut delegation = if let Some(sidekick) = sidekick {
-        let input = DelegationIn {
-            store: store.clone(),
-            paths: paths.clone(),
-            env: launch.env.clone(),
-            provider: provider.clone(),
-            prices: prices.clone(),
-            policy: policy.clone(),
-            reload,
-            overlay: overlay.clone(),
-            meta: meta.clone(),
-            sidekick: SidekickConfig {
-                model: ModelRef {
-                    provider: ProviderId::Anthropic,
-                    model: sidekick,
-                },
-                effort: Effort::Medium,
-                keep_remote: settings.keep_remote_credentials(),
-            },
-            land,
-            approve_exec_config: args.approve_exec_config,
-            meter: meter.clone(),
-            budget: args.max_budget_usd,
-            cancel: cancel.clone(),
-            settings_flag: args.settings.clone(),
-            scanner: scanner.clone(),
-            fusorignore,
-        };
-        let d = start_delegation(&input, discovered, run_limits(&launch.env)).await?;
-        if d.on.is_none() {
-            eprintln!("fusor: delegation {}", d.status);
-        }
-        d
-    } else {
-        Delegation::off("--no-delegate", None)
-    };
-    let lead_session = match delegation.lead.take() {
-        Some(l) => l,
-        None => CreatedSession::lead(&store, meta).map_err(|e| {
-            eprintln!("fusor: {e}");
-            exit::FAILED
-        })?,
-    };
-    let tools = delegation.tools();
-    let on_demand = (view.state_for(root) == TrustState::Trusted)
-        .then(|| OnDemand::new(paths, &instructions, &launch.fs));
-    let mut deps = SessionDeps {
-        provider,
-        tools,
-        // The same base policy the supervisor holds, so a rebuild reaches the lead through
-        // the overlay (Ruling 87).
-        policy,
-        store: store.clone(),
-        prices: prices.clone(),
-        instructions,
-        on_demand,
-        groups: Arc::new(ProcessGroups::new()),
-        clock: Arc::new(SystemClock),
-        cwd: paths.cwd.clone(),
-        project_root: root.clone(),
-        session: Some(lead_session),
-        // Unattended: the policy turns every Ask into a Deny, except a reviewable ask in
-        // `auto`, which reaches this and is refused.
-        approver: Arc::new(DenyAll),
-        overlay,
-        inbox: None,
-        // The lead's meter is the only budget the session reads.
-        meter: meter.clone(),
-        task: None,
-        parent_env: None,
-        timeout_cap: None,
-        system: None,
-        stored: None,
-        nonces: None,
-        on_demand_fs: None,
-        task_mark: None,
-        scanner: Some(scanner),
-    };
-    let sup = match delegation.on {
-        Some(on) => {
-            deps.approver = on.approver;
-            deps.inbox = Some(on.inbox);
-            deps.stored = Some(on.stored);
-            deps.nonces = Some(on.nonces);
-            cfg.delegation = true;
-            // The prompt reaches the lead as its first message; the journal records it once.
-            on.sup.record_human_message(&prompt);
-            Some(on.sup)
-        }
-        None => None,
-    };
-    Ok(Plan {
-        deps,
-        cfg,
-        prompt,
-        format: args.output_format,
-        prices,
-        store,
-        cancel,
-        sup,
-        delegation: delegation.status,
-        approve_exec_config: args.approve_exec_config,
-        meter,
-    })
-}
-
 /// The supervisor's limits for this run: the defaults, and in a test build the free-space
 /// floor `FUSOR_TEST_MIN_FREE_BYTES` sets, since a CI runner may have little disk.
-fn run_limits(env: &BTreeMap<String, String>) -> Limits {
+pub(crate) fn run_limits(env: &BTreeMap<String, String>) -> Limits {
     #[allow(unused_mut)]
     let mut limits = Limits::default();
     #[cfg(feature = "test-util")]
@@ -645,10 +258,13 @@ pub(crate) struct LoadOptions {
     pub mode: PermissionMode,
     /// The process environment.
     pub env: BTreeMap<String, String>,
+    /// Whether the policy is `-p`'s, which turns every Ask into a Deny, or the interactive
+    /// session's, which asks the person.
+    pub unattended: bool,
 }
 
-/// Reads the settings files and builds the unattended lead policy each time it is called
-/// (Ruling 87): `prepare` builds the first policy with it and hands the same closure to the
+/// Reads the settings files and builds the lead policy each time it is called (Ruling 87):
+/// `launch::prepare` builds the first policy with it and hands the same closure to the
 /// supervisor to rebuild it. A `--settings` file that cannot be read is an error, never a
 /// policy without its rules, so a rebuild fails and the last good policy stays in force.
 pub(crate) fn policy_loader(
@@ -669,7 +285,7 @@ pub(crate) fn policy_loader(
         Ok(Policy::from_settings(
             &settings.permissions(),
             o.mode,
-            true,
+            o.unattended,
             &root,
             &paths.home,
             &paths.fusor_dir,
@@ -677,52 +293,56 @@ pub(crate) fn policy_loader(
     })
 }
 
-/// What starting delegation needs from `prepare`.
-struct DelegationIn {
-    store: Arc<SessionStore>,
-    paths: ConfigPaths,
-    env: BTreeMap<String, String>,
-    provider: Arc<dyn Provider>,
-    prices: PriceTable,
+/// What starting delegation needs from `launch::prepare`.
+pub(crate) struct DelegationIn {
+    pub(crate) store: Arc<SessionStore>,
+    pub(crate) paths: ConfigPaths,
+    pub(crate) env: BTreeMap<String, String>,
+    pub(crate) provider: Arc<dyn Provider>,
+    pub(crate) prices: PriceTable,
     /// The lead's base policy, from `reload`.
-    policy: Policy,
-    reload: ReloadPolicy,
-    overlay: Arc<PolicyOverlay>,
+    pub(crate) policy: Policy,
+    pub(crate) reload: ReloadPolicy,
+    pub(crate) overlay: Arc<PolicyOverlay>,
     /// The lead session's meta, created once reconcile has run.
-    meta: SessionMeta,
-    sidekick: SidekickConfig,
-    land: LandMode,
-    approve_exec_config: bool,
-    meter: Arc<SpendMeter>,
+    pub(crate) meta: SessionMeta,
+    pub(crate) sidekick: SidekickConfig,
+    pub(crate) land: LandMode,
+    /// Whether a person answers: the interactive session, not `-p`.
+    pub(crate) attended: bool,
+    /// The lead's approver, which the supervisor's asks go through too.
+    pub(crate) approver: Arc<dyn Approver>,
+    pub(crate) approve_exec_config: bool,
+    pub(crate) meter: Arc<SpendMeter>,
     /// `--max-budget-usd`, the session ceiling.
-    budget: Option<Decimal>,
-    cancel: CancellationToken,
-    settings_flag: Option<PathBuf>,
+    pub(crate) budget: Option<Decimal>,
+    pub(crate) cancel: CancellationToken,
+    pub(crate) settings_flag: Option<PathBuf>,
     /// The run's one scanner, the lead's too (Ruling S10).
-    scanner: Arc<Scanner>,
+    pub(crate) scanner: Arc<Scanner>,
     /// The session's `.fusorignore` matcher (Ruling S12).
-    fusorignore: Arc<SessionIgnore>,
+    pub(crate) fusorignore: Arc<SessionIgnore>,
 }
 
 /// The supervisor's side of the lead session, when the run delegates.
-struct On {
-    sup: Arc<Supervisor>,
-    inbox: Arc<dyn Inbox>,
-    approver: Arc<dyn Approver>,
-    nonces: Arc<Nonces>,
-    stored: Arc<StoredBlobs>,
+pub(crate) struct On {
+    pub(crate) sup: Arc<Supervisor>,
+    pub(crate) inbox: Arc<dyn Inbox>,
+    pub(crate) approver: Arc<dyn Approver>,
+    pub(crate) nonces: Arc<Nonces>,
+    pub(crate) stored: Arc<StoredBlobs>,
 }
 
 /// Whether the run delegates, and the lead session if it has been created.
-struct Delegation {
+pub(crate) struct Delegation {
     /// `on`, or `off: <reason>`, as `fusor.delegation` records it.
-    status: String,
-    lead: Option<CreatedSession>,
-    on: Option<On>,
+    pub(crate) status: String,
+    pub(crate) lead: Option<CreatedSession>,
+    pub(crate) on: Option<On>,
 }
 
 impl Delegation {
-    fn off(reason: impl Display, lead: Option<CreatedSession>) -> Self {
+    pub(crate) fn off(reason: impl Display, lead: Option<CreatedSession>) -> Self {
         Self {
             status: format!("off: {reason}"),
             lead,
@@ -731,7 +351,7 @@ impl Delegation {
     }
 
     /// The lead's tools: M0's, and the five lead tools when the run delegates.
-    fn tools(&self) -> ToolRegistry {
+    pub(crate) fn tools(&self) -> ToolRegistry {
         let m0 = ToolRegistry::m0_default();
         match &self.on {
             Some(on) => on.sup.lead_tools().into_iter().fold(m0, |r, t| r.with(t)),
@@ -746,7 +366,7 @@ impl Delegation {
 /// delegation off. A misplaced tasks root is not a fallback: it exits 2 naming the setting
 /// (Ruling 76). Before the lead session is created, reconcile settles the sessions a crash
 /// left and finishes their merge queues (Task 19).
-async fn start_delegation(
+pub(crate) async fn start_delegation(
     d: &DelegationIn,
     user: Result<UserRepo, GitError>,
     limits: Limits,
@@ -812,11 +432,7 @@ async fn start_delegation(
         eprintln!("fusor: {e}");
         exit::FAILED
     })?;
-    // Nobody answers in `-p`: a merge-time approval parks its task, unless
-    // `--approve-exec-config` answered it up front (Rulings 53 and 68).
-    let (approver, requests) = ChannelApprover::new();
-    drop(requests);
-    let approver: Arc<dyn Approver> = Arc::new(approver);
+    let approver = d.approver.clone();
     let nonces = Arc::new(Nonces::default());
     let stored = Arc::new(StoredBlobs::default());
     let mut limits = limits;
@@ -841,7 +457,7 @@ async fn start_delegation(
         clock: Arc::new(SystemClock),
         limits,
         sidekick: d.sidekick.clone(),
-        attended: false,
+        attended: d.attended,
         land: d.land,
         approve_exec_config: d.approve_exec_config,
         nonces: nonces.clone(),
@@ -969,12 +585,11 @@ fn run_end(o: &TurnOutcome) -> RunEnd {
     }
 }
 
-async fn drive(plan: Plan) -> u8 {
-    let Plan {
+async fn drive(launch: Launch, format: OutputFormat) -> u8 {
+    let Launch {
         deps,
         cfg,
         prompt,
-        format,
         prices,
         store,
         cancel,
@@ -982,7 +597,10 @@ async fn drive(plan: Plan) -> u8 {
         delegation,
         approve_exec_config,
         meter,
-    } = plan;
+        requests: _,
+    } = launch;
+    // `-p` always has its prompt.
+    let prompt = prompt.unwrap_or_default();
     let started = Instant::now();
     let mut session = match Session::new(deps, cfg) {
         Ok(s) => s,
@@ -1212,7 +830,7 @@ fn print_result(
 }
 
 /// Cancels `cancel` on the first SIGINT or SIGTERM, and exits 130 at once on a second.
-fn cancel_on_signals(cancel: CancellationToken) -> std::io::Result<()> {
+pub(crate) fn cancel_on_signals(cancel: CancellationToken) -> std::io::Result<()> {
     let mut int = signal(SignalKind::interrupt())?;
     let mut term = signal(SignalKind::terminate())?;
     let (tx, rx) = mpsc::unbounded_channel();
@@ -1291,6 +909,15 @@ fn print_new_lines(path: &Path, offset: u64) -> std::io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    use fusor_agent::{ChannelApprover, LeadConfig};
+    use fusor_protocol::{AgentRole, CacheTtl, ModelRef, ProviderId};
+    use fusor_provider::anthropic::AnthropicProvider;
+    use fusor_provider::retry::RetryPolicy;
+    use secrecy::SecretString;
+    use url::Url;
+
+    use crate::stats;
 
     use serde_json::{Value, json};
 
@@ -1424,6 +1051,7 @@ mod tests {
                     flag_file: None,
                     mode: PermissionMode::Default,
                     env: BTreeMap::new(),
+                    unattended: true,
                 },
             )
         }
@@ -1482,6 +1110,9 @@ mod tests {
                     keep_remote: false,
                 },
                 land: LandMode::InPlace,
+                attended: false,
+                // Nobody answers, as in `-p`.
+                approver: Arc::new(ChannelApprover::new().0),
                 approve_exec_config: false,
                 meter: Arc::new(SpendMeter::new(None, None)),
                 budget: None,
@@ -1572,6 +1203,7 @@ mod tests {
                 flag_file: Some(PathBuf::from("flag.json")),
                 mode: PermissionMode::Default,
                 env: BTreeMap::new(),
+                unattended: true,
             },
         );
         assert_eq!(load().unwrap().deny.len(), 1);
