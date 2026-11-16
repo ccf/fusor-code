@@ -65,14 +65,6 @@ sidekicks' merged work reaches it only at the end of the run.
   give Opus 5.5 with GPT-6 Luna; otherwise an OpenRouter key gives the same
   pair through OpenRouter; otherwise an Anthropic key gives Opus 5.5 with Haiku
   5.5. Every model needs a price.
-
-`fusor setup` finds your provider keys in the environment and in
-`~/.fusor/credentials.json`, asks for each missing one with hidden input (Enter
-skips it; `--non-interactive` never asks), tests each key, writes the pairing
-to `lead.model` and `sidekick.model` in `~/.fusor/settings.json`, and prints
-where code will be sent. Keys you type are saved to `credentials.json` with
-mode 0600; keys from the environment are never saved, and Fusor refuses to read
-the file if group or others can.
 - `--approve-exec-config` approves changes to executable config, such as build
   scripts, git hooks and CI files, before the run starts. Without it, an
   unattended run parks a task that changes them, and the run exits 7. The flag
@@ -80,6 +72,15 @@ the file if group or others can.
   acceptance-command checks still apply, and a removed test or an overridden
   gate still holds the final landing. It is for eval and CI runs only, needs
   `-p`, and is recorded in the session and in the JSON result.
+
+`fusor setup` finds your provider keys in the environment and in
+`~/.fusor/credentials.json`, asks for each missing one with hidden input (Enter
+skips it; `--non-interactive` never asks), and tests each key. When a stored key
+is refused, it asks for a replacement (Enter keeps the stored one). It writes
+the pairing to `lead.model` and `sidekick.model` in `~/.fusor/settings.json`
+and prints where code will be sent. Keys you type are saved to
+`credentials.json` with mode 0600; keys from the environment are never saved,
+and Fusor refuses to read the file if group or others can.
 
 `fusor land` settles what a run left in its landings, from outside the run.
 A landing is addressed as `<session-tag>/L<n>`, where the tag is the last 12

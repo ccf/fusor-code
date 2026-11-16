@@ -78,14 +78,25 @@ fn ask(prompt: &str) -> Option<String> {
     (!key.is_empty()).then(|| key.to_owned())
 }
 
-/// What to do about a key its provider refused.
-fn check_fix(c: &ErrorClass) -> &'static str {
+/// What to do about a key its provider refused, given where it came from.
+fn check_fix(c: &ErrorClass, source: &Source, fusor_dir: &Path) -> String {
     match c {
-        ErrorClass::Auth => "check the key in the provider's console and run fusor setup again",
+        ErrorClass::Auth => match source {
+            Source::Env(var) => {
+                format!("check the key in the provider's console and set {var} to a working one")
+            }
+            Source::File => format!(
+                "check the key in the provider's console and replace it in {}",
+                credentials::path(fusor_dir).display()
+            ),
+            Source::Typed => {
+                "check the key in the provider's console and run fusor setup again".to_owned()
+            }
+        },
         ErrorClass::Dropped | ErrorClass::Overloaded => {
-            "the provider could not be reached; run fusor setup again later"
+            "the provider could not be reached; run fusor setup again later".to_owned()
         }
-        other => output::pause_hint(other),
+        other => output::pause_hint(other).to_owned(),
     }
 }
 
@@ -111,22 +122,6 @@ pub fn run(non_interactive: bool) -> u8 {
         Keys::default()
     });
 
-    // 1. Find each key, or ask for it.
-    let mut keys: Vec<(ProviderId, String, Source)> = Vec::new();
-    for p in PROVIDERS {
-        let (var, _) = key_var(p);
-        if let Some(k) = launch.env.get(var).filter(|k| !k.is_empty()) {
-            keys.push((p, k.clone(), Source::Env(var)));
-        } else if let Some(k) = stored.0.get(&p) {
-            keys.push((p, k.clone(), Source::File));
-        } else if !non_interactive
-            && let Some(k) = ask(&format!("{} API key (Enter to skip): ", display_name(p)))
-        {
-            keys.push((p, k, Source::Typed));
-        }
-    }
-
-    // 2. Test each key; a bad one does not stop the others.
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -137,35 +132,60 @@ pub fn run(non_interactive: bool) -> u8 {
             return exit::FAILED;
         }
     };
+    // Tests one key against its provider: the model list, or why it was refused.
+    let check =
+        |p: ProviderId, key: &str| -> Result<Option<Vec<String>>, (String, Option<ErrorClass>)> {
+            let provider = build_provider(
+                p,
+                settings.base_url(p.as_str()),
+                SecretString::from(key.to_owned()),
+                settings.openrouter_zdr(),
+            )
+            .map_err(|e| (e.to_string(), None))?;
+            rt.block_on(provider.check()).map_err(|e| {
+                let status = e.status.map(|s| format!(", HTTP {s}")).unwrap_or_default();
+                (
+                    format!("{}{status}", output::class_name(&e.class)),
+                    Some(e.class),
+                )
+            })
+        };
+
+    // 1. Find each key, or ask for it, and test it; a bad one does not stop the others. A
+    //    stored key its provider refuses can be replaced here.
     println!("Keys:");
     let mut available = BTreeSet::new();
     let mut lists: BTreeMap<ProviderId, Option<Vec<String>>> = BTreeMap::new();
     let mut to_store = Keys::default();
     for p in PROVIDERS {
-        let Some((_, key, source)) = keys.iter().find(|(k, _, _)| *k == p) else {
-            println!(
-                "  {p}: no key; set {} or type one in fusor setup",
-                key_var(p).0
-            );
+        let (var, _) = key_var(p);
+        let (mut key, mut source) = if let Some(k) = launch.env.get(var).filter(|k| !k.is_empty()) {
+            (k.clone(), Source::Env(var))
+        } else if let Some(k) = stored.0.get(&p) {
+            (k.clone(), Source::File)
+        } else if !non_interactive
+            && let Some(k) = ask(&format!("{} API key (Enter to skip): ", display_name(p)))
+        {
+            (k, Source::Typed)
+        } else {
+            println!("  {p}: no key; set {var} or type one in fusor setup");
             continue;
         };
-        let checked = build_provider(
-            p,
-            settings.base_url(p.as_str()),
-            SecretString::from(key.clone()),
-            settings.openrouter_zdr(),
-        )
-        .map_err(|e| e.to_string())
-        .and_then(|provider| {
-            rt.block_on(provider.check()).map_err(|e| {
-                let status = e.status.map(|s| format!(", HTTP {s}")).unwrap_or_default();
-                format!(
-                    "{}{status}; {}",
-                    output::class_name(&e.class),
-                    check_fix(&e.class)
-                )
-            })
-        });
+        let mut checked = check(p, &key);
+        if let Err((_, Some(ErrorClass::Auth))) = &checked
+            && matches!(source, Source::File)
+            && !non_interactive
+        {
+            println!("  {p}: stored key refused: auth");
+            if let Some(k) = ask(&format!(
+                "{} API key (Enter to keep the stored key): ",
+                display_name(p)
+            )) {
+                key = k;
+                source = Source::Typed;
+                checked = check(p, &key);
+            }
+        }
         match checked {
             Ok(list) => {
                 let count = list
@@ -176,10 +196,15 @@ pub fn run(non_interactive: bool) -> u8 {
                 available.insert(p);
                 lists.insert(p, list);
                 if matches!(source, Source::Typed) {
-                    to_store.0.insert(p, key.clone());
+                    to_store.0.insert(p, key);
                 }
             }
-            Err(why) => println!("  {p}: key {} refused: {why}", source.describe()),
+            Err((why, class)) => {
+                let fix = class
+                    .map(|c| format!("; {}", check_fix(&c, &source, fusor_dir)))
+                    .unwrap_or_default();
+                println!("  {p}: key {} refused: {why}{fix}", source.describe());
+            }
         }
     }
     if !to_store.0.is_empty() {
@@ -200,7 +225,12 @@ pub fn run(non_interactive: bool) -> u8 {
     let pairing = match default_pairing(&available) {
         Ok(p) => p,
         Err(e) => {
-            println!("No pairing: {e}");
+            // The message's last way out is this command.
+            let e = e.to_string();
+            println!(
+                "No pairing: {}",
+                e.trim_end_matches(", or run `fusor setup`")
+            );
             return exit::FAILED;
         }
     };

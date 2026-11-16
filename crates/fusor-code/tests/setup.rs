@@ -222,6 +222,8 @@ fn setup_reports_bad_key_and_keeps_going() {
     let bad = line("anthropic:");
     assert!(bad.contains("auth"), "{bad}");
     assert!(bad.contains("check the key"), "{bad}");
+    // A key from the environment is changed there, not by running setup again.
+    assert!(bad.contains("set ANTHROPIC_API_KEY"), "{bad}");
     assert!(!bad.contains("wrong-anthropic-key-000"), "{bad}");
     assert!(line("openai:").contains("ok"), "{stdout}");
     assert!(line("openrouter:").contains("ok"), "{stdout}");
@@ -299,4 +301,70 @@ fn setup_flags_retired_pairing_model_with_replacement() {
     );
     // The pairing is not written.
     assert!(settings(&env).get("lead").is_none());
+}
+
+#[test]
+fn setup_replaces_a_refused_stored_key() {
+    let env = Env::new();
+    all_models(&env);
+    let file = env.fusor_dir().join("credentials.json");
+    fs::write(
+        &file,
+        json!({"anthropic": "revoked-anthropic-key-000"}).to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    // The stored Anthropic key is refused, so setup asks for a replacement first; then the
+    // OpenAI key; then Enter skips OpenRouter.
+    let typed = format!("{TEST_KEY}\n{OPENAI_TEST_KEY}\n\n");
+    let out = setup(&env, &[], &[], &typed);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    no_key_printed(&out);
+    let all = text(&out);
+    assert!(all.contains("Enter to keep the stored key"), "{all}");
+    assert!(!all.contains("revoked-anthropic-key-000"), "{all}");
+
+    let creds: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(
+        creds,
+        json!({"anthropic": TEST_KEY, "openai": OPENAI_TEST_KEY})
+    );
+    let s = settings(&env);
+    assert_eq!(s["lead"]["model"], "anthropic:claude-opus-5-5", "{s:#}");
+    assert_eq!(s["sidekick"]["model"], "openai:gpt-6-luna", "{s:#}");
+}
+
+#[test]
+fn setup_non_interactive_names_where_a_refused_stored_key_lives() {
+    let env = Env::new();
+    all_models(&env);
+    let file = env.fusor_dir().join("credentials.json");
+    fs::write(
+        &file,
+        json!({"anthropic": "revoked-anthropic-key-000"}).to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let out = setup(&env, &[], &["--non-interactive"], "");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let line = stdout
+        .lines()
+        .find(|l| l.trim_start().starts_with("anthropic:"))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(line.contains("credentials.json"), "{line}");
+    assert!(!line.contains("run fusor setup again"), "{line}");
+}
+
+#[test]
+fn setup_no_pairing_does_not_send_you_to_setup() {
+    let env = Env::new();
+    all_models(&env);
+    let out = setup(&env, &[], &["--non-interactive"], "");
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let line = stdout
+        .lines()
+        .find(|l| l.starts_with("No pairing:"))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(!line.contains("fusor setup"), "{line}");
 }
