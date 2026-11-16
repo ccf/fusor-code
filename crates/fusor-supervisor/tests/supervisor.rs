@@ -3735,3 +3735,37 @@ async fn gpt_sidekick_gets_apply_patch_and_claude_keeps_edit() {
     );
     assert!(!claude.contains(&"apply_patch".into()), "{claude:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gpt_sidekick_resumed_after_a_rate_limit_still_gets_apply_patch() {
+    use fusor_agent::FakeProvider;
+    use fusor_protocol::{ModelRef, ProviderId};
+    let mut script = vec![limited(None)];
+    script.extend(patches_done("after the wait"));
+    let luna = Arc::new(FakeProvider::new(script).with_id(ProviderId::OpenAi));
+    let h = H::new(Opts {
+        lead: vec![end("all done"), end("all done")],
+        sidekick_model: Some(ModelRef {
+            provider: ProviderId::OpenAi,
+            model: LUNA.into(),
+        }),
+        providers: vec![luna.clone()],
+        ..Opts::default()
+    })
+    .await;
+    let ev = run_one(&h, &done_brief()).await;
+    assert!(header(&ev).contains("state=\"review\""), "{ev}");
+    assert_eq!(h.clock.sleeps(), vec![Duration::from_secs(60)]);
+    // The session after the wait is a new one, and it is offered apply_patch, not Edit or
+    // Write.
+    let sent = luna.requests();
+    let after = sent.last().unwrap();
+    let first = serde_json::to_string(&after.messages[0]).unwrap();
+    assert!(first.contains("limit has lifted"), "{first}");
+    let names: Vec<String> = after.tools.iter().map(|t| t.name.clone()).collect();
+    assert!(names.contains(&"apply_patch".into()), "{names:?}");
+    assert!(
+        !names.contains(&"Edit".into()) && !names.contains(&"Write".into()),
+        "{names:?}"
+    );
+}
