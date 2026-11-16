@@ -69,6 +69,33 @@ fn parses_provider_prefixed_and_bare_models() {
 }
 
 #[test]
+fn the_one_m_suffix_is_for_anthropic_models_only() {
+    let parse = |s: &str| parse_model_ref(s, &none);
+    for s in [
+        "openai:gpt-6-luna[1m]",
+        "gpt-6-luna[1m]",
+        "openrouter:openai/gpt-6-luna[1m]",
+        "openrouter:anthropic/claude-opus-5-5[1M]",
+    ] {
+        let err = parse(s).unwrap_err().to_string();
+        assert!(err.contains("[1m]"), "{s}: {err}");
+        assert!(err.contains("Anthropic models only"), "{s}: {err}");
+    }
+    // Anthropic's own keep it, whichever way they are named.
+    for s in [
+        "anthropic:claude-opus-5-5[1m]",
+        "opus[1m]",
+        "anthropic:opus[1m]",
+    ] {
+        assert_eq!(
+            parse(s).unwrap(),
+            mref(ProviderId::Anthropic, "claude-opus-5-5"),
+            "{s}"
+        );
+    }
+}
+
+#[test]
 fn model_refs_display_as_provider_colon_model() {
     assert_eq!(
         mref(ProviderId::OpenAi, "gpt-6-luna").to_string(),

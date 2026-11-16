@@ -113,6 +113,8 @@ pub enum ModelRefError {
     /// A bare name that is neither an alias, `claude-*` nor `gpt-*`; or `default` or
     /// `opusplan`, which callers handle before parsing.
     Bare { name: String },
+    /// A trailing `[1m]` on a model another provider runs.
+    OneMNotAnthropic { name: String },
 }
 
 impl fmt::Display for ModelRefError {
@@ -131,6 +133,10 @@ impl fmt::Display for ModelRefError {
             }
             Self::NoModel { provider } => write!(f, "`{provider}:` names no model; {FORM}"),
             Self::Bare { name } => write!(f, "model `{name}` names no provider; {FORM}"),
+            Self::OneMNotAnthropic { name } => write!(
+                f,
+                "model `{name}`: the 1M-context suffix [1m] applies to Anthropic models only"
+            ),
         }
     }
 }
@@ -145,9 +151,10 @@ impl From<OverrideError> for ModelRefError {
 
 /// Parses a `--model`, `--sidekick-model` or settings value into a model at a provider
 /// (Ruling P1). Aliases resolve first, as [`choose`] resolves them, to Anthropic models; a
-/// trailing `[1m]` is dropped. Then `provider:model` names its provider, a bare `claude-*`
-/// name or alias means Anthropic and a bare `gpt-*` name means OpenAI. Any other bare name is an
-/// error naming the form. An Anthropic model given as `anthropic:<alias>` resolves too.
+/// trailing `[1m]` is dropped, and is an error on any other provider's model. Then
+/// `provider:model` names its provider, a bare `claude-*` name or alias means Anthropic and a
+/// bare `gpt-*` name means OpenAI. Any other bare name is an error naming the form. An
+/// Anthropic model given as `anthropic:<alias>` resolves too.
 pub fn parse_model_ref(
     s: &str,
     env: &dyn Fn(&str) -> Option<String>,
@@ -191,6 +198,9 @@ pub fn parse_model_ref(
             (provider, id)
         }
     };
+    if provider != ProviderId::Anthropic && strip_one_m(s).1 {
+        return Err(ModelRefError::OneMNotAnthropic { name: s.to_owned() });
+    }
     Ok(ModelRef { provider, model })
 }
 
