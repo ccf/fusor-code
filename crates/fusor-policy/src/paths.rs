@@ -944,15 +944,31 @@ thread_local! {
     pub(crate) static WHOLE_NAME_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Counts one file-system call in [`FS_CALLS`] (in tests only).
-pub(crate) fn count_fs_call() {
-    #[cfg(test)]
-    FS_CALLS.with(|c| c.set(c.get() + 1));
+thread_local! {
+    /// The path components this thread's file-system calls have passed to the kernel
+    /// ([`path_work`]).
+    static PATH_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// `std::fs::symlink_metadata`, counted.
+/// The path components this thread's metered file-system calls have passed so far. The
+/// kernel walks each component of a path it is given, so this, not the count of calls,
+/// grows with a path's depth; the protected check charges it against its bound (Task 12b
+/// review round 2).
+pub(crate) fn path_work() -> usize {
+    PATH_WORK.with(std::cell::Cell::get)
+}
+
+/// Meters one file-system call on `p`: the components the kernel walks for it.
+pub(crate) fn count_fs_call(p: &Path) {
+    #[cfg(test)]
+    FS_CALLS.with(|c| c.set(c.get() + 1));
+    let walked = p.components().count().max(1);
+    PATH_WORK.with(|w| w.set(w.get().saturating_add(walked)));
+}
+
+/// `std::fs::symlink_metadata`, metered.
 pub(crate) fn lstat(p: &Path) -> std::io::Result<std::fs::Metadata> {
-    count_fs_call();
+    count_fs_call(p);
     std::fs::symlink_metadata(p)
 }
 
@@ -962,13 +978,12 @@ struct Walk {
     real: Option<PathBuf>,
     /// Some link on the way had a target with a `..` segment.
     parent_target: bool,
-    /// The components it looked at, link targets' included: one `lstat` each.
-    steps: usize,
 }
 
 /// A path resolved once, as [`forms`], [`has_unresolved_link`] and [`in_git_dir`] would
 /// read it, so a check of each entry below it costs at most a couple of file-system
-/// calls rather than a walk of the whole path (Task 12b review round 2).
+/// calls rather than a walk of the whole path (Task 12b review round 2). Its calls are
+/// metered ([`path_work`]).
 pub(crate) struct Place {
     /// The path as given, joined but not normalized.
     written: PathBuf,
@@ -992,9 +1007,8 @@ pub(crate) struct Place {
 }
 
 impl Place {
-    /// `p` resolved, and the file-system calls that took, about one per component of
-    /// each form and of its links' targets.
-    pub(crate) fn new(p: &Path) -> (Self, usize) {
+    /// `p` resolved.
+    pub(crate) fn new(p: &Path) -> Self {
         let walk = walk_links(p);
         let mut place = Self {
             written: p.to_path_buf(),
@@ -1006,18 +1020,14 @@ impl Place {
             names: std::cell::OnceCell::new(),
             names_hit: None,
         };
-        let mut steps = walk.steps;
         if !place.unresolved() {
             place.above = place
                 .forms()
                 .iter()
-                .map(|f| {
-                    steps += f.ancestors().count();
-                    f.ancestors().skip(1).any(looks_like_git_dir)
-                })
+                .map(|f| f.ancestors().skip(1).any(looks_like_git_dir))
                 .collect();
         }
-        (place, steps)
+        place
     }
 
     pub(crate) fn written(&self) -> &Path {
@@ -1054,16 +1064,10 @@ impl Place {
         self.above.get(i).copied().unwrap_or(true) || git_dir_name(f)
     }
 
-    /// The entry `name` (one plain component) below `self`, and the file-system calls
-    /// that took; `link` says whether it is a symlink, when its directory listing told.
-    /// `None` when it is a link: where it leads is not known from `self`, and
-    /// [`Self::new`] resolves it.
-    pub(crate) fn child(
-        &self,
-        name: &std::ffi::OsStr,
-        link: Option<bool>,
-    ) -> Option<(Self, usize)> {
-        let mut calls = 0;
+    /// The entry `name` (one plain component) below `self`; `link` says whether it is a
+    /// symlink, when its directory listing told. `None` when it is a link: where it leads
+    /// is not known from `self`, and [`Self::new`] resolves it.
+    pub(crate) fn child(&self, name: &std::ffi::OsStr, link: Option<bool>) -> Option<Self> {
         let place = |above| Self {
             written: self.written.join(name),
             lexical: self.lexical.join(name),
@@ -1077,10 +1081,9 @@ impl Place {
         // Below a link that cannot be resolved nothing is read: the entry is unresolved
         // too.
         if self.unresolved() {
-            return Some((place(Vec::new()), 0));
+            return Some(place(Vec::new()));
         }
         let link = link.unwrap_or_else(|| {
-            calls += 1;
             self.real
                 .as_ref()
                 .is_some_and(|r| lstat(&r.join(name)).is_ok_and(|m| m.file_type().is_symlink()))
@@ -1088,22 +1091,16 @@ impl Place {
         if link {
             return None;
         }
-        let is_git = self.is_git.get_or_init(|| {
-            self.forms()
-                .iter()
-                .map(|f| {
-                    calls += 1;
-                    looks_like_git_dir(f)
-                })
-                .collect()
-        });
+        let is_git = self
+            .is_git
+            .get_or_init(|| self.forms().iter().map(|f| looks_like_git_dir(f)).collect());
         let above = self
             .above
             .iter()
             .zip(is_git)
             .map(|(&above, &is_git)| above || is_git)
             .collect();
-        Some((place(above), calls))
+        Some(place(above))
     }
 }
 
@@ -1120,7 +1117,6 @@ fn walk_links(p: &Path) -> Walk {
     let mut real = PathBuf::from("/");
     let mut hops = 0;
     let mut parent_target = false;
-    let mut steps = 0;
     while let Some(c) = pending.pop() {
         if c == "." {
             continue;
@@ -1129,18 +1125,16 @@ fn walk_links(p: &Path) -> Walk {
             real.pop();
             continue;
         }
-        steps += 1;
         let next = real.join(&c);
         if lstat(&next).is_ok_and(|m| m.file_type().is_symlink()) {
             hops += 1;
-            count_fs_call();
+            count_fs_call(&next);
             let target = match std::fs::read_link(&next) {
                 Ok(target) if hops <= 40 => target,
                 _ => {
                     return Walk {
                         real: None,
                         parent_target,
-                        steps,
                     };
                 }
             };
@@ -1162,7 +1156,6 @@ fn walk_links(p: &Path) -> Walk {
     Walk {
         real: Some(real),
         parent_target,
-        steps,
     }
 }
 
@@ -1718,11 +1711,11 @@ mod tests {
         ];
         for d in dirs {
             let dir = t.join(d);
-            let (place, _) = super::Place::new(&dir);
+            let place = super::Place::new(&dir);
             for n in names {
                 let path = dir.join(n);
                 let name = std::ffi::OsStr::new(n);
-                let (entry, _) = place
+                let entry = place
                     .child(name, None)
                     .unwrap_or_else(|| super::Place::new(&path));
                 let forms = super::forms(&path);

@@ -8633,16 +8633,17 @@ mod ask_classes {
     }
 
     /// The protected check's glob expansions, directory reads and path walks share one
-    /// bound on the work they do across the whole line, every target and every working
-    /// directory; past it, a removal counts as reaching a protected path. So does a glob
-    /// whose matching is past its own bound (Task 12b review round 2, N2).
+    /// bound on the entries they read and one on the work they do (Task 12b review round
+    /// 2), across the whole line, every target and every working directory; past either, a
+    /// removal counts as reaching a protected path. So does a glob whose matching is past
+    /// its own bound (N2).
     #[test]
     fn the_protected_check_of_one_line_shares_a_bound() {
         let fx = Fx::new();
-        // `deep` holds two directories of 21,000 and 20,000 files: either alone is within
-        // the bound of 40,000, both together are past it.
+        // `deep` holds two directories of 12,000 and 9,000 files: either alone is within
+        // the bound of 20,000 entries, both together are past it.
         let deep = fx.user.join("deep");
-        for (dir, count) in [("wide", 21_000), ("wide2", 20_000)] {
+        for (dir, count) in [("wide", 12_000), ("wide2", 9_000)] {
             let d = deep.join(dir);
             fs::create_dir_all(&d).unwrap();
             for i in 0..count {
@@ -8656,6 +8657,14 @@ mod ask_classes {
         for i in 0..3_000 {
             fs::write(w.join(format!("{}{i}a", "a".repeat(200))), "").unwrap();
         }
+        // 5,000 directories 80 deep: few entries, but listing each walks its whole path,
+        // past the bound on work.
+        let many = (0..80).fold(fx.user.join("many"), |d, _| d.join("q"));
+        fs::create_dir_all(&many).unwrap();
+        for i in 0..5_000 {
+            fs::create_dir(many.join(format!("s{i}"))).unwrap();
+        }
+        let many = format!("many/{}", ["q"; 80].join("/"));
         let p = fx.lead(Default, false);
         // A target named again, or read by both parsers, is not read again.
         for under in [
@@ -8665,6 +8674,7 @@ mod ask_classes {
             "rm -f deep/wide/x* deep/wide/x*",
             "rm -rf deep/wide2*",
             "rm -f w/a*b",
+            &format!("rm -f {many}/x*"),
         ] {
             assert_reviewable(&fx, &p, under);
         }
@@ -8675,6 +8685,7 @@ mod ask_classes {
             "rm -f deep/wide/x*; rm -f deep/wide/y*",
             "rm -rf deep/*",
             &stars,
+            &format!("rm -rf {many}/*"),
         ] {
             let d = run(&fx, &p, over);
             assert_eq!(ask_class(&d, over), AskClass::Person, "{over}: {d:?}");
