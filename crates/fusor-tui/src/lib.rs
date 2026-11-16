@@ -295,7 +295,8 @@ impl<B: Backend> Chat<B> {
                     dirty = true;
                 }
                 _ = withdrawn.tick(), if !self.app.approvals.is_empty() => {
-                    dirty |= self.app.approvals.prune();
+                    dirty |= self.app.withdraw();
+                    dirty |= self.app.lift_guard(std::time::Instant::now());
                 }
                 r = &mut self.session => break r,
                 _ = tick.tick(), if dirty => {

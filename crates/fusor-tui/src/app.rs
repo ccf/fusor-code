@@ -10,7 +10,7 @@ use fusor_agent::{Answer, Answered, ApprovalRequest, LiveEvent, Pause, check_inp
 use fusor_secrets::Scanner;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::approvals::{ApprovalQueue, lasting_choice, quiet_long_enough, subject};
+use crate::approvals::{ApprovalQueue, PAUSE, lasting_choice, quiet_long_enough, subject, typing};
 use crate::chat_inbox::UserInput;
 use crate::editor::Editor;
 use crate::transcript::{Transcript, tool_label};
@@ -56,6 +56,9 @@ pub struct App {
     pub prompt: PromptInput,
     /// When the person last pressed a key.
     last_key: Option<Instant>,
+    /// Set when a prompt appears while the person types: until they pause for [`PAUSE`]
+    /// after this instant, their keys go to the draft and answer nothing.
+    guard: Option<Instant>,
     /// Ring the terminal's bell at the next draw.
     pub bell: bool,
     scanner: Option<Arc<Scanner>>,
@@ -81,6 +84,7 @@ impl App {
             approvals: ApprovalQueue::default(),
             prompt: PromptInput::default(),
             last_key: None,
+            guard: None,
             bell: false,
             scanner,
             user,
@@ -92,10 +96,21 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return Action::None;
         }
-        self.last_key = Some(Instant::now());
+        let now = Instant::now();
+        self.last_key = Some(now);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if self.busy && ctrl && key.code == KeyCode::Char('c') {
             return Action::Cancel;
+        }
+        if self.guarded(now) && self.approvals.current().is_some() {
+            // Typing goes on into the draft, and the pause starts again.
+            self.guard = Some(now);
+            match key.code {
+                KeyCode::Char(c) if !ctrl => self.editor.insert(c),
+                KeyCode::Backspace => self.editor.backspace(),
+                _ => {}
+            }
+            return Action::None;
         }
         if self.approvals.current().is_some() {
             self.prompt_key(key, ctrl);
@@ -132,10 +147,52 @@ impl App {
     }
 
     /// An approval request: queued, and shown when it is the oldest. The bell rings when a
-    /// prompt appears and the person has not typed for a while.
+    /// prompt appears and the person has not typed for a while; one that appears while they
+    /// type waits for them to pause.
     pub fn on_request(&mut self, req: ApprovalRequest, waiter: oneshot::Sender<Answered>) {
-        if self.approvals.push(req, waiter) && quiet_long_enough(self.last_key, Instant::now()) {
+        if self.approvals.push(req, waiter) {
+            self.prompt_shown(Instant::now());
+        }
+    }
+
+    /// Withdraws the prompts nobody waits on any more. Returns whether anything changed on
+    /// screen. Another prompt in place of the one on screen starts afresh.
+    pub fn withdraw(&mut self) -> bool {
+        let w = self.approvals.prune();
+        if w.on_screen {
+            self.prompt = PromptInput::Choosing;
+            self.guard = None;
+            if self.approvals.current().is_some() {
+                self.prompt_shown(Instant::now());
+            }
+        }
+        w.any
+    }
+
+    /// Lets the prompt on screen take its answer keys once the person has paused for
+    /// [`PAUSE`]. Returns whether it just did, so the screen changes.
+    pub fn lift_guard(&mut self, now: Instant) -> bool {
+        match self.guard {
+            Some(t) if now.saturating_duration_since(t) >= PAUSE => {
+                self.guard = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the prompt on screen is still waiting for the person to pause.
+    fn guarded(&self, now: Instant) -> bool {
+        self.guard
+            .is_some_and(|t| now.saturating_duration_since(t) < PAUSE)
+    }
+
+    fn prompt_shown(&mut self, now: Instant) {
+        if quiet_long_enough(self.last_key, now) {
             self.bell = true;
+        }
+        if typing(self.last_key, now) {
+            self.guard = Some(now);
         }
     }
 
@@ -238,9 +295,7 @@ impl App {
                 .for_each(|c| editor.insert(c));
             return;
         }
-        if self.approvals.current().is_some() {
-            return;
-        }
+        // Over a prompt it goes into the draft, which waits behind it.
         for c in text.chars() {
             self.editor.insert(c);
         }
@@ -325,10 +380,19 @@ impl App {
         }
     }
 
+    /// As if the person had not pressed a key for [`PAUSE`].
+    #[cfg(test)]
+    pub(crate) fn pause(&mut self) {
+        let back = |t: Instant| t.checked_sub(PAUSE).unwrap_or(t);
+        self.last_key = self.last_key.map(back);
+        self.guard = self.guard.map(back);
+    }
+
     /// The status line's text.
     pub fn status_line(&self) -> String {
         if self.approvals.current().is_some() {
             let keys = match self.prompt {
+                _ if self.guarded(Instant::now()) => "(keys active in a moment)",
                 PromptInput::Choosing => "waiting for your answer",
                 PromptInput::No => "No: Enter sends it · Tab adds a comment",
                 PromptInput::Comment(_) => "type why, Enter sends · Esc goes back",

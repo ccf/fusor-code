@@ -221,7 +221,7 @@ impl Chat<TestBackend> {
             if done(self) {
                 return;
             }
-            if self.app.approvals.prune() {
+            if self.app.withdraw() {
                 continue;
             }
             let step = tokio::time::timeout_at(deadline, async {

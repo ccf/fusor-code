@@ -91,12 +91,7 @@ pub fn render(app: &App, frame: &mut Frame) {
         .chars()
         .map(|c| if c == '\n' { '↵' } else { c })
         .collect();
-    let room = usize::from(editor.width)
-        .saturating_sub(PROMPT.len() + 1)
-        .max(1);
-    let cursor = app.editor.cursor();
-    let start = cursor.saturating_sub(room);
-    let visible: String = text[start..].iter().take(room + 1).collect();
+    let (visible, before) = scrolled(&text, app.editor.cursor(), editor.width, PROMPT.len());
     let line = Line::from(vec![
         Span::styled(
             PROMPT,
@@ -105,10 +100,6 @@ pub fn render(app: &App, frame: &mut Frame) {
         Span::raw(visible),
     ]);
     frame.render_widget(line, editor);
-    let before: usize = text[start..cursor]
-        .iter()
-        .map(|c| c.width().unwrap_or(0))
-        .sum();
     let x = editor.x + u16::try_from(2 + before).unwrap_or(editor.width - 1);
     frame.set_cursor_position(Position::new(x.min(editor.right() - 1), editor.y));
 
@@ -116,6 +107,19 @@ pub fn render(app: &App, frame: &mut Frame) {
         Line::styled(app.status_line(), Style::new().add_modifier(Modifier::DIM)),
         status,
     );
+}
+
+/// One row's text after a `label` columns wide, scrolled sideways to keep `cursor` in view in
+/// `width` columns: the text shown, and the cursor's column within it.
+fn scrolled(text: &[char], cursor: usize, width: u16, label: usize) -> (String, usize) {
+    let room = usize::from(width).saturating_sub(label + 1).max(1);
+    let start = cursor.saturating_sub(room);
+    let visible = text[start..].iter().take(room + 1).collect();
+    let before = text[start..cursor]
+        .iter()
+        .map(|c| c.width().unwrap_or(0))
+        .sum();
+    (visible, before)
 }
 
 /// The prompt on screen's lines above its answer line: who asks for what, the command (or
@@ -178,16 +182,12 @@ fn render_prompt(app: &App, frame: &mut Frame, area: Rect) {
     match &app.prompt {
         PromptInput::Comment(editor) => {
             let label = "no, because: ";
-            let text = editor.text();
-            let before: usize = text
-                .chars()
-                .take(editor.cursor())
-                .map(|c| c.width().unwrap_or(0))
-                .sum();
+            let text: Vec<char> = editor.text().chars().collect();
+            let (visible, before) = scrolled(&text, editor.cursor(), area.width, label.len());
             cursor = Some(label.len() + before);
             lines.push(Line::from(vec![
                 Span::styled(label, Style::new().fg(Color::Red)),
-                Span::raw(text.to_owned()),
+                Span::raw(visible),
             ]));
         }
         choice => {

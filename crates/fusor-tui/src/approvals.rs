@@ -17,6 +17,15 @@ struct Pending {
     announced: bool,
 }
 
+/// What [`ApprovalQueue::prune`] withdrew.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Withdrawn {
+    /// Whether any asker was dropped.
+    pub any: bool,
+    /// Whether the prompt on screen was withdrawn, so another (or none) is on screen now.
+    pub on_screen: bool,
+}
+
 /// The pending approval requests, oldest first. A request equal to a pending one (same tool,
 /// input and working directory) joins it, and one answer goes to every asker that waits on
 /// it. A request nobody waits on any more is withdrawn.
@@ -43,16 +52,19 @@ impl ApprovalQueue {
         self.items.len() == 1
     }
 
-    /// Drops every asker that stopped waiting, and every prompt left with none. Returns
-    /// whether anything was withdrawn.
-    pub fn prune(&mut self) -> bool {
+    /// Drops every asker that stopped waiting, and every prompt left with none.
+    pub fn prune(&mut self) -> Withdrawn {
         let before = self.waiting();
         for p in &mut self.items {
             p.waiters.retain(|w| !w.is_closed());
         }
+        let on_screen = self.items.front().is_some_and(|p| p.waiters.is_empty());
         self.items.retain(|p| !p.waiters.is_empty());
         self.settle();
-        before != self.waiting()
+        Withdrawn {
+            any: before != self.waiting(),
+            on_screen,
+        }
     }
 
     /// The prompt on screen: the oldest.
@@ -116,6 +128,15 @@ impl ApprovalQueue {
 
 /// How long without a key press before a new prompt rings the bell.
 const QUIET: Duration = Duration::from_secs(5);
+
+/// How long the person must stop typing before a prompt that appeared while they typed takes
+/// its answer keys, so a key meant for the draft never answers a prompt they have not seen.
+pub const PAUSE: Duration = Duration::from_secs(1);
+
+/// Whether the person pressed a key within [`PAUSE`] of `now`.
+pub fn typing(last_key: Option<Instant>, now: Instant) -> bool {
+    last_key.is_some_and(|t| now.saturating_duration_since(t) < PAUSE)
+}
 
 /// Whether the person has not typed for [`QUIET`], so a new prompt rings the bell.
 pub fn quiet_long_enough(last_key: Option<Instant>, now: Instant) -> bool {

@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 use tokio::task::JoinHandle;
 
 use super::*;
+use crate::app::PromptInput;
 use crate::tests::{chat, end, env, has, launch, turn};
 
 fn bash(id: &str, cmd: &str) -> ContentBlock {
@@ -75,6 +76,8 @@ async fn bash_ask_answered_yes_runs() {
     let mut c = chat(launch(&e, fake.clone(), None));
     c.send("make it");
     c.pump_until(|c| c.app.approvals.current().is_some()).await;
+    // The message was just sent: the prompt takes its keys once the person pauses.
+    c.app.pause();
     let shown = c.live_region();
     assert!(
         shown.contains("Allow Bash?")
@@ -113,6 +116,8 @@ async fn no_with_comment_reaches_the_model() {
     let mut c = chat(launch(&e, fake.clone(), None));
     c.send("test it");
     c.pump_until(|c| c.app.approvals.current().is_some()).await;
+    // The message was just sent: the prompt takes its keys once the person pauses.
+    c.app.pause();
     c.on_event(key(KeyCode::Char('n')));
     // `n` picks No, which Enter sends; Tab adds a comment to it first.
     assert!(c.app.approvals.current().is_some());
@@ -138,6 +143,8 @@ async fn yes_rule_stops_the_second_ask() {
     let mut c = chat(launch(&e, fake.clone(), None));
     c.send("twice");
     c.pump_until(|c| c.app.approvals.current().is_some()).await;
+    // The message was just sent: the prompt takes its keys once the person pauses.
+    c.app.pause();
     c.on_event(key(KeyCode::Char('a')));
     c.idle().await;
     assert!(c.app.approvals.is_empty());
@@ -347,7 +354,8 @@ async fn no_bell_while_the_person_is_typing() {
     let a = ask(&approver, cmd("echo hi"));
     c.pump_until(|c| c.app.approvals.current().is_some()).await;
     assert!(!c.app.bell);
-    // The prompt has the keys; the draft waits in the editor.
+    // After a pause the prompt has the keys; the draft waits in the editor.
+    c.app.pause();
     c.on_event(key(KeyCode::Char('y')));
     assert_eq!(a.await.unwrap().answer, Answer::Yes);
     assert_eq!(c.app.editor.text(), "draft");
@@ -355,5 +363,116 @@ async fn no_bell_while_the_person_is_typing() {
         KeyCode::Char('u'),
         KeyModifiers::CONTROL,
     )));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_prompt_that_appears_mid_typing_waits_for_a_pause() {
+    let e = env();
+    let l = launch(&e, Arc::new(FakeProvider::new(vec![])), None);
+    let approver = l.deps.approver.clone();
+    let mut c = chat(l);
+    c.type_str("add ");
+    let a = ask(&approver, cmd("rm -rf build"));
+    c.pump_until(|c| c.app.approvals.current().is_some()).await;
+    assert!(
+        c.live_region().contains("keys active in a moment"),
+        "{}",
+        c.screen()
+    );
+    // The next keys were meant for the draft: they go there, and answer nothing.
+    c.on_event(key(KeyCode::Char('a')));
+    c.on_event(key(KeyCode::Enter));
+    assert!(c.app.approvals.current().is_some());
+    assert!(!a.is_finished());
+    assert_eq!(c.app.editor.text(), "add a");
+    // Once the person pauses, the keys answer the prompt.
+    c.app.pause();
+    c.draw().unwrap();
+    assert!(
+        !c.live_region().contains("keys active in a moment"),
+        "{}",
+        c.screen()
+    );
+    c.on_event(key(KeyCode::Char('y')));
+    assert_eq!(a.await.unwrap().answer, Answer::Yes);
+    c.on_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+    )));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_withdrawn_prompt_takes_its_comment_with_it() {
+    let e = env();
+    let l = launch(&e, Arc::new(FakeProvider::new(vec![])), None);
+    let approver = l.deps.approver.clone();
+    let mut c = chat(l);
+    let gone = ask(&approver, cmd("echo gone"));
+    let stays = ask(&approver, cmd("echo stays"));
+    c.pump_until(|c| c.app.approvals.position() == Some((1, 2)))
+        .await;
+    c.on_event(key(KeyCode::Char('n')));
+    c.on_event(key(KeyCode::Tab));
+    c.type_str("not that one");
+    gone.abort();
+    let _ = gone.await;
+    c.pump_until(|c| c.app.approvals.position() == Some((1, 1)))
+        .await;
+    assert_eq!(c.app.prompt, PromptInput::Choosing);
+    // The person was typing when the new prompt took its place, so it waits for a pause.
+    c.on_event(key(KeyCode::Char('y')));
+    assert!(!stays.is_finished());
+    c.app.pause();
+    c.on_event(key(KeyCode::Char('y')));
+    assert_eq!(stays.await.unwrap().answer, Answer::Yes);
+    assert_eq!(c.app.editor.text(), "y");
+    c.on_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+    )));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_paste_over_a_prompt_goes_into_the_draft() {
+    let e = env();
+    let l = launch(&e, Arc::new(FakeProvider::new(vec![])), None);
+    let approver = l.deps.approver.clone();
+    let mut c = chat(l);
+    let a = ask(&approver, cmd("echo hi"));
+    c.pump_until(|c| c.app.approvals.current().is_some()).await;
+    c.on_event(Event::Paste("kept for later".into()));
+    assert_eq!(c.app.editor.text(), "kept for later");
+    c.on_event(key(KeyCode::Char('y')));
+    assert_eq!(a.await.unwrap().answer, Answer::Yes);
+    c.on_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+    )));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_long_comment_scrolls_sideways() {
+    let e = env();
+    let l = launch(&e, Arc::new(FakeProvider::new(vec![])), None);
+    let approver = l.deps.approver.clone();
+    let mut c = chat(l);
+    let a = ask(&approver, cmd("echo hi"));
+    c.pump_until(|c| c.app.approvals.current().is_some()).await;
+    c.on_event(key(KeyCode::Tab));
+    let long = format!("{} the end", "x".repeat(200));
+    c.type_str(&long);
+    c.draw().unwrap();
+    assert!(c.live_region().contains("x the end"), "{}", c.screen());
+    c.on_event(key(KeyCode::Enter));
+    assert_eq!(
+        a.await.unwrap().answer,
+        Answer::No {
+            comment: Some(long)
+        }
+    );
     c.quit().await;
 }
