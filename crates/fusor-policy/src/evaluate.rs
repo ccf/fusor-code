@@ -4400,10 +4400,17 @@ pub struct Operands {
     /// `npx`, `hatch run test`), a script found on `PATH` (perl's and ruby's `-S`, `source`
     /// of a name with no `/`), a lone `-`, a program read from standard input (its
     /// redirect's file is listed as run; from a pipe, every operand on the line is), a
-    /// program word known only at run time, or an environment the line changes (an
-    /// assignment before a command, `env NAME=...`, `export`, `hash`; every operand of
-    /// each command it may reach is listed as run). Files the environment loads at every
-    /// start (shell startup files, python's site customizations) are not counted.
+    /// program word known only at run time (a run-time command name such as `$SHELL`
+    /// lists every operand of that command as run), or an environment the line changes
+    /// (an assignment before a command, `env NAME=...`, `export`, `hash`; every operand of
+    /// each command it may reach, and of the changer, is listed as run). Files the
+    /// environment loads at every start (shell startup files, python's site
+    /// customizations) are not counted.
+    ///
+    /// The flag covers the files the command line itself runs: the programs, scripts,
+    /// modules and package commands its words name or look up. A false flag does not mean
+    /// no other project file runs: a build tool, test runner, package script or git hook
+    /// runs files no operand names.
     pub exec_unresolved: bool,
 }
 
@@ -4467,14 +4474,15 @@ pub fn path_operands(
 
     // A command whose environment the line changes may run a file the change names
     // (`NODE_OPTIONS=--require=./v`, `LD_PRELOAD`, `hash -p`): one that sets it for
-    // itself, or any command on a line where another command changes it, in each parse.
+    // itself, or any command on a line of several where one changes it, the changer
+    // too (`hash -p ./v cat; cat f` runs ./v), in each parse.
     let mut env_changed = Vec::new();
     for parse in [&ts_cmds[..], gate_cmds] {
         let changers = parse.iter().filter(|c| changes_environment(c)).count();
         env_changed.extend(
             parse
                 .iter()
-                .map(|c| sets_own_environment(c) || changers > usize::from(changes_environment(c))),
+                .map(|c| sets_own_environment(c) || (changers > 0 && parse.len() > 1)),
         );
     }
 
@@ -4515,7 +4523,8 @@ pub fn path_operands(
     {
         // In doubt, no attempt is made to tell which words run: every operand is.
         let doubt = reading.doubt || env_changed || piped;
-        out.exec_unresolved |= doubt || reading.unresolved || reading.stdin;
+        out.exec_unresolved |=
+            doubt || reading.unresolved || reading.stdin || reads_fd_zero(c, command);
         let runs = reading.words;
         let (mut skip, _) = non_path_words(c);
         if !doubt {
@@ -4544,13 +4553,20 @@ pub fn path_operands(
             if exec {
                 push(word, Access::Exec, literal, unknown);
             }
-            // In doubt, a value after the last `=` too, where it sits inside another
-            // value (`env NODE_OPTIONS=--require=./v`).
-            if doubt
-                && let Some((_, value)) = word.rsplit_once('=')
-                && !value.is_empty()
-            {
-                push(value, Access::Exec, literal, unknown);
+            // In doubt, each space-separated piece of a value too, and the value after a
+            // piece's last `=`, where it sits inside another value
+            // (`env NODE_OPTIONS=--require=./v`, `NODE_OPTIONS='--require ./v'`).
+            if doubt {
+                for piece in word.split_whitespace() {
+                    let value = piece.rsplit_once('=').map(|(_, v)| v);
+                    for v in [Some(piece).filter(|p| *p != word), value]
+                        .into_iter()
+                        .flatten()
+                        .filter(|v| !v.is_empty())
+                    {
+                        push(v, Access::Exec, literal, unknown);
+                    }
+                }
             }
             if write {
                 push(word, Access::Write, literal, unknown);
@@ -4583,6 +4599,18 @@ pub fn path_operands(
         .iter()
         .any(|o| o.access == Access::Exec && !o.literal);
     Ok(out)
+}
+
+/// The shared parse reads an explicit fd 0 (`bash 0< t.sh`) as a word `0` and a stdin
+/// redirect, so the program read from that redirect is not seen: `c` has a bare digit
+/// word and an input redirect, and the line holds a digit word written right before `<`.
+fn reads_fd_zero(c: &SimpleCommand, command: &str) -> bool {
+    let digits = |w: &str| !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit());
+    c.argv.iter().skip(1).any(|w| digits(w))
+        && c.redirects.iter().any(|r| r.input_file().is_some())
+        && command
+            .split_whitespace()
+            .any(|w| w.split_once('<').is_some_and(|(fd, _)| digits(fd)))
 }
 
 /// Commands that change the environment later commands on the line run in: an
@@ -4688,17 +4716,20 @@ struct Executed<'a> {
 /// ([`crate::program::inline_code`]); and the file `.` or `source` reads, which is found
 /// on `PATH` when its name has no `/`.
 fn executed_words(c: &SimpleCommand) -> Executed<'_> {
-    let mut out = Executed {
-        // A package runner finds its command by name (`npx eslint`).
-        unresolved: wrapper_words(c)
-            .iter()
-            .any(|w| matches!(basename(w).as_str(), "npx" | "bunx" | "pnpx")),
-        ..Executed::default()
-    };
+    let mut out = Executed::default();
     for argv in std::iter::once(&c.argv[..]).chain(command_candidates(&c.argv)) {
         let Some((name, args)) = argv.split_first() else {
             continue;
         };
+        // A package runner finds its command by name (`npx eslint`, `npm exec eslint`),
+        // as the policy's wrapper reading takes it, also with the package manager's own
+        // options or a workspace before the verb (`pnpm --filter a exec eslint`).
+        out.unresolved |= crate::shell::package_runner(argv).is_some()
+            || args
+                .iter()
+                .any(|w| crate::shell::package_exec_verb(&basename(name), w));
+        // A program known only at run time (`$SHELL t.sh`) may run any operand.
+        out.doubt |= run_time_word(c, name);
         if name.contains('/') {
             out.words.push(name.as_str());
         }

@@ -571,6 +571,23 @@ fn a_file_the_parse_cannot_place_is_unresolved() {
         "npx eslint .",
         "bunx tsc",
         "pnpx vitest",
+        // A package manager's form of npx, as the policy's wrapper reading takes it.
+        "npm exec eslint .",
+        "npm exec -- eslint .",
+        "npm exec --package=eslint -- eslint .",
+        "npm x eslint .",
+        "pnpm exec eslint .",
+        "pnpm dlx eslint .",
+        "pnpm x eslint .",
+        "yarn exec eslint .",
+        "yarn dlx eslint .",
+        "bun x eslint .",
+        "sudo npm exec eslint .",
+        // With the package manager's own options or a workspace before the verb.
+        "npm --prefix x exec eslint .",
+        "pnpm --filter a exec eslint .",
+        "pnpm -C a dlx eslint",
+        "yarn workspace a exec eslint",
         "bash",
         "bash < t.sh",
         "bash -s < t.sh",
@@ -586,6 +603,10 @@ fn a_file_the_parse_cannot_place_is_unresolved() {
         "python3 $X",
         "bash *.sh",
         "find . -exec bash {} +",
+        // An explicit fd 0 the parse reads as a word `0` and a stdin redirect.
+        "bash 0< t.sh",
+        "bash 0<t.sh",
+        "python3 0< t.py",
     ] {
         let ops = operands(&d, command);
         assert!(ops.exec_unresolved, "`{command}`: {ops:?}");
@@ -619,6 +640,11 @@ fn a_file_the_parse_cannot_place_is_unresolved() {
         ("LD_PRELOAD=./v.so cat f", "v.so"),
         // A value after `=` inside another value (found by the harness).
         ("env NODE_OPTIONS=--require=./v node t.js", "v"),
+        // A value of several words, which node splits on spaces.
+        ("NODE_OPTIONS='--require ./v' node t.js", "v"),
+        ("env 'NODE_OPTIONS=-r ./v' node t.js", "v"),
+        // `hash -p` makes a later name run its file.
+        ("hash -p ./v cat; cat f", "v"),
     ] {
         let ops = operands(&d, command);
         assert!(runs(&ops, &d.cwd.join(file)), "`{command}`: {ops:?}");
@@ -669,8 +695,28 @@ fn a_certain_reading_is_resolved() {
         "perl -l -- t.pl",
         "python3 -- t.py",
         "cd /x && python3 t.py",
+        // A digit word apart from its redirect is an argument, not fd 0.
+        "head -n 5 < f",
     ] {
         let ops = operands(&d, command);
         assert!(!ops.exec_unresolved, "`{command}`: {ops:?}");
+    }
+}
+
+#[test]
+fn a_run_time_command_name_lists_every_operand_as_run() {
+    let d = dirs();
+    // The program is known only at run time, so any operand may be its file.
+    for (command, file) in [
+        ("$SHELL t.sh", "t.sh"),
+        ("$(echo bash) t.sh", "t.sh"),
+        ("`echo bash` t.sh", "t.sh"),
+        ("b$X t.sh", "t.sh"),
+        ("python$V t.py", "t.py"),
+        ("sudo $SHELL t.sh", "t.sh"),
+    ] {
+        let ops = operands(&d, command);
+        assert!(ops.exec_unresolved, "`{command}`: {ops:?}");
+        assert!(runs(&ops, &d.cwd.join(file)), "`{command}`: {ops:?}");
     }
 }
