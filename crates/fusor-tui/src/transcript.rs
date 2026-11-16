@@ -156,6 +156,13 @@ impl Transcript {
         }
     }
 
+    /// A note from outside the lead's answer, such as a task's journal entry or the answer
+    /// to a sidekick's prompt, which may come while the lead streams: committed as
+    /// [`Transcript::aside`] commits, leaving the answer's tail and block as they are.
+    pub fn aside_note(&mut self, text: &str) {
+        self.push(Row::new(Kind::Note, text));
+    }
+
     /// The person interrupted the lead. Lines of an answer cut short are already in the
     /// scrollback, but the lead never got them.
     pub fn interrupted(&mut self) {
@@ -178,9 +185,9 @@ impl Transcript {
         self.push(Row::new(Kind::Note, text));
     }
 
-    /// An approval prompt in full: its lines, the first a heading.
+    /// An approval prompt in full: its lines, the first a heading. A sidekick may ask while
+    /// the lead streams, so the answer's tail and block are left as they are.
     pub fn prompt_card(&mut self, lines: &[String]) {
-        self.finish_tail();
         for (i, l) in lines.iter().enumerate() {
             let text = if i == 0 {
                 format!("? {l}")

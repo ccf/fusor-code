@@ -198,6 +198,7 @@ pub fn subject(req: &ApprovalRequest) -> String {
         "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => field("file_path")
             .or_else(|| field("notebook_path"))
             .map(str::to_owned),
+        "apply_patch" => field("path").map(str::to_owned),
         "WebFetch" => field("url").map(str::to_owned),
         _ => None,
     }

@@ -266,7 +266,7 @@ impl App {
     /// keys.
     pub fn on_tasks(&mut self, rows: Vec<fusor_supervisor::TaskRow>, notes: Vec<String>) {
         for n in &notes {
-            self.transcript.note(n);
+            self.transcript.aside_note(n);
         }
         if self.panel.update(rows, std::time::SystemTime::now())
             && quiet_long_enough(self.last_key, Instant::now())
@@ -345,7 +345,7 @@ impl App {
             format!("in: {}", req.cwd.display()),
         ];
         self.transcript.prompt_card(&card);
-        self.transcript.rows(crate::diff::for_request(&req));
+        self.transcript.aside(crate::diff::for_request(&req));
     }
 
     /// A key while a prompt is on screen: `y` Yes, `a` Yes and don't ask again (a command
@@ -425,7 +425,7 @@ impl App {
                 (fusor_agent::Asker::Lead, _) | (_, true) => String::new(),
                 (a, false) => format!(" in {}", crate::approvals::asker_task(a)),
             };
-            self.transcript.note(&format!(
+            self.transcript.aside_note(&format!(
                 "↳ allowed, and not asked again{whom} · {} {}",
                 req.tool,
                 first_line(&subject(&req))
@@ -447,7 +447,7 @@ impl App {
             Answer::No { comment: Some(c) } => format!("↳ denied: {c}"),
         };
         if let Some(req) = self.approvals.answer(answer) {
-            self.transcript.note(&format!(
+            self.transcript.aside_note(&format!(
                 "{note} · {} {}",
                 req.tool,
                 first_line(&subject(&req))

@@ -691,3 +691,19 @@ async fn sidekick_ask_offers_task_and_session_scopes() {
     assert_eq!(third.await.unwrap().answer, Answer::Yes);
     c.quit().await;
 }
+
+/// A GPT sidekick's `apply_patch` prompt names the file it changes, as an `Edit`'s does,
+/// not the call's input with its whole diff.
+#[test]
+fn apply_patch_prompt_names_its_file() {
+    let input = json!({"type": "update_file", "path": "src/a.rs", "diff": "@@\n-a\n+b\n"});
+    let r = req(
+        "apply_patch",
+        input,
+        Asker::Sidekick {
+            task: fusor_protocol::task::TaskId(1),
+            model: "gpt-5.5".into(),
+        },
+    );
+    assert_eq!(subject(&r), "src/a.rs");
+}

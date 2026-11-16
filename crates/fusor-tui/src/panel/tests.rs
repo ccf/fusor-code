@@ -950,3 +950,178 @@ async fn a_message_the_supervisor_refuses_goes_back_to_the_editor() {
         .await;
     c.quit().await;
 }
+
+// ---- delegation with the markdown answer and the diffs ----
+
+fn sidekick_req(root: &Path, tool: &str, input: Value) -> fusor_agent::ApprovalRequest {
+    fusor_agent::ApprovalRequest {
+        tool: tool.into(),
+        input,
+        cwd: root.to_path_buf(),
+        reason: "it changes files".into(),
+        asker: fusor_agent::Asker::Sidekick {
+            task: TaskId(1),
+            model: SIDEKICK.into(),
+        },
+        class: fusor_protocol::AskClass::Person,
+    }
+}
+
+/// The committed rows' text, and whether each is drawn in the plain code colour.
+fn committed_code(a: &mut crate::app::App) -> Vec<(String, bool)> {
+    let cyan = Some(ratatui::style::Color::Cyan);
+    a.transcript
+        .take_pending()
+        .into_iter()
+        .map(|r| {
+            let code = r
+                .line
+                .as_ref()
+                .is_some_and(|l| l.spans.iter().any(|s| s.style.fg == cyan));
+            (r.text, code)
+        })
+        .collect()
+}
+
+/// A task's journal note and a sidekick's prompt arrive while the lead is half way through
+/// a line of a code block: they go in above it, and the line and its block go on whole.
+#[test]
+fn task_notes_and_a_sidekick_prompt_leave_the_lead_s_line_whole() {
+    let e = env();
+    fs::write(e.root.join("a.txt"), "old\n").unwrap();
+    let (mut a, _rx) = bare_app(&e, true);
+    a.on_live(fusor_agent::LiveEvent::TextDelta("```\nhalf".into()));
+    a.on_tasks(vec![], vec!["merged · t1 into the session".into()]);
+    let (tx, _waiter) = tokio::sync::oneshot::channel();
+    let edit = json!({"file_path": "a.txt", "old_string": "old", "new_string": "new"});
+    a.on_request(sidekick_req(&e.root, "Edit", edit), tx);
+    a.announce_prompt();
+    a.on_live(fusor_agent::LiveEvent::TextDelta(
+        " line\nnext\n```\n".into(),
+    ));
+    a.on_live(fusor_agent::LiveEvent::BlockDone);
+    let rows = committed_code(&mut a);
+    let at = rows
+        .iter()
+        .position(|(t, _)| t == "half line")
+        .unwrap_or_else(|| panic!("{rows:#?}"));
+    assert!(rows[at].1, "{rows:#?}");
+    assert_eq!(rows[at + 1], ("next".to_owned(), true), "{rows:#?}");
+    let before = |s: &str| rows[..at].iter().any(|(t, _)| t.contains(s));
+    assert!(before("merged · t1"), "{rows:#?}");
+    assert!(before("asks to run Edit"), "{rows:#?}");
+    assert!(before("  1 +new"), "{rows:#?}");
+}
+
+/// A sidekick's prompt for an `Edit` or an `apply_patch` shows the diff the lead's would,
+/// against the file in the asker's own folder.
+#[test]
+fn a_sidekick_prompt_shows_the_same_diff_as_the_lead_s() {
+    let e = env();
+    fs::write(e.root.join("a.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+    let styled = |rows: Vec<crate::transcript::Row>| -> Vec<(String, bool)> {
+        rows.into_iter()
+            .map(|r| (r.text, r.line.is_some()))
+            .collect()
+    };
+    for (tool, input) in [
+        (
+            "Edit",
+            json!({"file_path": "a.rs", "old_string": "fn b() {}", "new_string": "fn c() {}"}),
+        ),
+        (
+            "apply_patch",
+            json!({"type": "update_file", "path": "a.rs", "diff": "@@\n fn a() {}\n-fn b() {}\n+fn c() {}\n"}),
+        ),
+    ] {
+        let side = sidekick_req(&e.root, tool, input.clone());
+        let lead = fusor_agent::ApprovalRequest {
+            asker: fusor_agent::Asker::Lead,
+            ..side.clone()
+        };
+        let side = styled(crate::diff::for_request(&side));
+        assert!(
+            side.iter().any(|(t, _)| t.contains("+fn c() {}")),
+            "{tool}: {side:#?}"
+        );
+        // Every diff line is a styled row of its own.
+        assert!(side.iter().all(|(_, s)| *s), "{tool}: {side:#?}");
+        assert_eq!(side, styled(crate::diff::for_request(&lead)), "{tool}");
+    }
+}
+
+/// The live region with everything in it at once on an 80x24 terminal: a full panel, a
+/// running tool row, a half-streamed answer and a four-line draft, then a sidekick's prompt
+/// for an edit. The editor, then the prompt's command and its choices, stay in view.
+#[test]
+fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
+    use ratatui::{Terminal, TerminalOptions, Viewport};
+    let e = env();
+    fs::write(e.root.join("a.txt"), "old\n").unwrap();
+    let (mut a, _rx) = bare_app(&e, true);
+    let rows: Vec<TaskRow> = (1..=8).map(|i| row(i, TaskState::Running)).collect();
+    a.on_tasks(rows, vec![]);
+    a.on_live(fusor_agent::LiveEvent::TextDelta("```\nhalf".into()));
+    a.on_live(fusor_agent::LiveEvent::ToolCall {
+        id: "b1".into(),
+        name: "Bash".into(),
+        input: json!({"command": "cargo test --workspace"}),
+        decision: fusor_protocol::Decision::Allow,
+        before: None,
+    });
+    for (i, l) in ["one", "two", "three", "four"].iter().enumerate() {
+        if i > 0 {
+            a.on_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        }
+        for ch in l.chars() {
+            a.on_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+    }
+    let height = crate::render::LIVE_HEIGHT + MAX_ROWS as u16;
+    let mut term = Terminal::with_options(
+        ratatui::backend::TestBackend::new(80, 24),
+        TerminalOptions {
+            viewport: Viewport::Inline(height),
+        },
+    )
+    .unwrap();
+    let screen = |term: &mut Terminal<ratatui::backend::TestBackend>, a: &crate::app::App| {
+        term.draw(|f| crate::render::render(a, f)).unwrap();
+        let buf = term.backend().buffer().clone();
+        // The viewport is the terminal's top rows.
+        (0..height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_owned())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    let s = screen(&mut term, &a);
+    let all = s.join("\n");
+    assert!(has(&s, "⋯ Bash  cargo test --workspace"), "{all}");
+    assert!(has(&s, "+3 more"), "{all}");
+    // The editor scrolls to its cursor's line, above the status line.
+    let n = s.len();
+    assert!(s[n - 1].ends_with("· status"), "{all}");
+    assert!(
+        s[n - 2].ends_with("four") && s[n - 4].ends_with("two"),
+        "{all}"
+    );
+
+    let (tx, _waiter) = tokio::sync::oneshot::channel();
+    let edit = json!({"file_path": "a.txt", "old_string": "old", "new_string": "new"});
+    a.on_request(sidekick_req(&e.root, "Edit", edit), tx);
+    let s = screen(&mut term, &a);
+    let all = s.join("\n");
+    assert!(has(&s, "+3 more"), "{all}");
+    // Its card and diff are written above, but a long diff scrolls the card away: the
+    // command stays in the live region too.
+    assert!(has(&s, "Allow Edit? · t1"), "{all}");
+    assert!(has(&s, "Edit  a.txt") || has(&s, "  a.txt"), "{all}");
+    assert!(has(&s, "(shown in full above)"), "{all}");
+    assert!(has(&s, "[y] yes"), "{all}");
+    assert!(s[n - 1].ends_with("· status"), "{all}");
+}

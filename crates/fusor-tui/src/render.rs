@@ -243,7 +243,8 @@ fn notice_lines(app: &App, width: u16) -> Vec<String> {
 }
 
 /// The prompt on screen in `area`, bottom-aligned, its answer line last. One too tall for it
-/// shows its heading and a pointer to the full prompt written above.
+/// shows its heading, the command's first line where there is room, and a pointer to the
+/// full prompt written above.
 fn render_prompt(app: &App, frame: &mut Frame, area: Rect) {
     let Some(mut lines) = prompt_body(app, area.width) else {
         return;
@@ -253,7 +254,10 @@ fn render_prompt(app: &App, frame: &mut Frame, area: Rect) {
     let mut notice = notice_lines(app, area.width);
     notice.truncate(usize::from(area.height).saturating_sub(3));
     if !prompt_fits(app, area.width, area.height) {
-        lines.truncate(1);
+        // The heading and the command's first line, room allowing: the card written above
+        // may have scrolled away under a long diff.
+        let room = usize::from(area.height).saturating_sub(notice.len() + 2);
+        lines.truncate(room.clamp(1, 2));
         lines.push(Line::styled(
             "  (shown in full above)",
             Style::new().add_modifier(Modifier::DIM),
