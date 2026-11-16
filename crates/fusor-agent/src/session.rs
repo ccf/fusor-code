@@ -354,7 +354,8 @@ pub struct Session {
     /// How many messages the last ordinary request that succeeded carried: what an overflow
     /// summarizes, known to fit. Zero after a compaction.
     last_ok: usize,
-    /// Whether a threshold compaction failed: the session then compacts only on overflow.
+    /// Whether a threshold compaction failed other than with a retryable error: the session
+    /// then compacts only on overflow.
     compact_failed: bool,
     /// Whether an overflow compacted since the last ordinary turn succeeded.
     overflowed: bool,
@@ -1035,8 +1036,10 @@ impl Session {
     /// The turn is logged and charged like any other, but neither the instruction nor the
     /// reply joins the history. The summary is accepted only if the reply is text with no
     /// tool call and its output is under half its prompt, and the compactor's blocks build.
-    /// A failure keeps the history and stops threshold compaction for the session. One
-    /// attempt is made: a failed request is a failed compaction. The turn's signal, which
+    /// A failure keeps the history and stops threshold compaction for the session, unless
+    /// the request failed with a retryable error (a rate limit, an overload or a dropped
+    /// connection): the next safe point past the threshold then tries again. One attempt is
+    /// made per cycle: a failed request is a failed compaction. The turn's signal, which
     /// the run's cancel and the person's interrupt both fire, ends it unfinished.
     async fn compact(
         &mut self,
@@ -1075,8 +1078,15 @@ impl Session {
             }
             r = stream_turn(self.provider.as_ref(), &req, None) => r,
         };
+        // Whether the attempt failed with an error a later attempt may not meet: a rate
+        // limit, an overload or a dropped connection.
+        let mut transient = false;
         let summary = match sent {
             Err(e) => {
+                transient = matches!(
+                    retry_action(&e.class),
+                    RetryAction::Backoff | RetryAction::WaitFor(_)
+                );
                 if let Some(u) = &e.usage {
                     self.charge(turn_cost(&self.price, u));
                 }
@@ -1135,7 +1145,9 @@ impl Session {
             _ => Ok(Vec::new()),
         };
         let (Some(summary), Ok(reinjected)) = (summary, reinjected) else {
-            self.compact_failed = true;
+            if !transient {
+                self.compact_failed = true;
+            }
             self.show(LiveEvent::CompactionDone { accepted: false });
             return Ok(Compacted::Rejected);
         };

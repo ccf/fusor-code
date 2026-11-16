@@ -411,7 +411,8 @@ async fn compaction_replaces_history_and_requests_rebuild() {
 
 #[tokio::test]
 async fn failed_summary_keeps_history() {
-    // A reply that calls a tool is not a summary; neither is a request that fails.
+    // A reply that calls a tool is not a summary; neither is a request that fails with an
+    // error retrying cannot fix.
     let replies = [
         turn(
             vec![
@@ -421,7 +422,7 @@ async fn failed_summary_keeps_history() {
             StopReason::ToolUse,
             usage(2 * AT, 10),
         ),
-        err(ErrorClass::Overloaded),
+        err(ErrorClass::Invalid),
     ];
     for (reply, logged) in replies.into_iter().zip([true, false]) {
         let e = env();
@@ -454,6 +455,53 @@ async fn failed_summary_keeps_history() {
             sent.remove(1);
         }
         assert_eq!(rebuilt, sent);
+    }
+}
+
+#[tokio::test]
+async fn retryable_summary_failure_tries_again_at_the_next_safe_point() {
+    // A rate limit, an overload or a dropped connection fails this cycle's one attempt and
+    // keeps the history, but the next safe point past the threshold tries again.
+    let classes = [
+        ErrorClass::RateLimited { retry_after: None },
+        ErrorClass::Overloaded,
+        ErrorClass::Dropped,
+    ];
+    for class in classes {
+        let e = env();
+        let script = vec![
+            read("r1", "f.txt", 2 * AT),
+            err(class.clone()),
+            read("r2", "f.txt", 3 * AT),
+            summary("SUMMARY", 3 * AT, 10),
+            end("done"),
+        ];
+        let (mut s, fake) = session(&e, script, Opts::default());
+        assert_eq!(
+            s.run("go".into(), CancellationToken::new()).await,
+            completed("done"),
+            "{class:?}"
+        );
+        let reqs = fake.requests();
+        assert_eq!(reqs.len(), 5, "{class:?}");
+        // The failed attempt kept the history.
+        assert_eq!(reqs[2].messages[..], reqs[1].messages[..3]);
+        // The second attempt summarized the whole history and replaced it.
+        assert_eq!(reqs[3].messages.len(), 6);
+        assert_eq!(reqs[4].messages.len(), 1);
+        let ev = events(&e.store, s.id());
+        assert_eq!(
+            started(&ev),
+            vec![
+                (CompactionReason::Threshold, 3),
+                (CompactionReason::Threshold, 5)
+            ]
+        );
+        assert_eq!(replaced(&ev).len(), 1);
+        // A failed request logs no turn and is not rebuilt.
+        let mut sent = reqs.clone();
+        sent.remove(1);
+        assert_eq!(rebuild_requests(&e.store, s.id()).unwrap(), sent);
     }
 }
 
