@@ -1169,3 +1169,173 @@ async fn esc_during_a_rate_limit_wait_ends_the_wait_and_the_chat_goes_on() {
     assert_eq!(fake.requests().len(), 2);
     c.quit().await;
 }
+
+fn tool(id: &str, name: &str, input: serde_json::Value) -> ContentBlock {
+    ContentBlock::ToolUse {
+        id: id.into(),
+        name: name.into(),
+        input,
+        extra: Map::new(),
+    }
+}
+
+/// The diff a `Write` shows is against the file before the call, even when the UI reads the
+/// call's event only after the write ran.
+#[tokio::test]
+async fn write_diff_uses_the_file_before_the_call() {
+    let e = env();
+    fs::write(e.root.join("notes.txt"), "keep\nold\n").unwrap();
+    let write = tool(
+        "w1",
+        "Write",
+        json!({"file_path": "notes.txt", "content": "keep\nnew\n"}),
+    );
+    let read = tool("r1", "Read", json!({"file_path": "notes.txt"}));
+    let fake = Arc::new(FakeProvider::new(vec![
+        turn(vec![read], StopReason::ToolUse),
+        turn(vec![write], StopReason::ToolUse),
+        end("done"),
+    ]));
+    let mut l = launch(&e, fake, None);
+    // Edits run without a prompt.
+    l.deps.policy = Policy::new(
+        PermissionMode::AcceptEdits,
+        false,
+        &e.root,
+        &e.base.join("home"),
+        &e.base.join("fusor"),
+    );
+    let (tx, mut live) = mpsc::unbounded_channel();
+    l.deps.live = Some(tx);
+    let mut session = Session::new(l.deps, l.cfg).unwrap();
+    let out = session
+        .run("write it".into(), CancellationToken::new())
+        .await;
+    assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+    // Only now does the UI read the events.
+    let (mut a, _rx) = app(&e);
+    while let Ok(ev) = live.try_recv() {
+        a.on_live(ev);
+    }
+    let rows: Vec<String> = a
+        .transcript
+        .take_pending()
+        .into_iter()
+        .map(|r| r.text)
+        .collect();
+    assert_eq!(
+        fs::read_to_string(e.root.join("notes.txt")).unwrap(),
+        "keep\nnew\n",
+        "{rows:#?}"
+    );
+    let at = rows
+        .iter()
+        .position(|r| r.starts_with("✓ Write  notes.txt · "))
+        .unwrap_or_else(|| panic!("{rows:#?}"));
+    assert_eq!(
+        rows[at + 1..at + 4],
+        ["  1  keep", "  2 -old", "  2 +new"],
+        "{rows:#?}"
+    );
+}
+
+/// An `Edit` waiting on its prompt shows its diff above the prompt; its result row then
+/// shows no second copy.
+#[tokio::test]
+async fn edit_prompt_shows_the_diff() {
+    let e = env();
+    // A path too long for one row, so the prompt does not fit the live region whatever the
+    // temp directory's length.
+    let dir = format!("src/{}", "nested".repeat(14));
+    let file = format!("{dir}/lib.rs");
+    fs::create_dir_all(e.root.join(&dir)).unwrap();
+    fs::write(e.root.join(&file), "fn a() {}\nfn b() {}\n").unwrap();
+    let edit = tool(
+        "e1",
+        "Edit",
+        json!({"file_path": file, "old_string": "fn b() {}", "new_string": "fn c() {}"}),
+    );
+    let read = tool("r1", "Read", json!({"file_path": file}));
+    let fake = Arc::new(FakeProvider::new(vec![
+        turn(vec![read], StopReason::ToolUse),
+        turn(vec![edit], StopReason::ToolUse),
+        end("done"),
+    ]));
+    let mut c = chat(launch(&e, fake, None));
+    c.send("rename b");
+    c.pump_until(|c| c.app.approvals.current().is_some()).await;
+    c.app.pause();
+    c.draw().unwrap();
+    let above = c.committed();
+    assert!(has(&above, "asks to run Edit"), "{}", c.screen());
+    let at = above
+        .iter()
+        .position(|l| l == "  1  fn a() {}")
+        .unwrap_or_else(|| panic!("{}", c.screen()));
+    assert_eq!(
+        above[at..at + 3],
+        ["  1  fn a() {}", "  2 -fn b() {}", "  2 +fn c() {}"],
+        "{}",
+        c.screen()
+    );
+    // The diff is above the prompt, which the live region points to.
+    let live = c.live_region();
+    assert!(
+        live.contains("Allow Edit?") && live.contains("shown in full above"),
+        "{}",
+        c.screen()
+    );
+    c.on_event(key(KeyCode::Char('y')));
+    c.idle().await;
+    assert_eq!(
+        fs::read_to_string(e.root.join(&file)).unwrap(),
+        "fn a() {}\nfn c() {}\n"
+    );
+    let lines = c.committed();
+    assert!(has(&lines, "✓ Edit  src/nested"), "{}", c.screen());
+    assert_eq!(
+        lines.iter().filter(|l| l.contains("+fn c() {}")).count(),
+        1,
+        "{}",
+        c.screen()
+    );
+    c.quit().await;
+}
+
+/// A long command output shows five lines and a count; Ctrl+O then shows the rest.
+#[tokio::test]
+async fn long_output_shows_five_lines_until_ctrl_o() {
+    let e = env();
+    let bash = tool("b1", "Bash", json!({"command": "seq 1 12"}));
+    let fake = Arc::new(FakeProvider::new(vec![
+        turn(vec![bash], StopReason::ToolUse),
+        end("done"),
+    ]));
+    let mut l = launch(&e, fake, None);
+    l.deps.policy = Policy::new(
+        PermissionMode::BypassPermissions,
+        false,
+        &e.root,
+        &e.base.join("home"),
+        &e.base.join("fusor"),
+    );
+    let mut c = chat(l);
+    c.send("count");
+    c.idle().await;
+    let lines = c.committed();
+    assert!(
+        has(&lines, "… 7 more lines (Ctrl+O shows them)"),
+        "{}",
+        c.screen()
+    );
+    assert!(
+        has(&lines, "  5") && !lines.iter().any(|l| l == "  6"),
+        "{}",
+        c.screen()
+    );
+    c.on_event(ctrl('o'));
+    c.draw().unwrap();
+    let lines = c.committed();
+    assert!(lines.iter().any(|l| l == "  12"), "{}", c.screen());
+    c.quit().await;
+}

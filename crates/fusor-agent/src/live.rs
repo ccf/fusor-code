@@ -26,6 +26,11 @@ pub enum LiveEvent {
         name: String,
         input: Value,
         decision: Decision,
+        /// The file a `Write`, `Edit` or `apply_patch` acts on, as it was before the call
+        /// ran, for a diff: the UI may see this event only after the call changed the file.
+        /// `None` for other tools, a denied call, or a file that does not exist, is not a
+        /// regular file, is not text or is past the tools' size limit.
+        before: Option<String>,
     },
     /// A tool call's result, redacted, as it is logged.
     ToolResult {

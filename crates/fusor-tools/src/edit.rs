@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::{Tool, ToolCtx, ToolOutput, parse, regular_file, replace_file};
 
 /// The largest file Edit loads; a ranged Read does not lift it.
-const MAX_EDIT_BYTES: u64 = 16 << 20;
+const MAX_EDIT_BYTES: u64 = crate::MAX_FILE_BYTES;
 
 pub(crate) struct Edit;
 
@@ -97,16 +97,7 @@ fn edit(ctx: &ToolCtx, path: &std::path::Path, input: &Input) -> Result<usize, S
     }
     let text = String::from_utf8(bytes).map_err(|_| "the file is not valid UTF-8".to_string())?;
 
-    let (mut old, mut new) = (input.old_string.clone(), input.new_string.clone());
-    if text.contains("\r\n") {
-        // A CRLF file: new lines are always written as CRLF, and `old_string` matches in
-        // CRLF form if it can, else as given.
-        new = to_crlf(&new);
-        let crlf = to_crlf(&old);
-        if text.contains(&crlf) {
-            old = crlf;
-        }
-    }
+    let (old, new) = edit_strings(&text, &input.old_string, &input.new_string);
     let count = text.matches(&old).count();
     if count == 0 {
         return Err("`old_string` not found in the file".into());
@@ -130,6 +121,21 @@ fn edit(ctx: &ToolCtx, path: &std::path::Path, input: &Input) -> Result<usize, S
     .map_err(|e| e.to_string())?;
     ctx.mark_read(canonical, &written);
     Ok(count)
+}
+
+/// The strings an Edit of `text` matches and writes for `old` and `new`. In a CRLF file new
+/// lines are always written as CRLF, and `old` matches in CRLF form if it can, else as given.
+pub fn edit_strings(text: &str, old: &str, new: &str) -> (String, String) {
+    if !text.contains("\r\n") {
+        return (old.to_owned(), new.to_owned());
+    }
+    let crlf = to_crlf(old);
+    let old = if text.contains(&crlf) {
+        crlf
+    } else {
+        old.to_owned()
+    };
+    (old, to_crlf(new))
 }
 
 /// `s` with every line ending written as CRLF.

@@ -6,8 +6,11 @@
 mod app;
 mod approvals;
 mod chat_inbox;
+mod diff;
 mod editor;
+mod highlight;
 mod render;
+mod tool_rows;
 mod transcript;
 
 use std::io::Write;
@@ -268,8 +271,14 @@ impl<B: Backend> Chat<B> {
     fn draw_inner(&mut self) -> std::io::Result<()> {
         let io = |e: B::Error| std::io::Error::other(e.to_string());
         let width = self.term.size().map_err(io)?.width;
-        // A prompt too tall for the live region is written in full above it, once.
-        if !prompt_fits(&self.app, width, LIVE_HEIGHT - 1) {
+        // A prompt too tall for the live region, or one with a diff, is written in full above
+        // it, once.
+        let diff = self
+            .app
+            .approvals
+            .current()
+            .is_some_and(|r| diff::has_diff(&r.tool));
+        if diff || !prompt_fits(&self.app, width, LIVE_HEIGHT - 1) {
             self.app.announce_prompt();
         }
         let rows = self.app.transcript.take_pending();
@@ -295,6 +304,8 @@ impl<B: Backend> Chat<B> {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // How often a prompt is checked for an asker that stopped waiting.
         let mut withdrawn = tokio::time::interval(Duration::from_millis(100));
+        // The running tool calls' clocks.
+        let mut second = tokio::time::interval(Duration::from_secs(1));
         let mut dirty = true;
         let mut keys_open = true;
         let joined = loop {
@@ -313,6 +324,7 @@ impl<B: Backend> Chat<B> {
                     dirty |= self.app.withdraw();
                     dirty |= self.app.lift_guard(std::time::Instant::now());
                 }
+                _ = second.tick(), if self.app.tools.is_running() => dirty = true,
                 r = &mut self.session => break r,
                 _ = tick.tick(), if dirty => {
                     let _ = self.draw();
@@ -334,6 +346,8 @@ impl<B: Backend> Chat<B> {
         }
         self.app.approvals.clear();
         self.app.transcript.finish();
+        let unfinished = self.app.tools.finish();
+        self.app.transcript.rows(unfinished);
         let quit = self.app.quitting
             && !self.cancel.is_cancelled()
             && outcome == Some(TurnOutcome::Interrupted);

@@ -9,14 +9,15 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use fusor_agent::{
     Answer, Answered, ApprovalRequest, LiveEvent, Pause, TurnInterrupt, check_input,
 };
-use fusor_protocol::CompactionReason;
+use fusor_protocol::{CompactionReason, Decision};
 use fusor_secrets::Scanner;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::approvals::{ApprovalQueue, PAUSE, lasting_choice, quiet_long_enough, subject, typing};
 use crate::chat_inbox::{Steering, UserInput};
 use crate::editor::{Editor, History};
-use crate::transcript::{Transcript, tool_label};
+use crate::tool_rows::ToolRows;
+use crate::transcript::Transcript;
 
 /// How far the person is in answering the prompt on screen.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -33,6 +34,8 @@ pub enum PromptInput {
 /// The chat's state.
 pub struct App {
     pub transcript: Transcript,
+    /// The tool calls running, and the output the last one left out.
+    pub tools: ToolRows,
     pub editor: Editor,
     /// A one-line message under the transcript, such as why a message was not sent.
     pub notice: Option<String>,
@@ -87,6 +90,7 @@ impl App {
     ) -> Self {
         Self {
             transcript: Transcript::default(),
+            tools: ToolRows::default(),
             editor: Editor::default(),
             notice: None,
             busy: false,
@@ -165,6 +169,10 @@ impl App {
             KeyCode::Char('a') if ctrl => self.editor.home(),
             KeyCode::Char('e') if ctrl => self.editor.end(),
             KeyCode::Char('u') if ctrl => self.editor.clear_to_start(),
+            KeyCode::Char('o') if ctrl => {
+                let rows = self.tools.toggle();
+                self.transcript.rows(rows);
+            }
             KeyCode::Char(c) if !ctrl => self.editor.insert(c),
             // Where the terminal reports it.
             KeyCode::Enter if ctrl => self.send_now(),
@@ -292,24 +300,26 @@ impl App {
     }
 
     /// Writes the prompt on screen in full above the live region, once, for a prompt too tall
-    /// for it.
+    /// for it or one that changes a file, whose diff goes under it.
     pub fn announce_prompt(&mut self) {
-        let Some(req) = self.approvals.current() else {
+        let Some(req) = self.approvals.current().cloned() else {
             return;
         };
+        if !self.approvals.announce() {
+            return;
+        }
         let card = vec![
             format!(
                 "{} asks to run {}:",
                 crate::approvals::asker_label(&req.asker),
                 req.tool
             ),
-            subject(req),
+            subject(&req),
             format!("why: {}", req.reason),
             format!("in: {}", req.cwd.display()),
         ];
-        if self.approvals.announce() {
-            self.transcript.prompt_card(&card);
-        }
+        self.transcript.prompt_card(&card);
+        self.transcript.rows(crate::diff::for_request(&req));
     }
 
     /// A key while a prompt is on screen: `y` Yes, `a` Yes and don't ask again (a command
@@ -412,16 +422,25 @@ impl App {
             LiveEvent::BlockDone => self.transcript.block_done(),
             LiveEvent::Retrying => self.transcript.retrying(),
             LiveEvent::ToolCall {
-                id, name, input, ..
+                id,
+                name,
+                input,
+                decision,
+                before,
             } => {
-                let label = tool_label(&name, &input, &self.cwd);
-                self.transcript.tool_call(&id, label);
+                self.transcript.block_done();
+                // An asked file change's prompt showed its diff.
+                let asked = matches!(decision, Decision::Ask { .. });
+                self.tools.call(&id, &name, input, before, asked, &self.cwd);
             }
             LiveEvent::ToolResult {
                 id,
                 content,
                 is_error,
-            } => self.transcript.tool_result(&id, is_error, &content),
+            } => {
+                let rows = self.tools.result(&id, is_error, &content);
+                self.transcript.rows(rows);
+            }
             LiveEvent::TurnDone { .. } => self.transcript.attempt_done(),
             // "Would stop here": the lead is idle unless a message is already waiting for it.
             // Nothing is drawn for the pause itself, since most pauses end the run at once.

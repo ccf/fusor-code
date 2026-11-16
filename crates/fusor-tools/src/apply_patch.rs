@@ -16,7 +16,7 @@ use crate::patch::{apply_update, create_contents};
 use crate::{Tool, ToolCtx, ToolOutput, parse, regular_file, replace_file};
 
 /// The largest file apply_patch loads, as for Edit.
-const MAX_PATCH_BYTES: u64 = 16 << 20;
+const MAX_PATCH_BYTES: u64 = crate::MAX_FILE_BYTES;
 
 pub(crate) struct ApplyPatch;
 
