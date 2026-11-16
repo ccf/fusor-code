@@ -6,8 +6,9 @@ use std::fs;
 use std::time::{Duration, Instant};
 
 use common::{
-    Env, OPENAI_TEST_KEY, TEST_KEY, body, end_turn, events, openai_end_turn, openai_tool_call,
-    openai_usage, refusal, tool_call, usage,
+    Env, OPENAI_TEST_KEY, OPENROUTER_TEST_KEY, TEST_KEY, body, end_turn, events, openai_end_turn,
+    openai_tool_call, openai_usage, openrouter_end_turn, openrouter_usage, refusal, tool_call,
+    usage,
 };
 use serde_json::{Value, json};
 
@@ -1170,4 +1171,46 @@ fn p_pause_prints_class_and_fix() {
             && l.contains("raise the spend limit in the provider's console")),
         "{err}"
     );
+}
+
+#[test]
+fn p_openrouter_rate_limit_waits_like_any_provider() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    let env = Env::new();
+    env.write_fusor_settings(json!({}));
+    env.rt.block_on(
+        Mock::given(method("POST"))
+            .and(path("/api/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("retry-after", "1")
+                    .set_body_json(json!({"error": {"code": 429, "message": "Rate limited"}})),
+            )
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&env.openrouter),
+    );
+    const MODEL: &str = "anthropic/claude-opus-5.5";
+    env.script_openrouter(vec![(
+        MODEL,
+        vec![openrouter_end_turn("hello", openrouter_usage(10, 0, 0, 5, 0)).into()],
+    )]);
+    let out = env
+        .fusor()
+        .env_remove("ANTHROPIC_API_KEY")
+        .env("OPENROUTER_API_KEY", OPENROUTER_TEST_KEY)
+        .args(RUN)
+        .args(["--trust", "--model", &format!("openrouter:{MODEL}")])
+        .args(["--sidekick-model", &format!("openrouter:{MODEL}")])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    let waits = err
+        .lines()
+        .filter(|l| l.starts_with("fusor: openrouter rate limit; waiting until "))
+        .count();
+    assert_eq!(waits, 1, "{err}");
+    assert_eq!(env.openrouter_requests().len(), 2);
 }
