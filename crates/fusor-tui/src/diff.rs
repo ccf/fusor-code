@@ -1,0 +1,281 @@
+//! What a file-changing tool call changes, as a unified diff with line numbers: an `Edit`
+//! from its old and new strings, a `Write` against the file before the call, and an
+//! `apply_patch` from its V4A diff.
+
+use ratatui::style::{Color, Modifier, Style};
+use serde_json::Value;
+use similar::{ChangeTag, TextDiff};
+
+use crate::highlight::{Highlighter, Span};
+use crate::transcript::{Kind, Row};
+
+/// The most diff lines shown; the rest are counted.
+pub const DIFF_CAP: usize = 200;
+
+/// Lines of context kept around each change.
+const CONTEXT: usize = 3;
+
+/// What a diff line is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    Context,
+    Added,
+    Removed,
+    /// Lines skipped between two hunks.
+    Gap,
+}
+
+/// One line of a diff. Line numbers count from 1; a line has the number of each side it is
+/// on, and a V4A patch line has none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffLine {
+    pub change: Change,
+    pub old: Option<usize>,
+    pub new: Option<usize>,
+    pub text: String,
+}
+
+/// The unified diff from `old` to `new`, with [`CONTEXT`] lines around each change.
+pub fn unified(old: &str, new: &str) -> Vec<DiffLine> {
+    let diff = TextDiff::from_lines(old, new);
+    let mut out = Vec::new();
+    for (i, group) in diff.grouped_ops(CONTEXT).iter().enumerate() {
+        if i > 0 {
+            out.push(DiffLine {
+                change: Change::Gap,
+                old: None,
+                new: None,
+                text: String::new(),
+            });
+        }
+        for op in group {
+            for c in diff.iter_changes(op) {
+                out.push(DiffLine {
+                    change: match c.tag() {
+                        ChangeTag::Equal => Change::Context,
+                        ChangeTag::Insert => Change::Added,
+                        ChangeTag::Delete => Change::Removed,
+                    },
+                    old: c.old_index().map(|n| n + 1),
+                    new: c.new_index().map(|n| n + 1),
+                    text: c.value().trim_end_matches(['\n', '\r']).to_owned(),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// The file a call changes and its diff, for `Edit`, `Write` and `apply_patch`; `None` for
+/// any other tool or an input without the fields. `before` is the file before the call.
+pub fn for_call(
+    name: &str,
+    input: &Value,
+    before: Option<&str>,
+) -> Option<(String, Vec<DiffLine>)> {
+    let field = |k: &str| input.get(k).and_then(Value::as_str);
+    match name {
+        "Edit" => {
+            let path = field("file_path")?;
+            let (old, new) = (field("old_string")?, field("new_string")?);
+            let all = input.get("replace_all").and_then(Value::as_bool) == Some(true);
+            // Against the whole file where it is known, for its real line numbers.
+            let lines = match before {
+                Some(b) if !old.is_empty() && b.contains(old) => {
+                    let after = if all {
+                        b.replace(old, new)
+                    } else {
+                        b.replacen(old, new, 1)
+                    };
+                    unified(b, &after)
+                }
+                _ => unified(old, new),
+            };
+            Some((path.to_owned(), lines))
+        }
+        "Write" => {
+            let path = field("file_path")?;
+            let content = field("content")?;
+            Some((path.to_owned(), unified(before.unwrap_or(""), content)))
+        }
+        "apply_patch" => {
+            let path = field("path")?;
+            let diff = field("diff").unwrap_or("");
+            let lines = match field("type")? {
+                "create_file" => {
+                    let content: String = diff
+                        .lines()
+                        .map(|l| format!("{}\n", l.strip_prefix('+').unwrap_or(l)))
+                        .collect();
+                    unified(before.unwrap_or(""), &content)
+                }
+                "delete_file" => unified(before.unwrap_or(""), ""),
+                _ => v4a(diff),
+            };
+            Some((path.to_owned(), lines))
+        }
+        _ => None,
+    }
+}
+
+/// The diff an approval prompt for a file-changing call shows, against the file as it is
+/// now, while the call waits; no rows for any other call. Over [`DIFF_CAP`] lines it is cut,
+/// and the rest counted.
+pub fn for_request(req: &fusor_agent::ApprovalRequest) -> Vec<Row> {
+    let before = ["file_path", "path"]
+        .iter()
+        .find_map(|k| req.input.get(*k).and_then(Value::as_str))
+        .and_then(|p| std::fs::read_to_string(req.cwd.join(p)).ok());
+    let Some((path, lines)) = for_call(&req.tool, &req.input, before.as_deref()) else {
+        return Vec::new();
+    };
+    let (mut shown, rest) = rows(&path, &lines);
+    if !rest.is_empty() {
+        shown.push(Row::new(
+            Kind::Note,
+            format!("  … {} more diff lines", rest.len()),
+        ));
+    }
+    shown
+}
+
+/// Whether an approval prompt for `tool` shows a diff.
+pub fn has_diff(tool: &str) -> bool {
+    matches!(tool, "Edit" | "Write" | "apply_patch")
+}
+
+/// An `update_file` V4A diff's lines as they are written: hunks of ` `, `-` and `+` lines,
+/// each started by an `@@` line. It carries no line numbers.
+fn v4a(diff: &str) -> Vec<DiffLine> {
+    let line = |change, text: &str| DiffLine {
+        change,
+        old: None,
+        new: None,
+        text: text.to_owned(),
+    };
+    let mut out = Vec::new();
+    for l in diff.lines() {
+        if l.starts_with("@@") {
+            if !out.is_empty() {
+                out.push(line(Change::Gap, ""));
+            }
+        } else if let Some(t) = l.strip_prefix('+') {
+            out.push(line(Change::Added, t));
+        } else if let Some(t) = l.strip_prefix('-') {
+            out.push(line(Change::Removed, t));
+        } else {
+            out.push(line(Change::Context, l.strip_prefix(' ').unwrap_or(l)));
+        }
+    }
+    out
+}
+
+/// `lines` as transcript rows: a line number, a `+` or `-` gutter, and the code highlighted
+/// by `path`'s extension. Only the first [`DIFF_CAP`] lines are returned in the first list;
+/// the second holds the rest, which a count row stands for.
+pub fn rows(path: &str, lines: &[DiffLine]) -> (Vec<Row>, Vec<Row>) {
+    let width = lines
+        .iter()
+        .filter_map(|l| l.new.or(l.old))
+        .max()
+        .map_or(0, |n| n.to_string().len());
+    let mut hl = Highlighter::for_path(path);
+    let dim = Style::new().add_modifier(Modifier::DIM);
+    let all: Vec<Row> = lines
+        .iter()
+        .map(|l| {
+            let num = match l.change {
+                Change::Removed => l.old,
+                _ => l.new,
+            }
+            .map_or_else(|| " ".repeat(width), |n| format!("{n:>width$}"));
+            let mut spans: Vec<Span> = vec![(dim, format!("  {num} "))];
+            match l.change {
+                Change::Gap => spans.push((dim, "⋮".into())),
+                Change::Removed => {
+                    let red = Style::new().fg(Color::Red);
+                    spans.push((red, "-".into()));
+                    spans.push((red, l.text.clone()));
+                }
+                Change::Added => {
+                    spans.push((Style::new().fg(Color::Green), "+".into()));
+                    spans.extend(hl.line(&l.text));
+                }
+                Change::Context => {
+                    spans.push((Style::default(), " ".into()));
+                    spans.extend(hl.line(&l.text));
+                }
+            }
+            Row::styled(Kind::Output, spans)
+        })
+        .collect();
+    let mut shown = all;
+    let rest = shown.split_off(shown.len().min(DIFF_CAP));
+    (shown, rest)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn texts(rows: &[Row]) -> Vec<String> {
+        rows.iter().map(|r| r.text.clone()).collect()
+    }
+
+    #[test]
+    fn edit_renders_a_numbered_unified_diff() {
+        let before = "a\nb\nc\nd\ne\nf\ng\nh\n";
+        let input = json!({"file_path": "/r/x.txt", "old_string": "e\n", "new_string": "E\nE2\n"});
+        let (path, lines) = for_call("Edit", &input, Some(before)).unwrap();
+        assert_eq!(path, "/r/x.txt");
+        let (shown, rest) = rows(&path, &lines);
+        assert!(rest.is_empty());
+        assert_eq!(
+            texts(&shown),
+            [
+                "  2  b", "  3  c", "  4  d", "  5 -e", "  5 +E", "  6 +E2", "  7  f", "  8  g",
+                "  9  h",
+            ]
+        );
+        // Without the file, the strings alone, numbered from 1.
+        let (_, lines) = for_call("Edit", &input, None).unwrap();
+        assert_eq!(
+            texts(&rows("x.txt", &lines).0),
+            ["  1 -e", "  1 +E", "  2 +E2"]
+        );
+    }
+
+    #[test]
+    fn write_of_a_new_file_is_all_additions() {
+        let input = json!({"file_path": "new.txt", "content": "one\ntwo\n"});
+        let (_, lines) = for_call("Write", &input, None).unwrap();
+        assert!(lines.iter().all(|l| l.change == Change::Added));
+        assert_eq!(texts(&rows("new.txt", &lines).0), ["  1 +one", "  2 +two"]);
+    }
+
+    #[test]
+    fn diff_over_the_cap_is_cut_and_counted() {
+        let content: String = (0..250).map(|i| format!("{i}\n")).collect();
+        let input = json!({"file_path": "big.txt", "content": content});
+        let (_, lines) = for_call("Write", &input, None).unwrap();
+        let (shown, rest) = rows("big.txt", &lines);
+        assert_eq!((shown.len(), rest.len()), (DIFF_CAP, 50));
+    }
+
+    #[test]
+    fn apply_patch_shows_like_an_edit() {
+        let create = json!({"type": "create_file", "path": "a.py", "diff": "+x = 1\n+y = 2\n"});
+        let (path, lines) = for_call("apply_patch", &create, None).unwrap();
+        assert_eq!(path, "a.py");
+        assert_eq!(texts(&rows(&path, &lines).0), ["  1 +x = 1", "  2 +y = 2"]);
+        let update =
+            json!({"type": "update_file", "path": "a.py", "diff": "@@\n x = 1\n-y = 2\n+y = 3\n"});
+        let (_, lines) = for_call("apply_patch", &update, Some("x = 1\ny = 2\n")).unwrap();
+        assert_eq!(
+            texts(&rows("a.py", &lines).0),
+            ["    x = 1", "   -y = 2", "   +y = 3"]
+        );
+    }
+}

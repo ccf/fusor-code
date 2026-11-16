@@ -1,8 +1,9 @@
 //! The conversation as it is shown: rows finished and waiting to go into the terminal's
-//! scrollback, the streaming tail of the lead's answer, and the tool calls still running.
+//! scrollback and the streaming tail of the lead's answer.
 
 use std::path::Path;
 
+use ratatui::style::Style;
 use serde_json::Value;
 
 /// What a row is, which sets how it is drawn.
@@ -16,6 +17,8 @@ pub enum Kind {
     ToolOk,
     /// A finished tool call that failed or was denied.
     ToolErr,
+    /// A tool call's output or diff, under its row.
+    Output,
     /// Something Fusor says, such as how the session ended.
     Note,
     /// An approval prompt written out in full.
@@ -28,13 +31,25 @@ pub enum Kind {
 pub struct Row {
     pub kind: Kind,
     pub text: String,
+    /// The text in styled pieces, drawn in place of the kind's one style; empty for most.
+    pub spans: Vec<(Style, String)>,
 }
 
 impl Row {
-    fn new(kind: Kind, text: impl Into<String>) -> Self {
+    pub fn new(kind: Kind, text: impl Into<String>) -> Self {
         Self {
             kind,
             text: text.into(),
+            spans: Vec::new(),
+        }
+    }
+
+    /// A row drawn in styled pieces, such as a highlighted diff line.
+    pub fn styled(kind: Kind, spans: Vec<(Style, String)>) -> Self {
+        Self {
+            kind,
+            text: spans.iter().map(|(_, t)| t.as_str()).collect(),
+            spans,
         }
     }
 }
@@ -46,8 +61,6 @@ pub struct Transcript {
     /// Finished rows not yet written to the scrollback.
     pending: Vec<Row>,
     tail: String,
-    /// Tool calls shown as running: id and label.
-    running: Vec<(String, String)>,
     /// Whether anything was committed yet, so the first message has no blank row above it.
     started: bool,
     /// Rows of the answer committed since the current request was sent, which a retry of the
@@ -117,26 +130,12 @@ impl Transcript {
         self.finish_tail();
     }
 
-    /// A tool call started: shown running in the live region until its result.
-    pub fn tool_call(&mut self, id: &str, label: String) {
+    /// Rows from elsewhere, such as a finished tool call's, committed after the tail.
+    pub fn rows(&mut self, rows: Vec<Row>) {
         self.finish_tail();
-        self.running.push((id.to_owned(), label));
-    }
-
-    /// A tool call's result: its row is committed with a mark, and for a failure the first
-    /// line of why.
-    pub fn tool_result(&mut self, id: &str, is_error: bool, content: &str) {
-        let label = match self.running.iter().position(|(i, _)| i == id) {
-            Some(n) => self.running.remove(n).1,
-            None => return,
-        };
-        let row = if is_error {
-            let why = content.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-            Row::new(Kind::ToolErr, format!("✗ {label} — {}", why.trim()))
-        } else {
-            Row::new(Kind::ToolOk, format!("✓ {label}"))
-        };
-        self.push(row);
+        for r in rows {
+            self.push(r);
+        }
     }
 
     /// The person interrupted the lead. Lines of an answer cut short are already in the
@@ -174,15 +173,9 @@ impl Transcript {
         }
     }
 
-    /// Commits everything still live: the tail, and running tool calls as unfinished.
+    /// Commits the tail.
     pub fn finish(&mut self) {
         self.finish_tail();
-        for (_, label) in std::mem::take(&mut self.running) {
-            self.push(Row::new(
-                Kind::ToolErr,
-                format!("· {label} (did not finish)"),
-            ));
-        }
     }
 
     /// The finished rows not yet written, oldest first.
@@ -193,11 +186,6 @@ impl Transcript {
     /// The unfinished last line of the answer.
     pub fn tail(&self) -> &str {
         &self.tail
-    }
-
-    /// The labels of the tool calls still running, oldest first.
-    pub fn running(&self) -> impl Iterator<Item = &str> {
-        self.running.iter().map(|(_, l)| l.as_str())
     }
 
     fn finish_tail(&mut self) {
@@ -232,6 +220,7 @@ pub fn tool_label(name: &str, input: &Value, cwd: &Path) -> String {
         "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => field("file_path")
             .or_else(|| field("notebook_path"))
             .map(|p| relative(p, cwd)),
+        "apply_patch" => field("path").map(|p| relative(p, cwd)),
         "Bash" => field("command").map(|c| c.lines().next().unwrap_or("").to_owned()),
         "Glob" | "Grep" => field("pattern").map(str::to_owned),
         "WebFetch" => field("url").map(str::to_owned),

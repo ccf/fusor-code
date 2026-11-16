@@ -65,7 +65,7 @@ pub fn render(app: &App, frame: &mut Frame) {
     // Above the editor: the running tool calls, the tail of the answer, then any notice,
     // bottom-aligned so the newest is nearest the editor.
     let mut lines: Vec<Line> = Vec::new();
-    for label in app.transcript.running() {
+    for label in app.tools.running() {
         lines.push(Line::styled(
             format!("⋯ {label}"),
             Style::new().fg(Color::Yellow),
@@ -195,6 +195,13 @@ fn prompt_body(app: &App, width: u16) -> Option<Vec<Line<'static>>> {
         Style::new().add_modifier(Modifier::DIM),
         &mut out,
     );
+    if crate::diff::has_diff(&req.tool) {
+        indented(
+            "the change is shown above",
+            Style::new().add_modifier(Modifier::DIM),
+            &mut out,
+        );
+    }
     Some(out)
 }
 
@@ -294,6 +301,10 @@ fn render_prompt(app: &App, frame: &mut Frame, area: Rect) {
 pub fn row_lines(rows: &[Row], width: u16) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     for r in rows {
+        if !r.spans.is_empty() {
+            out.extend(wrap_spans(&r.spans, width));
+            continue;
+        }
         let style = style(r.kind);
         let wrapped = wrap(&r.text, width);
         if wrapped.is_empty() {
@@ -326,7 +337,7 @@ fn style(kind: Kind) -> Style {
         Kind::Assistant | Kind::Blank => Style::new(),
         Kind::ToolOk => Style::new().fg(Color::Green),
         Kind::ToolErr => Style::new().fg(Color::Red),
-        Kind::Note => Style::new().add_modifier(Modifier::DIM),
+        Kind::Note | Kind::Output => Style::new().add_modifier(Modifier::DIM),
         Kind::Prompt => Style::new().fg(Color::Yellow),
     }
 }
@@ -356,6 +367,39 @@ pub fn wrap(text: &str, width: u16) -> Vec<String> {
     out
 }
 
+/// Styled pieces as terminal lines of at most `width` columns, each piece keeping its
+/// style across a break; tabs and control characters as in [`wrap`].
+fn wrap_spans(spans: &[(Style, String)], width: u16) -> Vec<Line<'static>> {
+    let width = usize::from(width.max(1));
+    let mut out = Vec::new();
+    let mut line: Vec<Span<'static>> = Vec::new();
+    let mut used = 0;
+    for (style, text) in spans {
+        let mut piece = String::new();
+        for c in text
+            .replace('\t', "    ")
+            .chars()
+            .filter(|c| !c.is_control())
+        {
+            let w = c.width().unwrap_or(0);
+            if used + w > width && used > 0 {
+                if !piece.is_empty() {
+                    line.push(Span::styled(std::mem::take(&mut piece), *style));
+                }
+                out.push(Line::from(std::mem::take(&mut line)));
+                used = 0;
+            }
+            piece.push(c);
+            used += w;
+        }
+        if !piece.is_empty() {
+            line.push(Span::styled(piece, *style));
+        }
+    }
+    out.push(Line::from(line));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,6 +411,16 @@ mod tests {
         assert_eq!(wrap("a\nb", 4), ["a", "b"]);
         assert_eq!(wrap("\tx", 8), ["    x"]);
     }
+    #[test]
+    fn styled_rows_wrap_and_keep_their_styles() {
+        let red = Style::new().fg(Color::Red);
+        let lines = wrap_spans(&[(red, "abc".into()), (Style::new(), "def".into())], 4);
+        let text: Vec<String> = lines.iter().map(ToString::to_string).collect();
+        assert_eq!(text, ["abcd", "ef"]);
+        assert_eq!(lines[0].spans[0].style, red);
+        assert_eq!(lines[1].spans[0].style, Style::new());
+    }
+
     #[test]
     fn wide_text_scrolls_by_its_width() {
         // 40 wide chars are 80 columns: in 20 columns the cursor at the end stays in view.

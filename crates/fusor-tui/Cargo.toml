@@ -20,6 +20,8 @@ ratatui.workspace = true
 unicode-width.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+similar.workspace = true
+syntect.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
 tokio-util.workspace = true
 

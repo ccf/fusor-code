@@ -1544,13 +1544,31 @@ impl Session {
             input: input.clone(),
             decision: decision.clone(),
         })?;
+        // Read only for a live view, and only for a call that may run.
+        let before = (self.live.is_some() && !matches!(decision, Decision::Deny { .. }))
+            .then(|| self.file_before(name, input))
+            .flatten();
         self.show(LiveEvent::ToolCall {
             id: id.to_owned(),
             name: name.to_owned(),
             input: input.clone(),
             decision,
+            before,
         });
         Ok(())
+    }
+
+    /// The text of the file a file-changing call acts on, read before it runs, so a live
+    /// view can show what the call changed.
+    fn file_before(&self, name: &str, input: &Value) -> Option<String> {
+        let key = match name {
+            "Write" | "Edit" => "file_path",
+            "apply_patch" => "path",
+            _ => return None,
+        };
+        let p = input.get(key).and_then(Value::as_str)?;
+        let path = guard(&self.ctx.cwd).join(p);
+        std::fs::read_to_string(path).ok()
     }
 
     /// Redacts `message`, then logs it as sent and appends it to history. Every text and

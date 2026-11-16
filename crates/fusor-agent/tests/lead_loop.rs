@@ -1581,7 +1581,7 @@ async fn live_events_stream_text_then_tool_then_turn_done() {
         ]
     );
     assert!(
-        matches!(&evs[6], LiveEvent::ToolCall { id, name, input, decision: Decision::Allow }
+        matches!(&evs[6], LiveEvent::ToolCall { id, name, input, decision: Decision::Allow, before: None }
             if id == "t1" && name == "Read" && *input == read),
         "{:?}",
         evs[6]
