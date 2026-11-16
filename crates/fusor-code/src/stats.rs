@@ -59,8 +59,9 @@ impl Tally {
 /// The tools that change files, whose failures `fusor stats` counts per model.
 const EDIT_TOOLS: [&str; 3] = ["Edit", "Write", "apply_patch"];
 
-/// A model's calls of the [`EDIT_TOOLS`] that the policy let run, and how many of them
-/// returned an error, such as a patch whose context did not match.
+/// A model's calls of the [`EDIT_TOOLS`] that ran, neither denied by the policy nor refused
+/// at an approval prompt, and how many of them returned an error, such as a patch whose
+/// context did not match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct EditCount {
     pub calls: u32,
@@ -159,11 +160,22 @@ impl Summary {
                     s.edits.entry(key.clone()).or_default().calls += 1;
                     pending.insert(id.clone(), key);
                 }
-                LogEvent::ToolResult { id, is_error, .. } => {
+                LogEvent::ToolResult {
+                    id,
+                    is_error,
+                    content,
+                    ..
+                } => {
+                    // An ask that was refused never ran: it is not an edit call at all.
                     if let Some(key) = pending.remove(id)
                         && *is_error
                     {
-                        s.edits.entry(key).or_default().failures += 1;
+                        let e = s.edits.entry(key).or_default();
+                        if fusor_agent::refused(content) {
+                            e.calls = e.calls.saturating_sub(1);
+                        } else {
+                            e.failures += 1;
+                        }
                     }
                 }
                 LogEvent::SessionStarted { meta } => requested = Some(meta.model.clone()),

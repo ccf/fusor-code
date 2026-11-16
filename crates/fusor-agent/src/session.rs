@@ -1689,14 +1689,34 @@ fn strictest(decisions: impl Iterator<Item = Decision>) -> Decision {
     ask.unwrap_or(Decision::Allow)
 }
 
+/// What an ask refused for want of anyone to answer it returns.
+const NOBODY_CAN_APPROVE: &str = "not run: nobody can approve this now";
+/// How a refused ask's result begins, one per source that answers.
+const REFUSED_BY: [&str; 3] = [
+    "denied by the user",
+    "denied by the reviewer",
+    "denied up front",
+];
+
+/// Whether a tool result is the refusal of an ask: the call never ran, so `fusor stats`
+/// counts it as neither a call nor a failure. The log records the answer only as this text.
+pub fn refused(content: &str) -> bool {
+    content.starts_with(NOBODY_CAN_APPROVE)
+        || REFUSED_BY.iter().any(|who| {
+            content
+                .strip_prefix(who)
+                .is_some_and(|rest| rest.starts_with(';') || rest.starts_with(':'))
+        })
+}
+
 fn refusal(source: AnswerSource, comment: Option<String>) -> String {
     let who = match source {
         AnswerSource::Unavailable => {
-            return "not run: nobody can approve this now; do not retry this command".to_owned();
+            return format!("{NOBODY_CAN_APPROVE}; do not retry this command");
         }
-        AnswerSource::User => "denied by the user",
-        AnswerSource::Reviewer => "denied by the reviewer",
-        AnswerSource::UpFront => "denied up front",
+        AnswerSource::User => REFUSED_BY[0],
+        AnswerSource::Reviewer => REFUSED_BY[1],
+        AnswerSource::UpFront => REFUSED_BY[2],
     };
     match comment {
         Some(c) => format!("{who}: {c}; do not retry this command"),
@@ -1858,6 +1878,18 @@ mod tests {
             refusal(AnswerSource::Unavailable, c()),
             "not run: nobody can approve this now; do not retry this command"
         );
+        // `fusor stats` reads every refusal back as one.
+        for source in [
+            AnswerSource::User,
+            AnswerSource::Reviewer,
+            AnswerSource::UpFront,
+            AnswerSource::Unavailable,
+        ] {
+            assert!(refused(&refusal(source, c())), "{source:?}");
+            assert!(refused(&refusal(source, None)), "{source:?}");
+        }
+        assert!(!refused("old_string not found"));
+        assert!(!refused("denied by the userland tool"));
     }
 
     #[test]

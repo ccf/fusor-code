@@ -1327,3 +1327,71 @@ fn stats_count_edit_failures_per_model() {
     assert!(text.contains("openai:gpt-6-luna: 1 of 3"), "{text}");
     assert!(text.contains("anthropic:claude-opus-5-5: 1 of 2"), "{text}");
 }
+
+#[test]
+fn stats_do_not_count_refused_edits() {
+    use fusor_protocol::Decision;
+    // A lead whose edits asked first: the person refused one, nobody could answer another,
+    // one was approved and failed and one was approved and ran. A refused call never ran, so
+    // it is neither an edit call nor a failed edit.
+    let env = Env::new();
+    let store = Arc::new(SessionStore::open(&env.fusor_dir()).unwrap());
+    let t0: DateTime<Utc> = "2026-11-01T10:00:00Z".parse().unwrap();
+    let at = |s: i64| t0 + Duration::seconds(s);
+    let meta = meta_for("claude-opus-5-5", None, t0);
+    let (lead, lock) = store.create_session(&meta).unwrap();
+    drop(lock);
+    let lead = lead.to_string();
+    let ask = || Decision::Ask {
+        reason: "edit".into(),
+        class: Default::default(),
+    };
+    let mut records = vec![priced(at(10), "claude-opus-5-5", "0.010")];
+    for (i, (content, is_error)) in [
+        ("denied by the user; do not retry this command", true),
+        (
+            "denied by the user: not that file; do not retry this command",
+            true,
+        ),
+        (
+            "not run: nobody can approve this now; do not retry this command",
+            true,
+        ),
+        ("old_string not found", true),
+        ("ok", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("e{i}");
+        let ts = at(11 + i as i64);
+        records.push((
+            ts,
+            LogEvent::ToolCall {
+                id: id.clone(),
+                name: "Edit".into(),
+                input: json!({}),
+                decision: ask(),
+            },
+        ));
+        records.push((
+            ts,
+            LogEvent::ToolResult {
+                id,
+                content: content.into(),
+                pointer: None,
+                is_error,
+                duration_ms: 1,
+            },
+        ));
+    }
+    write_records(&env, &lead, &meta, records);
+
+    let v = stats_of(&env, &lead);
+    let claude = &v["models"]["anthropic:claude-opus-5-5"];
+    assert_eq!(
+        (&claude["edit_calls"], &claude["edit_failures"]),
+        (&json!(2), &json!(1)),
+        "{v:#}"
+    );
+}
