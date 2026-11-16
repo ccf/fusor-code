@@ -10,6 +10,7 @@ mod commands;
 mod diff;
 mod editor;
 mod highlight;
+mod landings;
 mod markdown;
 mod panel;
 mod render;
@@ -205,6 +206,8 @@ struct Chat<B: Backend> {
     watcher: Option<Watcher>,
     /// The supervisor, which ends the run when the session ends.
     sup: Option<Arc<Supervisor>>,
+    /// The person's resolves of held landings, when the session delegates.
+    landings: Option<landings::Driver>,
     live: mpsc::UnboundedReceiver<LiveEvent>,
     /// The approval requests, shown as prompts.
     requests: Option<Requests>,
@@ -324,6 +327,7 @@ impl<B: Backend> Chat<B> {
             term,
             height,
             watcher,
+            landings: sup.clone().map(landings::Driver::new),
             sup,
             live,
             requests,
@@ -341,11 +345,27 @@ impl<B: Backend> Chat<B> {
             let (rows, notes) = w.poll();
             self.app.on_tasks(rows, notes);
         }
+        if let Some(d) = &self.landings {
+            self.app.on_landings(d.list());
+        }
+    }
+
+    /// A resolve of a held landing finished: its outcome, then the landings as they are now.
+    fn on_resolved(&mut self, done: landings::Resolved) {
+        self.app.on_resolved(&done);
+        self.poll_tasks();
     }
 
     fn on_event(&mut self, ev: Event) {
         match ev {
-            Event::Key(k) => self.app.on_key(k),
+            Event::Key(k) => {
+                self.app.on_key(k);
+                if let Some(d) = &self.landings
+                    && let Some(r) = self.app.landings.take_request()
+                {
+                    d.start(r);
+                }
+            }
             Event::Paste(text) => self.app.on_paste(&text),
             _ => {}
         }
@@ -442,6 +462,10 @@ impl<B: Backend> Chat<B> {
                     dirty |= self.app.lift_guard(std::time::Instant::now());
                 }
                 _ = second.tick(), if self.app.tools.is_running() => dirty = true,
+                Some(done) = next_resolved(&mut self.landings) => {
+                    self.on_resolved(done);
+                    dirty = true;
+                }
                 _ = tasks.tick(), if self.watcher.is_some() => {
                     self.poll_tasks();
                     dirty = true;
@@ -538,6 +562,14 @@ impl<B: Backend> Chat<B> {
             report: None,
             cleared: self.app.cleared,
         }
+    }
+}
+
+/// The next resolve of a held landing to finish, or never without delegation.
+async fn next_resolved(d: &mut Option<landings::Driver>) -> Option<landings::Resolved> {
+    match d {
+        Some(d) => d.next().await,
+        None => std::future::pending().await,
     }
 }
 

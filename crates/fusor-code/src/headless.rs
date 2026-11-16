@@ -19,8 +19,7 @@ use fusor_config::{ConfigPaths, MergedSettings, StdFs, TrustState, load_settings
 use fusor_git::fusorignore::SessionIgnore;
 use fusor_git::{BorrowerFactory, CheckoutFactory, GitError, HarnessRepo, TasksRoot, UserRepo};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
-use fusor_protocol::journal::{HoldReason, LandMode, NotLanded};
-use fusor_protocol::task::Flag;
+use fusor_protocol::journal::LandMode;
 use fusor_protocol::{CacheTtl, Effort, ModelRef, ProviderId, SessionMeta};
 use fusor_provider::models::{Chosen, ModelRefError, choose_ref, openrouter_claude, opusplan_note};
 use fusor_provider::pairing::{NoPairing, default_pairing};
@@ -29,6 +28,7 @@ use fusor_provider::retry::SystemClock;
 use fusor_provider::{MissingProvider, Providers};
 use fusor_secrets::Scanner;
 use fusor_store::{SessionId, SessionStore, StoreError};
+use fusor_supervisor::events::{hold_reason, not_landed};
 use fusor_supervisor::landing::{self, LandingState, PendingMerge};
 use fusor_supervisor::profile::{self, LevelName, Profile};
 use fusor_supervisor::queue::QueueDeps;
@@ -808,16 +808,6 @@ pub(crate) fn reconcile_notes(r: &ReconcileReport) -> Vec<String> {
     out
 }
 
-/// Why a run did not land what it merged.
-fn not_landed(why: Option<NotLanded>) -> &'static str {
-    match why {
-        Some(NotLanded::FinalGatesFailed) => "its run's final gates failed",
-        Some(NotLanded::FinalRefused) => "its run's final landing was refused",
-        Some(NotLanded::Interrupted) => "its run was interrupted",
-        None => "its run ended before landing it",
-    }
-}
-
 async fn drive(launch: Launch, format: OutputFormat) -> u8 {
     let Launch {
         deps,
@@ -1023,35 +1013,6 @@ fn report_notes(
         ));
     }
     out
-}
-
-/// Why a landing is held, in a few words. Paths are quoted, since a sidekick chose them.
-fn hold_reason(h: &HoldReason) -> String {
-    match h {
-        HoldReason::Flagged(flags) => {
-            let f: Vec<String> = flags.iter().map(flag_text).collect();
-            format!("flagged: {}", f.join(", "))
-        }
-        HoldReason::GateOverride => "a gate failure was overridden".into(),
-        HoldReason::TreeMoved { paths, .. } => format!("the tree changed under it at {paths:?}"),
-        HoldReason::WriteFailed { error, .. } => format!("a write failed: {error}"),
-        HoldReason::SnapshotFailed { reason } => format!("its snapshot failed: {reason}"),
-        HoldReason::BranchChanged { .. } => "the branch changed".into(),
-        HoldReason::Requested => "--land hold".into(),
-        HoldReason::Reconciled {
-            not_landed: why, ..
-        } => format!("finished by reconcile; {}", not_landed(*why)),
-    }
-}
-
-/// A flag's kind, and its path when it has one.
-fn flag_text(f: &Flag) -> String {
-    let v = serde_json::to_value(f).unwrap_or_default();
-    let kind = v["kind"].as_str().unwrap_or("flag").to_owned();
-    match v.get("path").and_then(serde_json::Value::as_str) {
-        Some(p) => format!("{kind} {p:?}"),
-        None => kind,
-    }
 }
 
 /// The run's summary from its logs, the lead's and its sidekicks'. If the lead's log cannot

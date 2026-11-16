@@ -295,18 +295,18 @@ fn git(home: &Path, dir: &Path, args: &[&str]) {
 }
 
 /// A user repo with one commit, its harness repo and a session store.
-struct Fx {
-    _tmp: TempDir,
-    home: PathBuf,
-    fusor: PathBuf,
-    user: PathBuf,
-    tasks: PathBuf,
-    store: Arc<fusor_store::SessionStore>,
-    harness: Arc<HarnessRepo>,
-    repo: UserRepo,
+pub(crate) struct Fx {
+    pub(crate) _tmp: TempDir,
+    pub(crate) home: PathBuf,
+    pub(crate) fusor: PathBuf,
+    pub(crate) user: PathBuf,
+    pub(crate) tasks: PathBuf,
+    pub(crate) store: Arc<fusor_store::SessionStore>,
+    pub(crate) harness: Arc<HarnessRepo>,
+    pub(crate) repo: UserRepo,
 }
 
-fn fixture() -> Fx {
+pub(crate) fn fixture() -> Fx {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let (home, fusor, user, tasks) = (
@@ -414,7 +414,7 @@ fn lead_cfg(delegation: bool) -> LeadConfig {
     }
 }
 
-fn call(id: &str, name: &str, input: Value) -> Result<ScriptedTurn, ProviderError> {
+pub(crate) fn call(id: &str, name: &str, input: Value) -> Result<ScriptedTurn, ProviderError> {
     turn(
         vec![ContentBlock::ToolUse {
             id: id.into(),
@@ -426,11 +426,11 @@ fn call(id: &str, name: &str, input: Value) -> Result<ScriptedTurn, ProviderErro
     )
 }
 
-fn report(notes: &str) -> Value {
+pub(crate) fn report(notes: &str) -> Value {
     json!({"claimed_status": "done", "findings": [], "open_questions": [], "notes": notes})
 }
 
-fn brief(kind: TaskKind, goal: &str, acceptance: &[&str]) -> TaskBrief {
+pub(crate) fn brief(kind: TaskKind, goal: &str, acceptance: &[&str]) -> TaskBrief {
     TaskBrief {
         kind,
         goal: goal.into(),
@@ -454,7 +454,7 @@ fn brief(kind: TaskKind, goal: &str, acceptance: &[&str]) -> TaskBrief {
 }
 
 /// The lead's calls that plan step s1 and delegate `b` on it.
-fn delegate(b: &TaskBrief) -> Vec<Result<ScriptedTurn, ProviderError>> {
+pub(crate) fn delegate(b: &TaskBrief) -> Vec<Result<ScriptedTurn, ProviderError>> {
     vec![
         call("p1", "Plan", json!({"action": "add", "text": "the step"})),
         call(
@@ -468,7 +468,7 @@ fn delegate(b: &TaskBrief) -> Vec<Result<ScriptedTurn, ProviderError>> {
 /// The chat's launch with delegation on, as `fusor`'s interactive launch builds it: one
 /// approver for the lead's and the supervisor's asks, the supervisor's inbox and tools.
 /// `sup_scanner` is the supervisor's; the app's has none, so only the supervisor refuses.
-async fn delegating(
+pub(crate) async fn delegating(
     fx: &Fx,
     lead: Arc<dyn Provider>,
     sidekick: Arc<dyn Provider>,
@@ -609,7 +609,7 @@ async fn delegating(
     (l, sup)
 }
 
-fn key(code: KeyCode) -> Event {
+pub(crate) fn key(code: KeyCode) -> Event {
     Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
 }
 
@@ -631,7 +631,7 @@ fn request_text(r: &ModelRequest) -> String {
     out
 }
 
-fn journal(fx: &Fx, sup: &Supervisor) -> Vec<JournalEntry> {
+pub(crate) fn journal(fx: &Fx, sup: &Supervisor) -> Vec<JournalEntry> {
     fx.store
         .read_journal(&sup.session_id().parse().unwrap())
         .unwrap()

@@ -34,7 +34,7 @@ pub struct Controls {
 }
 
 /// The commands, each with what it does, as `/help` and the popup list them.
-pub const COMMANDS: [(&str, &str); 10] = [
+pub const COMMANDS: [(&str, &str); 11] = [
     ("/help", "list the commands"),
     (
         "/model",
@@ -47,6 +47,7 @@ pub const COMMANDS: [(&str, &str); 10] = [
     ("/cost", "what the session has spent so far, per model"),
     ("/stats", "this session's usage and cost per model"),
     ("/status", "model, context, spend, mode and where code goes"),
+    ("/land", "list the landings, and why any is held"),
     ("/clear", "end this session and start a new one"),
     ("/compact", "not available in this build"),
     ("/sandbox", "not available in this build"),
@@ -107,6 +108,7 @@ pub fn run(app: &mut App, line: &str) {
         "/cost" => cost(app),
         "/stats" => stats(app),
         "/status" => status(app),
+        "/land" => land(app),
         "/clear" => clear(app),
         "/compact" => app.transcript.aside_note(
             "/compact is not available in this build: the conversation compacts by itself \
@@ -296,6 +298,17 @@ fn status(app: &mut App) {
         "code goes to: {}",
         (ctl.text.destinations)(&ctl.model, ctl.sidekick.as_ref())
     ));
+    notes(app, &lines);
+}
+
+/// `/land`: every landing with its state and the reasons it is held; rows put off with `l`
+/// come back.
+fn land(app: &mut App) {
+    let lines = if app.delegating {
+        app.landings.list_lines()
+    } else {
+        vec!["delegation is off: this session has no landings".into()]
+    };
     notes(app, &lines);
 }
 

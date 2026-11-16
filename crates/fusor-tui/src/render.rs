@@ -126,6 +126,12 @@ pub fn render(app: &App, frame: &mut Frame) {
             lines.push(Line::styled(l, Style::new().fg(Color::Red)));
         }
     }
+    // A held landing's prompt row, under the rest and above the command popup.
+    if let Some(r) = app.landings.row() {
+        for l in wrap(&r, content.width) {
+            lines.push(Line::styled(l, Style::new().fg(Color::Yellow)));
+        }
+    }
     // The commands that complete what is typed, nearest the editor.
     for (name, what) in app.popup() {
         let what = format!(" {what}");

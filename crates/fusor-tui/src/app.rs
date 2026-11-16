@@ -88,6 +88,8 @@ pub struct App {
     pub delegating: bool,
     /// The delegated tasks, one row each.
     pub panel: crate::panel::Panel,
+    /// The session's landings, a held one as a prompt row.
+    pub landings: crate::landings::LandingView,
     scanner: Option<Arc<Scanner>>,
     user: mpsc::UnboundedSender<UserInput>,
     cwd: PathBuf,
@@ -128,6 +130,7 @@ impl App {
             bell: false,
             delegating: false,
             panel: crate::panel::Panel::default(),
+            landings: crate::landings::LandingView::default(),
             scanner,
             user,
             cwd,
@@ -160,6 +163,15 @@ impl App {
         if self.approvals.current().is_some() {
             self.prompt_key(key, ctrl);
             return;
+        }
+        if !ctrl && self.landings.takes_keys(self.editor.is_empty(), now) {
+            let (took, lines) = self.landings.on_key(key);
+            for l in &lines {
+                self.transcript.aside_note(l);
+            }
+            if took {
+                return;
+            }
         }
         if self.notice.as_deref() == Some(QUIT_AGAIN) {
             self.notice = None;
@@ -287,6 +299,22 @@ impl App {
         {
             self.bell = true;
         }
+    }
+
+    /// The session's landings as they are now. The bell rings when a held one's row appears
+    /// while the person is away from the keys.
+    pub fn on_landings(&mut self, list: Vec<fusor_supervisor::landing::LandingInfo>) {
+        if self.landings.update(list, self.last_key)
+            && quiet_long_enough(self.last_key, Instant::now())
+        {
+            self.bell = true;
+        }
+    }
+
+    /// A resolve of a held landing finished: the transcript says how.
+    pub fn on_resolved(&mut self, done: &crate::landings::Resolved) {
+        let line = self.landings.resolved(done);
+        self.transcript.aside_note(&line);
     }
 
     /// An approval request: queued, and shown when it is the oldest. The bell rings when a
@@ -696,6 +724,7 @@ impl App {
         let back = |t: Instant| t.checked_sub(PAUSE).unwrap_or(t);
         self.last_key = self.last_key.map(back);
         self.guard = self.guard.map(back);
+        self.landings.pause();
     }
 
     /// As if the person had been away from the keys long enough for the bell.
