@@ -18,6 +18,9 @@ pub const LIVE_HEIGHT: u16 = 7;
 
 const PROMPT: &str = "› ";
 
+/// The most rows the editor takes; a longer message scrolls to keep the cursor's line shown.
+const EDITOR_ROWS: usize = 3;
+
 /// Draws the live region into `frame`'s whole area.
 pub fn render(app: &App, frame: &mut Frame) {
     let area = frame.area();
@@ -29,13 +32,18 @@ pub fn render(app: &App, frame: &mut Frame) {
         height: 1,
         ..area
     };
+    let text_lines: Vec<&str> = app.editor.text().split('\n').collect();
+    let editor_rows = text_lines
+        .len()
+        .min(EDITOR_ROWS)
+        .min(usize::from(area.height - 1));
     let editor = Rect {
-        y: status.y - 1,
-        height: 1,
+        y: status.y - u16::try_from(editor_rows).unwrap_or(1),
+        height: u16::try_from(editor_rows).unwrap_or(1),
         ..area
     };
     let content = Rect {
-        height: area.height - 2,
+        height: editor.y - area.y,
         ..area
     };
     if app.approvals.current().is_some() {
@@ -66,6 +74,15 @@ pub fn render(app: &App, frame: &mut Frame) {
     for l in wrap(app.transcript.tail(), content.width) {
         lines.push(Line::raw(l));
     }
+    // Sent while the lead works, and not yet taken by it.
+    for q in app.queued() {
+        for l in wrap(
+            &format!("queued: {}", q.replace('\n', " ↵ ")),
+            content.width,
+        ) {
+            lines.push(Line::styled(l, Style::new().add_modifier(Modifier::DIM)));
+        }
+    }
     if let Some(n) = &app.notice {
         for l in wrap(n, content.width) {
             lines.push(Line::styled(l, Style::new().fg(Color::Red)));
@@ -83,25 +100,35 @@ pub fn render(app: &App, frame: &mut Frame) {
         frame.buffer_mut(),
     );
 
-    // The editor, scrolled sideways to keep the cursor in view.
-    // A newline in the editor (from a paste) shows as a mark, keeping the editor on one row.
-    let text: Vec<char> = app
-        .editor
-        .text()
-        .chars()
-        .map(|c| if c == '\n' { '↵' } else { c })
-        .collect();
-    let (visible, before) = scrolled(&text, app.editor.cursor(), editor.width, PROMPT.len());
-    let line = Line::from(vec![
-        Span::styled(
-            PROMPT,
-            Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(visible),
-    ]);
-    frame.render_widget(line, editor);
-    let x = editor.x + u16::try_from(2 + before).unwrap_or(editor.width - 1);
-    frame.set_cursor_position(Position::new(x.min(editor.right() - 1), editor.y));
+    // The editor: a row per line, up to a few, scrolled to keep the cursor's line in view
+    // and that line scrolled sideways to keep the cursor in view.
+    let (at_line, at_col) = app.editor.line_col();
+    let first = (at_line + 1).saturating_sub(editor_rows);
+    for (row, i) in (first..first + editor_rows).enumerate() {
+        let text: Vec<char> = text_lines[i].chars().collect();
+        let col = if i == at_line { at_col } else { 0 };
+        let (visible, before) = scrolled(&text, col, editor.width, PROMPT.len());
+        let label = if i == 0 { PROMPT } else { "  " };
+        let y = editor.y + u16::try_from(row).unwrap_or(0);
+        frame.render_widget(
+            Line::from(vec![
+                Span::styled(
+                    label,
+                    Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(visible),
+            ]),
+            Rect {
+                y,
+                height: 1,
+                ..editor
+            },
+        );
+        if i == at_line {
+            let x = editor.x + u16::try_from(2 + before).unwrap_or(editor.width - 1);
+            frame.set_cursor_position(Position::new(x.min(editor.right() - 1), y));
+        }
+    }
 
     frame.render_widget(
         Line::styled(app.status_line(), Style::new().add_modifier(Modifier::DIM)),
@@ -110,15 +137,27 @@ pub fn render(app: &App, frame: &mut Frame) {
 }
 
 /// One row's text after a `label` columns wide, scrolled sideways to keep `cursor` in view in
-/// `width` columns: the text shown, and the cursor's column within it.
+/// `width` columns: the text shown, and the cursor's column within it. Measured in display
+/// columns, so wide text scrolls as far as it must.
 fn scrolled(text: &[char], cursor: usize, width: u16, label: usize) -> (String, usize) {
-    let room = usize::from(width).saturating_sub(label + 1).max(1);
-    let start = cursor.saturating_sub(room);
-    let visible = text[start..].iter().take(room + 1).collect();
-    let before = text[start..cursor]
+    let cols = |c: &char| c.width().unwrap_or(0);
+    let avail = usize::from(width).saturating_sub(label).max(1);
+    // The cursor's own cell is kept free at the right edge.
+    let room = avail.saturating_sub(1).max(1);
+    let mut start = cursor;
+    let mut before = 0;
+    while start > 0 && before + cols(&text[start - 1]) <= room {
+        start -= 1;
+        before += cols(&text[start]);
+    }
+    let mut used = 0;
+    let visible = text[start..]
         .iter()
-        .map(|c| c.width().unwrap_or(0))
-        .sum();
+        .take_while(|c| {
+            used += cols(c);
+            used <= avail
+        })
+        .collect();
     (visible, before)
 }
 
@@ -159,10 +198,18 @@ fn prompt_body(app: &App, width: u16) -> Option<Vec<Line<'static>>> {
     Some(out)
 }
 
-/// Whether the prompt on screen, with its answer line, fits in `rows` rows at `width`. True
-/// without a prompt.
+/// Whether the prompt on screen, with any notice under it and its answer line, fits in `rows`
+/// rows at `width`. True without a prompt.
 pub fn prompt_fits(app: &App, width: u16, rows: u16) -> bool {
-    prompt_body(app, width).is_none_or(|b| b.len() < usize::from(rows))
+    prompt_body(app, width)
+        .is_none_or(|b| b.len() + notice_lines(app, width).len() < usize::from(rows))
+}
+
+/// The notice's rows at `width`.
+fn notice_lines(app: &App, width: u16) -> Vec<String> {
+    app.notice
+        .as_deref()
+        .map_or_else(Vec::new, |n| wrap(n, width))
 }
 
 /// The prompt on screen in `area`, bottom-aligned, its answer line last. One too tall for it
@@ -171,18 +218,19 @@ fn render_prompt(app: &App, frame: &mut Frame, area: Rect) {
     let Some(mut lines) = prompt_body(app, area.width) else {
         return;
     };
-    if lines.len() >= usize::from(area.height) {
+    // Why the comment was not sent, while the prompt stays open; never so long that it pushes
+    // out the heading.
+    let mut notice = notice_lines(app, area.width);
+    notice.truncate(usize::from(area.height).saturating_sub(3));
+    if !prompt_fits(app, area.width, area.height) {
         lines.truncate(1);
         lines.push(Line::styled(
             "  (shown in full above)",
             Style::new().add_modifier(Modifier::DIM),
         ));
     }
-    // Why the comment was not sent, while the prompt stays open.
-    if let Some(n) = &app.notice {
-        for l in wrap(n, area.width) {
-            lines.push(Line::styled(l, Style::new().fg(Color::Red)));
-        }
+    for l in notice {
+        lines.push(Line::styled(l, Style::new().fg(Color::Red)));
     }
     let mut cursor = None;
     match &app.prompt {
@@ -318,5 +366,18 @@ mod tests {
         assert_eq!(wrap("", 4), Vec::<String>::new());
         assert_eq!(wrap("a\nb", 4), ["a", "b"]);
         assert_eq!(wrap("\tx", 8), ["    x"]);
+    }
+    #[test]
+    fn wide_text_scrolls_by_its_width() {
+        // 40 wide chars are 80 columns: in 20 columns the cursor at the end stays in view.
+        let text: Vec<char> = "漢".repeat(40).chars().collect();
+        let (visible, before) = scrolled(&text, 40, 20, 2);
+        let cols: usize = visible.chars().map(|c| c.width().unwrap_or(0)).sum();
+        assert!(cols <= 18, "{cols} columns: {visible}");
+        assert!(before <= 17, "the cursor is at column {before}");
+        assert_eq!(before, cols, "the cursor follows the last char");
+        // At the start, the text from its first char.
+        let (visible, before) = scrolled(&text, 0, 20, 2);
+        assert_eq!((visible.chars().count(), before), (9, 0));
     }
 }

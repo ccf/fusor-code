@@ -6,23 +6,17 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use fusor_agent::{Answer, Answered, ApprovalRequest, LiveEvent, Pause, check_input};
+use fusor_agent::{
+    Answer, Answered, ApprovalRequest, LiveEvent, Pause, TurnInterrupt, check_input,
+};
 use fusor_protocol::CompactionReason;
 use fusor_secrets::Scanner;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::approvals::{ApprovalQueue, PAUSE, lasting_choice, quiet_long_enough, subject, typing};
-use crate::chat_inbox::UserInput;
-use crate::editor::Editor;
+use crate::chat_inbox::{Steering, UserInput};
+use crate::editor::{Editor, History};
 use crate::transcript::{Transcript, tool_label};
-
-/// What a key asks of the session beyond the app's own state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Action {
-    None,
-    /// Stop the session now: Ctrl+C while it works.
-    Cancel,
-}
 
 /// How far the person is in answering the prompt on screen.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -44,9 +38,23 @@ pub struct App {
     pub notice: Option<String>,
     /// Whether the lead is working on a message.
     pub busy: bool,
-    /// Messages sent while the lead works, which it takes as soon as it stops; shown in the
-    /// transcript then, so they never split its answer.
-    queued: std::collections::VecDeque<String>,
+    /// Messages sent while the lead works, which it takes at its next tool boundary or when
+    /// it stops; shown in the transcript then, so they never split its answer.
+    steer: Arc<Steering>,
+    /// Ends the lead's turn in progress (Ruling T6).
+    interrupt: Arc<TurnInterrupt>,
+    /// An interrupt was asked for and the lead has not stopped yet.
+    pub interrupting: bool,
+    /// A message to send once the interrupt lands: Ctrl+X Ctrl+S while the lead works.
+    send_after: Option<String>,
+    /// Ctrl+X was pressed: Ctrl+S next sends now.
+    chord: bool,
+    /// The first message was sent: it is the session's prompt.
+    started: bool,
+    /// Ctrl+C was pressed on an empty, idle editor: a second one quits.
+    quit_armed: bool,
+    /// The messages sent in this repo, for Up and Down.
+    history: History,
     /// A quit was sent: the session ends at its next stop.
     pub quitting: bool,
     /// The status line's fixed part: model, effort and delegation.
@@ -73,13 +81,23 @@ impl App {
         scanner: Option<Arc<Scanner>>,
         user: mpsc::UnboundedSender<UserInput>,
         cwd: PathBuf,
+        steer: Arc<Steering>,
+        interrupt: Arc<TurnInterrupt>,
+        history: History,
     ) -> Self {
         Self {
             transcript: Transcript::default(),
             editor: Editor::default(),
             notice: None,
             busy: false,
-            queued: Default::default(),
+            steer,
+            interrupt,
+            interrupting: false,
+            send_after: None,
+            chord: false,
+            started: false,
+            quit_armed: false,
+            history,
             quitting: false,
             status,
             approvals: ApprovalQueue::default(),
@@ -93,15 +111,18 @@ impl App {
         }
     }
 
-    pub fn on_key(&mut self, key: KeyEvent) -> Action {
+    pub fn on_key(&mut self, key: KeyEvent) {
         if key.kind == KeyEventKind::Release {
-            return Action::None;
+            return;
         }
         let now = Instant::now();
         self.last_key = Some(now);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let chord = std::mem::take(&mut self.chord);
+        let armed = std::mem::take(&mut self.quit_armed);
         if self.busy && ctrl && key.code == KeyCode::Char('c') {
-            return Action::Cancel;
+            self.interrupt();
+            return;
         }
         if self.guarded(now) && self.approvals.current().is_some() {
             // Typing goes on into the draft, and the pause starts again.
@@ -111,19 +132,25 @@ impl App {
                 KeyCode::Backspace => self.editor.backspace(),
                 _ => {}
             }
-            return Action::None;
+            return;
         }
         if self.approvals.current().is_some() {
             self.prompt_key(key, ctrl);
-            return Action::None;
+            return;
+        }
+        if self.notice.as_deref() == Some(QUIT_AGAIN) {
+            self.notice = None;
         }
         match key.code {
             KeyCode::Char('c') if ctrl => {
-                if self.editor.is_empty() {
-                    self.quit();
-                } else {
+                if !self.editor.is_empty() {
                     self.editor.take();
                     self.notice = None;
+                } else if armed {
+                    self.quit();
+                } else {
+                    self.quit_armed = true;
+                    self.notice = Some(QUIT_AGAIN.into());
                 }
             }
             KeyCode::Char('d') if ctrl => {
@@ -131,20 +158,81 @@ impl App {
                     self.quit();
                 }
             }
+            KeyCode::Char('x') if ctrl => self.chord = true,
+            KeyCode::Char('s') if ctrl && chord => self.send_now(),
+            // A terminal in raw mode reports Ctrl+J as itself, not as Enter.
+            KeyCode::Char('j') if ctrl => self.editor.insert('\n'),
             KeyCode::Char('a') if ctrl => self.editor.home(),
             KeyCode::Char('e') if ctrl => self.editor.end(),
             KeyCode::Char('u') if ctrl => self.editor.clear_to_start(),
             KeyCode::Char(c) if !ctrl => self.editor.insert(c),
+            // Where the terminal reports it.
+            KeyCode::Enter if ctrl => self.send_now(),
             KeyCode::Enter => self.submit(),
+            KeyCode::Esc if self.busy => self.interrupt(),
             KeyCode::Backspace => self.editor.backspace(),
             KeyCode::Delete => self.editor.delete(),
             KeyCode::Left => self.editor.left(),
             KeyCode::Right => self.editor.right(),
+            KeyCode::Up if self.editor.on_first_line() => {
+                if let Some(t) = self.history.prev(self.editor.text()) {
+                    let t = t.to_owned();
+                    self.editor.set(&t);
+                }
+            }
+            KeyCode::Up => self.editor.up(),
+            KeyCode::Down if self.editor.on_last_line() => {
+                if let Some(t) = self.history.next() {
+                    self.editor.set(&t);
+                }
+            }
+            KeyCode::Down => self.editor.down(),
             KeyCode::Home => self.editor.home(),
             KeyCode::End => self.editor.end(),
             _ => {}
         }
-        Action::None
+    }
+
+    /// Stops the lead's turn in progress; the session goes on (Ruling T6).
+    fn interrupt(&mut self) {
+        if self.busy {
+            self.interrupting = true;
+            self.interrupt.fire();
+        }
+    }
+
+    /// Ctrl+X Ctrl+S: while the lead works, interrupts it and sends the message once it has
+    /// stopped; while it is idle, sends as Enter does.
+    fn send_now(&mut self) {
+        if !self.busy {
+            self.submit();
+            return;
+        }
+        let Some(text) = self.checked() else {
+            return;
+        };
+        self.editor.take();
+        self.history.push(&text);
+        self.send_after = Some(text);
+        self.interrupt();
+    }
+
+    /// The messages sent while the lead works that it has not taken yet.
+    pub fn queued(&self) -> Vec<String> {
+        self.steer.pending()
+    }
+
+    /// Sends `text` to the idle lead. The first message, the session's prompt, shows at once;
+    /// every later one shows when the request that carries it is built.
+    fn send(&mut self, text: String) {
+        if self.user.send(UserInput::Message(text.clone())).is_err() {
+            self.notice = Some("the session has ended".into());
+            return;
+        }
+        if !std::mem::replace(&mut self.started, true) {
+            self.transcript.user(&text);
+        }
+        self.busy = true;
     }
 
     /// An approval request: queued, and shown when it is the oldest. The bell rings when a
@@ -333,9 +421,39 @@ impl App {
             // Nothing is drawn for the pause itself, since most pauses end the run at once.
             LiveEvent::Paused(Pause::EndTurn) => {
                 self.transcript.block_done();
-                match self.queued.pop_front() {
-                    Some(text) => self.transcript.user(&text),
-                    None => self.busy = false,
+                self.interrupting = false;
+                if let Some(text) = self.send_after.take() {
+                    self.send(text);
+                } else if self.steer.pending().is_empty() {
+                    self.busy = false;
+                }
+                // Otherwise the queued messages are the lead's next.
+            }
+            // The lead got them: it works on them, whether it took them at a tool boundary or
+            // as it waited.
+            LiveEvent::HumanSent(texts) => {
+                for t in &texts {
+                    self.transcript.user(t);
+                }
+                self.busy = true;
+            }
+            LiveEvent::Paused(Pause::Interrupted) => {
+                self.transcript.interrupted();
+                self.busy = false;
+                self.interrupting = false;
+                // What the lead did not take goes back to the editor, before any draft
+                // (Ruling T7).
+                let back = self.steer.take_back();
+                if !back.is_empty() {
+                    let mut text = back.join("\n");
+                    if !self.editor.is_empty() {
+                        text.push('\n');
+                        text.push_str(self.editor.text());
+                    }
+                    self.editor.set(&text);
+                }
+                if let Some(text) = self.send_after.take() {
+                    self.send(text);
                 }
             }
             LiveEvent::Paused(_) => {}
@@ -357,12 +475,28 @@ impl App {
         }
     }
 
-    /// Enter: `/quit` quits, another `/` command is refused, and a message is checked for
-    /// known secrets and sent, or kept in the editor with the reason (Ruling T5).
+    /// Enter: sends the message to an idle lead, or queues it for the next tool boundary
+    /// while the lead works (Ruling T7).
     fn submit(&mut self) {
+        let Some(text) = self.checked() else {
+            return;
+        };
+        self.editor.take();
+        self.history.push(&text);
+        if self.busy {
+            self.steer.push(text);
+        } else {
+            self.send(text);
+        }
+    }
+
+    /// The editor's message, if it can be sent: `/quit` quits instead, another `/` command
+    /// is refused, nothing is sent once quitting, and a message with a known secret stays in
+    /// the editor with the reason (Ruling T5).
+    fn checked(&mut self) -> Option<String> {
         let text = self.editor.text().trim().to_owned();
         if text.is_empty() {
-            return;
+            return None;
         }
         if text.starts_with('/') {
             match text.as_str() {
@@ -377,33 +511,39 @@ impl App {
                     ));
                 }
             }
-            return;
+            return None;
+        }
+        if self.quitting {
+            self.notice = Some("not sent: the session is ending".into());
+            return None;
         }
         if let Some(scanner) = &self.scanner
             && let Err(e) = check_input(scanner, &text)
         {
             self.notice = Some(format!("not sent: {e}"));
-            return;
+            return None;
         }
-        self.editor.take();
         self.notice = None;
-        if self.user.send(UserInput::Message(text.clone())).is_err() {
-            self.notice = Some("the session has ended".into());
-            return;
-        }
-        if self.busy {
-            self.queued.push_back(text);
-        } else {
-            self.transcript.user(&text);
-            self.busy = true;
-        }
+        Some(text)
     }
 
+    /// Ends the session at its next stop. Messages still queued for the lead are dropped,
+    /// and the transcript says so.
     fn quit(&mut self) {
-        if !self.quitting {
-            self.quitting = true;
-            let _ = self.user.send(UserInput::Quit);
+        if self.quitting {
+            return;
         }
+        self.quitting = true;
+        let mut dropped = self.steer.take_back().len();
+        dropped += usize::from(self.send_after.take().is_some());
+        match dropped {
+            0 => {}
+            1 => self.transcript.note("1 queued message not sent: you quit"),
+            n => self
+                .transcript
+                .note(&format!("{n} queued messages not sent: you quit")),
+        }
+        let _ = self.user.send(UserInput::Quit);
     }
 
     /// As if the person had not pressed a key for [`PAUSE`].
@@ -428,12 +568,16 @@ impl App {
         let state = match (self.quitting, self.busy) {
             (true, true) => "quitting after this turn",
             (true, false) => "quitting",
-            (false, true) => "working (Ctrl+C ends the session)",
+            (false, true) if self.interrupting => "interrupting…",
+            (false, true) => "working (Esc or Ctrl+C interrupts · Enter queues)",
             (false, false) => "ready (/quit to quit)",
         };
         format!("{state} · {}", self.status)
     }
 }
+
+/// What a first Ctrl+C on an empty, idle editor says.
+const QUIT_AGAIN: &str = "press Ctrl+C again to quit";
 
 fn first_line(s: &str) -> &str {
     s.lines().next().unwrap_or("")

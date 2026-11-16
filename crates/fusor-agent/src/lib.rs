@@ -14,7 +14,7 @@ mod session;
 pub use approval::{Answer, Answered, ApprovalRequest, Approver, Asker, ChannelApprover, DenyAll};
 pub use compact::{COMPACT_INSTRUCTION, Compactor, compact_at};
 pub use fake::{FakeProvider, HeldProvider, ScriptedTurn};
-pub use inbox::{Inbox, LeadEvent, Pause, SafePoint};
+pub use inbox::{Inbox, LeadEvent, Pause, SafePoint, TurnInterrupt};
 pub use live::LiveEvent;
 pub use meter::SpendMeter;
 pub use prompt::{

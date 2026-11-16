@@ -47,6 +47,9 @@ pub enum LiveEvent {
         provider: ProviderId,
         until: DateTime<Utc>,
     },
+    /// The person's messages, as the request that carries them is built: after the tool
+    /// results they follow. Not the run's prompt.
+    HumanSent(Vec<String>),
 }
 
 /// A time for a person to read, in the user's time zone.

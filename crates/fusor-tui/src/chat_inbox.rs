@@ -5,8 +5,45 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use fusor_agent::{Inbox, LeadEvent, Pause, SafePoint};
 use fusor_supervisor::Supervisor;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc};
 use tokio_util::sync::CancellationToken;
+
+/// The messages the person sends while the lead works (Ruling T7). The lead takes them at its
+/// next tool boundary, or when it ends its turn; an interrupt gives back the ones it has not
+/// taken.
+#[derive(Debug, Default)]
+pub struct Steering {
+    /// Not yet taken, oldest first.
+    pending: std::sync::Mutex<Vec<String>>,
+    added: Notify,
+}
+
+impl Steering {
+    /// Queues a message for the lead.
+    pub fn push(&self, text: String) {
+        self.lock().push(text);
+        self.added.notify_one();
+    }
+
+    /// The messages not yet taken.
+    pub fn pending(&self) -> Vec<String> {
+        self.lock().clone()
+    }
+
+    /// Removes and returns the messages not yet taken: they never reach the lead.
+    pub fn take_back(&self) -> Vec<String> {
+        std::mem::take(&mut *self.lock())
+    }
+
+    /// Takes the pending messages for the lead.
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.lock())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
 
 /// What the person sends the session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,13 +54,15 @@ pub enum UserInput {
     Quit,
 }
 
-/// Wraps the supervisor's inbox, or none, and when the lead ends its turn waits for the
-/// person's next message instead of ending the session. `/quit` (or a closed channel) ends
-/// it normally.
+/// Wraps the supervisor's inbox, or none, and when the lead ends its turn, or the person
+/// interrupts it, waits for the person's next message instead of ending the session. `/quit`
+/// (or a closed channel) ends it normally. Messages sent while the lead works go through
+/// [`Steering`] and reach it at its next safe point.
 pub struct ChatInbox {
     inner: Option<Arc<dyn Inbox>>,
     sup: Option<Arc<Supervisor>>,
     user: Mutex<mpsc::UnboundedReceiver<UserInput>>,
+    steer: Arc<Steering>,
 }
 
 impl ChatInbox {
@@ -37,8 +76,14 @@ impl ChatInbox {
             inner,
             sup,
             user: Mutex::new(rx),
+            steer: Arc::default(),
         };
         (inbox, tx)
+    }
+
+    /// The queue of messages sent while the lead works.
+    pub fn steering(&self) -> Arc<Steering> {
+        self.steer.clone()
     }
 
     /// The person's first message, which starts the session's run, journalled when there is
@@ -64,15 +109,68 @@ impl ChatInbox {
             },
         }
     }
+
+    /// The person's next messages: those queued while the lead worked, or else the next
+    /// sent, whichever comes first. `None` on a quit, a closed channel or `cancel`.
+    async fn next_or_queued(&self, cancel: &CancellationToken) -> Option<Vec<String>> {
+        loop {
+            let queued = self.steer.take();
+            if !queued.is_empty() {
+                return Some(queued);
+            }
+            let mut rx = self.user.lock().await;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return None,
+                m = rx.recv() => return match m {
+                    Some(UserInput::Message(t)) => Some(vec![t]),
+                    Some(UserInput::Quit) | None => None,
+                },
+                // Taken at the loop's top; a stale wake finds nothing and waits again.
+                _ = self.steer.added.notified() => {}
+            }
+        }
+    }
+
+    /// `texts` for the lead: through the supervisor, which journals them and whose inbox
+    /// returns them, so each reaches the lead once, or as human events without one.
+    async fn deliver(
+        &self,
+        texts: Vec<String>,
+        cancel: &CancellationToken,
+    ) -> Option<Vec<LeadEvent>> {
+        match (&self.sup, &self.inner) {
+            (Some(sup), Some(inner)) => {
+                if texts.iter().any(|t| sup.human_message(t).is_err()) {
+                    return Some(Vec::new());
+                }
+                inner.wait(Pause::EndTurn, cancel).await
+            }
+            _ => Some(texts.into_iter().map(LeadEvent::human).collect()),
+        }
+    }
 }
 
 #[async_trait]
 impl Inbox for ChatInbox {
     async fn at_safe_point(&self) -> SafePoint {
-        match &self.inner {
+        let queued = self.steer.take();
+        // With a supervisor the messages are journalled and its safe point returns them.
+        if let Some(sup) = &self.sup {
+            for t in &queued {
+                let _ = sup.human_message(t);
+            }
+        }
+        let mut point = match &self.inner {
             Some(i) => i.at_safe_point().await,
             None => SafePoint::default(),
+        };
+        if self.sup.is_none() {
+            point
+                .events
+                .extend(queued.into_iter().map(LeadEvent::human));
         }
+        point
     }
 
     async fn before_call(&self) {
@@ -82,29 +180,31 @@ impl Inbox for ChatInbox {
     }
 
     async fn wait(&self, why: Pause, cancel: &CancellationToken) -> Option<Vec<LeadEvent>> {
+        // An interrupt is answered here and never reaches the supervisor, whose wait ends
+        // the session on any pause but an end of turn (Ruling T6).
+        let interrupted = why == Pause::Interrupted;
+        let turn_over = why == Pause::EndTurn || interrupted;
         if let Some(i) = &self.inner {
-            let got = i.wait(why.clone(), cancel).await;
+            let got = i
+                .wait(if interrupted { Pause::EndTurn } else { why }, cancel)
+                .await;
             match got {
                 Some(ev) if !ev.is_empty() => return Some(ev),
-                // Anything but an end of turn ends as the inner inbox says.
-                other if why != Pause::EndTurn => return other,
+                // Anything but the end of a turn ends as the inner inbox says.
+                other if !turn_over => return other,
                 _ => {}
             }
-        } else if why != Pause::EndTurn {
+        } else if !turn_over {
             return None;
         }
-        let text = self.next(cancel).await?;
-        match (&self.sup, &self.inner) {
-            // The supervisor journals the message and queues it; its inbox returns it, so it
-            // reaches the lead once.
-            (Some(sup), Some(inner)) => {
-                if sup.human_message(&text).is_err() {
-                    return Some(Vec::new());
-                }
-                inner.wait(Pause::EndTurn, cancel).await
-            }
-            _ => Some(vec![LeadEvent::human(text)]),
-        }
+        // After an interrupt the app takes back the messages the lead did not get (Ruling
+        // T7); with a supervisor they go on to the lead.
+        let texts = if interrupted && self.sup.is_none() {
+            vec![self.next(cancel).await?]
+        } else {
+            self.next_or_queued(cancel).await?
+        };
+        self.deliver(texts, cancel).await
     }
 }
 
@@ -129,5 +229,36 @@ mod tests {
         assert_eq!(inbox.wait(Pause::EndTurn, &cancel).await, None);
         cancel.cancel();
         assert_eq!(inbox.first_message(&cancel).await, None);
+    }
+
+    #[tokio::test]
+    async fn queued_messages_go_at_the_safe_point_and_not_after_an_interrupt() {
+        let (inbox, tx) = ChatInbox::new(None, None);
+        let cancel = CancellationToken::new();
+        let steer = inbox.steering();
+        steer.push("a".into());
+        assert_eq!(
+            inbox.at_safe_point().await.events,
+            vec![LeadEvent::human("a")]
+        );
+        assert!(steer.pending().is_empty());
+        // After an interrupt the queue is the app's to take back; the next sent message
+        // resumes.
+        steer.push("b".into());
+        tx.send(UserInput::Message("c".into())).unwrap();
+        assert_eq!(
+            inbox.wait(Pause::Interrupted, &cancel).await,
+            Some(vec![LeadEvent::human("c")])
+        );
+        assert_eq!(steer.take_back(), ["b"]);
+        // At an end of turn, a message queued while it waits resumes it.
+        let waiting = tokio::spawn(async move {
+            let got = inbox.wait(Pause::EndTurn, &cancel).await;
+            (inbox, got)
+        });
+        tokio::task::yield_now().await;
+        steer.push("d".into());
+        let (_, got) = waiting.await.unwrap();
+        assert_eq!(got, Some(vec![LeadEvent::human("d")]));
     }
 }

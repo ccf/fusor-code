@@ -19,7 +19,7 @@ use crossterm::event::{Event, EventStream};
 use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use fusor_agent::{
     Answered, ApprovalRequest, LeadConfig, LiveEvent, Session, SessionDeps, SessionError,
-    TurnOutcome,
+    TurnInterrupt, TurnOutcome,
 };
 use fusor_store::SessionId;
 use fusor_supervisor::Supervisor;
@@ -30,8 +30,9 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::app::{Action, App};
-pub use crate::chat_inbox::{ChatInbox, UserInput};
+use crate::app::App;
+pub use crate::chat_inbox::{ChatInbox, Steering, UserInput};
+use crate::editor::{History, history_path};
 use crate::render::{LIVE_HEIGHT, draw_lines, prompt_fits, render, row_lines};
 
 /// The approval requests the session sends, each with its answer's sender.
@@ -80,6 +81,7 @@ pub async fn run(launch: TuiLaunch) -> u8 {
     leave(false);
     if let Some(o) = &ended.outcome
         && !matches!(o, TurnOutcome::Completed { .. })
+        && !ended.quit
     {
         eprintln!("fusor: session {}: {}", ended.id, (text.describe)(o));
     }
@@ -138,6 +140,9 @@ struct Ended {
     /// `None` when the person quit before sending anything.
     outcome: Option<TurnOutcome>,
     code: u8,
+    /// The person quit after interrupting the lead: the session's last turn was interrupted,
+    /// but the session ended as they asked.
+    quit: bool,
 }
 
 /// A running chat: the app, its terminal and the session task.
@@ -173,6 +178,12 @@ impl<B: Backend> Chat<B> {
         let (inbox, user) = ChatInbox::new(deps.inbox.take(), sup);
         let inbox = Arc::new(inbox);
         deps.inbox = Some(inbox.clone());
+        let interrupt = Arc::new(TurnInterrupt::new());
+        deps.interrupt = Some(interrupt.clone());
+        let history = History::load(Some(history_path(
+            &deps.policy.fusor_dir,
+            &deps.project_root,
+        )));
         let status = format!(
             "{} · {} · delegation: {}",
             cfg.model.model,
@@ -186,7 +197,15 @@ impl<B: Backend> Chat<B> {
                 "off in this build"
             }
         );
-        let app = App::new(status, deps.scanner.clone(), user, deps.cwd.clone());
+        let app = App::new(
+            status,
+            deps.scanner.clone(),
+            user,
+            deps.cwd.clone(),
+            inbox.steering(),
+            interrupt,
+            history,
+        );
         let mut session = Session::new(deps, cfg).map_err(|e| {
             let code = match e {
                 SessionError::Price(_) => 2,
@@ -222,11 +241,7 @@ impl<B: Backend> Chat<B> {
 
     fn on_event(&mut self, ev: Event) {
         match ev {
-            Event::Key(k) => {
-                if self.app.on_key(k) == Action::Cancel {
-                    self.cancel.cancel();
-                }
-            }
+            Event::Key(k) => self.app.on_key(k),
             Event::Paste(text) => self.app.on_paste(&text),
             _ => {}
         }
@@ -319,11 +334,17 @@ impl<B: Backend> Chat<B> {
         }
         self.app.approvals.clear();
         self.app.transcript.finish();
+        let quit = self.app.quitting
+            && !self.cancel.is_cancelled()
+            && outcome == Some(TurnOutcome::Interrupted);
         let code = match &outcome {
+            _ if quit => 0,
             _ if panicked => {
                 self.app.transcript.note("the session stopped unexpectedly");
                 1
             }
+            // A signal before the first message.
+            None if self.cancel.is_cancelled() => 130,
             None => 0,
             // `run` prints how it ended, with the session id, once the terminal is back.
             Some(o) => (self.text.exit_code)(o),
@@ -339,6 +360,7 @@ impl<B: Backend> Chat<B> {
             id: self.id,
             outcome,
             code,
+            quit,
         }
     }
 }

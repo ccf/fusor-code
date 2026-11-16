@@ -624,7 +624,7 @@ impl Supervisor {
                 _ => return None,
             },
             Pause::BudgetReached | Pause::Deadline => (Event::BudgetEnded, None),
-            Pause::EndTurn => return None,
+            Pause::EndTurn | Pause::Interrupted => return None,
         };
         let running = lock(&self.state)
             .tasks

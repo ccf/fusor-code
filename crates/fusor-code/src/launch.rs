@@ -469,6 +469,7 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
         live: None,
         // A `--no-delegate` session re-injects nothing beyond the summary itself.
         compactor: None,
+        interrupt: None,
     };
     let sup = match delegation.on {
         Some(on) => {

@@ -1,6 +1,8 @@
 //! The inbox: how the runtime reaches a running session between requests, and what a session
 //! waits on when it would otherwise stop.
 
+use std::sync::Mutex;
+
 use async_trait::async_trait;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -42,6 +44,43 @@ pub enum Pause {
     BudgetReached,
     /// A safe point reported the step's deadline.
     Deadline,
+    /// The person interrupted the turn (Ruling T6). Calls left unanswered have an
+    /// "interrupted by the user" result; the session goes on if the wait returns events.
+    Interrupted,
+}
+
+/// Ends the turn in progress without ending the session (Ruling T6). Distinct from the
+/// session's cancel token: firing it stops the stream, kills running commands and pauses
+/// with [`Pause::Interrupted`]. Each turn waits on a fresh signal, so a fire while the
+/// session waits between turns stops nothing later.
+#[derive(Debug, Default)]
+pub struct TurnInterrupt {
+    current: Mutex<Option<CancellationToken>>,
+}
+
+impl TurnInterrupt {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Interrupts the turn in progress, if there is one.
+    pub fn fire(&self) {
+        if let Some(t) = self.lock().as_ref() {
+            t.cancel();
+        }
+    }
+
+    /// A fresh signal for the turn that starts now: cancelled by [`TurnInterrupt::fire`],
+    /// or when `session` is.
+    pub fn arm(&self, session: &CancellationToken) -> CancellationToken {
+        let t = session.child_token();
+        *self.lock() = Some(t.clone());
+        t
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<CancellationToken>> {
+        self.current.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 /// What a safe point brings: events to send with the next request, and whether the step's
