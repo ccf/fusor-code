@@ -115,10 +115,16 @@ async fn held_landing_shows_a_prompt_row() {
         shown.contains("L1 held: flagged: protected_path \"build.rs\""),
         "{shown}"
     );
-    assert!(shown.contains("[v]iew [a]pply [r]evert [l]ater"), "{shown}");
+    // The keys, which wrap on a narrow test screen.
+    let row = c.app.landings.row().unwrap_or_default();
+    assert!(
+        row.ends_with("Tab: [v]iew [a]pply [r]evert [l]ater"),
+        "{row}"
+    );
     // Nothing landed yet.
     assert_eq!(user_file(&fx, "build.rs"), None);
-    // `v` writes its reasons in full above.
+    // Tab puts the row in front; `v` writes its reasons in full above.
+    c.on_event(key(KeyCode::Tab));
     c.on_event(key(KeyCode::Char('v')));
     c.draw().unwrap();
     assert!(has(&c.committed(), "L1 (t1) held"), "{}", c.screen());
@@ -147,6 +153,7 @@ async fn apply_lands_and_the_row_clears() {
     .await;
     until_held(&mut c, &side).await;
     c.app.pause();
+    c.on_event(key(KeyCode::Tab));
     c.on_event(key(KeyCode::Char('a')));
     c.draw().unwrap();
     assert!(c.live_region().contains("L1: applying…"), "{}", c.screen());
@@ -176,12 +183,15 @@ async fn revert_asks_then_restores_the_tree() {
     .await;
     until_held(&mut c, &side).await;
     c.app.pause();
+    c.on_event(key(KeyCode::Tab));
     c.on_event(key(KeyCode::Char('r')));
     c.draw().unwrap();
     // It asks first, and nothing has run.
     let shown = c.live_region();
     assert!(shown.contains("revert L1?"), "{shown}");
     assert!(shown.contains("[y]es [n]o"), "{shown}");
+    // Nothing of it reached the tree, so the question does not promise a restore.
+    assert!(!shown.contains("restores"), "{shown}");
     let reverted = |fx: &Fx, sup: &Supervisor| {
         journal(fx, sup)
             .iter()
@@ -192,6 +202,7 @@ async fn revert_asks_then_restores_the_tree() {
     c.on_event(key(KeyCode::Char('n')));
     c.draw().unwrap();
     assert!(c.live_region().contains("L1 held: "), "{}", c.screen());
+    c.on_event(key(KeyCode::Tab));
     c.on_event(key(KeyCode::Char('r')));
     c.on_event(key(KeyCode::Char('x')));
     assert!(c.app.editor.is_empty());
@@ -299,6 +310,7 @@ async fn tree_moved_landing_can_be_applied_after_a_fresh_snapshot() {
         "{shown}"
     );
     // Applied while the tree is still moved, it holds again and says so.
+    c.on_event(key(KeyCode::Tab));
     c.on_event(key(KeyCode::Char('a')));
     resolved(&mut c).await;
     assert!(has(&c.committed(), "↳ L1 is still held"), "{}", c.screen());
@@ -306,6 +318,7 @@ async fn tree_moved_landing_can_be_applied_after_a_fresh_snapshot() {
     // The person moves theirs aside: the next apply lands.
     fs::remove_file(fx.user.join("done.txt")).unwrap();
     c.app.pause();
+    c.on_event(key(KeyCode::Tab));
     c.on_event(key(KeyCode::Char('a')));
     resolved(&mut c).await;
     assert_eq!(user_file(&fx, "done.txt").as_deref(), Some("done\n"));
@@ -330,11 +343,59 @@ fn a_row_that_appears_while_typing_waits_for_a_pause() {
     );
     assert!(v.update(vec![held.clone()], Some(std::time::Instant::now())));
     let now = std::time::Instant::now();
-    assert!(!v.takes_keys(true, now), "typing: the keys go to the draft");
-    assert!(v.takes_keys(true, now + crate::approvals::PAUSE));
-    assert!(!v.takes_keys(false, now + crate::approvals::PAUSE));
+    let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+    let a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
+    assert!(!v.takes_key(&tab, now), "typing: the keys go to the draft");
+    assert!(v.takes_key(&tab, now + crate::approvals::PAUSE));
+    assert!(
+        !v.takes_key(&a, now + crate::approvals::PAUSE),
+        "not in front"
+    );
     // The same row again neither rings nor guards.
     assert!(!v.update(vec![held], None));
+    assert!(v.on_key(tab).0);
+    assert!(v.takes_key(&a, now));
     let k = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE);
     assert!(!v.on_key(k).0, "other keys go to the editor");
+    assert!(!v.takes_key(&a, now), "and back to typing");
+}
+
+/// A held row stays up while the person goes on chatting: the letters of a new message go
+/// to the draft, not to the row, until they press Tab to act on it.
+#[tokio::test]
+async fn typing_a_message_under_a_held_row_resolves_nothing() {
+    let e = env();
+    let mut c = chat(crate::tests::launch(
+        &e,
+        Arc::new(FakeProvider::new(vec![])),
+        None,
+    ));
+    c.app.delegating = true;
+    c.app.on_landings(vec![info(
+        1,
+        1,
+        LandingState::Held(HoldReason::Flagged(vec![])),
+    )]);
+    c.app.pause();
+    for msg in ["add a test", "really yes", "let's go"] {
+        c.type_str(msg);
+        assert_eq!(c.app.editor.text(), msg);
+        assert_eq!(c.app.landings.take_request(), None, "{msg}");
+        assert!(
+            c.app
+                .landings
+                .row()
+                .is_some_and(|r| r.contains("L1 held: "))
+        );
+        c.app.editor.take();
+    }
+    // Tab puts the row in front; then its letters act.
+    c.on_event(key(KeyCode::Tab));
+    c.on_event(key(KeyCode::Char('a')));
+    assert_eq!(
+        c.app.landings.take_request(),
+        Some((LandingId(1), fusor_supervisor::landing::Resolution::Apply))
+    );
+    assert!(c.app.editor.is_empty());
+    c.quit().await;
 }

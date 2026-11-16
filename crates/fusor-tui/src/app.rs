@@ -164,7 +164,7 @@ impl App {
             self.prompt_key(key, ctrl);
             return;
         }
-        if !ctrl && self.landings.takes_keys(self.editor.is_empty(), now) {
+        if !ctrl && self.landings.takes_key(&key, now) {
             let (took, lines) = self.landings.on_key(key);
             for l in &lines {
                 self.transcript.aside_note(l);

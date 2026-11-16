@@ -1,6 +1,8 @@
 //! Held landings, resolved in place: a held or tree-moved landing shows as a prompt row above
-//! the input, whose keys view it, apply it, revert it (after asking once more) or put it off;
-//! `/land` lists every landing of the session with its state.
+//! the input. Tab puts the row in front, and then its keys view it, apply it, revert it (after
+//! asking once more) or put it off; until then the person's letters go to their draft, since
+//! the row can stay up while they go on chatting. `/land` lists every landing of the session
+//! with its state.
 //!
 //! The rows come from [`Landings::list`], polled beside the task panel. A resolve runs on its
 //! own task through [`Landings::resolve`] with [`Resolver::User`], so the chat keeps drawing
@@ -34,6 +36,8 @@ pub struct LandingView {
     later: BTreeSet<LandingId>,
     /// A revert waiting for the person's yes.
     confirm: Option<LandingId>,
+    /// Whether the person pressed Tab to act on the row, so its letters act.
+    focused: bool,
     /// The resolve running now.
     running: Option<(LandingId, Resolution)>,
     /// A resolve asked for, which the chat starts.
@@ -61,6 +65,7 @@ impl LandingView {
             return false;
         }
         self.shown = now;
+        self.focused = false;
         let at = Instant::now();
         if typing(last_key, at) {
             self.guard = Some(at);
@@ -88,10 +93,15 @@ impl LandingView {
             });
         }
         if let Some(id) = self.confirm {
+            let wrote = self.list.iter().any(|l| l.id == id && !l.landed.is_empty());
             return Some(format!(
-                "revert {id}? It undoes {} on the integration branch and restores the files \
-                 it wrote in your tree  [y]es [n]o",
-                self.what(id)
+                "revert {id}? It undoes {} on the integration branch{}  [y]es [n]o",
+                self.what(id),
+                if wrote {
+                    " and restores the files it wrote in your tree"
+                } else {
+                    ""
+                }
             ));
         }
         let l = self.current()?;
@@ -100,9 +110,14 @@ impl LandingView {
         };
         let why = hold_reason(h);
         Some(format!(
-            "{} held: {}  [v]iew [a]pply [r]evert [l]ater",
+            "{} held: {}  {}",
             l.id,
-            why.lines().next().unwrap_or_default()
+            why.lines().next().unwrap_or_default(),
+            if self.focused {
+                "[v]iew [a]pply [r]evert [l]ater [Esc]"
+            } else {
+                "Tab: [v]iew [a]pply [r]evert [l]ater"
+            }
         ))
     }
 
@@ -114,14 +129,17 @@ impl LandingView {
         }
     }
 
-    /// Whether the row takes the person's keys now: it is shown, the editor is empty, and
-    /// it did not appear while they typed.
-    pub fn takes_keys(&self, editor_empty: bool, now: Instant) -> bool {
+    /// Whether the row takes `key` now: a revert is waiting for its answer, the row is in
+    /// front, or the key is the Tab that puts it there, pressed not while the row had just
+    /// appeared mid-typing.
+    pub fn takes_key(&self, key: &KeyEvent, now: Instant) -> bool {
         let guarded = self
             .guard
             .is_some_and(|t| now.saturating_duration_since(t) < PAUSE);
         self.running.is_none()
-            && (self.confirm.is_some() || (editor_empty && !guarded && self.current().is_some()))
+            && (self.confirm.is_some()
+                || (self.current().is_some()
+                    && (self.focused || (key.code == KeyCode::Tab && !guarded))))
     }
 
     /// A key for the row. Returns whether it took it, and the lines it writes to the
@@ -143,24 +161,42 @@ impl LandingView {
             return (false, Vec::new());
         };
         let id = l.id;
+        if !self.focused {
+            if key.code == KeyCode::Tab {
+                self.focused = true;
+                return (true, Vec::new());
+            }
+            return (false, Vec::new());
+        }
         match key.code {
             KeyCode::Char('v') => (true, view_lines(l)),
             KeyCode::Char('a') => {
+                self.focused = false;
                 self.request = Some((id, Resolution::Apply));
                 (true, Vec::new())
             }
             KeyCode::Char('r') => {
+                self.focused = false;
                 self.confirm = Some(id);
                 (true, Vec::new())
             }
             KeyCode::Char('l') => {
+                self.focused = false;
                 self.later.insert(id);
                 (
                     true,
                     vec![format!("{id} left held; /land lists it and shows it again")],
                 )
             }
-            _ => (false, Vec::new()),
+            KeyCode::Esc | KeyCode::Tab => {
+                self.focused = false;
+                (true, Vec::new())
+            }
+            // Any other key goes back to typing, and to the draft.
+            _ => {
+                self.focused = false;
+                (false, Vec::new())
+            }
         }
     }
 
@@ -204,7 +240,7 @@ impl LandingView {
             }
         }
         if self.held().next().is_some() {
-            out.push("a held landing's row takes [v]iew [a]pply [r]evert [l]ater".into());
+            out.push("a held landing's row takes Tab: [v]iew [a]pply [r]evert [l]ater".into());
         }
         out
     }
