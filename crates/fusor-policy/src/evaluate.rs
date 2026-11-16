@@ -4353,6 +4353,439 @@ fn other(p: &Policy, call: &ToolCall) -> Outcome {
     )
 }
 
+/// How a command uses a path it names (Ruling S42).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Access {
+    Read,
+    /// A write target: a redirect's output, a `cp`/`mv`/`install`/`ln`/`rsync` operand or
+    /// target directory, `tee`'s files, `dd of=`, an in-place `sed`/`perl` file, a path git
+    /// writes, or any operand of `rm`, `touch`, `chmod` and the other operand writers and
+    /// of a recursive writer.
+    Write,
+    /// A program or script the command runs: a command name with a `/`, past wrappers too
+    /// (`./build.sh`, `nohup ./x`), an interpreter's program file (`bash x.sh`,
+    /// `python3 t.py`, `uv run python t.py`), and the file `.` or `source` reads.
+    Exec,
+}
+
+/// One path a command names, resolved against one directory it may run in.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PathOperand {
+    /// Joined to the working directory as written, with a leading `~` or `$HOME` also
+    /// expanded, and not normalized, so `link/..` still goes through the link.
+    pub path: PathBuf,
+    pub access: Access,
+    /// `false` when its value is known only at run time: a word holding a variable, a
+    /// substitution, a glob, braces, `~+` or `~-`, a redirect target of that kind, or a
+    /// relative path where the shell's directory cannot be known.
+    pub literal: bool,
+}
+
+/// A command's path operands and the working directories it may run in.
+///
+/// The [`Access::Exec`] operands are every file the command line runs only where
+/// `exec_unresolved` is false. A consumer that keys anything on them, such as the
+/// reviewer's cached verdict (Ruling S7), must not do so when it is true.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Operands {
+    /// In command order, each path once per access.
+    pub paths: Vec<PathOperand>,
+    /// The starting directory, every directory a `cd`, `pushd` or `popd` may move a shell
+    /// to, and every directory `git -C`, `--work-tree` and `--git-dir` make git work in.
+    pub cwds: Vec<PathBuf>,
+    /// Some command on the line may run code from a file no operand names, or that the
+    /// reading could not place: an interpreter's or runner's options in doubt (every
+    /// operand of that command is then listed as [`Access::Exec`]), a module or package
+    /// loaded by name (`python3 -m`, perl's `-M`/`-m`, ruby's and node's `-r`, `uvx`,
+    /// `npx`, `hatch run test`), a script found on `PATH` (perl's and ruby's `-S`, `source`
+    /// of a name with no `/`), a lone `-`, a program read from standard input (its
+    /// redirect's file is listed as run; from a pipe, every operand on the line is), a
+    /// program word known only at run time (a run-time command name such as `$SHELL`
+    /// lists every operand of that command as run), or an environment the line changes
+    /// (an assignment before a command, `env NAME=...`, `export`, `hash`; every operand of
+    /// each command it may reach, and of the changer, is listed as run). Files the
+    /// environment loads at every start (shell startup files, python's site
+    /// customizations) are not counted.
+    ///
+    /// The flag covers the files the command line itself runs: the programs, scripts,
+    /// modules and package commands its words name or look up; every `npm`, `pnpm`,
+    /// `yarn`, `bun` and `corepack` command sets it, whatever its verb. A false flag does
+    /// not mean no other project file runs: a build tool, a test runner or a git hook runs
+    /// files no operand names.
+    pub exec_unresolved: bool,
+}
+
+/// The paths `command` names and the directories it may run in, as [`evaluate`] reads
+/// them (Ruling S42): both parses of the command, the same cwd tracking, `git -C`
+/// directories, path words and program text, write targets and `paths::resolve`. Each
+/// word is resolved against every directory the command line may run in, as `evaluate`
+/// judges it, so `cd /x && cat y` lists `/x/y` and the starting directory's `y`.
+///
+/// A sed script, an awk program, a search pattern and `echo`'s and `printf`'s arguments
+/// are never paths. An interpreter's inline code and a script handed to a shell are
+/// skipped only where the reading of the options is certain (`perl -lne CODE`,
+/// `bash -c SCRIPT`); in doubt (`perl -0ne`, `bash -o pipefail -c`) nothing is taken for
+/// program text and every operand of that command is listed as [`Access::Exec`], and
+/// [`Operands::exec_unresolved`] is set. A consumer that keys anything on the Exec
+/// operands, such as the reviewer's cached verdict (Ruling S7), must not do so when
+/// `exec_unresolved` is true. A command whose nested script cannot be parsed or judged,
+/// or that may run in more directories than `evaluate` judges, is `Unparseable`: its
+/// paths are not all known.
+pub fn path_operands(
+    command: &str,
+    cwd: &Path,
+    home: &Path,
+) -> Result<Operands, crate::shell::Unparseable> {
+    let ts_cmds = crate::shell::split_commands(command)?;
+    let lexed = lex(command);
+    let gate_cmds: &[SimpleCommand] = lexed.as_deref().unwrap_or(&[]);
+    let policy = Policy::new(
+        PermissionMode::Default,
+        false,
+        cwd,
+        home,
+        &home.join(".fusor"),
+    );
+    let mut cx = Ctx::new(&policy);
+    // No project root is known here, so nothing counts as inside one: a `cd` in a loop
+    // then adds every directory above, as `evaluate` does for one that leaves the project,
+    // and the directories are never fewer than `evaluate`'s.
+    cx.roots.clear();
+    let ts_track = track_cwds(&cx, &ts_cmds, cwd);
+    let gate_track = track_cwds(&cx, gate_cmds, cwd);
+    let mut cwds = ts_track.cwds.clone();
+    cwds.extend(gate_track.cwds.iter().cloned());
+    let mut seen = std::collections::HashSet::new();
+    if cwds.iter().filter(|d| seen.insert(*d)).count() > MAX_JUDGED_CWDS {
+        return Err(crate::shell::Unparseable {
+            reason: format!(
+                "the command line may run in more than {MAX_JUDGED_CWDS} directories, too many to follow"
+            ),
+        });
+    }
+    let cmds: Vec<&SimpleCommand> = ts_cmds.iter().chain(gate_cmds).collect();
+    let mut git_runs_in = Vec::new();
+    for c in &cmds {
+        git_runs_in.extend(git_dirs(&cx, c, &cwds).dirs);
+    }
+    cwds.extend(git_runs_in);
+    let mut seen = std::collections::HashSet::new();
+    cwds.retain(|d| seen.insert(d.clone()));
+    let unknown = ts_track.unknown.iter().chain(&gate_track.unknown);
+
+    // A command whose environment the line changes may run a file the change names
+    // (`NODE_OPTIONS=--require=./v`, `LD_PRELOAD`, `hash -p`): one that sets it for
+    // itself, or any command on a line of several where one changes it, the changer
+    // too (`hash -p ./v cat; cat f` runs ./v), in each parse.
+    let mut env_changed = Vec::new();
+    for parse in [&ts_cmds[..], gate_cmds] {
+        let changers = parse.iter().filter(|c| changes_environment(c)).count();
+        env_changed.extend(
+            parse
+                .iter()
+                .map(|c| sets_own_environment(c) || (changers > 0 && parse.len() > 1)),
+        );
+    }
+
+    let mut out = Operands {
+        paths: Vec::new(),
+        cwds: cwds.clone(),
+        exec_unresolved: false,
+    };
+    let mut listed = std::collections::HashSet::new();
+    let mut push = |word: &str, access: Access, literal: bool, unknown: bool| {
+        let relative = !Path::new(word).is_absolute();
+        for dir in &cwds {
+            for path in resolve(word, dir, home) {
+                // A relative word joined to a directory the shell may not be in.
+                let joined = relative && path == dir.join(word);
+                let operand = PathOperand {
+                    path,
+                    access,
+                    literal: literal && !(unknown && joined),
+                };
+                if listed.insert(operand.clone()) {
+                    out.paths.push(operand);
+                }
+            }
+        }
+    };
+    let readings: Vec<_> = cmds.iter().map(|c| executed_words(c)).collect();
+    // A program read from a pipe (`cat t.sh | bash`) may be any file the line names.
+    let piped = cmds.iter().zip(&readings).any(|(c, reading)| {
+        reading.stdin
+            && !c
+                .redirects
+                .iter()
+                .any(|r| r.is_data() || r.input_file().is_some())
+    });
+    for (((c, &unknown), &env_changed), reading) in
+        cmds.iter().zip(unknown).zip(&env_changed).zip(readings)
+    {
+        // In doubt, no attempt is made to tell which words run: every operand is.
+        let doubt = reading.doubt || env_changed || piped;
+        out.exec_unresolved |=
+            doubt || reading.unresolved || reading.stdin || reads_fd_zero(c, command);
+        let runs = reading.words;
+        let files = reading.files;
+        let (mut skip, _) = non_path_words(c);
+        if !doubt {
+            skip.extend(program_text(c));
+        }
+        let words = path_words(c, &skip);
+        let argv = strip_wrappers(&c.argv, Strip::All);
+        let Writes { targets, sources } = match argv.split_first() {
+            Some((name, args)) if basename(name) == "git" => Writes {
+                targets: crate::git::output_paths(args, &|name| is_git_revision(name, cwd, &cwds)),
+                ..Writes::default()
+            },
+            _ => write_targets(argv),
+        };
+        let moves = strip_wrappers(&c.argv, Strip::Exact)
+            .first()
+            .is_some_and(|n| matches!(n.as_str(), "cd" | "pushd" | "popd"));
+        let operands_written = argv
+            .first()
+            .is_some_and(|n| OPERAND_WRITERS.contains(&basename(n).as_str()));
+        let writes_all = !moves && !is_read_only(c) && (operands_written || recursive_writer(c));
+        for word in words {
+            let literal = !run_time_word(c, word);
+            let exec = doubt || runs.contains(&word) || files.contains(&word);
+            let write = writes_all || targets.iter().chain(&sources).any(|t| t == word);
+            if exec {
+                push(word, Access::Exec, literal, unknown);
+            }
+            // In doubt, each space-separated piece of a value too, and the value after a
+            // piece's last `=`, where it sits inside another value
+            // (`env NODE_OPTIONS=--require=./v`, `NODE_OPTIONS='--require ./v'`).
+            if doubt {
+                for piece in word.split_whitespace() {
+                    let value = piece.rsplit_once('=').map(|(_, v)| v);
+                    for v in [Some(piece).filter(|p| *p != word), value]
+                        .into_iter()
+                        .flatten()
+                        .filter(|v| !v.is_empty())
+                    {
+                        push(v, Access::Exec, literal, unknown);
+                    }
+                }
+            }
+            if write {
+                push(word, Access::Write, literal, unknown);
+            }
+            if !exec && !write {
+                push(word, Access::Read, literal, unknown);
+            }
+        }
+        // A program file an option names is program text to `evaluate`, so no path word.
+        for file in files {
+            push(file, Access::Exec, !run_time_word(c, file), unknown);
+        }
+        for r in c.redirects.iter().filter(|r| !r.is_data()) {
+            if let Some(target) = r.output_file() {
+                push(target, Access::Write, !r.is_risky(), unknown);
+                if doubt {
+                    push(target, Access::Exec, !r.is_risky(), unknown);
+                }
+            }
+            if let Some(source) = r.input_file() {
+                // A program read from standard input runs its redirect's file.
+                let access = if doubt || reading.stdin {
+                    Access::Exec
+                } else {
+                    Access::Read
+                };
+                push(source, access, !r.is_risky(), unknown);
+            }
+        }
+    }
+    // A file run whose name is known only at run time (`python3 $X`, `find -exec bash {}`).
+    out.exec_unresolved |= out
+        .paths
+        .iter()
+        .any(|o| o.access == Access::Exec && !o.literal);
+    Ok(out)
+}
+
+/// The shared parse reads an explicit fd 0 (`bash 0< t.sh`) as a word `0` and a stdin
+/// redirect, so the program read from that redirect is not seen: `c` has a bare digit
+/// word and an input redirect, and the line holds a digit word written right before `<`.
+fn reads_fd_zero(c: &SimpleCommand, command: &str) -> bool {
+    let digits = |w: &str| !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit());
+    c.argv.iter().skip(1).any(|w| digits(w))
+        && c.redirects.iter().any(|r| r.input_file().is_some())
+        && command
+            .split_whitespace()
+            .any(|w| w.split_once('<').is_some_and(|(fd, _)| digits(fd)))
+}
+
+/// Commands that change the environment later commands on the line run in: an
+/// assignment alone, `export` and the other declarations, `set`, `source`/`.`, `hash`,
+/// `enable`, `alias`, `shopt` and `unset`.
+fn changes_environment(c: &SimpleCommand) -> bool {
+    let argv = strip_wrappers(&c.argv, Strip::Exact);
+    match argv.first() {
+        None => !c.assignments.is_empty(),
+        Some(name) => matches!(
+            basename(name).as_str(),
+            "export"
+                | "declare"
+                | "typeset"
+                | "local"
+                | "readonly"
+                | "set"
+                | "source"
+                | "."
+                | "hash"
+                | "enable"
+                | "alias"
+                | "shopt"
+                | "unset"
+        ),
+    }
+}
+
+/// A command run with its own environment: an assignment before it, or one handed to a
+/// wrapper such as `env NAME=VALUE`.
+fn sets_own_environment(c: &SimpleCommand) -> bool {
+    if c.argv.is_empty() {
+        return false;
+    }
+    if !c.assignments.is_empty() {
+        return true;
+    }
+    wrapper_words(c).iter().any(|w| {
+        w.split_once('=').is_some_and(|(name, _)| {
+            name.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_')
+                && name
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        })
+    })
+}
+
+/// The words of `c` before the latest place its command may start: its wrappers.
+fn wrapper_words(c: &SimpleCommand) -> &[String] {
+    let start = command_candidates(&c.argv)
+        .iter()
+        .map(|argv| c.argv.len() - argv.len())
+        .max()
+        .unwrap_or(0);
+    &c.argv[..start]
+}
+
+/// Indexes into `c.argv` of program text [`non_path_words`] leaves as path words because
+/// the policy reads it as a hazard: an interpreter's inline code, wherever the command
+/// may start ([`command_candidates`]), and a script handed to a shell, whose commands are
+/// read as their own.
+fn program_text(c: &SimpleCommand) -> Vec<usize> {
+    let mut out = Vec::new();
+    for argv in std::iter::once(&c.argv[..]).chain(command_candidates(&c.argv)) {
+        let at = c.argv.len() - argv.len();
+        if c.argv[at..] != *argv {
+            continue;
+        }
+        if let Some((name, args)) = argv.split_first() {
+            out.extend(
+                crate::program::inline_code(name, args)
+                    .code
+                    .into_iter()
+                    .map(|i| at + 1 + i),
+            );
+        }
+    }
+    let (scripts, _) = nested_scripts(&c.argv);
+    for (i, w) in c.argv.iter().enumerate().skip(1) {
+        if scripts.iter().any(|(s, _)| s == w) {
+            out.push(i);
+        }
+    }
+    out
+}
+
+/// What a command runs, as [`executed_words`] reads it.
+#[derive(Default)]
+struct Executed<'a> {
+    /// The words it runs as a program file.
+    words: Vec<&'a str>,
+    /// The program files its options name (`sed -f F`, `awk --file=F`), a value glued
+    /// on taken from inside its word.
+    files: Vec<&'a str>,
+    /// Some reading's options are in doubt: every operand may be run.
+    doubt: bool,
+    /// It may run a file no word names (a module by name, a `PATH` lookup, a lone `-`).
+    unresolved: bool,
+    /// It may read its program from standard input.
+    stdin: bool,
+}
+
+/// The words of `c` it runs as a program: the command name with a `/`, as written and
+/// wherever the command may start past wrappers; an interpreter's program file, under
+/// any name it may be, and every word that may be it where the options leave it in doubt
+/// ([`crate::program::inline_code`]); the program files sed's and awk's options name;
+/// and the file `.` or `source` reads, which is found on `PATH` when its name has no `/`.
+fn executed_words(c: &SimpleCommand) -> Executed<'_> {
+    let mut out = Executed::default();
+    for argv in std::iter::once(&c.argv[..]).chain(command_candidates(&c.argv)) {
+        let Some((name, args)) = argv.split_first() else {
+            continue;
+        };
+        // A package runner finds its command by name (`npx eslint`, `npm exec eslint`),
+        // as the policy's wrapper reading takes it, also with the package manager's own
+        // options or a workspace before the verb (`pnpm --filter a exec eslint`).
+        out.unresolved |= crate::shell::package_runner(argv).is_some()
+            || args
+                .iter()
+                .any(|w| crate::shell::package_exec_verb(&basename(name), w));
+        // A package manager under any verb may run a package's command, a script or a
+        // lifecycle hook that no word names (`npm create vite`, `npm install`).
+        out.unresolved |= matches!(
+            basename(name).as_str(),
+            "npm" | "pnpm" | "yarn" | "bun" | "corepack"
+        );
+        // A program known only at run time (`$SHELL t.sh`) may run any operand.
+        out.doubt |= run_time_word(c, name);
+        if name.contains('/') {
+            out.words.push(name.as_str());
+        }
+        if matches!(basename(name).as_str(), "." | "source")
+            && let Some(file) = args.first()
+        {
+            out.words.push(file.as_str());
+            out.unresolved |= !file.contains('/');
+        }
+        for prog in crate::program::programs(name, args) {
+            if let Some(script) = prog.script
+                && let Some(word) = args.iter().find(|a| **a == script)
+            {
+                out.words.push(word.as_str());
+            }
+            // A place outside the words is doubt, never a panic.
+            for &(i, off) in &prog.files.at {
+                match args.get(i).and_then(|w| w.get(off..)) {
+                    Some(file) => out.files.push(file),
+                    None => out.doubt = true,
+                }
+            }
+            out.doubt |= prog.files.doubt;
+            out.unresolved |= prog.files.unresolved;
+            out.stdin |= prog.files.stdin;
+        }
+        // Every word that may be the program file, where the options leave it in doubt.
+        let found = crate::program::inline_code(name, args);
+        out.words.extend(
+            found
+                .runs
+                .into_iter()
+                .filter_map(|i| args.get(i).map(String::as_str)),
+        );
+        out.doubt |= found.doubt;
+        out.unresolved |= found.unresolved;
+        out.stdin |= found.stdin;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Ctx, MAX_CWDS, may_set, track_cwds};

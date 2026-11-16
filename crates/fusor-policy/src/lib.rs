@@ -168,7 +168,10 @@ mod tmux;
 mod worker;
 
 pub use denied::denied_class;
-pub use evaluate::{IgnoredPaths, PermissionMode, Policy, ToolCall, UNATTENDED_PREFIX, evaluate};
+pub use evaluate::{
+    Access, IgnoredPaths, Operands, PathOperand, PermissionMode, Policy, ToolCall,
+    UNATTENDED_PREFIX, evaluate, path_operands,
+};
 pub use overlay::{GrantError, GrantScope, PolicyOverlay, hash_policy_files};
 pub use paths::{
     expand_braces, fold, fold_forms, home_secret_paths, is_env_name, is_secret_path, resolve_links,

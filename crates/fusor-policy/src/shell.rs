@@ -909,6 +909,24 @@ fn nested_of(argv: &[String]) -> (Vec<(String, Runs)>, bool) {
     (script.into_iter().map(|s| (s, runs)).collect(), unsure)
 }
 
+/// How many words of `argv` make a package runner, which runs a package's command found
+/// by name: `npx`, `bunx` and `pnpx` (1), or a package manager's `exec`, `x` or `dlx`
+/// (`npm exec`, `pnpm dlx`: 2). `None` where `argv` does not start one.
+pub(crate) fn package_runner(argv: &[String]) -> Option<usize> {
+    let (first, args) = argv.split_first()?;
+    match basename(first).as_str() {
+        "npx" | "bunx" | "pnpx" => Some(1),
+        name if args.first().is_some_and(|w| package_exec_verb(name, w)) => Some(2),
+        _ => None,
+    }
+}
+
+/// Whether `verb` makes package manager `name` a package runner (`npm exec`, `pnpm dlx`).
+pub(crate) fn package_exec_verb(name: &str, verb: &str) -> bool {
+    matches!(name, "npm" | "pnpm" | "yarn" | "bun")
+        && matches!(basename(verb).as_str(), "exec" | "x" | "dlx")
+}
+
 /// The one script `argv` hands to a shell, other than tmux's, and whether its string
 /// wrapper's options could not all be read.
 fn string_of(argv: &[String]) -> (Option<String>, bool) {
@@ -919,14 +937,7 @@ fn string_of(argv: &[String]) -> (Option<String>, bool) {
     let args = &argv[1..];
     match name.as_str() {
         "watch" => return watch_string(argv),
-        "npx" | "bunx" | "pnpx" => return command_string(args, &NPX_CMD),
-        "npm" | "pnpm" | "yarn" | "bun"
-            if args
-                .first()
-                .is_some_and(|w| matches!(basename(w).as_str(), "exec" | "x" | "dlx")) =>
-        {
-            return command_string(&args[1..], &NPX_CMD);
-        }
+        _ if let Some(n) = package_runner(argv) => return command_string(&argv[n..], &NPX_CMD),
         "su" => return command_string(args, &SU_CMD),
         "runuser" => return command_string(args, &RUNUSER_CMD),
         "script" => return command_string(args, &SCRIPT_CMD),
@@ -3111,7 +3122,6 @@ fn strip_detect_heads(argv: &[String]) -> (&[String], Option<usize>, Vec<usize>)
             "ionice" => read_options(rest, &IONICE, &mut unsure),
             "watch" => read_options(rest, &WATCH, &mut unsure),
             "caffeinate" => read_options(rest, &CAFFEINATE, &mut unsure),
-            "npx" | "bunx" | "pnpx" => read_options(rest, &RUNNER, &mut unsure),
             // Package runners: `uv run`, `uv tool run`, `uvx`, `poetry`/`pipx`/`hatch
             // run` (PR #50 review, Greptile round 3).
             "uv" if rest.get(1).is_some_and(|w| w == "run") => {
@@ -3150,12 +3160,8 @@ fn strip_detect_heads(argv: &[String]) -> (&[String], Option<usize>, Vec<usize>)
             }
             // `flock [OPTIONS] FILE CMD...`; `-c CMD` is a string `nested_script` reads.
             "flock" => read_options(rest, &FLOCK, &mut unsure).map(|i| i + 1),
-            "npm" | "pnpm" | "yarn" | "bun"
-                if rest
-                    .get(1)
-                    .is_some_and(|w| matches!(basename(w).as_str(), "exec" | "dlx" | "x")) =>
-            {
-                read_options(&rest[1..], &RUNNER, &mut unsure).map(|i| i + 1)
+            _ if let Some(n) = package_runner(rest) => {
+                read_options(&rest[n - 1..], &RUNNER, &mut unsure).map(|i| i + n - 1)
             }
             _ => None,
         };
