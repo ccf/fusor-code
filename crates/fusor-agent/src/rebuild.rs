@@ -152,10 +152,14 @@ impl Replay {
         match &record.event {
             LogEvent::HistoryMessage { message } => {
                 self.compacting = None;
-                if message.role == Role::System {
+                // place_system can also queue the whole body in the next user message.
+                if matches!(message.role, Role::System | Role::User) {
                     for block in &message.content {
                         if let ContentBlock::Text { text, .. } = block
-                            && text.starts_with("<instructions path=\"")
+                            && let Some(rest) = text.strip_prefix("<instructions path=\"")
+                            && let Some((path, body)) = rest.split_once("\">\n")
+                            && !path.is_empty()
+                            && body.ends_with("\n</instructions>")
                         {
                             self.placed.push((self.history.len(), text.clone()));
                         }

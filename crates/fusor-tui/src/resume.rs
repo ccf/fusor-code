@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use fusor_protocol::{ContentBlock, LogEvent, Role};
+use fusor_protocol::{ContentBlock, LogEvent, ProviderId, Role};
 use fusor_provider::pricing::PriceTable;
 use fusor_secrets::Scanner;
 use fusor_store::{LogRecord, SessionId, SessionStore};
@@ -191,6 +191,8 @@ pub struct Choice {
     pub last: DateTime<Utc>,
     /// The lead's own spend in USD, when every billed attempt has a price.
     pub spend: Option<Decimal>,
+    /// How to resume this session when `--model` names a different provider.
+    pub notice: Option<String>,
 }
 
 fn canonical(path: &Path) -> PathBuf {
@@ -211,12 +213,14 @@ fn first_prompt(log: &[LogRecord]) -> Option<&str> {
 
 /// The lead sessions started in the project at `root`, newest first, each with its first
 /// prompt, when it was last active and what the lead spent. Sessions whose log cannot be
-/// read, or that never got a prompt, are left out.
+/// read, or that never got a prompt, are left out. Only an explicit `--model` restricts
+/// the provider the picker can resume.
 pub fn choices(
     store: &SessionStore,
     root: &Path,
     scanner: &Scanner,
     prices: &PriceTable,
+    model_provider: Option<ProviderId>,
 ) -> Vec<Choice> {
     let root = canonical(root);
     let Ok(list) = store.sessions() else {
@@ -236,11 +240,21 @@ pub fn choices(
                 .join(" ");
             let spend = fusor_agent::billed_costs(&log, prices).sum();
             let last = log.last().map_or(meta.created_at, |r| r.ts);
+            let notice = model_provider
+                .filter(|&p| p != meta.model.provider)
+                .map(|_| {
+                    format!(
+                        "(started on {}; resume with --model {})",
+                        meta.model.provider,
+                        scanner.redact(&meta.model.to_string()).text
+                    )
+                });
             Some(Choice {
                 id: *id,
                 prompt,
                 last,
                 spend,
+                notice,
             })
         })
         .collect();
@@ -315,6 +329,7 @@ fn ago(then: DateTime<Utc>, now: DateTime<Utc>) -> String {
 pub struct Picker {
     choices: Vec<Choice>,
     selected: usize,
+    notice: Option<String>,
 }
 
 /// What a key did to the picker.
@@ -334,6 +349,7 @@ impl Picker {
         Self {
             choices,
             selected: 0,
+            notice: None,
         }
     }
 
@@ -342,6 +358,7 @@ impl Picker {
         if key.kind == KeyEventKind::Release {
             return Picked::Open;
         }
+        self.notice = None;
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => self.selected = self.selected.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => {
@@ -349,6 +366,10 @@ impl Picker {
             }
             KeyCode::Enter => {
                 if let Some(c) = self.choices.get(self.selected) {
+                    if let Some(notice) = &c.notice {
+                        self.notice = Some(notice.clone());
+                        return Picked::Open;
+                    }
                     return Picked::Chosen(c.id);
                 }
                 return Picked::Cancelled;
@@ -365,7 +386,10 @@ impl Picker {
     /// The picker as lines: a heading, then up to [`Picker::ROWS`] choices around the
     /// selected one, each `› 3h ago · $0.42 · <first prompt>`, cut to `width`.
     pub fn lines(&self, width: u16, now: DateTime<Utc>) -> Vec<String> {
-        let mut out = vec!["Resume a session (↑/↓ to move, Enter to resume, Esc to cancel)".into()];
+        let mut out = match &self.notice {
+            Some(notice) => crate::render::wrap(notice, width),
+            None => vec!["Resume a session (↑/↓ to move, Enter to resume, Esc to cancel)".into()],
+        };
         let first = self
             .selected
             .saturating_sub(Self::ROWS - 1)
@@ -377,6 +401,12 @@ impl Picker {
                 .map_or_else(|| "unknown".into(), |s| format!("${}", s.round_dp(2)));
             let line = format!("{mark} {} · {spend} · {}", ago(c.last, now), c.prompt);
             out.push(line.chars().take(usize::from(width)).collect());
+            // A long prompt must not hide the hint. Enter moves it to the heading.
+            if let Some(notice) = &c.notice
+                && (i != self.selected || self.notice.is_none())
+            {
+                out.push(format!("  {notice}"));
+            }
         }
         out
     }
@@ -390,7 +420,10 @@ pub fn pick(choices: Vec<Choice>) -> std::io::Result<Option<SessionId>> {
         return Ok(None);
     }
     let mut picker = Picker::new(choices);
-    let height = u16::try_from(picker.choices.len().min(Picker::ROWS) + 1).unwrap_or(1);
+    let notices = picker.choices.iter().filter(|c| c.notice.is_some()).count();
+    let height =
+        u16::try_from(picker.choices.len().min(Picker::ROWS) + notices.min(Picker::ROWS) + 1)
+            .unwrap_or(1);
     crate::enter()?;
     let picked = (|| {
         let mut term = Terminal::with_options(

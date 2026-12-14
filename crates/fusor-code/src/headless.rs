@@ -454,7 +454,7 @@ pub(crate) fn run_profile(
     (profile, level)
 }
 
-fn parse_budget(s: &str) -> Result<Decimal, String> {
+pub(crate) fn parse_budget(s: &str) -> Result<Decimal, String> {
     let d: Decimal = s.parse().map_err(|e| format!("{e}"))?;
     if d.is_sign_negative() {
         return Err("the budget cannot be negative".into());
@@ -565,7 +565,7 @@ pub(crate) struct DelegationIn {
     pub(crate) approver: Arc<dyn Approver>,
     pub(crate) approve_exec_config: bool,
     pub(crate) meter: Arc<SpendMeter>,
-    /// `--max-budget-usd`, the session ceiling.
+    /// The session ceiling from `--max-budget-usd` or `maxBudgetUsd`.
     pub(crate) budget: Option<Decimal>,
     pub(crate) cancel: CancellationToken,
     pub(crate) settings_flag: Option<PathBuf>,
@@ -686,10 +686,7 @@ pub(crate) async fn start_delegation(
         // journal for its tasks to come back from, which this build does not do: the lead
         // runs alone (Ruling T16).
         Some(id) => {
-            let lead = CreatedSession::reopen(&d.store, &id).map_err(|e| {
-                eprintln!("fusor: {e}");
-                exit::FAILED
-            })?;
+            let lead = launch::reopen(&d.store, &id, &d.prices, &d.meter)?;
             let delegated = d.store.read_journal(&id).map_or(true, |j| !j.is_empty());
             if delegated {
                 return Ok(Delegation {

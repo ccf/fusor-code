@@ -16,7 +16,7 @@ use fusor_git::UserRepo;
 use fusor_git::fusorignore::SessionIgnore;
 use fusor_policy::{PermissionMode, PolicyOverlay};
 use fusor_protocol::journal::LandMode;
-use fusor_protocol::{AgentRole, Effort, ModelRef, ProviderId};
+use fusor_protocol::{AgentRole, Effort, ModelRef, ProviderId, SessionMeta};
 use fusor_provider::anthropic::AnthropicProvider;
 use fusor_provider::openai::OpenAiProvider;
 use fusor_provider::openrouter::OpenRouterProvider;
@@ -36,7 +36,8 @@ use url::Url;
 use crate::headless::{
     DEFAULT_BASE_URL, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENROUTER_BASE_URL, Delegation,
     DelegationIn, Land, LoadOptions, ProviderKeys, RunArgs, built, cache_tier, cancel_on_signals,
-    choose_models, destinations, key_var, policy_loader, provider_keys, run_limits, run_profile,
+    choose_models, destinations, key_var, parse_budget, policy_loader, provider_keys, run_limits,
+    run_profile,
     start_delegation, stored_keys,
 };
 use crate::{Launch as Process, exit, stats, trust_cmd};
@@ -172,6 +173,19 @@ async fn prepare_resuming(
             return Err(exit::USAGE);
         }
     }
+    let budget = match (args.max_budget_usd, settings.value.get("maxBudgetUsd")) {
+        (None, Some(value)) => {
+            let amount = value
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| value.to_string());
+            Some(parse_budget(&amount).map_err(|e| {
+                eprintln!("fusor: invalid maxBudgetUsd setting: {e}");
+                exit::USAGE
+            })?)
+        }
+        (flag, _) => flag,
+    };
     // Ruling S45's stand-in, removed by Task 29: nothing reads the switch yet, so a run the
     // user asked to sandbox must not start unsandboxed. Exit 4, as when the sandbox is
     // unavailable.
@@ -202,12 +216,28 @@ async fn prepare_resuming(
     // The keys decide the default pairing, so they are found first: the environment's,
     // then the credentials file's (Ruling P8).
     let (keys, scanner) = keys_and_scanner(&launch);
+    let open_store = || {
+        SessionStore::open(&paths.fusor_dir).map_err(|e| {
+            eprintln!("fusor: {e}");
+            exit::FAILED
+        })
+    };
+    // Only --model overrides a resumed session's fully qualified model. Resolve
+    // it before considering today's settings or default pairing.
+    let resumed = if let Some(id) = resume {
+        let store = open_store()?;
+        let meta = resumable(&store, &id, root)?;
+        Some((store, id, meta))
+    } else {
+        None
+    };
+    let recorded = resumed.as_ref().map(|(_, _, meta)| meta.model.to_string());
     // Delegation needs a git repository, so outside one no sidekick is chosen, priced, keyed
     // or named as a destination.
     let discovered = UserRepo::discover(root);
     let may_delegate = !args.no_delegate && discovered.is_ok();
     let models = choose_models(
-        args.model.as_deref(),
+        args.model.as_deref().or(recorded.as_deref()),
         args.sidekick_model.as_deref(),
         may_delegate,
         &settings,
@@ -230,19 +260,12 @@ async fn prepare_resuming(
     let model = lead.model;
     // On resume, direct the person to the original provider before asking for a
     // price or a key for a model that cannot use this history.
-    let open_store = || {
-        SessionStore::open(&paths.fusor_dir).map_err(|e| {
-            eprintln!("fusor: {e}");
-            exit::FAILED
-        })
-    };
-    let resumed_store = if let Some(id) = &resume {
-        let store = open_store()?;
-        resumable(&store, id, root, model.provider)?;
-        Some(store)
-    } else {
-        None
-    };
+    if let Some((_, id, meta)) = &resumed {
+        fusor_agent::Session::check_resume_provider(meta, model.provider).map_err(|e| {
+            eprintln!("fusor: session {id}: {e}");
+            exit::USAGE
+        })?;
+    }
     if let Err(e) = built(&model) {
         eprintln!("fusor: {e}");
         return Err(exit::USAGE);
@@ -353,8 +376,8 @@ async fn prepare_resuming(
                 eprintln!("fusor: {e}; fix or remove it");
                 exit::USAGE
             })?;
-    let store = Arc::new(match resumed_store {
-        Some(store) => store,
+    let store = Arc::new(match resumed {
+        Some((store, _, _)) => store,
         None => open_store()?,
     });
     // Listening before any session or sidekick exists, so an early signal still ends the
@@ -411,7 +434,7 @@ async fn prepare_resuming(
         effort,
         max_tokens: LeadConfig::DEFAULT_MAX_TOKENS,
         max_turns: args.max_turns,
-        budget_usd: args.max_budget_usd,
+        budget_usd: budget,
         // The lead waits out a rate limit up to `providers.maxWaitMinutes` (Ruling P12).
         retry: RetryPolicy {
             max_wait: settings.max_wait(),
@@ -434,7 +457,7 @@ async fn prepare_resuming(
     );
     meta.approve_exec_config = args.approve_exec_config;
     // The lead's meter is the session ceiling, the end of every sidekick's meter chain.
-    let meter = Arc::new(SpendMeter::new(args.max_budget_usd, None));
+    let meter = Arc::new(SpendMeter::new(budget, None));
     let overlay = Arc::new(PolicyOverlay::new());
     // The lead is denied what `.fusorignore` lists in every mode, delegation on or off
     // (Ruling S13); with delegation off nothing refreshes it. Its tools share this matcher
@@ -477,7 +500,7 @@ async fn prepare_resuming(
                 approver: approver.clone(),
                 approve_exec_config: args.approve_exec_config,
                 meter: meter.clone(),
-                budget: args.max_budget_usd,
+                budget,
                 cancel: cancel.clone(),
                 settings_flag: args.settings.clone(),
                 scanner: scanner.clone(),
@@ -515,20 +538,9 @@ async fn prepare_resuming(
             {
                 reconciled = Some(reconcile::run(&store, paths, user, None).await);
             }
-            CreatedSession::reopen(&store, &id).map_err(|e| {
-                eprintln!("fusor: {e}");
-                exit::FAILED
-            })?
+            reopen(&store, &id, &prices, &meter)?
         }
     };
-    // With the lead locked, carry forward the same total as /cost, including sidekicks.
-    if let Some(id) = &resume
-        && let Some(spent) = stats::Summary::from_session(&store, id, &prices)
-            .ok()
-            .and_then(|s| s.total.cost_usd)
-    {
-        meter.charge(spent);
-    }
     let cwd_note = resume
         .and_then(|_| fusor_tui::resume::cwd_note(&lead_session.meta().cwd, &paths.cwd, &scanner));
     let tools = delegation.tools();
@@ -620,14 +632,48 @@ async fn prepare_resuming(
     })
 }
 
-/// Checks that the session belongs to this project and the lead can replay its history
-/// before reconciliation or delegation can write anything to the session.
+/// Carry forward the same costs as /cost while holding the lead lock, before
+/// starting a supervisor or writing anything to the conversation.
+pub(crate) fn reopen(
+    store: &SessionStore,
+    id: &SessionId,
+    prices: &PriceTable,
+    meter: &SpendMeter,
+) -> Result<CreatedSession, u8> {
+    let lead = CreatedSession::reopen(store, id).map_err(|e| {
+        eprintln!("fusor: {e}");
+        exit::FAILED
+    })?;
+    let summary = stats::Summary::from_session(store, id, prices).map_err(|e| {
+        eprintln!("fusor: cannot read the log of session {id}: {e}");
+        exit::FAILED
+    })?;
+    if summary.total.cost_usd.is_none() {
+        let why = summary
+            .cost_issue
+            .as_deref()
+            .unwrap_or("the recorded costs overflowed");
+        if meter.limit().is_some() {
+            eprintln!(
+                "fusor: session {id}'s earlier spend could not be established because {why}. \
+                 You can resume without the budget cap by removing --max-budget-usd or the maxBudgetUsd setting."
+            );
+            return Err(exit::REFUSED);
+        }
+        eprintln!(
+            "fusor: earlier spend is partly unknown because {why}. Counting the known costs."
+        );
+    }
+    meter.charge(summary.known_usd);
+    Ok(lead)
+}
+
+/// The earlier lead session's metadata, provided it belongs to this project.
 fn resumable(
     store: &SessionStore,
     id: &SessionId,
     root: &std::path::Path,
-    provider: ProviderId,
-) -> Result<(), u8> {
+) -> Result<SessionMeta, u8> {
     let meta = store.meta(id).map_err(|_| {
         eprintln!("fusor: there is no session {id}");
         exit::USAGE
@@ -645,10 +691,7 @@ fn resumable(
         );
         return Err(exit::USAGE);
     }
-    fusor_agent::Session::check_resume_provider(&meta, provider).map_err(|e| {
-        eprintln!("fusor: session {id}: {e}");
-        exit::USAGE
-    })
+    Ok(meta)
 }
 
 /// The client for `provider` at `base_url`, or at the provider's own endpoint when no
@@ -836,35 +879,57 @@ mod tests {
         assert!(requests[1].system.starts_with(&requests[0].system));
     }
 
-    #[tokio::test]
-    async fn resume_on_another_provider_is_refused() {
+    async fn openai_session(f: &Fixture) -> (SessionId, Arc<SessionStore>) {
         use fusor_agent::{FakeProvider, ScriptedTurn, Session};
         use fusor_protocol::{ContentBlock, Message, Role, StopReason, Usage};
 
+        let kind = LaunchMode::Interactive;
+        let mut process = f.process();
+        process.env.insert(
+            "OPENAI_API_KEY".into(),
+            process.env["ANTHROPIC_API_KEY"].clone(),
+        );
+        let flags = args(&["--trust", "--no-delegate", "--model", "openai:gpt-6-luna"]);
+        let mut launch = prepare_in(process, &flags, kind).await.unwrap();
+        let turn = ScriptedTurn {
+            message: Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Raw(serde_json::json!({"type":"reasoning"}))],
+            },
+            usage: Usage::default(),
+            stop: StopReason::EndTurn,
+        };
+        launch.deps.provider =
+            Arc::new(FakeProvider::new(vec![Ok(turn)]).with_id(ProviderId::OpenAi));
+        let mut session = Session::new(launch.deps, launch.cfg).unwrap();
+        session.run("start".into(), launch.cancel).await;
+        (*session.id(), launch.store)
+    }
+
+    #[tokio::test]
+    async fn resume_without_a_model_flag_uses_the_sessions_own_model() {
+        let f = Fixture::new();
+        let (id, store) = openai_session(&f).await;
+        let mut process = f.process();
+        process.env.insert(
+            "OPENAI_API_KEY".into(),
+            process.env["ANTHROPIC_API_KEY"].clone(),
+        );
+        let flags = args(&["--trust", "--no-delegate"]);
+        let latest = fusor_tui::resume::latest(&store, &process.paths.project_root).unwrap();
+        assert_eq!(latest, Some(id));
+        let launch = prepare_resuming(process, &flags, LaunchMode::Interactive, latest)
+            .await
+            .unwrap();
+        assert_eq!(launch.cfg.model, store.meta(&id).unwrap().model);
+        assert_eq!(launch.deps.provider.id(), ProviderId::OpenAi);
+    }
+
+    #[tokio::test]
+    async fn resume_on_another_provider_is_refused() {
         let f = Fixture::new();
         let kind = LaunchMode::Interactive;
-        let (id, store) = {
-            let mut process = f.process();
-            process.env.insert(
-                "OPENAI_API_KEY".into(),
-                process.env["ANTHROPIC_API_KEY"].clone(),
-            );
-            let flags = args(&["--trust", "--no-delegate", "--model", "openai:gpt-6-luna"]);
-            let mut launch = prepare_in(process, &flags, kind).await.unwrap();
-            let turn = ScriptedTurn {
-                message: Message {
-                    role: Role::Assistant,
-                    content: vec![ContentBlock::Raw(serde_json::json!({"type":"reasoning"}))],
-                },
-                usage: Usage::default(),
-                stop: StopReason::EndTurn,
-            };
-            launch.deps.provider =
-                Arc::new(FakeProvider::new(vec![Ok(turn)]).with_id(ProviderId::OpenAi));
-            let mut session = Session::new(launch.deps, launch.cfg).unwrap();
-            session.run("start".into(), launch.cancel).await;
-            (*session.id(), launch.store)
-        };
+        let (id, store) = openai_session(&f).await;
         let before = store.read_log(&id).unwrap();
         let flags = args(&[
             "--trust",
@@ -968,52 +1033,153 @@ mod tests {
         assert_eq!((spent, session.spend_usd()), (expected, expected));
     }
 
+    /// A lead and one sidekick with $0.50 each in logged turns.
+    async fn billed_session(f: &Fixture) -> (Arc<SessionStore>, SessionId, SessionId) {
+        use fusor_protocol::task::TaskId;
+        use fusor_protocol::{LogEvent, Message, ParentRef, RequestMeta, Role, StopReason, Usage};
+
+        let args = args(&["--trust", "--no-delegate"]);
+        let kind = LaunchMode::Interactive;
+        let launch = prepare_in(f.process(), &args, kind).await.unwrap();
+        let lead = launch.deps.session.unwrap();
+        let mut meta = lead.meta().clone();
+        meta.role = AgentRole::Sidekick;
+        meta.parent = Some(ParentRef {
+            session: lead.id().to_string(),
+            task: TaskId(1),
+            attempt: 1,
+        });
+        let child = CreatedSession::child(&launch.store, lead.lock(), meta).unwrap();
+        for session in [&lead, &child] {
+            let meta = session.meta().clone();
+            let turn = LogEvent::ModelTurn {
+                model: meta.model.model.clone(),
+                request: RequestMeta {
+                    effort: meta.effort,
+                    cache_ttl: meta.cache_ttl,
+                    max_tokens: 1000,
+                    prefix: launch.store.put_blob(session.lock(), b"prefix").unwrap(),
+                    message_count: 0,
+                },
+                message: Message {
+                    role: Role::Assistant,
+                    content: vec![],
+                },
+                usage: Usage::default(),
+                cost_usd: "0.50".parse().unwrap(),
+                stop: StopReason::EndTurn,
+                duration_ms: 1,
+            };
+            for event in [LogEvent::SessionStarted { meta }, turn] {
+                launch.store.append(session.lock(), &event).unwrap();
+            }
+        }
+        (launch.store, *lead.id(), *child.id())
+    }
+
+    fn unreadable_newer_session(f: &Fixture) {
+        let dir = f
+            .process()
+            .paths
+            .fusor_dir
+            .join("sessions/ffffffff-ffff-7fff-bfff-ffffffffffff");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("meta.json"), "{").unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_capped_resume_is_refused_when_earlier_spend_is_unknown() {
+        use fusor_agent::{FakeProvider, Session};
+
+        let f = Fixture::new();
+        let (store, id, _) = billed_session(&f).await;
+        unreadable_newer_session(&f);
+        let before = store.read_log(&id).unwrap();
+        let flags = args(&["--trust", "--no-delegate", "--max-budget-usd", "2"]);
+        let fake = Arc::new(FakeProvider::default());
+        let result = prepare_resuming(f.process(), &flags, LaunchMode::Interactive, Some(id)).await;
+        let refused = result.as_ref().err().copied();
+        if let Ok(mut launch) = result {
+            launch.deps.provider = fake.clone();
+            let mut session = Session::resume(launch.deps, launch.cfg).unwrap();
+            session.run("go on".into(), launch.cancel).await;
+        }
+        assert!(
+            fake.requests().is_empty(),
+            "unknown spend allowed a request"
+        );
+        assert_eq!(store.read_log(&id).unwrap(), before);
+        assert_eq!(refused, Some(exit::REFUSED));
+    }
+
+    #[tokio::test]
+    async fn an_uncapped_resume_counts_the_spend_it_knows() {
+        use fusor_protocol::{ErrorClass, LogEvent, Usage};
+
+        let f = Fixture::new();
+        let (store, id, child) = billed_session(&f).await;
+        // Even a partially priced sidekick still contributes its known turns.
+        let lock = store.lock_session(&child).unwrap().unwrap();
+        store
+            .append(
+                &lock,
+                &LogEvent::ProviderError {
+                    class: ErrorClass::Dropped,
+                    attempt: 1,
+                    model: Some(ModelRef {
+                        provider: ProviderId::Anthropic,
+                        model: "unpriced".into(),
+                    }),
+                    usage: Some(Usage {
+                        input: 100,
+                        ..Usage::default()
+                    }),
+                    message: None,
+                },
+            )
+            .unwrap();
+        drop(lock);
+        let capped = args(&["--trust", "--no-delegate", "--max-budget-usd", "2"]);
+        let result =
+            prepare_resuming(f.process(), &capped, LaunchMode::Interactive, Some(id)).await;
+        assert_eq!(result.err(), Some(exit::REFUSED));
+
+        unreadable_newer_session(&f);
+        let flags = args(&["--trust", "--no-delegate"]);
+        let launch = prepare_resuming(f.process(), &flags, LaunchMode::Interactive, Some(id))
+            .await
+            .unwrap();
+        assert_eq!(launch.meter.spent(), rust_decimal::Decimal::ONE);
+    }
+
+    #[tokio::test]
+    async fn a_configured_cap_refuses_an_unreadable_sidekick_log() {
+        let f = Fixture::new();
+        let (store, id, child) = billed_session(&f).await;
+        // Valid JSON makes this a committed record even though it cannot be decoded.
+        fs::write(store.log_path(&child), "{}\n").unwrap();
+        assert!(store.read_log(&child).is_err());
+        fs::write(
+            f.process().paths.fusor_dir.join("settings.json"),
+            r#"{"maxBudgetUsd": 2}"#,
+        )
+        .unwrap();
+        let before = store.read_log(&id).unwrap();
+        let flags = args(&["--trust"]);
+        let result = prepare_resuming(f.process(), &flags, LaunchMode::Interactive, Some(id)).await;
+        assert_eq!(result.err(), Some(exit::REFUSED));
+        assert_eq!(store.read_log(&id).unwrap(), before);
+        assert!(store.read_journal(&id).unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn resumed_session_counts_earlier_spend_against_the_budget() {
         use fusor_agent::{FakeProvider, Session, TurnOutcome};
-        use fusor_protocol::task::TaskId;
-        use fusor_protocol::{LogEvent, Message, ParentRef, RequestMeta, Role, StopReason, Usage};
 
         let f = Fixture::new();
         let args = args(&["--trust", "--no-delegate", "--max-budget-usd", "1"]);
         let kind = LaunchMode::Interactive;
-        let id = {
-            let launch = prepare_in(f.process(), &args, kind).await.unwrap();
-            let lead = launch.deps.session.unwrap();
-            let mut meta = lead.meta().clone();
-            meta.role = AgentRole::Sidekick;
-            meta.parent = Some(ParentRef {
-                session: lead.id().to_string(),
-                task: TaskId(1),
-                attempt: 1,
-            });
-            let child = CreatedSession::child(&launch.store, lead.lock(), meta).unwrap();
-            for session in [&lead, &child] {
-                let meta = session.meta().clone();
-                let turn = LogEvent::ModelTurn {
-                    model: meta.model.model.clone(),
-                    request: RequestMeta {
-                        effort: meta.effort,
-                        cache_ttl: meta.cache_ttl,
-                        max_tokens: 1000,
-                        prefix: launch.store.put_blob(session.lock(), b"prefix").unwrap(),
-                        message_count: 0,
-                    },
-                    message: Message {
-                        role: Role::Assistant,
-                        content: vec![],
-                    },
-                    usage: Usage::default(),
-                    cost_usd: "0.50".parse().unwrap(),
-                    stop: StopReason::EndTurn,
-                    duration_ms: 1,
-                };
-                for event in [LogEvent::SessionStarted { meta }, turn] {
-                    launch.store.append(session.lock(), &event).unwrap();
-                }
-            }
-            *lead.id()
-        };
+        let (_, id, _) = billed_session(&f).await;
         let mut launch = prepare_resuming(f.process(), &args, kind, Some(id))
             .await
             .unwrap();

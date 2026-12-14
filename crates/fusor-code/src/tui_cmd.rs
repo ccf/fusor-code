@@ -5,6 +5,9 @@
 use std::io::IsTerminal;
 use std::time::Duration;
 
+use fusor_protocol::ProviderId;
+use fusor_provider::models::{Chosen, choose_ref};
+use fusor_provider::pairing::default_pairing;
 use fusor_provider::pricing::PriceTable;
 use fusor_store::{SessionId, SessionStore};
 use fusor_tui::{Resumed, TuiLaunch, TuiText};
@@ -64,7 +67,7 @@ pub fn run(args: RunArgs) -> u8 {
     // `/clear` and `/resume` end a session and start the next one here, each with a fresh
     // launch.
     let code = loop {
-        let resume = match find(target) {
+        let resume = match find(target, args.model.as_deref()) {
             Ok(Some(id)) => Some(id),
             Ok(None) if matches!(target, Target::New) => None,
             // The picker was cancelled, or offered nothing.
@@ -82,7 +85,7 @@ pub fn run(args: RunArgs) -> u8 {
 }
 
 /// The session `target` names: `None` for a new one, or when the person cancels the picker.
-fn find(target: Target) -> Result<Option<SessionId>, u8> {
+fn find(target: Target, model_flag: Option<&str>) -> Result<Option<SessionId>, u8> {
     let (store, process) = match target {
         Target::New => return Ok(None),
         Target::Id(id) => return Ok(Some(id)),
@@ -109,17 +112,35 @@ fn find(target: Target) -> Result<Option<SessionId>, u8> {
             }
         };
     }
-    let (_, scanner) = launch::keys_and_scanner(&process);
+    let (keys, scanner) = launch::keys_and_scanner(&process);
+    let provider = model_flag
+        .map(|name| picker_provider(name, &keys))
+        .transpose()
+        .map_err(|e| {
+            eprintln!("fusor: {e}");
+            exit::USAGE
+        })?;
     let prices = stats::prices(&process.paths.fusor_dir).map_err(|e| {
         eprintln!("fusor: {e}");
         exit::USAGE
     })?;
-    fusor_tui::resume::pick(fusor_tui::resume::choices(&store, root, &scanner, &prices)).map_err(
-        |e| {
-            eprintln!("fusor: cannot show the session picker: {e}");
-            exit::FAILED
-        },
-    )
+    let choices = fusor_tui::resume::choices(&store, root, &scanner, &prices, provider);
+    fusor_tui::resume::pick(choices).map_err(|e| {
+        eprintln!("fusor: cannot show the session picker: {e}");
+        exit::FAILED
+    })
+}
+
+/// Only an explicit --model constrains the picker. Alias overrides can change
+/// the model id but never its provider.
+fn picker_provider(
+    name: &str,
+    keys: &headless::ProviderKeys,
+) -> Result<ProviderId, headless::ModelError> {
+    Ok(match choose_ref(name, &|_| None)? {
+        Chosen::Model { model, .. } => model.provider,
+        Chosen::Default | Chosen::OpusPlan => default_pairing(&keys.available())?.lead.provider,
+    })
 }
 
 /// One chat, new or resuming `resume`, to its end: its exit code, and the session to run

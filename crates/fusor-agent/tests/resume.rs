@@ -668,6 +668,49 @@ async fn compaction_after_resume_keeps_loaded_instructions() {
 }
 
 #[tokio::test]
+async fn instructions_placed_in_a_user_message_survive_a_resumed_compaction() {
+    let e = env();
+    let (d, _) = deps(&e, vec![end("done")], None);
+    let mut s = Session::new(d, cfg()).unwrap();
+    let id = *s.id();
+    s.run("start".into(), CancellationToken::new()).await;
+
+    // After an assistant turn, place_system queues the body alongside other user text.
+    let body = text("<instructions path=\"/p/sub/AGENTS.md\">\nUse tabs\n</instructions>");
+    e.store
+        .append(
+            s.lock(),
+            &LogEvent::HistoryMessage {
+                message: Message {
+                    role: Role::User,
+                    content: vec![
+                        text("<instructions path=\"example\"> is a tag"),
+                        body.clone(),
+                    ],
+                },
+            },
+        )
+        .unwrap();
+    drop(s);
+
+    let created = CreatedSession::reopen(&e.store, &id).unwrap();
+    let (d, fake) = deps(&e, vec![end("summary"), end("done")], Some(created));
+    let mut c = cfg();
+    c.compact_at = Some(50);
+    let mut s = Session::resume(d, c).unwrap();
+    let out = s.run("go on".into(), CancellationToken::new()).await;
+    assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+    assert_eq!(
+        fake.requests()[1].messages[0].content,
+        vec![
+            text("<fusor_summary>\nsummary\n</fusor_summary>"),
+            body,
+            text("Continue from here."),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn resume_after_a_compaction_sends_the_compacted_history() {
     let e = env();
     // The first turn's prompt passes the threshold, so the history is summarized before the

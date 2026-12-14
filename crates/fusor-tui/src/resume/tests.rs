@@ -101,7 +101,7 @@ async fn replay_and_picker_redact_a_now_known_secret() {
     )));
     let mut l = resumed(&e, &id, Arc::new(FakeProvider::new(vec![])), None);
     l.deps.scanner = Some(scanner.clone());
-    let picker = Picker::new(choices(&e.store, &e.root, &scanner, &l.deps.prices));
+    let picker = Picker::new(choices(&e.store, &e.root, &scanner, &l.deps.prices, None));
     let mut c = chat(l);
     c.draw().unwrap();
     let replay = c.committed().join("\n");
@@ -262,6 +262,7 @@ fn picker_lists_newest_first_and_chooses_with_enter() {
         prompt: prompt.into(),
         last: now - chrono::Duration::minutes(mins),
         spend: Some("0.4213".parse().unwrap()),
+        notice: None,
     };
     let (a, b) = (
         choice(1, 5, "fix the login bug"),
@@ -279,6 +280,67 @@ fn picker_lists_newest_first_and_chooses_with_enter() {
 }
 
 #[tokio::test]
+async fn picking_another_providers_session_does_not_end_the_chat() {
+    let e = env();
+    let compatible = one_exchange(&e, "one").await;
+    let mut meta = e.store.meta(&compatible).unwrap();
+    let explicit = meta.model.provider;
+    meta.model.provider = ProviderId::OpenAi;
+    meta.model.model = "gpt-6-luna".into();
+    let (other, lock) = e.store.create_session(&meta).unwrap();
+    e.store
+        .append(&lock, &LogEvent::SessionStarted { meta })
+        .unwrap();
+    e.store
+        .append(
+            &lock,
+            &LogEvent::HistoryMessage {
+                message: fusor_protocol::Message {
+                    role: Role::User,
+                    content: vec![text(&"long prompt ".repeat(20))],
+                },
+            },
+        )
+        .unwrap();
+    drop(lock);
+
+    let prices = launch(&e, Arc::new(FakeProvider::default()), None)
+        .deps
+        .prices;
+    let picker = |provider| {
+        let mut list = choices(&e.store, &e.root, &Scanner::empty(), &prices, provider);
+        list.sort_by_key(|c| c.id != other);
+        Picker::new(list)
+    };
+    let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
+    let notice = "(started on openai; resume with --model openai:gpt-6-luna)";
+    let mut unrestricted = picker(None);
+    assert!(!has(&unrestricted.lines(80, Utc::now()), notice));
+    assert_eq!(
+        unrestricted.on_key(key(KeyCode::Enter)),
+        Picked::Chosen(other)
+    );
+
+    let mut picker = picker(Some(explicit));
+    let before = picker.lines(80, Utc::now());
+    assert_eq!(picker.on_key(key(KeyCode::Enter)), Picked::Open);
+    assert!(
+        before[1].contains("long prompt") && before[2].contains(notice),
+        "{before:?}"
+    );
+    assert!(picker.lines(80, Utc::now())[0].contains(notice));
+    let narrow = picker.lines(40, Utc::now());
+    assert!(narrow[..2].iter().all(|line| line.chars().count() <= 40));
+    assert_eq!(narrow[..2].concat(), notice);
+    assert_eq!(picker.on_key(key(KeyCode::Down)), Picked::Open);
+    assert!(!picker.lines(80, Utc::now())[0].contains(notice));
+    assert_eq!(
+        picker.on_key(key(KeyCode::Enter)),
+        Picked::Chosen(compatible)
+    );
+}
+
+#[tokio::test]
 async fn choices_are_this_folders_sessions_newest_first() {
     let e = env();
     let prices = launch(&e, Arc::new(FakeProvider::new(vec![])), None)
@@ -286,7 +348,7 @@ async fn choices_are_this_folders_sessions_newest_first() {
         .prices;
     let first = one_exchange(&e, "one").await;
     let second = one_exchange(&e, "two").await;
-    let list = choices(&e.store, &e.root, &Scanner::empty(), &prices);
+    let list = choices(&e.store, &e.root, &Scanner::empty(), &prices, None);
     let ids: Vec<SessionId> = list.iter().map(|c| c.id).collect();
     // Same-second timestamps keep their order by id, newest first only when times differ.
     assert!(ids.contains(&first) && ids.contains(&second), "{list:?}");
@@ -294,7 +356,7 @@ async fn choices_are_this_folders_sessions_newest_first() {
         list.iter().all(|c| c.prompt == "what is in a.txt?"),
         "{list:?}"
     );
-    assert!(choices(&e.store, &e.base, &Scanner::empty(), &prices).is_empty());
+    assert!(choices(&e.store, &e.base, &Scanner::empty(), &prices, None).is_empty());
 }
 
 /// A person's message that starts with `<` is theirs: the replay and the picker show it, and
@@ -312,7 +374,7 @@ async fn a_prompt_that_starts_with_a_tag_is_kept() {
     let prices = launch(&e, Arc::new(FakeProvider::new(vec![])), None)
         .deps
         .prices;
-    let list = choices(&e.store, &e.root, &Scanner::empty(), &prices);
+    let list = choices(&e.store, &e.root, &Scanner::empty(), &prices, None);
     assert_eq!(list.len(), 1, "{list:?}");
     assert_eq!(list[0].prompt, prompt);
     let mut c = chat(resumed(&e, &id, Arc::new(FakeProvider::new(vec![])), None));
@@ -394,7 +456,7 @@ async fn restored_spend_counts_a_billed_failed_attempt() {
     ] {
         e.store.append(lock, &event).unwrap();
     }
-    let list = choices(&e.store, &e.root, &Scanner::empty(), &l.deps.prices);
+    let list = choices(&e.store, &e.root, &Scanner::empty(), &l.deps.prices, None);
     let session = Session::resume(l.deps, l.cfg).unwrap();
     // Two successful turns at $0.00075, then billed failures at $0.05 and $0.07.
     let expected = Decimal::new(1215, 4);
@@ -428,7 +490,7 @@ async fn restored_spend_prices_a_failed_attempt_at_its_own_model() {
         message: None,
     };
     e.store.append(lock, &failed).unwrap();
-    let list = choices(&e.store, &e.root, &Scanner::empty(), &l.deps.prices);
+    let list = choices(&e.store, &e.root, &Scanner::empty(), &l.deps.prices, None);
     let session = Session::resume(l.deps, l.cfg).unwrap();
     // Two successful turns at $0.00075, then the failure at $7 per million: $0.07.
     let expected = Decimal::new(715, 4);
