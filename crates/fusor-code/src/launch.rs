@@ -26,7 +26,7 @@ use fusor_provider::{MissingProvider, Provider, Providers, SystemBlock};
 use fusor_secrets::{KnownSecrets, Scanner};
 use fusor_store::{JournalRecord, SessionId, SessionStore};
 use fusor_supervisor::reconcile::{self, ReconcileReport};
-use fusor_supervisor::{SidekickConfig, Supervisor};
+use fusor_supervisor::{SidekickConfig, Supervisor, mode_is_stricter};
 use fusor_tools::{IgnoreMatcher, ProcessGroups};
 use secrecy::SecretString;
 use tokio::sync::{mpsc, oneshot};
@@ -68,8 +68,6 @@ impl ModeOrigin {
         store: &SessionStore,
         lead: &CreatedSession,
     ) -> Result<(PermissionMode, &'static str), u8> {
-        use PermissionMode::*;
-
         if matches!(self, Self::Flag) {
             record_mode(store, lead, launch)?;
             return Ok((launch, "selected by --permission-mode"));
@@ -95,22 +93,13 @@ impl ModeOrigin {
                 "using launch mode because the saved mode is unknown",
             ));
         };
-        if saved == BypassPermissions {
+        if saved == PermissionMode::BypassPermissions {
             return Ok((
                 launch,
                 "using launch mode because bypassPermissions is never restored",
             ));
         }
-        // Plan forbids writes, dontAsk denies prompts, and auto currently
-        // asks the person just like default.
-        let strictness = |mode| match mode {
-            Plan => 4,
-            DontAsk => 3,
-            Default | Auto => 2,
-            AcceptEdits => 1,
-            BypassPermissions => 0,
-        };
-        if matches!(self, Self::Setting) && strictness(launch) > strictness(saved) {
+        if matches!(self, Self::Setting) && mode_is_stricter(launch, saved) {
             record_mode(store, lead, launch)?;
             return Ok((launch, "permissions.defaultMode is stricter"));
         }

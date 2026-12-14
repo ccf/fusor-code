@@ -11,7 +11,7 @@ use fusor_protocol::ModelRef;
 use fusor_protocol::journal::JournalEntry;
 use fusor_provider::models::parse_model_ref;
 use fusor_store::{LiveLock, SessionStore};
-use fusor_supervisor::Supervisor;
+use fusor_supervisor::{ModeSwitch, Supervisor};
 
 use crate::TuiText;
 use crate::app::App;
@@ -239,32 +239,36 @@ pub fn cycle_mode(app: &mut App) {
 }
 
 impl Controls {
-    /// Record the switch before applying it, even when the lead runs alone.
-    fn switch_mode(&self, mode: PermissionMode) -> bool {
+    /// Try to record the switch before applying it, even when the lead runs alone.
+    fn switch_mode(&mut self, mode: PermissionMode) -> ModeSwitch {
         if let Some(sup) = &self.sup {
             return sup.set_mode(mode);
         }
         let entry = JournalEntry::ModeChanged {
             mode: mode.name().to_owned(),
         };
-        if self.store.journal_append(&self.lock, &entry).is_err() {
-            return false;
-        }
-        let mut p = self.policy.clone();
-        p.mode = mode;
-        self.overlay.set_base(Some(p));
-        true
+        let saved = self.store.journal_append(&self.lock, &entry).is_ok();
+        ModeSwitch::apply(&mut self.policy, &self.overlay, mode, saved)
     }
 }
 
 fn set_mode(app: &mut App, mode: PermissionMode) {
-    let Some(ctl) = &app.ctl else {
+    let Some(ctl) = &mut app.ctl else {
         return no_session(app);
     };
-    if !ctl.switch_mode(mode) {
-        app.notice =
-            Some("Could not save the permission mode to the journal. Mode unchanged.".into());
-        return;
+    match ctl.switch_mode(mode) {
+        ModeSwitch::Saved => app.notice = None,
+        ModeSwitch::Unsaved => {
+            app.notice = Some(
+                "Mode applied but not saved to the journal. The next resume may restore a different mode."
+                    .into(),
+            );
+        }
+        ModeSwitch::Refused => {
+            app.notice =
+                Some("Could not save the permission mode to the journal. Mode unchanged.".into());
+            return;
+        }
     }
     app.status.mode = mode;
     app.transcript.aside_note(&format!("mode: {}", mode.name()));
