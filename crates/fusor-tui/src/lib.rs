@@ -163,8 +163,11 @@ impl Input {
             let (tx, rx) = mpsc::channel(64);
             let paused = self.paused.clone();
             // Crossterm's poll itself reads bytes. Don't leave it waiting for
-            // the next key across a pause. A malformed sequence can still
-            // stall the parser, so never join this thread on exit.
+            // the next key across a pause. An input sequence crossterm can't
+            // parse can leave the reader blocked inside a read. If the chat
+            // then ends without another key (for example, on a signal), the
+            // next bytes typed are consumed and lost. Never join this thread
+            // on exit.
             std::thread::spawn(move || {
                 const IDLE: Duration = Duration::from_millis(15);
                 let stdin = std::io::stdin();

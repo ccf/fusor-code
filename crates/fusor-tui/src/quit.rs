@@ -62,21 +62,21 @@ impl PendingWork {
                     continue;
                 }
             };
+            // The delegating chat already describes its resumed tasks and held landings.
+            if id == current && app.delegating {
+                continue;
+            }
             let r = work.report;
             let mut parts = Vec::new();
-            // Chat::start already described a live supervisor's resumed
-            // tasks. Only an ended session can be treated as parked.
-            if id != current || !app.delegating {
-                parts.extend(r.parked.iter().map(|t| format!("{t} parked")));
-                parts.extend(r.queued.iter().map(|t| format!("{t} in the merge queue")));
-                parts.extend(
-                    r.paused
-                        .iter()
-                        .map(|(t, _)| format!("{t} waiting on a rate limit")),
-                );
-                if id != current && !parts.is_empty() {
-                    parts.push(format!("`fusor --resume {id}`"));
-                }
+            parts.extend(r.parked.iter().map(|t| format!("{t} parked")));
+            parts.extend(r.queued.iter().map(|t| format!("{t} in the merge queue")));
+            parts.extend(
+                r.paused
+                    .iter()
+                    .map(|(t, _)| format!("{t} waiting on a rate limit")),
+            );
+            if id != current && !parts.is_empty() {
+                parts.push(format!("`fusor --resume {id}`"));
             }
             if !r.held.is_empty() || !r.tree_moved.is_empty() {
                 for l in work.landings {

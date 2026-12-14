@@ -571,6 +571,10 @@ async fn the_current_session_names_its_work_without_a_resume_command() {
     let lines = way_back(&pending, Some(id)).await;
     assert!(lines.contains("t1 parked"), "{lines}");
     assert!(!lines.contains("fusor --resume"), "{lines}");
+    assert!(
+        lines.contains(&format!("{}/L1 queued", id.tag())),
+        "{lines}"
+    );
     assert!(lines.contains("fusor land list"), "{lines}");
 
     // A delegating resume already describes the live task. A journal
@@ -584,8 +588,36 @@ async fn the_current_session_names_its_work_without_a_resume_command() {
     live.draw().unwrap();
     let lines = live.committed().join("");
     assert!(!lines.contains("parked"), "{lines}");
-    assert!(lines.contains("fusor land list"), "{lines}");
+    assert!(!lines.contains("/L1"), "{lines}");
+    assert!(!lines.contains("fusor land list"), "{lines}");
     live.quit().await;
+}
+
+#[tokio::test]
+async fn a_delegating_chat_does_not_repeat_its_own_held_landings() {
+    let e = env();
+    let (c, lock) = journal_session(&e);
+    let id = c.id;
+    let append = |entry| e.store.journal_append(&lock, &entry).unwrap();
+    let landing = LandingId(1);
+    append(JournalEntry::LandingQueued {
+        landing,
+        kind: final_landing(),
+    });
+    append(JournalEntry::LandingHeld {
+        landing,
+        reason: HoldReason::Requested,
+        stage_kept: None,
+    });
+    let pending = clear(&e, c).await;
+    let lines = way_back(&pending, Some(id)).await;
+    assert!(lines.contains(&format!("{}/L1 held", id.tag())), "{lines}");
+    assert!(lines.contains("fusor land list"), "{lines}");
+
+    let (mut app, _rx) = bare(true);
+    pending.show(id, &mut app);
+    let rows = app.transcript.take_pending();
+    assert!(rows.is_empty(), "{rows:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
