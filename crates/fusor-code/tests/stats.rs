@@ -785,6 +785,41 @@ fn stats_a_restarted_attempt_is_wasted() {
 }
 
 #[test]
+fn a_failed_attempt_after_a_model_switch_is_priced_at_the_switched_model() {
+    let env = Env::new();
+    // The lead switched to Sonnet during a takeover. Its first request failed
+    // before any completed turn could name the new model.
+    let failed = LogEvent::ProviderError {
+        class: fusor_protocol::ErrorClass::Dropped,
+        attempt: 1,
+        model: Some(ModelRef {
+            provider: ProviderId::Anthropic,
+            model: "claude-sonnet-5-5".into(),
+        }),
+        usage: Some(Usage {
+            input: 1_000,
+            ..Usage::default()
+        }),
+        message: None,
+    };
+    let id = one_task_fixture(
+        &env,
+        "claude-opus-5-5",
+        &[],
+        vec![
+            (25, moved(1, "gates", "takeover", "GatesFailed", 1)),
+            (90, moved(1, "takeover", "abandoned", "GiveUp", 1)),
+        ],
+        |at| vec![(at(50), failed)],
+    );
+    let v = stats_of(&env, &id);
+    // 1,000 input tokens at Sonnet's $2 per million.
+    assert_eq!(decimal(&v["total"]["cost_usd"]), Decimal::new(2, 3));
+    assert_eq!(v["models"]["anthropic:claude-sonnet-5-5"]["input"], 1_000);
+    assert_eq!(v["wasted_spend_usd"], v["total"]["cost_usd"]);
+}
+
+#[test]
 fn stats_billed_failed_requests_in_an_abandoned_takeover_are_wasted() {
     // PR #57 G5: a failed lead request billed during a takeover the lead abandons is wasted
     // spend, priced at the lead's model as the totals price it; at a model with no price the
@@ -795,6 +830,7 @@ fn stats_billed_failed_requests_in_an_abandoned_takeover_are_wasted() {
             LogEvent::ProviderError {
                 class: fusor_protocol::ErrorClass::Overloaded,
                 attempt: 1,
+                model: None,
                 usage: Some(Usage {
                     input: 1_000,
                     ..Usage::default()
@@ -1066,6 +1102,7 @@ fn failed(at: DateTime<Utc>, input: u64) -> (DateTime<Utc>, LogEvent) {
     let e = LogEvent::ProviderError {
         class: fusor_protocol::ErrorClass::Overloaded,
         attempt: 1,
+        model: None,
         usage: Some(Usage {
             input,
             ..Usage::default()
@@ -1185,6 +1222,7 @@ fn an_unbilled_summary_failure_ends_the_compaction() {
                 LogEvent::ProviderError {
                     class: fusor_protocol::ErrorClass::Dropped,
                     attempt: 1,
+                    model: None,
                     usage: None,
                     message: None,
                 },

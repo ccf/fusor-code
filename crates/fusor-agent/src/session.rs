@@ -760,6 +760,7 @@ impl Session {
                     let ev = LogEvent::ProviderError {
                         class: e.class.clone(),
                         attempt,
+                        model: Some(self.cfg.model.clone()),
                         usage: e.usage,
                         message: Some(
                             scanner
@@ -1165,6 +1166,7 @@ impl Session {
                 self.log(&LogEvent::ProviderError {
                     class: e.class.clone(),
                     attempt: 1,
+                    model: Some(self.cfg.model.clone()),
                     usage: e.usage,
                     message: Some(
                         self.scanner

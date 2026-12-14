@@ -131,8 +131,8 @@ pub struct Summary {
 
 impl Summary {
     /// Each completed turn counts at the `cost_usd` it logged. A failed attempt that was
-    /// billed (a `ProviderError` with usage) is priced on its own, at the session's
-    /// requested model, from `prices`; with no price there, the cost becomes unknown.
+    /// billed (a `ProviderError` with usage) is priced at its requested model, falling
+    /// back to the initial model for older logs. A missing price leaves the cost unknown.
     pub fn from_log(records: &[LogRecord], prices: &PriceTable) -> Self {
         let mut s = Self {
             logged: true,
@@ -236,17 +236,16 @@ impl Summary {
                     }
                     prev = Some((record.ts, request.prefix.sha256.clone()));
                 }
-                LogEvent::ProviderError { usage, .. } => {
+                LogEvent::ProviderError { model, usage, .. } => {
                     // The summary makes one attempt: its failure, billed or not, ends the
                     // compaction.
                     let summary = compacting.take().is_some();
                     let Some(usage) = usage else { continue };
-                    let cost = requested
-                        .as_ref()
+                    let model = model.as_ref().or(requested.as_ref());
+                    let cost = model
                         .and_then(|m| prices.lookup_ref(m))
                         .map(|p| turn_cost(p, usage));
-                    let model = requested.as_ref().map(|m| m.model.as_str());
-                    let key = model_key(requested.as_ref(), model.unwrap_or_default());
+                    let key = model_key(model, model.map_or("", |m| &m.model));
                     s.add(&key, usage, cost);
                     if summary {
                         s.compaction_usd = s
@@ -263,8 +262,8 @@ impl Summary {
     }
 
     /// The lead session `id` with its sidekick sessions (Ruling 35): each log is summed as
-    /// [`Summary::from_log`] sums it, so a failed attempt is priced at its own session's
-    /// model and cache misses are found within each log. A sidekick log that cannot be read,
+    /// [`Summary::from_log`] sums it, so a failed attempt is priced at its own model
+    /// and cache misses are found within each log. A sidekick log that cannot be read,
     /// or a session made after the lead whose meta cannot be read, leaves the costs unknown.
     /// Wasted spend and the delegation share come from the lead's journal.
     pub fn from_session(
@@ -529,18 +528,21 @@ fn wasted(
         }
     }
     let in_takeover = |ts: &DateTime<Utc>| abandoned.iter().any(|(s, e)| ts > s && ts <= e);
-    let mut model = None;
+    let mut requested = None;
     for record in lead_log {
         let cost = match &record.event {
             LogEvent::SessionStarted { meta } => {
-                model = Some(meta.model.clone());
+                requested = Some(&meta.model);
                 continue;
             }
             LogEvent::ModelTurn { cost_usd, .. } if in_takeover(&record.ts) => Some(*cost_usd),
             LogEvent::ProviderError {
-                usage: Some(usage), ..
+                model,
+                usage: Some(usage),
+                ..
             } if in_takeover(&record.ts) => model
                 .as_ref()
+                .or(requested)
                 .and_then(|m| prices.lookup_ref(m))
                 .map(|p| turn_cost(p, usage)),
             _ => continue,

@@ -321,12 +321,14 @@ fn log_events_match_golden_lines() {
                 retry_after: Some(Duration::from_secs(30)),
             },
             attempt: 2,
+            model: None,
             usage: None,
             message: None,
         },
         LogEvent::ProviderError {
             class: ErrorClass::Dropped,
             attempt: 1,
+            model: None,
             usage: Some(Usage {
                 input: 12,
                 cache_write_5m: 0,
@@ -340,6 +342,7 @@ fn log_events_match_golden_lines() {
         LogEvent::ProviderError {
             class: ErrorClass::Invalid,
             attempt: 1,
+            model: None,
             usage: None,
             message: Some("the request was not sent: it held the value of MY_TOKEN".into()),
         },

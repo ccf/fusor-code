@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use common::sup::*;
 use fusor_agent::{Answer, Answered, ApprovalRequest, Approver, Asker};
 use fusor_config::{RuleOrigin, Scope};
-use fusor_policy::{Policy, parse_rule};
+use fusor_policy::{PermissionMode, Policy, parse_rule};
 use fusor_protocol::journal::{AnswerSource, JournalEntry};
 use fusor_protocol::task::{TaskId, TaskState};
 use fusor_provider::retry::FakeClock;
@@ -1762,7 +1762,6 @@ async fn a_sidekick_grant_for_its_task_stays_with_the_task() {
 /// started afterwards run under the new mode, and a policy rebuild keeps it.
 #[tokio::test(flavor = "multi_thread")]
 async fn permissions_switch_is_journalled_and_pinned() {
-    use fusor_policy::PermissionMode;
     let h = reloading(true, Limits::default()).await;
     assert_eq!(h.sup.mode(), PermissionMode::Default);
     h.sup.set_mode(PermissionMode::AcceptEdits);
@@ -1790,4 +1789,73 @@ async fn permissions_switch_is_journalled_and_pinned() {
         h.overlay.apply(&h.policy, None).mode,
         PermissionMode::AcceptEdits
     );
+}
+
+#[test]
+fn a_mode_switch_during_a_reload_survives_it() {
+    // Hold the only blocking thread just before the rebuild queues its final
+    // file hash. The reload must then yield at that await.
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let (h, _) = reload_hook(
+                move |n, _| {
+                    if n == 2 {
+                        let (resume, wait) = tokio::sync::oneshot::channel();
+                        tokio::task::spawn_blocking(move || wait.blocking_recv());
+                        tx.send(resume).unwrap();
+                    }
+                },
+                |_| {},
+            )
+            .await;
+            write_settings(&settings(&h), &[]);
+            let mut reload = h.inbox.before_call();
+            let resume = tokio::select! {
+                _ = &mut reload => panic!("reload finished before the mode switch"),
+                resume = rx.recv() => resume.unwrap(),
+            };
+            h.sup.set_mode(PermissionMode::Plan);
+            resume.send(()).unwrap();
+            reload.await;
+
+            assert_eq!(rebuilds(&h).len(), 1);
+            assert!(h.journal().contains(&JournalEntry::ModeChanged {
+                mode: "plan".into()
+            }));
+            assert_eq!(h.sup.mode(), PermissionMode::Plan);
+            assert_eq!(h.overlay.apply(&h.policy, None).mode, PermissionMode::Plan);
+        });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_task_keeps_its_mode_across_a_reload() {
+    let h = reloading(true, Limits::default()).await;
+    assert_eq!(h.sup.mode(), PermissionMode::Default);
+    h.router
+        .sidekick("t1", vec![bash("b1", SECRET), blocked("r1", "denied")]);
+    // Switch while the first request is in flight, then change the policy file
+    // so the sidekick reloads it before its first tool call.
+    let sup = h.sup.clone();
+    let path = settings(&h);
+    h.router.before("t1", 1, move || {
+        sup.set_mode(PermissionMode::AcceptEdits);
+        write_settings(&path, &[&format!("Bash({SECRET})")]);
+    });
+    let s = h.add_step("the step").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    let mut ev = events(&h).await;
+    if !ev.contains("state=\"lead_decision\"") {
+        ev.push_str(&events(&h).await);
+    }
+    assert!(ev.contains("task=\"t1\" state=\"lead_decision\""), "{ev}");
+    assert_eq!(rebuilds(&h).len(), 1);
+    assert!(request(&h, "t1", 1).contains("permission denied"));
+    assert_eq!(h.sup.mode(), PermissionMode::AcceptEdits);
+    let task = h.sup.task_policy_for_tests(TaskId(1)).unwrap();
+    assert_eq!(task.mode, PermissionMode::Default);
 }

@@ -104,6 +104,8 @@ pub(crate) struct Task {
     pub user_channel: bool,
     /// The base policy's rebuild generation when the task was claimed (Ruling 87).
     pub policy_gen: u64,
+    /// The mode at claim, kept across sidekick sessions and policy reloads (Ruling T11).
+    pub mode: fusor_policy::PermissionMode,
     /// The overlay of the task's current sidekick session, which a policy rebuild reaches it
     /// through.
     pub overlay: Option<Arc<fusor_policy::PolicyOverlay>>,

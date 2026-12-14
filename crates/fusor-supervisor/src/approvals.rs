@@ -339,7 +339,6 @@ impl Supervisor {
                     return Err((before, self.wrapped_error(what, &e)));
                 }
             };
-            Self::pin_approval(&lock(&self.base_policy), &mut policy);
             let after = self
                 .policy_hashes_now()
                 .await
@@ -357,13 +356,16 @@ impl Supervisor {
             self.append(&mut st, &e)
                 .map_err(|s| (after.clone(), s.message()))?;
             let files = changed(&st.policy_hashes, &after);
-            *lock(&self.base_policy) = policy.clone();
+            // /permissions may have changed the mode while the files were hashed.
+            {
+                let mut base = lock(&self.base_policy);
+                Self::pin_approval(&base, &mut policy);
+                *base = policy.clone();
+                self.lead_overlay.set_base(Some(policy.clone()));
+            }
             st.policy_hashes = after;
             st.policy_gen += 1;
             st.rebuild_failed = None;
-            // Each session uses it from its next tool call: the lead's, and every sidekick
-            // session's, paused or not, with its own task's limits.
-            self.lead_overlay.set_base(Some(policy.clone()));
             // Only a task whose sidekick session runs, paused or not, can go on under the old
             // policy; a merge past its `MergeIntent` finishes whatever happens (Task 17).
             let committing = st.queue.merging.filter(|_| st.queue.committing);
@@ -473,15 +475,19 @@ impl Supervisor {
     /// Journalled as `ModeChanged`, and kept by every later rebuild, which pins the base
     /// policy's mode.
     pub fn set_mode(&self, mode: fusor_policy::PermissionMode) {
-        let policy = {
+        // Order the policy update and its journal entry with rebuilds and task claims.
+        let mut st = lock(&self.state);
+        {
             let mut base = lock(&self.base_policy);
             base.mode = mode;
-            base.clone()
-        };
-        self.lead_overlay.set_base(Some(policy));
-        let _ = self.journal(&JournalEntry::ModeChanged {
-            mode: mode.name().to_owned(),
-        });
+            self.lead_overlay.set_base(Some(base.clone()));
+        }
+        let _ = self.append(
+            &mut st,
+            &JournalEntry::ModeChanged {
+                mode: mode.name().to_owned(),
+            },
+        );
     }
 
     /// A rebuilt policy keeps how the run approves: the session's `unattended` flag and

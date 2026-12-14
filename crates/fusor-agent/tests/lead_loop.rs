@@ -1168,6 +1168,7 @@ async fn failed_attempt_usage_counts_toward_spend() {
     assert!(ev.contains(&LogEvent::ProviderError {
         class: ErrorClass::Dropped,
         attempt: 1,
+        model: Some(cfg().model),
         usage: Some(usage(2_400)),
         message: Some("scripted failure".into()),
     }));
@@ -1963,7 +1964,7 @@ async fn switched_model_is_used_from_the_next_request() {
     let clock = Arc::new(FakeClock::new());
     let (mut deps, fake, _) = deps_with(
         &e,
-        vec![end("ok")],
+        vec![err(ErrorClass::Dropped, Some(usage(5))), end("ok")],
         policy(&e, PermissionMode::Default, true),
         vec![],
         None,
@@ -1978,12 +1979,20 @@ async fn switched_model_is_used_from_the_next_request() {
         model: OTHER.into(),
     };
     // The handle a UI keeps while the session runs elsewhere.
-    s.model_switch().set(other).unwrap();
+    s.model_switch().set(other.clone()).unwrap();
     let out = s.run("hi".into(), CancellationToken::new()).await;
     assert_eq!(out, completed("ok"));
     assert_eq!(fake.requests()[0].model, OTHER);
     // Logged and charged as the model that answered.
-    let turn = events(&e.store, s.id())
+    let log = events(&e.store, s.id());
+    assert!(log.iter().any(|ev| matches!(
+        ev, LogEvent::ProviderError { model: Some(m), .. } if *m == other
+    )));
+    assert_eq!(
+        s.spend_usd(),
+        turn_cost(&cheaper, &usage(5)) + turn_cost(&cheaper, &usage(10))
+    );
+    let turn = log
         .into_iter()
         .find_map(|ev| match ev {
             LogEvent::ModelTurn {

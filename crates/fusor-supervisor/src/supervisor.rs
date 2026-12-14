@@ -696,7 +696,7 @@ impl Supervisor {
         self.session_dir.join(task.to_string())
     }
 
-    /// The policy a sidekick of `task` runs under: `Policy::for_worker` over the lead's base
+    /// The policy for admitting a new task: `Policy::for_worker` over the lead's base
     /// policy, with `task`'s directory and `work/` (Rulings 15 and 62).
     pub fn worker_policy(
         &self,
@@ -845,7 +845,7 @@ impl Supervisor {
         Some(o.apply(&lock(&self.base_policy), Some(task)))
     }
 
-    /// `task`'s sidekick policy over `base` (Rulings 15 and 62), as a rebuild builds it.
+    /// A claimed task's sidekick policy, both at session start and on reload.
     pub(crate) fn worker_policy_on(
         &self,
         st: &State,
@@ -853,10 +853,10 @@ impl Supervisor {
         task: TaskId,
     ) -> Result<Policy, String> {
         let t = st.tasks.get(&task).ok_or("the task is gone")?;
-        if *lock(&self.worker_fault) == Some(task) {
+        if t.session_live && *lock(&self.worker_fault) == Some(task) {
             return Err("test: the policy cannot be built".into());
         }
-        Policy::for_worker(
+        let mut policy = Policy::for_worker(
             base,
             &t.dir,
             &t.dir.join("work"),
@@ -864,7 +864,9 @@ impl Supervisor {
             self.user.root(),
             &t.brief.capabilities,
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        policy.mode = t.mode;
+        Ok(policy)
     }
 
     /// Runs `hook` between a task's move and its result reaching the lead (a Query's move to
@@ -1363,6 +1365,7 @@ impl Supervisor {
                 denials: Default::default(),
                 user_channel: false,
                 policy_gen,
+                mode: self.mode(),
                 overlay: None,
                 session_live: false,
                 flags: Vec::new(),
@@ -1804,9 +1807,7 @@ impl Supervisor {
         overlay.set_parent(Some(self.lead_overlay.clone()));
         let policy = {
             let mut st = lock(&self.state);
-            let p = self
-                .worker_policy(id, &brief.capabilities)
-                .map_err(|e| e.to_string())?;
+            let p = self.worker_policy_on(&st, &lock(&self.base_policy), id)?;
             if let Some(t) = st.tasks.get_mut(&id) {
                 t.overlay = Some(overlay.clone());
                 t.session_live = true;

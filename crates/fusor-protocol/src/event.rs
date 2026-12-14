@@ -194,6 +194,9 @@ pub enum LogEvent {
     ProviderError {
         class: ErrorClass,
         attempt: u32,
+        /// The model requested for this attempt. Older logs use the session's initial model.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<ModelRef>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<Usage>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
