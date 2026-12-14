@@ -13,8 +13,8 @@ use fusor_agent::{
 use fusor_config::{ConfigPaths, OnDemand, StdFs};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
 use fusor_protocol::{
-    AgentRole, CacheTier, CacheTtl, ContentBlock, Decision, Effort, InstructionPlacement, LogEvent,
-    Message, ModelRef, ProviderId, RequestMeta, Role, StopReason, Usage,
+    AgentRole, CacheIntent, CacheTier, ContentBlock, Decision, Effort, InstructionPlacement,
+    LogEvent, Message, ModelRef, ProviderId, RequestMeta, Role, StopReason, Usage,
 };
 use fusor_provider::prefix::prefix_bytes;
 use fusor_provider::pricing::{BUILTIN_PRICES, ModelPrice, PriceTable, Rates, load_price_table};
@@ -82,7 +82,7 @@ fn cfg() -> LeadConfig {
         },
         effort: Effort::Medium,
         max_tokens: LeadConfig::DEFAULT_MAX_TOKENS,
-        cache_ttl: CacheTtl::OneHour,
+        cache_intent: CacheIntent::Long,
         max_turns: None,
         budget_usd: None,
         retry: RetryPolicy::default(),
@@ -292,6 +292,86 @@ fn an_old_openai_log_restores_the_same_spend() {
 }
 
 #[tokio::test]
+async fn an_old_session_record_with_cache_ttl_still_resumes() {
+    let e = env();
+    let old = include_str!("fixtures/old_openai.jsonl");
+    let first: Value = serde_json::from_str(old.lines().next().unwrap()).unwrap();
+    let meta = &first["event"]["meta"];
+    let (id, lock) = e
+        .store
+        .create_session(&serde_json::from_value(meta.clone()).unwrap())
+        .unwrap();
+    let log = e.store.log_path(&id);
+    fs::write(log.with_file_name("meta.json"), meta.to_string()).unwrap();
+    fs::write(&log, old).unwrap();
+    drop(lock);
+
+    let created = CreatedSession::reopen(&e.store, &id).unwrap();
+    let model = created.meta().model.clone();
+    let (mut d, _) = deps(&e, vec![], Some(created));
+    d.provider = Arc::new(FakeProvider::new(vec![end("done")]).with_id(model.provider));
+    d.prices = load_price_table(BUILTIN_PRICES, None).unwrap();
+    let mut session = Session::resume(d, LeadConfig { model, ..cfg() }).unwrap();
+    let out = session
+        .run("continue".into(), CancellationToken::new())
+        .await;
+    assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+    let meta = e.store.meta(&id).unwrap();
+    assert_eq!(meta.cache_intent, CacheIntent::Long);
+    assert_eq!(meta.cache_tier, CacheTier::H1);
+    let log = events(&e.store, &id);
+    assert_eq!(log[0], LogEvent::SessionStarted { meta });
+    assert!(
+        log.iter()
+            .any(|ev| matches!(ev, LogEvent::ModelTurn { request, .. }
+        if request.cache_intent == CacheIntent::Long && request.cache_tier == CacheTier::H12))
+    );
+}
+
+#[test]
+fn a_request_rebuilt_from_an_old_openai_log_keeps_its_cache_options() {
+    let e = env();
+    let mut old = include_str!("fixtures/old_openai.jsonl").lines();
+    let start = old.next().unwrap();
+    let history = old.next().unwrap();
+    let first: LogRecord = serde_json::from_str(start).unwrap();
+    let LogEvent::SessionStarted { meta } = first.event else {
+        panic!("missing session metadata");
+    };
+    let (id, lock) = e.store.create_session(&meta).unwrap();
+    let prefix = e
+        .store
+        .put_blob(&lock, br#"{"tools":[],"system":[]}"#)
+        .unwrap();
+    // Replace the failed attempt in a temporary copy with a successful, old-style turn.
+    // The session starts long. The request itself can be short or long.
+    for (ttl, intent, options) in [
+        ("5m", CacheIntent::Short, None),
+        ("1h", CacheIntent::Long, Some(json!({"ttl": "12h"}))),
+    ] {
+        let turn = json!({"seq": 2, "ts": "2026-11-16T12:02:00Z", "schema": 2, "event": {
+            "type": "model_turn", "model": meta.model.model,
+            "request": {"effort": "medium", "cache_ttl": ttl, "max_tokens": 1000,
+                        "prefix": prefix, "message_count": 1},
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "done"}]},
+            "usage": {"input": 100, "cache_write_5m": 0, "cache_write_1h": 0,
+                      "cache_read": 0, "output": 10, "thinking": null},
+            "cost_usd": "0", "stop": "end_turn", "duration_ms": 0
+        }});
+        fs::write(
+            e.store.log_path(&id),
+            format!("{start}\n{history}\n{turn}\n"),
+        )
+        .unwrap();
+        let reqs = rebuild_requests(&e.store, &id).unwrap();
+        assert_eq!(reqs.len(), 1);
+        let body = fusor_provider::openai::build_body(&reqs[0]);
+        assert_eq!(body.get("prompt_cache_options"), options.as_ref());
+        assert_eq!(reqs[0].cache_intent, intent);
+    }
+}
+
+#[tokio::test]
 async fn resume_rejects_a_provider_change_before_logging() {
     let e = env();
     let (d, _) = deps(&e, vec![end("done")], None);
@@ -364,7 +444,7 @@ async fn crash_mid_tool_resumes_with_every_call_answered() {
         tools: vec![],
         max_tokens: 1000,
         effort: Effort::Medium,
-        cache_ttl: CacheTtl::OneHour,
+        cache_intent: CacheIntent::Long,
         session_key: Some(id.to_string()),
     };
     let prefix = e.store.put_blob(&lock, &prefix_bytes(&req)).unwrap();
@@ -384,7 +464,8 @@ async fn crash_mid_tool_resumes_with_every_call_answered() {
             model: MODEL.into(),
             request: RequestMeta {
                 effort: Effort::Medium,
-                cache_ttl: CacheTtl::OneHour,
+                cache_intent: CacheIntent::Long,
+                cache_tier: CacheTier::H1,
                 max_tokens: 1000,
                 prefix,
                 message_count: 1,

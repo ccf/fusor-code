@@ -3,8 +3,8 @@ use std::time::Duration;
 use chrono::{TimeZone, Utc};
 use fusor_protocol::task::TaskId;
 use fusor_protocol::{
-    AgentRole, AskClass, BlobRef, CacheTier, CacheTtl, CacheWrites, ContentBlock, Decision, Effort,
-    ErrorClass, InstructionPlacement, LogEvent, Message, ModelRef, ParentRef, ProviderId,
+    AgentRole, AskClass, BlobRef, CacheIntent, CacheTier, CacheWrites, ContentBlock, Decision,
+    Effort, ErrorClass, InstructionPlacement, LogEvent, Message, ModelRef, ParentRef, ProviderId,
     RequestMeta, Role, SessionMeta, SessionOutcome, StopReason, Usage,
 };
 use rust_decimal::Decimal;
@@ -16,8 +16,6 @@ fn families_resolve_the_two_intents_to_their_own_tiers() {
     use fusor_protocol::CacheTier::{Auto, H1, H12, M5, M30};
     use fusor_protocol::TierFamily::{Anthropic, OpenAiTimed, ProviderDecided};
 
-    assert_eq!(Short, CacheTtl::FiveMinutes.into());
-    assert_eq!(Long, CacheTtl::OneHour.into());
     for (family, short, long) in [
         (Anthropic, M5, H1),
         (OpenAiTimed, M30, H12),
@@ -105,6 +103,63 @@ fn a_new_usage_line_has_no_old_fields() {
     let usage: Usage = serde_json::from_value(line.clone()).unwrap();
     assert_eq!(serde_json::to_value(usage).unwrap(), line);
     assert_eq!(usage.prompt_tokens(), 15);
+}
+
+fn old_cache_records() -> [(Value, &'static str); 2] {
+    [("session_started", "meta"), ("model_turn", "request")].map(|(tag, field)| {
+        let event = include_str!("fixtures/log_events.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|event| event["type"] == tag)
+            .unwrap();
+        (event, field)
+    })
+}
+
+#[test]
+fn a_new_record_has_no_cache_ttl() {
+    for (mut event, field) in old_cache_records() {
+        for (tier, intent) in [("1h", "long"), ("5m", "short")] {
+            event[field]["cache_ttl"] = json!(tier);
+            let parsed: LogEvent = serde_json::from_value(event.clone()).unwrap();
+            let written = serde_json::to_value(&parsed).unwrap();
+            assert!(written[field].get("cache_ttl").is_none(), "{field}");
+            assert_eq!(written[field]["cache_intent"], intent);
+            assert_eq!(written[field]["cache_tier"], tier);
+            assert_eq!(serde_json::from_value::<LogEvent>(written).unwrap(), parsed);
+        }
+    }
+}
+
+#[test]
+fn a_record_with_cache_ttl_and_a_new_field_is_refused() {
+    for (mut event, field) in old_cache_records() {
+        event[field].as_object_mut().unwrap().remove("cache_ttl");
+        for cache in [
+            json!({"cache_ttl":"5m","cache_intent":"short"}),
+            json!({"cache_ttl":"1h","cache_tier":"1h"}),
+            json!({"cache_ttl":"1h","cache_intent":"long","cache_tier":"1h"}),
+            json!({"cache_ttl":"1h","cache_intent":null}),
+            json!({"cache_ttl":"5m","cache_tier":null}),
+            json!({"cache_ttl":null,"cache_intent":"short","cache_tier":"5m"}),
+            // Missing or incomplete forms are corrupt too.
+            json!({}),
+            json!({"cache_ttl":"12h"}),
+            json!({"cache_intent":"short"}),
+            json!({"cache_tier":"1h"}),
+            json!({"cache_intent":"short","cache_tier":"2h"}),
+        ] {
+            let mut bad = event.clone();
+            bad[field]
+                .as_object_mut()
+                .unwrap()
+                .extend(cache.as_object().unwrap().clone());
+            assert!(
+                serde_json::from_value::<LogEvent>(bad).is_err(),
+                "{field}: {cache}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -338,7 +393,8 @@ fn log_events_match_golden_lines() {
                 project_root: "/repo".into(),
                 model,
                 effort: Effort::Medium,
-                cache_ttl: CacheTtl::OneHour,
+                cache_intent: CacheIntent::Long,
+                cache_tier: CacheTier::H1,
                 unattended: true,
                 fusor_version: "0.0.1".into(),
                 parent: Some(ParentRef {
@@ -380,7 +436,8 @@ fn log_events_match_golden_lines() {
             model: "claude-opus-5-5".into(),
             request: RequestMeta {
                 effort: Effort::XHigh,
-                cache_ttl: CacheTtl::FiveMinutes,
+                cache_intent: CacheIntent::Short,
+                cache_tier: CacheTier::M5,
                 max_tokens: 64000,
                 prefix: prefix.clone(),
                 message_count: 1,
@@ -482,8 +539,16 @@ fn log_events_match_golden_lines() {
     for (line, want) in lines.into_iter().zip(expected) {
         let got: LogEvent = serde_json::from_str(line).unwrap();
         assert_eq!(got, want, "{line}");
-        // The golden lines predate named tiers. Only the write fields change on output.
+        // The golden lines predate named tiers. Only cache fields change on output.
         let current = line
+            .replace(
+                r#""cache_ttl":"5m""#,
+                r#""cache_intent":"short","cache_tier":"5m""#,
+            )
+            .replace(
+                r#""cache_ttl":"1h""#,
+                r#""cache_intent":"long","cache_tier":"1h""#,
+            )
             .replace(
                 r#""cache_write_5m":0,"cache_write_1h":20,"#,
                 r#""cache_writes":{"1h":20},"#,
@@ -585,14 +650,14 @@ fn ask_without_class_parses_as_person() {
 }
 
 #[test]
-fn cache_ttl_serializes_as_api_values() {
+fn cache_intent_serializes_as_short_or_long() {
     assert_eq!(
-        serde_json::to_value(CacheTtl::FiveMinutes).unwrap(),
-        json!("5m")
+        serde_json::to_value(CacheIntent::Short).unwrap(),
+        json!("short")
     );
     assert_eq!(
-        serde_json::to_value(CacheTtl::OneHour).unwrap(),
-        json!("1h")
+        serde_json::to_value(CacheIntent::Long).unwrap(),
+        json!("long")
     );
 }
 

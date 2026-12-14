@@ -14,9 +14,16 @@ mod usage;
 
 pub use cache::{CacheIntent, CacheTier, TierFamily};
 pub use event::{
-    AgentRole, AskClass, BlobRef, CacheTtl, CompactionReason, Decision, ErrorClass,
-    InstructionPlacement, LogEvent, ParentRef, RequestMeta, SessionMeta, SessionOutcome,
-    UndeliveredEvent,
+    AgentRole, AskClass, BlobRef, CompactionReason, Decision, ErrorClass, InstructionPlacement,
+    LogEvent, ParentRef, RequestMeta, SessionMeta, SessionOutcome, UndeliveredEvent,
 };
 pub use message::{ContentBlock, Message, Role, ToolSpec};
 pub use usage::{CacheWrites, Effort, ModelRef, ProviderId, StopReason, Usage};
+
+/// With `#[serde(default)]`, only an absent field defaults to `None`. An explicit
+/// `null` is malformed, including on a record that also has the other form.
+fn present<'de, T: serde::Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}

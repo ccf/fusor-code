@@ -4,8 +4,6 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::CacheTtl;
-
 /// A cache-write tier in a provider's usage and prices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum CacheTier {
@@ -58,19 +56,11 @@ impl CacheTier {
 }
 
 /// The requested lifetime, before the model's available tiers are known.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum CacheIntent {
     Short,
     Long,
-}
-
-impl From<CacheTtl> for CacheIntent {
-    fn from(ttl: CacheTtl) -> Self {
-        match ttl {
-            CacheTtl::FiveMinutes => Self::Short,
-            CacheTtl::OneHour => Self::Long,
-        }
-    }
 }
 
 /// The cache-write tiers available on one model.

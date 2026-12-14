@@ -13,7 +13,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use fusor_protocol::{CacheTtl, Effort};
+use fusor_protocol::{CacheIntent, CacheTier, Effort, TierFamily};
 use serde_json::{Map, Value};
 use url::Url;
 
@@ -510,6 +510,13 @@ pub struct SandboxSettings {
     pub invalid: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CachePin {
+    intent: CacheIntent,
+    /// Retained only to explain a fallback when the model lacks the named tier.
+    named: Option<CacheTier>,
+}
+
 /// The merged settings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MergedSettings {
@@ -521,6 +528,7 @@ pub struct MergedSettings {
     /// The string `env` entries of the user-level files, `~/.fusor` over `~/.claude`.
     /// A repo entry of the same name shadows these in `value` but not here.
     user_env: BTreeMap<String, String>,
+    cache_pins: BTreeMap<&'static str, CachePin>,
 }
 
 impl MergedSettings {
@@ -635,15 +643,14 @@ impl MergedSettings {
             && self.value.pointer(POINTER).and_then(Value::as_bool) == Some(true)
     }
 
-    /// From `providers.<provider>.cacheTtl`, honoured only from `~/.fusor/settings.json`:
-    /// `short` or `long` pins that provider's cache tier over the model's default (plan 3,
-    /// Ruling P4).
-    pub fn cache_ttl(&self, provider: &str) -> Option<CacheTtl> {
-        let pointer = format!("/providers/{}/cacheTtl", escape(provider));
-        if self.sources.get(&pointer)?.0 != Scope::FusorUser {
-            return None;
-        }
-        cache_tier(self.value.pointer(&pointer)?)
+    /// The intent set by `providers.<provider>.cacheTtl` in `~/.fusor/settings.json`.
+    pub fn cache_intent(&self, provider: &str) -> Option<CacheIntent> {
+        Some(self.cache_pins.get(provider)?.intent)
+    }
+
+    /// The explicit tier name, if any, for the session's fallback note.
+    pub fn pinned_cache_tier(&self, provider: &str) -> Option<CacheTier> {
+        self.cache_pins.get(provider)?.named
     }
 
     /// From `lead.model`, set in a Fusor-layer file; `fusor setup` writes it (plan 3,
@@ -786,12 +793,16 @@ pub fn load_settings(
     ));
 
     let mut layers = Vec::new();
+    let mut cache_pins = BTreeMap::new();
     for (scope, file, base_dir) in files {
         let required = scope == Scope::Flag;
         let Some(mut value) = read_object(fs, &file, required, &mut report) else {
             continue;
         };
         sanitise(&mut value, scope, &file, &mut report);
+        if scope == Scope::FusorUser {
+            cache_pins = read_cache_pins(&mut value, &file, &mut report);
+        }
         layers.push(Layer {
             scope,
             file,
@@ -799,7 +810,7 @@ pub fn load_settings(
             value,
         });
     }
-    (merge(layers), report)
+    (merge(layers, cache_pins), report)
 }
 
 fn managed_drop_ins(fs: &dyn ReadFs, dir: &Path, report: &mut ParseReport) -> Vec<PathBuf> {
@@ -1201,20 +1212,62 @@ fn check_keys(
     }
 }
 
-/// A `cacheTtl` value: `short` or `long`.
-fn cache_tier(v: &Value) -> Option<CacheTtl> {
-    match v.as_str()? {
-        "short" => Some(CacheTtl::FiveMinutes),
-        "long" => Some(CacheTtl::OneHour),
-        _ => None,
+/// Accept the tiers a provider can select across all its models. The provider
+/// chooses the actual tier for the active model later, including on a switch.
+fn read_cache_pins(
+    value: &mut Map<String, Value>,
+    file: &Path,
+    report: &mut ParseReport,
+) -> BTreeMap<&'static str, CachePin> {
+    use TierFamily::{Anthropic, OpenAiTimed};
+    let mut pins = BTreeMap::new();
+    let Some(providers) = value.get_mut("providers") else {
+        return pins;
+    };
+    for (provider, families) in [
+        ("anthropic", &[Anthropic][..]),
+        ("openai", &[OpenAiTimed][..]),
+        ("openrouter", &[Anthropic, OpenAiTimed][..]),
+    ] {
+        let Some(settings) = providers.get_mut(provider).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        let Some(value) = settings.get("cacheTtl") else {
+            continue;
+        };
+        let tiers = || families.iter().flat_map(|f| f.tiers()).copied();
+        let (intent, named) = match value.as_str() {
+            Some("short") => (CacheIntent::Short, None),
+            Some("long") => (CacheIntent::Long, None),
+            name => {
+                let Some(tier) = tiers().find(|t| Some(t.as_str()) == name) else {
+                    let valid = ["short", "long"]
+                        .into_iter()
+                        .chain(tiers().map(CacheTier::as_str))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    report.file_errors.push((
+                        file.to_path_buf(),
+                        format!(
+                            "/providers/{provider}/cacheTtl: expected one of {valid}; entry skipped"
+                        ),
+                    ));
+                    settings.remove("cacheTtl");
+                    continue;
+                };
+                (tier.intent(), Some(tier))
+            }
+        };
+        pins.insert(provider, CachePin { intent, named });
     }
+    pins
 }
 
 /// The leaves the typed getters read. A mistyped one is reported and dropped, so it cannot
 /// mask a valid value from a lower scope.
 fn check_typed_leaves(value: &mut Map<String, Value>, file: &Path, report: &mut ParseReport) {
     type Check = fn(&Value) -> bool;
-    let checks: [(&[&str], &str, Check); 17] = [
+    let checks: [(&[&str], &str, Check); 14] = [
         (&["updateCheck"], "a boolean", Value::is_boolean),
         (&["model"], "a string", Value::is_string),
         (&["effortLevel"], "an effort level", |v| {
@@ -1252,19 +1305,6 @@ fn check_typed_leaves(value: &mut Map<String, Value>, file: &Path, report: &mut 
             &["providers", "openrouter", "zdr"],
             "a boolean",
             Value::is_boolean,
-        ),
-        (
-            &["providers", "anthropic", "cacheTtl"],
-            "short or long",
-            |v| cache_tier(v).is_some(),
-        ),
-        (&["providers", "openai", "cacheTtl"], "short or long", |v| {
-            cache_tier(v).is_some()
-        }),
-        (
-            &["providers", "openrouter", "cacheTtl"],
-            "short or long",
-            |v| cache_tier(v).is_some(),
         ),
         (&["lead", "model"], "a string", Value::is_string),
         (&["sidekick", "model"], "a string", Value::is_string),
@@ -1337,7 +1377,7 @@ fn escape(segment: &str) -> String {
     segment.replace('~', "~0").replace('/', "~1")
 }
 
-fn merge(layers: Vec<Layer>) -> MergedSettings {
+fn merge(layers: Vec<Layer>, cache_pins: BTreeMap<&'static str, CachePin>) -> MergedSettings {
     let mut value = Map::new();
     let mut sources = BTreeMap::new();
     let mut permissions = PermissionSettings::default();
@@ -1385,6 +1425,7 @@ fn merge(layers: Vec<Layer>) -> MergedSettings {
         sources,
         permissions,
         user_env,
+        cache_pins,
     }
 }
 
@@ -1479,6 +1520,7 @@ mod tests {
             sources: BTreeMap::from([(pointer, (scope, PathBuf::from("/f")))]),
             permissions: PermissionSettings::default(),
             user_env: BTreeMap::new(),
+            cache_pins: BTreeMap::new(),
         }
     }
 
@@ -1497,18 +1539,21 @@ mod tests {
         const OPUS: &str = "ANTHROPIC_DEFAULT_OPUS_MODEL";
         const HAIKU: &str = "ANTHROPIC_DEFAULT_HAIKU_MODEL";
         // Highest precedence first, as `load_settings` orders them.
-        let merged = merge(vec![
-            layer(Scope::Managed, serde_json::json!({ HAIKU: "managed" })),
-            layer(
-                Scope::Project,
-                serde_json::json!({ FABLE: "repo", OPUS: "repo" }),
-            ),
-            layer(Scope::FusorUser, serde_json::json!({ OPUS: "fusor-user" })),
-            layer(
-                Scope::User,
-                serde_json::json!({ FABLE: "user", OPUS: "user" }),
-            ),
-        ]);
+        let merged = merge(
+            vec![
+                layer(Scope::Managed, serde_json::json!({ HAIKU: "managed" })),
+                layer(
+                    Scope::Project,
+                    serde_json::json!({ FABLE: "repo", OPUS: "repo" }),
+                ),
+                layer(Scope::FusorUser, serde_json::json!({ OPUS: "fusor-user" })),
+                layer(
+                    Scope::User,
+                    serde_json::json!({ FABLE: "user", OPUS: "user" }),
+                ),
+            ],
+            BTreeMap::new(),
+        );
         // A repo value that shadows the user's in the merged `env` does not hide it.
         assert_eq!(merged.env()[FABLE], "repo");
         assert_eq!(merged.user_env(FABLE), Some("user".to_owned()));
@@ -1528,6 +1573,7 @@ mod tests {
             )]),
             permissions: PermissionSettings::default(),
             user_env: BTreeMap::new(),
+            cache_pins: BTreeMap::new(),
         };
         let default = Duration::from_secs(DEFAULT_MAX_WAIT_MINUTES * 60);
         assert_eq!(
@@ -1589,6 +1635,7 @@ mod tests {
                     .collect(),
                 permissions: PermissionSettings::default(),
                 user_env: BTreeMap::new(),
+                cache_pins: BTreeMap::new(),
             }
         };
         for scope in [

@@ -5,19 +5,22 @@
 //! for every provider. Its bytes are those `anthropic::prefix_bytes` wrote before the move,
 //! so old logs read as before: change them and every logged prefix stops matching.
 
-use fusor_protocol::ToolSpec;
+use fusor_protocol::{TierFamily, ToolSpec};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::provider::{ModelRequest, SystemBlock};
 
 fn system_json(req: &ModelRequest) -> Value {
+    // The hashed record has always used Anthropic's names, even for other
+    // providers. Keep the intent here, including a long request on an auto tier.
+    let ttl = TierFamily::Anthropic.resolve(req.cache_intent);
     req.system
         .iter()
         .map(|b| {
             let mut block = json!({"type": "text", "text": b.text});
             if b.cache {
-                block["cache_control"] = json!({"type": "ephemeral", "ttl": req.cache_ttl});
+                block["cache_control"] = json!({"type": "ephemeral", "ttl": ttl});
             }
             block
         })

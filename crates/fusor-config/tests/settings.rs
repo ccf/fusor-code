@@ -739,18 +739,71 @@ fn openrouter_zdr_only_from_fusor_user_settings() {
 }
 
 #[test]
+fn the_setting_accepts_a_provider_tier_name() {
+    use fusor_protocol::CacheIntent::{Long, Short};
+
+    let t = Tree::new();
+    for (provider, name, intent) in [
+        ("anthropic", "5m", Short),
+        ("anthropic", "1h", Long),
+        ("openai", "30m", Short),
+        ("openai", "12h", Long),
+        ("openrouter", "5m", Short),
+        ("openrouter", "1h", Long),
+        ("openrouter", "30m", Short),
+        ("openrouter", "12h", Long),
+    ] {
+        write(
+            &t.fusor_user(),
+            json!({"providers": {provider: {"cacheTtl": name}}}),
+        );
+        let (merged, report) = load(&t, None);
+        assert!(report.file_errors.is_empty(), "{report:?}");
+        assert_eq!(merged.cache_intent(provider), Some(intent));
+    }
+}
+
+#[test]
+fn the_setting_refuses_another_providers_tier_name() {
+    let t = Tree::new();
+    for (provider, invalid, valid) in [
+        ("anthropic", json!("30m"), "short, long, 5m, 1h"),
+        ("anthropic", json!("12h"), "short, long, 5m, 1h"),
+        ("openai", json!("5m"), "short, long, 30m, 12h"),
+        ("openai", json!("1h"), "short, long, 30m, 12h"),
+        ("openrouter", json!("auto"), "short, long, 5m, 1h, 30m, 12h"),
+        ("openrouter", json!(30), "short, long, 5m, 1h, 30m, 12h"),
+    ] {
+        write(
+            &t.fusor_user(),
+            json!({"providers": {provider: {"cacheTtl": invalid}}}),
+        );
+        let (merged, report) = load(&t, None);
+        assert_eq!(merged.cache_intent(provider), None);
+        let pointer = format!("/providers/{provider}/cacheTtl");
+        assert!(
+            report
+                .file_errors
+                .iter()
+                .any(|(_, e)| e.contains(&pointer) && e.contains(valid)),
+            "{report:?}"
+        );
+    }
+}
+
+#[test]
 fn cache_ttl_pins_only_from_fusor_user_settings() {
-    // Plan 3, Ruling P4: `providers.<id>.cacheTtl` is `short` or `long`, per provider.
-    use fusor_protocol::CacheTtl;
+    // `short` and `long` still pin the intent for each provider.
+    use fusor_protocol::CacheIntent;
     let t = Tree::new();
     let pin = |id: &str, v: Value| json!({ "providers": { id: { "cacheTtl": v } } });
     let (merged, _) = load(&t, None);
-    assert_eq!(merged.cache_ttl("anthropic"), None, "unset by default");
+    assert_eq!(merged.cache_intent("anthropic"), None, "unset by default");
     write(&t.managed_file(), pin("anthropic", json!("short")));
     write(&t.flag(), pin("anthropic", json!("short")));
     write(&t.fusor_project(), pin("anthropic", json!("short")));
     let (merged, _) = load(&t, Some(&t.flag()));
-    assert_eq!(merged.cache_ttl("anthropic"), None);
+    assert_eq!(merged.cache_intent("anthropic"), None);
 
     write(
         &t.fusor_user(),
@@ -761,16 +814,16 @@ fn cache_ttl_pins_only_from_fusor_user_settings() {
     );
     let (merged, report) = load(&t, Some(&t.flag()));
     assert_eq!(
-        merged.cache_ttl("anthropic"),
-        Some(CacheTtl::FiveMinutes),
+        merged.cache_intent("anthropic"),
+        Some(CacheIntent::Short),
         "{report:?}"
     );
-    assert_eq!(merged.cache_ttl("openai"), Some(CacheTtl::OneHour));
-    assert_eq!(merged.cache_ttl("openrouter"), None);
-    // Any other value is a file error, and is not used.
+    assert_eq!(merged.cache_intent("openai"), Some(CacheIntent::Long));
+    assert_eq!(merged.cache_intent("openrouter"), None);
+    // A tier from the wrong provider is a file error.
     write(&t.fusor_user(), pin("openai", json!("1h")));
     let (merged, report) = load(&t, None);
-    assert_eq!(merged.cache_ttl("openai"), None);
+    assert_eq!(merged.cache_intent("openai"), None);
     assert!(
         report
             .file_errors

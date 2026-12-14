@@ -11,7 +11,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use fusor_protocol::journal::JournalEntry;
 use fusor_protocol::plan::PlanEntry;
 use fusor_protocol::task::{StepId, TaskId, TaskState};
-use fusor_protocol::{CacheTtl, LogEvent, ModelRef, ProviderId, Usage};
+use fusor_protocol::{CacheIntent, LogEvent, ModelRef, ProviderId, Usage};
 use fusor_provider::cache;
 use fusor_provider::pricing::{BUILTIN_PRICES, PriceTable, load_price_table, turn_cost};
 use fusor_store::{JournalRecord, LogRecord, SessionId, SessionStore, StoreError};
@@ -230,7 +230,7 @@ impl Summary {
                                 .signed_duration_since(*ended)
                                 .num_milliseconds()
                                 .max(0),
-                            ttl: ttl_of(requested.as_ref(), model, request.cache_ttl),
+                            ttl: ttl_of(requested.as_ref(), model, request.cache_intent),
                             prefix_changed: *prefix != request.prefix.sha256,
                         };
                         let ttl_ms = i64::try_from(miss.ttl.as_millis()).unwrap_or(i64::MAX);
@@ -582,12 +582,12 @@ fn wasted(
     total
 }
 
-/// How long the provider of `requested` keeps a prefix cached on `tier`; a log with no
+/// How long the provider of `requested` keeps a prefix cached for `intent`; a log with no
 /// session start is read as Anthropic's, on the turn's `model`.
-fn ttl_of(requested: Option<&ModelRef>, model: &str, tier: CacheTtl) -> std::time::Duration {
+fn ttl_of(requested: Option<&ModelRef>, model: &str, intent: CacheIntent) -> std::time::Duration {
     match requested {
-        Some(m) => cache::ttl_duration(m.provider, &m.model, tier),
-        None => cache::ttl_duration(ProviderId::Anthropic, model, tier),
+        Some(m) => cache::ttl_duration(m.provider, &m.model, intent),
+        None => cache::ttl_duration(ProviderId::Anthropic, model, intent),
     }
 }
 
@@ -925,7 +925,8 @@ mod tests {
                 model: "claude-opus-5-5".into(),
             },
             effort: Effort::Medium,
-            cache_ttl: CacheTtl::OneHour,
+            cache_intent: CacheIntent::Long,
+            cache_tier: fusor_protocol::CacheTier::H1,
             unattended: true,
             fusor_version: "0.0.1".into(),
             parent: None,

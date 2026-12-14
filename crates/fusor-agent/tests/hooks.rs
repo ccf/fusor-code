@@ -21,7 +21,7 @@ use fusor_policy::{GrantScope, PermissionMode, Policy, PolicyOverlay};
 use fusor_protocol::journal::{AnswerSource, RecordedAnswer, RecordedScope};
 use fusor_protocol::task::TaskId;
 use fusor_protocol::{
-    AgentRole, AskClass, CacheTier, CacheTtl, ContentBlock, Decision, Effort, LogEvent, Message,
+    AgentRole, AskClass, CacheIntent, CacheTier, ContentBlock, Decision, Effort, LogEvent, Message,
     ModelRef, ParentRef, ProviderId, Role, SessionMeta, SessionOutcome, StopReason, ToolSpec,
     Usage,
 };
@@ -117,7 +117,7 @@ fn cfg() -> LeadConfig {
         },
         effort: Effort::Medium,
         max_tokens: LeadConfig::DEFAULT_MAX_TOKENS,
-        cache_ttl: CacheTtl::OneHour,
+        cache_intent: CacheIntent::Long,
         max_turns: None,
         budget_usd: None,
         retry: RetryPolicy::default(),
@@ -891,6 +891,99 @@ async fn system_override_replaces_lead_prompt() {
     let mut s = Session::new(d, c).unwrap();
     s.run("go".into(), go()).await;
     assert_eq!(fake.requests()[0].system, blocks);
+}
+
+// ---- cache selection ----
+
+#[tokio::test]
+async fn a_long_intent_on_a_single_tier_model_is_logged_and_keeps_its_prefix_bytes() {
+    let e = env();
+    let c = LeadConfig {
+        model: ModelRef {
+            provider: ProviderId::OpenAi,
+            model: "gpt-5.5".into(),
+        },
+        ..cfg()
+    };
+    let fake = Arc::new(FakeProvider::new(vec![end("done")]).with_id(c.model.provider));
+    let mut d = deps(&e, &fake, attended(&e));
+    let mut auto = price();
+    auto.base.cache_write = [(CacheTier::Auto, Decimal::ZERO)].into();
+    d.prices.models.insert(c.model.to_string(), auto);
+    let mut s = Session::new(d, c).unwrap();
+    assert_eq!(s.run("go".into(), go()).await, completed("done"));
+    let request = events(&e.store, s.id())
+        .into_iter()
+        .find_map(|ev| match ev {
+            LogEvent::ModelTurn { request, .. } => Some(request),
+            _ => None,
+        })
+        .unwrap();
+    let blob = e.store.get_blob(s.id(), &request.prefix, None).unwrap();
+    let prefix: Value = serde_json::from_slice(&blob).unwrap();
+    assert_eq!(prefix["system"][0]["cache_control"]["ttl"], "1h");
+    let rebuilt = rebuild_requests(&e.store, s.id()).unwrap();
+    assert_eq!(rebuilt, fake.requests());
+    assert_eq!(fusor_provider::prefix::prefix_bytes(&rebuilt[0]), blob);
+    let meta = e.store.meta(s.id()).unwrap();
+    let expected = (CacheIntent::Long, CacheTier::Auto);
+    assert_eq!((meta.cache_intent, meta.cache_tier), expected);
+    assert_eq!((request.cache_intent, request.cache_tier), expected);
+}
+
+#[tokio::test]
+async fn a_model_switch_between_openrouter_upstreams_resolves_the_tier_again() {
+    use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table};
+
+    let e = env();
+    let upstream = |model: &str| ModelRef {
+        provider: ProviderId::OpenRouter,
+        model: model.into(),
+    };
+    let fake = Arc::new(
+        FakeProvider::new(vec![
+            calls(vec![tool_use("g", "Glob", json!({"pattern": "*.txt"}))]),
+            end("done"),
+        ])
+        .with_id(ProviderId::OpenRouter),
+    );
+    let mut d = deps(&e, &fake, attended(&e));
+    d.prices = load_price_table(BUILTIN_PRICES, None).unwrap();
+    // Switch between requests while the first turn's tool is being dispatched.
+    let handle = Arc::new(std::sync::OnceLock::<fusor_agent::ModelSwitch>::new());
+    let switch = handle.clone();
+    d.inbox = Some(Arc::new(ScriptInbox {
+        before: Some(Box::new(move |_| {
+            switch
+                .get()
+                .unwrap()
+                .set(upstream("openai/gpt-6-luna"), CacheIntent::Long)
+                .unwrap();
+        })),
+        ..ScriptInbox::default()
+    }));
+    let mut s = Session::new(
+        d,
+        LeadConfig {
+            model: upstream("anthropic/claude-opus-5.5"),
+            ..cfg()
+        },
+    )
+    .unwrap();
+    assert!(handle.set(s.model_switch()).is_ok());
+    assert_eq!(s.run("go".into(), go()).await, completed("done"));
+    let requests = fake.requests();
+    let body = |i: usize| fusor_provider::openrouter::build_body(&requests[i], false);
+    assert_eq!(body(0)["cache_control"]["ttl"], "1h");
+    assert_eq!(body(1)["prompt_cache_options"]["ttl"], "12h");
+    let tiers: Vec<_> = events(&e.store, s.id())
+        .into_iter()
+        .filter_map(|ev| match ev {
+            LogEvent::ModelTurn { request, .. } => Some(request.cache_tier),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tiers, [CacheTier::H1, CacheTier::H12]);
 }
 
 // ---- the inbox ----
@@ -2311,7 +2404,7 @@ async fn request_holding_a_known_value_is_refused() {
         tools: vec![],
         max_tokens: 100,
         effort: Effort::Medium,
-        cache_ttl: CacheTtl::OneHour,
+        cache_intent: CacheIntent::Long,
         session_key: None,
     };
     let mut in_system = base.clone();

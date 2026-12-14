@@ -35,7 +35,7 @@ use fusor_protocol::task::{
     Budget, ClaimedStatus, Flag, GitSha, PlanRef, ReviewPacket, SidekickReport, Status, StepId,
     TaskBrief, TaskEnvelope, TaskId, TaskKind, TaskResult, TaskState, parse_model_input,
 };
-use fusor_protocol::{AgentRole, CacheTtl, Effort, ErrorClass, ModelRef, ParentRef};
+use fusor_protocol::{AgentRole, CacheIntent, Effort, ErrorClass, ModelRef, ParentRef};
 use fusor_provider::pricing::PriceTable;
 use fusor_provider::retry::{Clock, RetryPolicy};
 use fusor_provider::{MissingProvider, Provider, Providers};
@@ -91,9 +91,9 @@ pub type ReloadPolicy = Arc<dyn Fn() -> Result<Policy, String> + Send + Sync>;
 pub struct SidekickConfig {
     pub model: ModelRef,
     pub effort: Effort,
-    /// The sidekick's cache tier, from its own provider (`cache::default_tier`) or a pinned
+    /// The sidekick's cache intent, from its own provider (`cache::default_intent`) or a pinned
     /// `providers.<id>.cacheTtl`; never the lead's (plan 3, Ruling P4).
-    pub cache_ttl: CacheTtl,
+    pub cache_intent: CacheIntent,
     /// `sidekick.keepRemoteCredentials` (Ruling 16).
     pub keep_remote: bool,
 }
@@ -1893,7 +1893,7 @@ impl Supervisor {
             model: self.sidekick.model.clone(),
             effort: self.sidekick.effort,
             max_tokens: LeadConfig::DEFAULT_MAX_TOKENS,
-            cache_ttl: self.sidekick.cache_ttl,
+            cache_intent: self.sidekick.cache_intent,
             max_turns: None,
             budget_usd: None,
             // Hand rate limits to the inbox immediately so the wait releases the slot

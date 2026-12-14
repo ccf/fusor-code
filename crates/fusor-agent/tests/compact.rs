@@ -16,8 +16,8 @@ use fusor_agent::{
 use fusor_config::{ConfigPaths, OnDemand, StdFs};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
 use fusor_protocol::{
-    AgentRole, CacheTier, CacheTtl, CompactionReason, ContentBlock, Effort, ErrorClass, LogEvent,
-    Message, ModelRef, ProviderId, Role, StopReason, Usage,
+    AgentRole, CacheIntent, CacheTier, CompactionReason, ContentBlock, Effort, ErrorClass,
+    LogEvent, Message, ModelRef, ProviderId, Role, StopReason, Usage,
 };
 use fusor_provider::pricing::{ModelPrice, PriceTable, Rates};
 use fusor_provider::retry::{FakeClock, RetryPolicy};
@@ -90,7 +90,7 @@ fn cfg(compact_at: Option<u64>) -> LeadConfig {
         },
         effort: Effort::Medium,
         max_tokens: LeadConfig::DEFAULT_MAX_TOKENS,
-        cache_ttl: CacheTtl::OneHour,
+        cache_intent: CacheIntent::Long,
         max_turns: None,
         budget_usd: None,
         retry: RetryPolicy::default(),

@@ -36,7 +36,7 @@ pub struct Controls {
     pub sidekick: Option<ModelRef>,
     pub profile: String,
     pub text: TuiText,
-    pub cache_tier: crate::CacheTier,
+    pub cache_intent: crate::TierChoice,
 }
 
 /// The commands, each with what it does, as `/help` and the popup list them.
@@ -191,7 +191,7 @@ fn model(app: &mut App, arg: &str) {
         ));
         return;
     }
-    if let Err(e) = ctl.switch.set(next.clone(), (ctl.cache_tier)(&next)) {
+    if let Err(e) = ctl.switch.set(next.clone(), (ctl.cache_intent)(&next)) {
         app.notice = Some(format!("not switched: {e}"));
         return;
     }

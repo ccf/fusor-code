@@ -269,10 +269,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fusor_protocol::{CacheTier, CacheTtl, ProviderId};
+    use fusor_protocol::{CacheIntent, CacheTier, ProviderId};
 
     fn cache() -> RequestCache {
-        RequestCache::new(ProviderId::OpenAi, "gpt-6-luna", CacheTtl::OneHour)
+        RequestCache::new(ProviderId::OpenAi, "gpt-6-luna", CacheIntent::Long)
     }
 
     async fn run(body: &str) -> Vec<Result<StreamEvent, ProviderError>> {

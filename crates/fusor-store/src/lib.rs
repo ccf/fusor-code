@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard};
 
-use fusor_protocol::{CacheTtl, SessionMeta};
+use fusor_protocol::{CacheIntent, CacheTier, SessionMeta};
 use uuid::Uuid;
 
 pub use gc::GcReport;
@@ -439,15 +439,17 @@ impl SessionStore {
         }
     }
 
-    /// Records the final cache tier of a newly created session before `SessionStarted`.
-    pub fn set_initial_cache_ttl(
+    /// Records a new session's final cache intent and tier before `SessionStarted`.
+    pub fn set_initial_cache(
         &self,
         lock: &LiveLock,
-        tier: CacheTtl,
+        intent: CacheIntent,
+        tier: CacheTier,
     ) -> Result<SessionMeta, StoreError> {
         self.check_lock(lock)?;
         let mut meta = self.meta(lock.id())?;
-        meta.cache_ttl = tier;
+        meta.cache_intent = intent;
+        meta.cache_tier = tier;
         write_meta(&lock.dir, &meta)?;
         Ok(meta)
     }

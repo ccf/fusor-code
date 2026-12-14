@@ -14,11 +14,12 @@ use fusor_policy::{Policy, PolicyOverlay, ToolCall, evaluate};
 use fusor_protocol::journal::AnswerSource;
 use fusor_protocol::task::TaskId;
 use fusor_protocol::{
-    AgentRole, CacheTtl, CompactionReason, ContentBlock, Decision, Effort, ErrorClass,
-    InstructionPlacement, LogEvent, Message, ModelRef, ParentRef, ProviderId, RequestMeta, Role,
-    SessionMeta, SessionOutcome, StopReason, ToolSpec, UndeliveredEvent, Usage,
+    AgentRole, CacheIntent, CacheTier, CompactionReason, ContentBlock, Decision, Effort,
+    ErrorClass, InstructionPlacement, LogEvent, Message, ModelRef, ParentRef, ProviderId,
+    RequestMeta, Role, SessionMeta, SessionOutcome, StopReason, ToolSpec, UndeliveredEvent, Usage,
 };
 use fusor_provider::anthropic::INVALID_JSON_KEY;
+use fusor_provider::cache::family;
 use fusor_provider::errors::{RetryAction, retry_action};
 use fusor_provider::prefix::prefix_bytes;
 use fusor_provider::pricing::{ModelPrice, PriceError, PriceTable, turn_cost};
@@ -59,7 +60,7 @@ pub struct LeadConfig {
     pub model: ModelRef,
     pub effort: Effort,
     pub max_tokens: u32,
-    pub cache_ttl: CacheTtl,
+    pub cache_intent: CacheIntent,
     /// The most model turns in the session.
     pub max_turns: Option<u32>,
     /// The limit of the lead's meter. The session reads only `SessionDeps.meter`; the caller
@@ -83,6 +84,11 @@ impl LeadConfig {
     /// The `max_tokens` the lead sends.
     pub const DEFAULT_MAX_TOKENS: u32 = 64_000;
 
+    /// The tier in force for the current model, including its upstream on OpenRouter.
+    pub fn cache_tier(&self) -> CacheTier {
+        family(self.model.provider, &self.model.model).resolve(self.cache_intent)
+    }
+
     /// The metadata of a session run with this config, for the caller to create it with
     /// (Ruling 65).
     pub fn meta(
@@ -100,7 +106,8 @@ impl LeadConfig {
             project_root: project_root.to_path_buf(),
             model: self.model.clone(),
             effort: self.effort,
-            cache_ttl: self.cache_ttl,
+            cache_intent: self.cache_intent,
+            cache_tier: self.cache_tier(),
             unattended,
             fusor_version: env!("CARGO_PKG_VERSION").to_owned(),
             parent,
@@ -337,20 +344,20 @@ impl From<PriceError> for SessionError {
 /// A handle that switches a running session's model from its next request (Ruling T11), for
 /// a UI that does not own the session while it runs. A model with no price is refused, as
 /// at launch. The model must be one the session's provider serves: the session keeps its
-/// provider. The new model brings its own cache tier, which the caller resolves as launch
-/// does.
+/// provider. The caller chooses the intent as at launch. The session resolves the tier
+/// for the new model.
 #[derive(Clone)]
 pub struct ModelSwitch {
     prices: Arc<PriceTable>,
-    next: Arc<Mutex<Option<(ModelRef, ModelPrice, CacheTtl)>>>,
+    next: Arc<Mutex<Option<(ModelRef, ModelPrice, CacheIntent)>>>,
 }
 
 impl ModelSwitch {
-    /// Sets the model the next request uses, with its cache tier, or refuses one with no
+    /// Sets the model the next request uses, with its cache intent, or refuses one with no
     /// price and changes nothing.
-    pub fn set(&self, model: ModelRef, cache_ttl: CacheTtl) -> Result<(), PriceError> {
+    pub fn set(&self, model: ModelRef, cache_intent: CacheIntent) -> Result<(), PriceError> {
         let price = self.prices.require_ref(&model)?.clone();
-        *self.next.lock().unwrap_or_else(|e| e.into_inner()) = Some((model, price, cache_ttl));
+        *self.next.lock().unwrap_or_else(|e| e.into_inner()) = Some((model, price, cache_intent));
         Ok(())
     }
 
@@ -359,7 +366,7 @@ impl ModelSwitch {
         &self.prices
     }
 
-    fn take(&self) -> Option<(ModelRef, ModelPrice, CacheTtl)> {
+    fn take(&self) -> Option<(ModelRef, ModelPrice, CacheIntent)> {
         self.next.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 }
@@ -539,6 +546,7 @@ impl Session {
             ctx = ctx.with_ignored(m);
         }
         *guard(&ctx.cwd) = deps.cwd.clone();
+        let tier = cfg.cache_tier();
         let start = match &resumed {
             Some(_) => LogEvent::SessionResumed {
                 model: cfg.model.clone(),
@@ -546,9 +554,13 @@ impl Session {
             },
             // Delegation can fall back after creating the lead. Keep meta.json and
             // SessionStarted on the tier the requests will use.
-            None if meta.cache_ttl != cfg.cache_ttl => LogEvent::SessionStarted {
-                meta: deps.store.set_initial_cache_ttl(&lock, cfg.cache_ttl)?,
-            },
+            None if meta.cache_intent != cfg.cache_intent || meta.cache_tier != tier => {
+                LogEvent::SessionStarted {
+                    meta: deps
+                        .store
+                        .set_initial_cache(&lock, cfg.cache_intent, tier)?,
+                }
+            }
             None => LogEvent::SessionStarted { meta },
         };
         deps.store.append(&lock, &start)?;
@@ -669,10 +681,14 @@ impl Session {
         &self.stored
     }
 
-    /// Switches the model, with its cache tier, from the next request; a model with no price
+    /// Switches the model, with its cache intent, from the next request; a model with no price
     /// is refused and changes nothing (Ruling T11).
-    pub fn set_model(&mut self, model: ModelRef, cache_ttl: CacheTtl) -> Result<(), PriceError> {
-        self.switch.set(model, cache_ttl)?;
+    pub fn set_model(
+        &mut self,
+        model: ModelRef,
+        cache_intent: CacheIntent,
+    ) -> Result<(), PriceError> {
+        self.switch.set(model, cache_intent)?;
         self.apply_switch();
         Ok(())
     }
@@ -690,10 +706,10 @@ impl Session {
 
     /// Takes up a waiting model switch, before a request is built.
     fn apply_switch(&mut self) {
-        if let Some((model, price, cache_ttl)) = self.switch.take() {
+        if let Some((model, price, cache_intent)) = self.switch.take() {
             self.cfg.model = model;
             self.price = price;
-            self.cfg.cache_ttl = cache_ttl;
+            self.cfg.cache_intent = cache_intent;
         }
     }
 
@@ -849,7 +865,7 @@ impl Session {
                 tools: self.specs.clone(),
                 max_tokens: self.cfg.max_tokens,
                 effort: self.cfg.effort,
-                cache_ttl: self.cfg.cache_ttl,
+                cache_intent: self.cfg.cache_intent,
                 session_key: Some(self.id().to_string()),
             };
             let started = self.clock.now();
@@ -1052,17 +1068,11 @@ impl Session {
             self.prompt_tokens = usage.prompt_tokens();
             self.last_ok = req.messages.len();
             self.overflowed = false;
-            let prefix = self.store.put_blob(&self.lock, &prefix_bytes(&req))?;
+            let request = self.request_meta(&req)?;
             self.history.push(message.clone());
             self.log(&LogEvent::ModelTurn {
                 model: req.model,
-                request: RequestMeta {
-                    effort: req.effort,
-                    cache_ttl: req.cache_ttl,
-                    max_tokens: req.max_tokens,
-                    prefix,
-                    message_count: u32::try_from(req.messages.len()).unwrap_or(u32::MAX),
-                },
+                request,
                 message: message.clone(),
                 usage,
                 cost_usd: cost,
@@ -1292,7 +1302,7 @@ impl Session {
             tools: self.specs.clone(),
             max_tokens: self.cfg.max_tokens,
             effort: self.cfg.effort,
-            cache_ttl: self.cfg.cache_ttl,
+            cache_intent: self.cfg.cache_intent,
             session_key: Some(self.id().to_string()),
         };
         let started = self.clock.now();
@@ -1337,16 +1347,9 @@ impl Session {
             Ok((stop, usage, message)) => {
                 let cost = turn_cost(&self.price, &usage);
                 self.charge(cost);
-                let prefix = self.store.put_blob(&self.lock, &prefix_bytes(&req))?;
                 self.log(&LogEvent::ModelTurn {
                     model: req.model.clone(),
-                    request: RequestMeta {
-                        effort: req.effort,
-                        cache_ttl: req.cache_ttl,
-                        max_tokens: req.max_tokens,
-                        prefix,
-                        message_count: count(req.messages.len()),
-                    },
+                    request: self.request_meta(&req)?,
                     message: message.clone(),
                     usage,
                     cost_usd: cost,
@@ -1886,6 +1889,18 @@ impl Session {
             count: u32::try_from(r.hits.len()).unwrap_or(u32::MAX),
         })?;
         Ok(r.text)
+    }
+
+    /// Record the request that was sent, even if a model switch is pending.
+    fn request_meta(&self, req: &ModelRequest) -> Result<RequestMeta, StoreError> {
+        Ok(RequestMeta {
+            effort: req.effort,
+            cache_intent: req.cache_intent,
+            cache_tier: family(self.cfg.model.provider, &req.model).resolve(req.cache_intent),
+            max_tokens: req.max_tokens,
+            prefix: self.store.put_blob(&self.lock, &prefix_bytes(req))?,
+            message_count: u32::try_from(req.messages.len()).unwrap_or(u32::MAX),
+        })
     }
 
     fn log(&self, ev: &LogEvent) -> Result<(), StoreError> {

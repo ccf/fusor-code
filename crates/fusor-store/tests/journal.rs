@@ -9,7 +9,8 @@ use chrono::{DateTime, TimeZone, Utc};
 use fusor_protocol::ParentRef;
 use fusor_protocol::journal::JournalEntry;
 use fusor_protocol::{
-    AgentRole, CacheTtl, Effort, LogEvent, ModelRef, ProviderId, SessionMeta, SessionOutcome,
+    AgentRole, CacheIntent, CacheTier, Effort, LogEvent, ModelRef, ProviderId, SessionMeta,
+    SessionOutcome,
 };
 use fusor_store::{SCHEMA_VERSION, SessionId, SessionStore, StoreError};
 
@@ -23,7 +24,8 @@ fn meta(created_at: DateTime<Utc>) -> SessionMeta {
             model: "claude-opus-5-5".into(),
         },
         effort: Effort::Medium,
-        cache_ttl: CacheTtl::OneHour,
+        cache_intent: CacheIntent::Long,
+        cache_tier: CacheTier::H1,
         unattended: true,
         fusor_version: "0.0.1".into(),
         parent: None,

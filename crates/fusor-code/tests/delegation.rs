@@ -1247,15 +1247,13 @@ fn pinned_ttl_setting_wins() {
     }
     // Each session's log records its own tier.
     let lead_log = read_log(&env.lead_dir());
-    assert_eq!(
-        events(&lead_log, "session_started")[0]["meta"]["cache_ttl"],
-        "5m"
-    );
+    let lead_meta = &events(&lead_log, "session_started")[0]["meta"];
+    assert_eq!(lead_meta["cache_intent"], "short");
+    assert_eq!(lead_meta["cache_tier"], "5m");
     let child = read_log(&env.child_dirs()[0]);
-    assert_eq!(
-        events(&child, "session_started")[0]["meta"]["cache_ttl"],
-        "1h"
-    );
+    let child_meta = &events(&child, "session_started")[0]["meta"];
+    assert_eq!(child_meta["cache_intent"], "long");
+    assert_eq!(child_meta["cache_tier"], "12h");
 }
 
 fn check_lead_tier(env: &Env, flags: &[&str], ttl: &str) -> Output {
@@ -1269,8 +1267,16 @@ fn check_lead_tier(env: &Env, flags: &[&str], ttl: &str) -> Output {
         json!({"type": "ephemeral", "ttl": ttl})
     );
     let log = read_log(&env.lead_dir());
-    assert_eq!(events(&log, "session_started")[0]["meta"]["cache_ttl"], ttl);
-    assert_eq!(env.metas()[0].1["cache_ttl"], ttl);
+    for meta in [
+        &events(&log, "session_started")[0]["meta"],
+        &env.metas()[0].1,
+    ] {
+        assert_eq!(
+            meta["cache_intent"],
+            if ttl == "1h" { "long" } else { "short" }
+        );
+        assert_eq!(meta["cache_tier"], ttl);
+    }
     out
 }
 
@@ -1300,6 +1306,90 @@ fn the_recorded_cache_tier_matches_the_requests_after_a_delegation_fallback() {
 #[test]
 fn a_headless_run_with_delegation_keeps_the_long_tier() {
     check_lead_tier(&fix_repo(), &[], "1h");
+}
+
+#[test]
+fn a_pinned_tier_the_model_lacks_falls_back_by_intent_and_says_so() {
+    let env = Env::new();
+    env.write_fusor_settings(json!({"providers": {"openrouter": {
+        "baseUrl": format!("{}/api", env.openrouter.uri()),
+        "cacheTtl": "1h"
+    }}}));
+    let reply = openrouter_end_turn("done", openrouter_usage(2000, 1000, 500, 200, 50));
+    env.script_openrouter(vec![(OR_SIDEKICK, vec![reply.into()])]);
+    let out = env
+        .fusor()
+        .env("OPENROUTER_API_KEY", common::OPENROUTER_TEST_KEY)
+        .args(["-p", PROMPT, "--no-delegate", "--trust"])
+        .args(["--model", &format!("openrouter:{OR_SIDEKICK}")])
+        .output()
+        .unwrap();
+    let err = stderr(&out);
+    assert!(out.status.success(), "{err}");
+    let note = err
+        .lines()
+        .find(|line| !line.starts_with("fusor: trusting "))
+        .unwrap();
+    assert!(
+        note.contains(OR_SIDEKICK) && note.contains("1h") && note.contains("12h"),
+        "{err}"
+    );
+    assert_eq!(err.matches("cacheTtl").count(), 1, "{err}");
+    let req = body(&env.openrouter_requests()[0]);
+    assert_eq!(req["prompt_cache_options"], json!({"ttl": "12h"}));
+    let meta = &env.metas()[0].1;
+    assert_eq!(meta["cache_intent"], "long");
+    assert_eq!(meta["cache_tier"], "12h");
+}
+
+#[test]
+fn only_an_unavailable_named_tier_needs_a_note() {
+    for (model, pin, tier, note) in [
+        ("openai:gpt-6-luna", "12h", "12h", false),
+        ("openai:gpt-5.5", "long", "auto", false),
+        ("openai:gpt-5.5", "12h", "auto", true),
+    ] {
+        let env = Env::new();
+        env.write_fusor_settings(json!({"providers": {"openai": {
+            "baseUrl": env.openai.uri(), "cacheTtl": pin
+        }}}));
+        fs::write(
+            env.fusor_dir().join("prices.json"),
+            json!({"models": {"openai:gpt-5.5": {"base": {
+                "input": "1", "output": "2", "cache_read": "0.1", "cache_write": {}
+            }}}})
+            .to_string(),
+        )
+        .unwrap();
+        let reply = common::openai_end_turn("done", openai_usage(100, 0, 10, 0));
+        env.script_openai(vec![reply.into()]);
+        let out = env
+            .fusor()
+            .env("OPENAI_API_KEY", common::OPENAI_TEST_KEY)
+            .args(["-p", PROMPT, "--no-delegate", "--trust", "--model", model])
+            .output()
+            .unwrap();
+        let err = stderr(&out);
+        assert!(out.status.success(), "{err}");
+        let notes: Vec<_> = err
+            .lines()
+            .filter(|line| line.contains("cacheTtl"))
+            .collect();
+        assert_eq!(notes.len(), usize::from(note), "{err}");
+        if note {
+            assert!(notes[0].contains(pin) && notes[0].contains(tier), "{err}");
+            // Even a custom model with no known context window gets this note first.
+            assert_eq!(
+                err.lines()
+                    .find(|line| !line.starts_with("fusor: trusting ")),
+                Some(notes[0]),
+                "{err}"
+            );
+        }
+        let meta = &env.metas()[0].1;
+        assert_eq!(meta["cache_intent"], "long");
+        assert_eq!(meta["cache_tier"], tier);
+    }
 }
 
 #[test]

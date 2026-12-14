@@ -231,7 +231,8 @@ async fn chat(
             destinations: headless::destinations,
             reconcile_notes: headless::reconcile_notes,
         },
-        cache_tier: launch.cache_tier,
+        cache_intent: launch.cache_intent,
+        cache_note: launch.cache_note,
         update_notice,
         resume: launch.resumed.then_some(Resumed {
             reconciled: launch.reconciled,
@@ -324,8 +325,8 @@ mod tests {
 
     use chrono::Utc;
     use fusor_protocol::{
-        AgentRole, CacheTtl, Effort, LogEvent, Message, ModelRef, ProviderId, RequestMeta, Role,
-        SessionMeta, StopReason, Usage,
+        AgentRole, CacheIntent, CacheTier, Effort, LogEvent, Message, ModelRef, ProviderId,
+        RequestMeta, Role, SessionMeta, StopReason, Usage,
     };
 
     use super::*;
@@ -388,7 +389,8 @@ mod tests {
                 model: "claude-opus-5-5".into(),
             },
             effort: Effort::Medium,
-            cache_ttl: CacheTtl::OneHour,
+            cache_intent: CacheIntent::Long,
+            cache_tier: CacheTier::H1,
             unattended: false,
             fusor_version: "0.0.1".into(),
             parent: None,
@@ -407,7 +409,8 @@ mod tests {
                     model: "claude-opus-5-5".into(),
                     request: RequestMeta {
                         effort: Effort::Medium,
-                        cache_ttl: CacheTtl::OneHour,
+                        cache_intent: CacheIntent::Long,
+                        cache_tier: CacheTier::H1,
                         max_tokens: 1000,
                         prefix,
                         message_count: 1,

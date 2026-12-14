@@ -409,25 +409,25 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fusor_protocol::{CacheTier, CacheTtl, ProviderId};
+    use fusor_protocol::{CacheIntent, CacheTier, ProviderId};
 
     const FIXTURE: &str = include_str!("../../tests/fixtures/anthropic/tool_turn.sse");
 
-    fn cache(ttl: CacheTtl) -> RequestCache {
-        RequestCache::new(ProviderId::Anthropic, "claude-opus-5-5", ttl)
+    fn cache(intent: CacheIntent) -> RequestCache {
+        RequestCache::new(ProviderId::Anthropic, "claude-opus-5-5", intent)
     }
 
     async fn collect(
         chunks: Vec<Result<Vec<u8>, String>>,
     ) -> Vec<Result<StreamEvent, ProviderError>> {
-        events(stream::iter(chunks), cache(CacheTtl::OneHour))
+        events(stream::iter(chunks), cache(CacheIntent::Long))
             .collect()
             .await
     }
 
-    async fn run(body: &str, ttl: CacheTtl) -> Vec<Result<StreamEvent, ProviderError>> {
+    async fn run(body: &str, intent: CacheIntent) -> Vec<Result<StreamEvent, ProviderError>> {
         let chunks: Vec<Result<Vec<u8>, String>> = vec![Ok(body.as_bytes().to_vec())];
-        events(stream::iter(chunks), cache(ttl)).collect().await
+        events(stream::iter(chunks), cache(intent)).collect().await
     }
 
     fn sse(events: &[&str]) -> String {
@@ -451,10 +451,10 @@ mod tests {
         // 1800 written, of which the breakdown accounts for 1000 in the 1h tier.
         let start = r#"{"type":"message_start","message":{"usage":{"input_tokens":3,"cache_creation_input_tokens":1800,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":1000},"output_tokens":1}}}"#;
         let body = sse(&[start, STOP[0], STOP[1]]);
-        let five = done_usage(&run(&body, CacheTtl::FiveMinutes).await);
+        let five = done_usage(&run(&body, CacheIntent::Short).await);
         assert_eq!(five.cache_writes.get(CacheTier::M5), 800);
         assert_eq!(five.cache_writes.get(CacheTier::H1), 1000);
-        let one = done_usage(&run(&body, CacheTtl::OneHour).await);
+        let one = done_usage(&run(&body, CacheIntent::Long).await);
         assert_eq!(one.cache_writes.get(CacheTier::M5), 0);
         assert_eq!(one.cache_writes.get(CacheTier::H1), 1800);
     }
@@ -462,7 +462,7 @@ mod tests {
     #[tokio::test]
     async fn breakdown_without_a_total_is_used_as_is() {
         let start = r#"{"type":"message_start","message":{"usage":{"input_tokens":3,"cache_creation":{"ephemeral_5m_input_tokens":5,"ephemeral_1h_input_tokens":7},"output_tokens":1}}}"#;
-        let u = done_usage(&run(&sse(&[start, STOP[0], STOP[1]]), CacheTtl::OneHour).await);
+        let u = done_usage(&run(&sse(&[start, STOP[0], STOP[1]]), CacheIntent::Long).await);
         assert_eq!(u.cache_writes.get(CacheTier::M5), 5);
         assert_eq!(u.cache_writes.get(CacheTier::H1), 7);
     }
@@ -474,7 +474,7 @@ mod tests {
     async fn block_left_open_at_message_stop_is_an_error() {
         let open =
             r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#;
-        let got = run(&sse(&[START, open, STOP[0], STOP[1]]), CacheTtl::OneHour).await;
+        let got = run(&sse(&[START, open, STOP[0], STOP[1]]), CacheIntent::Long).await;
         let err = got.last().unwrap().as_ref().unwrap_err();
         assert_eq!(err.class, ErrorClass::Invalid);
         assert!(err.message.contains("block 0"), "{err:?}");
@@ -494,7 +494,7 @@ mod tests {
         let close = r#"{"type":"content_block_stop","index":0}"#;
         let got = run(
             &sse(&[START, open, odd, close, STOP[0], STOP[1]]),
-            CacheTtl::OneHour,
+            CacheIntent::Long,
         )
         .await;
         assert!(
@@ -505,7 +505,7 @@ mod tests {
 
     #[tokio::test]
     async fn failure_before_message_start_has_no_usage() {
-        let got = run("", CacheTtl::OneHour).await;
+        let got = run("", CacheIntent::Long).await;
         let err = got.last().unwrap().as_ref().unwrap_err();
         assert_eq!(err.class, ErrorClass::Dropped);
         assert_eq!(err.usage, None);

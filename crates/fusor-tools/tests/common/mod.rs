@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use fusor_protocol::{CacheTtl, Effort, ModelRef, ProviderId, SessionMeta};
+use fusor_protocol::{CacheIntent, CacheTier, Effort, ModelRef, ProviderId, SessionMeta};
 use fusor_store::{LiveLock, SessionId, SessionStore};
 use fusor_tools::{ToolCtx, ToolOutput, ToolRegistry};
 use rustix::process::{Pid, test_kill_process_group};
@@ -36,7 +36,8 @@ pub fn meta(root: &std::path::Path) -> SessionMeta {
             model: "claude-opus-5-5".into(),
         },
         effort: Effort::Medium,
-        cache_ttl: CacheTtl::OneHour,
+        cache_intent: CacheIntent::Long,
+        cache_tier: CacheTier::H1,
         unattended: true,
         fusor_version: "0.0.1".into(),
         parent: None,
