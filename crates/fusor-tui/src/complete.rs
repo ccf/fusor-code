@@ -2,7 +2,7 @@
 //! the search off the input thread. Nothing opens the files or expands them on send.
 
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use crossterm::event::KeyCode;
@@ -23,8 +23,9 @@ struct Search {
 }
 
 impl Search {
-    fn new(ctl: &Controls) -> Self {
+    fn new(ctl: &Controls, cwd: &Path) -> Self {
         let root = ctl.policy.project_root.clone();
+        let cwd = cwd.to_owned();
         let home = ctl.policy.home.clone();
         let fusor = ctl.policy.fusor_dir.clone();
         let ignored = ctl.overlay.ignored();
@@ -32,7 +33,7 @@ impl Search {
         let cancel = CancellationToken::new();
         let guard = cancel.clone().drop_guard();
         tokio::task::spawn_blocking(move || {
-            let Ok(root) = root.canonicalize() else {
+            let (Ok(root), Ok(cwd)) = (root.canonicalize(), cwd.canonicalize()) else {
                 return;
             };
             let canonical = |p: PathBuf| p.canonicalize().unwrap_or(p);
@@ -44,7 +45,7 @@ impl Search {
                 &cancel,
             )
             .into_iter()
-            .filter_map(|p| Some(p.strip_prefix(&root).ok()?.to_str()?.to_owned()))
+            .filter_map(|p| relative_path(&p, &cwd))
             .collect();
             for (query, reply) in rx {
                 // A newer keystroke drops the previous receiver.
@@ -58,6 +59,16 @@ impl Search {
             _cancel: guard,
         }
     }
+}
+
+/// The lead resolves paths from its working directory, even when the walk starts above it.
+fn relative_path(path: &Path, cwd: &Path) -> Option<String> {
+    for (up, dir) in cwd.ancestors().enumerate() {
+        if let Ok(rest) = path.strip_prefix(dir) {
+            return Some("../".repeat(up) + rest.to_str()?);
+        }
+    }
+    None
 }
 
 #[derive(Default)]
@@ -78,7 +89,7 @@ impl Files {
     }
 
     /// Start only on a typed `@` at the start of a word, outside slash commands.
-    pub fn edit(&mut self, editor: &Editor, ctl: Option<&Controls>, typed_at: bool) {
+    pub fn edit(&mut self, editor: &Editor, ctl: Option<&Controls>, cwd: &Path, typed_at: bool) {
         if self.search.is_none() && !typed_at {
             return;
         }
@@ -96,7 +107,7 @@ impl Files {
             return;
         };
         if self.search.is_none() && query.is_empty() && !editor.text().starts_with('/') {
-            self.search = ctl.map(Search::new);
+            self.search = ctl.map(|ctl| Search::new(ctl, cwd));
         }
         if let Some(search) = &self.search {
             let (tx, rx) = oneshot::channel();

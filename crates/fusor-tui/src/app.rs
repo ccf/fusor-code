@@ -283,6 +283,7 @@ impl App {
         self.files.edit(
             &self.editor,
             self.ctl.as_ref(),
+            &self.cwd,
             key.code == KeyCode::Char('@') && !ctrl,
         );
     }
@@ -750,8 +751,7 @@ impl App {
             self.notice = Some("not sent: the session is ending".into());
             return None;
         }
-        // Keep indentation and final newlines in the message, including on history recall.
-        let text = self.editor.text().to_owned();
+        let text = self.editor.message().to_owned();
         if let Some(scanner) = &self.scanner
             && let Err(e) = check_input(scanner, &text)
         {

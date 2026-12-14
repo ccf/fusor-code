@@ -626,24 +626,46 @@ async fn at_completes_a_tracked_file() {
     let e = env();
     let fake = Arc::new(FakeProvider::new(vec![end("done")]));
     let mut l = launch(&e, fake.clone(), None);
-    // Use this crate's tracked editor.rs, keeping the store and history in the fixture.
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    l.deps.project_root = root.clone();
-    l.deps.policy.project_root = root.clone();
-    l.deps.cwd = root.join("src");
+    l.deps.cwd = e.root.join("src");
+    fs::create_dir(&l.deps.cwd).unwrap();
+    fs::write(l.deps.cwd.join("editor.rs"), "").unwrap();
     let mut c = chat(l);
-    c.type_str("check @sedtr");
-    c.pump_until(|c| c.live_region().contains("src/editor.rs"))
-        .await;
+    c.type_str("check @edtr");
+    c.pump_until(|c| !c.app.files.waiting()).await;
+    assert!(c.live_region().contains("› editor.rs"), "{}", c.screen());
     c.on_event(key(KeyCode::Tab));
-    assert_eq!(c.app.editor.text(), "check @src/editor.rs");
+    assert_eq!(c.app.editor.text(), "check @editor.rs");
     assert!(!c.app.busy);
     c.on_event(key(KeyCode::Enter));
     c.idle().await;
     assert_eq!(
         last_texts(&fake.requests(), 0).last().unwrap(),
-        "check @src/editor.rs"
+        "check @editor.rs"
     );
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_file_outside_the_working_directory_is_inserted_relative_to_it() {
+    let e = env();
+    let mut l = launch(&e, Arc::new(FakeProvider::new(vec![])), None);
+    l.deps.cwd = e.root.join("src");
+    fs::create_dir(&l.deps.cwd).unwrap();
+    fs::write(l.deps.cwd.join("README.md"), "local").unwrap();
+    fs::write(e.root.join("README.md"), "root").unwrap();
+    let mut c = chat(l);
+    c.type_str("@read");
+    c.pump_until(|c| !c.app.files.waiting()).await;
+    let list = c.live_region();
+    assert!(
+        list.contains("› README.md") && list.contains("  ../README.md"),
+        "{list}"
+    );
+    c.on_event(key(KeyCode::Down));
+    c.on_event(key(KeyCode::Enter));
+    assert_eq!(c.app.editor.text(), "@../README.md");
+    assert!(!c.app.busy);
+    c.on_event(ctrl('u'));
     c.quit().await;
 }
 
@@ -828,6 +850,23 @@ async fn paste_with_newlines_does_not_send() {
     c.on_event(key(KeyCode::End));
     c.on_event(ctrl('u'));
     c.quit().await;
+}
+
+#[test]
+fn a_typed_message_is_trimmed_and_a_paste_is_not() {
+    let e = env();
+    let (mut a, mut rx) = app(&e);
+    type_into(&mut a, "  typed  ");
+    press(&mut a, ctrl('j'));
+    press(&mut a, key(KeyCode::Enter));
+    assert_eq!(rx.try_recv().unwrap(), UserInput::Message("  typed".into()));
+
+    a.on_paste("  pasted  \n");
+    press(&mut a, key(KeyCode::Enter));
+    assert_eq!(a.queued(), ["  pasted  \n"]);
+    type_into(&mut a, "next  ");
+    press(&mut a, key(KeyCode::Enter));
+    assert_eq!(a.queued(), ["  pasted  \n", "next"]);
 }
 
 #[tokio::test]

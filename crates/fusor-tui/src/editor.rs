@@ -16,13 +16,22 @@ pub struct Editor {
     text: String,
     /// In chars, `0..=text.chars().count()`.
     cursor: usize,
-    /// Long pastes in text order: byte range in the full text and number of lines.
+    /// Pastes in text order: byte range in the full text and number of lines.
     pastes: Vec<(Range<usize>, usize)>,
 }
 
 impl Editor {
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// Keep trailing whitespace in drafts containing a paste, even a single line.
+    pub fn message(&self) -> &str {
+        if self.pastes.is_empty() {
+            self.text.trim_end()
+        } else {
+            &self.text
+        }
     }
 
     /// The cursor, in chars from the start.
@@ -44,24 +53,29 @@ impl Editor {
     }
 
     pub fn paste(&mut self, text: &str) {
-        let bytes = self.replace(self.cursor..self.cursor, text);
-        let lines = text.lines().count();
-        if lines > 10 {
-            self.pastes.push((bytes, lines));
-            self.pastes.sort_by_key(|(range, _)| range.start);
+        if text.is_empty() {
+            return;
         }
+        let bytes = self.replace(self.cursor..self.cursor, text);
+        self.pastes.push((bytes, text.lines().count()));
+        self.pastes.sort_by_key(|(range, _)| range.start);
     }
 
     /// Only the renderer sees the labels. Moving inside a paste reveals it for editing.
     pub fn display(&self) -> Cow<'_, Self> {
-        if self.pastes.is_empty() {
+        let mut folded = self
+            .pastes
+            .iter()
+            .filter(|(_, lines)| *lines > 10)
+            .peekable();
+        if folded.peek().is_none() {
             return Cow::Borrowed(self);
         }
         let at = self.byte(self.cursor);
         let mut cursor = at;
         let mut text = String::new();
         let mut start = 0;
-        for (range, lines) in &self.pastes {
+        for (range, lines) in folded {
             if range.start < at && at < range.end {
                 continue;
             }
