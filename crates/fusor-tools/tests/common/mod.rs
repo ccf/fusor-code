@@ -7,8 +7,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
-use fusor_protocol::{CacheIntent, CacheTier, Effort, ModelRef, ProviderId, SessionMeta};
+use fusor_protocol::{
+    CacheIntent, CacheTier, Effort, ModelRef, ProviderId, SessionMeta, Timestamp,
+};
 use fusor_store::{LiveLock, SessionId, SessionStore};
 use fusor_tools::{ToolCtx, ToolOutput, ToolRegistry};
 use rustix::process::{Pid, test_kill_process_group};
@@ -28,7 +29,7 @@ pub struct Fixture {
 
 pub fn meta(root: &std::path::Path) -> SessionMeta {
     SessionMeta {
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         cwd: root.to_path_buf(),
         project_root: root.to_path_buf(),
         model: ModelRef {

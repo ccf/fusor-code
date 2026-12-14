@@ -5,13 +5,13 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use chrono::{DateTime, TimeZone, Utc};
 use fusor_protocol::{
     CacheIntent, CacheTier, Effort, LogEvent, ModelRef, ProviderId, SessionMeta, SessionOutcome,
+    Timestamp,
 };
 use fusor_store::{LiveLock, Migration, SCHEMA_VERSION, SessionStore, StoreError, migrate};
 
-fn meta(created_at: DateTime<Utc>) -> SessionMeta {
+fn meta(created_at: Timestamp) -> SessionMeta {
     SessionMeta {
         created_at,
         cwd: "/work".into(),
@@ -44,7 +44,7 @@ fn open_creates_private_dirs_and_files() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("home");
     let store = SessionStore::open(&root).unwrap();
-    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let (id, lock) = store.create_session(&meta(Timestamp::now())).unwrap();
     store
         .append(&lock, &ended(SessionOutcome::Completed))
         .unwrap();
@@ -73,10 +73,10 @@ fn open_creates_private_dirs_and_files() {
 fn append_then_read_round_trips_in_order() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let (id, lock) = store.create_session(&meta(Timestamp::now())).unwrap();
     let events = vec![
         LogEvent::SessionStarted {
-            meta: meta(Utc::now()),
+            meta: meta(Timestamp::now()),
         },
         ended(SessionOutcome::Interrupted),
         ended(SessionOutcome::Completed),
@@ -105,7 +105,7 @@ fn append_then_read_round_trips_in_order() {
 fn one_log_with_old_and_new_lines_reads_whole() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let (id, lock) = store.create_session(&meta(Timestamp::now())).unwrap();
     let log = r#"{"seq":0,"ts":"2026-11-16T12:00:00Z","schema":2,"event":{"type":"provider_error","class":"dropped","attempt":1,"usage":{"input":10,"cache_write_5m":20,"cache_write_1h":30,"cache_read":40,"output":50,"thinking":null}}}
 {"seq":1,"ts":"2026-12-14T12:00:00Z","schema":2,"event":{"type":"provider_error","class":"dropped","attempt":2,"usage":{"input":1,"cache_writes":{"30m":2,"12h":3},"cache_read":4,"output":5,"thinking":null}}}
 "#;
@@ -133,7 +133,7 @@ fn one_log_with_old_and_new_lines_reads_whole() {
 fn truncated_last_line_is_dropped_on_read() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let (id, lock) = store.create_session(&meta(Timestamp::now())).unwrap();
     store
         .append(&lock, &ended(SessionOutcome::Completed))
         .unwrap();
@@ -206,7 +206,7 @@ fn truncated_last_line_is_dropped_on_read() {
 fn corrupt_middle_line_is_an_error() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let (id, lock) = store.create_session(&meta(Timestamp::now())).unwrap();
     store
         .append(&lock, &ended(SessionOutcome::Completed))
         .unwrap();
@@ -272,7 +272,7 @@ fn migrate_runs_registered_steps_in_order() {
 fn put_blob_is_content_addressed_and_idempotent() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let (id, lock) = store.create_session(&meta(Timestamp::now())).unwrap();
     let a = store.put_blob(&lock, b"same bytes").unwrap();
     let b = store.put_blob(&lock, b"same bytes").unwrap();
     assert_eq!(a, b);
@@ -303,7 +303,7 @@ fn put_blob_is_content_addressed_and_idempotent() {
 fn get_blob_range_returns_slice() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let (id, lock) = store.create_session(&meta(Timestamp::now())).unwrap();
     let r = store.put_blob(&lock, b"abcdef").unwrap();
     assert_eq!(store.get_blob(&id, &r, Some(2..4)).unwrap(), b"cd");
     assert_eq!(store.get_blob(&id, &r, None).unwrap(), b"abcdef");
@@ -314,8 +314,8 @@ fn get_blob_range_returns_slice() {
 fn gc_never_removes_a_live_session() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let old = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
-    let now = Utc::now() + chrono::Duration::days(365);
+    let old = "2026-01-01T00:00:00Z".parse().unwrap();
+    let now = Timestamp::now() + time::SignedDuration::days(365);
     let (live, live_lock) = store.create_session(&meta(old)).unwrap();
     let (dead, dead_lock) = store.create_session(&meta(old)).unwrap();
     store
@@ -353,7 +353,7 @@ fn session_with_committed_line(
 ) -> (tempfile::TempDir, fusor_store::SessionId, LiveLock, Vec<u8>) {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let (id, lock) = store.create_session(&meta(Timestamp::now())).unwrap();
     store
         .append(&lock, &ended(SessionOutcome::Completed))
         .unwrap();
@@ -459,7 +459,7 @@ fn open_sets_sessions_private_but_keeps_an_existing_roots_mode() {
 fn gc_ignores_non_canonical_session_names() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let old = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let old = "2026-01-01T00:00:00Z".parse().unwrap();
     let (id, lock) = store.create_session(&meta(old)).unwrap();
     drop(lock);
     let sessions = tmp.path().join("sessions");
@@ -467,7 +467,7 @@ fn gc_ignores_non_canonical_session_names() {
     let simple = id.to_string().replace('-', "");
     fs::rename(sessions.join(id.to_string()), sessions.join(&simple)).unwrap();
 
-    let now = Utc::now() + chrono::Duration::days(365);
+    let now = Timestamp::now() + time::SignedDuration::days(365);
     let report = store.gc(Duration::from_secs(24 * 3600), now).unwrap();
     assert!(report.removed.is_empty());
     assert!(sessions.join(&simple).exists());
@@ -477,7 +477,7 @@ fn gc_ignores_non_canonical_session_names() {
 fn gc_skips_a_session_it_cannot_read_and_continues() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let old = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let old = "2026-01-01T00:00:00Z".parse().unwrap();
     let (bad, lock) = store.create_session(&meta(old)).unwrap();
     drop(lock);
     let (good, lock) = store.create_session(&meta(old)).unwrap();
@@ -489,7 +489,7 @@ fn gc_skips_a_session_it_cannot_read_and_continues() {
         .join("blobs");
     fs::set_permissions(&blobs, fs::Permissions::from_mode(0o000)).unwrap();
 
-    let now = Utc::now() + chrono::Duration::days(365);
+    let now = Timestamp::now() + time::SignedDuration::days(365);
     let report = store.gc(Duration::from_secs(24 * 3600), now);
     fs::set_permissions(&blobs, fs::Permissions::from_mode(0o700)).unwrap();
     let report = report.unwrap();
@@ -510,7 +510,7 @@ fn continue_picks_the_latest_lead_in_this_repo() {
     let in_repo = |root: &Path| SessionMeta {
         cwd: root.to_path_buf(),
         project_root: root.to_path_buf(),
-        ..meta(Utc::now())
+        ..meta(Timestamp::now())
     };
     assert_eq!(store.latest_lead_in(&here).unwrap(), None);
     let (old, old_lock) = store.create_session(&in_repo(&here)).unwrap();
@@ -535,4 +535,57 @@ fn continue_picks_the_latest_lead_in_this_repo() {
     assert_eq!(store.latest_lead_in(&dotted).unwrap(), Some(mine));
     // The whole store's latest lead is the other repo's.
     assert_eq!(store.latest_lead().unwrap(), Some(theirs));
+}
+
+#[test]
+fn meta_timestamp_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let meta = meta("2026-12-31T19:00:00.000000001-05:00".parse().unwrap());
+    let (id, _lock) = store.create_session(&meta).unwrap();
+    let path = tmp
+        .path()
+        .join("sessions")
+        .join(id.to_string())
+        .join("meta.json");
+    let contents = fs::read_to_string(path).unwrap();
+    assert_eq!(
+        contents,
+        r#"{
+  "created_at": "2027-01-01T00:00:00.000000001Z",
+  "cwd": "/work",
+  "project_root": "/work",
+  "model": {
+    "provider": "anthropic",
+    "model": "claude-opus-5-5"
+  },
+  "effort": "medium",
+  "cache_intent": "long",
+  "cache_tier": "1h",
+  "unattended": true,
+  "fusor_version": "0.0.1",
+  "parent": null,
+  "role": "lead",
+  "approve_exec_config": false
+}"#
+    );
+    assert_eq!(
+        serde_json::from_str::<SessionMeta>(&contents).unwrap(),
+        meta
+    );
+}
+
+#[test]
+fn gc_keeps_exact_age_and_saturates_excessive_limits() {
+    // Make metadata newer than the directory, so its timestamp determines the age.
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let meta = meta("2200-01-01T00:00:00.999999999Z".parse().unwrap());
+    let (id, lock) = store.create_session(&meta).unwrap();
+    drop(lock);
+    let now = "2200-01-01T00:00:01Z".parse().unwrap();
+    for limit in [Duration::MAX, Duration::from_nanos(1)] {
+        assert_eq!(store.gc(limit, now).unwrap(), Default::default());
+    }
+    assert_eq!(store.gc(Duration::ZERO, now).unwrap().removed, [id]);
 }

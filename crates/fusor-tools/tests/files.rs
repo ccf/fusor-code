@@ -4,8 +4,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use chrono::Utc;
-use fusor_protocol::{CacheIntent, CacheTier, Effort, ModelRef, ProviderId, SessionMeta};
+use fusor_protocol::{
+    CacheIntent, CacheTier, Effort, ModelRef, ProviderId, SessionMeta, Timestamp,
+};
 use fusor_store::SessionStore;
 use fusor_tools::{ToolCtx, ToolOutput, ToolRegistry};
 use serde_json::{Value, json};
@@ -27,7 +28,7 @@ fn fixture() -> Fixture {
     fs::create_dir(&root).unwrap();
     let store = Arc::new(SessionStore::open(&base.join("fusor")).unwrap());
     let meta = SessionMeta {
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         cwd: root.clone(),
         project_root: root.clone(),
         model: ModelRef {

@@ -9,7 +9,6 @@ description = "Agent loop, prompts and context management for Fusor"
 
 [dependencies]
 async-trait.workspace = true
-chrono.workspace = true
 fusor-config.workspace = true
 fusor-policy.workspace = true
 fusor-protocol.workspace = true
@@ -28,3 +27,4 @@ tracing.workspace = true
 fusor-provider = { workspace = true, features = ["test-util"] }
 rustix.workspace = true
 tempfile.workspace = true
+time.workspace = true

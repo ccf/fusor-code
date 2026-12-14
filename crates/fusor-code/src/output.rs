@@ -2,12 +2,11 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use fusor_agent::TurnOutcome;
 use fusor_agent::live::clock_time;
 pub use fusor_agent::live::wait_line;
 use fusor_protocol::journal::LandingKind;
-use fusor_protocol::{ErrorClass, ProviderId};
+use fusor_protocol::{ErrorClass, ProviderId, Timestamp, timestamp};
 use fusor_provider::models::retired_replacement;
 use fusor_provider::pricing::PriceTable;
 use fusor_store::SessionId;
@@ -108,16 +107,14 @@ pub fn pause_line(
     provider: ProviderId,
     model: &str,
     max_wait: Duration,
-    ended_at: DateTime<Utc>,
+    ended_at: Timestamp,
 ) -> String {
     let name = class_name(c);
     match c {
         ErrorClass::RateLimited {
             retry_after: Some(d),
         } => {
-            let reset = chrono::Duration::from_std(*d)
-                .ok()
-                .and_then(|d| ended_at.checked_add_signed(d));
+            let reset = timestamp::from_std(*d).and_then(|d| ended_at.checked_add(d));
             let at = reset.map_or_else(|| "a time too far to show".to_owned(), clock_time);
             format!(
                 "paused: {name}; the {} rate limit wait would pass the providers.maxWaitMinutes budget ({} min): \

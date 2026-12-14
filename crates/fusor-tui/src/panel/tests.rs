@@ -10,7 +10,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::Utc;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use fusor_agent::{
     ChannelApprover, CreatedSession, FakeProvider, HeldProvider, LeadConfig, SIDEKICK_PROMPT,
@@ -26,7 +25,7 @@ use fusor_protocol::task::{
     AcceptanceCommand, Budget, Capabilities, CheckOutcome, TaskBrief, TaskKind,
 };
 use fusor_protocol::{
-    AgentRole, CacheIntent, ContentBlock, Effort, ModelRef, ProviderId, StopReason,
+    AgentRole, CacheIntent, ContentBlock, Effort, ModelRef, ProviderId, StopReason, Timestamp,
 };
 use fusor_provider::pricing::{ModelPrice, PriceTable, Rates};
 use fusor_provider::retry::{Clock, FakeClock, RetryPolicy};
@@ -144,7 +143,14 @@ fn over_six_rows_it_shows_the_five_newest_live_and_a_count() {
 async fn gate_override_shows_as_a_labelled_row() {
     let e = env();
     let mut c = chat(launch(&e, Arc::new(FakeProvider::new(vec![])), None));
-    let meta = lead_cfg(false).meta(&e.root, &e.root, false, Utc::now(), AgentRole::Lead, None);
+    let meta = lead_cfg(false).meta(
+        &e.root,
+        &e.root,
+        false,
+        Timestamp::now(),
+        AgentRole::Lead,
+        None,
+    );
     let (id, lock) = e.store.create_session(&meta).unwrap();
     let mut cursor = JournalCursor::new(e.store.clone(), id);
     assert!(cursor.poll().is_empty());
@@ -383,7 +389,7 @@ fn prices() -> PriceTable {
         context_window: None,
     };
     PriceTable {
-        as_of: chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
+        as_of: fusor_protocol::timestamp::parse_date("2026-11-01").unwrap(),
         source: "test".into(),
         models: BTreeMap::from([
             (LEAD.to_owned(), price.clone()),
@@ -504,7 +510,14 @@ pub(crate) async fn delegating_at(
         )
         .unwrap(),
     );
-    let meta = lead_cfg(true).meta(&fx.user, &fx.user, false, Utc::now(), AgentRole::Lead, None);
+    let meta = lead_cfg(true).meta(
+        &fx.user,
+        &fx.user,
+        false,
+        Timestamp::now(),
+        AgentRole::Lead,
+        None,
+    );
     let lead_session = match resume {
         Some(id) => CreatedSession::reopen(&fx.store, &id).unwrap(),
         None => CreatedSession::lead(&fx.store, meta).unwrap(),

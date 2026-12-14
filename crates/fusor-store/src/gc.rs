@@ -6,8 +6,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use chrono::{DateTime, TimeDelta, Utc};
-use fusor_protocol::SessionMeta;
+use fusor_protocol::{SessionMeta, Timestamp, timestamp};
+use time::SignedDuration;
 
 use crate::{Flock, SessionId, SessionStore, StoreError, read_meta};
 
@@ -40,7 +40,7 @@ impl SessionStore {
     /// session directory, its log and its journal. Entries in `sessions/` that are not session ids in
     /// canonical form are left alone. An error on one session skips it, records it in
     /// `GcReport::errors` and moves on.
-    pub fn gc(&self, max_age: Duration, now: DateTime<Utc>) -> Result<GcReport, StoreError> {
+    pub fn gc(&self, max_age: Duration, now: Timestamp) -> Result<GcReport, StoreError> {
         self.gc_with(max_age, now, || {})
     }
 
@@ -48,7 +48,7 @@ impl SessionStore {
     pub(crate) fn gc_with(
         &self,
         max_age: Duration,
-        now: DateTime<Utc>,
+        now: Timestamp,
         after_scan: impl FnOnce(),
     ) -> Result<GcReport, StoreError> {
         self.gc_with_hooks(max_age, now, after_scan, || {})
@@ -59,12 +59,12 @@ impl SessionStore {
     pub(crate) fn gc_with_hooks(
         &self,
         max_age: Duration,
-        now: DateTime<Utc>,
+        now: Timestamp,
         after_scan: impl FnOnce(),
         mut before_remove: impl FnMut(),
     ) -> Result<GcReport, StoreError> {
         let age = Age {
-            max: TimeDelta::from_std(max_age).unwrap_or(TimeDelta::MAX),
+            max: timestamp::from_std(max_age).unwrap_or(SignedDuration::milliseconds(i64::MAX)),
             now,
         };
         let mut report = GcReport::default();
@@ -265,8 +265,8 @@ struct Candidate<'a> {
 /// How old a session must be for gc to remove it: last activity more than `max` before `now`.
 #[derive(Clone, Copy)]
 struct Age {
-    max: TimeDelta,
-    now: DateTime<Utc>,
+    max: SignedDuration,
+    now: Timestamp,
 }
 
 pub(crate) enum Probe {
@@ -295,8 +295,8 @@ enum Collected {
     Removed(u64),
 }
 
-fn last_activity(dir: &Path) -> io::Result<DateTime<Utc>> {
-    let mut last: DateTime<Utc> = fs::metadata(dir)?.modified()?.into();
+fn last_activity(dir: &Path) -> io::Result<Timestamp> {
+    let mut last: Timestamp = fs::metadata(dir)?.modified()?.into();
     for file in ["log.jsonl", "journal.jsonl"] {
         if let Ok(m) = fs::metadata(dir.join(file)) {
             last = last.max(m.modified()?.into());

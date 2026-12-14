@@ -6,7 +6,6 @@ all-features = true
 [advisories]
 ignore = [
     { id = "RUSTSEC-2025-0141", reason = "syntect requires bincode to load the TUI's bundled syntaxes and themes." },
-    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained with no safe upgrade; timestamps across ten crates use it. Replace it in its own change." },
 ]
 
 [licenses]

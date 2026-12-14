@@ -5,16 +5,15 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
-use chrono::{DateTime, TimeZone, Utc};
 use fusor_protocol::ParentRef;
 use fusor_protocol::journal::JournalEntry;
 use fusor_protocol::{
     AgentRole, CacheIntent, CacheTier, Effort, LogEvent, ModelRef, ProviderId, SessionMeta,
-    SessionOutcome,
+    SessionOutcome, Timestamp,
 };
 use fusor_store::{SCHEMA_VERSION, SessionId, SessionStore, StoreError};
 
-fn meta(created_at: DateTime<Utc>) -> SessionMeta {
+fn meta(created_at: Timestamp) -> SessionMeta {
     SessionMeta {
         created_at,
         cwd: "/work".into(),
@@ -34,7 +33,7 @@ fn meta(created_at: DateTime<Utc>) -> SessionMeta {
     }
 }
 
-fn child_meta(created_at: DateTime<Utc>, parent: &SessionId) -> SessionMeta {
+fn child_meta(created_at: Timestamp, parent: &SessionId) -> SessionMeta {
     SessionMeta {
         parent: Some(ParentRef {
             session: parent.to_string(),
@@ -58,7 +57,7 @@ fn session_file(root: &Path, id: &SessionId, name: &str) -> std::path::PathBuf {
 fn journal_round_trips_in_order_with_its_own_seq() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let (id, lock) = store.create_session(&meta(Timestamp::now())).unwrap();
     // The log has its own sequence: a log record first must not shift the journal's seqs.
     store
         .append(
@@ -114,7 +113,7 @@ fn journal_round_trips_in_order_with_its_own_seq() {
 fn journal_of_a_session_without_one_is_empty() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let (id, _lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let (id, _lock) = store.create_session(&meta(Timestamp::now())).unwrap();
     assert!(store.read_journal(&id).unwrap().is_empty());
 }
 
@@ -122,7 +121,7 @@ fn journal_of_a_session_without_one_is_empty() {
 fn journal_torn_tail_is_dropped_and_truncated() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let (id, lock) = store.create_session(&meta(Timestamp::now())).unwrap();
     store.journal_append(&lock, &msg("a")).unwrap();
     store.journal_append(&lock, &msg("b")).unwrap();
     let path = session_file(tmp.path(), &id, "journal.jsonl");
@@ -159,7 +158,7 @@ fn journal_torn_tail_is_dropped_and_truncated() {
 fn journal_committed_newer_schema_line_is_refused_not_dropped() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let (id, lock) = store.create_session(&meta(Timestamp::now())).unwrap();
     store.journal_append(&lock, &msg("a")).unwrap();
     let path = session_file(tmp.path(), &id, "journal.jsonl");
     let mut f = OpenOptions::new().append(true).open(&path).unwrap();
@@ -189,7 +188,7 @@ fn journal_record_with_unknown_fields_still_reads() {
     // A newer binary may add fields to a record of this schema; an older one keeps reading.
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let (id, lock) = store.create_session(&meta(Timestamp::now())).unwrap();
     let path = session_file(tmp.path(), &id, "journal.jsonl");
     fs::write(
         &path,
@@ -322,7 +321,7 @@ fn m0_store_stays_readable_after_migration() {
 fn lock_session_returns_none_while_held_and_some_after_drop() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let (id, lock) = store.create_session(&meta(Timestamp::now())).unwrap();
     assert!(store.lock_session(&id).unwrap().is_none());
     drop(lock);
     let again = store.lock_session(&id).unwrap().expect("lock is free");
@@ -336,7 +335,7 @@ fn lock_session_returns_none_while_held_and_some_after_drop() {
 fn lock_session_rechecks_the_directory() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let (id, lock) = store.create_session(&meta(Timestamp::now())).unwrap();
     drop(lock);
     let dir = tmp.path().join("sessions").join(id.to_string());
     fs::remove_dir_all(&dir).unwrap();
@@ -353,7 +352,7 @@ fn lock_from_another_root_cannot_write() {
     let tmp = tempfile::tempdir().unwrap();
     let a = SessionStore::open(&tmp.path().join("a")).unwrap();
     let b = SessionStore::open(&tmp.path().join("b")).unwrap();
-    let (id, lock_a) = a.create_session(&meta(Utc::now())).unwrap();
+    let (id, lock_a) = a.create_session(&meta(Timestamp::now())).unwrap();
     // The same session id under the other root.
     let src = tmp.path().join("a").join("sessions").join(id.to_string());
     let dst = tmp.path().join("b").join("sessions").join(id.to_string());
@@ -386,8 +385,8 @@ fn lock_from_another_root_cannot_write() {
 fn gc_keeps_children_of_a_live_parent() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let old = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
-    let now = Utc::now() + chrono::Duration::days(365);
+    let old = "2026-01-01T00:00:00Z".parse().unwrap();
+    let now = Timestamp::now() + time::SignedDuration::days(365);
     let max_age = Duration::from_secs(30 * 24 * 3600);
 
     // A live lead with an idle child: the child is kept while the lead runs.
@@ -437,13 +436,13 @@ fn latest_lead_skips_child_sessions() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
     assert_eq!(store.latest_lead().unwrap(), None);
-    let (old_lead, _l0) = store.create_session(&meta(Utc::now())).unwrap();
-    let (lead, _l1) = store.create_session(&meta(Utc::now())).unwrap();
+    let (old_lead, _l0) = store.create_session(&meta(Timestamp::now())).unwrap();
+    let (lead, _l1) = store.create_session(&meta(Timestamp::now())).unwrap();
     let (c1, _l2) = store
-        .create_child_session(&_l1, &child_meta(Utc::now(), &lead))
+        .create_child_session(&_l1, &child_meta(Timestamp::now(), &lead))
         .unwrap();
     let (c2, _l3) = store
-        .create_child_session(&_l1, &child_meta(Utc::now(), &lead))
+        .create_child_session(&_l1, &child_meta(Timestamp::now(), &lead))
         .unwrap();
     assert_eq!(store.latest_lead().unwrap(), Some(lead));
 
@@ -460,7 +459,7 @@ fn sessions_skips_a_directory_without_meta() {
     // A session being created has its directory before its meta.json.
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let (lead, _l) = store.create_session(&meta(Utc::now())).unwrap();
+    let (lead, _l) = store.create_session(&meta(Timestamp::now())).unwrap();
     let half: SessionId = "019a7a3c-1f00-7000-8000-0123456789ab".parse().unwrap();
     fs::create_dir(tmp.path().join("sessions").join(half.to_string())).unwrap();
     let ids = session_ids(&store);
@@ -481,8 +480,8 @@ fn damage_meta(root: &Path, id: &SessionId) {
 fn sessions_skips_and_reports_an_unreadable_meta() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let (bad, _l0) = store.create_session(&meta(Utc::now())).unwrap();
-    let (good, _l1) = store.create_session(&meta(Utc::now())).unwrap();
+    let (bad, _l0) = store.create_session(&meta(Timestamp::now())).unwrap();
+    let (good, _l1) = store.create_session(&meta(Timestamp::now())).unwrap();
     damage_meta(tmp.path(), &bad);
     let list = store.sessions().unwrap();
     assert_eq!(
@@ -498,8 +497,8 @@ fn sessions_skips_and_reports_an_unreadable_meta() {
 fn latest_lead_skips_a_corrupt_older_session() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let (old, _l0) = store.create_session(&meta(Utc::now())).unwrap();
-    let (lead, _l1) = store.create_session(&meta(Utc::now())).unwrap();
+    let (old, _l0) = store.create_session(&meta(Timestamp::now())).unwrap();
+    let (lead, _l1) = store.create_session(&meta(Timestamp::now())).unwrap();
     damage_meta(tmp.path(), &old);
     assert_eq!(store.latest_lead().unwrap(), Some(lead));
 }
@@ -510,8 +509,8 @@ fn latest_lead_refuses_when_a_newer_session_is_unreadable() {
     // would be worse than failing.
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let (_lead, _l0) = store.create_session(&meta(Utc::now())).unwrap();
-    let (newer, _l1) = store.create_session(&meta(Utc::now())).unwrap();
+    let (_lead, _l0) = store.create_session(&meta(Timestamp::now())).unwrap();
+    let (newer, _l1) = store.create_session(&meta(Timestamp::now())).unwrap();
     damage_meta(tmp.path(), &newer);
     match store.latest_lead() {
         Err(StoreError::Corrupt(msg)) => assert!(msg.contains(&newer.to_string()), "{msg}"),
@@ -521,7 +520,7 @@ fn latest_lead_refuses_when_a_newer_session_is_unreadable() {
     // With no readable lead at all, any unreadable entry may be it.
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let (only, _l) = store.create_session(&meta(Utc::now())).unwrap();
+    let (only, _l) = store.create_session(&meta(Timestamp::now())).unwrap();
     damage_meta(tmp.path(), &only);
     assert!(matches!(store.latest_lead(), Err(StoreError::Corrupt(_))));
 }
@@ -533,7 +532,7 @@ fn a_stray_file_named_like_a_session_is_unreadable_not_fatal() {
     let stray: SessionId = "019a7a3c-1f00-7000-8000-0123456789ab".parse().unwrap();
     fs::write(tmp.path().join("sessions").join(stray.to_string()), b"x").unwrap();
     // Older than any session made now, so the lead is still found.
-    let (lead, _l) = store.create_session(&meta(Utc::now())).unwrap();
+    let (lead, _l) = store.create_session(&meta(Timestamp::now())).unwrap();
     let list = store.sessions().unwrap();
     assert_eq!(
         list.sessions.iter().map(|s| s.0).collect::<Vec<_>>(),
@@ -548,12 +547,12 @@ fn a_stray_file_named_like_a_session_is_unreadable_not_fatal() {
 fn children_report_unreadable_sessions() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let (lead, _l0) = store.create_session(&meta(Utc::now())).unwrap();
+    let (lead, _l0) = store.create_session(&meta(Timestamp::now())).unwrap();
     let (c1, _l1) = store
-        .create_child_session(&_l0, &child_meta(Utc::now(), &lead))
+        .create_child_session(&_l0, &child_meta(Timestamp::now(), &lead))
         .unwrap();
     let (c2, _l2) = store
-        .create_child_session(&_l0, &child_meta(Utc::now(), &lead))
+        .create_child_session(&_l0, &child_meta(Timestamp::now(), &lead))
         .unwrap();
     damage_meta(tmp.path(), &c2);
     let children = store.children(&lead).unwrap();
@@ -565,8 +564,8 @@ fn children_report_unreadable_sessions() {
 fn gc_keeps_and_reports_a_session_whose_meta_is_unreadable() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let old = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
-    let now = Utc::now() + chrono::Duration::days(365);
+    let old = "2026-01-01T00:00:00Z".parse().unwrap();
+    let now = Timestamp::now() + time::SignedDuration::days(365);
     let (lead, _lead_lock) = store.create_session(&meta(old)).unwrap();
     let (child, child_lock) = store
         .create_child_session(&_lead_lock, &child_meta(old, &lead))
@@ -586,8 +585,8 @@ fn gc_keeps_every_possible_parent_while_an_unreadable_session_is_live() {
     // A live child whose meta is damaged names no parent gc can see, so no lead may go.
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let old = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
-    let now = Utc::now() + chrono::Duration::days(365);
+    let old = "2026-01-01T00:00:00Z".parse().unwrap();
+    let now = Timestamp::now() + time::SignedDuration::days(365);
     let (lead, lead_lock) = store.create_session(&meta(old)).unwrap();
     let (child, _child_lock) = store
         .create_child_session(&lead_lock, &child_meta(old, &lead))
@@ -625,11 +624,11 @@ fn gc_keeps_every_possible_parent_while_an_unreadable_session_is_live() {
 fn create_session_refuses_a_child_meta() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let (lead, _lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let (lead, _lock) = store.create_session(&meta(Timestamp::now())).unwrap();
     let before = fs::read_dir(tmp.path().join("sessions")).unwrap().count();
     assert!(
         store
-            .create_session(&child_meta(Utc::now(), &lead))
+            .create_session(&child_meta(Timestamp::now(), &lead))
             .is_err()
     );
     assert_eq!(
@@ -643,30 +642,30 @@ fn create_child_session_refuses_a_lock_on_another_session_or_store() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(&tmp.path().join("a")).unwrap();
     let other = SessionStore::open(&tmp.path().join("b")).unwrap();
-    let (lead, lead_lock) = store.create_session(&meta(Utc::now())).unwrap();
-    let (_, unrelated_lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let (lead, lead_lock) = store.create_session(&meta(Timestamp::now())).unwrap();
+    let (_, unrelated_lock) = store.create_session(&meta(Timestamp::now())).unwrap();
     let count = |root: &Path| fs::read_dir(root.join("sessions")).unwrap().count();
     let before = count(&tmp.path().join("a"));
 
     // The lock is not the session `meta.parent` names.
     assert!(matches!(
-        store.create_child_session(&unrelated_lock, &child_meta(Utc::now(), &lead)),
+        store.create_child_session(&unrelated_lock, &child_meta(Timestamp::now(), &lead)),
         Err(StoreError::Corrupt(_))
     ));
     // The meta names no parent at all.
     assert!(matches!(
-        store.create_child_session(&lead_lock, &meta(Utc::now())),
+        store.create_child_session(&lead_lock, &meta(Timestamp::now())),
         Err(StoreError::Corrupt(_))
     ));
     // The lock belongs to another store.
     assert!(matches!(
-        other.create_child_session(&lead_lock, &child_meta(Utc::now(), &lead)),
+        other.create_child_session(&lead_lock, &child_meta(Timestamp::now(), &lead)),
         Err(StoreError::Corrupt(_))
     ));
     assert_eq!(count(&tmp.path().join("a")), before);
     assert_eq!(count(&tmp.path().join("b")), 0);
     store
-        .create_child_session(&lead_lock, &child_meta(Utc::now(), &lead))
+        .create_child_session(&lead_lock, &child_meta(Timestamp::now(), &lead))
         .unwrap();
 }
 
@@ -675,8 +674,8 @@ fn gc_keeps_possible_parents_when_an_unreadable_sessions_lock_cannot_be_probed()
     // Neither its parent nor whether it runs can be told: gc keeps.
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let old = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
-    let now = Utc::now() + chrono::Duration::days(365);
+    let old = "2026-01-01T00:00:00Z".parse().unwrap();
+    let now = Timestamp::now() + time::SignedDuration::days(365);
     let (lead, lead_lock) = store.create_session(&meta(old)).unwrap();
     let (child, child_lock) = store
         .create_child_session(&lead_lock, &child_meta(old, &lead))
@@ -700,7 +699,7 @@ fn gc_keeps_possible_parents_when_an_unreadable_sessions_lock_cannot_be_probed()
 fn gc_counts_a_fresh_journal_as_activity() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let old = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let old = "2026-01-01T00:00:00Z".parse().unwrap();
     let (id, lock) = store.create_session(&meta(old)).unwrap();
     store.journal_append(&lock, &msg("recent")).unwrap();
     drop(lock);
@@ -711,7 +710,7 @@ fn gc_counts_a_fresh_journal_as_activity() {
         .set_modified(old_time)
         .unwrap();
     // Measured from shortly after the journal write, everything but the journal is old.
-    let now = Utc::now() + chrono::Duration::hours(1);
+    let now = Timestamp::now() + time::SignedDuration::hours(1);
     let report = store.gc(Duration::from_secs(24 * 3600), now).unwrap();
     assert!(report.removed.is_empty(), "{report:?}");
     assert!(dir.exists());
@@ -741,7 +740,7 @@ fn session_tag_is_the_last_12_hex_characters() {
 fn live_lock_unlocks_even_when_its_fd_was_duplicated() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let (id, lock) = store.create_session(&meta(Timestamp::now())).unwrap();
     // A duplicate shares the open file description, and so the flock, as a forked child's
     // inherited descriptor would.
     let dup = unsafe { BorrowedFd::borrow_raw(lock.as_raw_fd()) }
@@ -757,7 +756,7 @@ fn live_lock_unlocks_even_when_its_fd_was_duplicated() {
 fn journal_cursor_reads_only_new_entries() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
-    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let (id, lock) = store.create_session(&meta(Timestamp::now())).unwrap();
     // Nothing journalled yet: nothing, and the cursor stays at the start.
     assert_eq!(store.read_journal_from(&id, 0).unwrap(), (vec![], 0));
     store.journal_append(&lock, &msg("a")).unwrap();

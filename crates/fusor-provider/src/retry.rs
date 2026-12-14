@@ -5,7 +5,7 @@ use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use fusor_protocol::Timestamp;
 
 use crate::errors::{RetryAction, retry_action};
 use crate::provider::ProviderError;
@@ -86,7 +86,7 @@ impl RateLimitWaits {
 #[async_trait]
 pub trait Clock: Send + Sync {
     fn now(&self) -> Instant;
-    fn utc_now(&self) -> DateTime<Utc>;
+    fn utc_now(&self) -> Timestamp;
     async fn sleep(&self, d: Duration);
 }
 
@@ -100,8 +100,8 @@ impl Clock for SystemClock {
         Instant::now()
     }
 
-    fn utc_now(&self) -> DateTime<Utc> {
-        Utc::now()
+    fn utc_now(&self) -> Timestamp {
+        Timestamp::now()
     }
 
     async fn sleep(&self, d: Duration) {
@@ -122,7 +122,7 @@ mod fake {
     #[derive(Debug)]
     pub struct FakeClock {
         start: Instant,
-        utc_start: DateTime<Utc>,
+        utc_start: Timestamp,
         sleeps: Mutex<Vec<Duration>>,
     }
 
@@ -136,7 +136,7 @@ mod fake {
         pub fn new() -> Self {
             Self {
                 start: Instant::now(),
-                utc_start: Utc::now(),
+                utc_start: Timestamp::now(),
                 sleeps: Mutex::new(Vec::new()),
             }
         }
@@ -157,8 +157,8 @@ mod fake {
             self.start + self.elapsed()
         }
 
-        fn utc_now(&self) -> DateTime<Utc> {
-            let elapsed = chrono::Duration::from_std(self.elapsed()).expect("in range");
+        fn utc_now(&self) -> Timestamp {
+            let elapsed = fusor_protocol::timestamp::from_std(self.elapsed()).expect("in range");
             self.utc_start + elapsed
         }
 

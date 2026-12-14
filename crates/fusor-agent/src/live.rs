@@ -1,7 +1,6 @@
 //! What a running session shows as it happens, for a terminal UI (Ruling T8).
 
-use chrono::{DateTime, Local, Utc};
-use fusor_protocol::{CompactionReason, Decision, ErrorClass, ProviderId, Usage};
+use fusor_protocol::{CompactionReason, Decision, ErrorClass, ProviderId, Timestamp, Usage};
 use rust_decimal::Decimal;
 use serde_json::Value;
 
@@ -64,7 +63,7 @@ pub enum LiveEvent {
     /// it sends again.
     RateLimitWait {
         provider: ProviderId,
-        until: DateTime<Utc>,
+        until: Timestamp,
     },
     /// The person's messages, as the request that carries them is built: after the tool
     /// results they follow. Not the run's prompt.
@@ -72,12 +71,12 @@ pub enum LiveEvent {
 }
 
 /// A time for a person to read, in the user's time zone.
-pub fn clock_time(t: DateTime<Utc>) -> String {
-    t.with_timezone(&Local).format("%H:%M:%S").to_string()
+pub fn clock_time(t: Timestamp) -> String {
+    t.local_clock()
 }
 
 /// The line a lead's rate-limit wait shows: `<provider> rate limit; waiting until <time>`.
-pub fn wait_line(provider: ProviderId, until: DateTime<Utc>) -> String {
+pub fn wait_line(provider: ProviderId, until: Timestamp) -> String {
     format!(
         "{} rate limit; waiting until {}",
         provider.as_str(),

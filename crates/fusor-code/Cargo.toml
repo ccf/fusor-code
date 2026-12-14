@@ -13,7 +13,6 @@ name = "fusor"
 path = "src/main.rs"
 
 [dependencies]
-chrono.workspace = true
 clap.workspace = true
 fusor-agent.workspace = true
 fusor-config.workspace = true
@@ -32,6 +31,7 @@ rpassword.workspace = true
 secrecy.workspace = true
 semver = "1.0.28"
 serde_json.workspace = true
+time.workspace = true
 tokio = { workspace = true, features = ["signal", "sync", "time"] }
 tokio-util.workspace = true
 url.workspace = true
@@ -53,7 +53,6 @@ fusor-code = { path = ".", features = ["test-util"] }
 fusor-git = { workspace = true, features = ["test-util"] }
 fusor-provider = { workspace = true, features = ["test-util"] }
 assert_cmd.workspace = true
-chrono.workspace = true
 fusor-protocol.workspace = true
 fusor-store.workspace = true
 rust_decimal.workspace = true

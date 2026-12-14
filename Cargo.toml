@@ -12,7 +12,6 @@ repository = "https://github.com/ccf/fusor-code"
 [workspace.dependencies]
 assert_cmd = "2.2.2"
 async-trait = "0.1.92"
-chrono = { version = "0.4.45", default-features = false, features = ["std", "clock", "serde"] }
 clap = { version = "4.6.7", features = ["derive"] }
 # The TUI's terminal, the same version ratatui's backend uses.
 crossterm = "0.29.0"
@@ -70,6 +69,8 @@ syntect = { version = "5.3.0", default-features = false, features = ["default-sy
 tempfile = "3.27.0"
 # Manifest config keys, compared across a change (fusor-supervisor).
 toml_edit = { version = "0.25.19", default-features = false, features = ["parse"] }
+# The on-disk timestamp range extends to signed six-digit years. Rate-limit waits use local time.
+time = { version = "0.3.55", features = ["large-dates", "local-offset"] }
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
 tokio-util = { version = "0.7.20", default-features = false }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }

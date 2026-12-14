@@ -10,6 +10,7 @@ mod message;
 mod model_input;
 pub mod plan;
 pub mod task;
+pub mod timestamp;
 mod usage;
 
 pub use cache::{CacheIntent, CacheTier, TierFamily};
@@ -18,6 +19,7 @@ pub use event::{
     LogEvent, ParentRef, RequestMeta, SessionMeta, SessionOutcome, UndeliveredEvent,
 };
 pub use message::{ContentBlock, Message, Role, ToolSpec};
+pub use timestamp::Timestamp;
 pub use usage::{CacheWrites, Effort, ModelRef, ProviderId, StopReason, Usage};
 
 /// With `#[serde(default)]`, only an absent field defaults to `None`. An explicit

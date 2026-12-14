@@ -13,7 +13,6 @@ name = "fusor-eval"
 path = "src/main.rs"
 
 [dependencies]
-chrono.workspace = true
 clap.workspace = true
 fusor-config.workspace = true
 fusor-protocol.workspace = true

@@ -609,6 +609,7 @@ fn fsync_dir(dir: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fusor_protocol::Timestamp;
 
     #[test]
     fn tags_of_ids_made_in_the_same_millisecond_differ() {
@@ -649,8 +650,8 @@ mod tests {
     const OLD: &str = "2026-01-01T00:00:00Z";
     const MONTH: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 3600);
 
-    fn later() -> chrono::DateTime<chrono::Utc> {
-        chrono::Utc::now() + chrono::Duration::days(365)
+    fn later() -> Timestamp {
+        Timestamp::now() + time::SignedDuration::days(365)
     }
 
     /// An old lead, idle, with the lock released.

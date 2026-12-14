@@ -8,10 +8,10 @@ repository.workspace = true
 description = "Session logs and storage for Fusor"
 
 [dependencies]
-chrono.workspace = true
 fusor-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+time.workspace = true
 sha2.workspace = true
 uuid.workspace = true
 

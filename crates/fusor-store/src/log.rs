@@ -3,8 +3,7 @@
 
 use std::path::PathBuf;
 
-use chrono::{DateTime, Utc};
-use fusor_protocol::LogEvent;
+use fusor_protocol::{LogEvent, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::jsonl::{self, Record};
@@ -14,7 +13,7 @@ use crate::{LiveLock, SessionId, SessionStore, StoreError};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LogRecord {
     pub seq: u64,
-    pub ts: DateTime<Utc>,
+    pub ts: Timestamp,
     pub schema: u32,
     pub event: LogEvent,
 }

@@ -8,15 +8,15 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use chrono::{DateTime, Duration, Utc};
 use common::{Env, end_turn, events, tool_call, usage};
 use fusor_protocol::{
     BlobRef, CacheIntent, CacheTier, ContentBlock, Effort, LogEvent, Message, ModelRef, ProviderId,
-    RequestMeta, Role, SessionMeta, StopReason, Usage,
+    RequestMeta, Role, SessionMeta, StopReason, Timestamp, Usage,
 };
 use fusor_store::{LogRecord, SCHEMA_VERSION, SessionStore};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
+use time::SignedDuration as Duration;
 
 fn json_out(out: &[u8]) -> Value {
     serde_json::from_slice(out).unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(out)))
@@ -847,7 +847,7 @@ fn prefix(tag: &str) -> BlobRef {
 }
 
 /// A `ModelTurn` that ended at `ended` after `ms` milliseconds.
-fn turn(ended: DateTime<Utc>, ms: u64, prefix: BlobRef, usage: Usage) -> (DateTime<Utc>, LogEvent) {
+fn turn(ended: Timestamp, ms: u64, prefix: BlobRef, usage: Usage) -> (Timestamp, LogEvent) {
     turn_on("claude-opus-5-5", CacheTier::H1, ended, ms, prefix, usage)
 }
 
@@ -855,11 +855,11 @@ fn turn(ended: DateTime<Utc>, ms: u64, prefix: BlobRef, usage: Usage) -> (DateTi
 fn turn_on(
     model: &str,
     tier: CacheTier,
-    ended: DateTime<Utc>,
+    ended: Timestamp,
     ms: u64,
     prefix: BlobRef,
     usage: Usage,
-) -> (DateTime<Utc>, LogEvent) {
+) -> (Timestamp, LogEvent) {
     let event = LogEvent::ModelTurn {
         model: model.into(),
         request: RequestMeta {
@@ -886,10 +886,7 @@ fn turn_on(
 }
 
 /// Creates a session and replaces its log with `turns`, timestamped as given.
-fn write_log(
-    env: &Env,
-    turns: impl FnOnce(DateTime<Utc>) -> Vec<(DateTime<Utc>, LogEvent)>,
-) -> String {
+fn write_log(env: &Env, turns: impl FnOnce(Timestamp) -> Vec<(Timestamp, LogEvent)>) -> String {
     let opus = ModelRef {
         provider: ProviderId::Anthropic,
         model: "claude-opus-5-5".into(),
@@ -901,10 +898,10 @@ fn write_log(
 fn write_log_on(
     env: &Env,
     model: ModelRef,
-    turns: impl FnOnce(DateTime<Utc>) -> Vec<(DateTime<Utc>, LogEvent)>,
+    turns: impl FnOnce(Timestamp) -> Vec<(Timestamp, LogEvent)>,
 ) -> String {
     let store = Arc::new(SessionStore::open(&env.fusor_dir()).unwrap());
-    let t0: DateTime<Utc> = "2026-11-01T10:00:00Z".parse().unwrap();
+    let t0: Timestamp = "2026-11-01T10:00:00Z".parse().unwrap();
     let meta = SessionMeta {
         created_at: t0,
         cwd: PathBuf::from("/tmp"),
@@ -943,11 +940,7 @@ fn write_log_on(
 // ---- delegated sessions (Task 21) ----
 
 /// The meta of a session on `model`: a lead with no `parent`, else the sidekick attempt.
-fn meta_for(
-    model: &str,
-    parent: Option<(&str, u32, u8)>,
-    created_at: DateTime<Utc>,
-) -> SessionMeta {
+fn meta_for(model: &str, parent: Option<(&str, u32, u8)>, created_at: Timestamp) -> SessionMeta {
     SessionMeta {
         created_at,
         cwd: PathBuf::from("/tmp"),
@@ -976,7 +969,7 @@ fn meta_for(
 }
 
 /// A completed model turn on `model` that cost `cost`, ended at `ended`.
-fn priced(ended: DateTime<Utc>, model: &str, cost: &str) -> (DateTime<Utc>, LogEvent) {
+fn priced(ended: Timestamp, model: &str, cost: &str) -> (Timestamp, LogEvent) {
     let (ts, mut e) = turn(
         ended,
         1_000,
@@ -998,7 +991,7 @@ fn priced(ended: DateTime<Utc>, model: &str, cost: &str) -> (DateTime<Utc>, LogE
 }
 
 /// Replaces the session's log with `SessionStarted` and `records`.
-fn write_records(env: &Env, id: &str, meta: &SessionMeta, records: Vec<(DateTime<Utc>, LogEvent)>) {
+fn write_records(env: &Env, id: &str, meta: &SessionMeta, records: Vec<(Timestamp, LogEvent)>) {
     let mut all = vec![(
         meta.created_at,
         LogEvent::SessionStarted { meta: meta.clone() },
@@ -1020,7 +1013,7 @@ fn write_records(env: &Env, id: &str, meta: &SessionMeta, records: Vec<(DateTime
 }
 
 /// Replaces the session's journal with `entries`, timestamped as given.
-fn write_journal(env: &Env, id: &str, entries: Vec<(DateTime<Utc>, Value)>) {
+fn write_journal(env: &Env, id: &str, entries: Vec<(Timestamp, Value)>) {
     let mut lines = String::new();
     for (seq, (ts, entry)) in entries.into_iter().enumerate() {
         let r = json!({"seq": seq, "ts": ts, "schema": SCHEMA_VERSION, "entry": entry});
@@ -1054,7 +1047,7 @@ fn moved(task: u32, from: &str, to: &str, event: &str, attempt: u8) -> Value {
 /// session, priced at the sidekick model.
 fn delegated_fixture(env: &Env) -> String {
     let store = Arc::new(SessionStore::open(&env.fusor_dir()).unwrap());
-    let t0: DateTime<Utc> = "2026-11-01T10:00:00Z".parse().unwrap();
+    let t0: Timestamp = "2026-11-01T10:00:00Z".parse().unwrap();
     let at = |s: i64| t0 + Duration::seconds(s);
     let lead_meta = meta_for("claude-opus-5-5", None, t0);
     let (lead, lock) = store.create_session(&lead_meta).unwrap();
@@ -1202,10 +1195,10 @@ fn one_task_fixture(
     lead_model: &str,
     children: &[(u8, &str)],
     moves: Vec<(i64, Value)>,
-    lead: impl FnOnce(&dyn Fn(i64) -> DateTime<Utc>) -> Vec<(DateTime<Utc>, LogEvent)>,
+    lead: impl FnOnce(&dyn Fn(i64) -> Timestamp) -> Vec<(Timestamp, LogEvent)>,
 ) -> String {
     let store = Arc::new(SessionStore::open(&env.fusor_dir()).unwrap());
-    let t0: DateTime<Utc> = "2026-11-01T10:00:00Z".parse().unwrap();
+    let t0: Timestamp = "2026-11-01T10:00:00Z".parse().unwrap();
     let at = move |s: i64| t0 + Duration::seconds(s);
     let lead_meta = meta_for(lead_model, None, t0);
     let (id, lock) = store.create_session(&lead_meta).unwrap();
@@ -1330,7 +1323,7 @@ fn stats_billed_failed_requests_in_an_abandoned_takeover_are_wasted() {
     // PR #57 G5: a failed lead request billed during a takeover the lead abandons is wasted
     // spend, priced at the lead's model as the totals price it; at a model with no price the
     // figure is unknown, never smaller.
-    let failed = |ts: DateTime<Utc>| {
+    let failed = |ts: Timestamp| {
         (
             ts,
             LogEvent::ProviderError {
@@ -1397,7 +1390,7 @@ fn stats_unreadable_possible_child_makes_spend_unknown() {
     // changes nothing; one made after it may be, so the sum is unknown rather than short.
     let env = Env::new();
     let store = SessionStore::open(&env.fusor_dir()).unwrap();
-    let t0: DateTime<Utc> = "2026-11-01T09:00:00Z".parse().unwrap();
+    let t0: Timestamp = "2026-11-01T09:00:00Z".parse().unwrap();
     let (older, l) = store
         .create_session(&meta_for("claude-opus-5-5", None, t0))
         .unwrap();
@@ -1519,7 +1512,7 @@ fn stats_default_session_is_the_lead() {
 /// An Anthropic lead with one OpenAI sidekick session, both using both tiers.
 fn mixed_provider_log(env: &Env) -> String {
     let store = Arc::new(SessionStore::open(&env.fusor_dir()).unwrap());
-    let t0: DateTime<Utc> = "2026-11-01T10:00:00Z".parse().unwrap();
+    let t0: Timestamp = "2026-11-01T10:00:00Z".parse().unwrap();
     let at = |s: i64| t0 + Duration::seconds(s);
     let lead_meta = meta_for("claude-opus-5-5", None, t0);
     let (lead, lock) = store.create_session(&lead_meta).unwrap();
@@ -1644,7 +1637,7 @@ fn stats_count_a_resumed_session_at_the_model_it_resumed_with() {
     // A lead started on Anthropic and resumed on OpenAI: its later turns are OpenAI's.
     let env = Env::new();
     let store = SessionStore::open(&env.fusor_dir()).unwrap();
-    let t0: DateTime<Utc> = "2026-11-01T10:00:00Z".parse().unwrap();
+    let t0: Timestamp = "2026-11-01T10:00:00Z".parse().unwrap();
     let at = |s: i64| t0 + Duration::seconds(s);
     let meta = meta_for("claude-opus-5-5", None, t0);
     let (lead, lock) = store.create_session(&meta).unwrap();
@@ -1686,7 +1679,7 @@ fn stats_count_a_resumed_session_at_the_model_it_resumed_with() {
 // ---- compaction (plan 3, Task 7) ----
 
 /// A completed model turn whose request carried `messages` messages and cost `cost`.
-fn sized(ended: DateTime<Utc>, messages: u32, cost: &str) -> (DateTime<Utc>, LogEvent) {
+fn sized(ended: Timestamp, messages: u32, cost: &str) -> (Timestamp, LogEvent) {
     let (ts, mut e) = priced(ended, "claude-opus-5-5", cost);
     if let LogEvent::ModelTurn { request, .. } = &mut e {
         request.message_count = messages;
@@ -1695,7 +1688,7 @@ fn sized(ended: DateTime<Utc>, messages: u32, cost: &str) -> (DateTime<Utc>, Log
 }
 
 /// A failed attempt billed for `input` tokens.
-fn failed(at: DateTime<Utc>, input: u64) -> (DateTime<Utc>, LogEvent) {
+fn failed(at: Timestamp, input: u64) -> (Timestamp, LogEvent) {
     let e = LogEvent::ProviderError {
         class: fusor_protocol::ErrorClass::Overloaded,
         attempt: 1,
@@ -1895,12 +1888,12 @@ fn a_run_past_the_threshold_compacts_and_stats_show_it() {
 
 /// A logged call of `name` at `ts` with `decision`, and its result.
 fn edit_call(
-    ts: DateTime<Utc>,
+    ts: Timestamp,
     id: &str,
     name: &str,
     decision: fusor_protocol::Decision,
     is_error: bool,
-) -> Vec<(DateTime<Utc>, LogEvent)> {
+) -> Vec<(Timestamp, LogEvent)> {
     vec![
         (
             ts,
@@ -1932,7 +1925,7 @@ fn stats_count_edit_failures_per_model() {
     // one failed and one denied, which the policy refused and so is not counted.
     let env = Env::new();
     let store = Arc::new(SessionStore::open(&env.fusor_dir()).unwrap());
-    let t0: DateTime<Utc> = "2026-11-01T10:00:00Z".parse().unwrap();
+    let t0: Timestamp = "2026-11-01T10:00:00Z".parse().unwrap();
     let at = |s: i64| t0 + Duration::seconds(s);
     let lead_meta = meta_for("claude-opus-5-5", None, t0);
     let (lead, lock) = store.create_session(&lead_meta).unwrap();
@@ -2005,7 +1998,7 @@ fn stats_do_not_count_refused_edits() {
     // it is neither an edit call nor a failed edit.
     let env = Env::new();
     let store = Arc::new(SessionStore::open(&env.fusor_dir()).unwrap());
-    let t0: DateTime<Utc> = "2026-11-01T10:00:00Z".parse().unwrap();
+    let t0: Timestamp = "2026-11-01T10:00:00Z".parse().unwrap();
     let at = |s: i64| t0 + Duration::seconds(s);
     let meta = meta_for("claude-opus-5-5", None, t0);
     let (lead, lock) = store.create_session(&meta).unwrap();

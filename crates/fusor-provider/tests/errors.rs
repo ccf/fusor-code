@@ -503,7 +503,7 @@ fn fake_clock_utc_advances_with_sleep() {
     let clock = FakeClock::new();
     let t0 = clock.utc_now();
     futures::executor::block_on(clock.sleep(Duration::from_secs(90)));
-    assert_eq!((clock.utc_now() - t0).num_seconds(), 90);
+    assert_eq!((clock.utc_now() - t0).whole_seconds(), 90);
 }
 
 // --- Through the Anthropic client ---

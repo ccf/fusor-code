@@ -7,7 +7,7 @@
 use std::io;
 use std::path::Path;
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use fusor_protocol::Timestamp;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::{Serialize, Serializer};
@@ -97,7 +97,7 @@ fn decimal_json(d: Option<Decimal>) -> Value {
 }
 
 /// The `summary.json` object for `rows`.
-pub fn summarize(arm: &str, rows: &[ResultRow], as_of: DateTime<Utc>) -> Value {
+pub fn summarize(arm: &str, rows: &[ResultRow], as_of: Timestamp) -> Value {
     let n = rows.len();
     let resolved = rows.iter().filter(|r| r.resolved).count();
     let unknown = rows.iter().filter(|r| r.cost_usd.is_none()).count();
@@ -125,7 +125,7 @@ pub fn summarize(arm: &str, rows: &[ResultRow], as_of: DateTime<Utc>) -> Value {
         "total_cost_usd": decimal_json(total),
         "mean_cost_usd": decimal_json(mean),
         "median_wall_clock_s": median,
-        "as_of": as_of.to_rfc3339_opts(SecondsFormat::Secs, true),
+        "as_of": as_of.rfc3339_seconds(),
         "note": SUMMARY_NOTE,
     });
     if unknown > 0 {

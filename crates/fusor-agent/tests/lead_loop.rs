@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use chrono::{DateTime, TimeZone, Utc};
 use fusor_agent::{
     DenyAll, FakeProvider, LeadConfig, LiveEvent, ScriptedTurn, Session, SessionDeps, SpendMeter,
     TurnOutcome, rebuild_requests,
@@ -17,7 +16,7 @@ use fusor_config::{ConfigPaths, InstructionFile, LoadReason, OnDemand, Scope, St
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay, UNATTENDED_PREFIX};
 use fusor_protocol::{
     AgentRole, CacheIntent, CacheTier, ContentBlock, Decision, Effort, ErrorClass, LogEvent,
-    Message, ModelRef, ProviderId, Role, SessionOutcome, StopReason, Usage,
+    Message, ModelRef, ProviderId, Role, SessionOutcome, StopReason, Timestamp, Usage,
 };
 use fusor_provider::anthropic::build_body;
 use fusor_provider::pricing::{ModelPrice, PriceTable, Rates, turn_cost};
@@ -76,7 +75,7 @@ fn prices() -> PriceTable {
         },
     );
     PriceTable {
-        as_of: chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
+        as_of: fusor_protocol::timestamp::parse_date("2026-11-01").unwrap(),
         source: "test".into(),
         models,
     }
@@ -1034,9 +1033,7 @@ async fn on_demand_report_is_surfaced() {
 #[tokio::test]
 async fn volatile_env_facts_are_not_in_system_prompt() {
     let e = env();
-    let clock = Arc::new(FixedClock(
-        Utc.with_ymd_and_hms(2031, 3, 4, 5, 6, 7).unwrap(),
-    ));
+    let clock = Arc::new(FixedClock("2031-03-04T05:06:07Z".parse().unwrap()));
     let instr = InstructionFile {
         path: e.root.join("CLAUDE.md"),
         scope: Scope::Project,
@@ -1275,10 +1272,8 @@ async fn prefix_is_identical_across_turns_and_sessions() {
     };
     let mut prefixes = Vec::new();
     let mut firsts = Vec::new();
-    for day in [1, 2] {
-        let clock = Arc::new(FixedClock(
-            Utc.with_ymd_and_hms(2026, 11, day, 9, 0, 0).unwrap(),
-        ));
+    for now in ["2026-11-01T09:00:00Z", "2026-11-02T09:00:00Z"] {
+        let clock = Arc::new(FixedClock(now.parse().unwrap()));
         let (deps, fake, _) = deps_with(
             &e,
             script(),
@@ -1399,7 +1394,7 @@ fn sleeper_gone(marker: &str) -> bool {
 }
 
 /// A clock fixed at one instant.
-struct FixedClock(DateTime<Utc>);
+struct FixedClock(Timestamp);
 
 #[async_trait]
 impl Clock for FixedClock {
@@ -1407,7 +1402,7 @@ impl Clock for FixedClock {
         Instant::now()
     }
 
-    fn utc_now(&self) -> DateTime<Utc> {
+    fn utc_now(&self) -> Timestamp {
         self.0
     }
 
@@ -1726,6 +1721,51 @@ async fn retried_request_sends_an_attempt_boundary() {
 
 // ---- provider waits (plan 3, Task 8) ----
 
+#[test]
+fn golden_wait_lines_use_the_reset_instants_local_offset() {
+    // Set TZ only in a child, leaving the other test threads' local time alone.
+    const TZ: &str = "EST5EDT,M3.2.0,M11.1.0";
+    if std::env::var("TZ").as_deref() != Ok(TZ) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "golden_wait_lines_use_the_reset_instants_local_offset",
+                "--nocapture",
+            ])
+            .env("TZ", TZ)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        return;
+    }
+    for (instant, expected) in [
+        (
+            "2024-03-10T06:59:59.999999999Z",
+            "anthropic rate limit; waiting until 01:59:59",
+        ),
+        (
+            "2024-03-10T07:00:00Z",
+            "anthropic rate limit; waiting until 03:00:00",
+        ),
+    ] {
+        let line = fusor_agent::live::wait_line(ProviderId::Anthropic, instant.parse().unwrap());
+        assert_eq!(line, expected);
+    }
+}
+
+#[test]
+fn golden_environment_date_is_utc() {
+    let now = "2024-03-01T00:01:02.300+03:00".parse().unwrap();
+    let facts = fusor_agent::env_facts(std::path::Path::new("/work"), now);
+    assert_eq!(
+        facts,
+        format!(
+            "<environment>\nWorking directory: /work\nPlatform: {}\nToday's date: 2024-02-29\n</environment>",
+            std::env::consts::OS
+        )
+    );
+}
+
 /// A sidekick's config as the supervisor builds it: no rate-limit waits of its own.
 fn sidekick_cfg() -> LeadConfig {
     let mut c = cfg();
@@ -1786,7 +1826,7 @@ async fn lead_waits_through_a_known_reset() {
         waits,
         vec![(
             ProviderId::Anthropic,
-            start + chrono::Duration::seconds(120)
+            start + time::SignedDuration::seconds(120)
         )]
     );
 }
@@ -1814,8 +1854,8 @@ async fn lead_waits_through_an_unknown_reset_and_announces_it() {
     assert_eq!(
         untils,
         vec![
-            start + chrono::Duration::seconds(60),
-            start + chrono::Duration::seconds(180)
+            start + time::SignedDuration::seconds(60),
+            start + time::SignedDuration::seconds(180)
         ]
     );
 }

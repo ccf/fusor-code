@@ -105,14 +105,14 @@ async fn replay_and_picker_redact_a_now_known_secret() {
     let mut c = chat(l);
     c.draw().unwrap();
     let replay = c.committed().join("\n");
-    let menu = picker.lines(80, Utc::now()).join("\n");
+    let menu = picker.lines(80, Timestamp::now()).join("\n");
     let marker = "[redacted: TEST_SECRET]";
     assert_eq!(
         (replay.matches(marker).count(), menu.matches(marker).count()),
         (4, 1)
     );
     assert!(!replay.contains("orchard") && !menu.contains("orchard"));
-    assert!(has(&picker.lines(32, Utc::now()), "find [red"));
+    assert!(has(&picker.lines(32, Timestamp::now()), "find [red"));
     c.quit().await;
     assert!(e.store.read_log(&id).unwrap().starts_with(&before));
 }
@@ -288,14 +288,30 @@ async fn slash_resume_ends_the_session_and_asks_for_the_picker() {
 }
 
 #[test]
+fn golden_picker_age_truncates_before_each_boundary() {
+    let now = "2024-03-01T00:00:00Z".parse().unwrap();
+    for (then, expected) in [
+        ("2024-03-01T01:00:00Z", "just now"),
+        ("2024-02-29T23:59:00.000000001Z", "just now"),
+        ("2024-02-29T23:59:00Z", "1m ago"),
+        ("2024-02-29T23:00:00.000001Z", "59m ago"),
+        ("2024-02-29T23:00:00Z", "1h ago"),
+        ("2024-02-29T00:00:00.001Z", "23h ago"),
+        ("2024-02-29T00:00:00Z", "1d ago"),
+    ] {
+        assert_eq!(ago(then.parse().unwrap(), now), expected, "{then}");
+    }
+}
+
+#[test]
 fn picker_lists_newest_first_and_chooses_with_enter() {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let choice = |n: u8, mins: i64, prompt: &str| Choice {
         id: format!("0190c3a2-7b1e-7c00-9f3c-9f3c2a71d0e{n}")
             .parse()
             .unwrap(),
         prompt: prompt.into(),
-        last: now - chrono::Duration::minutes(mins),
+        last: now - time::SignedDuration::minutes(mins),
         spend: Some("0.4213".parse().unwrap()),
         notice: None,
     };
@@ -352,25 +368,25 @@ async fn picking_another_providers_session_does_not_end_the_chat() {
     let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
     let notice = "(started on openai; resume with --model openai:gpt-6-luna)";
     let mut unrestricted = picker(None);
-    assert!(!has(&unrestricted.lines(80, Utc::now()), notice));
+    assert!(!has(&unrestricted.lines(80, Timestamp::now()), notice));
     assert_eq!(
         unrestricted.on_key(key(KeyCode::Enter)),
         Picked::Chosen(other)
     );
 
     let mut picker = picker(Some(explicit));
-    let before = picker.lines(80, Utc::now());
+    let before = picker.lines(80, Timestamp::now());
     assert_eq!(picker.on_key(key(KeyCode::Enter)), Picked::Open);
     assert!(
         before[1].contains("long prompt") && before[2].contains(notice),
         "{before:?}"
     );
-    assert!(picker.lines(80, Utc::now())[0].contains(notice));
-    let narrow = picker.lines(40, Utc::now());
+    assert!(picker.lines(80, Timestamp::now())[0].contains(notice));
+    let narrow = picker.lines(40, Timestamp::now());
     assert!(narrow[..2].iter().all(|line| line.chars().count() <= 40));
     assert_eq!(narrow[..2].concat(), notice);
     assert_eq!(picker.on_key(key(KeyCode::Down)), Picked::Open);
-    assert!(!picker.lines(80, Utc::now())[0].contains(notice));
+    assert!(!picker.lines(80, Timestamp::now())[0].contains(notice));
     assert_eq!(
         picker.on_key(key(KeyCode::Enter)),
         Picked::Chosen(compatible)
@@ -425,10 +441,10 @@ async fn a_prompt_that_starts_with_a_tag_is_kept() {
 #[test]
 fn an_older_log_is_labelled_by_the_persons_prompt() {
     let cwd = Path::new("/project");
-    let environment = fusor_agent::env_facts(cwd, Utc::now());
+    let environment = fusor_agent::env_facts(cwd, Timestamp::now());
     let log = [LogRecord {
         seq: 1,
-        ts: Utc::now(),
+        ts: Timestamp::now(),
         schema: fusor_store::SCHEMA_VERSION,
         event: serde_json::from_value(json!({
             "type": "history_message",
@@ -447,7 +463,7 @@ fn only_the_first_user_message_of_an_unmarked_log_has_a_legacy_prefix() {
     let paste = r#"<instructions path="AGENTS.md">Use tabs</instructions>"#;
     let record = |seq, typed| LogRecord {
         seq,
-        ts: Utc::now(),
+        ts: Timestamp::now(),
         schema: fusor_store::SCHEMA_VERSION,
         event: LogEvent::HistoryMessage {
             message: fusor_protocol::Message {
@@ -525,7 +541,7 @@ fn only_blocks_with_a_logged_runtime_origin_are_hidden() {
     ] {
         let log = [LogRecord {
             seq: 1,
-            ts: Utc::now(),
+            ts: Timestamp::now(),
             schema: fusor_store::SCHEMA_VERSION,
             event: serde_json::from_value(event).unwrap(),
         }];
