@@ -65,6 +65,7 @@ const AUTO_COMPACT_WINDOW: (u64, u64) = (100_000, 1_000_000);
 /// Fusor's own keys, accepted only in Fusor-layer files. A trailing `.*` accepts anything
 /// below the key.
 pub const FUSOR_KEYS: &[&str] = &[
+    "updateCheck",
     "output.capChars",
     "providers.*",
     "lead.model",
@@ -101,6 +102,7 @@ const UNSUPPORTED: &[&str] = &[
 /// switches. Only user, managed and `--settings` files set these. A listed key refuses
 /// everything below it.
 const REPO_REFUSED_KEYS: &[&str] = &[
+    "updateCheck",
     "apiKeyHelper",
     "awsAuthRefresh",
     "awsCredentialExport",
@@ -569,6 +571,11 @@ impl MergedSettings {
             .pointer("/output/capChars")
             .and_then(cap_chars_of)
             .unwrap_or(DEFAULT_CAP_CHARS)
+    }
+
+    /// Only `false` in the user's Fusor settings turns release checks off.
+    pub fn update_check(&self) -> bool {
+        self.value.get("updateCheck").and_then(Value::as_bool) != Some(false)
     }
 
     /// From `autoCompactEnabled`; only `false` turns compaction off.
@@ -1207,7 +1214,8 @@ fn cache_tier(v: &Value) -> Option<CacheTtl> {
 /// mask a valid value from a lower scope.
 fn check_typed_leaves(value: &mut Map<String, Value>, file: &Path, report: &mut ParseReport) {
     type Check = fn(&Value) -> bool;
-    let checks: [(&[&str], &str, Check); 16] = [
+    let checks: [(&[&str], &str, Check); 17] = [
+        (&["updateCheck"], "a boolean", Value::is_boolean),
         (&["model"], "a string", Value::is_string),
         (&["effortLevel"], "an effort level", |v| {
             serde_json::from_value::<Effort>(v.clone()).is_ok()
@@ -1448,6 +1456,21 @@ fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_user_can_set_update_check() {
+        let mut report = ParseReport::default();
+        let file = Path::new("settings.json");
+        let mut user = Map::from_iter([("updateCheck".into(), Value::Bool(false))]);
+        sanitise(&mut user, Scope::FusorUser, file, &mut report);
+        assert_eq!(user.get("updateCheck"), Some(&Value::Bool(false)));
+        assert!(report.is_empty());
+
+        let mut repo = Map::from_iter([("updateCheck".into(), Value::Bool(true))]);
+        sanitise(&mut repo, Scope::FusorProject, file, &mut report);
+        assert!(repo.is_empty());
+        assert_eq!(report.refused_repo_keys[0].pointer, "/updateCheck");
+    }
 
     fn with_base_url_from(scope: Scope) -> MergedSettings {
         let pointer = "/providers/anthropic/baseUrl".to_string();

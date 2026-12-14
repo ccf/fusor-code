@@ -14,11 +14,12 @@ use fusor_store::{SessionId, SessionStore};
 use fusor_supervisor::landing::{LandingInfo, PendingMerge};
 use fusor_supervisor::{RunEnd, RunReport};
 use fusor_tui::{Resumed, TuiLaunch, TuiText};
+use tokio::sync::watch;
 
 use crate::headless::{self, RunArgs};
 use crate::launch::{self, LaunchMode};
 use crate::stats::Summary;
-use crate::{Launch as Process, exit, output, stats};
+use crate::{Launch as Process, exit, output, stats, update};
 
 /// Which session the chat runs in.
 #[derive(Clone, Copy)]
@@ -69,6 +70,7 @@ pub fn run(args: RunArgs) -> u8 {
     };
     // `/clear` and `/resume` end a session and start the next one here, each with a fresh
     // launch.
+    let mut notices = None;
     let code = loop {
         let resume = match find(target, args.model.as_deref()) {
             Ok(Some(id)) => Some(id),
@@ -77,7 +79,7 @@ pub fn run(args: RunArgs) -> u8 {
             Ok(None) => break exit::OK,
             Err(code) => break code,
         };
-        let (code, next) = rt.block_on(chat(&args, resume));
+        let (code, next) = rt.block_on(chat(&args, resume, &mut notices));
         match next {
             Some(next) => target = next,
             None => break code,
@@ -148,7 +150,11 @@ fn picker_provider(
 
 /// One chat, new or resuming `resume`, to its end: its exit code, and the session to run
 /// next when the person asked for `/clear` or `/resume`.
-async fn chat(args: &RunArgs, resume: Option<SessionId>) -> (u8, Option<Target>) {
+async fn chat(
+    args: &RunArgs,
+    resume: Option<SessionId>,
+    notices: &mut Option<watch::Receiver<Option<String>>>,
+) -> (u8, Option<Target>) {
     let prepared = match resume {
         Some(id) => launch::prepare_resumed(args, id).await,
         None => launch::prepare(args, LaunchMode::Interactive).await,
@@ -157,10 +163,22 @@ async fn chat(args: &RunArgs, resume: Option<SessionId>) -> (u8, Option<Target>)
         Ok(l) => l,
         Err(code) => return (code, None),
     };
+    // Keep even an in-flight check across /clear and /resume.
+    let mut updates = match notices {
+        Some(rx) if launch.update_check => rx.clone(),
+        _ => update::start(
+            &launch.deps.policy.fusor_dir,
+            launch.deps.clock.as_ref(),
+            update::INDEX,
+            launch.update_check,
+        ),
+    };
+    *notices = launch.update_check.then(|| updates.clone());
+    let update_notice = updates.borrow_and_update().clone();
     // A resumed supervisor drives the same task panel and /land prompts as a new one.
     // Keep it through the exit summary so it can report what remains held.
     let (sup, store) = (launch.sup.clone(), launch.store.clone());
-    let mut end = fusor_tui::run(TuiLaunch {
+    let tui = TuiLaunch {
         deps: launch.deps,
         cfg: launch.cfg,
         requests: launch.requests,
@@ -176,11 +194,12 @@ async fn chat(args: &RunArgs, resume: Option<SessionId>) -> (u8, Option<Target>)
             reconcile_notes: headless::reconcile_notes,
         },
         cache_tier: launch.cache_tier,
+        update_notice,
         resume: launch.resumed.then_some(Resumed {
             reconciled: launch.reconciled,
         }),
-    })
-    .await;
+    };
+    let mut end = fusor_tui::run(tui, updates).await;
     // A restored sidekick can already be running if the terminal or the lead's
     // log could not be opened. The chat never got to its usual end_run in that case.
     if resume.is_some()

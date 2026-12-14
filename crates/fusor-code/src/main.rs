@@ -10,6 +10,7 @@ mod setup;
 mod stats;
 mod trust_cmd;
 mod tui_cmd;
+mod update;
 #[cfg(test)]
 #[path = "../build.rs"]
 mod version;

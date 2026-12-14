@@ -18,7 +18,7 @@ use crate::transcript::{Kind, Row};
 pub const LIVE_HEIGHT: u16 = 8;
 
 /// Wrap between facts first, then within long hints. Mark a cut even on a full last row.
-fn render_status(app: &App, frame: &mut Frame, reserved: usize) -> Rect {
+fn render_status(app: &App, frame: &mut Frame, reserved: usize, notice_reserved: usize) -> Rect {
     let area = frame.area();
     let limit = usize::from(area.height).saturating_sub(reserved).max(1);
     let mut rows: Vec<_> = app
@@ -33,6 +33,11 @@ fn render_status(app: &App, frame: &mut Frame, reserved: usize) -> Rect {
             last.pop();
         }
         last.push('…');
+    } else if let Some(notice) = &app.update_notice
+        && rows.len() + notice_reserved < usize::from(area.height)
+        && notice.width() <= usize::from(area.width)
+    {
+        rows.push(notice.clone());
     }
     let height = u16::try_from(rows.len()).unwrap_or(1);
     let status = Rect {
@@ -104,10 +109,16 @@ pub fn render(app: &App, frame: &mut Frame) {
         None => editor_rows + extra,
     };
     let panel_height = usize::from(app.panel.height());
+    // The release notice cannot shorten the panel, pack a command list or
+    // hide the landing hint above a list.
+    let mut notice_reserved = reserved + panel_height;
+    if !popup.is_empty() || app.files.open() {
+        notice_reserved += landing.len() + popup.len().saturating_sub(packed.len());
+    }
     if reserved + panel_height < usize::from(area.height) {
         reserved += panel_height;
     }
-    let status = render_status(app, frame, reserved);
+    let status = render_status(app, frame, reserved, notice_reserved);
     let available = area.height - status.height - u16::from(prompt.is_none() && extra > 0);
     let editor_rows = editor_rows.min(usize::from(available));
     let editor = Rect {
@@ -578,6 +589,62 @@ pub fn wrap(text: &str, width: u16) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::{chat, env, launch};
+    use fusor_agent::FakeProvider;
+    use ratatui::backend::TestBackend;
+    use std::sync::Arc;
+
+    const UPDATE: &str = "fusor 0.2.0 is out (you have 0.1.0) · cargo install fusor-code";
+
+    #[tokio::test]
+    async fn a_newer_version_shows_one_dim_line() {
+        let e = env();
+        let mut launch = launch(&e, Arc::new(FakeProvider::default()), None);
+        launch.update_notice = Some(UPDATE.into());
+        let mut c = chat(launch);
+        c.draw().unwrap();
+        let live = c.live_region();
+        assert_eq!(live.matches(UPDATE).count(), 1, "{live}");
+        assert_eq!(live.trim_end().lines().next_back(), Some(UPDATE));
+        let y = c.term.get_frame().area().bottom() - 1;
+        let buf = c.term.backend().buffer();
+        for x in 0..UPDATE.width() as u16 {
+            assert!(buf[(x, y)].modifier.contains(Modifier::DIM));
+        }
+        c.quit().await;
+    }
+
+    #[tokio::test]
+    async fn the_notice_is_dropped_first_on_a_narrow_terminal() {
+        let e = env();
+        let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+        let fit = UPDATE.width() as u16;
+        // Check the exact width, one column less, and a list that needs the last row.
+        for (width, height, draft) in [
+            (fit, LIVE_HEIGHT, ""),
+            (fit - 1, LIVE_HEIGHT, ""),
+            (80, 4, "/"),
+            // The three command descriptions fit until a notice takes a row.
+            (120, 6, "/c"),
+        ] {
+            let mut term = ratatui::Terminal::new(TestBackend::new(width, height)).unwrap();
+            c.app.editor.set(draft);
+            c.app.update_notice = None;
+            term.draw(|frame| render(&c.app, frame)).unwrap();
+            let without = term.backend().buffer().clone();
+            c.app.update_notice = Some(UPDATE.into());
+            term.draw(|frame| render(&c.app, frame)).unwrap();
+            let with = term.backend().buffer();
+            if width == fit {
+                let last: String = (0..width).map(|x| with[(x, height - 1)].symbol()).collect();
+                assert_eq!(last, UPDATE);
+            } else {
+                assert_eq!(with, &without);
+            }
+        }
+        c.app.editor.take();
+        c.quit().await;
+    }
 
     #[test]
     fn panel_leaves_room_for_both_the_prompt_and_a_taller_editor() {

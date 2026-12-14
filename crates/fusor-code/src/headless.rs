@@ -882,6 +882,7 @@ async fn drive(launch: Launch, format: OutputFormat) -> u8 {
         approve_exec_config,
         meter,
         requests: _,
+        update_check: _,
         profile,
         sidekick: _,
         cache_tier: _,

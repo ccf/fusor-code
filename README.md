@@ -57,6 +57,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow.
 
 ## Usage
 
+Interactive chat checks the crates.io index for a newer `fusor-code` at most once a day.
+To turn it off, export `FUSOR_NO_UPDATE_CHECK=1` or set `"updateCheck": false` in `~/.fusor/settings.json`.
+
 `fusor -p PROMPT --land in-place` runs one prompt unattended. The lead model
 plans the work and hands tasks to a sidekick model. Each task runs in its own
 checkout outside your repo. Its acceptance commands must pass and the lead must
