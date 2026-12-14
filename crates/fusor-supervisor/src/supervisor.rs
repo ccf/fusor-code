@@ -794,6 +794,12 @@ impl Supervisor {
         st.steps.get(&step)?.takeover.as_ref().map(|m| m.spent)
     }
 
+    /// How many lead asks are pending at the lead approver, for tests.
+    #[doc(hidden)]
+    pub fn lead_asks_for_tests(&self) -> u32 {
+        lock(&self.state).lead_asks
+    }
+
     /// Fills task `task`'s kept gate-log pointers with `n` placeholders, for tests.
     #[doc(hidden)]
     pub fn fill_gate_logs_for_tests(&self, task: TaskId, n: usize) {
