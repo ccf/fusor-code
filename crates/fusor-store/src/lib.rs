@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard};
 
-use fusor_protocol::SessionMeta;
+use fusor_protocol::{CacheTtl, SessionMeta};
 use uuid::Uuid;
 
 pub use gc::GcReport;
@@ -285,9 +285,7 @@ impl SessionStore {
             }
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
-        let json = serde_json::to_vec_pretty(meta)
-            .map_err(|e| StoreError::Corrupt(format!("serializing session meta: {e}")))?;
-        write_atomic(&dir.join("meta.json"), &json)?;
+        write_meta(&dir, meta)?;
         create_private_dir(&dir.join("blobs"))?;
         create_private_dir(&dir.join("spill"))?;
         fsync_dir(&dir)?;
@@ -441,6 +439,19 @@ impl SessionStore {
         }
     }
 
+    /// Records the final cache tier of a newly created session before `SessionStarted`.
+    pub fn set_initial_cache_ttl(
+        &self,
+        lock: &LiveLock,
+        tier: CacheTtl,
+    ) -> Result<SessionMeta, StoreError> {
+        self.check_lock(lock)?;
+        let mut meta = self.meta(lock.id())?;
+        meta.cache_ttl = tier;
+        write_meta(&lock.dir, &meta)?;
+        Ok(meta)
+    }
+
     fn session_dir(&self, id: &SessionId) -> PathBuf {
         self.root.join("sessions").join(id.to_string())
     }
@@ -517,6 +528,13 @@ pub struct Children {
 /// `p` canonical, or as given when it cannot be resolved (a folder since removed).
 fn canonical(p: &Path) -> PathBuf {
     fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+fn write_meta(dir: &Path, meta: &SessionMeta) -> Result<(), StoreError> {
+    let json = serde_json::to_vec_pretty(meta)
+        .map_err(|e| StoreError::Corrupt(format!("serializing session meta: {e}")))?;
+    write_atomic(&dir.join("meta.json"), &json)?;
+    Ok(())
 }
 
 /// Reads a session directory's `meta.json`: `None` if it has none yet, an error message if it

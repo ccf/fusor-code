@@ -543,6 +543,11 @@ impl Session {
                 model: cfg.model.clone(),
                 fusor_version: env!("CARGO_PKG_VERSION").to_owned(),
             },
+            // Delegation can fall back after creating the lead. Keep meta.json and
+            // SessionStarted on the tier the requests will use.
+            None if meta.cache_ttl != cfg.cache_ttl => LogEvent::SessionStarted {
+                meta: deps.store.set_initial_cache_ttl(&lock, cfg.cache_ttl)?,
+            },
             None => LogEvent::SessionStarted { meta },
         };
         deps.store.append(&lock, &start)?;

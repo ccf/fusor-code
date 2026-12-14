@@ -1258,7 +1258,7 @@ fn pinned_ttl_setting_wins() {
     );
 }
 
-fn check_lead_tier(env: &Env, flags: &[&str], ttl: &str) {
+fn check_lead_tier(env: &Env, flags: &[&str], ttl: &str) -> Output {
     env.script(vec![(LEAD, vec![end("done")])]);
     let out = run(env, "in-place", flags);
     assert_eq!(out.status.code(), Some(0), "{}", trace(env, &out));
@@ -1270,6 +1270,8 @@ fn check_lead_tier(env: &Env, flags: &[&str], ttl: &str) {
     );
     let log = read_log(&env.lead_dir());
     assert_eq!(events(&log, "session_started")[0]["meta"]["cache_ttl"], ttl);
+    assert_eq!(env.metas()[0].1["cache_ttl"], ttl);
+    out
 }
 
 #[test]
@@ -1280,6 +1282,19 @@ fn a_headless_run_without_delegation_uses_the_short_tier() {
     let env = fix_repo();
     fs::write(env.fusor_dir().join("repos"), "blocked").unwrap();
     check_lead_tier(&env, &[], "5m");
+}
+
+#[test]
+fn the_recorded_cache_tier_matches_the_requests_after_a_delegation_fallback() {
+    let env = fix_repo();
+    // A root attributes file over the 1 MiB cap fails the first snapshot after
+    // the harness copy and lead session have been created.
+    fs::File::create(env.repo_path().join(".gitattributes"))
+        .unwrap()
+        .set_len((1 << 20) + 1)
+        .unwrap();
+    let err = stderr(&check_lead_tier(&env, &[], "5m"));
+    assert!(err.contains("the first snapshot failed"), "{err}");
 }
 
 #[test]

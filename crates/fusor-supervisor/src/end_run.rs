@@ -157,6 +157,8 @@ impl Supervisor {
 
     /// Ends the run once the lead's `run` has returned, and reports what it left
     /// (Rulings 34, 55 and 64). Idempotent: a later call returns the first report.
+    /// A rate-limit wait stops on every exit. Its driver gets up to a minute to close
+    /// the child session and journal the final step spend before the report is returned.
     ///
     /// - `Done`: in `-p`, the end-of-run sequence, if the lead's wait has not run it, with no
     ///   lead to wake (a final-gate failure ends the run with nothing landed).
@@ -181,9 +183,7 @@ impl Supervisor {
         }
         let stopped = lock(&self.state).stopped.is_some();
         match why {
-            RunEnd::Interrupted => {
-                self.interrupt_all().await;
-            }
+            RunEnd::Interrupted => self.interrupt().await,
             RunEnd::Limit | RunEnd::Quit if !stopped => {
                 let reason = if why == RunEnd::Quit {
                     "user_quit"
@@ -205,6 +205,7 @@ impl Supervisor {
             }
             _ => {}
         }
+        self.wait_for_drivers(why).await;
         let r = self.run_report();
         lock(&self.state).end.report = Some(r.clone());
         r
@@ -624,16 +625,19 @@ impl Supervisor {
         }
     }
 
-    /// Ruling 64: every live task is cancelled with reason `interrupted`, and each driver is
-    /// waited for (up to a minute), so each sidekick session ends and logs it.
-    async fn interrupt_all(&self) {
-        self.interrupt().await;
+    /// An interrupt cancels every driver (Ruling 64). Otherwise wait only for sessions
+    /// held at a rate limit, even if a concurrent cancellation moved them out of Waiting.
+    async fn wait_for_drivers(&self, why: RunEnd) {
         let wait = async {
             loop {
                 let notified = self.notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                if !lock(&self.state).tasks.values().any(|t| t.busy) {
+                if !lock(&self.state).tasks.values().any(|t| {
+                    t.busy
+                        && (why == RunEnd::Interrupted
+                            || matches!(t.paused, Some(ErrorClass::RateLimited { .. })))
+                }) {
                     return;
                 }
                 notified.await;
@@ -643,7 +647,10 @@ impl Supervisor {
             .await
             .is_err()
         {
-            tracing::warn!("a task's driver did not stop within a minute of the interrupt");
+            tracing::warn!(
+                ?why,
+                "a task's driver did not stop within a minute of shutdown"
+            );
         }
     }
 
