@@ -10,6 +10,7 @@ mod resume {
 
     use crate::common::sup::*;
     use fusor_agent::CreatedSession;
+    use fusor_protocol::Usage;
     use fusor_protocol::journal::{JournalEntry as J, LandingId};
     use fusor_protocol::task::{PlanRef, StepId, TaskEnvelope, TaskId, TaskState as S};
     use fusor_provider::retry::Clock;
@@ -37,7 +38,7 @@ mod resume {
     async fn resume_with(
         h: H,
         reconcile_first: bool,
-        edit: impl FnOnce(&mut [fusor_store::JournalRecord]),
+        edit: impl FnOnce(&mut Vec<fusor_store::JournalRecord>),
     ) -> H {
         let id = *h.lead.id();
         let H {
@@ -47,6 +48,7 @@ mod resume {
             sup,
             inbox,
             lead,
+            meter: previous,
             ..
         } = h;
         drop((sup, inbox, lead));
@@ -60,6 +62,8 @@ mod resume {
         edit(&mut journal);
         let (d, nonces, stored, meter, overlay, policy, cancel, clock) =
             deps(&repo, &mut Opts::default(), &router, &approver, &lead);
+        // Launch has already counted the lead and its children before resume.
+        meter.charge(previous.spent());
         let fusorignore = d.fusorignore.clone();
         let (sup, inbox) = Supervisor::resume(d, &journal).await.unwrap();
         H {
@@ -391,6 +395,7 @@ mod resume {
             start.ts -= chrono::Duration::seconds(610);
         })
         .await;
+        assert_eq!(h.sup.task_rows()[0].spent, Decimal::ONE);
         let events = h.next_events().await.unwrap();
         assert_eq!(h.sup.task_state(TaskId(1)), Some(S::Review), "{events:?}");
         assert_eq!(h.router.sidekick_requests("t1").len(), 2);
@@ -416,6 +421,103 @@ mod resume {
             None,
             "a rebrief has no separate share"
         );
+    }
+
+    fn billed_pause(
+        cents: u64,
+    ) -> Result<fusor_agent::ScriptedTurn, fusor_provider::ProviderError> {
+        let mut error = pause().unwrap_err();
+        // The fixture charges $5 per million input tokens.
+        error.usage = Some(Usage {
+            input: cents * 2_000,
+            ..Usage::default()
+        });
+        Err(error)
+    }
+
+    #[tokio::test]
+    async fn a_split_childs_spend_counts_against_its_share_after_resume() {
+        let h = H::new(Opts::default()).await;
+        let mut blocked = call(
+            "r",
+            "Report",
+            json!({"claimed_status":"blocked", "findings":[], "open_questions":["split?"], "notes":"too big"}),
+        )
+        .unwrap();
+        blocked.usage = Usage::default();
+        h.router.sidekick("t1", vec![Ok(blocked)]);
+        let step = h.add_step("write done.txt").await;
+        assert!(!h.start(&step, &done_brief()).await.is_error);
+        assert!(h.next_events().await.is_some());
+        h.router.sidekick("t2", vec![billed_pause(30)]);
+        h.router.sidekick("t3", vec![billed_pause(10)]);
+        let out = h
+            .tool(
+                "TaskReview",
+                json!({"action":"split", "task":"t1", "briefs":[done_brief(), done_brief()]}),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        until(|| {
+            h.sup
+                .task_rows()
+                .iter()
+                .filter(|r| r.paused.is_some())
+                .count()
+                == 2
+        })
+        .await;
+        assert_eq!(h.meter.spent(), Decimal::new(40, 2));
+        h.sup.end_run(RunEnd::Quit).await;
+
+        // Both children get a 20-cent turn. Only t2 has used its full 50 cents.
+        for task in ["t2", "t3"] {
+            let mut read = call("read", "Read", json!({"file_path":"README.md"})).unwrap();
+            read.usage = Usage {
+                input: 40_000,
+                ..Usage::default()
+            };
+            h.router.sidekick(task, vec![Ok(read), pause()]);
+        }
+        let h = reopen(h).await;
+        assert_eq!(h.meter.spent(), Decimal::new(40, 2));
+        assert_eq!(h.sup.task_rows()[0].spent, Decimal::new(40, 2));
+        until(|| {
+            h.sup
+                .task_rows()
+                .iter()
+                .skip(1)
+                .all(|r| r.paused.is_some() || r.state == S::LeadDecision)
+        })
+        .await;
+        assert_eq!(h.router.sidekick_requests("t2").len(), 1);
+        assert_eq!(h.sup.task_state(TaskId(2)), Some(S::LeadDecision));
+        assert_eq!(h.router.sidekick_requests("t3").len(), 2);
+        assert_eq!(h.meter.spent(), Decimal::new(80, 2));
+    }
+
+    #[tokio::test]
+    async fn spend_from_a_run_that_crashed_before_its_step_spend_is_restored() {
+        let h = H::new(Opts::default()).await;
+        // The missing Report starts a second sidekick session on the same task.
+        h.router
+            .sidekick("t1", vec![end("no report"), billed_pause(30)]);
+        let step = h.add_step("write done.txt").await;
+        assert!(!h.start(&step, &done_brief()).await.is_error);
+        assert!(h.next_events().await.is_some());
+        let paid = h.meter.spent();
+        assert_eq!(paid, Decimal::new(30075, 5));
+        let h = resume_with(h, true, |journal| {
+            // Keep the first cumulative checkpoint and both child logs.
+            let last = journal
+                .iter()
+                .rposition(|r| matches!(r.entry, J::StepSpend { .. }))
+                .unwrap();
+            journal.remove(last);
+        })
+        .await;
+        assert_eq!(h.sup.task_rows()[0].spent, paid);
+        assert_eq!(h.meter.spent(), paid);
     }
 
     #[tokio::test]

@@ -367,13 +367,38 @@ impl Supervisor {
                 _ => {}
             }
         }
-        // StepSpend is cumulative. Launch has already charged the lead and all its
-        // children to the session, so cancel the parent charge when seeding a step.
-        for (step, usd) in spend {
-            if let Some(s) = st.steps.get(&step) {
-                s.meter.charge(usd);
-                self.session_meter.charge(-usd);
+        // Only the child logs attribute spend to a task. Keep every session for
+        // retry notes and takeovers, and count its known costs against the share.
+        if !st.tasks.is_empty() {
+            let list = self
+                .store
+                .sessions()
+                .map_err(|e| SupervisorError::Resume(e.to_string()))?;
+            for (session, meta) in list.sessions {
+                if let Some(parent) = meta.parent
+                    && parent.session == self.session
+                    && let Some(t) = st.tasks.get_mut(&parent.task)
+                {
+                    t.sessions.push(session);
+                    t.session = Some(session);
+                    if let Ok(log) = self.store.read_log(&session) {
+                        t.share.charge(
+                            fusor_agent::billed_costs(&log, &self.prices)
+                                .flatten()
+                                .sum(),
+                        );
+                    }
+                }
             }
+        }
+        // Share charges flow up to the step, including runs that crashed before
+        // StepSpend. The cumulative checkpoint may cover costs missing from logs.
+        for (step, s) in &st.steps {
+            if let Some(usd) = spend.get(step) {
+                s.meter.charge((*usd - s.meter.spent()).max(Decimal::ZERO));
+            }
+            // Launch already counted the children against the session ceiling.
+            self.session_meter.charge(-s.meter.spent());
         }
         let now = self.clock.utc_now().into();
         for (step, work) in running {
@@ -397,23 +422,6 @@ impl Supervisor {
                     .unwrap_or(meter.limit);
                 if let Some(s) = st.steps.get_mut(&step) {
                     s.takeover = Some(meter);
-                }
-            }
-        }
-        // Keep references to previous attempts for retry notes and takeovers. A
-        // restarted sidekick still starts a fresh conversation on the kept checkout.
-        if !st.tasks.is_empty() {
-            let list = self
-                .store
-                .sessions()
-                .map_err(|e| SupervisorError::Resume(e.to_string()))?;
-            for (session, meta) in list.sessions {
-                if let Some(parent) = meta.parent
-                    && parent.session == self.session
-                    && let Some(t) = st.tasks.get_mut(&parent.task)
-                {
-                    t.sessions.push(session);
-                    t.session = Some(session);
                 }
             }
         }
