@@ -623,6 +623,7 @@ pub(crate) async fn delegating_at(
         text: crate::tests::test_text(),
         cache_tier: Arc::new(|_| fusor_protocol::CacheTtl::OneHour),
         resume: resume.map(|_| crate::Resumed::default()),
+        update_notice: None,
     };
     (l, sup)
 }

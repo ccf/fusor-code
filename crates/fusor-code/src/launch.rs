@@ -74,6 +74,8 @@ pub(crate) struct Launch {
     /// The interactive session's approval requests, the lead's and the supervisor's; `None`
     /// in `-p`, where nobody answers.
     pub requests: Option<Requests>,
+    /// Whether the chat may check for releases and show a notice.
+    pub update_check: bool,
     /// The pairing profile and level, `<name>@<version>/<level>`.
     pub profile: String,
     /// The sidekicks' model, when the run delegates.
@@ -616,6 +618,14 @@ async fn prepare_resuming(
         system.push(SystemBlock { text, cache: false });
         deps.system = Some(system);
     }
+    let update_check = crate::update::enabled(
+        kind,
+        settings.update_check(),
+        std::env::var_os("FUSOR_NO_UPDATE_CHECK").as_deref(),
+    );
+    // The scripted terminal rig never contacts any service.
+    #[cfg(all(feature = "test-rig", debug_assertions))]
+    let update_check = update_check && !launch.env.contains_key("FUSOR_FAKE_PROVIDER");
     // The sidekicks' model only where there are sidekicks.
     let sidekick_model = sidekick_model.filter(|_| sup.is_some());
     Ok(Launch {
@@ -630,6 +640,7 @@ async fn prepare_resuming(
         approve_exec_config: args.approve_exec_config,
         meter,
         requests,
+        update_check,
         profile: profile.label(level_name),
         sidekick: sidekick_model,
         cache_tier: {
@@ -1473,8 +1484,26 @@ mod tests {
         };
         assert_eq!(launch.prompt.as_deref(), Some("hi"));
         assert!(launch.requests.is_none(), "nobody answers in -p");
+        assert!(!launch.update_check);
         assert!(launch.deps.policy.unattended);
         assert!(launch.deps.session.as_ref().unwrap().meta().unattended);
         assert_eq!(launch.delegation, "off: --no-delegate");
+    }
+
+    #[tokio::test]
+    async fn the_user_can_turn_off_update_checks_in_settings() {
+        let f = Fixture::new();
+        let process = f.process();
+        fs::create_dir_all(&process.paths.fusor_dir).unwrap();
+        fs::write(
+            process.paths.fusor_dir.join("settings.json"),
+            r#"{"updateCheck": false}"#,
+        )
+        .unwrap();
+        let flags = args(&["--trust", "--no-delegate"]);
+        let launch = prepare_in(process, &flags, LaunchMode::Interactive)
+            .await
+            .unwrap();
+        assert!(!launch.update_check);
     }
 }

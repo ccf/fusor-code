@@ -40,7 +40,7 @@ use fusor_supervisor::{RunEnd, RunReport, Supervisor};
 use futures::{Stream, StreamExt};
 use ratatui::backend::{Backend, ClearType, CrosstermBackend};
 use ratatui::{Terminal, TerminalOptions, Viewport};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -91,6 +91,8 @@ pub struct TuiLaunch {
     pub cache_tier: CacheTier,
     /// The session to continue, which `deps.session` holds reopened; `None` starts one.
     pub resume: Option<Resumed>,
+    /// A release notice to show when the status area has room.
+    pub update_notice: Option<String>,
 }
 
 /// Resolves a model's cache tier from the settings, as launch does.
@@ -111,7 +113,7 @@ pub struct ChatEnd {
 
 /// Runs the chat on this process's terminal until the person quits or the session ends,
 /// and returns how it ended. The terminal is restored on every way out, a panic included.
-pub async fn run(launch: TuiLaunch) -> ChatEnd {
+pub async fn run(launch: TuiLaunch, updates: watch::Receiver<Option<String>>) -> ChatEnd {
     let text = launch.text;
     let failed = |code| ChatEnd {
         code,
@@ -124,7 +126,12 @@ pub async fn run(launch: TuiLaunch) -> ChatEnd {
         restore_terminal();
         return failed(1);
     }
-    let chat = match Chat::start(launch, CrosstermBackend::new(std::io::stdout()), true) {
+    let chat = match Chat::start(
+        launch,
+        CrosstermBackend::new(std::io::stdout()),
+        true,
+        updates,
+    ) {
         Ok(c) => c,
         Err((code, msg)) => {
             restore_terminal();
@@ -261,6 +268,8 @@ struct Chat<B: Backend> {
     /// The person's resolves of held landings, when the session delegates.
     landings: Option<landings::Driver>,
     live: mpsc::UnboundedReceiver<LiveEvent>,
+    /// Replaces the initial notice if the release check finishes during chat.
+    updates: watch::Receiver<Option<String>>,
     /// The approval requests, shown as prompts.
     requests: Option<Requests>,
     session: JoinHandle<Option<TurnOutcome>>,
@@ -274,7 +283,12 @@ struct Chat<B: Backend> {
 impl<B: Backend> Chat<B> {
     /// Creates the session and starts its task, which waits for the person's first message.
     /// An error is the exit code and what to print.
-    fn start(launch: TuiLaunch, backend: B, sync: bool) -> Result<Self, (u8, String)> {
+    fn start(
+        launch: TuiLaunch,
+        backend: B,
+        sync: bool,
+        updates: watch::Receiver<Option<String>>,
+    ) -> Result<Self, (u8, String)> {
         let TuiLaunch {
             mut deps,
             cfg,
@@ -285,6 +299,7 @@ impl<B: Backend> Chat<B> {
             text,
             cache_tier,
             resume,
+            update_notice,
         } = launch;
         let (tx, live) = mpsc::unbounded_channel();
         deps.live = Some(tx.clone());
@@ -336,6 +351,7 @@ impl<B: Backend> Chat<B> {
         );
         let mut app = app;
         app.delegating = delegating;
+        app.update_notice = update_notice;
         // A resumed session's earlier conversation goes into the scrollback first.
         let resumed = resume.is_some();
         if let (Some(r), Some(created)) = (resume, &deps.session) {
@@ -443,6 +459,7 @@ impl<B: Backend> Chat<B> {
             sup,
             cancelling: None,
             live,
+            updates,
             requests,
             session,
             cancel,
@@ -576,6 +593,7 @@ impl<B: Backend> Chat<B> {
         tasks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut dirty = true;
         let mut keys_open = true;
+        let mut checking = true;
         // The session's end, kept while the supervisor ends the run.
         let mut joined = None;
         let mut ending: Option<JoinHandle<RunReport>> = None;
@@ -598,6 +616,13 @@ impl<B: Backend> Chat<B> {
                 Some((req, tx)) = recv(&mut self.requests) => {
                     self.app.on_request(req, tx);
                     dirty = true;
+                }
+                changed = self.updates.changed(), if checking => {
+                    checking = changed.is_ok();
+                    if checking {
+                        self.app.update_notice = self.updates.borrow_and_update().clone();
+                        dirty = true;
+                    }
                 }
                 _ = self.app.files.receive(&mut self.app.editor) => dirty = true,
                 _ = withdrawn.tick(), if !self.app.approvals.is_empty() => {

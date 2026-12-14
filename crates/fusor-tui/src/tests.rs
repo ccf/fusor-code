@@ -144,6 +144,7 @@ pub(crate) fn launch(
         text: test_text(),
         cache_tier: Arc::new(|_| CacheTtl::OneHour),
         resume: None,
+        update_notice: None,
     }
 }
 
@@ -166,7 +167,12 @@ pub(crate) fn test_text() -> TuiText {
 }
 
 pub(crate) fn chat(launch: TuiLaunch) -> Chat<TestBackend> {
-    match Chat::start(launch, TestBackend::new(80, 30), false) {
+    match Chat::start(
+        launch,
+        TestBackend::new(80, 30),
+        false,
+        watch::channel(None).1,
+    ) {
         Ok(c) => c,
         Err((code, msg)) => panic!("start failed ({code}): {msg}"),
     }

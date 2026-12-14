@@ -18,7 +18,7 @@ use crate::transcript::{Kind, Row};
 pub const LIVE_HEIGHT: u16 = 8;
 
 /// Wrap between facts first, then within long hints. Mark a cut even on a full last row.
-fn render_status(app: &App, frame: &mut Frame, reserved: usize) -> Rect {
+fn render_status(app: &App, frame: &mut Frame, reserved: usize, notice_reserved: usize) -> Rect {
     let area = frame.area();
     let limit = usize::from(area.height).saturating_sub(reserved).max(1);
     let mut rows: Vec<_> = app
@@ -33,6 +33,11 @@ fn render_status(app: &App, frame: &mut Frame, reserved: usize) -> Rect {
             last.pop();
         }
         last.push('…');
+    } else if let Some(notice) = &app.update_notice
+        && rows.len() + notice_reserved < usize::from(area.height)
+        && notice.width() <= usize::from(area.width)
+    {
+        rows.push(notice.clone());
     }
     let height = u16::try_from(rows.len()).unwrap_or(1);
     let status = Rect {
@@ -64,6 +69,32 @@ fn panel_capacity(available: u16, editor_height: u16, has_prompt: bool) -> u16 {
         editor_height
     };
     available.saturating_sub(reserved)
+}
+
+/// Chat rows above the editor, in display order, wrapped before sizing the update notice.
+fn chat_lines(app: &App, width: u16) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for label in app.tools.running() {
+        lines.push(Line::styled(
+            format!("⋯ {label}"),
+            Style::new().fg(Color::Yellow),
+        ));
+    }
+    for l in app.transcript.live_lines() {
+        lines.extend(wrap_line(&l, width));
+    }
+    // Sent while the lead works, and not yet taken by it.
+    for q in app.queued() {
+        for l in wrap(&format!("queued: {}", q.replace('\n', " ↵ ")), width) {
+            lines.push(Line::styled(l, Style::new().add_modifier(Modifier::DIM)));
+        }
+    }
+    if let Some(n) = &app.notice {
+        for l in wrap(n, width) {
+            lines.push(Line::styled(l, Style::new().fg(Color::Red)));
+        }
+    }
+    lines
 }
 
 /// Draws the live region into `frame`'s whole area.
@@ -99,15 +130,21 @@ pub fn render(app: &App, frame: &mut Frame) {
     } else {
         landing.len()
     };
-    let mut reserved = match &prompt {
-        Some(body) => body.rows(app, area),
-        None => editor_rows + extra,
+    let (mut reserved, mut lines) = match &prompt {
+        Some(body) => (body.rows(app, area), Vec::new()),
+        None => (editor_rows + extra, chat_lines(app, area.width)),
     };
     let panel_height = usize::from(app.panel.height());
+    // The update notice needs a spare row after all chat lines, the full
+    // panel and the unpacked command list with its landing hint.
+    let mut notice_reserved = reserved + panel_height + lines.len();
+    if !popup.is_empty() || app.files.open() {
+        notice_reserved += landing.len() + popup.len().saturating_sub(packed.len());
+    }
     if reserved + panel_height < usize::from(area.height) {
         reserved += panel_height;
     }
-    let status = render_status(app, frame, reserved);
+    let status = render_status(app, frame, reserved, notice_reserved);
     let available = area.height - status.height - u16::from(prompt.is_none() && extra > 0);
     let editor_rows = editor_rows.min(usize::from(available));
     let editor = Rect {
@@ -149,32 +186,6 @@ pub fn render(app: &App, frame: &mut Frame) {
         return;
     }
 
-    // Above the editor: the running tool calls, the tail of the answer, then any notice,
-    // bottom-aligned so the newest is nearest the editor.
-    let mut lines: Vec<Line> = Vec::new();
-    for label in app.tools.running() {
-        lines.push(Line::styled(
-            format!("⋯ {label}"),
-            Style::new().fg(Color::Yellow),
-        ));
-    }
-    for l in app.transcript.live_lines() {
-        lines.extend(wrap_line(&l, content.width));
-    }
-    // Sent while the lead works, and not yet taken by it.
-    for q in app.queued() {
-        for l in wrap(
-            &format!("queued: {}", q.replace('\n', " ↵ ")),
-            content.width,
-        ) {
-            lines.push(Line::styled(l, Style::new().add_modifier(Modifier::DIM)));
-        }
-    }
-    if let Some(n) = &app.notice {
-        for l in wrap(n, content.width) {
-            lines.push(Line::styled(l, Style::new().fg(Color::Red)));
-        }
-    }
     // The quit dialog takes the place of the landing row and the popup (Ruling T13).
     if let Some((selected, mut rows)) = dialog {
         let room = usize::from(content.height);
@@ -235,6 +246,7 @@ pub fn render(app: &App, frame: &mut Frame) {
             lines.push(Line::styled(format!("{mark}{path}"), style));
         }
     }
+    // Bottom-align the newest rows nearest the editor.
     let skip = lines.len().saturating_sub(usize::from(content.height));
     let shown: Vec<Line> = lines.into_iter().skip(skip).collect();
     let top = content.bottom() - u16::try_from(shown.len()).unwrap_or(content.height);
@@ -578,6 +590,191 @@ pub fn wrap(text: &str, width: u16) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::{chat, env, launch};
+    use fusor_agent::FakeProvider;
+    use ratatui::backend::TestBackend;
+    use std::sync::Arc;
+
+    const UPDATE: &str = "fusor 0.2.0 is out (you have 0.1.0) · cargo install fusor-code";
+
+    #[tokio::test]
+    async fn a_newer_version_shows_one_dim_line() {
+        let e = env();
+        let mut launch = launch(&e, Arc::new(FakeProvider::default()), None);
+        launch.update_notice = Some(UPDATE.into());
+        let mut c = chat(launch);
+        c.draw().unwrap();
+        let live = c.live_region();
+        assert_eq!(live.matches(UPDATE).count(), 1, "{live}");
+        assert_eq!(live.trim_end().lines().next_back(), Some(UPDATE));
+        let y = c.term.get_frame().area().bottom() - 1;
+        let buf = c.term.backend().buffer();
+        for x in 0..UPDATE.width() as u16 {
+            assert!(buf[(x, y)].modifier.contains(Modifier::DIM));
+        }
+        c.quit().await;
+    }
+
+    #[tokio::test]
+    async fn the_notice_is_dropped_first_on_a_narrow_terminal() {
+        let e = env();
+        let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+        let fit = UPDATE.width() as u16;
+        // Check the exact width, one column less, and a list that needs the last row.
+        for (width, height, draft) in [
+            (fit, LIVE_HEIGHT, ""),
+            (fit - 1, LIVE_HEIGHT, ""),
+            (80, 4, "/"),
+            // The three command descriptions fit until a notice takes a row.
+            (120, 6, "/c"),
+        ] {
+            let mut term = ratatui::Terminal::new(TestBackend::new(width, height)).unwrap();
+            c.app.editor.set(draft);
+            c.app.update_notice = None;
+            term.draw(|frame| render(&c.app, frame)).unwrap();
+            let without = term.backend().buffer().clone();
+            c.app.update_notice = Some(UPDATE.into());
+            term.draw(|frame| render(&c.app, frame)).unwrap();
+            let with = term.backend().buffer();
+            if width == fit {
+                let last: String = (0..width).map(|x| with[(x, height - 1)].symbol()).collect();
+                assert_eq!(last, UPDATE);
+            } else {
+                assert_eq!(with, &without);
+            }
+        }
+        c.app.editor.take();
+        c.quit().await;
+    }
+
+    fn narrow_screen_with_notice(app: &mut App, height: u16) -> String {
+        app.update_notice = Some(UPDATE.into());
+        let mut term = ratatui::Terminal::new(TestBackend::new(63, height)).unwrap();
+        term.draw(|frame| render(app, frame)).unwrap();
+        term.backend().to_string()
+    }
+
+    #[tokio::test]
+    async fn the_update_notice_never_hides_a_chat_notice() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let e = env();
+        let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+        c.app
+            .on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        let screen = narrow_screen_with_notice(&mut c.app, 5);
+        assert!(screen.contains("press Ctrl+C again to quit"), "{screen}");
+        assert!(!screen.contains(UPDATE), "{screen}");
+        c.quit().await;
+    }
+
+    #[tokio::test]
+    async fn the_update_notice_leaves_room_for_every_wrapped_notice_row() {
+        let e = env();
+        let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+        c.app.notice = Some(format!("not sent: {}try again", "x".repeat(53)));
+        for height in [6, 7] {
+            let screen = narrow_screen_with_notice(&mut c.app, height);
+            assert!(screen.contains("not sent:"), "{screen}");
+            assert!(screen.contains("try again"), "{screen}");
+            assert_eq!(screen.contains(UPDATE), height == 7, "{screen}");
+        }
+        c.quit().await;
+    }
+
+    #[tokio::test]
+    async fn the_update_notice_never_hides_a_running_tool() {
+        let e = env();
+        let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+        c.app.on_live(fusor_agent::LiveEvent::ToolCall {
+            id: "r1".into(),
+            name: "Read".into(),
+            input: serde_json::json!({"file_path": "a.txt"}),
+            decision: fusor_protocol::Decision::Allow,
+            before: None,
+            existing: false,
+        });
+        let screen = narrow_screen_with_notice(&mut c.app, 5);
+        assert!(screen.contains("⋯ Read  a.txt"), "{screen}");
+        assert!(!screen.contains(UPDATE), "{screen}");
+        c.quit().await;
+    }
+
+    #[tokio::test]
+    async fn the_update_notice_never_hides_a_streaming_reply() {
+        let e = env();
+        let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+        c.app.transcript.delta("Still working");
+        let screen = narrow_screen_with_notice(&mut c.app, 5);
+        assert!(screen.contains("Still working"), "{screen}");
+        assert!(!screen.contains(UPDATE), "{screen}");
+        c.quit().await;
+    }
+
+    #[tokio::test]
+    async fn the_update_notice_never_hides_a_queued_message() {
+        let e = env();
+        let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+        c.app.busy = true;
+        c.send("check this too");
+        let screen = narrow_screen_with_notice(&mut c.app, 5);
+        assert!(screen.contains("queued: check this too"), "{screen}");
+        assert!(!screen.contains(UPDATE), "{screen}");
+        c.quit().await;
+    }
+
+    #[tokio::test]
+    async fn the_notice_never_displaces_a_running_task() {
+        let e = env();
+        let launch = launch(&e, Arc::new(FakeProvider::default()), None);
+        let task = fusor_supervisor::TaskRow {
+            id: fusor_protocol::task::TaskId(1),
+            title: "task number 1".into(),
+            state: fusor_protocol::task::TaskState::Running,
+            model: launch.cfg.model.clone(),
+            spent: Default::default(),
+            since: std::time::SystemTime::now(),
+            paused: None,
+        };
+        let mut c = chat(launch);
+        c.app.on_tasks(vec![task], vec![]);
+        let screen = narrow_screen_with_notice(&mut c.app, 5);
+        assert!(screen.contains("task number 1"), "{screen}");
+        assert!(!screen.contains(UPDATE), "{screen}");
+        c.quit().await;
+    }
+
+    #[tokio::test]
+    async fn the_notice_never_shortens_an_approval_prompt() {
+        let e = env();
+        let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        c.app.on_request(
+            fusor_agent::ApprovalRequest {
+                tool: "Bash".into(),
+                input: serde_json::json!({"command": "cargo doc"}),
+                cwd: "/repo".into(),
+                reason: "build docs".into(),
+                asker: fusor_agent::Asker::Lead,
+                class: fusor_protocol::AskClass::Person,
+            },
+            tx,
+        );
+        let screen = narrow_screen_with_notice(&mut c.app, LIVE_HEIGHT);
+        for text in [
+            "Allow Bash?",
+            "cargo doc",
+            "why: build docs",
+            "in: /repo",
+            "[y] yes",
+        ] {
+            assert!(screen.contains(text), "missing {text} in {screen}");
+        }
+        assert!(!screen.contains(UPDATE), "{screen}");
+        drop(rx);
+        c.app.withdraw();
+        c.quit().await;
+    }
 
     #[test]
     fn panel_leaves_room_for_both_the_prompt_and_a_taller_editor() {

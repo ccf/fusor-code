@@ -48,6 +48,8 @@ pub struct App {
     pub files: Files,
     /// A one-line message under the transcript, such as why a message was not sent.
     pub notice: Option<String>,
+    /// Optional release notice, below the other status facts.
+    pub update_notice: Option<String>,
     /// Whether the lead is working on a message.
     pub busy: bool,
     /// Messages sent while the lead works, which it takes at its next tool boundary or when
@@ -128,6 +130,7 @@ impl App {
             editor: Editor::default(),
             files: Files::default(),
             notice: None,
+            update_notice: None,
             busy: false,
             steer,
             interrupt,
