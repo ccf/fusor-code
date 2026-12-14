@@ -34,7 +34,7 @@ pub struct Controls {
 }
 
 /// The commands, each with what it does, as `/help` and the popup list them.
-pub const COMMANDS: [(&str, &str); 11] = [
+pub const COMMANDS: [(&str, &str); 12] = [
     ("/help", "list the commands"),
     (
         "/model",
@@ -49,6 +49,7 @@ pub const COMMANDS: [(&str, &str); 11] = [
     ("/status", "model, context, spend, mode and where code goes"),
     ("/land", "list the landings, and why any is held"),
     ("/clear", "end this session and start a new one"),
+    ("/resume", "end this session and pick one to continue"),
     ("/compact", "not available in this build"),
     ("/sandbox", "not available in this build"),
     ("/quit", "end the session (also /exit or Ctrl+D)"),
@@ -113,6 +114,7 @@ pub fn run(app: &mut App, line: &str) {
         "/status" => status(app),
         "/land" => land(app),
         "/clear" => clear(app),
+        "/resume" => resume(app),
         "/compact" => app.transcript.aside_note(
             "/compact is not available in this build: the conversation compacts by itself \
              when its context nears the model's window",
@@ -310,7 +312,11 @@ fn land(app: &mut App) {
     let lines = if app.delegating {
         app.landings.list_lines()
     } else {
-        vec!["delegation is off: this session has no landings".into()]
+        // A session resumed without delegation still has the landings of its earlier run.
+        app.ctl
+            .as_ref()
+            .and_then(|c| crate::landings::journal_lines(&c.store, &c.id))
+            .unwrap_or_else(|| vec!["delegation is off: this session has no landings".into()])
     };
     notes(app, &lines);
 }
@@ -318,18 +324,37 @@ fn land(app: &mut App) {
 /// Ends this session as `/quit` would and has `fusor` start a new one (Ruling T12); refused
 /// while delegated tasks are live, which the new session could not see.
 fn clear(app: &mut App) {
-    let live = app.panel.live();
-    if live > 0 {
-        app.notice = Some(format!(
-            "not cleared: {live} task{} still running; wait for {} or /quit",
-            if live == 1 { " is" } else { "s are" },
-            if live == 1 { "it" } else { "them" },
-        ));
+    if refused_while_live(app, "not cleared") {
         return;
     }
     stays_held(app);
     app.cleared = true;
     app.quit();
+}
+
+/// Ends this session as `/quit` would and has `fusor` open the session picker next; refused,
+/// as `/clear` is, while delegated tasks are live.
+fn resume(app: &mut App) {
+    if refused_while_live(app, "not resumed") {
+        return;
+    }
+    stays_held(app);
+    app.resume = true;
+    app.quit();
+}
+
+/// Refuses, saying `not` and why, while delegated tasks are live: the next session could
+/// not see them.
+fn refused_while_live(app: &mut App, not: &str) -> bool {
+    let live = app.panel.live();
+    if live > 0 {
+        app.notice = Some(format!(
+            "{not}: {live} task{} still running; wait for {} or /quit",
+            if live == 1 { " is" } else { "s are" },
+            if live == 1 { "it" } else { "them" },
+        ));
+    }
+    live > 0
 }
 
 /// Ending the session leaves its held landings held: says so, and where they are found

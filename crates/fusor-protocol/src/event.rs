@@ -149,6 +149,14 @@ pub enum SessionOutcome {
     Reported,
 }
 
+/// On-demand instruction files placed together in one history message text block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstructionPlacement {
+    /// Zero-based index in `Message::content`.
+    pub block: usize,
+    pub paths: Vec<PathBuf>,
+}
+
 /// One line of the session log.
 ///
 /// `HistoryMessage` records every non-assistant message appended to history, exactly as
@@ -164,6 +172,13 @@ pub enum LogEvent {
     },
     HistoryMessage {
         message: Message,
+        /// Only the session can place instructions. Older logs lack this field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instructions: Option<Vec<InstructionPlacement>>,
+        /// Indices in a user message of the prompt and human inbox messages.
+        /// Older logs do not distinguish these from the environment or runtime events.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        typed: Option<Vec<usize>>,
     },
     ModelTurn {
         model: String,
@@ -184,6 +199,9 @@ pub enum LogEvent {
         id: String,
         content: String,
         pointer: Option<BlobRef>,
+        /// Source of an untrusted blob. ReadStored must keep wrapping it after resume.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pointer_source: Option<String>,
         is_error: bool,
         duration_ms: u64,
     },
@@ -204,6 +222,12 @@ pub enum LogEvent {
     },
     SessionEnded {
         outcome: SessionOutcome,
+    },
+    /// The session was opened again to continue it: its history is the log's, as
+    /// `rebuild_requests` replays it, and its requests from here on go to `model`.
+    SessionResumed {
+        model: ModelRef,
+        fusor_version: String,
     },
     /// Inbox events the session took but never sent to the model, because the run ended
     /// (or was cancelled) before a request carried them.

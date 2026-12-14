@@ -1,17 +1,33 @@
 //! `fusor` with no prompt: the interactive chat with the lead, in this terminal, delegating
-//! to sidekicks unless `--no-delegate` says not to.
+//! to sidekicks unless `--no-delegate` says not to. `--continue`, `--resume` and `/resume`
+//! reopen an earlier lead session of this folder instead of starting one.
 
 use std::io::IsTerminal;
 use std::time::Duration;
 
+use fusor_protocol::ProviderId;
+use fusor_provider::models::{Chosen, choose_ref};
+use fusor_provider::pairing::default_pairing;
 use fusor_provider::pricing::PriceTable;
 use fusor_store::{SessionId, SessionStore};
-use fusor_tui::{TuiLaunch, TuiText};
+use fusor_tui::{Resumed, TuiLaunch, TuiText};
 
 use crate::headless::{self, RunArgs};
 use crate::launch::{self, LaunchMode};
 use crate::stats::Summary;
-use crate::{exit, output, stats};
+use crate::{Launch as Process, exit, output, stats};
+
+/// Which session the chat runs in.
+#[derive(Clone, Copy)]
+enum Target {
+    /// A new one: at launch, or after `/clear` (Ruling T12).
+    New,
+    /// This folder's latest lead session (`--continue`).
+    Latest,
+    /// One the person picks from this folder's sessions (`--resume`, `/resume`).
+    Pick,
+    Id(SessionId),
+}
 
 /// Runs the chat. Without a terminal on stdin and stdout there is nobody to chat with, so it
 /// prints the usage instead (Ruling T14).
@@ -26,6 +42,18 @@ pub fn run(args: RunArgs) -> u8 {
     if args.land.is_some() {
         eprintln!("fusor: --land is for -p; the interactive session ignores it");
     }
+    let mut target = match (&args.resume, args.continue_session) {
+        (_, true) => Target::Latest,
+        (Some(Some(id)), _) => match id.parse() {
+            Ok(id) => Target::Id(id),
+            Err(_) => {
+                eprintln!("fusor: {id:?} is not a session id");
+                return exit::USAGE;
+            }
+        },
+        (Some(None), _) => Target::Pick,
+        (None, _) => Target::New,
+    };
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -36,46 +64,139 @@ pub fn run(args: RunArgs) -> u8 {
             return exit::FAILED;
         }
     };
-    let code = rt.block_on(async {
-        // `/clear` ends a session and starts the next one here, with a fresh launch
-        // (Ruling T12).
-        loop {
-            let launch = match launch::prepare(&args, LaunchMode::Interactive).await {
-                Ok(l) => l,
-                Err(code) => return code,
-            };
-            let (sup, store) = (launch.sup.clone(), launch.store.clone());
-            let end = fusor_tui::run(TuiLaunch {
-                deps: launch.deps,
-                cfg: launch.cfg,
-                requests: launch.requests,
-                sup: launch.sup,
-                cancel: launch.cancel,
-                sidekick: launch.sidekick,
-                text: TuiText {
-                    describe: output::describe,
-                    exit_code: |o| output::exit_code(o, None),
-                    stats: stats_text,
-                    cost: cost_text,
-                    destinations: headless::destinations,
-                },
-                cache_tier: launch.cache_tier,
-            })
-            .await;
-            // What the end of the run left, once the terminal is back, as `-p` reports it.
-            if let (Some(r), Some(sup)) = (&end.report, &sup) {
-                for line in headless::end_notes(r, sup, &store) {
-                    eprintln!("fusor: {line}");
-                }
-            }
-            if !end.clear {
-                return end.code;
-            }
-            eprintln!("fusor: cleared; starting a new session");
+    // `/clear` and `/resume` end a session and start the next one here, each with a fresh
+    // launch.
+    let code = loop {
+        let resume = match find(target, args.model.as_deref()) {
+            Ok(Some(id)) => Some(id),
+            Ok(None) if matches!(target, Target::New) => None,
+            // The picker was cancelled, or offered nothing.
+            Ok(None) => break exit::OK,
+            Err(code) => break code,
+        };
+        let (code, next) = rt.block_on(chat(&args, resume));
+        match next {
+            Some(next) => target = next,
+            None => break code,
         }
-    });
+    };
     rt.shutdown_timeout(Duration::from_secs(5));
     code
+}
+
+/// The session `target` names: `None` for a new one, or when the person cancels the picker.
+fn find(target: Target, model_flag: Option<&str>) -> Result<Option<SessionId>, u8> {
+    let (store, process) = match target {
+        Target::New => return Ok(None),
+        Target::Id(id) => return Ok(Some(id)),
+        Target::Latest | Target::Pick => {
+            let process = Process::here()?;
+            let store = SessionStore::open(&process.paths.fusor_dir).map_err(|e| {
+                eprintln!("fusor: {e}");
+                exit::FAILED
+            })?;
+            (store, process)
+        }
+    };
+    let root = &process.paths.project_root;
+    if matches!(target, Target::Latest) {
+        return match fusor_tui::resume::latest(&store, root) {
+            Ok(Some(id)) => Ok(Some(id)),
+            Err(e) => {
+                eprintln!("fusor: --continue: {e}. Use --resume to choose a session");
+                Err(exit::FAILED)
+            }
+            Ok(None) => {
+                eprintln!("fusor: no earlier session in this folder to continue");
+                Err(exit::FAILED)
+            }
+        };
+    }
+    let (keys, scanner) = launch::keys_and_scanner(&process);
+    let provider = model_flag
+        .map(|name| picker_provider(name, &keys))
+        .transpose()
+        .map_err(|e| {
+            eprintln!("fusor: {e}");
+            exit::USAGE
+        })?;
+    let prices = stats::prices(&process.paths.fusor_dir).map_err(|e| {
+        eprintln!("fusor: {e}");
+        exit::USAGE
+    })?;
+    let choices = fusor_tui::resume::choices(&store, root, &scanner, &prices, provider);
+    fusor_tui::resume::pick(choices).map_err(|e| {
+        eprintln!("fusor: cannot show the session picker: {e}");
+        exit::FAILED
+    })
+}
+
+/// Only an explicit --model constrains the picker. Alias overrides can change
+/// the model id but never its provider.
+fn picker_provider(
+    name: &str,
+    keys: &headless::ProviderKeys,
+) -> Result<ProviderId, headless::ModelError> {
+    Ok(match choose_ref(name, &|_| None)? {
+        Chosen::Model { model, .. } => model.provider,
+        Chosen::Default | Chosen::OpusPlan => default_pairing(&keys.available())?.lead.provider,
+    })
+}
+
+/// One chat, new or resuming `resume`, to its end: its exit code, and the session to run
+/// next when the person asked for `/clear` or `/resume`.
+async fn chat(args: &RunArgs, resume: Option<SessionId>) -> (u8, Option<Target>) {
+    let prepared = match resume {
+        Some(id) => launch::prepare_resumed(args, id).await,
+        None => launch::prepare(args, LaunchMode::Interactive).await,
+    };
+    let launch = match prepared {
+        Ok(l) => l,
+        Err(code) => return (code, None),
+    };
+    let (sup, store) = (launch.sup.clone(), launch.store.clone());
+    let end = fusor_tui::run(TuiLaunch {
+        deps: launch.deps,
+        cfg: launch.cfg,
+        requests: launch.requests,
+        sup: launch.sup,
+        cancel: launch.cancel,
+        sidekick: launch.sidekick,
+        text: TuiText {
+            describe: output::describe,
+            exit_code: |o| output::exit_code(o, None),
+            stats: stats_text,
+            cost: cost_text,
+            destinations: headless::destinations,
+            reconcile_notes: headless::reconcile_notes,
+        },
+        cache_tier: launch.cache_tier,
+        resume: launch.resumed.then_some(Resumed {
+            reconciled: launch.reconciled,
+        }),
+    })
+    .await;
+    // What the end of the run left, once the terminal is back, as `-p` reports it.
+    if let (Some(r), Some(sup)) = (&end.report, &sup) {
+        for line in headless::end_notes(r, sup, &store) {
+            eprintln!("fusor: {line}");
+        }
+    }
+    let next = next(end.clear, end.resume);
+    if matches!(next, Some(Target::New)) {
+        eprintln!("fusor: cleared; starting a new session");
+    }
+    (end.code, next)
+}
+
+/// The session after one that ended: a new one after `/clear`, one the person picks after
+/// `/resume`, or none.
+fn next(clear: bool, resume: bool) -> Option<Target> {
+    match (clear, resume) {
+        (true, _) => Some(Target::New),
+        (_, true) => Some(Target::Pick),
+        _ => None,
+    }
 }
 
 /// `/stats`: the session as `fusor stats` prints it.
@@ -108,6 +229,14 @@ mod tests {
     };
 
     use super::*;
+
+    /// `/clear` and `/resume` go round the one relaunch loop: a new session, or the picker.
+    #[test]
+    fn clear_starts_a_new_session_and_resume_opens_the_picker() {
+        assert!(matches!(next(true, false), Some(Target::New)));
+        assert!(matches!(next(false, true), Some(Target::Pick)));
+        assert!(next(false, false).is_none());
+    }
 
     /// `/cost` and `/stats` read the session's log as `-p` and `fusor stats` do.
     #[test]

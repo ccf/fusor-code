@@ -274,6 +274,7 @@ const USER_OR_MANAGED_KEYS: &[&str] = &[
     "feedbackDrafts",
     "footerLinksRegexes",
     "forceLoginGatewayUrl",
+    "maxBudgetUsd",
     "modelPicker",
     "pluginConfigs",
     "prependPlugins",

@@ -93,6 +93,10 @@ pub struct Summary {
     /// The sidekick sessions' part of `models`.
     pub sidekick_models: BTreeMap<String, Tally>,
     pub total: Tally,
+    /// The priced portion of the total, even when some attempts are unknown.
+    pub known_usd: Decimal,
+    /// Why the total is incomplete, if a price or session was missing.
+    pub cost_issue: Option<String>,
     /// Model turns that completed.
     pub turns: u32,
     /// Edit calls and failures per model, keyed as `models`.
@@ -183,6 +187,8 @@ impl Summary {
                     }
                 }
                 LogEvent::SessionStarted { meta } => requested = Some(meta.model.clone()),
+                // A resumed session's requests go to the model it was resumed with.
+                LogEvent::SessionResumed { model, .. } => requested = Some(model.clone()),
                 LogEvent::CompactionStarted { messages, .. } => {
                     started += 1;
                     compacting = Some(*messages);
@@ -290,7 +296,12 @@ impl Summary {
                             s.absorb(&child, &c);
                             (attempt_of(&records), c.total.cost_usd)
                         }
-                        Err(_) => (None, None),
+                        Err(_) => {
+                            s.cost_issue.get_or_insert_with(|| {
+                                format!("the log of sidekick {child} is unreadable")
+                            });
+                            (None, None)
+                        }
                     };
                     s.sidekick_usd = s.sidekick_usd.zip(cost).and_then(|(a, b)| a.checked_add(b));
                     if cost.is_none() {
@@ -300,11 +311,15 @@ impl Summary {
                 }
             }
             Err(_) => {
+                s.cost_issue = Some("the sidekick sessions could not be listed".into());
                 s.sidekick_usd = None;
                 s.total.cost_usd = None;
             }
         }
-        if !s.unreadable.is_empty() {
+        if let Some(newer) = s.unreadable.first() {
+            s.cost_issue = Some(format!(
+                "the metadata of newer session {newer} is unreadable"
+            ));
             s.sidekick_usd = None;
             s.total.cost_usd = None;
         }
@@ -331,6 +346,10 @@ impl Summary {
             }
         }
         self.total.add(&c.total.usage, c.total.cost_usd);
+        self.known_usd = self.known_usd.saturating_add(c.known_usd);
+        if self.cost_issue.is_none() {
+            self.cost_issue.clone_from(&c.cost_issue);
+        }
         self.turns += c.turns;
         for (model, e) in &c.edits {
             let mine = self.edits.entry(model.clone()).or_default();
@@ -349,6 +368,7 @@ impl Summary {
     /// What is known when the log could not be read: the spend the session counted.
     pub fn unread(spend_usd: Decimal) -> Self {
         Self {
+            known_usd: spend_usd,
             total: Tally {
                 usage: Usage::default(),
                 cost_usd: Some(spend_usd),
@@ -363,6 +383,12 @@ impl Summary {
             .or_default()
             .add(usage, cost);
         self.total.add(usage, cost);
+        if let Some(cost) = cost {
+            self.known_usd = self.known_usd.saturating_add(cost);
+        } else {
+            self.cost_issue
+                .get_or_insert_with(|| "a billed failure has no model price".into());
+        }
     }
 
     /// Each model's tally, with its edit calls and failures beside it.
@@ -533,6 +559,10 @@ fn wasted(
         let cost = match &record.event {
             LogEvent::SessionStarted { meta } => {
                 requested = Some(&meta.model);
+                continue;
+            }
+            LogEvent::SessionResumed { model: m, .. } => {
+                requested = Some(m);
                 continue;
             }
             LogEvent::ModelTurn { cost_usd, .. } if in_takeover(&record.ts) => Some(*cost_usd),

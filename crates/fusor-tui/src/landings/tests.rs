@@ -336,6 +336,7 @@ async fn land_command_lists_every_landing() {
         "moved done.txt",
         "L4 (t4) reverted",
         "L5 (t5) queued",
+        "a held landing's row takes Tab",
     ] {
         assert!(has(&lines, want), "{want} in\n{}", c.screen());
     }
@@ -618,11 +619,11 @@ async fn tab_goes_to_the_prompt_then_the_popup_then_the_held_row() {
     c.quit().await;
 }
 
-/// `/clear` and `/quit` with a held landing go ahead and say it stays held and where to find
-/// it once the session has ended.
+/// `/clear`, `/resume` and `/quit` with a held landing go ahead and say it stays held and
+/// where to find it once the session has ended.
 #[tokio::test]
 async fn clear_and_quit_say_a_held_landing_stays_held() {
-    for cmd in ["/clear", "/quit"] {
+    for cmd in ["/clear", "/resume", "/quit"] {
         let e = env();
         let mut c = chat(crate::tests::launch(
             &e,
@@ -637,6 +638,7 @@ async fn clear_and_quit_say_a_held_landing_stays_held() {
         c.send(cmd);
         assert!(c.app.quitting, "{cmd}");
         assert_eq!(c.app.cleared, cmd == "/clear");
+        assert_eq!(c.app.resume, cmd == "/resume");
         let lines = c.committed();
         assert!(
             has(
@@ -649,4 +651,76 @@ async fn clear_and_quit_say_a_held_landing_stays_held() {
         assert!(!has(&lines, "L1 stays held"), "{cmd}: {}", c.screen());
         c.quit().await;
     }
+}
+
+async fn resumed_with_held_landing(fx: &Fx) -> (Chat<TestBackend>, fusor_store::SessionId) {
+    let (mut c, first, side) = run(
+        fx,
+        &[("done.txt", "done\n"), ("build.rs", "fn main() {}\n")],
+    )
+    .await;
+    until_held(&mut c, &side).await;
+    let id = c.quit().await.id;
+    // The run is over: its supervisor lets go of the session.
+    drop(first);
+
+    let lead = Arc::new(FakeProvider::new(vec![]));
+    let (mut l, _sup) = delegating(fx, lead.clone(), lead, None).await;
+    l.sup = None;
+    l.deps.session = Some(fusor_agent::CreatedSession::reopen(&fx.store, &id).unwrap());
+    l.resume = Some(crate::Resumed::default());
+    (chat(l), id)
+}
+
+/// A session that delegated resumes without delegation in this build, but its held landing
+/// is not hidden: the resume note names it and `/land` lists it from the journal, with the
+/// command that lands it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_session_lists_its_held_landing() {
+    let fx = fixture();
+    let (mut c, id) = resumed_with_held_landing(&fx).await;
+    assert!(!c.app.delegating);
+    c.draw().unwrap();
+    let tag = id.tag();
+    assert!(
+        has(
+            &c.committed(),
+            &format!("{tag}/L1 is still held; /land lists it")
+        ),
+        "{}",
+        c.screen()
+    );
+    c.send("/land");
+    let lines = c.committed();
+    assert!(has(&lines, "L1 (t1) held: flagged"), "{}", c.screen());
+    assert!(
+        has(&lines, &format!("`fusor land apply {tag}/L1`")),
+        "{}",
+        c.screen()
+    );
+    // Listed, not offered: nothing here could resolve it.
+    assert!(c.app.landings.row().is_none());
+    c.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn land_on_a_resumed_session_says_to_quit_first() {
+    let fx = fixture();
+    let (mut c, id) = resumed_with_held_landing(&fx).await;
+    c.draw().unwrap();
+    let before = c.committed().len();
+    c.send("/land");
+    let lines = c.committed();
+    let listing = lines[before..].join("\n");
+    assert!(!listing.contains("Tab"), "{listing}");
+    let apply = format!("fusor land apply {}/L1", id.tag());
+    let revert = format!("fusor land revert {}/L1", id.tag());
+    let note = lines[..before].join("");
+    for (text, cmd) in [(&note, &apply), (&listing, &apply), (&listing, &revert)] {
+        let (instructions, _) = text
+            .split_once(cmd)
+            .unwrap_or_else(|| panic!("{cmd} missing in {text}"));
+        assert!(instructions.contains("/quit"), "{text}");
+    }
+    c.quit().await;
 }

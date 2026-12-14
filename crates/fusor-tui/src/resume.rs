@@ -1,0 +1,502 @@
+//! Reopening a lead session: the tail of its transcript, rebuilt from its log, and the picker
+//! over this folder's sessions that `fusor --resume` and `/resume` open.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use fusor_protocol::{ContentBlock, LogEvent, ProviderId, Role};
+use fusor_provider::pricing::PriceTable;
+use fusor_secrets::Scanner;
+use fusor_store::{LogRecord, SessionId, SessionStore};
+use fusor_supervisor::reconcile::ReconcileReport;
+use ratatui::backend::{Backend, ClearType, CrosstermBackend};
+use ratatui::text::Line;
+use ratatui::widgets::Paragraph;
+use ratatui::{Terminal, TerminalOptions, Viewport};
+use rust_decimal::Decimal;
+
+use crate::tool_rows::ToolRows;
+use crate::transcript::{Kind, Row, Transcript};
+
+/// The most transcript lines a resumed session replays into the scrollback.
+pub const TAIL_LINES: usize = 200;
+
+/// A session the chat continues rather than starts: `TuiLaunch.deps.session` holds it,
+/// reopened.
+#[derive(Debug, Clone, Default)]
+pub struct Resumed {
+    /// What reconcile did before the session was reopened, when it ran (Ruling T16).
+    pub reconciled: Option<ReconcileReport>,
+}
+
+/// The same correction for the lead's system prompt and the chat. The original
+/// environment block remains in the conversation after a resume.
+pub fn cwd_note(was: &Path, cwd: &Path, scanner: &Scanner) -> Option<String> {
+    if was == cwd {
+        return None;
+    }
+    let note = format!(
+        "Working directory is now {} (was {})",
+        cwd.display(),
+        was.display()
+    );
+    Some(scanner.redact(&note).text)
+}
+
+/// The prompt of the last answered request in `records`, in tokens: the status line's
+/// context when a session is resumed.
+pub fn last_context(records: &[LogRecord]) -> Option<u64> {
+    records.iter().rev().find_map(|r| match &r.event {
+        LogEvent::ModelTurn { usage, .. } => Some(usage.prompt_tokens()),
+        _ => None,
+    })
+}
+
+/// The transcript of a session's log, as the chat showed it, cut to its last
+/// [`TAIL_LINES`] rows, with a note above them saying how many were left out.
+///
+/// The person's messages, the lead's answers and each tool call's row with its output are
+/// shown; the runtime's own messages (the environment block, instruction files, events)
+/// and a compaction's summary are not.
+pub fn transcript_tail(records: &[LogRecord], cwd: &Path, scanner: &Scanner) -> Vec<Row> {
+    let mut t = Transcript::default();
+    let mut tools = ToolRows::default();
+    let legacy_first = legacy_first_user(records);
+    // As `rebuild_requests` reads it: the next turn after `CompactionStarted` with one more
+    // message than it summarized is the summary.
+    let mut compacting: Option<u32> = None;
+    for record in records {
+        match &record.event {
+            LogEvent::HistoryMessage { .. } => {
+                compacting = None;
+                for text in user_text(record, legacy_first) {
+                    t.user(&scanner.redact(text).text);
+                }
+            }
+            LogEvent::CompactionStarted { messages, .. } => compacting = Some(*messages),
+            LogEvent::ProviderError { .. } => compacting = None,
+            LogEvent::HistoryReplaced { .. } => t.note("Conversation compacted"),
+            LogEvent::ModelTurn {
+                request, message, ..
+            } => {
+                if compacting
+                    .take()
+                    .is_some_and(|n| request.message_count == n.saturating_add(1))
+                {
+                    continue;
+                }
+                for b in &message.content {
+                    if let ContentBlock::Text { text, .. } = b {
+                        t.delta(&scanner.redact(text).text);
+                        t.block_done();
+                    }
+                }
+            }
+            LogEvent::ToolCall {
+                id, name, input, ..
+            } => {
+                t.block_done();
+                // Labels and diffs use the input's string fields. Scan the display
+                // copy before they split lines, shorten paths or highlight code.
+                let mut input = input.clone();
+                if let Some(fields) = input.as_object_mut() {
+                    for field in fields.values_mut() {
+                        if let serde_json::Value::String(text) = field {
+                            *text = scanner.redact(text).text;
+                        }
+                    }
+                }
+                tools.call(
+                    id,
+                    &scanner.redact(name).text,
+                    input,
+                    (None, false),
+                    false,
+                    cwd,
+                );
+            }
+            LogEvent::ToolResult {
+                id,
+                content,
+                is_error,
+                duration_ms,
+                ..
+            } => {
+                let took = Some(Duration::from_millis(*duration_ms));
+                t.rows(tools.result_took(id, *is_error, &scanner.redact(content).text, took));
+            }
+            LogEvent::SessionResumed { .. } => t.note("resumed"),
+            _ => {}
+        }
+    }
+    t.rows(tools.finish());
+    t.finish();
+    let mut rows = t.take_pending();
+    if rows.len() > TAIL_LINES {
+        let cut = rows.len() - TAIL_LINES;
+        rows.drain(..cut);
+        rows.insert(
+            0,
+            Row::new(
+                Kind::Note,
+                format!("… {cut} earlier lines of this session are not shown"),
+            ),
+        );
+    }
+    rows
+}
+
+/// What the chat says about a session it resumed: what reconcile did (through
+/// `reconcile_notes`), and how many of the session's own tasks it parked, which this build
+/// does not restart (Ruling T16).
+pub fn resume_notes(
+    id: &SessionId,
+    reconciled: Option<&ReconcileReport>,
+    reconcile_notes: fn(&ReconcileReport) -> Vec<String>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(r) = reconciled else {
+        return out;
+    };
+    out.extend(reconcile_notes(r));
+    let parked = r.session(&id.to_string()).map_or(0, |s| s.orphaned.len());
+    match parked {
+        0 => {}
+        1 => out.push(
+            "1 delegated task of this session was parked; this build does not restart it".into(),
+        ),
+        n => out.push(format!(
+            "{n} delegated tasks of this session were parked; this build does not restart them"
+        )),
+    }
+    out
+}
+
+/// A session the picker offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice {
+    pub id: SessionId,
+    /// The person's first message, on one line.
+    pub prompt: String,
+    /// When its log was last written.
+    pub last: DateTime<Utc>,
+    /// The lead's own spend in USD, when every billed attempt has a price.
+    pub spend: Option<Decimal>,
+    /// How to resume this session when `--model` names a different provider.
+    pub notice: Option<String>,
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Only a log with no recorded origins can use the old first-message layout.
+/// A later turn may have been written by a newer version after a resume.
+fn legacy_first_user(log: &[LogRecord]) -> Option<u64> {
+    let mut first = None;
+    for record in log {
+        if let LogEvent::HistoryMessage {
+            message,
+            instructions,
+            typed,
+        } = &record.event
+        {
+            // Before `typed`, an empty placements list said nothing about the environment.
+            if typed.is_some() || instructions.as_ref().is_some_and(|p| !p.is_empty()) {
+                return None;
+            }
+            if message.role == Role::User {
+                first.get_or_insert(record.seq);
+            }
+        }
+    }
+    first
+}
+
+/// The runtime tags and closing-tag check used before origins were logged.
+fn legacy_runtime_block(text: &str) -> bool {
+    const TAGS: [&str; 6] = [
+        "environment",
+        "instructions",
+        "fusor_event",
+        "fusor_summary",
+        "fusor_plan",
+        "untrusted-data",
+    ];
+    let Some(rest) = text.strip_prefix('<') else {
+        return false;
+    };
+    let name = rest
+        .split(|c: char| c == '>' || c.is_whitespace())
+        .next()
+        .unwrap_or_default();
+    TAGS.contains(&name) && text.trim_end().contains(&format!("</{name}"))
+}
+
+/// The person's text in a history message.
+fn user_text(record: &LogRecord, legacy_first: Option<u64>) -> impl Iterator<Item = &str> {
+    let (content, placed, typed) = match &record.event {
+        LogEvent::HistoryMessage {
+            message,
+            instructions,
+            typed,
+        } if message.role == Role::User => (
+            message.content.as_slice(),
+            instructions.as_deref().unwrap_or_default(),
+            typed.as_deref(),
+        ),
+        _ => (&[][..], &[][..], None),
+    };
+    // The first message ended with the prompt, which could itself be a pasted tag.
+    let blocks = content.iter().enumerate().skip_while(move |(i, block)| {
+        legacy_first == Some(record.seq)
+            && matches!(content.get(i + 1), Some(ContentBlock::Text { .. }))
+            && matches!(block, ContentBlock::Text { text, .. } if legacy_runtime_block(text))
+    });
+    blocks.filter_map(move |(i, block)| {
+        if placed.iter().any(|p| p.block == i) || typed.is_some_and(|t| !t.contains(&i)) {
+            return None;
+        }
+        match block {
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        }
+    })
+}
+
+fn first_prompt(log: &[LogRecord]) -> Option<&str> {
+    let legacy_first = legacy_first_user(log);
+    log.iter().flat_map(|r| user_text(r, legacy_first)).next()
+}
+
+/// The lead sessions started in the project at `root`, newest first, each with its first
+/// prompt, when it was last active and what the lead spent. Sessions whose log cannot be
+/// read, or that never got a prompt, are left out. Only an explicit `--model` restricts
+/// the provider the picker can resume.
+pub fn choices(
+    store: &SessionStore,
+    root: &Path,
+    scanner: &Scanner,
+    prices: &PriceTable,
+    model_provider: Option<ProviderId>,
+) -> Vec<Choice> {
+    let root = canonical(root);
+    let Ok(list) = store.sessions() else {
+        return Vec::new();
+    };
+    let mut out: Vec<Choice> = list
+        .sessions
+        .iter()
+        .filter(|(_, m)| m.parent.is_none() && canonical(&m.project_root) == root)
+        .filter_map(|(id, meta)| {
+            let log = store.read_log(id).ok()?;
+            let prompt = scanner
+                .redact(first_prompt(&log)?)
+                .text
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let spend = fusor_agent::billed_costs(&log, prices).sum();
+            let last = log.last().map_or(meta.created_at, |r| r.ts);
+            let notice = model_provider
+                .filter(|&p| p != meta.model.provider)
+                .map(|_| {
+                    format!(
+                        "(started on {}; resume with --model {})",
+                        meta.model.provider,
+                        scanner.redact(&meta.model.to_string()).text
+                    )
+                });
+            Some(Choice {
+                id: *id,
+                prompt,
+                last,
+                spend,
+                notice,
+            })
+        })
+        .collect();
+    out.sort_by_key(|c| std::cmp::Reverse(c.last));
+    out
+}
+
+/// `fusor --continue`'s session: the latest lead session started in the project at `root`
+/// that got a message. One opened and left without a message has nothing to continue.
+/// A newer unreadable log or metadata file could hide the session the person meant.
+pub fn latest(store: &SessionStore, root: &Path) -> Result<Option<SessionId>, String> {
+    let root = canonical(root);
+    let list = store.sessions().map_err(|e| e.to_string())?;
+    let mut latest = None;
+    for (id, meta) in list.sessions.into_iter().rev() {
+        if meta.parent.is_some() || canonical(&meta.project_root) != root {
+            continue;
+        }
+        let log = store
+            .read_log(&id)
+            .map_err(|e| format!("cannot read session {id}: {e}"))?;
+        if first_prompt(&log).is_some() {
+            latest = Some(id);
+            break;
+        }
+    }
+    if let Some((name, reason)) = list.unreadable.last()
+        && name.parse::<SessionId>().ok() > latest
+    {
+        return Err(format!("cannot read session {name}: {reason}"));
+    }
+    Ok(latest)
+}
+
+/// How long ago `then` was, for a person: `just now`, `5m ago`, `3h ago`, `2d ago`.
+fn ago(then: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let s = (now - then).num_seconds().max(0);
+    match s {
+        0..60 => "just now".into(),
+        60..3_600 => format!("{}m ago", s / 60),
+        3_600..86_400 => format!("{}h ago", s / 3_600),
+        _ => format!("{}d ago", s / 86_400),
+    }
+}
+
+/// The picker's state: the choices and the one selected.
+pub struct Picker {
+    choices: Vec<Choice>,
+    selected: usize,
+    notice: Option<String>,
+}
+
+/// What a key did to the picker.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Picked {
+    /// Nothing decided yet.
+    Open,
+    Chosen(SessionId),
+    Cancelled,
+}
+
+impl Picker {
+    /// The most choices shown at once.
+    pub const ROWS: usize = 10;
+
+    pub fn new(choices: Vec<Choice>) -> Self {
+        Self {
+            choices,
+            selected: 0,
+            notice: None,
+        }
+    }
+
+    /// Up and Down move, Enter chooses, Esc, `q` and Ctrl+C cancel.
+    pub fn on_key(&mut self, key: KeyEvent) -> Picked {
+        if key.kind == KeyEventKind::Release {
+            return Picked::Open;
+        }
+        self.notice = None;
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => self.selected = self.selected.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.selected = (self.selected + 1).min(self.choices.len().saturating_sub(1));
+            }
+            KeyCode::Enter => {
+                if let Some(c) = self.choices.get(self.selected) {
+                    if let Some(notice) = &c.notice {
+                        self.notice = Some(notice.clone());
+                        return Picked::Open;
+                    }
+                    return Picked::Chosen(c.id);
+                }
+                return Picked::Cancelled;
+            }
+            KeyCode::Esc | KeyCode::Char('q') => return Picked::Cancelled,
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return Picked::Cancelled;
+            }
+            _ => {}
+        }
+        Picked::Open
+    }
+
+    /// The picker as lines: a heading, then up to [`Picker::ROWS`] choices around the
+    /// selected one, each `› 3h ago · $0.42 · <first prompt>`, cut to `width`.
+    pub fn lines(&self, width: u16, now: DateTime<Utc>) -> Vec<String> {
+        let mut out = match &self.notice {
+            Some(notice) => crate::render::wrap(notice, width),
+            None => vec!["Resume a session (↑/↓ to move, Enter to resume, Esc to cancel)".into()],
+        };
+        let first = self
+            .selected
+            .saturating_sub(Self::ROWS - 1)
+            .min(self.choices.len().saturating_sub(Self::ROWS));
+        for (i, c) in self.choices.iter().enumerate().skip(first).take(Self::ROWS) {
+            let mark = if i == self.selected { "›" } else { " " };
+            let spend = c
+                .spend
+                .map_or_else(|| "unknown".into(), |s| format!("${}", s.round_dp(2)));
+            let line = format!("{mark} {} · {spend} · {}", ago(c.last, now), c.prompt);
+            out.push(line.chars().take(usize::from(width)).collect());
+            // A long prompt must not hide the hint. Enter moves it to the heading.
+            if let Some(notice) = &c.notice
+                && (i != self.selected || self.notice.is_none())
+            {
+                out.push(format!("  {notice}"));
+            }
+        }
+        out
+    }
+}
+
+/// Lets the person choose one of `choices` on this process's terminal. `None` when they
+/// cancel, or when there is nothing to choose, which it says.
+pub fn pick(choices: Vec<Choice>) -> std::io::Result<Option<SessionId>> {
+    if choices.is_empty() {
+        eprintln!("fusor: no earlier session in this folder to resume");
+        return Ok(None);
+    }
+    let mut picker = Picker::new(choices);
+    let notices = picker.choices.iter().filter(|c| c.notice.is_some()).count();
+    let height =
+        u16::try_from(picker.choices.len().min(Picker::ROWS) + notices.min(Picker::ROWS) + 1)
+            .unwrap_or(1);
+    crate::enter()?;
+    let picked = (|| {
+        let mut term = Terminal::with_options(
+            CrosstermBackend::new(std::io::stdout()),
+            TerminalOptions {
+                viewport: Viewport::Inline(height),
+            },
+        )?;
+        let picked = loop {
+            let now = Utc::now();
+            term.draw(|f| {
+                let lines: Vec<Line> = picker
+                    .lines(f.area().width, now)
+                    .into_iter()
+                    .map(Line::from)
+                    .collect();
+                f.render_widget(Paragraph::new(lines), f.area());
+            })?;
+            if let Event::Key(k) = crossterm::event::read()? {
+                match picker.on_key(k) {
+                    Picked::Open => {}
+                    Picked::Chosen(id) => break Some(id),
+                    Picked::Cancelled => break None,
+                }
+            }
+        };
+        // The picker leaves no trace: the chat starts where it was.
+        let top = term.get_frame().area().as_position();
+        term.set_cursor_position(top)?;
+        term.backend_mut().clear_region(ClearType::AfterCursor)?;
+        Backend::flush(term.backend_mut())?;
+        std::io::stdout().flush()?;
+        Ok(picked)
+    })();
+    crate::leave(false);
+    picked
+}
+
+#[cfg(test)]
+mod tests;

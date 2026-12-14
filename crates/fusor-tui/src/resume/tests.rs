@@ -1,0 +1,634 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use fusor_agent::{CreatedSession, FakeProvider, Session};
+use fusor_protocol::task::TaskId;
+use fusor_protocol::{ContentBlock, Decision, ErrorClass, Role, StopReason, Usage};
+use fusor_secrets::KnownSecrets;
+use fusor_supervisor::reconcile::SessionReconciled;
+use serde_json::{Map, json};
+
+use super::*;
+use crate::tests::{chat, end, env, has, launch, text, turn};
+
+/// A chat that runs one exchange (a Read, then an answer of `answer`) and quits, and the
+/// session's id.
+async fn one_exchange(e: &crate::tests::Env, answer: &str) -> SessionId {
+    std::fs::write(e.root.join("a.txt"), "alpha\n").unwrap();
+    let read = ContentBlock::ToolUse {
+        id: "t1".into(),
+        name: "Read".into(),
+        input: json!({"file_path": "a.txt"}),
+        extra: Map::new(),
+    };
+    let fake = Arc::new(FakeProvider::new(vec![
+        turn(vec![text("Let me look."), read], StopReason::ToolUse),
+        end(answer),
+    ]));
+    let mut c = chat(launch(e, fake, None));
+    c.send("what is in a.txt?");
+    c.idle().await;
+    c.quit().await.id
+}
+
+/// The launch that resumes `id`.
+fn resumed(
+    e: &crate::tests::Env,
+    id: &SessionId,
+    fake: Arc<FakeProvider>,
+    reconciled: Option<ReconcileReport>,
+) -> crate::TuiLaunch {
+    let mut l = launch(e, fake, None);
+    l.deps.session = Some(CreatedSession::reopen(&e.store, id).unwrap());
+    l.resume = Some(Resumed { reconciled });
+    l
+}
+
+/// Record a command and its output without running it.
+fn record_command(store: &SessionStore, id: &SessionId, command: &str, output: &str) {
+    let lock = store.lock_session(id).unwrap().unwrap();
+    for event in [
+        LogEvent::ToolCall {
+            id: "b1".into(),
+            name: "Bash".into(),
+            input: json!({"command": command}),
+            decision: Decision::Allow,
+        },
+        LogEvent::ToolResult {
+            id: "b1".into(),
+            content: output.into(),
+            pointer: None,
+            pointer_source: None,
+            is_error: false,
+            duration_ms: 5,
+        },
+    ] {
+        store.append(&lock, &event).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn replay_does_not_promise_hidden_output() {
+    let e = env();
+    let id = one_exchange(&e, "done").await;
+    record_command(&e.store, &id, "seq 7", "1\n2\n3\n4\n5\n6\n7\n");
+    let mut c = chat(resumed(&e, &id, Arc::new(FakeProvider::new(vec![])), None));
+    c.draw().unwrap();
+    let lines = c.committed();
+    assert!(!has(&lines, "Ctrl+O"), "{}", lines.join("\n"));
+    assert!(has(&lines, "2 more lines") && has(&lines, "session log"));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn replay_and_picker_redact_a_now_known_secret() {
+    let e = env();
+    // The old launch didn't know the value. Normalizing spaces before scanning
+    // would hide it from the scanner in the picker.
+    let value = "orchard  moonlight";
+    let fake = Arc::new(FakeProvider::new(vec![end(&format!("answer {value}"))]));
+    let mut c = chat(launch(&e, fake, None));
+    c.send(&format!("find {value}"));
+    c.idle().await;
+    let id = c.quit().await.id;
+    record_command(&e.store, &id, &format!("echo {value}"), value);
+    let before = e.store.read_log(&id).unwrap();
+
+    let scanner = Arc::new(Scanner::new(KnownSecrets::from_env(
+        &Default::default(),
+        &[("TEST_SECRET", value)],
+    )));
+    let mut l = resumed(&e, &id, Arc::new(FakeProvider::new(vec![])), None);
+    l.deps.scanner = Some(scanner.clone());
+    let picker = Picker::new(choices(&e.store, &e.root, &scanner, &l.deps.prices, None));
+    let mut c = chat(l);
+    c.draw().unwrap();
+    let replay = c.committed().join("\n");
+    let menu = picker.lines(80, Utc::now()).join("\n");
+    let marker = "[redacted: TEST_SECRET]";
+    assert_eq!(
+        (replay.matches(marker).count(), menu.matches(marker).count()),
+        (4, 1)
+    );
+    assert!(!replay.contains("orchard") && !menu.contains("orchard"));
+    assert!(has(&picker.lines(32, Utc::now()), "find [red"));
+    c.quit().await;
+    assert!(e.store.read_log(&id).unwrap().starts_with(&before));
+}
+
+#[tokio::test]
+async fn resume_replays_a_bounded_tail() {
+    let e = env();
+    let answer: Vec<String> = (0..300).map(|i| format!("row {i:03}")).collect();
+    let id = one_exchange(&e, &answer.join("\n")).await;
+
+    let fake = Arc::new(FakeProvider::new(vec![end("welcome back")]));
+    let mut c = chat(resumed(&e, &id, fake.clone(), None));
+    c.draw().unwrap();
+    let lines = c.committed();
+    // The end of the earlier conversation, and how much of it was left out.
+    assert!(has(&lines, "row 299"), "{}", c.screen());
+    assert!(!has(&lines, "row 000"), "{}", c.screen());
+    assert!(!has(&lines, "Read  a.txt"), "{}", c.screen());
+    assert!(
+        has(&lines, "earlier lines of this session are not shown"),
+        "{}",
+        c.screen()
+    );
+    let note = lines
+        .iter()
+        .position(|l| l.contains("resumed session"))
+        .unwrap();
+    assert!(note <= TAIL_LINES + 1, "{note} lines replayed");
+
+    // The next message reaches the lead after its whole history.
+    c.send("and now?");
+    c.idle().await;
+    assert!(has(&c.committed(), "welcome back"), "{}", c.screen());
+    let sent = &fake.requests()[0].messages;
+    assert!(
+        sent.iter()
+            .any(|m| m.role == Role::Assistant && m.content == vec![text(&answer.join("\n"))]),
+        "{sent:#?}"
+    );
+    assert_eq!(sent.last().unwrap().content, vec![text("and now?")]);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn resume_shows_the_whole_of_a_short_session() {
+    let e = env();
+    let id = one_exchange(&e, "it says alpha").await;
+    let fake = Arc::new(FakeProvider::new(vec![]));
+    let mut c = chat(resumed(&e, &id, fake, None));
+    c.draw().unwrap();
+    let lines = c.committed();
+    let order: Vec<usize> = [
+        "› what is in a.txt?",
+        "Let me look.",
+        "✓ Read  a.txt",
+        "it says alpha",
+        "resumed session",
+    ]
+    .iter()
+    .map(|s| {
+        lines
+            .iter()
+            .position(|l| l.contains(s))
+            .unwrap_or_else(|| panic!("no {s}:\n{}", lines.join("\n")))
+    })
+    .collect();
+    assert!(order.is_sorted(), "{}", lines.join("\n"));
+    // The environment block the first message carried is the runtime's, not shown.
+    assert!(!has(&lines, "<environment>"));
+    assert!(!has(&lines, "earlier lines"));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn resume_shows_the_changed_working_directory() {
+    let e = env();
+    let id = one_exchange(&e, "done").await;
+    let mut launch = resumed(&e, &id, Arc::new(FakeProvider::default()), None);
+    launch.deps.cwd = e.root.join("server");
+    let mut c = chat(launch);
+    c.draw().unwrap();
+    let lines = c.committed().join("");
+    assert!(lines.contains("Working directory is now"), "{lines}");
+    assert!(lines.contains("/server"), "{lines}");
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn resume_with_tasks_reports_them_parked() {
+    let e = env();
+    let id = one_exchange(&e, "done").await;
+    let report = ReconcileReport {
+        sessions: vec![SessionReconciled {
+            session: id.to_string(),
+            orphaned: vec![TaskId(1), TaskId(2)],
+            ..SessionReconciled::default()
+        }],
+        ..ReconcileReport::default()
+    };
+    let mut l = resumed(&e, &id, Arc::new(FakeProvider::new(vec![])), Some(report));
+    l.text.reconcile_notes = |r| {
+        r.sessions
+            .iter()
+            .map(|s| format!("reconciled session {}: parked t1, t2", s.session))
+            .collect()
+    };
+    let mut c = chat(l);
+    c.draw().unwrap();
+    let lines = c.committed();
+    assert!(has(&lines, "parked t1, t2"), "{}", c.screen());
+    assert!(
+        has(
+            &lines,
+            "2 delegated tasks of this session were parked; this build does not restart them"
+        ),
+        "{}",
+        c.screen()
+    );
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn slash_resume_ends_the_session_and_asks_for_the_picker() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![end("hi")]));
+    let mut c = chat(launch(&e, fake, None));
+    c.send("hello");
+    c.idle().await;
+    c.send("/resume");
+    let ended = tokio::time::timeout(
+        Duration::from_secs(10),
+        c.run_loop(futures::stream::pending()),
+    )
+    .await
+    .expect("the session ends after /resume");
+    assert!(ended.resume);
+    assert_eq!(ended.code, 0);
+}
+
+#[test]
+fn picker_lists_newest_first_and_chooses_with_enter() {
+    let now = Utc::now();
+    let choice = |n: u8, mins: i64, prompt: &str| Choice {
+        id: format!("0190c3a2-7b1e-7c00-9f3c-9f3c2a71d0e{n}")
+            .parse()
+            .unwrap(),
+        prompt: prompt.into(),
+        last: now - chrono::Duration::minutes(mins),
+        spend: Some("0.4213".parse().unwrap()),
+        notice: None,
+    };
+    let (a, b) = (
+        choice(1, 5, "fix the login bug"),
+        choice(2, 180, "add a test"),
+    );
+    let mut p = Picker::new(vec![a.clone(), b.clone()]);
+    let lines = p.lines(80, now);
+    assert_eq!(lines[1], "› 5m ago · $0.42 · fix the login bug");
+    assert_eq!(lines[2], "  3h ago · $0.42 · add a test");
+    let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
+    assert_eq!(p.on_key(key(KeyCode::Down)), Picked::Open);
+    assert!(p.lines(80, now)[2].starts_with('›'));
+    assert_eq!(p.on_key(key(KeyCode::Enter)), Picked::Chosen(b.id));
+    assert_eq!(p.on_key(key(KeyCode::Esc)), Picked::Cancelled);
+}
+
+#[tokio::test]
+async fn picking_another_providers_session_does_not_end_the_chat() {
+    let e = env();
+    let compatible = one_exchange(&e, "one").await;
+    let mut meta = e.store.meta(&compatible).unwrap();
+    let explicit = meta.model.provider;
+    meta.model.provider = ProviderId::OpenAi;
+    meta.model.model = "gpt-6-luna".into();
+    let (other, lock) = e.store.create_session(&meta).unwrap();
+    e.store
+        .append(&lock, &LogEvent::SessionStarted { meta })
+        .unwrap();
+    e.store
+        .append(
+            &lock,
+            &LogEvent::HistoryMessage {
+                message: fusor_protocol::Message {
+                    role: Role::User,
+                    content: vec![text(&"long prompt ".repeat(20))],
+                },
+                instructions: None,
+                typed: None,
+            },
+        )
+        .unwrap();
+    drop(lock);
+
+    let prices = launch(&e, Arc::new(FakeProvider::default()), None)
+        .deps
+        .prices;
+    let picker = |provider| {
+        let mut list = choices(&e.store, &e.root, &Scanner::empty(), &prices, provider);
+        list.sort_by_key(|c| c.id != other);
+        Picker::new(list)
+    };
+    let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
+    let notice = "(started on openai; resume with --model openai:gpt-6-luna)";
+    let mut unrestricted = picker(None);
+    assert!(!has(&unrestricted.lines(80, Utc::now()), notice));
+    assert_eq!(
+        unrestricted.on_key(key(KeyCode::Enter)),
+        Picked::Chosen(other)
+    );
+
+    let mut picker = picker(Some(explicit));
+    let before = picker.lines(80, Utc::now());
+    assert_eq!(picker.on_key(key(KeyCode::Enter)), Picked::Open);
+    assert!(
+        before[1].contains("long prompt") && before[2].contains(notice),
+        "{before:?}"
+    );
+    assert!(picker.lines(80, Utc::now())[0].contains(notice));
+    let narrow = picker.lines(40, Utc::now());
+    assert!(narrow[..2].iter().all(|line| line.chars().count() <= 40));
+    assert_eq!(narrow[..2].concat(), notice);
+    assert_eq!(picker.on_key(key(KeyCode::Down)), Picked::Open);
+    assert!(!picker.lines(80, Utc::now())[0].contains(notice));
+    assert_eq!(
+        picker.on_key(key(KeyCode::Enter)),
+        Picked::Chosen(compatible)
+    );
+}
+
+#[tokio::test]
+async fn choices_are_this_folders_sessions_newest_first() {
+    let e = env();
+    let prices = launch(&e, Arc::new(FakeProvider::new(vec![])), None)
+        .deps
+        .prices;
+    let first = one_exchange(&e, "one").await;
+    let second = one_exchange(&e, "two").await;
+    let list = choices(&e.store, &e.root, &Scanner::empty(), &prices, None);
+    let ids: Vec<SessionId> = list.iter().map(|c| c.id).collect();
+    // Same-second timestamps keep their order by id, newest first only when times differ.
+    assert!(ids.contains(&first) && ids.contains(&second), "{list:?}");
+    assert!(
+        list.iter().all(|c| c.prompt == "what is in a.txt?"),
+        "{list:?}"
+    );
+    assert!(choices(&e.store, &e.base, &Scanner::empty(), &prices, None).is_empty());
+}
+
+/// A person's message that starts with `<` is theirs: the replay and the picker show it, and
+/// only the runtime's tagged blocks are left out.
+#[tokio::test]
+async fn a_prompt_that_starts_with_a_tag_is_kept() {
+    let e = env();
+    let prompt = "<div> is never closed in index.html, why?";
+    let fake = Arc::new(FakeProvider::new(vec![end("a missing </div>")]));
+    let mut c = chat(launch(&e, fake, None));
+    c.send(prompt);
+    c.idle().await;
+    let id = c.quit().await.id;
+
+    let prices = launch(&e, Arc::new(FakeProvider::new(vec![])), None)
+        .deps
+        .prices;
+    let list = choices(&e.store, &e.root, &Scanner::empty(), &prices, None);
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(list[0].prompt, prompt);
+    let mut c = chat(resumed(&e, &id, Arc::new(FakeProvider::new(vec![])), None));
+    c.draw().unwrap();
+    let lines = c.committed();
+    assert!(has(&lines, &format!("› {prompt}")), "{}", c.screen());
+    assert!(!has(&lines, "<environment>"), "{}", c.screen());
+    c.quit().await;
+}
+
+#[test]
+fn an_older_log_is_labelled_by_the_persons_prompt() {
+    let cwd = Path::new("/project");
+    let environment = fusor_agent::env_facts(cwd, Utc::now());
+    let log = [LogRecord {
+        seq: 1,
+        ts: Utc::now(),
+        schema: fusor_store::SCHEMA_VERSION,
+        event: serde_json::from_value(json!({
+            "type": "history_message",
+            "message": {"role": "user", "content": [text(&environment), text("read the notes")]}
+        }))
+        .unwrap(),
+    }];
+    assert_eq!(first_prompt(&log), Some("read the notes"));
+    let rows = transcript_tail(&log, cwd, &Scanner::empty());
+    let prompts: Vec<_> = rows.into_iter().filter(|r| r.kind == Kind::User).collect();
+    assert_eq!(prompts, [Row::new(Kind::User, "› read the notes")]);
+}
+
+#[test]
+fn only_the_first_user_message_of_an_unmarked_log_has_a_legacy_prefix() {
+    let paste = r#"<instructions path="AGENTS.md">Use tabs</instructions>"#;
+    let record = |seq, typed| LogRecord {
+        seq,
+        ts: Utc::now(),
+        schema: fusor_store::SCHEMA_VERSION,
+        event: LogEvent::HistoryMessage {
+            message: fusor_protocol::Message {
+                role: Role::User,
+                content: vec![text(paste), text("read the notes")],
+            },
+            instructions: None,
+            typed,
+        },
+    };
+    let old = [record(1, None), record(2, None)];
+    let rows = transcript_tail(&old, Path::new("."), &Scanner::empty());
+    let prompts: Vec<_> = rows.into_iter().filter(|r| r.kind == Kind::User).collect();
+    assert_eq!(
+        prompts,
+        [
+            Row::new(Kind::User, "› read the notes"),
+            Row::new(Kind::User, format!("› {paste}")),
+            Row::new(Kind::User, "› read the notes"),
+        ]
+    );
+
+    // Even an empty typed list records the origin of every block in that message.
+    let mixed = [record(1, None), record(2, Some(vec![]))];
+    assert_eq!(first_prompt(&mixed), Some(paste));
+}
+
+#[tokio::test]
+async fn a_pasted_instructions_block_is_still_the_first_prompt() {
+    let e = env();
+    let prompt = r#"<instructions path="AGENTS.md">Use tabs</instructions>"#;
+    let fake = Arc::new(FakeProvider::new(vec![end("ok")]));
+    let mut c = chat(launch(&e, fake, None));
+    c.on_event(Event::Paste(prompt.into()));
+    c.send("");
+    c.idle().await;
+    let id = c.quit().await.id;
+
+    let l = resumed(&e, &id, Arc::new(FakeProvider::default()), None);
+    let list = choices(&e.store, &e.root, &Scanner::empty(), &l.deps.prices, None);
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!((list[0].id, list[0].prompt.as_str()), (id, prompt));
+    assert_eq!(latest(&e.store, &e.root).unwrap(), Some(id));
+
+    let mut c = chat(l);
+    c.draw().unwrap();
+    let lines = c.committed();
+    assert!(has(&lines, &format!("› {prompt}")), "{}", c.screen());
+    assert!(!has(&lines, "<environment>"), "{}", c.screen());
+    c.quit().await;
+}
+
+#[test]
+fn only_blocks_with_a_logged_runtime_origin_are_hidden() {
+    let paste = r#"<instructions path="AGENTS.md">Use tabs</instructions>"#;
+    for event in [
+        // Before instruction placements were logged, any user text could be a paste.
+        json!({
+            "type": "history_message",
+            "message": {"role": "user", "content": [text(paste)]}
+        }),
+        // A placement applies only to its block, even if the next one is identical.
+        json!({
+            "type": "history_message",
+            "message": {"role": "user", "content": [text(paste), text(paste)]},
+            "instructions": [{"block": 0, "paths": ["AGENTS.md"]}]
+        }),
+        // Inbox events and a person's messages can arrive in the same turn.
+        json!({
+            "type": "history_message",
+            "message": {"role": "user", "content": [text("task finished"), text(paste)]},
+            "instructions": [],
+            "typed": [1]
+        }),
+    ] {
+        let log = [LogRecord {
+            seq: 1,
+            ts: Utc::now(),
+            schema: fusor_store::SCHEMA_VERSION,
+            event: serde_json::from_value(event).unwrap(),
+        }];
+        assert_eq!(first_prompt(&log), Some(paste));
+        let rows = transcript_tail(&log, Path::new("."), &Scanner::empty());
+        let prompts: Vec<_> = rows.into_iter().filter(|r| r.kind == Kind::User).collect();
+        assert_eq!(prompts, [Row::new(Kind::User, format!("› {paste}"))]);
+    }
+}
+
+/// `--continue` takes the latest session that got a message: one opened and left without
+/// one has nothing to continue.
+#[tokio::test]
+async fn continue_skips_a_session_with_no_message() {
+    let e = env();
+    let id = one_exchange(&e, "one").await;
+    let c = chat(launch(&e, Arc::new(FakeProvider::new(vec![])), None));
+    let empty = c.quit().await.id;
+    assert_ne!(empty, id);
+    assert_eq!(e.store.latest_lead_in(&e.root).unwrap(), Some(empty));
+    assert_eq!(latest(&e.store, &e.root).unwrap(), Some(id));
+}
+
+#[tokio::test]
+async fn continue_reports_an_unreadable_newer_session() {
+    let e = env();
+    one_exchange(&e, "one").await;
+    let newer = one_exchange(&e, "two").await;
+    let path = e.store.log_path(&newer);
+    std::fs::write(&path, "{}\n").unwrap();
+    let reason = e.store.read_log(&newer).unwrap_err().to_string();
+    let error = latest(&e.store, &e.root).unwrap_err();
+    assert!(
+        error.contains(&newer.to_string()) && error.contains(&reason),
+        "{error}"
+    );
+
+    std::fs::write(path.with_file_name("meta.json"), "{}").unwrap();
+    let error = latest(&e.store, &e.root).unwrap_err();
+    assert!(
+        error.contains(&newer.to_string()) && error.contains("meta.json"),
+        "{error}"
+    );
+    let newest = one_exchange(&e, "three").await;
+    assert_eq!(latest(&e.store, &e.root).unwrap(), Some(newest));
+}
+
+#[tokio::test]
+async fn restored_spend_counts_a_billed_failed_attempt() {
+    let e = env();
+    let id = one_exchange(&e, "done").await;
+    let mut l = resumed(&e, &id, Arc::new(FakeProvider::new(vec![])), None);
+    let lock = l.deps.session.as_ref().unwrap().lock();
+    let mut model = l.cfg.model.clone();
+    let mut price = l.deps.prices.require_ref(&model).unwrap().clone();
+    model.model = "earlier-resume".into();
+    price.base.input = Decimal::from(7);
+    l.deps.prices.models.insert(model.model.clone(), price);
+    let failed = |usage| LogEvent::ProviderError {
+        class: ErrorClass::Dropped,
+        attempt: 1,
+        // A log from before the field: the session's requested model prices it.
+        model: None,
+        usage,
+        message: None,
+    };
+    let usage = Usage {
+        input: 10_000,
+        ..Usage::default()
+    };
+    for event in [
+        failed(Some(usage)),
+        LogEvent::SessionResumed {
+            model,
+            fusor_version: "test".into(),
+        },
+        failed(None),
+        failed(Some(usage)),
+    ] {
+        e.store.append(lock, &event).unwrap();
+    }
+    let list = choices(&e.store, &e.root, &Scanner::empty(), &l.deps.prices, None);
+    let session = Session::resume(l.deps, l.cfg).unwrap();
+    // Two successful turns at $0.00075, then billed failures at $0.05 and $0.07.
+    let expected = Decimal::new(1215, 4);
+    assert_eq!(
+        (session.spend_usd(), list[0].spend),
+        (expected, Some(expected))
+    );
+}
+
+/// A failed attempt made after `/model` logs the model it asked for: restored spend and the
+/// picker price it there, as `/cost` does, not at the model the session started on.
+#[tokio::test]
+async fn restored_spend_prices_a_failed_attempt_at_its_own_model() {
+    let e = env();
+    let id = one_exchange(&e, "done").await;
+    let mut l = resumed(&e, &id, Arc::new(FakeProvider::new(vec![])), None);
+    let lock = l.deps.session.as_ref().unwrap().lock();
+    let mut switched = l.cfg.model.clone();
+    let mut price = l.deps.prices.require_ref(&switched).unwrap().clone();
+    switched.model = "switched".into();
+    price.base.input = Decimal::from(7);
+    l.deps.prices.models.insert(switched.model.clone(), price);
+    let failed = LogEvent::ProviderError {
+        class: ErrorClass::Dropped,
+        attempt: 1,
+        model: Some(switched),
+        usage: Some(Usage {
+            input: 10_000,
+            ..Usage::default()
+        }),
+        message: None,
+    };
+    e.store.append(lock, &failed).unwrap();
+    let list = choices(&e.store, &e.root, &Scanner::empty(), &l.deps.prices, None);
+    let session = Session::resume(l.deps, l.cfg).unwrap();
+    // Two successful turns at $0.00075, then the failure at $7 per million: $0.07.
+    let expected = Decimal::new(715, 4);
+    assert_eq!(
+        (session.spend_usd(), list[0].spend),
+        (expected, Some(expected))
+    );
+}
+
+/// A resumed session's status line goes on from where it was: the spend the log records
+/// (passed in by `fusor`, the sidekicks' too) and the last request's context, not zero.
+#[tokio::test]
+async fn resume_status_goes_on_from_the_log() {
+    let e = env();
+    let id = one_exchange(&e, "done").await;
+    let l = resumed(&e, &id, Arc::new(FakeProvider::new(vec![])), None);
+    l.deps.meter.charge("0.42".parse().unwrap());
+    let c = chat(l);
+    assert_eq!(c.app.status.spend(), "$0.42");
+    assert_eq!(c.app.status.context, Some(100));
+    // `/cost` and `/stats` read the session's log by its id, which a resume keeps: they
+    // cover the whole session.
+    assert_eq!(c.app.ctl.as_ref().map(|ctl| ctl.id), Some(id));
+    c.quit().await;
+}

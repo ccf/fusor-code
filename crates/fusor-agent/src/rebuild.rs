@@ -1,11 +1,50 @@
-//! Rebuilding a session's requests from its log.
+//! Rebuilding a session's requests, and its history, from its log.
 
-use fusor_protocol::LogEvent;
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use fusor_protocol::{
+    BlobRef, ContentBlock, InstructionPlacement, LogEvent, Message, RequestMeta, Role,
+};
 use fusor_provider::ModelRequest;
 use fusor_provider::prefix::parse_prefix;
-use fusor_store::{SessionId, SessionStore, StoreError};
+use fusor_provider::pricing::{PriceTable, turn_cost};
+use fusor_store::{LogRecord, SessionId, SessionStore, StoreError};
+use fusor_tools::StoredBlobs;
+use rust_decimal::Decimal;
 
 use crate::compact::instruction;
+
+/// The lead's billed attempts in log order, as priced by `fusor stats`. A completed
+/// turn has its own logged cost. A failure with usage is priced at the model it logged,
+/// or, in a log from before that field, at the model the session started or resumed on;
+/// its cost is unknown if that model has no price.
+pub fn billed_costs(
+    log: &[LogRecord],
+    prices: &PriceTable,
+) -> impl Iterator<Item = Option<Decimal>> {
+    let mut requested = None;
+    log.iter().filter_map(move |r| {
+        match &r.event {
+            LogEvent::SessionStarted { meta } => requested = Some(&meta.model),
+            LogEvent::SessionResumed { model, .. } => requested = Some(model),
+            LogEvent::ModelTurn { cost_usd, .. } => return Some(Some(*cost_usd)),
+            LogEvent::ProviderError {
+                model,
+                usage: Some(usage),
+                ..
+            } => {
+                let price = model
+                    .as_ref()
+                    .or(requested)
+                    .and_then(|m| prices.lookup_ref(m));
+                return Some(price.map(|p| turn_cost(p, usage)));
+            }
+            _ => {}
+        }
+        None
+    })
+}
 
 /// Every successful request of the session, rebuilt from its log and blobs, in order.
 ///
@@ -23,77 +62,271 @@ pub fn rebuild_requests(
     store: &SessionStore,
     id: &SessionId,
 ) -> Result<Vec<ModelRequest>, StoreError> {
-    let mut history = Vec::new();
+    let mut replay = Replay::default();
     let mut requests = Vec::new();
-    // The messages a compaction started summarizing, until its turn, its failed attempt or
-    // the next message.
-    let mut compacting: Option<usize> = None;
     for record in store.read_log(id)? {
-        match record.event {
-            LogEvent::HistoryMessage { message } => {
-                compacting = None;
-                history.push(message);
+        let Some(turn) = replay.step(&record)? else {
+            continue;
+        };
+        let bytes = store.get_blob(id, &turn.request.prefix, None)?;
+        let (system, tools) = parse_prefix(&bytes)
+            .map_err(|e| StoreError::Corrupt(format!("prefix {}: {e}", turn.request.prefix)))?;
+        requests.push(ModelRequest {
+            model: turn.model,
+            system,
+            messages: turn.messages,
+            tools,
+            max_tokens: turn.request.max_tokens,
+            effort: turn.request.effort,
+            cache_ttl: turn.request.cache_ttl,
+            session_key: Some(id.to_string()),
+        });
+    }
+    Ok(requests)
+}
+
+/// One request a `ModelTurn` record rebuilds, but for its prefix blob.
+pub(crate) struct Turn {
+    pub(crate) model: String,
+    pub(crate) request: RequestMeta,
+    pub(crate) messages: Vec<Message>,
+}
+
+/// The history a log replays to, record by record, by [`rebuild_requests`]'s rules, and what
+/// a resumed session needs besides: the results logged for the calls of the last turn, its
+/// turns and spend, and the prompt size of its last ordinary turn.
+#[derive(Default)]
+pub(crate) struct Replay {
+    pub(crate) history: Vec<Message>,
+    /// On-demand instruction bodies and their positions in the current history.
+    pub(crate) placed: Vec<(usize, String)>,
+    /// All files placed in those bodies, including before compaction.
+    pub(crate) loaded_paths: Vec<PathBuf>,
+    /// The messages a compaction started summarizing, until its turn, its failed attempt or
+    /// the next message.
+    compacting: Option<usize>,
+    /// Each tool result logged since the last ordinary `ModelTurn`, by call id.
+    pub(crate) results: HashMap<String, (String, bool)>,
+    /// Ordinary model turns, the summaries' not counted.
+    pub(crate) turns: u32,
+    /// Known costs of all billed attempts, including summaries and failures.
+    pub(crate) spend: Decimal,
+    /// The prompt tokens of the last ordinary turn, reset by a compaction.
+    pub(crate) prompt_tokens: u64,
+    /// The message count of the last ordinary turn, reset by a compaction.
+    pub(crate) last_ok: usize,
+}
+
+impl Replay {
+    /// Rebuilds a session's state, including the allowlist shared with its tools.
+    /// Only structured result pointers grant access, even across compactions.
+    pub(crate) fn resume(
+        log: &[LogRecord],
+        prices: &PriceTable,
+        stored: &StoredBlobs,
+    ) -> Result<Self, StoreError> {
+        let mut replay = Self {
+            spend: billed_costs(log, prices).flatten().sum(),
+            ..Self::default()
+        };
+        for record in log {
+            replay.step(record)?;
+            if let LogEvent::ToolResult {
+                pointer: Some(blob),
+                pointer_source,
+                content,
+                ..
+            } = &record.event
+            {
+                match pointer_source
+                    .as_deref()
+                    .or_else(|| legacy_source(content, blob))
+                {
+                    Some(source) => stored
+                        .remember_labelled(blob, source)
+                        .map_err(|e| StoreError::Corrupt(format!("seq {}: {e}", record.seq)))?,
+                    None => stored.remember(blob),
+                }
+            }
+        }
+        Ok(replay)
+    }
+
+    /// Takes in one record; for a `ModelTurn`, the request it rebuilds.
+    pub(crate) fn step(&mut self, record: &LogRecord) -> Result<Option<Turn>, StoreError> {
+        match &record.event {
+            LogEvent::HistoryMessage {
+                message,
+                instructions,
+                ..
+            } => {
+                self.compacting = None;
+                for placement in instructions
+                    .clone()
+                    .unwrap_or_else(|| legacy_instructions(message))
+                {
+                    let Some(ContentBlock::Text { text, .. }) =
+                        message.content.get(placement.block)
+                    else {
+                        return Err(StoreError::Corrupt(format!(
+                            "seq {}: instruction block {} is missing or not text",
+                            record.seq, placement.block
+                        )));
+                    };
+                    self.placed.push((self.history.len(), text.clone()));
+                    self.loaded_paths.extend(placement.paths);
+                }
+                self.history.push(message.clone());
             }
             LogEvent::CompactionStarted { messages, .. } => {
-                compacting = Some(messages as usize);
+                self.compacting = Some(*messages as usize);
             }
             // The summary makes one attempt: its failure ends the compaction.
-            LogEvent::ProviderError { .. } => compacting = None,
+            LogEvent::ProviderError { .. } => self.compacting = None,
             LogEvent::HistoryReplaced { messages, message } => {
-                let n = messages as usize;
-                if n > history.len() {
+                let n = *messages as usize;
+                if n > self.history.len() {
                     return Err(StoreError::Corrupt(format!(
                         "seq {}: {n} messages replaced, but the log holds {}",
                         record.seq,
-                        history.len()
+                        self.history.len()
                     )));
                 }
-                history.splice(..n, [message]);
+                replace_history(&mut self.history, &mut self.placed, n, message.clone());
+                self.prompt_tokens = 0;
+                self.last_ok = 0;
+            }
+            LogEvent::ToolResult {
+                id,
+                content,
+                is_error,
+                ..
+            } => {
+                self.results
+                    .insert(id.clone(), (content.clone(), *is_error));
             }
             LogEvent::ModelTurn {
                 model,
                 request,
                 message,
+                usage,
                 ..
             } => {
                 let count = request.message_count as usize;
-                let summary = compacting
+                let summary = self
+                    .compacting
                     .take()
-                    .filter(|n| count == n + 1 && *n <= history.len());
+                    .filter(|n| count == n + 1 && *n <= self.history.len());
                 let messages = match summary {
                     Some(n) => {
-                        let mut m = history[..n].to_vec();
+                        let mut m = self.history[..n].to_vec();
                         m.push(instruction());
                         m
                     }
-                    _ if count <= history.len() => history[..count].to_vec(),
+                    _ if count <= self.history.len() => self.history[..count].to_vec(),
                     _ => {
                         return Err(StoreError::Corrupt(format!(
                             "seq {}: request has {count} messages, but the log holds {}",
                             record.seq,
-                            history.len()
+                            self.history.len()
                         )));
                     }
                 };
-                let bytes = store.get_blob(id, &request.prefix, None)?;
-                let (system, tools) = parse_prefix(&bytes)
-                    .map_err(|e| StoreError::Corrupt(format!("prefix {}: {e}", request.prefix)))?;
-                requests.push(ModelRequest {
-                    model,
-                    system,
-                    messages,
-                    tools,
-                    max_tokens: request.max_tokens,
-                    effort: request.effort,
-                    cache_ttl: request.cache_ttl,
-                    session_key: Some(id.to_string()),
-                });
                 if summary.is_none() {
-                    history.push(message);
+                    self.history.push(message.clone());
+                    self.results.clear();
+                    self.turns += 1;
+                    self.prompt_tokens = usage.prompt_tokens();
+                    self.last_ok = count;
                 }
+                return Ok(Some(Turn {
+                    model: model.clone(),
+                    request: request.clone(),
+                    messages,
+                }));
             }
             _ => {}
         }
+        Ok(None)
     }
-    Ok(requests)
+
+    /// The tool calls of the history's last message, when it is an assistant turn that no
+    /// message answers yet: a session that stopped mid-tool.
+    pub(crate) fn unanswered(&self) -> Vec<String> {
+        match self.history.last() {
+            Some(m) if m.role == Role::Assistant => m
+                .content
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::ToolUse { id, .. } => Some(id.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Before placements were logged, only a system message reliably identified an
+/// instruction body. A person could paste the same text into any user message.
+fn legacy_instructions(message: &Message) -> Vec<InstructionPlacement> {
+    let mut placements = Vec::new();
+    if message.role != Role::System {
+        return placements;
+    }
+    for (block, content) in message.content.iter().enumerate() {
+        if let ContentBlock::Text { text, .. } = content
+            && text.starts_with("<instructions path=\"")
+        {
+            let paths = text
+                .split("\n</instructions>\n\n")
+                .filter_map(|file| {
+                    let (path, _) = file
+                        .strip_prefix("<instructions path=\"")?
+                        .split_once("\">\n")?;
+                    Some(PathBuf::from(path))
+                })
+                .collect();
+            placements.push(InstructionPlacement { block, paths });
+        }
+    }
+    placements
+}
+
+/// Before `pointer_source`, a labelled pointer came with either the session's
+/// oversize notice or a takeover Bash page (possibly withheld).
+fn legacy_source<'a>(content: &'a str, blob: &BlobRef) -> Option<&'a str> {
+    // A plain result can itself quote either form. Its cap marker names this blob.
+    if content
+        .lines()
+        .any(|line| line.starts_with("[output truncated:") && line.contains(&format!(" at {blob}")))
+    {
+        return None;
+    }
+    if let Some(notice) = content.strip_prefix("[fusor: the ") {
+        return notice
+            .split_once(" result holds ")
+            .or_else(|| notice.split_once(" content could not be wrapped "))
+            .map(|(source, _)| source);
+    }
+    let tag = content
+        .strip_prefix("<untrusted-data id=\"")?
+        .split_once('>')?
+        .0;
+    let (_, source) = tag.split_once("\" source=\"")?;
+    Some(source.split_once('"')?.0)
+}
+
+/// In both live history and replay, summarized instructions now sit in the summary
+/// message. The rest move up with their messages in the kept tail.
+pub(crate) fn replace_history(
+    history: &mut Vec<Message>,
+    placed: &mut [(usize, String)],
+    n: usize,
+    message: Message,
+) {
+    history.splice(..n, [message]);
+    for (at, _) in placed {
+        *at = if *at < n { 0 } else { *at - n + 1 };
+    }
 }

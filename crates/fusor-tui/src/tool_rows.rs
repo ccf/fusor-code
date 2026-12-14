@@ -71,11 +71,23 @@ impl ToolRows {
     /// then the diff of a file it changed, or its output collapsed to [`PREVIEW`] lines. A
     /// result for no running call commits nothing.
     pub fn result(&mut self, id: &str, is_error: bool, content: &str) -> Vec<Row> {
+        self.result_took(id, is_error, content, None)
+    }
+
+    /// [`ToolRows::result`], with the logged duration for a replayed call. Only live
+    /// calls can leave hidden rows for Ctrl+O to reveal.
+    pub fn result_took(
+        &mut self,
+        id: &str,
+        is_error: bool,
+        content: &str,
+        logged_duration: Option<Duration>,
+    ) -> Vec<Row> {
         let Some(n) = self.running.iter().position(|c| c.id == id) else {
             return Vec::new();
         };
         let call = self.running.remove(n);
-        let took = elapsed(call.started.elapsed());
+        let took = elapsed(logged_duration.unwrap_or_else(|| call.started.elapsed()));
         let (mark, kind) = if is_error {
             ("✗", Kind::ToolErr)
         } else {
@@ -110,6 +122,11 @@ impl ToolRows {
         // expanded nothing is held: Ctrl+O showed it.
         if self.expanded {
             rows.extend(hidden);
+        } else if !hidden.is_empty() && logged_duration.is_some() {
+            rows.push(Row::new(
+                Kind::Note,
+                format!("  … {what} in the session log"),
+            ));
         } else if !hidden.is_empty() {
             rows.push(Row::new(
                 Kind::Note,

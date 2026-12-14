@@ -14,9 +14,9 @@ use fusor_policy::{Policy, PolicyOverlay, ToolCall, evaluate};
 use fusor_protocol::journal::AnswerSource;
 use fusor_protocol::task::TaskId;
 use fusor_protocol::{
-    AgentRole, CacheTtl, CompactionReason, ContentBlock, Decision, Effort, ErrorClass, LogEvent,
-    Message, ModelRef, ParentRef, RequestMeta, Role, SessionMeta, SessionOutcome, StopReason,
-    ToolSpec, UndeliveredEvent, Usage,
+    AgentRole, CacheTtl, CompactionReason, ContentBlock, Decision, Effort, ErrorClass,
+    InstructionPlacement, LogEvent, Message, ModelRef, ParentRef, ProviderId, RequestMeta, Role,
+    SessionMeta, SessionOutcome, StopReason, ToolSpec, UndeliveredEvent, Usage,
 };
 use fusor_provider::anthropic::INVALID_JSON_KEY;
 use fusor_provider::errors::{RetryAction, retry_action};
@@ -43,6 +43,7 @@ use crate::inbox::{Inbox, LeadEvent, Pause, TurnInterrupt};
 use crate::live::LiveEvent;
 use crate::meter::SpendMeter;
 use crate::prompt::{env_facts, instruction_text, lead_system_prompt};
+use crate::rebuild::{Replay, replace_history};
 use crate::scanning::redact_framed;
 
 /// The tools whose `file_path` or `path` input brings in on-demand instruction files.
@@ -194,6 +195,21 @@ impl CreatedSession {
         })
     }
 
+    /// Opens the existing lead session `id` again, to continue it, taking its live lock with
+    /// `store.lock_session`. A lock another process (or this one) holds is refused: the
+    /// session is open elsewhere.
+    pub fn reopen(store: &SessionStore, id: &SessionId) -> Result<Self, StoreError> {
+        let meta = store.meta(id)?;
+        let lock = store
+            .lock_session(id)?
+            .ok_or(StoreError::OpenElsewhere(*id))?;
+        Ok(Self {
+            id: *id,
+            lock: Arc::new(lock),
+            meta,
+        })
+    }
+
     pub fn id(&self) -> &SessionId {
         &self.id
     }
@@ -273,6 +289,10 @@ pub struct SessionDeps {
 pub enum SessionError {
     Store(StoreError),
     Price(PriceError),
+    ProviderMismatch {
+        original: ModelRef,
+        requested: ProviderId,
+    },
 }
 
 impl fmt::Display for SessionError {
@@ -280,6 +300,14 @@ impl fmt::Display for SessionError {
         match self {
             Self::Store(e) => e.fmt(f),
             Self::Price(e) => e.fmt(f),
+            Self::ProviderMismatch {
+                original,
+                requested,
+            } => write!(
+                f,
+                "this session used {} and cannot resume on {requested}. Pass `--model {original}` to resume it.",
+                original.provider
+            ),
         }
     }
 }
@@ -289,6 +317,7 @@ impl std::error::Error for SessionError {
         match self {
             Self::Store(e) => Some(e),
             Self::Price(e) => Some(e),
+            Self::ProviderMismatch { .. } => None,
         }
     }
 }
@@ -357,11 +386,13 @@ pub struct Session {
     history: Vec<Message>,
     /// The next user message's blocks, sent before the next request.
     outbox: Vec<ContentBlock>,
+    /// Instructions queued in `outbox` until that user message enters history.
+    outbox_instructions: Vec<InstructionPlacement>,
     /// Inbox events for the next user message, after `outbox`. Logged as sent only when a
     /// request carries them; as undelivered if the run ends first.
     events: Vec<LeadEvent>,
-    /// System message texts to send after the next user message.
-    pending_system: Vec<String>,
+    /// Instruction bodies and their source paths to send after the next user message.
+    pending_system: Vec<(String, Vec<PathBuf>)>,
     approver: Arc<dyn Approver>,
     overlay: Arc<PolicyOverlay>,
     inbox: Option<Arc<dyn Inbox>>,
@@ -392,16 +423,64 @@ pub struct Session {
     /// Whether an overflow compacted since the last ordinary turn succeeded. An interrupted
     /// attempt does not count.
     overflowed: bool,
-    /// Every on-demand instruction body placed so far, in load order, with the history index
-    /// it was placed at (its message is there or later), which a compaction keeps since
-    /// `OnDemand` will not load them again.
+    /// Each on-demand instruction body and its history index, kept across compactions
+    /// since `OnDemand` will not load the files again.
     placed: Vec<(usize, String)>,
 }
 
 impl Session {
+    /// Provider-specific blocks in the history must go back to their own provider.
+    /// Launch also checks this before reconciliation or delegation can write to the log.
+    pub fn check_resume_provider(
+        meta: &SessionMeta,
+        requested: ProviderId,
+    ) -> Result<(), SessionError> {
+        if meta.model.provider != requested {
+            return Err(SessionError::ProviderMismatch {
+                original: meta.model.clone(),
+                requested,
+            });
+        }
+        Ok(())
+    }
+
     /// Logs `SessionStarted` in `deps.session`, or in a session it creates in the store when
     /// that is `None`. Errors before writing anything if the model has no price.
     pub fn new(deps: SessionDeps, cfg: LeadConfig) -> Result<Self, SessionError> {
+        Self::open(deps, cfg, None)
+    }
+
+    /// Continues the session `deps.session` holds, which [`CreatedSession::reopen`] opened:
+    /// its history is rebuilt from its log as [`crate::rebuild_requests`] replays it, a
+    /// compaction and an interrupted turn included, and `SessionResumed` is logged in place
+    /// of `SessionStarted`. Its next prompt goes after that history, with no environment
+    /// block. Its turns and spend so far count, but its meter starts from what `deps` gives.
+    ///
+    /// If the log ends with a turn whose tool calls nothing answered (the session stopped
+    /// mid-tool), the answering message is appended first: each call's logged result where
+    /// there is one, otherwise an error saying the session stopped before the call finished.
+    /// No call is run again. Errors before writing anything if the model has no price or the
+    /// log does not replay.
+    pub fn resume(mut deps: SessionDeps, cfg: LeadConfig) -> Result<Self, SessionError> {
+        let Some(created) = &deps.session else {
+            return Err(SessionError::Store(StoreError::Corrupt(
+                "only a reopened session can be resumed".into(),
+            )));
+        };
+        Self::check_resume_provider(created.meta(), cfg.model.provider)?;
+        let replay = Replay::resume(
+            &deps.store.read_log(created.id())?,
+            &deps.prices,
+            deps.stored.get_or_insert_with(Default::default),
+        )?;
+        Self::open(deps, cfg, Some(replay))
+    }
+
+    fn open(
+        deps: SessionDeps,
+        cfg: LeadConfig,
+        resumed: Option<Replay>,
+    ) -> Result<Self, SessionError> {
         let price = deps.prices.require_ref(&cfg.model)?.clone();
         // The caller builds a lead's own meter with the budget as its limit (I30).
         if cfg.role == AgentRole::Lead && deps.meter.parent().is_none() {
@@ -459,9 +538,17 @@ impl Session {
             ctx = ctx.with_ignored(m);
         }
         *guard(&ctx.cwd) = deps.cwd.clone();
-        deps.store
-            .append(&lock, &LogEvent::SessionStarted { meta })?;
-        Ok(Self {
+        let start = match &resumed {
+            Some(_) => LogEvent::SessionResumed {
+                model: cfg.model.clone(),
+                fusor_version: env!("CARGO_PKG_VERSION").to_owned(),
+            },
+            None => LogEvent::SessionStarted { meta },
+        };
+        deps.store.append(&lock, &start)?;
+        let mut replay = resumed.unwrap_or_default();
+        let unanswered = replay.unanswered();
+        let mut session = Self {
             system: deps
                 .system
                 .unwrap_or_else(|| lead_system_prompt(&deps.instructions, cfg.delegation)),
@@ -491,8 +578,9 @@ impl Session {
             cfg,
             lock,
             ctx,
-            history: Vec::new(),
+            history: std::mem::take(&mut replay.history),
             outbox: Vec::new(),
+            outbox_instructions: Vec::new(),
             events: Vec::new(),
             pending_system: Vec::new(),
             approver: deps.approver,
@@ -505,16 +593,50 @@ impl Session {
             live: deps.live,
             interrupt: deps.interrupt,
             turn: CancellationToken::new(),
-            spend: Decimal::ZERO,
-            turns: 0,
+            spend: replay.spend,
+            turns: replay.turns,
             ran: false,
             compactor: deps.compactor,
-            prompt_tokens: 0,
-            last_ok: 0,
+            prompt_tokens: replay.prompt_tokens,
+            last_ok: replay.last_ok,
             compact_failed: false,
             overflowed: false,
-            placed: Vec::new(),
-        })
+            placed: replay.placed,
+        };
+        if let Some(loader) = &mut session.on_demand {
+            for path in replay.loaded_paths {
+                loader.mark_loaded(&path, session.fs.as_ref());
+            }
+        }
+        // A session that stopped mid-tool: every call is answered, none run again.
+        if !unanswered.is_empty() {
+            let content = unanswered
+                .into_iter()
+                .map(|id| {
+                    let (content, is_error) = replay.results.remove(&id).unwrap_or_else(|| {
+                        (
+                            "interrupted: the session stopped before this call finished".into(),
+                            true,
+                        )
+                    });
+                    ContentBlock::ToolResult {
+                        tool_use_id: id,
+                        content,
+                        is_error,
+                        extra: Map::new(),
+                    }
+                })
+                .collect();
+            session.push_history(
+                Message {
+                    role: Role::User,
+                    content,
+                },
+                &[],
+                Vec::new(),
+            )?;
+        }
+        Ok(session)
     }
 
     /// What on-demand instruction loading skipped or could not read since the last call;
@@ -634,6 +756,7 @@ impl Session {
                 content,
             },
             &typed,
+            Vec::new(),
         )?;
 
         // Whether the next request resends a paused turn, which takes no new user message.
@@ -1080,18 +1203,23 @@ impl Session {
         typed: &[usize],
     ) -> Result<(), StoreError> {
         if !content.is_empty() {
+            let instructions = std::mem::take(&mut self.outbox_instructions);
             self.push_history(
                 Message {
                     role: Role::User,
                     content,
                 },
                 typed,
+                instructions,
             )?;
         }
-        for body in std::mem::take(&mut self.pending_system) {
-            self.placed.push((self.history.len(), body.clone()));
+        for (body, paths) in std::mem::take(&mut self.pending_system) {
+            let block = self.outbox.len();
             if let Some(m) = place_system(&self.history, &mut self.outbox, body) {
-                self.push_history(m, &[])?;
+                self.push_history(m, &[], vec![InstructionPlacement { block: 0, paths }])?;
+            } else {
+                self.outbox_instructions
+                    .push(InstructionPlacement { block, paths });
             }
         }
         Ok(())
@@ -1254,12 +1382,7 @@ impl Session {
             messages: count(n),
             message: message.clone(),
         })?;
-        self.history.splice(..n, [message]);
-        // The summarized bodies now sit in the summary message; the others moved up with
-        // their messages.
-        for (at, _) in &mut self.placed {
-            *at = if *at < n { 0 } else { *at - n + 1 };
-        }
+        replace_history(&mut self.history, &mut self.placed, n, message);
         self.prompt_tokens = 0;
         self.last_ok = 0;
         self.show(LiveEvent::CompactionDone { accepted: true });
@@ -1353,6 +1476,12 @@ impl Session {
                 id: id.clone(),
                 content: out.content.clone(),
                 pointer: out.pointer.clone(),
+                // A plain result can point to bytes already labelled by the supervisor.
+                pointer_source: out
+                    .pointer
+                    .as_ref()
+                    .and_then(|r| self.stored.get(&r.sha256))
+                    .and_then(|(_, source)| source),
                 is_error: out.is_error,
                 duration_ms: millis(self.clock.now(), started),
             })?;
@@ -1379,7 +1508,12 @@ impl Session {
         }
         if !files.is_empty() {
             let body: Vec<String> = files.iter().map(instruction_text).collect();
-            self.pending_system.push(body.join("\n\n"));
+            // The paths in the log must be redacted just like the text that carries them.
+            let paths = files
+                .iter()
+                .map(|f| PathBuf::from(self.scanner.redact(&f.path.to_string_lossy()).text))
+                .collect();
+            self.pending_system.push((body.join("\n\n"), paths));
         }
         Ok(match (interrupted, report) {
             (true, _) => Answers::Interrupted,
@@ -1671,7 +1805,12 @@ impl Session {
     /// Redacts `message`, then logs it as sent and appends it to history. Every text and
     /// tool-result block is redacted, except the blocks at the indices in `typed`, which a
     /// person typed and go as given (Ruling S10).
-    fn push_history(&mut self, mut message: Message, typed: &[usize]) -> Result<(), StoreError> {
+    fn push_history(
+        &mut self,
+        mut message: Message,
+        typed: &[usize],
+        instructions: Vec<InstructionPlacement>,
+    ) -> Result<(), StoreError> {
         for (i, block) in message.content.iter_mut().enumerate() {
             if typed.contains(&i) {
                 continue;
@@ -1682,8 +1821,15 @@ impl Session {
                 *t = self.redact(std::mem::take(t), true)?;
             }
         }
+        for placement in &instructions {
+            if let ContentBlock::Text { text, .. } = &message.content[placement.block] {
+                self.placed.push((self.history.len(), text.clone()));
+            }
+        }
         self.log(&LogEvent::HistoryMessage {
             message: message.clone(),
+            instructions: Some(instructions),
+            typed: (message.role == Role::User).then(|| typed.to_vec()),
         })?;
         self.history.push(message);
         Ok(())

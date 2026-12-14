@@ -381,8 +381,8 @@ fn slash_popup_completes_a_prefix() {
     );
 }
 
-/// `/land` is a command like the rest: in the popup and in `/help`, and it says so without
-/// delegation.
+/// `/land` and `/resume` are commands like the rest: in the popup and in `/help`; `/land`
+/// says so without delegation.
 #[test]
 fn land_is_a_listed_command() {
     let (mut a, _rx) = app(Status::default());
@@ -395,6 +395,11 @@ fn land_is_a_listed_command() {
     key(&mut a, KeyCode::Enter);
     let help = texts(&a.transcript.take_pending());
     assert!(help.iter().any(|l| l.starts_with("  /land ")), "{help:?}");
+    assert!(help.iter().any(|l| l.starts_with("  /resume ")), "{help:?}");
+    type_into(&mut a, "/res");
+    key(&mut a, KeyCode::Tab);
+    assert_eq!(a.editor.text(), "/resume ");
+    a.editor.take();
     type_into(&mut a, "/land");
     key(&mut a, KeyCode::Enter);
     let said = texts(&a.transcript.take_pending());

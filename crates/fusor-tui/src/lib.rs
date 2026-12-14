@@ -14,6 +14,7 @@ mod landings;
 mod markdown;
 mod panel;
 mod render;
+pub mod resume;
 mod status;
 mod tool_rows;
 mod transcript;
@@ -32,6 +33,7 @@ use fusor_agent::{
 use fusor_protocol::{CacheTtl, ModelRef};
 use fusor_provider::pricing::PriceTable;
 use fusor_store::{SessionId, SessionStore};
+use fusor_supervisor::reconcile::ReconcileReport;
 use fusor_supervisor::{RunEnd, RunReport, Supervisor};
 use futures::{Stream, StreamExt};
 use ratatui::backend::{Backend, ClearType, CrosstermBackend};
@@ -45,6 +47,7 @@ pub use crate::chat_inbox::{ChatInbox, Steering, UserInput};
 use crate::editor::{History, history_path};
 use crate::panel::Watcher;
 use crate::render::{LIVE_HEIGHT, draw_lines, prompt_fits, render, row_lines, status_height};
+pub use crate::resume::Resumed;
 use crate::status::Status;
 
 /// The approval requests the session sends, each with its answer's sender.
@@ -63,6 +66,8 @@ pub struct TuiText {
     pub cost: fn(&SessionStore, &SessionId, &PriceTable) -> String,
     /// Where code goes, per provider, for the lead's model and the sidekicks', as `-p` says it.
     pub destinations: fn(&ModelRef, Option<&ModelRef>) -> String,
+    /// What reconcile did, one line per session (Ruling T16).
+    pub reconcile_notes: fn(&ReconcileReport) -> Vec<String>,
 }
 
 /// Everything the chat needs, built by `fusor-code`'s launch.
@@ -81,6 +86,8 @@ pub struct TuiLaunch {
     /// The cache tier a model gets, as launch resolves it; a `/model` switch takes the new
     /// model's.
     pub cache_tier: CacheTier,
+    /// The session to continue, which `deps.session` holds reopened; `None` starts one.
+    pub resume: Option<Resumed>,
 }
 
 /// Resolves a model's cache tier from the settings, as launch does.
@@ -95,6 +102,8 @@ pub struct ChatEnd {
     pub report: Option<RunReport>,
     /// `/clear` ended it: `fusor` starts a new session (Ruling T12).
     pub clear: bool,
+    /// The person asked for `/resume`: `fusor` opens the picker next.
+    pub resume: bool,
 }
 
 /// Runs the chat on this process's terminal until the person quits or the session ends,
@@ -105,6 +114,7 @@ pub async fn run(launch: TuiLaunch) -> ChatEnd {
         code,
         report: None,
         clear: false,
+        resume: false,
     };
     if let Err(e) = enter() {
         eprintln!("fusor: cannot set up the terminal: {e}");
@@ -135,6 +145,7 @@ pub async fn run(launch: TuiLaunch) -> ChatEnd {
         code: ended.code,
         report: ended.report,
         clear: ended.cleared,
+        resume: ended.resume,
     }
 }
 
@@ -148,7 +159,7 @@ pub fn restore_terminal() {
     leave(true);
 }
 
-fn enter() -> std::io::Result<()> {
+pub(crate) fn enter() -> std::io::Result<()> {
     crossterm::terminal::enable_raw_mode()?;
     ACTIVE.store(true, Ordering::SeqCst);
     // A paste arrives as one event, so its newlines do not each send a message.
@@ -161,7 +172,7 @@ fn enter() -> std::io::Result<()> {
     Ok(())
 }
 
-fn leave(newline: bool) {
+pub(crate) fn leave(newline: bool) {
     if ACTIVE.swap(false, Ordering::SeqCst) {
         let _ = crossterm::terminal::disable_raw_mode();
         let mut out = std::io::stdout();
@@ -199,6 +210,8 @@ struct Ended {
     report: Option<RunReport>,
     /// `/clear` ended the session.
     cleared: bool,
+    /// The person asked for `/resume`.
+    resume: bool,
 }
 
 /// A running chat: the app, its terminal and the session task.
@@ -237,6 +250,7 @@ impl<B: Backend> Chat<B> {
             sidekick,
             text,
             cache_tier,
+            resume,
         } = launch;
         let (tx, live) = mpsc::unbounded_channel();
         deps.live = Some(tx.clone());
@@ -288,9 +302,47 @@ impl<B: Backend> Chat<B> {
         );
         let mut app = app;
         app.delegating = delegating;
-        let mut session = Session::new(deps, cfg).map_err(|e| {
+        // A resumed session's earlier conversation goes into the scrollback first.
+        if let (Some(r), Some(created)) = (&resume, &deps.session) {
+            let id = *created.id();
+            let log = deps
+                .store
+                .read_log(&id)
+                .map_err(|e| (1, format!("session {id}: {e}")))?;
+            let scanner = deps
+                .scanner
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(fusor_secrets::Scanner::empty);
+            app.transcript
+                .aside(resume::transcript_tail(&log, &deps.cwd, &scanner));
+            // The status line goes on from where the session was.
+            app.status.context = resume::last_context(&log);
+            for line in resume::resume_notes(&id, r.reconciled.as_ref(), text.reconcile_notes) {
+                app.transcript.note(&scanner.redact(&line).text);
+            }
+            // Without a supervisor nothing here resolves a landing still held: said, not
+            // hidden.
+            if sup.is_none() {
+                for line in landings::held_notes(&deps.store, &id) {
+                    app.transcript.note(&scanner.redact(&line).text);
+                }
+            }
+            app.transcript.note(&format!(
+                "resumed session {} · the lead has its full history",
+                id.tag()
+            ));
+            if let Some(note) = resume::cwd_note(&created.meta().cwd, &deps.cwd, &scanner) {
+                app.transcript.note(&note);
+            }
+        }
+        let made = match resume {
+            Some(_) => Session::resume(deps, cfg),
+            None => Session::new(deps, cfg),
+        };
+        let mut session = made.map_err(|e| {
             let code = match e {
-                SessionError::Price(_) => 2,
+                SessionError::Price(_) | SessionError::ProviderMismatch { .. } => 2,
                 SessionError::Store(_) => 1,
             };
             (code, e.to_string())
@@ -573,6 +625,7 @@ impl<B: Backend> Chat<B> {
             quit,
             report: None,
             cleared: self.app.cleared,
+            resume: self.app.resume,
         }
     }
 }

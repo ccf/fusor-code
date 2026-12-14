@@ -67,6 +67,8 @@ pub struct App {
     history: History,
     /// A quit was sent: the session ends at its next stop.
     pub quitting: bool,
+    /// The quit was `/resume`: the picker opens once the session has ended.
+    pub resume: bool,
     /// The status line's facts: model, context, spend, mode, delegation and sandbox.
     pub status: Status,
     /// What the slash commands act on, once the session exists.
@@ -123,6 +125,7 @@ impl App {
             quit_armed: false,
             history,
             quitting: false,
+            resume: false,
             status,
             ctl: None,
             cleared: false,

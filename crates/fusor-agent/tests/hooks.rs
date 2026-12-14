@@ -1019,7 +1019,7 @@ async fn final_tool_ends_run_as_reported_when_inbox_closes() {
     );
     // The report's result is still logged, so history holds no dangling call.
     let answered = evs.iter().any(|ev| {
-        matches!(ev, LogEvent::HistoryMessage { message }
+        matches!(ev, LogEvent::HistoryMessage { message, .. }
             if results(message) == vec![("rep1".to_owned(), "report received".to_owned(), false)])
     });
     assert!(answered);
@@ -1593,7 +1593,7 @@ fn undelivered(store: &SessionStore, id: &SessionId, needle: &str) -> (Vec<Strin
             LogEvent::UndeliveredEvents { events } => {
                 texts.extend(events.into_iter().map(|e| e.text));
             }
-            LogEvent::HistoryMessage { message } => {
+            LogEvent::HistoryMessage { message, .. } => {
                 sent |= message.content.iter().any(|b| *b == text(needle));
             }
             _ => {}
@@ -1627,7 +1627,7 @@ async fn deadline_without_a_resume_interrupts_and_logs_events_undelivered() {
     assert!(!sent, "an event no request carried is not logged as sent");
     // The tool results are still logged, so history holds no dangling call.
     let answered = events(&e.store, s.id()).iter().any(
-        |ev| matches!(ev, LogEvent::HistoryMessage { message } if results(message).len() == 1),
+        |ev| matches!(ev, LogEvent::HistoryMessage { message, .. } if results(message).len() == 1),
     );
     assert!(answered);
 }
@@ -2220,7 +2220,7 @@ async fn user_typed_message_without_a_known_value_is_never_redacted() {
     let logged: Vec<Message> = events(&e.store, s.id())
         .into_iter()
         .filter_map(|ev| match ev {
-            LogEvent::HistoryMessage { message } => Some(message),
+            LogEvent::HistoryMessage { message, .. } => Some(message),
             _ => None,
         })
         .collect();

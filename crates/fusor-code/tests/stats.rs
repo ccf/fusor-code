@@ -1086,6 +1086,50 @@ fn stats_rows_are_per_provider_model() {
     assert!(text.contains("Prices as of 2026-11-11"), "{text}");
 }
 
+#[test]
+fn stats_count_a_resumed_session_at_the_model_it_resumed_with() {
+    // A lead started on Anthropic and resumed on OpenAI: its later turns are OpenAI's.
+    let env = Env::new();
+    let store = SessionStore::open(&env.fusor_dir()).unwrap();
+    let t0: DateTime<Utc> = "2026-11-01T10:00:00Z".parse().unwrap();
+    let at = |s: i64| t0 + Duration::seconds(s);
+    let meta = meta_for("claude-opus-5-5", None, t0);
+    let (lead, lock) = store.create_session(&meta).unwrap();
+    drop(lock);
+    let lead = lead.to_string();
+    write_records(
+        &env,
+        &lead,
+        &meta,
+        vec![
+            priced(at(10), "claude-opus-5-5", "0.010"),
+            (
+                at(20),
+                LogEvent::SessionResumed {
+                    model: ModelRef {
+                        provider: ProviderId::OpenAi,
+                        model: "gpt-6-luna".into(),
+                    },
+                    fusor_version: "0.0.1".into(),
+                },
+            ),
+            priced(at(30), "gpt-6-luna", "0.002"),
+        ],
+    );
+    let v = stats_of(&env, &lead);
+    let models: Vec<&str> = v["models"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        models,
+        ["anthropic:claude-opus-5-5", "openai:gpt-6-luna"],
+        "{v:#}"
+    );
+}
+
 // ---- compaction (plan 3, Task 7) ----
 
 /// A completed model turn whose request carried `messages` messages and cost `cost`.
@@ -1320,6 +1364,7 @@ fn edit_call(
                 id: id.into(),
                 content: if is_error { "failed" } else { "ok" }.into(),
                 pointer: None,
+                pointer_source: None,
                 is_error,
                 duration_ms: 1,
             },
@@ -1450,6 +1495,7 @@ fn stats_do_not_count_refused_edits() {
                 id,
                 content: content.into(),
                 pointer: None,
+                pointer_source: None,
                 is_error,
                 duration_ms: 1,
             },
