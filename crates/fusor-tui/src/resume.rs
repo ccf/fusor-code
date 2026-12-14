@@ -64,6 +64,7 @@ pub fn last_context(records: &[LogRecord]) -> Option<u64> {
 pub fn transcript_tail(records: &[LogRecord], cwd: &Path, scanner: &Scanner) -> Vec<Row> {
     let mut t = Transcript::default();
     let mut tools = ToolRows::default();
+    let legacy_first = legacy_first_user(records);
     // As `rebuild_requests` reads it: the next turn after `CompactionStarted` with one more
     // message than it summarized is the summary.
     let mut compacting: Option<u32> = None;
@@ -71,7 +72,7 @@ pub fn transcript_tail(records: &[LogRecord], cwd: &Path, scanner: &Scanner) -> 
         match &record.event {
             LogEvent::HistoryMessage { .. } => {
                 compacting = None;
-                for text in user_text(&record.event) {
+                for text in user_text(record, legacy_first) {
                     t.user(&scanner.redact(text).text);
                 }
             }
@@ -192,10 +193,52 @@ fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// The person's text in a history message. In older logs, keep every user text
-/// block except recorded instruction placements. Any tag could be a paste.
-fn user_text(event: &LogEvent) -> impl Iterator<Item = &str> {
-    let (content, placed, typed) = match event {
+/// Only a log with no recorded origins can use the old first-message layout.
+/// A later turn may have been written by a newer version after a resume.
+fn legacy_first_user(log: &[LogRecord]) -> Option<u64> {
+    let mut first = None;
+    for record in log {
+        if let LogEvent::HistoryMessage {
+            message,
+            instructions,
+            typed,
+        } = &record.event
+        {
+            // Before `typed`, an empty placements list said nothing about the environment.
+            if typed.is_some() || instructions.as_ref().is_some_and(|p| !p.is_empty()) {
+                return None;
+            }
+            if message.role == Role::User {
+                first.get_or_insert(record.seq);
+            }
+        }
+    }
+    first
+}
+
+/// The runtime tags and closing-tag check used before origins were logged.
+fn legacy_runtime_block(text: &str) -> bool {
+    const TAGS: [&str; 6] = [
+        "environment",
+        "instructions",
+        "fusor_event",
+        "fusor_summary",
+        "fusor_plan",
+        "untrusted-data",
+    ];
+    let Some(rest) = text.strip_prefix('<') else {
+        return false;
+    };
+    let name = rest
+        .split(|c: char| c == '>' || c.is_whitespace())
+        .next()
+        .unwrap_or_default();
+    TAGS.contains(&name) && text.trim_end().contains(&format!("</{name}"))
+}
+
+/// The person's text in a history message.
+fn user_text(record: &LogRecord, legacy_first: Option<u64>) -> impl Iterator<Item = &str> {
+    let (content, placed, typed) = match &record.event {
         LogEvent::HistoryMessage {
             message,
             instructions,
@@ -207,7 +250,13 @@ fn user_text(event: &LogEvent) -> impl Iterator<Item = &str> {
         ),
         _ => (&[][..], &[][..], None),
     };
-    content.iter().enumerate().filter_map(move |(i, block)| {
+    // The first message ended with the prompt, which could itself be a pasted tag.
+    let blocks = content.iter().enumerate().skip_while(move |(i, block)| {
+        legacy_first == Some(record.seq)
+            && matches!(content.get(i + 1), Some(ContentBlock::Text { .. }))
+            && matches!(block, ContentBlock::Text { text, .. } if legacy_runtime_block(text))
+    });
+    blocks.filter_map(move |(i, block)| {
         if placed.iter().any(|p| p.block == i) || typed.is_some_and(|t| !t.contains(&i)) {
             return None;
         }
@@ -219,7 +268,8 @@ fn user_text(event: &LogEvent) -> impl Iterator<Item = &str> {
 }
 
 fn first_prompt(log: &[LogRecord]) -> Option<&str> {
-    log.iter().flat_map(|r| user_text(&r.event)).next()
+    let legacy_first = legacy_first_user(log);
+    log.iter().flat_map(|r| user_text(r, legacy_first)).next()
 }
 
 /// The lead sessions started in the project at `root`, newest first, each with its first

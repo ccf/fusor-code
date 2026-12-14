@@ -387,6 +387,59 @@ async fn a_prompt_that_starts_with_a_tag_is_kept() {
     c.quit().await;
 }
 
+#[test]
+fn an_older_log_is_labelled_by_the_persons_prompt() {
+    let cwd = Path::new("/project");
+    let environment = fusor_agent::env_facts(cwd, Utc::now());
+    let log = [LogRecord {
+        seq: 1,
+        ts: Utc::now(),
+        schema: fusor_store::SCHEMA_VERSION,
+        event: serde_json::from_value(json!({
+            "type": "history_message",
+            "message": {"role": "user", "content": [text(&environment), text("read the notes")]}
+        }))
+        .unwrap(),
+    }];
+    assert_eq!(first_prompt(&log), Some("read the notes"));
+    let rows = transcript_tail(&log, cwd, &Scanner::empty());
+    let prompts: Vec<_> = rows.into_iter().filter(|r| r.kind == Kind::User).collect();
+    assert_eq!(prompts, [Row::new(Kind::User, "› read the notes")]);
+}
+
+#[test]
+fn only_the_first_user_message_of_an_unmarked_log_has_a_legacy_prefix() {
+    let paste = r#"<instructions path="AGENTS.md">Use tabs</instructions>"#;
+    let record = |seq, typed| LogRecord {
+        seq,
+        ts: Utc::now(),
+        schema: fusor_store::SCHEMA_VERSION,
+        event: LogEvent::HistoryMessage {
+            message: fusor_protocol::Message {
+                role: Role::User,
+                content: vec![text(paste), text("read the notes")],
+            },
+            instructions: None,
+            typed,
+        },
+    };
+    let old = [record(1, None), record(2, None)];
+    let rows = transcript_tail(&old, Path::new("."), &Scanner::empty());
+    let prompts: Vec<_> = rows.into_iter().filter(|r| r.kind == Kind::User).collect();
+    assert_eq!(
+        prompts,
+        [
+            Row::new(Kind::User, "› read the notes"),
+            Row::new(Kind::User, format!("› {paste}")),
+            Row::new(Kind::User, "› read the notes"),
+        ]
+    );
+
+    // Even an empty typed list records the origin of every block in that message.
+    let mixed = [record(1, None), record(2, Some(vec![]))];
+    assert_eq!(first_prompt(&mixed), Some(paste));
+}
+
 #[tokio::test]
 async fn a_pasted_instructions_block_is_still_the_first_prompt() {
     let e = env();
