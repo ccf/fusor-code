@@ -9,7 +9,7 @@
 > - **Routing** is rules only. A rule matches a protected directory itself, any path component and any ASCII case. The lead's override of the router's advice is journalled and shown in the task panel.
 > - **Failed attempts** are priced at the model that made them, including after a model switch.
 >
-> **Known and not fixed:** no live provider call has been made by the test suite (the OpenRouter smoke test is ignored by default); the retired-model table is unverified; at Max, a task touching more than 8 files gets routing advice to keep it with the lead, which the lead can override with a reason; it is not an enforced limit.
+> **Known and not fixed:** no live provider call has been made by the test suite (the OpenRouter smoke test is ignored by default); at Max, a task touching more than 8 files gets routing advice to keep it with the lead, which the lead can override with a reason; it is not an enforced limit.
 
 > **Execution:** each task is one branch and one pull request from an up-to-date `main`, built by one agent with one review and one fix round. Steps use checkbox (`- [ ]`) syntax, and every assertion written as a comment in a test sketch becomes a real `assert!`. Step 4 of every task also runs `cargo build --workspace --tests`, so a new field or variant that breaks a struct literal in another crate fails that task, not CI. Several test-name filters go after `--` (`cargo test -p <crate> -- a b c`). The tree builds and passes after every task: no task consumes what a later task produces.
 

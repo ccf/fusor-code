@@ -100,6 +100,31 @@ fn claude_ids_map_to_openrouter_slugs() {
 }
 
 #[test]
+fn every_family_of_retired_model_has_a_replacement() {
+    for (old, new) in [
+        ("claude-1.3", "claude-sonnet-5-5"),
+        ("claude-instant-1.1", "claude-haiku-5-5"),
+        ("claude-3-haiku-20240307", "claude-haiku-5-5"),
+        ("claude-3-5-haiku-20241022", "claude-haiku-5-5"),
+        ("claude-3-7-sonnet-20250219", "claude-sonnet-5-5"),
+        ("claude-sonnet-4-20250514", "claude-sonnet-5-5"),
+        ("claude-sonnet-4-5-20250929", "claude-sonnet-5-5"),
+        ("claude-opus-4-20250514", "claude-opus-5-5"),
+        ("claude-opus-4-1-20250805", "claude-opus-5-5"),
+        ("anthropic:claude-opus-4-1-20250805", "claude-opus-5-5"),
+    ] {
+        assert_eq!(retired_replacement(old, &[]).as_deref(), Some(new), "{old}");
+    }
+    // Every replacement is itself a current model, never another retired one.
+    for (_, new) in RETIRED {
+        assert!(
+            RETIRED.iter().all(|(old, _)| old != new),
+            "{new} is retired"
+        );
+    }
+}
+
+#[test]
 fn retired_models_name_a_replacement() {
     assert!(!RETIRED.is_empty());
     for (old, new) in RETIRED {
