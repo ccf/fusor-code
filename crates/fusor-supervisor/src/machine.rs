@@ -130,8 +130,8 @@ pub enum Event {
 }
 
 /// The events of rows that later plans own; the supervisor never emits them yet
-/// (Ruling 36). Setup is plan 4's, the review queue's answers are M2's and `Restart` is
-/// plan 5's resume. Waiting and the pause are emitted since plan 3.
+/// (Ruling 36). The review queue's answers are M2's. Waiting and the pause are emitted
+/// since plan 3, and Restart since plan 5.
 pub const DORMANT: &[Event] = &[
     Event::SetupNeeded,
     Event::SetupDone,
@@ -139,7 +139,6 @@ pub const DORMANT: &[Event] = &[
     Event::UserAnswered,
     Event::UserCancelled,
     Event::UserAbandoned,
-    Event::Restart,
 ];
 
 /// The step's counters, shared by every task on the step (Ruling 57).
@@ -191,6 +190,25 @@ pub struct Cx {
 }
 
 impl Cx {
+    /// The context carried forward by a recorded move, live or replayed. An orphan
+    /// parked while Waiting still needs the state it was waiting to return to.
+    pub(crate) fn moved(&mut self, from: TaskState, to: TaskState, event: Option<Event>) {
+        use TaskState::{LeadDecision, Parked, Waiting};
+        if matches!(to, Parked | Waiting) && !matches!(from, Parked | Waiting) {
+            self.saved = Some(from);
+        }
+        if to != Parked || from != Parked {
+            self.parked_by_hazard = to == Parked && event == Some(Event::Hazard);
+        }
+        // Returning to an unanswered decision preserves which actions are valid.
+        if to == LeadDecision
+            && from != to
+            && !(matches!(from, Parked | Waiting) && self.saved == Some(LeadDecision))
+        {
+            self.entered_by = event;
+        }
+    }
+
     /// An attended task of `kind` with nothing saved.
     pub const fn new(kind: TaskKind) -> Cx {
         Cx {

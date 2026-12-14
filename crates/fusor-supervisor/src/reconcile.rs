@@ -122,6 +122,18 @@ impl ReconcileReport {
     pub fn session(&self, id: &str) -> Option<&SessionReconciled> {
         self.sessions.iter().find(|s| s.session == id)
     }
+
+    /// Failures during this session's recovery, or the error that prevented it
+    /// from being read or locked in the first place.
+    pub fn session_error(&self, id: &str) -> Option<String> {
+        if let Some(s) = self.session(id) {
+            return (!s.errors.is_empty()).then(|| s.errors.join("; "));
+        }
+        self.errors
+            .iter()
+            .find(|(session, _)| session == id)
+            .map(|(_, error)| error.clone())
+    }
 }
 
 /// Reconciles every lead session of `user`'s repo whose live lock is free (Ruling 38), as
@@ -297,7 +309,7 @@ fn pins_left(h: &HarnessRepo, session: &str) -> bool {
 }
 
 /// The start of reconcile's own `Reconciled` record, and of its errors.
-const RECONCILE: &str = "reconcile: ";
+pub(crate) const RECONCILE: &str = "reconcile: ";
 const ERRORS: &str = "; errors: ";
 
 fn canonical(p: &Path) -> PathBuf {
@@ -439,6 +451,28 @@ impl Session<'_> {
                 .push(format!("the cgroup removal task failed: {e}")),
         }
         killed?;
+        // Cleanup can journal process and landing records before the first
+        // Orphaned move. Mark the boundary while the old tail is still intact.
+        let tasks = fold_tasks(&entries);
+        if tasks.values().any(|t| {
+            matches!(
+                t.state,
+                TaskState::Running
+                    | TaskState::Gates
+                    | TaskState::Takeover
+                    | TaskState::TakeoverGates
+            )
+        }) {
+            self.journal(&JournalEntry::ReconcileStarted)?;
+        }
+        for l in rep.killed.iter().chain(rep.spared.iter()) {
+            self.journal(&JournalEntry::ProcessLeftover {
+                task: l.task,
+                pid: l.pid,
+                cmd: l.cmd.clone(),
+                marked: l.marked,
+            })?;
+        }
         // 2. Landing and revert intents.
         let landings = Landings::open(
             self.store.clone(),
@@ -470,7 +504,6 @@ impl Session<'_> {
         drop(markers);
         self.drop_refs(&interrupted, rep);
         // 4. Orphans, and 5. the merge queue.
-        let tasks = fold_tasks(&self.entries()?);
         for (id, t) in &tasks {
             if t.state.is_terminal() || matches!(t.state, TaskState::MergeQueue | TaskState::Parked)
             {
@@ -593,7 +626,7 @@ impl Session<'_> {
 
     /// Kills every process marked for the session, and every member of `alone` (cgroups
     /// whose markers could not be reopened), then reports what is left in its task and gate
-    /// run directories, journalling each as `ProcessLeftover`.
+    /// run directories for the caller to journal as `ProcessLeftover`.
     async fn kill(
         &self,
         markers: &Arc<Vec<TaskMark>>,
@@ -704,14 +737,6 @@ impl Session<'_> {
         // may be a task's: this Fusor's tree says nothing about a crashed session's orphans,
         // and nothing here parks or refuses on them.
         rep.unreadable = unreadable;
-        for l in rep.killed.iter().chain(rep.spared.iter()) {
-            self.journal(&JournalEntry::ProcessLeftover {
-                task: l.task,
-                pid: l.pid,
-                cmd: l.cmd.clone(),
-                marked: l.marked,
-            })?;
-        }
         Ok(())
     }
 
@@ -869,6 +894,7 @@ impl Session<'_> {
             to: step.to,
             event: format!("{:?}", Event::Orphaned),
             attempt: t.attempt,
+            elapsed: None,
         })?;
         self.journal(&JournalEntry::Parked {
             task: id,

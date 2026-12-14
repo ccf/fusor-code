@@ -2098,6 +2098,7 @@ impl Pending<'_> {
             to,
             event: event.to_owned(),
             attempt,
+            elapsed: None,
         })
     }
 

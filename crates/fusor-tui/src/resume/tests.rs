@@ -201,7 +201,7 @@ async fn resume_shows_the_changed_working_directory() {
 }
 
 #[tokio::test]
-async fn resume_with_tasks_reports_them_parked() {
+async fn resume_without_a_supervisor_reports_tasks_left_parked() {
     let e = env();
     let id = one_exchange(&e, "done").await;
     let report = ReconcileReport {
@@ -223,14 +223,49 @@ async fn resume_with_tasks_reports_them_parked() {
     c.draw().unwrap();
     let lines = c.committed();
     assert!(has(&lines, "parked t1, t2"), "{}", c.screen());
-    assert!(
-        has(
-            &lines,
-            "2 delegated tasks of this session were parked; this build does not restart them"
-        ),
-        "{}",
-        c.screen()
-    );
+    assert!(has(&lines, "delegation is off"), "{}", c.screen());
+    assert!(has(&lines, "2 tasks remain parked"), "{}", c.screen());
+    assert!(!has(&lines, "this build does not restart"));
+    c.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_lists_a_task_that_remains_parked_with_its_reason() {
+    use crate::panel::tests::{brief, delegate, delegating, delegating_at, fixture};
+    use fusor_protocol::task::{TaskKind, TaskState};
+
+    let fx = fixture();
+    let mut script = delegate(&brief(TaskKind::Query, "read the docs", &[]));
+    script.push(end("looking"));
+    let lead = Arc::new(FakeProvider::new(script));
+    let sidekick = Arc::new(fusor_agent::HeldProvider::new(vec![end("still looking")]));
+    let (l, sup) = delegating(&fx, lead, sidekick, None).await;
+    let mut c = chat(l);
+    c.send("look up the docs");
+    c.pump_until(|c| !c.app.busy && sup.task_state(TaskId(1)) == Some(TaskState::Running))
+        .await;
+    sup.end_run(fusor_supervisor::RunEnd::Limit).await;
+    let id = c.quit().await.id;
+    drop(sup);
+    // A sidekick can still be finishing its cancellation after the chat has closed.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while fx.store.lock_session(&id).unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let fake = Arc::new(FakeProvider::default());
+    let (l, _) = delegating_at(&fx, fake.clone(), fake, None, Some(id)).await;
+    let mut c = chat(l);
+    c.draw().unwrap();
+    assert!(c.live_region().contains("read the docs"), "{}", c.screen());
+    c.poll_tasks();
+    c.draw().unwrap();
+    let lines = c.committed().join("\n");
+    assert!(lines.contains("t1 remains parked (run_limit)"), "{lines}");
+    assert_eq!(lines.matches("run_limit").count(), 1, "{lines}");
     c.quit().await;
 }
 

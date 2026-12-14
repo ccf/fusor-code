@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::time::Duration;
 
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -272,6 +273,10 @@ pub enum JournalEntry {
         to: TaskState,
         event: String,
         attempt: u8,
+        /// Cumulative time on the step or takeover clock for `from`.
+        /// Absent for unclocked states, synthetic moves and older journals.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elapsed: Option<Duration>,
     },
     TaskResult {
         task: TaskId,
@@ -280,6 +285,12 @@ pub enum JournalEntry {
     StepSpend {
         step: StepId,
         usd: Decimal,
+    },
+    /// The actual increments, after applying the session and wall-clock caps.
+    StepRaised {
+        step: StepId,
+        usd: Decimal,
+        secs: u64,
     },
     /// `exec_key` is set only on merge-time approvals.
     Approval {
@@ -388,6 +399,9 @@ pub enum JournalEntry {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         requested: bool,
     },
+    /// Before recovery writes anything to a session with open task clocks.
+    /// The preceding record is the last evidence of work before the crash.
+    ReconcileStarted,
     ProcessLeftover {
         task: Option<TaskId>,
         pid: i32,

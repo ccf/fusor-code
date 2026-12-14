@@ -474,6 +474,16 @@ pub(crate) async fn delegating(
     sidekick: Arc<dyn Provider>,
     sup_scanner: Option<Arc<Scanner>>,
 ) -> (TuiLaunch, Arc<Supervisor>) {
+    delegating_at(fx, lead, sidekick, sup_scanner, None).await
+}
+
+pub(crate) async fn delegating_at(
+    fx: &Fx,
+    lead: Arc<dyn Provider>,
+    sidekick: Arc<dyn Provider>,
+    sup_scanner: Option<Arc<Scanner>>,
+    resume: Option<SessionId>,
+) -> (TuiLaunch, Arc<Supervisor>) {
     let router: Arc<dyn Provider> = Arc::new(Router { lead, sidekick });
     let mut policy = Policy::new(
         PermissionMode::Default,
@@ -493,7 +503,10 @@ pub(crate) async fn delegating(
         .unwrap(),
     );
     let meta = lead_cfg(true).meta(&fx.user, &fx.user, false, Utc::now(), AgentRole::Lead, None);
-    let lead_session = CreatedSession::lead(&fx.store, meta).unwrap();
+    let lead_session = match resume {
+        Some(id) => CreatedSession::reopen(&fx.store, &id).unwrap(),
+        None => CreatedSession::lead(&fx.store, meta).unwrap(),
+    };
     let (approver, requests) = ChannelApprover::new();
     let approver: Arc<dyn fusor_agent::Approver> = Arc::new(approver);
     let overlay = Arc::new(PolicyOverlay::new());
@@ -562,7 +575,11 @@ pub(crate) async fn delegating(
             .unwrap(),
         ),
     };
-    let (sup, inbox) = Supervisor::start(d).await.unwrap();
+    let (sup, inbox) = match resume {
+        Some(id) => Supervisor::resume(d, &fx.store.read_journal(&id).unwrap()).await,
+        None => Supervisor::start(d).await,
+    }
+    .unwrap();
     let deps = SessionDeps {
         provider: router,
         tools: sup
@@ -605,7 +622,7 @@ pub(crate) async fn delegating(
         sidekick: None,
         text: crate::tests::test_text(),
         cache_tier: Arc::new(|_| fusor_protocol::CacheTtl::OneHour),
-        resume: None,
+        resume: resume.map(|_| crate::Resumed::default()),
     };
     (l, sup)
 }

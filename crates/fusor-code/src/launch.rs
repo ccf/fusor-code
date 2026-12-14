@@ -95,7 +95,8 @@ pub(crate) async fn prepare(args: &RunArgs, kind: LaunchMode) -> Result<Launch, 
 }
 
 /// [`prepare`] for the interactive session that continues the lead session `id`, which must
-/// have been started in this folder. It is reopened once reconcile has settled it.
+/// have been started in this folder. Once reconcile has settled it, its supervisor can
+/// pick up the tasks and landings recorded in its journal.
 pub(crate) async fn prepare_resumed(args: &RunArgs, id: SessionId) -> Result<Launch, u8> {
     prepare_resuming(Process::here()?, args, LaunchMode::Interactive, Some(id)).await
 }
@@ -632,7 +633,8 @@ async fn prepare_resuming(
 }
 
 /// Carry forward the same costs as /cost while holding the lead lock, before
-/// starting a supervisor or writing anything to the conversation.
+/// starting a supervisor or writing anything to the conversation, so no resumed task can
+/// spend against the session ceiling before it is counted.
 pub(crate) fn reopen(
     store: &SessionStore,
     id: &SessionId,
@@ -1175,15 +1177,30 @@ mod tests {
 
     #[tokio::test]
     async fn resumed_session_counts_earlier_spend_against_the_budget() {
+        check_resumed_budget(args(&["--trust", "--no-delegate", "--max-budget-usd", "1"])).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resumed_delegating_session_counts_earlier_spend_once() {
+        check_resumed_budget(args(&["--trust", "--max-budget-usd", "1"])).await;
+    }
+
+    async fn check_resumed_budget(args: RunArgs) {
         use fusor_agent::{FakeProvider, Session, TurnOutcome};
 
         let f = Fixture::new();
-        let args = args(&["--trust", "--no-delegate", "--max-budget-usd", "1"]);
         let kind = LaunchMode::Interactive;
         let (_, id, _) = billed_session(&f).await;
         let mut launch = prepare_resuming(f.process(), &args, kind, Some(id))
             .await
             .unwrap();
+        assert_eq!(
+            launch.sup.is_some(),
+            !args.no_delegate,
+            "{}",
+            launch.delegation
+        );
+        assert_eq!(launch.meter.spent(), rust_decimal::Decimal::ONE);
         let fake = Arc::new(FakeProvider::default());
         launch.deps.provider = fake.clone();
         let mut session = Session::resume(launch.deps, launch.cfg).unwrap();
@@ -1254,6 +1271,64 @@ mod tests {
             .unwrap();
         assert_eq!(ask.await.unwrap().answer, fusor_agent::Answer::Yes);
         assert_eq!(sup.lead_asks_for_tests(), 0, "the answer ends it");
+    }
+
+    /// A delegating session resumed with its tasks' journal takes the same launch as a fresh
+    /// one: this launch's level, and the lead asking through the supervisor's lead approver.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resumed_delegating_session_gets_the_level_and_the_lead_approver() {
+        let f = Fixture::new();
+        let kind = LaunchMode::Interactive;
+        let (store, id) = {
+            let launch = prepare_in(f.process(), &args(&["--trust"]), kind)
+                .await
+                .unwrap();
+            assert!(launch.sup.is_some(), "{}", launch.delegation);
+            launch.cancel.cancel();
+            (
+                launch.store.clone(),
+                *launch.deps.session.as_ref().unwrap().id(),
+            )
+        };
+        assert!(!store.read_journal(&id).unwrap().is_empty());
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while store.lock_session(&id).unwrap().is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the first launch let go of the lead");
+        let argv = args(&["--trust", "--level", "max"]);
+        let mut launch = prepare_resuming(f.process(), &argv, kind, Some(id))
+            .await
+            .unwrap();
+        assert!(launch.resumed);
+        let sup = launch.sup.clone().expect("the resumed run delegates");
+        assert_eq!(launch.profile, "opus-haiku@2/max");
+        assert_eq!(launch.cfg.effort, Effort::High);
+        let approver = launch.deps.approver.clone();
+        let ask = tokio::spawn(async move {
+            approver
+                .ask(ApprovalRequest {
+                    tool: "Bash".into(),
+                    input: serde_json::json!({"command": "cargo test"}),
+                    cwd: std::path::PathBuf::from("/"),
+                    reason: "asks".into(),
+                    asker: fusor_agent::Asker::Lead,
+                    class: fusor_protocol::AskClass::Person,
+                })
+                .await
+        });
+        let requests = launch.requests.as_mut().unwrap();
+        let (_, answer) = requests.recv().await.expect("the person gets the ask");
+        assert_eq!(sup.lead_asks_for_tests(), 1, "the ask is pending");
+        answer
+            .send(Answered {
+                answer: fusor_agent::Answer::Yes,
+                source: fusor_protocol::journal::AnswerSource::User,
+            })
+            .unwrap();
+        assert_eq!(ask.await.unwrap().answer, fusor_agent::Answer::Yes);
     }
 
     #[tokio::test(flavor = "multi_thread")]

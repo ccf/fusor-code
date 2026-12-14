@@ -615,7 +615,7 @@ impl Supervisor {
                 let waiting = st
                     .tasks
                     .values()
-                    .any(|t| t.state == TaskState::MergeQueue && !t.merge_deferred);
+                    .any(|t| t.queue_entry.is_some() && !t.merge_deferred);
                 if st.stopped.is_some() || (!waiting && st.queue.merging.is_none()) {
                     return;
                 }

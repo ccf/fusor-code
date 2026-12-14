@@ -82,6 +82,11 @@ impl StepClock {
         self.lock().extra += d;
     }
 
+    /// Bank a completed interval from the journal without starting the clock.
+    pub(crate) fn add_elapsed(&self, d: Duration) {
+        self.lock().banked += d;
+    }
+
     /// Whether the budget is spent.
     pub fn expired(&self) -> bool {
         self.remaining().is_zero()

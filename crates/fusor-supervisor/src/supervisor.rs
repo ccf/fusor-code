@@ -40,7 +40,7 @@ use fusor_provider::pricing::PriceTable;
 use fusor_provider::retry::{Clock, RetryPolicy};
 use fusor_provider::{MissingProvider, Provider, Providers};
 use fusor_secrets::Scanner;
-use fusor_store::SessionStore;
+use fusor_store::{JournalRecord, SessionStore};
 use fusor_tools::envelope::{Cursor, Nonces, PAGE_RESERVE, page, page_cap, untrusted};
 use fusor_tools::reap::{self, TaskMark};
 use fusor_tools::task_env::sidekick_env;
@@ -64,6 +64,9 @@ use crate::limits::Limits;
 use crate::machine::{self, Counters, Cx, Event, Invalid};
 use crate::packet::{self, PacketError};
 use crate::task::{StepState, Task, TaskInbox, render_brief};
+
+#[path = "resume.rs"]
+mod resume;
 
 /// The most characters one result event holds: M0's default `output.capChars`, floored as
 /// Ruling 84 says.
@@ -164,6 +167,8 @@ pub enum SupervisorError {
     Git(GitError),
     /// A journal write failed.
     Journal(String),
+    /// The journal or the session it describes could not be restored.
+    Resume(String),
     /// The policy could not be built from the policy files as they are at the start, so no
     /// baseline exists to check later changes against (Ruling 87): delegation is refused.
     Policy(String),
@@ -182,6 +187,7 @@ impl fmt::Display for SupervisorError {
             Self::Io(e) => write!(f, "{e}"),
             Self::Git(e) => write!(f, "{e}"),
             Self::Journal(e) => write!(f, "writing the journal failed: {e}"),
+            Self::Resume(e) => write!(f, "could not resume delegation: {e}"),
             Self::Policy(e) => write!(f, "the policy could not be built from its files: {e}"),
             Self::Provider(e) => write!(f, "{e}"),
         }
@@ -218,6 +224,8 @@ pub(crate) struct State {
     pub(crate) next_snapshot: u32,
     pub(crate) next_gate: u32,
     pub tasks: BTreeMap<TaskId, Task>,
+    parked_reasons: BTreeMap<TaskId, String>,
+    last_stop_reason: Option<String>,
     pub steps: BTreeMap<StepId, StepState>,
     pub(crate) events: Vec<LeadEvent>,
     pub human: Vec<String>,
@@ -443,6 +451,13 @@ impl Supervisor {
     pub async fn start(
         deps: SupervisorDeps,
     ) -> Result<(Arc<Supervisor>, Arc<dyn Inbox>), SupervisorError> {
+        Self::open(deps, None).await
+    }
+
+    async fn open(
+        deps: SupervisorDeps,
+        journal: Option<&[JournalRecord]>,
+    ) -> Result<(Arc<Supervisor>, Arc<dyn Inbox>), SupervisorError> {
         if deps.approve_exec_config && deps.attended {
             return Err(SupervisorError::UpFrontApprovalAttended);
         }
@@ -472,26 +487,31 @@ impl Supervisor {
         if !session_dir.is_dir() {
             create_private_dir(&root, root.path(), &session).map_err(SupervisorError::Io)?;
         }
-        let lock_held = LandingLock::acquire(&deps.paths.fusor_dir, &deps.user, || {})
+        let (integration_ref, branch, base, tree) = if let Some(records) = journal {
+            resume::original(&deps, records)?
+        } else {
+            let lock_held = LandingLock::acquire(&deps.paths.fusor_dir, &deps.user, || {})
+                .await
+                .map_err(SupervisorError::Io)?;
+            let (h, user) = (deps.harness.clone(), deps.user.clone());
+            let caps = deps.limits.capture;
+            let to_ref = format!("refs/fusor/snapshot/{session}/1");
+            let ignore = deps.fusorignore.clone();
+            let snap = blocking(move || {
+                let s = snapshot::take(&h, &user, &lock_held, &to_ref, caps, &ignore);
+                drop(lock_held);
+                s
+            })
             .await
-            .map_err(SupervisorError::Io)?;
-        let (h, user) = (deps.harness.clone(), deps.user.clone());
-        let caps = deps.limits.capture;
-        let to_ref = format!("refs/fusor/snapshot/{session}/1");
-        let ignore = deps.fusorignore.clone();
-        let snap = blocking(move || {
-            let s = snapshot::take(&h, &user, &lock_held, &to_ref, caps, &ignore);
-            drop(lock_held);
-            s
-        })
-        .await
-        .ok_or_else(|| SupervisorError::Io(io::Error::other("the snapshot task panicked")))?
-        .map_err(SupervisorError::Snapshot)?;
-        let integration_ref = format!("refs/fusor/integration/{session}");
-        deps.harness
-            .update_ref(&integration_ref, &snap.commit, None)
-            .map_err(SupervisorError::Git)?;
-        let branch = deps.user.branch().map_err(SupervisorError::Git)?;
+            .ok_or_else(|| SupervisorError::Io(io::Error::other("the snapshot task panicked")))?
+            .map_err(SupervisorError::Snapshot)?;
+            let integration_ref = format!("refs/fusor/integration/{session}");
+            deps.harness
+                .update_ref(&integration_ref, &snap.commit, None)
+                .map_err(SupervisorError::Git)?;
+            let branch = deps.user.branch().map_err(SupervisorError::Git)?;
+            (integration_ref, branch, snap.commit, snap.tree)
+        };
         // The baseline is built here, from the files as they are now, not from the policy
         // handed in, which an edit while start waited for the lock and the snapshot may have
         // made stale; later checks compare against these hashes (Ruling 87).
@@ -508,20 +528,22 @@ impl Supervisor {
         if base_policy != deps.base_policy {
             deps.lead_overlay.set_base(Some(base_policy.clone()));
         }
-        let init = JournalEntry::SessionInit {
-            repo: deps.user.root().to_path_buf(),
-            harness_repo: deps.harness.path().to_path_buf(),
-            integration_ref: integration_ref.clone(),
-            base: snap.commit.clone(),
-            branch: branch.clone(),
-            attended: deps.attended,
-            land: deps.land,
-            approve_exec_config: deps.approve_exec_config,
-            policy_hashes: policy_hashes.clone(),
-        };
-        deps.store
-            .journal_append(deps.lead.lock(), &init)
-            .map_err(|e| SupervisorError::Journal(e.to_string()))?;
+        if journal.is_none() {
+            let init = JournalEntry::SessionInit {
+                repo: deps.user.root().to_path_buf(),
+                harness_repo: deps.harness.path().to_path_buf(),
+                integration_ref: integration_ref.clone(),
+                base: base.clone(),
+                branch: branch.clone(),
+                attended: deps.attended,
+                land: deps.land,
+                approve_exec_config: deps.approve_exec_config,
+                policy_hashes: policy_hashes.clone(),
+            };
+            deps.store
+                .journal_append(deps.lead.lock(), &init)
+                .map_err(|e| SupervisorError::Journal(e.to_string()))?;
+        }
         let mut paths = deps.paths.clone();
         paths.tasks_dir = root.path().to_path_buf();
         // The lead's git in a task directory needs a person, whatever its own policy set
@@ -557,7 +579,7 @@ impl Supervisor {
             approve_exec_config: deps.approve_exec_config,
             land: deps.land,
             nonces: deps.nonces.clone(),
-            base: snap.commit.clone(),
+            base: base.clone(),
             cap: result_cap(),
             fusorignore: deps.fusorignore.clone(),
         };
@@ -611,12 +633,14 @@ impl Supervisor {
                 next_snapshot: 2,
                 next_gate: 1,
                 tasks: BTreeMap::new(),
+                parked_reasons: BTreeMap::new(),
+                last_stop_reason: None,
                 steps: BTreeMap::new(),
                 events: Vec::new(),
                 human: Vec::new(),
                 reminded: None,
                 stopped: None,
-                synced: (snap.commit, snap.tree),
+                synced: (base, tree),
                 noted_conflicts: HashSet::new(),
                 takeovers: BTreeMap::new(),
                 policy_hashes,
@@ -653,6 +677,9 @@ impl Supervisor {
             after_limit_wait: Mutex::new(None),
             lead: deps.lead,
         });
+        if let Some(records) = journal {
+            sup.restore(records)?;
+        }
         sup.spawn_queue();
         // The lead's cancel token is the supervisor's (Ruling 64).
         let weak = Arc::downgrade(&sup);
@@ -960,7 +987,12 @@ impl Supervisor {
         }
         let e = crate::redact::journal_entry(&self.scanner, e);
         match self.store.journal_append(self.lead.lock(), &e) {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                if let JournalEntry::Parked { task, reason } = e {
+                    st.parked_reasons.insert(task, reason);
+                }
+                Ok(())
+            }
             Err(err) => {
                 let reason = format!("writing the journal failed: {err}");
                 self.stop_locked(st, &reason);
@@ -1057,9 +1089,9 @@ impl Supervisor {
             let t = st.tasks.get(&task).ok_or(MoveError::NoTask)?;
             (t.state, t.step, t.cx, t.counters)
         };
-        let step_counters = st.steps.get(&step_id).ok_or(MoveError::NoTask)?.counters;
+        let step = st.steps.get(&step_id).ok_or(MoveError::NoTask)?;
         let mut c = Counters {
-            step: step_counters,
+            step: step.counters,
             task: task_counters,
         };
         let s = machine::next(from, &ev, &mut c, &cx, &self.limits).map_err(MoveError::Invalid)?;
@@ -1069,8 +1101,16 @@ impl Supervisor {
             to: s.to,
             event: format!("{ev:?}"),
             attempt: c.task.attempt,
+            elapsed: match from {
+                TaskState::Running | TaskState::Gates => Some(step.clock.elapsed()),
+                TaskState::Takeover | TaskState::TakeoverGates => {
+                    step.takeover.as_ref().map(|m| m.clock.elapsed())
+                }
+                _ => None,
+            },
         };
         self.append(st, &e).map_err(MoveError::Stopped)?;
+        st.parked_reasons.remove(&task);
         let t = st.tasks.get_mut(&task).ok_or(MoveError::NoTask)?;
         t.state = s.to;
         t.counters = c.task;
@@ -1081,15 +1121,7 @@ impl Supervisor {
             t.taken_over = true;
         }
         let kind = t.brief.kind;
-        if s.to == TaskState::LeadDecision {
-            t.cx.entered_by = Some(ev);
-        }
-        // Kept for the machine's rows that read `cx.parked_by_hazard` (`UserAnswered` and
-        // `Rebrief` from Parked): only a `Hazard` park sets it, and a later park is not one.
-        // No policy change takes `Hazard` any more (Ruling 87, amended 2026-11-13).
-        if s.to != TaskState::Parked || from != TaskState::Parked {
-            t.cx.parked_by_hazard = s.to == TaskState::Parked && ev == Event::Hazard;
-        }
+        t.cx.moved(from, s.to, Some(ev));
         // The sidekick slot is held only while Running (Ruling 9).
         if s.to != TaskState::Running {
             t.slot = None;
@@ -1104,10 +1136,6 @@ impl Supervisor {
         // A rebased range a lead reviewed (Task 17) describes no new work or capture.
         if matches!(s.to, TaskState::Running | TaskState::Takeover) {
             t.reviewed = None;
-        }
-        // A parked or waiting task returns to the state it left (Rulings 80 and 87).
-        if matches!(s.to, TaskState::Parked | TaskState::Waiting) && from != s.to {
-            t.cx.saved = Some(from);
         }
         // The clock runs in Running only once the task holds the sidekick slot: a task that
         // enters Running (a retry, an answer) and waits for the slot spends nothing (review
@@ -1141,7 +1169,11 @@ impl Supervisor {
     /// Running with the sidekick slot, and no sidekick on the step has an approval pending
     /// (Rulings 44 and 57).
     pub(crate) fn sync_clock(st: &State, step: StepId) {
-        let on_step = || st.tasks.values().filter(|t| t.step == step);
+        let on_step = || {
+            st.tasks
+                .values()
+                .filter(|t| t.step == step && !t.unreconciled)
+        };
         let asking = on_step().any(|t| t.asks_pending > 0);
         let runs = !asking
             && on_step().any(|t| {
@@ -1305,7 +1337,21 @@ impl Supervisor {
             brief: brief.clone(),
         };
         self.append(st, &claim).map_err(|s| s.message())?;
-        st.next_task += 1;
+        self.insert_claim(st, envelope, brief, share);
+        Ok(id)
+    }
+
+    /// The in-memory half of a claim, shared with journal recovery.
+    fn insert_claim(
+        &self,
+        st: &mut State,
+        envelope: TaskEnvelope,
+        brief: TaskBrief,
+        share: Option<Decimal>,
+    ) {
+        let id = envelope.task_id;
+        let step = envelope.plan_ref.step;
+        st.next_task = st.next_task.max(id.0 + 1);
         let budget = brief.budget;
         st.steps.entry(step).or_insert_with(|| {
             let limit = Decimal::new(i64::from(budget.usd_cents), 2);
@@ -1341,6 +1387,7 @@ impl Supervisor {
                 step,
                 envelope,
                 state: TaskState::Queued,
+                unreconciled: false,
                 counters: machine::TaskCounters {
                     attempt,
                     once: Default::default(),
@@ -1390,7 +1437,6 @@ impl Supervisor {
                 brief,
             },
         );
-        Ok(id)
     }
 
     /// Creates claimed task `id`'s directory and starts its driver.
@@ -1565,7 +1611,9 @@ impl Supervisor {
     /// Runs task `id` from Queued until it hands back to the lead or ends: setup through the
     /// Setup rows, then each sidekick session while holding the one sidekick slot (Ruling 9).
     async fn drive(self: Arc<Self>, id: TaskId) {
-        if self.move_task(id, Event::SetupNeeded).is_err() {
+        if self.task_state(id) != Some(TaskState::Setup)
+            && self.move_task(id, Event::SetupNeeded).is_err()
+        {
             return;
         }
         match self.setup(id).await {
@@ -3189,6 +3237,9 @@ impl Supervisor {
     /// `Delegate cancel` (and the interrupt): cancels the task, kills and reaps its processes
     /// and keeps its directory.
     pub(crate) async fn cancel_task(&self, task: TaskId, reason: &str) -> Result<String, String> {
+        if self.unreconciled(task) {
+            return Err(format!("{task} is pending reconciliation"));
+        }
         // A merge of the task past its `MergeIntent` finishes first; one before it stops at
         // its next step once the task is cancelled (Task 17).
         let moved = self
@@ -3320,7 +3371,7 @@ impl Supervisor {
                     let waiting: Vec<TaskId> = st
                         .tasks
                         .values()
-                        .filter(|t| t.state.awaits_lead())
+                        .filter(|t| !t.unreconciled && t.state.awaits_lead())
                         .map(|t| t.id)
                         .collect();
                     if waiting.is_empty() && self.attended {

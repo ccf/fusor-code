@@ -7,11 +7,13 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use fusor_protocol::task::TaskState;
 use fusor_protocol::{ContentBlock, LogEvent, ProviderId, Role};
 use fusor_provider::pricing::PriceTable;
 use fusor_secrets::Scanner;
 use fusor_store::{LogRecord, SessionId, SessionStore};
 use fusor_supervisor::reconcile::ReconcileReport;
+use fusor_supervisor::{Supervisor, TaskRow};
 use ratatui::backend::{Backend, ClearType, CrosstermBackend};
 use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
@@ -149,30 +151,66 @@ pub fn transcript_tail(records: &[LogRecord], cwd: &Path, scanner: &Scanner) -> 
     rows
 }
 
-/// What the chat says about a session it resumed: what reconcile did (through
-/// `reconcile_notes`), and how many of the session's own tasks it parked, which this build
-/// does not restart (Ruling T16).
+/// Reconcile's report covers all sessions in this repo. A live supervisor has already
+/// restarted this one's orphans and offers its repaired landings in the chat.
 pub fn resume_notes(
     id: &SessionId,
-    reconciled: Option<&ReconcileReport>,
+    reconciled: Option<ReconcileReport>,
     reconcile_notes: fn(&ReconcileReport) -> Vec<String>,
+    delegating: bool,
 ) -> Vec<String> {
-    let mut out = Vec::new();
-    let Some(r) = reconciled else {
-        return out;
+    let Some(mut report) = reconciled else {
+        return Vec::new();
     };
-    out.extend(reconcile_notes(r));
-    let parked = r.session(&id.to_string()).map_or(0, |s| s.orphaned.len());
-    match parked {
+    let id = id.to_string();
+    if delegating {
+        if let Some(s) = report.sessions.iter_mut().find(|s| s.session == id) {
+            s.orphaned.clear();
+            s.repaired.clear();
+        }
+        return reconcile_notes(&report);
+    }
+    // Explain the fallback even when recovery stopped before it parked any tasks.
+    // Keep this session's errors out of the general notes to avoid showing them twice.
+    let error = report.session_error(&id);
+    if error.is_some() {
+        if let Some(s) = report.sessions.iter_mut().find(|s| s.session == id) {
+            s.errors.clear();
+        }
+        report.errors.retain(|(session, _)| *session != id);
+    }
+    let mut out = reconcile_notes(&report);
+    if let Some(error) = error {
+        out.push(format!(
+            "delegation is off because this session could not be reconciled. {error}"
+        ));
+    }
+    match report.session(&id).map_or(0, |s| s.orphaned.len()) {
         0 => {}
-        1 => out.push(
-            "1 delegated task of this session was parked; this build does not restart it".into(),
-        ),
-        n => out.push(format!(
-            "{n} delegated tasks of this session were parked; this build does not restart them"
-        )),
+        1 => out.push("delegation is off. 1 task remains parked".into()),
+        n => out.push(format!("delegation is off. {n} tasks remain parked")),
     }
     out
+}
+
+/// What the supervisor brought back, including tasks that need the lead or remain parked.
+pub(crate) fn task_note(sup: &Supervisor, row: &TaskRow) -> Option<String> {
+    let id = row.id;
+    if row.state.is_terminal() {
+        return None;
+    }
+    if sup.unreconciled(id) {
+        let state = crate::panel::state_text(row.state, row.paused.as_ref());
+        return Some(format!("{id} left in {state} pending reconciliation"));
+    }
+    if row.state == TaskState::Parked {
+        return Some(match sup.parked_reason(id) {
+            Some(why) => format!("{id} remains parked ({why})"),
+            None => format!("{id} remains parked"),
+        });
+    }
+    let state = crate::panel::state_text(row.state, row.paused.as_ref());
+    Some(format!("resumed {id} ({state})"))
 }
 
 /// A session the picker offers.

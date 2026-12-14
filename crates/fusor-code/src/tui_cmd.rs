@@ -1,6 +1,7 @@
 //! `fusor` with no prompt: the interactive chat with the lead, in this terminal, delegating
 //! to sidekicks unless `--no-delegate` says not to. `--continue`, `--resume` and `/resume`
-//! reopen an earlier lead session of this folder instead of starting one.
+//! reopen an earlier lead session of this folder, including its tasks and held landings
+//! when delegation starts.
 
 use std::io::IsTerminal;
 use std::time::Duration;
@@ -10,8 +11,8 @@ use fusor_provider::models::{Chosen, choose_ref};
 use fusor_provider::pairing::default_pairing;
 use fusor_provider::pricing::PriceTable;
 use fusor_store::{SessionId, SessionStore};
-use fusor_supervisor::RunReport;
 use fusor_supervisor::landing::{LandingInfo, PendingMerge};
+use fusor_supervisor::{RunEnd, RunReport};
 use fusor_tui::{Resumed, TuiLaunch, TuiText};
 
 use crate::headless::{self, RunArgs};
@@ -156,8 +157,10 @@ async fn chat(args: &RunArgs, resume: Option<SessionId>) -> (u8, Option<Target>)
         Ok(l) => l,
         Err(code) => return (code, None),
     };
+    // A resumed supervisor drives the same task panel and /land prompts as a new one.
+    // Keep it through the exit summary so it can report what remains held.
     let (sup, store) = (launch.sup.clone(), launch.store.clone());
-    let end = fusor_tui::run(TuiLaunch {
+    let mut end = fusor_tui::run(TuiLaunch {
         deps: launch.deps,
         cfg: launch.cfg,
         requests: launch.requests,
@@ -178,6 +181,15 @@ async fn chat(args: &RunArgs, resume: Option<SessionId>) -> (u8, Option<Target>)
         }),
     })
     .await;
+    // A restored sidekick can already be running if the terminal or the lead's
+    // log could not be opened. The chat never got to its usual end_run in that case.
+    if resume.is_some()
+        && end.code != 0
+        && end.report.is_none()
+        && let Some(sup) = &sup
+    {
+        end.report = Some(sup.end_run(RunEnd::Quit).await);
+    }
     let next = next(end.clear, end.resume);
     // What the end of the run left, once the terminal is back, as `-p` reports it.
     if let (Some(r), Some(sup)) = (&end.report, &sup)
