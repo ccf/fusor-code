@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -9,6 +10,7 @@ use fusor_provider::pricing::{
     BUILTIN_PRICES, ModelPrice, PriceError, PriceTable, load_price_table, turn_cost,
 };
 use rust_decimal::Decimal;
+use serde::Deserialize;
 use serde_json::json;
 
 fn d(s: &str) -> Decimal {
@@ -40,6 +42,24 @@ fn a_price_row_with_a_tier_outside_the_family_is_refused() {
 }
 
 #[test]
+fn a_tier_named_twice_in_a_price_row_is_refused() {
+    // Keep both occurrences in the JSON sent to the loader.
+    let good = r#"{"input":"1","output":"2","cache_read":"0","cache_write":{"5m":"1","1h":"2"}}"#;
+    let bad =
+        r#"{"input":"1","output":"2","cache_read":"0","cache_write":{"5m":"1","1h":"2","5m":"0"}}"#;
+    for (base, long) in [(good, bad), (bad, good)] {
+        let file = format!(
+            r#"{{"as_of":"2026-11-11","source":"s","models":{{
+                "claude-haiku-5-5":{{"base":{base},"long_prompt":{{"threshold":1,"rates":{long}}}}}
+            }}}}"#
+        );
+        let err = load_price_table(&file, None).unwrap_err().to_string();
+        assert!(err.contains("claude-haiku-5-5"), "{err}");
+        assert!(err.contains("duplicate") && err.contains("5m"), "{err}");
+    }
+}
+
+#[test]
 fn an_old_form_user_row_for_an_auto_only_model_still_loads() {
     let dir = Scratch::new("old-auto");
     let path = dir.0.join("prices.json");
@@ -62,8 +82,68 @@ fn an_old_form_user_row_for_an_auto_only_model_still_loads() {
 }
 
 #[test]
+fn an_unused_legacy_rate_is_still_checked() {
+    let id = "openrouter:other/model";
+    for (rate, reason) in [("10000.000001", "above"), ("-1", "negative")] {
+        let file = json!({"as_of":"2026-11-11", "source":"s", "models":{
+            (id):{"base":{"input":"1", "output":"2", "cache_read":"0",
+                "cache_write_5m":"1.25", "cache_write_1h":rate}}
+        }});
+        let err = load_price_table(&file.to_string(), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(id) && err.contains(reason), "{err}");
+    }
+}
+
+#[test]
 fn every_bundled_model_has_a_rate_for_each_tier_of_its_family() {
-    let file: serde_json::Value = serde_json::from_str(BUILTIN_PRICES).unwrap();
+    #[derive(Deserialize)]
+    struct File {
+        models: BTreeMap<String, Row>,
+    }
+    #[derive(Deserialize)]
+    struct Row {
+        base: Block,
+        long_prompt: Option<LongPrompt>,
+    }
+    #[derive(Deserialize)]
+    struct LongPrompt {
+        rates: Block,
+    }
+    #[derive(Deserialize)]
+    struct Block {
+        #[serde(deserialize_with = "write_entries")]
+        cache_write: Vec<(CacheTier, String)>,
+    }
+
+    // Read the original entries, including duplicates that a JSON Value would collapse.
+    fn write_entries<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Vec<(CacheTier, String)>, D::Error> {
+        struct Entries;
+        impl<'de> serde::de::Visitor<'de> for Entries {
+            type Value = Vec<(CacheTier, String)>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map of cache write rates")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut entries = Vec::new();
+                while let Some(entry) = map.next_entry()? {
+                    entries.push(entry);
+                }
+                Ok(entries)
+            }
+        }
+        d.deserialize_map(Entries)
+    }
+
+    let file: File = serde_json::from_str(BUILTIN_PRICES).unwrap();
     let table = builtin();
     for (id, model) in &table.models {
         let (provider, name) = id.split_once(':').unwrap_or(("anthropic", id));
@@ -72,15 +152,16 @@ fn every_bundled_model_has_a_rate_for_each_tier_of_its_family() {
             .find(|p| p.as_str() == provider)
             .unwrap();
         let tiers = family(provider, name).tiers();
-        let row = &file["models"][id];
-        let mut blocks = vec![(&model.base, &row["base"])];
+        let row = &file.models[id];
+        let mut blocks = vec![(&model.base, &row.base)];
         if let Some((_, long)) = &model.long_prompt {
-            blocks.push((long, &row["long_prompt"]["rates"]));
+            blocks.push((long, &row.long_prompt.as_ref().unwrap().rates));
         }
         for (rates, block) in blocks {
             assert_eq!(rates.cache_write.len(), tiers.len(), "{id}");
+            assert_eq!(block.cache_write.len(), tiers.len(), "{id}");
             for tier in tiers {
-                let raw = block["cache_write"][tier.as_str()].as_str().unwrap();
+                let (_, raw) = block.cache_write.iter().find(|(t, _)| t == tier).unwrap();
                 assert_eq!(rates.cache_write[tier], d(raw), "{id} {tier:?}");
             }
         }

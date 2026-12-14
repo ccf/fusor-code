@@ -17,7 +17,8 @@ use std::path::{Path, PathBuf};
 use chrono::NaiveDate;
 use fusor_protocol::{CacheIntent, CacheTier, ModelRef, ProviderId, TierFamily, Usage};
 use rust_decimal::Decimal;
-use serde::Deserialize;
+use serde::de::{Error as _, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 
 use crate::cache;
 
@@ -156,7 +157,7 @@ struct RateEntry {
     output: Rate,
     cache_read: Rate,
     // Keep names until validation so an unknown tier's error can name the model.
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "write_rates")]
     cache_write: Option<BTreeMap<String, Rate>>,
     #[serde(default, deserialize_with = "present")]
     cache_write_5m: Option<Rate>,
@@ -164,11 +165,68 @@ struct RateEntry {
     cache_write_1h: Option<Rate>,
 }
 
-/// A write field may be absent, but an explicit null is invalid in either format.
-fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+fn write_rates<'de, D: Deserializer<'de>>(
     d: D,
-) -> Result<Option<T>, D::Error> {
+) -> Result<Option<BTreeMap<String, Rate>>, D::Error> {
+    struct WriteRates;
+
+    impl<'de> Visitor<'de> for WriteRates {
+        type Value = BTreeMap<String, Rate>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an object of write rates keyed by cache tier")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut rates = BTreeMap::new();
+            while let Some(tier) = map.next_key::<String>()? {
+                if rates.contains_key(&tier) {
+                    return Err(A::Error::custom(format!(
+                        "duplicate cache_write tier `{tier}`"
+                    )));
+                }
+                rates.insert(tier, map.next_value()?);
+            }
+            Ok(rates)
+        }
+    }
+
+    d.deserialize_map(WriteRates).map(Some)
+}
+
+/// A write field may be absent, but an explicit null is invalid in either format.
+fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
+}
+
+/// Keep the row name on parse errors inside a model, including duplicate write tiers.
+struct ModelEntries(BTreeMap<String, ModelEntry>);
+
+impl<'de> Deserialize<'de> for ModelEntries {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Models;
+
+        impl<'de> Visitor<'de> for Models {
+            type Value = ModelEntries;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object of prices keyed by model")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut models = BTreeMap::new();
+                while let Some(model) = map.next_key::<String>()? {
+                    let entry = map
+                        .next_value()
+                        .map_err(|err| A::Error::custom(format!("model `{model}`: {err}")))?;
+                    models.insert(model, entry);
+                }
+                Ok(ModelEntries(models))
+            }
+        }
+
+        d.deserialize_map(Models)
+    }
 }
 
 #[derive(Deserialize)]
@@ -179,34 +237,30 @@ struct BuiltinFile {
     /// Where the `context_window` values come from; for people, not read.
     #[serde(default, rename = "context_window_source")]
     _context_window_source: Option<String>,
-    models: BTreeMap<String, ModelEntry>,
+    models: ModelEntries,
 }
 
 /// The override file only replaces or adds model entries; the table keeps the built-in
 /// date and source.
 struct OverrideFile {
-    models: BTreeMap<String, ModelEntry>,
+    models: ModelEntries,
 }
 
 /// Hand-written so that any top-level key but `models` gets a message stating the rule,
 /// and a repeated `models` key is an error rather than silently keeping the last copy.
 /// It reads the original text in one pass, so errors keep their line and column.
 impl<'de> Deserialize<'de> for OverrideFile {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor;
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Overrides;
 
-        impl<'de> serde::de::Visitor<'de> for Visitor {
+        impl<'de> Visitor<'de> for Overrides {
             type Value = OverrideFile;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("an object with only a `models` key")
             }
 
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<OverrideFile, A::Error> {
-                use serde::de::Error;
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut models = None;
                 while let Some(key) = map.next_key::<String>()? {
                     if key != "models" {
@@ -224,7 +278,7 @@ impl<'de> Deserialize<'de> for OverrideFile {
             }
         }
 
-        deserializer.deserialize_map(Visitor)
+        deserializer.deserialize_map(Overrides)
     }
 }
 
@@ -271,7 +325,7 @@ pub fn load_price_table(
 }
 
 fn convert(
-    entries: BTreeMap<String, ModelEntry>,
+    ModelEntries(entries): ModelEntries,
     origin: &str,
 ) -> Result<BTreeMap<String, ModelPrice>, PriceError> {
     entries
@@ -317,6 +371,23 @@ impl RateEntry {
             return Err("mixes cache_write with legacy write rates".into());
         }
         let mut named = self.cache_write.unwrap_or_default();
+        // Validate every supplied rate before a single-tier family drops the legacy 1h rate.
+        for Rate(rate) in [self.input, self.output, self.cache_read]
+            .into_iter()
+            .chain(self.cache_write_5m)
+            .chain(self.cache_write_1h)
+            .chain(named.values().copied())
+        {
+            if rate.is_sign_negative() {
+                return Err("has a negative rate".into());
+            }
+            if rate > MAX_RATE {
+                return Err(format!(
+                    "has a rate above {MAX_RATE} USD per million tokens"
+                ));
+            }
+        }
+
         let mut cache_write = BTreeMap::new();
         for &tier in family.tiers() {
             let legacy = match tier.intent() {
@@ -335,26 +406,10 @@ impl RateEntry {
                 "has a cache_write rate for unsupported tier `{name}`"
             ));
         }
-        let input = self.input.0;
-        let output = self.output.0;
-        let cache_read = self.cache_read.0;
-        for rate in [input, output, cache_read]
-            .into_iter()
-            .chain(cache_write.values().copied())
-        {
-            if rate.is_sign_negative() {
-                return Err("has a negative rate".into());
-            }
-            if rate > MAX_RATE {
-                return Err(format!(
-                    "has a rate above {MAX_RATE} USD per million tokens"
-                ));
-            }
-        }
         Ok(Rates {
-            input,
-            output,
-            cache_read,
+            input: self.input.0,
+            output: self.output.0,
+            cache_read: self.cache_read.0,
             cache_write,
         })
     }
@@ -419,4 +474,21 @@ pub fn turn_cost(price: &ModelPrice, usage: &Usage) -> Decimal {
         + Decimal::from(usage.cache_read) * rates.cache_read
         + Decimal::from(usage.output) * rates.output;
     (micro / Decimal::from(1_000_000u32)).normalize()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_tier_names_on_an_openai_row_price_as_30m_and_12h() {
+        let table = load_price_table(BUILTIN_PRICES, None).unwrap();
+        let price = table.require("openai:gpt-6-luna").unwrap();
+        let threshold = price.long_prompt.as_ref().unwrap().0;
+        for n in [threshold, threshold + 1] {
+            let cost = |tier| turn_cost(price, &Usage::with_write(tier, n));
+            assert_eq!(cost(CacheTier::M5), cost(CacheTier::M30), "{n} writes");
+            assert_eq!(cost(CacheTier::H1), cost(CacheTier::H12), "{n} writes");
+        }
+    }
 }
