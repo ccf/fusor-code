@@ -1,6 +1,6 @@
 # Cache tiers belong to the provider
 
-**Status:** proposed, 2026-12-14. **Owner direction:** cache tiers are stored and managed as a provider-specific construct.
+**Status:** proposed, 2026-12-14; revised the same day after an independent design review. **Owner direction:** cache tiers are stored and managed as a provider-specific construct.
 
 ## The problem
 
@@ -10,7 +10,11 @@ Fusor's core types assume every provider has Anthropic's two prompt-cache lifeti
 - `Usage` counts cache writes in `cache_write_5m` and `cache_write_1h`.
 - The price table has a `cache_write_5m` and a `cache_write_1h` rate on every row.
 
-OpenAI's lifetimes are 30 minutes and 12 hours. Fusor stores them in the fields named `5m` and `1h`. The money is right, because the rates sit in the same misnamed fields, but every label a person or a script sees is wrong, and a provider with one lifetime, or none it lets a request choose, has nowhere to go.
+OpenAI's lifetimes are 30 minutes and 12 hours. Fusor stores them in the fields named `5m` and `1h`. The money is right, because the rates sit in the same misnamed fields. What is wrong:
+
+- every JSON key a script reads (`fusor stats --json`, `-p` JSON) names Anthropic's tiers for every provider;
+- the text table can only say `write short` and `write long` and explain itself in a legend;
+- a provider with one lifetime, or none a request can choose, has nowhere to go, and stats assumes five minutes for it.
 
 ## What the providers offer
 
@@ -29,76 +33,93 @@ A read refreshes an Anthropic entry and an OpenAI 30-minute entry. It does not r
 
 ## Design
 
-### 1. A provider declares its tiers
+### 1. The tiers are a closed list, and each provider declares which are its own
 
-`fusor-provider` gains one function, the only place that knows tier names:
+`fusor-protocol` gains the list of every tier any supported provider offers, and what the harness needs to know about each:
 
 ```rust
-pub struct CacheTierSpec {
-    pub name: &'static str,          // as the provider spells it: "5m", "1h", "30m", "12h", "auto"
-    pub intent: CacheIntent,         // Short or Long
-    pub lifetime: Option<Duration>,  // None when the provider does not state one
-    pub selectable: bool,            // false when the provider decides
-    pub read_refreshes: bool,
+pub enum CacheTier { M5, H1, M30, H12, Auto }   // serialized "5m", "1h", "30m", "12h", "auto"
+
+pub enum CacheIntent { Short, Long }
+
+pub enum TierFamily { Anthropic, OpenAiTimed, ProviderDecided }
+
+impl TierFamily {
+    pub fn tiers(self) -> &'static [CacheTier];          // Anthropic: [M5, H1]; OpenAiTimed: [M30, H12]; ProviderDecided: [Auto]
+    pub fn resolve(self, intent: CacheIntent) -> CacheTier;   // the tier with that intent, else the short one
 }
 
-pub fn cache_tiers(model: &ModelRef) -> &'static [CacheTierSpec];
+impl CacheTier {
+    pub fn intent(self) -> CacheIntent;                  // M5, M30, Auto: Short. H1, H12: Long
+    pub fn lifetime(self) -> Option<Duration>;           // Auto: None
+    pub fn read_refreshes(self) -> bool;                 // H12 and Auto: false
+}
 ```
 
-| Model | Tiers returned |
-|---|---|
-| `anthropic:*`, `openrouter:anthropic/*` | `5m` (short), `1h` (long) |
-| OpenAI with timed tiers (GPT-5.6 and later), and the same models under `openrouter:openai/*` | `30m` (short), `12h` (long) |
-| Everything else | `auto` (short, not selectable, no stated lifetime) |
+The list lives in `fusor-protocol` because `fusor-config` validates the setting and depends only on that crate. `fusor-provider` decides which family a model belongs to, with the classification it already has (`family()` in `cache.rs`, which also handles OpenRouter's `~` aliases):
 
-The list is never empty and always has exactly one short tier. It has at most one long tier.
+| Model | Family |
+|---|---|
+| `anthropic:*` and Claude upstreams on OpenRouter | `Anthropic` |
+| OpenAI models with timed tiers (GPT-5.6 and later), direct or on OpenRouter | `OpenAiTimed` |
+| Everything else | `ProviderDecided` |
+
+Adding a provider with new lifetimes means adding variants and a family. An older binary reading a log with a tier it does not know refuses the line, as it does for any record it cannot parse.
+
+`CacheTtl` is removed. The existing `pub type CacheTier` closure in `fusor-tui` is renamed `TierChoice`.
 
 ### 2. The harness asks for an intent
 
-`CacheTtl` is replaced by two types in `fusor-protocol`:
+The harness decides a `CacheIntent`. The rules do not change: an explicit setting, else short for a one-shot run without delegation, else the model's default. The provider's family resolves the intent to a `CacheTier`, and the request builders put that tier on the wire exactly as they do today.
 
-- `CacheIntent`: `Short` or `Long`. This is what the harness decides. The rules that decide it do not change: an explicit setting, else short for a one-shot run without delegation, else the model's default.
-- `CacheTier`: the provider's tier name. This is what is sent, logged, priced and shown. It is a small `Copy` value holding up to eight ASCII characters inline, and it serializes as a plain string. A longer or non-ASCII name in a log is a parse error.
+**No request changes for any provider.** This includes the provider-neutral prefix record (`prefix.rs`), which is hashed to detect a changed prefix. It keeps writing `5m` for a short intent and `1h` for a long one, for every provider, so a session resumed across the upgrade is not reported as a changed prefix. Rebuilding a request from an old log applies the legacy rule in section 4.
 
-`resolve(model, intent)` returns the tier with that intent, or the short tier when the model has no long one. The request builders take the resolved `CacheTier` and put it on the wire exactly as they do today. No request changes for any provider, so cached prefixes written before this change still match.
-
-### 3. Usage is keyed by tier name
+### 3. Usage is keyed by tier
 
 ```rust
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Usage {
     pub input: u64,
-    pub output: u64,
-    pub cache_read: u64,
     pub cache_writes: CacheWrites,   // was cache_write_5m, cache_write_1h
+    pub cache_read: u64,
+    pub output: u64,
     pub thinking: Option<u64>,
 }
 ```
 
-`Usage` is `Copy` today and is passed by value throughout the agent and the supervisor, so it stays `Copy`. `CacheWrites` is a fixed-capacity list of up to four `(CacheTier, u64)` pairs, kept sorted by name, that serializes as a JSON object (`{"30m": 1200, "12h": 0}` is written as `{"30m": 1200}`; zero counts are not written). Four is twice what any provider offers a single request. A fifth distinct name in one usage is a parse error on read and a debug assertion on add; in a release build the tokens are added to the request's own tier, so they are still counted and priced.
+`Usage` stays `Copy`. `CacheWrites` holds one count per `CacheTier` variant and serializes as a JSON object of the non-zero counts: `{"30m": 1200}`. `Usage` is also used as a running total across models and providers, and a total can hold every tier at once, which a fixed list of variants handles with no capacity rule.
 
-Each stream parser files writes under the provider's own name: Anthropic's `ephemeral_5m_input_tokens` under `5m`, OpenAI's `ttl_12h_tokens` under `12h`. Where the provider reports one unsplit count (OpenRouter, and any tokens Anthropic's split leaves uncovered), the count goes under the tier the request asked for. That is the inference Fusor makes today; it is now written down as one.
+Helpers, so call sites and tests stay short: `cache_writes.total()`, `.get(tier)`, `.by_intent(intent)` (the sum of the tiers with that intent), `.iter()`, and `Usage::with_write(tier, n)` for tests.
+
+Each stream parser files writes under the provider's own tier:
+
+- Anthropic: `ephemeral_5m_input_tokens` to `5m`, `ephemeral_1h_input_tokens` to `1h`. Tokens the split leaves uncovered go to the resolved tier of the request, as today.
+- OpenAI: `ttl_30m_tokens` to `30m`, `ttl_12h_tokens` to `12h`. Tokens the split leaves uncovered go to `30m`, as today.
+- OpenRouter: the one unsplit count goes to the resolved tier of the request, as today. "Resolved" matters: a pinned long intent gives `12h` on an OpenAI upstream and `auto` on an upstream with no long tier.
+
+A parser never files a write under a tier outside the model's family.
 
 ### 4. Old logs still parse
 
-Session logs, journals and `meta.json` are read back by later versions. Three serialized names change, and each old form stays readable for good:
+Session logs and `meta.json` are read back by later versions. Each old form stays readable for good; new records are written only in the new form.
 
 | Old form | Read as |
 |---|---|
-| `"cache_write_5m": n`, `"cache_write_1h": n` in a usage object | `cache_writes: {"5m": n, "1h": n}`, zero counts dropped |
-| `"cache_ttl": "5m"` or `"1h"` in a request or session record | `cache_tier: "5m"` or `"1h"` |
-| A usage object with both old fields and `cache_writes` | A parse error, as a corrupt line is today |
+| A usage object with `cache_write_5m` and `cache_write_1h` | `cache_writes` with those counts under `5m` and `1h` |
+| A usage object with only one of the two old fields, or with an old field and `cache_writes` | A parse error, as a corrupt line is today |
+| `"cache_ttl": "5m"` or `"1h"` in a request or session record | `cache_tier` with the same value |
 
-An old OpenAI log therefore carries tier names `5m` and `1h` for a model whose tiers are `30m` and `12h`. Nothing rewrites it. Instead, one rule covers every reader:
+Each line is written whole by one binary, so a log that an old and a new binary both appended to has old lines and new lines, never a mixed line. An old binary refuses a new line, because the old fields are required and absent.
 
-> **Legacy names.** When a tier name is not one of the model's tiers, and it is `5m` or `1h`, it means the model's short or long tier.
+An old OpenAI log therefore carries `5m` and `1h` for a model whose tiers are `30m` and `12h`. Nothing rewrites it. One rule covers every reader:
 
-Pricing and display both resolve names through this rule, so an old log is priced the same as before and is shown under the provider's real names.
+> **Legacy names.** When a tier is not in the model's family and it is `5m` or `1h`, it means the family's short or long tier. `1h` for a family with no long tier means its short tier.
 
-New records are written only in the new form.
+Completed turns keep the cost that was logged with them, so the rule only prices billed failed attempts in old logs. For Anthropic, timed OpenAI and their OpenRouter upstreams the result is the same to the cent. The one exception: an old OpenRouter log for an upstream with no long tier, written while a long tier was pinned, has `1h` writes that were priced at the row's `1h` rate and are now priced at its `auto` rate.
 
-### 5. Prices are keyed by tier name
+### 5. Prices are keyed by tier
 
-A price row's two fixed rates become a map:
+A rate block's two fixed write rates become a map, in `base` and in `long_prompt.rates` alike:
 
 ```json
 "openai:gpt-6-luna": {
@@ -109,33 +130,37 @@ A price row's two fixed rates become a map:
 }
 ```
 
-- The bundled table moves to this form, with each row using its provider's names.
-- A person's own `~/.fusor/prices.json` may keep `cache_write_5m` and `cache_write_1h`. They are read as the model's short and long tiers. A row with both forms is refused with a message naming the row.
-- Loading checks each row against `cache_tiers`: a rate for a name the model does not have is refused, and a missing rate for a selectable tier is refused. A model whose only tier is `auto` may omit `cache_write`, which means writes are free.
-- `turn_cost` prices each entry of `cache_writes` at its tier's rate, after the legacy-name rule. A write under a name with no rate makes the turn unpriced, handled exactly as a model with no price row is today. It is never priced at zero silently.
+- The bundled table moves to this form.
+- A row's key names its model as today: a bare id is an Anthropic model, `provider:id` otherwise. A key whose provider Fusor does not know is loaded as it is and treated as `ProviderDecided`.
+- **Loading makes pricing total.** For each row the loader builds a rate for every tier of the model's family, in both rate blocks, and refuses the file with a message naming the row when it cannot: a rate for a tier outside the family, or a missing rate for a tier in it. For a `ProviderDecided` model, a missing `auto` rate defaults to the row's input rate, because OpenRouter subtracts written tokens from input and a free default would undercount; an explicit `"0"` is allowed.
+- **A person's own `~/.fusor/prices.json` may keep the old keys.** `cache_write_5m` and `cache_write_1h` are read as the family's short and long tiers. For a `ProviderDecided` model, `cache_write_5m` becomes the `auto` rate and `cache_write_1h` is ignored, so every existing file still loads. A block with both the old keys and `cache_write` is refused.
+- `turn_cost` keeps its signature and stays infallible. The resolved price carries its family's rates, and a live turn's usage only ever holds tiers of that family (section 3).
+- **Replay is the only place a tier can be outside the family**, after the legacy rule: a hand-edited log, or a price row whose family changed. Restored spend and `fusor stats` then price those tokens at the highest write rate of the row, so a resumed budget never undercounts, and stats prints one line saying which session held an unexpected tier.
 
 ### 6. The setting takes the provider's names
 
 `providers.<id>.cacheTtl` accepts:
 
 - `short` or `long`, as today;
-- a tier name of that provider: `5m` or `1h` for `anthropic`, `30m` or `12h` for `openai`, any of the four for `openrouter`.
+- a tier of that provider: `5m` or `1h` for `anthropic`, `30m` or `12h` for `openai`, any of the four for `openrouter`.
 
-Any other value is a settings error that lists the valid values for that provider. A name resolves to its intent when the settings load, so the rest of the harness sees only an intent. If the model in use does not have the named tier (an OpenRouter user pins `1h` and runs an OpenAI upstream; an earlier OpenAI model has only `auto`), the tier with the same intent is used, and the session's first note says which tier is in force and why.
+Any other value is a settings error that lists the valid values for that provider. A tier name is turned into its intent when the settings load, so the rest of the harness sees only an intent. If the model in use does not have the named tier (an OpenRouter user pins `1h` and runs an OpenAI upstream; an earlier OpenAI model has only `auto`), the tier with the same intent is used, and the session's first note says which tier is in force and why.
 
 ### 7. What a person sees
 
-- **`fusor stats`.** One write column per tier name that appears in the session, headed with the name: `write 5m`, `write 1h`, `write 30m`, `write 12h`, `write auto`. A model without a tier shows a blank cell. Columns with no writes at all are left out. The legend added on 2026-12-14 goes away, because the headings now say it. Subtotals and totals sum every column.
-- **Cache-miss explanation.** The expected lifetime comes from the tier's `lifetime`. When it is `None`, stats reports the miss and makes no claim about whether it was expected. This replaces today's assumed five minutes for every model that is not Claude or a timed OpenAI model.
-- **`fusor stats --json` and `fusor.model_usage` in `-p` JSON.** Each model gains `cache_writes: {"<tier>": tokens}`. The keys `cache_write_5m` and `cache_write_1h` stay for one release and carry only tiers really named `5m` and `1h`, so they are zero for OpenAI models from now on. The changelog says so.
-- **`-p` JSON `usage`.** `cache_creation_input_tokens` is the total across tiers, as today. `cache_creation.ephemeral_5m_input_tokens` and `ephemeral_1h_input_tokens` stay and carry Anthropic's tiers only.
+- **`fusor stats`.** One write column per tier that has writes in the session, headed with its name: `write 5m`, `write 1h`, `write 30m`, `write 12h`, `write auto`. A model outside a tier's family shows a blank cell. The legend goes away. Subtotals and totals sum each column across every row.
+- **Cache-miss explanation.** The expected lifetime comes from the logged tier, through the legacy rule. When the tier has no stated lifetime, the miss is counted with the unexpected ones, its `ttl` in JSON is `null`, and the text says the provider does not state a lifetime. This replaces today's assumed five minutes.
+- **`fusor stats --json` and `fusor.model_usage` in `-p` JSON.** Every tally (each model, each provider subtotal and the total) gains `cache_writes: {"<tier>": tokens}`. The keys `cache_write_5m` and `cache_write_1h` stay for one release with today's meaning, the short-intent and long-intent sums, so a script that adds them keeps getting the right number. They are then removed together, and the changelog says so in both releases.
+- **`-p` JSON `usage`.** `cache_creation_input_tokens` is the total across tiers. `cache_creation.ephemeral_5m_input_tokens` and `ephemeral_1h_input_tokens` keep today's meaning, the short-intent and long-intent sums, so they still add up to the total. This block mirrors Anthropic's response shape and is kept as it is; the real tier names are in `fusor.model_usage`.
 - **`/cost` and `/status`.** No change; they show money.
 
 ## What does not change
 
-- Bytes on the wire to any provider, and therefore cache hits across the upgrade.
-- How the intent is decided, and the budget, spend-meter and routing code, which only ever call `turn_cost`.
-- The number of tiers a request uses: one. Mixing lifetimes inside one request is out of scope.
+- Bytes on the wire to any provider, and the prefix record, so cache hits and prefix checks carry across the upgrade.
+- How the intent is decided.
+- `turn_cost`'s signature, and the budget, spend-meter and routing code that call it.
+- The number of tiers a request uses: one.
+- `/model` stays within one provider, so a session's family does not change under it.
 
 ## Out of scope, recorded
 
@@ -148,9 +173,32 @@ Any other value is a settings error that lists the valid values for that provide
 
 Each step is one pull request that builds and passes on its own.
 
-1. **Types, tiers and prices.** `CacheIntent`, `CacheTier`, `cache_tiers`, `resolve`; `Usage.cache_writes` with the old fields readable; the price table's new form with the old form readable; the parsers and `turn_cost`. Call sites keep compiling through small helpers (`usage.writes_total()`, `usage.written(tier)`).
-   Tests: `an_old_usage_line_reads_as_named_tiers`, `a_usage_line_with_both_forms_is_refused`, `an_old_openai_log_is_priced_as_before` (a fixture log from before this change costs the same to the cent), `openai_writes_are_filed_under_30m_and_12h`, `an_unsplit_openrouter_write_goes_to_the_requested_tier`, `a_price_row_with_an_unknown_tier_is_refused`, `a_write_with_no_rate_is_unpriced_not_free`, `every_bundled_model_has_a_rate_for_each_selectable_tier`.
+1. **Types, usage and prices.** `CacheTier`, `CacheIntent`, `TierFamily`; `Usage.cache_writes` with the old fields readable; the price table's new form with the old form readable; the parsers, which are handed the model's family and the request's resolved tier; `turn_cost`. `CacheTtl` stays for this step as the request's field, bridged by `From<CacheTtl> for CacheIntent`. Stats and `-p` output read through `by_intent`, so what a person sees is unchanged in this step.
+   Tests:
+   - `an_old_usage_line_reads_as_named_tiers`
+   - `a_usage_line_with_one_old_field_or_both_forms_is_refused`
+   - `a_new_usage_line_has_no_old_fields`
+   - `one_log_with_old_and_new_lines_reads_whole`
+   - `an_old_openai_log_restores_the_same_spend` (a fixture with a billed failed attempt, resumed)
+   - `a_long_prompt_turn_is_priced_per_tier`
+   - `openai_writes_are_filed_under_30m_and_12h`, `an_uncovered_openai_write_goes_to_30m`
+   - `an_unsplit_openrouter_write_goes_to_the_resolved_tier`
+   - `a_price_row_with_a_tier_outside_the_family_is_refused`
+   - `an_old_form_user_row_for_an_auto_only_model_still_loads`
+   - `every_bundled_model_has_a_rate_for_each_tier_of_its_family`
+   - `a_replayed_tier_outside_the_family_is_priced_at_the_highest_write_rate`
 2. **Selection and settings.** The intent replaces `CacheTtl` through launch, session, supervisor and the chat; records write `cache_tier`; the setting accepts tier names.
-   Tests: `an_old_session_record_with_cache_ttl_still_resumes`, `the_setting_accepts_a_provider_tier_name`, `the_setting_refuses_another_providers_tier_name`, `a_pinned_tier_the_model_lacks_falls_back_by_intent_and_says_so`, `request_bytes_are_unchanged_for_each_provider` (golden requests from before this change).
-3. **Output.** Stats columns by tier name, the miss explanation, the JSON shapes.
-   Tests: `stats_heads_each_write_column_with_the_providers_tier_name`, `an_old_openai_session_is_shown_under_30m_and_12h`, `a_model_with_no_stated_lifetime_gets_no_expected_miss_claim`, `print_json_keeps_the_anthropic_tier_fields`, `the_old_json_keys_carry_only_tiers_named_5m_and_1h`.
+   Tests:
+   - `an_old_session_record_with_cache_ttl_still_resumes`
+   - `the_setting_accepts_a_provider_tier_name`, `the_setting_refuses_another_providers_tier_name`
+   - `a_pinned_tier_the_model_lacks_falls_back_by_intent_and_says_so`
+   - `request_bytes_are_unchanged_for_each_provider` and `prefix_bytes_are_unchanged_for_each_provider` (golden bytes captured before this change)
+   - `a_request_rebuilt_from_an_old_openai_log_keeps_its_cache_options`
+3. **Output.** Stats columns by tier, the miss explanation, the JSON shapes.
+   Tests:
+   - `stats_heads_each_write_column_with_the_tier_name`
+   - `an_old_openai_session_is_shown_under_30m_and_12h`
+   - `a_total_across_three_providers_sums_every_tier`
+   - `a_tier_with_no_stated_lifetime_gets_no_expected_miss_claim`
+   - `the_old_json_keys_keep_their_sums_on_models_subtotals_and_total`
+   - `print_json_cache_creation_still_adds_up`
